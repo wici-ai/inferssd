@@ -10,7 +10,7 @@
 
 // TODO: replace with #include "llama-ext.h" in the future
 #include "../src/llama-arch.h"
-#include "../src/llama-memory.h"
+#include "../src/llama-memory-hybrid.h"
 #include "../src/llama-model.h"
 #include "../src/llama-model-loader.h"
 #include "../src/ssd/dense-homes.h"
@@ -1243,6 +1243,28 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
             printf("checkpoint admission: refused=%d, growth on refusal=%zu, accepted=%d, reused=%d, "
                    "calls=%d, charged=%zu, growth=%zu\n", refused, on_refusal, accepted, reused, calls, charged, growth);
             ok = ok && refused && on_refusal == 0 && accepted && reused && calls == 2 && charged == growth && growth > 0;
+
+            // A full memory clear also zeros the checkpoint buffers populated by the decode.
+            decode_at(lctx.get(), tokens, pos_index, 0, n);
+            const auto * recurrent = static_cast<llama_memory_hybrid *>(mem)->get_mem_recr();
+            const auto nonzero_bytes = [&]() {
+                size_t count = 0;
+                for (const auto * rows : { &recurrent->r_keep, &recurrent->s_keep }) {
+                    for (const auto * row : *rows) {
+                        if (row) {
+                            std::vector<uint8_t> bytes(ggml_nbytes(row));
+                            ggml_backend_tensor_get(row, bytes.data(), 0, bytes.size());
+                            count += std::count_if(bytes.begin(), bytes.end(), [](uint8_t b) { return b != 0; });
+                        }
+                    }
+                }
+                return count;
+            };
+            const size_t populated = nonzero_bytes();
+            llama_memory_clear(mem, true);
+            const size_t remaining = nonzero_bytes();
+            printf("nonzero checkpoint bytes before and after a full clear: %zu -> %zu\n", populated, remaining);
+            ok = ok && populated > 0 && remaining == 0;
         }
 
         for (const auto [n_ubatch, k] : std::vector<std::pair<uint32_t, uint32_t>>{ { 512, 177 }, { 128, 177 }, { 128, 256 } }) {

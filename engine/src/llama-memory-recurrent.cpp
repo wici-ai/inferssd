@@ -183,6 +183,9 @@ void llama_memory_recurrent::clear(bool data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
+        for (auto & [_, buf] : keep_bufs) {
+            ggml_backend_buffer_clear(buf.get(), 0);
+        }
     }
 }
 
