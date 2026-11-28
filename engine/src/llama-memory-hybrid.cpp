@@ -206,9 +206,8 @@ bool llama_memory_hybrid::state_can_write_at(llama_seq_id seq_id, llama_pos n_to
     if (seq_id < 0) {
         return false;
     }
-    // the current state, or one the recurrent memory kept
-    if (n_tokens != seq_pos_max(seq_id) + 1 &&
-            (!mem_recr->state_can_write_at(seq_id, n_tokens) || n_tokens > mem_attn->seq_pos_max(seq_id) + 1)) {
+    // A partial restore can leave the two tails at different positions.
+    if (n_tokens > mem_attn->seq_pos_max(seq_id) + 1 || !mem_recr->state_can_write_at(seq_id, n_tokens)) {
         return false;
     }
     // The recurrent state is the one after position n_tokens - 1 and the attention half the cells below n_tokens:
@@ -228,11 +227,7 @@ void llama_memory_hybrid::state_write_at(llama_io_write_i & io, llama_seq_id seq
     if (!state_can_write_at(seq_id, n_tokens)) {
         throw std::runtime_error("the hybrid memory cannot save this earlier state of the sequence");
     }
-    if (n_tokens == seq_pos_max(seq_id) + 1) {
-        state_write(io, seq_id, flags);
-        return;
-    }
-    // the layout of state_write()
+    // Keep the layout of state_write(), including only the requested prefix of the attention cache.
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
         mem_attn->state_write_range(io, seq_id, flags, std::numeric_limits<llama_pos>::min(), n_tokens - 1);
     }

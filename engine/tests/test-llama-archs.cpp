@@ -1114,7 +1114,7 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
 
     int failures = 0;
-    for (const llm_arch arch : { LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN3NEXT, LLM_ARCH_QWEN35, LLM_ARCH_LLAMA }) {
+    for (const llm_arch arch : { LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN3NEXT, LLM_ARCH_QWEN35, LLM_ARCH_QWEN4EXP, LLM_ARCH_LLAMA }) {
         gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe_mandatory(arch), n_ctx);
         llama_model_params model_params = llama_model_default_params();
         model_params.progress_callback = silent_model_load_progress;
@@ -1186,6 +1186,32 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
             ok = !llama_state_seq_keep_at(lctx.get(), 0, 177);
             LOG_INF("%s: %s: request refused: %s\n", __func__, name.c_str(), ok ? "yes" : "no");
             printf("%s: %s: %s\n", __func__, name.c_str(), ok ? "OK" : "FAIL");
+            failures += ok ? 0 : 1;
+            continue;
+        }
+
+        // Restoring a partial checkpoint replaces only the recurrence. A numbered full export must pair
+        // it with exactly that many attention cells (and indexer cells when present).
+        {
+            constexpr uint32_t k = 177;
+            llama_context_ptr lctx = make_ctx(512);
+            decode_at(lctx.get(), tokens, pos_index, 0, k);
+            const auto prefix = seq_state(lctx.get());
+            const auto recurrent = state_at(lctx.get(), k, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            decode_at(lctx.get(), tokens, pos_index, k, n);
+            const auto later = state_at(lctx.get(), n, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            restore(lctx.get(), recurrent, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            const bool exact = state_at(lctx.get(), k, 0) == prefix;
+            const bool trimmed = llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, k, -1);
+            restore(lctx.get(), later, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            const bool unavailable = !llama_state_seq_can_save_at(lctx.get(), 0, k) &&
+                                     !llama_state_seq_can_save_at(lctx.get(), 0, n);
+            printf("partial restore %s: exact prefix=%d, longer recurrent state refused=%d\n",
+                    name.c_str(), exact, unavailable);
+            ok = ok && exact && trimmed && unavailable;
+        }
+        if (arch == LLM_ARCH_QWEN4EXP) {
+            // Its indexer follows the bounded export. Its model graph does not keep an in-batch state.
             failures += ok ? 0 : 1;
             continue;
         }
