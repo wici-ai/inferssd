@@ -157,13 +157,43 @@ void llama_memory_hybrid::seq_keep(llama_seq_id seq_id) {
 }
 
 void llama_memory_hybrid::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    if (shift != 0) {
+        keep_cells_moved(seq_id, p0, p1, [shift](llama_pos pos) { return pos + shift; });
+    }
     mem_attn->seq_add(seq_id, p0, p1, shift);
     mem_recr->seq_add(seq_id, p0, p1, shift);
 }
 
 void llama_memory_hybrid::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    if (d != 1) {
+        keep_cells_moved(seq_id, p0, p1, [d](llama_pos pos) { return pos / d; });
+    }
     mem_attn->seq_div(seq_id, p0, p1, d);
     mem_recr->seq_div(seq_id, p0, p1, d);
+}
+
+// Another sequence's positions [p0, p1) moved: the attention cells it shares with the kept sequence move for that one
+// too (a cell has one position). The kept sequence's own positions go to llama_memory_recurrent::keep_changed. Other
+// operations of another sequence leave the kept sequence's cells as they are: a removal takes only that sequence off
+// a shared cell, a copy into it shares the cells without changing them, and its decodes take free cells.
+void llama_memory_hybrid::keep_cells_moved(llama_seq_id seq_id, llama_pos p0, llama_pos p1,
+                                           const std::function<llama_pos(llama_pos)> & to) {
+    const llama_seq_id kept = mem_recr->keep.seq_id;
+    if (kept < 0 || seq_id < 0 || seq_id == kept) {
+        return;
+    }
+    p0 = std::max<llama_pos>(p0, 0);
+    p1 = p1 < 0 ? std::numeric_limits<llama_pos>::max() : p1;
+    const llama_kv_cells & cells = mem_attn->get_cells(seq_id);
+    for (uint32_t i = 0; i < cells.size() && mem_recr->keep.seq_id >= 0; ++i) {
+        if (cells.is_empty(i) || !cells.seq_has(i, seq_id) || !cells.seq_has(i, kept)) {
+            continue;
+        }
+        const llama_pos pos = cells.pos_get(i);
+        if (p0 <= pos && pos < p1) {
+            mem_recr->keep_moved(pos, to(pos));
+        }
+    }
 }
 
 llama_pos llama_memory_hybrid::seq_pos_min(llama_seq_id seq_id) const {

@@ -6,6 +6,7 @@
 #include "llama-memory.h"
 #include "llama-memory-recurrent.h"
 
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -101,6 +102,9 @@ public:
     bool state_can_write_at(llama_seq_id seq_id, llama_pos n_tokens) const override;
     // whether the attention cells of the sequence below position n_tokens are positions 0 .. n_tokens - 1, one each
     bool prefix_at_indices(llama_seq_id seq_id, llama_pos n_tokens) const;
+    // another sequence's positions [p0, p1) moved to `to`: the kept state goes if a cell it is made of moves
+    // (llama_memory_recurrent::keep_changed)
+    void keep_cells_moved(llama_seq_id seq_id, llama_pos p0, llama_pos p1, const std::function<llama_pos(llama_pos)> & to);
     void state_write_at(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, llama_pos n_tokens) const override;
 
     //

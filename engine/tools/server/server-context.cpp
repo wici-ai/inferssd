@@ -1701,6 +1701,9 @@ private:
                 prompt_cache->set_idle(false);
                 prompt_cache->fill_kept(ctx, ret->id);
             }
+            // what the slot can reuse counts only checkpoints it has: one the memory no longer holds goes before the
+            // slot is ranked against the cache (another slot's batch kept another state, or an operation changed it)
+            drop_lost_kept_checkpoints(*ret);
 
             // A state that cannot be rolled back, or only within a sliding window, reuses the slot's prompt only up
             // to its end or one of its checkpoints, so a cached prompt (a shared prefix, an earlier conversation) may
@@ -2487,6 +2490,9 @@ private:
             SLT_WRN(slot, "cannot save the state after %" PRId64 " tokens\n", n);
             return;
         }
+        // the memory keeps one state: the slot's checkpoints at the ones it kept before are gone (another slot's go
+        // before that slot is ranked, drop_lost_kept_checkpoints)
+        drop_lost_kept_checkpoints(slot);
         if (checkpoint_room(slot, 0, n)) {
             server_prompt_checkpoint checkpoint = {};
             checkpoint.pos_min   = (llama_pos) n - 1;
@@ -2516,6 +2522,20 @@ private:
         checkpoint.data = std::move(taken.data);
         llama_ssd_host_note_memory_change(ctx);
         return true;
+    }
+
+    // The slot's checkpoints at a state the memory kept that the memory no longer holds (llama_state_seq_can_save_at,
+    // the one test of whether it is there).
+    void drop_lost_kept_checkpoints(server_slot & slot) {
+        auto & checkpoints = slot.prompt.checkpoints;
+        for (auto it = checkpoints.begin(); it != checkpoints.end();) {
+            if (it->in_memory() && !llama_state_seq_can_save_at(ctx, slot.id, it->n_tokens)) {
+                SLT_WRN(slot, "dropped a context checkpoint the memory no longer holds (n_tokens = %" PRId64 ")\n", it->n_tokens);
+                it = checkpoints.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
     // The slot's last checkpoint `pick` accepts, in host memory: one the memory held is taken from it, and one it no
@@ -3731,7 +3751,11 @@ private:
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
                     // no need to create checkpoints that are too close together, except at the points, nor one the
-                    // slot has (the one it restored to start this batch)
+                    // slot has (the one it restored to start this batch); one the memory no longer holds counts for
+                    // neither
+                    if (do_checkpoint) {
+                        drop_lost_kept_checkpoints(slot);
+                    }
                     do_checkpoint = do_checkpoint && (at_point || slot.prompt.checkpoints.empty() ||
                         slot.prompt.n_tokens() - n_tokens_cur > slot.prompt.checkpoints.back().n_tokens + 64);
                     do_checkpoint = do_checkpoint && std::none_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),

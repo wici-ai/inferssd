@@ -80,13 +80,19 @@ public:
     // if it keeps none (no request, another sequence, a ubatch of several sequences or one that writes the planes).
     int64_t keep_index(const llama_ubatch & ubatch) const;
 
-    // The kept state for (seq_id, n_tokens) is valid while the sequence's first n_tokens tokens and their positions
-    // are what they were when the graph kept it, and the hybrid memory holds the attention cells of exactly positions
-    // 0 .. n_tokens - 1 for them (llama_memory_hybrid::prefix_at_indices, which is also the check of the positions at
-    // the place). Every operation that changes a sequence reports it to keep_changed(), the one place that applies
-    // this: a change to positions [p0, p1) of seq_id (-1: every sequence), moved to start at q0 (p0 for a removal or
-    // a replacement), loses the kept state if it is of that sequence and p0 or q0 lies before its place.
+    // The kept state for (seq_id, n_tokens) is valid while the cells it is made of are what they were when the graph
+    // kept it: the sequence's recurrent history up to n_tokens, and the attention cells of exactly positions
+    // 0 .. n_tokens - 1 (llama_memory_hybrid::prefix_at_indices, which is also the check of the positions at the
+    // place). A cell has one position for every sequence it holds (a copy shares them), so an operation changes the
+    // kept state's cells when it changes that sequence's positions below its place, or when another sequence moves a
+    // position of a cell the kept sequence shares from or to below it. Every operation that changes a sequence's
+    // positions reports it to keep_changed(), the one place that applies this: a change to positions [p0, p1) of
+    // seq_id (-1: every sequence), moved to start at q0 (p0 for a removal or a replacement), for the sequence itself;
+    // keep_moved() for a cell another sequence moves (from llama_memory_hybrid::seq_add and seq_div for the attention
+    // cells, here for a shared recurrent cell).
     void keep_changed(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos q0);
+    // a cell of the kept sequence that another sequence moves from position `from` to `to`
+    void keep_moved(llama_pos from, llama_pos to);
 
     struct keep_request {
         llama_seq_id seq_id   = -1;

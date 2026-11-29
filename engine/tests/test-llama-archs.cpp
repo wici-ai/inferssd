@@ -1136,12 +1136,13 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
         // another prompt of the same length
         const std::vector<llama_token> other = get_tokens(n + 1, n_vocab, seed + 1);
 
-        const auto make_ctx = [&](uint32_t n_ubatch) {
+        const auto make_ctx = [&](uint32_t n_ubatch, uint32_t n_seq = 1) {
             llama_context_params ctx_params = llama_context_default_params();
             ctx_params.n_ctx           = n_ctx;
             ctx_params.n_batch         = 512;
             ctx_params.n_ubatch        = n_ubatch;
-            ctx_params.n_seq_max       = 1;
+            ctx_params.n_seq_max       = n_seq;
+            ctx_params.kv_unified      = n_seq > 1; // a copy shares the cells
             ctx_params.n_threads       = KEEP_TEST_THREADS;
             ctx_params.n_threads_batch = KEEP_TEST_THREADS;
             llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
@@ -1358,6 +1359,33 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
                         "moved from 100 %s\n", __func__, label.c_str(), after_add ? "kept" : "LOST",
                         after_div ? "kept" : "LOST", after_shift ? "kept" : "LOST", dropped ? "discarded" : "STILL KEPT");
                 ok = ok && after_add && after_div && after_shift && dropped;
+
+                // Another sequence that shares the cells (copied, in a unified cache) moves them for sequence 0 too.
+                // Positions 0 and 1 swapped through sequence 1 (by way of a free position) discard the state, which
+                // a fresh context would otherwise load with the swapped attention cells; a removal through sequence 1
+                // and its positions moved past the state's tokens keep it.
+                llama_context_ptr two = make_ctx(n_ubatch, 2);
+                llama_state_seq_keep_at(two.get(), 0, k);
+                decode_at(two.get(), tokens, pos_index, 0, n);
+                llama_memory_t mem2 = llama_get_memory(two.get());
+                const std::vector<uint8_t> state_two = state_at(two.get(), k, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                llama_memory_seq_cp(mem2, 0, 1, -1, -1);
+                const auto kept_in_two = [&]() {
+                    return llama_state_seq_can_save_at(two.get(), 0, k) &&
+                           state_at(two.get(), k, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == state_two;
+                };
+                const bool after_copy = kept_in_two();
+                const bool removed = llama_memory_seq_rm(mem2, 1, k + 23, k + 33);
+                llama_memory_seq_add(mem2, 1, k + 73, -1, 5);
+                const bool after_other = removed && kept_in_two();
+                llama_memory_seq_add(mem2, 1, 1, 2, 999);
+                llama_memory_seq_add(mem2, 1, 0, 1, 1);
+                llama_memory_seq_add(mem2, 1, 1000, 1001, -1000);
+                const bool swapped_out = !llama_state_seq_can_save_at(two.get(), 0, k);
+                LOG_INF("%s: %s: shared with sequence 1: state after the copy %s, after its removal and positions moved "
+                        "past the state %s; positions 0 and 1 swapped through it %s\n", __func__, label.c_str(),
+                        after_copy ? "kept" : "LOST", after_other ? "kept" : "LOST", swapped_out ? "discarded" : "STILL KEPT");
+                ok = ok && after_copy && after_other && swapped_out;
             }
 
             // a later request the batch does not reach keeps nothing, and the prompt's logits are those without one
@@ -1445,8 +1473,15 @@ struct keep_random_seq {
     std::vector<llama_token> tok; // the tokens decoded into the recurrent state, in order
     std::vector<llama_pos>   pos; // their positions when decoded
     std::vector<uint32_t>    ub;  // where its ubatches started (indices into tok)
-    std::vector<llama_pos>   attn; // the positions of its attention cells now
     llama_pos rec = -1;           // the recurrent state's position (-1: empty)
+    bool rec_moved = false;       // an update moved it since it was decoded (its state is no fresh decode's then)
+};
+
+// an attention cell of the model: one position for every sequence it holds (a copy shares the cells)
+struct keep_random_cell {
+    llama_pos pos;
+    uint8_t   seqs;          // bit s: sequence s
+    bool      moved = false; // an update moved it
 };
 
 static int test_keep_random(const ggml_log_level log_level) {
@@ -1487,7 +1522,7 @@ static int test_keep_random(const ggml_log_level log_level) {
         std::vector<uint32_t> failed;
         // what the seeds exercised: places checked, of them savable, compared whole or by their recurrent part, states
         // the graph kept
-        size_t n_checked = 0, n_savable = 0, n_whole = 0, n_kept = 0;
+        size_t n_checked = 0, n_savable = 0, n_whole = 0, n_kept = 0, n_moved = 0;
 
         for (const uint32_t seed : seeds) {
             std::mt19937 rng(seed * 7919 + (uint32_t) arch);
@@ -1543,24 +1578,54 @@ static int test_keep_random(const ggml_log_level log_level) {
                 return lctx.get();
             };
             keep_random_seq model_seq[2];
-            // after a copy the sequences share cells, whose positions an update of either changes for both: no
-            // updates then, until one of them is removed or the memory reset
-            bool shared = false;
+            // the attention cells; after a copy the sequences share them, and their recurrent cell until either
+            // decodes (it then takes a cell of its own) or goes
+            std::vector<keep_random_cell> cells;
+            bool rec_shared = false;
             struct {
                 llama_seq_id seq = -1;
                 llama_pos    n   = 0;
                 bool captured    = false;
             } keep;
-            // the one rule: a change to positions [p0, p1) of sequence s (-1: all) moved to start at q0
+            struct {
+                llama_seq_id seq = -1;
+                llama_pos    n   = 0;
+            } asked;
+            // The rule, on the cells: the kept state goes when its sequence's positions [p0, p1) change (-1: every
+            // sequence's), moved to start at q0, from or to below its place, and when another sequence moves a cell
+            // the kept sequence holds too from or to below it.
             const auto changed = [&](llama_seq_id s, llama_pos p0, llama_pos p1, llama_pos q0) {
                 if (keep.seq >= 0 && p0 < p1 && (s < 0 || s == keep.seq) && std::min(p0, q0) < keep.n) {
                     keep = {};
                 }
             };
+            const auto moved_shared = [&](llama_pos from, llama_pos to) {
+                if (keep.seq >= 0 && std::min(from, to) < keep.n) {
+                    keep = {};
+                }
+            };
+            const auto attn_of = [&](llama_seq_id c) {
+                std::vector<llama_pos> ret;
+                for (const auto & cell : cells) {
+                    if (cell.seqs & (1u << c)) {
+                        ret.push_back(cell.pos);
+                    }
+                }
+                return ret;
+            };
+            const auto drop_seq = [&](llama_seq_id c, llama_pos p0, llama_pos p1) { // sequence c off [p0, p1)
+                for (auto & cell : cells) {
+                    if (cell.pos >= p0 && cell.pos < p1) {
+                        cell.seqs &= (uint8_t) ~(1u << c);
+                    }
+                }
+                cells.erase(std::remove_if(cells.begin(), cells.end(), [](const keep_random_cell & x) { return x.seqs == 0; }),
+                            cells.end());
+            };
             // the attention cells below n are positions 0 .. n - 1, one each
-            const auto prefix_ok = [](const std::vector<llama_pos> & attn, llama_pos n) {
+            const auto prefix_ok = [&](llama_seq_id c, llama_pos n) {
                 std::vector<llama_pos> below;
-                for (llama_pos p : attn) {
+                for (llama_pos p : attn_of(c)) {
                     if (p < n) {
                         below.push_back(p);
                     }
@@ -1573,11 +1638,20 @@ static int test_keep_random(const ggml_log_level log_level) {
                 }
                 return (llama_pos) below.size() == n;
             };
-            const auto expected = [&](llama_seq_id s, llama_pos n) {
-                const auto & m = model_seq[s];
-                const bool current = n == m.rec + 1;
-                const bool kept = keep.seq == s && keep.n == n && keep.captured && n <= m.rec;
-                return (current || kept) && prefix_ok(m.attn, n);
+            const auto expected = [&](llama_seq_id c, llama_pos n) {
+                const auto & mc = model_seq[c];
+                const bool current = n == mc.rec + 1;
+                const bool kept = keep.seq == c && keep.n == n && keep.captured && n <= mc.rec;
+                return (current || kept) && prefix_ok(c, n);
+            };
+            // a state no fresh decode gives: one of its cells, or its recurrent state, moved by an update
+            const auto moved_state = [&](llama_seq_id c, llama_pos n) {
+                for (const auto & cell : cells) {
+                    if ((cell.seqs & (1u << c)) && cell.pos < n && cell.moved) {
+                        return true;
+                    }
+                }
+                return n == model_seq[c].rec + 1 && model_seq[c].rec_moved;
             };
 
             std::string log;
@@ -1595,16 +1669,73 @@ static int test_keep_random(const ggml_log_level log_level) {
                 const int op = (int) rnd(0, 99);
                 char line[256];
                 const bool kept_here = keep.seq == s && keep.n > 1;
+                // a state kept before the end of its sequence (at the end the current state is the same one), and
+                // whether the other sequence shares a cell below it
+                const bool kept_before_end = !mrope && keep.seq >= 0 && keep.captured && keep.n > 1 &&
+                                             keep.n <= model_seq[keep.seq].rec;
+                const bool shared_below = kept_before_end && std::any_of(cells.begin(), cells.end(), [&](const keep_random_cell & x) {
+                    return x.seqs == 3 && x.pos < keep.n;
+                });
+                // A position update of sequence us: add (by may be negative) or divide [p0, p1). A cell it moves moves for
+                // every sequence it holds, the other's kept state's too; the recurrent cell is the other's too while
+                // it is shared.
+                const auto update = [&](llama_seq_id us, bool add, llama_pos p0, llama_pos p1, int by) {
+                    if (add) {
+                        llama_memory_seq_add(mem, us, p0, p1, by);
+                    } else {
+                        llama_memory_seq_div(mem, us, p0, p1, by);
+                    }
+                    const llama_pos q1 = p1 < 0 ? max_pos : p1;
+                    if (p0 >= q1) {
+                        return;
+                    }
+                    changed(us, p0, q1, add ? p0 + by : p0 / by);
+                    const auto move = [&](llama_pos x) { return add ? x + by : x / by; };
+                    for (auto & cell : cells) {
+                        if ((cell.seqs & (1u << us)) && cell.pos >= p0 && cell.pos < q1) {
+                            if (keep.seq >= 0 && keep.seq != us && (cell.seqs & (1u << keep.seq))) {
+                                moved_shared(cell.pos, move(cell.pos));
+                            }
+                            cell.pos = move(cell.pos);
+                            cell.moved = true;
+                        }
+                    }
+                    auto & mu = model_seq[us];
+                    if (mu.rec >= p0 && mu.rec < q1) {
+                        const llama_pos to = move(mu.rec);
+                        if (rec_shared) {
+                            auto & other = model_seq[1 - us];
+                            if (keep.seq == 1 - us) {
+                                moved_shared(mu.rec, to);
+                            }
+                            other.rec = to;
+                            other.rec_moved = true;
+                        }
+                        mu.rec = to;
+                        mu.rec_moved = true;
+                    }
+                };
+                // the other sequence's positions from below the kept place moved forward and back: its own positions
+                // are then where they were, and the kept sequence's too, in the cells they share, which moved
+                const auto round_trip_other = [&](llama_seq_id us) {
+                    const llama_pos p0 = (llama_pos) rnd(0, keep.n - 1);
+                    const int by = (int) rnd(1, 8);
+                    update(us, true, p0, -1, by);
+                    update(us, true, p0 + by, -1, -by);
+                    log += line;
+                    snprintf(line, sizeof(line), "  move seq %d [%d, end) by %d and back\n", us, p0, by);
+                };
                 if (op < 40 || m.rec < 0) {
                     // a decode, perhaps with a request to keep a state
                     const llama_pos start = m.rec + 1 + (mrope && rnd(0, 5) == 0 ? (llama_pos) rnd(1, 20) : 0);
                     const uint32_t len = (uint32_t) rnd(1, 140);
-                    if (model_seq[0].attn.size() + model_seq[1].attn.size() + len > 900 || start > 900) {
+                    if (cells.size() + len > 900 || start > 900) {
                         llama_memory_clear(mem, true);
                         model_seq[0] = {};
                         model_seq[1] = {};
+                        cells.clear();
+                        rec_shared = false;
                         keep = {};
-                        shared = false;
                         log += "  reset (full)\n";
                         continue;
                     }
@@ -1641,6 +1772,7 @@ static int test_keep_random(const ggml_log_level log_level) {
                             break;
                         }
                         keep = { s, k, false };
+                        asked = { s, k };
                         req = "keep at " + std::to_string(k);
                     }
                     decode(live.get(), s, toks, ps, 0, len);
@@ -1655,8 +1787,11 @@ static int test_keep_random(const ggml_log_level log_level) {
                     }
                     m.tok.insert(m.tok.end(), toks.begin(), toks.end());
                     m.pos.insert(m.pos.end(), ps.begin(), ps.end());
-                    m.attn.insert(m.attn.end(), ps.begin(), ps.end());
+                    for (llama_pos q : ps) {
+                        cells.push_back({ q, (uint8_t) (1u << s) });
+                    }
                     m.rec = ps.back();
+                    rec_shared = false;
                     snprintf(line, sizeof(line), "  decode seq %d: %u tokens at %d .. %d (%s), %s\n", s, len, ps.front(),
                             ps.back(), shape == 0 ? "consecutive" : shape == 1 ? "a jump" : "a repeat", req.c_str());
                 } else if (op < 65) {
@@ -1683,56 +1818,79 @@ static int test_keep_random(const ggml_log_level log_level) {
                         break;
                     }
                     if (got) {
-                        shared = shared && !(q0 == 0 && q1 == max_pos);
+                        // its own positions; another sequence's cells there keep it
                         changed(s, q0, q1, q0);
-                        m.attn.erase(std::remove_if(m.attn.begin(), m.attn.end(),
-                                [&](llama_pos x) { return x >= q0 && x < q1; }), m.attn.end());
+                        drop_seq(s, q0, q1);
                         if (m.rec >= 0 && q0 <= m.rec && m.rec < q1) {
                             // the recurrent state goes (the attention cells past the range stay)
-                            m.tok.clear();
-                            m.pos.clear();
-                            m.ub.clear();
-                            m.rec = -1;
+                            m = {};
+                            rec_shared = false;
                         }
                     }
-                } else if (op < 85 && !mrope && !shared) {
-                    // a position update: add or divide, on an empty range, on one after the kept place, or anywhere
+                } else if (op < 85 && !mrope && shared_below && rnd(0, 1) == 0) {
+                    snprintf(line, sizeof(line), "  (the other sequence shares cells below the kept place)\n");
+                    round_trip_other(1 - keep.seq);
+                } else if (op < 85 && !mrope) {
+                    // A position update, of either sequence, after a copy too: add (forward or back) or divide, on an
+                    // empty range, on one after the kept place, or anywhere, or positions moved forward and back again
+                    // (they are then where they were, in cells an update moved).
                     const bool add = rnd(0, 1) == 0;
-                    const int kind = (int) rnd(0, 2);
+                    const int kind = (int) rnd(0, 3);
                     llama_pos p0 = kind == 1 && kept_here ? (llama_pos) rnd(keep.n, m.rec + 5) : (llama_pos) rnd(0, m.rec + 10);
-                    llama_pos p1 = kind == 0 ? p0 : rnd(0, 1) ? -1 : (llama_pos) rnd(p0, m.rec + 10);
-                    const int by = add ? (int) rnd(1, 8) : (int) rnd(2, 3);
-                    if (add) {
-                        llama_memory_seq_add(mem, s, p0, p1, by);
+                    llama_pos p1 = kind == 0 ? p0 : kind == 3 || rnd(0, 1) ? -1 : (llama_pos) rnd(p0, m.rec + 10);
+                    int by = add ? (int) rnd(1, 8) : (int) rnd(2, 3);
+                    if (kind == 3) {
+                        // forward and back: the positions from p0 on
+                        update(s, true, p0, -1, by);
+                        update(s, true, p0 + by, -1, -by);
+                        snprintf(line, sizeof(line), "  move seq %d [%d, end) by %d and back\n", s, p0, by);
                     } else {
-                        llama_memory_seq_div(mem, s, p0, p1, by);
-                    }
-                    const llama_pos q1 = p1 < 0 ? max_pos : p1;
-                    if (p0 < q1) {
-                        changed(s, p0, q1, add ? p0 + by : p0 / by);
-                        const auto move = [&](llama_pos x) { return x >= p0 && x < q1 ? (add ? x + by : x / by) : x; };
-                        for (auto & x : m.attn) {
-                            x = move(x);
+                        if (add && p0 > 0 && rnd(0, 2) == 0) {
+                            by = -std::min<int>(by, p0); // back, no position below 0
                         }
-                        m.rec = move(m.rec);
+                        update(s, add, p0, p1, by);
+                        snprintf(line, sizeof(line), "  %s seq %d [%d, %d) by %d\n", add ? "add" : "divide", s, p0, p1, by);
                     }
-                    snprintf(line, sizeof(line), "  %s seq %d [%d, %d) by %d\n", add ? "add" : "divide", s, p0, p1, by);
                 } else if (op < 93) {
-                    // the other sequence copied over this one
-                    const llama_seq_id src = 1 - s;
-                    llama_memory_seq_rm(mem, s, -1, -1);
-                    changed(s, 0, max_pos, 0);
-                    llama_memory_seq_cp(mem, src, s, -1, -1);
-                    model_seq[s] = model_seq[src];
-                    shared = model_seq[s].rec >= 0;
-                    snprintf(line, sizeof(line), "  copy seq %d over seq %d\n", src, s);
+                    // the other sequence copied over this one, or, when a state is kept before its sequence's end, the
+                    // kept sequence copied over the other and the copy's positions from below its place moved forward
+                    // and back: the cells they share are the kept state's
+                    const bool kept_source = kept_before_end;
+                    const llama_seq_id dst = kept_source ? 1 - keep.seq : s;
+                    const llama_seq_id src = 1 - dst;
+                    llama_memory_seq_rm(mem, dst, -1, -1);
+                    changed(dst, 0, max_pos, 0);
+                    llama_memory_seq_cp(mem, src, dst, -1, -1);
+                    drop_seq(dst, 0, max_pos);
+                    for (auto & cell : cells) {
+                        if (cell.seqs & (1u << src)) {
+                            cell.seqs |= (uint8_t) (1u << dst);
+                        }
+                    }
+                    model_seq[dst] = model_seq[src];
+                    rec_shared = model_seq[dst].rec >= 0;
+                    snprintf(line, sizeof(line), "  copy seq %d over seq %d\n", src, dst);
+                    if (kept_source) {
+                        round_trip_other(dst);
+                    }
+                } else if (op < 96) {
+                    // this sequence only: the other goes, and with it a state it kept
+                    llama_memory_seq_keep(mem, s);
+                    if (keep.seq != s) {
+                        keep = {};
+                    }
+                    drop_seq(1 - s, 0, max_pos);
+                    model_seq[1 - s] = {};
+                    rec_shared = false;
+                    snprintf(line, sizeof(line), "  keep seq %d only\n", s);
                 } else {
                     // a full reset, which also clears the kept rows
                     llama_memory_clear(mem, true);
                     model_seq[0] = {};
                     model_seq[1] = {};
+                    cells.clear();
+                    rec_shared = false;
                     keep = {};
-                    shared = false;
                     const auto * recurrent = static_cast<llama_memory_hybrid *>(mem)->get_mem_recr();
                     size_t nonzero = 0;
                     for (const auto * rows : { &recurrent->r_keep, &recurrent->s_keep }) {
@@ -1757,8 +1915,8 @@ static int test_keep_random(const ggml_log_level log_level) {
                 for (llama_seq_id c = 0; c < 2 && ok; c++) {
                     const auto & mc = model_seq[c];
                     std::vector<llama_pos> places = { mc.rec + 1, (llama_pos) rnd(1, mc.rec + 5) };
-                    if (keep.seq == c) {
-                        places.push_back(keep.n);
+                    if (asked.seq == c) {
+                        places.push_back(asked.n); // the last place asked for, kept or since lost
                     }
                     std::sort(places.begin(), places.end());
                     places.erase(std::unique(places.begin(), places.end()), places.end());
@@ -1778,6 +1936,10 @@ static int test_keep_random(const ggml_log_level log_level) {
                             break;
                         }
                         if (!can) {
+                            continue;
+                        }
+                        if (moved_state(c, n)) {
+                            n_moved++; // savable, and not a fresh decode's: no reference to compare with
                             continue;
                         }
                         // The reference decodes the same tokens of the same sequence in the same ubatches: stopped at n
@@ -1876,8 +2038,9 @@ static int test_keep_random(const ggml_log_level log_level) {
         for (uint32_t f : failed) {
             list += " " + std::to_string(f);
         }
-        printf("%s: %s: %zu places checked, %zu savable (%zu kept states), %zu compared whole: %s%s\n", __func__,
-               name.c_str(), n_checked, n_savable, n_kept, n_whole, failed.empty() ? "OK" : "FAIL, seeds", list.c_str());
+        printf("%s: %s: %zu places checked, %zu savable (%zu kept states, %zu with moved cells), %zu compared whole: %s%s\n",
+               __func__, name.c_str(), n_checked, n_savable, n_kept, n_moved, n_whole, failed.empty() ? "OK" : "FAIL, seeds",
+               list.c_str());
         failures += failed.empty() ? 0 : 1;
     }
 

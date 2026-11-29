@@ -397,13 +397,15 @@ struct server_prompt_cache {
     void update();
 
     // A file of a prefix the slot keeps is saved as any other, without the checkpoint at the state the memory kept;
-    // the file can get it afterwards. Once the slot's request is done, this takes that state from the memory, and a
-    // writer thread, only while the server is idle (set_idle), writes the file with the checkpoint under another
-    // name, syncs it and gives it the file's name, if the file is still the one the cache saved. One state waits for
-    // the writer: a newer one takes the place of one it has not added. A state the memory no longer has (an
-    // operation changed the sequence before it) is not added. The file stays as saved in every case but the last
-    // step. Call it for a slot once its request is done or before the slot takes another task, and for every slot
-    // (id_slot -1) before asking the memory to keep another state.
+    // the file can get it afterwards. Once the slot's request is done, this takes that state from the memory (a
+    // checkpoint the slot already took into host memory is copied at the save), and a writer thread, only while the
+    // server is idle (set_idle), writes the file with the checkpoint under another name and syncs it. If the cache
+    // still has the file as it saved it, the writer gives the new file its name, the index takes its layout and size,
+    // and the cache drops what its limits no longer hold, as after any save; the state goes with the writer's work.
+    // One state waits for the writer: a newer one takes the place of one it has not added. A state the memory no
+    // longer has (an operation changed the sequence before it) is not added, and the file stays as saved in every
+    // case but the last step. Call it for a slot once its request is done or before the slot takes another task, and
+    // for every slot (id_slot -1) before asking the memory to keep another state.
     void fill_kept(llama_context * ctx, int32_t id_slot);
 
     // whether no slot is processing: the writer of fill_kept works only while none is and no request is in flight
@@ -418,22 +420,20 @@ private:
         size_t             size   = 0;
         server_state_bytes data;            // the state, taken from the memory
         std::string        tmp;             // the file with the checkpoint, so far
-        server_prompt      upgraded;        // its layout, once it has the file's name
-        bool               taken     = false; // data holds the state, or the memory no longer had it (ok stays false)
+        bool               taken     = false; // data holds the state
         bool               abandoned = false; // a newer state took its place, or the cache removed the file
-        bool               done      = false; // the writer is done with it
-        bool               ok        = false; // the file has the checkpoint
     };
-    std::list<kept_file>    kept_files;
-    std::mutex              kept_mutex;
+    std::list<kept_file>    kept_files;     // the writer erases one once it is done with it
+    std::mutex              kept_mutex;     // after index_mutex, where both are taken
     std::condition_variable kept_cv;
     std::thread             kept_writer;
     bool                    kept_stop  = false;
     bool                    kept_idle  = true;
     uint64_t                kept_count = 0;
+    // the index (states) and its limits: the public calls and the writer's last step take it
+    mutable std::recursive_mutex index_mutex;
     void write_kept();     // the writer thread
     bool add_kept(kept_file & kept, std::unique_lock<std::mutex> & lock); // the writer's work on one file
-    void collect_kept();   // the files the writer completed, into the index (in a save or load, which note the free)
 
     friend struct server_prompt_cache_testing; // Explicit metadata-only unit fixture; no production admission shortcut.
     // the cached prompt that lets the slot skip the most of tokens_new, if more than n_reuse_slot (end() if none),

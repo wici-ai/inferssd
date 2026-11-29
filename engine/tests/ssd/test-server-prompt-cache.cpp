@@ -714,6 +714,31 @@ static void test_kept_checkpoint_added_to_a_saved_file() {
     std::filesystem::remove_all(dir);
 }
 
+// A file that gets the kept checkpoint takes its room in the cache's size limit, as after any save: of two 3 MiB
+// files under a 7 MiB limit, the older goes when the newer gets 3 MiB more, with no request after it; the state the
+// writer held goes with its work.
+static void test_kept_checkpoint_counts_against_the_limit() {
+    const auto dir = fresh_dir("inferssd-test-kept-checkpoint-limit");
+    const std::string fp = "prefix-cache 1|this model|unknown|adapter-cache=1";
+    const std::string older = (dir / "a.prompt").string(), newer = (dir / "b.prompt").string();
+    const uint64_t mib = 1024*1024;
+    write_prompt_file_cp(older, fp, { 1, 2, 3, 4 }, {}, 3*mib, 0x11);
+    std::filesystem::last_write_time(older, std::filesystem::file_time_type::clock::now() - std::chrono::seconds(10));
+    write_prompt_file_cp(newer, fp, { 5, 6, 7, 8 }, {}, 3*mib, 0x22);
+
+    server_prompt_cache cache(7, 0);
+    cache.use_dir(dir.string(), fp);
+    require(cache.states.size() == 2 && cache.size() <= 7*mib, "both files fit under the limit");
+    require(server_prompt_cache_testing::add_kept(cache, newer, nullptr, 2, std::vector<uint8_t>(3*mib, 0x33)),
+            "the newer file gets the checkpoint");
+    require(cache.size() <= 7*mib && cache.states.size() == 1 && cache.states.front().file == newer,
+            "the older file gives it room");
+    require(!std::filesystem::exists(older) && std::filesystem::file_size(newer) > 6*mib,
+            "on disk, the older file is gone and the newer one has the checkpoint");
+    require(server_prompt_cache_testing::kept_bytes(cache) == 0, "the writer holds no state once it is done");
+    std::filesystem::remove_all(dir);
+}
+
 int main() {
     test_prefix_dir_takes_only_this_models_files();
     test_writable_adapter_fingerprint();
@@ -728,6 +753,7 @@ int main() {
     test_checkpoints_at_points_are_kept_by_count();
     test_state_bytes_reuse_freed_blocks();
     test_kept_checkpoint_added_to_a_saved_file();
+    test_kept_checkpoint_counts_against_the_limit();
     test_shared_prefix_serves_a_new_conversation();
     test_a_state_that_cannot_roll_back_is_saved_when_left();
     test_find_checkpoint_before_tail_truncation_pos();

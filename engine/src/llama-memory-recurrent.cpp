@@ -392,6 +392,9 @@ void llama_memory_recurrent::seq_add(llama_seq_id seq_id, llama_pos p0, llama_po
         if (tail_id >= 0) {
             auto & cell = cells[tail_id];
             if (cell.has_seq_id(seq_id) && p0 <= cell.pos && cell.pos < p1) {
+                if (seq_id != keep.seq_id && cell.has_seq_id(keep.seq_id)) {
+                    keep_moved(cell.pos, cell.pos + shift); // the kept sequence's too
+                }
                 cell.pos += shift;
             }
         }
@@ -424,6 +427,9 @@ void llama_memory_recurrent::seq_div(llama_seq_id seq_id, llama_pos p0, llama_po
         if (tail_id >= 0) {
             auto & cell = cells[tail_id];
             if (cell.has_seq_id(seq_id) && p0 <= cell.pos && cell.pos < p1) {
+                if (seq_id != keep.seq_id && cell.has_seq_id(keep.seq_id)) {
+                    keep_moved(cell.pos, cell.pos / d); // the kept sequence's too
+                }
                 cell.pos /= d;
             }
         }
@@ -1008,6 +1014,12 @@ void llama_memory_recurrent::keep_changed(llama_seq_id seq_id, llama_pos p0, lla
         return;
     }
     if (std::min(p0, q0) < keep.n_tokens) {
+        keep = {};
+    }
+}
+
+void llama_memory_recurrent::keep_moved(llama_pos from, llama_pos to) {
+    if (keep.seq_id >= 0 && std::min(from, to) < keep.n_tokens) {
         keep = {};
     }
 }

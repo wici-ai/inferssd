@@ -71,8 +71,8 @@ struct server_prompt_cache_testing {
 
     // As fill_kept leaves it once it took the memory's state: `layout` is the file as the cache saved it (the index
     // entry of `file`, or another layout to stand for a file the cache saved before it changed), `data` the state of
-    // the checkpoint after n_tokens. Runs the writer on it and takes the result into the index; true if the file got
-    // the checkpoint.
+    // the checkpoint after n_tokens. Runs the writer on it until it is done (its last step updates the index and the
+    // limits); true if the index has the file with the checkpoint.
     static bool add_kept(server_prompt_cache & cache, const std::string & file, const server_prompt * layout,
                          int64_t n_tokens, const std::vector<uint8_t> & data) {
         if (layout == nullptr) {
@@ -103,14 +103,29 @@ struct server_prompt_cache_testing {
             cache.kept_writer = std::thread([&cache]() { cache.write_kept(); });
         }
         cache.kept_cv.notify_all();
-        bool ok = false;
         for (bool done = false; !done;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             std::lock_guard<std::mutex> lock(cache.kept_mutex);
-            done = cache.kept_files.back().done;
-            ok   = cache.kept_files.back().ok;
+            done = cache.kept_files.empty();
         }
-        cache.collect_kept();
-        return ok;
+        std::lock_guard<std::recursive_mutex> index(cache.index_mutex);
+        for (const auto & state : cache.states) {
+            for (const auto & cp : state.checkpoints) {
+                if (state.file == file && cp.n_tokens == n_tokens) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // the host bytes the writer holds (the states it is to add)
+    static size_t kept_bytes(server_prompt_cache & cache) {
+        std::lock_guard<std::mutex> lock(cache.kept_mutex);
+        size_t n = 0;
+        for (const auto & kept : cache.kept_files) {
+            n += kept.data.size();
+        }
+        return n;
     }
 };
