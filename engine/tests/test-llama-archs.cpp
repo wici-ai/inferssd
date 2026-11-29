@@ -363,11 +363,14 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
     return true;
 }
 
+// One CPU thread: the models are tiny, a second thread does not make them faster, and on a machine with fewer cores
+// than threads the spinning threads slow everything down (4 of them made --nextn 25 times slower on 3 cores, the
+// hosted macOS runner's).
 static llama_context_params get_ctx_params(bool encode) {
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
-    ctx_params.n_threads = 4;
-    ctx_params.n_threads_batch = 4;
+    ctx_params.n_threads = 1;
+    ctx_params.n_threads_batch = 1;
     if (!encode) {
         ctx_params.n_ubatch = 64;
     }
