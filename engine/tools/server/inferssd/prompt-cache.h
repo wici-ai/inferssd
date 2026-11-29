@@ -7,12 +7,60 @@
 #include "platform/file.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <list>
+#include <new>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+
+// Host memory for the bytes of a state or a checkpoint: tens or hundreds of MiB, read back from the device or copied
+// whole. A plain vector zeroes them first, which faults in every 4 KiB page: 38 ms of the 43 ms that reading back a
+// 62.8 MiB checkpoint took on an RTX 5090, where the copy itself takes 5 ms. These are not zeroed (whatever fills them
+// writes them all). A block of at least 2 MiB freed is kept for the next of its size: a request drops the checkpoints
+// of the slot's last prompt and takes new ones of the same size, which then go into pages that are there already
+// instead of fresh ones the kernel faults in and zeroes. The server releases what is left once no slot is processing.
+// On Linux such a block is a mapping of its own with transparent huge pages advised, for the first one of a size.
+void * server_state_bytes_allocate(size_t bytes);
+void   server_state_bytes_free(void * p, size_t bytes) noexcept;
+// releases the blocks kept for reuse; returns their bytes
+size_t server_state_bytes_release() noexcept;
+
+template <typename T>
+struct server_state_allocator {
+    using value_type = T;
+
+    server_state_allocator() noexcept = default;
+    template <typename U>
+    server_state_allocator(const server_state_allocator<U> &) noexcept {}
+
+    T * allocate(size_t n) {
+        return static_cast<T *>(server_state_bytes_allocate(n * sizeof(T)));
+    }
+    void deallocate(T * p, size_t n) noexcept {
+        server_state_bytes_free(p, n * sizeof(T));
+    }
+    // default initialization: a resize leaves the bytes as they are
+    template <typename U>
+    void construct(U * p) noexcept(std::is_nothrow_default_constructible<U>::value) {
+        ::new (static_cast<void *>(p)) U;
+    }
+    template <typename U, typename... Args>
+    void construct(U * p, Args &&... args) {
+        ::new (static_cast<void *>(p)) U(std::forward<Args>(args)...);
+    }
+};
+
+template <typename T, typename U>
+bool operator==(const server_state_allocator<T> &, const server_state_allocator<U> &) noexcept { return true; }
+template <typename T, typename U>
+bool operator!=(const server_state_allocator<T> &, const server_state_allocator<U> &) noexcept { return false; }
+
+using server_state_bytes = std::vector<uint8_t, server_state_allocator<uint8_t>>;
 
 struct server_prompt_checkpoint {
     llama_pos pos_min;
@@ -20,7 +68,7 @@ struct server_prompt_checkpoint {
 
     int64_t n_tokens;
 
-    std::vector<uint8_t> data;
+    server_state_bytes data;
 
     // a checkpoint of a prompt the cache keeps on disk has its data in the prompt's file instead
     size_t file_offset = 0;
@@ -58,7 +106,7 @@ struct server_prompt_checkpoint {
 struct server_prompt {
     server_tokens tokens;
 
-    std::vector<uint8_t> data;
+    server_state_bytes data;
 
     std::list<server_prompt_checkpoint> checkpoints;
 

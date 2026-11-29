@@ -26,11 +26,127 @@ extern "C" {
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <mutex>
 
 #if defined(__linux__)
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
+
+namespace {
+
+constexpr size_t SERVER_STATE_LARGE = size_t(2) << 20;
+
+struct server_state_block {
+    void * p;
+    size_t len;
+};
+
+// the large blocks freed since the server was last idle; never destroyed, as a state may outlive statics
+struct server_state_spares {
+    std::mutex                      mutex;
+    std::vector<server_state_block> blocks;
+};
+
+server_state_spares & server_state_spare() {
+    static server_state_spares * spares = new server_state_spares();
+    return *spares;
+}
+
+size_t server_state_len(size_t bytes) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    return (bytes + SERVER_STATE_LARGE - 1) & ~(SERVER_STATE_LARGE - 1);
+#else
+    return bytes;
+#endif
+}
+
+void * server_state_map(size_t len) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    // its own mapping, 2 MiB aligned, so that the kernel can back it with huge pages
+    void * base = mmap(nullptr, len + SERVER_STATE_LARGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) {
+        throw std::bad_alloc();
+    }
+    const uintptr_t start   = reinterpret_cast<uintptr_t>(base);
+    const uintptr_t aligned = (start + SERVER_STATE_LARGE - 1) & ~(uintptr_t(SERVER_STATE_LARGE) - 1);
+    if (aligned > start) {
+        munmap(base, aligned - start);
+    }
+    if (start + len + SERVER_STATE_LARGE > aligned + len) {
+        munmap(reinterpret_cast<void *>(aligned + len), start + len + SERVER_STATE_LARGE - (aligned + len));
+    }
+    madvise(reinterpret_cast<void *>(aligned), len, MADV_HUGEPAGE);
+    return reinterpret_cast<void *>(aligned);
+#else
+    return ::operator new(len);
+#endif
+}
+
+void server_state_unmap(void * p, size_t len) noexcept {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    munmap(p, len);
+#else
+    (void) len;
+    ::operator delete(p);
+#endif
+}
+
+} // namespace
+
+void * server_state_bytes_allocate(size_t bytes) {
+    if (bytes < SERVER_STATE_LARGE) {
+        return ::operator new(bytes);
+    }
+    const size_t len = server_state_len(bytes);
+    {
+        auto & spare = server_state_spare();
+        std::lock_guard<std::mutex> lock(spare.mutex);
+        for (auto it = spare.blocks.begin(); it != spare.blocks.end(); ++it) {
+            if (it->len == len) {
+                void * p = it->p;
+                spare.blocks.erase(it);
+                return p;
+            }
+        }
+    }
+    return server_state_map(len);
+}
+
+void server_state_bytes_free(void * p, size_t bytes) noexcept {
+    if (p == nullptr) {
+        return;
+    }
+    if (bytes < SERVER_STATE_LARGE) {
+        ::operator delete(p);
+        return;
+    }
+    const size_t len = server_state_len(bytes);
+    try {
+        auto & spare = server_state_spare();
+        std::lock_guard<std::mutex> lock(spare.mutex);
+        spare.blocks.push_back({ p, len });
+        return;
+    } catch (...) {
+    }
+    server_state_unmap(p, len);
+}
+
+size_t server_state_bytes_release() noexcept {
+    std::vector<server_state_block> blocks;
+    {
+        auto & spare = server_state_spare();
+        std::lock_guard<std::mutex> lock(spare.mutex);
+        blocks.swap(spare.blocks);
+    }
+    size_t released = 0;
+    for (const auto & block : blocks) {
+        server_state_unmap(block.p, block.len);
+        released += block.len;
+    }
+    return released;
+}
 
 using json = nlohmann::ordered_json;
 
@@ -319,7 +435,7 @@ static bool server_prompt_same_layout(const server_prompt & indexed, const serve
 }
 
 // The checkpoint's partial state, from memory or from the already open prompt file.
-static bool server_prompt_checkpoint_data(FILE * f, const server_prompt_checkpoint & cp, std::vector<uint8_t> & out) {
+static bool server_prompt_checkpoint_data(FILE * f, const server_prompt_checkpoint & cp, server_state_bytes & out) {
     if (!cp.data.empty()) {
         out = cp.data;
         return true;
@@ -619,7 +735,7 @@ void server_prompt_cache::save(
         }
         server_ssd_reservation reservation(ctx, allocation_bytes);
         if (!reservation) { SRV_WRN("%s", " - no host budget for prompt cache state\n"); return; }
-        std::vector<uint8_t> state_data;
+        server_state_bytes state_data;
 
         // check if we can allocate enough memory for the new state
         try {
@@ -724,7 +840,7 @@ void server_prompt_cache::save(
             }
             // a checkpoint in memory is written as it is; one in another prompt's file is read back first
             server_ssd_memory_change changes(ctx);
-            std::vector<uint8_t> copy;
+            server_state_bytes copy;
             const bool in_memory = !cp.data.empty();
             server_ssd_reservation reservation;
             if (ok && !in_memory) {
@@ -735,7 +851,7 @@ void server_prompt_cache::save(
                 ok = bool(reservation) && server_prompt_checkpoint_data(source.get(), cp, copy);
                 if (ok) { reservation.commit(); }
             }
-            const std::vector<uint8_t> & data = in_memory ? cp.data : copy;
+            const server_state_bytes & data = in_memory ? cp.data : copy;
             ok = ok && server_prompt_fwrite(f, data.data(), data.size());
             // A copied-and-cleared vector retains its payload capacity. Disk
             // cache entries keep only metadata, not a second host checkpoint.

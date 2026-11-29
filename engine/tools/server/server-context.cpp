@@ -2998,6 +2998,13 @@ private:
         }
     }
 
+    // the state blocks kept for the requests in progress go once none is (server_state_bytes_allocate)
+    void release_state_spares() {
+        if (server_state_bytes_release() > 0) {
+            llama_ssd_host_note_memory_change(ctx);
+        }
+    }
+
     void update_slots() {
         // check if all slots are idle
         {
@@ -3012,6 +3019,7 @@ private:
 
             if (all_idle) {
                 SRV_INF("%s", "all slots are idle\n");
+                release_state_spares();
 
                 return;
             }
@@ -4159,6 +4167,10 @@ private:
 
                 SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) ids.size() - 1, (int) n_draft, slot.prompt.n_tokens());
             }
+        }
+
+        if (std::none_of(slots.begin(), slots.end(), [](const server_slot & slot) { return slot.is_processing(); })) {
+            release_state_spares();
         }
 
         SRV_DBG("%s", "run slots completed\n");

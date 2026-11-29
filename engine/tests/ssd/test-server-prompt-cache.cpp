@@ -55,7 +55,7 @@ static void test_find_checkpoint_before_tail_truncation_pos() {
     const server_prompt_checkpoint * latest = server_prompt_find_checkpoint_before_pos(prompt, 7);
     require(latest != nullptr, "expected a checkpoint before tail truncation position");
     require(latest->n_tokens == 6, "expected latest compatible checkpoint before p0");
-    require(latest->data == std::vector<uint8_t>{ 6 }, "expected latest compatible checkpoint data");
+    require(latest->data == server_state_bytes{ 6 }, "expected latest compatible checkpoint data");
 
     const server_prompt_checkpoint * earlier = server_prompt_find_checkpoint_before_pos(prompt, 5);
     require(earlier != nullptr, "expected an earlier checkpoint before p0");
@@ -584,6 +584,33 @@ static void test_model_identity_ignores_path_and_time() {
     std::filesystem::remove_all(dir);
 }
 
+// A large state block freed is kept for the next state of its size, and released when the server is idle.
+static void test_state_bytes_reuse_freed_blocks() {
+    server_state_bytes_release();
+    const size_t size = (size_t(3) << 20) + 5;
+    const uint8_t * first = nullptr;
+    {
+        server_state_bytes a(size);
+        a[0] = 1;
+        a[size - 1] = 2;
+        first = a.data();
+    }
+    {
+        server_state_bytes b(size);
+        require(b.data() == first, "a freed block is used again for a state of its size");
+        server_state_bytes c(size);
+        require(c.data() != first, "a block in use is not given out again");
+        server_state_bytes d(size + (size_t(4) << 20));
+        require(d.data() != first, "a block is used again only for a state of its size");
+    }
+    require(server_state_bytes_release() >= 3*size, "the release frees the blocks kept");
+    require(server_state_bytes_release() == 0, "nothing is kept after a release");
+    server_state_bytes small(64);
+    small.clear();
+    small.shrink_to_fit();
+    require(server_state_bytes_release() == 0, "a small state is not kept");
+}
+
 int main() {
     test_prefix_dir_takes_only_this_models_files();
     test_writable_adapter_fingerprint();
@@ -596,6 +623,7 @@ int main() {
     test_prompt_points();
     test_batches_end_with_the_ubatch_of_a_point();
     test_checkpoints_at_points_are_kept_by_count();
+    test_state_bytes_reuse_freed_blocks();
     test_shared_prefix_serves_a_new_conversation();
     test_a_state_that_cannot_roll_back_is_saved_when_left();
     test_find_checkpoint_before_tail_truncation_pos();
