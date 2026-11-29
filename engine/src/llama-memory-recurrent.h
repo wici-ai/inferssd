@@ -77,9 +77,16 @@ public:
     void state_write_at(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, llama_pos n_tokens) const override;
 
     // Where the ubatch keeps the requested state: the number of its tokens before that place (1 .. n_seq_tokens), -1
-    // if it keeps none (no request, another sequence, a ubatch of several sequences or one that writes the planes, or
-    // positions that do not reach the place one token at a time).
+    // if it keeps none (no request, another sequence, a ubatch of several sequences or one that writes the planes).
     int64_t keep_index(const llama_ubatch & ubatch) const;
+
+    // The kept state for (seq_id, n_tokens) is valid while the sequence's first n_tokens tokens and their positions
+    // are what they were when the graph kept it, and the hybrid memory holds the attention cells of exactly positions
+    // 0 .. n_tokens - 1 for them (llama_memory_hybrid::prefix_at_indices, which is also the check of the positions at
+    // the place). Every operation that changes a sequence reports it to keep_changed(), the one place that applies
+    // this: a change to positions [p0, p1) of seq_id (-1: every sequence), moved to start at q0 (p0 for a removal or
+    // a replacement), loses the kept state if it is of that sequence and p0 or q0 lies before its place.
+    void keep_changed(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos q0);
 
     struct keep_request {
         llama_seq_id seq_id   = -1;
@@ -179,7 +186,6 @@ private:
 
     commit_cb commit;
     bool alloc_keep();
-    void drop_keep(llama_seq_id seq_id, llama_pos p0);
 
     size_t total_size() const;
 

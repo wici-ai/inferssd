@@ -99,6 +99,8 @@ public:
     // cache up to its place
     bool state_keep_at(llama_seq_id seq_id, llama_pos n_tokens) override;
     bool state_can_write_at(llama_seq_id seq_id, llama_pos n_tokens) const override;
+    // whether the attention cells of the sequence below position n_tokens are positions 0 .. n_tokens - 1, one each
+    bool prefix_at_indices(llama_seq_id seq_id, llama_pos n_tokens) const;
     void state_write_at(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, llama_pos n_tokens) const override;
 
     //

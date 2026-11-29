@@ -174,7 +174,7 @@ void llama_memory_recurrent::clear(bool data) {
         cells[i].rs_max = 0;
     }
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
-    drop_keep(-1, 0);
+    keep_changed(-1, 0, std::numeric_limits<llama_pos>::max(), 0);
 
     head = 0;
     used = 0;
@@ -207,26 +207,18 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
         // could be fatal
         return false;
     }
+    // partial intersection is invalid if it includes the final pos, unless the state's planes go back that far
+    // (the rows of a draft its verification rejected): the next ubatch reads the plane of the kept position
+    llama_pos back = 0;
     if (0 <= seq_id) {
-        int32_t & tail_id = cells[seq_id].tail;
+        const int32_t tail_id = cells[seq_id].tail;
         if (tail_id >= 0) {
-            auto & cell = cells[tail_id];
-            // partial intersection is invalid if it includes the final pos, unless the state's planes go back that far
-            // (the rows of a draft its verification rejected): the next ubatch reads the plane of the kept position
+            const auto & cell = cells[tail_id];
             if (0 < p0 && p0 <= cell.pos && p1 > cell.pos) {
-                const llama_pos back = cell.pos - (p0 - 1);
-                if (cell.seq_id.size() == 1 && back >= 1 && (uint32_t) back <= cell.rs_max) {
-                    drop_keep(seq_id, p0);
-                    rs_idx[seq_id] += (uint32_t) back;
-                    cell.rs_max -= (uint32_t) back;
-                    cell.pos = p0 - 1;
-                    return true;
+                back = cell.pos - (p0 - 1);
+                if (cell.seq_id.size() != 1 || back < 1 || (uint32_t) back > cell.rs_max) {
+                    return false;
                 }
-                return false;
-            }
-            // invalidate tails which will be cleared
-            if (p0 <= cell.pos && cell.pos < p1) {
-                tail_id = -1;
             }
         }
     } else {
@@ -237,9 +229,24 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
         }
     }
 
-    // the removal happens: a kept state of the tokens it removes is lost (a rejected one keeps it)
-    if (p0 < p1) {
-        drop_keep(seq_id, p0);
+    // the removal happens (one rejected above changes nothing)
+    keep_changed(seq_id, p0, p1, p0);
+
+    if (0 <= seq_id) {
+        int32_t & tail_id = cells[seq_id].tail;
+        if (tail_id >= 0) {
+            auto & cell = cells[tail_id];
+            if (back > 0) {
+                rs_idx[seq_id] += (uint32_t) back;
+                cell.rs_max -= (uint32_t) back;
+                cell.pos = p0 - 1;
+                return true;
+            }
+            // invalidate tails which will be cleared
+            if (p0 <= cell.pos && cell.pos < p1) {
+                tail_id = -1;
+            }
+        }
     }
 
     for (uint32_t i = 0; i < size; ++i) {
@@ -286,7 +293,8 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
     if (seq_id_src == seq_id_dst) {
         return;
     }
-    drop_keep(seq_id_dst, 0);
+    // the destination's state becomes the source's
+    keep_changed(seq_id_dst, 0, std::numeric_limits<llama_pos>::max(), 0);
 
     if (p0 < 0) {
         p0 = 0;
@@ -324,8 +332,9 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
 
 void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
     uint32_t new_head = size;
+    // every other sequence goes
     if (keep.seq_id != seq_id) {
-        drop_keep(-1, 0);
+        keep_changed(keep.seq_id, 0, std::numeric_limits<llama_pos>::max(), 0);
     }
 
     for (uint32_t i = 0; i < size; ++i) {
@@ -375,8 +384,7 @@ void llama_memory_recurrent::seq_add(llama_seq_id seq_id, llama_pos p0, llama_po
         return;
     }
 
-    // the positions from p0 on move: a kept state of the tokens before them stays, unless they move back into it
-    drop_keep(seq_id, shift < 0 ? p0 + shift : p0);
+    keep_changed(seq_id, p0, p1, p0 + shift);
 
     // for Mamba-like or RWKV models, only the pos needs to be shifted
     if (0 <= seq_id && seq_id < (int64_t) size) {
@@ -408,9 +416,7 @@ void llama_memory_recurrent::seq_div(llama_seq_id seq_id, llama_pos p0, llama_po
         return;
     }
 
-    // the positions from p0 on shrink to p0 / d and up: a kept state of the tokens before them stays, unless they
-    // move back into it
-    drop_keep(seq_id, p0 / d);
+    keep_changed(seq_id, p0, p1, p0 / d);
 
     // for Mamba-like or RWKV models, only the pos needs to be changed
     if (0 <= seq_id && seq_id < (int64_t) size) {
@@ -896,7 +902,8 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     GGML_UNUSED(flags);
-    drop_keep(seq_id, 0);
+    // the sequence's state (every sequence's for -1) becomes the one read
+    keep_changed(seq_id, 0, std::numeric_limits<llama_pos>::max(), 0);
 
     uint32_t cell_count;
     io.read_to(&cell_count, sizeof(cell_count));
@@ -994,9 +1001,13 @@ bool llama_memory_recurrent::alloc_keep() {
     return commit(host, device, allocate);
 }
 
-// a change to the sequence before the kept state's place, or to every sequence (seq_id -1), loses it
-void llama_memory_recurrent::drop_keep(llama_seq_id seq_id, llama_pos p0) {
-    if (keep.seq_id >= 0 && (seq_id < 0 || seq_id == keep.seq_id) && p0 < keep.n_tokens) {
+// The one rule for the kept state, for every operation that changes a sequence: it is lost when the operation
+// changes a token before its place or moves one there, and stays otherwise (see keep_request).
+void llama_memory_recurrent::keep_changed(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos q0) {
+    if (keep.seq_id < 0 || p0 >= p1 || (seq_id >= 0 && seq_id != keep.seq_id)) {
+        return;
+    }
+    if (std::min(p0, q0) < keep.n_tokens) {
         keep = {};
     }
 }
@@ -1014,18 +1025,10 @@ int64_t llama_memory_recurrent::keep_index(const llama_ubatch & ubatch) const {
             ubatch.n_seq_id[0] != 1 || ubatch.seq_id[0][0] != keep.seq_id || keeps_planes(ubatch.n_seq_tokens)) {
         return -1;
     }
+    // the tokens before the place: whether they are the sequence's first n_tokens, at positions 0 .. n_tokens - 1,
+    // is the hybrid memory's to check where the state is used (llama_memory_hybrid::prefix_at_indices)
     const int64_t i = int64_t(keep.n_tokens) - ubatch.pos[0];
-    if (i <= 0 || i > (int64_t) ubatch.n_seq_tokens) {
-        return -1;
-    }
-    // the state is the one after position n_tokens - 1: the tokens before it in the ubatch are at the positions up
-    // to it and the next one is past it (M-RoPE positions can jump)
-    for (int64_t j = 1; j < i; ++j) {
-        if (ubatch.pos[j] != ubatch.pos[0] + j) {
-            return -1;
-        }
-    }
-    return i == (int64_t) ubatch.n_seq_tokens || ubatch.pos[i] >= keep.n_tokens ? i : -1;
+    return i > 0 && i <= (int64_t) ubatch.n_seq_tokens ? i : -1;
 }
 
 bool llama_memory_recurrent::state_can_write_at(llama_seq_id seq_id, llama_pos n_tokens) const {

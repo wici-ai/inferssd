@@ -203,16 +203,16 @@ bool llama_memory_hybrid::state_keep_at(llama_seq_id seq_id, llama_pos n_tokens)
 }
 
 bool llama_memory_hybrid::state_can_write_at(llama_seq_id seq_id, llama_pos n_tokens) const {
-    if (seq_id < 0) {
-        return false;
-    }
-    // A partial restore can leave the two tails at different positions.
-    if (n_tokens > mem_attn->seq_pos_max(seq_id) + 1 || !mem_recr->state_can_write_at(seq_id, n_tokens)) {
-        return false;
-    }
-    // The recurrent state is the one after position n_tokens - 1 and the attention half the cells below n_tokens:
-    // both are the sequence's first n_tokens tokens only where its positions are 0 .. n_tokens - 1, one token each
-    // (M-RoPE positions can jump, and an image's repeat), also for the current state.
+    // the recurrent memory's state after n_tokens (its current state, or the one it kept and no operation changed
+    // since: llama_memory_recurrent::keep_changed), with the attention cells of the same tokens
+    return seq_id >= 0 && n_tokens <= mem_attn->seq_pos_max(seq_id) + 1 && mem_recr->state_can_write_at(seq_id, n_tokens) &&
+           prefix_at_indices(seq_id, n_tokens);
+}
+
+// The recurrent state is the one after position n_tokens - 1 and the attention half the cells below n_tokens: both are
+// the sequence's first n_tokens tokens only where the attention cells below n_tokens are positions 0 .. n_tokens - 1,
+// one each (M-RoPE positions can jump, and an image's repeat).
+bool llama_memory_hybrid::prefix_at_indices(llama_seq_id seq_id, llama_pos n_tokens) const {
     const auto & cells = mem_attn->get_cells(seq_id).seq_pos_get(seq_id);
     llama_pos expected = 0;
     for (auto it = cells.begin(); it != cells.end() && it->first < n_tokens; ++it, ++expected) {
