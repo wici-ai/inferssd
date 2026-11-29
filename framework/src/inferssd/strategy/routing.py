@@ -42,7 +42,11 @@ def hit_at_slots(hits: list[float], quota: float) -> float:
 def cache_slot_bytes(experts: Experts) -> tuple[int, int]:
     """Conservative host and GPU slot sizes when only aggregate GGUF model facts are available.
 
-    A host slot fits one direct-I/O, page-covering read of each role at any layer.
+    A host slot fits one direct-I/O, page-covering read of each role of its own layer:
+    the RAM cache gives each layer's slots that layer's size and each layer as many
+    slots, so its capacity in experts is its bytes over the mean slot. The mean adds
+    each role's mean over the layers, which the role's formats and their layer counts
+    give without the per-layer type cross-product; it is rounded up to a whole byte.
     A GPU slot fits the largest expert, with each of its three payloads separately
     page-rounded. Without the per-layer type cross-product, bound the combined
     padding by the maximum observed for each role, then round down to a whole page.
@@ -52,6 +56,7 @@ def cache_slot_bytes(experts: Experts) -> tuple[int, int]:
     padding = 0
     for role in experts.roles:
         sizes = [size for _, _, size in role.formats]
-        host += ((max(sizes) + 2 * (page - 1)) // page) * page
+        for _, layers, size in role.formats:
+            host += layers * (((size + 2 * (page - 1)) // page) * page)
         padding += max(-size % page for size in sizes)
-    return host, ((experts.expert_bytes + padding) // page) * page
+    return -(-host // experts.layers), ((experts.expert_bytes + padding) // page) * page
