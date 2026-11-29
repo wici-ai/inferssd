@@ -697,13 +697,15 @@ struct tier {
         if(table && table->slots.size()<slot_locations.size())table->resize_global(slot_locations.size());
         return true;
     }
-    ssd::host::allocation_ticket take_unified(size_t bytes) {
+    // `who`: the tier's own growth (gpu_tier), or a prompt pass's engine (pass), which the RAM cache gives room for
+    // and only this process's own limits refuse.
+    ssd::host::allocation_ticket take_unified(size_t bytes, ssd::host::requester who = ssd::host::requester::gpu_tier) {
         if (!unified || !host_client) { return {}; } // explicit legacy fixtures have no L3 services
         auto state = host_client->state();
         if (!state || !state.value.configured || !state.value.unified) {
             throw std::runtime_error("unified tier has no configured shared DRAM budget");
         }
-        auto reservation = host_client->take(0, bytes, ssd::host::requester::gpu_tier, false, ssd::host::allocation_class::tracked);
+        auto reservation = host_client->take(0, bytes, who, false, ssd::host::allocation_class::tracked);
         if (!reservation) {
             if (reservation.code == ssd::status::resource) { throw host_budget_refused(reservation.error); }
             throw std::runtime_error(reservation.error);
@@ -1103,8 +1105,9 @@ struct tier {
         }
         const size_t pass_known=size_t(rows)*(4*size_t(latent)*sizeof(float)+32*(sizeof(int32_t)+sizeof(float)));
         // The pass buffers have an exact host+device price, the fixed scratch its last measured one; device memory
-        // beyond them (kernels loaded on first use) remains covered by the process margin.
-        auto ticket=take_unified(pass_known+(held?0:fixed));
+        // beyond them (kernels loaded on first use) remains covered by the process margin. On unified memory they are
+        // a prompt pass's memory, as the CPU executor's workspace is (ssd::host::requester::pass).
+        auto ticket=take_unified(pass_known+(held?0:fixed),ssd::host::requester::pass);
         char error[512]={};
         bool armed=false;
         if(elastic_active){std::lock_guard<std::mutex> lock(lifecycle_mutex);armed=reclaimer_armed;reclaimer_armed=true;}
