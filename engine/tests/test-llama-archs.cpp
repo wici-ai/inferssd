@@ -1096,6 +1096,11 @@ static std::vector<uint8_t> seq_state(llama_context * lctx) {
 // kept. Without a request the graph is the one without kept states. Where the sequence's positions are not its token
 // indices up to k (M-RoPE positions can jump) the state is not kept; positions that jump after k do not matter. A
 // model whose graphs do not keep states refuses the request.
+// The kept-state tests run their tiny models on one CPU thread. More gain nothing at this size, and on a machine with
+// fewer cores than threads the spinning threads slow everything down: four of them made these tests 35 and 90 times
+// slower on 3 cores (the hosted macOS runner's).
+static constexpr int32_t KEEP_TEST_THREADS = 1;
+
 static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
     struct user_data_t {
         ggml_log_callback callback;
@@ -1137,8 +1142,8 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
             ctx_params.n_batch         = 512;
             ctx_params.n_ubatch        = n_ubatch;
             ctx_params.n_seq_max       = 1;
-            ctx_params.n_threads       = 4;
-            ctx_params.n_threads_batch = 4;
+            ctx_params.n_threads       = KEEP_TEST_THREADS;
+            ctx_params.n_threads_batch = KEEP_TEST_THREADS;
             llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
             if (!lctx) {
                 throw std::runtime_error("failed to create llama context");
@@ -1268,7 +1273,7 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
             ok = ok && populated > 0 && remaining == 0;
         }
 
-        for (const auto [n_ubatch, k] : std::vector<std::pair<uint32_t, uint32_t>>{ { 512, 177 }, { 128, 177 }, { 128, 256 } }) {
+        for (const auto & [n_ubatch, k] : std::vector<std::pair<uint32_t, uint32_t>>{ { 512, 177 }, { 128, 177 }, { 128, 256 } }) {
             const std::string label = name + ", ubatch " + std::to_string(n_ubatch) + ", kept after " + std::to_string(k);
 
             // the prompt in one batch, the state after k kept
@@ -1432,7 +1437,10 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
 // same tokens in the same ubatches and stopped there (or kept the state there, where stopping would give the ubatch
 // another shape), and restored in a fresh context it continues with the logits and the state that context continues
 // with (see the comparison below). A full reset leaves the kept rows zero. Fixed seeds; it prints the seeds that
-// found a failure, and how many places it checked.
+// found a failure, and how many places it checked. Of 16 seeds, these three each catch every old fix reverted at
+// least twice (as a pair of model and seed): a kept state's positions unchecked (a gap), the current state's
+// positions unchecked (a repeat), a rejected removal that loses the kept state, an empty position update that loses
+// it, a full reset that leaves the kept rows.
 struct keep_random_seq {
     std::vector<llama_token> tok; // the tokens decoded into the recurrent state, in order
     std::vector<llama_pos>   pos; // their positions when decoded
@@ -1457,7 +1465,7 @@ static int test_keep_random(const ggml_log_level log_level) {
 
     const uint32_t n_ctx   = 1024; // the cells both sequences share
     const uint32_t n_steps = 20;
-    const std::vector<uint32_t> seeds = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    const std::vector<uint32_t> seeds = { 2, 9, 15 };
     const llama_pos max_pos = std::numeric_limits<llama_pos>::max();
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
 
@@ -1483,8 +1491,9 @@ static int test_keep_random(const ggml_log_level log_level) {
 
         for (const uint32_t seed : seeds) {
             std::mt19937 rng(seed * 7919 + (uint32_t) arch);
-            const auto rnd = [&](int64_t lo, int64_t hi) { // inclusive
-                return lo >= hi ? lo : std::uniform_int_distribution<int64_t>(lo, hi)(rng);
+            // inclusive; the same numbers on every platform (std::uniform_int_distribution is the library's own)
+            const auto rnd = [&](int64_t lo, int64_t hi) {
+                return lo >= hi ? lo : lo + (int64_t) (rng() % (uint64_t) (hi - lo + 1));
             };
             const uint32_t n_ubatch = std::vector<uint32_t>{ 64, 128, 512 }[rnd(0, 2)];
             const auto make_ctx = [&]() {
@@ -1494,8 +1503,8 @@ static int test_keep_random(const ggml_log_level log_level) {
                 ctx_params.n_ubatch        = n_ubatch;
                 ctx_params.n_seq_max       = 2;
                 ctx_params.kv_unified      = true; // a copy shares the cells (between streams it is a pending copy)
-                ctx_params.n_threads       = 4;
-                ctx_params.n_threads_batch = 4;
+                ctx_params.n_threads       = KEEP_TEST_THREADS;
+                ctx_params.n_threads_batch = KEEP_TEST_THREADS;
                 llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
                 if (!lctx) {
                     throw std::runtime_error("failed to create llama context");
@@ -1527,6 +1536,12 @@ static int test_keep_random(const ggml_log_level log_level) {
 
             llama_context_ptr live = make_ctx();
             llama_memory_t mem = llama_get_memory(live.get());
+            // the references: made once, cleared (as a fresh context) for each place
+            llama_context_ptr ref_ctx = make_ctx(), restored_ctx = make_ctx(), next_ctx = make_ctx();
+            const auto fresh = [](llama_context_ptr & lctx) {
+                llama_memory_clear(llama_get_memory(lctx.get()), true);
+                return lctx.get();
+            };
             keep_random_seq model_seq[2];
             // after a copy the sequences share cells, whose positions an update of either changes for both: no
             // updates then, until one of them is removed or the memory reset
@@ -1808,35 +1823,35 @@ static int test_keep_random(const ggml_log_level log_level) {
                         }
                         const size_t j_end = j + 1 < mc.ub.size() ? mc.ub[j + 1] : mc.tok.size();
                         const bool cut = (size_t) n == j_end || ((size_t) n - mc.ub[j] >= 32 && j_end - mc.ub[j] >= 32);
-                        llama_context_ptr ref = make_ctx();
+                        llama_context * ref = fresh(ref_ctx);
                         for (size_t u = 0; u <= j; u++) {
                             const size_t i0 = mc.ub[u];
                             const size_t i1 = u < j ? mc.ub[u + 1] : cut ? (size_t) n : j_end;
-                            if (u == j && !cut && !llama_state_seq_keep_at(ref.get(), c, n)) {
+                            if (u == j && !cut && !llama_state_seq_keep_at(ref, c, n)) {
                                 fail("the reference's request to keep a state was refused");
                             }
-                            decode(ref.get(), c, mc.tok, mc.pos, i0, i1);
+                            decode(ref, c, mc.tok, mc.pos, i0, i1);
                         }
-                        const std::vector<uint8_t> ref_whole = state_at(ref.get(), c, n);
-                        const std::vector<uint8_t> ref_saved = state_of(ref.get(), n, flags);
+                        const std::vector<uint8_t> ref_whole = state_at(ref, c, n);
+                        const std::vector<uint8_t> ref_saved = state_of(ref, n, flags);
                         const bool same = ref_saved == saved;
                         // restored whole in a fresh context, the next token, as the reference continues (restored too
                         // where it went past n): the same logits (with the cells in the same order) and the same state
-                        llama_context_ptr restored = make_ctx();
-                        if (llama_state_seq_set_data_ext(restored.get(), whole.data(), whole.size(), c, 0) != whole.size()) {
+                        llama_context * restored = fresh(restored_ctx);
+                        if (llama_state_seq_set_data_ext(restored, whole.data(), whole.size(), c, 0) != whole.size()) {
                             fail("failed to restore the state after " + std::to_string(n) + " tokens");
                             break;
                         }
-                        llama_context_ptr ref_next = cut ? nullptr : make_ctx();
+                        llama_context * cont = ref;
                         if (!cut) {
-                            llama_state_seq_set_data_ext(ref_next.get(), ref_whole.data(), ref_whole.size(), c, 0);
+                            cont = fresh(next_ctx);
+                            llama_state_seq_set_data_ext(cont, ref_whole.data(), ref_whole.size(), c, 0);
                         }
-                        llama_context * cont = cut ? ref.get() : ref_next.get();
                         const std::vector<llama_token> next = { (llama_token) rnd(0, n_vocab - 1) };
                         const std::vector<llama_pos> at_n = { n };
-                        const bool same_logits = decode(restored.get(), c, next, at_n, 0, 1) == decode(cont, c, next, at_n, 0, 1);
+                        const bool same_logits = decode(restored, c, next, at_n, 0, 1) == decode(cont, c, next, at_n, 0, 1);
                         const bool same_next = (!in_order || same_logits) &&
-                                               state_of(restored.get(), n + 1, flags) == state_of(cont, n + 1, flags);
+                                               state_of(restored, n + 1, flags) == state_of(cont, n + 1, flags);
                         if (!same || !same_next) {
                             size_t first = 0;
                             while (first < std::min(saved.size(), ref_saved.size()) && saved[first] == ref_saved[first]) {
