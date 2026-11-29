@@ -77,7 +77,7 @@ int64_t server_prompt_reuse_full(
 
     int64_t best = -1;
     for (const auto & cp : prompt.checkpoints) {
-        if (!cp.empty() && cp.n_tokens <= limit && cp.n_tokens > best) {
+        if ((cp.in_memory() || !cp.empty()) && cp.n_tokens <= limit && cp.n_tokens > best) {
             best        = cp.n_tokens;
             *checkpoint = &cp;
         }
@@ -561,7 +561,8 @@ void server_prompt_cache::save(
         bool                         current,
         llama_context              * ctx,
         int32_t                      id_slot,
-        common_context_seq_rm_type   seq_rm_type) {
+        common_context_seq_rm_type   seq_rm_type,
+        bool                         with_kept) {
     if (!prompt.adapter_key) {
         return;
     }
@@ -581,17 +582,40 @@ void server_prompt_cache::save(
 
     SRV_WRN(" - saving prompt with length %d, total state size = %.3f MiB\n", prompt.n_tokens(), state_size / (1024.0 * 1024.0));
 
+    // The checkpoints the entry gets, with their sizes. One at a state the memory kept (kept) goes only into the file of
+    // a prefix the slot keeps (with_kept: the shared and the context prefix), streamed from the memory while the memory
+    // still has it: a memory entry, which outlives the slot's sequence, would copy it, and a later save of the slot's
+    // whole prompt finds it in that file.
+    struct entry_checkpoint {
+        const server_prompt_checkpoint * cp;
+        size_t                           size;
+    };
+    std::vector<entry_checkpoint> checkpoints;
+    for (const auto & cp : prompt.checkpoints) {
+        if (cp.kept && (!on_disk() || !with_kept)) {
+            continue;
+        }
+        if (!cp.in_memory()) {
+            checkpoints.push_back({ &cp, cp.size() });
+        } else if (llama_state_seq_can_save_at(ctx, id_slot, cp.n_tokens)) {
+            const size_t size = llama_state_seq_get_size_at(ctx, id_slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, cp.n_tokens);
+            if (size > 0) {
+                checkpoints.push_back({ &cp, size });
+            }
+        }
+    }
+
     if (!on_disk()) {
         remove_obsolete(prompt, seq_rm_type);
         remove_superseded(prompt, nullptr);
 
         server_ssd_memory_change changes(ctx);
         size_t allocation_bytes = state_size;
-        for (const auto & checkpoint : prompt.checkpoints) {
-            if (checkpoint.data.size() > SIZE_MAX - allocation_bytes) {
+        for (const auto & checkpoint : checkpoints) {
+            if (checkpoint.size > SIZE_MAX - allocation_bytes) {
                 SRV_WRN("%s", " - prompt cache allocation size overflow\n"); return;
             }
-            allocation_bytes += checkpoint.data.size();
+            allocation_bytes += checkpoint.size;
         }
         server_ssd_reservation reservation(ctx, allocation_bytes);
         if (!reservation) { SRV_WRN("%s", " - no host budget for prompt cache state\n"); return; }
@@ -620,7 +644,9 @@ void server_prompt_cache::save(
         server_prompt entry;
         entry.tokens      = prompt.tokens.clone();
         entry.data        = std::move(state_data);
-        entry.checkpoints = prompt.checkpoints;
+        for (const auto & checkpoint : checkpoints) {
+            entry.checkpoints.push_back(*checkpoint.cp);
+        }
         entry.n_conversation = prompt.n_conversation;
         entry.adapter_key = prompt.adapter_key;
         reservation.commit();
@@ -661,15 +687,16 @@ void server_prompt_cache::save(
     if (FILE * f = std::fopen(tmp.c_str(), "wb")) {
         server_prompt_file source(nullptr, server_prompt_file_close);
         const uint32_t magic = SERVER_PROMPT_FILE_MAGIC, version = SERVER_PROMPT_FILE_VERSION;
-        const uint32_t n_fp = file_fingerprint.size(), n_tokens = tokens.size(), n_checkpoints = prompt.checkpoints.size();
+        const uint32_t n_fp = file_fingerprint.size(), n_tokens = tokens.size(), n_checkpoints = checkpoints.size();
         const uint64_t data_size = state_size;
         ok = server_prompt_fwrite(f, &magic, sizeof(magic)) && server_prompt_fwrite(f, &version, sizeof(version)) &&
              server_prompt_fwrite(f, &n_fp, sizeof(n_fp)) && server_prompt_fwrite(f, file_fingerprint.data(), n_fp) &&
              server_prompt_fwrite(f, &n_tokens, sizeof(n_tokens)) &&
              server_prompt_fwrite(f, tokens.data(), n_tokens*sizeof(llama_token)) &&
              server_prompt_fwrite(f, &n_checkpoints, sizeof(n_checkpoints));
-        for (const auto & cp : prompt.checkpoints) {
-            const uint64_t size = cp.size();
+        for (const auto & checkpoint : checkpoints) {
+            const auto & cp = *checkpoint.cp;
+            const uint64_t size = checkpoint.size;
             ok = ok && server_prompt_fwrite(f, &cp.pos_min, sizeof(cp.pos_min)) &&
                  server_prompt_fwrite(f, &cp.pos_max, sizeof(cp.pos_max)) &&
                  server_prompt_fwrite(f, &cp.n_tokens, sizeof(cp.n_tokens)) &&
@@ -680,7 +707,21 @@ void server_prompt_cache::save(
         const int64_t header_size = ok ? server_prompt_file_tell(f) : -1;
         ok = ok && header_size >= 0 && uint64_t(header_size) <= SIZE_MAX;
         size_t offset = ok ? size_t(header_size) : 0;
-        for (const auto & cp : prompt.checkpoints) {
+        for (const auto & checkpoint : checkpoints) {
+            const auto & cp = *checkpoint.cp;
+            server_prompt_checkpoint meta = {};
+            meta.pos_min  = cp.pos_min;
+            meta.pos_max  = cp.pos_max;
+            meta.n_tokens = cp.n_tokens;
+            meta.file_offset = offset;
+            meta.file_size   = checkpoint.size;
+            if (cp.in_memory()) {
+                // the state the memory kept, straight into the file
+                ok = ok && llama_state_seq_fwrite_at(ctx, f, id_slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, cp.n_tokens) == checkpoint.size;
+                offset += checkpoint.size;
+                entry.checkpoints.push_back(std::move(meta));
+                continue;
+            }
             // a checkpoint in memory is written as it is; one in another prompt's file is read back first
             server_ssd_memory_change changes(ctx);
             std::vector<uint8_t> copy;
@@ -698,12 +739,6 @@ void server_prompt_cache::save(
             ok = ok && server_prompt_fwrite(f, data.data(), data.size());
             // A copied-and-cleared vector retains its payload capacity. Disk
             // cache entries keep only metadata, not a second host checkpoint.
-            server_prompt_checkpoint meta = {};
-            meta.pos_min  = cp.pos_min;
-            meta.pos_max  = cp.pos_max;
-            meta.n_tokens = cp.n_tokens;
-            meta.file_offset = offset;
-            meta.file_size   = data.size();
             offset += data.size();
             entry.checkpoints.push_back(std::move(meta));
         }

@@ -26,6 +26,16 @@ struct server_prompt_checkpoint {
     size_t file_offset = 0;
     size_t file_size   = 0;
 
+    // A slot's checkpoint at a state the memory kept inside a batch (llama_state_seq_keep_at). It has no data while
+    // the memory holds it (in_memory()), and gets them when the slot restores it, from the memory while the memory
+    // still has it (llama_state_seq_can_save_at). The memory cache leaves it out; a file has it, taken from the memory
+    // if need be.
+    bool kept = false;
+
+    bool in_memory() const {
+        return kept && data.empty();
+    }
+
     size_t size() const {
         return data.empty() ? file_size : data.size();
     }
@@ -41,6 +51,7 @@ struct server_prompt_checkpoint {
         data.clear();
         file_offset = 0;
         file_size   = 0;
+        kept        = false;
     }
 };
 
@@ -299,13 +310,15 @@ struct server_prompt_cache {
     // The older states of the same conversation go (server_prompt_supersedes): a conversation whose history is
     // rendered or sent differently from one turn to the next leaves states that no later prompt extends.
     // The state is the current one (current = true) or the one the sequence had after prompt.tokens, which needs a
-    // memory that can save an earlier state (llama_state_seq_can_save_at).
+    // memory that can save an earlier state (llama_state_seq_can_save_at). A checkpoint at a state the memory kept
+    // goes only into the file of a prefix the slot keeps (with_kept).
     void save(
             const server_prompt        & prompt,
             bool                         current,
             llama_context              * ctx,
             int32_t                      id_slot,
-            common_context_seq_rm_type   seq_rm_type);
+            common_context_seq_rm_type   seq_rm_type,
+            bool                         with_kept = false);
 
     // Load into the slot the cached state that lets it skip the most of `tokens_new`, if that is more than
     // `n_reuse_slot`, the number of tokens the slot can already reuse.
