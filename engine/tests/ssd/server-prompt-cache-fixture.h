@@ -2,7 +2,10 @@
 
 #include "inferssd/prompt-cache.h"
 
+#include <chrono>
 #include <string>
+#include <thread>
+#include <vector>
 
 // Metadata policy unit tests only: no context, serialization, host admission or
 // first-touch claim. Real save/load remains covered by the native fixture.
@@ -64,5 +67,50 @@ struct server_prompt_cache_testing {
 
     static size_t unusable_prefixes(const server_prompt_cache & cache) {
         return cache.prefix_unusable.size();
+    }
+
+    // As fill_kept leaves it once it took the memory's state: `layout` is the file as the cache saved it (the index
+    // entry of `file`, or another layout to stand for a file the cache saved before it changed), `data` the state of
+    // the checkpoint after n_tokens. Runs the writer on it and takes the result into the index; true if the file got
+    // the checkpoint.
+    static bool add_kept(server_prompt_cache & cache, const std::string & file, const server_prompt * layout,
+                         int64_t n_tokens, const std::vector<uint8_t> & data) {
+        if (layout == nullptr) {
+            for (const auto & state : cache.states) {
+                layout = state.file == file ? &state : layout;
+            }
+        }
+        if (layout == nullptr) {
+            return false;
+        }
+        server_prompt_cache::kept_file kept;
+        kept.entry.tokens           = layout->tokens.clone();
+        kept.entry.checkpoints      = layout->checkpoints;
+        kept.entry.file             = file;
+        kept.entry.file_data_offset = layout->file_data_offset;
+        kept.entry.file_data_size   = layout->file_data_size;
+        kept.checkpoint.pos_min  = (llama_pos) n_tokens - 1;
+        kept.checkpoint.pos_max  = (llama_pos) n_tokens - 1;
+        kept.checkpoint.n_tokens = n_tokens;
+        kept.size  = data.size();
+        kept.data.assign(data.begin(), data.end());
+        kept.taken = true;
+        {
+            std::lock_guard<std::mutex> lock(cache.kept_mutex);
+            cache.kept_files.push_back(std::move(kept));
+        }
+        if (!cache.kept_writer.joinable()) {
+            cache.kept_writer = std::thread([&cache]() { cache.write_kept(); });
+        }
+        cache.kept_cv.notify_all();
+        bool ok = false;
+        for (bool done = false; !done;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::lock_guard<std::mutex> lock(cache.kept_mutex);
+            done = cache.kept_files.back().done;
+            ok   = cache.kept_files.back().ok;
+        }
+        cache.collect_kept();
+        return ok;
     }
 };

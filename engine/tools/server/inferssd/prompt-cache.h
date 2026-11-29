@@ -7,12 +7,15 @@
 #include "platform/file.h"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <list>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -62,6 +65,16 @@ bool operator!=(const server_state_allocator<T> &, const server_state_allocator<
 
 using server_state_bytes = std::vector<uint8_t, server_state_allocator<uint8_t>>;
 
+// A request the server is reading, rendering or answering: the prompt cache adds a kept checkpoint to a file
+// (server_prompt_cache::fill_kept) only while there is none and no slot is processing. Each response of the HTTP
+// routes holds one.
+struct server_request_in_flight {
+    server_request_in_flight() noexcept;
+    ~server_request_in_flight();
+    server_request_in_flight(const server_request_in_flight &)             = delete;
+    server_request_in_flight & operator=(const server_request_in_flight &) = delete;
+};
+
 struct server_prompt_checkpoint {
     llama_pos pos_min;
     llama_pos pos_max;
@@ -76,8 +89,9 @@ struct server_prompt_checkpoint {
 
     // A slot's checkpoint at a state the memory kept inside a batch (llama_state_seq_keep_at). It has no data while
     // the memory holds it (in_memory()), and gets them when the slot restores it, from the memory while the memory
-    // still has it (llama_state_seq_can_save_at). The memory cache leaves it out; a file has it, taken from the memory
-    // if need be.
+    // still has it (llama_state_seq_can_save_at). A save leaves it out, so that it writes what it writes without the
+    // memory's kept state; the file of a prefix the slot keeps gets it afterwards, while the server is idle
+    // (server_prompt_cache::fill_kept).
     bool kept = false;
 
     bool in_memory() const {
@@ -317,6 +331,8 @@ struct server_prompt_cache {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
     }
+    // completes the file it is adding a kept checkpoint to (fill_kept)
+    ~server_prompt_cache();
 
     // Keep the prompts in files under `dir` instead of in memory. They outlive the server: prompts saved by a server
     // with the same fingerprint (model file, build) are found again on start, other files are removed. Loading a
@@ -358,8 +374,8 @@ struct server_prompt_cache {
     // The older states of the same conversation go (server_prompt_supersedes): a conversation whose history is
     // rendered or sent differently from one turn to the next leaves states that no later prompt extends.
     // The state is the current one (current = true) or the one the sequence had after prompt.tokens, which needs a
-    // memory that can save an earlier state (llama_state_seq_can_save_at). A checkpoint at a state the memory kept
-    // goes only into the file of a prefix the slot keeps (with_kept).
+    // memory that can save an earlier state (llama_state_seq_can_save_at). A checkpoint at a state the memory kept is
+    // left out; the file of a prefix the slot keeps (with_kept) gets it later, while the server is idle (fill_kept).
     void save(
             const server_prompt        & prompt,
             bool                         current,
@@ -380,7 +396,45 @@ struct server_prompt_cache {
 
     void update();
 
+    // A file of a prefix the slot keeps is saved as any other, without the checkpoint at the state the memory kept;
+    // the file can get it afterwards. Once the slot's request is done, this takes that state from the memory, and a
+    // writer thread, only while the server is idle (set_idle), writes the file with the checkpoint under another
+    // name, syncs it and gives it the file's name, if the file is still the one the cache saved. One state waits for
+    // the writer: a newer one takes the place of one it has not added. A state the memory no longer has (an
+    // operation changed the sequence before it) is not added. The file stays as saved in every case but the last
+    // step. Call it for a slot once its request is done or before the slot takes another task, and for every slot
+    // (id_slot -1) before asking the memory to keep another state.
+    void fill_kept(llama_context * ctx, int32_t id_slot);
+
+    // whether no slot is processing: the writer of fill_kept works only while none is and no request is in flight
+    // (server_request_in_flight); a stopping cache completes its file
+    void set_idle(bool idle);
+
 private:
+    struct kept_file {
+        server_prompt      entry;           // the file as the cache saved it
+        int32_t            id_slot  = -1;
+        server_prompt_checkpoint checkpoint; // the kept state's place (pos_min, pos_max, n_tokens)
+        size_t             size   = 0;
+        server_state_bytes data;            // the state, taken from the memory
+        std::string        tmp;             // the file with the checkpoint, so far
+        server_prompt      upgraded;        // its layout, once it has the file's name
+        bool               taken     = false; // data holds the state, or the memory no longer had it (ok stays false)
+        bool               abandoned = false; // a newer state took its place, or the cache removed the file
+        bool               done      = false; // the writer is done with it
+        bool               ok        = false; // the file has the checkpoint
+    };
+    std::list<kept_file>    kept_files;
+    std::mutex              kept_mutex;
+    std::condition_variable kept_cv;
+    std::thread             kept_writer;
+    bool                    kept_stop  = false;
+    bool                    kept_idle  = true;
+    uint64_t                kept_count = 0;
+    void write_kept();     // the writer thread
+    bool add_kept(kept_file & kept, std::unique_lock<std::mutex> & lock); // the writer's work on one file
+    void collect_kept();   // the files the writer completed, into the index (in a save or load, which note the free)
+
     friend struct server_prompt_cache_testing; // Explicit metadata-only unit fixture; no production admission shortcut.
     // the cached prompt that lets the slot skip the most of tokens_new, if more than n_reuse_slot (end() if none),
     // with the checkpoint it starts from (nullptr for its whole state) and the tokens it lets the slot skip

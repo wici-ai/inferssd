@@ -1695,6 +1695,13 @@ private:
 
             update_cache = update_cache && cache_task;
 
+            // a file of the slot's last request waits for the state it kept, which this task's changes would lose; the
+            // writer leaves the disk to the task
+            if (prompt_cache) {
+                prompt_cache->set_idle(false);
+                prompt_cache->fill_kept(ctx, ret->id);
+            }
+
             // A state that cannot be rolled back, or only within a sliding window, reuses the slot's prompt only up
             // to its end or one of its checkpoints, so a cached prompt (a shared prefix, an earlier conversation) may
             // do better even when the slot's prompt is similar: look whenever the new prompt does not just extend the
@@ -3020,6 +3027,9 @@ private:
             if (all_idle) {
                 SRV_INF("%s", "all slots are idle\n");
                 release_state_spares();
+                if (prompt_cache) {
+                    prompt_cache->set_idle(true);
+                }
 
                 return;
             }
@@ -3663,6 +3673,9 @@ private:
                     slot.prompt_batch.n_kept = 0;
                     if (do_checkpoint && n_tokens_cur > 0 && !has_mtmd) {
                         const int64_t n_kept = slot.task->points.context_branch_in(n_batch_start, slot.prompt.n_tokens());
+                        if (n_kept >= 64 && prompt_cache) {
+                            prompt_cache->fill_kept(ctx, -1);
+                        }
                         if (n_kept >= 64 && llama_state_seq_keep_at(ctx, slot.id, n_kept)) {
                             slot.prompt_batch.n_kept       = n_kept;
                             slot.prompt_batch.kept_row_end = batch.n_tokens;
@@ -4169,8 +4182,19 @@ private:
             }
         }
 
-        if (std::none_of(slots.begin(), slots.end(), [](const server_slot & slot) { return slot.is_processing(); })) {
+        // the files of the requests done that wait for a state the memory kept (server_prompt_cache::fill_kept)
+        bool processing = false;
+        for (const auto & slot : slots) {
+            processing = processing || slot.is_processing();
+            if (prompt_cache && !slot.is_processing()) {
+                prompt_cache->fill_kept(ctx, slot.id);
+            }
+        }
+        if (!processing) {
             release_state_spares();
+        }
+        if (prompt_cache) {
+            prompt_cache->set_idle(!processing);
         }
 
         SRV_DBG("%s", "run slots completed\n");
@@ -4268,6 +4292,7 @@ server_context_meta server_context::get_meta() const {
 // generator-like API for HTTP response generation
 // may have bypass_sleep = true if the task does not use ctx_server
 struct server_res_generator : server_http_res {
+    server_request_in_flight in_flight; // from the route's start to the response's end
     server_response_reader rd;
     server_usage_request_ptr usage;
     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)

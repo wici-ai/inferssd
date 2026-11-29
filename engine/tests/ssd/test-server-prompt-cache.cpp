@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <initializer_list>
 #include <list>
+#include <tuple>
 #include <string>
 #include <utility>
 #include <vector>
@@ -363,6 +364,50 @@ static void write_prompt_file(const std::string & path, const std::string & fing
     std::fclose(f);
 }
 
+// a cached prompt file with checkpoints, each (n_tokens, size, byte), and a state of n_data bytes of `state`
+static void write_prompt_file_cp(const std::string & path, const std::string & fingerprint,
+                                 const std::vector<llama_token> & t,
+                                 const std::vector<std::tuple<int64_t, uint64_t, uint8_t>> & checkpoints,
+                                 uint64_t n_data, uint8_t state) {
+    FILE * f = std::fopen(path.c_str(), "wb");
+    require(f != nullptr, "cannot write a prompt file");
+    const uint32_t magic = 0x4643504c, version = 1, n_fp = fingerprint.size(), n_tokens = t.size(),
+                   n_cp = checkpoints.size();
+    std::fwrite(&magic, sizeof(magic), 1, f);
+    std::fwrite(&version, sizeof(version), 1, f);
+    std::fwrite(&n_fp, sizeof(n_fp), 1, f);
+    std::fwrite(fingerprint.data(), 1, n_fp, f);
+    std::fwrite(&n_tokens, sizeof(n_tokens), 1, f);
+    std::fwrite(t.data(), sizeof(llama_token), t.size(), f);
+    std::fwrite(&n_cp, sizeof(n_cp), 1, f);
+    for (const auto & [n, size, byte] : checkpoints) {
+        const llama_pos pos = (llama_pos) n - 1;
+        std::fwrite(&pos, sizeof(pos), 1, f);
+        std::fwrite(&pos, sizeof(pos), 1, f);
+        std::fwrite(&n, sizeof(n), 1, f);
+        std::fwrite(&size, sizeof(size), 1, f);
+        (void) byte;
+    }
+    std::fwrite(&n_data, sizeof(n_data), 1, f);
+    for (const auto & [n, size, byte] : checkpoints) {
+        (void) n;
+        const std::vector<uint8_t> data(size, byte);
+        std::fwrite(data.data(), 1, data.size(), f);
+    }
+    const std::vector<uint8_t> data(n_data, state);
+    std::fwrite(data.data(), 1, data.size(), f);
+    std::fclose(f);
+}
+
+static std::vector<uint8_t> read_bytes(const std::string & path, size_t offset, size_t size) {
+    std::vector<uint8_t> out(size);
+    FILE * f = std::fopen(path.c_str(), "rb");
+    require(f != nullptr && std::fseek(f, (long) offset, SEEK_SET) == 0 && std::fread(out.data(), 1, size, f) == size,
+            "cannot read a prompt file");
+    std::fclose(f);
+    return out;
+}
+
 static std::filesystem::path fresh_dir(const char * name) {
     const auto dir = std::filesystem::temp_directory_path() / name;
     std::filesystem::remove_all(dir);
@@ -611,6 +656,64 @@ static void test_state_bytes_reuse_freed_blocks() {
     require(server_state_bytes_release() == 0, "a small state is not kept");
 }
 
+// The kept checkpoint goes into a file the cache saved, as a checkpoint more in its place, the rest as it was; a
+// file that changed since its save stays as it is.
+static void test_kept_checkpoint_added_to_a_saved_file() {
+    const auto dir = fresh_dir("inferssd-test-kept-checkpoint");
+    const std::string fp = "prefix-cache 1|this model|unknown|adapter-cache=1";
+    const std::string file = (dir / "x.prompt").string();
+    const std::vector<llama_token> tokens = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    write_prompt_file_cp(file, fp, tokens, { { 2, 40, 0x22 }, { 7, 30, 0x77 } }, 64, 0x5a);
+
+    server_prompt_cache cache(4, 0);
+    cache.use_dir(dir.string(), fp);
+    require(cache.states.size() == 1 && cache.states.front().checkpoints.size() == 2, "the cache has the saved file");
+    const std::vector<uint8_t> kept(50, 0x44);
+    require(server_prompt_cache_testing::add_kept(cache, file, nullptr, 4, kept), "the file gets the checkpoint");
+
+    const auto & entry = cache.states.front();
+    std::vector<int64_t> order;
+    for (const auto & cp : entry.checkpoints) {
+        order.push_back(cp.n_tokens);
+    }
+    require(order == std::vector<int64_t>({ 2, 4, 7 }), "the checkpoint goes in its place among the others");
+    server_prompt_cache again(4, 0);
+    again.use_dir(dir.string(), fp);
+    require(again.states.size() == 1 && again.states.front().checkpoints.size() == 3,
+            "a cache that reads the directory again finds the file with the checkpoint");
+    const auto & read = again.states.front();
+    auto cp = read.checkpoints.begin();
+    require(read_bytes(file, cp->file_offset, cp->file_size) == std::vector<uint8_t>(40, 0x22),
+            "the checkpoint before it is the one saved");
+    ++cp;
+    require(cp->n_tokens == 4 && read_bytes(file, cp->file_offset, cp->file_size) == kept,
+            "the kept checkpoint is the memory's state");
+    ++cp;
+    require(read_bytes(file, cp->file_offset, cp->file_size) == std::vector<uint8_t>(30, 0x77),
+            "the checkpoint after it is the one saved");
+    require(read.file_data_size == 64 &&
+            read_bytes(file, read.file_data_offset, read.file_data_size) == std::vector<uint8_t>(64, 0x5a),
+            "the state is the one saved");
+    require(entry.file_data_offset == read.file_data_offset && entry.checkpoints.size() == 3,
+            "the index has the file's new layout");
+
+    // a file that changed since the cache saved it (another state size) keeps what it has
+    server_prompt before;
+    before.tokens = server_tokens(tokens, false);
+    before.file_data_size = 64;
+    write_prompt_file_cp(file, fp, tokens, { { 2, 40, 0x22 } }, 80, 0x5b);
+    const auto size = std::filesystem::file_size(file);
+    require(!server_prompt_cache_testing::add_kept(cache, file, &before, 5, kept),
+            "a file that changed since its save does not get the checkpoint");
+    require(std::filesystem::file_size(file) == size, "it stays as it is");
+    size_t tmp = 0;
+    for (const auto & e : std::filesystem::directory_iterator(dir)) {
+        tmp += e.path().extension() == ".tmp";
+    }
+    require(tmp == 0, "no file is left behind");
+    std::filesystem::remove_all(dir);
+}
+
 int main() {
     test_prefix_dir_takes_only_this_models_files();
     test_writable_adapter_fingerprint();
@@ -624,6 +727,7 @@ int main() {
     test_batches_end_with_the_ubatch_of_a_point();
     test_checkpoints_at_points_are_kept_by_count();
     test_state_bytes_reuse_freed_blocks();
+    test_kept_checkpoint_added_to_a_saved_file();
     test_shared_prefix_serves_a_new_conversation();
     test_a_state_that_cannot_roll_back_is_saved_when_left();
     test_find_checkpoint_before_tail_truncation_pos();
