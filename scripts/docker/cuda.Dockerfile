@@ -3,7 +3,7 @@
 # GPU architectures CUDA 12.9 compiles and for a CPU baseline rather than the build machine's CPU,
 # and the framework on the image's Python. How to run it: docs/docker.md.
 #
-#   docker build -f .devops/cuda.Dockerfile -t inferssd:cuda .
+#   docker build -f scripts/docker/cuda.Dockerfile -t inferssd:cuda .
 #
 # The engine's build number is the branch's commit count, so the context is a clone with its
 # history (not --depth).
@@ -47,9 +47,9 @@ RUN set -eu; \
         '-DCMAKE_INSTALL_RPATH=$ORIGIN' -DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,/tmp/driver; \
     cmake --build /build --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-memprobe
 
-# /opt/inferssd: the engine, its descriptor and the framework (.devops/package-linux.sh). The
+# /opt/inferssd: the engine, its descriptor and the framework (scripts/docker/package.sh). The
 # descriptor's check runs the server once, on the driver stub.
-RUN LD_LIBRARY_PATH=/tmp/driver sh .devops/package-linux.sh /build /opt/inferssd
+RUN LD_LIBRARY_PATH=/tmp/driver sh scripts/docker/package.sh /build /opt/inferssd
 
 FROM ${CUDA_IMAGE}:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION}
 

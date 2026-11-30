@@ -1,11 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
 # Put an engine build and the framework in PACKAGE as the Docker image holds them
-# (.devops/cuda.Dockerfile): the engine descriptor with every path relative to it, the binaries
+# (scripts/docker/cuda.Dockerfile): the engine descriptor with every path relative to it, the binaries
 # and libraries in bin, the chat templates, the licenses, and a virtual environment with the
 # framework.
 #
-# Usage, from the repository root: .devops/package-linux.sh BUILD PACKAGE
+# Usage, from the repository root: scripts/docker/package.sh BUILD PACKAGE
 set -eu
 build=$1
 package=$2
