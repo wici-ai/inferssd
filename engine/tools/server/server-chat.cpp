@@ -544,10 +544,11 @@ static std::string json_dump_spaced(const json & value) {
 // user of the app has (server_mcp_server_every_user_has; SERVER_CONTEXT_TOOLS): the template offers the others at the
 // top of the prompt, where a tool one user has and another lacks would part their prompts there, so that every user
 // of the app shares the tools and the app's instructions, and one with such tools only the end of the context with
-// another. It says how to call them, as a small model offered tools there otherwise runs them through exec_command.
-// Each tool is a line as the chat templates write a tool, in the order given; `tools` are chat-completions tools with
-// their servers.
-static std::string responses_context_tools_text(const std::vector<std::pair<std::string, json>> & tools) {
+// another. It says how to call them, as a small model offered tools there otherwise runs them through the app's shell
+// tool (`shell`: exec_command in Codex). Each tool is a line as the chat templates write a tool, in the order given;
+// `tools` are chat-completions tools with their servers.
+static std::string responses_context_tools_text(const std::vector<std::pair<std::string, json>> & tools,
+                                                const std::string & shell = "exec_command") {
     std::string lines;
     for (const auto & [server, tool] : tools) {
         const json & function = tool.at("function");
@@ -561,7 +562,7 @@ static std::string responses_context_tools_text(const std::vector<std::pair<std:
         lines += json_dump_spaced({ { "type", "function" }, { "function", shown } }) + "\n";
     }
     return "# More tools\n\nThe user's MCP servers add the functions below. Call them the way you call the functions "
-           "declared earlier in this prompt, with a tool call, not through exec_command or another tool. When a request "
+           "declared earlier in this prompt, with a tool call, not through " + shell + " or another tool. When a request "
            "matches one of them, call it directly.\n\n<tools>\n" +
            lines + "</tools>";
 }
@@ -1141,8 +1142,8 @@ static std::string anthropic_environment_text(const json & message) {
 // that come before the user's words, where the server keeps a state (SERVER_FIRST_USER_CONTEXT_CHARS), or, when the
 // block ends with the date ("Today's date is 2026-11-27.", in a last reminder of its own in the desktop app), before
 // that line, so that the state serves the same setup on other days as well; 0 when the request has no environment
-// there.
-static size_t anthropic_join_environment(json & messages) {
+// there. `after`, when not empty, goes between the block and the words, with a blank line after it, past that state.
+static size_t anthropic_join_environment(json & messages, const std::string & after = "") {
     const auto role_of = [](const json & message) { return json_value(message, "role", std::string()); };
     size_t first = 0;
     while (first < messages.size() && role_of(messages[first]) == "system") {
@@ -1159,8 +1160,8 @@ static size_t anthropic_join_environment(json & messages) {
     }
     server_unify_claude_os_version(environment);
     json & content = messages[first].at("content");
-    const std::string text = environment + "\n\n";
-    size_t chars = text.size();
+    size_t chars = environment.size() + 2;
+    const std::string text = environment + "\n\n" + (after.empty() ? "" : after + "\n\n");
     {
         static const std::string closing = "\n</system-reminder>";
         static const std::string date = "Today's date is ";
@@ -1351,36 +1352,62 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
         }
     }
 
-    const size_t first_user_context_chars = anthropic_join_environment(oai_messages);
+    // Convert tools
+    json oai_tools;
+    // the tools of the user's own MCP servers, with their server (responses_context_tools_text)
+    std::vector<std::pair<std::string, json>> context_tools;
+    if (body.contains("tools") && body.at("tools").is_array()) {
+        oai_tools = json::array();
+        for (json tool : body.at("tools")) {
+            if (claude_code) {
+                server_unify_claude_code_tool(tool);
+            }
+            // the tools of the Claude desktop app's agent versions render as one (see inferssd/app-versions.h)
+            server_unify_claude_desktop_tool(tool);
+            const std::string name = json_value(tool, "name", std::string());
+            oai_tools.push_back({
+                {"type", "function"},
+                {"function", {
+                    {"name", name},
+                    {"description", json_value(tool, "description", std::string())},
+                    {"parameters", tool.contains("input_schema") ? tool.at("input_schema") : json::object()}
+                }}
+            });
+            const size_t sep = name.rfind("mcp__", 0) == 0 ? name.find("__", 5) : std::string::npos;
+            if (sep != std::string::npos && !server_claude_mcp_server_app_has(name.substr(5, sep - 5))) {
+                context_tools.emplace_back(name.substr(0, sep), oai_tools.back());
+            }
+        }
+    }
+    // The tools of the user's own MCP servers go, as text, between the environment block and the user's words, past
+    // the state the server keeps where the context ends, so a user with servers of their own shares the context with
+    // one without (as the Responses conversion offers them at the end of the user's context); the template leaves them
+    // out (SERVER_CONTEXT_TOOLS), and the request keeps them for the grammar and the parser. Without the block, or with
+    // no other tool for the template to offer, they stay with the others.
+    std::string context_tools_text;
+    if (!context_tools.empty() && context_tools.size() < oai_tools.size()) {
+        std::stable_sort(context_tools.begin(), context_tools.end(),
+                         [](const auto & a, const auto & b) { return a.first < b.first; });
+        context_tools_text = responses_context_tools_text(context_tools, "a shell");
+    }
+
+    const size_t first_user_context_chars = anthropic_join_environment(oai_messages, context_tools_text);
     anthropic_demote_mid_conversation_system_messages(oai_messages);
     oai_body["messages"] = oai_messages;
     if (first_user_context_chars > 0) {
         // read and removed by oaicompat_chat_params_parse
         oai_body[SERVER_FIRST_USER_CONTEXT_CHARS] = first_user_context_chars;
+        if (!context_tools_text.empty()) {
+            json names = json::array();
+            for (const auto & [server, tool] : context_tools) {
+                names.push_back(tool.at("function").at("name"));
+            }
+            oai_body[SERVER_CONTEXT_TOOLS] = std::move(names);
+        }
     }
 
-    // Convert tools
-    if (body.contains("tools")) {
-        const json & tools = body.at("tools");
-        if (tools.is_array()) {
-            json oai_tools = json::array();
-            for (json tool : tools) {
-                if (claude_code) {
-                    server_unify_claude_code_tool(tool);
-                }
-                // the tools of the Claude desktop app's agent versions render as one (see inferssd/app-versions.h)
-                server_unify_claude_desktop_tool(tool);
-                oai_tools.push_back({
-                    {"type", "function"},
-                    {"function", {
-                        {"name", json_value(tool, "name", std::string())},
-                        {"description", json_value(tool, "description", std::string())},
-                        {"parameters", tool.contains("input_schema") ? tool.at("input_schema") : json::object()}
-                    }}
-                });
-            }
-            oai_body["tools"] = oai_tools;
-        }
+    if (!oai_tools.is_null()) {
+        oai_body["tools"] = oai_tools;
     }
 
     // Convert tool_choice

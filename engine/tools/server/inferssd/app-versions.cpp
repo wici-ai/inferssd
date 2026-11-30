@@ -1437,3 +1437,11 @@ void server_unify_claude_desktop_tool(json & tool) {
         }
     }
 }
+
+bool server_claude_mcp_server_app_has(const std::string & server) {
+    // the servers the requests of the Claude desktop app 7.37095.0 offered in its Claude (agent 2.1.331) and Code modes
+    static const char * const own[] = { "cowork", "plugins", "scheduled-tasks", "session_info",
+                                        "skills", "workspace", "terminal",        "Claude_Browser" };
+    return server.rfind("ccd_", 0) == 0 ||
+           std::any_of(std::begin(own), std::end(own), [&](const char * name) { return server == name; });
+}

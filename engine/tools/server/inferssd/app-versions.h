@@ -64,3 +64,9 @@ void server_add_codex_common_tools(std::vector<nlohmann::ordered_json> & tools, 
 // configured on one computer and not the next, and the prompt offers their tools in the user's context
 // (server_chat_convert_responses_to_chatcmpl).
 bool server_mcp_server_every_user_has(const std::string & ns);
+
+// Whether the MCP server a tool of an Anthropic request names ("mcp__<server>__<tool>") is one of the Claude apps' own:
+// those the requests of the Claude desktop app 7.37095.0 offered in its Claude (agent 2.1.331) and Code modes
+// (cowork, plugins, scheduled-tasks, session_info, skills, workspace, terminal, Claude_Browser, ccd_*). Other servers
+// are the user's own, and the prompt offers their tools in the user's context (server_chat_convert_anthropic_to_oai).
+bool server_claude_mcp_server_app_has(const std::string & server);
