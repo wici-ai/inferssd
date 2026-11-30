@@ -539,15 +539,25 @@ static bool server_prompt_restore(
 
 void server_prompt_cache::use_dir(const std::string & dir, const std::string & fingerprint) {
     std::lock_guard<std::recursive_mutex> index(index_mutex);
-    this->dir         = dir;
-    this->fingerprint = fingerprint;
-    limit_tokens      = 0;
-
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     if (ec) {
         throw std::runtime_error("cannot create the prompt cache directory " + dir + ": " + ec.message());
     }
+    // The directory is this cache's while it runs, so its index is the directory's: a file changes only through this
+    // cache (the kept-checkpoint writer replaces a file it saved), and the files it removes below, of another model
+    // or build and unfinished writes, are no running server's.
+    ssd::platform::close_fd(dir_lock);
+    std::string lock_error;
+    dir_lock = ssd::platform::lock_exclusive((std::filesystem::u8path(dir) / "cache.lock").u8string().c_str(),
+                                             &lock_error);
+    if (dir_lock < 0) {
+        throw std::runtime_error("the prompt cache directory " + dir + " is in use by another server (" + lock_error +
+                                 ")");
+    }
+    this->dir         = dir;
+    this->fingerprint = fingerprint;
+    limit_tokens      = 0;
 
     std::vector<std::pair<std::filesystem::file_time_type, server_prompt>> found;
     for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
@@ -863,6 +873,8 @@ void server_prompt_cache::save(
     entry.adapter_key = prompt.adapter_key;
 
     bool ok = false;
+    ssd::platform::file_identity written;   // of the file this save wrote, which its rename keeps
+    bool written_identified = false;
     if (FILE * f = std::fopen(tmp.c_str(), "wb")) {
         server_prompt_file source(nullptr, server_prompt_file_close);
         const uint32_t magic = SERVER_PROMPT_FILE_MAGIC, version = SERVER_PROMPT_FILE_VERSION;
@@ -901,7 +913,7 @@ void server_prompt_cache::save(
             server_ssd_reservation reservation;
             if (ok && !in_memory) {
                 if (!source && !prompt.file.empty()) {
-                    source.reset(std::fopen(prompt.file.c_str(), "rb"));
+                    source.reset(ssd::platform::open_stream(prompt.file.c_str()));
                 }
                 reservation = server_state_reserve(ctx, cp.size());
                 ok = bool(reservation) && server_prompt_checkpoint_data(source.get(), cp, copy);
@@ -922,6 +934,7 @@ void server_prompt_cache::save(
 #if defined(__linux__)
         ok = ok && fdatasync(fileno(f)) == 0;
 #endif
+        written_identified = ok && server_prompt_file_identity(f, written);
         server_prompt_file_drop_cache(f);
         ok = std::fclose(f) == 0 && ok;
     }
@@ -953,13 +966,9 @@ void server_prompt_cache::save(
             reservation = server_state_reserve(ctx, size);
         }
         const server_prompt & saved = states.back();
-        ssd::platform::file_identity version;
-        server_prompt_file saved_file(std::fopen(saved.file.c_str(), "rb"), server_prompt_file_close);
-        const bool identified = server_prompt_file_identity(saved_file.get(), version);
-        saved_file.reset();
-        if (identified && size > 0 && (kept_in_memory || reservation)) {
+        if (written_identified && size > 0 && (kept_in_memory || reservation)) {
             kept_file add;
-            add.version                = version;
+            add.version                = written;
             add.entry.tokens           = saved.tokens.clone();
             add.entry.checkpoints      = saved.checkpoints;
             add.entry.file             = saved.file;
@@ -1106,8 +1115,7 @@ server_prompt_cache::take_result server_prompt_cache::take(
         int32_t                              id_slot) {
     server_prompt_file file(nullptr, server_prompt_file_close);
     if (!it_best->file.empty()) {
-        file.reset(it_best->read_only ? ssd::platform::open_stream(it_best->file.c_str())
-                                      : std::fopen(it_best->file.c_str(), "rb"));
+        file.reset(ssd::platform::open_stream(it_best->file.c_str()));
     }
     server_prompt opened;
     if (it_best->read_only) {
@@ -1186,6 +1194,7 @@ server_prompt_cache::~server_prompt_cache() {
         kept_cv.notify_all();
         kept_writer.join();
     }
+    ssd::platform::close_fd(dir_lock);
 }
 
 void server_prompt_cache::fill_kept(llama_context * ctx, int32_t id_slot) {
@@ -1291,7 +1300,7 @@ bool server_prompt_cache::add_kept(kept_file & kept, std::unique_lock<std::mutex
     lock.unlock();
 
     // the file as it is, if it is the one the cache saved
-    server_prompt_file src(std::fopen(kept.entry.file.c_str(), "rb"), server_prompt_file_close);
+    server_prompt_file src(ssd::platform::open_stream(kept.entry.file.c_str()), server_prompt_file_close);
     server_prompt saved;
     ssd::platform::file_identity version;
     bool ok = server_prompt_file_identity(src.get(), version) && server_prompt_same_file(kept.version, version) &&
@@ -1409,7 +1418,7 @@ bool server_prompt_cache::add_kept(kept_file & kept, std::unique_lock<std::mutex
     std::error_code ec;
     if (ok) {
         server_prompt now;
-        server_prompt_file f(std::fopen(kept.entry.file.c_str(), "rb"), server_prompt_file_close);
+        server_prompt_file f(ssd::platform::open_stream(kept.entry.file.c_str()), server_prompt_file_close);
         ssd::platform::file_identity version_now;
         ok = server_prompt_file_identity(f.get(), version_now) && server_prompt_same_file(kept.version, version_now) &&
              server_prompt_read_header(f.get(), fingerprint, now) && server_prompt_same_layout(kept.entry, now);

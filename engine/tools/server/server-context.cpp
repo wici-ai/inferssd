@@ -1416,7 +1416,12 @@ private:
             SRV_WRN("prompt cache is on disk in %s, size limit: %d MiB\n", params_base.cache_disk.c_str(), params_base.cache_disk_mib);
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_disk_mib, 0);
-            prompt_cache->use_dir(params_base.cache_disk, prompt_cache_fingerprint(model_fp));
+            try {
+                prompt_cache->use_dir(params_base.cache_disk, prompt_cache_fingerprint(model_fp));
+            } catch (const std::exception & e) {
+                SRV_ERR("%s: %s\n", __func__, e.what());
+                return false;
+            }
         } else if (params_base.cache_ram_mib != 0) {
             if (params_base.cache_ram_mib < 0) {
                 SRV_WRN("prompt cache is enabled, size limit: %s\n", "no limit");

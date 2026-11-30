@@ -367,6 +367,7 @@ struct server_prompt_cache {
     size_t limit_tokens = 0;
 
     std::string dir;
+    int         dir_lock = -1;   // held while the cache has the directory (ssd::platform::lock_exclusive)
     std::string fingerprint;
 
     std::string prefix_dir;
