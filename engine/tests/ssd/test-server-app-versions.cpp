@@ -526,6 +526,15 @@ static void test_codex_requests_offer_the_common_mcp_tools() {
     require(names_of(tools_of(json::array({ namespace_of("mcp__docs", { "search" }) }))) ==
                 std::vector<std::string>({ "mcp__docs::search" }),
             "another app's request offers its own tools");
+
+    // every user has these MCP servers, as the server renders a request; the prompt offers other servers' tools in the
+    // user's context (test-server-context-tools)
+    for (const char * ns : { "mcp__codex_tui", "mcp__cua_repl", "mcp__node_repl" }) {
+        require(server_mcp_server_every_user_has(ns), std::string("every user has ") + ns);
+    }
+    for (const char * ns : { "mcp__docs", "mcp__codex_app", "codex_tui", "multi_agent_v1" }) {
+        require(!server_mcp_server_every_user_has(ns), std::string("not every user has ") + ns);
+    }
 }
 
 int main() {

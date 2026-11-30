@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <initializer_list>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -1345,4 +1346,10 @@ void server_add_codex_common_tools(std::vector<json> & tools, bool windows) {
             tools.push_back(json::parse(windows && d.windows != nullptr ? d.windows : d.others));
         }
     }
+}
+
+bool server_mcp_server_every_user_has(const std::string & ns) {
+    return ns == "mcp__codex_tui" ||
+           std::any_of(std::begin(codex_common_namespaces), std::end(codex_common_namespaces),
+                       [&](const namespace_definition & d) { return ns == d.name; });
 }

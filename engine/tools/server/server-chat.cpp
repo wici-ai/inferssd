@@ -420,6 +420,51 @@ static responses_code_mode responses_code_mode_of(const json & response_body) {
     return {};
 }
 
+// JSON as Python's json.dumps writes it, and so the chat templates' tojson: ", " between items, ": " after a key.
+static std::string json_dump_spaced(const json & value) {
+    if (value.is_object()) {
+        std::string out = "{";
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            out += (it == value.begin() ? "" : ", ") + json(it.key()).dump() + ": " + json_dump_spaced(it.value());
+        }
+        return out + "}";
+    }
+    if (value.is_array()) {
+        std::string out = "[";
+        for (size_t i = 0; i < value.size(); ++i) {
+            out += (i == 0 ? "" : ", ") + json_dump_spaced(value[i]);
+        }
+        return out + "]";
+    }
+    return value.dump();
+}
+
+// The text that offers, at the end of the user's context, the tools of the user's own MCP servers, which not every
+// user of the app has (server_mcp_server_every_user_has; SERVER_CONTEXT_TOOLS): the template offers the others at the
+// top of the prompt, where a tool one user has and another lacks would part their prompts there, so that every user
+// of the app shares the tools and the app's instructions, and one with such tools only the end of the context with
+// another. It says how to call them, as a small model offered tools there otherwise runs them through exec_command.
+// Each tool is a line as the chat templates write a tool, in the order given; `tools` are chat-completions tools with
+// their servers.
+static std::string responses_context_tools_text(const std::vector<std::pair<std::string, json>> & tools) {
+    std::string lines;
+    for (const auto & [server, tool] : tools) {
+        const json & function = tool.at("function");
+        json shown = { { "name", function.at("name") } };
+        if (function.contains("description")) {
+            shown["description"] = function.at("description");
+        }
+        if (function.contains("parameters")) {
+            shown["parameters"] = function.at("parameters");
+        }
+        lines += json_dump_spaced({ { "type", "function" }, { "function", shown } }) + "\n";
+    }
+    return "# More tools\n\nThe user's MCP servers add the functions below. Call them the way you call the functions "
+           "declared earlier in this prompt, with a tool call, not through exec_command or another tool. When a request "
+           "matches one of them, call it directly.\n\n<tools>\n" +
+           lines + "</tools>";
+}
+
 json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
     if (!response_body.contains("input")) {
         throw std::invalid_argument("'input' is required");
@@ -718,7 +763,8 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
     }
 
     size_t context_data_chars = 0;
-    if (responses_collapse_system_messages(chatcmpl_messages, &context_data_chars)) {
+    const bool user_context = responses_collapse_system_messages(chatcmpl_messages, &context_data_chars);
+    if (user_context) {
         // read and removed by oaicompat_chat_params_parse: the shared prefix ends with the first system message
         chatcmpl_body[SERVER_USER_CONTEXT_SYSTEM_MESSAGE] = true;
         if (context_data_chars > 0) {
@@ -743,6 +789,9 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
         std::vector<json> chatcmpl_tools;
         std::unordered_set<std::string> tool_names;
         std::vector<std::string> custom_tools; // see SERVER_CUSTOM_TOOLS
+        // the tools of the user's own MCP servers, with their server (responses_context_tools_text)
+        std::vector<std::pair<std::string, json>> context_tools;
+        std::string context_server; // the server of the namespace whose tools are being added, if one of those
         const auto add_tool = [&](json function, bool custom) {
             const std::string name = json_value(function, "name", std::string());
             if (!tool_names.insert(name).second) {
@@ -761,6 +810,9 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                 {"type",     "function"},
                 {"function", function},
             });
+            if (!context_server.empty()) {
+                context_tools.emplace_back(context_server, chatcmpl_tools.back());
+            }
         };
         for (json resp_tool : resp_tools) {
             // the tools of Codex versions render as one (see inferssd/app-versions.h)
@@ -773,6 +825,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                 // output splits the name again.
                 const std::string ns      = json_value(resp_tool, "name", std::string());
                 const std::string ns_desc = json_value(resp_tool, "description", std::string());
+                context_server = ns.rfind("mcp__", 0) == 0 && !server_mcp_server_every_user_has(ns) ? ns : "";
                 for (json sub_tool : json_value(resp_tool, "tools", json::array())) {
                     const std::string sub_type = json_value(sub_tool, "type", std::string());
                     if (ns.empty() || (sub_type != "function" && sub_type != "custom")) {
@@ -793,6 +846,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                     }
                     add_tool(sub_tool, sub_type == "custom");
                 }
+                context_server.clear();
                 continue;
             }
             if (type == "custom" && !code_mode.tools.empty() &&
@@ -835,6 +889,24 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
         }
         if (!custom_tools.empty()) {
             chatcmpl_body[SERVER_CUSTOM_TOOLS] = custom_tools;
+        }
+        // The tools of the user's own MCP servers join the data at the end of the user's context
+        // (SERVER_USER_CONTEXT_DATA_CHARS) as text, and the template leaves them out (SERVER_CONTEXT_TOOLS); the request
+        // keeps them, so the model's calls of them are parsed as any other. Without the user's context, or with no
+        // other tool for the template to offer, they stay with the others.
+        if (user_context && !context_tools.empty() && context_tools.size() < chatcmpl_tools.size()) {
+            // grouped by server in the order of the servers' names, each server's tools as sent
+            std::stable_sort(context_tools.begin(), context_tools.end(),
+                             [](const auto & a, const auto & b) { return a.first < b.first; });
+            const std::string text = responses_context_tools_text(context_tools);
+            json & context = chatcmpl_body.at("messages").at(1).at("content");
+            context = context.get<std::string>() + "\n\n" + text;
+            chatcmpl_body[SERVER_USER_CONTEXT_DATA_CHARS] = context_data_chars + 2 + text.size();
+            json names = json::array();
+            for (const auto & [server, tool] : context_tools) {
+                names.push_back(tool.at("function").at("name"));
+            }
+            chatcmpl_body[SERVER_CONTEXT_TOOLS] = std::move(names);
         }
         chatcmpl_body.erase("tools");
         if (!chatcmpl_tools.empty()) {

@@ -3,6 +3,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <string>
 #include <vector>
 
 // Texts in which versions or variants of an agent app differ while they tell the model the same, and the one text the
@@ -50,3 +51,10 @@ void server_unify_codex_tool(nlohmann::ordered_json & tool, bool windows);
 // tools of MCP servers by server after the app's own (server_order_tools). The model may then call such a tool where
 // the user's app does not offer it, and the app answers the call with an error. tools are Responses tools.
 void server_add_codex_common_tools(std::vector<nlohmann::ordered_json> & tools, bool windows);
+
+// Whether every user of the app offers the tools of the MCP server of a Responses namespace ("mcp__<server>"), as the
+// server renders the request: Codex's own mcp__codex_tui, in every request Codex 0.160 to 0.172 sent on macOS and on
+// Windows, and the namespaces server_add_codex_common_tools gives every request. Other MCP servers are the user's own,
+// configured on one computer and not the next, and the prompt offers their tools in the user's context
+// (server_chat_convert_responses_to_chatcmpl).
+bool server_mcp_server_every_user_has(const std::string & ns);
