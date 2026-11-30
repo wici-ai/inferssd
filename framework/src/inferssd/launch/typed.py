@@ -733,29 +733,7 @@ def _resolve(
         )
         return cast(Union[Mapping[str, Any], str], s.value("decode_probe", *request))
 
-    planned: Optional[Planned] = None
-    if spec.strategy:
-        # the MTP head published with the model, looked for once the strategy runs
-        drafter = (
-            DraftHead(lambda: draft_head(s, model, os_path), head_facts, measure)
-            if facts.architecture in DRAFT_ARCHITECTURES
-            else None
-        )
-        # The strategy fills what the user left unset; the checks below see the result.
-        planned = plan(
-            s,
-            platform,
-            memory,
-            paths,
-            lambda: facts,
-            value,
-            spec.threads,
-            gpu_backends,
-            placement,
-            fit_layers=fit_layers,
-            draft_head=drafter,
-        )
-    value, threads, planned = launched(planned)
+    # The scope the server runs in, checked before the strategy measures anything with the engine.
     # Without systemd, as in a container, the launch runs in the cgroup it starts in.
     contained = False
     if platform == "linux":
@@ -792,6 +770,29 @@ def _resolve(
                         "the memory controller is not delegated to your systemd user manager: "
                         "add Delegate=memory to a user@.service drop-in, or launch as root" + guide
                     )
+    planned: Optional[Planned] = None
+    if spec.strategy:
+        # the MTP head published with the model, looked for once the strategy runs
+        drafter = (
+            DraftHead(lambda: draft_head(s, model, os_path), head_facts, measure)
+            if facts.architecture in DRAFT_ARCHITECTURES
+            else None
+        )
+        # The strategy fills what the user left unset; the checks below see the result.
+        planned = plan(
+            s,
+            platform,
+            memory,
+            paths,
+            lambda: facts,
+            value,
+            spec.threads,
+            gpu_backends,
+            placement,
+            fit_layers=fit_layers,
+            draft_head=drafter,
+        )
+    value, threads, planned = launched(planned)
     # The launch reads the VRAM tier's GPUs through their driver: nvidia-smi for CUDA, amdkfd for
     # ROCm. With the engine's backends unknown, the engine itself refuses a budget it has no tier
     # for.

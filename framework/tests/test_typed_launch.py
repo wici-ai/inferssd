@@ -285,6 +285,21 @@ def test_without_systemd_an_unbounded_cgroup_is_refused(tmp_path, limits):
     assert not (out / "settings.ssd").exists()
 
 
+def test_an_unbounded_cgroup_is_refused_before_the_strategy_runs(tmp_path):
+    # The strategy may run the engine (a decode probe loads the model): refuse first.
+    inputs, spec, host, _, out = setup(tmp_path)
+    host.update(systemd=False, scope_memory=["max", "0"])
+    recorded, asked = RecordedArtifacts(inputs, host), []
+
+    def observe(fact):
+        asked.append(fact.name)
+        return recorded(fact)
+
+    with pytest.raises(ValueError, match="--memory-swap"):
+        resolve(inputs, replace(spec, strategy=True), observe, out)
+    assert not {"machine_characteristics", "runtime_facts", "decode_probe"} & set(asked)
+
+
 @pytest.mark.parametrize(
     "host,address",
     [("127.0.0.1", "127.0.0.1"), ("0.0.0.0", "127.0.0.1"), ("127.0.0.2", "127.0.0.2")],
