@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <unordered_set>
@@ -235,11 +236,105 @@ std::string server_chat_custom_tool_input(const std::string & arguments, bool pa
     return json_string_written(arguments, pos);
 }
 
+// The skills of the user's own skill roots, taken out of a skills_instructions part (`text`) and returned as a part of
+// their own; empty, and the text as it was, when it has none or is not laid out as Codex 0.172 writes it. Codex lists
+// the skill roots in a table whose short labels (r0, r1, ...) the skills' paths use, the user's own roots first, so one
+// skill of the user's own renumbers every other skill. The roots every user of the app has, Codex's system skills
+// (skills/.system) and the OpenAI plugins the apps bundle (plugins/cache/openai-*), stay with their skills, numbered
+// from r0 in the order sent, as for a user without skills of their own; the user's roots, numbered after them, and
+// their skills go to the returned part, with a line that says how to use them, as a small model passes over skills
+// offered there otherwise.
+static std::string responses_move_user_skills(std::string & text) {
+    static const std::string open = "<skills_instructions>", roots_heading = "### Skill roots\n",
+                             skills_heading = "### Available skills\n", close = "</skills_instructions>";
+    const size_t start = text.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos || text.compare(start, open.size(), open) != 0 ||
+        text.find('\r') != std::string::npos) {
+        return "";
+    }
+    const size_t r = text.find(roots_heading);
+    const size_t s = r == std::string::npos ? r : text.find(skills_heading, r);
+    const size_t c = s == std::string::npos ? s : text.find(close, s);
+    if (c == std::string::npos) {
+        return "";
+    }
+    const auto lines_of = [](const std::string & block) {
+        std::vector<std::string> lines;
+        for (size_t at = 0; at < block.size();) {
+            const size_t nl = block.find('\n', at);
+            const size_t end = nl == std::string::npos ? block.size() : nl;
+            if (end > at) {
+                lines.push_back(block.substr(at, end - at));
+            }
+            at = end + 1;
+        }
+        return lines;
+    };
+    // the roots: (label, path, every user has it)
+    struct root { std::string label, path; bool shared; };
+    std::vector<root> roots;
+    for (const std::string & line : lines_of(text.substr(r + roots_heading.size(), s - r - roots_heading.size()))) {
+        const size_t eq = line.find("` = `");
+        if (line.compare(0, 3, "- `") != 0 || eq == std::string::npos || line.back() != '`') {
+            return "";
+        }
+        std::string path = line.substr(eq + 5, line.size() - eq - 6);
+        std::string slashes = path;
+        std::replace(slashes.begin(), slashes.end(), '\\', '/');
+        const std::string sys = "/skills/.system";
+        const bool shared = (slashes.size() >= sys.size() && slashes.compare(slashes.size() - sys.size(), sys.size(), sys) == 0) ||
+                            slashes.find("/plugins/cache/openai-") != std::string::npos;
+        roots.push_back({ line.substr(3, eq - 3), std::move(path), shared });
+    }
+    std::map<std::string, std::string> label;
+    std::vector<const root *> order;
+    for (const bool shared : { true, false }) {
+        for (const root & rt : roots) {
+            if (rt.shared == shared) {
+                label[rt.label] = "r" + std::to_string(order.size());
+                order.push_back(&rt);
+            }
+        }
+    }
+    const size_t n_shared = std::count_if(roots.begin(), roots.end(), [](const root & rt) { return rt.shared; });
+    if (n_shared == 0 || n_shared == roots.size()) {
+        return "";
+    }
+    std::string kept_skills, moved_skills;
+    for (std::string line : lines_of(text.substr(s + skills_heading.size(), c - s - skills_heading.size()))) {
+        const size_t file = line.find("(file: ");
+        const size_t slash = file == std::string::npos ? file : line.find('/', file);
+        if (line.compare(0, 2, "- ") != 0) {
+            return "";
+        }
+        bool own = false;
+        if (slash != std::string::npos) {
+            const std::string from = line.substr(file + 7, slash - file - 7);
+            const auto it = label.find(from);
+            if (it == label.end()) {
+                return "";
+            }
+            own = std::find_if(roots.begin(), roots.end(), [&](const root & rt) { return rt.label == from; })->shared == false;
+            line.replace(file + 7, from.size(), it->second);
+        }
+        (own ? moved_skills : kept_skills) += line + "\n";
+    }
+    std::string kept_roots, moved_roots;
+    for (size_t i = 0; i < order.size(); ++i) {
+        (i < n_shared ? kept_roots : moved_roots) += "- `r" + std::to_string(i) + "` = `" + order[i]->path + "`\n";
+    }
+    text = text.substr(0, r + roots_heading.size()) + kept_roots + skills_heading + kept_skills + text.substr(c);
+    return open + "\n## More skills\nThe user also installed the skills below. Use them exactly like the skills above: when a "
+           "task matches one, read its SKILL.md first. Their short paths expand with these roots.\n" + roots_heading +
+           moved_roots + skills_heading + moved_skills + close;
+}
+
 // Takes out of the user's context the data that grows as the user works and returns it, to go at the context's end:
 // the command prefixes the user approved (a list at the end of the permission instructions, one more each time the
 // user allows a command for good) and the tools the account defers (a part of its own). The sections the ChatGPT
 // desktop app adds to its app context when the user picks the detail mode Prose rather than Commands go there too,
 // first: Non-technical UI and Writing blocks, which say how to talk to the user and refer to nothing around them. The
+// skills of the user's own skill roots follow them (responses_move_user_skills). The
 // rest of the context then stays the same from one conversation and one mode to the next, and the server keeps a
 // state where the data starts. Only these move, each with the line that says what it is; the rest keeps its order.
 static std::vector<std::string> responses_move_context_data(std::vector<std::string> & context_texts) {
@@ -263,6 +358,12 @@ static std::vector<std::string> responses_move_context_data(std::vector<std::str
             }
             data.push_back(text.substr(begin + 2, end - begin - 2));
             text.erase(begin, end - begin);
+        }
+    }
+    for (auto & text : context_texts) {
+        std::string skills = responses_move_user_skills(text);
+        if (!skills.empty()) {
+            data.push_back(std::move(skills));
         }
     }
     static const std::string approved = "\n\n## Approved command prefixes\n";
