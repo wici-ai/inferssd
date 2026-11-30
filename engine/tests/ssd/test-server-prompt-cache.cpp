@@ -714,6 +714,59 @@ static void test_kept_checkpoint_added_to_a_saved_file() {
     std::filesystem::remove_all(dir);
 }
 
+// An upgrade is of the file the cache saved: a file that replaced it by a rename, with the same fingerprint, tokens,
+// checkpoints and state size but other bytes, gets no checkpoint and keeps its own bytes.
+static void test_kept_checkpoint_skips_a_replaced_file() {
+    const auto dir = fresh_dir("inferssd-test-kept-checkpoint-replaced");
+    const std::string fp = "prefix-cache 1|this model|unknown|adapter-cache=1";
+    const std::string file = (dir / "a.prompt").string();
+    const std::vector<llama_token> tokens = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    write_prompt_file_cp(file, fp, tokens, { { 2, 40, 0x22 }, { 7, 30, 0x77 } }, 64, 0x5a);
+    server_prompt_cache cache(0, 0);
+    cache.use_dir(dir.string(), fp);
+    const std::string other = (dir / "other.prompt").string(), expect = (dir / "expect.bin").string();
+    write_prompt_file_cp(expect, fp, tokens, { { 2, 40, 0x22 }, { 7, 30, 0x77 } }, 64, 0x6b);
+    const auto replace = [&]() {
+        write_prompt_file_cp(other, fp, tokens, { { 2, 40, 0x22 }, { 7, 30, 0x77 } }, 64, 0x6b);
+        std::filesystem::rename(other, file);
+    };
+    require(!server_prompt_cache_testing::add_kept(cache, file, nullptr, 5, std::vector<uint8_t>(32, 0x33), replace),
+            "a file that replaced the saved one does not get the checkpoint");
+    const auto bytes = [](const std::string & path) {
+        std::FILE * f = std::fopen(path.c_str(), "rb");
+        std::vector<uint8_t> out;
+        for (int c; f != nullptr && (c = std::fgetc(f)) != EOF;) {
+            out.push_back((uint8_t) c);
+        }
+        if (f != nullptr) {
+            std::fclose(f);
+        }
+        return out;
+    };
+    require(bytes(file) == bytes(expect), "the replacement keeps its own checkpoints and state bytes");
+    size_t tmp = 0;
+    for (const auto & e : std::filesystem::directory_iterator(dir)) {
+        tmp += e.path().extension() == ".tmp";
+    }
+    require(tmp == 0, "no file is left behind");
+    std::filesystem::remove_all(dir);
+}
+
+// A checkpoint at a state the memory kept is in no entry of the cache (a memory entry leaves it out), so it does not
+// make an entry of its prefix obsolete: a fresh slot finds the shorter entry.
+static void test_kept_checkpoint_keeps_the_shorter_entry() {
+    server_prompt_cache cache(0, 0);
+    server_prompt short_prompt = make_prompt({ 1, 2, 3, 4 });
+    server_prompt long_prompt  = make_prompt({ 1, 2, 3, 4, 5, 6 });
+    add_checkpoint(long_prompt, short_prompt.n_tokens());
+    long_prompt.checkpoints.back().kept = true; // the slot took it from the memory: it has its data
+    require(server_prompt_cache_testing::alloc_metadata(cache, short_prompt, 8, COMMON_CONTEXT_SEQ_RM_TYPE_FULL) != nullptr,
+            "failed to allocate the short prompt");
+    require(server_prompt_cache_testing::alloc_metadata(cache, long_prompt, 8, COMMON_CONTEXT_SEQ_RM_TYPE_FULL) != nullptr,
+            "failed to allocate the long prompt");
+    require(cache.states.size() == 2, "a kept checkpoint does not make the shorter entry obsolete");
+}
+
 // A file that gets the kept checkpoint takes its room in the cache's size limit, as after any save: of two 3 MiB
 // files under a 7 MiB limit, the older goes when the newer gets 3 MiB more, with no request after it; the state the
 // writer held goes with its work.
@@ -729,8 +782,11 @@ static void test_kept_checkpoint_counts_against_the_limit() {
     server_prompt_cache cache(7, 0);
     cache.use_dir(dir.string(), fp);
     require(cache.states.size() == 2 && cache.size() <= 7*mib, "both files fit under the limit");
+    server_state_bytes_release();
     require(server_prompt_cache_testing::add_kept(cache, newer, nullptr, 2, std::vector<uint8_t>(3*mib, 0x33)),
             "the newer file gets the checkpoint");
+    require(server_state_bytes_release() == 0,
+            "the writer gives the state's memory back to the system, not to the blocks kept for reuse");
     require(cache.size() <= 7*mib && cache.states.size() == 1 && cache.states.front().file == newer,
             "the older file gives it room");
     require(!std::filesystem::exists(older) && std::filesystem::file_size(newer) > 6*mib,
@@ -754,6 +810,8 @@ int main() {
     test_state_bytes_reuse_freed_blocks();
     test_kept_checkpoint_added_to_a_saved_file();
     test_kept_checkpoint_counts_against_the_limit();
+    test_kept_checkpoint_skips_a_replaced_file();
+    test_kept_checkpoint_keeps_the_shorter_entry();
     test_shared_prefix_serves_a_new_conversation();
     test_a_state_that_cannot_roll_back_is_saved_when_left();
     test_find_checkpoint_before_tail_truncation_pos();

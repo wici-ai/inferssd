@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../server-common.h"
+#include "../server-ssd-reservation.h"
 #include "common.h"
 #include "llama.h"
 #include "platform/file.h"
@@ -32,6 +33,12 @@ void * server_state_bytes_allocate(size_t bytes);
 void   server_state_bytes_free(void * p, size_t bytes) noexcept;
 // releases the blocks kept for reuse; returns their bytes
 size_t server_state_bytes_release() noexcept;
+// A thread whose freed blocks go back to the system instead of waiting for reuse (the writer of
+// server_prompt_cache::fill_kept, which frees its states while the server sleeps).
+void   server_state_bytes_no_reuse_on_this_thread() noexcept;
+// Host memory for bytes of a state: the blocks kept for reuse are memory the server can give back, so a reservation
+// the budget refuses is tried again once they are released.
+server_ssd_reservation server_state_reserve(llama_context * ctx, size_t bytes);
 
 template <typename T>
 struct server_state_allocator {
@@ -415,6 +422,7 @@ struct server_prompt_cache {
 private:
     struct kept_file {
         server_prompt      entry;           // the file as the cache saved it
+        ssd::platform::file_identity version; // and which file that is (server_prompt_same_file)
         int32_t            id_slot  = -1;
         server_prompt_checkpoint checkpoint; // the kept state's place (pos_min, pos_max, n_tokens)
         size_t             size   = 0;

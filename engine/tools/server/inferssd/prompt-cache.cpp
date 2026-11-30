@@ -109,6 +109,8 @@ void * server_state_map(size_t len) {
     return p;
 }
 
+thread_local bool server_state_no_reuse = false;
+
 void server_state_unmap(void * p, size_t len) noexcept {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     munmap(p, len);
@@ -148,14 +150,29 @@ void server_state_bytes_free(void * p, size_t bytes) noexcept {
         return;
     }
     const size_t len = server_state_len(bytes);
-    try {
-        auto & spare = server_state_spare();
-        std::lock_guard<std::mutex> lock(spare.mutex);
-        spare.blocks.push_back({ p, len });
-        return;
-    } catch (...) {
+    if (!server_state_no_reuse) {
+        try {
+            auto & spare = server_state_spare();
+            std::lock_guard<std::mutex> lock(spare.mutex);
+            spare.blocks.push_back({ p, len });
+            return;
+        } catch (...) {
+        }
     }
     server_state_unmap(p, len);
+}
+
+void server_state_bytes_no_reuse_on_this_thread() noexcept {
+    server_state_no_reuse = true;
+}
+
+server_ssd_reservation server_state_reserve(llama_context * ctx, size_t bytes) {
+    server_ssd_reservation reservation(ctx, bytes);
+    if (!reservation && server_state_bytes_release() > 0) {
+        llama_ssd_host_note_memory_change(ctx);
+        reservation = server_ssd_reservation(ctx, bytes);
+    }
+    return reservation;
 }
 
 size_t server_state_bytes_release() noexcept {
@@ -194,8 +211,10 @@ static bool server_prompt_can_restore_prefix(
         return true;
     }
 
+    // A checkpoint at a state the memory kept is in no entry of the cache: a memory entry leaves it out, and a file gets
+    // it only afterwards (fill_kept). So it makes no prefix of the prompt restorable from the entry the prompt becomes.
     for (const auto & checkpoint : prompt.checkpoints) {
-        if (!checkpoint.empty() && checkpoint.n_tokens == n_tokens) {
+        if (!checkpoint.kept && !checkpoint.empty() && checkpoint.n_tokens == n_tokens) {
             return true;
         }
     }
@@ -299,6 +318,17 @@ static void server_prompt_file_close(FILE * f) {
 }
 
 using server_prompt_file = std::unique_ptr<FILE, decltype(&server_prompt_file_close)>;
+
+// Whether two identities name the same file: the same file of the file system with the same size. The cache writes a
+// file under another name and renames it into place, so a file that replaced another is another file; its times are
+// not compared, as the cache sets the modification time of a file it uses (server_prompt_file_touch).
+static bool server_prompt_same_file(const ssd::platform::file_identity & a, const ssd::platform::file_identity & b) {
+    return a.device == b.device && a.id_lo == b.id_lo && a.id_hi == b.id_hi && a.size == b.size;
+}
+
+static bool server_prompt_file_identity(FILE * f, ssd::platform::file_identity & out) {
+    return f != nullptr && ssd::platform::identity(ssd::platform::stream_fd(f), out);
+}
 
 static void server_prompt_file_touch(const std::string & path) {
     std::error_code ec;
@@ -766,7 +796,7 @@ void server_prompt_cache::save(
             }
             allocation_bytes += checkpoint.size;
         }
-        server_ssd_reservation reservation(ctx, allocation_bytes);
+        server_ssd_reservation reservation = server_state_reserve(ctx, allocation_bytes);
         if (!reservation) { SRV_WRN("%s", " - no host budget for prompt cache state\n"); return; }
         server_state_bytes state_data;
 
@@ -873,7 +903,7 @@ void server_prompt_cache::save(
                 if (!source && !prompt.file.empty()) {
                     source.reset(std::fopen(prompt.file.c_str(), "rb"));
                 }
-                reservation = server_ssd_reservation(ctx, cp.size());
+                reservation = server_state_reserve(ctx, cp.size());
                 ok = bool(reservation) && server_prompt_checkpoint_data(source.get(), cp, copy);
                 if (ok) { reservation.commit(); }
             }
@@ -920,11 +950,16 @@ void server_prompt_cache::save(
             llama_state_seq_get_size_at(ctx, id_slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, kept->n_tokens) : kept->data.size();
         server_ssd_reservation reservation;
         if (!kept_in_memory) {
-            reservation = server_ssd_reservation(ctx, size);
+            reservation = server_state_reserve(ctx, size);
         }
-        if (size > 0 && (kept_in_memory || reservation)) {
-            const server_prompt & saved = states.back();
+        const server_prompt & saved = states.back();
+        ssd::platform::file_identity version;
+        server_prompt_file saved_file(std::fopen(saved.file.c_str(), "rb"), server_prompt_file_close);
+        const bool identified = server_prompt_file_identity(saved_file.get(), version);
+        saved_file.reset();
+        if (identified && size > 0 && (kept_in_memory || reservation)) {
             kept_file add;
+            add.version                = version;
             add.entry.tokens           = saved.tokens.clone();
             add.entry.checkpoints      = saved.checkpoints;
             add.entry.file             = saved.file;
@@ -1114,7 +1149,7 @@ server_prompt_cache::take_result server_prompt_cache::take(
         }
         // into memory as far as the memory limit allows (the RAM expert cache gives back room first)
         server_ssd_memory_change changes(ctx);
-        server_ssd_reservation reservation(ctx, cp.size());
+        server_ssd_reservation reservation = server_state_reserve(ctx, cp.size());
         if (!reservation) { continue; }
         server_prompt_checkpoint cur = cp;
         if (!server_prompt_checkpoint_data(file.get(), cp, cur.data)) { continue; }
@@ -1174,7 +1209,7 @@ void server_prompt_cache::fill_kept(llama_context * ctx, int32_t id_slot) {
             kept.abandoned = kept.abandoned || !llama_state_seq_can_save_at(ctx, kept.id_slot, kept.checkpoint.n_tokens);
             server_ssd_reservation reservation;
             if (!kept.abandoned) {
-                reservation = server_ssd_reservation(ctx, kept.size);
+                reservation = server_state_reserve(ctx, kept.size);
                 kept.abandoned = !reservation;
             }
             if (!kept.abandoned) {
@@ -1218,6 +1253,8 @@ void server_prompt_cache::set_idle(bool idle) {
 }
 
 void server_prompt_cache::write_kept() {
+    // the states it frees go back to the system: no slot takes them again before the server sleeps
+    server_state_bytes_no_reuse_on_this_thread();
     std::unique_lock<std::mutex> lock(kept_mutex);
     while (true) {
         const auto it = std::find_if(kept_files.begin(), kept_files.end(), [](const kept_file & kept) { return kept.taken; });
@@ -1256,8 +1293,9 @@ bool server_prompt_cache::add_kept(kept_file & kept, std::unique_lock<std::mutex
     // the file as it is, if it is the one the cache saved
     server_prompt_file src(std::fopen(kept.entry.file.c_str(), "rb"), server_prompt_file_close);
     server_prompt saved;
-    bool ok = src && server_prompt_read_header(src.get(), fingerprint, saved) &&
-              server_prompt_same_layout(kept.entry, saved);
+    ssd::platform::file_identity version;
+    bool ok = server_prompt_file_identity(src.get(), version) && server_prompt_same_file(kept.version, version) &&
+              server_prompt_read_header(src.get(), fingerprint, saved) && server_prompt_same_layout(kept.entry, saved);
     uint32_t n_fp = 0;
     ok = ok && server_prompt_file_seek(src.get(), 8, SEEK_SET) == 0 && server_prompt_fread(src.get(), &n_fp, sizeof(n_fp));
     // magic, version, fingerprint, tokens: as they are
@@ -1372,7 +1410,9 @@ bool server_prompt_cache::add_kept(kept_file & kept, std::unique_lock<std::mutex
     if (ok) {
         server_prompt now;
         server_prompt_file f(std::fopen(kept.entry.file.c_str(), "rb"), server_prompt_file_close);
-        ok = f && server_prompt_read_header(f.get(), fingerprint, now) && server_prompt_same_layout(kept.entry, now);
+        ssd::platform::file_identity version_now;
+        ok = server_prompt_file_identity(f.get(), version_now) && server_prompt_same_file(kept.version, version_now) &&
+             server_prompt_read_header(f.get(), fingerprint, now) && server_prompt_same_layout(kept.entry, now);
     }
     if (ok) {
         std::filesystem::rename(kept.tmp, kept.entry.file, ec);

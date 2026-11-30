@@ -2513,7 +2513,7 @@ private:
         if (!llama_state_seq_can_save_at(ctx, slot.id, n)) {
             return false;
         }
-        server_ssd_reservation reservation(ctx, llama_state_seq_get_size_at(ctx, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, n));
+        server_ssd_reservation reservation = server_state_reserve(ctx, llama_state_seq_get_size_at(ctx, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, n));
         if (!reservation) {
             return false;
         }
@@ -2606,14 +2606,14 @@ private:
                 it = server_prompt_checkpoint_over_count(checkpoints, points, checkpoint_at_align, n_new, params_base.n_ctx_checkpoints)) {
             erase(it, "count");
         }
-        server_ssd_reservation reservation(ctx, bytes);
+        server_ssd_reservation reservation = server_state_reserve(ctx, bytes);
         while (!reservation) {
             if (checkpoints.empty()) {
                 SLT_WRN(slot, "skipping a context checkpoint of %.3f MiB: no room in the memory limit\n", (float) bytes / 1024 / 1024);
                 return {};
             }
             erase(checkpoints.begin(), "memory");
-            reservation = server_ssd_reservation(ctx, bytes);
+            reservation = server_state_reserve(ctx, bytes);
         }
         return reservation;
     }

@@ -3,6 +3,8 @@
 #include "inferssd/prompt-cache.h"
 
 #include <chrono>
+#include <cstdio>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -74,7 +76,8 @@ struct server_prompt_cache_testing {
     // the checkpoint after n_tokens. Runs the writer on it until it is done (its last step updates the index and the
     // limits); true if the index has the file with the checkpoint.
     static bool add_kept(server_prompt_cache & cache, const std::string & file, const server_prompt * layout,
-                         int64_t n_tokens, const std::vector<uint8_t> & data) {
+                         int64_t n_tokens, const std::vector<uint8_t> & data,
+                         const std::function<void()> & before_writer = {}) {
         if (layout == nullptr) {
             for (const auto & state : cache.states) {
                 layout = state.file == file ? &state : layout;
@@ -95,6 +98,20 @@ struct server_prompt_cache_testing {
         kept.size  = data.size();
         kept.data.assign(data.begin(), data.end());
         kept.taken = true;
+        // the file it was saved as, as save() notes it (before_writer: what happens to the file after the save)
+        {
+            std::FILE * f = std::fopen(file.c_str(), "rb");
+            const bool identified = f != nullptr && ssd::platform::identity(ssd::platform::stream_fd(f), kept.version);
+            if (f != nullptr) {
+                std::fclose(f);
+            }
+            if (!identified) {
+                return false;
+            }
+        }
+        if (before_writer) {
+            before_writer();
+        }
         {
             std::lock_guard<std::mutex> lock(cache.kept_mutex);
             cache.kept_files.push_back(std::move(kept));
