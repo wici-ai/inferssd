@@ -1267,6 +1267,8 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
                 if (claude_code) {
                     server_unify_claude_code_tool(tool);
                 }
+                // the tools of the Claude desktop app's agent versions render as one (see inferssd/app-versions.h)
+                server_unify_claude_desktop_tool(tool);
                 oai_tools.push_back({
                     {"type", "function"},
                     {"function", {
