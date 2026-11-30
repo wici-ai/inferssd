@@ -777,8 +777,8 @@ static void test_cache_dir_has_one_owner() {
         try {
             server_prompt_cache other(0, 0);
             other.use_dir(dir.string(), fp);
-        } catch (const std::runtime_error &) {
-            refused = true;
+        } catch (const std::runtime_error & e) {
+            refused = std::string(e.what()).find("in use by another server") != std::string::npos;
         }
         require(refused, "a second cache cannot open a directory a cache has");
         require(owner.states.size() == 1 && std::filesystem::exists(dir / "a.prompt"),
@@ -789,6 +789,16 @@ static void test_cache_dir_has_one_owner() {
         next.use_dir(dir.string(), fp);
         require(next.states.size() == 1, "the directory opens again once its cache is gone");
     }
+    std::filesystem::remove(dir / "cache.lock");
+    std::filesystem::create_directory(dir / "cache.lock");
+    bool reported_lock_error = false;
+    try {
+        server_prompt_cache cache(0, 0);
+        cache.use_dir(dir.string(), fp);
+    } catch (const std::runtime_error & e) {
+        reported_lock_error = std::string(e.what()).find("cannot lock the prompt cache directory") != std::string::npos;
+    }
+    require(reported_lock_error, "a filesystem error opening the lock identifies the failed operation");
     std::filesystem::remove_all(dir);
 }
 

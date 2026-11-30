@@ -18,6 +18,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <cerrno>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -549,11 +550,13 @@ void server_prompt_cache::use_dir(const std::string & dir, const std::string & f
     // or build and unfinished writes, are no running server's.
     ssd::platform::close_fd(dir_lock);
     std::string lock_error;
-    dir_lock = ssd::platform::lock_exclusive((std::filesystem::u8path(dir) / "cache.lock").u8string().c_str(),
-                                             &lock_error);
+    const auto lock_path = (std::filesystem::u8path(dir) / "cache.lock").u8string();
+    dir_lock = ssd::platform::lock_exclusive(lock_path.c_str(), &lock_error);
     if (dir_lock < 0) {
-        throw std::runtime_error("the prompt cache directory " + dir + " is in use by another server (" + lock_error +
-                                 ")");
+        if (errno == EWOULDBLOCK) {
+            throw std::runtime_error("the prompt cache directory " + dir + " is in use by another server");
+        }
+        throw std::runtime_error("cannot lock the prompt cache directory " + dir + " (" + lock_error + ")");
     }
     this->dir         = dir;
     this->fingerprint = fingerprint;
