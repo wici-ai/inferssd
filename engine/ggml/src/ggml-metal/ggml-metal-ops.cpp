@@ -9,6 +9,7 @@
 #include "ggml-metal-device.h"
 
 #include <cassert>
+#include <cstdint>
 #include <algorithm>
 #include <limits>
 #include <cmath>
@@ -573,7 +574,10 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
         /*.dim  =*/ dim,
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_base(lib, GGML_OP_CONCAT);
+    GGML_ASSERT(op->src[0]->type == op->src[1]->type);
+    GGML_ASSERT(op->src[0]->type == op->type);
+
+    auto pipeline = ggml_metal_library_get_pipeline_concat(lib, op->type);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -581,7 +585,7 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
 
-    const int nth = std::min(1024, ne0);
+    const int nth = std::max(1, std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), ne0));
 
     ggml_metal_encoder_dispatch_threadgroups(enc, ne1, ne2, ne3, nth, 1, 1);
 
@@ -3229,8 +3233,9 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
-    GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
-    GGML_ASSERT(op->src[1]->type == GGML_TYPE_F32);
+    GGML_ASSERT(op->src[0]->type == op->src[1]->type);
+    GGML_ASSERT(op->src[0]->type == op->type);
+    GGML_ASSERT(op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
 
     GGML_ASSERT(ggml_is_contiguous_rows(op->src[0]));
     GGML_ASSERT(ggml_is_contiguous_rows(op->src[1]));
@@ -3296,7 +3301,7 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
             ggml_tensor * f0 = ctx->node(idx + n_fuse);
             ggml_tensor * f1 = ctx->node(idx + n_fuse + 1);
 
-            if (f0 != f1->src[0]) {
+            if (f0 != f1->src[0] || f1->type != op->type) {
                 break;
             }
 
@@ -3308,6 +3313,13 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
             // only fuse ops if src1 is in the same Metal buffer
             ggml_metal_buffer_id bid_fuse = ggml_metal_get_buffer_id(f1->src[1]);
             if (bid_fuse.metal != bid_src1.metal) {
+                break;
+            }
+
+            // if the base op can use a 4-element vector pipeline, keep every fused operand aligned to it
+            const size_t align4 = 4 * ggml_type_size(op->type);
+            if ((ne00 % 4 == 0) && (ne10 % 4 == 0) &&
+                    ((bid_fuse.offs % align4 != 0) || (reinterpret_cast<uintptr_t>(f1->data) % align4 != 0))) {
                 break;
             }
 

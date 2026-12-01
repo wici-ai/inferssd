@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -68,7 +69,6 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_base(ggml
     const char * op_str = "undefined";
     switch (op) {
         case GGML_OP_ADD_ID: op_str = "add_id"; break;
-        case GGML_OP_CONCAT: op_str = "concat"; break;
         default: GGML_ABORT("fatal error");
     };
 
@@ -194,6 +194,32 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_diag(ggml_metal_
 
     res.nsg  = 1;
     res.smem = 0;
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_concat(ggml_metal_library_t lib, ggml_type tsrc) {
+    GGML_ASSERT(!ggml_is_quantized(tsrc));
+
+    char base[256];
+    char name[256];
+
+    const char * type_str = nullptr;
+    switch (ggml_type_size(tsrc)) {
+        case 1: type_str = "u8";  break;
+        case 2: type_str = "u16"; break;
+        case 4: type_str = "u32"; break;
+        case 8: type_str = "u64"; break;
+        default: GGML_ABORT("fatal error");
+    }
+
+    snprintf(base, 256, "kernel_concat_%s", type_str);
+    snprintf(name, 256, "%s", base);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+    }
 
     return res;
 }
@@ -1664,7 +1690,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin(ggml_metal_l
     const char * t1_str = ggml_type_name(op->src[1]->type);
     const char * t_str  = ggml_type_name(op->type);
 
-    const bool is_c4 = (op->src[0]->ne[0] % 4 == 0) && (op->src[1]->ne[0] % 4 == 0);
+    const size_t align4 = 4 * ggml_type_size(op->type);
+    const auto is_aligned4 = [align4](const ggml_tensor * t) {
+        return (reinterpret_cast<uintptr_t>(t->data) % align4 == 0) &&
+               (t->nb[1] % align4 == 0) &&
+               (t->nb[2] % align4 == 0) &&
+               (t->nb[3] % align4 == 0);
+    };
+    const bool is_c4 = (op->src[0]->ne[0] % 4 == 0) && (op->src[1]->ne[0] % 4 == 0) &&
+                       is_aligned4(op->src[0]) && is_aligned4(op->src[1]) && is_aligned4(op);
 
     const bool is_cb = op->src[0]->ne[0] != op->src[1]->ne[0];
     const bool is_rb = ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && (ggml_nrows(op->src[1]) == 1) && ggml_nelements(op) < 65536;
