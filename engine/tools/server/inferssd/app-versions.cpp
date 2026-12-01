@@ -1445,3 +1445,11 @@ bool server_claude_mcp_server_app_has(const std::string & server) {
     return server.rfind("ccd_", 0) == 0 ||
            std::any_of(std::begin(own), std::end(own), [&](const char * name) { return server == name; });
 }
+
+bool server_claude_code_skill_app_has(const std::string & name) {
+    // the skills Claude Code 2.1.332 listed in a setup without skills of the user's
+    static const char * const own[] = { "dataviz", "update-config", "keybindings-help", "code-review", "simplify",
+                                        "fewer-permission-prompts", "loop", "claude-api", "workflow-authoring", "run",
+                                        "plugin-authoring", "init", "security-review" };
+    return std::any_of(std::begin(own), std::end(own), [&](const char * own_name) { return name == own_name; });
+}

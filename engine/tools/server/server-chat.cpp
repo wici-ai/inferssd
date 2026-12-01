@@ -1229,7 +1229,103 @@ static std::string anthropic_environment_text(const json & message) {
 // block ends with the date ("Today's date is 2026-11-27.", in a last reminder of its own in the desktop app), before
 // that line, so that the state serves the same setup on other days as well; 0 when the request has no environment
 // there. `after`, when not empty, goes between the block and the words, with a blank line after it, past that state.
-static size_t anthropic_join_environment(json & messages, const std::string & after = "") {
+// For Claude Code (`claude_code`), the user's own parts of the block (anthropic_claude_code_user_part) and the
+// reminders of the git status and the project's instructions (anthropic_user_reminder) go after the rest of the
+// block, before its date, and the state is kept before them: a user with a repository, instructions, MCP servers or
+// skills of their own shares the rest of the block.
+// Lines of a text, without their line breaks; joined again by join_lines.
+static std::vector<std::string> split_lines(const std::string & text) {
+    std::vector<std::string> lines;
+    size_t from = 0;
+    for (size_t at = text.find('\n'); at != std::string::npos; at = text.find('\n', from)) {
+        lines.push_back(text.substr(from, at - from));
+        from = at + 1;
+    }
+    lines.push_back(text.substr(from));
+    return lines;
+}
+
+static std::string join_lines(const std::vector<std::string> & lines) {
+    std::string out;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        out += (i > 0 ? "\n" : "") + lines[i];
+    }
+    return out;
+}
+
+// Claude Code's environment block holds parts that differ from one user or project to the next, ahead of the parts
+// every user of a version shares: whether the working directory is a git repository (the directory itself is the
+// same stand-in for every user, inferssd/identifiers.h), the tools of the user's MCP servers among the deferred
+// tools, and the skills the user installed (server_claude_code_skill_app_has). Takes them out of the block, each as
+// Claude Code writes it, the lead-in line of its list repeated, and returns them joined by blank lines; empty when
+// there is none. anthropic_join_environment puts them after the rest of the block.
+static std::string anthropic_claude_code_user_part(std::string & environment) {
+    std::vector<std::string> parts;
+    static const std::string invoked = "You have been invoked in the following environment: \n";
+    static const std::string git     = "\n - Is a git repository: ";
+    size_t at = environment.find(invoked);
+    if (at != std::string::npos) {
+        const size_t end  = environment.find("\n\n", at);
+        const size_t stop = end == std::string::npos ? environment.size() : end;
+        const size_t line = environment.find(git, at);
+        if (line != std::string::npos && line < stop) {
+            const size_t line_end = std::min(environment.find('\n', line + 1), stop);
+            parts.push_back(invoked + environment.substr(line + 1, line_end - line - 1));
+            environment.erase(line, line_end - line);
+        }
+    }
+    static const std::string deferred = "The following deferred tools are now available via ToolSearch.";
+    at = environment.find(deferred);
+    const size_t deferred_list = at == std::string::npos ? at : environment.find('\n', at);
+    if (deferred_list != std::string::npos) {
+        const size_t end  = environment.find("\n\n", deferred_list);
+        const size_t stop = end == std::string::npos ? environment.size() : end;
+        std::vector<std::string> kept, moved;
+        for (const std::string & name : split_lines(environment.substr(deferred_list + 1, stop - deferred_list - 1))) {
+            (name.rfind("mcp__", 0) == 0 ? moved : kept).push_back(name);
+        }
+        if (!moved.empty() && !kept.empty()) {
+            parts.push_back(environment.substr(at, deferred_list - at) + "\n" + join_lines(moved));
+            environment.replace(deferred_list + 1, stop - deferred_list - 1, join_lines(kept));
+        }
+    }
+    static const std::string skills = "The following skills are available for use with the Skill tool:\n\n";
+    at = environment.find(skills);
+    if (at != std::string::npos) {
+        const size_t list = at + skills.size();
+        const size_t end  = environment.find("\n\n", list);
+        const size_t stop = end == std::string::npos ? environment.size() : end;
+        // each skill is a line "- <name>: <description>" and the lines after it that do not start another
+        std::vector<std::string> kept, moved;
+        bool own = true;
+        for (const std::string & line : split_lines(environment.substr(list, stop - list))) {
+            const size_t colon = line.find(": ");
+            if (line.rfind("- ", 0) == 0 && colon != std::string::npos) {
+                own = server_claude_code_skill_app_has(line.substr(2, colon - 2));
+            }
+            (own ? kept : moved).push_back(line);
+        }
+        if (!moved.empty() && !kept.empty()) {
+            parts.push_back(skills + join_lines(moved));
+            environment.replace(list, stop - list, join_lines(kept));
+        }
+    }
+    std::string out;
+    for (const std::string & part : parts) {
+        out += (out.empty() ? "" : "\n\n") + part;
+    }
+    return out;
+}
+
+// Whether a system reminder that opens Claude Code's first message is the user's own: the git status of the working
+// directory ("# gitStatus") or the project's instructions (CLAUDE.md files).
+static bool anthropic_user_reminder(const std::string & text) {
+    return text.rfind("<system-reminder>", 0) == 0 &&
+           (text.find("\n# gitStatus\n") != std::string::npos ||
+            text.rfind("<system-reminder>\nCodebase and user instructions are shown below.", 0) == 0);
+}
+
+static size_t anthropic_join_environment(json & messages, const std::string & after = "", bool claude_code = false) {
     const auto role_of = [](const json & message) { return json_value(message, "role", std::string()); };
     size_t first = 0;
     while (first < messages.size() && role_of(messages[first]) == "system") {
@@ -1246,8 +1342,27 @@ static size_t anthropic_join_environment(json & messages, const std::string & af
     }
     server_unify_claude_os_version(environment);
     json & content = messages[first].at("content");
-    size_t chars = environment.size() + 2;
-    const std::string text = environment + "\n\n" + (after.empty() ? "" : after + "\n\n");
+    // Claude Code: the parts of the block that are the user's own, and the reminders of the git status and the
+    // project's instructions that open the message, go after the rest of the block, before its date
+    std::string user_part = claude_code ? anthropic_claude_code_user_part(environment) : std::string();
+    if (claude_code && content.is_array()) {
+        for (size_t i = 0; i < content.size();) {
+            const json & part = content[i];
+            if (json_value(part, "type", std::string()) != "text" || !part.contains("text") || !part.at("text").is_string() ||
+                    part.at("text").get<std::string>().rfind("<system-reminder>", 0) != 0) {
+                break;
+            }
+            if (!anthropic_user_reminder(part.at("text").get<std::string>())) {
+                ++i;
+                continue;
+            }
+            const std::string reminder = part.at("text").get<std::string>();
+            user_part += (user_part.empty() ? "" : "\n\n") + reminder.substr(0, reminder.find_last_not_of(" \t\r\n") + 1);
+            content.erase(content.begin() + i);
+        }
+    }
+    size_t chars      = environment.size() + 2;
+    size_t date_begin = std::string::npos;
     {
         static const std::string closing = "\n</system-reminder>";
         static const std::string date = "Today's date is ";
@@ -1258,9 +1373,21 @@ static size_t anthropic_join_environment(json & messages, const std::string & af
         const size_t line = environment.rfind('\n', end == 0 ? 0 : end - 1);
         const size_t begin = line == std::string::npos ? 0 : line + 1;
         if (environment.compare(begin, date.size(), date) == 0 && environment.find('\n', begin) >= end) {
-            chars = begin;
+            chars      = begin;
+            date_begin = begin;
         }
     }
+    // the server keeps its state before the user's part
+    if (!user_part.empty()) {
+        if (date_begin != std::string::npos) {
+            environment.insert(date_begin, user_part + "\n\n");
+            chars = date_begin;
+        } else {
+            chars = environment.size() + 2;
+            environment += "\n\n" + user_part;
+        }
+    }
+    const std::string text = environment + "\n\n" + (after.empty() ? "" : after + "\n\n");
     if (content.is_string()) {
         content = text + content.get<std::string>();
     } else {
@@ -1477,7 +1604,7 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
         context_tools_text = responses_context_tools_text(context_tools, "a shell");
     }
 
-    const size_t first_user_context_chars = anthropic_join_environment(oai_messages, context_tools_text);
+    const size_t first_user_context_chars = anthropic_join_environment(oai_messages, context_tools_text, claude_code);
     anthropic_demote_mid_conversation_system_messages(oai_messages);
     oai_body["messages"] = oai_messages;
     if (first_user_context_chars > 0) {

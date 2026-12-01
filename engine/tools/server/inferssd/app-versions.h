@@ -70,3 +70,9 @@ bool server_mcp_server_every_user_has(const std::string & ns);
 // (cowork, plugins, scheduled-tasks, session_info, skills, workspace, terminal, Claude_Browser, ccd_*). Other servers
 // are the user's own, and the prompt offers their tools in the user's context (server_chat_convert_anthropic_to_oai).
 bool server_claude_mcp_server_app_has(const std::string & server);
+
+// Whether a skill Claude Code's environment lists ("- <name>: <description>") is one of its own: those Claude Code
+// 2.1.332 lists without skills of the user's (dataviz, update-config, keybindings-help, code-review, simplify,
+// fewer-permission-prompts, loop, claude-api, workflow-authoring, run, plugin-authoring, init, security-review).
+// Others are the user's own, and go to the user's part of the environment (server_chat_convert_anthropic_to_oai).
+bool server_claude_code_skill_app_has(const std::string & name);

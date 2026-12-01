@@ -406,6 +406,74 @@ static void test_claude_environment_opens_the_conversation() {
 // on other days, renders the same up to the date that ends it, where the server keeps the context prefix: the working
 // directory has its stand-in, the OS Version line the system's fixed text, and what the model writes in the stand-in
 // folder goes back to the user's.
+// Claude Code's environment and first message, trimmed from what Claude Code 2.1.332 sends: whether the folder is a git
+// repository, the user's MCP tool among the deferred tools, the user's skill and the git status reminder are the
+// user's own; they go after the rest of the block, before its date, and the state is kept before them, so a user
+// without any of them shares the block up to there.
+static void test_claude_code_user_part() {
+    const std::string attribution = "<system-reminder>\nAttribution for git commits.\n</system-reminder>\n";
+    const std::string git_status  = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n"
+                                    "# gitStatus\nCurrent branch: main\n</system-reminder>\n";
+    const std::string invoked     = "You have been invoked in the following environment: \n - Primary working directory: ";
+    const std::string deferred    = "The following deferred tools are now available via ToolSearch. Load them with ToolSearch:";
+    const std::string skills      = "The following skills are available for use with the Skill tool:\n\n";
+    const auto env = [&](const std::string & folder, bool own) {
+        return "# Environment\n" + invoked + folder + "\n - Is a git repository: " + (own ? "true" : "false") +
+               "\n - Platform: linux\n\nYou are powered by the model inferssd.\n\n" + deferred +
+               "\nCronCreate\nWebSearch" + (own ? "\nmcp__tickets__lookup_ticket" : "") + "\n\n" + skills +
+               (own ? "- release-notes: Write release notes.\nGroup them by area.\n" : "") +
+               "- dataviz: Charts.\nTRIGGER when a chart is asked for.\n- init: Initialize.\n\n"
+               "Today's date is 2026-11-25.";
+    };
+    const json system = json::array({{{"type", "text"}, {"text", "x-anthropic-billing-header: cc_version=2.1.332.18b;"}},
+                                      {{"type", "text"}, {"text", "You are Claude Code, Anthropic's official CLI for Claude."}},
+                                      {{"type", "text"}, {"text", "Help with code."}}});
+    const auto text = [](const std::string & t) { return json{{"type", "text"}, {"text", t}}; };
+    const auto convert = [&](const std::string & folder, bool own) {
+        json first = json::array();
+        if (own) {
+            first.push_back(text(git_status));
+        }
+        first.push_back(text(attribution));
+        first.push_back(text("hi"));
+        return server_chat_convert_anthropic_to_oai({{"system", system}, {"max_tokens", 16}, {"messages", json::array({
+            {{"role", "user"}, {"content", first}},
+            {{"role", "system"}, {"content", json::array({text(env(folder, own))})}},
+        })}});
+    };
+    const std::string shared = "# Environment\n" + invoked + "/work/project\n - Platform: linux\n\n"
+                               "You are powered by the model inferssd.\n\n" + deferred + "\nCronCreate\nWebSearch\n\n" +
+                               skills + "- dataviz: Charts.\nTRIGGER when a chart is asked for.\n- init: Initialize.\n\n";
+    const std::string lead = "You have been invoked in the following environment: \n";
+    const std::string user_part = lead + " - Is a git repository: true\n\n" + deferred + "\nmcp__tickets__lookup_ticket\n\n" +
+                                  skills + "- release-notes: Write release notes.\nGroup them by area.\n\n" +
+                                  git_status.substr(0, git_status.size() - 1) + "\n\n";
+    const json own = convert("/work/project", true);
+    const json & content = own.at("messages").at(1).at("content");
+    require(content.size() == 2 && content.at(0) == text(attribution) &&
+                content.at(1) == text(shared + user_part + "Today's date is 2026-11-25.\n\nhi"),
+            "the user's own parts go after the rest of the block, before the date: " + content.dump());
+    require(json_value(own, SERVER_FIRST_USER_CONTEXT_CHARS, (size_t) 0) == attribution.size() + shared.size(),
+            "the state is kept before them");
+
+    const json other = convert("/work/project", false);
+    require(json_value(other, SERVER_FIRST_USER_CONTEXT_CHARS, (size_t) 0) == attribution.size() + shared.size() &&
+                other.at("messages").at(1).at("content").at(1).at("text").get<std::string>().rfind(
+                    shared + lead + " - Is a git repository: false\n\nToday's date", 0) == 0,
+            "a user without parts of their own shares the block up to there: " + other.at("messages").at(1).dump());
+
+    // a request that is not Claude Code's keeps its block as it is
+    json not_code = system;
+    not_code[1]["text"] = "You are a helpful assistant.";
+    const json plain = server_chat_convert_anthropic_to_oai({{"system", not_code}, {"max_tokens", 16}, {"messages", json::array({
+        {{"role", "user"}, {"content", json::array({text(git_status), text("hi")})}},
+        {{"role", "system"}, {"content", json::array({text(env("/work/project", true))})}},
+    })}});
+    require(plain.at("messages").at(1).at("content").size() == 2 &&
+                plain.at("messages").at(1).at("content").at(1).at("text").get<std::string>().rfind("# Environment\n" + invoked, 0) == 0,
+            "another app's block stays as sent: " + plain.at("messages").at(1).dump());
+}
+
 static void test_claude_environment_of_two_users() {
     const auto convert = [](const std::string & cwd, const std::string & os, const std::string & words,
                             const std::string & day) {
@@ -916,6 +984,7 @@ int main() {
         test_chat_request_reports_the_opening();
         test_claude_environment_opens_the_conversation();
         test_claude_environment_of_two_users();
+        test_claude_code_user_part();
         test_chat_request_reports_branch_points();
         test_responses_request_layout();
         test_chatgpt_detail_modes_share_the_context();
