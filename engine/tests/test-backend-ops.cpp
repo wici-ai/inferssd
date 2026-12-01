@@ -9399,6 +9399,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2049, 2, 1, 3}, k));
     }
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {384, 13, 1, 1}, 8));
+    // Sparse-attention indexer shapes (k >= 1024, including DeepSeek-V4.1 indexer_top_k = 2048)
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1024, 2, 1, 3}, 1024));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1025, 2, 1, 3}, 1024));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2048, 2, 1, 3}, 1024));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2048, 2, 1, 3}, 2048));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2049, 2, 1, 3}, 2048));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {4096, 8, 1, 1}, 2048));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {4096, 8, 1, 1}, 2048, true));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {4107, 4, 1, 1}, 2048));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {8192, 4, 1, 1}, 2048));
 
     // exhaustive top_k tests
     //for (int i = 1; i < 9999; ++i) {
