@@ -334,11 +334,14 @@ static std::string responses_move_user_skills(std::string & text) {
 // user allows a command for good) and the tools the account defers (a part of its own). The sections the ChatGPT
 // desktop app adds to its app context when the user picks the detail mode Prose rather than Commands go there too,
 // first: Non-technical UI and Writing blocks, which say how to talk to the user and refer to nothing around them. The
-// skills of the user's own skill roots follow them (responses_move_user_skills). The
-// rest of the context then stays the same from one conversation and one mode to the next, and the server keeps a
-// state where the data starts, and another where the user's own data starts, after the sections of the detail mode
-// (*n_mode of the texts returned, which every user of the mode has). Only these move, each with the line that says
-// what it is; the rest keeps its order.
+// section it adds to a chat outside a project, Projectless Chat, which says where that chat keeps its files, opens
+// the user's own part, and in that app the folders the session may write (the sentence "The writable roots are ..."
+// that ends the permission instructions) follow the user's skills (responses_move_user_skills) and the commands
+// approved: a chat in a project differs from one outside it there. The rest of the context then stays
+// the same from one conversation, one mode and one project to the next, and the server keeps a state where the data
+// starts, and another where the user's own part starts, after the sections of the detail mode (*n_mode of the texts
+// returned, which every user of the mode has). Only these move, each with the line that says what it is; the rest
+// keeps its order.
 static std::vector<std::string> responses_move_context_data(std::vector<std::string> & context_texts, size_t * n_mode) {
     std::vector<std::string> data;
     static const char * const prose_sections[] = { "\n\n### Non-technical UI\n", "\n\n### Writing blocks\n" };
@@ -363,6 +366,20 @@ static std::vector<std::string> responses_move_context_data(std::vector<std::str
         }
     }
     *n_mode = data.size();
+    static const std::string projectless = "\n\n### Projectless Chat\n";
+    for (auto & text : context_texts) {
+        const size_t start = text.find_first_not_of(" \t\r\n");
+        const size_t begin = text.find(projectless);
+        if (start == std::string::npos || text.compare(start, 13, "<app-context>") != 0 || begin == std::string::npos) {
+            continue;
+        }
+        size_t end = std::min(text.find("\n\n#", begin + 2), text.find("\n</app-context>", begin + 2));
+        if (end == std::string::npos) {
+            end = text.size();
+        }
+        data.push_back(text.substr(begin + 2, end - begin - 2));
+        text.erase(begin, end - begin);
+    }
     for (auto & text : context_texts) {
         std::string skills = responses_move_user_skills(text);
         if (!skills.empty()) {
@@ -388,6 +405,28 @@ static std::vector<std::string> responses_move_context_data(std::vector<std::str
             end = text.size();
         }
         data.push_back(text.substr(begin + 2, end - begin - 2));
+        text.erase(begin, end - begin);
+    }
+    // the writable roots, as Codex ends the permission instructions with them (inferssd/identifiers.h drops the one
+    // that is the cwd wherever the sentence stands, so it keeps its leading space), in the ChatGPT desktop app's
+    // context (the one with an app context), where a chat in a project and one outside it have other roots; Codex's
+    // are the same for every user once the cwd has gone, and stay where Codex puts them
+    static const std::string roots = "\n The writable root";
+    const bool app_context = std::any_of(context_texts.begin(), context_texts.end(), [](const std::string & text) {
+        const size_t start = text.find_first_not_of(" \t\r\n");
+        return start != std::string::npos && text.compare(start, 13, "<app-context>") == 0;
+    });
+    for (auto & text : context_texts) {
+        if (!app_context) {
+            break;
+        }
+        const size_t start = text.find_first_not_of(" \t\r\n");
+        const size_t begin = text.find(roots);
+        const size_t end   = begin == std::string::npos ? begin : text.find("\n</permissions instructions>", begin);
+        if (start == std::string::npos || text.compare(start, 26, "<permissions instructions>") != 0 || end == std::string::npos) {
+            continue;
+        }
+        data.push_back(text.substr(begin + 1, end - begin - 1));
         text.erase(begin, end - begin);
     }
     for (auto it = context_texts.begin(); it != context_texts.end();) {
@@ -942,6 +981,13 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
         throw std::invalid_argument("'input' must be a string or array of objects");
     }
 
+    // The root that is the cwd leaves the writable roots before they move to the data (inferssd/identifiers.h), so
+    // the data is as long as the prompt has it; oaicompat_chat_params_parse finds nothing more to drop.
+    {
+        json messages = chatcmpl_messages;
+        server_drop_codex_cwd_root(messages);
+        chatcmpl_messages = messages.get<std::vector<json>>();
+    }
     size_t context_data_chars = 0;
     size_t context_mode_chars = 0;
     const bool user_context = responses_collapse_system_messages(chatcmpl_messages, &context_data_chars, &context_mode_chars);

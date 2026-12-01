@@ -593,7 +593,7 @@ static void test_responses_request_layout() {
     const std::string context = chat.at("messages").at(1).at("content").get<std::string>();
     const std::string moved   = approved.substr(2) + "\n\n" + deferred;
     require(context == permissions + roots + "\n\n" + mode + "\n\n" + moved,
-            "the approved commands and the deferred tools go to the end of the context: " + context);
+            "the approved commands and the deferred tools go to the end of the context, Codex's writable roots stay: " + context);
     require(json_value(chat, SERVER_USER_CONTEXT_DATA_CHARS, (size_t) 0) == moved.size() + 2,
             "the request says how long the data at the end is");
     require(chat.at("tools").at(0).at("function").at("description").get<std::string>() ==
@@ -659,10 +659,10 @@ static void test_chatgpt_detail_modes_share_the_context() {
 
     const json chat_commands = convert(commands, deferred);
     const json chat_prose    = convert(prose, deferred);
-    const std::string rest   = commands + "\n\n" + permissions;
-    require(context_of(chat_commands) == rest + "\n\n" + deferred,
-            "a context without the sections stays as sent: " + context_of(chat_commands));
-    const std::string moved = non_technical + "\n\n" + writing + "\n\n" + deferred;
+    const std::string rest   = head + "\n" + comments + "\n\n" + permissions;
+    require(context_of(chat_commands) == rest + "\n\n" + projectless + "\n\n" + deferred,
+            "Projectless Chat goes to the user's own part: " + context_of(chat_commands));
+    const std::string moved = non_technical + "\n\n" + writing + "\n\n" + projectless + "\n\n" + deferred;
     require(context_of(chat_prose) == rest + "\n\n" + moved,
             "the sections go to the end of the context, before the deferred tools: " + context_of(chat_prose));
     require(data_of(chat_prose) == moved.size() + 2, "the sections are data");
@@ -673,7 +673,8 @@ static void test_chatgpt_detail_modes_share_the_context() {
 
     // either section alone, and no other data
     const json only_non_technical = convert(head + "\n" + non_technical + "\n\n" + comments + "\n\n" + projectless, "");
-    require(context_of(only_non_technical) == rest + "\n\n" + non_technical && data_of(only_non_technical) == non_technical.size() + 2,
+    require(context_of(only_non_technical) == rest + "\n\n" + non_technical + "\n\n" + projectless &&
+                data_of(only_non_technical) == (non_technical + "\n\n" + projectless).size() + 2,
             "Non-technical UI alone: " + context_of(only_non_technical));
     const json last_section = convert(head + "\n" + comments + "\n\n" + writing, "");
     require(context_of(last_section) == head + "\n" + comments + "\n\n" + permissions + "\n\n" + writing,
@@ -681,8 +682,8 @@ static void test_chatgpt_detail_modes_share_the_context() {
 
     // the headings in another part stay
     const json elsewhere = convert(commands, "<skills_instructions>\n\n### Writing blocks\nA skill.\n</skills_instructions>");
-    require(context_of(elsewhere) == rest + "\n\n<skills_instructions>\n\n### Writing blocks\nA skill.\n</skills_instructions>" &&
-                data_of(elsewhere) == 0,
+    require(context_of(elsewhere) == rest + "\n\n<skills_instructions>\n\n### Writing blocks\nA skill.\n</skills_instructions>\n\n" + projectless &&
+                data_of(elsewhere) == projectless.size() + 2,
             "a heading outside the app context stays: " + context_of(elsewhere));
 
     // rendered, both modes share the prompt up to the state the server keeps where the data starts
@@ -715,14 +716,15 @@ static void test_chatgpt_detail_modes_share_the_context() {
                 prompt_prose.substr(0, at_prose[0]));
     require(prompt_prose.compare(at_prose[0], 2 + non_technical.size(), "\n\n" + non_technical) == 0,
             "and part where the data starts: " + prompt_prose.substr(at_prose[0]));
-    require(prompt_prose.compare(at_prose[1], 2 + deferred.size(), "\n\n" + deferred) == 0,
-            "the user's own data starts after the mode's sections: " + prompt_prose.substr(at_prose[1]));
+    require(prompt_prose.compare(at_prose[1], 2 + projectless.size(), "\n\n" + projectless) == 0,
+            "the user's own part starts after the mode's sections, with Projectless Chat: " + prompt_prose.substr(at_prose[1]));
 
     // a Prose request with the user's own data in other parts too shares the prompt with one without up to there
     const json chat_own = convert(prose, "<tools>\nDeferred tool namespaces:\n- mcp__node_repl\n- mcp__tickets\n</tools>");
     const auto [prompt_own, at_own] = render(chat_own, 2);
     require(at_own == at_prose && prompt_own.compare(0, at_own[1], prompt_prose, 0, at_prose[1]) == 0 &&
-                prompt_own.compare(0, at_own[1] + 3 + deferred.size(), prompt_prose, 0, at_prose[1] + 3 + deferred.size()) != 0,
+                prompt_own.compare(0, at_own[1] + 5 + projectless.size() + deferred.size(), prompt_prose, 0,
+                                   at_prose[1] + 5 + projectless.size() + deferred.size()) != 0,
             "another user of the mode parts after the point: " + prompt_own.substr(at_own[1]));
 }
 
@@ -830,6 +832,69 @@ static void test_responses_environment_date_at_end() {
     require(common > context_end && common < at, "another folder parts inside the environment");
 }
 
+// A ChatGPT chat in a project and one outside a project, trimmed from what the app sends: the one outside has the
+// section Projectless Chat and more writable roots, one of them its own folder, the cwd. Both go to the user's own
+// part of the data, the cwd's root leaving first, so the two chats render the same up to where that part starts.
+static void test_chatgpt_project_shares_the_context() {
+    const std::string head        = "<app-context>\n# Codex desktop context\n- Desktop app.\n\n### Thread Coordination\n- Threads.\n";
+    const std::string comments    = "### Inline Code Comments\n- Tight ranges.\n</app-context>";
+    const std::string non_tech    = "### Non-technical UI\n- The user has requested a non-technical UI.";
+    const std::string writing     = "### Writing blocks\n\n- Use writing blocks for drafts.";
+    const std::string projectless = "### Projectless Chat\nThis projectless thread starts in a generated directory.";
+    const std::string escalation  = "<permissions instructions>\nFilesystem sandboxing.\n# Escalation Requests\n\nAsk with require_escalated.";
+    const std::string deferred    = "<tools>\nDeferred tool namespaces:\n- mcp__node_repl\n</tools>";
+    const auto convert = [&](bool project) {
+        const std::string folder = project ? "/work/ChatGPT/demo" : "/work/Codex/0000-00-00/task";
+        const std::string app    = head + "\n" + non_tech + "\n\n" + comments + "\n\n" + writing + (project ? "" : "\n\n" + projectless);
+        const std::string roots  = project ? "\n The writable roots are `" + folder + "`, `/private/tmp`.\n</permissions instructions>"
+                                           : "\n The writable roots are `/work/Codex`, `" + folder + "`, `/private/tmp`.\n</permissions instructions>";
+        return server_chat_convert_responses_to_chatcmpl({
+            {"model", "m"},
+            {"input", json::array({
+                {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", "You are Codex."}}})}},
+                {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", app}},
+                                                                 {{"type", "input_text"}, {"text", escalation + roots}},
+                                                                 {{"type", "input_text"}, {"text", deferred}}})}},
+                {{"role", "user"}, {"content", json::array({{{"type", "input_text"},
+                                                             {"text", "<environment_context>\n  <cwd>" + folder + "</cwd>\n</environment_context>"}}})}},
+                {{"role", "user"}, {"content", "hi"}},
+            })},
+        });
+    };
+    const json project = convert(true), outside = convert(false);
+    const std::string outside_context = outside.at("messages").at(1).at("content").get<std::string>();
+    require(outside_context.find("\n\n The writable roots are `/work/Codex`, `/private/tmp`.\n\n") != std::string::npos &&
+                outside_context.find("0000-00-00/task`") == std::string::npos,
+            "the cwd leaves the writable roots, which go to the data: " + outside_context);
+    require(project.at("messages").at(1).at("content").get<std::string>().find("\n\n The writable root is `/private/tmp`.\n\n") !=
+                std::string::npos,
+            "in a project too: " + project.at("messages").at(1).at("content").get<std::string>());
+
+    server_chat_params opt{};
+    opt.use_jinja          = true;
+    opt.prefill_assistant  = true;
+    opt.reasoning_format   = COMMON_REASONING_FORMAT_DEEPSEEK;
+    opt.force_pure_content = true;
+    opt.tmpls = common_chat_templates_init(/* model= */ nullptr,
+            "{% for message in messages %}<|im_start|>{{ message.role }}\n"
+            "{% if message.content is string %}{{ message.content }}{% else %}{% for part in message.content %}{{ part.text }}{% endfor %}{% endif %}"
+            "<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}");
+    const auto render = [&](json chat) {
+        std::vector<raw_buffer> files;
+        const json params = oaicompat_chat_params_parse(chat, opt, files);
+        const json points = json_value(params, "context_branch_points_chars", json::array());
+        require(points.size() == 2, "where the data and the user's own part start: " + params.dump());
+        return std::make_pair(params.at("prompt").get<std::string>(), points.at(1).get<size_t>());
+    };
+    const auto [prompt_project, at_project] = render(project);
+    const auto [prompt_outside, at_outside] = render(outside);
+    require(at_project == at_outside && prompt_project.compare(0, at_project, prompt_outside, 0, at_outside) == 0,
+            "a chat in a project renders as one outside up to the user's own part: " + prompt_project.substr(0, at_project));
+    require(prompt_outside.compare(at_outside, 2 + projectless.size(), "\n\n" + projectless) == 0 &&
+                prompt_project.rfind("\n\n The writable root is `", at_project) == at_project,
+            "and they part there: " + prompt_outside.substr(at_outside, 80) + " | " + prompt_project.substr(at_project, 80));
+}
+
 // Codex's skills: the user's own skill roots and their skills go to the end of the user's context, so a user with
 // skills of their own shares the context with one without up to there; Codex's system skills and the OpenAI plugins
 // the apps bundle stay, numbered as for a user without skills of their own.
@@ -919,6 +984,7 @@ int main() {
         test_chat_request_reports_branch_points();
         test_responses_request_layout();
         test_chatgpt_detail_modes_share_the_context();
+        test_chatgpt_project_shares_the_context();
         test_responses_environment_date_at_end();
         test_responses_user_skills_move();
     } catch (const std::exception & e) {
