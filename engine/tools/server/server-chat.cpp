@@ -1609,8 +1609,15 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
                         result_text = result_content.get<std::string>();
                     } else if (result_content.is_array()) {
                         for (const auto & c : result_content) {
-                            if (json_value(c, "type", std::string()) == "text") {
+                            const std::string c_type = json_value(c, "type", std::string());
+                            if (c_type == "text") {
                                 result_text += json_value(c, "text", std::string());
+                            } else if (c_type == "tool_reference" && c.contains("tool_name") &&
+                                       c.at("tool_name").is_string()) {
+                                // Claude Code's ToolSearch answers with the deferred tools it found, whose definitions
+                                // the next request brings among its tools; a line names each, so the model sees what
+                                // the search found whatever its template does with other parts
+                                result_text += "Tool reference: " + c.at("tool_name").dump() + "\n";
                             }
                         }
                     }

@@ -410,6 +410,31 @@ static void test_claude_environment_opens_the_conversation() {
 // whether it is a git repository, the user's MCP tool among the deferred tools, the user's skill and the git status
 // reminder are the user's own; they go after the rest of the block, before its date, and the state is kept before
 // them, so a user in another folder without any of them shares the block up to there.
+// Claude Code's ToolSearch answers with tool_reference blocks naming the deferred tools it found. Each becomes a
+// line naming the tool in the tool's result, the same text whether the client sent the blocks or had them written as
+// text before (the text blocks of a result are kept as they are).
+static void test_claude_tool_reference_results() {
+    const json system = json::array({{{"type", "text"}, {"text", "x-anthropic-billing-header: cc_version=2.1.332.18b;"}},
+                                      {{"type", "text"}, {"text", "You are Claude Code, Anthropic's official CLI for Claude."}}});
+    const auto convert = [&](const json & result) {
+        return server_chat_convert_anthropic_to_oai({{"system", system}, {"max_tokens", 16}, {"messages", json::array({
+            {{"role", "user"}, {"content", "Look up ticket T-1024."}},
+            {{"role", "assistant"}, {"content", json::array({{{"type", "tool_use"}, {"id", "t1"}, {"name", "ToolSearch"},
+                                                              {"input", {{"query", "select:mcp__tickets__lookup_ticket"}}}}})}},
+            {{"role", "user"}, {"content", json::array({{{"type", "tool_result"}, {"tool_use_id", "t1"}, {"content", result}}})}},
+        })}});
+    };
+    const json refs = convert(json::array({{{"type", "tool_reference"}, {"tool_name", "mcp__tickets__lookup_ticket"}},
+                                           {{"type", "tool_reference"}, {"tool_name", "WebSearch"}}}));
+    const json & tool = refs.at("messages").at(3);
+    require(tool.at("role") == "tool" && tool.at("tool_call_id") == "t1" &&
+                tool.at("content") == "Tool reference: \"mcp__tickets__lookup_ticket\"\nTool reference: \"WebSearch\"\n",
+            "each reference names its tool: " + tool.dump());
+    const json text = convert(json::array({{{"type", "text"}, {"text", "Tool reference: \"mcp__tickets__lookup_ticket\"\n"}},
+                                           {{"type", "text"}, {"text", "Tool reference: \"WebSearch\"\n"}}}));
+    require(text.at("messages") == refs.at("messages"), "the same result written as text converts alike: " + text.dump());
+}
+
 static void test_claude_code_user_part() {
     const std::string attribution = "<system-reminder>\nAttribution for git commits.\n</system-reminder>\n";
     const std::string git_status  = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n"
@@ -1112,8 +1137,9 @@ int main() {
         test_chat_request_reports_the_opening();
         test_claude_environment_opens_the_conversation();
         test_claude_environment_of_two_users();
+        test_claude_tool_reference_results();
         test_claude_code_user_part();
-    test_claude_desktop_code_user_part();
+        test_claude_desktop_code_user_part();
         test_chat_request_reports_branch_points();
         test_responses_request_layout();
         test_chatgpt_detail_modes_share_the_context();
