@@ -477,6 +477,66 @@ static void test_claude_code_user_part() {
             "another app's block stays as sent: " + plain.at("messages").at(1).dump());
 }
 
+// The Claude desktop app's Code mode sends Claude Code's environment with each part a reminder of its own, the date
+// last, and the skills of the app's own plugin ahead of Claude Code's (trimmed from what agent 2.1.330 sends). The
+// user's own parts go, as a reminder of their own, before the date's reminder, and the state is kept before them; a
+// user in another folder without parts of their own shares the block up to there, the skill list's reminder intact.
+static void test_claude_desktop_code_user_part() {
+    const std::string attribution = "<system-reminder>\nAttribution for git commits.\n</system-reminder>\n";
+    const std::string git_status  = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n"
+                                    "# gitStatus\nCurrent branch: main\n</system-reminder>\n";
+    const std::string open = "<system-reminder>\n", close = "\n</system-reminder>";
+    const std::string lead   = "You have been invoked in the following environment: \n";
+    const std::string skills = "The following skills are available for use with the Skill tool:\n\n";
+    const std::string app_skills = "- anthropic-skills:pdf: PDF files.\n- dataviz: Charts.\nTRIGGER when a chart is asked for.";
+    const auto env = [&](const std::string & folder, bool own) {
+        return open + "# Environment\n" + lead + " - Primary working directory: " + folder +
+               "\n - Is a git repository: " + (own ? "true" : "false") + "\n - Platform: win32\n - Shell: bash" + close +
+               "\n\n" + open + "You are powered by the model named Sonnet 5." + close + "\n\n" + open + skills +
+               app_skills + (own ? "\n- release-notes: Write release notes.\nGroup them by area." : "") + close +
+               "\n\n" + open + "Today's date is 2026-11-29." + close;
+    };
+    const json system = json::array({{{"type", "text"}, {"text", "x-anthropic-billing-header: cc_version=2.1.330.d01;"}},
+                                      {{"type", "text"}, {"text", "You are Claude Code, Anthropic's official CLI for Claude, "
+                                                                  "running within the Claude Agent SDK."}},
+                                      {{"type", "text"}, {"text", "Help with code."}}});
+    const auto text = [](const std::string & t) { return json{{"type", "text"}, {"text", t}}; };
+    const auto convert = [&](const std::string & folder, bool own) {
+        json first = json::array();
+        if (own) {
+            first.push_back(text(git_status));
+        }
+        first.push_back(text(attribution));
+        first.push_back(text("hi"));
+        return server_chat_convert_anthropic_to_oai({{"system", system}, {"max_tokens", 16}, {"messages", json::array({
+            {{"role", "user"}, {"content", first}},
+            {{"role", "system"}, {"content", env(folder, own)}},
+        })}});
+    };
+    const std::string shared = open + "# Environment\n" + lead + " - Platform: win32\n - Shell: bash" + close + "\n\n" +
+                               open + "You are powered by the model named Sonnet 5." + close + "\n\n" + open + skills +
+                               app_skills + close + "\n\n";
+    const std::string user_part = open + lead + " - Primary working directory: C:\\work\\webapp\n - Is a git repository: true\n\n" +
+                                  skills + "- release-notes: Write release notes.\nGroup them by area." + close + "\n\n" +
+                                  git_status.substr(0, git_status.size() - 1) + "\n\n";
+    const json own = convert("C:\\work\\webapp", true);
+    const json & content = own.at("messages").at(1).at("content");
+    require(content.size() == 2 && content.at(0) == text(attribution) &&
+                content.at(1) == text(shared + user_part + open + "Today's date is 2026-11-29." + close + "\n\nhi"),
+            "the user's own parts go before the date's reminder, in one of their own: " + content.dump());
+    require(json_value(own, SERVER_FIRST_USER_CONTEXT_CHARS, (size_t) 0) == attribution.size() + shared.size(),
+            "the state is kept before them");
+    require(json_value(own, SERVER_WORKING_DIRECTORIES_AS_IS, false), "the working directories keep their place");
+
+    const json other = convert("C:\\work\\other", false);
+    require(json_value(other, SERVER_FIRST_USER_CONTEXT_CHARS, (size_t) 0) == attribution.size() + shared.size() &&
+                other.at("messages").at(1).at("content").at(1).at("text").get<std::string>().rfind(
+                    shared + open + lead + " - Primary working directory: C:\\work\\other\n - Is a git repository: false" +
+                    close + "\n\n" + open + "Today's date", 0) == 0,
+            "a user in another folder without parts of their own shares the block up to there: " +
+                other.at("messages").at(1).dump());
+}
+
 static void test_claude_environment_of_two_users() {
     const auto convert = [](const std::string & cwd, const std::string & os, const std::string & words,
                             const std::string & day) {
@@ -1053,6 +1113,7 @@ int main() {
         test_claude_environment_opens_the_conversation();
         test_claude_environment_of_two_users();
         test_claude_code_user_part();
+    test_claude_desktop_code_user_part();
         test_chat_request_reports_branch_points();
         test_responses_request_layout();
         test_chatgpt_detail_modes_share_the_context();

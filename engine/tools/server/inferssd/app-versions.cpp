@@ -1298,6 +1298,13 @@ bool server_is_claude_code(const json & system) {
            system[1].at("text") == "You are Claude Code, Anthropic's official CLI for Claude.";
 }
 
+bool server_is_claude_code_agent(const json & system) {
+    return server_is_claude_code(system) ||
+           (system.is_array() && system.size() > 1 && system[1].is_object() && system[1].contains("text") &&
+            system[1].at("text") ==
+                "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.");
+}
+
 void server_unify_claude_code_system(json & system) {
     if (!system.is_array()) {
         return;
@@ -1451,5 +1458,7 @@ bool server_claude_code_skill_app_has(const std::string & name) {
     static const char * const own[] = { "dataviz", "update-config", "keybindings-help", "code-review", "simplify",
                                         "fewer-permission-prompts", "loop", "claude-api", "workflow-authoring", "run",
                                         "plugin-authoring", "init", "security-review" };
-    return std::any_of(std::begin(own), std::end(own), [&](const char * own_name) { return name == own_name; });
+    // and those of the Claude desktop app's own plugin, which its Code mode (agent 2.1.330) lists before them
+    return name.rfind("anthropic-skills:", 0) == 0 ||
+           std::any_of(std::begin(own), std::end(own), [&](const char * own_name) { return name == own_name; });
 }
