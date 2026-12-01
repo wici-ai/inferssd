@@ -1536,6 +1536,7 @@ struct vk_op_argsort_push_constants {
     uint32_t outer_end;
     uint32_t inner_start;
     uint32_t inner_end;
+    uint32_t ncols_out;
 };
 
 struct vk_op_topk_push_constants {
@@ -12107,22 +12108,24 @@ static void ggml_vk_rope(ggml_backend_vk_context * ctx, vk_context& subctx, cons
         ggml_vk_make_rope_constants(cgraph->nodes[node_idx], src0, src2 != nullptr, backprop, set_rows_stride));
 }
 
-static void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
-    const uint32_t * op_params = (const uint32_t *)dst->op_params;
-
+static void ggml_vk_argsort_impl(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst, uint32_t order, uint32_t ncols_out) {
     uint32_t ncols = src0->ne[0];
     uint32_t nrows = ggml_nrows(src0);
 
-    uint32_t ncols_pad_log2 = (uint32_t)ceilf(log2f(float(ncols)));
-    uint32_t ncolsp2 = 1 << ncols_pad_log2;
+    uint32_t ncols_pad_log2 = 0;
+    while ((1ULL << ncols_pad_log2) < ncols) {
+        ++ncols_pad_log2;
+    }
+    uint32_t ncolsp2 = 1u << ncols_pad_log2;
 
-    vk_op_argsort_push_constants pc { ncols, ncolsp2, ncols_pad_log2, nrows, op_params[0], 0, 0, 0, 0, };
+    vk_op_argsort_push_constants pc { ncols, ncolsp2, ncols_pad_log2, nrows, order, 0, 0, 0, 0, ncols_out };
 
     // Pick the largest workgroup size <= ncolsp2
-    uint32_t pipeline_idx = std::min(ncols_pad_log2, num_argsort_pipelines - 1);
+    const uint32_t wg_log2 = std::min(ctx->device->max_workgroup_size_log2, num_argsort_pipelines - 1);
+    uint32_t pipeline_idx = std::min(ncols_pad_log2, wg_log2);
 
     // Use the "small" argsort shader if the whole sort can be done by a single workgroup.
-    bool use_small = ncols_pad_log2 <= ctx->device->max_workgroup_size_log2 &&
+    bool use_small = ncols_pad_log2 <= wg_log2 &&
                      ctx->device->pipeline_argsort_f32[pipeline_idx] != nullptr;
 
     vk_pipeline pipeline = use_small ? ctx->device->pipeline_argsort_f32[pipeline_idx]
@@ -12157,7 +12160,7 @@ static void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, c
     {
         vk_op_argsort_push_constants pc2 = pc;
         pc2.outer_start = 0;
-        pc2.outer_end = std::min(ncols_pad_log2, ctx->device->max_workgroup_size_log2);
+        pc2.outer_end = std::min(ncols_pad_log2, wg_log2);
         pc2.inner_start = 0;
         pc2.inner_end = 100;
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
@@ -12166,7 +12169,7 @@ static void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, c
     if (!use_small) {
         ggml_vk_sync_buffers(ctx, subctx);
         // Loop over outer/inner passes, synchronizing between each pass.
-        for (uint32_t outer = ctx->device->max_workgroup_size_log2; outer < ncols_pad_log2; ++outer) {
+        for (uint32_t outer = wg_log2; outer < ncols_pad_log2; ++outer) {
             for (uint32_t inner = 0; inner < outer + 1; ++inner) {
                 vk_op_argsort_push_constants pc2 = pc;
                 pc2.outer_start = outer;
@@ -12182,7 +12185,7 @@ static void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, c
                     pipeline = ctx->device->pipeline_argsort_large_f32[pipeline_idx];
                 } else {
                     // Smaller workgroup empirically seems to perform better
-                    pipeline = ctx->device->pipeline_argsort_large_f32[pipeline_idx - 2];
+                    pipeline = ctx->device->pipeline_argsort_large_f32[pipeline_idx >= 2 ? pipeline_idx - 2 : 0];
                 }
                 ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
                 ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, subbuf1, dst_buf }, pc2, elements);
@@ -12193,10 +12196,25 @@ static void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, c
     }
 }
 
+static void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+    const uint32_t * op_params = (const uint32_t *)dst->op_params;
+    ggml_vk_argsort_impl(ctx, subctx, src0, dst, op_params[0], (uint32_t)dst->ne[0]);
+}
+
 static void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     uint32_t ncols = src0->ne[0];
     uint32_t nrows = ggml_nrows(src0);
     uint32_t k = dst->ne[0];
+
+    uint32_t min_pipeline_check = 0;
+    while ((1ULL << min_pipeline_check) <= k) {
+        ++min_pipeline_check;
+    }
+    min_pipeline_check = std::max(min_pipeline_check, ctx->device->subgroup_size_log2);
+    if (min_pipeline_check >= num_topk_pipelines || !ctx->device->pipeline_topk_f32[min_pipeline_check]) {
+        ggml_vk_argsort_impl(ctx, subctx, src0, dst, GGML_SORT_ORDER_DESC, k);
+        return;
+    }
 
     vk_op_topk_push_constants pc { ncols, ncols, ncols, k, nrows, 0, 0 };
 
@@ -16561,15 +16579,49 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (!ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[0])) {
                     return false;
                 }
-                // We could potentially support larger, using argsort to sort the
-                // whole thing. Not clear if this is needed.
-                uint32_t min_pipeline = (uint32_t)log2f(float(op->ne[0])) + 1;
-                if (min_pipeline >= num_topk_pipelines ||
-                    !device->pipeline_topk_f32[min_pipeline]) {
+                if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_I32) {
                     return false;
                 }
+                if (op->ne[0] <= 0 || op->src[0]->ne[0] <= 0 || op->ne[0] > op->src[0]->ne[0]) {
+                    return false;
+                }
+                const uint64_t k = (uint64_t)op->ne[0];
+                uint32_t min_pipeline = 0;
+                while ((1ULL << min_pipeline) <= k) {
+                    ++min_pipeline;
+                }
+                min_pipeline = std::max(min_pipeline, device->subgroup_size_log2);
+                if (min_pipeline < num_topk_pipelines &&
+                    device->pipeline_topk_f32[min_pipeline]) {
+                    return true;
+                }
+                // Larger k falls back to descending argsort writing the top k indices per row.
+                const uint64_t ncols = (uint64_t)op->src[0]->ne[0];
+                const uint64_t nrows = (uint64_t)ggml_nrows(op->src[0]);
+                uint32_t ncols_pad_log2 = 0;
+                while ((1ULL << ncols_pad_log2) < ncols) {
+                    ++ncols_pad_log2;
+                }
+                if (ncols_pad_log2 > 30) {
+                    return false;
+                }
+                const uint64_t ncolsp2 = 1ULL << ncols_pad_log2;
+                const uint32_t wg_log2 = std::min(device->max_workgroup_size_log2, num_argsort_pipelines - 1);
+                const bool use_small = ncols_pad_log2 <= wg_log2 &&
+                                       device->pipeline_argsort_f32[ncols_pad_log2] != nullptr;
+                if (use_small) {
+                    return nrows <= (uint64_t)std::numeric_limits<uint32_t>::max() / ncols;
+                }
+                if (!device->vulkan_memory_model) {
+                    return false;
+                }
+                if (nrows > (uint64_t)std::numeric_limits<uint32_t>::max() / ncolsp2) {
+                    return false;
+                }
+                const uint64_t tmp_bytes = ncolsp2 * nrows * 2ULL * sizeof(int);
+                return tmp_bytes <= device->properties.limits.maxStorageBufferRange &&
+                       tmp_bytes <= device->max_memory_allocation_size;
             }
-            return true;
         case GGML_OP_UPSCALE:
             if (op->op_params[0] & GGML_SCALE_FLAG_ANTIALIAS) {
                 if ((op->op_params[0] & 0xFF) != GGML_SCALE_MODE_BILINEAR) {
