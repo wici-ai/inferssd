@@ -4,6 +4,7 @@
 #include "ggml-ssd/gpu/transport.h"
 #if defined(LLAMA_SSD_STORE)
 #include "ggml-ssd/store/index.h"
+#include "../../ggml/src/ggml-impl.h"
 #endif
 
 #include <cstdio>
@@ -165,7 +166,7 @@ llama_ssd_context::llama_ssd_context(const llama_ssd_options & options)
     if (!diagnostics_bound) { throw std::runtime_error(diagnostics_bound.error); }
     const auto effective = settings.json();
     if (!effective) { throw std::runtime_error(effective.error); }
-    std::fprintf(stderr, "[ssd.settings] %s\n", effective.value.c_str());
+    GGML_LOG_INFO("[ssd.settings] %s\n", effective.value.c_str());
     services = {observed, &debug, host.get()};
     services.source = &sources;
     const auto * reserve_mib = settings.integer("vram.reserve_mib");
