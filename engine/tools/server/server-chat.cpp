@@ -336,8 +336,10 @@ static std::string responses_move_user_skills(std::string & text) {
 // first: Non-technical UI and Writing blocks, which say how to talk to the user and refer to nothing around them. The
 // skills of the user's own skill roots follow them (responses_move_user_skills). The
 // rest of the context then stays the same from one conversation and one mode to the next, and the server keeps a
-// state where the data starts. Only these move, each with the line that says what it is; the rest keeps its order.
-static std::vector<std::string> responses_move_context_data(std::vector<std::string> & context_texts) {
+// state where the data starts, and another where the user's own data starts, after the sections of the detail mode
+// (*n_mode of the texts returned, which every user of the mode has). Only these move, each with the line that says
+// what it is; the rest keeps its order.
+static std::vector<std::string> responses_move_context_data(std::vector<std::string> & context_texts, size_t * n_mode) {
     std::vector<std::string> data;
     static const char * const prose_sections[] = { "\n\n### Non-technical UI\n", "\n\n### Writing blocks\n" };
     for (auto & text : context_texts) {
@@ -360,6 +362,7 @@ static std::vector<std::string> responses_move_context_data(std::vector<std::str
             text.erase(begin, end - begin);
         }
     }
+    *n_mode = data.size();
     for (auto & text : context_texts) {
         std::string skills = responses_move_user_skills(text);
         if (!skills.empty()) {
@@ -416,8 +419,9 @@ static std::vector<std::string> responses_move_context_data(std::vector<std::str
 //   stands, so the request sent before stays a prefix of this one;
 // - any other later one joins the user's context, so a tool-call loop stays one turn and the app's part is the same.
 // Texts are joined by a blank line; an empty one is dropped. Returns whether the second system message is the user's
-// context; *data_chars is then the length of the data at its end (responses_move_context_data).
-static bool responses_collapse_system_messages(std::vector<json> & messages, size_t * data_chars) {
+// context; *data_chars is then the length of the data at its end (responses_move_context_data), and *mode_chars the
+// length of the sections of the detail mode that open the data.
+static bool responses_collapse_system_messages(std::vector<json> & messages, size_t * data_chars, size_t * mode_chars) {
     std::vector<bool> followed_by_user(messages.size(), false);
     bool next_is_user = false;
     for (size_t i = messages.size(); i-- > 0;) {
@@ -462,12 +466,15 @@ static bool responses_collapse_system_messages(std::vector<json> & messages, siz
         out.push_back({ { "role", "system" }, { "content", join_texts(app_texts) } });
     }
     *data_chars = 0;
+    *mode_chars = 0;
     if (!context_texts.empty()) {
-        const std::vector<std::string> data = responses_move_context_data(context_texts);
+        size_t n_mode = 0;
+        const std::vector<std::string> data = responses_move_context_data(context_texts, &n_mode);
         std::string context = join_texts(context_texts);
         if (!data.empty()) {
             const std::string tail = join_texts(data);
             *data_chars = (context.empty() ? 0 : 2) + tail.size();
+            *mode_chars = join_texts(std::vector<std::string>(data.begin(), data.begin() + n_mode)).size();
             context += (context.empty() ? "" : "\n\n") + tail;
         }
         out.push_back({ { "role", "system" }, { "content", context } });
@@ -476,6 +483,77 @@ static bool responses_collapse_system_messages(std::vector<json> & messages, siz
     out.insert(out.end(), std::make_move_iterator(rest.begin()), std::make_move_iterator(rest.end()));
     messages = std::move(out);
     return user_context;
+}
+
+// Codex and the ChatGPT desktop app open a conversation with its environment, a user message after the developer
+// messages:
+//   <environment_context>
+//     <cwd>/Users/infer/Documents/Codex/2026-11-30/hi</cwd>
+//     <shell>zsh</shell>
+//     <current_date>2026-11-30</current_date>
+//     <timezone>Asia/Shanghai</timezone>
+//     <filesystem>...</filesystem>
+//   </environment_context>
+// The date changes each day and the time zone with the user, while the folders and the sandbox after them are the
+// same for every conversation of a setup once the stand-ins name the user and the chat's folder
+// (inferssd/identifiers.h); the ChatGPT desktop app's filesystem part alone is some 800 tokens. The date and the time
+// zone go to the end of the block, as the environment Claude's apps send ends with the date, and the server keeps a
+// state before them, the context prefix (SERVER_FIRST_USER_CONTEXT_CHARS). Returns the number of characters of the
+// message's text parts before them; 0, and nothing moves, when the first message after the system messages holds no
+// such environment.
+static size_t responses_environment_date_to_end(std::vector<json> & messages) {
+    size_t first = 0;
+    while (first < messages.size() && json_value(messages[first], "role", std::string()) == "system") {
+        ++first;
+    }
+    if (first == messages.size() || json_value(messages[first], "role", std::string()) != "user") {
+        return 0;
+    }
+    json & content = messages[first]["content"];
+    std::vector<std::string *> texts; // the message's text parts in order
+    if (content.is_string()) {
+        texts.push_back(content.get_ptr<std::string *>());
+    } else if (content.is_array()) {
+        for (json & part : content) {
+            if (json_value(part, "type", std::string()) == "text" && part.contains("text") && part.at("text").is_string()) {
+                texts.push_back(part.at("text").get_ptr<std::string *>());
+            }
+        }
+    }
+    static const std::string open  = "<environment_context>\n";
+    static const std::string close = "\n</environment_context>";
+    size_t before = 0;
+    for (std::string * text : texts) {
+        const size_t end = text->rfind(close);
+        if (text->compare(0, open.size(), open) != 0 || end == std::string::npos) {
+            before += text->size();
+            continue;
+        }
+        // the lines "  <current_date>...</current_date>" and "  <timezone>...</timezone>", each with the line break
+        // before it, in the order sent
+        std::vector<std::pair<size_t, size_t>> lines;
+        for (const char * tag : { "current_date", "timezone" }) {
+            const size_t at = text->find("\n  <" + std::string(tag) + ">");
+            const size_t line_end = at == std::string::npos ? at : text->find('\n', at + 1);
+            if (at != std::string::npos && line_end != std::string::npos && line_end <= end) {
+                lines.emplace_back(at, line_end);
+            } else if (lines.empty()) {
+                return 0; // no date
+            }
+        }
+        std::sort(lines.begin(), lines.end());
+        std::string head, moved;
+        size_t from = 0;
+        for (const auto & [at, line_end] : lines) {
+            head  += text->substr(from, at - from);
+            moved += text->substr(at, line_end - at);
+            from   = line_end;
+        }
+        head += text->substr(from, end - from);
+        *text = head + moved + text->substr(end);
+        return before + head.size() + 1;
+    }
+    return 0;
 }
 
 // The code-mode exec of a Responses request (inferssd/code-mode.h) as the prompt would name it ("functions::exec" in
@@ -865,13 +943,21 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
     }
 
     size_t context_data_chars = 0;
-    const bool user_context = responses_collapse_system_messages(chatcmpl_messages, &context_data_chars);
+    size_t context_mode_chars = 0;
+    const bool user_context = responses_collapse_system_messages(chatcmpl_messages, &context_data_chars, &context_mode_chars);
     if (user_context) {
         // read and removed by oaicompat_chat_params_parse: the shared prefix ends with the first system message
         chatcmpl_body[SERVER_USER_CONTEXT_SYSTEM_MESSAGE] = true;
         if (context_data_chars > 0) {
             chatcmpl_body[SERVER_USER_CONTEXT_DATA_CHARS] = context_data_chars;
         }
+        if (context_mode_chars > 0) {
+            chatcmpl_body[SERVER_USER_CONTEXT_MODE_DATA_CHARS] = context_mode_chars;
+        }
+    }
+    const size_t environment_chars = responses_environment_date_to_end(chatcmpl_messages);
+    if (environment_chars > 0) {
+        chatcmpl_body[SERVER_FIRST_USER_CONTEXT_CHARS] = environment_chars;
     }
     chatcmpl_body["messages"] = std::move(chatcmpl_messages);
 

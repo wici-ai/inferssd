@@ -1333,6 +1333,9 @@ json oaicompat_chat_params_parse(
     body.erase(SERVER_USER_CONTEXT_SYSTEM_MESSAGE);
     size_t user_context_data_chars = user_context_system ? json_value(body, SERVER_USER_CONTEXT_DATA_CHARS, (size_t) 0) : 0;
     body.erase(SERVER_USER_CONTEXT_DATA_CHARS);
+    const size_t user_context_mode_chars =
+        user_context_data_chars > 0 ? json_value(body, SERVER_USER_CONTEXT_MODE_DATA_CHARS, (size_t) 0) : 0;
+    body.erase(SERVER_USER_CONTEXT_MODE_DATA_CHARS);
     size_t first_user_context_chars = json_value(body, SERVER_FIRST_USER_CONTEXT_CHARS, (size_t) 0);
     body.erase(SERVER_FIRST_USER_CONTEXT_CHARS);
     const std::vector<std::string> context_tool_names = json_value(body, SERVER_CONTEXT_TOOLS, std::vector<std::string>());
@@ -1757,6 +1760,10 @@ json oaicompat_chat_params_parse(
                     n_chars = merged_prefix_chars(1);
                 }
                 n_context_chars = prefix_chars(n_system);
+                // the environment that opens the conversation, up to its date (SERVER_FIRST_USER_CONTEXT_CHARS)
+                if (first_user_context_chars > 0 && inputs.messages[n_system].role == "user") {
+                    n_context_chars = std::max(n_context_chars, words_start_chars(n_system, first_user_context_chars));
+                }
             } else {
                 n_chars = prefix_chars(n_system);
                 if (first_user_context_chars > 0 && inputs.messages[n_system].role == "user") {
@@ -1774,9 +1781,10 @@ json oaicompat_chat_params_parse(
                 // tools ends (server_order_tools; a user with more or fewer MCP servers or plugins goes on differently
                 // there)
                 // and, in the user's context, where the data the user adds to over time starts
-                // (SERVER_USER_CONTEXT_DATA_CHARS), or would start. Each is where the leading messages with part of
-                // the tools, or of the context, and the same with one more tool, or one more line, stop being the
-                // same; the server keeps the state after the last whole token before it.
+                // (SERVER_USER_CONTEXT_DATA_CHARS), or would start, and where the user's own data starts after the
+                // sections of a detail mode (SERVER_USER_CONTEXT_MODE_DATA_CHARS). Each is where the leading
+                // messages with part of the tools, or of the context, and the same with one more tool, or one more
+                // line, stop being the same; the server keeps the state after the last whole token before it.
                 const size_t n_lead = user_context_system && n_system == 2 ? 1 : n_system;
                 const auto render = [&](size_t n, const std::vector<common_chat_tool> & with_tools,
                                         const std::string * last_text) -> std::optional<std::string> {
@@ -1837,6 +1845,15 @@ json oaicompat_chat_params_parse(
                     }
                     if (user_context_data_chars > 0 || more) {
                         branch.push_back(part_end(render(2, inputs.tools, &before), more));
+                        context_branch.push_back(branch.back());
+                    }
+                    // where the user's own data starts, after the sections of the detail mode that open the data
+                    // (SERVER_USER_CONTEXT_MODE_DATA_CHARS), when some follows them
+                    const size_t mode_end = before.size() + (before.empty() ? 0 : 2) + user_context_mode_chars;
+                    if (user_context_data_chars > 0 && user_context_mode_chars > 0 && mode_end + 2 < context.size() &&
+                            context.compare(mode_end, 2, "\n\n") == 0) {
+                        const std::string mode = context.substr(0, mode_end);
+                        branch.push_back(part_end(render(2, inputs.tools, &mode), std::nullopt));
                         context_branch.push_back(branch.back());
                     }
                 }
