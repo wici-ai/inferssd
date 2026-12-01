@@ -369,6 +369,14 @@ inline constexpr const char * SERVER_CODE_MODE = "inferssd_code_mode";
 // are in them (inferssd/identifiers.h).
 inline constexpr const char * SERVER_FIRST_USER_CONTEXT_CHARS = "inferssd_first_user_context_chars";
 
+// A chat request field set with SERVER_FIRST_USER_CONTEXT_CHARS by the conversion of a Claude Code request whose
+// working directories went to the user's part of the environment, after the state the server keeps
+// (server_chat_convert_anthropic_to_oai): they then keep their place under the home's stand-in, and only the folder
+// of Claude Code's memory for the project, in the system prompt, gets the stand-in of a project folder
+// (inferssd/identifiers.h), so a folder beside the working directory is where the model sees it.
+// oaicompat_chat_params_parse reads and removes it.
+inline constexpr const char * SERVER_WORKING_DIRECTORIES_AS_IS = "inferssd_working_directories_as_is";
+
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,

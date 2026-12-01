@@ -406,10 +406,10 @@ static void test_claude_environment_opens_the_conversation() {
 // on other days, renders the same up to the date that ends it, where the server keeps the context prefix: the working
 // directory has its stand-in, the OS Version line the system's fixed text, and what the model writes in the stand-in
 // folder goes back to the user's.
-// Claude Code's environment and first message, trimmed from what Claude Code 2.1.332 sends: whether the folder is a git
-// repository, the user's MCP tool among the deferred tools, the user's skill and the git status reminder are the
-// user's own; they go after the rest of the block, before its date, and the state is kept before them, so a user
-// without any of them shares the block up to there.
+// Claude Code's environment and first message, trimmed from what Claude Code 2.1.332 sends: the working directory and
+// whether it is a git repository, the user's MCP tool among the deferred tools, the user's skill and the git status
+// reminder are the user's own; they go after the rest of the block, before its date, and the state is kept before
+// them, so a user in another folder without any of them shares the block up to there.
 static void test_claude_code_user_part() {
     const std::string attribution = "<system-reminder>\nAttribution for git commits.\n</system-reminder>\n";
     const std::string git_status  = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n"
@@ -441,11 +441,12 @@ static void test_claude_code_user_part() {
             {{"role", "system"}, {"content", json::array({text(env(folder, own))})}},
         })}});
     };
-    const std::string shared = "# Environment\n" + invoked + "/work/project\n - Platform: linux\n\n"
+    const std::string lead   = "You have been invoked in the following environment: \n";
+    const std::string shared = "# Environment\n" + lead + " - Platform: linux\n\n"
                                "You are powered by the model inferssd.\n\n" + deferred + "\nCronCreate\nWebSearch\n\n" +
                                skills + "- dataviz: Charts.\nTRIGGER when a chart is asked for.\n- init: Initialize.\n\n";
-    const std::string lead = "You have been invoked in the following environment: \n";
-    const std::string user_part = lead + " - Is a git repository: true\n\n" + deferred + "\nmcp__tickets__lookup_ticket\n\n" +
+    const std::string user_part = invoked + "/work/project\n - Is a git repository: true\n\n" + deferred +
+                                  "\nmcp__tickets__lookup_ticket\n\n" +
                                   skills + "- release-notes: Write release notes.\nGroup them by area.\n\n" +
                                   git_status.substr(0, git_status.size() - 1) + "\n\n";
     const json own = convert("/work/project", true);
@@ -455,12 +456,14 @@ static void test_claude_code_user_part() {
             "the user's own parts go after the rest of the block, before the date: " + content.dump());
     require(json_value(own, SERVER_FIRST_USER_CONTEXT_CHARS, (size_t) 0) == attribution.size() + shared.size(),
             "the state is kept before them");
+    require(json_value(own, SERVER_WORKING_DIRECTORIES_AS_IS, false), "the working directories keep their place");
 
-    const json other = convert("/work/project", false);
+    const json other = convert("/work/other", false);
     require(json_value(other, SERVER_FIRST_USER_CONTEXT_CHARS, (size_t) 0) == attribution.size() + shared.size() &&
                 other.at("messages").at(1).at("content").at(1).at("text").get<std::string>().rfind(
-                    shared + lead + " - Is a git repository: false\n\nToday's date", 0) == 0,
-            "a user without parts of their own shares the block up to there: " + other.at("messages").at(1).dump());
+                    shared + invoked + "/work/other\n - Is a git repository: false\n\nToday's date", 0) == 0,
+            "a user in another folder without parts of their own shares the block up to there: " +
+                other.at("messages").at(1).dump());
 
     // a request that is not Claude Code's keeps its block as it is
     json not_code = system;

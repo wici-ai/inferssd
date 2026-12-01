@@ -1338,6 +1338,8 @@ json oaicompat_chat_params_parse(
     body.erase(SERVER_USER_CONTEXT_MODE_DATA_CHARS);
     size_t first_user_context_chars = json_value(body, SERVER_FIRST_USER_CONTEXT_CHARS, (size_t) 0);
     body.erase(SERVER_FIRST_USER_CONTEXT_CHARS);
+    const bool working_directories_as_is = json_value(body, SERVER_WORKING_DIRECTORIES_AS_IS, false);
+    body.erase(SERVER_WORKING_DIRECTORIES_AS_IS);
     const std::vector<std::string> context_tool_names = json_value(body, SERVER_CONTEXT_TOOLS, std::vector<std::string>());
     body.erase(SERVER_CONTEXT_TOOLS);
     if (body.contains("messages")) {
@@ -1382,7 +1384,8 @@ json oaicompat_chat_params_parse(
             first_user_context_chars = 0;
         }
     }
-    const server_identifier_map identifiers = server_identifiers_apply(body, server_identifier_env::current());
+    const server_identifier_map identifiers =
+        server_identifiers_apply(body, server_identifier_env::current(), working_directories_as_is);
     if (!identifiers.empty()) {
         llama_params["prompt_identifiers"] = identifiers.to_json();
         if (!user_context_data.empty()) {

@@ -1300,24 +1300,34 @@ static std::string join_lines(const std::vector<std::string> & lines) {
 }
 
 // Claude Code's environment block holds parts that differ from one user or project to the next, ahead of the parts
-// every user of a version shares: whether the working directory is a git repository (the directory itself is the
-// same stand-in for every user, inferssd/identifiers.h), the tools of the user's MCP servers among the deferred
-// tools, and the skills the user installed (server_claude_code_skill_app_has). Takes them out of the block, each as
-// Claude Code writes it, the lead-in line of its list repeated, and returns them joined by blank lines; empty when
-// there is none. anthropic_join_environment puts them after the rest of the block.
-static std::string anthropic_claude_code_user_part(std::string & environment) {
+// every user of a version shares: the working directories and whether the primary one is a git repository, the
+// tools of the user's MCP servers among the deferred tools, and the skills the user installed
+// (server_claude_code_skill_app_has). Takes them out of the block, each as Claude Code writes it, the lead-in line of
+// its list repeated, and returns them joined by blank lines; empty when there is none. *working_directories is set
+// when the working directories moved: they then keep their place under the home (SERVER_WORKING_DIRECTORIES_AS_IS).
+// anthropic_join_environment puts the parts after the rest of the block.
+static std::string anthropic_claude_code_user_part(std::string & environment, bool * working_directories) {
     std::vector<std::string> parts;
     static const std::string invoked = "You have been invoked in the following environment: \n";
-    static const std::string git     = "\n - Is a git repository: ";
     size_t at = environment.find(invoked);
     if (at != std::string::npos) {
+        // the working directories (the primary one, the additional ones under their line) and whether the primary
+        // one is a git repository, in the order sent; the platform, the shell and the rest stay
         const size_t end  = environment.find("\n\n", at);
         const size_t stop = end == std::string::npos ? environment.size() : end;
-        const size_t line = environment.find(git, at);
-        if (line != std::string::npos && line < stop) {
-            const size_t line_end = std::min(environment.find('\n', line + 1), stop);
-            parts.push_back(invoked + environment.substr(line + 1, line_end - line - 1));
-            environment.erase(line, line_end - line);
+        const size_t list = at + invoked.size();
+        std::vector<std::string> kept, moved;
+        bool additional = false;
+        for (const std::string & line : split_lines(environment.substr(list, stop - list))) {
+            additional = line == " - Additional working directories:" || (additional && line.rfind("  - ", 0) == 0);
+            const bool own = additional || line.rfind(" - Primary working directory: ", 0) == 0 ||
+                             line.rfind(" - Is a git repository: ", 0) == 0;
+            (own ? moved : kept).push_back(line);
+        }
+        if (!moved.empty()) {
+            parts.push_back(invoked + join_lines(moved));
+            environment.replace(list, stop - list, join_lines(kept));
+            *working_directories = true;
         }
     }
     static const std::string deferred = "The following deferred tools are now available via ToolSearch.";
@@ -1371,7 +1381,8 @@ static bool anthropic_user_reminder(const std::string & text) {
             text.rfind("<system-reminder>\nCodebase and user instructions are shown below.", 0) == 0);
 }
 
-static size_t anthropic_join_environment(json & messages, const std::string & after = "", bool claude_code = false) {
+static size_t anthropic_join_environment(json & messages, bool * working_directories, const std::string & after = "",
+                                         bool claude_code = false) {
     const auto role_of = [](const json & message) { return json_value(message, "role", std::string()); };
     size_t first = 0;
     while (first < messages.size() && role_of(messages[first]) == "system") {
@@ -1390,7 +1401,7 @@ static size_t anthropic_join_environment(json & messages, const std::string & af
     json & content = messages[first].at("content");
     // Claude Code: the parts of the block that are the user's own, and the reminders of the git status and the
     // project's instructions that open the message, go after the rest of the block, before its date
-    std::string user_part = claude_code ? anthropic_claude_code_user_part(environment) : std::string();
+    std::string user_part = claude_code ? anthropic_claude_code_user_part(environment, working_directories) : std::string();
     if (claude_code && content.is_array()) {
         for (size_t i = 0; i < content.size();) {
             const json & part = content[i];
@@ -1650,12 +1661,17 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
         context_tools_text = responses_context_tools_text(context_tools, "a shell");
     }
 
-    const size_t first_user_context_chars = anthropic_join_environment(oai_messages, context_tools_text, claude_code);
+    bool working_directories_as_is = false;
+    const size_t first_user_context_chars =
+        anthropic_join_environment(oai_messages, &working_directories_as_is, context_tools_text, claude_code);
     anthropic_demote_mid_conversation_system_messages(oai_messages);
     oai_body["messages"] = oai_messages;
     if (first_user_context_chars > 0) {
         // read and removed by oaicompat_chat_params_parse
         oai_body[SERVER_FIRST_USER_CONTEXT_CHARS] = first_user_context_chars;
+        if (working_directories_as_is) {
+            oai_body[SERVER_WORKING_DIRECTORIES_AS_IS] = true;
+        }
         if (!context_tools_text.empty()) {
             json names = json::array();
             for (const auto & [server, tool] : context_tools) {
