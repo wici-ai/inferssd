@@ -380,7 +380,8 @@ inline constexpr const char * SERVER_WORKING_DIRECTORIES_AS_IS = "inferssd_worki
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
-    std::vector<raw_buffer> & out_files);
+    std::vector<raw_buffer> & out_files,
+    bool * out_tools_unavailable = nullptr);
 
 // TODO: move it to server-task.cpp
 json format_embeddings_response_oaicompat(
