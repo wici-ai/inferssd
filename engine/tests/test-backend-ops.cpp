@@ -3085,6 +3085,15 @@ struct test_bin_bcast : public test_case {
 
     bool run_whole_graph() override { return nf > 1; }
 
+    double max_nmse_err() override {
+        // Fused F16 binary chains (e.g. CUDA k_bin_bcast) accumulate in FP32 and round
+        // to F16 once at the end, whereas unfused CPU evaluation rounds after every step.
+        if (type == GGML_TYPE_F16 && nf > 1) {
+            return 1e-5;
+        }
+        return 1e-7;
+    }
+
     std::string vars() override {
         return VARS_TO_STR5(type, ne, nr, nf, perm1);
     }
@@ -8566,7 +8575,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {10, 5, 4, ne3}, {1, 1, 1, 2}));
         test_cases.emplace_back(new test_repeat(GGML_TYPE_I32, {10, 5, 4, ne3}, {2, 1, 1, 1}));
         test_cases.emplace_back(new test_repeat(GGML_TYPE_I16, {10, 5, 4, ne3}, {1, 1, 1, 2}));
+        test_cases.emplace_back(new test_repeat(GGML_TYPE_F16, {10, 5, 4, ne3}, {2, 1, 1, 1}));
+        test_cases.emplace_back(new test_repeat(GGML_TYPE_F16, {10, 5, 4, ne3}, {1, 2, 1, 1}));
+        test_cases.emplace_back(new test_repeat(GGML_TYPE_F16, {10, 5, 4, ne3}, {1, 1, 2, 1}));
+        test_cases.emplace_back(new test_repeat(GGML_TYPE_F16, {10, 5, 4, ne3}, {1, 1, 1, 2}));
     }
+    test_cases.emplace_back(new test_repeat(GGML_TYPE_F16, {1, 1, 1, 1}, {1, 48, 8, 1}));
 
     for (bool view : {false, true}) {
         test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {8, 6, 4, 2}, {1, 1, 1, 1}, view));
@@ -8703,10 +8717,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // single inplace tests, especially important for WebGPU backend since kernels for inplace vs. not are different
-    test_cases.emplace_back(new test_bin_bcast(ggml_add_inplace, GGML_TYPE_F32, {16, 5, 4, 3}, {1, 1, 1, 1}, 16));
-    test_cases.emplace_back(new test_bin_bcast(ggml_mul_inplace, GGML_TYPE_F32, {16, 5, 4, 3}, {1, 1, 1, 1}, 16));
-    test_cases.emplace_back(new test_bin_bcast(ggml_sub_inplace, GGML_TYPE_F32, {16, 5, 4, 3}, {1, 1, 1, 1}, 16));
-    test_cases.emplace_back(new test_bin_bcast(ggml_div_inplace, GGML_TYPE_F32, {16, 5, 4, 3}, {1, 1, 1, 1}, 16));
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_bin_bcast(ggml_add_inplace, type, {16, 5, 4, 3}, {1, 1, 1, 1}, 16));
+        test_cases.emplace_back(new test_bin_bcast(ggml_mul_inplace, type, {16, 5, 4, 3}, {1, 1, 1, 1}, 16));
+        test_cases.emplace_back(new test_bin_bcast(ggml_sub_inplace, type, {16, 5, 4, 3}, {1, 1, 1, 1}, 16));
+        test_cases.emplace_back(new test_bin_bcast(ggml_div_inplace, type, {16, 5, 4, 3}, {1, 1, 1, 1}, 16));
+    }
 
     // fusion
     test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F32, {10, 5, 4, 3}, {2, 1, 1, 1}, 2));
@@ -8717,6 +8733,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F32, {10, 5, 4, 3}, {1, 2, 2, 2}, 7));
     test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F32, {16, 5, 4, 3}, {2, 2, 2, 2}, 8));
     test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F32, {16, 5, 4, 3}, {1, 1, 1, 1}, 16));
+    test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F16, {10, 5, 4, 3}, {2, 1, 1, 1}, 2));
+    test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F16, {16, 5, 4, 3}, {1, 2, 1, 1}, 4));
+    test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F16, {16, 5, 4, 3}, {2, 2, 2, 2}, 8));
+    test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F16, {32, 16, 1, 1}, {1, 1, 1, 1}, 1));
+    test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F16, {33, 16, 1, 1}, {1, 1, 1, 1}, 1));
 
     test_cases.emplace_back(new test_scale());
     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 2.0f, 1.0f));
@@ -9319,9 +9340,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int v : { 0, 1, 2, 3 }) {
         for (int dim : { 0, 1, 2, 3, }) {
             test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {11, 12, 13, 14}, 7, dim, v));
+            test_cases.emplace_back(new test_concat(GGML_TYPE_F16, {11, 12, 13, 14}, 7, dim, v));
             test_cases.emplace_back(new test_concat(GGML_TYPE_I32, {11, 12, 13, 14}, 7, dim, v));
         }
     }
+    for (int v : { 0, 3 }) {
+        for (int dim : { 0, 2 }) {
+            test_cases.emplace_back(new test_concat(GGML_TYPE_I16, {11, 6, 5, 3}, 7, dim, v));
+            test_cases.emplace_back(new test_concat(GGML_TYPE_I8,  {11, 6, 5, 3}, 7, dim, v));
+        }
+    }
+    // DeepSeek-V4.1 compressed KV + mask concat shapes in F16
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F16, {17, 16,  1, 1}, 33, 0, 0));
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F16, {64, 16,  1, 1}, 64, 0, 0));
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F16, {64,  1, 17, 1}, 33, 2, 0));
 
     for (ggml_sort_order order : {GGML_SORT_ORDER_ASC, GGML_SORT_ORDER_DESC}) {
         for (uint32_t i = 4; i <= 1024*1024; i *= 2) {
