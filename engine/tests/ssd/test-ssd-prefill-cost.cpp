@@ -891,6 +891,41 @@ static void test_place_pending() {
         layers, moves_new / double(layers), moves_old / double(layers), more, fewer, faster, slower);
 }
 
+// Multi-row speculative decode on an in-place graph lane: CPU cost scales linearly by routes while GPU host cost
+// stays per-expert (weights read once across rows), so high-route experts move first and cut layer makespan.
+static void test_place_decode_multi_row() {
+    ssd_place_table t;
+    t.cpu_one_us = 22.0;
+    t.cpu_early = 0.65;
+    t.vector.moved = { 150.0, 20.0, 0.0 };
+    t.in_place = true;
+    t.in_place_only = true;
+    // 20 unique RAM-hit experts across 4 speculative rows (36 total routes): 2x4-row, 4x3-row, 2x2-row, 12x1-row.
+    std::vector<ssd_place_item> items(20);
+    const int routes[20] = { 1, 4, 1, 3, 2, 1, 3, 1, 4, 1, 3, 1, 2, 1, 1, 3, 1, 1, 1, 1 };
+    for (size_t i = 0; i < items.size(); ++i) {
+        items[i].routes = routes[i];
+        items[i].mb = 3.2;
+        items[i].mb_early = 2.1;
+        items[i].movable = true;
+    }
+    const auto r = ssd_place_layer(t, 1, 8, items.data(), items.size());
+    check(near(r.time_none, 36.0 * 22.0, 1e-9), "multi-row decode: CPU-only time scales by total routes");
+    check(!r.moved.empty() && r.time < r.time_none, "multi-row decode: moving shared experts cuts layer time");
+    // Candidate order puts 4-row experts first, then 3-row, then 2-row.
+    check(r.moved.size() >= 6 && items[r.moved[0]].routes == 4 && items[r.moved[1]].routes == 4 &&
+        items[r.moved[2]].routes == 3 && items[r.moved[5]].routes == 3,
+        "multi-row decode: highest-route experts move first");
+    // When every expert has 1 route on a fast CPU (10x22=220us vs GPU 150+20k), moving 2 experts still balances
+    // or stays close; verify 1-row layer scales strictly as cpu_one_us * 1.
+    std::vector<ssd_place_item> one(10);
+    for (auto & x : one) { x.routes = 1; x.mb = 3.2; x.mb_early = 2.1; x.movable = true; }
+    const auto r1 = ssd_place_layer(t, 1, 8, one.data(), one.size());
+    check(near(r1.time_none, 10.0 * 22.0, 1e-9), "1-row decode: CPU-only time matches 10 * cpu_one_us");
+    std::printf("decode multi-row: cpu_only=%.1f us -> planned=%.1f us (moved %zu of %zu experts)\n",
+        r.time_none, r.time, r.moved.size(), items.size());
+}
+
 int main() {
     test_fit();
     test_overhead_fit();
@@ -906,6 +941,7 @@ int main() {
     test_place_m8_same();
     test_place_lanes();
     test_place_pending();
+    test_place_decode_multi_row();
     if (failures) { std::fprintf(stderr, "%d failures\n", failures); return 1; }
     std::printf("SSD_PREFILL_COST_OK\n");
     return 0;
