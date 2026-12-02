@@ -62,6 +62,7 @@ struct llama_hparams {
     uint32_t dflash_selector_rank = 0;
     uint32_t dflash_selector_top_k = 0;
     bool dflash_softcap_post = false;
+    bool dspark_sample_from_anchor = true;
     uint32_t n_tokens_delay = 0; // Voxtral Realtime output delay
     uint32_t n_layer_decision = 0;
     uint32_t n_layer; // the blocks of the model; the file's block_count is n_block()

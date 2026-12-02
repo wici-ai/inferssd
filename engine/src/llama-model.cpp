@@ -5280,9 +5280,16 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                         throw std::runtime_error("invalid DFlash2 convolution or selector geometry");
                     }
                 }
+                const bool dspark = ml.get_tensor_meta("markov_w1.weight") != nullptr;
+                if (dspark) {
+                    ml.get_key("dflash.sample_from_anchor", hparams.dspark_sample_from_anchor, false);
+                    if (hparams.dflash_selector_top_k || hparams.n_embd < 2) {
+                        throw std::runtime_error("invalid DSpark head geometry");
+                    }
+                }
                 uint32_t specialized = 0;
-                if (ml.get_tensor_meta("markov_w1.weight") ||
-                        ml.get_tensor_meta("blk.0.ctx_mix.weight") || ml.get_tensor_meta("d2t") ||
+                if (ml.get_tensor_meta("blk.0.ctx_mix.weight") || ml.get_tensor_meta("mask_embd.weight") ||
+                        ml.get_tensor_meta("joint_proj.weight") || (!dspark && ml.get_tensor_meta("d2t")) ||
                         ml.get_key("lilicorr.hidden_size", specialized, false) ||
                         ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK, specialized, false) ||
                         (ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, specialized, false) && specialized > 0)) {
@@ -12196,8 +12203,29 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 } break;
             case LLM_ARCH_DFLASH:
                 {
+                    const auto * map = ml.get_tensor_meta("d2t");
+                    const int64_t n_draft_vocab = map ? map->ne[0] : n_vocab;
+                    if (map && (map->type != GGML_TYPE_I64 || n_draft_vocab <= 0 || n_draft_vocab > n_vocab ||
+                            !ggml_is_vector(map))) {
+                        throw std::runtime_error("invalid DSpark draft-to-target vocabulary mapping");
+                    }
+                    d2t = create_tensor(tn(LLM_TENSOR_D2T), {n_draft_vocab}, TENSOR_NOT_REQUIRED);
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
-                    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_draft_vocab}, TENSOR_NOT_REQUIRED);
+                    if (d2t && !output) {
+                        throw std::runtime_error("DSpark with a mapped vocabulary requires its own output projection");
+                    }
+                    if (const auto * markov = ml.get_tensor_meta("markov_w1.weight")) {
+                        const int64_t rank = markov->ne[0];
+                        if (rank <= 0 || rank > INT64_MAX - n_embd) {
+                            throw std::runtime_error("invalid DSpark Markov rank");
+                        }
+                        dspark_markov_w1 = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W1, "weight"), {rank, n_vocab}, 0);
+                        dspark_markov_w2 = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "weight"), {rank, n_draft_vocab}, 0);
+                        dspark_markov_w2_b = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "bias"), {n_draft_vocab}, TENSOR_NOT_REQUIRED);
+                        dspark_conf_proj = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "weight"), {n_embd + rank, 1}, TENSOR_NOT_REQUIRED);
+                        dspark_conf_proj_b = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "bias"), {1}, TENSOR_NOT_REQUIRED);
+                    }
                     fc = create_tensor(tn(LLM_TENSOR_FC, "weight"), {hparams.n_embd_inp_enc(), n_embd}, 0);
                     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), {n_embd}, 0);
                     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
@@ -15924,6 +15952,18 @@ uint32_t llama_model_target_layer_ids_n(const llama_model * model) {
 
 uint32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k;
+}
+
+bool llama_model_dflash_is_dspark(const llama_model * model) {
+    return model->dspark_markov_w1 != nullptr;
+}
+
+bool llama_model_dspark_has_confidence(const llama_model * model) {
+    return model->dspark_conf_proj != nullptr;
+}
+
+bool llama_model_dspark_samples_anchor(const llama_model * model) {
+    return model->hparams.dspark_sample_from_anchor;
 }
 
 bool llama_model_has_decoder(const llama_model * model) {

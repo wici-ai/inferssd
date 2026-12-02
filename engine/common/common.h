@@ -173,6 +173,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT, // separate draft with read-only target KV
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, // block diffusion from a separate draft KV cache
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2, // block diffusion with a token-transition selector
+    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,  // block diffusion with a Markov head
     COMMON_SPECULATIVE_TYPE_COUNT          // number of types, unknown type
 };
 

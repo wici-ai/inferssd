@@ -650,6 +650,9 @@ struct llm_build_eagle3 : public llm_graph_context {
 
 struct llm_build_dflash : public llm_graph_context {
     llm_build_dflash(const llama_model & model, const llm_graph_params & params);
+
+private:
+    void build_dspark_output(const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden, ggml_tensor * base);
 };
 
 struct llm_build_raon1 : public llm_build_delta_net_base {

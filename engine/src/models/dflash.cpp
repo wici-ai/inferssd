@@ -290,7 +290,8 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
             x = ggml_mul(ctx0, x, layer.out_scale);
         }
     }
-    if (!model.dflash_selector_hidden) {
+    const bool has_aux_head = model.dflash_selector_hidden || model.dspark_markov_w1;
+    if (!has_aux_head) {
         if (auto * out_ids = build_inp_out_ids()) {
             x = ggml_get_rows(ctx0, x, out_ids);
         }
@@ -300,7 +301,7 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
 
     // Context reservation can use a much larger ubatch than the trained noise block.
     // Only the block's positions require a full vocabulary projection.
-    if (model.dflash_selector_hidden) {
+    if (has_aux_head) {
         const int64_t blocks = ubatch.n_seqs_unq;
         GGML_ASSERT(blocks > 0 && n_tokens % blocks == 0);
         const int64_t input_block_size = n_tokens / blocks;
@@ -311,9 +312,9 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
             x = ggml_cont_2d(ctx0, rows, n_embd, block_size * blocks);
         }
     }
-    auto * selector_hidden = x;
+    auto * head_hidden = x;
     x = build_lora_mm(output, x);
-    if (x->ne[0] > model.vocab.n_tokens()) {
+    if (!model.d2t && x->ne[0] > model.vocab.n_tokens()) {
         x = ggml_cont(ctx0, ggml_view_2d(ctx0, x, model.vocab.n_tokens(), x->ne[1], x->nb[1], 0));
     }
     if (model.dflash_selector_hidden) {
@@ -325,8 +326,10 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
             x = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, x, 1.0f / cap)), cap);
         }
         res->t_logits = x;
-        build_dflash2_selector(*this, model, res->t_inp_tokens, selector_hidden);
+        build_dflash2_selector(*this, model, res->t_inp_tokens, head_hidden);
         res->t_logits = nullptr; // only the selector lattice is consumed by the draft driver
+    } else if (model.dspark_markov_w1) {
+        build_dspark_output(model, res->t_inp_tokens, head_hidden, x);
     } else {
         cb(x, "result_output", -1);
         res->t_logits = x;

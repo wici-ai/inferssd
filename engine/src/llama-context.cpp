@@ -145,7 +145,7 @@ llama_context::llama_context(
         validate_shared(model.tok_embd, target ? target->tok_embd : nullptr);
         validate_shared(model.output, target ? target->output : nullptr);
 
-        if (model.arch == LLM_ARCH_EAGLE3 && model.d2t && !hparams.no_alloc) {
+        if (model.d2t && !hparams.no_alloc) {
             // The GGUF maps draft columns to absolute target token IDs. Repeated
             // or out-of-range IDs are invalid as concurrent scatter destinations.
             std::vector<int64_t> ids(model.d2t->ne[0]);
@@ -153,7 +153,8 @@ llama_context::llama_context(
             std::sort(ids.begin(), ids.end());
             if (ids.front() < 0 || ids.back() >= model.vocab.n_tokens() ||
                     std::adjacent_find(ids.begin(), ids.end()) != ids.end()) {
-                throw std::runtime_error("invalid EAGLE3 vocabulary scatter indices");
+                throw std::runtime_error(model.arch == LLM_ARCH_EAGLE3 ?
+                        "invalid EAGLE3 vocabulary scatter indices" : "invalid DSpark vocabulary scatter indices");
             }
         }
     }

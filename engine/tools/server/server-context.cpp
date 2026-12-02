@@ -1240,8 +1240,10 @@ private:
             return false;
         }
         const std::string_view arch = gguf_get_val_str(header.get(), arch_key);
-        if (params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 && arch != "dflash") {
-            SRV_ERR("draft-dflash2 requires a DFlash2 model, got architecture '%s'\n", arch.data());
+        if ((params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) && arch != "dflash") {
+            SRV_ERR("%s requires a matching DFlash-family GGUF, got architecture '%s'\n",
+                    common_speculative_type_to_str(params_base.speculative.type).c_str(), arch.data());
             return false;
         }
 
@@ -1310,7 +1312,8 @@ private:
         draft.model = model_dft.get();
         draft.cparams = placement;
         if (arch == "dflash") {
-            if (params_base.speculative.type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
+            if (params_base.speculative.type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 &&
+                    params_base.speculative.type != COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) {
                 params_base.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
             }
         } else if (arch == "eagle3") {
@@ -1509,6 +1512,7 @@ private:
             }
             if (!slot.spec && (params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
                     params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
                     params_base.speculative.type == COMMON_SPECULATIVE_TYPE_EAGLE3 ||
                     params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT)) {
                 SRV_ERR("failed to initialize the requested %s context\n",
