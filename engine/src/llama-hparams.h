@@ -224,7 +224,6 @@ struct llama_hparams {
     uint32_t indexer_top_k     = 0;
     uint32_t indexer_kpool     = 0; // k-pool size: the indexer keys are pooled per block of this many cells
     bool indexer_kpool_select_tail = false;
-    bool indexer_kpool_by_order = false;
     uint32_t indexer_kpool_row = 2;
 
     // Hy4-Flash per-layer feed-forward dimensions and sparse-layer indexers.

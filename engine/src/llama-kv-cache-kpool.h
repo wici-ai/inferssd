@@ -28,20 +28,21 @@ public:
                          bool   unified,
                      uint32_t   kv_size,
                      uint32_t   n_seq_max,
+                     uint32_t   n_pad,
                      uint32_t   n_swa,
                llama_swa_type   swa_type,
-        const llama_kv_cache::layer_filter_cb & filter);
+        const llama_kv_cache::layer_filter_cb & filter, uint32_t n_grow = llama_kv_cache::n_grow_default);
 
     // Defined out of line because layout is incomplete here.
     ~llama_kv_cache_kpool();
 
     llama_kv_cache * get_cache() const { return cache.get(); }
 
+    // Mirror the attention allocation, including rollback if the indexer cannot grow.
+    bool follow(llama_kv_cache & attention);
+
     // The model's indexer pool size, 0 for a per-token indexer.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
-
-    // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
-    bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
 
     // the memory_i edits of the cache, which also stale the pooled keys they regroup
     void clear   (bool data);
@@ -58,10 +59,8 @@ public:
     // two find_slot calls agree only while both caches see the same occupancy, which a restore cannot promise
     void state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, const llama_kv_cache::slot_info_vec_t & sinfos_attn);
 
-    // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
-    // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
-    // sequence's first one, so a ubatch only ever appends to it. A sequence edit drops it from the stale
-    // position on, or all of it for an edit at or before the first position, see stale.
+    // Each pool holds consecutive cells in sequence order, including tokens that share a position.
+    // The layout survives appends and is rebuilt after a sequence edit or rollback.
     struct layout;
 
     const layout & layout_update();

@@ -83,7 +83,7 @@ struct ssd_vram_activation {
     float situ_beta, situ_linear_beta, swiglu_limit;
 };
 struct ssd_vram_format_api {
-    uint32_t version, size;   // 5
+    uint32_t version, size;   // 6
     // requests: at most 16 experts of one routed layer.
     int (*prepare)(void * context, const struct ssd_vram_request * requests, int count, int * slots,
                    char * error, size_t error_size);
@@ -101,6 +101,8 @@ struct ssd_vram_format_api {
     int (*launch_rows)(void * context, const void * input, size_t input_stride, const int32_t * route_request,
                        const int32_t * route_row, const float * route_weight, int routes,
                        const struct ssd_vram_activation * activation, char * error, size_t error_size);
+    // Optional when only the native operand is supported for resident decode.
+    int (*supports_operand)(const struct ssd_expert_format * format);
 };
 // One host-resident expert selected for transient GPU prefill compute. The
 // request index addresses the distinct-expert union passed to prepare. RAM
@@ -250,6 +252,9 @@ struct ssd_vram_prefill_api {
     int (*seed_host)(void * context, int32_t request_index, const void * up, const void * gate, const void * down,
                      char * error, size_t error_size);
     int (*seed_wait)(void * context, int32_t request_index, char * error, size_t error_size);
+    // v13: whether this grouped engine can preserve an explicitly required operand encoding.
+    // A missing callback supports native products only.
+    int (*supports_operand)(const struct ssd_expert_format * format);
 };
 // Optional deferred-upload extension (deferred and async uploads on in the tier and its CPU owner). admit replaces the tier's admit for a borrowed RAM source, but the upload may outlive finish:
 // when *queued is 1 the caller keeps that source unchanged and leased until collect returns the request, and the

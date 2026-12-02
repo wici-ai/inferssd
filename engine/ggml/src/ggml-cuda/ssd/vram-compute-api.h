@@ -13,8 +13,8 @@ struct vram_compute_expert { const void * up; const void * gate; const void * do
 // [first, first + hits), which no other call in flight shares; the stream waits for `ready` first (null: no wait),
 // records `start` and `end` around the call, and its down rows are in host_rows() once `end` has completed.
 struct vram_format_compute_api {
-    uint32_t version, size; // 5
-    void * (*create)(int device, int latent, int hidden, int max_hits, int up_type, int gate_type, int down_type, char *,
+    uint32_t version, size; // 6
+    void * (*create)(int device, int latent, int hidden, int max_hits, int up_type, int gate_type, int down_type, ssd_expert_operand operand, char *,
                      size_t);
     void (*destroy)(void *);
     int (*compute)(void *, const vram_compute_expert *, int hits, const void * input, size_t input_bytes,
@@ -99,6 +99,7 @@ struct vram_group_compute_api {
 typedef const vram_group_compute_api * (*vram_group_compute_get_api_fn)();
 
 extern "C" {
+bool ssd_vram_decode_supports_q8_k(int up, int gate, int down);
 const vram_format_compute_api * ssd_vram_generic_format_compute_get_api();
 SSD_CUDA_EXPORT const vram_group_compute_api * ssd_vram_group_compute_get_api();
 }

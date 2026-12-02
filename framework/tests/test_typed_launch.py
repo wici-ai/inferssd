@@ -752,26 +752,15 @@ def test_the_profile_follows_the_gguf_architecture(tmp_path, layout, profile):
         assert "--temp" not in argv
 
 
-@pytest.mark.parametrize(
-    "arch,backends,expected",
-    [
-        ("hy_v4_flash", ["CUDA"], 0),
-        ("hy_v4_flash", ["ROCm"], 0),
-        ("hy_v4_flash", ["Vulkan"], "auto"),
-        ("hy_v4_flash", [], "auto"),
-        ("qwen4exp", ["CUDA"], "auto"),
-    ],
-)
-def test_hy4_experts_use_the_cpu_by_default_for_tier_builds(tmp_path, arch, backends, expected):
+@pytest.mark.parametrize("backends", [("CUDA",), ("ROCm",), ("Vulkan",), ()])
+def test_hy4_preserves_the_default_expert_budget(tmp_path, backends):
     inputs, spec, host, adapter, out = setup(tmp_path, automatic=True)
-    host["engine_gpu_backends"] = backends
-    model = model_file(tmp_path / "model.gguf", host, *qwen_like(arch))
+    host["engine_gpu_backends"] = list(backends)
+    model = model_file(tmp_path / "model.gguf", host, *qwen_like("hy_v4_flash"))
     result = resolve(replace(inputs, profile=""), replace(spec, model=model), adapter, out)
-    settings = parse((out / "settings.ssd").read_text(), overrides=spec.overrides)
-    assert settings.at("vram.budget").value == expected
-    assert settings.at("vram.budget").origin == ("file" if expected == 0 else "default")
+    setting = parse((out / "settings.ssd").read_text()).at("vram.budget")
+    assert (setting.value, setting.origin) == ("auto", "default")
     assert "--defer-experts" in result.argv
-    assert result.argv[result.argv.index("-ngl") + 1] == "99"
 
 
 @pytest.mark.parametrize("origin", ["file", "cli"])

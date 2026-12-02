@@ -3205,8 +3205,6 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,        hparams.indexer_head_size);
                     ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL,             hparams.indexer_kpool);
                     ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, hparams.indexer_kpool_select_tail, false);
-                    // pools group consecutive cells, not consecutive positions: with M-RoPE a whole image shares one position
-                    hparams.indexer_kpool_by_order = true;
                     hparams.indexer_kpool_row = 3;
                     ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.hy4_indexer_types, hparams.n_layer, false);
 

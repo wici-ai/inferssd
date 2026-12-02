@@ -3,6 +3,9 @@
 #include "activation-quant-reuse.cuh"
 #include "dense-parity.cuh"
 #include "quantize.cuh"
+#if !defined(GGML_USE_MUSA)
+#include "ssd/backend-functions.h"
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -129,6 +132,42 @@ static __global__ void mul_mat_vec_q4k_q8k(
     }
 }
 
+// Keep the eight partial sums and the final reduction order of the CPU IQ2_XXS
+// dot product. Each lane owns four consecutive values in every 32-value group.
+static __global__ void mul_mat_vec_iq2_xxs_q8k(const block_iq2_xxs * weights,
+        const block_q8_K * input, int blocks, int rows, float * output) {
+    const int lane = threadIdx.x % 8;
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 8;
+    if (row >= rows) { return; }
+    const unsigned mask = 0xffu << (threadIdx.x % 32 - lane);
+    float sum = 0;
+    for (int ib = 0; ib < blocks; ++ib) {
+        const auto & w = weights[size_t(row) * blocks + ib];
+        int total = 0;
+#pragma unroll
+        for (int group = 0; group < QK_K / 32; ++group) {
+            const uint16_t * codes = w.qs + 4 * group;
+            const uint32_t scales_signs = uint32_t(codes[2]) | (uint32_t(codes[3]) << 16);
+            const int grid = reinterpret_cast<const uint8_t *>(codes)[lane / 2];
+            const auto * values = reinterpret_cast<const uint8_t *>(&iq2xxs_grid[grid]);
+            const uint8_t signs = ksigns_iq2xs[(scales_signs >> (7 * (lane / 2))) & 127];
+            int dot = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int k = 4 * (lane % 2) + j;
+                const int value = (signs & (1u << k)) ? -int(values[k]) : int(values[k]);
+                dot += value * int(input[ib].qs[32 * group + 4 * lane + j]);
+            }
+            total += int(2 * (scales_signs >> 28) + 1) * dot;
+        }
+        sum = __fmaf_rn(__half2float(w.d) * input[ib].d, float(total), sum);
+    }
+    for (int step = 4; step; step /= 2) {
+        sum = __fadd_rn(sum, __shfl_xor_sync(mask, sum, step, 8));
+    }
+    if (lane == 0) { output[row] = sum * 0.125f; }
+}
+
 template<int warps_per_block>
 static void launch_mul_mat_vec_q4k_q8k(
         const ggml_tensor * src0,
@@ -151,6 +190,41 @@ static void launch_mul_mat_vec_q4k_q8k(
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 } // namespace
+
+extern "C" bool ggml_cuda_moe_stream_quantize_q8k(const float * x, void * operand, int64_t values, cudaStream_t stream) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(x); GGML_UNUSED(operand); GGML_UNUSED(values); GGML_UNUSED(stream);
+    return false;
+#else
+    quantize_row_q8_K_cuda(x, static_cast<block_q8_K *>(operand), values, stream);
+    return cudaGetLastError() == cudaSuccess;
+#endif
+}
+
+extern "C" bool ggml_cuda_moe_stream_mmvq_q8k_dev(int type, const void * weights, int rows,
+        int columns, const void * input, float * output, cudaStream_t stream) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(type); GGML_UNUSED(weights); GGML_UNUSED(rows); GGML_UNUSED(columns);
+    GGML_UNUSED(input); GGML_UNUSED(output); GGML_UNUSED(stream);
+    return false;
+#else
+    if (rows <= 0 || columns <= 0 || columns % QK_K) { return false; }
+    const auto * x = static_cast<const block_q8_K *>(input);
+    const int blocks = columns / QK_K;
+    if (type == GGML_TYPE_Q4_K) {
+        constexpr int warps = 8;
+        constexpr int tile = warps * Q4K_Q8K_ROWS_PER_WARP;
+        mul_mat_vec_q4k_q8k<warps><<<(rows + tile - 1) / tile, dim3(WARP_SIZE, warps), 0, stream>>>(
+                static_cast<const char *>(weights), blocks * sizeof(block_q4_K), x, blocks, rows, output);
+    } else if (type == GGML_TYPE_IQ2_XXS) {
+        mul_mat_vec_iq2_xxs_q8k<<<(rows + 15) / 16, 128, 0, stream>>>(
+                static_cast<const block_iq2_xxs *>(weights), x, blocks, rows, output);
+    } else {
+        return false;
+    }
+    return cudaGetLastError() == cudaSuccess;
+#endif
+}
 
 bool ggml_cuda_should_use_mmvq_q8k(
         const ggml_tensor * src0,

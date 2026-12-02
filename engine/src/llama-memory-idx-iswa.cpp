@@ -37,59 +37,18 @@ llama_memory_idx_iswa::llama_memory_idx_iswa(
 
         return new llama_kv_cache_kpool(
             model, type_k, type_v, v_trans, offload, unified,
-            kv_size, n_seq_max, 0, LLAMA_SWA_TYPE_NONE, filter_idx);
+            kv_size, n_seq_max, 1, 0, LLAMA_SWA_TYPE_NONE, filter_idx,
+            mem_attn->get_base()->get_can_grow() ? llama_kv_cache::n_grow_default : 0);
     }()) {}
 
 llama_memory_context_ptr llama_memory_idx_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
-    // note: repeats llama_kv_cache_iswa::init_batch, as the indexer needs the base slot infos that its context hides
-    const bool unified = mem_attn->get_base()->get_n_stream() == 1;
-
-    // first try simple split, if it fails, try equal split
-    for (const bool simple : { true, false }) {
-        if (simple && !unified) {
-            // requires equal splits, so we skip the simple split
-            continue;
-        }
-
-        balloc.split_reset();
-
-        std::vector<llama_ubatch> ubatches;
-        while (true) {
-            auto ubatch = simple ? balloc.split_simple(n_ubatch) :
-                embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified);
-
-            if (ubatch.n_tokens == 0) {
-                break;
-            }
-
-            ubatches.push_back(std::move(ubatch)); // NOLINT
-        }
-
-        if (balloc.get_n_used() < balloc.get_n_tokens()) {
-            // failed to find a suitable split
-            continue;
-        }
-
-        auto sinfos_base = mem_attn->get_base()->prepare(ubatches);
-        if (sinfos_base.empty()) {
-            continue;
-        }
-
-        auto sinfos_swa = mem_attn->get_swa()->prepare(ubatches);
-        if (sinfos_swa.empty()) {
-            continue;
-        }
-
-        assert(sinfos_base.size() == sinfos_swa.size());
-
-        // the indexer uses the base cache's slot layout; a separate one can drift from it
-        auto sinfos_idx = sinfos_base;
-
-        return std::make_unique<llama_memory_idx_iswa_context>(
-                this, std::move(sinfos_base), std::move(sinfos_swa), std::move(sinfos_idx), std::move(ubatches));
+    auto batch = mem_attn->prepare_batch(balloc, n_ubatch, embd_all);
+    if (batch.ubatches.empty()) {
+        return std::make_unique<llama_memory_idx_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
     }
-
-    return std::make_unique<llama_memory_idx_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+    auto index_slots = batch.base;
+    return std::make_unique<llama_memory_idx_iswa_context>(
+            this, std::move(batch.base), std::move(batch.swa), std::move(index_slots), std::move(batch.ubatches));
 }
 
 llama_memory_context_ptr llama_memory_idx_iswa::init_full() {
@@ -170,11 +129,13 @@ bool llama_memory_idx_iswa::cells_short(uint32_t n_tokens) const {
 }
 
 bool llama_memory_idx_iswa::reserve_cells(uint32_t n_tokens) {
-    return mem_attn->reserve_cells(n_tokens) && mem_idx->get_cache()->reserve_cells(n_tokens);
+    const bool ok = mem_attn->reserve_cells(n_tokens);
+    return mem_idx->follow(*mem_attn->get_base()) && ok;
 }
 
 bool llama_memory_idx_iswa::fit_cells(uint32_t n_tokens) {
-    return mem_attn->fit_cells(n_tokens) && mem_idx->get_cache()->fit_cells(n_tokens);
+    const bool ok = mem_attn->fit_cells(n_tokens);
+    return mem_idx->follow(*mem_attn->get_base()) && ok;
 }
 
 bool llama_memory_idx_iswa::get_can_grow() const {
@@ -189,19 +150,22 @@ void llama_memory_idx_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_
     mem_attn->state_write(io, seq_id, flags);
 
     // the indexer section goes last, so it is a pure suffix: an iSWA-only reader stops early instead of misparsing it
-    mem_idx->get_cache()->state_write(io, seq_id, flags);
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
+        mem_idx->get_cache()->state_write(io, seq_id, flags);
+    }
 }
 
 void llama_memory_idx_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    // note: repeats llama_kv_cache_iswa::state_read, as the indexer restore adopts the base cache's layout
     llama_kv_cache::slot_info_vec_t sinfos_base;
 
     try {
-        mem_attn->get_base()->state_read_sinfo(io, seq_id, flags, &sinfos_base, nullptr);
-        mem_attn->get_swa ()->state_read(io, seq_id, flags);
-
-        // must mirror the write order in state_write
-        mem_idx->state_read(io, seq_id, flags, sinfos_base);
+        mem_attn->state_read_sinfo(io, seq_id, flags, &sinfos_base);
+        if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
+            if (!mem_idx->follow(*mem_attn->get_base())) {
+                throw std::runtime_error("no memory for the indexer cache's cells");
+            }
+            mem_idx->state_read(io, seq_id, flags, sinfos_base);
+        }
     } catch (...) {
         // a half-restored context is the one state the indexer cannot fix by itself: attention holds new cells, the indexer old ones
         // drop what was being restored from both of them, which is a state they do agree on.

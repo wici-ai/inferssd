@@ -368,7 +368,10 @@ llama_context::llama_context(
                             groups.emplace_back(target, layers{});
                             group = std::prev(groups.end());
                         }
-                        group->second.push_back({ int32_t(il), { layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps } });
+                        const bool q8_k = llama_ssd::requires_q8_k_operand(
+                                model.arch, *layer.ffn_up_exps, *layer.ffn_gate_exps, *layer.ffn_down_exps);
+                        group->second.push_back({ int32_t(il), { layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps },
+                                                  q8_k ? SSD_EXPERT_OPERAND_Q8_K : SSD_EXPERT_OPERAND_NATIVE });
                     }
                 }
                 if (groups.empty()) { throw std::runtime_error("the model has no routed expert layers"); }

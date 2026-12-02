@@ -11,6 +11,8 @@ bool ggml_cuda_moe_stream_mmvf_dev(int, const void *, int64_t, int64_t, size_t,
 bool ggml_cuda_moe_stream_mmvq_quantize_dev(int, const float *, int64_t, int64_t, void *, cudaStream_t);
 bool ggml_cuda_moe_stream_mmvq_q8_dev(int, const void *, int64_t, int64_t, size_t, const void *, float *, cudaStream_t);
 bool ggml_cuda_moe_stream_mmvq_supports(int);
+bool ggml_cuda_moe_stream_quantize_q8k(const float *, void *, int64_t, cudaStream_t);
+bool ggml_cuda_moe_stream_mmvq_q8k_dev(int, const void *, int, int, const void *, float *, cudaStream_t);
 bool ggml_cuda_moe_stream_mm_supports(int);
 void * ggml_cuda_moe_stream_mm_create(int);
 void ggml_cuda_moe_stream_mm_destroy(void *);

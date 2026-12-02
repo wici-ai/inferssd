@@ -8,6 +8,7 @@
 #endif
 #include "../../ggml-common.h"
 
+
 #include "gpu-runtime.h"
 #include <algorithm>
 #include <chrono>
@@ -60,6 +61,7 @@ struct generic_engine {
     // A gate of another type than up's is quantized for on its own (the Q8_1 input depends on the weight type), into
     // device_q8 after up's operand.
     bool gate_operand = false;
+    bool q8_k = false;
     size_t q8_bytes = 0;
     cudaStream_t stream = nullptr;
     // A call's input row is staged at its first row: calls in flight at once do not share it.
@@ -76,10 +78,14 @@ struct generic_engine {
     bool poisoned = false;
     bool closed = false;
 
-    generic_engine(int device_, int latent_, int hidden_, int max_hits_, int up_type_, int gate_type_, int down_type) :
+    generic_engine(int device_, int latent_, int hidden_, int max_hits_, int up_type_, int gate_type_, int down_type, ssd_expert_operand operand) :
         device(device_), latent(latent_), hidden(hidden_), max_hits(max_hits_) {
         if (up_type_ == GGML_TYPE_IQ2_XXS && down_type == GGML_TYPE_Q2_K) {
             throw std::runtime_error("IQ2_XXS/Q2_K expert format is retired");
+        }
+        q8_k = operand == SSD_EXPERT_OPERAND_Q8_K;
+        if (q8_k && !ssd_vram_decode_supports_q8_k(up_type_, gate_type_, down_type)) {
+            throw std::runtime_error("unsupported Q8_K expert format");
         }
         const bool floating = is_float(up_type_) && is_float(gate_type_) && is_float(down_type);
         // A row is whole blocks of its format (up and gate rows span the latent, down rows the hidden), as in a
@@ -103,6 +109,9 @@ struct generic_engine {
         gate_operand = gate_type != up_type && !is_float(gate_type);
         q8_bytes = std::max((is_float(up_type) ? 0 : q8_1_bytes(latent)) + (gate_operand ? q8_1_bytes(latent) : 0),
             is_float(down_type_) ? 0 : size_t(max_hits) * q8_1_bytes(hidden));
+        if (q8_k) {
+            q8_bytes = std::max(size_t(latent), size_t(max_hits) * hidden) / QK_K * sizeof(block_q8_K);
+        }
         try {
             cuda_check(cudaSetDevice(device), "cudaSetDevice");
             cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreate");
@@ -110,7 +119,7 @@ struct generic_engine {
             cuda_check(cudaMalloc(reinterpret_cast<void **>(&device_up_gate), size_t(2 * max_hits) * hidden * sizeof(float)), "cudaMalloc up/gate");
             cuda_check(cudaMalloc(reinterpret_cast<void **>(&device_hidden), size_t(max_hits) * hidden * sizeof(float)), "cudaMalloc hidden");
             cuda_check(cudaMalloc(reinterpret_cast<void **>(&device_down), size_t(max_hits) * latent * sizeof(float)), "cudaMalloc down");
-            if (q8_bytes) { cuda_check(cudaMalloc(&device_q8, q8_bytes), "cudaMalloc Q8_1"); }
+            if (q8_bytes) { cuda_check(cudaMalloc(&device_q8, q8_bytes), "cudaMalloc expert operand"); }
             cuda_check(cudaMallocHost(reinterpret_cast<void **>(&host_input), size_t(max_hits) * latent * sizeof(float)), "cudaMallocHost input");
             cuda_check(cudaMallocHost(reinterpret_cast<void **>(&host_down), size_t(max_hits) * latent * sizeof(float)), "cudaMallocHost down");
         } catch (...) {
@@ -121,7 +130,7 @@ struct generic_engine {
         std::fprintf(stderr,
             "[ssd_vram_bridge] format=%s%s/%s latent=%d hidden=%d input=f32 hidden_quantizer=%s bitwise=0\n",
             ggml_type_name(ggml_type(up_type)), gate_name.c_str(), ggml_type_name(ggml_type(down_type_)), latent, hidden,
-            floating ? "none_f32" : "cuda_q8_1");
+            floating ? "none_f32" : (q8_k ? "q8_K" : "cuda_q8_1"));
     }
 
     void close() noexcept {
@@ -198,6 +207,12 @@ struct generic_engine {
     const void * operand(int type, const float * rows, int columns, int n, size_t offset = 0) {
         if (is_float(type)) { return rows; }
         void * q8 = static_cast<char *>(device_q8) + offset;
+        if (q8_k) {
+            if (!ggml_cuda_moe_stream_quantize_q8k(rows, q8, int64_t(columns) * n, stream)) {
+                throw std::runtime_error("Q8_K expert operand quantization failed");
+            }
+            return q8;
+        }
         if (!ggml_cuda_moe_stream_mmvq_quantize_dev(type, rows, columns, n, q8, stream)) {
             throw std::runtime_error("VRAM expert operand quantize launch failed");
         }
@@ -207,6 +222,13 @@ struct generic_engine {
     // dst (rows floats) = weights (rows of `columns` values of `type`) times row k of an operand.
     void product(int type, const void * weights, int rows, int columns, const void * x, int k, float * dst) {
         const size_t row_bytes = ggml_row_size(ggml_type(type), columns);
+        if (q8_k) {
+            const auto * row = static_cast<const block_q8_K *>(x) + size_t(k) * (columns / QK_K);
+            if (!ggml_cuda_moe_stream_mmvq_q8k_dev(type, weights, rows, columns, row, dst, stream)) {
+                throw std::runtime_error("Q8_K expert product launch failed");
+            }
+            return;
+        }
         const bool ok = is_float(type) ?
             ggml_cuda_moe_stream_mmvf_dev(type, weights, rows, columns, row_bytes,
                 static_cast<const float *>(x) + size_t(k) * columns, dst, 1, stream) :
@@ -278,10 +300,10 @@ struct generic_engine {
     }
 };
 
-void * create(int device, int latent, int hidden, int max_hits, int up_type, int gate_type, int down_type,
+void * create(int device, int latent, int hidden, int max_hits, int up_type, int gate_type, int down_type, ssd_expert_operand operand,
         char * error, size_t error_size) {
     try {
-        return new generic_engine(device, latent, hidden, max_hits, up_type, gate_type, down_type);
+        return new generic_engine(device, latent, hidden, max_hits, up_type, gate_type, down_type, operand);
     } catch (const std::exception & e) {
         if (error && error_size) { std::snprintf(error, error_size, "%s", e.what()); }
         return nullptr;
@@ -351,9 +373,18 @@ size_t host_bytes(void * context) {
 }
 } // namespace
 
+extern "C" bool ssd_vram_decode_supports_q8_k(int up, int gate, int down) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    (void) up; (void) gate; (void) down;
+    return false;
+#else
+    return up == GGML_TYPE_IQ2_XXS && gate == GGML_TYPE_IQ2_XXS && down == GGML_TYPE_Q4_K;
+#endif
+}
+
 extern "C" const vram_format_compute_api * ssd_vram_generic_format_compute_get_api() {
     static const vram_format_compute_api api = {
-        5, sizeof(vram_format_compute_api), create, destroy, compute, device_bytes, host_bytes, launch, host_rows
+        6, sizeof(vram_format_compute_api), create, destroy, compute, device_bytes, host_bytes, launch, host_rows
     };
     return &api;
 }

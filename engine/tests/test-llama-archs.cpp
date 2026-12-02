@@ -1090,7 +1090,25 @@ static int test_hy4_ssd(size_t seed, bool cuda) {
     prompt[5] = 5; // a masked token also crosses the n-gram history
     const std::vector<llama_token> suffix = {43};
     const auto expected_prefill = get_logits(reference.get(), reference_ctx.get(), prompt);
+    // The indexer follows the base slots on a full restore. A partial restore contains only SWA.
+    const auto save = [&](llama_state_seq_flags flags) {
+        std::vector<uint8_t> state(llama_state_seq_get_size_ext(reference_ctx.get(), 0, flags));
+        if (state.empty() || llama_state_seq_get_data_ext(reference_ctx.get(), state.data(), state.size(), 0, flags) != state.size()) {
+            throw std::runtime_error("failed to save Hy4 prefix");
+        }
+        return state;
+    };
+    const auto full = save(0);
+    const auto partial = save(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
     const auto expected_decode = get_logits(reference.get(), reference_ctx.get(), suffix, false, prompt.size());
+
+    llama_memory_clear(llama_get_memory(reference_ctx.get()), true);
+    if (llama_state_seq_set_data_ext(reference_ctx.get(), full.data(), full.size(), 0, 0) != full.size() ||
+            llama_state_seq_set_data_ext(reference_ctx.get(), partial.data(), partial.size(), 0,
+                LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != partial.size() ||
+            get_logits(reference.get(), reference_ctx.get(), suffix, false, prompt.size()) != expected_decode) {
+        throw std::runtime_error("Hy4 continuation changed after restoring the prefix");
+    }
 
     if (cuda) {
         devices[0] = ggml_backend_dev_by_name("CUDA0");

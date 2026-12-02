@@ -114,6 +114,16 @@ public:
     llama_kv_cache * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
 
+protected:
+    struct prepared_batch {
+        llama_kv_cache::slot_info_vec_t attention;
+        std::vector<llama_ubatch> ubatches;
+    };
+
+    prepared_batch prepare_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all);
+    void state_read_sinfo(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags,
+                          llama_kv_cache::slot_info_vec_t * attention_slots);
+
 private:
     const llama_hparams & hparams;
 

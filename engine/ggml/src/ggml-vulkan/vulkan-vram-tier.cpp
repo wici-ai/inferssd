@@ -3311,14 +3311,14 @@ const ssd_vram_residency_api residency_table = {
     residency_held,
 };
 const ssd_vram_format_api format_table = {
-    5, sizeof(ssd_vram_format_api),
-    format_prepare, format_launch, format_prepare_rows, format_launch_rows,
+    6, sizeof(ssd_vram_format_api),
+    format_prepare, format_launch, format_prepare_rows, format_launch_rows, nullptr,
 };
 const ssd_vram_prefill_api prefill_table = {
-    12, sizeof(ssd_vram_prefill_api),
+    13, sizeof(ssd_vram_prefill_api),
     prefill_prepare, prefill_transient_available, prefill_launch, prefill_finish, prefill_cancel,
     prefill_cold_active, prefill_admit_cold, prefill_lane,
-    prefill_seed_routes, prefill_seed_host, prefill_seed_wait,
+    prefill_seed_routes, prefill_seed_host, prefill_seed_wait, nullptr,
 };
 const ssd_vram_elastic_api elastic_table = {
     8, sizeof(ssd_vram_elastic_api),
