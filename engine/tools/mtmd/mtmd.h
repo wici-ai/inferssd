@@ -34,7 +34,7 @@
 
 #ifdef LLAMA_SHARED
 #    if defined(_WIN32) && !defined(__MINGW32__)
-#        ifdef LLAMA_BUILD
+#        ifdef MTMD_BUILD
 #            define MTMD_API __declspec(dllexport)
 #        else
 #            define MTMD_API __declspec(dllimport)
@@ -113,6 +113,12 @@ MTMD_API mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
                                             const struct mtmd_context_params ctx_params);
 
 MTMD_API void mtmd_free(mtmd_context * ctx);
+
+// The projector device chosen at load time. MTMD_BACKEND_DEVICE takes priority over the preferred model device.
+MTMD_API ggml_backend_dev_t mtmd_projector_device(ggml_backend_dev_t preferred);
+// Logical projector weight bytes that can reside on a discrete device given the remaining allocation budget in bytes.
+MTMD_API size_t mtmd_projector_gpu_bytes(const char * mmproj_fname, ggml_backend_dev_t device, size_t available);
+
 
 // whether we need to set non-causal mask before llama_decode
 // if chunk is nullptr, we assume the default case where chunk is an image chunk

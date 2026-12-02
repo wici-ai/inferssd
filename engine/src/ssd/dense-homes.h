@@ -2,6 +2,7 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include "llama.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -27,12 +28,12 @@ bool llama_ssd_device_streams(ggml_backend_dev_t dev);
 class llama_dense_homes {
 public:
     llama_dense_homes() = default;
-    ~llama_dense_homes();
+    LLAMA_API ~llama_dense_homes();
     llama_dense_homes(const llama_dense_homes &) = delete;
     llama_dense_homes & operator=(const llama_dense_homes &) = delete;
 
     // a matrix of layer il in host memory, whose layer runs on dev
-    void add(int il, ggml_backend_dev_t dev, ggml_tensor * matrix);
+    LLAMA_API void add(int il, ggml_backend_dev_t dev, ggml_tensor * matrix);
     // a model file and where the model maps it: a streamed layer without a pinned copy is read from it, around the
     // page cache
     struct file {
@@ -49,7 +50,7 @@ public:
     // go once a device or pinned copy holds its matrices, read from the file again if it streams from them later
     void set_drop_pages(std::function<void(const void *, size_t)> drop) { drop_pages = std::move(drop); }
     // the order the layers are held in, once every matrix is added
-    void finish();
+    LLAMA_API void finish();
 
     bool empty() const { return layers.empty(); }
     ggml_backend_dev_t device() const { return dev; }
@@ -68,7 +69,7 @@ public:
 
     // holds the next layers in order while their copies fit in `budget` bytes of the device's memory: the bytes held
     // anew; a layer held gives up its pinned copy. The work queued on the device must not read the matrices meanwhile.
-    size_t hold(size_t budget, void * host);
+    LLAMA_API size_t hold(size_t budget, void * host);
     // a pinned copy of the next streamed layer without one, the last in order first (the last to be held again): false
     // when there is none or it cannot be had
     bool pin_next();
@@ -81,6 +82,7 @@ private:
         ggml_tensor * tensor;
         ggml_backend_buffer_t host_buffer;
         void * host_data;
+        void * host_extra;
     };
     struct layer {
         int il = -1;

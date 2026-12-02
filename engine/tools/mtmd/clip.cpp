@@ -9,11 +9,14 @@
 #include "ggml-cpp.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml/src/ggml-ssd/gpu/provider.h"
 #include "ggml/src/ggml-ssd/gpu/shared-memory.h"
 #include "ggml/src/ggml-ssd/host/arbiter.h"
 #include "ggml/src/ggml-ssd/platform/file.h"
 #include "ggml/src/ggml-ssd/runtime-services.h"
 #include "ggml/src/ggml-ssd/stream/cpu-weights.h"
+#include "ggml/src/ggml-ssd/stream/runtime.h"
+#include "src/ssd/dense-homes.h"
 #include "gguf.h"
 
 #include <algorithm>
@@ -26,6 +29,7 @@
 #include <fstream>
 #include <map>
 #include <stdexcept>
+#include <set>
 #include <unordered_set>
 #include <vector>
 #include <cinttypes>
@@ -147,6 +151,73 @@ static void clip_image_convert_f32_to_u8(const clip_image_f32& src, clip_image_u
 #endif
 
 
+ggml_backend_dev_t mtmd_projector_device(ggml_backend_dev_t preferred) {
+    if (const auto * name = std::getenv("MTMD_BACKEND_DEVICE")) {
+        if (const auto device = ggml_backend_dev_by_name(name)) {
+            return device;
+        }
+    }
+    if (preferred) {
+        return preferred;
+    }
+    const auto gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    return gpu ? gpu : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+}
+
+// A projector scheduler owns its graph and device ring, but uses the text context's host ledger.
+struct clip_weight_stream {
+    explicit clip_weight_stream(const ssd::runtime_services & shared) : services(shared), runtime(services) {
+        services.gpu_transport = nullptr;
+        services.source = nullptr;
+        runtime.set_streaming(false);
+    }
+
+    ~clip_weight_stream() {
+        if (services.gpu_transport) {
+            services.gpu->transport->destroy(services.gpu_transport);
+        }
+    }
+
+    bool open(ggml_backend_t backend, const char * path, ggml_backend_buffer_t file_buffer) {
+        const auto device = ggml_backend_get_device(backend);
+        services.gpu = ssd::gpu::provider_for_device(device);
+        const auto * transport = ssd::gpu::dense_transport(services.gpu);
+        if (!transport) {
+            return false;
+        }
+        services.gpu_device = services.gpu->device_ordinal(backend);
+        if (services.gpu_device < 0) {
+            return false;
+        }
+        char error[512] {};
+        services.gpu_transport = transport->create(&services, services.gpu_device, error, sizeof(error));
+        if (!services.gpu_transport) {
+            LOG_WRN("%s: could not create projector GPU transport: %s\n", __func__, error);
+            return false;
+        }
+        const int fd = ssd::platform::open_direct_matching(path, ggml_ssd_weight_fd(file_buffer));
+        if (fd < 0) {
+            LOG_WRN("%s: could not open direct projector GPU file %s\n", __func__, path);
+            return false;
+        }
+        const ssd::gpu::stream_file file {ggml_backend_buffer_get_base(file_buffer),
+            ggml_backend_buffer_get_size(file_buffer), fd};
+        if (!runtime.stream_files(&file, 1)) {
+            LOG_WRN("%s: GPU transport could not register the projector file %s\n", __func__, path);
+            return false;
+        }
+        if (!services.gpu->attach_services(backend, &services, error, sizeof(error))) {
+            LOG_WRN("%s: could not attach projector GPU transport: %s\n", __func__, error);
+            return false;
+        }
+        return true;
+    }
+
+    ssd::runtime_services services;
+    ssd::stream::runtime runtime;
+    std::set<const ggml_tensor *> matrices;
+};
+
 struct clip_ctx {
     clip_model model;
     mtmd_tiny_voca tiny_voca;
@@ -162,6 +233,8 @@ struct clip_ctx {
     ggml_backend_t backend = nullptr;
     ggml_backend_t backend_cpu = nullptr;
     std::shared_ptr<ggml_backend_buffer> buf;
+    llama_dense_homes ssd_homes;
+    std::unique_ptr<clip_weight_stream> ssd_stream;
     const ssd::runtime_services * ssd_services;
 
     int max_nodes = 8192;
@@ -171,8 +244,18 @@ struct clip_ctx {
 
     bool debug_output_embeddings = false;
 
-    explicit clip_ctx(const clip_context_params & ctx_params) : ssd_services(ctx_params.ssd_services) {
+    explicit clip_ctx(const clip_context_params & ctx_params, bool metadata_only = false)
+            : ssd_services(ctx_params.ssd_services) {
         flash_attn_type = ctx_params.flash_attn_type;
+        if (ctx_params.image_min_tokens > 0) {
+            model.hparams.custom_image_min_tokens = ctx_params.image_min_tokens;
+        }
+        if (ctx_params.image_max_tokens > 0) {
+            model.hparams.custom_image_max_tokens = ctx_params.image_max_tokens;
+        }
+        if (metadata_only) {
+            return;
+        }
         backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
         if (!backend_cpu) {
             throw std::runtime_error("failed to initialize CPU backend");
@@ -187,16 +270,17 @@ struct clip_ctx {
             }
         }
         if (ctx_params.use_gpu) {
-            auto backend_name = std::getenv("MTMD_BACKEND_DEVICE");
-            if (backend_name != nullptr) {
-                backend = ggml_backend_init_by_name(backend_name, nullptr);
-                if (!backend) {
-                    LOG_WRN("%s: Warning: Failed to initialize \"%s\" backend, falling back to default GPU backend\n", __func__, backend_name);
-                }
+            auto device = mtmd_projector_device(ctx_params.preferred_device);
+            if (device == ggml_backend_get_device(backend_cpu)) {
+                device = nullptr;
             }
-            if (!backend) {
-                backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
-                backend = backend ? backend : ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);
+            if (device) {
+                backend = ggml_backend_dev_init(device, nullptr);
+                if (!backend) {
+                    LOG_WRN("%s: failed to initialize projector backend %s\n", __func__, ggml_backend_dev_name(device));
+                    backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+                    backend = backend ? backend : ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);
+                }
             }
         }
 
@@ -207,13 +291,6 @@ struct clip_ctx {
         } else {
             backend = backend_cpu;
             LOG_INF("%s: CLIP using CPU backend\n", __func__);
-        }
-
-        if (ctx_params.image_min_tokens > 0) {
-            model.hparams.custom_image_min_tokens = ctx_params.image_min_tokens;
-        }
-        if (ctx_params.image_max_tokens > 0) {
-            model.hparams.custom_image_max_tokens = ctx_params.image_max_tokens;
         }
 
         backend_ptrs.push_back(backend_cpu);
@@ -231,6 +308,11 @@ struct clip_ctx {
     }
 
     ~clip_ctx() {
+        if (ssd_stream) {
+            ggml_backend_sched_synchronize(sched.get());
+            ssd_stream->runtime.release_ring();
+        }
+        sched.reset();
         ggml_backend_free(backend);
         if (backend != backend_cpu) {
             ggml_backend_free(backend_cpu);
@@ -983,6 +1065,71 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
 // clip_model_loader
 //
 
+struct clip_projector_slot {
+    ggml_tensor * tensor;
+    size_t device_bytes;
+    uint64_t stream_bytes;
+};
+
+struct clip_projector_placement {
+    std::vector<clip_projector_slot> slots;
+    size_t count = 0;
+    size_t device_bytes = 0;
+};
+
+static clip_projector_placement clip_plan_projector(ggml_context * tensors, ggml_backend_dev_t device,
+        size_t available, bool can_stream) {
+    clip_projector_placement plan;
+    const auto buft = ggml_backend_dev_buffer_type(device);
+    const size_t alignment = ggml_backend_buft_get_alignment(buft);
+    const size_t max_buffer_bytes = ggml_backend_buft_get_max_size(buft);
+    for (auto * tensor = ggml_get_first_tensor(tensors); tensor; tensor = ggml_get_next_tensor(tensors, tensor)) {
+        const size_t size = ggml_backend_buft_get_alloc_size(buft, tensor);
+        if (size > SIZE_MAX - (alignment - 1)) {
+            throw std::runtime_error("projector tensor allocation size exceeds the supported range");
+        }
+        const size_t bytes = GGML_PAD(size, alignment);
+        uint64_t stream_bytes = UINT64_MAX;
+        if (can_stream && ggml_n_dims(tensor) == 2) {
+            const uint64_t workspace = sizeof(uint16_t) * uint64_t(ggml_nelements(tensor));
+            if (workspace <= available && bytes <= (available - workspace) / ssd::stream::runtime::ring_bytes_for(1)) {
+                stream_bytes = ssd::stream::runtime::ring_bytes_for(bytes) + workspace;
+            }
+        }
+        plan.slots.push_back({tensor, bytes, stream_bytes});
+    }
+
+    // A single device buffer holds the resident subset. Pack smaller tensors first so a large spill cannot block a fit.
+    std::stable_sort(plan.slots.begin(), plan.slots.end(), [](const auto & a, const auto & b) {
+        return a.device_bytes < b.device_bytes;
+    });
+    const auto limit = std::min(available, max_buffer_bytes);
+    while (plan.count < plan.slots.size() && plan.slots[plan.count].device_bytes <= limit - plan.device_bytes) {
+        plan.device_bytes += plan.slots[plan.count++].device_bytes;
+    }
+    if (!can_stream || plan.count == plan.slots.size()) {
+        return plan;
+    }
+
+    // Leave the shared transport enough capacity for an eligible spill when the device can stream one.
+    uint64_t stream_bytes = UINT64_MAX;
+    for (size_t i = plan.count; i < plan.slots.size(); ++i) {
+        stream_bytes = std::min(stream_bytes, plan.slots[i].stream_bytes);
+    }
+    size_t count = plan.count;
+    size_t device_bytes = plan.device_bytes;
+    while (stream_bytes > available - device_bytes && count > 0) {
+        const auto & slot = plan.slots[--count];
+        device_bytes -= slot.device_bytes;
+        stream_bytes = std::min(stream_bytes, slot.stream_bytes);
+    }
+    if (stream_bytes <= available - device_bytes) {
+        plan.count = count;
+        plan.device_bytes = device_bytes;
+    }
+    return plan;
+}
+
 struct clip_model_loader {
     ggml_context_ptr ctx_meta;
     gguf_context_ptr ctx_gguf;
@@ -1066,7 +1213,7 @@ struct clip_model_loader {
         }
         if (ssd_weights) {
             auto * buffer = ggml_ssd_buffer_open(ssd_weights, fname, ssd::platform::stream_fd(indexed.get()),
-                data_offset, data_size);
+                0, data_offset + data_size);
             if (!buffer) {
                 throw std::runtime_error("failed to open SSD projector weights");
             }
@@ -1631,46 +1778,74 @@ struct clip_model_loader {
         }
     }
 
-    bool load_ssd_on_gpu(clip_ctx & clip, const std::vector<ggml_tensor *> & tensors,
-            const std::map<std::string, size_t> & offsets) {
+    void place_ssd_weights(clip_ctx & clip) {
         const auto * services = clip.ssd_services;
         if (!services || !services->host || clip.backend == clip.backend_cpu) {
-            return false;
+            return;
         }
-        const auto dev = ggml_backend_get_device(clip.backend);
-        const auto buft = ggml_backend_get_default_buffer_type(clip.backend);
-        const size_t bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(clip.ctx_data.get(), buft);
-        size_t free = 0, total = 0;
-        ggml_backend_dev_memory(dev, &free, &total);
-        if (!bytes || services->gpu_reserve_bytes >= free || bytes > free - services->gpu_reserve_bytes) {
-            return false;
-        }
-        auto admitted = services->host->take(ssd::gpu::shares_host_memory(dev) ? bytes : 0);
-        if (!admitted) {
-            return false;
-        }
-        ggml_backend_buffer_ptr device_buffer(ggml_backend_alloc_ctx_tensors_from_buft(clip.ctx_data.get(), buft));
-        if (!device_buffer) {
-            return false;
-        }
-        ggml_backend_buffer_set_usage(device_buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        auto * const base = static_cast<char *>(ggml_backend_buffer_get_base(ssd_buffer.get()));
-        for (const auto * t : tensors) {
-            auto * target = ggml_get_tensor(clip.ctx_data.get(), t->name);
-            ggml_tensor source = *t;
-            source.buffer = ssd_buffer.get();
-            source.data = base + offsets.at(t->name);
-            if (!ggml_ssd_tensor_upload(&source, target, services->host)) {
-                return false;
+        const auto device = ggml_backend_get_device(clip.backend);
+        const bool shared = ssd::gpu::shares_host_memory(device);
+        if (!shared && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            ggml_backend_dev_props props {};
+            ggml_backend_dev_get_props(device, &props);
+            const auto used = services->host->use_gpu(props.device_id);
+            if (!used) {
+                throw std::runtime_error(used.error);
             }
         }
-        admitted.value.commit();
-        clip.buf = std::move(device_buffer);
-        LOG_INF("%s: placed %zu bytes of SSD projector weights on %s\n", __func__, bytes, ggml_backend_name(clip.backend));
-        return true;
+
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(device, &free, &total);
+        size_t available = free > services->gpu_reserve_bytes ? free - services->gpu_reserve_bytes : 0;
+        if (shared) {
+            const auto room = services->host->measure(0);
+            if (room) {
+                available = static_cast<size_t>(std::min<uint64_t>(available, room.value.surplus()));
+            }
+        }
+        const bool can_stream = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+            ssd::gpu::dense_transport(ssd::gpu::provider_for_device(device));
+        auto plan = clip_plan_projector(clip.ctx_data.get(), device, available, can_stream);
+        size_t held = 0;
+        if (plan.count > 0) {
+            auto admitted = services->host->take(shared ? plan.device_bytes : 0);
+            if (admitted) {
+                for (size_t i = 0; i < plan.count; ++i) {
+                    clip.ssd_homes.add(0, device, plan.slots[i].tensor);
+                }
+                clip.ssd_homes.finish();
+                held = clip.ssd_homes.hold(plan.device_bytes, services->host);
+                if (held) {
+                    admitted.value.commit();
+                }
+            }
+        }
+
+        size_t spilled = 0;
+        for (const auto & slot : plan.slots) {
+            if (ggml_ssd_tensor_is_weight(slot.tensor)) {
+                spilled += ggml_nbytes(slot.tensor);
+            }
+        }
+        LOG_INF("%s: %zu SSD projector bytes resident on %s, %zu bytes file-backed\n",
+            __func__, held, ggml_backend_name(clip.backend), spilled);
+        if (!spilled || !can_stream) {
+            return;
+        }
+        auto stream = std::make_unique<clip_weight_stream>(*services);
+        for (const auto & slot : plan.slots) {
+            if (ggml_n_dims(slot.tensor) == 2 && ggml_ssd_tensor_is_weight(slot.tensor)) {
+                stream->matrices.insert(slot.tensor);
+            }
+        }
+        if (!stream->matrices.empty() && stream->open(clip.backend, fname.c_str(), ssd_buffer.get())) {
+            stream->runtime.use_spilled_matrices(device, stream->matrices);
+            stream->runtime.attach(clip.sched.get());
+            clip.ssd_stream = std::move(stream);
+        }
     }
 
-    void load_tensors(clip_ctx & ctx_clip) {
+    void load_tensors(clip_ctx & ctx_clip, bool metadata_only = false) {
         auto & model = ctx_clip.model;
         auto & hparams = model.hparams;
         std::map<std::string, size_t> tensor_offset;
@@ -1733,7 +1908,7 @@ struct clip_model_loader {
             if (ssd_buffer) {
                 ggml_tensor source = *ggml_get_tensor(ctx_meta.get(), name.c_str());
                 source.buffer = ssd_buffer.get();
-                source.data = static_cast<char *>(ggml_backend_buffer_get_base(ssd_buffer.get())) + it->second;
+                source.data = static_cast<char *>(ggml_backend_buffer_get_base(ssd_buffer.get())) + data_offset + it->second;
                 ggml_backend_tensor_get(&source, &value, 0, sizeof(value));
                 return value;
             }
@@ -2533,7 +2708,9 @@ struct clip_model_loader {
                 GGML_ASSERT(false && "unknown projector type");
         }
 
-        load_tensor_data(ctx_clip, tensors_to_load, tensor_offset, fin, data_offset);
+        if (!metadata_only) {
+            load_tensor_data(ctx_clip, tensors_to_load, tensor_offset, fin, data_offset);
+        }
     }
 
     void load_tiny_voca(clip_ctx & clip) {
@@ -2607,19 +2784,17 @@ struct clip_model_loader {
             const std::map<std::string, size_t> & tensor_offset, std::ifstream & fin, size_t data_offset) {
         const auto buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
         if (ssd_buffer) {
-            if (load_ssd_on_gpu(ctx_clip, tensors_to_load, tensor_offset)) {
-                return;
-            }
             auto * const base = static_cast<char *>(ggml_backend_buffer_get_base(ssd_buffer.get()));
             for (const auto * t : tensors_to_load) {
                 auto * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), t->name);
                 cur->buffer = nullptr;
                 cur->data = nullptr;
-                if (ggml_backend_tensor_alloc(ssd_buffer.get(), cur, base + tensor_offset.at(t->name)) != GGML_STATUS_SUCCESS) {
+                if (ggml_backend_tensor_alloc(ssd_buffer.get(), cur, base + data_offset + tensor_offset.at(t->name)) != GGML_STATUS_SUCCESS) {
                     throw std::runtime_error(string_format("failed to bind SSD projector tensor %s", t->name));
                 }
             }
             ctx_clip.buf = ssd_buffer;
+            place_ssd_weights(ctx_clip);
             return;
         }
 
@@ -2902,6 +3077,41 @@ struct clip_model_loader {
         }
     }
 };
+
+size_t mtmd_projector_gpu_bytes(const char * fname, ggml_backend_dev_t device, size_t available) {
+    if (!fname || !device || !available || ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+            ssd::gpu::shares_host_memory(device)) {
+        return 0;
+    }
+    try {
+        clip_model_loader loader(fname, nullptr);
+        const clip_context_params params {};
+        const bool can_stream = ssd::gpu::dense_transport(ssd::gpu::provider_for_device(device));
+        size_t resident = 0;
+        bool skip_audio = false;
+        const auto count = [&](clip_modality modality) {
+            clip_ctx clip(params, true);
+            loader.load_hparams(clip.model, modality);
+            loader.load_tensors(clip, true);
+            const auto plan = clip_plan_projector(clip.ctx_data.get(), device, available, can_stream);
+            for (size_t i = 0; i < plan.count; ++i) {
+                resident += ggml_nbytes(plan.slots[i].tensor);
+            }
+            available -= plan.device_bytes;
+            return clip.proj_type() == PROJECTOR_TYPE_GEMMA3NV;
+        };
+        if (loader.has_vision) {
+            skip_audio = count(CLIP_MODALITY_VISION);
+        }
+        if (loader.has_audio && !skip_audio) {
+            count(CLIP_MODALITY_AUDIO);
+        }
+        return resident;
+    } catch (const std::exception & e) {
+        LOG_DBG("%s: could not size projector weights: %s\n", __func__, e.what());
+        return 0;
+    }
+}
 
 clip_ctx * clip_init_tiny_voca(const char * fname, clip_context_params params, ggml_ssd_weights * weights) {
     // The audio heads and both frame stacks share the CPU weight budget.
@@ -3971,6 +4181,13 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;
+    }
+
+    if (ctx->ssd_stream) {
+        ggml_backend_sched_ssd_copy_stats copies {};
+        ggml_backend_sched_ssd_copy_stats_get(ctx->sched.get(), &copies);
+        LOG_DBG("%s: SSD projector GPU copies=%" PRIu64 ", bytes=%" PRIu64 ", readahead=%" PRIu64 "\n",
+            __func__, copies.dense_tensors, copies.dense_bytes, copies.dense_readahead);
     }
 
     // the last node is the embedding tensor

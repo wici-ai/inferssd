@@ -44,6 +44,7 @@ struct clip_context_params {
     ggml_backend_sched_eval_callback cb_eval;
     void * cb_eval_user_data;
     const ssd::runtime_services * ssd_services = nullptr;
+    ggml_backend_dev_t preferred_device = nullptr;
 };
 
 struct clip_init_result {

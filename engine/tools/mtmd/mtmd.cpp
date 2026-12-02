@@ -223,6 +223,8 @@ struct mtmd_context {
             /* cb_eval           */ ctx_params.cb_eval,
             /* cb_eval_user_data */ ctx_params.cb_eval_user_data,
             /* ssd_services      */ ssd_weights ? llama_ssd_context_services(ctx_params.ssd_context) : nullptr,
+            /* preferred_device  */ ssd_weights && llama_model_n_devices(text_model) > 0 ?
+                                    llama_model_get_device(text_model, 0) : nullptr,
         };
 
         auto res = clip_init(mmproj_fname, ctx_clip_params, ssd_weights);
