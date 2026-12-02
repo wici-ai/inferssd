@@ -44,6 +44,11 @@ ggml_tensor * build_preview_mlp(ggml_context * ctx, ggml_backend_sched_t schedul
         std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes, llama_ssd_cpu_sink_runtime & runtime,
         ggml_tensor * residual, const preview_block_weights & weights, const llama_magi2_row_order & order,
         llama_ssd::head_routes * observed_routes = nullptr);
+// Dense MLP rows are independent. Commit this range into the existing state.
+ggml_tensor * build_preview_mlp_update(ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
+        std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes, llama_ssd_cpu_sink_runtime & runtime,
+        ggml_tensor * residual, const preview_block_weights & weights, const llama_magi2_row_order & order,
+        int64_t first, int64_t count);
 
 // Model graph only. The owner reserves/executes it on its existing scheduler and preserves
 // grouped BF16 residual, routing state and source/cache ownership across all 40 blocks.

@@ -340,6 +340,7 @@ preview_denoise_stats run_preview_denoiser(
     std::vector<size_t> required;
     uint64_t peak_device_workspace = is_host ? 0 : persist_bytes;
     bool split_blocks = false;
+    int64_t dense_mlp_rows = rows;
     const auto target_workspace = [&] {
         return persist_bytes + model.stream_ring_bytes() + ggml_backend_sched_get_buffer_size(sched, target);
     };
@@ -465,12 +466,12 @@ preview_denoise_stats run_preview_denoiser(
             t.order, t.sin, t.cos, offsets.data(), 2, fused && *fused != 0);
         append_copy(ctx, graph.get_gf(), state, t.residual[(layer + 1) % 2]);
     };
-    const auto build_mlp = [&](int32_t layer) {
+    const auto build_mlp = [&](int32_t layer, int64_t first, int64_t count) {
         auto * ctx = graph.get_ctx();
         auto * state = t.residual[(layer + 1) % 2];
-        // The graph reads the intermediate state before its final copy overwrites it.
-        auto * result = build_preview_mlp(ctx, sched, cpu, graph.cpu_sink_nodes, runtime, state, blocks[layer], t.order);
-        append_copy(ctx, graph.get_gf(), result, state);
+        auto * updated = build_preview_mlp_update(ctx, sched, cpu, graph.cpu_sink_nodes, runtime, state,
+            blocks[layer], t.order, first, count);
+        ggml_build_forward_expand(graph.get_gf(), updated);
     };
     const auto build_post = [&](size_t i) {
         auto * ctx = graph.get_ctx();
@@ -503,6 +504,17 @@ preview_denoise_stats run_preview_denoiser(
             }
         }
     };
+    const auto shrink_dense_mlp = [&](const preview_workspace_error & error) {
+        if (dense_mlp_rows <= 1) { return false; }
+        dense_mlp_rows = (dense_mlp_rows + 1) / 2;
+        LLAMA_LOG_INFO("MAGI-2 retrying dense MLP with at most %lld rows per graph: %s\n",
+            static_cast<long long>(dense_mlp_rows), error.what());
+        return true;
+    };
+    const auto mlp_label = [&](const std::string & label, int64_t start, int64_t count) {
+        return count == rows ? label + " MLP" : label + " MLP rows " + std::to_string(start) +
+            "-" + std::to_string(start + count);
+    };
     ggml_backend_sched_reset(sched);
     if (model.needs_dense_placement()) {
         stream_reservation_scope sizing(model);
@@ -513,8 +525,10 @@ preview_denoise_stats run_preview_denoiser(
             if (schedule.corrector_order(i) > schedule.corrector_order(longest_step)) { longest_step = i; }
         }
         bool sizing_block = false;
+        bool sizing_dense_mlp = false;
         const auto templates = [&](graph_mode mode) {
             sizing_block = false;
+            sizing_dense_mlp = false;
             build_pre(0);
             compute("pre-adapter reserve", 0, -1, mode);
             sizing_block = true;
@@ -523,8 +537,14 @@ preview_denoise_stats run_preview_denoiser(
                 if (split_blocks) {
                     build_attention(layer);
                     compute(label + " attention reserve", 0, layer, mode);
-                    build_mlp(layer);
-                    compute(label + " MLP reserve", 0, layer, mode);
+                    sizing_dense_mlp = preview_layer_is_dense(layer);
+                    const int64_t per_graph = sizing_dense_mlp ? dense_mlp_rows : rows;
+                    for (int64_t first = 0; first < rows; first += per_graph) {
+                        const auto count = std::min(per_graph, rows - first);
+                        build_mlp(layer, first, count);
+                        compute(mlp_label(label, first, count) + " reserve", 0, layer, mode);
+                    }
+                    sizing_dense_mlp = false;
                 } else {
                     build_block(layer);
                     compute(label + " reserve", 0, layer, mode);
@@ -542,6 +562,7 @@ preview_denoise_stats run_preview_denoiser(
                 break;
             } catch (const preview_workspace_error & error) {
                 if (shrink_after_refusal(error)) { continue; }
+                if (sizing_dense_mlp && shrink_dense_mlp(error)) { continue; }
                 if (!sizing_block || split_blocks) { throw; }
                 split_blocks = true;
                 LLAMA_LOG_INFO("MAGI-2 reserving separate attention and MLP graphs: %s\n", error.what());
@@ -586,7 +607,16 @@ preview_denoise_stats run_preview_denoiser(
             }
             if (split_blocks) {
                 execute([&] { build_attention(layer); }, label + " attention", i, layer);
-                execute([&] { build_mlp(layer); }, label + " MLP", i, layer);
+                const bool dense = preview_layer_is_dense(layer);
+                for (int64_t first = 0; first < rows;) {
+                    const auto count = dense ? std::min(dense_mlp_rows, rows - first) : rows;
+                    try {
+                        execute([&] { build_mlp(layer, first, count); }, mlp_label(label, first, count), i, layer);
+                        first += count;
+                    } catch (const preview_workspace_error & error) {
+                        if (!dense || !shrink_dense_mlp(error)) { throw; }
+                    }
+                }
             }
             if (report_stream) {
                 ggml_backend_sched_ssd_copy_stats final{};
@@ -610,6 +640,7 @@ preview_denoise_stats run_preview_denoiser(
                     ",\"backend\":" + backend +
                     ",\"read_us\":" + std::to_string(final.dense_read_us - start.dense_read_us) +
                     ",\"split_graph\":" + std::string(split_blocks ? "true" : "false") +
+                    ",\"dense_mlp_max_rows\":" + std::to_string(split_blocks && preview_layer_is_dense(layer) ? dense_mlp_rows : rows) +
                     ",\"ring_slots\":" + std::to_string(model.stream_ring_weights()) +
                     ",\"ring_bytes\":" + std::to_string(model.stream_ring_bytes()) + "}");
                 if (!recorded) { throw std::runtime_error(recorded.error); }

@@ -159,6 +159,27 @@ ggml_tensor * build_preview_mlp(ggml_context * ctx, ggml_backend_sched_t schedul
     return out;
 }
 
+ggml_tensor * build_preview_mlp_update(ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
+        std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes, llama_ssd_cpu_sink_runtime & runtime,
+        ggml_tensor * residual, const preview_block_weights & w, const llama_magi2_row_order & order,
+        int64_t first, int64_t count) {
+    auto * slice = residual;
+    auto rows = order;
+    if (first || count != residual->ne[1]) {
+        if (!preview_layer_is_dense(w.layer) || first < 0 || count <= 0 || count > residual->ne[1] - first) {
+            throw std::invalid_argument("invalid MAGI-2 Preview dense MLP row range");
+        }
+        slice = ggml_view_2d(ctx, residual, residual->ne[0], count, residual->nb[1], first * residual->nb[1]);
+        int64_t at = 0;
+        for (size_t i = 0; i < rows.counts.size(); ++i) {
+            const auto next = at + order.counts[i];
+            rows.counts[i] = std::max<int64_t>(0, std::min(first + count, next) - std::max(first, at));
+            at = next;
+        }
+    }
+    return ggml_cpy(ctx, build_preview_mlp(ctx, scheduler, cpu, nodes, runtime, slice, w, rows), slice);
+}
+
 ggml_tensor * build_preview_block(
         ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
         std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes, llama_ssd_cpu_sink_runtime & runtime,

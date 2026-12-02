@@ -197,7 +197,7 @@ static int compare_cpu_ssd_first_block(const char * manifest, const char * headr
         sin[i] = std::sin(float(i) * .017f);
         cos[i] = std::cos(float(i) * .017f);
     }
-    enum class weight_path { resident, streamed, split };
+    enum class weight_path { resident, streamed, split, tiled };
     const auto run = [&](weight_path path) {
         const bool streamed = path != weight_path::resident;
         char error[512] = {};
@@ -250,10 +250,10 @@ static int compare_cpu_ssd_first_block(const char * manifest, const char * headr
         ggml_backend_tensor_set(residual, input.data(), 0, input.size() * sizeof(input.front()));
         ggml_backend_tensor_set(s, sin.data(), 0, sin.size() * sizeof(sin.front()));
         ggml_backend_tensor_set(c, cos.data(), 0, cos.size() * sizeof(cos.front()));
-        const auto compute = [&](ggml_tensor * result) {
-            require(result->type == GGML_TYPE_BF16 && ggml_nbytes(result) == ggml_nbytes(output), "first dense output shape/type");
+        const auto compute = [&](ggml_tensor * update) {
+            require(update->op == GGML_OP_CPY && update->type == GGML_TYPE_BF16, "first dense output shape/type");
             auto * gf = graph.get_gf();
-            ggml_build_forward_expand(gf, ggml_cpy(graph.get_ctx(), result, output));
+            ggml_build_forward_expand(gf, update);
             std::vector<size_t> required;
             require(llama_ssd_prepare_compute_graph(sched.get(), gf, required, {}), "cannot prepare the first-block graph");
             require(llama_ssd_reserve_prepared_compute_graph(sched.get(), gf, required, executors.primary(), UINT64_MAX, {}),
@@ -263,13 +263,19 @@ static int compare_cpu_ssd_first_block(const char * manifest, const char * headr
             ggml_backend_sched_reset(sched.get());
             graph.reset();
         };
-        if (path == weight_path::split) {
-            compute(build_preview_attention(graph.get_ctx(), residual, weights, order, s, c, offsets, 2, true));
-            compute(build_preview_mlp(graph.get_ctx(), sched.get(), cpu, graph.cpu_sink_nodes, executors.primary(),
-                output, weights, order));
+        if (path == weight_path::split || path == weight_path::tiled) {
+            auto * attention = build_preview_attention(graph.get_ctx(), residual, weights, order, s, c, offsets, 2, true);
+            compute(ggml_cpy(graph.get_ctx(), attention, output));
+            // Five rows cuts through a modality, exercising both offset and row counts.
+            const int64_t per_graph = path == weight_path::tiled ? 5 : rows;
+            for (int64_t first = 0; first < rows; first += per_graph) {
+                compute(build_preview_mlp_update(graph.get_ctx(), sched.get(), cpu, graph.cpu_sink_nodes, executors.primary(),
+                    output, weights, order, first, std::min<int64_t>(per_graph, rows - first)));
+            }
         } else {
-            compute(build_preview_block(graph.get_ctx(), sched.get(), cpu, graph.cpu_sink_nodes, executors.primary(),
-                residual, weights, order, s, c, offsets, 2));
+            auto * block = build_preview_block(graph.get_ctx(), sched.get(), cpu, graph.cpu_sink_nodes, executors.primary(),
+                residual, weights, order, s, c, offsets, 2);
+            compute(ggml_cpy(graph.get_ctx(), block, output));
         }
         std::vector<ggml_bf16_t> result(input.size());
         ggml_backend_tensor_get(output, result.data(), 0, result.size() * sizeof(result.front()));
@@ -278,12 +284,15 @@ static int compare_cpu_ssd_first_block(const char * manifest, const char * headr
     const auto resident = run(weight_path::resident);
     const auto streamed = run(weight_path::streamed);
     const auto split = run(weight_path::split);
+    const auto tiled = run(weight_path::tiled);
     require(std::all_of(streamed.begin(), streamed.end(), [](ggml_bf16_t v) { return std::isfinite(ggml_bf16_to_fp32(v)); }),
         "nonfinite native CPU SSD output");
     require(!std::memcmp(resident.data(), streamed.data(), streamed.size() * sizeof(streamed.front())),
         "native CPU SSD and resident first dense block output differs");
     require(!std::memcmp(split.data(), streamed.data(), streamed.size() * sizeof(streamed.front())),
         "separate attention and MLP changed the first dense block output");
+    require(!std::memcmp(tiled.data(), streamed.data(), streamed.size() * sizeof(streamed.front())),
+        "row-tiled dense MLP changed the first dense block output");
     const auto sha = sha_hex(streamed.data(), streamed.size() * sizeof(streamed.front()));
     std::printf("MAGI2_CPU_SSD_BLOCK_TWIN_PASS layer=0 rows=%d output_elements=%zu bf16_sha256=%s\n", rows, streamed.size(), sha.c_str());
     return 0;
