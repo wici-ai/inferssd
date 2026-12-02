@@ -60,6 +60,7 @@ struct img_tool {
                     resize_bicubic(src, dst, target_resolution.width, target_resolution.height);
                     break;
                 case RESIZE_ALGO_BICUBIC_PILLOW:
+                case RESIZE_ALGO_BICUBIC_TORCH:
                 case RESIZE_ALGO_LANCZOS:
                     resize_pillow(src, dst, target_resolution.width, target_resolution.height, algo);
                     break;
@@ -83,6 +84,7 @@ struct img_tool {
                     resize_bicubic(src, resized_image, new_width, new_height);
                     break;
                 case RESIZE_ALGO_BICUBIC_PILLOW:
+                case RESIZE_ALGO_BICUBIC_TORCH:
                 case RESIZE_ALGO_LANCZOS:
                     resize_pillow(src, resized_image, new_width, new_height, algo);
                     break;
@@ -317,6 +319,7 @@ private:
         // Fixed-point precision: 22 bits = 32 (int32_t) - 8 (uint8_t pixels) - 2 (headroom for accumulation)
         // This allows encoding fractional weights as integers: weight * 2^22
         const int PRECISION_BITS = 32 - 8 - 2;
+        const bool torch_coefficients = algo == RESIZE_ALGO_BICUBIC_TORCH;
 
         // Bicubic filter function with a = -0.5 (Note that GGML/PyTorch takes a = -0.75)
         // Returns filter weight for distance x from pixel center
@@ -436,15 +439,23 @@ private:
                 bounds[xx * 2 + 1] = xcnt;
             }
 
-            // Convert floating-point coefficients to fixed-point integers
-            // Formula: int32 = round(float * 2^PRECISION_BITS)
-            weights.resize(outSize * ksize);
-            for (int i = 0; i < outSize * ksize; i++) {
-                if (pre_weights[i] < 0) {
-                    weights[i] = static_cast<int32_t>(-0.5 + pre_weights[i] * (1 << PRECISION_BITS));
-                } else {
-                    weights[i] = static_cast<int32_t>(0.5 + pre_weights[i] * (1 << PRECISION_BITS));
+            // Torchvision quantizes this same filter to the largest precision that fits int16_t.
+            int precision = PRECISION_BITS;
+            if (torch_coefficients) {
+                const double max_weight = *std::max_element(pre_weights.begin(), pre_weights.end());
+                for (precision = 0; precision < PRECISION_BITS; ++precision) {
+                    if (static_cast<int>(0.5 + max_weight * (1 << (precision + 1))) >= (1 << 15)) {
+                        break;
+                    }
                 }
+            }
+            const double scale_fixed = std::ldexp(1.0, precision);
+            const int restore_precision = 1 << (PRECISION_BITS - precision);
+            weights.resize(pre_weights.size());
+            for (size_t i = 0; i < pre_weights.size(); ++i) {
+                const double weight = pre_weights[i];
+                const int32_t quantized = static_cast<int32_t>(weight * scale_fixed + (weight < 0 ? -0.5 : 0.5));
+                weights[i] = quantized * restore_precision;
             }
 
             return ksize;

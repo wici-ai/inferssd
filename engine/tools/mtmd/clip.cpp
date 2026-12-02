@@ -1026,6 +1026,7 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
             } break;
         case PROJECTOR_TYPE_HUNYUANOCR:
         case PROJECTOR_TYPE_HUNYUANVL:
+        case PROJECTOR_TYPE_HY_V4_FLASH:
             {
                 builder = std::make_unique<clip_graph_hunyuanocr>(ctx, img);
             } break;
@@ -1731,6 +1732,23 @@ struct clip_model_loader {
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
                         hparams.set_limit_image_tokens(256, 16384);
                         hparams.set_warmup_n_tokens(32*32);
+                    } break;
+                case PROJECTOR_TYPE_HY_V4_FLASH:
+                    {
+                        hparams.n_merge = 2;
+                        hparams.image_resize_algo = RESIZE_ALGO_BICUBIC_TORCH;
+                        hparams.image_resize_pad = false;
+                        hparams.image_round_half_even = true;
+                        hparams.ffn_op = FFN_GELU;
+                        log_ffn_op = "gelu";
+                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
+                        if (hparams.n_merge <= 0) {
+                            throw std::runtime_error("invalid HY V4 Flash vision merge factor");
+                        }
+                        hparams.set_limit_image_tokens(4, 4096);
+                        get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels, false);
+                        get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
+                        hparams.set_warmup_n_tokens(46 * 46);
                     } break;
                 case PROJECTOR_TYPE_LFM2A:
                     {
@@ -2579,20 +2597,30 @@ struct clip_model_loader {
                 } break;
             case PROJECTOR_TYPE_HUNYUANOCR:
             case PROJECTOR_TYPE_HUNYUANVL:
+            case PROJECTOR_TYPE_HY_V4_FLASH:
                 {
                     // proj.0 -> mm.0 (conv1), proj.2 -> mm.2 (conv2), mlp -> mm.model.fc (linear)
                     model.mm_0_w            = get_tensor(string_format(TN_LLAVA_PROJ, 0, "weight"));
                     model.mm_0_b            = get_tensor(string_format(TN_LLAVA_PROJ, 0, "bias"));
                     model.mm_1_w            = get_tensor(string_format(TN_LLAVA_PROJ, 2, "weight"));
                     model.mm_1_b            = get_tensor(string_format(TN_LLAVA_PROJ, 2, "bias"));
-                    model.mm_model_proj     = get_tensor(string_format(TN_MM_PROJECTOR, "weight"));
-                    model.mm_model_proj_b   = get_tensor(string_format(TN_MM_PROJECTOR, "bias"));
-                    model.mm_pre_norm_w     = get_tensor(string_format(TN_MM_PRE_NORM, "weight"));
-                    model.mm_post_norm_w    = get_tensor(string_format(TN_MM_POST_NORM, "weight"));
-                    model.mm_img_begin      = get_tensor(TN_TOK_IMG_BEGIN);
-                    model.mm_img_end        = get_tensor(TN_TOK_IMG_END);
-                    model.image_newline     = get_tensor(TN_IMAGE_NEWLINE);
-                    model.view_seperator    = get_tensor(TN_IMAGE_SEPERATOR, false);
+                    model.mm_pre_norm_w = get_tensor(string_format(TN_MM_PRE_NORM, "weight"));
+                    model.image_newline = get_tensor(TN_IMAGE_NEWLINE);
+                    if (model.proj_type == PROJECTOR_TYPE_HY_V4_FLASH) {
+                        const ggml_tensor * pos = model.position_embeddings;
+                        const int64_t grid = pos ? std::lround(std::sqrt(double(pos->ne[1]))) : 0;
+                        if (!pos || pos->type != GGML_TYPE_F32 || !ggml_is_matrix(pos) ||
+                                pos->ne[0] != hparams.n_embd || grid * grid != pos->ne[1]) {
+                            throw std::runtime_error("HY V4 Flash requires a square F32 vision position grid");
+                        }
+                    } else {
+                        model.mm_model_proj   = get_tensor(string_format(TN_MM_PROJECTOR, "weight"));
+                        model.mm_model_proj_b = get_tensor(string_format(TN_MM_PROJECTOR, "bias"));
+                        model.mm_post_norm_w  = get_tensor(string_format(TN_MM_POST_NORM, "weight"));
+                        model.mm_img_begin    = get_tensor(TN_TOK_IMG_BEGIN);
+                        model.mm_img_end      = get_tensor(TN_TOK_IMG_END);
+                        model.view_seperator  = get_tensor(TN_IMAGE_SEPERATOR, false);
+                    }
                 } break;
             case PROJECTOR_TYPE_JANUS_PRO:
                 {
@@ -3520,6 +3548,8 @@ int clip_n_output_tokens_x(const struct clip_ctx * ctx, struct clip_image_f32 * 
         case PROJECTOR_TYPE_HUNYUANVL:
         case PROJECTOR_TYPE_YOUTUVL:
             return (img->nx / params.patch_size) / 2;
+        case PROJECTOR_TYPE_HY_V4_FLASH:
+            return img->nx / (params.patch_size * params.n_merge) + 1;
         case PROJECTOR_TYPE_MUSE_GLIMMER:
         case PROJECTOR_TYPE_STEP3VL:
             return img->nx / (params.patch_size * params.n_merge);
@@ -3542,6 +3572,8 @@ int clip_n_output_tokens_y(const struct clip_ctx * ctx, struct clip_image_f32 * 
         case PROJECTOR_TYPE_HUNYUANVL:
         case PROJECTOR_TYPE_YOUTUVL:
             return (img->ny / params.patch_size) / 2;
+        case PROJECTOR_TYPE_HY_V4_FLASH:
+            return img->ny / (params.patch_size * params.n_merge);
         case PROJECTOR_TYPE_MUSE_GLIMMER:
         case PROJECTOR_TYPE_STEP3VL:
             return img->ny / (params.patch_size * params.n_merge);
@@ -3741,6 +3773,11 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
                 int ow = (img->nx / patch_size) / merge;
                 int oh = (img->ny / patch_size) / merge;
                 n_patches = (ow + 1) * oh + 2;
+            } break;
+        case PROJECTOR_TYPE_HY_V4_FLASH:
+            {
+                const int step = patch_size * params.n_merge;
+                n_patches = (img->nx / step + 1) * (img->ny / step);
             } break;
         case PROJECTOR_TYPE_LFM2A:
             {
@@ -4279,8 +4316,9 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                 // do nothing
             } break;
         case PROJECTOR_TYPE_HUNYUANVL:
+        case PROJECTOR_TYPE_HY_V4_FLASH:
             {
-                // Compute the HunyuanVL 2D position embedding on CPU (with the
+                // Interpolate the learned 2D position embedding on CPU (with the
                 // custom sf=(target+0.1)/n_grid bilinear sampling that the
                 // reference implementation uses) and upload it to the graph
                 // input declared in clip_graph_hunyuanocr::build().
@@ -4293,9 +4331,18 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                 const int     out_w   = pos_w;                    // pw
                 const int     out_h   = pos_h;                    // ph
 
-                // Pull weight to host.
-                std::vector<float> src(n_embd * n_pos);
-                ggml_backend_tensor_get(src_t, src.data(), 0, ggml_nbytes(src_t));
+                // Keep only the two source rows needed by the current interpolation stripe.
+                // The published Flash position table is much larger than the direct weight budget.
+                const size_t stripe_elements = size_t(n_grid) * n_embd;
+                const size_t stripe_bytes = stripe_elements * sizeof(float);
+                std::vector<float> row0(stripe_elements), row1(stripe_elements);
+                int cached0 = -1, cached1 = -1;
+                const auto fill_row = [&](std::vector<float> & row, int & cached, int y) {
+                    if (cached != y) {
+                        ggml_backend_tensor_get(src_t, row.data(), size_t(y) * stripe_bytes, stripe_bytes);
+                        cached = y;
+                    }
+                };
 
                 // Output layout matches ggml_new_tensor_2d(F32, n_embd, out_h*out_w):
                 //   ne[0] = n_embd (fastest), ne[1] = out_h*out_w
@@ -4313,6 +4360,16 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                     int y1 = y0 + 1;
                     y0 = std::clamp(y0, 0, n_grid - 1);
                     y1 = std::clamp(y1, 0, n_grid - 1);
+                    if (cached1 == y0) {
+                        std::swap(cached0, cached1);
+                        row0.swap(row1);
+                    }
+                    fill_row(row0, cached0, y0);
+                    if (y1 != y0) {
+                        fill_row(row1, cached1, y1);
+                    }
+                    const float * src0 = row0.data();
+                    const float * src1 = y0 == y1 ? src0 : row1.data();
                     float wy1 = std::clamp(fy - (float)y0, 0.0f, 1.0f);
                     const float wy0 = 1.0f - wy1;
                     for (int x = 0; x < out_w; ++x) {
@@ -4329,10 +4386,10 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                         const float w10 = wy1 * wx0;
                         const float w11 = wy1 * wx1;
 
-                        const float * s00 = &src[((size_t)y0 * n_grid + x0) * n_embd];
-                        const float * s01 = &src[((size_t)y0 * n_grid + x1) * n_embd];
-                        const float * s10 = &src[((size_t)y1 * n_grid + x0) * n_embd];
-                        const float * s11 = &src[((size_t)y1 * n_grid + x1) * n_embd];
+                        const float * s00 = src0 + size_t(x0) * n_embd;
+                        const float * s01 = src0 + size_t(x1) * n_embd;
+                        const float * s10 = src1 + size_t(x0) * n_embd;
+                        const float * s11 = src1 + size_t(x1) * n_embd;
                         float * d         = &dst[((size_t)y * out_w + x) * n_embd];
                         for (int c = 0; c < n_embd; ++c) {
                             d[c] = w00 * s00[c] + w01 * s01[c] + w10 * s10[c] + w11 * s11[c];
@@ -4580,6 +4637,8 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_HUNYUANOCR:
         case PROJECTOR_TYPE_HUNYUANVL:
             return ctx->model.mm_model_proj->ne[1];
+        case PROJECTOR_TYPE_HY_V4_FLASH:
+            return ctx->model.mm_1_w->ne[3];
         case PROJECTOR_TYPE_COGVLM:
             return ctx->model.mm_4h_to_h_w->ne[1];
         case PROJECTOR_TYPE_DEEPSEEKOCR:
