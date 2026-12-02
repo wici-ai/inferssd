@@ -391,25 +391,45 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             case GGML_OP_RMS_NORM:
             case GGML_OP_GROUP_NORM:
             case GGML_OP_L2_NORM:
+            case GGML_OP_SUM:
             case GGML_OP_SUM_ROWS:
+            case GGML_OP_MEAN:
+            case GGML_OP_SOFT_MAX:
             case GGML_OP_SSM_CONV:
             case GGML_OP_SSM_SCAN:
             case GGML_OP_CLAMP:
             case GGML_OP_TRI:
             case GGML_OP_DIAG:
+            case GGML_OP_CONCAT:
             case GGML_OP_MUL:
             case GGML_OP_ADD:
+            case GGML_OP_ADD_ID:
             case GGML_OP_SUB:
             case GGML_OP_DIV:
             case GGML_OP_GLU:
             case GGML_OP_SCALE:
+            case GGML_OP_FILL:
+            case GGML_OP_LEAKY_RELU:
+            case GGML_OP_SQR:
+            case GGML_OP_SQRT:
+            case GGML_OP_SIN:
+            case GGML_OP_COS:
+            case GGML_OP_LOG:
             case GGML_OP_UNARY:
             case GGML_OP_GET_ROWS:
             case GGML_OP_SET_ROWS:
             case GGML_OP_SET:
+            case GGML_OP_DUP:
             case GGML_OP_CPY:
             case GGML_OP_CONT:
             case GGML_OP_REPEAT:
+            case GGML_OP_ARGSORT:
+            case GGML_OP_TOP_K:
+            case GGML_OP_ROW_MASK:
+            case GGML_OP_TOP_K_MASK:
+            case GGML_OP_DSV4_HC_COMB:
+            case GGML_OP_DSV4_HC_PRE:
+            case GGML_OP_DSV4_HC_POST:
                 return true;
             default:
                 return ggml_op_is_empty(op);
@@ -551,6 +571,29 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
 
                 // the .dst() becomes the last fused tensor
                 node.add_fused(gf->nodes[i]);
+            }
+        } else if (node.op() == GGML_OP_SSM_CONV && i + 1 < n &&
+                   gf->nodes[i + 1]->op == GGML_OP_UNARY &&
+                   ggml_get_unary_op(gf->nodes[i + 1]) == GGML_UNARY_OP_SILU) {
+            ops[0] = GGML_OP_SSM_CONV;
+            ops[1] = GGML_OP_UNARY;
+            if (ggml_can_fuse(gf, i, ops, 2)) {
+                node.add_fused(gf->nodes[++i]);
+            }
+        } else if ((node.op() == GGML_OP_UNARY ||
+                    node.op() == GGML_OP_SCALE ||
+                    node.op() == GGML_OP_CLAMP ||
+                    node.op() == GGML_OP_LEAKY_RELU ||
+                    node.op() == GGML_OP_SQR ||
+                    node.op() == GGML_OP_SQRT ||
+                    node.op() == GGML_OP_SIN ||
+                    node.op() == GGML_OP_COS ||
+                    node.op() == GGML_OP_LOG) &&
+                   i + 1 < n && gf->nodes[i + 1]->op == GGML_OP_MUL) {
+            ops[0] = node.op();
+            ops[1] = GGML_OP_MUL;
+            if (ggml_can_fuse(gf, i, ops, 2)) {
+                node.add_fused(gf->nodes[++i]);
             }
         }
 
