@@ -558,6 +558,7 @@ class MODEL_ARCH(IntEnum):
     HY_V3            = 151
     KOKORO           = 152
     POCKETTTS        = 153
+    MUSE_GLIMMER     = 154
 
 
 class VISION_PROJECTOR_TYPE(IntEnum):
@@ -1148,6 +1149,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.TINY_VOCA:        "tiny-voca",
     MODEL_ARCH.KOKORO:           "kokoro",
     MODEL_ARCH.POCKETTTS:        "pockettts",
+    MODEL_ARCH.MUSE_GLIMMER:     "muse-glimmer",
 }
 
 VISION_PROJECTOR_TYPE_NAMES: dict[VISION_PROJECTOR_TYPE, str] = {
@@ -4567,6 +4569,26 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_UP_SHEXP,
         MODEL_TENSOR.FFN_DOWN_SHEXP,
     ],
+    MODEL_ARCH.MUSE_GLIMMER: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.ATTN_QKV,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_Q_NORM,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_K_NORM,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_GATE,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_POST_NORM,
+        MODEL_TENSOR.FFN_PRE_NORM,
+        MODEL_TENSOR.FFN_POST_NORM,
+    ],
     MODEL_ARCH.POCKETTTS: [
         MODEL_TENSOR.TOKEN_EMBD,
         MODEL_TENSOR.OUTPUT_NORM,
@@ -4834,6 +4856,7 @@ class GGUFValueType(IntEnum):
 
 class VisionProjectorType:
     TINY_VOCA = "tiny_voca"
+    MUSE_GLIMMER = "muse-glimmer"
     KOKORO = "kokoro"
     POCKETTTS_SPKENC = "pockettts_spkenc"
     POCKETTTS_GEN = "pockettts_gen"

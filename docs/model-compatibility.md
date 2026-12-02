@@ -48,6 +48,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | DBRX, Grok, Arctic, AFMoE, GroveMoE, dots, SmallThinker | `dbrx`, `grok`, `arctic`, `afmoe`, `grovemoe`, `dots1`, `smallthinker` |
 | Apertus, Arcee, BitNet, Deci, Jais, Orion, Pangu Embedded, PLM, Seed-OSS, Xverse | `apertus`, `arcee`, `bitnet`, `deci`, `jais`, `jais2`, `orion`, `pangu-embedded`, `plm`, `seed_oss`, `xverse` |
 | BERT and related encoders, Llama Embed, Gemma Embedding | `bert`, `modern-bert`, `neo-bert`, `nomic-bert`, `nomic-bert-moe`, `jina-bert-v2`, `jina-bert-v3`, `eurobert`, `llama-embed`, `gemma-embedding` |
+| Meta Muse Glimmer 30B text and image input | `muse-glimmer` with the matching vision projector ([Meta GGUFs](https://huggingface.co/meta-models/Muse-Glimmer-30B-GGUF/tree/b44f1072cf75e918a1b82a3a17b45c4389b076e7)) |
 | EmbeddingGemma 2 text, image and audio embeddings | `gemma-embedding2` with optional Gemma 4 vision/audio projector |
 | T5/Flan-T5 and T5 encoder | `t5`, `t5encoder` |
 | Dream, LLaDA, RND1 (diffusion) | `dream`, `llada`, `llada-moe`, `rnd1` |
@@ -80,6 +81,12 @@ The port uses llama.cpp [Granite Switch support](https://github.com/ggml-org/lla
 The native `granite_swa` graph runs GraniteSWA and GraniteMoeSWA GGUFs. It uses the shared cache for full and sliding-window attention, reads attention sinks from the checkpoint, and streams dense and routed expert weights with the native SSD budget. The converter accepts both `GraniteSWAForCausalLM` and `GraniteMoeSWAForCausalLM`.
 
 The implementation follows [Granite SWA support](https://github.com/ggml-org/llama.cpp/commit/7221e24f579efbb5fd2a2ced1fffaef1aff2fe0d) and the [b12900 graph and converter](https://github.com/ggml-org/llama.cpp/tree/441d0459869d534e94919e61c2193b4b7e8ef4a4). IBM publishes [Granite Swash 2B](https://huggingface.co/ibm-granite/granite-swash-2b) and [Granite Swash 3B A600M](https://huggingface.co/ibm-granite/granite-swash-3b-a600m) source checkpoints.
+
+## Meta Muse Glimmer
+
+The native text graph uses full and sliding-window attention. RoPE applies to the sliding-window layers. Pass the matching `--mmproj` to process images. The target model and projector use the native weight budget. This compatibility entry covers target-model generation and image input. DFlash draft checkpoints use a separate architecture.
+
+The converter supports the raw [Muse Glimmer checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-30B/tree/1297fd7dfeac4598948a5d15886968435c81c2b7) with separate text and `--mmproj` outputs. The port follows [llama.cpp Muse Glimmer support](https://github.com/ggml-org/llama.cpp/commit/62bf73d25c53b8161f8a22894d4f90c4aebbd7d0).
 
 ## Multimodal models
 
