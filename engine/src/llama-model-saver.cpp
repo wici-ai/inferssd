@@ -501,6 +501,7 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_TOKENIZER_MODEL,                   vocab.get_tokenizer_model());
     add_kv(LLM_KV_TOKENIZER_PRE,                     vocab.get_tokenizer_pre());
     add_kv(LLM_KV_TOKENIZER_LIST,                    tokens);
+    add_kv(LLM_KV_TOKENIZER_SUPPRESS_TOKENS,         vocab.get_suppress_tokens());
     add_kv(LLM_KV_TOKENIZER_TOKEN_TYPE,              token_types);
     add_kv(LLM_KV_TOKENIZER_TOKEN_TYPE_COUNT,        vocab.n_token_types());
     add_kv(LLM_KV_TOKENIZER_SCORES,                  scores);

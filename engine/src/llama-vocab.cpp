@@ -1695,6 +1695,7 @@ struct llama_vocab::impl {
 
     std::unordered_map<std::string, llama_token> token_to_id;
     std::vector<token_data>                      id_to_token;
+    std::vector<llama_token>                    suppress_tokens;
 
     std::vector<llama_token> cache_special_tokens;
     std::vector<std::string> cache_token_to_piece; // llama_token_to_piece(special = true);
@@ -2422,6 +2423,24 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
 
                 LLAMA_LOG_WARN("%s: override '%s' to 'true' for Gemma4\n", __func__, kv(LLM_KV_TOKENIZER_ADD_BOS).c_str());
             }
+        }
+
+        const std::string suppress_key = kv(LLM_KV_TOKENIZER_SUPPRESS_TOKENS);
+        const int64_t suppress_idx = gguf_find_key(ctx, suppress_key.c_str());
+        if (suppress_idx != -1) {
+            if (gguf_get_kv_type(ctx, suppress_idx) != GGUF_TYPE_ARRAY ||
+                    gguf_get_arr_type(ctx, suppress_idx) != GGUF_TYPE_INT32) {
+                throw std::runtime_error(format("invalid gguf type for %s", suppress_key.c_str()));
+            }
+            const auto * ids = static_cast<const int32_t *>(gguf_get_arr_data(ctx, suppress_idx));
+            const size_t n_ids = gguf_get_arr_n(ctx, suppress_idx);
+            for (size_t i = 0; i < n_ids; ++i) {
+                if (ids[i] >= 0 && size_t(ids[i]) < id_to_token.size()) {
+                    suppress_tokens.push_back(ids[i]);
+                }
+            }
+            std::sort(suppress_tokens.begin(), suppress_tokens.end());
+            suppress_tokens.erase(std::unique(suppress_tokens.begin(), suppress_tokens.end()), suppress_tokens.end());
         }
 
         // auto-detect special tokens by text
@@ -3826,6 +3845,10 @@ bool llama_vocab::get_add_space_prefix() const {
     return pimpl->add_space_prefix;
 }
 
+const std::vector<llama_token> & llama_vocab::get_suppress_tokens() const {
+    return pimpl->suppress_tokens;
+}
+
 bool llama_vocab::get_add_bos() const {
     return pimpl->add_bos;
 }
@@ -4049,6 +4072,14 @@ llama_token llama_vocab_nl (const struct llama_vocab * vocab) {
 
 llama_token llama_vocab_pad(const struct llama_vocab * vocab) {
     return vocab->token_pad();
+}
+
+const llama_token * llama_vocab_get_suppress_tokens(const struct llama_vocab * vocab, int32_t * n_suppress_tokens) {
+    const auto & tokens = vocab->get_suppress_tokens();
+    if (n_suppress_tokens) {
+        *n_suppress_tokens = int32_t(tokens.size());
+    }
+    return tokens.empty() ? nullptr : tokens.data();
 }
 
 bool llama_vocab_get_add_bos(const struct llama_vocab * vocab) {

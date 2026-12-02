@@ -1155,6 +1155,9 @@ extern "C" {
     LLAMA_API llama_token llama_vocab_pad(const struct llama_vocab * vocab); // padding
     LLAMA_API llama_token llama_vocab_mask(const struct llama_vocab * vocab); // mask
 
+    // Model-specific tokens excluded from sampling. The returned pointer belongs to the vocabulary.
+    LLAMA_API const llama_token * llama_vocab_get_suppress_tokens(const struct llama_vocab * vocab, int32_t * n_suppress_tokens);
+
     LLAMA_API bool llama_vocab_get_add_bos(const struct llama_vocab * vocab);
     LLAMA_API bool llama_vocab_get_add_eos(const struct llama_vocab * vocab);
     LLAMA_API bool llama_vocab_get_add_sep(const struct llama_vocab * vocab);

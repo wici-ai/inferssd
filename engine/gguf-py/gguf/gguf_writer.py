@@ -1174,6 +1174,9 @@ class GGUFWriter:
     def add_tokenizer_pre(self, pre: str) -> None:
         self.add_string(Keys.Tokenizer.PRE, pre)
 
+    def add_suppress_tokens(self, tokens: Sequence[int]) -> None:
+        self.add_key_value(Keys.Tokenizer.SUPPRESS_TOKENS, tokens, GGUFValueType.ARRAY, GGUFValueType.INT32)
+
     def add_token_list(self, tokens: Sequence[str] | Sequence[bytes] | Sequence[bytearray]) -> None:
         self.add_array(Keys.Tokenizer.LIST, tokens)
 
