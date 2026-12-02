@@ -955,7 +955,9 @@ static int ggml_backend_sched_stream_backend(ggml_backend_sched_t sched, ggml_te
         backend = tensor_backend_id(x->view_src);
     }
     const int cpu = sched->n_backends - 1;
-    if (backend >= 0 && backend < cpu && ggml_backend_supports_op(sched->backends[backend], node)) {
+    if (backend >= 0 && backend < cpu &&
+            ggml_backend_dev_type(ggml_backend_get_device(sched->backends[backend])) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+            ggml_backend_supports_op(sched->backends[backend], node)) {
         return backend;
     }
     for (backend = 0; backend < cpu; ++backend) {

@@ -704,6 +704,7 @@ struct llama_model::impl {
 
     // after ctxs_bufs: its device copies go before the host buffers its matrices return to
     std::unique_ptr<llama_dense_homes> dense_homes;
+    std::set<const ggml_tensor *> file_stream_matrices;
     std::unique_ptr<ggml_ssd_weights, decltype(&ggml_ssd_weights_free)> ssd_weights{nullptr, ggml_ssd_weights_free};
 };
 
@@ -10194,8 +10195,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    // the layers' matrices homed in host memory: the SSD context moves into the GPU what its memory holds
-    if (!ml.homed_matrices.empty() && !ml.no_alloc) {
+    const bool stream_moe_matrices = params.ssd_homes && hparams.n_expert > 0 && !ml.file_stream_matrices.empty() &&
+        n_devices() == 1 && llama_ssd_device_streams(devices.front().dev);
+    // Dense homes carry the original file extents even when the fitter has already placed the resident matrices.
+    if ((!ml.homed_matrices.empty() || stream_moe_matrices) && !ml.no_alloc) {
         auto homes = std::make_unique<llama_dense_homes>();
         size_t bytes = 0;
         for (const auto & [il, matrix] : ml.homed_matrices) {
@@ -10205,7 +10208,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         homes->finish();
         for (size_t i = 0; i < shard_buffers.size(); ++i) {
             if (auto * buffer = shard_buffers[i]) {
-                homes->add_file(ml.paths[i], ggml_backend_buffer_get_base(buffer),
+                homes->add_file(user_source ? user_source->path : ml.paths[i], ggml_backend_buffer_get_base(buffer),
                     ggml_backend_buffer_get_size(buffer), ggml_ssd_weight_fd(buffer));
             }
         }
@@ -10224,8 +10227,13 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 }
             }
         });
-        LLAMA_LOG_INFO("%s: %zu layer matrices (%.2f GiB) homed in host memory for the SSD context to place\n",
-                __func__, ml.homed_matrices.size(), bytes / 1024.0 / 1024.0 / 1024.0);
+        if (!ml.homed_matrices.empty()) {
+            LLAMA_LOG_INFO("%s: %zu layer matrices (%.2f GiB) homed in host memory for the SSD context to place\n",
+                    __func__, ml.homed_matrices.size(), bytes / 1024.0 / 1024.0 / 1024.0);
+        }
+        if (stream_moe_matrices) {
+            pimpl->file_stream_matrices = std::move(ml.file_stream_matrices);
+        }
         pimpl->dense_homes = std::move(homes);
     }
 
@@ -10281,6 +10289,10 @@ bool llama_model_lora_has_tok_embd(const llama_model * model, llama_adapter_lora
 
 llama_dense_homes * llama_model::dense_homes() const {
     return pimpl->dense_homes.get();
+}
+
+const std::set<const ggml_tensor *> & llama_model::file_stream_matrices() const {
+    return pimpl->file_stream_matrices;
 }
 
 std::string llama_model::arch_name() const {

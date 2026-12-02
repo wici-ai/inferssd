@@ -175,8 +175,8 @@ static int llama_model_load(struct gguf_context * metadata, llama_model_set_tens
         } else {
             model.drop_nextn_blocks(ml);
         }
-        // A model without routed experts homes its layers' matrices for the SSD context; one with them loads its layers
-        // into the GPU as before, its experts placed by the SSD expert executor.
+        // Dense-only models can rebalance initially GPU-assigned matrices between GPU and host. MoE models keep
+        // that resident placement; matrices left on SSD are separately eligible for the dense transport.
         ml.home_layer_matrices = params.ssd_homes && model.hparams.n_expert == 0;
         if (params.defer_experts && (ml.use_mmap || ml.ssd_weight_budget)) {
             ml.build_expert_tensor_index(model.hparams);

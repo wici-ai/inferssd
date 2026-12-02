@@ -18,7 +18,7 @@ const ggml_backend_sched_ssd_hooks runtime::hooks_{
         std::lock_guard<std::mutex> lock(r.mutex_); r.phase_ = phase >= 0 && phase <= 2 ? phase : 0; },
     [](void * p, ggml_backend_sched_ssd_copy_stats * out) { auto & r = *static_cast<runtime *>(p);
         std::lock_guard<std::mutex> lock(r.mutex_); *out = r.stats_; },
-    [](void *) {} // The placed copies stay valid across graph replacement; counters survive it.
+    [](void * p) { static_cast<runtime *>(p)->refresh_file_room(); }
 };
 
 runtime::~runtime() {
@@ -41,6 +41,23 @@ bool runtime::stream_files(const gpu::stream_file * files, size_t n) noexcept {
     return services_.gpu->transport->stream_files(services_.gpu_transport, files, n);
 }
 
+void runtime::use_spilled_matrices(ggml_backend_dev_t device, const std::set<const ggml_tensor *> & matrices) noexcept {
+    file_device_ = device;
+    file_matrices_ = &matrices;
+    refresh_file_room();
+}
+
+void runtime::refresh_file_room() noexcept {
+    if (!file_device_) {
+        return;
+    }
+    size_t available = 0, total = 0;
+    ggml_backend_dev_memory(file_device_, &available, &total);
+    // The device can reuse its existing ring, but new allocations also need the provider's workspace reserve.
+    const uint64_t room = available + ring_bytes();
+    file_room_ = room > services_.gpu_reserve_bytes ? room - services_.gpu_reserve_bytes : 0;
+}
+
 void runtime::release_ring() noexcept {
     if (!ring_) { return; }
     if (services_.gpu && services_.gpu_transport) {
@@ -53,8 +70,22 @@ void runtime::release_ring() noexcept {
 }
 
 bool runtime::stream_home(const ggml_tensor * tensor) const noexcept {
-    return streaming_ && tensor && services_.gpu && services_.gpu_transport &&
-        (ggml_backend_buffer_get_usage(tensor->buffer) != GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT || file_weights_);
+    if (!tensor || !services_.gpu || !services_.gpu_transport) {
+        return false;
+    }
+    const auto usage = ggml_backend_buffer_get_usage(tensor->buffer);
+    if (file_matrices_ && usage == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT) {
+        if (file_matrices_->count(tensor) == 0) {
+            return false;
+        }
+        const auto buft = ggml_backend_dev_buffer_type(file_device_);
+        const auto size = ggml_backend_buft_get_alloc_size(buft, tensor);
+        const auto align = ggml_backend_buft_get_alignment(buft);
+        const uint64_t aligned = (size + align - 1) / align * align;
+        const uint64_t workspace = sizeof(uint16_t) * uint64_t(ggml_nelements(tensor));
+        return workspace <= file_room_ && aligned <= (file_room_ - workspace) / ring_weights;
+    }
+    return streaming_ && (usage != GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT || file_weights_);
 }
 
 // The copies in a ring of a few of the largest weights, each at the same place in every graph: a graph's copies follow

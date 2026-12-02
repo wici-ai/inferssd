@@ -341,8 +341,8 @@ llama_context::llama_context(
 
         if (ssd_runtime) {
             for (const auto & backend : backends) { ssd_runtime->attach_backend(backend.get(), model.split_mode()); }
-            // A model without routed experts streams the layers it keeps in host memory to the GPU; one with them
-            // keeps the scheduler's own rule for any weight there, as before.
+            // Dense-only models can stream mapped and pinned host weights. In MoE models, stream just the eligible
+            // file-backed matrices and leave routed weights with the expert executor.
             ssd_runtime->stream.set_streaming(model.hparams.n_expert == 0);
             // the model files its homed layers are mapped from: a streamed layer without a pinned copy is read from
             // the drive, around the page cache
@@ -369,7 +369,13 @@ llama_context::llama_context(
                 const bool bound = ssd_runtime->stream.stream_files(files.data(), files.size());
                 if (model.ssd_weights()) {
                     if (!bound) { throw std::runtime_error("cannot register GGUF extents for GPU transport"); }
-                    ssd_runtime->stream.use_file_weights();
+                    if (model.hparams.n_expert == 0) {
+                        ssd_runtime->stream.use_file_weights();
+                    } else {
+                        ssd_runtime->stream.use_spilled_matrices(model.devices.front().dev, model.file_stream_matrices());
+                        LLAMA_LOG_INFO("%s: dense GPU transport can use %zu spilled MoE matrices\n", __func__,
+                            model.file_stream_matrices().size());
+                    }
                 }
             }
             // After the backends: the sink has a GPU tier only when one of them injected its provider.

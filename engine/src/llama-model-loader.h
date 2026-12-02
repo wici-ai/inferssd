@@ -91,9 +91,9 @@ struct llama_model_loader {
     int n_tensors = 0;
     int n_created = 0;
     std::set<std::string> created_tensor_names;
-    // the weights created for a matrix product (the tensor table's op, GGML_OP_MUL_MAT): what a weight homed on the
-    // drive can be (the load receipt of the dense homes)
-    std::set<const ggml_tensor *> mul_mat_weights;
+    // File-backed matrix products eligible for the dense transport. Explicit buffer overrides and routed weights
+    // keep their own placements.
+    std::set<const ggml_tensor *> file_stream_matrices;
 
     uint64_t n_elements = 0;
     size_t   n_bytes    = 0;
