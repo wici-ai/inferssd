@@ -893,6 +893,70 @@ bool mtmd_image_preprocessor_fixed_size::preprocess(const clip_image_u8 & img, c
 // mtmd_image_preprocessor_inkling2v
 //
 
+bool mtmd_image_preprocessor_glm5v::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
+    GGML_ASSERT(hparams.image_min_pixels > 0 && hparams.image_max_pixels > 0);
+
+    const int64_t factor  = hparams.patch_size * hparams.n_merge;
+    const int64_t min_px  = hparams.image_min_pixels; // single-frame pixel counts
+    const int64_t max_px  = hparams.image_max_pixels;
+    const int64_t height  = img.ny;
+    const int64_t width   = img.nx;
+
+    auto align = [factor](int64_t v) { return (v + factor - 1) / factor * factor; };
+
+    // aligned canvas within the budget
+    int64_t canvas_h = align(height);
+    int64_t canvas_w = align(width);
+
+    if (canvas_h * canvas_w < min_px) {
+        const double scale = std::sqrt((double) min_px / (double) (height * width));
+        canvas_h = align(std::max<int64_t>(1, (int64_t) std::ceil(height * scale)));
+        canvas_w = align(std::max<int64_t>(1, (int64_t) std::ceil(width  * scale)));
+    }
+
+    if (canvas_h * canvas_w > max_px) {
+        // largest content height whose aligned canvas fits the budget
+        int64_t lo = 1, hi = height;
+        int64_t best_h = factor, best_w = factor;
+        while (lo <= hi) {
+            const int64_t ch = (lo + hi) / 2;
+            const int64_t cw = std::max<int64_t>(1, width * ch / height);
+            const int64_t ah = align(ch);
+            const int64_t aw = align(cw);
+            if (ah * aw <= max_px) {
+                best_h = ah;
+                best_w = aw;
+                lo = ch + 1;
+            } else {
+                hi = ch - 1;
+            }
+        }
+        canvas_h = best_h;
+        canvas_w = best_w;
+    }
+
+    // Scaled to fit the canvas, and never upscaled, unless below the min budget
+    double scale = std::min((double) canvas_h / height, (double) canvas_w / width);
+    if (height * width >= min_px) {
+        scale = std::min(1.0, scale);
+    }
+    const int content_h = (int) std::max<int64_t>(1, std::min<int64_t>(canvas_h, (int64_t) std::floor(height * scale)));
+    const int content_w = (int) std::max<int64_t>(1, std::min<int64_t>(canvas_w, (int64_t) std::floor(width  * scale)));
+
+    clip_image_u8 content;
+    img_tool::resize(img, content, {content_w, content_h}, hparams.image_resize_algo, false);
+    clip_image_u8 canvas;
+    canvas.nx = int(canvas_w);
+    canvas.ny = int(canvas_h);
+    canvas.buf.assign(size_t(canvas.nx) * canvas.ny * 3, 0);
+    img_tool::composite(canvas, content, 0, 0);
+
+    clip_image_f32_ptr image(clip_image_f32_init());
+    img_u8_to_f32(canvas, *image, hparams.image_mean, hparams.image_std);
+    output.entries.push_back(std::move(image));
+    return true;
+}
+
 bool mtmd_image_preprocessor_inkling2v::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
     const int align = hparams.patch_size * hparams.n_merge;
     auto pad_to_grid = [align](int n) { return (int64_t(n) + align - 1) / align * align; };

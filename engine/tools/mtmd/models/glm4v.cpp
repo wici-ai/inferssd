@@ -8,8 +8,21 @@ ggml_cgraph * clip_graph_glm4v::build() {
 
     norm_type norm_t = NORM_TYPE_RMS;
 
+    auto conv = [&](ggml_tensor * kernel, ggml_tensor * image, int stride) {
+        if (proj_type == PROJECTOR_TYPE_GLM5V) {
+            // The GLM-5V encoder uses FP16 patch values with FP32 weight
+            // multiplication. BF16 convolution kernels keep FP32 patches.
+            if (kernel->type != GGML_TYPE_BF16) {
+                image = ggml_cast(ctx0, ggml_cast(ctx0, image, GGML_TYPE_F16), GGML_TYPE_F32);
+            }
+            if (kernel->type != GGML_TYPE_F32) {
+                kernel = ggml_cast(ctx0, kernel, GGML_TYPE_F32);
+            }
+        }
+        return ggml_conv_2d(ctx0, kernel, image, stride, stride, 0, 0, 1, 1);
+    };
     ggml_tensor * inp_raw = build_inp_raw();
-    ggml_tensor * inp = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
+    ggml_tensor * inp = conv(model.patch_embeddings_0, inp_raw, patch_size);
 
     int mrope_sections[4] = {d_head/4, d_head/4, d_head/4, d_head/4};
     ggml_tensor * positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_patches * 4);
@@ -21,7 +34,7 @@ ggml_cgraph * clip_graph_glm4v::build() {
 
     // second conv dimension
     {
-        auto inp_1 = ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
+        auto inp_1 = conv(model.patch_embeddings_1, inp_raw, patch_size);
         inp = ggml_add(ctx0, inp, inp_1);
 
         inp = ggml_permute(ctx0, inp, 1, 2, 0, 3);  // [w, h, c, b] -> [c, w, h, b]
@@ -42,7 +55,9 @@ ggml_cgraph * clip_graph_glm4v::build() {
     cb(inp, "patch_bias", -1);
 
     // pos-conv norm
-    inp = build_norm(inp, model.norm_embd_w, model.norm_embd_b, norm_t, eps, -1);
+    if (model.norm_embd_w) {
+        inp = build_norm(inp, model.norm_embd_w, model.norm_embd_b, norm_t, eps, -1);
+    }
 
     ggml_tensor * learned_pos_embd = nullptr;
     // Note: GLM-OCR does not have learned position embeddings
@@ -89,7 +104,7 @@ ggml_cgraph * clip_graph_glm4v::build() {
         int n_token_out = n_patches / n_merge / n_merge;
         cur = ggml_reshape_4d(ctx0, cur, n_embd, n_merge, n_merge, n_token_out);
         cur = ggml_cont(ctx0, ggml_permute(ctx0, cur, 2, 0, 1, 3)); // [n_merge, n_merge, n_embd, n_token_out]
-        cur = ggml_conv_2d(ctx0, model.mm_patch_merger_w, cur, n_merge, n_merge, 0, 0, 1, 1);
+        cur = conv(model.mm_patch_merger_w, cur, n_merge);
         cur = ggml_reshape_2d(ctx0, cur, cur->ne[2], n_token_out); // [n_embd_out, n_token_out]
 
         cur = ggml_add(ctx0, cur, model.mm_patch_merger_b);

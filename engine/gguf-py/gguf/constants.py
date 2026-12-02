@@ -395,6 +395,7 @@ class Keys:
             LAYERNORM_EPS   = "clip.gen.audio.attention.layer_norm_epsilon"
 
     class ClipVision:
+        SWIGLU_CLAMP = "clip.vision.swiglu_clamp"
         PROJECTOR_TYPE      = "clip.vision.projector_type" # for mixed modality models
         IMAGE_RESIZE_ALGO   = "clip.vision.image_resize_algo"
         IMAGE_SIZE          = "clip.vision.image_size"
@@ -6003,6 +6004,7 @@ class GGUFValueType(IntEnum):
 
 
 class VisionProjectorType:
+    GLM5V = "glm5v"
     MINIMAXM3 = "minimax_m3"
     HY_V4_FLASH = "hy_v4_flash"
     TINY_VOCA = "tiny_voca"
