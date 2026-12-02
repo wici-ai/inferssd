@@ -7,7 +7,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
-from test_launch_strategy import X86_DRIVE, X86_FILE, X86_GPU, runtime_record
+from test_launch_strategy import X86_DRIVE, X86_FILE, X86_GPU
 from test_machine_identity import ROCMINFO, amd_card, kfd, ok, write
 from test_strategy_inputs import RuntimeHost, linux_runtime, muse_like, recorded_facts
 
@@ -44,16 +44,23 @@ def preview(monkeypatch, tmp_path, request):
         {"name": f"{backend}1", "backend": backend, "free_bytes": 24 << 30},
     ]
     first, second = X86_GPU, SECOND_GPU
-    runtime_host = None
+    pci = ("0000:03:00.0", "0000:08:00.0")
+    commands = linux_runtime(
+        tmp_path,
+        gpus=f"1, {first}, 8192, 00000000:03:00.0\n0, {second}, 16384, 00000000:08:00.0\n",
+        apps=f"{second}, 4242\n",
+    )
+    runtime_host = RuntimeHost(
+        tmp_path, affinity=tuple(range(61)), commands=commands, cuda_uuids=(first, second)
+    )
     if backend == "ROCm":
         first, second = "GPU-b8dff1e274ce6c9f", "GPU-0000000000001111"
-        pci = ("0000:03:00.0", "0000:08:00.0")
-        for device, address in zip(devices, pci):
-            device["pci_bus_id"] = address
+        # The cards differ in PCI function only. A wrong .0 would select the idle card.
+        pci = ("0000:03:00.0", "0000:03:00.1")
         commands = linux_runtime(tmp_path, gpus="")
         commands[ROCMINFO] = ok("")
         amd_card(tmp_path)
-        kfd(tmp_path, 2, 64, location=8 << 8, unique=0x1111, gpu_id=7)
+        kfd(tmp_path, 2, 64, location=(3 << 8) | 1, unique=0x1111, gpu_id=7)
         for address, memory in zip(pci, (8, 16)):
             base = f"/sys/bus/pci/devices/{address}/mem_info_vram_"
             write(tmp_path, base + "total", f"{memory << 30}\n")
@@ -67,13 +74,15 @@ def preview(monkeypatch, tmp_path, request):
             environment={"HIP_VISIBLE_DEVICES": "0,0,1"},
         )
         assert tuple(card.uuid for card in read_runtime(host=runtime_host).gpus) == (first,)
+    for device, address in zip(devices, pci):
+        device["pci_bus_id"] = address
     characteristics = load(X86_FILE)
     identities = characteristics["identity"]["hard"]["gpus"]
     identities[0].update(backend=backend, uuid=first)
     identities.append(dict(identities[0], uuid=second))
     characteristics["gpus"][0]["uuid"] = first
     measured = deepcopy(characteristics["gpus"][0])
-    measured.update(uuid=second, index=1, name="second card", pci_bus_id="0000:08:00.0")
+    measured.update(uuid=second, index=1, name="second card", pci_bus_id=pci[1])
     for mode, rate in (("pinned", 3.3e9), ("pageable", 2.1e9)):
         for copy in measured["h2d"][mode]:
             copy["Bps"] = rate
@@ -119,17 +128,8 @@ def preview(monkeypatch, tmp_path, request):
                 return Reply(X86_DRIVE)
             assert fact.name == "runtime_facts"
             if backend == "ROCm":
-                assert fact.arguments == ("ROCm", "ROCm@0000:03:00.0", "ROCm@0000:08:00.0")
-                return self.native(fact)
-            devices_by_ordinal = ((X86_GPU, 8 << 30, 0), (SECOND_GPU, 16 << 30, 1))
-            live = runtime_record(gpus=devices_by_ordinal)
-            for card in live["gpus"]:
-                card["backend"] = backend
-            if backend == "CUDA":
-                # CUDA's returned GPU rows can be in management order.
-                live["cuda_uuids"] = [X86_GPU, SECOND_GPU]
-                live["gpus"].reverse()
-            return Reply(live)
+                assert fact.arguments == ("ROCm", "ROCm@" + pci[0], "ROCm@" + pci[1])
+            return self.native(fact)
 
     monkeypatch.setattr(magi2, "host_platform", lambda: "linux")
     monkeypatch.setattr(magi2, "run_captured", inspect)
@@ -145,33 +145,70 @@ def preview(monkeypatch, tmp_path, request):
         return result
 
     monkeypatch.setattr(magi2, "plan", record)
-    return backend, model, native_facts, receipts, second
+    return backend, model, native_facts, receipts, second, runtime_host
 
 
-def test_preview_uses_planned_device_pools_and_settings(preview, tmp_path):
-    backend, model, found, receipts, second = preview
+@pytest.mark.parametrize("profile", (True, False))
+def test_preview_uses_planned_device_pools_and_settings(preview, tmp_path, monkeypatch, profile):
+    backend, model, found, receipts, second, _ = preview
+    if not profile:
+        monkeypatch.setattr(magi2, "characteristics", lambda *args: None)
     found["minimum_workspace_bytes"] = (10 << 30) - found["model"]["dense_bytes"]
     args = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
     native = dict(zip(args[::2], args[1::2]))
     assert native["--device"] == f"{backend}1"
     assert receipts[-1]["device_uuid"] == second
-    assert int(native["--threads"]) > 0 and int(native["--batch-threads"]) == 60
+    assert int(native["--threads"]) > 0
     settings = parse((tmp_path / "preview.ssd").read_text())
-    assert settings.at("cpu.io_cpus").value == (60,)
     costs = dict(settings.at("place.costs").value)
-    assert costs["link_gbps"] == 3.3
-    assert costs["pageable_gbps"] == 2.1
-    assert "second card host-to-device" in settings.at("place.costs").receipt
-    assert "drive_gbps" in costs
+    if profile:
+        assert int(native["--batch-threads"]) == 60
+        assert settings.at("cpu.io_cpus").value == (60,)
+        assert costs["link_gbps"] == 3.3
+        assert costs["pageable_gbps"] == 2.1
+        assert "second card host-to-device" in settings.at("place.costs").receipt
+        assert "drive_gbps" in costs
+    else:
+        assert "link_gbps" not in costs and "pageable_gbps" not in costs
     assert settings.at("vram.reserve_mib").value == 1024
     # The second GPU still shows 16 GiB free, but is already working for another process.
     found["minimum_workspace_bytes"] = (31 << 29) - found["model"]["dense_bytes"]
     rejected = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
     assert dict(zip(rejected[::2], rejected[1::2]))["--device"] == "CPU"
+    path = tmp_path / "input.ssd"
+    path.write_text("inferssd-settings 1\nvram.reserve_mib = 512\n")
+    retained = magi2.planned_arguments("native", model, 16, 16, 1, path, None, None, tmp_path)
+    assert dict(zip(retained[::2], retained[1::2]))["--device"] == f"{backend}1"
+    assert parse((tmp_path / "preview.ssd").read_text()).at("vram.reserve_mib").value == 512
+
+
+def test_preview_reconciles_cuda_pci_when_the_ordinal_probe_fails(preview, tmp_path):
+    backend, model, found, receipts, second, host = preview
+    if backend != "CUDA":
+        pytest.skip("CUDA runtime-order probe")
+    host.cuda_uuids = None
+    found["minimum_workspace_bytes"] = (10 << 30) - found["model"]["dense_bytes"]
+    with_pci = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+    assert dict(zip(with_pci[::2], with_pci[1::2]))["--device"] == "CUDA1"
+    assert receipts[-1]["device_uuid"] == second
+    settings = parse((tmp_path / "preview.ssd").read_text())
+    costs = dict(settings.at("place.costs").value)
+    assert (costs["link_gbps"], costs["pageable_gbps"]) == (3.3, 2.1)
+    assert settings.at("vram.reserve_mib").value == 1024
+
+    for candidate in found["devices"]:
+        del candidate["pci_bus_id"]
+    unidentified = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+    assert dict(zip(unidentified[::2], unidentified[1::2]))["--device"] == "CPU"
+    assert receipts[-1]["device_uuid"] is None
+    settings = parse((tmp_path / "preview.ssd").read_text())
+    costs = dict(settings.at("place.costs").value)
+    assert "link_gbps" not in costs and "pageable_gbps" not in costs
+    assert settings.at("vram.reserve_mib").value == 0
 
 
 def test_preview_respects_explicit_threads_and_ssd_settings(preview, tmp_path):
-    backend, model, found, _, _ = preview
+    backend, model, found, _, _, _ = preview
     found["minimum_workspace_bytes"] = (10 << 30) - found["model"]["dense_bytes"]
     path = tmp_path / "input.ssd"
     path.write_text("inferssd-settings 1\nvram.budget = 0\n")
@@ -185,7 +222,7 @@ def test_preview_respects_explicit_threads_and_ssd_settings(preview, tmp_path):
 
 
 def test_preview_keeps_dense_gpu_graph_when_experts_need_cpu(preview, tmp_path):
-    backend, model, found, _, _ = preview
+    backend, model, found, _, _, _ = preview
     found["devices"][1]["gpu_experts"] = False
     found["minimum_workspace_bytes"] = (10 << 30) - found["model"]["dense_bytes"]
     args = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)

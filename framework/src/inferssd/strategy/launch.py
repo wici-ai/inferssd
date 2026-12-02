@@ -29,6 +29,7 @@ from inferssd.strategy.derive import (
     Strategy,
     WholeGraph,
     derive,
+    gpu_reserve_reason,
     place_graph,
     tier_backends,
 )
@@ -160,21 +161,28 @@ def plan(
             force_unified,
         )
         receipt.update(graph_receipt(graph))
-        configured = settings
+        updates = {}
+        if reserve_mib is None and graph.reserve_mib:
+            reserve_reason = gpu_reserve_reason(graph.runtime.gpus or (), graph.reserve_mib)
+            updates["vram.reserve_mib"] = Setting(
+                "vram.reserve_mib",
+                graph.reserve_mib,
+                "strategy",
+                "live GPU reading",
+                " source=strategy; input=" + reserve_reason,
+            )
         if graph.cpu_experts and vram_budget == "auto":
-            fallback = Setting(
+            updates["vram.budget"] = Setting(
                 "vram.budget",
                 0,
                 "strategy",
                 "device capabilities",
                 " source=strategy; input=" + graph.reason,
             )
-            configured = replace(
-                settings,
-                entries=tuple(
-                    fallback if entry.key == fallback.key else entry for entry in settings.entries
-                ),
-            )
+        configured = replace(
+            settings,
+            entries=tuple(updates.get(entry.key, entry) for entry in settings.entries),
+        )
         return Planned(configured, threads, (), receipt, device=graph.device)
 
     text = s.value("machine_characteristics")

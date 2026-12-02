@@ -7208,9 +7208,15 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
                 CUDA_CHECK(cudaGetDeviceProperties(&prop, i));
                 dev_ctx->description = prop.name;
 
-                char pci_bus_id[16] = {};
+                char pci_bus_id[32] = {};
+#if defined(GGML_USE_MUSA)
                 snprintf(pci_bus_id, sizeof(pci_bus_id), "%04x:%02x:%02x.0", prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
                 dev_ctx->pci_bus_id = pci_bus_id;
+#else
+                if (cudaDeviceGetPCIBusId(pci_bus_id, sizeof(pci_bus_id), i) == cudaSuccess) {
+                    dev_ctx->pci_bus_id = pci_bus_id;
+                }
+#endif
                 dev_ctx->op_offload_min_batch_size = min_batch_size;
 
                 ggml_backend_dev_t dev = new ggml_backend_device {
