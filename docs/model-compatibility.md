@@ -52,10 +52,16 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | Dream, LLaDA, RND1 (diffusion) | `dream`, `llada`, `llada-moe`, `rnd1` |
 | CogVLM, PaddleOCR, Chameleon (text output), WavTokenizer (audio decoder) | `cogvlm`, `paddleocr`, `chameleon`, `wavtokenizer-dec` |
 | Tiny-Voca English speech synthesis | `tiny-voca` with the matching `tiny_voca` audio generator GGUF |
+| hexgrad Kokoro 82M speech synthesis | `kokoro` with the matching Kokoro audio generator GGUF ([GGUF checkpoint](https://huggingface.co/prithivMLmods/Kokoro-82M-GGUF/tree/0561aa042111af213bde635518b7589cc4955e76)) |
 
 Run Tiny-Voca with `inferssd llama tts -m MODEL.gguf -mm MMPROJ.gguf -p "Hello!" --output speech.wav`.
 Use `--tts-voice F2` for the other built-in voice. `--ssd-weight-budget-mib 2` explicitly runs the encoder,
 the projector and the two frame stacks with a shared SSD weight budget. [Publisher GGUFs](https://huggingface.co/ggml-org/tiny-voca-GGUF/tree/cd50a37f77b8b75923624e1d70f9ea202fe4e969)
+
+Kokoro uses the same tool with its paired `--mmproj` and a built-in voice such as `--tts-voice af_heart`.
+Pass `--tts-phonemes -p "həlˈO wˈɜɹld."` for GGUFs that ship without the English pronunciation dictionaries.
+When a GGUF embeds the English text-to-phoneme template and dictionaries, `-p "Hello world."` accepts plain text.
+The encoder and audio generator share the SSD weight budget.
 
 ## IBM Granite Switch
 
