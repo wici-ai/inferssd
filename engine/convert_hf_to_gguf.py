@@ -10625,6 +10625,57 @@ class DeepseekV2Model(TextModel):
                 raise ValueError(f"Unprocessed experts: {experts}")
 
 
+@ModelBase.register("Xing4_0ForCausalLM")
+class Xing4_0Model(DeepseekV2Model):
+    model_arch = gguf.MODEL_ARCH.XING4_0
+    skip_mtp = False
+
+    _hc_tensor_map = {
+        ("attn_hc", "hc_fn"): gguf.MODEL_TENSOR.HC_ATTN_FN,
+        ("attn_hc", "hc_base"): gguf.MODEL_TENSOR.HC_ATTN_BASE,
+        ("attn_hc", "hc_scale"): gguf.MODEL_TENSOR.HC_ATTN_SCALE,
+        ("ffn_hc", "hc_fn"): gguf.MODEL_TENSOR.HC_FFN_FN,
+        ("ffn_hc", "hc_base"): gguf.MODEL_TENSOR.HC_FFN_BASE,
+        ("ffn_hc", "hc_scale"): gguf.MODEL_TENSOR.HC_FFN_SCALE,
+    }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.block_count = self.hparams["num_hidden_layers"] + self.hparams.get("num_nextn_predict_layers", 0)
+        self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+
+    def set_gguf_parameters(self):
+        rope_type = self.rope_parameters.get("rope_type") or self.rope_parameters.get("type")
+        if rope_type == "rope":
+            self.rope_parameters["rope_type"] = "yarn"
+            if "type" in self.rope_parameters:
+                self.rope_parameters["type"] = "yarn"
+            self.rope_parameters.setdefault("original_max_position_embeddings",
+                                            self.hparams.get("original_max_position_embeddings", 4096))
+
+        super().set_gguf_parameters()
+
+        if (n_nextn := self.hparams.get("num_nextn_predict_layers")) is not None:
+            self.gguf_writer.add_nextn_predict_layers(n_nextn)
+
+        self.gguf_writer.add_hyper_connection_count(self.hparams.get("hc_mult", 1))
+        self.gguf_writer.add_hyper_connection_sinkhorn_iterations(self.hparams.get("hc_sinkhorn_iters", 20))
+        self.gguf_writer.add_hyper_connection_epsilon(self.hparams.get("hc_eps", 1e-6))
+
+    def set_vocab(self):
+        self._set_vocab_sentencepiece()
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if match := re.fullmatch(r"model\.layers\.(\d+)\.(attn_hc|ffn_hc)\.(.+)", name):
+            layer, branch, param = match.groups()
+            if (tensor := self._hc_tensor_map.get((branch, param))) is None:
+                raise ValueError(f"unexpected mHC tensor: {name}")
+            yield self.format_tensor_name(tensor, int(layer)), data_torch
+            return
+
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
 @ModelBase.register(
     "Mistral3ForConditionalGeneration",
     "Ministral3ForCausalLM",

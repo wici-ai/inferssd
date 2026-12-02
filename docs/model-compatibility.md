@@ -48,6 +48,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | DBRX, Grok, Arctic, AFMoE, GroveMoE, dots, SmallThinker | `dbrx`, `grok`, `arctic`, `afmoe`, `grovemoe`, `dots1`, `smallthinker` |
 | Apertus, Arcee, BitNet, Deci, Jais, Orion, Pangu Embedded, PLM, Seed-OSS, Xverse | `apertus`, `arcee`, `bitnet`, `deci`, `jais`, `jais2`, `orion`, `pangu-embedded`, `plm`, `seed_oss`, `xverse` |
 | BERT and related encoders, Llama Embed, Gemma Embedding | `bert`, `modern-bert`, `neo-bert`, `nomic-bert`, `nomic-bert-moe`, `jina-bert-v2`, `jina-bert-v3`, `eurobert`, `llama-embed`, `gemma-embedding` |
+| Xing4.0 29B A4B target text | `xing4_0` with multi-head latent attention, four-stream hyper-connections and shared/routed experts |
 | Poolside Laguna XS.2, S-2.1 and M.1 text | `laguna` with full and sliding-window attention and per-head or per-element output gating |
 | inclusionAI Ling 3.0 text | `bailingmoe3` hybrid KDA and gated MLA with routed and shared experts |
 | OpenBMB MiniCPM5 MoE text | `minicpm5_moe` gated attention with shared and routed experts |
@@ -85,6 +86,12 @@ The port uses llama.cpp [Granite Switch support](https://github.com/ggml-org/lla
 The native `granite_swa` graph runs GraniteSWA and GraniteMoeSWA GGUFs. It uses the shared cache for full and sliding-window attention, reads attention sinks from the checkpoint, and streams dense and routed expert weights with the native SSD budget. The converter accepts both `GraniteSWAForCausalLM` and `GraniteMoeSWAForCausalLM`.
 
 The implementation follows [Granite SWA support](https://github.com/ggml-org/llama.cpp/commit/7221e24f579efbb5fd2a2ced1fffaef1aff2fe0d) and the [b12900 graph and converter](https://github.com/ggml-org/llama.cpp/tree/441d0459869d534e94919e61c2193b4b7e8ef4a4). IBM publishes [Granite Swash 2B](https://huggingface.co/ibm-granite/granite-swash-2b) and [Granite Swash 3B A600M](https://huggingface.co/ibm-granite/granite-swash-3b-a600m) source checkpoints.
+
+## Xing4.0
+
+The native `xing4_0` graph uses the shared compressed KV cache and streams dense, shared and routed expert weights through the native SSD loader. The converter accepts the published BF16 and block-scaled FP8 checkpoints and preserves any bundled NextN tensors. Target generation opens the trunk of those GGUFs. Speculative execution of the NextN blocks is separate from this compatibility entry.
+
+The port follows [llama.cpp Xing4.0 support](https://github.com/ggml-org/llama.cpp/commit/45b6604b20f17b7d7638042306c0cd1b6af5999c) and the [b12900 text graph](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/src/models/xing4-0.cpp). The publisher supplies [Xing4.0 29B A4B GGUFs](https://huggingface.co/XingChen-AGI/Xing4.0-29B-A4B-GGUF/tree/b09c435cab35ea6c70cb68d85133bb900b2dceeb).
 
 ## Poolside Laguna
 
