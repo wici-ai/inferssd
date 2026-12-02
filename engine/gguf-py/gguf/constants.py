@@ -135,6 +135,7 @@ class Keys:
         ATTN_LOGIT_SOFTCAPPING            = "{arch}.attn_logit_softcapping"
         ROUTER_LOGIT_SOFTCAPPING          = "{arch}.router_logit_softcapping"
         FINAL_LOGIT_SOFTCAPPING           = "{arch}.final_logit_softcapping"
+        FINAL_LOGIT_SIGMOID_CAPPING       = "{arch}.final_logit_sigmoid_capping"
         SWIN_NORM                         = "{arch}.swin_norm"
         RESCALE_EVERY_N_LAYERS            = "{arch}.rescale_every_n_layers"
         TIME_MIX_EXTRA_DIM                = "{arch}.time_mix_extra_dim"
@@ -161,6 +162,7 @@ class Keys:
         ROUTER_GAIN          = "{arch}.adapters.router_gain"
 
     class Attention:
+        XSA_EPS                      = "{arch}.attention.xsa_epsilon"
         ROPE_PATTERN                 = "{arch}.attention.rope_pattern"
         HEAD_COUNT                   = "{arch}.attention.head_count"
         HEAD_COUNT_KV                = "{arch}.attention.head_count_kv"
@@ -217,6 +219,11 @@ class Keys:
         SCALING_YARN_ATTN_FACTOR  = "{arch}.rope.scaling.yarn_attn_factor"
         SCALING_YARN_BETA_FAST    = "{arch}.rope.scaling.yarn_beta_fast"
         SCALING_YARN_BETA_SLOW    = "{arch}.rope.scaling.yarn_beta_slow"
+
+    class MUDD:
+        FEED_FORWARD_LENGTH = "{arch}.mudd.feed_forward_length"
+        TAP_COUNT           = "{arch}.mudd.tap_count"
+        TAP_INDICES         = "{arch}.mudd.tap_indices"
 
     class Split:
         LLM_KV_SPLIT_NO            = "split.no"
@@ -546,6 +553,7 @@ class MODEL_ARCH(IntEnum):
     MAION_CODER      = 147
     SPARK2_5         = 148
     KOLIBRI1         = 149
+    LIMITE           = 150
 
 
 class VISION_PROJECTOR_TYPE(IntEnum):
@@ -936,6 +944,12 @@ class MODEL_TENSOR(IntEnum):
     ATTN_V_GATE            = auto()
     ATTN_V_EXP             = auto()
 
+    VALUE_EMBD           = auto()
+    ATTN_VE_GATE         = auto()
+    ATTN_XSA_ALPHA       = auto()
+    MUDD_DOWN            = auto()
+    MUDD_UP              = auto()
+
 
 MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.MMPROJ:           "clip", # dummy arch for clip.cpp
@@ -1056,6 +1070,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.TALKIE:           "talkie",
     MODEL_ARCH.DOMYN_EDGE:       "domynedge",
     MODEL_ARCH.SPARK2_5:         "spark2_5",
+    MODEL_ARCH.LIMITE:           "limite",
     MODEL_ARCH.FLINT:            "flint",
     MODEL_ARCH.MAPLE:            "maple",
     MODEL_ARCH.DREAM:            "dream",
@@ -1125,6 +1140,11 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.FFN_NORM:                  "blk.{bid}.ffn_norm",
     MODEL_TENSOR.FFN_PRE_NORM:              "blk.{bid}.ffn_norm",
     MODEL_TENSOR.FFN_POST_NORM:             "blk.{bid}.post_ffw_norm",
+    MODEL_TENSOR.VALUE_EMBD:                  "value_embd",
+    MODEL_TENSOR.ATTN_VE_GATE:                "blk.{bid}.attn_ve_gate",
+    MODEL_TENSOR.ATTN_XSA_ALPHA:              "blk.{bid}.attn_xsa_alpha",
+    MODEL_TENSOR.MUDD_DOWN:                   "blk.{bid}.mudd_down",
+    MODEL_TENSOR.MUDD_UP:                     "blk.{bid}.mudd_up",
     MODEL_TENSOR.ATTN_RESID_SCALE:                    "blk.{bid}.attn_resid_scale",
     MODEL_TENSOR.FFN_RESID_SCALE:                     "blk.{bid}.ffn_resid_scale",
     MODEL_TENSOR.FFN_POST_NORM_SHEXP:                 "blk.{bid}.ffn_post_norm_shexp",
@@ -3630,6 +3650,25 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_DOWN,
         MODEL_TENSOR.FFN_UP,
         MODEL_TENSOR.LAYER_OUT_SCALE,
+    ],
+    MODEL_ARCH.LIMITE: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.VALUE_EMBD,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_GATE,
+        MODEL_TENSOR.ATTN_VE_GATE,
+        MODEL_TENSOR.ATTN_XSA_ALPHA,
+        MODEL_TENSOR.ATTN_RESID_SCALE,
+        MODEL_TENSOR.FFN_RESID_SCALE,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.MUDD_DOWN,
+        MODEL_TENSOR.MUDD_UP,
     ],
     MODEL_ARCH.SPARK2_5: [
         MODEL_TENSOR.TOKEN_EMBD,
