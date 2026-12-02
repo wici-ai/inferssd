@@ -838,13 +838,34 @@ void llama_model::load_hparams(llama_model_loader & ml) {
         ml.get_key("deepseek41.engram.encoding", dsv41_engram_encoding, false) &&
         dsv41_engram_encoding == "e4m3_e8m0_32_row264";
 
+    const int64_t decision_type_key = gguf_find_key(ctx, "qwen35.decision.type");
+    const bool h2o_labels = arch == LLM_ARCH_QWEN35 && decision_type_key >= 0 &&
+        gguf_get_kv_type(ctx, decision_type_key) == GGUF_TYPE_STRING &&
+        std::string_view(gguf_get_val_str(ctx, decision_type_key)) == "h2o-lightning";
+    if (h2o_labels) {
+        uint32_t state_limit = 32000;
+        ml.get_key("qwen35.decision.max_state_tokens", state_limit, false);
+        if (state_limit != 16000 && state_limit != 32000) {
+            throw std::runtime_error("invalid H2O Lightning state token limit");
+        }
+    }
     // get metadata as string
     for (int i = 0; i < gguf_get_n_kv(ctx); i++) {
         gguf_type type = gguf_get_kv_type(ctx, i);
+        const char * name = gguf_get_key(ctx, i);
         if (type == GGUF_TYPE_ARRAY) {
+            // The H2O runtime consumes the actual ordered string labels from GGUF.
+            if (h2o_labels && std::string_view(name) == "qwen35.decision.labels") {
+                const size_t count = gguf_get_arr_n(ctx, i);
+                if (gguf_get_arr_type(ctx, i) != GGUF_TYPE_STRING || count == 0 || count > 255) {
+                    throw std::runtime_error("invalid decision label list");
+                }
+                for (size_t j = 0; j < count; ++j) {
+                    gguf_kv.emplace(std::string(name) + "." + std::to_string(j), gguf_get_arr_str(ctx, i, j));
+                }
+            }
             continue;
         }
-        const char * name = gguf_get_key(ctx, i);
         const std::string value = gguf_kv_to_str(ctx, i);
         gguf_kv.emplace(name, value);
     }
@@ -13336,10 +13357,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         }
 
                         std::string decision_type;
-                        const bool ocr_jev = ml.get_key("qwen35.decision.type", decision_type, false)
-                                && decision_type == "openbmb-minicpm-ocr-jev";
+                        ml.get_key("qwen35.decision.type", decision_type, false);
+                        const bool required_projection = decision_type == "openbmb-minicpm-ocr-jev" || decision_type == "kev";
                         cls_out = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"),
-                                {n_embd, hparams.n_embd_out()}, ocr_jev ? 0 : TENSOR_NOT_REQUIRED);
+                                {n_embd, hparams.n_embd_out()}, required_projection ? 0 : TENSOR_NOT_REQUIRED);
                         cls_out_b = create_tensor(tn(LLM_TENSOR_CLS_OUT, "bias"),
                                 {hparams.n_embd_out()}, TENSOR_NOT_REQUIRED);
                     }

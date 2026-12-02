@@ -420,6 +420,7 @@ class Keys:
 
     class Decision:
         MAX_HEAD_TOKENS = "{arch}.decision.max_head_tokens"
+        MAX_STATE_TOKENS = "{arch}.decision.max_state_tokens"
         LABELS = "{arch}.decision.labels"
         TEMPERATURE = "{arch}.decision.temperature.{name}"
         BLOCK_COUNT = "{arch}.decision.block_count"

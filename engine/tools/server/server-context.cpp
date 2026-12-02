@@ -1386,6 +1386,12 @@ private:
                 }
                 llama_set_embeddings(ctx, true);
             }
+            if (decision2.pointer_scorer()) {
+                if (llama_pooling_type(ctx) != LLAMA_POOLING_TYPE_NONE) {
+                    throw std::runtime_error("Kev requires per-token embeddings");
+                }
+                llama_set_embeddings(ctx, true);
+            }
         } catch (const std::exception & err) {
             SRV_ERR("invalid decision model metadata: %s\n", err.what());
             return false;
@@ -3006,6 +3012,10 @@ private:
                     const int64_t started = ggml_time_us();
                     auto & answer = scores.emplace_back();
                     for (const auto & prompt : item.label_prompts) {
+                        if (decision2.pointer_scorer()) {
+                            evaluate_decision_pointer(*prompt, item.output, answer, ubatch);
+                            continue;
+                        }
                         if (prompt.get() != previous || !item.label_prompt_groups) {
                             std::vector<int8_t> outputs;
                             if (item.label_prompt_groups) {
@@ -3181,7 +3191,7 @@ private:
     }
 
     void evaluate_decision_prompt(const server_tokens & prompt, size_t ubatch,
-            const std::vector<int32_t> * groups, std::vector<int8_t> & outputs) {
+            const std::vector<int32_t> * groups, std::vector<int8_t> & outputs, size_t final_batch_offset = 0) {
         const size_t count = prompt.size();
         if (decision2.noncausal_labels() && count > ubatch) {
             throw std::invalid_argument("the complete decision prompt must fit in one microbatch");
@@ -3206,7 +3216,8 @@ private:
         }
         const size_t sections = positions.empty() ? 0 : positions.size() / count;
         for (size_t offset = 0; offset < count;) {
-            const size_t n = std::min(ubatch, count - offset);
+            const size_t remaining = offset < final_batch_offset ? final_batch_offset - offset : count - offset;
+            const size_t n = std::min(ubatch, remaining);
             auto batch = llama_batch_get_one(tokens.empty() ? nullptr : tokens.data() + offset, n);
             if (!outputs.empty()) {
                 batch.logits = outputs.data() + offset;
@@ -3225,6 +3236,39 @@ private:
             }
             metrics.on_decoded(slots);
             offset += n;
+        }
+    }
+
+    void evaluate_decision_pointer(const server_tokens & prompt, const std::vector<int8_t> & options,
+            std::vector<float> & scores, size_t ubatch) {
+        const size_t count = prompt.size();
+        const size_t tail = count - std::min(count, ubatch);
+        if (std::any_of(options.begin(), options.begin() + tail, [](int8_t marker) { return marker != 0; })) {
+            throw std::invalid_argument("Kev needs every option and the query in the final microbatch");
+        }
+        auto outputs = options;
+        outputs.back() = 1;
+        evaluate_decision_prompt(prompt, ubatch, nullptr, outputs, tail);
+
+        const auto * query = llama_get_embeddings_ith(ctx, -1);
+        const size_t width = llama_model_n_embd_out(model) / 2;
+        const float scale = std::sqrt(float(width));
+        if (!query) {
+            throw std::runtime_error("failed to read the Kev query embedding");
+        }
+        for (size_t i = tail; i < count; ++i) {
+            if (!options[i]) {
+                continue;
+            }
+            const auto * key = llama_get_embeddings_ith(ctx, static_cast<int32_t>(i - tail));
+            if (!key) {
+                throw std::runtime_error("failed to read a Kev option embedding");
+            }
+            float dot = 0.0f;
+            for (size_t dim = 0; dim < width; ++dim) {
+                dot += query[dim] * key[width + dim];
+            }
+            scores.push_back(dot / scale);
         }
     }
 

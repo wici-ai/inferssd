@@ -271,6 +271,41 @@ std::string escape_d1_special_tokens(const std::string & text) {
     return out;
 }
 
+static std::string decision_kev_render(const json & val, int indent = 0, int depth = 0) {
+    if (depth >= json_depth_limit) {
+        throw std::invalid_argument("JSON is nested more than " + std::to_string(json_depth_limit) + " levels deep");
+    }
+    const std::string pad(2 * indent, ' ');
+    if (val.is_null()) {
+        return "";
+    }
+    if (val.is_string()) {
+        return val.get<std::string>();
+    }
+    if (val.is_boolean()) {
+        return val.get<bool>() ? "True" : "False";
+    }
+    if (val.is_array()) {
+        std::string out;
+        for (const auto & item : val) {
+            const std::string text = decision_kev_render(item, indent + 1, depth + 1);
+            out += (out.empty() ? "" : "\n") + pad + "- " + text.substr(std::min(text.size(), text.find_first_not_of(" \t\n\r")));
+        }
+        return out;
+    }
+    if (val.is_object()) {
+        std::string out;
+        for (const auto & [key, item] : val.items()) {
+            const bool is_nested = item.is_object() || item.is_array();
+            out += (out.empty() ? "" : "\n") + pad + key + (is_nested ? ":\n" : ": ") + decision_kev_render(item, is_nested ? indent + 1 : 0, depth + 1);
+        }
+        return out;
+    }
+    return val.dump();
+}
+
+// same result as std::regex_replace with <\|([A-Za-z0-9_]+)\|>
+// std::regex is not used: libstdc++ recurses for each char, a long input overflows the stack
 json escape_d1_prompt(const json & value, bool has_media, int depth = 0) {
     if (depth >= json_depth_limit) {
         throw std::invalid_argument("decision JSON exceeds the maximum nesting depth");
@@ -332,6 +367,178 @@ json escape_control_tokens(const json & value, const std::vector<std::string> & 
         return result;
     }
     return value;
+}
+
+// H2O uses Python-compatible text serialization, ported from llama.cpp b12900 (441d04598).
+// one code point of UTF-8 text at s[i], i moves past it; an invalid byte is read as is
+static uint32_t decision_utf8_next(const std::string & s, size_t & i) {
+    const unsigned char c = s[i];
+    size_t n = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xe ? 3 : (c >> 3) == 0x1e ? 4 : 1;
+    if (i + n > s.size()) {
+        n = 1;
+    }
+    uint32_t cp = n == 1 ? c : n == 2 ? (c & 0x1f) : n == 3 ? (c & 0x0f) : (c & 0x07);
+    for (size_t k = 1; k < n; k++) {
+        cp = (cp << 6) | (s[i + k] & 0x3f);
+    }
+    i += n;
+    return cp;
+}
+
+// str.isspace() of Python
+static bool decision_py_isspace(uint32_t cp) {
+    return (cp >= 0x09 && cp <= 0x0d) || (cp >= 0x1c && cp <= 0x20) || cp == 0x85 || cp == 0xa0 || cp == 0x1680 ||
+           (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000;
+}
+
+static std::string decision_py_rstrip(const std::string & s) {
+    size_t end = 0;
+    for (size_t i = 0; i < s.size();) {
+        if (!decision_py_isspace(decision_utf8_next(s, i))) {
+            end = i;
+        }
+    }
+    return s.substr(0, end);
+}
+
+static std::string decision_py_lstrip(const std::string & s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t next = i;
+        if (!decision_py_isspace(decision_utf8_next(s, next))) {
+            break;
+        }
+        i = next;
+    }
+    return s.substr(i);
+}
+
+// a code point as JSON escapes, a surrogate pair above the BMP
+static std::string decision_py_escape_cp(uint32_t cp) {
+    if (cp < 0x10000) {
+        return string_format("\\u%04x", cp);
+    }
+    cp -= 0x10000;
+    return string_format("\\u%04x\\u%04x", 0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+}
+
+// repr() of a Python float: the shortest digits that read back the same, in exponent form below 1e-4 and from 1e16
+static std::string decision_py_float(double v) {
+    char buf[64];
+    // the fewest digits that read back the same
+    for (int prec = 0; prec < 17; prec++) {
+        snprintf(buf, sizeof(buf), "%.*e", prec, v);
+        if (std::strtod(buf, nullptr) == v) {
+            break;
+        }
+    }
+    const std::string sci(buf); // for example "-1.25e+03"
+    const size_t pos_e = sci.find('e');
+    const int    exp   = std::atoi(sci.c_str() + pos_e + 1);
+    std::string sign;
+    std::string digits;
+    for (size_t i = 0; i < pos_e; i++) {
+        if (sci[i] == '-') {
+            sign = "-";
+        } else if (sci[i] != '.') {
+            digits += sci[i];
+        }
+    }
+    const int n = (int) digits.size();
+    if (exp < -4 || exp >= 16) {
+        return sign + digits.substr(0, 1) + (n > 1 ? "." + digits.substr(1) : "") + string_format("e%c%02d", exp < 0 ? '-' : '+', std::abs(exp));
+    }
+    if (exp >= n - 1) {
+        return sign + digits + std::string(exp - (n - 1), '0') + ".0";
+    }
+    if (exp >= 0) {
+        return sign + digits.substr(0, exp + 1) + "." + digits.substr(exp + 1);
+    }
+    return sign + "0." + std::string(-exp - 1, '0') + digits;
+}
+
+static void decision_py_str(std::string & out, const std::string & s, bool ensure_ascii) {
+    out += '"';
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = s[i];
+        switch (c) {
+            case '"':  out += "\\\""; i++; continue;
+            case '\\': out += "\\\\"; i++; continue;
+            case '\b': out += "\\b";  i++; continue;
+            case '\f': out += "\\f";  i++; continue;
+            case '\n': out += "\\n";  i++; continue;
+            case '\r': out += "\\r";  i++; continue;
+            case '\t': out += "\\t";  i++; continue;
+            default:   break;
+        }
+        if (c < 0x20 || (ensure_ascii && c == 0x7f)) {
+            out += string_format("\\u%04x", c);
+            i++;
+        } else if (c < 0x80 || !ensure_ascii) {
+            out += (char) c;
+            i++;
+        } else {
+            out += decision_py_escape_cp(decision_utf8_next(s, i));
+        }
+    }
+    out += '"';
+}
+
+// json.dumps() of Python: indent < 0 is no indent, keys stay in their order
+static void decision_py_dump(std::string & out, const json & val, int indent, int level, const std::string & item_sep, const std::string & key_sep, bool ensure_ascii) {
+    if (level >= json_depth_limit) {
+        throw std::invalid_argument("JSON is nested more than " + std::to_string(json_depth_limit) + " levels deep");
+    }
+    const auto newline = [&](int lvl) {
+        return indent < 0 ? std::string() : "\n" + std::string(indent * lvl, ' ');
+    };
+    if (val.is_null()) {
+        out += "null";
+    } else if (val.is_boolean()) {
+        out += val.get<bool>() ? "true" : "false";
+    } else if (val.is_number_float()) {
+        out += decision_py_float(val.get<double>());
+    } else if (val.is_number()) {
+        out += val.dump();
+    } else if (val.is_string()) {
+        decision_py_str(out, val.get<std::string>(), ensure_ascii);
+    } else if (val.is_array()) {
+        if (val.empty()) {
+            out += "[]";
+            return;
+        }
+        out += "[" + newline(level + 1);
+        for (size_t i = 0; i < val.size(); i++) {
+            if (i > 0) {
+                out += item_sep + newline(level + 1);
+            }
+            decision_py_dump(out, val.at(i), indent, level + 1, item_sep, key_sep, ensure_ascii);
+        }
+        out += newline(level) + "]";
+    } else if (val.is_object()) {
+        if (val.empty()) {
+            out += "{}";
+            return;
+        }
+        out += "{" + newline(level + 1);
+        bool first = true;
+        for (const auto & [key, item] : val.items()) {
+            if (!first) {
+                out += item_sep + newline(level + 1);
+            }
+            first = false;
+            decision_py_str(out, key, ensure_ascii);
+            out += key_sep;
+            decision_py_dump(out, item, indent, level + 1, item_sep, key_sep, ensure_ascii);
+        }
+        out += newline(level) + "}";
+    }
+}
+
+static std::string decision_py_dumps(const json & val, int indent, const std::string & item_sep, const std::string & key_sep, bool ensure_ascii) {
+    std::string out;
+    decision_py_dump(out, val, indent, 0, item_sep, key_sep, ensure_ascii);
+    return out;
 }
 
 void parse_options(const json & question, server_decision2_item & item, bool d1_omni, bool label_head = false) {
@@ -415,6 +622,7 @@ void server_decision2_context::init(const llama_model * model) {
         {"lev", label_type::lev}, {"nimble", label_type::nimble},
         {"lfm2-d1", label_type::lfm2_d1}, {"lfm3-d1", label_type::lfm3_d1}, {"lfm3-d1-omni", label_type::lfm3_d1_omni},
         {"openbmb-minicpm-ocr-jev", label_type::ocr_jev},
+        {"h2o-lightning", label_type::h2o}, {"kev", label_type::kev},
     };
     if (auto found = label_types.find(type); found != label_types.end()) {
         label_family = found->second;
@@ -426,6 +634,13 @@ void server_decision2_context::init(const llama_model * model) {
     if (pooled_scorer() && (architecture != "qwen35" || llama_model_n_cls_out(model) != 2 ||
                 llama_model_n_embd_out(model) != 2)) {
         throw std::runtime_error("MiniCPM OCR JEV requires a Qwen3.5 model with two pooled scores");
+    }
+    if (label_family == label_type::h2o && architecture != "qwen35") {
+        throw std::runtime_error("H2O Lightning requires a Qwen3.5 checkpoint");
+    }
+    if (pointer_scorer() && (architecture != "qwen35" || llama_model_n_embd_out(model) < 2 ||
+                llama_model_n_embd_out(model) % 2 != 0)) {
+        throw std::runtime_error("Kev requires equal query and key widths in a Qwen3.5 projection");
     }
     if (architecture != decision_type && !legacy && !is_joint && !is_d1_omni && !label_head() && !is_laya) {
         return;
@@ -480,14 +695,42 @@ void server_decision2_context::init(const llama_model * model) {
         }
     }
     vocab = llama_model_get_vocab(model);
-    if (label_head() && !liquid_labels() && !pooled_scorer()) {
+    if (label_family == label_type::h2o) {
+        const auto limit = model_meta_string(model, (metadata_prefix + "max_state_tokens").c_str());
+        if (!limit.empty() && (!parse_index(limit, max_state_tokens) || max_state_tokens < 2)) {
+            throw std::runtime_error("invalid H2O Lightning state token limit");
+        }
+        for (size_t i = 0; i < max_options; ++i) {
+            auto label = model_meta_string(model, (metadata_prefix + "labels." + std::to_string(i)).c_str());
+            if (label.empty()) {
+                break;
+            }
+            const auto ids = common_tokenize(vocab, label, false, false);
+            if (ids.size() != 1 || std::find(labels.begin(), labels.end(), ids[0]) != labels.end()) {
+                throw std::runtime_error("the H2O Lightning label must be a distinct single token");
+            }
+            labels.push_back(ids[0]);
+            label_texts.push_back(std::move(label));
+        }
+        if (labels.size() < 2) {
+            throw std::runtime_error("missing H2O Lightning label metadata");
+        }
+    } else if (pointer_scorer()) {
+        const auto ids = common_tokenize(vocab, "<|box_end|>", false, true);
+        if (ids.size() != 1 || common_token_to_piece(vocab, ids[0], true) != "<|box_end|>") {
+            throw std::runtime_error("Kev requires a single <|box_end|> vocabulary token");
+        }
+        option_end = ids[0];
+    } else if (label_head() && !liquid_labels() && !pooled_scorer()) {
         init_labels();
     }
-    if (lfm3_labels()) {
+    if (lfm3_labels() || label_family == label_type::h2o) {
+        const uint32_t attr = LLAMA_TOKEN_ATTR_CONTROL |
+            (label_family == label_type::h2o ? LLAMA_TOKEN_ATTR_USER_DEFINED : 0);
         for (llama_token id = 0; id < llama_vocab_n_tokens(vocab); ++id) {
-            if ((llama_vocab_get_attr(vocab, id) & LLAMA_TOKEN_ATTR_CONTROL) != 0) {
+            if ((llama_vocab_get_attr(vocab, id) & attr) != 0) {
                 const std::string spelling = llama_vocab_get_text(vocab, id);
-                if (spelling.size() >= 2) {
+                if (spelling.size() >= (label_family == label_type::h2o ? 1u : 2u)) {
                     quoted_controls.push_back(spelling);
                 }
             }
@@ -591,6 +834,96 @@ std::vector<std::string> server_decision2_context::liquid_label_codes(server_dec
     return codes;
 }
 
+// a state longer than max_state_tokens keeps its head and its tail around a "..." line
+std::string server_decision2_context::cut_h2o_state(const std::string & text) const {
+    // a byte-level BPE never has more tokens than bytes
+    if (text.size() <= max_state_tokens) {
+        return text;
+    }
+    const llama_tokens tokens = common_tokenize(vocab, text, false, true);
+    if (tokens.size() <= max_state_tokens) {
+        return text;
+    }
+    // each half is the text of its token pieces, a cut inside a character gives U+FFFD as in a JSON response of the server
+    const size_t half = max_state_tokens / 2;
+    auto text_of = [&](llama_tokens::const_iterator begin, llama_tokens::const_iterator end) {
+        std::string out;
+        for (auto it = begin; it != end; ++it) {
+            out += common_token_to_piece(vocab, *it, true);
+        }
+        return json::parse(json(out).dump(-1, ' ', false, json::error_handler_t::replace)).get<std::string>();
+    };
+    return text_of(tokens.begin(), tokens.begin() + half) + "\n...\n" + text_of(tokens.end() - half, tokens.end());
+}
+
+// the special token texts written in the input are quoted with JSON escapes, so they stay text
+std::string server_decision2_context::quote_h2o(const std::string & text) const {
+    std::string out;
+    for (size_t i = 0; i < text.size();) {
+        bool is_quoted = false;
+        for (const auto & spelling : quoted_controls) {
+            if (text.compare(i, spelling.size(), spelling) == 0) {
+                std::string quoted = spelling;
+                string_replace_all(quoted, "<", "\\u003c");
+                string_replace_all(quoted, ">", "\\u003e");
+                out += quoted;
+                i += spelling.size();
+                is_quoted = true;
+                break;
+            }
+        }
+        if (!is_quoted) {
+            out += text[i++];
+        }
+    }
+    return out;
+}
+
+json server_decision2_context::render_h2o(const json & state, const json & question_instructions,
+        const server_decision2_item & question) const {
+    // the instructions are JSON with an indent of 1, the descriptions are default JSON, the state is from prepare_state()
+    const std::string instructions = decision_py_lstrip(question_instructions.is_string() ?
+            question_instructions.get<std::string>() : decision_py_dumps(question_instructions, 1, ",", ": ", true));
+
+    json options = json::array();
+    for (size_t i = 0; i < question.options.size(); i++) {
+        const auto & opt = question.options[i];
+        json description; // null if not provided, the template has a default, except a score level that is shown as JSON null
+        if (question.type == server_decision2_question_type::score && opt.description.is_null()) {
+            description = "null";
+        } else if (!opt.description.is_null()) {
+            description = quote_h2o(opt.description.is_string() ? opt.description.get<std::string>() : decision_py_dumps(opt.description, -1, ", ", ": ", false));
+        }
+        const std::string key = quote_h2o(opt.key);
+
+        // the user turn is stripped like Python's str.strip(), the template only trims ASCII whitespace
+        // so the text that ends the turn is stripped here, a space keeps a description that is only whitespace
+        if (i + 1 == question.options.size()) {
+            const bool is_key = question.type == server_decision2_question_type::choice && description.is_null();
+            if (is_key || description.is_string()) {
+                const std::string text = is_key ? key : description.get<std::string>();
+                const std::string stripped = decision_py_rstrip(text);
+                if (stripped != text) {
+                    description = stripped.empty() ? " " : stripped;
+                }
+            }
+        }
+
+        json option = json::object();
+        option["label"]       = label_texts[i];
+        option["key"]         = key;
+        option["description"] = description;
+        options.push_back(option);
+    }
+
+    json inp = json::object();
+    inp["type"]         = question_type_name(question.type);
+    inp["state"]        = state;
+    inp["instructions"] = quote_h2o(instructions);
+    inp["options"]      = options;
+    return inp;
+}
+
 void server_decision2_context::init_labels() {
     const auto add = [&](std::string label) {
         const auto ids = common_tokenize(vocab, label, false, false);
@@ -634,13 +967,21 @@ std::vector<server_decision2_item> server_decision2_context::prepare_labels(cons
         throw std::invalid_argument("\"questions\" must be a non-empty object");
     }
     std::vector<raw_buffer> files;
-    const auto state = joint_state_and_media(body, files);
+    auto state = joint_state_and_media(body, files);
+    if (pointer_scorer() && !files.empty()) {
+        throw server_decision2_media_unsupported("Kev decision requests accept text and JSON state");
+    }
     if (!files.empty() && !mctx) {
         throw server_decision2_media_unsupported("decision media requires a matching --mmproj");
     }
     const auto & questions = body.at("questions");
     if (pooled_scorer() && (!state.is_string() || files.size() != 2 || questions.size() != 1)) {
         throw std::invalid_argument("MiniCPM OCR JEV requires OCR text, two images in original/rendered order and one question");
+    }
+    const bool h2o = label_family == label_type::h2o;
+    if (h2o) {
+        const auto text = state.is_string() ? state.get<std::string>() : decision_py_dumps(state, -1, ",", ":", false);
+        state = quote_h2o(cut_h2o_state(text));
     }
     std::vector<server_decision2_item> items;
     std::map<std::string, std::vector<std::string>> liquid_codes;
@@ -650,7 +991,12 @@ std::vector<server_decision2_item> server_decision2_context::prepare_labels(cons
         for (size_t i = 0; i < item.options.size(); ++i) {
             const auto & option = item.options[reverse ? item.options.size() - i - 1 : i];
             auto entry = json{{"key", option.key}, {"description", option.description}};
-            if (!pooled_scorer()) {
+            if (pointer_scorer()) {
+                entry["key"] = escape_d1_special_tokens(decision_kev_render(option.key));
+                if (!option.description.is_null()) {
+                    entry["description"] = escape_d1_special_tokens(decision_kev_render(option.description));
+                }
+            } else if (!pooled_scorer()) {
                 entry["label"] = codes[i];
             }
             options.push_back(std::move(entry));
@@ -663,7 +1009,7 @@ std::vector<server_decision2_item> server_decision2_context::prepare_labels(cons
             throw std::invalid_argument("questions." + id + ": must be an object");
         }
         const auto instructions = question.value("instructions", json());
-        if (instructions.is_null() && !pooled_scorer() && label_family != label_type::vllm_d3) {
+        if (instructions.is_null() && !pooled_scorer() && !h2o && label_family != label_type::vllm_d3) {
             throw std::invalid_argument("questions." + id + ": \"instructions\" must be provided");
         }
         if (is_type(instructions, "input_audio") && (label_family != label_type::lfm3_d1_omni || !mctx)) {
@@ -671,7 +1017,13 @@ std::vector<server_decision2_item> server_decision2_context::prepare_labels(cons
         }
         auto & item = items.emplace_back();
         item.id = id;
-        parse_options(question, item, liquid_labels(), true);
+        if (h2o && !question.contains("type")) {
+            auto with_default = question;
+            with_default["type"] = "choice";
+            parse_options(with_default, item, false, true);
+        } else {
+            parse_options(question, item, liquid_labels(), true);
+        }
         if (pooled_scorer()) {
             const auto criteria = question.value("criteria", json());
             if (!instructions.is_null()) {
@@ -691,10 +1043,13 @@ std::vector<server_decision2_item> server_decision2_context::prepare_labels(cons
             }
             throw std::invalid_argument("MiniCPM OCR JEV accepts a noul question or choice with criteria {\"0\":null,\"1\":null}");
         }
+        if (pointer_scorer()) {
+            continue;
+        }
         if (!liquid_labels() && item.options.size() > labels.size()) {
             throw std::invalid_argument("questions." + id + ": too many options for the decision model vocabulary");
         }
-        if ((label_family == label_type::openjev || liquid_labels()) && item.type == server_decision2_question_type::noul) {
+        if ((label_family == label_type::openjev || liquid_labels() || h2o) && item.type == server_decision2_question_type::noul) {
             std::swap(item.options[0], item.options[1]);
         }
         if (liquid_labels()) {
@@ -714,8 +1069,16 @@ std::vector<server_decision2_item> server_decision2_context::prepare_labels(cons
         }
     }
     const auto render = [&](const server_decision2_item & item, bool reversed, const json & prompt_state, bool spoken) {
-        auto env = question_json(item, reversed);
+        auto instructions = questions.at(item.id).value("instructions", json());
+        if (h2o && instructions.is_null()) {
+            instructions = "";
+        }
+        auto env = h2o ? render_h2o(prompt_state, instructions, item) : question_json(item, reversed);
         env["state"] = pooled_scorer() ? json(escape_d1_special_tokens(prompt_state.get<std::string>())) : prompt_state;
+        if (pointer_scorer()) {
+            env["state"] = escape_d1_special_tokens(decision_kev_render(prompt_state));
+            env["instructions"] = escape_d1_special_tokens(decision_kev_render(instructions));
+        }
         if (label_family == label_type::nimble) {
             env["questions"] = all_questions;
         }
@@ -778,6 +1141,19 @@ std::vector<server_decision2_item> server_decision2_context::prepare_labels(cons
                 }
             }
             validate_prompt(prompt);
+            if (pointer_scorer()) {
+                item.output.resize(prompt.size(), 0);
+                size_t options = 0;
+                for (size_t i = 0; i < prompt.size(); ++i) {
+                    if (prompt[i] == option_end) {
+                        item.output[i] = 1;
+                        ++options;
+                    }
+                }
+                if (options != item.options.size() || item.output.back()) {
+                    throw std::invalid_argument("unexpected Kev decision prompt layout");
+                }
+            }
             item.label_input_tokens += prompt.size();
             item.label_prompts.push_back(std::make_shared<server_tokens>(std::move(prompt)));
         }
@@ -1241,7 +1617,7 @@ void server_decision2_context::tokenize(
 }
 
 json server_decision2_context::format_answer(const server_decision2_item & item, const std::vector<float> & scores) const {
-    const size_t count = label_head() && !pooled_scorer() ? item.label_tokens.size() : item.options.size();
+    const size_t count = label_head() && !pooled_scorer() && !pointer_scorer() ? item.label_tokens.size() : item.options.size();
     const size_t variants = label_head() ? item.label_prompts.size() : 1;
     if (count < (is_d1_omni || label_head() || is_laya ? 1 : 2) || variants == 0 || scores.size() != count * variants) {
         throw std::runtime_error("decision result does not match the number of options");

@@ -29457,8 +29457,7 @@ class H2OLightningModel(Qwen3_5TextModel):
     preserve_tokenizer_options = True
 
     # prompt and calibration follow serve_config.json and h2o_lightning_shim.py of the model repo
-    # the state budget is hard-coded in server-decision.cpp
-    _MAX_STATE_TOKENS = 32000
+    _STATE_TOKEN_LIMITS = (16000, 32000)
     _DEFAULT_INSTRUCTIONS = "Answer the question below."
 
     def __init__(self, *args, **kwargs):
@@ -29466,9 +29465,13 @@ class H2OLightningModel(Qwen3_5TextModel):
         with open(self.dir_model / "serve_config.json", "r", encoding="utf-8") as f:
             self._serve_config = json.load(f)
         prompt = self._serve_config["prompt"]
+        if prompt.get("contract") == "cygnet":
+            raise ValueError("the Cygnet release requires the separate H2O Lightning v2 calibration protocol")
+        self._state_token_limit = prompt.get("max_state_tokens", 32000)
+        if self._state_token_limit not in self._STATE_TOKEN_LIMITS:
+            raise ValueError(f"serve_config.json: unsupported state token limit {self._state_token_limit!r}")
         expected = {
             "state_compact":    (prompt.get("state_compact", True), True),
-            "max_state_tokens": (prompt.get("max_state_tokens"), self._MAX_STATE_TOKENS),
             "layout":           (prompt.get("layout", "plain"), "plain"),
             "chat_template":    (prompt.get("chat_template", True), True),
             "enable_thinking":  (prompt.get("enable_thinking", False), False),
@@ -29511,6 +29514,7 @@ class H2OLightningModel(Qwen3_5TextModel):
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
         self.gguf_writer.add_decision_type(gguf.DecisionType.H2O_LIGHTNING)
+        self.gguf_writer.add_decision_max_state_tokens(self._state_token_limit)
         # the answer follows "Answer:", so the token of a label has a leading space
         cfg = self._serve_config
         self.gguf_writer.add_decision_labels([" " + label for label in cfg["labels"][:cfg.get("max_options", len(cfg["labels"]))]])

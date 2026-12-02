@@ -55,6 +55,7 @@ public:
     bool noncausal_labels() const { return label_family == label_type::vllm_d3 || lfm3_labels(); }
     bool encoder_scorer() const { return is_laya; }
     bool pooled_scorer() const { return label_family == label_type::ocr_jev; }
+    bool pointer_scorer() const { return label_family == label_type::kev; }
 
     // Prepare one complete sequence per question. Every option and question span has one output endpoint.
     // Invalid client input throws std::invalid_argument, with a separate error for unsupported media.
@@ -68,7 +69,7 @@ public:
             const std::vector<std::vector<float>> & scores) const;
 
 private:
-    enum class label_type { none, openjev, pplx, vllm_d3, lev, nimble, lfm2_d1, lfm3_d1, lfm3_d1_omni, ocr_jev };
+    enum class label_type { none, openjev, pplx, vllm_d3, lev, nimble, lfm2_d1, lfm3_d1, lfm3_d1_omni, ocr_jev, h2o, kev };
     bool lfm3_labels() const { return label_family == label_type::lfm3_d1 || label_family == label_type::lfm3_d1_omni; }
     bool liquid_labels() const { return label_family == label_type::lfm2_d1 || lfm3_labels(); }
     label_type label_family = label_type::none;
@@ -78,7 +79,9 @@ private:
     bool is_laya = false;
     llama_token decision_mask = LLAMA_TOKEN_NULL;
     llama_token decision_sep = LLAMA_TOKEN_NULL;
+    llama_token option_end = LLAMA_TOKEN_NULL;
     size_t max_head_tokens = 0;
+    size_t max_state_tokens = 32000;
     const llama_vocab * vocab = nullptr;
     std::shared_ptr<const common_chat_template> tmpl;
     std::map<std::string, float> temperatures;
@@ -88,6 +91,10 @@ private:
     std::vector<std::string> quoted_controls;
 
     void init_labels();
+    std::string quote_h2o(const std::string & text) const;
+    std::string cut_h2o_state(const std::string & text) const;
+    nlohmann::ordered_json render_h2o(const nlohmann::ordered_json & state,
+            const nlohmann::ordered_json & instructions, const server_decision2_item & item) const;
     std::vector<std::string> liquid_label_codes(server_decision2_item & item) const;
     std::vector<server_decision2_item> prepare_labels(const nlohmann::ordered_json & body,
             size_t max_input_tokens, mtmd_context * mctx) const;
