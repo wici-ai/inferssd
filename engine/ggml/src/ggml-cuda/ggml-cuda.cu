@@ -1,6 +1,9 @@
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "../ggml-ssd/host/budget-linux.h"
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "../ggml-ssd/host/ledger-native.h"
+#endif
 #include "ggml-backend-impl.h"
 #ifdef GGML_SSD_CUDA_EXECUTOR
 #include "../ggml-ssd/gpu/provider.h"
@@ -6287,6 +6290,9 @@ struct ggml_backend_cuda_device_context {
     std::string name;
     std::string description;
     std::string pci_bus_id;
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    bool wddm = false;
+#endif
     int op_offload_min_batch_size;
 };
 
@@ -6452,7 +6458,15 @@ static cudaError_t ggml_cuda_memory_info(int device, size_t * free, size_t * tot
 
 static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
-    ggml_cuda_memory_info(ctx->device, free, total);
+    if (ggml_cuda_memory_info(ctx->device, free, total) != cudaSuccess) {
+        return;
+    }
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    uint64_t room = 0;
+    if (ctx->wddm && !ctx->pci_bus_id.empty() && ssd::host::native::device_placement_room(room, ctx->pci_bus_id.c_str())) {
+        *free = size_t(std::min<uint64_t>(*free, room));
+    }
+#endif
 }
 
 static enum ggml_backend_dev_type ggml_backend_cuda_device_get_type(ggml_backend_dev_t dev) {
@@ -7207,6 +7221,9 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
                 cudaDeviceProp prop;
                 CUDA_CHECK(cudaGetDeviceProperties(&prop, i));
                 dev_ctx->description = prop.name;
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                dev_ctx->wddm = !prop.tccDriver && !prop.integrated;
+#endif
 
                 char pci_bus_id[32] = {};
 #if defined(GGML_USE_MUSA)
