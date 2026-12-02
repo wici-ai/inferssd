@@ -57,6 +57,7 @@ struct llama_hparams {
     uint32_t n_embd_inp_enc_impl = 0;
     uint32_t dflash_block_size = 16;
     uint32_t dflash_ffn_op = 0;
+    uint32_t n_tokens_delay = 0; // Voxtral Realtime output delay
     uint32_t n_layer_decision = 0;
     uint32_t n_layer; // the blocks of the model; the file's block_count is n_block()
     int32_t n_layer_kv_from_start = -1; // if non-negative, the first n_layer_kv_from_start layers have KV cache

@@ -13,6 +13,8 @@
 #include "inferssd/options.h"
 
 #include <vector>
+#include <algorithm>
+#include <cstring>
 #include <limits.h>
 #include <cinttypes>
 #include <clocale>
@@ -109,6 +111,12 @@ struct mtmd_cli_context {
         batch = llama_batch_init(1, 0, 1); // batch for next token generation
         n_batch = params.n_batch;
 
+        init_vision_context(params);
+
+        if (mtmd_support_audio_stream(ctx_vision.get())) {
+            return;
+        }
+
         if (!llama_model_chat_template(model, nullptr) && params.chat_template.empty()) {
             LOG_ERR("Model does not have chat template.\n");
             LOG_ERR("  For old llava models, you may need to use '--chat-template vicuna'\n");
@@ -121,8 +129,6 @@ struct mtmd_cli_context {
         use_jinja = params.use_jinja;
         chat_history.clear();
         LOG_INF("%s: chat template example:\n%s\n", __func__, common_chat_format_example(tmpls.get(), params.use_jinja, params.default_template_kwargs).c_str());
-
-        init_vision_context(params);
 
         // load antiprompt tokens for legacy templates
         if (params.chat_template == "vicuna") {
@@ -233,6 +239,97 @@ static std::string chat_add_and_format(mtmd_cli_context & ctx, common_chat_msg &
     return formatted;
 }
 
+static int run_audio_stream(mtmd_cli_context & ctx, const std::string & filename, int n_predict) {
+    mtmd::bitmap bitmap(mtmd_helper_bitmap_init_from_file(ctx.ctx_vision.get(), filename.c_str()));
+    if (!bitmap.ptr || !mtmd_bitmap_is_audio(bitmap.ptr.get())) {
+        LOG_ERR("%s: expected an audio file: %s\n", __func__, filename.c_str());
+        return 1;
+    }
+
+    const auto params = mtmd_audio_stream_params_default();
+    std::unique_ptr<mtmd_audio_stream, decltype(&mtmd_audio_stream_free)> stream(
+        mtmd_audio_stream_init(ctx.ctx_vision.get(), params), mtmd_audio_stream_free);
+    if (!stream) {
+        return 1;
+    }
+
+    const auto * samples = reinterpret_cast<const float *>(bitmap.data());
+    const size_t n_samples = bitmap.n_bytes() / sizeof(float);
+    const int rate = mtmd_get_audio_sample_rate(ctx.ctx_vision.get());
+    const size_t chunk = size_t(rate) * params.step_ms / 1000;
+    const int n_embd = llama_model_n_embd_inp(ctx.model);
+
+    struct embedding_batch {
+        llama_batch batch;
+        ~embedding_batch() { llama_batch_free(batch); }
+    } storage {llama_batch_init(ctx.n_batch, n_embd, 1)};
+    auto & batch = storage.batch;
+
+    LOG("Transcribing %.1f s of audio, fed in chunks of %d ms\n\n", double(n_samples) / rate, params.step_ms);
+    size_t fed = 0;
+    int generated = 0;
+    bool flushed = false;
+    llama_token token = LLAMA_TOKEN_NULL;
+    while (!g_is_interrupted && generated < n_predict) {
+        const int32_t n_rows = mtmd_audio_stream_step(stream.get(), token);
+        if (n_rows == -1) {
+            break;
+        }
+        if (n_rows < -1) {
+            LOG_ERR("%s: audio stream failed\n", __func__);
+            return 1;
+        }
+        if (n_rows == 0) {
+            if (fed < n_samples) {
+                const size_t count = std::min(chunk, n_samples - fed);
+                if (mtmd_audio_stream_push(stream.get(), samples + fed, count) != 0) {
+                    return 1;
+                }
+                fed += count;
+            } else if (!flushed) {
+                if (mtmd_audio_stream_flush(stream.get(), true) != 0) {
+                    return 1;
+                }
+                flushed = true;
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        const auto * rows = mtmd_audio_stream_get_output_embd(stream.get());
+        for (int32_t off = 0; off < n_rows; off += ctx.n_batch) {
+            batch.n_tokens = std::min(ctx.n_batch, n_rows - off);
+            std::memcpy(batch.embd, rows + size_t(off) * n_embd, size_t(batch.n_tokens) * n_embd * sizeof(float));
+            for (int32_t i = 0; i < batch.n_tokens; ++i) {
+                batch.pos[i] = ctx.n_past++;
+                batch.n_seq_id[i] = 1;
+                batch.seq_id[i][0] = 0;
+                batch.logits[i] = off + i == n_rows - 1;
+            }
+            if (llama_decode(ctx.lctx, batch) != 0) {
+                LOG_ERR("%s: audio embedding decode failed\n", __func__);
+                return 1;
+            }
+        }
+
+        token = common_sampler_sample(ctx.smpl, ctx.lctx, -1);
+        common_sampler_accept(ctx.smpl, token, true);
+        if (llama_vocab_is_eog(ctx.vocab, token)) {
+            break;
+        }
+        if (!llama_vocab_is_control(ctx.vocab, token)) {
+            LOG("%s", common_token_to_piece(ctx.lctx, token).c_str());
+            fflush(stdout);
+        }
+        ++generated;
+    }
+
+    LOG("\n\n%s: %d tokens, %.2f s audio\n", __func__, generated, double(n_samples) / rate);
+    llama_perf_context_print(ctx.lctx);
+    return g_is_interrupted ? 130 : 0;
+}
+
 static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
     bool add_bos = ctx.chat_history.empty();
     auto formatted_chat = chat_add_and_format(ctx, msg);
@@ -325,6 +422,15 @@ int main(int argc, char ** argv) {
     }
 
     if (g_is_interrupted) return 130;
+
+    if (mtmd_support_audio_stream(ctx.ctx_vision.get())) {
+        if (params.image.size() != 1 || !params.prompt.empty() || !params.system_prompt.empty()) {
+            LOG_ERR("Voxtral Realtime takes one --audio file and no prompt\n");
+            return 1;
+        }
+        g_is_generating = true;
+        return run_audio_stream(ctx, params.image.front(), n_predict);
+    }
 
     auto eval_system_prompt_if_present = [&] {
         if (params.system_prompt.empty()) {

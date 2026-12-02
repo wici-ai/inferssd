@@ -5155,6 +5155,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
             } break;
         case LLM_ARCH_MISTRAL3:
             {
+                ml.get_key(LLM_KV_REALTIME_DELAY_TOKENS, hparams.n_tokens_delay, false);
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
                 ml.get_key(LLM_KV_ATTENTION_TEMPERATURE_SCALE, hparams.f_attn_temp_scale, false);
 
@@ -6267,6 +6268,18 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.wo_b = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "bias", i), {n_embd}, TENSOR_NOT_REQUIRED);
 
                         layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+                        if (arch == LLM_ARCH_MISTRAL3) {
+                            const auto * ada = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_NORM_ADA_DOWN, "weight", i).str().c_str());
+                            if (ada) {
+                                const int64_t rank = ada->ne[1];
+                                layer.ffn_norm_ada_down = create_tensor(tn(LLM_TENSOR_FFN_NORM_ADA_DOWN, "weight", i), {n_embd, rank}, 0);
+                                layer.ffn_norm_ada_up = create_tensor(tn(LLM_TENSOR_FFN_NORM_ADA_UP, "weight", i), {rank, n_embd}, 0);
+                            }
+                            if (hparams.n_tokens_delay && !layer.ffn_norm_ada_down) {
+                                throw std::runtime_error("Voxtral Realtime requires time conditioning in every decoder block");
+                            }
+                        }
+
 
                         if (hparams.rope_scaling_type_train == LLAMA_ROPE_SCALING_TYPE_LONGROPE) {
                             layer.rope_long  = create_tensor(tn(LLM_TENSOR_ROPE_FACTORS_LONG,  "weight", i), {n_rot/2}, TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
@@ -13881,6 +13894,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
 ggml_ssd_weights * llama_model::ssd_weights() const {
     return pimpl->ssd_weights.get();
+}
+
+uint32_t llama_model_n_tokens_delay(const llama_model * model) {
+    return model->hparams.n_tokens_delay;
 }
 
 bool llama_model_read_token_embedding(const llama_model * model, llama_token token, float * output) {

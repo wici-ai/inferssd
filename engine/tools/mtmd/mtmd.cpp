@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 // represents raw image data, layout is RGBRGBRGB...
@@ -159,6 +160,7 @@ struct mtmd_context {
     struct clip_ctx * ctx_v; // vision
     struct clip_ctx * ctx_a; // audio
     const struct llama_model * text_model;
+    std::mutex audio_stream_compute;
     std::vector<float> image_embd_v; // image embedding vector
 
     bool print_timings;
@@ -679,6 +681,8 @@ struct mtmd_context {
                     aud_end = "<|audio_end|>";
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_qwen3a>(ctx_a);
                 } break;
+            case PROJECTOR_TYPE_VOXTRAL_RT:
+                return; // Its frontend retains context across audio chunks.
             case PROJECTOR_TYPE_VOXTRAL:
                 {
                     // [BEGIN_AUDIO] ... (embeddings) ...
@@ -1133,7 +1137,10 @@ struct mtmd_tokenizer {
             }
 
             // sanity check
-            GGML_ASSERT(ctx->audio_preproc != nullptr);
+            if (!ctx->audio_preproc) {
+                LOG_ERR("%s: this model requires an audio stream\n", __func__);
+                return 1;
+            }
             GGML_ASSERT(bitmap->data.size() > sizeof(float));
             GGML_ASSERT(bitmap->data.size() % sizeof(float) == 0);
 
@@ -1412,6 +1419,320 @@ bool mtmd_support_vision(const mtmd_context * ctx) {
 
 bool mtmd_support_audio(const mtmd_context * ctx) {
     return ctx->ctx_a != nullptr;
+}
+
+struct mtmd_audio_stream {
+    mtmd_context * ctx;
+    std::unique_ptr<clip_voxtral_rt_state, decltype(&clip_voxtral_rt_state_free)> enc_state {
+        nullptr, clip_voxtral_rt_state_free
+    };
+    mtmd_audio_cache cache;
+    std::vector<float> buf, mel, mel_ctx, embd, tok_embd, out;
+    std::vector<llama_token> prefix;
+    int32_t n_mel = 0;
+    int32_t hop = 0;
+    int32_t n_embd = 0;
+    int32_t n_fft = 0;
+    int32_t frames_per_tok = 0;
+    int32_t samples_per_tok = 0;
+    int32_t n_frames_max = 0;
+    int32_t n_step_mel = 0;
+    int32_t n_right_pad = 0;
+    float log_mel_max = 0.0f;
+    int64_t n_samples = 0;
+    int64_t buf_pos = 0;
+    int64_t n_frames = 0;
+    int64_t n_rows = 0;
+    size_t embd_off = 0;
+    bool ended = false;
+    bool pending_flush = false;
+    bool failed = false;
+
+    void add_silence(int64_t count) {
+        buf.insert(buf.end(), count, 0.0f);
+        n_samples += count;
+    }
+    bool init(const mtmd_audio_stream_params & params);
+    int32_t flush(bool end);
+    int32_t step(llama_token last_token);
+};
+
+bool mtmd_support_audio_stream(const mtmd_context * ctx) {
+    return ctx && ctx->ctx_a && ctx->text_model && clip_get_projector_type(ctx->ctx_a) == PROJECTOR_TYPE_VOXTRAL_RT;
+}
+
+mtmd_audio_stream_params mtmd_audio_stream_params_default(void) {
+    return {320, nullptr, 0};
+}
+
+mtmd_audio_stream * mtmd_audio_stream_init(mtmd_context * ctx, mtmd_audio_stream_params params) {
+    if (!mtmd_support_audio_stream(ctx) || params.step_ms <= 0 || params.step_ms > 8000) {
+        return nullptr;
+    }
+    const auto * hp = clip_get_hparams(ctx->ctx_a);
+    auto stream = std::make_unique<mtmd_audio_stream>();
+    stream->ctx = ctx;
+    stream->n_mel = hp->n_mel_bins;
+    stream->hop = hp->audio_hop_len;
+    stream->n_embd = ctx->n_embd_text;
+    std::lock_guard<std::mutex> lock(ctx->audio_stream_compute);
+    return stream->init(params) ? stream.release() : nullptr;
+}
+
+void mtmd_audio_stream_free(mtmd_audio_stream * stream) {
+    delete stream;
+}
+
+int32_t mtmd_audio_stream_push(mtmd_audio_stream * stream, const float * samples, size_t n_samples) {
+    if (!stream || stream->ended || stream->failed || (n_samples && !samples) ||
+        n_samples > size_t(INT64_MAX - stream->n_samples)) {
+        return 1;
+    }
+    if (n_samples) {
+        stream->buf.insert(stream->buf.end(), samples, samples + n_samples);
+        stream->n_samples += n_samples;
+    }
+    return 0;
+}
+
+int32_t mtmd_audio_stream_flush(mtmd_audio_stream * stream, bool end) {
+    if (!stream || stream->ended || stream->failed) {
+        return 1;
+    }
+    return stream->flush(end);
+}
+
+int32_t mtmd_audio_stream_step(mtmd_audio_stream * stream, llama_token last_token) {
+    if (!stream || stream->failed) {
+        return -2;
+    }
+    std::lock_guard<std::mutex> lock(stream->ctx->audio_stream_compute);
+    const int32_t rows = stream->step(last_token);
+    stream->failed = rows < -1;
+    return rows;
+}
+
+const float * mtmd_audio_stream_get_output_embd(const mtmd_audio_stream * stream) {
+    return stream ? stream->out.data() : nullptr;
+}
+
+bool mtmd_audio_stream::init(const mtmd_audio_stream_params & params) {
+    const auto * hparams = clip_get_hparams(ctx->ctx_a);
+    const llama_vocab * vocab = llama_model_get_vocab(ctx->text_model);
+
+    n_fft = hparams->audio_n_fft;
+
+    // one decoder row per 80 ms of audio: the conv stem has stride 2, then frames are stacked
+    frames_per_tok  = 2 * hparams->proj_stack_factor;
+    samples_per_tok = frames_per_tok * hop;
+    n_frames_max    = (hparams->warmup_audio_size - 2) / 2;
+    log_mel_max     = 1.5f;
+
+    // the encoder works in whole decoder rows
+    int n_step = (int) ((int64_t) params.step_ms * hparams->audio_sample_rate / 1000 / hop);
+    n_step = std::max(n_step, frames_per_tok);
+    n_step = (n_step + frames_per_tok - 1) / frames_per_tok * frames_per_tok;
+    n_step_mel = std::min(n_step, 2 * n_frames_max);
+
+    if (params.n_prompt > 0) {
+        LOG_ERR("%s: Voxtral Realtime takes no prompt\n", __func__);
+        return false;
+    }
+
+    // prefix: BOS then one pad token per silence token and per delay token
+    // the output lags behind the audio by n_delay rows, the text model is conditioned on the same value
+    const uint32_t n_delay = llama_model_n_tokens_delay(ctx->text_model);
+    if (n_delay == 0 || n_delay > 1024) {
+        LOG_ERR("%s: invalid Voxtral Realtime decoder delay\n", __func__);
+        return false;
+    }
+    const int n_left_pad = 32;
+    n_right_pad = n_delay + 1 + 10;
+    {
+        const std::string pad_str = "[STREAMING_PAD]";
+        std::vector<llama_token> pad(8);
+        const int n_pad = llama_tokenize(vocab, pad_str.c_str(), pad_str.size(), pad.data(), pad.size(), false, true);
+        if (n_pad != 1) {
+            LOG_ERR("%s: cannot find the %s token\n", __func__, pad_str.c_str());
+            return false;
+        }
+        const llama_token bos = llama_vocab_bos(vocab);
+        if (bos == LLAMA_TOKEN_NULL) {
+            LOG_ERR("%s: missing beginning-of-stream token\n", __func__);
+            return false;
+        }
+        prefix.push_back(bos);
+        prefix.insert(prefix.end(), n_left_pad + n_delay, pad[0]);
+    }
+
+    cache.fill_sin_cos_table(n_fft);
+    cache.fill_hann_window(hparams->audio_window_len, true);
+    cache.fill_mel_filterbank_matrix(n_mel, n_fft, hparams->audio_sample_rate);
+
+    enc_state.reset(clip_voxtral_rt_state_init(ctx->ctx_a, n_frames_max));
+    if (!enc_state) {
+        return false;
+    }
+
+    // the first mel frame is centered on the first sample, so its window starts before the audio
+    buf.assign(n_fft / 2, 0.0f);
+    buf_pos = -n_fft / 2;
+    mel_ctx.assign(2 * n_mel, 0.0f);
+
+    // silence before the audio
+    add_silence((int64_t) n_left_pad * samples_per_tok);
+
+    return true;
+}
+
+int32_t mtmd_audio_stream::flush(bool end) {
+    // align to a whole row, then add the silence the model expects after the audio
+    const int64_t n_align = (samples_per_tok - n_samples % samples_per_tok) % samples_per_tok;
+    add_silence(n_align + (int64_t) n_right_pad * samples_per_tok);
+    // one row per samples_per_tok, the left padding included
+    pending_flush = true;
+    ended = end;
+    return 0;
+}
+
+// mel frame k is centered on sample k * hop, with force the samples past the end are taken as silence
+static void mtmd_audio_stream_compute_mel(mtmd_audio_stream * s, bool force) {
+    const int half = s->n_fft / 2;
+    std::vector<float> window(s->n_fft);
+    std::vector<float> frame(s->n_mel);
+
+    while (true) {
+        const int64_t start = s->n_frames * s->hop - half;
+        if (start + s->n_fft > s->n_samples && !(force && start + half < s->n_samples)) {
+            break;
+        }
+        for (int j = 0; j < s->n_fft; j++) {
+            const int64_t idx = start + j - s->buf_pos;
+            window[j] = idx >= 0 && idx < (int64_t) s->buf.size() ? s->buf[idx] : 0.0f;
+        }
+        mtmd_audio_log_mel_frame(s->cache, window.data(), s->n_fft, s->n_mel, frame.data());
+        for (int m = 0; m < s->n_mel; m++) {
+            const float v = std::max(frame[m], s->log_mel_max - 8.0f);
+            s->mel.push_back((v + 4.0f) / 4.0f);
+        }
+        s->n_frames++;
+    }
+
+    // drop the samples no frame will need again
+    const int64_t keep_from = s->n_frames * s->hop - half;
+    if (keep_from > s->buf_pos) {
+        const size_t drop = std::min<int64_t>(keep_from - s->buf_pos, s->buf.size());
+        s->buf.erase(s->buf.begin(), s->buf.begin() + drop);
+        s->buf_pos += drop;
+    }
+}
+
+static bool mtmd_audio_stream_encode(mtmd_audio_stream * s, bool force) {
+    while (true) {
+        const int n_avail = (int) (s->mel.size() / s->n_mel);
+        int n = n_avail - n_avail % s->frames_per_tok;
+        if (!force) {
+            if (n_avail < s->n_step_mel) {
+                break;
+            }
+            n = std::min(n, s->n_step_mel);
+        }
+        n = std::min(n, 2 * s->n_frames_max);
+        if (n <= 0) {
+            break;
+        }
+
+        // 2 context frames, then the new frames, stored mel-major
+        const int n_in = 2 + n;
+        std::vector<float> data((size_t) s->n_mel * n_in);
+        for (int m = 0; m < s->n_mel; m++) {
+            data[(size_t) m * n_in + 0] = s->mel_ctx[m];
+            data[(size_t) m * n_in + 1] = s->mel_ctx[s->n_mel + m];
+            for (int t = 0; t < n; t++) {
+                data[(size_t) m * n_in + 2 + t] = s->mel[(size_t) t * s->n_mel + m];
+            }
+        }
+
+        clip_image_f32_ptr img(clip_image_f32_init());
+        img->nx = n_in;
+        img->ny = s->n_mel;
+        img->buf = std::move(data);
+        clip_image_f32_batch batch;
+        batch.is_audio = true;
+        batch.entries.push_back(std::move(img));
+
+        std::vector<float> res((size_t) s->n_embd * (n / s->frames_per_tok));
+        if (!clip_voxtral_rt_encode(s->ctx->ctx_a, s->ctx->n_threads, batch, *s->enc_state, res.data())) {
+            LOG_ERR("%s: failed to encode audio\n", __func__);
+            return false;
+        }
+        s->embd.insert(s->embd.end(), res.begin(), res.end());
+
+        s->mel_ctx.assign(s->mel.begin() + (size_t) (n - 2) * s->n_mel, s->mel.begin() + (size_t) n * s->n_mel);
+        s->mel.erase(s->mel.begin(), s->mel.begin() + (size_t) n * s->n_mel);
+    }
+    return true;
+}
+
+// out rows = audio embeddings + token embeddings
+static bool mtmd_audio_stream_add_rows(mtmd_audio_stream * s, const llama_token * tokens, size_t n) {
+    s->tok_embd.resize(n * s->n_embd);
+    for (size_t i = 0; i < n; ++i) {
+        if (!llama_model_read_token_embedding(s->ctx->text_model, tokens[i], s->tok_embd.data() + i * s->n_embd)) {
+            LOG_ERR("%s: invalid token\n", __func__);
+            return false;
+        }
+    }
+    const float * audio = s->embd.data() + s->embd_off * s->n_embd;
+    for (size_t i = 0; i < n * s->n_embd; i++) {
+        s->out.push_back(audio[i] + s->tok_embd[i]);
+    }
+    s->embd_off += n;
+    s->n_rows   += n;
+    return true;
+}
+
+int32_t mtmd_audio_stream::step(llama_token last_token) {
+    const bool force = pending_flush;
+    pending_flush = false;
+
+    mtmd_audio_stream_compute_mel(this, force);
+    if (!mtmd_audio_stream_encode(this, force)) {
+        return -2;
+    }
+
+    // drop the consumed rows once in a while
+    if (embd_off >= 1024) {
+        embd.erase(embd.begin(), embd.begin() + embd_off * n_embd);
+        embd_off = 0;
+    }
+
+    const int64_t n_avail = (int64_t) (embd.size() / n_embd) - embd_off;
+    out.clear();
+
+    if (n_rows == 0) {
+        // the prefix rows go out together, the caller samples from the last one
+        const int64_t n_prefix = (int64_t) prefix.size();
+        if (n_avail < n_prefix) {
+            return ended ? -1 : 0;
+        }
+        if (!mtmd_audio_stream_add_rows(this, prefix.data(), prefix.size())) {
+            return -2;
+        }
+        return (int32_t) n_prefix;
+    }
+
+    if (n_avail == 0) {
+        return ended ? -1 : 0;
+    }
+    if (last_token == LLAMA_TOKEN_NULL) {
+        LOG_ERR("%s: the token sampled from the previous row is required\n", __func__);
+        return -2;
+    }
+    if (!mtmd_audio_stream_add_rows(this, &last_token, 1)) {
+        return -2;
+    }
+    return 1;
 }
 
 int mtmd_get_audio_sample_rate(const mtmd_context * ctx) {

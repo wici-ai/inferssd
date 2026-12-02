@@ -359,6 +359,8 @@ struct llama_layer {
     // normalization
     struct ggml_tensor * ffn_norm         = nullptr;
     struct ggml_tensor * ffn_norm_b       = nullptr;
+    struct ggml_tensor * ffn_norm_ada_down = nullptr;
+    struct ggml_tensor * ffn_norm_ada_up   = nullptr;
     struct ggml_tensor * ffn_post_norm    = nullptr;
     struct ggml_tensor * ffn_post_norm_1  = nullptr; // gemma4
     struct ggml_tensor * ffn_post_norm_2  = nullptr; // gemma4

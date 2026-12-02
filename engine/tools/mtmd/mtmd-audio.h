@@ -26,6 +26,9 @@ struct mtmd_audio_mel_filters {
 };
 
 // cache for audio processing, each processor instance owns its own cache
+struct mtmd_audio_cache;
+void mtmd_audio_log_mel_frame(const mtmd_audio_cache & cache, const float * samples, int n_fft, int n_mel, float * out);
+
 struct mtmd_audio_cache {
     std::vector<float> sin_vals;
     std::vector<float> cos_vals;

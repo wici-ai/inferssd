@@ -1095,7 +1095,8 @@ ggml_tensor * clip_graph::build_patch_merge_permute(ggml_tensor * cur, int scale
 }
 
 static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32_batch & imgs,
-        const clip_transcribe_state * transcribe = nullptr) {
+        const clip_transcribe_state * transcribe = nullptr,
+        const clip_voxtral_rt_state * voxtral = nullptr) {
     GGML_ASSERT(imgs.entries.size() == 1 ||
         (imgs.is_video && ctx->proj_type() == PROJECTOR_TYPE_NEMOTRON_OMNI && imgs.entries.size() == 2));
 
@@ -1204,6 +1205,9 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
             {
                 builder = std::make_unique<clip_graph_llama4>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_VOXTRAL_RT:
+            builder = std::make_unique<clip_graph_voxtral_rt>(ctx, img, voxtral);
+            break;
         case PROJECTOR_TYPE_ULTRAVOX:
         case PROJECTOR_TYPE_VOXTRAL:
         case PROJECTOR_TYPE_QWEN2A:
@@ -2254,6 +2258,28 @@ struct clip_model_loader {
                         hparams.rope_theta = 10000.0f;
                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
                         set_llava_uhd_res_candidates(model, 3);
+                    } break;
+                case PROJECTOR_TYPE_VOXTRAL_RT:
+                    {
+                        get_u32(KEY_A_PROJ_STACK_FACTOR, hparams.proj_stack_factor);
+                        get_u32("clip.audio.window_size", hparams.attn_window_size);
+                        get_u32("clip.audio.attention.head_dim", hparams.n_embd_head, false);
+                        hparams.n_head_kv = hparams.n_head;
+                        get_u32("clip.audio.attention.head_count_kv", hparams.n_head_kv, false);
+                        if (hparams.n_layer <= 0 || hparams.n_head <= 0 || hparams.n_head_kv <= 0 ||
+                            hparams.n_head % hparams.n_head_kv != 0 || hparams.attn_window_size <= 0 ||
+                            hparams.attn_window_size > INT32_MAX - 400 || hparams.n_mel_bins <= 0 ||
+                            hparams.proj_stack_factor <= 0 || 400 % hparams.proj_stack_factor != 0) {
+                            throw std::runtime_error("invalid Voxtral Realtime encoder geometry");
+                        }
+                        hparams.rope_theta = 1000000.0f;
+                        hparams.ffn_op = FFN_SILU;
+                        log_ffn_op = "silu";
+                        hparams.audio_sample_rate = 16000;
+                        hparams.audio_n_fft = 400;
+                        hparams.audio_window_len = 400;
+                        hparams.audio_hop_len = 160;
+                        hparams.warmup_audio_size = 2 + 2 * 400;
                     } break;
                 case PROJECTOR_TYPE_ULTRAVOX:
                 case PROJECTOR_TYPE_QWEN2A:
@@ -3578,6 +3604,7 @@ struct clip_model_loader {
                     model.mm_2_b = get_tensor(string_format(TN_MM_AUDIO_MLP, 2, "bias"));
                 } break;
             case PROJECTOR_TYPE_VOXTRAL:
+            case PROJECTOR_TYPE_VOXTRAL_RT:
                 {
                     model.conv1d_1_w = get_tensor(string_format(TN_CONV1D, 1, "weight"));
                     model.conv1d_1_b = get_tensor(string_format(TN_CONV1D, 1, "bias"));
@@ -5524,6 +5551,9 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
                     n_patches = n_patches_y * n_patches_x;
                 }
             } break;
+        case PROJECTOR_TYPE_VOXTRAL_RT:
+            n_patches = (img->nx - 2) / 2 / ctx->model.hparams.proj_stack_factor;
+            break;
         case PROJECTOR_TYPE_VOXTRAL:
         case PROJECTOR_TYPE_ULTRAVOX:
         case PROJECTOR_TYPE_QWEN2A:
@@ -5659,7 +5689,7 @@ bool clip_image_encode(struct clip_ctx * ctx, const int n_threads, clip_image_f3
 }
 
 static bool clip_encode_graph(clip_ctx * ctx, int n_threads, const clip_image_f32_batch & imgs, float * vec,
-        clip_transcribe_state * transcribe) {
+        clip_transcribe_state * transcribe, clip_voxtral_rt_state * voxtral = nullptr) {
     int batch_size = imgs.entries.size();
 
     if (imgs.is_video) {
@@ -5678,7 +5708,7 @@ static bool clip_encode_graph(clip_ctx * ctx, int n_threads, const clip_image_f3
 
     // build the inference graph
     ggml_backend_sched_reset(ctx->sched.get());
-    ggml_cgraph * gf = clip_image_build_graph(ctx, imgs, transcribe);
+    ggml_cgraph * gf = clip_image_build_graph(ctx, imgs, transcribe, voxtral);
     if (!ggml_backend_sched_alloc_graph(ctx->sched.get(), gf)) {
         LOG_ERR("%s: failed to allocate projector graph\n", __func__);
         return false;
@@ -5770,6 +5800,41 @@ static bool clip_encode_graph(clip_ctx * ctx, int n_threads, const clip_image_f3
 
     // set input per projector
     switch (ctx->model.proj_type) {
+        case PROJECTOR_TYPE_VOXTRAL_RT:
+            {
+                const int n_window = hparams.attn_window_size;
+                const int n_new = (image_size_width - 2) / 2;
+                const int n_ctx = voxtral->n_ctx;
+                std::vector<int32_t> pos(n_new);
+                std::vector<int64_t> idx(n_new);
+                auto slot_pos = voxtral->slot_pos;
+                for (int i = 0; i < n_new; ++i) {
+                    pos[i] = voxtral->n_past + i;
+                    idx[i] = pos[i] % n_ctx;
+                    slot_pos[idx[i]] = pos[i];
+                }
+                set_input_i32("inp_pos", pos);
+                ggml_backend_tensor_set(get_inp_tensor("inp_kv_idx"), idx.data(), 0, idx.size() * sizeof(idx[0]));
+                set_input_f32("inp_stem_tail", voxtral->stem_tail);
+
+                // A frame sees itself and the preceding window, including previous encoder calls.
+                std::vector<float> mask(size_t(n_ctx) * n_new, -INFINITY);
+                for (int i = 0; i < n_new; ++i) {
+                    for (int j = 0; j < n_ctx; ++j) {
+                        if (slot_pos[j] >= 0 && slot_pos[j] <= pos[i] && slot_pos[j] > pos[i] - n_window) {
+                            mask[size_t(i) * n_ctx + j] = 0.0f;
+                        }
+                    }
+                }
+                ggml_tensor * dst = get_inp_tensor("inp_kq_mask");
+                if (dst->type == GGML_TYPE_F16) {
+                    std::vector<ggml_fp16_t> mask_f16(mask.size());
+                    ggml_fp32_to_fp16_row(mask.data(), mask_f16.data(), mask.size());
+                    ggml_backend_tensor_set(dst, mask_f16.data(), 0, ggml_nbytes(dst));
+                } else {
+                    set_input_f32("inp_kq_mask", mask);
+                }
+            } break;
         case PROJECTOR_TYPE_INKLING2V:
             {
                 // CLS is at position 0, the patches are 1-indexed
@@ -7042,6 +7107,18 @@ static bool clip_encode_graph(clip_ctx * ctx, int n_threads, const clip_image_f3
         ggml_backend_tensor_get(preds, transcribe->spk_preds.data(), 0, ggml_nbytes(preds));
     }
 
+    if (voxtral) {
+        auto * tail = ggml_graph_get_tensor(gf, "out_stem_tail");
+        GGML_ASSERT(tail && ggml_nelements(tail) == int64_t(voxtral->stem_tail.size()));
+        ggml_backend_tensor_get(tail, voxtral->stem_tail.data(), 0, ggml_nbytes(tail));
+        const int n_new = (image_size_width - 2) / 2;
+        for (int i = 0; i < n_new; ++i) {
+            const int32_t pos = voxtral->n_past + i;
+            voxtral->slot_pos[pos % voxtral->n_ctx] = pos;
+        }
+        voxtral->n_past += n_new;
+    }
+
     // the last node is the embedding tensor
     ggml_tensor * embeddings = ggml_graph_node(gf, -1);
 
@@ -7102,7 +7179,65 @@ static bool clip_encode_graph(clip_ctx * ctx, int n_threads, const clip_image_f3
     return true;
 }
 
+clip_voxtral_rt_state * clip_voxtral_rt_state_init(clip_ctx * ctx, int max_frames) {
+    if (ctx->proj_type() != PROJECTOR_TYPE_VOXTRAL_RT || max_frames <= 0 ||
+        max_frames > (ctx->model.hparams.warmup_audio_size - 2) / 2) {
+        return nullptr;
+    }
+    const auto & hp = ctx->model.hparams;
+    const int64_t d_head = hp.n_embd_head > 0 ? hp.n_embd_head : hp.n_embd / hp.n_head;
+    const int64_t n_embd_kv = d_head * hp.n_head_kv;
+
+    auto state = std::make_unique<clip_voxtral_rt_state>();
+    state->n_ctx = hp.attn_window_size + max_frames;
+    state->slot_pos.assign(state->n_ctx, -1);
+    state->stem_tail.assign(hp.n_embd, 0.0f);
+    state->ctx_data.reset(ggml_init({ggml_tensor_overhead() * 2 * size_t(hp.n_layer), nullptr, true}));
+    if (!state->ctx_data) {
+        return nullptr;
+    }
+    for (int il = 0; il < hp.n_layer; ++il) {
+        auto * k = ggml_new_tensor_2d(state->ctx_data.get(), GGML_TYPE_F16, n_embd_kv, state->n_ctx);
+        auto * v = ggml_new_tensor_2d(state->ctx_data.get(), GGML_TYPE_F16, n_embd_kv, state->n_ctx);
+        ggml_format_name(k, "enc_state_k_%d", il);
+        ggml_format_name(v, "enc_state_v_%d", il);
+        state->k.push_back(k);
+        state->v.push_back(v);
+    }
+    state->buffer.reset(ggml_backend_alloc_ctx_tensors(state->ctx_data.get(), ctx->backend));
+    if (!state->buffer) {
+        LOG_ERR("%s: failed to allocate the audio encoder cache\n", __func__);
+        return nullptr;
+    }
+    ggml_backend_buffer_clear(state->buffer.get(), 0);
+    return state.release();
+}
+
+void clip_voxtral_rt_state_free(clip_voxtral_rt_state * state) {
+    delete state;
+}
+
+bool clip_voxtral_rt_encode(clip_ctx * ctx, int n_threads, const clip_image_f32_batch & batch,
+                            clip_voxtral_rt_state & state, float * output) {
+    if (ctx->proj_type() != PROJECTOR_TYPE_VOXTRAL_RT || !batch.is_audio || batch.entries.size() != 1) {
+        return false;
+    }
+    const auto & img = *batch.entries.front();
+    const auto & hp = ctx->model.hparams;
+    const int n_new = (img.nx - 2) / 2;
+    if (img.nx < 4 || img.nx % 2 != 0 || img.ny != hp.n_mel_bins ||
+        img.buf.size() != size_t(img.nx) * img.ny || n_new % hp.proj_stack_factor != 0 ||
+        n_new > state.n_ctx - hp.attn_window_size || state.n_past > INT32_MAX - n_new) {
+        return false;
+    }
+    return clip_encode_graph(ctx, n_threads, batch, output, nullptr, &state);
+}
+
 bool clip_image_batch_encode(clip_ctx * ctx, int n_threads, const clip_image_f32_batch * imgs, float * vec) {
+    if (ctx->proj_type() == PROJECTOR_TYPE_VOXTRAL_RT) {
+        LOG_ERR("%s: Voxtral Realtime requires an audio stream\n", __func__);
+        return false;
+    }
     if (ctx->proj_type() != PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE) {
         return clip_encode_graph(ctx, n_threads, *imgs, vec, nullptr);
     }
@@ -7170,6 +7305,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
             return ctx->model.mm_fc_w->ne[1];
         case PROJECTOR_TYPE_ULTRAVOX:
         case PROJECTOR_TYPE_VOXTRAL:
+        case PROJECTOR_TYPE_VOXTRAL_RT:
         case PROJECTOR_TYPE_MUSIC_FLAMINGO:
         case PROJECTOR_TYPE_HIGGS_AUDIO:
             return ctx->model.mm_2_w->ne[1];

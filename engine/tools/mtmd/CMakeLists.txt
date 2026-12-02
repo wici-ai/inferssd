@@ -74,6 +74,7 @@ add_library(mtmd
             models/muse-spark-audio.cpp
             models/siglip.cpp
             models/whisper-enc.cpp
+            models/voxtral-rt.cpp
             models/deepseekocr.cpp
             models/deepseek4v.cpp
             models/deepseekocr2.cpp

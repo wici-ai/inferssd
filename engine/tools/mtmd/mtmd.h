@@ -133,6 +133,27 @@ MTMD_API bool mtmd_support_vision(const mtmd_context * ctx);
 // whether the current model supports audio input
 MTMD_API bool mtmd_support_audio(const mtmd_context * ctx);
 
+struct mtmd_audio_stream;
+typedef struct mtmd_audio_stream mtmd_audio_stream;
+
+struct mtmd_audio_stream_params {
+    int32_t step_ms;
+    const llama_token * prompt;
+    size_t n_prompt;
+};
+
+MTMD_API bool mtmd_support_audio_stream(const mtmd_context * ctx);
+MTMD_API struct mtmd_audio_stream_params mtmd_audio_stream_params_default(void);
+MTMD_API mtmd_audio_stream * mtmd_audio_stream_init(mtmd_context * ctx, struct mtmd_audio_stream_params params);
+MTMD_API void mtmd_audio_stream_free(mtmd_audio_stream * stream);
+// Submit mono float PCM at mtmd_get_audio_sample_rate(ctx). Calls within a stream must be serialized.
+MTMD_API int32_t mtmd_audio_stream_push(mtmd_audio_stream * stream, const float * samples, size_t n_samples);
+MTMD_API int32_t mtmd_audio_stream_flush(mtmd_audio_stream * stream, bool end);
+// Return the number of decoder embedding rows, 0 when more samples are needed, -1 after the end, or -2 on error.
+MTMD_API int32_t mtmd_audio_stream_step(mtmd_audio_stream * stream, llama_token last_token);
+// The rows remain valid until the next step on this stream.
+MTMD_API const float * mtmd_audio_stream_get_output_embd(const mtmd_audio_stream * stream);
+
 // get audio sample rate in Hz, for example 16000 for Whisper
 // return -1 if audio is not supported
 MTMD_API int mtmd_get_audio_sample_rate(const mtmd_context * ctx);

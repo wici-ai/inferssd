@@ -203,6 +203,27 @@ struct clip_transcribe_state {
     std::vector<float> mel_norm, spk_prev, spk_chunk, spk_preds;
 };
 
+// The audio encoder cache and convolution history belong to one stream.
+struct clip_voxtral_rt_state {
+    int n_ctx = 0;
+    int32_t n_past = 0;
+    std::vector<int32_t> slot_pos;
+    std::vector<float> stem_tail;
+    ggml_context_ptr ctx_data;
+    ggml_backend_buffer_ptr buffer;
+    std::vector<ggml_tensor *> k;
+    std::vector<ggml_tensor *> v;
+};
+
+struct clip_graph_voxtral_rt : clip_graph {
+    clip_graph_voxtral_rt(clip_ctx * ctx, const clip_image_f32 & img, const clip_voxtral_rt_state * state)
+        : clip_graph(ctx, img), state(state) {}
+    ggml_cgraph * build() override;
+
+private:
+    const clip_voxtral_rt_state * state;
+};
+
 struct clip_graph_nemotron_transcribe : clip_graph {
     clip_graph_nemotron_transcribe(clip_ctx * ctx, const clip_image_f32 & img, const clip_transcribe_state * state)
         : clip_graph(ctx, img), state(state) {}

@@ -13,6 +13,7 @@
 #define MTMD_INTERNAL_HEADER
 
 struct clip_ctx;
+struct clip_voxtral_rt_state;
 struct ggml_ssd_weights;
 namespace ssd { struct runtime_services; }
 
@@ -119,6 +120,11 @@ int32_t clip_get_hidden_size(const struct clip_ctx * ctx);
 const char * clip_patch_merge_type(const struct clip_ctx * ctx);
 
 int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * img);
+
+clip_voxtral_rt_state * clip_voxtral_rt_state_init(clip_ctx * ctx, int max_frames);
+void clip_voxtral_rt_state_free(clip_voxtral_rt_state * state);
+bool clip_voxtral_rt_encode(clip_ctx * ctx, int n_threads, const clip_image_f32_batch & batch,
+                            clip_voxtral_rt_state & state, float * output);
 
 // for M-RoPE, this will be the number of token positions in X and Y directions
 // for other models, X will be the total number of tokens and Y will be 1
