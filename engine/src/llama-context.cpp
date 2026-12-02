@@ -83,7 +83,8 @@ llama_context::llama_context(
     cparams.yarn_attn_factor = params.yarn_attn_factor >= 0.0f ? params.yarn_attn_factor : hparams.yarn_attn_factor;
     cparams.yarn_beta_fast   = params.yarn_beta_fast   >= 0.0f ? params.yarn_beta_fast   : hparams.yarn_beta_fast;
     cparams.yarn_beta_slow   = params.yarn_beta_slow   >= 0.0f ? params.yarn_beta_slow   : hparams.yarn_beta_slow;
-    cparams.embeddings       = params.embeddings || model.arch == LLM_ARCH_VLLM_DECISION2 || llm_arch_uses_clef_head(model.arch) || model.is_lfm2_d1_omni();
+    cparams.embeddings       = params.embeddings || model.arch == LLM_ARCH_VLLM_DECISION2 || llm_arch_uses_clef_head(model.arch) ||
+                               model.is_lfm2_d1_omni() || model.is_modern_bert_decision();
     cparams.embeddings_nextn = false;
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv      = params.offload_kqv;
@@ -250,7 +251,8 @@ llama_context::llama_context(
 
     cparams.yarn_attn_factor *= hparams.rope_attn_factor;
 
-    if (model.arch == LLM_ARCH_VLLM_DECISION2 || llm_arch_uses_clef_head(model.arch) || model.is_lfm2_d1_omni()) {
+    if (model.arch == LLM_ARCH_VLLM_DECISION2 || llm_arch_uses_clef_head(model.arch) ||
+            model.is_lfm2_d1_omni() || model.is_modern_bert_decision()) {
         cparams.pooling_type = LLAMA_POOLING_TYPE_NONE;
     } else if (cparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) {
         if (hparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) {
@@ -2105,7 +2107,8 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
 }
 
 void llama_context::set_embeddings(bool value) {
-    if (model.arch == LLM_ARCH_VLLM_DECISION2 || llm_arch_uses_clef_head(model.arch) || model.is_lfm2_d1_omni()) {
+    if (model.arch == LLM_ARCH_VLLM_DECISION2 || llm_arch_uses_clef_head(model.arch) ||
+        model.is_lfm2_d1_omni() || model.is_modern_bert_decision()) {
         return;
     }
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
@@ -2459,16 +2462,26 @@ int llama_context::encode(const llama_batch & batch_inp, const int32_t * decisio
     const int64_t n_vocab = model.vocab.n_tokens();
 
     // note: during encode, we always pass the full sequence starting from pos = 0
-    if (!balloc->init(input, model.vocab, nullptr, n_embd, cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max, true, decision_order)) {
+    const bool all_outputs = !model.is_lfm3_decision() || !input.logits;
+    if (!balloc->init(input, model.vocab, nullptr, n_embd, cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max, all_outputs, decision_order)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
 
     const uint32_t n_tokens = balloc->get_n_tokens();
+    const uint32_t requested_outputs = balloc->get_n_outputs();
+    if (requested_outputs == 0) {
+        LLAMA_LOG_ERROR("%s: encoder input requests no output tokens\n", __func__);
+        return -1;
+    }
 
     // [TAG_NO_CACHE_PAD]
     // TODO: add new split mode where we pad the input sequences so that ubatch.equal_seqs == true
     const llama_ubatch ubatch = balloc->split_simple(n_tokens);
+    if (model.is_lfm3_decision() && ubatch.n_seqs_unq != 1) {
+        LLAMA_LOG_ERROR("%s: LFM3 D1 requires a single complete prompt\n", __func__);
+        return -1;
+    }
 
     // micro-batching is not possible for non-causal encoding, so we process the batch in a single shot
     GGML_ASSERT(cparams.n_ubatch >= n_tokens && "encoder requires n_ubatch >= n_tokens");
@@ -2485,16 +2498,19 @@ int llama_context::encode(const llama_batch & batch_inp, const int32_t * decisio
     n_queued_tokens += n_tokens;
 
     // reserve output buffer
-    if (output_reserve(n_tokens) < n_tokens) {
-        LLAMA_LOG_ERROR("%s: could not reserve space for batch with %u outputs\n", __func__, n_tokens);
+    if (output_reserve(requested_outputs) < requested_outputs) {
+        LLAMA_LOG_ERROR("%s: could not reserve space for batch with %u outputs\n", __func__, requested_outputs);
         return -2;
     };
 
-    for (uint32_t i = 0; i < n_tokens; ++i) {
-        output_ids[i] = i;
+    std::fill(output_ids.begin(), output_ids.end(), -1);
+    for (uint32_t i = 0, row = 0; i < n_tokens; ++i) {
+        if (ubatch.output[i]) {
+            output_ids[i] = row++;
+        }
     }
 
-    n_outputs = n_tokens;
+    n_outputs = requested_outputs;
 
     const auto causal_attn_org = cparams.causal_attn;
 
@@ -2533,7 +2549,7 @@ int llama_context::encode(const llama_batch & batch_inp, const int32_t * decisio
         GGML_ASSERT(backend_res != nullptr);
         GGML_ASSERT(logits.data != nullptr);
 
-        ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_tokens*n_vocab*sizeof(float));
+        ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, requested_outputs*n_vocab*sizeof(float));
     }
 
     // extract embeddings
@@ -2548,8 +2564,8 @@ int llama_context::encode(const llama_batch & batch_inp, const int32_t * decisio
                     GGML_ASSERT(embd.data != nullptr);
                     const uint32_t n_embd_out = hparams.n_embd_out();
 
-                    GGML_ASSERT(n_tokens*n_embd_out <= (int64_t) embd.size);
-                    ggml_backend_tensor_get_async(backend_embd, t_embd, embd.data, 0, n_tokens*n_embd_out*sizeof(float));
+                    GGML_ASSERT(requested_outputs*n_embd_out <= (int64_t) embd.size);
+                    ggml_backend_tensor_get_async(backend_embd, t_embd, embd.data, 0, requested_outputs*n_embd_out*sizeof(float));
                 } break;
             case LLAMA_POOLING_TYPE_MEAN:
             case LLAMA_POOLING_TYPE_CLS:
@@ -2752,7 +2768,8 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch & batch_inp, const int32_t * decision_order, bool paired_embeddings) {
-    if (decision_order && ((model.arch != LLM_ARCH_VLLM_DECISION2 && !llm_arch_uses_clef_head(model.arch)) ||
+    if (decision_order && ((model.arch != LLM_ARCH_VLLM_DECISION2 && !llm_arch_uses_clef_head(model.arch) &&
+            !model.is_lfm3_decision()) ||
             batch_inp.n_tokens > static_cast<int32_t>(cparams.n_ubatch))) {
         LLAMA_LOG_ERROR("%s: a decision must fit in one microbatch on a decision model\n", __func__);
         return -1;
@@ -3324,7 +3341,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto n_embd     = hparams.n_embd;
     const auto n_embd_out = hparams.n_embd_out();
 
-    bool has_logits = model.arch != LLM_ARCH_VLLM_DECISION2 && !llm_arch_uses_clef_head(model.arch) && !model.is_lfm2_d1_omni();
+    bool has_logits = model.arch != LLM_ARCH_VLLM_DECISION2 && !llm_arch_uses_clef_head(model.arch) &&
+                      !model.is_lfm2_d1_omni() && !model.is_modern_bert_decision();
     bool has_embd   = cparams.embeddings;
 
     // TODO: hacky enc-dec support

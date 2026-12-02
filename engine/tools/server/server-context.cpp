@@ -1365,6 +1365,15 @@ private:
 
         try {
             decision2.init(model);
+            if (decision2.noncausal_labels()) {
+                llama_set_causal_attn(ctx, false);
+            }
+            if (decision2.pooled_scorer()) {
+                if (llama_pooling_type(ctx) != LLAMA_POOLING_TYPE_LAST) {
+                    throw std::runtime_error("MiniCPM OCR JEV requires LAST pooling");
+                }
+                llama_set_embeddings(ctx, true);
+            }
         } catch (const std::exception & err) {
             SRV_ERR("invalid decision model metadata: %s\n", err.what());
             return false;
@@ -2954,7 +2963,13 @@ private:
 
         size_t max_tokens = 0;
         for (const auto & item : task.decisions) {
-            max_tokens = std::max(max_tokens, item.tokens.size());
+            if (decision2.label_head()) {
+                for (const auto & prompt : item.label_prompts) {
+                    max_tokens = std::max(max_tokens, prompt->size());
+                }
+            } else {
+                max_tokens = std::max(max_tokens, item.tokens.size());
+            }
         }
 
         if (!server_moe_phase_report(ctx, "request_begin", task.id, max_tokens)) {
@@ -2970,7 +2985,45 @@ private:
             scores.reserve(task.decisions.size());
             const size_t ubatch = llama_n_ubatch(ctx);
 
-            if (decision2.lfm2_d1_omni()) {
+            if (decision2.label_head()) {
+                const server_tokens * previous = nullptr;
+                for (const auto & item : task.decisions) {
+                    const int64_t started = ggml_time_us();
+                    auto & answer = scores.emplace_back();
+                    for (const auto & prompt : item.label_prompts) {
+                        if (prompt.get() != previous || !item.label_prompt_groups) {
+                            std::vector<int8_t> outputs;
+                            if (item.label_prompt_groups) {
+                                outputs.resize(prompt->size(), 0);
+                                for (const auto & question : task.decisions) {
+                                    if (question.label_prompt_groups == item.label_prompt_groups) {
+                                        outputs.at(question.label_position) = 1;
+                                    }
+                                }
+                            }
+                            evaluate_decision_prompt(*prompt, ubatch, item.label_prompt_groups.get(), outputs);
+                            previous = prompt.get();
+                        }
+                        if (decision2.pooled_scorer()) {
+                            const auto * pooled = llama_get_embeddings_seq(ctx, 0);
+                            if (!pooled) {
+                                throw std::runtime_error("failed to read the MiniCPM OCR JEV class scores");
+                            }
+                            answer.assign(pooled, pooled + 2);
+                        } else {
+                            append_decision_labels(item.label_tokens, answer, item.label_position);
+                        }
+                    }
+                    const double elapsed_ms = (ggml_time_us() - started) / 1000.0;
+                    if (item.label_input_tokens) {
+                        metrics.on_prompt_eval(item.label_input_tokens, item.label_input_tokens, elapsed_ms);
+                        if (task.usage) {
+                            task.usage->add(item.label_input_tokens, 0);
+                            task.usage->add_work(0, elapsed_ms, 0);
+                        }
+                    }
+                }
+            } else if (decision2.lfm2_d1_omni() || decision2.encoder_scorer()) {
                 std::vector<float> media_rows;
                 std::vector<llama_pos> media_positions;
                 if (task.tokens.has_mtmd) {
@@ -2994,11 +3047,11 @@ private:
                         batch.pos = media_positions.data();
                     }
                     if (llama_encode(ctx, batch) != 0) {
-                        throw std::runtime_error("failed to evaluate the LFM2 D1 Omni decision");
+                        throw std::runtime_error("failed to evaluate the encoder decision");
                     }
                     const float * values = llama_get_embeddings(ctx);
                     if (!values) {
-                        throw std::runtime_error("failed to read the LFM2 D1 Omni decision scores");
+                        throw std::runtime_error("failed to read the encoder decision scores");
                     }
                     const size_t type = static_cast<size_t>(item.type);
                     auto & result_scores = scores.emplace_back();
@@ -3006,7 +3059,7 @@ private:
                         if (item.output[i]) {
                             const float score = values[3 * i + type];
                             if (!std::isfinite(score)) {
-                                throw std::runtime_error("failed to read a finite LFM2 D1 Omni score");
+                                throw std::runtime_error("failed to read a finite encoder decision score");
                             }
                             result_scores.push_back(score);
                         }
@@ -3110,6 +3163,76 @@ private:
 
         llama_memory_clear(memory, false);
         server_moe_phase_report(ctx, "request_end", task.id);
+    }
+
+    void evaluate_decision_prompt(const server_tokens & prompt, size_t ubatch,
+            const std::vector<int32_t> * groups, std::vector<int8_t> & outputs) {
+        const size_t count = prompt.size();
+        if (decision2.noncausal_labels() && count > ubatch) {
+            throw std::invalid_argument("the complete decision prompt must fit in one microbatch");
+        }
+        llama_memory_clear(llama_get_memory(ctx), false);
+        const size_t width = llama_model_n_embd_inp(model);
+        std::vector<float> rows;
+        std::vector<llama_pos> positions;
+        if (prompt.has_mtmd) {
+            prepare_joint_decision_media(prompt, rows, positions);
+            // With a bidirectional prompt, text and media must share one graph.
+            // Read text rows through the model's resident or file-backed embeddings.
+            for (size_t i = 0; i < count; ++i) {
+                if (prompt[i] != LLAMA_TOKEN_NULL && !llama_model_read_token_embedding(model, prompt[i], rows.data() + i * width)) {
+                    throw std::runtime_error("failed to read a decision prompt token embedding");
+                }
+            }
+        }
+        std::vector<llama_token> tokens;
+        if (rows.empty()) {
+            tokens = prompt.get_tokens();
+        }
+        const size_t sections = positions.empty() ? 0 : positions.size() / count;
+        for (size_t offset = 0; offset < count;) {
+            const size_t n = std::min(ubatch, count - offset);
+            auto batch = llama_batch_get_one(tokens.empty() ? nullptr : tokens.data() + offset, n);
+            if (!outputs.empty()) {
+                batch.logits = outputs.data() + offset;
+            }
+            std::vector<llama_pos> batch_positions;
+            if (sections > 0) {
+                batch_positions.resize(n * sections);
+                for (size_t axis = 0; axis < sections; ++axis) {
+                    std::copy_n(positions.begin() + count * axis + offset, n, batch_positions.begin() + n * axis);
+                }
+                batch.pos = batch_positions.data();
+                batch.embd = rows.data() + offset * width;
+            }
+            if (llama_decode_with_decision_order(ctx, batch, groups ? groups->data() + offset : nullptr) != 0) {
+                throw std::runtime_error("failed to evaluate the decision prompt");
+            }
+            metrics.on_decoded(slots);
+            offset += n;
+        }
+    }
+
+    void append_decision_labels(const std::vector<std::vector<llama_token>> & labels,
+            std::vector<float> & scores, int32_t position) {
+        const float * logits = llama_get_logits_ith(ctx, position);
+        if (!logits) {
+            throw std::runtime_error("failed to read the decision labels");
+        }
+        for (const auto & group : labels) {
+            // Each group represents alternative one-token spellings of one label.
+            float maximum = -INFINITY;
+            for (const auto id : group) {
+                maximum = std::max(maximum, logits[id]);
+            }
+            double mass = 0.0;
+            if (std::isfinite(maximum)) {
+                for (const auto id : group) {
+                    mass += std::exp(double(logits[id]) - maximum);
+                }
+            }
+            scores.push_back(maximum + std::log(mass));
+        }
     }
 
     void process_transcribe_rt_task(server_task & task) {

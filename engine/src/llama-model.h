@@ -911,6 +911,8 @@ struct llama_model {
     struct ggml_tensor * cls_norm_b = nullptr;
 
     bool is_lfm2_d1_omni() const { return arch == LLM_ARCH_LFM2 && hparams.n_layer_decision > 0; }
+    bool is_modern_bert_decision() const { return arch == LLM_ARCH_MODERN_BERT && hparams.n_layer_decision > 0; }
+    bool is_lfm3_decision() const { return arch == LLM_ARCH_LFM3 && !hparams.causal_attn; }
 
     struct ggml_tensor * conv1d   = nullptr;
     struct ggml_tensor * conv1d_b = nullptr;

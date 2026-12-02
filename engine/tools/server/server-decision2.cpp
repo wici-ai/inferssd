@@ -7,6 +7,7 @@
 #include "../../src/llama-ext.h"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
@@ -299,7 +300,41 @@ json escape_d1_prompt(const json & value, bool has_media, int depth = 0) {
     return value;
 }
 
-void parse_options(const json & question, server_decision2_item & item, bool d1_omni) {
+json escape_control_tokens(const json & value, const std::vector<std::string> & controls, bool has_media, int depth = 0) {
+    if (depth >= json_depth_limit) {
+        throw std::invalid_argument("decision JSON exceeds the maximum nesting depth");
+    }
+    if (value.is_string()) {
+        auto text = value.get<std::string>();
+        if (has_media) {
+            string_replace_all(text, get_media_marker(), " ");
+        }
+        for (const auto & control : controls) {
+            const unsigned char first = control.front();
+            const size_t n = first < 0x80 ? 1 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
+            string_replace_all(text, control, control.substr(0, n) + "\xe2\x80\x8b" + control.substr(n));
+        }
+        return text;
+    }
+    if (value.is_array()) {
+        auto result = json::array();
+        for (const auto & item : value) {
+            result.push_back(escape_control_tokens(item, controls, has_media, depth + 1));
+        }
+        return result;
+    }
+    if (value.is_object()) {
+        auto result = json::object();
+        for (const auto & [key, item] : value.items()) {
+            result[escape_control_tokens(key, controls, has_media, depth + 1).get<std::string>()] =
+                escape_control_tokens(item, controls, has_media, depth + 1);
+        }
+        return result;
+    }
+    return value;
+}
+
+void parse_options(const json & question, server_decision2_item & item, bool d1_omni, bool label_head = false) {
     const auto error = [&item](const std::string & message) {
         return std::invalid_argument("questions." + item.id + ": " + message);
     };
@@ -307,14 +342,15 @@ void parse_options(const json & question, server_decision2_item & item, bool d1_
     const auto criteria = question.value("criteria", json());
     if (type == "choice") {
         item.type = server_decision2_question_type::choice;
-        if (!criteria.is_object() || criteria.size() < (d1_omni ? 1 : 2)) {
-            throw error(d1_omni ? "\"criteria\" must be a non-empty object" : "\"criteria\" must be an object with at least 2 options");
+        const bool allow_single = d1_omni || label_head;
+        if (!criteria.is_object() || criteria.size() < (allow_single ? 1 : 2)) {
+            throw error(allow_single ? "\"criteria\" must be a non-empty object" : "\"criteria\" must be an object with at least 2 options");
         }
         if (criteria.size() > max_options) {
             throw error("this model supports at most " + std::to_string(max_options) + " options");
         }
         for (const auto & [key, description] : criteria.items()) {
-            if (!d1_omni && (key.empty() || !(description.is_null() || is_payload(description)))) {
+            if (!d1_omni && !label_head && (key.empty() || !(description.is_null() || is_payload(description)))) {
                 throw error("option keys must be non-empty, descriptions must be null, text, an object or an array");
             }
             item.options.push_back({key, description});
@@ -325,7 +361,7 @@ void parse_options(const json & question, server_decision2_item & item, bool d1_
             throw error("\"criteria\" must be an array of 2 to 10 levels");
         }
         for (size_t i = 0; i < criteria.size(); ++i) {
-            if (!d1_omni && !is_payload(criteria[i])) {
+            if (!d1_omni && !label_head && !is_payload(criteria[i])) {
                 throw error("level descriptions must be text, an object or an array");
             }
             item.options.push_back({std::to_string(i), criteria[i]});
@@ -335,7 +371,7 @@ void parse_options(const json & question, server_decision2_item & item, bool d1_
         if (!criteria.is_null() && !criteria.is_object()) {
             throw error("\"criteria\" must be an object");
         }
-        if (!d1_omni && criteria.is_object()) {
+        if (!d1_omni && !label_head && criteria.is_object()) {
             for (const auto & [key, description] : criteria.items()) {
                 if ((key != "false" && key != "true") || !is_payload(description)) {
                     throw error("\"criteria\" may only describe \"false\" and \"true\" with text, an object or an array");
@@ -350,7 +386,7 @@ void parse_options(const json & question, server_decision2_item & item, bool d1_
             }
             item.options.push_back({key, std::move(description)});
         }
-        if (!d1_omni && criteria.size() == 2 && criteria.begin().key() == "true") {
+        if (!d1_omni && !label_head && criteria.size() == 2 && criteria.begin().key() == "true") {
             std::swap(item.options[0], item.options[1]);
         }
     } else {
@@ -373,7 +409,25 @@ void server_decision2_context::init(const llama_model * model) {
     const bool omni = architecture == "clef-omni";
     is_joint = architecture == "clef" || omni;
     is_d1_omni = architecture == "lfm2" && type == "lfm2-d1-omni";
-    if (architecture != decision_type && !legacy && !is_joint && !is_d1_omni) {
+    is_laya = architecture == "modern-bert" && type == "laya";
+    const std::map<std::string, label_type> label_types {
+        {"openjev", label_type::openjev}, {"pplx-decider", label_type::pplx}, {"vllm-d3", label_type::vllm_d3},
+        {"lev", label_type::lev}, {"nimble", label_type::nimble},
+        {"lfm2-d1", label_type::lfm2_d1}, {"lfm3-d1", label_type::lfm3_d1}, {"lfm3-d1-omni", label_type::lfm3_d1_omni},
+        {"openbmb-minicpm-ocr-jev", label_type::ocr_jev},
+    };
+    if (auto found = label_types.find(type); found != label_types.end()) {
+        label_family = found->second;
+    }
+    if ((label_family == label_type::lfm2_d1 && architecture != "lfm2") ||
+        (lfm3_labels() && architecture != "lfm3")) {
+        throw std::runtime_error("Liquid D1 decision type does not match GGUF architecture");
+    }
+    if (pooled_scorer() && (architecture != "qwen35" || llama_model_n_cls_out(model) != 2 ||
+                llama_model_n_embd_out(model) != 2)) {
+        throw std::runtime_error("MiniCPM OCR JEV requires a Qwen3.5 model with two pooled scores");
+    }
+    if (architecture != decision_type && !legacy && !is_joint && !is_d1_omni && !label_head() && !is_laya) {
         return;
     }
     const bool clef_type = type == "clef" || (omni && (type == "clef-omni" || type == "cloudflare-clef-omni"));
@@ -426,19 +480,358 @@ void server_decision2_context::init(const llama_model * model) {
         }
     }
     vocab = llama_model_get_vocab(model);
+    if (label_head() && !liquid_labels() && !pooled_scorer()) {
+        init_labels();
+    }
+    if (lfm3_labels()) {
+        for (llama_token id = 0; id < llama_vocab_n_tokens(vocab); ++id) {
+            if ((llama_vocab_get_attr(vocab, id) & LLAMA_TOKEN_ATTR_CONTROL) != 0) {
+                const std::string spelling = llama_vocab_get_text(vocab, id);
+                if (spelling.size() >= 2) {
+                    quoted_controls.push_back(spelling);
+                }
+            }
+        }
+        std::stable_sort(quoted_controls.begin(), quoted_controls.end(), [](const auto & a, const auto & b) {
+            return a.size() > b.size();
+        });
+    }
     if (is_d1_omni) {
         decision_mask = llama_vocab_mask(vocab);
         if (decision_mask == LLAMA_TOKEN_NULL || llama_model_n_embd_out(model) != 3) {
             throw std::runtime_error("LFM2 D1 Omni requires a mask token and a three-type decision head");
         }
     }
+    if (is_laya) {
+        decision_mask = llama_vocab_mask(vocab);
+        decision_sep = llama_vocab_sep(vocab);
+        const auto tokens = model_meta_string(model, (metadata_prefix + "max_head_tokens").c_str());
+        if (decision_mask == LLAMA_TOKEN_NULL || decision_sep == LLAMA_TOKEN_NULL ||
+                !parse_index(tokens, max_head_tokens) || max_head_tokens == 0 || llama_model_n_embd_out(model) != 3) {
+            throw std::runtime_error("invalid Laya/Julia decision metadata or vocabulary");
+        }
+    }
     tmpl = std::make_shared<const common_chat_template>(source, "", "");
+}
+
+std::vector<std::string> server_decision2_context::liquid_label_codes(server_decision2_item & item) const {
+    std::vector<std::string> codes;
+    const auto one_token = [&](const std::string & spelling) {
+        const auto ids = common_tokenize(vocab, spelling, false, false);
+        return ids.size() == 1 ? ids[0] : LLAMA_TOKEN_NULL;
+    };
+    const auto add_form = [&](std::vector<llama_token> & group, const std::string & spelling) {
+        const auto id = one_token(spelling);
+        if (id != LLAMA_TOKEN_NULL && std::find(group.begin(), group.end(), id) == group.end()) {
+            group.push_back(id);
+        }
+    };
+    if (item.type != server_decision2_question_type::choice) {
+        for (const auto & option : item.options) {
+            auto & group = item.label_tokens.emplace_back();
+            if (item.type == server_decision2_question_type::score) {
+                add_form(group, option.key);
+            } else {
+                for (const auto * spelling : option.key == "true" ?
+                        std::initializer_list<const char *>{"yes", "Yes", "YES"} :
+                        std::initializer_list<const char *>{"no", "No", "NO"}) {
+                    add_form(group, spelling);
+                }
+            }
+            if (group.empty()) {
+                throw std::runtime_error("decision label has no single-token spelling: " + option.key);
+            }
+            codes.push_back(option.key);
+        }
+        return codes;
+    }
+    const bool letters = std::all_of(item.options.begin(), item.options.end(), [](const auto & option) {
+        return option.key.size() == 1 && std::isalpha(static_cast<unsigned char>(option.key[0]));
+    });
+    const auto double_letter = [](size_t index) {
+        return std::string{char('A' + index / 26), char('A' + index % 26)};
+    };
+    const auto two_digits = [](size_t index) {
+        return index < 10 ? "0" + std::to_string(index) : std::to_string(index);
+    };
+    std::vector<llama_token> used;
+    const auto take = [&](const std::string & code) {
+        const auto id = one_token(code);
+        if (id == LLAMA_TOKEN_NULL || std::find(used.begin(), used.end(), id) != used.end()) {
+            return false;
+        }
+        used.push_back(id);
+        codes.push_back(code);
+        auto & group = item.label_tokens.emplace_back();
+        group.push_back(id);
+        add_form(group, " " + code);
+        return true;
+    };
+    std::vector<std::string> pool;
+    for (char c = 'A'; c <= 'Z'; ++c) { pool.emplace_back(1, c); }
+    for (size_t i = 0; i < 100; ++i) { pool.push_back(two_digits(i)); }
+    for (char c = 'a'; c <= 'z'; ++c) { pool.emplace_back(1, c); }
+    for (size_t i = 0; i < 200; ++i) { pool.push_back("#" + std::to_string(i)); }
+    for (size_t i = 0; i < 26 * 26; ++i) { pool.push_back(double_letter(i)); }
+    for (size_t i = 0; i < item.options.size(); ++i) {
+        std::string code;
+        if (letters) {
+            code = item.options[i].key;
+        } else if (item.options.size() <= 26 || (lfm3_labels() && i < 26)) {
+            code = std::string(1, 'A' + i);
+        } else if (lfm3_labels()) {
+            code = double_letter(i - 26);
+        } else {
+            code = two_digits(i);
+        }
+        if (!take(code) && std::none_of(pool.begin(), pool.end(), take)) {
+            throw std::invalid_argument("too many options for the Liquid D1 vocabulary");
+        }
+    }
+    return codes;
+}
+
+void server_decision2_context::init_labels() {
+    const auto add = [&](std::string label) {
+        const auto ids = common_tokenize(vocab, label, false, false);
+        if (ids.size() != 1) {
+            if (label_family == label_type::openjev) {
+                throw std::runtime_error("the OpenJev label is not a single token: " + label);
+            }
+            return;
+        }
+        if (labels.size() < max_options) {
+            labels.push_back(ids[0]);
+            label_texts.push_back(std::move(label));
+        }
+    };
+    for (char c = 'A'; c <= 'Z'; ++c) {
+        add(std::string(1, c));
+    }
+    if (label_family == label_type::openjev) {
+        for (char c = 'a'; c <= 'z'; ++c) {
+            add(std::string(1, c));
+        }
+    } else {
+        for (char a = 'A'; a <= 'Z' && labels.size() < max_options; ++a) {
+            for (char b = 'A'; b <= 'Z' && labels.size() < max_options; ++b) {
+                add(std::string{a, b});
+            }
+        }
+    }
+    if (labels.size() < (label_family == label_type::lev ? 9u : 2u)) {
+        throw std::runtime_error("the decision model vocabulary has too few label tokens");
+    }
+}
+
+std::vector<server_decision2_item> server_decision2_context::prepare_labels(const json & body,
+        size_t max_input_tokens, mtmd_context * mctx) const {
+    if (!body.is_object() || !body.contains("state") ||
+            (body.at("state").is_null() && !liquid_labels() && label_family != label_type::vllm_d3)) {
+        throw std::invalid_argument("\"state\" must be provided");
+    }
+    if (!body.contains("questions") || !body.at("questions").is_object() || body.at("questions").empty()) {
+        throw std::invalid_argument("\"questions\" must be a non-empty object");
+    }
+    std::vector<raw_buffer> files;
+    const auto state = joint_state_and_media(body, files);
+    if (!files.empty() && !mctx) {
+        throw server_decision2_media_unsupported("decision media requires a matching --mmproj");
+    }
+    const auto & questions = body.at("questions");
+    if (pooled_scorer() && (!state.is_string() || files.size() != 2 || questions.size() != 1)) {
+        throw std::invalid_argument("MiniCPM OCR JEV requires OCR text, two images in original/rendered order and one question");
+    }
+    std::vector<server_decision2_item> items;
+    std::map<std::string, std::vector<std::string>> liquid_codes;
+    const auto question_json = [&](const server_decision2_item & item, bool reverse) {
+        const auto & codes = liquid_labels() ? liquid_codes.at(item.id) : label_texts;
+        auto options = json::array();
+        for (size_t i = 0; i < item.options.size(); ++i) {
+            const auto & option = item.options[reverse ? item.options.size() - i - 1 : i];
+            auto entry = json{{"key", option.key}, {"description", option.description}};
+            if (!pooled_scorer()) {
+                entry["label"] = codes[i];
+            }
+            options.push_back(std::move(entry));
+        }
+        return json{{"id", item.id}, {"type", question_type_name(item.type)},
+            {"instructions", questions.at(item.id).value("instructions", json())}, {"options", options}};
+    };
+    for (const auto & [id, question] : questions.items()) {
+        if (!question.is_object()) {
+            throw std::invalid_argument("questions." + id + ": must be an object");
+        }
+        const auto instructions = question.value("instructions", json());
+        if (instructions.is_null() && !pooled_scorer() && label_family != label_type::vllm_d3) {
+            throw std::invalid_argument("questions." + id + ": \"instructions\" must be provided");
+        }
+        if (is_type(instructions, "input_audio") && (label_family != label_type::lfm3_d1_omni || !mctx)) {
+            throw std::invalid_argument("questions." + id + ": spoken instructions are not supported");
+        }
+        auto & item = items.emplace_back();
+        item.id = id;
+        parse_options(question, item, liquid_labels(), true);
+        if (pooled_scorer()) {
+            const auto criteria = question.value("criteria", json());
+            if (!instructions.is_null()) {
+                throw std::invalid_argument("MiniCPM OCR JEV uses its fixed prompt and accepts no instructions");
+            }
+            if (item.type == server_decision2_question_type::choice &&
+                    criteria == json{{"0", nullptr}, {"1", nullptr}}) {
+                continue;
+            }
+            if (item.type == server_decision2_question_type::choice &&
+                    criteria == json{{"1", nullptr}, {"0", nullptr}}) {
+                std::swap(item.options[0], item.options[1]);
+                continue;
+            }
+            if (item.type == server_decision2_question_type::noul && criteria.is_null()) {
+                continue;
+            }
+            throw std::invalid_argument("MiniCPM OCR JEV accepts a noul question or choice with criteria {\"0\":null,\"1\":null}");
+        }
+        if (!liquid_labels() && item.options.size() > labels.size()) {
+            throw std::invalid_argument("questions." + id + ": too many options for the decision model vocabulary");
+        }
+        if ((label_family == label_type::openjev || liquid_labels()) && item.type == server_decision2_question_type::noul) {
+            std::swap(item.options[0], item.options[1]);
+        }
+        if (liquid_labels()) {
+            liquid_codes.emplace(id, liquid_label_codes(item));
+            continue;
+        }
+        const size_t count = label_family == label_type::lev && item.type == server_decision2_question_type::noul
+                ? 9 : item.options.size();
+        for (size_t i = 0; i < count; ++i) {
+            item.label_tokens.push_back({labels[i]});
+        }
+    }
+    auto all_questions = json::array();
+    if (label_family == label_type::nimble) {
+        for (const auto & item : items) {
+            all_questions.push_back(question_json(item, false));
+        }
+    }
+    const auto render = [&](const server_decision2_item & item, bool reversed, const json & prompt_state, bool spoken) {
+        auto env = question_json(item, reversed);
+        env["state"] = pooled_scorer() ? json(escape_d1_special_tokens(prompt_state.get<std::string>())) : prompt_state;
+        if (label_family == label_type::nimble) {
+            env["questions"] = all_questions;
+        }
+        if (label_family == label_type::lev) {
+            env = canonical_json(env, false);
+        }
+        if (lfm3_labels() || !files.empty() || spoken) {
+            env = escape_control_tokens(env, quoted_controls, !files.empty() || spoken);
+        }
+        env["images"] = std::vector<std::string>(files.size(), get_media_marker());
+        if (spoken) {
+            env["instructions"] = get_media_marker();
+        }
+        autoparser::generation_params params;
+        params.mark_input = false;
+        params.extra_context = std::move(env);
+        return common_chat_template_direct_apply(*tmpl, params);
+    };
+    const auto validate_prompt = [&](const server_tokens & prompt) {
+        if (prompt.empty() || prompt.size() > max_input_tokens || prompt.pos_next() > llama_pos(max_input_tokens)) {
+            throw std::invalid_argument("decision prompt exceeds the context limit or is empty");
+        }
+    };
+    for (auto & item : items) {
+        const auto instructions = questions.at(item.id).value("instructions", json());
+        const bool spoken = is_type(instructions, "input_audio");
+        auto prompt_files = files;
+        if (spoken) {
+            const auto audio = instructions.value("input_audio", json());
+            const auto input = audio.is_object() ? audio.value("data", audio.value("url", json())) : audio;
+            if (!input.is_string()) {
+                throw std::invalid_argument("a spoken question must contain base64 audio");
+            }
+            auto decoded = server_decode_inline_media(input.get<std::string>());
+            if (decoded.empty()) {
+                throw std::invalid_argument("a spoken question must contain base64 audio");
+            }
+            prompt_files.push_back(std::move(decoded));
+        }
+        const int variants = label_family == label_type::lev && item.type == server_decision2_question_type::choice &&
+                item.options.size() > 1 ? 2 : 1;
+        for (int v = 0; v < variants; ++v) {
+            const auto text = render(item, v != 0, state, spoken);
+            if (text.size() > size_t(INT32_MAX)) {
+                throw std::invalid_argument("decision input exceeds the tokenizer byte limit");
+            }
+            auto prompt = !prompt_files.empty() ? process_mtmd_prompt(mctx, text, prompt_files) :
+                    server_tokens(common_tokenize(vocab, text, false, true), false);
+            if (pooled_scorer()) {
+                for (size_t i = 0; i < prompt.size();) {
+                    if (prompt[i] != LLAMA_TOKEN_NULL) {
+                        ++i;
+                        continue;
+                    }
+                    const auto & chunk = prompt.find_chunk(i);
+                    if (!chunk || mtmd_input_chunk_get_type(chunk.get()) != MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                        throw std::invalid_argument("MiniCPM OCR JEV accepts exactly two images");
+                    }
+                    i += mtmd_input_chunk_get_n_tokens(chunk.get());
+                }
+            }
+            validate_prompt(prompt);
+            item.label_input_tokens += prompt.size();
+            item.label_prompts.push_back(std::make_shared<server_tokens>(std::move(prompt)));
+        }
+    }
+    if (lfm3_labels() && items.size() > 1 && std::none_of(items.begin(), items.end(), [&](const auto & item) {
+            return is_type(questions.at(item.id).value("instructions", json()), "input_audio");
+        })) {
+        constexpr size_t max_questions_per_prompt = 16;
+        const std::string head = "<|startoftext|><|im_start|>user\n" + string_repeat(get_media_marker(), files.size());
+        const auto suffix = [&](const auto & item) {
+            const auto text = render(item, false, json(), false);
+            if (!string_starts_with(text, head)) {
+                throw std::runtime_error("unexpected layout of the Liquid D1 decision prompt");
+            }
+            return text.substr(head.size());
+        };
+        for (size_t first = 0; first < items.size(); first += max_questions_per_prompt) {
+            const size_t end = std::min(items.size(), first + max_questions_per_prompt);
+            if (end - first == 1) {
+                break;
+            }
+            auto prompt = items[first].label_prompts.front();
+            const auto n_first = common_tokenize(vocab, suffix(items[first]), false, true).size();
+            if (n_first >= prompt->size()) {
+                throw std::runtime_error("unexpected layout of the first Liquid D1 question");
+            }
+            auto groups = std::make_shared<std::vector<int32_t>>(prompt->size(), 0);
+            std::fill(groups->end() - n_first, groups->end(), 1);
+            items[first].label_prompt_groups = groups;
+            items[first].label_position = prompt->size() - 1;
+            for (size_t index = first + 1; index < end; ++index) {
+                const auto text = (state.is_null() ? "" : "QUESTION:\n") + suffix(items[index]);
+                const auto extra = common_tokenize(vocab, text, false, true);
+                prompt->insert(extra);
+                groups->resize(prompt->size(), index - first + 1);
+                items[index].label_prompts.front() = prompt;
+                items[index].label_prompt_groups = groups;
+                items[index].label_position = prompt->size() - 1;
+                items[index].label_input_tokens = 0;
+            }
+            validate_prompt(*prompt);
+            items[first].label_input_tokens = prompt->size();
+        }
+    }
+    return items;
 }
 
 std::vector<server_decision2_item> server_decision2_context::prepare(const json & body, size_t max_input_tokens,
         mtmd_context * mctx, server_tokens * media_prompt) const {
     if (!supported()) {
         throw std::runtime_error("Decision 2.0 model is unavailable");
+    }
+    if (label_head()) {
+        return prepare_labels(body, max_input_tokens, mctx);
     }
     if (!body.is_object() || !body.contains("state") || (!is_d1_omni && body.at("state").is_null())) {
         throw std::invalid_argument("\"state\" must be provided");
@@ -500,7 +893,7 @@ std::vector<server_decision2_item> server_decision2_context::prepare(const json 
         }
         server_decision2_item item;
         item.id = id;
-        parse_options(question, item, is_d1_omni);
+        parse_options(question, item, is_d1_omni, is_laya);
         if (is_joint) {
             if (item.type == server_decision2_question_type::choice) {
                 std::sort(item.options.begin(), item.options.end(), [](const auto & a, const auto & b) {
@@ -517,6 +910,8 @@ std::vector<server_decision2_item> server_decision2_context::prepare(const json 
                 {"instructions", instructions}, {"options", options}});
         } else if (is_d1_omni) {
             tokenize_d1_omni(state, max_input_tokens, instructions, item, media_prompt, d1_media_files, d1_audio);
+        } else if (is_laya) {
+            tokenize_laya(state, max_input_tokens, instructions, item);
         } else {
             tokenize(state, max_input_tokens, instructions, item);
         }
@@ -526,6 +921,86 @@ std::vector<server_decision2_item> server_decision2_context::prepare(const json 
         tokenize_joint(state, max_input_tokens, joint_questions, items, mctx, media_prompt, std::move(files));
     }
     return items;
+}
+
+void server_decision2_context::tokenize_laya(const json & state, size_t max_input_tokens,
+        const json & instructions, server_decision2_item & item) const {
+    const std::string mask = common_token_to_piece(vocab, decision_mask, true);
+    const auto clean = [&](const auto & self, json value, unsigned depth) -> json {
+        if (depth >= json_depth_limit) {
+            throw std::invalid_argument("decision payload is nested too deeply");
+        }
+        if (value.is_string()) {
+            auto text = value.get<std::string>();
+            string_replace_all(text, mask, " ");
+            return text;
+        }
+        if (value.is_object() || value.is_array()) {
+            for (auto & child : value) {
+                child = self(self, std::move(child), depth + 1);
+            }
+        }
+        return value;
+    };
+    auto options = json::array();
+    for (const auto & option : item.options) {
+        options.push_back({{"key", clean(clean, option.key, 0)}, {"description", clean(clean, option.description, 0)}});
+    }
+    autoparser::generation_params params;
+    params.mark_input = false;
+    params.extra_context = {{"type", question_type_name(item.type)}, {"options", options},
+        {"state", clean(clean, state, 0)}, {"instructions", clean(clean, instructions, 0)}};
+    const auto prompt = common_chat_template_direct_apply(*tmpl, params);
+    if (prompt.size() > size_t(INT32_MAX)) {
+        throw std::invalid_argument("decision input exceeds the tokenizer byte limit");
+    }
+    auto tokens = common_tokenize(vocab, prompt, false, true);
+    std::vector<size_t> markers;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i] == decision_mask) {
+            markers.push_back(i);
+        }
+    }
+    const auto invalid = std::runtime_error("unexpected Laya/Julia decision prompt layout");
+    if (markers.size() != item.options.size() || markers.front() < 2 ||
+            tokens[markers.front() - 1] != decision_sep || tokens.back() != decision_sep) {
+        throw invalid;
+    }
+    const size_t opts_end = std::find(tokens.begin() + markers.back(), tokens.end(), decision_sep) - tokens.begin();
+    if (opts_end + 1 >= tokens.size()) {
+        throw invalid;
+    }
+    std::vector<llama_tokens> spans;
+    for (size_t i = 0; i < markers.size(); ++i) {
+        const size_t end = i + 1 < markers.size() ? markers[i + 1] : opts_end;
+        spans.emplace_back(tokens.begin() + markers[i], tokens.begin() + std::min(end, markers[i] + 49));
+    }
+    const auto count = [&] {
+        size_t n = 0;
+        for (const auto & span : spans) {
+            n += span.size();
+        }
+        return n;
+    };
+    if (count() + 16 > max_head_tokens) {
+        const size_t bound = std::max<size_t>(4, (max_head_tokens - std::min<size_t>(max_head_tokens, 16)) / spans.size());
+        for (auto & span : spans) {
+            span.resize(std::min(span.size(), bound));
+        }
+    }
+    const size_t question_limit = std::max<size_t>(8, max_head_tokens - std::min(max_head_tokens, count()));
+    item.tokens.assign(tokens.begin(), tokens.begin() + std::min(markers.front() - 1, 1 + question_limit));
+    item.tokens.push_back(decision_sep);
+    for (const auto & span : spans) {
+        item.output.resize(item.tokens.size() + 1, 0);
+        item.output.back() = 1;
+        item.tokens.insert(item.tokens.end(), span.begin(), span.end());
+    }
+    item.tokens.insert(item.tokens.end(), tokens.begin() + opts_end, tokens.end());
+    item.output.resize(item.tokens.size(), 0);
+    if (item.tokens.size() > max_input_tokens) {
+        throw std::invalid_argument("Laya/Julia decision prompt exceeds the context limit");
+    }
 }
 
 void server_decision2_context::tokenize_d1_omni(const json & state, size_t max_input_tokens,
@@ -766,12 +1241,14 @@ void server_decision2_context::tokenize(
 }
 
 json server_decision2_context::format_answer(const server_decision2_item & item, const std::vector<float> & scores) const {
-    const size_t count = item.options.size();
-    if (count < (is_d1_omni ? 1 : 2) || scores.size() != count) {
+    const size_t count = label_head() && !pooled_scorer() ? item.label_tokens.size() : item.options.size();
+    const size_t variants = label_head() ? item.label_prompts.size() : 1;
+    if (count < (is_d1_omni || label_head() || is_laya ? 1 : 2) || variants == 0 || scores.size() != count * variants) {
         throw std::runtime_error("decision result does not match the number of options");
     }
     const std::string type = question_type_name(item.type);
-    const char * bucket = count <= 2 ? "2" : count <= 5 ? "3_5" : count <= 10 ? "6_10" : "11";
+    const char * bucket = label_family == label_type::lev ? (count <= 8 ? "small" : count <= 26 ? "mid" : "large") :
+            count <= 2 ? "2" : count <= 5 ? "3_5" : count <= 10 ? "6_10" : "11";
     float temperature = 1.0f;
     for (const auto & name : {type + "." + bucket, type}) {
         const auto calibration = temperatures.find(name);
@@ -784,34 +1261,50 @@ json server_decision2_context::format_answer(const server_decision2_item & item,
     if (is_d1_omni && !item.tokens.empty() && item.tokens.front() == LLAMA_TOKEN_NULL) {
         const auto found = temperatures.find("image");
         temperature = found == temperatures.end() ? 1.0f : found->second;
-    }
-    std::vector<double> probabilities(scores.begin(), scores.end());
-    const auto bias = score_bias.find(count);
-    if (item.type == server_decision2_question_type::score && bias != score_bias.end()) {
-        for (size_t i = 0; i < count; ++i) {
-            probabilities[i] += bias->second[i];
+    } else if (label_head() && item.label_prompts.front()->has_mtmd) {
+        const auto found = temperatures.find("image");
+        if (found != temperatures.end()) {
+            temperature = found->second;
         }
     }
-    if (std::any_of(probabilities.begin(), probabilities.end(), [](double value) {
-            return std::isnan(value) || value == std::numeric_limits<double>::infinity();
-        })) {
-        throw std::runtime_error("the model could not evaluate the decision");
-    }
-    const double maximum = *std::max_element(probabilities.begin(), probabilities.end());
-    if (!std::isfinite(maximum)) {
-        throw std::runtime_error("the model could not evaluate the decision");
-    }
-    double sum = 0.0;
-    for (double & probability : probabilities) {
-        probability = std::exp((probability - maximum) / temperature);
-        sum += probability;
-    }
-    for (double & probability : probabilities) {
-        probability /= sum;
+    std::vector<double> probabilities(count);
+    const auto bias = score_bias.find(count);
+    for (size_t v = 0; v < variants; ++v) {
+        std::vector<double> logits(scores.begin() + v * count, scores.begin() + (v + 1) * count);
+        if (item.type == server_decision2_question_type::score && bias != score_bias.end()) {
+            for (size_t i = 0; i < count; ++i) {
+                logits[i] += bias->second[i];
+            }
+        }
+        if (std::any_of(logits.begin(), logits.end(), [](double value) {
+                return std::isnan(value) || value == std::numeric_limits<double>::infinity();
+            })) {
+            throw std::runtime_error("the model could not evaluate the decision");
+        }
+        const double maximum = *std::max_element(logits.begin(), logits.end());
+        if (!std::isfinite(maximum)) {
+            throw std::runtime_error("the model could not evaluate the decision");
+        }
+        double sum = 0.0;
+        for (double & logit : logits) {
+            logit = std::exp((logit - maximum) / temperature);
+            sum += logit;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            probabilities[v == 0 ? i : count - 1 - i] += (logits[i] / sum) / variants;
+        }
     }
 
     json answer = {{"type", type}};
     if (item.type == server_decision2_question_type::noul) {
+        if (label_family == label_type::lev) {
+            double expected = 0.0;
+            for (size_t i = 0; i < count; ++i) {
+                expected += probabilities[i] * i / (count - 1);
+            }
+            answer["noul"] = expected;
+            return answer;
+        }
         const size_t true_index = item.options.front().key == "true" ? 0 : 1;
         answer["noul"] = probabilities[true_index];
         return answer;
@@ -835,18 +1328,31 @@ json server_decision2_context::format_answer(const server_decision2_item & item,
         for (size_t i = 0; i < count; ++i) {
             expected += i * probabilities[i];
             const auto & description = item.options[i].description;
-            legend[item.options[i].key] = is_joint || is_d1_omni || description.is_string() ? description
+            const bool raw_legend = is_joint || is_d1_omni || is_laya || (label_head() && label_family != label_type::vllm_d3);
+            legend[item.options[i].key] = raw_legend || description.is_string() ? description
                     : json(canonical_json(description, false).dump());
         }
-        answer["score"] = expected;
+        if (lfm3_labels()) {
+            size_t level = 0;
+            double cumulative = probabilities.front();
+            while (cumulative < 0.5 && level + 1 < count) {
+                cumulative += probabilities[++level];
+            }
+            answer["score"] = level;
+        } else {
+            answer["score"] = expected;
+        }
         answer["legend"] = legend;
     }
     answer["probabilities"] = distribution;
     double confidence = count == 1 ? 1.0 : std::clamp(1.0 - entropy / std::log(double(count)), 0.0, 1.0);
-    if (count > 1 && (is_joint || is_d1_omni) && item.type == server_decision2_question_type::choice) {
+    const bool calibrated_confidence = is_joint || is_d1_omni || is_laya || (label_head() && label_family != label_type::vllm_d3);
+    if (lfm3_labels()) {
+        confidence = *std::max_element(probabilities.begin(), probabilities.end());
+    } else if (count > 1 && calibrated_confidence && item.type == server_decision2_question_type::choice) {
         const double uniform = 1.0 / count;
         confidence = std::max(0.0, (*std::max_element(probabilities.begin(), probabilities.end()) - uniform) / (1.0 - uniform));
-    } else if (count > 1 && (is_joint || is_d1_omni)) {
+    } else if (count > 1 && calibrated_confidence) {
         const double mode = std::max_element(probabilities.begin(), probabilities.end()) - probabilities.begin();
         double dist = 0.0;
         double dist_uniform = 0.0;
@@ -871,7 +1377,7 @@ json server_decision2_context::format_response(
     size_t input_tokens = 0;
     for (size_t i = 0; i < items.size(); ++i) {
         answers[items[i].id] = format_answer(items[i], scores[i]);
-        input_tokens += items[i].tokens.size();
+        input_tokens += label_head() ? items[i].label_input_tokens : items[i].tokens.size();
     }
     return {
         {"model", model_name},

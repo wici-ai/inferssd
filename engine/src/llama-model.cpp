@@ -1727,6 +1727,17 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 }
 
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_eps);
+                ml.get_key(LLM_KV_DECISION_BLOCK_COUNT, hparams.n_layer_decision, false);
+                if (hparams.n_layer_decision > 0) {
+                    if (hparams.n_layer_decision >= hparams.n_layer) {
+                        throw std::runtime_error("invalid number of ModernBERT decision blocks");
+                    }
+                    for (uint32_t i = hparams.n_layer - hparams.n_layer_decision; i < hparams.n_layer; ++i) {
+                        hparams.swa_layers[i] = 0;
+                    }
+                    hparams.n_embd_out_impl = 3;
+                    hparams.causal_attn = false;
+                }
 
                 switch (hparams.n_layer) {
                     case 12:
@@ -4627,7 +4638,11 @@ void llama_model::load_hparams(llama_model_loader & ml) {
         case LLM_ARCH_LFM3:
             {
                 if (!hparams.causal_attn) {
-                    throw std::runtime_error("LFM3 decision checkpoints require non-causal short-convolution support");
+                    std::string decision;
+                    if (!ml.get_key("lfm3.decision.type", decision, false) ||
+                        (decision != "lfm3-d1" && decision != "lfm3-d1-omni")) {
+                        throw std::runtime_error("non-causal LFM3 requires an LFM3 D1 decision checkpoint");
+                    }
                 }
                 ml.get_key(LLM_KV_SHORTCONV_L_CACHE,           hparams.n_shortconv_l_cache);
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -6804,7 +6819,8 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
                     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
 
-                    for(int i = 0; i < n_layer; ++i) {
+                    const int n_encoder = n_layer - hparams.n_layer_decision;
+                    for (int i = 0; i < n_encoder; ++i) {
                         auto& layer = layers[i];
 
                         if ( i != 0 ) {
@@ -6818,8 +6834,9 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.wqkv = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "weight", i), {n_embd, 3 * n_embd }, 0);
                         layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT,   "weight", i), {n_embd, n_embd}, 0);
 
-                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, 2 * n_ff}, 0);
-                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
+                        const int64_t n_ff_enc = hparams.n_ff(i);
+                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, 2 * n_ff_enc}, 0);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff_enc, n_embd}, 0);
                         layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
                     }
 
@@ -6827,6 +6844,31 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     cls_out_b = create_tensor(tn(LLM_TENSOR_CLS_OUT,  "bias"),   {hparams.n_cls_out},         TENSOR_NOT_REQUIRED);
                     cls       = create_tensor(tn(LLM_TENSOR_CLS,      "weight"), {n_embd, n_embd},            TENSOR_NOT_REQUIRED);
                     cls_norm  = create_tensor(tn(LLM_TENSOR_CLS_NORM, "weight"), {n_embd},                    TENSOR_NOT_REQUIRED);
+
+                    if (hparams.n_layer_decision > 0) {
+                        if (n_token_types != 3 || hparams.n_cls_out != 1 || !cls || !cls_norm || !cls_out || !cls_out_b) {
+                            throw std::runtime_error("invalid ModernBERT decision scorer geometry");
+                        }
+                        type_embd = create_tensor(tn(LLM_TENSOR_TOKEN_TYPES, "weight"), {n_embd, n_token_types}, 0);
+                        cls_b      = create_tensor(tn(LLM_TENSOR_CLS, "bias"),         {n_embd}, 0);
+                        cls_norm_b = create_tensor(tn(LLM_TENSOR_CLS_NORM, "bias"),    {n_embd}, 0);
+                        for (int i = n_encoder; i < n_layer; ++i) {
+                            auto & layer = layers[i];
+                            const int64_t n_ff_head = hparams.n_ff(i);
+                            layer.attn_norm   = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+                            layer.attn_norm_b = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "bias", i),   {n_embd}, 0);
+                            layer.wqkv   = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "weight", i), {n_embd, 3 * n_embd}, 0);
+                            layer.wqkv_b = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "bias", i),   {3 * n_embd}, 0);
+                            layer.wo     = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd, n_embd}, 0);
+                            layer.wo_b   = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "bias", i),   {n_embd}, 0);
+                            layer.ffn_norm   = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+                            layer.ffn_norm_b = create_tensor(tn(LLM_TENSOR_FFN_NORM, "bias", i),   {n_embd}, 0);
+                            layer.ffn_up     = create_tensor(tn(LLM_TENSOR_FFN_UP, "weight", i),   {n_embd, n_ff_head}, 0);
+                            layer.ffn_up_b   = create_tensor(tn(LLM_TENSOR_FFN_UP, "bias", i),     {n_ff_head}, 0);
+                            layer.ffn_down   = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff_head, n_embd}, 0);
+                            layer.ffn_down_b = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "bias", i),   {n_embd}, 0);
+                        }
+                    }
 
                 } break;
             case LLM_ARCH_NEO_BERT:
@@ -14375,7 +14417,7 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     llama_memory_i * res;
 
-    if (llm_arch_uses_clef_head(arch) || is_lfm2_d1_omni()) {
+    if (llm_arch_uses_clef_head(arch) || is_lfm2_d1_omni() || is_lfm3_decision()) {
         return nullptr;
     }
 
@@ -15341,7 +15383,29 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     }
 
     // add on pooling layer
-    llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm);
+    enum llama_pooling_type classifier_pooling = LLAMA_POOLING_TYPE_UNSPECIFIED;
+    ggml_unary_op classifier_activation = GGML_UNARY_OP_TANH;
+    if (arch == LLM_ARCH_MODERN_BERT) {
+        classifier_pooling = LLAMA_POOLING_TYPE_MEAN;
+        classifier_activation = GGML_UNARY_OP_GELU;
+        if (const auto it = gguf_kv.find("modern-bert.classifier.pooling_type"); it != gguf_kv.end()) {
+            if (it->second == std::to_string(LLAMA_POOLING_TYPE_CLS)) {
+                classifier_pooling = LLAMA_POOLING_TYPE_CLS;
+            } else if (it->second == std::to_string(LLAMA_POOLING_TYPE_LAST)) {
+                classifier_pooling = LLAMA_POOLING_TYPE_LAST;
+            }
+        }
+        if (const auto it = gguf_kv.find("modern-bert.classifier.activation"); it != gguf_kv.end()) {
+            if (it->second == "gelu") {
+                classifier_activation = GGML_UNARY_OP_GELU_ERF;
+            } else if (it->second == "silu") {
+                classifier_activation = GGML_UNARY_OP_SILU;
+            } else if (it->second == "tanh") {
+                classifier_activation = GGML_UNARY_OP_TANH;
+            }
+        }
+    }
+    llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm, classifier_pooling, classifier_activation);
 
     // add backend sampling layers (if any)
     llm->build_sampling();

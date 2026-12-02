@@ -34,6 +34,11 @@ struct server_decision2_item {
     std::string id;
     server_decision2_question_type type;
     std::vector<server_decision2_option> options;
+    std::vector<std::shared_ptr<server_tokens>> label_prompts;
+    std::vector<std::vector<llama_token>> label_tokens;
+    size_t label_input_tokens = 0;
+    std::shared_ptr<const std::vector<int32_t>> label_prompt_groups;
+    int32_t label_position = -1;
 };
 
 struct server_decision2_media_unsupported : std::runtime_error {
@@ -46,6 +51,10 @@ public:
     bool supported() const { return tmpl != nullptr; }
     bool joint_head() const { return is_joint; }
     bool lfm2_d1_omni() const { return is_d1_omni; }
+    bool label_head() const { return label_family != label_type::none; }
+    bool noncausal_labels() const { return label_family == label_type::vllm_d3 || lfm3_labels(); }
+    bool encoder_scorer() const { return is_laya; }
+    bool pooled_scorer() const { return label_family == label_type::ocr_jev; }
 
     // Prepare one complete sequence per question. Every option and question span has one output endpoint.
     // Invalid client input throws std::invalid_argument, with a separate error for unsupported media.
@@ -59,17 +68,34 @@ public:
             const std::vector<std::vector<float>> & scores) const;
 
 private:
+    enum class label_type { none, openjev, pplx, vllm_d3, lev, nimble, lfm2_d1, lfm3_d1, lfm3_d1_omni, ocr_jev };
+    bool lfm3_labels() const { return label_family == label_type::lfm3_d1 || label_family == label_type::lfm3_d1_omni; }
+    bool liquid_labels() const { return label_family == label_type::lfm2_d1 || lfm3_labels(); }
+    label_type label_family = label_type::none;
     bool legacy_prompt = false;
     bool is_joint = false;
     bool is_d1_omni = false;
+    bool is_laya = false;
     llama_token decision_mask = LLAMA_TOKEN_NULL;
+    llama_token decision_sep = LLAMA_TOKEN_NULL;
+    size_t max_head_tokens = 0;
     const llama_vocab * vocab = nullptr;
     std::shared_ptr<const common_chat_template> tmpl;
     std::map<std::string, float> temperatures;
     std::map<size_t, std::vector<float>> score_bias;
+    std::vector<llama_token> labels;
+    std::vector<std::string> label_texts;
+    std::vector<std::string> quoted_controls;
+
+    void init_labels();
+    std::vector<std::string> liquid_label_codes(server_decision2_item & item) const;
+    std::vector<server_decision2_item> prepare_labels(const nlohmann::ordered_json & body,
+            size_t max_input_tokens, mtmd_context * mctx) const;
 
     void tokenize(
             const nlohmann::ordered_json & state, size_t max_input_tokens,
+            const nlohmann::ordered_json & instructions, server_decision2_item & item) const;
+    void tokenize_laya(const nlohmann::ordered_json & state, size_t max_input_tokens,
             const nlohmann::ordered_json & instructions, server_decision2_item & item) const;
     void tokenize_d1_omni(const nlohmann::ordered_json & state, size_t max_input_tokens,
             const nlohmann::ordered_json & instructions, server_decision2_item & item,

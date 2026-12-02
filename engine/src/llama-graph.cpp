@@ -362,6 +362,7 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
 
         const bool last = (
              cparams.pooling_type == LLAMA_POOLING_TYPE_LAST ||
+             classifier_last ||
             (cparams.pooling_type == LLAMA_POOLING_TYPE_RANK && (arch == LLM_ARCH_QWEN3 || arch == LLM_ARCH_QWEN3VL)) // qwen3 reranking & embedding models use last token
         );
 
@@ -473,12 +474,19 @@ static void print_mask(const T * data, int64_t n_tokens, int64_t n_kv, int64_t n
 }
 
 void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
+    set_input_mask(ubatch, false);
+}
+
+void llm_graph_input_attn_no_cache::set_input_mask(const llama_ubatch * ubatch, bool decision_groups) {
     const int64_t n_kv     = ubatch->n_tokens;
     const int64_t n_tokens = ubatch->n_tokens;
 
     const auto fill_mask = [&](auto * data, int64_t ne, int n_swa, llama_swa_type swa_type) {
         using T = std::remove_reference_t<decltype(*data)>;
         std::fill(data, data + ne, llama_cast<T>(-INFINITY));
+        const bool sliding = swa_type != LLAMA_SWA_TYPE_NONE;
+        const bool causal = cparams.causal_attn || (decision_groups && sliding);
+        const auto * groups = decision_groups && !sliding ? ubatch->decision_order : nullptr;
 
         for (int i1 = 0; i1 < n_tokens; ++i1) {
             const llama_seq_id s1 = ubatch->seq_id[i1][0];
@@ -491,12 +499,12 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
                 const llama_pos p0    = ubatch->pos[i0];
 
                 // mask different sequences
-                if (s0 != s1) {
+                if (s0 != s1 || (groups && groups[i0] && groups[i1] && groups[i0] != groups[i1])) {
                     continue;
                 }
 
                 // mask future tokens
-                if (cparams.causal_attn && p0 > p1) {
+                if (causal && p0 > p1) {
                     continue;
                 }
 
@@ -1721,6 +1729,11 @@ ggml_tensor * llm_graph_context::build_ffn(
                 cur = ggml_geglu(ctx0, cur);
                 cb(cur, "ffn_geglu", il);
             } break;
+        case LLM_FFN_GEGLU_ERF:
+            {
+                cur = ggml_geglu_erf(ctx0, cur);
+                cb(cur, "ffn_geglu", il);
+            } break;
         case LLM_FFN_REGLU:
             {
                 cur = ggml_reglu(ctx0, cur);
@@ -2734,7 +2747,11 @@ ggml_tensor * llm_graph_context::build_inp_mean() const {
 }
 
 ggml_tensor * llm_graph_context::build_inp_cls() const {
-    auto inp = std::make_unique<llm_graph_input_cls>(cparams, arch);
+    return build_inp_cls(false);
+}
+
+ggml_tensor * llm_graph_context::build_inp_cls(bool classifier_last) const {
+    auto inp = std::make_unique<llm_graph_input_cls>(cparams, arch, classifier_last);
 
     auto & cur = inp->cls;
 
@@ -2991,7 +3008,21 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 }
 
 llm_graph_input_attn_no_cache * llm_graph_context::build_attn_inp_no_cache() const {
-    auto inp = std::make_unique<llm_graph_input_attn_no_cache>(hparams, cparams);
+    return build_attn_inp_no_cache(false);
+}
+
+llm_graph_input_attn_no_cache * llm_graph_context::build_attn_inp_no_cache(bool decision_groups) const {
+    class decision_attention : public llm_graph_input_attn_no_cache {
+    public:
+        using llm_graph_input_attn_no_cache::llm_graph_input_attn_no_cache;
+        void set_input(const llama_ubatch * ubatch) override { set_input_mask(ubatch, true); }
+    };
+    std::unique_ptr<llm_graph_input_attn_no_cache> inp;
+    if (decision_groups) {
+        inp = std::make_unique<decision_attention>(hparams, cparams);
+    } else {
+        inp = std::make_unique<llm_graph_input_attn_no_cache>(hparams, cparams);
+    }
 
     // flash attention requires an f16 mask
     const auto type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
@@ -3820,7 +3851,9 @@ void llm_graph_context::build_pooling(
         ggml_tensor * cls_b,
         ggml_tensor * cls_out,
         ggml_tensor * cls_out_b,
-        ggml_tensor * cls_norm) const {
+        ggml_tensor * cls_norm,
+        enum llama_pooling_type classifier_pooling,
+        ggml_unary_op classifier_activation) const {
     if (!cparams.embeddings) {
         return;
     }
@@ -3859,13 +3892,13 @@ void llm_graph_context::build_pooling(
             } break;
         case LLAMA_POOLING_TYPE_RANK:
             {
-                if (arch == LLM_ARCH_MODERN_BERT) {
+                if (classifier_pooling == LLAMA_POOLING_TYPE_MEAN) {
                     // modern bert gte reranker builds mean first then applies prediction head and classifier
                     // https://github.com/huggingface/transformers/blob/main/src/transformers/models/modernbert/modular_modernbert.py#L1404-1411
                     ggml_tensor * inp_mean = build_inp_mean();
                     cur = ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, inp)), inp_mean);
                 } else {
-                    ggml_tensor * inp_cls = build_inp_cls();
+                    ggml_tensor * inp_cls = build_inp_cls(classifier_pooling == LLAMA_POOLING_TYPE_LAST);
                     cur = ggml_get_rows(ctx0, inp, inp_cls);
                 }
 
@@ -3876,11 +3909,7 @@ void llm_graph_context::build_pooling(
                     if (cls_b) {
                         cur = ggml_add(ctx0, cur, cls_b);
                     }
-                    if (arch == LLM_ARCH_MODERN_BERT) {
-                        cur = ggml_gelu(ctx0, cur);
-                    } else {
-                        cur = ggml_tanh(ctx0, cur);
-                    }
+                    cur = ggml_unary(ctx0, cur, classifier_activation);
                     if (cls_norm) {
                         // head norm
                         cur = build_norm(cur, cls_norm, NULL, LLM_NORM, -1);

@@ -55,6 +55,7 @@ enum llm_ffn_op_type {
     LLM_FFN_REGLU,
     LLM_FFN_SWIGLU_OAI_MOE,
     LLM_FFN_SITU,           // kimi-k3 (appended: do not renumber existing values)
+    LLM_FFN_GEGLU_ERF,
 };
 
 enum llm_ffn_gate_type {
@@ -264,7 +265,8 @@ public:
 
 class llm_graph_input_cls : public llm_graph_input_i {
 public:
-    llm_graph_input_cls(const llama_cparams & cparams, const llm_arch arch) : cparams(cparams), arch(arch) {}
+    llm_graph_input_cls(const llama_cparams & cparams, const llm_arch arch, bool classifier_last) :
+        cparams(cparams), arch(arch), classifier_last(classifier_last) {}
     virtual ~llm_graph_input_cls() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -273,6 +275,7 @@ public:
 
     const llama_cparams cparams;
     const llm_arch arch;
+    const bool classifier_last;
 };
 
 class llm_graph_input_rs : public llm_graph_input_i {
@@ -334,6 +337,9 @@ public:
 
     const llama_hparams hparams;
     const llama_cparams cparams;
+
+protected:
+    void set_input_mask(const llama_ubatch * ubatch, bool decision_groups);
 };
 
 class llm_graph_input_attn_kv : public llm_graph_input_i {
@@ -1091,6 +1097,7 @@ struct llm_graph_context {
     ggml_tensor * build_inp_out_ids() const;
     ggml_tensor * build_inp_mean() const;
     ggml_tensor * build_inp_cls() const;
+    ggml_tensor * build_inp_cls(bool classifier_last) const;
 
     ggml_tensor * build_inp_cross_embd() const;
     ggml_tensor * build_inp_pos_bucket_enc() const;
@@ -1128,6 +1135,7 @@ struct llm_graph_context {
             ggml_tensor * bias_idxs = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
+    llm_graph_input_attn_no_cache * build_attn_inp_no_cache(bool decision_groups) const;
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_no_cache * inp,
@@ -1310,7 +1318,9 @@ struct llm_graph_context {
             ggml_tensor * cls_b,
             ggml_tensor * cls_out,
             ggml_tensor * cls_out_b,
-            ggml_tensor * cls_norm) const;
+            ggml_tensor * cls_norm,
+            enum llama_pooling_type classifier_pooling,
+            ggml_unary_op classifier_activation) const;
 
     //
     // sampling (backend sampling)

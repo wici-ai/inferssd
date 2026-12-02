@@ -7,7 +7,6 @@ template <bool iswa>
 llm_build_lfm2<iswa>::llm_build_lfm2(const llama_model & model, const llm_graph_params & params) :
     llm_graph_context(params) {
     using inp_hybrid_type = std::conditional_t<iswa, llm_graph_input_mem_hybrid_iswa,  llm_graph_input_mem_hybrid>;
-    using inp_attn_type   = std::conditional_t<iswa, llm_graph_input_attn_kv_iswa,     llm_graph_input_attn_kv>;
     using mem_hybrid_ctx  = std::conditional_t<iswa, llama_memory_hybrid_iswa_context, llama_memory_hybrid_context>;
 
     // lambda helpers for readability
@@ -34,10 +33,8 @@ llm_build_lfm2<iswa>::llm_build_lfm2(const llama_model & model, const llm_graph_
                 static_cast<llama_expert_gating_func_type>(hparams.expert_gating_func),
                 il);
     };
-    auto build_attn_block = [&model, this](ggml_tensor *   cur,
-                                           ggml_tensor *   inp_pos,
-                                           inp_attn_type * inp_attn,
-                                           int             il) -> ggml_tensor * {
+    auto build_attn_block = [&model, this](ggml_tensor * cur, ggml_tensor * inp_pos,
+                                           auto * inp_attn, int il) -> ggml_tensor * {
         GGML_ASSERT(hparams.n_embd_v_gqa(il) == hparams.n_embd_k_gqa(il));
         const auto & layer = model.layers[il];
         const bool lfm3 = model.arch == LLM_ARCH_LFM3;
@@ -143,6 +140,25 @@ llm_build_lfm2<iswa>::llm_build_lfm2(const llama_model & model, const llm_graph_
 
         return y;
     };
+    const auto build_prompt_shortconv = [&model, this](ggml_tensor * cur, int il) {
+        const auto & weights = model.layers[il].shortconv;
+        auto * bcx = build_lora_mm(weights.in_proj, cur);
+        cb(bcx, "model.layers.{}.conv.in_proj", il);
+        GGML_ASSERT(bcx->ne[0] % 3 == 0 && hparams.n_shortconv_l_cache > 1);
+        const int64_t chunk = bcx->ne[0] / 3;
+        const auto chunk_bytes = chunk * ggml_element_size(bcx);
+        auto * b = ggml_view_2d(ctx0, bcx, chunk, bcx->ne[1], bcx->nb[1], 0);
+        auto * c = ggml_view_2d(ctx0, bcx, chunk, bcx->ne[1], bcx->nb[1], chunk_bytes);
+        auto * x = ggml_view_2d(ctx0, bcx, chunk, bcx->ne[1], bcx->nb[1], 2 * chunk_bytes);
+
+        auto * bx = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_mul(ctx0, b, x)));
+        bx = ggml_pad_ext(ctx0, bx, hparams.n_shortconv_l_cache - 1, 0, 0, 0, 0, 0, 0, 0);
+        auto * conv = ggml_ssm_conv(ctx0, bx, weights.conv);
+        cb(conv, "model.layers.{}.conv.conv", il);
+        auto * out = build_lora_mm(weights.out_proj, ggml_mul(ctx0, c, ggml_reshape_2d(ctx0, conv, chunk, n_tokens)));
+        cb(out, "model.layers.{}.conv.out_proj", il);
+        return out;
+    };
 
     // actual graph construction starts here
     ggml_tensor * cur = build_inp_embd(model.tok_embd);
@@ -150,11 +166,15 @@ llm_build_lfm2<iswa>::llm_build_lfm2(const llama_model & model, const llm_graph_
 
     ggml_build_forward_expand(gf, cur);
 
+    const bool decision = model.is_lfm3_decision();
+    auto * prompt_attn = decision ? build_attn_inp_no_cache(true) : nullptr;
     inp_hybrid_type * inp_hybrid = nullptr;
-    if constexpr (iswa) {
-        inp_hybrid = build_inp_mem_hybrid_iswa();
-    } else {
-        inp_hybrid = build_inp_mem_hybrid();
+    if (!decision) {
+        if constexpr (iswa) {
+            inp_hybrid = build_inp_mem_hybrid_iswa();
+        } else {
+            inp_hybrid = build_inp_mem_hybrid();
+        }
     }
 
     ggml_tensor * inp_pos     = build_inp_pos();
@@ -167,8 +187,12 @@ llm_build_lfm2<iswa>::llm_build_lfm2(const llama_model & model, const llm_graph_
         cur             = build_norm(cur, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "model.layers.{}.operator_norm", il);
 
-        cur = hparams.is_recurrent(il) ? build_shortconv_block(cur, inp_hybrid->get_recr(), il) :
-                                         build_attn_block(cur, inp_pos, inp_hybrid->get_attn(), il);
+        if (hparams.is_recurrent(il)) {
+            cur = decision ? build_prompt_shortconv(cur, il) : build_shortconv_block(cur, inp_hybrid->get_recr(), il);
+        } else {
+            cur = decision ? build_attn_block(cur, inp_pos, prompt_attn, il) :
+                             build_attn_block(cur, inp_pos, inp_hybrid->get_attn(), il);
+        }
         if (model.layers[il].attn_post_norm) {
             cur = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
             cb(cur, "model.layers.{}.post_operator_norm", il);
