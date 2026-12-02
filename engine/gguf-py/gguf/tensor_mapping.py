@@ -959,10 +959,12 @@ class TensorNameMap:
         ),
         MODEL_TENSOR.FFN_ROUTED_DOWN: (
             "model.layers.{bid}.mlp.routed_expert_down_proj",
+            "model.layers.{bid}.block_sparse_moe.routed_expert_down_proj",  # kimi-k3
         ),
 
         MODEL_TENSOR.FFN_ROUTED_UP: (
             "model.layers.{bid}.mlp.routed_expert_up_proj",
+            "model.layers.{bid}.block_sparse_moe.routed_expert_up_proj",  # kimi-k3
         ),
 
         MODEL_TENSOR.SSM_BETA: (
@@ -970,6 +972,10 @@ class TensorNameMap:
             "model.layers.{bid}.linear_attn.in_proj_b",  # qwen3.5
             "model.layers.{bid}.self_attn.b_proj",       # Kimi Linear
         ),
+        MODEL_TENSOR.FFN_ROUTED_NORM: (
+            "model.layers.{bid}.block_sparse_moe.routed_expert_norm",
+        ),
+
         MODEL_TENSOR.SSM_G_A: (
             "model.layers.{bid}.self_attn.g_a_proj",
         ),
