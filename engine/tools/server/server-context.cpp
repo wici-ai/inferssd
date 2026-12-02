@@ -11,6 +11,7 @@
 #include "common.h"
 #include "ggml-cpu.h"
 #include "llama.h"
+#include "src/llama-ext.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -19,6 +20,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
@@ -2277,7 +2279,8 @@ private:
             }
 
             if (embd == nullptr) {
-                SLT_ERR(slot, "failed to get embeddings, token = %d, seq_id = %d\n", batch.token[i], batch.seq_id[i][0]);
+                SLT_ERR(slot, "failed to get embeddings, token = %d, seq_id = %d\n",
+                        batch.token ? batch.token[i] : LLAMA_TOKEN_NULL, batch.seq_id[i][0]);
 
                 res->embedding.push_back(std::vector<float>(n_embd_out, 0.0f));
                 continue;
@@ -2296,6 +2299,87 @@ private:
         SLT_DBG(slot, "%s", "sending embeddings\n");
 
         queue_results.send(std::move(res));
+    }
+
+    bool is_mixed_media_embedding(const server_slot & slot) const {
+        if (!mctx || llama_get_memory(ctx) || slot.task->type != SERVER_TASK_TYPE_EMBEDDING || !slot.task->tokens.has_mtmd) {
+            return false;
+        }
+        char arch[32] = {};
+        return llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) >= 0 &&
+                std::string_view(arch) == "gemma-embedding2";
+    }
+
+    void evaluate_mixed_media_embedding(server_slot & slot) {
+        const auto & input = slot.task->tokens;
+        const size_t count = input.size();
+        if (count > size_t(slot.n_ctx) || count > llama_n_ctx(ctx)) {
+            send_error(slot, "media embedding exceeds the context size", ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+            return;
+        }
+        if (count > llama_n_batch(ctx) || count > llama_n_ubatch(ctx)) {
+            send_error(slot, "media embedding must fit in one physical batch", ERROR_TYPE_INVALID_REQUEST);
+            return;
+        }
+        if (std::any_of(slot.lora.begin(), slot.lora.end(), [&](const auto & lora) {
+                return lora.scale != 0.0f && llama_model_lora_has_tok_embd(model, lora.ptr);
+            })) {
+            send_error(slot, "media embeddings do not support LoRA adapters that modify input token embeddings", ERROR_TYPE_INVALID_REQUEST);
+            return;
+        }
+
+        const size_t dim = llama_model_n_embd_inp(model);
+        const float scale = std::sqrt(float(dim));
+        std::vector<float> rows(count * dim);
+        std::vector<llama_pos> positions(count);
+        std::vector<int32_t> seq_counts(count, 1);
+        std::vector<llama_seq_id *> seqs(count, &slot.id);
+        std::vector<int8_t> outputs(count, 1);
+        llama_tokens text_tokens;
+
+        for (size_t i = 0; i < count;) {
+            float * dst = rows.data() + i * dim;
+            if (input[i] != LLAMA_TOKEN_NULL) {
+                text_tokens.clear();
+                while (i + text_tokens.size() < count && input[i + text_tokens.size()] != LLAMA_TOKEN_NULL) {
+                    text_tokens.push_back(input[i + text_tokens.size()]);
+                }
+                const size_t n = text_tokens.size();
+                if (llama_model_get_tok_embd_rows(model, text_tokens.data(), uint32_t(n), dst) != n * dim) {
+                    send_error(slot, "failed to read input token embeddings", ERROR_TYPE_SERVER);
+                    return;
+                }
+                std::transform(dst, dst + n * dim, dst, [scale](float x) { return x * scale; });
+                i += n;
+                continue;
+            }
+
+            const auto * chunk = input.find_chunk(i).get();
+            if (!chunk) {
+                send_error(slot, "invalid media chunk", ERROR_TYPE_INVALID_REQUEST);
+                return;
+            }
+            const size_t n = mtmd_input_chunk_get_n_tokens(chunk);
+            if (n == 0 || n > count - i || n != size_t(mtmd_input_chunk_get_n_pos(chunk)) || mtmd_encode_chunk(mctx, chunk) != 0) {
+                send_error(slot, "failed to encode media for the embedding", ERROR_TYPE_INVALID_REQUEST);
+                return;
+            }
+            std::copy_n(mtmd_get_output_embd(mctx), n * dim, dst);
+            i += n;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            positions[i] = llama_pos(i);
+        }
+        llama_batch input_batch {
+            int32_t(count), nullptr, rows.data(), positions.data(), seq_counts.data(), seqs.data(), outputs.data(),
+        };
+        common_set_adapter_lora(ctx, slot.lora);
+        llama_set_embeddings(ctx, true);
+        if (llama_encode(ctx, input_batch) != 0) {
+            send_error(slot, "failed to evaluate the media embedding batch", ERROR_TYPE_SERVER);
+            return;
+        }
+        send_embedding(slot, input_batch);
     }
 
     void send_rerank(const server_slot & slot, const llama_batch & batch) {
@@ -3173,6 +3257,7 @@ private:
 
         float  alora_scale       = -1.0f;
         size_t alora_disabled_id = 0;
+        bool evaluated_media_embedding = false;
 
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.n_tokens == 0) {
@@ -3233,6 +3318,17 @@ private:
                             send_final_response(slot);
                             slot.release();
 
+                            continue;
+                        }
+
+                        if (is_mixed_media_embedding(slot)) {
+                            try {
+                                evaluate_mixed_media_embedding(slot);
+                            } catch (const std::exception & e) {
+                                send_error(slot, e.what(), ERROR_TYPE_SERVER);
+                            }
+                            slot.release();
+                            evaluated_media_embedding = true;
                             continue;
                         }
 
@@ -3811,6 +3907,10 @@ private:
         }
 
         if (batch.n_tokens == 0) {
+            if (evaluated_media_embedding) {
+                n_empty_consecutive = 0;
+                return;
+            }
             SRV_WRN("%s", "no tokens to decode\n");
 
             if (++n_empty_consecutive > 3) {
@@ -5563,7 +5663,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         }
     }
 
-    auto tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true);
+    auto tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, &meta->chat_params);
     for (const auto & tokens : tokenized_prompts) {
         // this check is necessary for models that do not add BOS token to the input
         if (tokens.empty()) {
