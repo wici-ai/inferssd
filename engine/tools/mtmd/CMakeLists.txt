@@ -40,6 +40,7 @@ add_library(mtmd
             models/exaone4_5.cpp
             models/inkling2v.cpp
             models/lfm3vl.cpp
+            models/lfm3a.cpp
             models/magevl.cpp
             models/mimovl.cpp
             models/mimo-audio.cpp

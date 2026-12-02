@@ -757,6 +757,42 @@ bool mtmd_audio_preprocessor_higgs_audio::preprocess(
     return output.size() > initial_size;
 }
 
+void mtmd_audio_preprocessor_lfm3a::initialize() {
+    cache.fill_sin_cos_table(hparams.audio_n_fft);
+    cache.fill_hann_window(hparams.audio_window_len, true);
+    cache.fill_mel_filterbank_matrix(hparams.n_mel_bins, hparams.audio_n_fft, hparams.audio_sample_rate);
+}
+
+bool mtmd_audio_preprocessor_lfm3a::preprocess(
+        const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) {
+    if (!samples || n_samples == 0) {
+        return false;
+    }
+    const size_t win = hparams.audio_window_len;
+    const size_t hop = hparams.audio_hop_len;
+    // Right-pad only to the final complete STFT frame.
+    const size_t n_padded = n_samples <= win ? win : n_samples + (hop - (n_samples - win) % hop) % hop;
+    if (n_padded > size_t(std::numeric_limits<int>::max())) {
+        return false;
+    }
+    std::vector<float> padded(samples, samples + n_samples);
+    padded.resize(n_padded, 0.0f);
+
+    filter_params params = {hparams.n_mel_bins, 1 + hparams.audio_n_fft / 2, hparams.audio_window_len,
+                            hparams.audio_hop_len, hparams.audio_sample_rate};
+    params.no_padding = true;
+    params.mel_floor = 1e-12f;
+    mtmd_audio_mel mel;
+    if (!log_mel_spectrogram(padded.data(), int(padded.size()), 4, params, cache, mel)) {
+        return false;
+    }
+    for (float & value : mel.data) {
+        value = (value + 4.0f) / 4.0f;
+    }
+    output.push_back(std::move(mel));
+    return true;
+}
+
 void mtmd_audio_preprocessor_qwen3a::initialize() {
     cache.fill_sin_cos_table(hparams.audio_n_fft);
     cache.fill_hann_window(hparams.audio_window_len, true);

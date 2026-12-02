@@ -12,6 +12,11 @@ struct clip_graph_siglip : clip_graph {
     ggml_cgraph * build() override;
 };
 
+struct clip_graph_lfm3a : clip_graph {
+    using clip_graph::clip_graph;
+    ggml_cgraph * build() override;
+};
+
 struct clip_graph_gemma4uv : clip_graph {
     clip_graph_gemma4uv(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
     ggml_cgraph * build() override;

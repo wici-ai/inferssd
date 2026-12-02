@@ -271,6 +271,7 @@
 #define TN_SAM_NET        "v.sam.net_%d.%s"
 // (conformer) lfm2
 #define TN_PRE_ENCODE_OUT  "a.pre_encode.out.%s"
+#define KEY_A_ATTN_WINDOW_SIZE "clip.audio.window_size"
 #define TN_FFN_NORM        "%s.blk.%d.ffn_norm.%s"
 #define TN_FFN_NORM_1      "%s.blk.%d.ffn_norm_1.%s"
 #define TN_FFN_UP_1        "%s.blk.%d.ffn_up_1.%s"
@@ -457,6 +458,7 @@ enum projector_type {
     PROJECTOR_TYPE_HIGGS_AUDIO,
     PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE,
     PROJECTOR_TYPE_SOPRANO,
+    PROJECTOR_TYPE_LFM3A,
 };
 
 static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
@@ -520,6 +522,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_KIMIK25,   "kimik25"},
     { PROJECTOR_TYPE_INKLING2V,  "inkling2v"},
     { PROJECTOR_TYPE_LFM3VL,    "lfm3vl"},
+    { PROJECTOR_TYPE_LFM3A,     "lfm3a"},
     { PROJECTOR_TYPE_GRANITE4_VISION, "granite4_vision"},
     { PROJECTOR_TYPE_GRANITE_SPEECH, "granite_speech"},
     { PROJECTOR_TYPE_PARAKEET, "parakeet"},

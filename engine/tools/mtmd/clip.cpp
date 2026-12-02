@@ -1271,6 +1271,10 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
             {
                 builder = std::make_unique<clip_graph_conformer>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_LFM3A:
+            {
+                builder = std::make_unique<clip_graph_lfm3a>(ctx, img);
+            } break;
         case PROJECTOR_TYPE_GEMMA4UA:
             builder = std::make_unique<clip_graph_gemma4ua>(ctx, img);
             break;
@@ -2474,6 +2478,22 @@ struct clip_model_loader {
                         hparams.audio_window_len       = 400;
                         hparams.audio_hop_len          = 160;
                     } break;
+                case PROJECTOR_TYPE_LFM3A:
+                    {
+                        get_u32(KEY_A_ATTN_WINDOW_SIZE, hparams.attn_window_size);
+                        get_u32("clip.audio.attention.head_count_kv", hparams.n_head_kv);
+                        if (hparams.n_layer < 1 || size_t(hparams.n_layer) > tensors.size() || hparams.attn_window_size < 1 ||
+                                hparams.n_head < 1 || hparams.n_head_kv < 1 || hparams.n_head % hparams.n_head_kv ||
+                                hparams.n_embd < 1 || hparams.n_embd % hparams.n_head ||
+                                hparams.n_mel_bins < 8 || hparams.n_mel_bins % 8) {
+                            throw std::runtime_error("invalid LFM3 audio encoder geometry");
+                        }
+                        hparams.rope_theta = 1000000.0f;
+                        hparams.audio_sample_rate = 16000;
+                        hparams.audio_n_fft = 400;
+                        hparams.audio_window_len = 400;
+                        hparams.audio_hop_len = 160;
+                    } break;
                 case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
                     {
                         hparams.audio_sample_rate = 24000;
@@ -2844,7 +2864,8 @@ struct clip_model_loader {
                 layer.conv2d_spatial_w = get_tensor(string_format("v.blk.%d.conv2d_spatial.weight", il), false);
                 layer.conv2d_out_proj_w = get_tensor(string_format("v.blk.%d.conv2d_out_proj.weight", il), false);
             }
-            layer.o_w    = get_tensor(string_format(TN_ATTN_OUTPUT, prefix, il, "weight"), !lfm3vl);
+            layer.o_w    = get_tensor(string_format(TN_ATTN_OUTPUT, prefix, il, "weight"),
+                                       !lfm3vl && model.proj_type != PROJECTOR_TYPE_LFM3A);
             if (lfm3vl && ((layer.conv2d_in_proj_w != nullptr) != (layer.conv2d_out_proj_w != nullptr) ||
                     (layer.conv2d_in_proj_w != nullptr) == bool(layer.q_w && layer.k_w && layer.v_w && layer.o_w))) {
                 throw std::runtime_error("invalid LFM3-VL convolution or attention weights in layer " + std::to_string(il));
@@ -4242,6 +4263,7 @@ struct clip_model_loader {
                 } break;
             case PROJECTOR_TYPE_D1OMNI_A:
             case PROJECTOR_TYPE_LFM2A:
+            case PROJECTOR_TYPE_LFM3A:
                 {
                     for (int i : {0, 2, 3, 5, 6}) {
                         model.pre_encode_conv_X_w[i] = get_tensor(string_format(TN_CONV1D, i, "weight"));
@@ -4256,6 +4278,26 @@ struct clip_model_loader {
                     model.mm_1_b = get_tensor(string_format(TN_MM_AUDIO_MLP, 1, "bias"));
                     model.mm_3_w = get_tensor(string_format(TN_MM_AUDIO_MLP, 3, "weight"));
                     model.mm_3_b = get_tensor(string_format(TN_MM_AUDIO_MLP, 3, "bias"));
+
+                    if (model.proj_type == PROJECTOR_TYPE_LFM3A) {
+                        if (!model.post_ln_w) {
+                            throw std::runtime_error("missing LFM3 audio final RMS normalization");
+                        }
+                        for (int il = 0; il < hparams.n_layer; ++il) {
+                            auto & layer = model.layers[il];
+                            layer.conv_pw1_w = get_tensor(string_format(TN_CONV_PW1, prefix, il, "weight"), false);
+                            layer.conv_dw_w  = get_tensor(string_format(TN_CONV_DW, prefix, il, "weight"), false);
+                            layer.conv_pw2_w = get_tensor(string_format(TN_CONV_PW2, prefix, il, "weight"), false);
+                            const bool is_conv = layer.conv_pw1_w && layer.conv_dw_w && layer.conv_pw2_w;
+                            const bool is_attn = layer.q_w && layer.k_w && layer.v_w && layer.o_w && layer.q_norm && layer.k_norm;
+                            const bool partial_conv = !is_conv && (layer.conv_pw1_w || layer.conv_dw_w || layer.conv_pw2_w);
+                            if (partial_conv || is_conv == is_attn || !layer.ln_1_w || !layer.ln_2_w ||
+                                    !layer.ff_up_w || !layer.ff_gate_w || !layer.ff_down_w) {
+                                throw std::runtime_error("incomplete LFM3 audio weights in layer " + std::to_string(il));
+                            }
+                        }
+                        break;
+                    }
 
                     // residual block after the projector: norm, down, up
                     if (model.proj_type == PROJECTOR_TYPE_D1OMNI_A) {
@@ -5539,6 +5581,7 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
             break;
         case PROJECTOR_TYPE_D1OMNI_A:
         case PROJECTOR_TYPE_LFM2A:
+        case PROJECTOR_TYPE_LFM3A:
             {
                 n_patches = ((((img->nx + 1) / 2) + 1) / 2 + 1) / 2;
             } break;
@@ -6878,6 +6921,24 @@ static bool clip_encode_graph(clip_ctx * ctx, int n_threads, const clip_image_f3
                     set_input_f32("pos_emb", pos_emb);
                 }
             } break;
+        case PROJECTOR_TYPE_LFM3A:
+            {
+                if (!ggml_graph_get_tensor(gf, "lfm3a_mask")) {
+                    break;
+                }
+                const int n_audio = clip_n_output_tokens(ctx, imgs.entries.front().get());
+                const int prefix = hparams.attn_window_size - 1;
+                const int n_kv = prefix + n_audio;
+                std::vector<int32_t> positions(n_audio);
+                std::vector<float> mask(size_t(n_kv) * n_audio, -INFINITY);
+                for (int q = 0; q < n_audio; ++q) {
+                    positions[q] = q;
+                    auto * row = mask.data() + size_t(q) * n_kv;
+                    std::fill(row + std::max(q, prefix), row + q + prefix + 1, 0.0f);
+                }
+                set_input_i32("positions", positions);
+                set_input_f32("lfm3a_mask", mask);
+            } break;
         case PROJECTOR_TYPE_D1OMNI_A:
         case PROJECTOR_TYPE_LFM2A:
             {
@@ -7117,6 +7178,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_PARAKEET:
             return ctx->model.mm_1_w->ne[1];
         case PROJECTOR_TYPE_D1OMNI_A:
+        case PROJECTOR_TYPE_LFM3A:
             return ctx->model.mm_3_w->ne[1];
         case PROJECTOR_TYPE_LFM2A:
             return ctx->model.position_embeddings->ne[0];
