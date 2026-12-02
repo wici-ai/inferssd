@@ -12,19 +12,22 @@
 
 namespace {
 llama_hparams indexer_hparams(const llama_hparams & model) {
-    const auto width = model.indexer_head_size;
-    if (!model.is_mla() || width < 64 || (width & (width - 1))) {
+    const auto head_size = model.indexer_head_size;
+    if (!model.is_mla() || head_size < 64 || (head_size & (head_size - 1))) {
         throw std::invalid_argument("DSA requires MLA and a power-of-two indexer width of at least 64");
     }
     auto result = model;
     std::fill(result.n_head_kv_arr.begin(), result.n_head_kv_arr.end(), 1);
-    result.n_embd_head_k_full = model.indexer_head_size;
-    result.n_embd_head_v_full = model.indexer_head_size;
-    result.n_embd_head_k_mla_impl = model.indexer_head_size;
-    result.n_embd_head_v_mla_impl = model.indexer_head_size;
-    // The graph owns indexer-specific RoPE and Hadamard rotation. A normal
-    // MLA shift graph cannot rotate these cached keys.
-    result.rope_type = LLAMA_ROPE_TYPE_NONE;
+    const auto width = model.indexer_kpool ? 2 * head_size : head_size;
+    result.n_embd_head_k_full = width;
+    result.n_embd_head_v_full = width;
+    result.n_embd_head_k_mla_impl = width;
+    result.n_embd_head_v_mla_impl = width;
+    // Pooled rows store unrotated value and gate pairs. Preserve position
+    // planes for pool construction. DSA does not shift cached rows.
+    if (!model.indexer_kpool) {
+        result.rope_type = LLAMA_ROPE_TYPE_NONE;
+    }
     return result;
 }
 llama_memory_i::layer_filter_cb filter_attention_layers(
