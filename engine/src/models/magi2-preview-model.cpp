@@ -31,6 +31,7 @@ llama_magi2_preview_schema make_schema() {
         uint64_t bytes = std::string(dtype) == "F32" ? 4 : 2;
         for (auto n : shape) { bytes *= n; }
         result.resident_bytes += bytes;
+        result.adapter_bytes += bytes;
         result.resident.push_back({std::move(name), shape, dtype});
     };
     for (int layer = 0; layer < layer_count; ++layer) {
@@ -81,6 +82,16 @@ std::vector<ssd::store::safetensor_resident_tensor> block_tensors(
     const size_t first = layer == 0 ? 0 : schema.block_ends.at(size_t(layer - 1));
     const size_t end = schema.block_ends.at(size_t(layer));
     return {schema.resident.begin() + first, schema.resident.begin() + end};
+}
+
+uint64_t device_tensor_bytes(const std::vector<ssd::store::safetensor_resident_tensor> & tensors,
+        ggml_backend_buffer_type_t type) {
+    uint64_t bytes = 0;
+    const auto alignment = ggml_backend_buft_get_alignment(type);
+    for (const auto & tensor : tensors) {
+        bytes += GGML_PAD(payload_bytes(tensor.dtype.c_str(), tensor.shape), alignment);
+    }
+    return bytes;
 }
 
 } // namespace
@@ -134,7 +145,7 @@ void llama_magi2_preview_model::bind_experts(llama_ssd_context & runtime, llama_
 }
 
 void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_backend_t cpu,
-        ggml_backend_buffer_type_t resident_type) {
+        ggml_backend_buffer_type_t resident_type, uint64_t device_budget, uint64_t request_bytes) {
     if (materialized() || runtime.source_owner.get() != source_.get() || !cpu || !resident_type) {
         throw std::runtime_error("MAGI-2 materialization needs its model's native SSD context and one resident buffer type");
     }
@@ -159,21 +170,32 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
             ggml_backend_buffer_type_t type, bool direct = false) {
         return llama_ssd_materialize_resident_set(*source_, tensors, type, reserve, note, direct);
     };
-    try {
-        resident_.push_back(load(schema.resident, resident_type));
-        return;
-    } catch (const llama_ssd_resident_allocation_error &) {
 #ifdef _WIN32
-        if (host || std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) { throw; }
+    const bool can_stream = !host && std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0;
 #else
-        throw;
+    constexpr bool can_stream = false;
+    (void) request_bytes;
 #endif
+    if (device_budget && !can_stream) {
+        throw std::invalid_argument("MAGI-2 staged device budget requires Windows CUDA");
+    }
+    if (!device_budget) {
+        try {
+            resident_.push_back(load(schema.resident, resident_type));
+            return;
+        } catch (const llama_ssd_resident_allocation_error &) {
+            if (!can_stream) { throw; }
+        }
     }
 #ifdef _WIN32
     // Keep space for the directly staged block and its graph
     // scratch under the driver's real allocation cap. A logical VRAM reserve
     // relies on the same advertised free count that overstated it here.
-    const auto workspace_bytes = 2 * schema.largest_block_bytes;
+    const auto workspace_bytes = 2 * schema.largest_block_bytes + request_bytes;
+    if (device_budget && (workspace_bytes >= device_budget || schema.adapter_bytes > device_budget - workspace_bytes)) {
+        throw std::runtime_error("MAGI-2 staged CUDA budget cannot hold the adapters and request workspace");
+    }
+    const auto resident_limit = device_budget ? device_budget - workspace_bytes : UINT64_MAX;
     auto room = reserve(0, workspace_bytes);
     if (!room) { throw std::runtime_error("MAGI-2 Windows CUDA graph workspace admission: " + room.error); }
     std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> workspace(
@@ -183,25 +205,36 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
     room.value.commit();
     note();
     std::vector<llama_ssd_admitted_tensor_set> groups;
+    uint64_t retained_bytes = 0;
     const auto retain = [&](const std::vector<ssd::store::safetensor_resident_tensor> & tensors) {
-        groups.push_back(load(tensors, resident_type, true));
+        if (device_tensor_bytes(tensors, resident_type) > resident_limit - retained_bytes) { return false; }
+        auto set = load(tensors, resident_type, true);
+        const auto bytes = ggml_backend_buffer_get_size(set.buffer.get());
+        if (bytes > resident_limit - retained_bytes) { return false; }
+        retained_bytes += bytes;
+        groups.push_back(std::move(set));
+        return true;
     };
-    retain({schema.resident.begin() + schema.block_ends.back(), schema.resident.end()});
+    if (!retain({schema.resident.begin() + schema.block_ends.back(), schema.resident.end()})) {
+        throw std::runtime_error("MAGI-2 staged CUDA budget cannot hold the aligned adapter weights");
+    }
     int32_t first_streamed = -1;
     for (int32_t layer = 0; layer < layer_count; ++layer) {
         try {
-            retain(block_tensors(schema, layer));
+            if (retain(block_tensors(schema, layer))) { continue; }
         } catch (const llama_ssd_resident_allocation_error &) {
             // The driver's rejection arrives before this block's first SSD read.
-            first_streamed = layer;
-            break;
         }
+        first_streamed = layer;
+        break;
     }
     workspace.reset();
     note();
     resident_ = std::move(groups);
     resident_type_ = resident_type;
     first_streamed_ = first_streamed;
+    device_budget_ = device_budget;
+    retained_device_bytes_ = retained_bytes;
     const auto streamed = first_streamed < 0 ? 0 : layer_count - first_streamed;
     LLAMA_LOG_INFO("MAGI-2 Windows CUDA resident placement: %d retained blocks, %d SSD-staged blocks, %.2f MiB reserved for staging and graphs\n",
         layer_count - streamed, streamed, workspace_bytes / 1048576.0);
@@ -211,10 +244,14 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
 bool llama_magi2_preview_model::materialized() const noexcept { return !resident_.empty(); }
 
 llama_ssd_admitted_tensor_set llama_magi2_preview_model::stage_block(
-        int32_t layer, llama_ssd_cpu_sink_runtime & runtime) const {
+        int32_t layer, llama_ssd_cpu_sink_runtime & runtime, uint64_t active_workspace) const {
     if (!streams_block(layer)) { return {}; }
     const auto & schema = llama_magi2_preview_tensor_schema();
-    return llama_ssd_materialize_resident_set(*source_, block_tensors(schema, layer), resident_type_,
+    const auto tensors = block_tensors(schema, layer);
+    if (!device_workspace_fits(active_workspace + device_tensor_bytes(tensors, resident_type_))) {
+        throw std::runtime_error("MAGI-2 staged block and live graphs exceed the configured CUDA device budget");
+    }
+    return llama_ssd_materialize_resident_set(*source_, tensors, resident_type_,
         [&](uint64_t host_bytes, uint64_t device_bytes) { return runtime.take_room(host_bytes, device_bytes); },
         [&] { if (runtime.services.host) { (void) runtime.services.host->note_known_memory_change(); } }, true);
 }

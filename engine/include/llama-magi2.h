@@ -33,7 +33,7 @@ struct llama_magi2_preview_request {
 struct llama_magi2_preview_stats {
     uint64_t expert_calls, expert_reads, expert_read_bytes; // runtime-accounted read bytes
     uint64_t preparation_us, denoise_us;
-    size_t peak_device_workspace_bytes; // scheduled graph + persistent request buffers, not process peak
+    size_t peak_device_workspace_bytes; // graph, request and active staged block buffers, not process peak
 };
 
 enum llama_magi2_preview_status {
@@ -58,6 +58,17 @@ LLAMA_API bool llama_magi2_preview_facts(const char * manifest, int32_t width, i
 LLAMA_API struct llama_magi2_preview_session * llama_magi2_preview_open(
     const char * manifest, const char * exact_device, int32_t cpu_threads,
     const struct llama_ssd_options * options, char * error, size_t error_size);
+
+struct llama_magi2_preview_dense_budget {
+    uint64_t bytes;
+    int32_t width, height, steps, cond_rows, uncond_rows;
+};
+// Use bounded native SSD staging on Windows CUDA with a per-request device
+// budget. The budget is separate from the expert tier cache configuration.
+LLAMA_API struct llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
+    const char * manifest, const char * exact_device, int32_t cpu_threads,
+    const struct llama_ssd_options * options, const struct llama_magi2_preview_dense_budget * budget,
+    char * error, size_t error_size);
 LLAMA_API void llama_magi2_preview_close(struct llama_magi2_preview_session * session);
 // The caller keeps the optional CPU pool alive until the session is closed.
 LLAMA_API bool llama_magi2_preview_set_threadpool(struct llama_magi2_preview_session * session,

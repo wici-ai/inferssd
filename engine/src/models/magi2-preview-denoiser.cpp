@@ -195,6 +195,9 @@ preview_denoise_stats run_preview_denoiser(
     states(t.audio, preview_audio_channels, na);
     const auto persist_bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(s, buft);
     const bool is_host = ggml_backend_buft_is_host(buft);
+    if (!is_host && !model.device_workspace_fits(persist_bytes + ggml_backend_sched_get_buffer_size(sched, target))) {
+        throw std::runtime_error("MAGI-2 request buffers exceed the configured CUDA device budget");
+    }
     auto room = runtime.take_room(is_host ? persist_bytes : 0, is_host ? 0 : persist_bytes);
     if (!room) { throw std::runtime_error("MAGI-2 Preview request buffer admission: " + room.error); }
     if (!is_host) {
@@ -249,6 +252,13 @@ preview_denoise_stats run_preview_denoiser(
         auto * gf = graph.get_gf();
         if (!llama_ssd_prepare_compute_graph(sched, gf, required, note_memory_change)) {
             throw std::runtime_error("cannot prepare native MAGI-2 graph: " + label);
+        }
+        if (!is_host) {
+            // The native Preview session always lists its target backend first.
+            const auto graph_bytes = std::max(required.front(), ggml_backend_sched_get_buffer_size(sched, target));
+            if (!model.device_workspace_fits(persist_bytes + staged_bytes + graph_bytes)) {
+                throw std::runtime_error("MAGI-2 prepared graph exceeds the configured CUDA device budget: " + label);
+            }
         }
         int target_nodes = 0, other_nodes = 0, target_matmul = 0, target_flash = 0;
         const bool profile = layer >= 0 && runtime.services.events && runtime.services.debug && runtime.services.debug->profile;
@@ -318,7 +328,7 @@ preview_denoise_stats run_preview_denoiser(
         compute("pre-adapter");
         for (int32_t layer = 0; layer < preview_layers; ++layer) {
             const auto before = ggml_time_us();
-            auto staged = model.stage_block(layer, runtime);
+            auto staged = model.stage_block(layer, runtime, persist_bytes + ggml_backend_sched_get_buffer_size(sched, target));
             const auto staged_bytes = staged.buffer ? ggml_backend_buffer_get_size(staged.buffer.get()) : 0;
             preview_block_weights staged_weights;
             if (staged.buffer) {

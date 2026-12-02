@@ -24,6 +24,7 @@ struct llama_magi2_preview_schema {
     std::vector<size_t> block_ends;
     uint64_t resident_bytes = 0;
     uint64_t largest_block_bytes = 0;
+    uint64_t adapter_bytes = 0;
 };
 
 const llama_magi2_preview_schema & llama_magi2_preview_tensor_schema();
@@ -59,10 +60,14 @@ public:
     // On Windows CUDA, dense blocks that cannot remain resident are read from
     // the validated source and materialized on the requested GPU per graph.
     void materialize(llama_ssd_context & runtime, ggml_backend_t cpu,
-            ggml_backend_buffer_type_t resident_type);
+            ggml_backend_buffer_type_t resident_type, uint64_t device_budget = 0, uint64_t request_bytes = 0);
     bool materialized() const noexcept;
+    bool device_workspace_fits(uint64_t bytes) const noexcept {
+        return !device_budget_ || bytes <= device_budget_ - retained_device_bytes_;
+    }
     bool streams_block(int32_t layer) const noexcept { return first_streamed_ >= 0 && layer >= first_streamed_; }
-    llama_ssd_admitted_tensor_set stage_block(int32_t layer, llama_ssd_cpu_sink_runtime & runtime) const;
+    llama_ssd_admitted_tensor_set stage_block(int32_t layer, llama_ssd_cpu_sink_runtime & runtime,
+            uint64_t active_workspace) const;
     ggml_tensor * resident(const char * name) const noexcept;
 
 private:
@@ -74,4 +79,6 @@ private:
     std::vector<llama_ssd_admitted_tensor_set> resident_;
     ggml_backend_buffer_type_t resident_type_ = nullptr;
     int32_t first_streamed_ = -1;
+    uint64_t retained_device_bytes_ = 0;
+    uint64_t device_budget_ = 0;
 };

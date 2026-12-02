@@ -46,6 +46,7 @@ void usage() {
         "    --batch-threads N            CPU prefill and media graph threads\n"
         "    --cpu-mask MASK              Strict hexadecimal CPU mask for both pools\n"
         "    --decode-cpu-mask MASK       Strict hexadecimal CPU mask for decode only\n"
+        "    --dense-device-budget BYTES  Bound native Windows CUDA dense staging\n"
         "    --ssd-settings FILE          InferSSD settings\n"
         "    --telemetry FILE             InferSSD JSONL telemetry\n"
         "Inputs are NFC UTF-8. The tool writes video.rgb and audio.f32le.");
@@ -76,10 +77,10 @@ std::vector<std::string> arguments(int argc, char ** argv) {
 }
 
 options parse(const std::vector<std::string> & args) {
-    const std::array<std::string, 18> allowed = { "--model", "--text-encoder", "--turbo", "--audio",
+    const std::array<std::string, 19> allowed = { "--model", "--text-encoder", "--turbo", "--audio",
         "--prompt-file", "--negative-prompt-file", "--output-dir", "--device", "--width", "--height",
         "--steps", "--seed", "--threads", "--batch-threads", "--cpu-mask", "--decode-cpu-mask",
-        "--ssd-settings", "--telemetry" };
+        "--ssd-settings", "--dense-device-budget", "--telemetry" };
     options result;
     for (size_t i = 0; i < args.size(); i += 2) {
         const auto & key = args[i];
@@ -273,6 +274,7 @@ int run(const options & args) {
     const int32_t height = number<int32_t>(args, "--height", 256, 16, INT32_MAX);
     const int32_t steps = number<int32_t>(args, "--steps", 100, 1, 100);
     const uint64_t seed = number<uint64_t>(args, "--seed", 42, 0, UINT64_MAX);
+    const uint64_t dense_budget = number<uint64_t>(args, "--dense-device-budget", 0, 1, UINT64_MAX);
     const auto default_threads = std::clamp(common_cpu_get_num_math(), 1, GGML_MAX_N_THREADS);
     const int32_t threads = number<int32_t>(args, "--threads", default_threads, 1, GGML_MAX_N_THREADS);
     const int32_t batch_threads = number<int32_t>(args, "--batch-threads", threads, 1, GGML_MAX_N_THREADS);
@@ -323,8 +325,10 @@ int run(const options & args) {
     const auto text = encode_text(text_encoder.c_str(), prompt, negative, threads, batch_threads,
         decode.get(), batch.get(), text_ssd.get());
     if (interrupted) { return 130; }
+    const llama_magi2_preview_dense_budget budget{dense_budget, width, height, steps, text.positive_rows, text.negative_rows};
     std::unique_ptr<llama_magi2_preview_session, decltype(&llama_magi2_preview_close)> session(
-        llama_magi2_preview_open(model.c_str(), device.c_str(), batch_threads, ssd.get(), error, sizeof(error)),
+        llama_magi2_preview_open_budgeted(model.c_str(), device.c_str(), batch_threads, ssd.get(),
+            dense_budget ? &budget : nullptr, error, sizeof(error)),
         llama_magi2_preview_close);
     if (!session) { throw std::runtime_error(error); }
     if (!llama_magi2_preview_set_threadpool(session.get(), shared_pool ? decode.get() : batch.get(), error, sizeof(error))) {
