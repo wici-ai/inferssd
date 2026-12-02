@@ -8,8 +8,38 @@
 
 // Texts in which versions or variants of an agent app differ while they tell the model the same, and the one text the
 // server renders for all of them, so that their users share the cached prefix past them (as with the identifiers in
-// identifiers.h). Each known text comes from requests that a named version of the app sent (the tables in
-// app-versions.cpp); a text that differs from the known ones in any way is left as it is.
+// identifiers.h). The descriptions of an app's own tools and skills come from the version the published prefix caches
+// were made from, for every version in a range (server_app_texts_of); the other rules below change what a request
+// has, each for texts that named versions of the app sent (the tables in app-versions.cpp), and leave a text that
+// differs from the known ones in any way as it is.
+
+// The descriptions of an app's own tools and skills that one version of the app sends on one system: app-texts.json,
+// which scripts/app-texts.py writes from the requests the published prefix caches were made from.
+struct server_app_texts;
+
+// The texts for the requests of the app and version a User-Agent header names, for a range of versions whose requests
+// describe the same features as the one the texts come from: Codex (codex-tui) 0.160.0 to 0.172.0, the ChatGPT
+// desktop app 26.1120.41243 to 26.1120.50957, Claude Code 2.1.328 to 2.1.332, and the Claude desktop app's agent in
+// its Code mode 2.1.330 to 2.1.331 and in its Claude mode 2.1.326 to 2.1.331 (app-texts.json), as that version sends
+// them on Windows or, for the other systems, on macOS. nullptr for another app or version, or for a system without
+// requests of the app (the Claude desktop app's Claude mode has texts for macOS only).
+const server_app_texts * server_app_texts_of(const std::string & user_agent, bool windows);
+
+// Gives a request's tool the texts its app's version sends: the description of the tool of its name ("<namespace>::
+// <name>" for a tool in a Responses namespace, "<namespace>::" for the namespace), each description in the schema of
+// its parameters that the texts have at a place the schema has a description too, and, for the ChatGPT desktop app's
+// custom tool exec, each entry of the JavaScript API it lists that the texts have: the text before the first heading,
+// a tool set's from its heading "## <set>", a tool's from "### `<name>`". The parameters, their names, types and
+// values, the entries the texts lack and the blank lines between entries stay as sent, and a tool the texts lack
+// stays as it is: the tools of the user's MCP servers, those that name a folder of the computer, and handoff_thread,
+// which lists the hosts of the computer. tool is a Responses tool (a namespace with its tools) or an Anthropic tool;
+// texts may be nullptr.
+void server_app_texts_tool(const server_app_texts * texts, nlohmann::ordered_json & tool);
+
+// The description its app's version gives one of the app's own skills, or nullptr: Codex's system skills (those of
+// skills/.system) and Claude Code's own and the Claude desktop app's (server_claude_code_skill_app_has). texts may be
+// nullptr.
+const std::string * server_app_texts_skill(const server_app_texts * texts, const std::string & name);
 
 // Whether the system blocks of an Anthropic Messages request are Claude Code's: the second one is its identity line,
 // "You are Claude Code, Anthropic's official CLI for Claude."
@@ -33,16 +63,7 @@ void server_unify_claude_code_system(nlohmann::ordered_json & system);
 // 2.1.328 defines max_results as optional, with a default of 5, and takes a call without it as well.
 void server_unify_claude_code_tool(nlohmann::ordered_json & tool);
 
-// The Claude desktop app's agent 2.1.331 (app 7.37095.0) describes two of its scheduled-task tools with sentences on
-// tasks that moved to the cloud (movedToCloud), which a Claude account offers and the third-party gateway profile the
-// WiCi app sets up does not; nothing else in its requests differs from 2.1.330's. An Anthropic tool whose description is
-// 2.1.331's gets 2.1.330's, so that both versions render as 2.1.330. tool is an Anthropic tool.
-void server_unify_claude_desktop_tool(nlohmann::ordered_json & tool);
-
-// Codex's exec_command tool describes its parameter login one way in 0.160 to 0.170 (also in the ChatGPT desktop app)
-// and another in 0.172, which says it differently on macOS and on Windows. The earlier description becomes the 0.172
-// one of the system whose requests the server renders (server_identifier_env::current): Windows', or macOS' on the
-// others. Codex 0.170 and 0.172 have three worktree tools in the namespace mcp__codex_tui that 0.160 lacks
+// Codex 0.170 and 0.172 have three worktree tools in the namespace mcp__codex_tui that 0.160 lacks
 // (create_worktree, get_worktree_creation_status and list_worktrees): a namespace without one gets it, as 0.172 defines
 // it, after the tool it follows there. The ChatGPT desktop app's custom tool exec (namespace functions) lists the
 // JavaScript API of each tool set the app offers it, and some of its conversations' requests lack the section of the

@@ -115,6 +115,15 @@ app version describes a tool differently on each system (`tools/server/inferssd/
 folders the app ran with, and a faster machine of any system makes the prefix caches of all of them. Only the state's
 numbers then differ, as between two backends.
 
+The descriptions of an app's own tools and skills are those of the version the files are made from, for every version
+of the app in a range. `scripts/app-texts.py` reads them from the requests the files are made from and writes them to
+`tools/server/inferssd/app-texts.json`, with each app's range. The server tells the app and its version from a
+request's User-Agent header, and a request of a version in the range gets those descriptions in place of the ones it
+sent, so the users of nearby versions share the prefix past them. The tools' parameters, the tools of the user's own
+MCP servers and texts that name a folder of the computer stay as sent. Before a version goes into the range, compare
+its requests with those of the version the texts come from: the model acts on what the texts say, so both must
+describe the same features. A version outside the range keeps the texts it sent.
+
 For a new engine, each published prefix cache is made again. If the new state differs from the published one by no
 more than two backends differ, the file is kept and the new engine is added to its `engines`; otherwise the new file
 is published for it. A state computed twice on one GPU is not the same bytes either, so the comparison is by size of
