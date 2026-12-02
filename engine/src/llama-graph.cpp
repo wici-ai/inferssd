@@ -1768,7 +1768,8 @@ static bool can_measure_grouped_experts(ggml_backend_t backend, const llama_ssd:
     ssd_expert_format format{};
     for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
         const auto * tensor = roles[r];
-        if (!tensor->buffer || !ggml_backend_buft_is_host(ggml_backend_buffer_get_type(tensor->buffer)) ||
+        if (!tensor && r == SSD_EXPERT_GATE) { continue; }
+        if (!tensor || !tensor->buffer || !ggml_backend_buft_is_host(ggml_backend_buffer_get_type(tensor->buffer)) ||
                 tensor->ne[0] <= 0 || tensor->ne[0] > 16384 || tensor->ne[1] <= 0 || tensor->ne[1] > 16384 ||
                 tensor->ne[2] <= 0 || tensor->ne[2] > 65536) {
             return false;
@@ -2166,7 +2167,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         GGML_ASSERT(n_tokens >= 1);
 
         const auto requirements = llama_ssd::describe_experts(arch, hparams, il);
-        const auto expected_gate = requirements.activation == llama_ssd::expert_activation::situ ? LLM_FFN_SITU : LLM_FFN_SILU;
+        auto expected_gate = LLM_FFN_SILU;
+        if (requirements.activation == llama_ssd::expert_activation::situ) { expected_gate = LLM_FFN_SITU; }
+        if (requirements.activation == llama_ssd::expert_activation::relu_sqr) { expected_gate = LLM_FFN_RELU_SQR; }
         const llama_ssd::expert_inputs inputs = {
             backend_cpu != nullptr, cpu_sink_runtime != nullptr || cparams.ssd_measure_experts,
             up_exps, gate_exps, down_exps,
@@ -2200,6 +2203,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 descriptor->activation =
                     ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f };
                 break;
+            case llama_ssd::expert_activation::relu_sqr:
+                descriptor->activation.kind = SSD_CPU_SINK_ACTIVATION_RELU_SQR;
+                break;
             case llama_ssd::expert_activation::situ:
                 descriptor->activation = { SSD_CPU_SINK_ACTIVATION_SITU, hparams.situ_beta, hparams.situ_linear_beta, 0.0f };
                 break;
@@ -2211,6 +2217,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         descriptor->layer = il;
         descriptor->slots = int(ggml_nelements(selected_experts) / n_tokens);
         descriptor->prefill = cpu_sink_prefill;
+        if (post_exp_norm && post_exp_norm->type != GGML_TYPE_F32) {
+            post_exp_norm = ggml_cast(ctx0, post_exp_norm, GGML_TYPE_F32);
+        }
         ggml_tensor * hint = cpu_sink_prefetch_hint;
         // slots: input, ids, weights, then the post-expert norm, then the hint
         ggml_tensor * args[] = {

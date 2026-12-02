@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from test_engine_runtime import Effects, Owner, policy
-from test_strategy_inputs import F32, Q8_0, deepseek_like, moe, muse_like, recorded_facts
+from test_strategy_inputs import F32, Q8_0, deepseek_like, engine_facts, moe, muse_like, recorded_facts
 
 from inferssd.configuration.settings import parse
 from inferssd.engine import runtime
@@ -235,6 +235,35 @@ def test_native_capability_selects_grouped_experts_for_oversized_models(
     assert receipt["effective"]["values"]["expert.source"] == (
         [spec.model] if grouped_executor is True else []
     )
+
+
+@pytest.mark.parametrize("platform", ["darwin", "windows"])
+def test_ungated_experts_use_only_two_projections(tmp_path, platform):
+    from inferssd.strategy.inputs import facts_from_engine, model_facts_from, model_facts_json
+
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
+    Path(spec.model).write_bytes(b"GGUF")
+    facts = engine_facts([
+        ("blk.0.attn_norm.weight", (4096,), F32),
+        ("blk.0.ffn_up_exps.weight", (4096, 4096, 32), Q8_0),
+        ("blk.0.ffn_down_exps.weight", (4096, 4096, 32), Q8_0),
+    ], {"general.architecture": "ergo"}, path=spec.model)
+    size = facts["tensors"][1]["bytes"] // 32
+    role = {"type": "q8_0", "bytes": size}
+    facts["experts"] = {
+        "count": 32, "used": 2, "latent": 4096, "hidden": 4096, "layers": [[0, 0]],
+        "formats": [{"up": role, "gate": {"type": "none", "bytes": 0}, "down": role}],
+        "read_bytes": {"up": size, "gate": 0, "down": size}, "expert_bytes": 2 * size,
+        "expert_read_bytes": 2 * size, "grouped_executor": True,
+    }
+    model = facts_from_engine(facts)
+    host["model_facts"] = model_facts_json(model)
+    host["available_memory"] = 640 << 20
+    result = resolve(replace(inputs, profile=None), spec, adapter, out, platform)
+    assert "--defer-experts" in result.argv
+    assert json.loads(result.outputs[-1].text)["effective"]["values"]["expert.source"] == [spec.model]
+    assert model_facts_from(model_facts_json(model)) == model
+    assert [role.name for role in model.experts.roles] == ["up", "down"]
 
 
 def test_explicit_cap_selects_the_native_reader_and_respects_available_memory(tmp_path):
