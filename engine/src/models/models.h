@@ -991,6 +991,10 @@ struct llm_build_starcoder : public llm_graph_context {
     llm_build_starcoder(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_dots3note : public llm_graph_context {
+    llm_build_dots3note(const llama_model & model, const llm_graph_params & params);
+};
+
 struct llm_build_hy_v4 : public llm_graph_context {
     llm_build_hy_v4(const llama_model & model, const llm_graph_params & params);
 

@@ -229,7 +229,8 @@ void llama_model_saver::add_kv_from_model() {
     } else if (model->arch == LLM_ARCH_MINICPM5_MOE) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_minicpm5, true);
     } else if (model->arch == LLM_ARCH_MELLUM || model->arch == LLM_ARCH_LAGUNA ||
-            model->arch == LLM_ARCH_XING4_0 || model->arch == LLM_ARCH_DEEPSEEK32 || model->arch == LLM_ARCH_HY_V4) {
+            model->arch == LLM_ARCH_XING4_0 || model->arch == LLM_ARCH_DEEPSEEK32 || model->arch == LLM_ARCH_HY_V4 ||
+            model->arch == LLM_ARCH_DOTS3NOTE) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, true);
     } else if (model->arch == LLM_ARCH_FLINT) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_flint, true);
@@ -352,6 +353,18 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,      hparams.indexer_n_head);
     add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,      hparams.indexer_head_size);
     add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,           hparams.indexer_top_k);
+    if (model->arch == LLM_ARCH_DOTS3NOTE) {
+        add_kv(LLM_KV_ATTENTION_KV_LORA_RANK_SWA, hparams.n_lora_kv_swa);
+        add_kv(LLM_KV_ATTENTION_KEY_LENGTH_MLA_SWA, hparams.n_embd_head_k_mla_swa);
+        add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_MLA_SWA, hparams.n_embd_head_v_mla_swa);
+        const auto types = llm_kv(LLM_KV_ATTENTION_INDEXER_TYPES);
+        gguf_set_arr_data(gguf_ctx, types.c_str(), GGUF_TYPE_BOOL, hparams.indexer_full.data(), hparams.n_layer);
+        const auto pattern = llm_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN);
+        std::array<bool, LLAMA_MAX_LAYERS> sliding{};
+        std::transform(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer, sliding.begin(),
+                [](uint32_t value) { return value != 0; });
+        gguf_set_arr_data(gguf_ctx, pattern.c_str(), GGUF_TYPE_BOOL, sliding.data(), hparams.n_layer);
+    }
     if (model->arch == LLM_ARCH_HY_V4) {
         add_kv(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult);
         add_kv(LLM_KV_HYPER_CONNECTION_EPSILON, hparams.dsv4_hc_eps);

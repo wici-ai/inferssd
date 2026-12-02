@@ -155,6 +155,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_BAILINGMOE3
             || arch == LLM_ARCH_XING4_0
             || arch == LLM_ARCH_HY_V4
+            || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_MISTRAL4) {
         n_embd = 128;
         n_head = 1;
@@ -238,6 +239,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_BAILINGMOE3
             || arch == LLM_ARCH_XING4_0
             || arch == LLM_ARCH_HY_V4
+            || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_MISTRAL4) {
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,       uint32_t(576));
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,     uint32_t(512));
@@ -321,7 +323,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             ms.add_kv(LLM_KV_EXPERT_GATING_FUNC, uint32_t(2));
             ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
         }
-    } else {
+    } else if (arch != LLM_ARCH_DOTS3NOTE) {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, uint32_t(2));
     }
 
@@ -341,6 +343,24 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND,        -5.0f);
         ms.add_kv(LLM_KV_ACTIVATION_SITU_BETA,        4.0f);
         ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, 25.0f);
+    }
+
+    if (arch == LLM_ARCH_DOTS3NOTE) {
+        ms.add_kv(LLM_KV_ATTENTION_KV_LORA_RANK_SWA, uint32_t(256));
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_SWA, uint32_t(320));
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_SWA, uint32_t(256));
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_MLA_SWA, uint32_t(256));
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_MLA_SWA, uint32_t(128));
+        ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA, 50000.0f);
+        ms.add_kv(LLM_KV_EXPERT_GATING_FUNC, uint32_t(2));
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
+        const auto kv = LLM_KV(arch);
+        const std::array<bool, 2> indexer_types{true, false};
+        gguf_set_arr_data(ret.get(), kv(LLM_KV_ATTENTION_INDEXER_TYPES).c_str(),
+                GGUF_TYPE_BOOL, indexer_types.data(), indexer_types.size());
+        const std::array<bool, 2> sliding_layers{false, true};
+        gguf_set_arr_data(ret.get(), kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(),
+                GGUF_TYPE_BOOL, sliding_layers.data(), sliding_layers.size());
     }
 
     if (arch == LLM_ARCH_HY_V4) {
@@ -647,6 +667,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_LAGUNA:
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_HY_V4:
+        case LLM_ARCH_DOTS3NOTE:
         case LLM_ARCH_MELLUM:
         case LLM_ARCH_MUSE_SPARK:
         case LLM_ARCH_ARCTIC:

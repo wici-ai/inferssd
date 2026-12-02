@@ -67,7 +67,9 @@ struct llama_hparams {
 
     // note: deepseek2 using MLA converts into MQA with larger heads, then decompresses to MHA
     uint32_t n_embd_head_k_mla_impl = 0;
+    uint32_t n_embd_head_k_mla_swa = 0;
     uint32_t n_embd_head_v_mla_impl = 0;
+    uint32_t n_embd_head_v_mla_swa = 0;
 
     // for WavTokenizer
     struct llama_hparams_posnet   posnet;
@@ -82,6 +84,7 @@ struct llama_hparams {
     uint32_t n_layer_dense_lead = 0;
     uint32_t n_lora_q           = 0;
     uint32_t n_lora_kv          = 0;
+    uint32_t n_lora_kv_swa = 0;
     uint32_t n_ff_exp           = 0;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_ergo{};
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_k2_horizon{};
