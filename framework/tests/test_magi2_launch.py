@@ -157,6 +157,7 @@ def test_preview_uses_planned_device_pools_and_settings(preview, tmp_path, monke
     args = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
     native = dict(zip(args[::2], args[1::2]))
     assert native["--device"] == f"{backend}1"
+    assert native["--encoder-vram-reserve-mib"] == "auto"
     assert receipts[-1]["device_uuid"] == second
     assert int(native["--threads"]) > 0
     settings = parse((tmp_path / "preview.ssd").read_text())
@@ -215,6 +216,17 @@ def test_preview_reconciles_cuda_pci_when_the_ordinal_probe_fails(preview, tmp_p
     costs = dict(settings.at("place.costs").value)
     assert "link_gbps" not in costs and "pageable_gbps" not in costs
     assert settings.at("vram.reserve_mib").value == 0
+
+
+@pytest.mark.parametrize("reserve_mib", (0, 4096))
+def test_text_reserve_preserves_explicit_values_with_cpu_denoiser(preview, tmp_path, reserve_mib):
+    _, model, _, _, _, _ = preview
+    path = tmp_path / "input.ssd"
+    path.write_text(f"inferssd-settings 1\nvram.reserve_mib = {reserve_mib}\n")
+    args = magi2.planned_arguments("native", model, 16, 16, 1, path, "CPU", 2, tmp_path)
+    native = dict(zip(args[::2], args[1::2]))
+    assert native["--encoder-vram-reserve-mib"] == str(reserve_mib)
+    assert parse((tmp_path / "preview.ssd").read_text()).at("vram.reserve_mib").origin == "default"
 
 
 def test_preview_respects_explicit_threads_and_ssd_settings(preview, tmp_path):

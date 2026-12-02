@@ -60,6 +60,13 @@ LLAMA_API bool llama_magi2_preview_facts_for_request(const char * manifest, int3
 LLAMA_API struct llama_ssd_options * llama_magi2_preview_encoder_options(
     const struct llama_ssd_options * denoiser, char * error, size_t error_size);
 
+// The reserve in a native caller's settings file, or -1 when unspecified.
+LLAMA_API int32_t llama_magi2_preview_encoder_explicit_vram_reserve(const struct llama_ssd_options * settings);
+
+// Set the fitted reserve on a GPU text context that supports the SSD VRAM setting.
+LLAMA_API struct llama_ssd_options * llama_magi2_preview_encoder_gpu_options(
+    const struct llama_ssd_options * settings, int32_t reserve_mib, char * error, size_t error_size);
+
 // Use one device identified by its exact GGML name. An unavailable device
 // or incompatible SSD GPU provider is an error, not a silent CPU downgrade.
 // SSD settings are copied; the caller keeps ownership of the options object.

@@ -463,6 +463,19 @@ int main(int argc, char ** argv) {
                 encoder->settings.find("vram.reserve_mib")->origin == "default" &&
                 *denoiser->settings.integer("vram.reserve_mib") == 128,
                 "MAGI-2 CPU encoder has incorrect host limits or denoiser settings");
+        require(llama_magi2_preview_encoder_explicit_vram_reserve(denoiser.get()) == 128 &&
+                llama_magi2_preview_encoder_explicit_vram_reserve(encoder.get()) == -1,
+                "MAGI-2 encoder lost the provenance of the user's VRAM reserve");
+        for (int32_t reserve : {0, 1024, 4096}) {
+            std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> gpu_encoder(
+                llama_magi2_preview_encoder_gpu_options(encoder.get(), reserve, msg, sizeof(msg)), llama_ssd_options_free);
+            require(bool(gpu_encoder), msg);
+            llama_ssd_context gpu_context(*gpu_encoder);
+            require(gpu_context.services.gpu_reserve_bytes == (uint64_t(reserve) << 20) &&
+                    gpu_context.settings.find("vram.budget")->origin == "default" &&
+                    *gpu_context.settings.integer("host.budget_mib") == 1536,
+                    "MAGI-2 GPU encoder did not apply the fitted VRAM allocation floor");
+        }
         const llama_magi2::preview_t2v_layout direct_layout(16, 16, 2, 1);
         std::vector<float> direct_v(size_t(direct_layout.video_rows()*48)), direct_a(size_t(direct_layout.audio_rows()*64));
         std::vector<float> api_v(direct_v.size()), api_a(direct_a.size());

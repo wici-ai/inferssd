@@ -9,6 +9,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <functional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -444,6 +445,8 @@ struct common_params {
     bool ssd_layer_events = true; // an event for each layer and each prompt graph in the telemetry file
     std::vector<std::pair<std::string, std::string>> ssd_overrides;
     std::shared_ptr<llama_ssd_options> ssd_options;
+    // Apply device-specific SSD settings after the model's placement is known.
+    std::function<std::shared_ptr<llama_ssd_options>(const llama_model *)> ssd_context_options;
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)

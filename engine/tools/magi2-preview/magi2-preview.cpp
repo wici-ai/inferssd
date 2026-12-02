@@ -2,6 +2,7 @@
 #include "llama-magi2.h"
 #include "common.h"
 #include "ggml-cpu.h"
+#include "llama-ext.h"
 #include "models/magi2-preview-conditioning.h"
 
 #include <algorithm>
@@ -78,10 +79,10 @@ std::vector<std::string> arguments(int argc, char ** argv) {
 }
 
 options parse(const std::vector<std::string> & args) {
-    const std::array<std::string, 19> allowed = { "--model", "--text-encoder", "--turbo", "--audio",
+    const std::array<std::string, 20> allowed = { "--model", "--text-encoder", "--turbo", "--audio",
         "--prompt-file", "--negative-prompt-file", "--output-dir", "--device", "--width", "--height",
         "--steps", "--seed", "--threads", "--batch-threads", "--cpu-mask", "--decode-cpu-mask",
-        "--ssd-settings", "--dense-device-budget", "--telemetry" };
+        "--ssd-settings", "--dense-device-budget", "--telemetry", "--encoder-vram-reserve-mib" };
     options result;
     for (size_t i = 0; i < args.size(); i += 2) {
         const auto & key = args[i];
@@ -188,7 +189,7 @@ llama_model_ptr open_text_encoder_vocab(common_params & params) {
 
 conditioning encode_text(const char * path, const std::string & prompt, const std::string & negative,
         int32_t threads, int32_t batch_threads, ggml_threadpool_t decode, ggml_threadpool_t batch,
-        std::shared_ptr<llama_ssd_options> ssd) {
+        std::shared_ptr<llama_ssd_options> ssd, int32_t reserve_mib) {
     auto params = text_encoder_params(path);
     // Tokenize before fitting so context and batch sizes reflect this request.
     auto vocab = open_text_encoder_vocab(params);
@@ -204,6 +205,28 @@ conditioning encode_text(const char * path, const std::string & prompt, const st
     params.cpuparams_batch.n_threads = batch_threads;
     params.ssd_enabled = true;
     params.ssd_options = std::move(ssd);
+    if (reserve_mib >= 0 && llama_supports_gpu_offload()) {
+        std::fill(params.fit_params_target.begin(), params.fit_params_target.end(), size_t(reserve_mib) << 20);
+    }
+    params.ssd_context_options = [&params](const llama_model * model) -> std::shared_ptr<llama_ssd_options> {
+        for (int32_t i = 0; i < llama_model_n_devices(model); ++i) {
+            const auto device = llama_model_get_device(model, i);
+            const auto registry = ggml_backend_dev_backend_reg(device);
+            const std::string_view backend = registry ? ggml_backend_reg_name(registry) : "";
+            if (backend != "CUDA" && backend != "ROCm" && backend != "Vulkan") { continue; }
+            if (!ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_provider_v1") &&
+                    !ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_provider_v1")) { continue; }
+            const int32_t fitted_reserve = int32_t(params.fit_params_target.at(size_t(i)) >> 20);
+            char error[512]{};
+            std::shared_ptr<llama_ssd_options> options(
+                llama_magi2_preview_encoder_gpu_options(params.ssd_options.get(), fitted_reserve, error, sizeof(error)),
+                llama_ssd_options_free);
+            if (!options) { throw std::runtime_error(error); }
+            std::fprintf(stderr, "MAGI-2 text VRAM reserve on %s: %d MiB\n", ggml_backend_dev_name(device), fitted_reserve);
+            return options;
+        }
+        return nullptr;
+    };
     params.tensor_buft_overrides.resize(llama_max_tensor_buft_overrides());
     params.warmup = false;
     const auto encoder = common_init_from_params(params);
@@ -352,12 +375,17 @@ int run(const options & args) {
     if (!ssd) { throw std::runtime_error(error); }
 
     std::fprintf(stderr, "MAGI-2 encoding text\n");
-    // The encoder uses its own GGUF fit; share only the process's host limits.
+    // The wrapper distinguishes explicit settings from its denoiser's derived reserve.
+    int32_t encoder_reserve = llama_magi2_preview_encoder_explicit_vram_reserve(ssd.get());
+    if (const char * setting = optional(args, "--encoder-vram-reserve-mib")) {
+        encoder_reserve = std::string_view(setting) == "auto" ? -1 :
+            number<int32_t>(args, "--encoder-vram-reserve-mib", -1, 0, 8192);
+    }
     std::shared_ptr<llama_ssd_options> text_ssd(
         llama_magi2_preview_encoder_options(ssd.get(), error, sizeof(error)), llama_ssd_options_free);
     if (!text_ssd) { throw std::runtime_error(error); }
     const auto text = encode_text(text_encoder.c_str(), prompt, negative, threads, batch_threads,
-        decode.get(), batch.get(), std::move(text_ssd));
+        decode.get(), batch.get(), std::move(text_ssd), encoder_reserve);
     if (interrupted) { return 130; }
     const llama_magi2_preview_dense_budget budget{dense_budget, width, height, steps, text.positive_rows, text.negative_rows};
     std::unique_ptr<llama_magi2_preview_session, decltype(&llama_magi2_preview_close)> session(

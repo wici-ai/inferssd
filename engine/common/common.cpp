@@ -1232,6 +1232,10 @@ common_init_result::common_init_result(common_params & params) :
         cparams.n_samplers = pimpl->samplers_seq_config.size();
     }
 
+    const auto ssd_context_options = params.ssd_context_options ? params.ssd_context_options(model) : nullptr;
+    if (ssd_context_options) {
+        cparams.ssd_options = ssd_context_options.get();
+    }
     llama_context * lctx = llama_init_from_model(model, cparams);
     if (lctx == NULL) {
         LOG_ERR("%s: failed to create context with model '%s'\n", __func__, params.model.path.c_str());

@@ -126,7 +126,14 @@ def planned_arguments(
     )
 
     rendered = staging / "preview.ssd"
-    rendered.write_text(materialized_settings(planned.settings), encoding="utf-8")
+    denoiser_settings = planned.settings
+    if planned.device == graph.cpu:
+        denoiser_settings = replace(
+            denoiser_settings,
+            entries=tuple(entry for entry in denoiser_settings.entries if entry.key != "vram.reserve_mib"),
+        )
+    rendered.write_text(materialized_settings(denoiser_settings), encoding="utf-8")
+    reserve = settings.at("vram.reserve_mib")
     arguments = [
         "--device",
         planned.device,
@@ -136,6 +143,8 @@ def planned_arguments(
         str(batch),
         "--ssd-settings",
         str(rendered),
+        "--encoder-vram-reserve-mib",
+        "auto" if reserve.origin == "default" else str(reserve.value),
     ]
     if planned.dense_device_budget_bytes is not None:
         arguments.extend(("--dense-device-budget", str(planned.dense_device_budget_bytes)))

@@ -98,35 +98,64 @@ bool supports_preview_graph(ggml_backend_dev_t device) {
 #endif
 } // namespace
 
-llama_ssd_options * llama_magi2_preview_encoder_options(const llama_ssd_options * denoiser,
+static llama_ssd_options * preview_encoder_options(const llama_ssd_options * settings, int32_t reserve_mib,
         char * error, size_t error_size) {
     error_to(error, error_size, "");
 #if defined(LLAMA_SSD_STORE)
     try {
         constexpr std::array<const char *, 2> host_keys = {"host.budget_mib", "host.headroom_mib"};
-        std::array<std::string, host_keys.size()> literals;
-        std::array<llama_ssd_override, host_keys.size()> overrides{};
+        std::array<std::string, host_keys.size() + 1> literals;
+        std::array<llama_ssd_override, host_keys.size() + 1> overrides{};
         size_t count = 0;
-        if (denoiser) {
+        if (settings) {
             for (const auto * key : host_keys) {
-                const auto * setting = denoiser->settings.find(key);
+                const auto * setting = settings->settings.find(key);
                 if (!setting || setting->origin == "default") { continue; }
-                literals[count] = std::to_string(*denoiser->settings.integer(key));
+                literals[count] = std::to_string(*settings->settings.integer(key));
                 overrides[count] = {key, literals[count].c_str()};
                 ++count;
             }
+        }
+        if (reserve_mib >= 0) {
+            literals[count] = std::to_string(reserve_mib);
+            overrides[count] = {"vram.reserve_mib", literals[count].c_str()};
+            ++count;
         }
         return llama_ssd_options_create(nullptr, overrides.data(), count, nullptr, error, error_size);
     } catch (const std::exception & e) {
         error_to(error, error_size, e.what());
     } catch (...) {
-        error_to(error, error_size, "cannot prepare MAGI-2 text encoder host limits");
+        error_to(error, error_size, "cannot prepare MAGI-2 text encoder settings");
     }
 #else
-    (void) denoiser;
+    (void) settings; (void) reserve_mib;
     error_to(error, error_size, "this build lacks the native InferSSD source store");
 #endif
     return nullptr;
+}
+
+llama_ssd_options * llama_magi2_preview_encoder_options(const llama_ssd_options * denoiser,
+        char * error, size_t error_size) {
+    return preview_encoder_options(denoiser, -1, error, error_size);
+}
+
+int32_t llama_magi2_preview_encoder_explicit_vram_reserve(const llama_ssd_options * settings) {
+#if defined(LLAMA_SSD_STORE)
+    if (settings) {
+        const auto * value = settings->settings.find("vram.reserve_mib");
+        if (value && value->origin != "default") {
+            return int32_t(*settings->settings.integer("vram.reserve_mib"));
+        }
+    }
+#else
+    (void) settings;
+#endif
+    return -1;
+}
+
+llama_ssd_options * llama_magi2_preview_encoder_gpu_options(const llama_ssd_options * settings, int32_t reserve_mib,
+        char * error, size_t error_size) {
+    return preview_encoder_options(settings, reserve_mib, error, error_size);
 }
 
 bool llama_magi2_preview_facts(const char * manifest, int32_t width, int32_t height, int32_t steps,
