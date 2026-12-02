@@ -1963,6 +1963,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_MMPROJ: (
+            "aligner.w{bid}", # deepseek4v (w1 -> mm.1, w2 -> mm.2)
             "multi_modal_projector.linear_{bid}",
             "mm_projector.proj.linear_{bid}", # Kimi-K2.5
             "visual.merger.mlp.{bid}", # qwen2vl
@@ -2027,6 +2028,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_EMBD_PATCH: (
+            "vision.patch_embed.proj", # deepseek4v
             "model.vision_tower.embeddings.patch_embedding", # minicpmv4_6
             "model.visual.backbone.embeddings.patch_embedding", # inkling2
             "model.vision_tower.patch_embedder.patch_embedding", # Muse Glimmer
@@ -2073,6 +2075,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_EMBD_IMGNL: (
+            "image_newline", # deepseek4v
             "model.image_newline",  # Deepseek-OCR
             "vit.perceive.image_newline", # HunyuanOCR
         ),
@@ -2083,6 +2086,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_QKV: (
+            "vision.blocks.{bid}.attn.wqkv", # deepseek4v
             "visual.blocks.{bid}.attn.qkv", # qwen3vl
             "vision_tower.blocks.{bid}.attn.qkv", # dots.ocr
             "model.vision.transformer.layers.{bid}.attention.query_key_value", # cogvlm
@@ -2172,6 +2176,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_INPUT_NORM: (
+            "vision.blocks.{bid}.norm1", # deepseek4v
             "model.vision_tower.encoder.layers.{bid}.layer_norm1", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.input_layernorm", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.ln_1", # inkling2
@@ -2198,6 +2203,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_O: (
+            "vision.blocks.{bid}.attn.wo", # deepseek4v
             "model.vision_tower.encoder.layers.{bid}.self_attn.out_proj", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.self_attn.o_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.self_attn.out_proj", # inkling2
@@ -2225,6 +2231,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_POST_ATTN_NORM: (
+            "vision.blocks.{bid}.norm2", # deepseek4v
             "model.vision_tower.encoder.layers.{bid}.layer_norm2", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.post_attention_layernorm", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.ln_2", # inkling2
@@ -2252,6 +2259,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_FFN_UP: (
+            "vision.blocks.{bid}.mlp.w1_up", # deepseek4v (split from fused w1)
             "model.vision_tower.encoder.layers.{bid}.mlp.fc1", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.mlp.up_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.mlp.c_fc", # inkling2
@@ -2278,6 +2286,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_FFN_GATE: (
+            "vision.blocks.{bid}.mlp.w1_gate", # deepseek4v (split from fused w1)
             "model.qwen2_model.model.model.layers.{bid}.mlp.gate_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.vision_tower.layers.{bid}.feed_forward.w1", # lfm3vl
             "vision_tower.transformer.layers.{bid}.feed_forward.gate_proj", # pixtral-hf
@@ -2287,6 +2296,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_FFN_DOWN: (
+            "vision.blocks.{bid}.mlp.w2", # deepseek4v
             "model.vision_tower.encoder.layers.{bid}.mlp.fc2", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.mlp.down_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.mlp.c_proj", # inkling2
@@ -2354,6 +2364,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_POST_NORM: (
+            "vision.norm", # deepseek4v
             "model.vision_tower.post_layernorm", # minicpmv4_6
             "model.qwen2_model.model.model.norm", # DeepSeek-OCR-2 Qwen2 tower
             "model.vision_tower.ln_post", # Muse Glimmer
@@ -2437,6 +2448,18 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_RESMPL_QUERY: (
             "resampler.query",
+        ),
+
+        MODEL_TENSOR.V_TOK_EMBD_IMG_START: (
+            "image_start", # deepseek4v
+        ),
+
+        MODEL_TENSOR.V_TOK_EMBD_IMG_END: (
+            "image_end", # deepseek4v
+        ),
+
+        MODEL_TENSOR.V_TOK_EMBD_IMG_PAD: (
+            "image_pad", # deepseek4v
         ),
 
         MODEL_TENSOR.V_TOK_EMBD_IMG_BREAK: (

@@ -981,6 +981,9 @@ class MODEL_TENSOR(IntEnum):
     V_RESMPL_PROJ        = auto() # minicpmv
     V_RESMPL_QUERY       = auto() # minicpmv
     V_TOK_EMBD_IMG_BREAK = auto() # pixtral
+    V_TOK_EMBD_IMG_START = auto() # DeepSeek vision
+    V_TOK_EMBD_IMG_END = auto() # DeepSeek vision
+    V_TOK_EMBD_IMG_PAD = auto() # DeepSeek vision
     V_MM_PATCH_MERGER    = auto() # mistral small 3.1
     V_DS_NORM            = auto() # qwen3vl
     V_DS_FC1             = auto() # qwen3vl
@@ -2031,6 +2034,9 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.V_RESMPL_PROJ:             "resampler.proj",
     MODEL_TENSOR.V_RESMPL_QUERY:            "resampler.query",
     MODEL_TENSOR.V_TOK_EMBD_IMG_BREAK:      "v.token_embd.img_break", # pixtral
+    MODEL_TENSOR.V_TOK_EMBD_IMG_START:      "v.token_embd.img_start", # DeepSeek vision
+    MODEL_TENSOR.V_TOK_EMBD_IMG_END:      "v.token_embd.img_end", # DeepSeek vision
+    MODEL_TENSOR.V_TOK_EMBD_IMG_PAD:      "v.token_embd.img_pad", # DeepSeek vision
     MODEL_TENSOR.V_MM_MERGER_FC1:           "mm.merger.fc1",
     MODEL_TENSOR.V_MM_MERGER_FC2:           "mm.merger.fc2",
     MODEL_TENSOR.V_MM_PATCH_MERGER:         "mm.patch_merger", # mistral small 3.1
@@ -2338,6 +2344,9 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.V_RESMPL_PROJ,
         MODEL_TENSOR.V_RESMPL_QUERY,
         MODEL_TENSOR.V_TOK_EMBD_IMG_BREAK,
+        MODEL_TENSOR.V_TOK_EMBD_IMG_START,
+        MODEL_TENSOR.V_TOK_EMBD_IMG_END,
+        MODEL_TENSOR.V_TOK_EMBD_IMG_PAD,
         MODEL_TENSOR.V_MM_PATCH_MERGER,
         MODEL_TENSOR.V_MM_MERGER_FC1,
         MODEL_TENSOR.V_MM_MERGER_FC2,
@@ -6799,6 +6808,8 @@ class GGUFValueType(IntEnum):
 
 
 class VisionProjectorType:
+    DEEPSEEK4V = "deepseek4v"
+    DEEPSEEK41V = "deepseek41v"
     GRANITE4_VISION = "granite4_vision"
     GRANITE_SPEECH = "granite_speech"
     VIBEVOICE_ASR = "vibevoice_asr"
