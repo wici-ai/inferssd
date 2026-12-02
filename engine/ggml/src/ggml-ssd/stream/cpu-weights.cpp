@@ -8,12 +8,15 @@
 #include "ggml-ssd/io/pool-ring.h"
 #include "ggml-ssd/platform/file.h"
 #include "ggml-ssd/platform/memory.h"
+#include "ggml-ssd/telemetry/telemetry.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cinttypes>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -31,9 +34,45 @@ constexpr size_t io_request_bytes = 16 * io_block;
 constexpr size_t arena_alignment = 65536;
 static_assert(io_block % arena_alignment == 0, "direct read chunks must be aligned");
 
+struct weight_profile {
+    std::atomic<uint64_t> reader_service_ns{0};
+    std::atomic<uint64_t> reader_completion_wait_ns{0};
+    std::atomic<uint64_t> reader_serialization_wait_ns{0};
+    std::atomic<uint64_t> cache_fill_attempts{0};
+    std::atomic<uint64_t> cache_fills{0};
+    std::atomic<uint64_t> cache_host_admission_ns{0};
+    std::atomic<uint64_t> cache_host_denials{0};
+    std::atomic<uint64_t> cache_weight_budget_denials{0};
+    std::atomic<uint64_t> cache_backing_reserve_failures{0};
+    std::atomic<uint64_t> cache_backing_commit_failures{0};
+    std::atomic<uint64_t> cache_metadata_failures{0};
+};
+
+class profile_timer {
+public:
+    explicit profile_timer(std::atomic<uint64_t> * total) :
+        total(total), start(total ? clock::now() : clock::time_point{}) {}
+    ~profile_timer() { stop(); }
+
+    void stop() {
+        if (total) {
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - start).count();
+            total->fetch_add(uint64_t(ns), std::memory_order_relaxed);
+            total = nullptr;
+        }
+    }
+
+private:
+    using clock = std::chrono::steady_clock;
+    std::atomic<uint64_t> * total;
+    const clock::time_point start;
+};
+
 struct weight_state {
-    explicit weight_state(size_t max_bytes) : budget(max_bytes) {}
+    weight_state(size_t max_bytes, bool profile_enabled) : budget(max_bytes), profile_enabled(profile_enabled) {}
     const size_t budget;
+    const bool profile_enabled;
+    weight_profile profile;
     std::atomic<size_t> resident_weights{0};
     std::atomic<size_t> peak_weights{0};
     std::atomic<size_t> resident_staging_weights{0};
@@ -57,7 +96,9 @@ struct weight_read {
 class weight_reader {
 public:
     bool read(weight_state & state, int fd, const weight_read * ranges, size_t count) {
+        profile_timer serialization(state.profile_enabled ? &state.profile.reader_serialization_wait_ns : nullptr);
         std::lock_guard<std::mutex> lock(mutex);
+        serialization.stop();
         if (!ring && !fallback) {
             auto native = std::make_unique<ssd::io::read_ring>();
             const auto initialized = native->init(depth, false);
@@ -96,6 +137,9 @@ private:
 
     template<class Ring>
     static bool read_batches(Ring & ring, weight_state & state, int fd, const weight_read * ranges, size_t count) {
+        // The lock serializes this interval across batches sharing the reader. It
+        // includes queue, submission and reaping time, plus any completion waits.
+        profile_timer service(state.profile_enabled ? &state.profile.reader_service_ns : nullptr);
         size_t range = 0, at = 0;
         while (range < count) {
             std::array<size_t, depth> expected{};
@@ -128,7 +172,9 @@ private:
                     return fail(ring, popped.error);
                 }
                 if (!popped.value) {
+                    profile_timer wait(state.profile_enabled ? &state.profile.reader_completion_wait_ns : nullptr);
                     const auto waited = ring.wait();
+                    wait.stop();
                     if (!waited) {
                         return fail(ring, waited.error);
                     }
@@ -209,9 +255,12 @@ struct cache_payload_release {
 
 using cache_payload = std::unique_ptr<char, cache_payload_release>;
 
-cache_payload map_cache_payload(size_t capacity) {
+cache_payload map_cache_payload(size_t capacity, weight_profile * profile) {
     void * data = ssd::platform::arena_reserve(capacity, nullptr, 0);
-    if (data && !ssd::platform::arena_commit(data, capacity)) {
+    if (!data) {
+        if (profile) { profile->cache_backing_reserve_failures.fetch_add(1, std::memory_order_relaxed); }
+    } else if (!ssd::platform::arena_commit(data, capacity)) {
+        if (profile) { profile->cache_backing_commit_failures.fetch_add(1, std::memory_order_relaxed); }
         ssd::platform::arena_release(data, capacity);
         data = nullptr;
     }
@@ -254,9 +303,14 @@ public:
         // Host admission can reclaim this cache, so take the ticket before
         // holding its mutex.
         const size_t capacity = (key.length + arena_alignment - 1) & ~(arena_alignment - 1);
+        auto * profile = state.profile_enabled ? &state.profile : nullptr;
+        if (profile) { profile->cache_fill_attempts.fetch_add(1, std::memory_order_relaxed); }
+        profile_timer admission(profile && host ? &profile->cache_host_admission_ns : nullptr);
         auto admitted = host ? host->take(capacity, 0, ssd::host::requester::ram_cache) :
             ssd::result<ssd::host::allocation_ticket>{};
+        admission.stop();
         if (!admitted) {
+            if (profile) { profile->cache_host_denials.fetch_add(1, std::memory_order_relaxed); }
             return;
         }
         std::lock_guard<std::mutex> lock(mutex);
@@ -270,9 +324,10 @@ public:
         }
         size_t total;
         if (!reserve_weights(state, capacity, total)) {
+            if (profile) { profile->cache_weight_budget_denials.fetch_add(1, std::memory_order_relaxed); }
             return;
         }
-        auto payload = map_cache_payload(capacity);
+        auto payload = map_cache_payload(capacity, profile);
         if (!payload) {
             state.resident_weights.fetch_sub(capacity, std::memory_order_relaxed);
             return;
@@ -288,9 +343,11 @@ public:
                 throw;
             }
         } catch (const std::bad_alloc &) {
+            if (profile) { profile->cache_metadata_failures.fetch_add(1, std::memory_order_relaxed); }
             state.resident_weights.fetch_sub(capacity, std::memory_order_relaxed);
             return;
         }
+        if (profile) { profile->cache_fills.fetch_add(1, std::memory_order_relaxed); }
         used += capacity;
         record_peak(state.peak_weights, total);
         record_peak(state.peak_cached_weights, used);
@@ -354,7 +411,7 @@ private:
 };
 
 struct owned_weights {
-    explicit owned_weights(size_t budget) : state(budget), cache(state) {}
+    owned_weights(size_t budget, bool profile) : state(budget, profile), cache(state) {}
     weight_state state;
     weight_read_cache cache;
     weight_reader reader;
@@ -552,7 +609,8 @@ struct ggml_ssd_weights { std::shared_ptr<owned_weights> value; };
 ggml_ssd_weights * ggml_ssd_weights_create(size_t budget) {
     if (budget < 2 * io_block) { return nullptr; }
     try {
-        return new ggml_ssd_weights{std::make_shared<owned_weights>(budget)};
+        const auto debug = ssd::telemetry::read_debug_environment();
+        return new ggml_ssd_weights{std::make_shared<owned_weights>(budget, debug && debug.value.profile)};
     } catch (const std::bad_alloc &) { return nullptr; }
 }
 
@@ -701,14 +759,37 @@ void ggml_ssd_node_free(struct ggml_ssd_node * node) {
         const uint64_t calls = state.read_calls.load(std::memory_order_relaxed);
         const uint64_t hits = state.cache_hit_calls.load(std::memory_order_relaxed);
         if (calls != node->initial_reads || hits != node->initial_hits) {
+            char profile_json[768];
+            profile_json[0] = '\0';
+            if (state.profile_enabled) {
+                const auto & profile = state.profile;
+                std::snprintf(profile_json, sizeof(profile_json),
+                    ",\"reader_service_ns\":%" PRIu64 ",\"reader_completion_wait_ns\":%" PRIu64
+                    ",\"reader_serialization_wait_ns\":%" PRIu64 ",\"cache_fill_attempts\":%" PRIu64
+                    ",\"cache_fills\":%" PRIu64 ",\"cache_host_admission_ns\":%" PRIu64
+                    ",\"cache_host_denials\":%" PRIu64 ",\"cache_weight_budget_denials\":%" PRIu64
+                    ",\"cache_backing_reserve_failures\":%" PRIu64 ",\"cache_backing_commit_failures\":%" PRIu64
+                    ",\"cache_metadata_failures\":%" PRIu64,
+                    profile.reader_service_ns.load(std::memory_order_relaxed),
+                    profile.reader_completion_wait_ns.load(std::memory_order_relaxed),
+                    profile.reader_serialization_wait_ns.load(std::memory_order_relaxed),
+                    profile.cache_fill_attempts.load(std::memory_order_relaxed),
+                    profile.cache_fills.load(std::memory_order_relaxed),
+                    profile.cache_host_admission_ns.load(std::memory_order_relaxed),
+                    profile.cache_host_denials.load(std::memory_order_relaxed),
+                    profile.cache_weight_budget_denials.load(std::memory_order_relaxed),
+                    profile.cache_backing_reserve_failures.load(std::memory_order_relaxed),
+                    profile.cache_backing_commit_failures.load(std::memory_order_relaxed),
+                    profile.cache_metadata_failures.load(std::memory_order_relaxed));
+            }
             GGML_LOG_INFO("InferSSD SSD I/O {\"direct_read_calls\":%" PRIu64 ",\"direct_read_bytes\":%" PRIu64
                 ",\"cache_hit_calls\":%" PRIu64 ",\"cache_hit_bytes\":%" PRIu64
                 ",\"peak_weight_bytes\":%zu,\"peak_staging_weight_bytes\":%zu,\"peak_cached_weight_bytes\":%zu"
-                ",\"weight_budget_bytes\":%zu}\n", calls,
+                ",\"weight_budget_bytes\":%zu%s}\n", calls,
                 state.read_bytes.load(std::memory_order_relaxed), hits, state.cache_hit_bytes.load(std::memory_order_relaxed),
                 state.peak_weights.load(std::memory_order_relaxed), state.peak_staging_weights.load(std::memory_order_relaxed),
                 state.peak_cached_weights.load(std::memory_order_relaxed),
-                state.budget);
+                state.budget, profile_json);
         }
     }
     delete node;
