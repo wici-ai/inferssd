@@ -10,6 +10,7 @@
 #include "llama-vocab.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -229,7 +230,8 @@ void llama_model_saver::add_kv_from_model() {
     } else if (model->arch == LLM_ARCH_MINICPM5_MOE) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_minicpm5, true);
     } else if (model->arch == LLM_ARCH_MELLUM || model->arch == LLM_ARCH_LAGUNA ||
-            model->arch == LLM_ARCH_XING4_0 || model->arch == LLM_ARCH_DEEPSEEK32 || model->arch == LLM_ARCH_HY_V4 ||
+            model->arch == LLM_ARCH_XING4_0 || model->arch == LLM_ARCH_DEEPSEEK32 ||
+            model->arch == LLM_ARCH_HY_V4 || model->arch == LLM_ARCH_MISTRAL_LARGE4 ||
             model->arch == LLM_ARCH_DOTS3NOTE) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, true);
     } else if (model->arch == LLM_ARCH_FLINT) {
@@ -369,10 +371,22 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult);
         add_kv(LLM_KV_HYPER_CONNECTION_EPSILON, hparams.dsv4_hc_eps);
         add_kv(LLM_KV_HYPER_CONNECTION_MAGNITUDE, hparams.hc_magnitude);
-        if (hparams.indexer_top_k > 0) {
-            const auto key = llm_kv(LLM_KV_ATTENTION_INDEXER_TYPES);
-            gguf_set_arr_data(gguf_ctx, key.c_str(), GGUF_TYPE_BOOL, hparams.indexer_full.data(), hparams.n_layer);
+    }
+    if (hparams.indexer_top_k > 0 && (model->arch == LLM_ARCH_HY_V4 || model->arch == LLM_ARCH_MISTRAL_LARGE4)) {
+        const auto key = llm_kv(LLM_KV_ATTENTION_INDEXER_TYPES);
+        gguf_set_arr_data(gguf_ctx, key.c_str(), GGUF_TYPE_BOOL, hparams.indexer_full.data(), hparams.n_layer);
+    }
+    if (model->arch == LLM_ARCH_MISTRAL_LARGE4) {
+        std::array<bool, LLAMA_MAX_LAYERS> has_rope{};
+        std::vector<uint32_t> sources(hparams.n_layer);
+        for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+            const auto & layer = model->get_mistral_large4_layer(il);
+            has_rope[il] = layer.use_rope;
+            sources[il] = layer.kv_source;
         }
+        gguf_set_arr_data(gguf_ctx, llm_kv(LLM_KV_ATTENTION_ROPE_PATTERN).c_str(),
+            GGUF_TYPE_BOOL, has_rope.data(), hparams.n_layer);
+        add_kv(LLM_KV_ATTENTION_KV_SOURCE_MAP, sources);
     }
 
     const float rope_scaling_factor = hparams.rope_freq_scale_train == 1.0f ? 0.0f : 1.0f/hparams.rope_freq_scale_train;
@@ -388,7 +402,8 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ROPE_SCALING_ATTN_FACTOR,          hparams.rope_attn_factor);
     add_kv(LLM_KV_ROPE_SCALING_ORIG_CTX_LEN,         hparams.n_ctx_orig_yarn);
     add_kv(LLM_KV_ROPE_SCALING_FINETUNED,            hparams.rope_finetuned);
-    const float yarn_log_mul = model->arch == LLM_ARCH_XING4_0 ? 0.1f * hparams.rope_yarn_log_mul : hparams.rope_yarn_log_mul;
+    const bool scaled_yarn_mul = model->arch == LLM_ARCH_XING4_0 || model->arch == LLM_ARCH_DEEPSEEK32;
+    const float yarn_log_mul = scaled_yarn_mul ? 0.1f * hparams.rope_yarn_log_mul : hparams.rope_yarn_log_mul;
     add_kv(LLM_KV_ROPE_SCALING_YARN_LOG_MUL,         yarn_log_mul);
     if (model->arch == LLM_ARCH_XING4_0) {
         add_kv(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult);
@@ -551,6 +566,17 @@ void llama_model_saver::add_tensors_from_model() {
     for (const struct llama_layer & layer : model->layers) {
         for (size_t i = 0; i < sizeof(layer)/sizeof(struct ggml_tensor *); ++i) {
             add_tensor(reinterpret_cast<const struct ggml_tensor * const *>(&layer)[i]);
+        }
+    }
+    if (model->arch == LLM_ARCH_MISTRAL_LARGE4) {
+        for (uint32_t il = 0; il < model->hparams.n_layer; ++il) {
+            const auto & layer = model->get_mistral_large4_layer(il);
+            add_tensor(layer.attn_ssmax_s);
+            add_tensor(layer.attn_ssmax_b);
+            add_tensor(layer.indexer_q_norm);
+            add_tensor(layer.indexer_q_norm_b);
+            add_tensor(layer.indexer_ssmax_s);
+            add_tensor(layer.indexer_ssmax_b);
         }
     }
 }

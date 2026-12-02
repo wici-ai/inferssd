@@ -2662,7 +2662,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 }
 
                 if (ml.get_key(LLM_KV_ROPE_SCALING_YARN_LOG_MUL, hparams.rope_yarn_log_mul, 0.0f) &&
-                        (xing || !llama_model_name_is_kimi(name))) {
+                        (xing || dsa || !llama_model_name_is_kimi(name))) {
                     // [TAG_DEEPSEEK2_YARN_LOG_MUL_FIX]
                     // Cancel the factor from the convert script for DeepSeek2.
                     // Kimi K2 GGUFs also report deepseek2, but their accepted

@@ -325,6 +325,16 @@ int main(int argc, char ** argv) {
         const auto mistral = run(mistral_path, true, false);
         equivalent(mistral, run(mistral_path, false, false), 1e-5f);
 #ifndef DEEPSEEK32_ORACLE
+        const auto roundtrip = [&](const std::filesystem::path & source, const std::vector<float> & expected) {
+            auto params = llama_model_default_params();
+            params.n_gpu_layers = 0;
+            llama_model_ptr model(llama_model_load_from_file(source.string().c_str(), params));
+            require(model != nullptr, "could not open DSA fixture for GGUF roundtrip");
+            const auto saved = source.parent_path() / (source.stem().string() + "-saved.gguf");
+            llama_model_save_to_file(model.get(), saved.string().c_str());
+            equivalent(expected, run(saved, true, false), 1e-5f);
+        };
+        roundtrip(mistral_path, mistral);
         // b12900 CPU logits from shared MLA, alternating RoPE and shared indexers.
         constexpr std::pair<size_t, float> mistral_upstream[] = {
             {0, 0.1244682f}, {62, 0.186867282f}, {103, -0.0343829356f}, {186, 0.160177201f},
@@ -343,6 +353,7 @@ int main(int argc, char ** argv) {
         const auto reference = run(path, true, false);
         equivalent(reference, run(path, false, false), 1e-5f);
 #ifndef DEEPSEEK32_ORACLE
+        roundtrip(path, reference);
         // Fixed llama.cpp b12900 CPU samples exercise the two streams and the
         // re-decoded tail. Validate the independent attention implementation.
         constexpr std::pair<size_t, float> upstream[] = {
