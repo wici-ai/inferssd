@@ -11,6 +11,7 @@
 #include "../src/llama-ext.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <iomanip>
