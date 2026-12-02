@@ -7,9 +7,9 @@ param(
   # Optional directory with exact pinned archives from an earlier build.
   [string]$ArchiveCache = '',
   [int]$Jobs = 2,
-  # Ship native Turing code so the first SSD prefill can use its attention kernels without a PTX compile.
+  # Ship native Turing and Ampere kernels so their first SSD prefill can run without compiling PTX.
   # Keep ggml-cuda's other architectures except 121a, which is for GB10.
-  [string]$CudaArchitectures = '50-virtual;61-virtual;70-virtual;75-real;75-virtual;80-virtual;86-real;89-real;120a-real',
+  [string]$CudaArchitectures = '50-virtual;61-virtual;70-virtual;75-real;75-virtual;80-real;80-virtual;86-real;89-real;120a-real',
   # The driver of the CUDA toolkit this package is built with (12.9 Update 1): the oldest that runs its
   # runtime and compiles its PTX.
   [string]$MinimumNvidiaDriver = '576.57',
