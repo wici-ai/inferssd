@@ -26,6 +26,7 @@ NATIVE_LLAMA_TOOLS = (
     "cli",
     "completion",
     "cvector-generator",
+    "diffusion-cli",
     "export-lora",
     "fit-params",
     "gguf-split",

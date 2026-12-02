@@ -451,7 +451,7 @@ No administrator rights are used. Models, settings and previous releases are pre
         $preset = 'windows-llvm'
         $vulkan = ''
         $targets = 'inferssd-server inferssd-cpuprobe inferssd-ssdprobe'
-        $targets += ' llama-batched-bench llama-bench llama-cli llama-completion llama-cvector-generator ' +
+        $targets += ' llama-batched-bench llama-bench llama-cli llama-completion llama-cvector-generator llama-diffusion-cli ' +
             'llama-export-lora llama-fit-params llama-gguf-split llama-imatrix llama-mtmd-cli ' +
             'llama-mtmd-debug llama-perplexity llama-quantize llama-tokenize llama-tts'
         if ($backend -eq 'CUDA') {

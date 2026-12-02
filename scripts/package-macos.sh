@@ -43,7 +43,7 @@ cmake --preset macos-metal -B "$build" \
     -DCMAKE_INSTALL_RPATH=@loader_path \
     -DLLAMA_OPENSSL=OFF \
     -DLLAMA_BUILD_TESTS=OFF
-llama_tools='llama-batched-bench llama-bench llama-cli llama-completion llama-cvector-generator
+llama_tools='llama-batched-bench llama-bench llama-cli llama-completion llama-cvector-generator llama-diffusion-cli
 llama-export-lora llama-fit-params llama-gguf-split llama-imatrix llama-mtmd-cli llama-mtmd-debug
 llama-perplexity llama-quantize llama-tokenize llama-tts'
 cmake --build "$build" --parallel "$jobs" --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe $llama_tools

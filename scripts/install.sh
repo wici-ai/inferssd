@@ -131,7 +131,7 @@ build_source() {
     cd "$release/source"
     cmake --preset "$preset" $vulkan
     set -- inferssd-server inferssd-cpuprobe inferssd-ssdprobe \
-        llama-batched-bench llama-bench llama-cli llama-completion llama-cvector-generator \
+        llama-batched-bench llama-bench llama-cli llama-completion llama-cvector-generator llama-diffusion-cli \
         llama-export-lora llama-fit-params llama-gguf-split llama-imatrix llama-mtmd-cli \
         llama-mtmd-debug llama-perplexity llama-quantize llama-tokenize llama-tts
     if [ "$preset" = linux-cuda ] || [ "$preset" = linux-rocm ]; then

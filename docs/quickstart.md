@@ -105,6 +105,11 @@ defaults to a 2,048-token context unless you specify `--context`. Use
 `inferssd llama help` to list the bundled tools and use each tool's
 `--help` for its native arguments.
 
+For diffusion GGUFs, use `inferssd llama diffusion-cli` with the schedule used
+by the checkpoint. For example, a Dream-style run uses `--diffusion-eps 0.01`
+and a block-based run uses `--diffusion-block-length`. The tool uses the
+available host memory on Windows and macOS to choose SSD weight placement.
+
 ```sh
 inferssd serve -m /path/on/ssd/model.gguf --ssd-weight-budget-mib 512 --context 2048
 inferssd serve -hf ggml-org/embeddinggemma-2-GGUF:Q8_0 --embedding --no-mmproj

@@ -59,7 +59,7 @@ try {
   $configure = @('-S', $root, '-B', $build, '-DGGML_NATIVE=OFF', '-DGGML_BACKEND_DL=OFF',
     '-DGGML_CPU_ALL_VARIANTS=OFF', '-DGGML_OPENMP=OFF', '-DLLAMA_OPENSSL=OFF', '-DLLAMA_BUILD_TESTS=OFF')
   $targets = @('inferssd-server', 'inferssd-cpuprobe', 'inferssd-ssdprobe',
-    'llama-batched-bench', 'llama-bench', 'llama-cli', 'llama-completion', 'llama-cvector-generator',
+    'llama-batched-bench', 'llama-bench', 'llama-cli', 'llama-completion', 'llama-cvector-generator', 'llama-diffusion-cli',
     'llama-export-lora', 'llama-fit-params', 'llama-gguf-split', 'llama-imatrix', 'llama-mtmd-cli',
     'llama-mtmd-debug', 'llama-perplexity', 'llama-quantize', 'llama-tokenize', 'llama-tts')
   if ($Backend -eq 'cuda') {
