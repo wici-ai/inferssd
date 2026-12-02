@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <unordered_set>
 
@@ -236,14 +237,35 @@ std::string server_chat_custom_tool_input(const std::string & arguments, bool pa
     return json_string_written(arguments, pos);
 }
 
+static std::vector<std::string> split_lines(const std::string & text) {
+    std::vector<std::string> lines;
+    size_t from = 0;
+    for (size_t at = text.find('\n'); at != std::string::npos; at = text.find('\n', from)) {
+        lines.push_back(text.substr(from, at - from));
+        from = at + 1;
+    }
+    lines.push_back(text.substr(from));
+    return lines;
+}
+
+static std::string join_lines(const std::vector<std::string> & lines) {
+    std::string out;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        out += (i > 0 ? "\n" : "") + lines[i];
+    }
+    return out;
+}
+
 // The skills of the user's own skill roots, taken out of a skills_instructions part (`text`) and returned as a part of
 // their own; empty, and the text as it was, when it has none or is not laid out as Codex 0.172 writes it. Codex lists
 // the skill roots in a table whose short labels (r0, r1, ...) the skills' paths use, the user's own roots first, so one
-// skill of the user's own renumbers every other skill. The roots every user of the app has, Codex's system skills
-// (skills/.system) and the OpenAI plugins the apps bundle (plugins/cache/openai-*), stay with their skills, numbered
-// from r0 in the order sent, as for a user without skills of their own; the user's roots, numbered after them, and
-// their skills go to the returned part, with a line that says how to use them, as a small model passes over skills
-// offered there otherwise.
+// skill of the user's own renumbers every other skill. Only Codex's system skills (skills/.system), which every user of
+// Codex and of the ChatGPT desktop app has as Codex ships them, stay, numbered from r0 in the order sent, as for a user
+// without skills of their own. Every other root, plugins included (plugins/cache/...), goes with its skills to the
+// returned part, numbered after them, with a line that says how to use them, as a small model passes over skills
+// offered there otherwise: the plugins the ChatGPT desktop app installs update on their own and change their
+// descriptions, and a plugin of the user's account can take the place of one the app bundles (openai-curated-remote's
+// visualize for openai-bundled's), so they differ from one user to the next.
 static std::string responses_move_user_skills(std::string & text) {
     static const std::string open = "<skills_instructions>", roots_heading = "### Skill roots\n",
                              skills_heading = "### Available skills\n", close = "</skills_instructions>";
@@ -282,8 +304,7 @@ static std::string responses_move_user_skills(std::string & text) {
         std::string slashes = path;
         std::replace(slashes.begin(), slashes.end(), '\\', '/');
         const std::string sys = "/skills/.system";
-        const bool shared = (slashes.size() >= sys.size() && slashes.compare(slashes.size() - sys.size(), sys.size(), sys) == 0) ||
-                            slashes.find("/plugins/cache/openai-") != std::string::npos;
+        const bool shared = slashes.size() >= sys.size() && slashes.compare(slashes.size() - sys.size(), sys.size(), sys) == 0;
         roots.push_back({ line.substr(3, eq - 3), std::move(path), shared });
     }
     std::map<std::string, std::string> label;
@@ -327,6 +348,51 @@ static std::string responses_move_user_skills(std::string & text) {
     return open + "\n## More skills\nThe user also installed the skills below. Use them exactly like the skills above: when a "
            "task matches one, read its SKILL.md first. Their short paths expand with these roots.\n" + roots_heading +
            moved_roots + skills_heading + moved_skills + close;
+}
+
+// Codex's system skills, those of a skill root skills/.system, get in a skills_instructions part the descriptions the
+// app's version gives them (server_app_texts_skill): each is a line "- <name>: <description> (file: <root>/...)" of
+// the list of skills, as Codex 0.172 writes it. Other skills, and a part laid out otherwise, stay as sent.
+static void responses_unify_system_skills(std::string & text, const server_app_texts * texts) {
+    static const std::string roots_heading = "### Skill roots\n", skills_heading = "### Available skills\n",
+                             close = "</skills_instructions>";
+    if (texts == nullptr || text.find("<skills_instructions>") == std::string::npos) {
+        return;
+    }
+    const size_t r = text.find(roots_heading);
+    const size_t s = r == std::string::npos ? r : text.find(skills_heading, r);
+    const size_t c = s == std::string::npos ? s : text.find(close, s);
+    if (c == std::string::npos) {
+        return;
+    }
+    std::set<std::string> system; // the labels of the system skill roots
+    for (const std::string & line : split_lines(text.substr(r + roots_heading.size(), s - r - roots_heading.size()))) {
+        const size_t eq = line.find("` = `");
+        if (line.rfind("- `", 0) != 0 || eq == std::string::npos || line.empty() || line.back() != '`') {
+            continue;
+        }
+        std::string path = line.substr(eq + 5, line.size() - eq - 6);
+        std::replace(path.begin(), path.end(), '\\', '/');
+        const std::string sys = "/skills/.system";
+        if (path.size() >= sys.size() && path.compare(path.size() - sys.size(), sys.size(), sys) == 0) {
+            system.insert(line.substr(3, eq - 3));
+        }
+    }
+    const size_t list = s + skills_heading.size();
+    std::vector<std::string> lines = split_lines(text.substr(list, c - list));
+    for (std::string & line : lines) {
+        const size_t colon = line.find(": ");
+        const size_t file  = line.rfind(" (file: ");
+        const size_t slash = file == std::string::npos ? file : line.find('/', file);
+        if (line.rfind("- ", 0) != 0 || colon == std::string::npos || slash == std::string::npos || file < colon ||
+            system.count(line.substr(file + 8, slash - file - 8)) == 0) {
+            continue;
+        }
+        if (const std::string * description = server_app_texts_skill(texts, line.substr(2, colon - 2))) {
+            line = line.substr(0, colon + 2) + *description + line.substr(file);
+        }
+    }
+    text = text.substr(0, list) + join_lines(lines) + text.substr(c);
 }
 
 // Takes out of the user's context the data that grows as the user works and returns it, to go at the context's end:
@@ -604,7 +670,7 @@ struct responses_code_mode {
     std::vector<server_code_mode_tool> tools;
 };
 
-static responses_code_mode responses_code_mode_of(const json & response_body) {
+static responses_code_mode responses_code_mode_of(const json & response_body, const server_app_texts * texts) {
     std::vector<json> tools;
     if (response_body.contains("tools") && response_body.at("tools").is_array()) {
         tools.insert(tools.end(), response_body.at("tools").begin(), response_body.at("tools").end());
@@ -621,6 +687,7 @@ static responses_code_mode responses_code_mode_of(const json & response_body) {
         }
     }
     for (json tool : tools) {
+        server_app_texts_tool(texts, tool);
         server_unify_codex_tool(tool, server_identifier_env::current().windows);
         const std::string type = json_value(tool, "type", std::string());
         if (type == "namespace") {
@@ -684,7 +751,7 @@ static std::string responses_context_tools_text(const std::vector<std::pair<std:
            lines + "</tools>";
 }
 
-json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
+json server_chat_convert_responses_to_chatcmpl(const json & response_body, const std::string & user_agent) {
     if (!response_body.contains("input")) {
         throw std::invalid_argument("'input' is required");
     }
@@ -695,7 +762,9 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
     const json input_value = response_body.at("input");
     json chatcmpl_body = response_body;
     chatcmpl_body.erase("input");
-    const responses_code_mode code_mode = responses_code_mode_of(response_body);
+    // the texts of the app's own tools and skills, as the version of the published prefix caches sends them
+    const server_app_texts * app_version_texts = server_app_texts_of(user_agent, server_identifier_env::current().windows);
+    const responses_code_mode code_mode = responses_code_mode_of(response_body, app_version_texts);
     std::vector<json> chatcmpl_messages;
     std::vector<json> input_tools; // tools that additional_tools input items declare
 
@@ -988,6 +1057,22 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
         server_drop_codex_cwd_root(messages);
         chatcmpl_messages = messages.get<std::vector<json>>();
     }
+    // Codex's system skills get the descriptions the app's version gives them
+    for (json & message : chatcmpl_messages) {
+        if (!responses_system_parts(message) || !message.contains("content")) {
+            continue;
+        }
+        json & content = message.at("content");
+        if (content.is_string()) {
+            responses_unify_system_skills(content.get_ref<std::string &>(), app_version_texts);
+        } else if (content.is_array()) {
+            for (json & part : content) {
+                if (part.contains("text") && part.at("text").is_string()) {
+                    responses_unify_system_skills(part.at("text").get_ref<std::string &>(), app_version_texts);
+                }
+            }
+        }
+    }
     size_t context_data_chars = 0;
     size_t context_mode_chars = 0;
     const bool user_context = responses_collapse_system_messages(chatcmpl_messages, &context_data_chars, &context_mode_chars);
@@ -1050,6 +1135,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
         };
         for (json resp_tool : resp_tools) {
             // the tools of Codex versions render as one (see inferssd/app-versions.h)
+            server_app_texts_tool(app_version_texts, resp_tool);
             server_unify_codex_tool(resp_tool, server_identifier_env::current().windows);
             const std::string type = json_value(resp_tool, "type", std::string());
             if (type == "namespace") {
@@ -1282,33 +1368,16 @@ static std::string anthropic_environment_text(const json & message) {
 // the date is a reminder of its own (the Code mode), the block's part goes before it as a reminder of its own too, and
 // the state is kept before both.
 // Lines of a text, without their line breaks; joined again by join_lines.
-static std::vector<std::string> split_lines(const std::string & text) {
-    std::vector<std::string> lines;
-    size_t from = 0;
-    for (size_t at = text.find('\n'); at != std::string::npos; at = text.find('\n', from)) {
-        lines.push_back(text.substr(from, at - from));
-        from = at + 1;
-    }
-    lines.push_back(text.substr(from));
-    return lines;
-}
-
-static std::string join_lines(const std::vector<std::string> & lines) {
-    std::string out;
-    for (size_t i = 0; i < lines.size(); ++i) {
-        out += (i > 0 ? "\n" : "") + lines[i];
-    }
-    return out;
-}
-
 // Claude Code's environment block holds parts that differ from one user or project to the next, ahead of the parts
 // every user of a version shares: the working directories and whether the primary one is a git repository, the
 // tools of the user's MCP servers among the deferred tools, and the skills the user installed
 // (server_claude_code_skill_app_has). Takes them out of the block, each as Claude Code writes it, the lead-in line of
 // its list repeated, and returns them joined by blank lines; empty when there is none. *working_directories is set
 // when the working directories moved: they then keep their place under the home (SERVER_WORKING_DIRECTORIES_AS_IS).
-// anthropic_join_environment puts the parts after the rest of the block.
-static std::string anthropic_claude_code_user_part(std::string & environment, bool * working_directories) {
+// anthropic_join_environment puts the parts after the rest of the block. The app's own skills that stay get the
+// descriptions the app's version gives them (server_app_texts_skill).
+static std::string anthropic_claude_code_user_part(std::string & environment, bool * working_directories,
+                                                   const server_app_texts * texts) {
     // a list ends at a blank line or, in the desktop app's Code mode, where its reminder closes
     const auto list_end = [&](size_t from) {
         return std::min({ environment.find("\n\n", from), environment.find("\n</system-reminder>", from), environment.size() });
@@ -1357,15 +1426,31 @@ static std::string anthropic_claude_code_user_part(std::string & environment, bo
         // each skill is a line "- <name>: <description>" and the lines after it that do not start another
         std::vector<std::string> kept, moved;
         bool own = true;
+        bool unified = false; // the skill's description is the one its app's version gives it
+        bool any_unified = false;
         for (const std::string & line : split_lines(environment.substr(list, stop - list))) {
             const size_t colon = line.find(": ");
             if (line.rfind("- ", 0) == 0 && colon != std::string::npos) {
-                own = server_claude_code_skill_app_has(line.substr(2, colon - 2));
+                const std::string name = line.substr(2, colon - 2);
+                own = server_claude_code_skill_app_has(name);
+                const std::string * description = own ? server_app_texts_skill(texts, name) : nullptr;
+                unified = description != nullptr;
+                if (unified) {
+                    for (const std::string & l : split_lines("- " + name + ": " + *description)) {
+                        kept.push_back(l);
+                    }
+                    any_unified = true;
+                    continue;
+                }
+            } else if (unified) {
+                continue;
             }
             (own ? kept : moved).push_back(line);
         }
-        if (!moved.empty() && !kept.empty()) {
-            parts.push_back(skills + join_lines(moved));
+        if (!kept.empty() && (!moved.empty() || any_unified)) {
+            if (!moved.empty()) {
+                parts.push_back(skills + join_lines(moved));
+            }
             environment.replace(list, stop - list, join_lines(kept));
         }
     }
@@ -1385,7 +1470,7 @@ static bool anthropic_user_reminder(const std::string & text) {
 }
 
 static size_t anthropic_join_environment(json & messages, bool * working_directories, const std::string & after = "",
-                                         bool claude_code = false) {
+                                         bool claude_code = false, const server_app_texts * texts = nullptr) {
     const auto role_of = [](const json & message) { return json_value(message, "role", std::string()); };
     size_t first = 0;
     while (first < messages.size() && role_of(messages[first]) == "system") {
@@ -1405,7 +1490,7 @@ static size_t anthropic_join_environment(json & messages, bool * working_directo
     // Claude Code: the parts of the block that are the user's own, and the reminders of the git status and the
     // project's instructions that open the message, go after the rest of the block, before its date
     const std::string environment_part =
-        claude_code ? anthropic_claude_code_user_part(environment, working_directories) : std::string();
+        claude_code ? anthropic_claude_code_user_part(environment, working_directories, texts) : std::string();
     std::vector<std::string> reminders;
     if (claude_code && content.is_array()) {
         for (size_t i = 0; i < content.size();) {
@@ -1489,8 +1574,10 @@ static size_t anthropic_join_environment(json & messages, bool * working_directo
     return chars;
 }
 
-json server_chat_convert_anthropic_to_oai(const json & body) {
+json server_chat_convert_anthropic_to_oai(const json & body, const std::string & user_agent) {
     json oai_body;
+    // the texts of the app's own tools and skills, as the version of the published prefix caches sends them
+    const server_app_texts * app_version_texts = server_app_texts_of(user_agent, server_identifier_env::current().windows);
 
     // Convert system prompt
     json oai_messages = json::array();
@@ -1659,11 +1746,10 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
     if (body.contains("tools") && body.at("tools").is_array()) {
         oai_tools = json::array();
         for (json tool : body.at("tools")) {
+            server_app_texts_tool(app_version_texts, tool);
             if (claude_code) {
                 server_unify_claude_code_tool(tool);
             }
-            // the tools of the Claude desktop app's agent versions render as one (see inferssd/app-versions.h)
-            server_unify_claude_desktop_tool(tool);
             const std::string name = json_value(tool, "name", std::string());
             oai_tools.push_back({
                 {"type", "function"},
@@ -1693,7 +1779,8 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
 
     bool working_directories_as_is = false;
     const size_t first_user_context_chars =
-        anthropic_join_environment(oai_messages, &working_directories_as_is, context_tools_text, claude_code_agent);
+        anthropic_join_environment(oai_messages, &working_directories_as_is, context_tools_text, claude_code_agent,
+                                   app_version_texts);
     anthropic_demote_mid_conversation_system_messages(oai_messages);
     oai_body["messages"] = oai_messages;
     if (first_user_context_chars > 0) {

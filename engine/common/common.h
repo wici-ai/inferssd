@@ -633,6 +633,7 @@ struct common_params {
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t checkpoint_every_nt = 8192;  // make a checkpoint every n tokens during prefill
+    bool    checkpoint_branch_points = false; // stop prompt batches at the prompt's branch points too, for checkpoints there
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     std::string cache_disk      = "";    // keep the prompt cache in this directory instead of in memory // NOLINT
     int32_t cache_disk_mib      = 16384; // size limit of the prompt cache on disk, 0 = no limit

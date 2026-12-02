@@ -1409,6 +1409,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_EVERY_NT").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--checkpoint-branch-points"},
+        "also stop prompt batches where the prompts of other users or setups are likely to part from this one, such "
+        "as where each group of tools ends, so that a model whose memory is checkpointed only between batches "
+        "(recurrent and hybrid models) keeps a checkpoint there and the cached prompt carries it; each stop reads the "
+        "model's weights once more, so this is for a server that makes prefix caches (default: disabled)",
+        [](common_params & params) {
+            params.checkpoint_branch_points = true;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_BRANCH_POINTS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),

@@ -84,20 +84,28 @@ for an engine published within the last hour, it leaves the directory as it is. 
 ## Making them
 
 A prefix cache is made by running the app's request through a server of the published engine with an empty prompt
-cache: the server saves the state after the shared prefix. The request is the one the app sends on that system with
-the configuration the desktop app gives it, with the user's identifiers already replaced by the server's stand-ins
-(`tools/server/inferssd/identifiers.h`), so the tokens are the ones every user's server renders.
+cache and `--checkpoint-branch-points`: the server saves the state after the shared prefix. The request is the one the
+app sends on that system with the configuration the desktop app gives it, with the user's identifiers already replaced
+by the server's stand-ins (`tools/server/inferssd/identifiers.h`), so the tokens are the ones every user's server
+renders.
 
-The state carries checkpoints where the prompts of other users or setups are likely to part. A sliding-window model,
-such as Gemma 4, keeps one at each group of tools and where the data in the user's context starts. Supported
-Qwen3-Next and Qwen3.5/3.6 hybrid models can keep the point where that data starts during a single-sequence
-text ubatch. A request of the same app and setup that parts there, in the app's other mode or with commands the
-user approved, can resume from that checkpoint. So can one with MCP servers of the user's own: in Codex and ChatGPT
-desktop app requests the server offers their tools as text with that data, at the end of the user's context, and the
-template's tool list at the top of the prompt keeps the tools every user has, the app's own and those of the MCP
-servers another installed app adds, which the server gives every request. The model still calls them as any other
-tool. Codex's list of skills is split the same way: Codex's system skills and the OpenAI plugins the apps bundle stay,
-and the skills the user installed go to the end of the context.
+The state carries checkpoints where the prompts of other users or setups are likely to part: where the tools start,
+where each group of tools ends (a namespace such as the ChatGPT desktop app's `functions` or `collaboration`, an MCP
+server, a run of the app's other tools), and where the data in the user's context starts. A group of fewer than 512
+tokens gets none of its own: resuming at the point before it costs little more. A sliding-window model, such as Gemma
+4, keeps these checkpoints on every server. Supported Qwen3-Next and Qwen3.5/3.6 hybrid models can save a state only
+between prompt batches, and every extra batch reads the model's weights once more. A server keeps the point where the
+context data starts during a single-sequence text ubatch, and the other points only with `--checkpoint-branch-points`,
+which the server that makes the prefix caches runs with. The checkpoints then come with the prefix cache to every
+user, and a request that parts in the middle of the tools resumes at the group before. A request of the same app and
+setup that parts where the context data starts, in the app's other mode or with commands the user approved, can resume
+from that checkpoint. So can one with MCP servers of the user's own: in Codex and ChatGPT desktop app requests the
+server offers their tools as text with that data, at the end of the user's context, and the template's tool list at
+the top of the prompt keeps the tools every user has, the app's own and those of the MCP servers another installed app
+adds, which the server gives every request. The model still calls them as any other tool. Codex's list of skills is
+split the same way: only Codex's system skills stay, and every other skill goes to the end of the context, the
+plugins' too. The ChatGPT desktop app's plugins update on their own, and a plugin of the user's account can take the
+place of one the app bundles, so they differ from one user to the next.
 
 The stand-ins are those of the system the server runs on, so a server renders another system's requests as that
 system's servers do only when told which system they come from. With `INFERSSD_IDENTIFIERS_OS` set to `macos`,
@@ -106,6 +114,15 @@ system's servers do only when told which system they come from. With `INFERSSD_I
 app version describes a tool differently on each system (`tools/server/inferssd/app-versions.h`): set them to the
 folders the app ran with, and a faster machine of any system makes the prefix caches of all of them. Only the state's
 numbers then differ, as between two backends.
+
+The descriptions of an app's own tools and skills are those of the version the files are made from, for every version
+of the app in a range. `scripts/app-texts.py` reads them from the requests the files are made from and writes them to
+`tools/server/inferssd/app-texts.json`, with each app's range. The server tells the app and its version from a
+request's User-Agent header, and a request of a version in the range gets those descriptions in place of the ones it
+sent, so the users of nearby versions share the prefix past them. The tools' parameters, the tools of the user's own
+MCP servers and texts that name a folder of the computer stay as sent. Before a version goes into the range, compare
+its requests with those of the version the texts come from: the model acts on what the texts say, so both must
+describe the same features. A version outside the range keeps the texts it sent.
 
 For a new engine, each published prefix cache is made again. If the new state differs from the published one by no
 more than two backends differ, the file is kept and the new engine is added to its `engines`; otherwise the new file

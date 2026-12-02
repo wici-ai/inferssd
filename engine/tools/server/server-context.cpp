@@ -20,6 +20,7 @@
 #include "mtmd-ssd-fit.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -162,6 +163,19 @@ static size_t save_slot_state(llama_context * ctx, const std::string & path, lla
     return 0;
 }
 
+// A request's User-Agent header, whatever case the client wrote its name in; it names the app and its version
+// (server_app_texts_of in inferssd/app-versions.h).
+static std::string user_agent_of(const server_http_req & req) {
+    for (const auto & [key, value] : req.headers) {
+        if (key.size() == 10 && std::equal(key.begin(), key.end(), "user-agent", [](unsigned char a, unsigned char b) {
+                return std::tolower(a) == b;
+            })) {
+            return value;
+        }
+    }
+    return std::string();
+}
+
 // The first n_chars of a chat prompt tokenized on their own, as the prompt is (its chat input spans cut there); empty
 // if they cannot be.
 static llama_tokens server_prompt_head_tokens(const llama_vocab * vocab, const json & data, size_t n_chars) {
@@ -205,7 +219,12 @@ static int64_t server_prompt_prefix_tokens(const llama_vocab * vocab, const json
 // ("branch_points_chars", see oaicompat_chat_params_parse, those in the user's context also in
 // "context_branch_points_chars"), each the tokens the prompt shares with its text up to that place tokenized on its
 // own, once, so that a place inside a token stands for the tokens before it. A point less than 64 tokens in, or at or
-// after the prefix it lies in, is left out.
+// after the prefix it lies in, is left out, and so is one among the tools less than SERVER_TOOL_POINT_GAP tokens after
+// the one before it, or the start, as at the end of a small group of tools: resuming from the point before costs
+// little more, while each state takes room in the prompt cache and, for a memory checkpointed only between batches
+// (--checkpoint-branch-points), one more pass over the model's weights.
+static constexpr int64_t SERVER_TOOL_POINT_GAP = 512;
+
 static server_prompt_points server_prompt_points_of(const llama_vocab * vocab, const json & data,
         const llama_tokens & tokens) {
     server_prompt_points points;
@@ -217,17 +236,22 @@ static server_prompt_points server_prompt_points_of(const llama_vocab * vocab, c
     points.n_context = n_context > points.n_shared ? n_context : 0;
     const int64_t n_kept = std::max(points.n_shared, points.n_context);
     const json context_chars = json_value(data, "context_branch_points_chars", json::array());
+    int64_t n_tool_point = 0; // the last point among the tools
     for (const auto & chars : json_value(data, "branch_points_chars", json::array())) {
         const llama_tokens head = server_prompt_head_tokens(vocab, data, chars.get<size_t>());
         int64_t n = 0;
         while (n < (int64_t) head.size() && n < (int64_t) tokens.size() && head[n] == tokens[n]) {
             ++n;
         }
-        if (n >= 64 && n < n_kept && !points.kept(n)) {
-            points.branch.push_back(n);
-            if (std::find(context_chars.begin(), context_chars.end(), chars) != context_chars.end()) {
-                points.context_branch.push_back(n);
-            }
+        const bool in_context = std::find(context_chars.begin(), context_chars.end(), chars) != context_chars.end();
+        if (n < 64 || n >= n_kept || points.kept(n) || (!in_context && n < n_tool_point + SERVER_TOOL_POINT_GAP)) {
+            continue;
+        }
+        points.branch.push_back(n);
+        if (in_context) {
+            points.context_branch.push_back(n);
+        } else {
+            n_tool_point = n;
         }
     }
     for (auto * branch : { &points.branch, &points.context_branch }) {
@@ -3844,7 +3868,8 @@ private:
                         // --ctx-checkpoints 1; each extra prompt batch streams the experts again.
                         if (slot.prompt.n_tokens() == persist_at ||
                             (do_checkpoint && server_prompt_batch_stops(slot.prompt.n_tokens(), slot.task->n_tokens(),
-                                                                        slot.task->points, n_batch))) {
+                                                                        slot.task->points, n_batch,
+                                                                        params_base.checkpoint_branch_points))) {
                             break;
                         }
                         // A memory checkpointed after the batch keeps a point's state only while the ubatch that went
@@ -5244,7 +5269,7 @@ void server_routes::init_routes() {
         // counted before the body is read, so a request that fails to parse still counts
         return counted(req, [&](const server_usage_request_ptr & usage) {
         std::vector<raw_buffer> files;
-        json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
+        json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body), user_agent_of(req));
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         json body_parsed = oaicompat_chat_params_parse(
@@ -5294,7 +5319,7 @@ void server_routes::init_routes() {
         // counted before the body is read, so a request that fails to parse still counts
         return counted(req, [&](const server_usage_request_ptr & usage) {
         std::vector<raw_buffer> files;
-        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
+        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body), user_agent_of(req));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         json body_parsed = oaicompat_chat_params_parse(
@@ -5314,7 +5339,7 @@ void server_routes::init_routes() {
     this->post_anthropic_count_tokens = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
-        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
+        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body), user_agent_of(req));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         json body_parsed = oaicompat_chat_params_parse(
