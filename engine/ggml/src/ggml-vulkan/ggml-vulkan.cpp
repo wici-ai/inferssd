@@ -929,6 +929,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_silu_back_f32;
     vk_pipeline pipeline_diag_mask_inf_f32;
     vk_pipeline pipeline_row_mask[2];
+    vk_pipeline pipeline_top_k_mask[2];
     vk_pipeline pipeline_soft_max_f32, pipeline_soft_max_f32_f16;
     vk_pipeline pipeline_soft_max_f32_wg512, pipeline_soft_max_f32_f16_wg512;
     vk_pipeline pipeline_soft_max_back_f32;
@@ -1548,6 +1549,41 @@ struct vk_op_topk_push_constants {
     uint32_t first_pass;
     uint32_t last_pass;
 };
+
+struct vk_op_top_k_mask_push_constants {
+    uint32_t n_kv;
+    uint32_t ne1;
+    uint32_t ne2;
+    uint32_t nrows;
+    uint32_t m1;
+    uint32_t m2;
+    uint32_t m3;
+    uint32_t n_top;
+    uint32_t n_pick;
+    uint32_t n_blk;
+    uint32_t n_extra;
+    uint32_t sm1;
+    uint32_t sm2;
+    uint32_t sm3;
+    uint32_t sd1;
+    uint32_t sd2;
+    uint32_t sd3;
+    uint32_t sk1;
+    uint32_t sk2;
+    uint32_t sk3;
+    uint32_t ss1;
+    uint32_t ss2;
+    uint32_t ss3;
+    uint32_t sb1;
+    uint32_t se1;
+    uint32_t se2;
+    uint32_t se3;
+    uint32_t off_mk;
+    uint32_t off_sb;
+    uint32_t off_ed;
+    uint32_t flags;
+};
+static_assert(sizeof(vk_op_top_k_mask_push_constants) <= 128, "top_k_mask push constants must fit in 128 bytes");
 
 struct vk_op_im2col_push_constants {
     uint64_t dst_addr;
@@ -4930,6 +4966,8 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_diag_mask_inf_f32, "diag_mask_inf_f32", diag_mask_inf_f32_len, diag_mask_inf_f32_data, "main", 2, sizeof(vk_op_diag_mask_push_constants), {1, 512, 1}, {}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_row_mask[0], "row_mask_f32", row_mask_f32_len, row_mask_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_row_mask[1], "row_mask_f16", row_mask_f16_len, row_mask_f16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_top_k_mask[0], "top_k_mask_f32", top_k_mask_f32_len, top_k_mask_f32_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_top_k_mask[1], "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32, "soft_max_f32", soft_max_f32_len, soft_max_f32_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32_wg512, "soft_max_f32_wg512", soft_max_f32_len, soft_max_f32_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 512 }, 1);
@@ -11911,6 +11949,79 @@ static void ggml_vk_row_mask(ggml_backend_vk_context * ctx, vk_context& subctx, 
     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_ROW_MASK, std::move(p));
 }
 
+static void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * mask   = dst->src[0];
+    const ggml_tensor * top_k  = dst->src[1];
+    const ggml_tensor * score  = dst->src[2];
+    const ggml_tensor * blocks = dst->src[3];
+    const ggml_tensor * extra  = dst->src[4];
+
+    const uint32_t nrows = (uint32_t)ggml_nrows(dst);
+    if (nrows == 0 || mask->ne[0] == 0) {
+        return;
+    }
+
+    const size_t tm = ggml_type_size(mask->type);
+    const size_t td = ggml_type_size(dst->type);
+    const size_t ti = sizeof(int32_t);
+    const size_t tf = sizeof(float);
+
+    const uint32_t off_m = (uint32_t)(get_misalign_bytes(ctx, mask) / tm);
+    const uint32_t off_k = (uint32_t)(get_misalign_bytes(ctx, top_k) / ti);
+    const uint32_t off_s = score  ? (uint32_t)(get_misalign_bytes(ctx, score)  / tf) : 0u;
+    const uint32_t off_b = blocks ? (uint32_t)(get_misalign_bytes(ctx, blocks) / ti) : 0u;
+    const uint32_t off_e = extra  ? (uint32_t)(get_misalign_bytes(ctx, extra)  / ti) : 0u;
+    const uint32_t off_d = (uint32_t)(get_misalign_bytes(ctx, dst) / td);
+
+    const uint32_t n_pick = (uint32_t)(blocks ? blocks->ne[1] : score ? score->ne[0] : mask->ne[0]);
+
+    vk_op_top_k_mask_push_constants pc {
+        (uint32_t)mask->ne[0],
+        (uint32_t)dst->ne[1],
+        (uint32_t)dst->ne[2],
+        nrows,
+        (uint32_t)mask->ne[1],
+        (uint32_t)mask->ne[2],
+        (uint32_t)mask->ne[3],
+        (uint32_t)top_k->ne[0],
+        n_pick,
+        blocks ? (uint32_t)blocks->ne[0] : 1u,
+        extra  ? (uint32_t)extra->ne[0]  : 0u,
+        (uint32_t)(mask->nb[1] / tm), (uint32_t)(mask->nb[2] / tm), (uint32_t)(mask->nb[3] / tm),
+        (uint32_t)(dst->nb[1]  / td), (uint32_t)(dst->nb[2]  / td), (uint32_t)(dst->nb[3]  / td),
+        (uint32_t)(top_k->nb[1] / ti), (uint32_t)(top_k->nb[2] / ti), (uint32_t)(top_k->nb[3] / ti),
+        score  ? (uint32_t)(score->nb[1] / tf) : 0u,
+        score  ? (uint32_t)(score->nb[2] / tf) : 0u,
+        score  ? (uint32_t)(score->nb[3] / tf) : 0u,
+        blocks ? (uint32_t)(blocks->nb[1] / ti) : 0u,
+        extra  ? (uint32_t)(extra->nb[1] / ti) : 0u,
+        extra  ? (uint32_t)(extra->nb[2] / ti) : 0u,
+        extra  ? (uint32_t)(extra->nb[3] / ti) : 0u,
+        (off_m & 0xFFFFu) | ((off_k & 0xFFFFu) << 16),
+        (off_s & 0xFFFFu) | ((off_b & 0xFFFFu) << 16),
+        (off_e & 0xFFFFu) | ((off_d & 0xFFFFu) << 16),
+        (score ? 1u : 0u) | (blocks ? 2u : 0u),
+    };
+
+    vk_pipeline pipeline = ctx->device->pipeline_top_k_mask[dst->type == GGML_TYPE_F16];
+
+    vk_subbuffer mask_buf   = ggml_vk_tensor_subbuffer(ctx, mask, true);
+    vk_subbuffer top_k_buf  = ggml_vk_tensor_subbuffer(ctx, top_k, true);
+    vk_subbuffer score_buf  = score  ? ggml_vk_tensor_subbuffer(ctx, score, true)  : top_k_buf;
+    vk_subbuffer blocks_buf = blocks ? ggml_vk_tensor_subbuffer(ctx, blocks, true) : top_k_buf;
+    vk_subbuffer extra_buf  = extra  ? ggml_vk_tensor_subbuffer(ctx, extra, true)  : top_k_buf;
+    vk_subbuffer dst_buf    = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    std::array<uint32_t, 3> elements = {
+        std::min(nrows, ctx->device->properties.limits.maxComputeWorkGroupCount[0]),
+        1u,
+        1u,
+    };
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { mask_buf, top_k_buf, score_buf, blocks_buf, extra_buf, dst_buf }, pc, elements);
+}
+
 static void ggml_vk_soft_max(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, ggml_tensor * dst) {
     float * op_params = (float *)dst->op_params;
 
@@ -13944,6 +14055,10 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
         break;
     case GGML_OP_ROW_MASK:
         ggml_vk_row_mask(ctx, compute_ctx, src0, node);
+
+        break;
+    case GGML_OP_TOP_K_MASK:
+        ggml_vk_top_k_mask(ctx, compute_ctx, node);
 
         break;
     case GGML_OP_SOFT_MAX:
@@ -16672,6 +16787,57 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                        ne <= (int64_t)std::numeric_limits<uint32_t>::max() &&
                        CEIL_DIV((uint64_t)ne, 262144ULL) <= device->properties.limits.maxComputeWorkGroupCount[2];
             }
+        case GGML_OP_TOP_K_MASK:
+            {
+                if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16) {
+                    return false;
+                }
+                const ggml_tensor * mask   = op->src[0];
+                const ggml_tensor * top_k  = op->src[1];
+                const ggml_tensor * score  = op->src[2];
+                const ggml_tensor * blocks = op->src[3];
+                const ggml_tensor * extra  = op->src[4];
+                if (!mask || !top_k || mask->type != op->type || top_k->type != GGML_TYPE_I32) {
+                    return false;
+                }
+                if ((score && score->type != GGML_TYPE_F32) ||
+                    (blocks && blocks->type != GGML_TYPE_I32) ||
+                    (extra && extra->type != GGML_TYPE_I32)) {
+                    return false;
+                }
+                const uint64_t max_misalign = device->properties.limits.minStorageBufferOffsetAlignment;
+                if (max_misalign / 2 > (uint64_t)std::numeric_limits<uint16_t>::max()) {
+                    return false;
+                }
+                auto tensor_ok = [&](const ggml_tensor * t) {
+                    if (!t) {
+                        return true;
+                    }
+                    const size_t ts = ggml_type_size(t->type);
+                    if (t->nb[0] != ts || (t->nb[1] % ts) != 0 || (t->nb[2] % ts) != 0 || (t->nb[3] % ts) != 0) {
+                        return false;
+                    }
+                    uint64_t span = 0;
+                    for (int d = 0; d < 4; ++d) {
+                        if (t->ne[d] > 1) {
+                            const uint64_t step = (uint64_t)(t->nb[d] / ts);
+                            const uint64_t cnt  = (uint64_t)(t->ne[d] - 1);
+                            if (step > 0 && cnt > (uint64_t)std::numeric_limits<uint32_t>::max() / step) {
+                                return false;
+                            }
+                            const uint64_t prod = cnt * step;
+                            if (span > (uint64_t)std::numeric_limits<uint32_t>::max() - prod) {
+                                return false;
+                            }
+                            span += prod;
+                        }
+                    }
+                    return span + max_misalign / ts <= (uint64_t)std::numeric_limits<uint32_t>::max();
+                };
+                return ggml_nrows(op) <= (int64_t)std::numeric_limits<uint32_t>::max() &&
+                       tensor_ok(op) && tensor_ok(mask) && tensor_ok(top_k) &&
+                       tensor_ok(score) && tensor_ok(blocks) && tensor_ok(extra);
+            }
         case GGML_OP_SOFT_MAX:
             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32
                 && (!op->src[1] || (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16));
@@ -17475,6 +17641,8 @@ static void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph *
             tensor_clone = ggml_diag_mask_inf(ggml_ctx, src_clone[0], tensor->op_params[0]);
         } else if (tensor->op == GGML_OP_ROW_MASK) {
             tensor_clone = ggml_row_mask(ggml_ctx, src_clone[0], tensor->type, tensor->ne[0], tensor->ne[3]);
+        } else if (tensor->op == GGML_OP_TOP_K_MASK) {
+            tensor_clone = ggml_top_k_mask(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], src_clone[3], src_clone[4]);
         } else if (tensor->op == GGML_OP_ROPE || tensor->op == GGML_OP_ROPE_BACK) {
             const int n_dims      = ((int32_t *) tensor->op_params)[1];
             const int mode        = ((int32_t *) tensor->op_params)[2];
