@@ -1077,6 +1077,51 @@ bool mtmd_image_preprocessor_internvl::preprocess(const clip_image_u8 & img, cli
 }
 
 //
+// mtmd_image_preprocessor_cohere2v
+//
+
+mtmd_image_preprocessor_llava_uhd::slice_instructions mtmd_image_preprocessor_cohere2v::get_slice_instructions(const clip_image_size & original_size) {
+    const int tile = hparams.image_size;
+    double best_down = -1.0;
+    double best_up = std::numeric_limits<double>::max();
+    clip_image_size grid_down = { 1, 1 };
+    clip_image_size grid_up = { 0, 0 };
+
+    // Match Transformers' tie order and prefer the smallest upscale, then the smallest downscale.
+    for (int n = 1; n <= hparams.preproc_max_tiles; ++n) {
+        for (int w = 1; w <= n; ++w) {
+            if (n % w != 0) {
+                continue;
+            }
+            const clip_image_size grid = { w, n / w };
+            const double scale = std::min(double(grid.width * tile) / original_size.width,
+                                          double(grid.height * tile) / original_size.height);
+            if (scale >= 1.0 && scale < best_up) {
+                best_up = scale;
+                grid_up = grid;
+            } else if (scale < 1.0 && scale > best_down) {
+                best_down = scale;
+                grid_down = grid;
+            }
+        }
+    }
+
+    const auto grid = grid_up.width > 0 ? grid_up : grid_down;
+    slice_instructions inst;
+    inst.overview_size = { tile, tile };
+    inst.refined_size = { tile * grid.width, tile * grid.height };
+    inst.grid_size = grid;
+    if (grid.width * grid.height > 1) {
+        for (int y = 0; y < grid.height; ++y) {
+            for (int x = 0; x < grid.width; ++x) {
+                inst.slices.push_back({ x * tile, y * tile, { tile, tile } });
+            }
+        }
+    }
+    return inst;
+}
+
+//
 // mtmd_image_preprocessor_deepseekocr
 //
 

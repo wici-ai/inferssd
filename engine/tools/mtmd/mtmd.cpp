@@ -105,6 +105,7 @@ enum mtmd_slice_tmpl {
     MTMD_SLICE_TMPL_IDEFICS3,
     MTMD_SLICE_TMPL_LFM2,
     MTMD_SLICE_TMPL_STEP3VL,
+    MTMD_SLICE_TMPL_COHERE2V,
 };
 
 const char * mtmd_default_marker() {
@@ -403,6 +404,20 @@ struct mtmd_context {
                     img_beg = "<img>";
                     img_end = "</img>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_internvl>(ctx_v);
+                } break;
+            case PROJECTOR_TYPE_COHERE2V:
+                {
+                    slice_tmpl = MTMD_SLICE_TMPL_COHERE2V;
+                    img_beg = "<|START_OF_IMG|>";
+                    img_end = "<|END_OF_IMG|>";
+                    const auto line_break = lookup_token("<|IMG_LINE_BREAK|>");
+                    if (line_break == LLAMA_TOKEN_NULL) {
+                        throw std::runtime_error("Cohere2 vision requires the image line-break token");
+                    }
+                    tok_sli_img_end = { line_break };
+                    tok_ov_img_end = tok_sli_img_end;
+                    ov_img_first = false;
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_cohere2v>(ctx_v);
                 } break;
             case PROJECTOR_TYPE_KIMIVL:
                 {
@@ -783,6 +798,7 @@ struct mtmd_tokenizer {
                 || ctx->slice_tmpl == MTMD_SLICE_TMPL_LLAMA4
                 || ctx->slice_tmpl == MTMD_SLICE_TMPL_IDEFICS3
                 || ctx->slice_tmpl == MTMD_SLICE_TMPL_STEP3VL
+                || ctx->slice_tmpl == MTMD_SLICE_TMPL_COHERE2V
                 || (ctx->slice_tmpl == MTMD_SLICE_TMPL_LFM2 && has_tiling_grid)
             ) {
                 const int n_col = batch_f32.grid_x;

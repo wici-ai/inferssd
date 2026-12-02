@@ -45,6 +45,13 @@ ggml_cgraph * clip_graph_siglip::build() {
         cur = build_patch_merge_permute(cur, scale_factor);
         cur = build_mm(model.mm_fc_w, cur);
 
+    } else if (proj_type == PROJECTOR_TYPE_COHERE2V) {
+        cur = build_patch_merge_permute(cur, hparams.n_merge);
+        cur = ggml_add(ctx0, build_mm(model.mm_1_w, cur), model.mm_1_b);
+        // The fused first projection stores the activation before the gate.
+        cur = ggml_swiglu_swapped(ctx0, cur);
+        cur = ggml_add(ctx0, build_mm(model.mm_2_w, cur), model.mm_2_b);
+
     } else if (proj_type == PROJECTOR_TYPE_LFM2) {
         // pixel unshuffle block
         const int scale_factor = model.hparams.n_merge;

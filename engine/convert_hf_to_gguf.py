@@ -8917,6 +8917,35 @@ class Cohere2MoeModel(TextModel):
             raise ValueError(f"Incomplete Cohere2 MoE expert groups: {list(self._experts)}")
 
 
+@ModelBase.register("Cohere2VisionForConditionalGeneration")
+class Cohere2VisionModel(MmprojModel):
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id)
+        return {name: load for name, load in tensors.items()
+                if name.startswith(("model.vision_tower.", "model.multi_modal_projector."))}
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_clip_projector_type(gguf.VisionProjectorType.COHERE2V)
+        self.gguf_writer.add_vision_attention_layernorm_eps(self.hparams["layer_norm_eps"])
+        self.gguf_writer.add_vision_projector_scale_factor(self.global_config["downsample_factor"])
+        self.gguf_writer.add_vision_preproc_max_tiles(self.preprocessor_config["max_patches"])
+        self.gguf_writer.add_vision_use_gelu(True)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if (projection := re.fullmatch(r"model\.multi_modal_projector\.linear_([12])(\.weight|\.bias)", name)) is not None:
+            # Projector indices are independent of the number of vision transformer blocks.
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.V_MMPROJ, int(projection[1]), projection[2]), data_torch
+            return
+        name = "vision_tower.vision_model." + name.removeprefix("model.vision_tower.")
+        yield from super().modify_tensors(data_torch, name, bid)
+
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        if ".embeddings." in name:
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+
 @ModelBase.register("OlmoForCausalLM")
 @ModelBase.register("OLMoForCausalLM")
 class OlmoModel(TextModel):

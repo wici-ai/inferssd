@@ -4442,6 +4442,7 @@ class VisionProjectorType:
     GEMMA4A = "gemma4a"
     PHI4 = "phi4"
     IDEFICS3 = "idefics3"
+    COHERE2V = "cohere2v"
     PIXTRAL = "pixtral"
     LLAMA4 = "llama4"
     QWEN2VL = "qwen2vl_merger"
