@@ -157,11 +157,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_BAILINGMOE3
             || arch == LLM_ARCH_XING4_0
             || arch == LLM_ARCH_HY_V4
+            || arch == LLM_ARCH_HY_V4_FLASH
             || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_MISTRAL4) {
         n_embd = 128;
         n_head = 1;
         n_ff   = 192;
+        if (arch == LLM_ARCH_HY_V4_FLASH) {
+            n_layer = 4;
+        }
     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE || arch == LLM_ARCH_ERGO) {
         n_layer = 3;
     } else if (arch == LLM_ARCH_CHAMELEON) {
@@ -212,6 +216,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         }
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head_per_layer);
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head_per_layer);
+    } else if (arch == LLM_ARCH_HY_V4_FLASH) {
+        std::vector<uint32_t> heads(n_layer);
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            heads[il] = n_head * (1 + il % 2);
+        }
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, heads);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, uint32_t(1));
     } else if (arch == LLM_ARCH_KIMI_K3 || arch == LLM_ARCH_BAILINGMOE3) {
         // KDA layers keep their query heads and use a zero KV-head count to select recurrence.
         std::vector<uint32_t> kv_heads(n_block, n_head);
@@ -243,6 +254,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_BAILINGMOE3
             || arch == LLM_ARCH_XING4_0
             || arch == LLM_ARCH_HY_V4
+            || arch == LLM_ARCH_HY_V4_FLASH
             || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_MISTRAL4) {
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,       uint32_t(576));
@@ -312,7 +324,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT_SWA, n_embd_head / 2);
         ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA, 10000.0f);
-    } else if (arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT) {
+    } else if (arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_HY_V4_FLASH) {
         const uint32_t pattern_layers = arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT ? n_layer : n_block;
         std::vector<uint32_t> pattern(pattern_layers);
         for (uint32_t il = 0; il < pattern_layers; il++) {
@@ -377,6 +389,34 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         indexer_types[0] = true;
         gguf_set_arr_data(ret.get(), LLM_KV(arch)(LLM_KV_ATTENTION_INDEXER_TYPES).c_str(),
                 GGUF_TYPE_BOOL, indexer_types.get(), n_layer);
+    }
+
+    if (arch == LLM_ARCH_HY_V4_FLASH) {
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT, uint32_t(4));
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_MAGNITUDE, 2.0f);
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_EPSILON, 1e-6f);
+        ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP, 10.0f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
+        ms.add_kv(LLM_KV_EXPERT_LATENT_LENGTH, uint32_t(64));
+        ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA, 10000.0f);
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL, uint32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, true);
+        ms.add_kv(LLM_KV_PLE_LAYERS, std::vector<uint32_t>{1});
+        ms.add_kv(LLM_KV_PLE_NGRAM_SIZE, uint32_t(3));
+        ms.add_kv(LLM_KV_PLE_HEADS_PER_NGRAM, uint32_t(2));
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, uint32_t(32));
+        ms.add_kv(LLM_KV_ENGRAM_PAD_TOKEN_ID, uint32_t(0));
+        const auto kv = LLM_KV(arch);
+        const std::array<bool, 4> indexer_types{true, false, true, false};
+        gguf_set_arr_data(ret.get(), kv(LLM_KV_ATTENTION_INDEXER_TYPES).c_str(), GGUF_TYPE_BOOL,
+                indexer_types.data(), indexer_types.size());
+        const std::vector<int32_t> token_map(n_vocab, 0);
+        gguf_set_arr_data(ret.get(), kv(LLM_KV_ENGRAM_TOKEN_MAP).c_str(), GGUF_TYPE_INT32, token_map.data(), token_map.size());
+        const std::array<uint64_t, 3> multipliers{311, 1361, 8543};
+        const std::array<uint64_t, 4> buckets{7, 11, 13, 17}, offsets{0, 7, 18, 31};
+        gguf_set_arr_data(ret.get(), kv(LLM_KV_PLE_LAYER_MULTIPLIERS).c_str(), GGUF_TYPE_UINT64, multipliers.data(), multipliers.size());
+        gguf_set_arr_data(ret.get(), kv(LLM_KV_PLE_HEAD_VOCAB_SIZES).c_str(), GGUF_TYPE_UINT64, buckets.data(), buckets.size());
+        gguf_set_arr_data(ret.get(), kv(LLM_KV_PLE_HEAD_OFFSETS).c_str(), GGUF_TYPE_UINT64, offsets.data(), offsets.size());
     }
 
     if (arch == LLM_ARCH_XING4_0) {
@@ -459,11 +499,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(1));
     // Hy4 keeps a non-rotary prefix. Qwen uses its full attention head width.
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,
-              arch == LLM_ARCH_HY_V4 ? uint32_t(128) : arch == LLM_ARCH_QWEN4EXP ? n_embd_head : uint32_t(64));
+              (arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH) ? uint32_t(128) : arch == LLM_ARCH_QWEN4EXP ? n_embd_head : uint32_t(64));
     if (arch != LLM_ARCH_KOLIBRI1) {
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, uint32_t(8));
     }
-    if (arch != LLM_ARCH_BAILINGMOE3) {
+    if (arch == LLM_ARCH_HY_V4_FLASH) {
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>{12, 10, 10, 0});
+    } else if (arch != LLM_ARCH_BAILINGMOE3) {
         ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({n_embd_head/4, n_embd_head/4, n_embd_head/4, n_embd_head/4}));
     }
     ms.add_kv(LLM_KV_TOKENIZER_MODEL,         "no_vocab");
@@ -673,6 +715,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_LAGUNA:
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_HY_V4:
+        case LLM_ARCH_HY_V4_FLASH:
         case LLM_ARCH_DOTS3NOTE:
         case LLM_ARCH_MELLUM:
         case LLM_ARCH_MUSE_SPARK:

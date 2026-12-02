@@ -232,7 +232,7 @@ void llama_model_saver::add_kv_from_model() {
     } else if (model->arch == LLM_ARCH_MELLUM || model->arch == LLM_ARCH_LAGUNA ||
             model->arch == LLM_ARCH_XING4_0 || model->arch == LLM_ARCH_DEEPSEEK32 ||
             model->arch == LLM_ARCH_HY_V4 || model->arch == LLM_ARCH_MISTRAL_LARGE4 ||
-            model->arch == LLM_ARCH_DOTS3NOTE) {
+            model->arch == LLM_ARCH_DOTS3NOTE || model->arch == LLM_ARCH_HY_V4_FLASH) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, true);
     } else if (model->arch == LLM_ARCH_FLINT) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_flint, true);
@@ -367,7 +367,7 @@ void llama_model_saver::add_kv_from_model() {
                 [](uint32_t value) { return value != 0; });
         gguf_set_arr_data(gguf_ctx, pattern.c_str(), GGUF_TYPE_BOOL, sliding.data(), hparams.n_layer);
     }
-    if (model->arch == LLM_ARCH_HY_V4) {
+    if (model->arch == LLM_ARCH_HY_V4 || model->arch == LLM_ARCH_HY_V4_FLASH) {
         add_kv(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult);
         add_kv(LLM_KV_HYPER_CONNECTION_EPSILON, hparams.dsv4_hc_eps);
         add_kv(LLM_KV_HYPER_CONNECTION_MAGNITUDE, hparams.hc_magnitude);
@@ -387,6 +387,36 @@ void llama_model_saver::add_kv_from_model() {
         gguf_set_arr_data(gguf_ctx, llm_kv(LLM_KV_ATTENTION_ROPE_PATTERN).c_str(),
             GGUF_TYPE_BOOL, has_rope.data(), hparams.n_layer);
         add_kv(LLM_KV_ATTENTION_KV_SOURCE_MAP, sources);
+    }
+
+    if (model->arch == LLM_ARCH_HY_V4_FLASH) {
+        add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL, hparams.indexer_kpool);
+        add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, hparams.indexer_kpool_select_tail);
+        add_kv(LLM_KV_EXPERT_LATENT_LENGTH, hparams.n_expert_latent);
+        add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, true);
+        if (hparams.ple_n_modules) {
+            std::vector<uint32_t> engram_layers;
+            for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                if (hparams.is_ple(il)) {
+                    engram_layers.push_back(il);
+                }
+            }
+            const size_t heads = size_t(hparams.ple_n_heads) * hparams.ple_n_modules;
+            add_kv(LLM_KV_PLE_LAYERS, engram_layers);
+            add_kv(LLM_KV_PLE_NGRAM_SIZE, hparams.ple_ngram_size);
+            add_kv(LLM_KV_PLE_HEADS_PER_NGRAM, hparams.ple_heads_per_ngram);
+            add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, hparams.ple_head_dim);
+            const auto add_u64_array = [&](enum llm_kv key, const std::vector<uint64_t> & values) {
+                gguf_set_arr_data(gguf_ctx, this->llm_kv(key).c_str(), GGUF_TYPE_UINT64, values.data(), values.size());
+            };
+            add_u64_array(LLM_KV_PLE_LAYER_MULTIPLIERS, model->engram_multipliers);
+            add_u64_array(LLM_KV_PLE_HEAD_OFFSETS,
+                    std::vector<uint64_t>(hparams.ple_head_offsets.begin(), hparams.ple_head_offsets.begin() + heads));
+            add_u64_array(LLM_KV_PLE_HEAD_VOCAB_SIZES,
+                    std::vector<uint64_t>(hparams.ple_head_vocab_sizes.begin(), hparams.ple_head_vocab_sizes.begin() + heads));
+            add_kv(LLM_KV_ENGRAM_PAD_TOKEN_ID, model->engram_pad_id);
+            add_kv(LLM_KV_ENGRAM_TOKEN_MAP, model->engram_token_map);
+        }
     }
 
     const float rope_scaling_factor = hparams.rope_freq_scale_train == 1.0f ? 0.0f : 1.0f/hparams.rope_freq_scale_train;
@@ -558,6 +588,9 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->hc_head_base);
     add_tensor(model->hc_head_fn);
     add_tensor(model->hc_head_scale);
+    if (model->arch == LLM_ARCH_HY_V4_FLASH) {
+        add_tensor(model->per_layer_tok_embd);
+    }
     if (model->arch == LLM_ARCH_GEMMA_EMBEDDING2) {
         add_tensor(model->per_layer_model_proj);
         add_tensor(model->per_layer_proj_norm);

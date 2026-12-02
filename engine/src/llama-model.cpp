@@ -2505,7 +2505,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,        hparams.indexer_head_size);
                     ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL,             hparams.indexer_kpool);
                     ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, hparams.indexer_kpool_select_tail, false);
-                    ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.indexer_full, hparams.n_block());
+                    ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.indexer_full, hparams.n_layer);
 
                     // indexer.types says which layers own an indexer, none means no indexer
                     bool any = false;
@@ -7778,7 +7778,9 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         }
                         const auto name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight");
                         if (!ml.ssd_weight_budget && ml.use_mmap && !ml.check_tensors) {
-                            ml.mark_ple_lazy(ml.require_weight(name.str().c_str()));
+                            if (const auto * weight = ml.get_weight(name.str().c_str())) {
+                                ml.mark_ple_lazy(*weight);
+                            }
                         }
                         per_layer_tok_embd = create_tensor(name, {ple_head_dim, n_rows}, 0);
                     }

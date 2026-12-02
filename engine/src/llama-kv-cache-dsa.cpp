@@ -13,8 +13,9 @@
 namespace {
 llama_hparams indexer_hparams(const llama_hparams & model) {
     const auto head_size = model.indexer_head_size;
-    if (!model.is_mla() || head_size < 64 || (head_size & (head_size - 1))) {
-        throw std::invalid_argument("DSA requires MLA and a power-of-two indexer width of at least 64");
+    if (!model.is_mla() || head_size < 64 ||
+            (model.indexer_kpool ? head_size > UINT32_MAX / 2 : (head_size & (head_size - 1)) != 0)) {
+        throw std::invalid_argument("invalid DSA indexer width for this MLA cache");
     }
     auto result = model;
     std::fill(result.n_head_kv_arr.begin(), result.n_head_kv_arr.end(), 1);

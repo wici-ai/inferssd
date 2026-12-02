@@ -66,7 +66,7 @@ static void engram_hash(const llama_model & model, int e, const llama_ubatch & u
 
     for (int64_t i = 0; i < ubatch.n_tokens; ++i) {
         // a short history is padded with the pad id, only an embedding position is invalid
-        const bool is_embd = !ubatch.token || (ubatch.is_mixed() && ubatch.type[i]);
+        const bool is_embd = !ubatch.token;
         int64_t c = is_embd ? HY_V4_FLASH_ENGRAM_DEAD : cid(ubatch.token[i]);
         const bool dead = c == HY_V4_FLASH_ENGRAM_DEAD;
         toks[0] = dead ? pad : c;
@@ -503,9 +503,9 @@ ggml_tensor * llm_build_hy_v4_flash::build_latent_moe(
     }
 
     ggml_tensor * shexp = build_ffn(cur,
-            layer.ffn_up_shexp,   NULL,
-            layer.ffn_gate_shexp, NULL,
-            layer.ffn_down_shexp, NULL,
+            layer.ffn_up_shexp, nullptr, layer.ffn_up_shexp_s,
+            layer.ffn_gate_shexp, nullptr, layer.ffn_gate_shexp_s,
+            layer.ffn_down_shexp, nullptr, layer.ffn_down_shexp_s,
             NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
     cb(shexp, "ffn_shexp", il);
 
@@ -595,9 +595,9 @@ llm_build_hy_v4_flash::llm_build_hy_v4_flash(const llama_model & model, const ll
 
         if ((uint32_t) il < hparams.n_layer_dense_lead) {
             cur = build_ffn(cur,
-                    layer.ffn_up,   NULL,
-                    layer.ffn_gate, NULL,
-                    layer.ffn_down, NULL,
+                    layer.ffn_up, nullptr, layer.ffn_up_s,
+                    layer.ffn_gate, nullptr, layer.ffn_gate_s,
+                    layer.ffn_down, nullptr, layer.ffn_down_s,
                     NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
         } else {
             cur = build_latent_moe(model, cur, il);
@@ -628,4 +628,5 @@ llm_build_hy_v4_flash::llm_build_hy_v4_flash(const llama_model & model, const ll
     cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
+    ggml_build_forward_expand(gf, cur);
 }
