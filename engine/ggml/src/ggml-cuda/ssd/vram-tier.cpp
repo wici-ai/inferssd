@@ -200,6 +200,8 @@ struct tier {
     // frees them with the pass's buffers, and the same format reserves the same again. 0 before the first.
     size_t group_fixed_bytes=0;
     bool group_pass=false,group_in_place=false,ungated_prefill=false;
+    bool ungated_decode_refused=false;
+    uint64_t refused_decode_epoch=0,refused_decode_token=0;
     std::vector<int32_t> prefill_expert_ids;
     std::vector<int32_t> group_tokens,group_first,group_request,group_transient;
     std::vector<vram_group_route> group_routes;
@@ -524,6 +526,9 @@ struct tier {
     void check_roles(size_t k,const ssd_vram_source * role,const char * refused) const{
         const expert_format & f=formats.at(k);
         for(int i=0;i<3;++i)if(role[i].bytes!=f.payload[i])throw std::runtime_error(refused);
+    }
+    static void check_payload(const void * const * data,const expert_format & f,const char * refused){
+        for(int i=0;i<3;++i)if(bool(data[i])!=bool(f.payload[i]))throw std::runtime_error(refused);
     }
     static size_t moved_bytes(const expert_format & f){return f.payload[0]+f.payload[1]+f.payload[2];}
     // An expert's three roles into `dst` as its format lays them out: each role's payload copied, the rest of the
@@ -1074,7 +1079,7 @@ struct tier {
     // holds, which preload may fill.
     size_t preload_slots(){
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
-        if(!table || !has_storage() || poisoned || active || prefill_live)return 0;
+        if(ungated_prefill || !table || !has_storage() || poisoned || active || prefill_live)return 0;
         if(elastic_active && growth_deferred && settled)grow_decode_locked();
         return table->empty_slots();
     }
@@ -1749,7 +1754,10 @@ struct tier {
         double us=0;
         for(int pass=0;pass<2;++pass){
             char * dst=slot_base(0);const char * src=payload.data();const auto t=clock_type::now();
-            for(int i=0;i<3;++i){cuda_check(cudaMemcpyAsync(dst,src,F.role_bytes[i],cudaMemcpyHostToDevice,upload_stream));dst+=F.role_bytes[i];src+=F.role_bytes[i];}
+            for(int i=0;i<3;++i)if(F.role_bytes[i]){
+                cuda_check(cudaMemcpyAsync(dst,src,F.role_bytes[i],cudaMemcpyHostToDevice,upload_stream));
+                dst+=F.role_bytes[i];src+=F.role_bytes[i];
+            }
             cuda_check(cudaStreamSynchronize(upload_stream));
             us=micros(t);
         }
@@ -1825,6 +1833,15 @@ struct tier {
         if(!x)throw std::runtime_error("VRAM expert layer "+std::to_string(layer)+" is not a routed layer of the layout");
         cur=size_t(x-formats.data());
     }
+    void open_decode_engines(){
+        for(auto & x:formats){
+            if(x.engine)continue;
+            char error[512]={};
+            x.engine=format_api->create(device,latent,hidden,x.rows,x.type[0],x.type[1],x.type[2],error,sizeof(error));
+            if(!x.engine)throw std::runtime_error(error);
+        }
+        count_decode_engines();
+    }
     // The declared formats' engines, made at the first layer the tier takes (`layer`, whose format becomes the current
     // one); they share the slot, upload and lease lifecycle.
     void initialize_format(int32_t layer,bool allocate_cache=true){
@@ -1840,13 +1857,7 @@ struct tier {
                     !format_api->destroy || !format_api->compute || !format_api->device_scratch_bytes || !format_api->host_scratch_bytes ||
                     !format_api->launch || !format_api->host_rows)
                 throw std::runtime_error("explicit-format VRAM engine ABI mismatch");
-            for(auto & x:formats){
-                if(x.engine || ungated_prefill)continue;
-                char error[512]={};
-                x.engine=format_api->create(device,latent,hidden,x.rows,x.type[0],x.type[1],x.type[2],error,sizeof(error));
-                if(!x.engine)throw std::runtime_error(error);
-            }
-            count_decode_engines();
+            if(!ungated_prefill)open_decode_engines();
             format_mode=true;
             worker=std::thread([this]{worker_loop();});
             if(deferred_upload)upload_thread=std::thread([this]{upload_loop();});
@@ -1878,7 +1889,13 @@ struct tier {
         }
         // A cold prefill only needs the transient slots and the engine's workspace. Defer the large decode arena until
         // the graph has created its cuBLAS handles and finished capture.
-        if(!allocate_cache || ungated_prefill)return;
+        if(!allocate_cache)return;
+        if(ungated_prefill){
+            open_decode_engines();
+            if(pool_classes.empty()){
+                pool_classes=vram_slot_table::sequence(layer_class,priority,priority.size()*size_t(n_experts));
+            }
+        }
         // The tier takes memory from here on: what the card offers now, after the first graph's library allocations
         // (kernels, cuBLAS handles) that nothing counts, is what the reserve is kept against.
         ggml_memory_query::instance().anchor(device);
@@ -1919,8 +1936,23 @@ struct tier {
     void prepare_format(const ssd_vram_request * r,int count,int * slots,int counted=-1){
         if(count<0 || count>(counted<0?16:256) || counted>count || (count && (!r || !slots)))throw std::runtime_error("VRAM request count");
         if(count)std::fill(slots,slots+count,-1);
-        if(ungated_prefill || !active || !count)return;
-        initialize_format(r[0].layer);
+        if(!active || !count)return;
+        if(ungated_prefill && !table){
+            if(ungated_decode_refused && refused_decode_epoch==epoch && refused_decode_token==token)return;
+            try{
+                initialize_format(r[0].layer);
+                ungated_decode_refused=false;
+            }catch(const std::exception & e){
+                refused_decode_epoch=epoch;refused_decode_token=token;ungated_decode_refused=true;
+                release();
+                for(auto & f:formats)if(f.engine){format_api->destroy(f.engine);f.engine=nullptr;}
+                count_decode_engines();
+                std::fprintf(stderr,"[ssd_vram_decode] ungated device working set unavailable: %s fallback=cpu\n",e.what());
+                return;
+            }
+        }else{
+            initialize_format(r[0].layer);
+        }
         for(int j=0;j<count;++j){
             if(!std::isfinite(r[j].weight) || r[j].weight<0)throw std::runtime_error("VRAM routing weight");
             if(r[j].layer!=r[0].layer)throw std::runtime_error("VRAM requests of more than one layer");
@@ -1929,13 +1961,17 @@ struct tier {
         table->prepare(r,size_t(count),UINT32_MAX,counted<0?SIZE_MAX:size_t(counted));std::copy(table->hits.begin(),table->hits.end(),slots);
         for(int slot:table->hits){gpu_hits+=slot>=0;cpu_requests+=slot<0;}
     }
+    bool supports_decode_activation(const ssd_vram_activation & a) const{
+        if(ungated_prefill)return a.kind==SSD_VRAM_ACTIVATION_RELU_SQR;
+        return a.kind==SSD_VRAM_ACTIVATION_SITU || a.kind==SSD_VRAM_ACTIVATION_SWIGLU_CLAMP ||
+            a.kind==SSD_VRAM_ACTIVATION_SWIGLU;
+    }
     void launch_activation(const void * q,size_t bytes,const ssd_vram_activation * a){
         if(!active || !table || !table->in_flight)return;
         if(!format_mode || !q || !a)throw std::runtime_error("explicit-format VRAM launch without its format");
         // the engine takes the f32 input row
         if(bytes!=size_t(latent)*sizeof(float))throw std::runtime_error("VRAM input bytes");
-        if(a->kind!=SSD_VRAM_ACTIVATION_SITU && a->kind!=SSD_VRAM_ACTIVATION_SWIGLU_CLAMP && a->kind!=SSD_VRAM_ACTIVATION_SWIGLU)
-            throw std::runtime_error("VRAM activation kind");
+        if(!supports_decode_activation(*a))throw std::runtime_error("VRAM activation kind");
         {std::lock_guard<std::mutex> lock(mutex);if(!calls.empty())throw std::runtime_error("GPU job already outstanding");failure.clear();}
         work.clear();output_rows.clear();output_weights.clear();
         for(size_t j=0;j<table->hits.size();++j){
@@ -1961,8 +1997,7 @@ struct tier {
         if(!format_mode || !q || !a || routes<0 || (routes && (!request || !row || !weight)))
             throw std::runtime_error("explicit-format VRAM row launch without its format");
         if(stride<size_t(latent)*sizeof(float))throw std::runtime_error("VRAM input stride");
-        if(a->kind!=SSD_VRAM_ACTIVATION_SITU && a->kind!=SSD_VRAM_ACTIVATION_SWIGLU_CLAMP && a->kind!=SSD_VRAM_ACTIVATION_SWIGLU)
-            throw std::runtime_error("VRAM activation kind");
+        if(!supports_decode_activation(*a))throw std::runtime_error("VRAM activation kind");
         {std::lock_guard<std::mutex> lock(mutex);if(!calls.empty())throw std::runtime_error("GPU job already outstanding");failure.clear();}
         work.clear();output_rows.clear();output_weights.clear();
         int resident=0;
@@ -2064,7 +2099,7 @@ struct tier {
         if(!active || !table || !table->in_flight)return;
         for(size_t j=0;j<table->admissions.size();++j){
             int slot=table->admissions[j];if(slot<0 || table->slots[slot].valid || table->slots[slot].uploading || std::find(pending_uploads.begin(),pending_uploads.end(),j)!=pending_uploads.end() || !vram_slot_table::same(r,table->requests[j]))continue;
-            for(int i=0;i<3;++i)if(!data[i])throw std::runtime_error("null VRAM admission source");
+            check_payload(data,now(),"invalid VRAM admission source roles");
             upload_job job{j,slot,{data[0],data[1],data[2]},borrow,&now()};
             if(async_upload){
                 {
@@ -2092,7 +2127,7 @@ struct tier {
         for(int i=0;i<count;++i){
             if(jobs[i].row<0 || jobs[i].row>=int(table->requests.size()) || !std::isfinite(jobs[i].weight) || jobs[i].weight<0)
                 throw std::runtime_error("invalid host-memory VRAM job");
-            for(int role=0;role<3;++role)if(!jobs[i].role[role])throw std::runtime_error("null host-memory VRAM payload");
+            check_payload(jobs[i].role,now(),"invalid host-memory VRAM payload roles");
             for(int k=0;k<i;++k)if(jobs[k].row==jobs[i].row)throw std::runtime_error("duplicate host-memory VRAM job");
         }
         std::vector<host_task> tasks(static_cast<size_t>(count));
@@ -2112,6 +2147,7 @@ struct tier {
     bool copy_host_jobs(std::vector<host_task> & tasks){
         cuda_check(cudaSetDevice(device));
         for(const auto & task:tasks)for(int role=0;role<3;++role){
+            if(!now().payload[role])continue;
             cudaPointerAttributes attr{};
             if(cudaPointerGetAttributes(&attr,task.job.role[role])!=cudaSuccess){(void)cudaGetLastError();++host_refused;return false;}
             if(attr.type!=cudaMemoryTypeHost){++host_refused;return false;}
@@ -2337,7 +2373,7 @@ struct tier {
         }
         // what the pass routes of the experts preloaded for this layer is the pass's now: its seeds plan around them
         {std::lock_guard<std::mutex> lock(lifecycle_mutex);table->adopt_preloaded(r,size_t(count));}
-        plan_sink_seeds(r,count,seed_routes);
+        if(!ungated_prefill)plan_sink_seeds(r,count,seed_routes);
         prefill_generation=table->acquire_slots(r,size_t(count),prefill_slots.data());
         std::copy(prefill_slots.begin(),prefill_slots.end(),slots);
         const size_t hits=size_t(std::count_if(prefill_slots.begin(),prefill_slots.end(),[](int slot){return slot>=0;}));
@@ -2396,10 +2432,7 @@ struct tier {
                 if(transient[i].source!=SSD_VRAM_PREFILL_TRANSIENT_RAM &&
                         transient[i].source!=SSD_VRAM_PREFILL_TRANSIENT_SSD)
                     throw std::runtime_error("invalid grouped-prefill transient source");
-                for(int role=0;role<3;++role){
-                    if(bool(transient[i].role[role])!=bool(now().payload[role]))
-                        throw std::runtime_error("invalid grouped-prefill transient role");
-                }
+                check_payload(transient[i].role,now(),"invalid grouped-prefill transient roles");
                 for(int j=0;j<i;++j)if(transient[j].request_index==request)
                     throw std::runtime_error("duplicate grouped-prefill transient request");
             }
@@ -2525,7 +2558,7 @@ struct tier {
             const int slot=table->admissions[j];
             if(slot<0 || table->slots[slot].valid || table->slots[slot].uploading ||
                     std::find(pending_uploads.begin(),pending_uploads.end(),j)!=pending_uploads.end() || !vram_slot_table::same(r,table->requests[j]))continue;
-            for(int i=0;i<3;++i)if(!data[i])throw std::runtime_error("null VRAM admission source");
+            check_payload(data,now(),"invalid deferred VRAM admission source roles");
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 if(!failure.empty())throw std::runtime_error(failure);

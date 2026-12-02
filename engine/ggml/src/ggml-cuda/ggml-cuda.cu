@@ -7103,7 +7103,7 @@ static bool ggml_backend_cuda_device_shares_host_memory(ggml_backend_dev_t dev) 
 }
 
 #ifdef GGML_SSD_CUDA_EXECUTOR
-static bool ggml_backend_cuda_device_ungated_relu_sqr_prefill(ggml_backend_dev_t dev) {
+static bool ggml_backend_cuda_device_ungated_relu_sqr(ggml_backend_dev_t dev) {
     if (!dev) { return false; }
     const int device = static_cast<const ggml_backend_cuda_device_context *>(dev->context)->device;
     const int cc = ggml_cuda_info().devices[device].cc;
@@ -7153,8 +7153,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_ssd_provider_v1") == 0) {
         return (void *) ggml_backend_cuda_ssd_api_v1;
     }
-    if (strcmp(name, "ggml_backend_ssd_dev_ungated_relu_sqr_prefill") == 0) {
-        return (void *) ggml_backend_cuda_device_ungated_relu_sqr_prefill;
+    if (strcmp(name, "ggml_backend_ssd_dev_ungated_relu_sqr_prefill") == 0 ||
+            strcmp(name, "ggml_backend_ssd_dev_ungated_relu_sqr_decode") == 0) {
+        return (void *) ggml_backend_cuda_device_ungated_relu_sqr;
     }
 #endif
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
