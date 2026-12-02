@@ -689,6 +689,51 @@ struct llm_build_qwen2moe : public llm_graph_context {
     llm_build_qwen2moe(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_inkling2 : public llm_graph_context {
+    llm_build_inkling2(const llama_model & model, const llm_graph_params & params);
+    ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
+    ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
+    ggml_tensor * convolve(
+            ggml_tensor * cur,
+            ggml_tensor * weight,
+            ggml_tensor * dynamic,
+            ggml_tensor * state,
+            ggml_tensor * history,
+            llm_graph_input_rs * inp,
+            int64_t offset);
+    ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const llama_inkling2_loop_layer & loop, int ctrl);
+
+protected:
+    // the helpers alone, a derived graph builds its own body
+    struct no_build {};
+    llm_build_inkling2(const llama_model & model, const llm_graph_params & params, no_build) :
+        llm_graph_context(params), model(model) {}
+
+    // the inputs and the token embeddings
+    ggml_tensor * build_inputs();
+    // cache slot il of physical layer ip; messages [LOOP_CTRL_COUNT, n_embd, n_tokens] are mixed into its inputs
+    ggml_tensor * build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
+            ggml_tensor * messages = nullptr, const llama_inkling2_loop_layer * loop = nullptr);
+    void build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks);
+
+    const llama_model & model;
+    llm_graph_input_mem_hybrid_iswa * inp = nullptr;
+    llm_graph_input_rs * recr = nullptr;
+
+    ggml_tensor * inp_out_ids = nullptr;
+    ggml_tensor * tau         = nullptr; // log-scaled positions
+
+    // the normalized state stacks of mix(), keyed by their tensors
+    ggml_tensor * mix_stack(const std::vector<ggml_tensor *> & list);
+    std::map<std::vector<ggml_tensor *>, ggml_tensor *> mix_stacks;
+
+    std::map<int64_t, ggml_tensor *> zero_sinks; // by head count
+};
+
+struct llm_build_inkling2_loop : public llm_build_inkling2 {
+    llm_build_inkling2_loop(const llama_model & model, const llm_graph_params & params);
+};
+
 struct llm_build_qwen2vl : public llm_graph_context {
     llm_build_qwen2vl(const llama_model & model, const llm_graph_params & params);
 };

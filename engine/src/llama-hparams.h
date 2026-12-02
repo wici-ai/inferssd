@@ -75,6 +75,28 @@ struct llama_hparams {
 
     uint32_t n_shortconv_l_cache  = 0;
 
+    // Relative attention for hybrid KV and short convolution layers.
+    uint32_t n_relative        = 0;
+    uint32_t n_relative_extent = 0;
+    uint32_t n_vocab_unpadded  = 0;
+    uint32_t n_vocab_padded    = 0;
+    uint32_t n_log_scale_floor = 0;
+    uint32_t n_sconv_channels  = 0;
+
+    // The loop core shares physical weights across passes but owns separate cache slots.
+    uint32_t n_inkling2_phys = 0;
+    uint32_t inkling2_loop_start = 0;
+    uint32_t inkling2_loop_end = 0;
+    uint32_t inkling2_loop_passes = 0;
+    uint32_t inkling2_loop_gate_rank = 0;
+    std::array<uint32_t, LLAMA_MAX_LAYERS> inkling2_experts_used{};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> inkling2_ff_exp{};
+    uint32_t inkling2_weight_layer(uint32_t slot) const;
+    uint32_t n_weight_layers() const { return n_inkling2_phys ? n_inkling2_phys : n_layer; }
+    float    f_log_scale_alpha = 0.0f;
+    float    f_qk_clip         = 0.0f;
+    float    f_relative_clip   = 0.0f;
+
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_arr;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_kv_arr;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_arr;

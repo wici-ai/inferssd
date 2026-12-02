@@ -3404,6 +3404,11 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
     uint32_t res = std::max<uint32_t>(1024u, 8u*model.n_tensors());
+    if (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) {
+        const auto & hparams = model.hparams;
+        // Every visit emits recurrent state updates and short-convolution taps.
+        res = std::max(res, 1024u + hparams.n_layer * (160u + 20u * hparams.n_shortconv_l_cache));
+    }
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
     }

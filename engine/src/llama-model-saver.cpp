@@ -32,6 +32,7 @@ bool llama_model_saver_supports_arch(llm_arch arch) {
         case LLM_ARCH_APERTUS:
         case LLM_ARCH_MIMO2:
         case LLM_ARCH_STEP35:
+        case LLM_ARCH_INKLING2_LOOP:
             return false;
         default:
             return true;
@@ -203,7 +204,21 @@ void llama_model_saver::add_kv_from_model() {
     // add_kv(LLM_KV_GENERAL_SOURCE_URL,                ???);
     // add_kv(LLM_KV_GENERAL_SOURCE_HF_REPO,            ???);
 
-    add_kv(LLM_KV_VOCAB_SIZE,                        vocab.n_tokens());
+    if (model->arch == LLM_ARCH_INKLING2) {
+        add_kv(LLM_KV_VOCAB_SIZE,                     hparams.n_vocab_padded);
+        add_kv(LLM_KV_VOCAB_SIZE_UNPADDED,            hparams.n_vocab_unpadded);
+        add_kv(LLM_KV_ATTENTION_QK_CLIP,              hparams.f_qk_clip);
+        add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH,      hparams.n_relative);
+        add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT,      hparams.n_relative_extent);
+        add_kv(LLM_KV_ATTENTION_RELATIVE_CLIP,        hparams.f_relative_clip);
+        add_kv(LLM_KV_ATTENTION_LOG_SCALE_FLOOR,      hparams.n_log_scale_floor);
+        add_kv(LLM_KV_ATTENTION_LOG_SCALE_ALPHA,      hparams.f_log_scale_alpha);
+        add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,            hparams.attn_res_block_size);
+        add_kv(LLM_KV_ACTIVATION_SITU_BETA,           hparams.situ_beta);
+        add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA,    hparams.situ_linear_beta);
+    } else {
+        add_kv(LLM_KV_VOCAB_SIZE,                     vocab.n_tokens());
+    }
     add_kv(LLM_KV_CONTEXT_LENGTH,                    hparams.n_ctx_train);
     add_kv(LLM_KV_EMBEDDING_LENGTH,                  hparams.n_embd);
     if (hparams.n_embd_out_impl > 0) {
@@ -212,7 +227,11 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_BLOCK_COUNT,                       hparams.n_layer);
     add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead);
     add_kv(LLM_KV_FEED_FORWARD_LENGTH,               hparams.n_ff_arr, true);
-    add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp);
+    if (model->arch == LLM_ARCH_INKLING2) {
+        add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.inkling2_ff_exp, true);
+    } else {
+        add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp);
+    }
     add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp);
     add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_chexp);
     add_kv(LLM_KV_SWIGLU_CLAMP_EXP,                  hparams.swiglu_clamp_exp, true);
@@ -220,7 +239,11 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_USE_PARALLEL_RESIDUAL,             hparams.use_par_res);
     // add_kv(LLM_KV_TENSOR_DATA_LAYOUT,                ???);
     add_kv(LLM_KV_EXPERT_COUNT,                      hparams.n_expert);
-    add_kv(LLM_KV_EXPERT_USED_COUNT,                 hparams.n_expert_used);
+    if (model->arch == LLM_ARCH_INKLING2) {
+        add_kv(LLM_KV_EXPERT_USED_COUNT, hparams.inkling2_experts_used, true);
+    } else {
+        add_kv(LLM_KV_EXPERT_USED_COUNT,                 hparams.n_expert_used);
+    }
     add_kv(LLM_KV_EXPERT_SHARED_COUNT,               hparams.n_expert_shared);
     add_kv(LLM_KV_EXPERT_GROUP_COUNT,                hparams.n_expert_groups);
     add_kv(LLM_KV_EXPERT_GROUP_USED_COUNT,           hparams.n_group_used);
@@ -268,7 +291,9 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_GATE_LORA_RANK,          hparams.n_lora_gate);
     add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT,  hparams.n_rel_attn_bkts);
     add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,          hparams.n_swa);
-    // add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,  ???);
+    if (model->arch == LLM_ARCH_INKLING2) {
+        add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, true);
+    }
     add_kv(LLM_KV_ATTENTION_SCALE,                   hparams.f_attention_scale);
     add_kv(LLM_KV_ATTENTION_OUTPUT_SCALE,            hparams.f_attn_out_scale);
     add_kv(LLM_KV_ATTENTION_TEMPERATURE_LENGTH,      hparams.attn_temp_length);
@@ -402,6 +427,7 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->tok_norm_b);
     add_tensor(model->output_norm);
     add_tensor(model->output_norm_b);
+    add_tensor(model->output_res_query);
     add_tensor(model->output_res_score);
     add_tensor(model->output);
     add_tensor(model->output_b);
