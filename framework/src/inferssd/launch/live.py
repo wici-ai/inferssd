@@ -241,6 +241,9 @@ class LiveArtifacts:
             facts = strategy_inputs.read_runtime(
                 host=self.strategy_host,
                 native_cuda="CUDA" in args,
+                cuda_pci=tuple(
+                    arg.removeprefix("CUDA@") for arg in args if arg.startswith("CUDA@")
+                ),
                 rocm_pci=tuple(
                     arg.removeprefix("ROCm@") for arg in args if arg.startswith("ROCm@")
                 ),

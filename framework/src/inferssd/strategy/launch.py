@@ -24,6 +24,7 @@ from typing import Any, Optional, Union, cast
 from inferssd.configuration.settings import Setting, Snapshot
 from inferssd.launch.types import State, Threads
 from inferssd.machine.characteristics import Characteristics, loads
+from inferssd.machine.identity import TIER_BACKENDS
 from inferssd.strategy.derive import (
     GraphPlacement,
     Strategy,
@@ -128,9 +129,9 @@ def plan(
             ()
             if whole_graph is None
             else tuple(
-                f"ROCm@{device.pci_bus_id}"
+                f"{device.backend}@{device.pci_bus_id}"
                 for device in whole_graph.devices
-                if device.backend == "ROCm" and device.pci_bus_id is not None
+                if device.backend in TIER_BACKENDS and device.pci_bus_id is not None
             )
         )
         value = runtime_facts_from(s.value("runtime_facts", *backends, *addresses))
