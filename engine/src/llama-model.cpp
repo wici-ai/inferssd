@@ -199,8 +199,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         if (std::regex_match(tensor_name, pattern_ffn_up_gate_bias)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down.weight", "ffn_down_exps.weight");
         }
-        if (std::regex_match(tensor_name, pattern_ffn_gate_up_weight)) {
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down.weight", "ffn_down_exps.weight");
+        std::smatch gate_up_match;
+        if (std::regex_match(tensor_name, gate_up_match, pattern_ffn_gate_up_weight)) {
+            const char * down = gate_up_match[1].matched ? "ffn_down_exps.weight" : "ffn_down.weight";
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, down);
         }
         if (std::regex_match(tensor_name, pattern_ffn_down_weight)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down.weight", "ffn_down_exps.weight");
