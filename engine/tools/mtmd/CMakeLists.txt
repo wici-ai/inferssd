@@ -25,6 +25,7 @@ add_library(mtmd
             models/conformer.cpp
             models/dotsocr.cpp
             models/exaone4_5.cpp
+            models/minimax-m3.cpp
             models/gemma4a.cpp
             models/gemma4v.cpp
             models/glm4v.cpp

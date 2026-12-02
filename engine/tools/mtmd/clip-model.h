@@ -471,6 +471,11 @@ struct clip_model {
     ggml_tensor * mm_eoi = nullptr;
 
     // hunyuanocr perceiver
+    ggml_tensor * mm_merger_fc1_w = nullptr;
+    ggml_tensor * mm_merger_fc1_b = nullptr;
+    ggml_tensor * mm_merger_fc2_w = nullptr;
+    ggml_tensor * mm_merger_fc2_b = nullptr;
+
     ggml_tensor * mm_pre_norm_w  = nullptr;
     ggml_tensor * mm_img_begin   = nullptr;
     ggml_tensor * mm_img_end     = nullptr;
