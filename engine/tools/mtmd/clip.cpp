@@ -1782,7 +1782,7 @@ struct clip_model_loader {
                             get_u32(KEY_PREPROC_MIN_TILES, hparams.preproc_min_tiles, false);
                             get_u32(KEY_PREPROC_MAX_TILES, hparams.preproc_max_tiles, false);
                             get_u32("clip.vision.attention.head_count_kv", hparams.n_head_kv);
-                            if (hparams.preproc_min_tiles < 1 || hparams.preproc_max_tiles > 6 ||
+                            if (hparams.preproc_min_tiles < 0 || hparams.preproc_max_tiles > 256 ||
                                     hparams.preproc_min_tiles > hparams.preproc_max_tiles ||
                                     hparams.n_head <= 0 || hparams.n_head_kv <= 0 ||
                                     hparams.n_head % hparams.n_head_kv != 0 ||

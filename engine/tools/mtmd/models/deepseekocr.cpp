@@ -191,7 +191,9 @@ ggml_tensor * clip_graph_deepseekocr::build_sam(ggml_tensor * inp_raw) {
                 rh   = ggml_reshape_4d(ctx0, rh, 1, H, W * H, n_heads * B);
                 mask = ggml_add(ctx0, rw, rh);      // [B*n_heads, H*W, H, W]
                 mask = ggml_reshape_4d(ctx0, mask, W * H, W * H, n_heads, B);
-                mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
+                if (flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED || model.proj_type == PROJECTOR_TYPE_DEEPSEEKOCR) {
+                    mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
+                }
 
                 const float scale = 1.0f / sqrtf(static_cast<float>(d_heads));
 
