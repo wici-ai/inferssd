@@ -79,9 +79,16 @@ bool device_claimable(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 // Placement room on one matched discrete WDDM device, including a selected device with no local usage yet.
 // False means the PCI identity or WDDM query was unavailable. True with 0 bytes means a budget is exhausted.
 bool device_placement_room(uint64_t & bytes, const char * pci_bus_id);
+// Host room after charging an exact, additional device allocation plan to WDDM commit.
+bool available_after_device_fit(uint64_t & bytes, uint64_t pending_commit);
 
 constexpr uint64_t device_placement_room(uint64_t budget, uint64_t usage, uint64_t commit_room) noexcept {
     return std::min(budget > usage ? budget - usage : uint64_t{0}, commit_room);
+}
+
+constexpr uint64_t host_placement_room(uint64_t physical_room, uint64_t commit_room,
+        uint64_t pending_device_commit) noexcept {
+    return std::min(physical_room, commit_room > pending_device_commit ? commit_room - pending_device_commit : 0);
 }
 
 #endif

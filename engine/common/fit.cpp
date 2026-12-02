@@ -826,10 +826,6 @@ uint64_t common_auto_weight_budget(const common_params & params,
         const llama_model_params & mparams, const llama_context_params & cparams) {
     constexpr uint64_t MiB = 1024 * 1024;
     uint64_t available = params.ssd_weight_auto_host_bytes.value();
-    uint64_t live;
-    if (llama_ssd_host_room(live)) {
-        available = std::min(available, live);
-    }
 
     uint32_t layers, context, experts;
     uint64_t deferred = 0;
@@ -840,6 +836,7 @@ uint64_t common_auto_weight_budget(const common_params & params,
     const uint64_t text = uint64_t(host.model) - std::min(uint64_t(host.model), deferred);
     uint64_t working = uint64_t(host.context) + host.compute;
     uint64_t shared = 0;
+    uint64_t device_commit = 0;
     std::vector<common_ssd_device_room> room;
     for (size_t i = 0; i < devices.size(); ++i) {
         const auto & dev = fitted[i];
@@ -850,7 +847,9 @@ uint64_t common_auto_weight_budget(const common_params & params,
             room.push_back({devices[i], 0});
         } else {
             const uint64_t free = std::max(int64_t(0), dev.free);
-            const uint64_t used = uint64_t(dev.mb.total()) + params.fit_params_target[i];
+            const uint64_t planned = dev.mb.total();
+            if (llama_ssd_device_charges_host_commit(devices[i])) { device_commit += planned; }
+            const uint64_t used = planned + params.fit_params_target[i];
             room.push_back({devices[i], free - std::min(free, used)});
         }
     }
@@ -874,12 +873,14 @@ uint64_t common_auto_weight_budget(const common_params & params,
         }
     }
 
+    uint64_t live;
+    if (llama_ssd_host_room_after_device_fit(live, device_commit)) { available = std::min(available, live); }
     const uint64_t remaining = common_ssd_weight_room(available, working, shared);
     const bool stream = partial_projector || common_ssd_weights_spill(remaining, text, projector);
     LOG_INF("%s: SSD placement [MiB]: available=%" PRIu64 ", working=%" PRIu64
-            ", shared-device=%" PRIu64 ", host-model=%" PRIu64 ", host-projector=%" PRIu64
+            ", shared-device=%" PRIu64 ", device-commit=%" PRIu64 ", host-model=%" PRIu64 ", host-projector=%" PRIu64
             ", staging=%" PRIu64 "\n",
-            __func__, available/MiB, working/MiB, shared/MiB, text/MiB, projector/MiB,
+            __func__, available/MiB, working/MiB, shared/MiB, device_commit/MiB, text/MiB, projector/MiB,
             stream ? remaining/MiB : 0);
     if (stream && remaining < COMMON_SSD_MIN_STAGING_BYTES) {
         throw std::runtime_error("insufficient available host memory for the native SSD weight buffers after placement");

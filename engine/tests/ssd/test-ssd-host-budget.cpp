@@ -258,6 +258,12 @@ int main() {
     require(native::device_placement_room(14 * GiB, 8 * GiB, 9 * GiB) == 6 * GiB, "current WDDM usage is subtracted");
     require(native::device_placement_room(14 * GiB, 15 * GiB, 9 * GiB) == 0, "exhausted WDDM budget clamps to zero");
     require(native::device_placement_room(14 * GiB, 0, 0) == 0, "exhausted commit clamps to zero");
+    require(native::host_placement_room(12 * GiB, 11 * GiB, 9 * GiB) == 2 * GiB,
+            "a fitted GPU preserves commit for host SSD staging");
+    require(native::host_placement_room(512 * MiB, 11 * GiB, 9 * GiB) == 512 * MiB,
+            "local DRAM bounds the remaining host stage");
+    require(native::host_placement_room(12 * GiB, 4 * GiB, 9 * GiB) == 0,
+            "oversubscribed device commitment leaves no host allocations");
     uint64_t bytes = MiB;
     require(!native::device_placement_room(bytes, "0001:00:04.0") && bytes == MiB, "PCI domain is not inferred");
     require(!native::device_placement_room(bytes, "0000:00:04.0garbage") && bytes == MiB, "malformed PCI is unavailable");

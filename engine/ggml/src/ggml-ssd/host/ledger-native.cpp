@@ -238,18 +238,18 @@ bool process_use(uint64_t & bytes, const gpu_set & gpus) {
     return true;
 }
 
-bool available(uint64_t & bytes, const gpu_set & gpus) {
+bool available_after_device_fit(uint64_t & bytes, uint64_t pending_commit) {
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof(status);
     if (!GlobalMemoryStatusEx(&status)) { return false; }
-    uint64_t claimable = 0;
-    if (!device_claimable(claimable, gpus)) { return false; }
-    // Commit is a hard limit, so room is the smaller of the physical memory available and the commit a new host
-    // allocation can still get: what is free under the commit limit now plus what the paging files may grow by, less
-    // the video memory this process may still allocate on its discrete adapters, which WDDM will charge to commit.
     const uint64_t commit = status.ullAvailPageFile + paging_growth();
-    bytes = std::min<uint64_t>(status.ullAvailPhys, commit > claimable ? commit - claimable : 0);
+    bytes = host_placement_room(status.ullAvailPhys, commit, pending_commit);
     return true;
+}
+
+bool available(uint64_t & bytes, const gpu_set & gpus) {
+    uint64_t claimable = 0;
+    return device_claimable(claimable, gpus) && available_after_device_fit(bytes, claimable);
 }
 
 bool physical(uint64_t & bytes) {
