@@ -130,7 +130,9 @@ def planned_arguments(
     if planned.device == graph.cpu:
         denoiser_settings = replace(
             denoiser_settings,
-            entries=tuple(entry for entry in denoiser_settings.entries if entry.key != "vram.reserve_mib"),
+            entries=tuple(
+                entry for entry in denoiser_settings.entries if entry.key != "vram.reserve_mib"
+            ),
         )
     rendered.write_text(materialized_settings(denoiser_settings), encoding="utf-8")
     reserve = settings.at("vram.reserve_mib")
