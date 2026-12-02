@@ -11862,6 +11862,17 @@ class MiniMaxText01Model(MiniMaxM2Model):
         self.gguf_writer.add_token_list(tokens)
         self.gguf_writer.add_token_types(toktypes)
         special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
+        template = self.dir_model / "chat_template.jinja"
+        if not template.is_file() and (
+            special_vocab.chat_template is None
+            or (isinstance(special_vocab.chat_template, str)
+                and "message['content'] | selectattr(" in special_vocab.chat_template)
+        ):
+            # The publisher templates assume chat content is always an array.
+            # Upstream's adapter also accepts ordinary string messages.
+            template = Path(__file__).parent / "models" / "templates" / "MiniMax-M1.jinja"
+        if template.is_file():
+            special_vocab.chat_template = template.read_text(encoding="utf-8")
         special_vocab.add_to_gguf(self.gguf_writer)
 
         # The publisher pads the embedding table beyond the base BPE vocabulary.
@@ -11873,11 +11884,6 @@ class MiniMaxText01Model(MiniMaxM2Model):
                 zero_rows = torch.nonzero(torch.all(tail == 0, dim=1), as_tuple=False).flatten()
                 if zero_rows.numel() != 0:
                     self.gguf_writer.add_suppress_tokens((zero_rows + tokenizer.vocab_size).tolist())
-
-        if special_vocab.chat_template is None:
-            template = Path(__file__).parent / "models" / "templates" / "MiniMax-M1.jinja"
-            if template.is_file():
-                self.gguf_writer.add_chat_template(template.read_text(encoding="utf-8"))
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
