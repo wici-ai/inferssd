@@ -1,6 +1,6 @@
 #pragma once
 
-#include "llama.h"
+#include "llama-ext.h"
 
 #include <map>
 #include <memory>
@@ -153,6 +153,8 @@ struct llama_memory_i {
     // if data == true, the data buffers will also be cleared together with the metadata
     virtual void clear(bool data) = 0;
 
+    // Whether a populated sequence's proper tail can be removed without a probe.
+    virtual llama_seq_rm_tail get_seq_rm_tail() const { return llama_seq_rm_tail::unknown; }
     virtual bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) = 0;
     virtual void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) = 0;
     virtual void seq_keep(llama_seq_id seq_id) = 0;

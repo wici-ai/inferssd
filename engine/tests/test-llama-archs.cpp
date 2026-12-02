@@ -1202,7 +1202,11 @@ static int test_seq_rm_startup(size_t seed) {
         printf("%s, rollback planes: %u, startup graph evaluations: %d\n",
                llm_arch_name(test.arch), test.rollback, startup_evaluations);
         auto * mem = llama_get_memory(ctx.get());
-        if (actual != test.expected || (startup_evaluations > 0) != test.probe ||
+        const auto capability = test.probe ? llama_seq_rm_tail::unknown :
+            test.expected == COMMON_CONTEXT_SEQ_RM_TYPE_PART ? llama_seq_rm_tail::partial : llama_seq_rm_tail::full_only;
+        if (mem->get_seq_rm_tail() != capability || llama_context_seq_rm_tail(ctx.get()) != capability ||
+                llama_memory_guarantees_partial_seq_rm(mem) != (capability == llama_seq_rm_tail::partial) ||
+                actual != test.expected || (startup_evaluations > 0) != test.probe ||
                 llama_memory_seq_pos_max(mem, 0) != -1) {
             throw std::runtime_error("wrong startup sequence removal classification or graph execution");
         }

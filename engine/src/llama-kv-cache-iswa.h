@@ -64,6 +64,7 @@ public:
 
     void clear(bool data) override;
 
+    llama_seq_rm_tail get_seq_rm_tail() const override { return llama_seq_rm_tail::partial; }
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
