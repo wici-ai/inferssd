@@ -19,6 +19,7 @@ expert_requirements describe_experts(
         case LLM_ARCH_DEEPSEEK41:
             return {expert_quantization::executor_checked, expert_activation::swiglu_clamp,
                 layer >= 0 ? hparams.swiglu_clamp_exp[layer] : 0.0f, true, false};
+        case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_HY_V4:
         case LLM_ARCH_BAILINGMOE3:
             if (layer >= 0 && hparams.swiglu_clamp_exp[layer] > 1e-6f) {

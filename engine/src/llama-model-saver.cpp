@@ -275,7 +275,7 @@ void llama_model_saver::add_kv_from_model() {
             model->arch == LLM_ARCH_HY_V4 || model->arch == LLM_ARCH_MISTRAL_LARGE4 ||
             model->arch == LLM_ARCH_DOTS3NOTE || model->arch == LLM_ARCH_HY_V4_FLASH || model->arch == LLM_ARCH_MINIMAX_M3 ||
             model->arch == LLM_ARCH_KIMI_K3 || model->arch == LLM_ARCH_KIMI_K31 || model->arch == LLM_ARCH_ZAYA1 || model->arch == LLM_ARCH_INKLING2 ||
-            model->arch == LLM_ARCH_BEAM || model->arch == LLM_ARCH_METIS16 || model->arch == LLM_ARCH_RAON1_MINI) {
+            model->arch == LLM_ARCH_BEAM || model->arch == LLM_ARCH_METIS16 || model->arch == LLM_ARCH_RAON1_MINI || model->arch == LLM_ARCH_GLM5_NEXT) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, true);
     } else if (model->arch == LLM_ARCH_FLINT) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_flint, true);
@@ -532,6 +532,19 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_SSM_DT_B_C_RMS,                    hparams.ssm_dt_b_c_rms);
 
     add_kv(LLM_KV_KDA_HEAD_DIM,                      hparams.n_embd_head_kda);
+
+    if (model->arch == LLM_ARCH_GLM5_NEXT) {
+        add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL, hparams.indexer_kpool);
+        add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, hparams.indexer_kpool_select_tail);
+        const auto types = llm_kv(LLM_KV_ATTENTION_INDEXER_TYPES);
+        gguf_set_arr_data(gguf_ctx, types.c_str(), GGUF_TYPE_BOOL, hparams.indexer_full.data(), hparams.n_layer);
+        add_kv(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult);
+        add_kv(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, hparams.dsv4_hc_sinkhorn_iters);
+        add_kv(LLM_KV_HYPER_CONNECTION_EPSILON, hparams.dsv4_hc_eps);
+        if (hparams.kda_gate_lower_bound > -INFINITY) {
+            add_kv(LLM_KV_KDA_GATE_LOWER_BOUND, hparams.kda_gate_lower_bound);
+        }
+    }
 
     if (model->arch == LLM_ARCH_RAON1_MINI) {
         add_kv(LLM_KV_ATTENTION_LATENT_NORM_RMS_EPS, hparams.f_norm_rms_eps_latent);

@@ -85,6 +85,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_BEAM,             "beam"           },
     { LLM_ARCH_METIS16,          "metis16"        },
     { LLM_ARCH_SENSENOVA_U1,     "sensenova_u1"     },
+    { LLM_ARCH_GLM5_NEXT,       "glm5-next"        },
     { LLM_ARCH_RAON1_MINI,       "raon1"          },
     { LLM_ARCH_GEMMA4_ASSISTANT, "gemma4-assistant" },
     { LLM_ARCH_EAGLE3,           "eagle3"         },
@@ -1395,6 +1396,7 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_KIMI_K31:
+        case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_RAON1_MINI:
         case LLM_ARCH_QWEN35:
         case LLM_ARCH_QWEN4EXP:
@@ -1470,6 +1472,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_KIMI_K31:
+        case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_RAON1_MINI:
         case LLM_ARCH_K2_HORIZON:
         case LLM_ARCH_GRANITE_SWITCH:

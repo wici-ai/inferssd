@@ -143,6 +143,7 @@ private:
     // the indexer cache holds one key head per layer, so it needs its own hparams:
     // llama_kv_cache keeps a reference to what it is given
     llama_hparams hparams_idx;
+    const bool kpool_by_position;
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
 

@@ -1548,31 +1548,37 @@ class TensorNameMap:
         MODEL_TENSOR.HC_ATTN_BASE: (
             "layers.{bid}.hc_attn_base",                  # deepseek-v4
             "model.layers.{bid}.hc_attn_layer.hc_pre.hc_base", # hy-v4
+            "model.layers.{bid}.hc_attn_base", # glm5-next
         ),
 
         MODEL_TENSOR.HC_ATTN_FN: (
             "layers.{bid}.hc_attn_fn",                    # deepseek-v4
             "model.layers.{bid}.hc_attn_layer.hc_pre.hc_fn", # hy-v4
+            "model.layers.{bid}.hc_attn_fn", # glm5-next
         ),
 
         MODEL_TENSOR.HC_ATTN_SCALE: (
             "layers.{bid}.hc_attn_scale",                 # deepseek-v4
             "model.layers.{bid}.hc_attn_layer.hc_pre.hc_scale", # hy-v4
+            "model.layers.{bid}.hc_attn_scale", # glm5-next
         ),
 
         MODEL_TENSOR.HC_FFN_BASE: (
             "layers.{bid}.hc_ffn_base",                   # deepseek-v4
             "model.layers.{bid}.hc_mlp_layer.hc_pre.hc_base", # hy-v4
+            "model.layers.{bid}.hc_ffn_base", # glm5-next
         ),
 
         MODEL_TENSOR.HC_FFN_FN: (
             "layers.{bid}.hc_ffn_fn",                     # deepseek-v4
             "model.layers.{bid}.hc_mlp_layer.hc_pre.hc_fn", # hy-v4
+            "model.layers.{bid}.hc_ffn_fn", # glm5-next
         ),
 
         MODEL_TENSOR.HC_FFN_SCALE: (
             "layers.{bid}.hc_ffn_scale",                  # deepseek-v4
             "model.layers.{bid}.hc_mlp_layer.hc_pre.hc_scale", # hy-v4
+            "model.layers.{bid}.hc_ffn_scale", # glm5-next
         ),
 
         MODEL_TENSOR.FFN_GATE_TID2EID: (
@@ -1737,6 +1743,14 @@ class TensorNameMap:
         MODEL_TENSOR.INDEXER_PROJ: (
             "model.layers.{bid}.self_attn.indexer.weights_proj", # DSA
             "layers.{bid}.attn.indexer.weights_proj",            # deepseek-v4
+        ),
+
+        MODEL_TENSOR.INDEXER_KPOOL_GATE: (
+            "model.layers.{bid}.self_attn.indexer.index_kpool_compress_gate", # glm5-next
+        ),
+
+        MODEL_TENSOR.INDEXER_KPOOL_APE: (
+            "model.layers.{bid}.self_attn.indexer.index_kpool_compress_ape", # glm5-next
         ),
 
         MODEL_TENSOR.INDEXER_ATTN_K: (

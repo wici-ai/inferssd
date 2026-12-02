@@ -1366,3 +1366,63 @@ struct llm_build_qwen4exp : public llm_build_delta_net_base {
         const llama_model & model;
 
 };
+
+struct llm_build_glm5_next : llm_build_delta_net_base {
+    llm_build_glm5_next(const llama_model & model, const llm_graph_params & params);
+    const llama_model & model;
+    class llm_graph_input_kpool;
+
+    // collapse the hc streams with per-stream weights
+    ggml_tensor * build_hc_pre(
+            ggml_tensor * x,
+            ggml_tensor * weights,
+            int il) const;
+
+    // mean over the hyper-connection streams: [n_embd, hc, n_tokens] -> [n_embd, n_tokens]
+    ggml_tensor * build_hc_mean(ggml_tensor * x) const;
+
+    // all outputs of the hc mix builder: cur is the collapsed input, post / comb feed build_hc_post
+    struct hc_pre {
+        ggml_tensor * cur;
+        ggml_tensor * post;
+        ggml_tensor * comb;
+    };
+
+    hc_pre build_hc_pre(
+            ggml_tensor * x,
+            ggml_tensor * hc_fn,
+            ggml_tensor * hc_scale,
+            ggml_tensor * hc_base,
+            int il) const;
+
+    ggml_tensor * build_hc_post(
+            ggml_tensor * x,
+            ggml_tensor * residual,
+            ggml_tensor * post,
+            ggml_tensor * comb) const;
+
+    ggml_tensor * build_hc_sinkhorn(
+            ggml_tensor * comb,
+            int il) const;
+
+    llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+
+    ggml_tensor * build_kda_layer(ggml_tensor * cur, const llama_layer & layer,
+                                  llm_graph_input_rs * inp_rs,
+                                  int64_t d_conv, int64_t head_dim, int64_t n_head_kda,
+                                  int64_t d_inner, int64_t n_seq_tokens, int64_t n_seqs, int il);
+
+    ggml_tensor * build_kpool_select(ggml_tensor * cur, ggml_tensor * qr, const llama_layer & layer,
+                                     const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_kpool * inp_kpool, int il);
+
+    // attention output (cur) and the selection to carry to the next shared layer (sel)
+    struct dsa_out {
+        ggml_tensor * cur;
+        ggml_tensor * sel;
+    };
+
+    dsa_out build_dsa_layer(ggml_tensor * cur, const llama_layer & layer,
+                            const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_attn_k * inp_attn,
+                            llm_graph_input_kpool * inp_kpool, ggml_tensor * prev_sel, int il);
+
+};

@@ -127,6 +127,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     uint32_t n_layer = 2;
     if (arch == LLM_ARCH_HRM_TEXT) {
         n_layer = 12; // Two layers per stack, two high cycles and two low cycles.
+    } else if (arch == LLM_ARCH_GLM5_NEXT) {
+        n_embd = 128;
+        n_head = 2;
+        n_ff = 192;
     } else if (arch == LLM_ARCH_RAON1_MINI) {
         n_embd = 128;
         n_head = 1;
@@ -233,7 +237,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         }
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head_per_layer);
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head_per_layer);
-    } else if (arch == LLM_ARCH_RAON1_MINI) {
+    } else if (arch == LLM_ARCH_RAON1_MINI || arch == LLM_ARCH_GLM5_NEXT) {
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head);
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, std::vector<uint32_t>{0, 1});
     } else if (arch == LLM_ARCH_HY_V4_FLASH) {
@@ -276,6 +280,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_KIMI_K3
             || arch == LLM_ARCH_KIMI_K31
+            || arch == LLM_ARCH_GLM5_NEXT
             || arch == LLM_ARCH_RAON1_MINI
             || arch == LLM_ARCH_BAILINGMOE3
             || arch == LLM_ARCH_XING4_0
@@ -283,9 +288,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_HY_V4_FLASH
             || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_MISTRAL4) {
-        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,       uint32_t(576));
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,       arch == LLM_ARCH_GLM5_NEXT ? uint32_t(512) : uint32_t(576));
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,     uint32_t(512));
-        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,       uint32_t(64));
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,       arch == LLM_ARCH_GLM5_NEXT ? uint32_t(0) : uint32_t(64));
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_MLA,   uint32_t(192));
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_MLA, uint32_t(128));
     }
@@ -432,6 +437,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff/2);
     }
 
+    if (arch == LLM_ARCH_GLM5_NEXT) {
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT, uint32_t(4));
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, uint32_t(2));
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_EPSILON, 1e-6f);
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL, uint32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, true);
+    }
     if (arch == LLM_ARCH_RAON1_MINI) {
         ms.add_kv(LLM_KV_ATTENTION_LATENT_NORM_RMS_EPS, 1.0e-6f);
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
@@ -865,6 +877,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_KIMI_K31:
+        case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_RAON1_MINI:
         case LLM_ARCH_STEP35:
         case LLM_ARCH_MISTRAL4:
