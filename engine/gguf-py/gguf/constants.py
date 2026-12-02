@@ -105,6 +105,14 @@ class Keys:
         POST_NORM_EPS = "{arch}.post_norm_epsilon"
         BLOCK_SIZE                        = "{arch}.block_size"
         TARGET_LAYERS                     = "{arch}.target_layers"
+        HIDDEN_ACT                        = "{arch}.hidden_activation"
+        HAS_CONFIDENCE_HEAD               = "{arch}.has_confidence_head"
+        SAMPLE_FROM_ANCHOR                = "{arch}.sample_from_anchor"
+        SELECTOR_SOFTCAP_AFTER_CORRECTION = "{arch}.selector_softcap_after_correction"
+        SELECTOR_TOP_K                    = "{arch}.selector_top_k"
+        SELECTOR_RANK                     = "{arch}.selector_rank"
+        CONV_GROUP_SIZE                   = "{arch}.conv_group_size"
+        CONV_KERNEL_SIZE                  = "{arch}.conv_kernel_size"
         TARGET_HIDDEN_SIZE                = "{arch}.target_hidden_size"
         NORM_BEFORE_RESIDUAL              = "{arch}.norm_before_residual"
         NORM_BEFORE_FC                    = "{arch}.norm_before_fc"
@@ -535,6 +543,16 @@ class Keys:
 # recommended mapping of model tensor names for storage in gguf
 #
 
+
+    class LiliCorr:
+        HIDDEN_SIZE     = "lilicorr.hidden_size"
+        CANDIDATE_TOPK  = "lilicorr.candidate_topk"
+        NUM_HEADS       = "lilicorr.num_heads"
+        NUM_LAYERS      = "lilicorr.num_layers"
+        FACTOR_DIM      = "lilicorr.factor_dim"
+        MLP_HIDDEN_SIZE = "lilicorr.mlp_hidden_size"
+        VECTOR_EPS      = "lilicorr.vector_eps"
+        LOGIT_SCALE     = "lilicorr.logit_scale"
 
 class GGUFType:
     MODEL   = "model"
@@ -1472,6 +1490,35 @@ class MODEL_TENSOR(IntEnum):
     A_GEN_WAV_TFM_CONV_PW1 = auto()
     A_GEN_WAV_TFM_CONV_PW2 = auto()
     A_GEN_WAV_TFM_FFN_POST_NORM = auto()
+    DFLASH_ATTN_CONV_BASE = auto()
+    DFLASH_ATTN_CONV_PROJ = auto()
+    DFLASH_ATTN_K_CTX = auto()
+    DFLASH_ATTN_K_CTX_NORM = auto()
+    DFLASH_ATTN_V_CTX = auto()
+    DFLASH_CTX_MIX = auto()
+    DFLASH_CTX_NORM = auto()
+    DFLASH_FFN_CONV_BASE = auto()
+    DFLASH_FFN_CONV_PROJ = auto()
+    DFLASH_SELECTOR_HIDDEN = auto()
+    DFLASH_SELECTOR_NEXT = auto()
+    DFLASH_SELECTOR_PREV = auto()
+    DSPARK_JOINT_PROJ = auto()
+    DSPARK_MARKOV_CTX_MIX = auto()
+    DSPARK_MARKOV_CTX_NORM = auto()
+    DSPARK_MASK_EMBD = auto()
+    LILICORR_ANCHOR_NORM = auto()
+    LILICORR_ANCHOR_OUT_HEAD = auto()
+    LILICORR_ATTN_BIAS = auto()
+    LILICORR_ATTN_IN_PROJ = auto()
+    LILICORR_CONTEXT_PROJ = auto()
+    LILICORR_FACTOR_INPUT_PROJ = auto()
+    LILICORR_IN_HEAD = auto()
+    LILICORR_OUTPUT_NORM = auto()
+    LILICORR_OUT_HEAD = auto()
+    LILICORR_PASS_HIDDEN_PROJ = auto()
+    LILICORR_RANK_EMBD = auto()
+    LILICORR_SLOT_EMBD = auto()
+    LILICORR_TOKEN_PROJ = auto()
 
     HC_HEAD_NORM           = auto()
     HC_HEAD_DOWN           = auto()
@@ -2083,6 +2130,35 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.ATTN_KV_NORM:              "blk.{bid}.attn_kv_a_norm",
     MODEL_TENSOR.D2T:                       "d2t",
     MODEL_TENSOR.FC:                        "fc",
+    MODEL_TENSOR.DFLASH_ATTN_CONV_BASE: 'blk.{bid}.attn_conv_base',
+    MODEL_TENSOR.DFLASH_ATTN_CONV_PROJ: 'blk.{bid}.attn_conv_proj',
+    MODEL_TENSOR.DFLASH_ATTN_K_CTX: 'blk.{bid}.attn_k_ctx',
+    MODEL_TENSOR.DFLASH_ATTN_K_CTX_NORM: 'blk.{bid}.attn_k_ctx_norm',
+    MODEL_TENSOR.DFLASH_ATTN_V_CTX: 'blk.{bid}.attn_v_ctx',
+    MODEL_TENSOR.DFLASH_CTX_MIX: 'blk.{bid}.ctx_mix',
+    MODEL_TENSOR.DFLASH_CTX_NORM: 'blk.{bid}.ctx_norm',
+    MODEL_TENSOR.DFLASH_FFN_CONV_BASE: 'blk.{bid}.ffn_conv_base',
+    MODEL_TENSOR.DFLASH_FFN_CONV_PROJ: 'blk.{bid}.ffn_conv_proj',
+    MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN: 'selector_hidden',
+    MODEL_TENSOR.DFLASH_SELECTOR_NEXT: 'selector_successor',
+    MODEL_TENSOR.DFLASH_SELECTOR_PREV: 'selector_predecessor',
+    MODEL_TENSOR.DSPARK_JOINT_PROJ: 'joint_proj',
+    MODEL_TENSOR.DSPARK_MARKOV_CTX_MIX: 'markov_ctx_mix',
+    MODEL_TENSOR.DSPARK_MARKOV_CTX_NORM: 'markov_ctx_norm',
+    MODEL_TENSOR.DSPARK_MASK_EMBD: 'mask_embd',
+    MODEL_TENSOR.LILICORR_ANCHOR_NORM: 'lilicorr.anchor_norm',
+    MODEL_TENSOR.LILICORR_ANCHOR_OUT_HEAD: 'lilicorr.anchor_out_head',
+    MODEL_TENSOR.LILICORR_ATTN_BIAS: 'lilicorr.attention_bias',
+    MODEL_TENSOR.LILICORR_ATTN_IN_PROJ: 'lilicorr.layers.{bid}.attn.in_proj',
+    MODEL_TENSOR.LILICORR_CONTEXT_PROJ: 'lilicorr.context_proj',
+    MODEL_TENSOR.LILICORR_FACTOR_INPUT_PROJ: 'lilicorr.factor_input_proj',
+    MODEL_TENSOR.LILICORR_IN_HEAD: 'lilicorr.in_head',
+    MODEL_TENSOR.LILICORR_OUTPUT_NORM: 'lilicorr.output_norm',
+    MODEL_TENSOR.LILICORR_OUT_HEAD: 'lilicorr.out_head',
+    MODEL_TENSOR.LILICORR_PASS_HIDDEN_PROJ: 'lilicorr.pass_hidden_proj',
+    MODEL_TENSOR.LILICORR_RANK_EMBD: 'lilicorr.rank_embedding',
+    MODEL_TENSOR.LILICORR_SLOT_EMBD: 'lilicorr.slot_embedding',
+    MODEL_TENSOR.LILICORR_TOKEN_PROJ: 'lilicorr.token_proj',
     MODEL_TENSOR.DSPARK_MARKOV_W1:          "markov_w1",
     MODEL_TENSOR.DSPARK_MARKOV_W2:          "markov_w2",
     MODEL_TENSOR.DSPARK_CONF_PROJ:          "conf_proj",
@@ -5581,6 +5657,38 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FC,
         MODEL_TENSOR.ENC_OUTPUT_NORM,
         MODEL_TENSOR.D2T,
+        MODEL_TENSOR.DFLASH_ATTN_CONV_BASE,
+        MODEL_TENSOR.DFLASH_ATTN_CONV_PROJ,
+        MODEL_TENSOR.DFLASH_ATTN_K_CTX,
+        MODEL_TENSOR.DFLASH_ATTN_K_CTX_NORM,
+        MODEL_TENSOR.DFLASH_ATTN_V_CTX,
+        MODEL_TENSOR.DFLASH_CTX_MIX,
+        MODEL_TENSOR.DFLASH_CTX_NORM,
+        MODEL_TENSOR.DFLASH_FFN_CONV_BASE,
+        MODEL_TENSOR.DFLASH_FFN_CONV_PROJ,
+        MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN,
+        MODEL_TENSOR.DFLASH_SELECTOR_NEXT,
+        MODEL_TENSOR.DFLASH_SELECTOR_PREV,
+        MODEL_TENSOR.DSPARK_CONF_PROJ,
+        MODEL_TENSOR.DSPARK_JOINT_PROJ,
+        MODEL_TENSOR.DSPARK_MARKOV_CTX_MIX,
+        MODEL_TENSOR.DSPARK_MARKOV_CTX_NORM,
+        MODEL_TENSOR.DSPARK_MARKOV_W1,
+        MODEL_TENSOR.DSPARK_MARKOV_W2,
+        MODEL_TENSOR.DSPARK_MASK_EMBD,
+        MODEL_TENSOR.LILICORR_ANCHOR_NORM,
+        MODEL_TENSOR.LILICORR_ANCHOR_OUT_HEAD,
+        MODEL_TENSOR.LILICORR_ATTN_BIAS,
+        MODEL_TENSOR.LILICORR_ATTN_IN_PROJ,
+        MODEL_TENSOR.LILICORR_CONTEXT_PROJ,
+        MODEL_TENSOR.LILICORR_FACTOR_INPUT_PROJ,
+        MODEL_TENSOR.LILICORR_IN_HEAD,
+        MODEL_TENSOR.LILICORR_OUTPUT_NORM,
+        MODEL_TENSOR.LILICORR_OUT_HEAD,
+        MODEL_TENSOR.LILICORR_PASS_HIDDEN_PROJ,
+        MODEL_TENSOR.LILICORR_RANK_EMBD,
+        MODEL_TENSOR.LILICORR_SLOT_EMBD,
+        MODEL_TENSOR.LILICORR_TOKEN_PROJ,
     ],
     MODEL_ARCH.BEAM: [
         MODEL_TENSOR.TOKEN_EMBD,
