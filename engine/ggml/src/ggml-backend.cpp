@@ -852,10 +852,10 @@ struct ggml_backend_sched {
     void * ssd_userdata;
 
     // the streamed weights of the split graph (ggml_backend_sched_ssd_hooks) in the order the splits copy them: the
-    // weights, their copies, the last split that reads each copy, and whether the runtime placed the copies
+    // weights, their copies, their consumer lifetimes, and whether the runtime placed the copies
     const struct ggml_tensor ** stream_weights;
     struct ggml_tensor ** stream_copies;
-    int * stream_last_split;
+    ggml_backend_sched_ssd_stream_lifetime * stream_lifetimes;
     int n_stream;
     int stream_capacity;
     bool stream_placed;
@@ -1270,7 +1270,7 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
 static void ggml_backend_sched_stream_read(ggml_backend_sched_t sched, struct ggml_tensor * copy, int split_id) {
     for (int k = sched->n_stream - 1; k >= 0; k--) {
         if (sched->stream_copies[k] == copy) {
-            sched->stream_last_split[k] = split_id;
+            sched->stream_lifetimes[k].last_split = split_id;
             return;
         }
     }
@@ -1280,13 +1280,13 @@ static void ggml_backend_sched_stream_read(ggml_backend_sched_t sched, struct gg
             sched->stream_capacity * sizeof(sched->stream_weights[0]));
         sched->stream_copies = (struct ggml_tensor **) realloc(sched->stream_copies,
             sched->stream_capacity * sizeof(sched->stream_copies[0]));
-        sched->stream_last_split = (int *) realloc(sched->stream_last_split,
-            sched->stream_capacity * sizeof(sched->stream_last_split[0]));
-        GGML_ASSERT(sched->stream_weights && sched->stream_copies && sched->stream_last_split);
+        sched->stream_lifetimes = (ggml_backend_sched_ssd_stream_lifetime *) realloc(sched->stream_lifetimes,
+            sched->stream_capacity * sizeof(sched->stream_lifetimes[0]));
+        GGML_ASSERT(sched->stream_weights && sched->stream_copies && sched->stream_lifetimes);
     }
     sched->stream_weights[sched->n_stream] = nullptr; // set once the splits are known
     sched->stream_copies[sched->n_stream] = copy;
-    sched->stream_last_split[sched->n_stream] = split_id;
+    sched->stream_lifetimes[sched->n_stream] = {split_id, split_id};
     sched->n_stream++;
 }
 
@@ -1874,7 +1874,8 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
         // the items in copy order (a copy is read first by the split that copies it, so the reads list them so)
         if (found == sched->n_stream && stream_backend_id >= 0 && sched->n_copies == 1) {
             sched->stream_placed = sched->ssd_hooks->stream_place(sched->ssd_userdata,
-                sched->backends[stream_backend_id], sched->stream_weights, sched->stream_copies, sched->n_stream);
+                sched->backends[stream_backend_id], sched->stream_weights, sched->stream_copies,
+                sched->stream_lifetimes, sched->n_stream);
         }
     }
 }
@@ -1962,7 +1963,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 void ggml_backend_sched_set_ssd_runtime(ggml_backend_sched_t sched,
         const struct ggml_backend_sched_ssd_hooks * hooks, void * userdata) {
     GGML_ASSERT(sched && !sched->is_alloc);
-    GGML_ASSERT(!hooks || (hooks->version == 2 && hooks->size == sizeof(*hooks) && hooks->stream_home &&
+    GGML_ASSERT(!hooks || (hooks->version == 3 && hooks->size == sizeof(*hooks) && hooks->stream_home &&
         hooks->stream_place && hooks->stream_copy && hooks->stream_release && hooks->phase && hooks->stats &&
         hooks->reset));
     sched->ssd_hooks = hooks;
@@ -2214,7 +2215,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // the work that reads these streamed copies is all queued
         if (sched->stream_placed) {
             for (int k = 0; k < sched->n_stream; k++) {
-                if (sched->stream_last_split[k] == split_id) {
+                if (sched->stream_lifetimes[k].last_split == split_id) {
                     sched->ssd_hooks->stream_release(sched->ssd_userdata, split_backend, k);
                 }
             }
@@ -2328,7 +2329,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->graph.leafs);
     free(sched->stream_weights);
     free(sched->stream_copies);
-    free(sched->stream_last_split);
+    free(sched->stream_lifetimes);
     free(sched);
 }
 

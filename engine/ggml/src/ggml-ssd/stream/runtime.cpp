@@ -9,10 +9,11 @@
 namespace ssd { namespace stream {
 
 const ggml_backend_sched_ssd_hooks runtime::hooks_{
-    2, sizeof(ggml_backend_sched_ssd_hooks),
+    3, sizeof(ggml_backend_sched_ssd_hooks),
     [](void * p, const ggml_tensor * t) { return static_cast<runtime *>(p)->stream_home(t); },
-    [](void * p, ggml_backend_t b, const ggml_tensor * const * weights, ggml_tensor * const * copies, int n) {
-        return static_cast<runtime *>(p)->stream_place(b, weights, copies, n);
+    [](void * p, ggml_backend_t b, const ggml_tensor * const * weights, ggml_tensor * const * copies,
+            const ggml_backend_sched_ssd_stream_lifetime * lifetimes, int n) {
+        return static_cast<runtime *>(p)->stream_place(b, weights, copies, lifetimes, n);
     },
     [](void * p, ggml_backend_t b, int item) { return static_cast<runtime *>(p)->stream_copy(b, item); },
     [](void * p, ggml_backend_t b, int item) { static_cast<runtime *>(p)->stream_release(b, item); },
@@ -34,6 +35,15 @@ void runtime::attach(ggml_backend_sched_t scheduler) {
 
 uint64_t runtime::ring_bytes() const {
     return ring_ ? ggml_backend_buffer_get_size(ring_) : 0;
+}
+
+void runtime::set_ring_weights(unsigned weights) noexcept {
+    GGML_ASSERT(weights > 0 && weights <= default_ring_weights);
+    if (weights != ring_weights_) {
+        release_ring();
+        ring_weights_ = weights;
+        refresh_file_room();
+    }
 }
 
 bool runtime::stream_files(const gpu::stream_file * files, size_t n) noexcept {
@@ -91,7 +101,7 @@ bool runtime::stream_home(const ggml_tensor * tensor) const noexcept {
         const auto align = ggml_backend_buft_get_alignment(buft);
         const uint64_t aligned = (size + align - 1) / align * align;
         const uint64_t workspace = sizeof(uint16_t) * uint64_t(ggml_nelements(tensor));
-        return workspace <= file_room_ && aligned <= (file_room_ - workspace) / ring_weights;
+        return workspace <= file_room_ && aligned <= (file_room_ - workspace) / ring_weights_;
     }
     return streaming_ && (usage != GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT || file_weights_);
 }
@@ -100,7 +110,7 @@ bool runtime::stream_home(const ggml_tensor * tensor) const noexcept {
 // each other, and one that would cross the ring's end starts the ring again. The transport copies each weight into
 // its place, as far ahead of its use as the places the uses before it free allow.
 bool runtime::stream_place(ggml_backend_t backend, const ggml_tensor * const * weights, ggml_tensor * const * copies,
-        int n) noexcept {
+        const ggml_backend_sched_ssd_stream_lifetime * lifetimes, int n) noexcept {
     const auto * gpu = services_.gpu;
     if (!gpu || !services_.gpu_transport || n <= 0 || gpu->device_ordinal(backend) != services_.gpu_device) {
         return false;
@@ -116,7 +126,24 @@ bool runtime::stream_place(ggml_backend_t backend, const ggml_tensor * const * w
             largest = std::max(largest, bytes[size_t(k)]);
             total += bytes[size_t(k)];
         }
-        const uint64_t ring = std::min(total, ring_weights * largest);
+        const uint64_t ring = std::min(total, ring_bytes_for(largest, ring_weights_));
+        // CUDA permits a write only after the overwritten prefix has finished,
+        // and Metal fences overlapping live ranges. Reject a graph that would
+        // need to schedule the old copy's last consumer after the new read.
+        std::vector<uint64_t> starts(static_cast<size_t>(n));
+        uint64_t at = 0;
+        int overwritten = 0;
+        int last_consumer = -1;
+        for (int k = 0; k < n; ++k) {
+            const uint64_t size = bytes[size_t(k)];
+            if (size > ring - at % ring) { at += ring - at % ring; }
+            starts[size_t(k)] = at;
+            at += size;
+            while (overwritten < k && at > ring && starts[size_t(overwritten)] < at - ring) {
+                last_consumer = std::max(last_consumer, lifetimes[overwritten++].last_split);
+            }
+            if (last_consumer >= lifetimes[k].first_split) { return false; }
+        }
         void * stream = gpu->stream(backend);
         if (!ring_ || ggml_backend_buffer_get_size(ring_) < ring) {
             // the work queued before may still read the ring and copy into it
@@ -150,20 +177,18 @@ bool runtime::stream_place(ggml_backend_t backend, const ggml_tensor * const * w
         char * base = static_cast<char *>(ggml_backend_buffer_get_base(ring_));
         const auto pinned = reserve_only_ ? nullptr : ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
         std::vector<gpu::stream_item> items(reserve_only_ ? 0 : static_cast<size_t>(n));
-        uint64_t at = 0;
         for (int k = 0; k < n; ++k) {
-            const uint64_t size = bytes[size_t(k)];
-            if (at % ring + size > ring) { at = (at / ring + 1) * ring; }
-            if (ggml_backend_tensor_alloc(ring_, copies[k], base + at % ring) != GGML_STATUS_SUCCESS) { return false; }
+            const uint64_t position = starts[size_t(k)];
+            if (ggml_backend_tensor_alloc(ring_, copies[k], base + position % ring) != GGML_STATUS_SUCCESS) { return false; }
             if (!reserve_only_) {
                 const auto * weight = weights[k];
                 const auto * home = weight->view_src ? weight->view_src : weight;
                 const auto * host = static_cast<const char *>(home->data) + weight->view_offs;
                 const bool is_pinned = pinned && ggml_backend_buffer_get_type(home->buffer) == pinned;
                 const bool require_file = ggml_backend_buffer_get_usage(home->buffer) == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT;
-                items[size_t(k)] = {weight->name, host, ggml_nbytes(weight), base + at % ring, at, is_pinned, require_file};
+                items[size_t(k)] = {weight->name, host, ggml_nbytes(weight),
+                    base + position % ring, position, is_pinned, require_file};
             }
-            at += size;
         }
         if (reserve_only_) { return true; }
         const uint64_t pass = (at + ring - 1) / ring * ring;

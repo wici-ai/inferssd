@@ -384,14 +384,18 @@ extern "C" {
     // input copies of the graph's streamed weights, in the order the splits copy them, placed by the runtime (it
     // allocates each one in memory of its own, which ggml-alloc then leaves alone); false leaves them to ggml-alloc and
     // stream_copy is not called for them. stream_copy: the weight's bytes in its copy (item: its index in that order)
-    // before the work the backend queues next. stream_release: the work queued on the backend that reads the item's
-    // copy is all queued.
+    // before the work the backend queues next. The first and last consumer splits bound each copy's lifetime.
+    // stream_release: the work that reads the item's copy is all queued.
+    struct ggml_backend_sched_ssd_stream_lifetime {
+        int first_split;
+        int last_split;
+    };
     struct ggml_backend_sched_ssd_hooks {
         uint32_t version;
         size_t size;
         bool (*stream_home)(void *, const struct ggml_tensor *);
         bool (*stream_place)(void *, ggml_backend_t, const struct ggml_tensor * const *, struct ggml_tensor * const *,
-                             int);
+                             const struct ggml_backend_sched_ssd_stream_lifetime *, int);
         bool (*stream_copy)(void *, ggml_backend_t, int);
         void (*stream_release)(void *, ggml_backend_t, int);
         void (*phase)(void *, int);

@@ -24,7 +24,11 @@ public:
     // reads. Such a graph must be reset and rebuilt before compute.
     void set_reserve_only(bool enabled) noexcept { reserve_only_ = enabled; }
     // the device bytes of the ring for streamed weights whose largest has `largest` bytes, at most
-    static uint64_t ring_bytes_for(uint64_t largest) { return ring_weights * largest; }
+    static constexpr unsigned default_ring_weights = 4;
+    static uint64_t ring_bytes_for(uint64_t largest, unsigned weights = default_ring_weights) { return weights * largest; }
+    // Between synchronized graphs, release the old ring before preparing a new width.
+    void set_ring_weights(unsigned weights) noexcept;
+    unsigned ring_weights() const noexcept { return ring_weights_; }
     // the device bytes of the ring now
     uint64_t ring_bytes() const;
     // frees the ring (the graphs split before must not run again): a graph with streamed weights takes a new one
@@ -39,7 +43,7 @@ public:
 private:
     // The ring holds this many of the largest streamed weights: copies run ahead of their use by about as many
     // weights while the device works on the layers it keeps.
-    static constexpr uint64_t ring_weights = 4;
+    unsigned ring_weights_ = default_ring_weights;
     static const ggml_backend_sched_ssd_hooks hooks_;
     const runtime_services & services_;
     std::mutex mutex_;
@@ -57,7 +61,8 @@ private:
     std::vector<gpu::stream_item> items_;
     void refresh_file_room() noexcept;
     bool stream_home(const ggml_tensor *) const noexcept;
-    bool stream_place(ggml_backend_t, const ggml_tensor * const *, ggml_tensor * const *, int) noexcept;
+    bool stream_place(ggml_backend_t, const ggml_tensor * const *, ggml_tensor * const *,
+        const ggml_backend_sched_ssd_stream_lifetime *, int) noexcept;
     bool stream_copy(ggml_backend_t, int) noexcept;
     void stream_release(ggml_backend_t, int) noexcept;
 };

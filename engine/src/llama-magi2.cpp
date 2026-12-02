@@ -255,7 +255,7 @@ bool llama_magi2_preview_facts_for_request(const char * manifest, int32_t width,
                 {"resident_working_bytes", llama_magi2_preview_resident_bytes(buft) + request_bytes}};
             if (llama_ssd_device_streams(dev)) {
                 candidate["staged_working_bytes"] = llama_magi2_preview_resident_bytes(buft, true) +
-                    llama_magi2_preview_stream_workspace(request_bytes);
+                    llama_magi2_preview_stream_workspace(request_bytes, 1);
             }
             devices.push_back(std::move(candidate));
         }

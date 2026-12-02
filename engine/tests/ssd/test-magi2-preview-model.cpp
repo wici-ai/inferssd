@@ -498,6 +498,18 @@ int main(int argc, char ** argv) {
                 "native MAGI-2 residency omits aligned conditioning, rotary tables, indices, times or solver history");
         std::printf("MAGI2_PREVIEW_REQUEST_BYTES positive=1025 negative=0 aligned=%zu full=%zu multi_step=%zu\n",
                 long_workspace, aligned_weights + long_workspace, multi_step);
+        constexpr uint64_t windows_mandatory = 475513984, windows_request = 1457754880;
+        const auto floor = [&](unsigned weights) {
+            return windows_mandatory + llama_magi2_preview_stream_workspace(windows_request, weights);
+        };
+        const auto slots = [&](uint64_t budget) {
+            return llama_magi2_preview_ring_weights(budget, windows_mandatory, windows_request);
+        };
+        require(floor(4) == 4125721784 && floor(2) == 3521742008 && floor(1) == 3219752120 &&
+                slots(0) == 4 && slots(floor(4)) == 4 && slots(floor(4) - 1) == 2 &&
+                slots(3538010112) == 2 && slots(floor(2) - 1) == 1 &&
+                slots(floor(1)) == 1 && slots(floor(1) - 1) == 0,
+                "MAGI-2 staged workspace must match the allocated ring width at each budget boundary");
         size_t f32 = 0, bf16 = 0, ema = 0;
         std::set<std::string> names;
         for (const auto & tensor : schema.experts) {

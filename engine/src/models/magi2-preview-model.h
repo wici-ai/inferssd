@@ -35,7 +35,8 @@ struct llama_magi2_preview_schema {
 
 const llama_magi2_preview_schema & llama_magi2_preview_tensor_schema();
 size_t llama_magi2_preview_resident_bytes(ggml_backend_buffer_type_t buft, bool mandatory_only = false);
-uint64_t llama_magi2_preview_stream_workspace(uint64_t request_bytes);
+uint64_t llama_magi2_preview_stream_workspace(uint64_t request_bytes, unsigned ring_weights);
+unsigned llama_magi2_preview_ring_weights(uint64_t device_budget, uint64_t mandatory_bytes, uint64_t request_bytes);
 
 // Model-load phase for the native engine. This is intentionally not an alternate
 // inference/session executor: graph construction and request dispatch must use
@@ -81,7 +82,9 @@ public:
     bool streams_block(int32_t layer) const noexcept;
     bool is_streamed_weight(const ggml_tensor * tensor) const noexcept;
     size_t pin_dense(ssd::host::context_client * host);
+    unsigned stream_ring_weights() const noexcept;
     uint64_t stream_ring_bytes() const noexcept;
+    bool shrink_stream_ring() noexcept;
     ssd::gpu::stream_totals copy_sources() const noexcept;
     ggml_tensor * resident(const char * name) const noexcept;
 

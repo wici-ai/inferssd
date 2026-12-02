@@ -117,6 +117,10 @@ struct stream_reservation_scope {
     ~stream_reservation_scope() { model.set_dense_reserve_only(false); }
 };
 
+struct preview_workspace_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct request_phase {
     llama_ssd_cpu_sink_runtime & runtime;
     bool completed = false;
@@ -257,6 +261,11 @@ preview_denoise_stats run_preview_denoiser(
             LLAMA_LOG_INFO("MAGI-2 WDDM reclaim before layer %d: %llu bytes released (live room %llu, reserve %llu)\n",
                 layer, (unsigned long long) released, (unsigned long long) live_room, (unsigned long long) wddm_reserve);
         }
+        if (released < wddm_reserve - live_room && model.stream_ring_bytes() && model.shrink_stream_ring()) {
+            note_memory_change();
+            LLAMA_LOG_INFO("MAGI-2 WDDM reclaim before layer %d: shrinking the dense ring to %u slots\n",
+                layer, model.stream_ring_weights());
+        }
 #elif defined(__APPLE__)
         if (model.stream_ring_bytes() && runtime.services.host) {
             const auto room = runtime.services.host->measure(0);
@@ -265,6 +274,11 @@ preview_denoise_stats run_preview_denoiser(
                 if (released) {
                     note_memory_change();
                     LLAMA_LOG_INFO("MAGI-2 shared memory reclaim before layer %d: %zu bytes released\n", layer, released);
+                }
+                if (released < room.value.shortage() && model.shrink_stream_ring()) {
+                    note_memory_change();
+                    LLAMA_LOG_INFO("MAGI-2 shared memory reclaim before layer %d: shrinking the dense ring to %u slots\n",
+                        layer, model.stream_ring_weights());
                 }
             }
         }
@@ -345,16 +359,16 @@ preview_denoise_stats run_preview_denoiser(
             }
         }
         if (!llama_ssd_prepare_compute_graph(sched, gf, required, note_memory_change)) {
-            throw std::runtime_error("cannot prepare native MAGI-2 graph: " + label);
+            throw preview_workspace_error("cannot prepare native MAGI-2 graph: " + label);
         }
         if (!streamed_weights.empty() && size_t(ggml_backend_sched_ssd_prepared_streams(sched)) != streamed_weights.size()) {
-            throw std::runtime_error("native SSD transport did not place the MAGI-2 file operands: " + label);
+            throw preview_workspace_error("native SSD transport could not place the MAGI-2 file operands: " + label);
         }
         if (!is_host) {
             // The native Preview session always lists its target backend first.
             const auto graph_bytes = std::max(required.front(), ggml_backend_sched_get_buffer_size(sched, target));
             if (!model.device_workspace_fits(persist_bytes + model.stream_ring_bytes() + graph_bytes)) {
-                throw std::runtime_error("MAGI-2 prepared graph exceeds the configured device budget: " + label);
+                throw preview_workspace_error("MAGI-2 prepared graph exceeds the configured device budget: " + label);
             }
         }
         int target_nodes = 0, other_nodes = 0, target_matmul = 0, target_flash = 0;
@@ -379,7 +393,7 @@ preview_denoise_stats run_preview_denoiser(
             }
         }
         if (!llama_ssd_reserve_prepared_compute_graph(sched, gf, required, runtime, UINT64_MAX, {})) {
-            throw std::runtime_error("cannot reserve native MAGI-2 graph: " + label);
+            throw preview_workspace_error("cannot reserve native MAGI-2 graph: " + label);
         }
         if (!is_host) {
             peak_device_workspace = std::max(peak_device_workspace, target_workspace());
@@ -390,7 +404,7 @@ preview_denoise_stats run_preview_denoiser(
             return;
         }
         if (!ggml_backend_sched_alloc_prepared(sched, gf)) {
-            throw std::runtime_error("cannot allocate native MAGI-2 graph: " + label);
+            throw preview_workspace_error("cannot allocate native MAGI-2 graph: " + label);
         }
         if (profile) {
             const auto recorded = runtime.services.events->event("ssd.magi2.graph.placement", "{\"step\":" + std::to_string(step) +
@@ -443,23 +457,55 @@ preview_denoise_stats run_preview_denoiser(
         save_step(ctx, gf, update.video, t.video, i);
         save_step(ctx, gf, update.audio, t.audio, i);
     };
+    const auto shrink_after_refusal = [&](const preview_workspace_error & error) {
+        ggml_backend_sched_reset(sched);
+        graph.reset();
+        if (!model.shrink_stream_ring()) { return false; }
+        note_memory_change();
+        LLAMA_LOG_INFO("MAGI-2 retrying graph admission with %u dense ring slots: %s\n",
+            model.stream_ring_weights(), error.what());
+        return true;
+    };
+    const auto execute = [&](const auto & build, const std::string & label, size_t step = 0, int32_t layer = -1) {
+        for (;;) {
+            build();
+            try {
+                compute(label, step, layer);
+                return;
+            } catch (const preview_workspace_error & error) {
+                if (!shrink_after_refusal(error)) { throw; }
+            }
+        }
+    };
     ggml_backend_sched_reset(sched);
     if (model.needs_dense_placement()) {
         stream_reservation_scope sizing(model);
         // Reserve the four production graph shapes while only mandatory weights are
         // resident. All dense blocks share a shape, as do the routed blocks.
-        build_pre(0);
-        compute("pre-adapter reserve", 0, -1, true);
-        for (int32_t layer : {0, model.routed_layers().front().id}) {
-            build_block(layer);
-            compute("block reserve", 0, layer, true);
-        }
         size_t longest_step = 0;
         for (size_t i = 1; i < schedule.size(); ++i) {
             if (schedule.corrector_order(i) > schedule.corrector_order(longest_step)) { longest_step = i; }
         }
-        build_post(longest_step);
-        compute("post-adapter and solver reserve", 0, -1, true);
+        for (;;) {
+            // A failed probe can have allocated scratch for the part it sized.
+            // Include any retained scratch and start fresh after resizing the ring.
+            peak_device_workspace = target_workspace();
+            try {
+                build_pre(0);
+                compute("pre-adapter reserve", 0, -1, true);
+                for (int32_t layer : {0, model.routed_layers().front().id}) {
+                    build_block(layer);
+                    compute("block reserve", 0, layer, true);
+                }
+                build_post(longest_step);
+                compute("post-adapter and solver reserve", 0, -1, true);
+                break;
+            } catch (const preview_workspace_error & error) {
+                if (!shrink_after_refusal(error)) { throw; }
+            }
+        }
+        LLAMA_LOG_INFO("MAGI-2 dense SSD ring: %u slots, %llu allocated bytes\n",
+            model.stream_ring_weights(), (unsigned long long) model.stream_ring_bytes());
         model.hold_dense(peak_device_workspace, peak_device_workspace - target_workspace() + wddm_reserve);
         const auto pinned = model.pin_dense(runtime.services.host);
         if (pinned && runtime.services.events) {
@@ -474,8 +520,7 @@ preview_denoise_stats run_preview_denoiser(
         keep_device_room(-1);
         const auto emb = preview_time_embedding(schedule.normalized_timestep(i));
         ggml_backend_tensor_set(t.time, emb.data(), 0, sizeof(emb));
-        build_pre(i);
-        compute("pre-adapter");
+        execute([&] { build_pre(i); }, "pre-adapter");
         for (int32_t layer = 0; layer < preview_layers; ++layer) {
             keep_device_room(layer);
             const auto before = ggml_time_us();
@@ -486,8 +531,7 @@ preview_denoise_stats run_preview_denoiser(
                 ggml_backend_sched_ssd_copy_stats_get(sched, &start);
                 sources_start = model.copy_sources();
             }
-            build_block(layer);
-            compute("block " + std::to_string(layer), i, layer);
+            execute([&] { build_block(layer); }, "block " + std::to_string(layer), i, layer);
             if (report_stream) {
                 ggml_backend_sched_ssd_copy_stats final{};
                 ggml_backend_sched_ssd_copy_stats_get(sched, &final);
@@ -509,14 +553,14 @@ preview_denoise_stats run_preview_denoiser(
                     ",\"host_copy_bytes\":" + std::to_string(from(stream_source::host)) +
                     ",\"backend\":" + backend +
                     ",\"read_us\":" + std::to_string(final.dense_read_us - start.dense_read_us) +
+                    ",\"ring_slots\":" + std::to_string(model.stream_ring_weights()) +
                     ",\"ring_bytes\":" + std::to_string(model.stream_ring_bytes()) + "}");
                 if (!recorded) { throw std::runtime_error(recorded.error); }
             }
             if (progress) { progress(i, layer, uint64_t(ggml_time_us() - before)); }
         }
         keep_device_room(preview_layers);
-        build_post(i);
-        compute("post-adapter and solver");
+        execute([&] { build_post(i); }, "post-adapter and solver");
     }
 
     if (runtime.calls - calls_start != schedule.size() * (preview_layers - 4) ||
