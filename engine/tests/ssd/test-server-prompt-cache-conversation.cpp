@@ -657,15 +657,36 @@ static void test_chat_request_reports_branch_points() {
             "the app's tools come first, then each MCP server's in the order of their names: " +
                 params.at("prompt").get<std::string>());
     const std::vector<std::string> tools_points = points(params);
-    require(tools_points.size() == 3, "a point where each group of tools ends");
+    require(tools_points.size() == 4, "a point where the tools start and where each group of tools ends");
     require(context_points(params).empty(), "none of them in the user's context");
     // where the renders part, here one byte into the next tag; the server keeps the state of the whole tokens before
-    require(tools_points[0] == system + "<tool>read</tool><tool>write</tool><", "after the app's tools: " + tools_points[0]);
-    require(tools_points[1] == system + "<tool>read</tool><tool>write</tool><tool>mcp__docs__search</tool><",
-            "after the first server's: " + tools_points[1]);
-    require(tools_points[2] == system + "<tool>read</tool><tool>write</tool><tool>mcp__docs__search</tool>"
+    require(tools_points[0] == system + "<", "where the tools start, after the instructions: " + tools_points[0]);
+    require(tools_points[1] == system + "<tool>read</tool><tool>write</tool><", "after the app's tools: " + tools_points[1]);
+    require(tools_points[2] == system + "<tool>read</tool><tool>write</tool><tool>mcp__docs__search</tool><",
+            "after the first server's: " + tools_points[2]);
+    require(tools_points[3] == system + "<tool>read</tool><tool>write</tool><tool>mcp__docs__search</tool>"
                 "<tool>mcp__web::fetch</tool><tool>mcp__web::open</tool><",
-            "after the last tool, where another would go: " + tools_points[2]);
+            "after the last tool, where another would go: " + tools_points[3]);
+
+    // the app's own tools and the custom ones in sets, as the ChatGPT desktop app offers them: namespaces, then tools
+    // of no set; the custom tools the code-mode exec declares, the app's own, then those of its MCP server mcp__app.
+    // A point where each run of one set ends, the order as sent.
+    json with_sets = body;
+    with_sets["tools"] = json::array({tool("functions::wait"), tool("functions::ask"), tool("collaboration::spawn"),
+                                      tool("read"), tool("patch"), tool("clock__now"), tool("mcp__app__open"),
+                                      tool("mcp__app__close")});
+    with_sets[SERVER_CUSTOM_TOOLS] = json::array({"patch", "clock__now", "mcp__app__open", "mcp__app__close"});
+    const json sets_params = parse(with_sets);
+    const std::string own_sets = system + "<tool>functions::wait</tool><tool>functions::ask</tool>";
+    require(points(sets_params) ==
+                std::vector<std::string>({ system + "<", own_sets + "<", own_sets + "<tool>collaboration::spawn</tool><",
+                                           own_sets + "<tool>collaboration::spawn</tool><tool>read</tool><",
+                                           own_sets + "<tool>collaboration::spawn</tool><tool>read</tool>"
+                                                      "<tool>patch</tool><tool>clock__now</tool><",
+                                           own_sets + "<tool>collaboration::spawn</tool><tool>read</tool>"
+                                                      "<tool>patch</tool><tool>clock__now</tool><tool>mcp__app__open</tool>"
+                                                      "<tool>mcp__app__close</tool><" }),
+            "a point where each set's tools end: " + json(points(sets_params)).dump());
 
     // the custom tools that the conversion of a Responses request names (SERVER_CUSTOM_TOOLS) come last, after the
     // MCP servers' tools, so a state is kept before them; the field stays in the request
@@ -676,7 +697,7 @@ static void test_chat_request_reports_branch_points() {
     const std::string own_and_web = system + "<tool>read</tool><tool>write</tool><tool>mcp__web::fetch</tool>";
     require(custom_params.at("prompt").get<std::string>().rfind(own_and_web + "<tool>functions::exec</tool><|im_end|>\n", 0) == 0,
             "the custom tools come after the MCP servers' tools: " + custom_params.at("prompt").get<std::string>());
-    require(points(custom_params) == std::vector<std::string>({ system + "<tool>read</tool><tool>write</tool><",
+    require(points(custom_params) == std::vector<std::string>({ system + "<", system + "<tool>read</tool><tool>write</tool><",
                                                                 own_and_web + "<", own_and_web + "<tool>functions::exec</tool><" }),
             "a point where the MCP servers' tools end, before the custom tools: " + json(points(custom_params)).dump());
     require(custom_params.at(SERVER_CUSTOM_TOOLS) == json::array({"functions::exec"}), "the field is passed on");

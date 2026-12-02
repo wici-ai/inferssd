@@ -84,21 +84,28 @@ for an engine published within the last hour, it leaves the directory as it is. 
 ## Making them
 
 A prefix cache is made by running the app's request through a server of the published engine with an empty prompt
-cache: the server saves the state after the shared prefix. The request is the one the app sends on that system with
-the configuration the desktop app gives it, with the user's identifiers already replaced by the server's stand-ins
-(`tools/server/inferssd/identifiers.h`), so the tokens are the ones every user's server renders.
+cache and `--checkpoint-branch-points`: the server saves the state after the shared prefix. The request is the one the
+app sends on that system with the configuration the desktop app gives it, with the user's identifiers already replaced
+by the server's stand-ins (`tools/server/inferssd/identifiers.h`), so the tokens are the ones every user's server
+renders.
 
-The state carries checkpoints where the prompts of other users or setups are likely to part. A sliding-window model,
-such as Gemma 4, keeps one at each group of tools and where the data in the user's context starts. Supported
-Qwen3-Next and Qwen3.5/3.6 hybrid models can keep the point where that data starts during a single-sequence
-text ubatch. A request of the same app and setup that parts there, in the app's other mode or with commands the
-user approved, can resume from that checkpoint. So can one with MCP servers of the user's own: in Codex and ChatGPT
-desktop app requests the server offers their tools as text with that data, at the end of the user's context, and the
-template's tool list at the top of the prompt keeps the tools every user has, the app's own and those of the MCP
-servers another installed app adds, which the server gives every request. The model still calls them as any other
-tool. Codex's list of skills is split the same way: only Codex's system skills stay, and every other skill goes to
-the end of the context, the plugins' too. The ChatGPT desktop app's plugins update on their own, and a plugin of the
-user's account can take the place of one the app bundles, so they differ from one user to the next.
+The state carries checkpoints where the prompts of other users or setups are likely to part: where the tools start,
+where each group of tools ends (a namespace such as the ChatGPT desktop app's `functions` or `collaboration`, an MCP
+server, a run of the app's other tools), and where the data in the user's context starts. A group of fewer than 512
+tokens gets none of its own: resuming at the point before it costs little more. A sliding-window model, such as Gemma
+4, keeps these checkpoints on every server. Supported Qwen3-Next and Qwen3.5/3.6 hybrid models can save a state only
+between prompt batches, and every extra batch reads the model's weights once more. A server keeps the point where the
+context data starts during a single-sequence text ubatch, and the other points only with `--checkpoint-branch-points`,
+which the server that makes the prefix caches runs with. The checkpoints then come with the prefix cache to every
+user, and a request that parts in the middle of the tools resumes at the group before. A request of the same app and
+setup that parts where the context data starts, in the app's other mode or with commands the user approved, can resume
+from that checkpoint. So can one with MCP servers of the user's own: in Codex and ChatGPT desktop app requests the
+server offers their tools as text with that data, at the end of the user's context, and the template's tool list at
+the top of the prompt keeps the tools every user has, the app's own and those of the MCP servers another installed app
+adds, which the server gives every request. The model still calls them as any other tool. Codex's list of skills is
+split the same way: only Codex's system skills stay, and every other skill goes to the end of the context, the
+plugins' too. The ChatGPT desktop app's plugins update on their own, and a plugin of the user's account can take the
+place of one the app bundles, so they differ from one user to the next.
 
 The stand-ins are those of the system the server runs on, so a server renders another system's requests as that
 system's servers do only when told which system they come from. With `INFERSSD_IDENTIFIERS_OS` set to `macos`,
