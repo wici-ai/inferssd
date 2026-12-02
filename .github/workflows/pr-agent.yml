@@ -5,7 +5,9 @@ name: pr-agent
 
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+    # edited: also when the base changes, so a pull request stacked on another one is reviewed once GitHub
+    # retargets it to main after the one below merges. A head already reviewed is not reviewed again.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   # A maintainer starts the reviewer by hand, for example on a pull request from an author without write
   # access after reading its head commit.
   workflow_dispatch:
