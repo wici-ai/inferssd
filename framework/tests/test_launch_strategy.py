@@ -99,6 +99,27 @@ def native(out, spec):
     return parse(text, "settings.ssd", overrides=spec.overrides, platform="linux")
 
 
+@pytest.mark.parametrize(
+    ("env_device", "extra", "reserve"),
+    [
+        ("none", (), 0),
+        ("CUDA0", ("-dev", "none"), 0),
+        ("none", ("--device", "CUDA0"), 1024),
+    ],
+)
+def test_busy_gpu_reserve_follows_selected_devices(tmp_path, env_device, extra, reserve):
+    inputs, spec, host, adapter, out = strategic(tmp_path, gpus=((X86_GPU, 30 << 30, 2),))
+    host["engine_gpu_backends"] = ["CUDA"]
+    inputs = replace(
+        inputs, environment=(*inputs.environment, ("LLAMA_ARG_DEVICE", env_device)), extra=extra
+    )
+    result, _, stderr = resolved(inputs, spec, adapter, out)
+    assert result.code == 0, stderr
+    setting = native(out, spec).at("vram.reserve_mib")
+    assert setting.value == reserve
+    assert (setting.origin == "default") == (reserve == 0)
+
+
 def test_recorded_strategy_fills_what_the_user_left_unset(tmp_path):
     inputs, spec, _, adapter, out = strategic(tmp_path)
     result, line, stderr = resolved(inputs, spec, adapter, out)

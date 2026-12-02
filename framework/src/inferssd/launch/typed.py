@@ -440,8 +440,14 @@ def _resolve(
         "-ot",
         "-sm",
     )
-    for x in s.inputs.extra:
-        name = x.split("=", 1)[0]
+    selected_devices = s.env.get("LLAMA_ARG_DEVICE")
+    for index, x in enumerate(s.inputs.extra):
+        name, separator, argument = x.partition("=")
+        if name in ("-dev", "--device"):
+            if separator:
+                selected_devices = argument
+            elif index + 1 < len(s.inputs.extra):
+                selected_devices = s.inputs.extra[index + 1]
         if name.startswith("--"):
             name = name.replace("_", "-")  # the server's long option spelling
         if name in protected or name.startswith(("--ssd-",) + glued):
@@ -532,6 +538,10 @@ def _resolve(
     if gpu_backends is None:
         built = s.value("engine_gpu_backends", binary)
         gpu_backends = None if built is None else tuple(cast(list[str], built))
+    # The native device list overrides discovery for this launch. A CPU-only
+    # context has no GPU tier, even if another process is using a visible GPU.
+    if selected_devices == "none":
+        gpu_backends = ()
     # Fit oversized and ordinary weights. K3 also fits its dense weights
     # before the SSD tier takes the remaining device memory.
     draft_eligible = experts and facts.architecture in DRAFT_ARCHITECTURES
@@ -903,7 +913,11 @@ def _resolve(
                 raise ValueError(
                     f"{item.key} ({item.location}) configures the expert tier of "
                     + " or ".join(backend.split(","))
-                    + ", which this engine was built without"
+                    + (
+                        ", disabled by the CPU-only device selection"
+                        if selected_devices == "none"
+                        else ", which this engine was built without"
+                    )
                 )
     # The sink's I/O thread keeps its own CPUs; decode runs on the first decode threads.
     if set(cast(tuple[int, ...], value.at("cpu.io_cpus").value)) & set(
