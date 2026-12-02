@@ -697,6 +697,10 @@ struct llm_build_minicpm3 : public llm_graph_context {
     llm_build_minicpm3(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_minimax_01 : public llm_graph_context {
+    llm_build_minimax_01(const llama_model & model, const llm_graph_params & params);
+};
+
 struct llm_build_minimax_m3 : public llm_graph_context {
     llm_build_minimax_m3(const llama_model & model, const llm_graph_params & params);
 

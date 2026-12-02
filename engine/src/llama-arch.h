@@ -178,6 +178,7 @@ enum llm_arch {
     LLM_ARCH_RICURSIVE = 165,
     LLM_ARCH_MINIMAX_M3 = 166,
     LLM_ARCH_KIMI_K31 = 167,
+    LLM_ARCH_MINIMAX_01 = 168,
 };
 
 enum llm_kv {

@@ -182,6 +182,7 @@ struct llama_hparams {
 
     // for Kimi Linear KDA
     uint32_t n_embd_head_kda = 0;
+    uint32_t n_embd_head_la = 0;
 
     // Kimi K3
     uint32_t n_expert_latent      = 0;

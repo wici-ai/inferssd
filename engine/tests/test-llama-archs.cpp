@@ -382,6 +382,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         }
     }
 
+    if (arch == LLM_ARCH_MINIMAX_01) {
+        ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, uint32_t(2));
+        ms.add_kv(LLM_KV_RESIDUAL_SCALE, 3.5565588f);
+    }
+
     if (arch == LLM_ARCH_MINIMAX_M3) {
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,   uint32_t(8));
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS, uint32_t(1));
@@ -771,6 +776,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_SMALLTHINKER:
         case LLM_ARCH_LLADA_MOE:
         case LLM_ARCH_GROVEMOE:
+        case LLM_ARCH_MINIMAX_01:
         case LLM_ARCH_MINIMAX_M2:
         case LLM_ARCH_MINIMAX_M3:
         case LLM_ARCH_RND1:

@@ -491,6 +491,7 @@ const char * llm_type_name(llm_type type) {
         case LLM_TYPE_290B:          return "290B";
         case LLM_TYPE_314B:          return "314B";
         case LLM_TYPE_405B:          return "405B";
+        case LLM_TYPE_456B:          return "456B";
         case LLM_TYPE_671B:          return "671B";
         case LLM_TYPE_SMALL:         return "0.1B";
         case LLM_TYPE_MEDIUM:        return "0.4B";
@@ -4305,6 +4306,33 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     case 32: type = LLM_TYPE_8B; break;
                     default: type = LLM_TYPE_UNKNOWN;
                 }
+            } break;
+        case LLM_ARCH_MINIMAX_01:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_RESIDUAL_SCALE, hparams.f_residual_scale);
+
+                hparams.n_embd_head_la = hparams.n_embd_head_k();
+                const uint64_t head = hparams.n_embd_head_la;
+                if (head == 0 || head != hparams.n_embd_head_v() || hparams.n_head() == 0 ||
+                        head * head > std::numeric_limits<uint32_t>::max() / hparams.n_head() ||
+                        !std::isfinite(hparams.f_residual_scale)) {
+                    throw std::runtime_error("invalid MiniMax 01 recurrent attention dimensions or residual scale");
+                }
+
+                if (!ml.get_key_or_arr(LLM_KV_ATTENTION_RECURRENT_LAYERS,
+                        hparams.recurrent_layer_arr, hparams.n_block(), false)) {
+                    uint32_t full_attn_interval = 8;
+                    ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
+                    if (full_attn_interval == 0) {
+                        throw std::runtime_error("MiniMax 01 full attention interval must be positive");
+                    }
+                    for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                        hparams.recurrent_layer_arr[il] = (il + 1) % full_attn_interval != 0;
+                    }
+                }
+
+                type = hparams.n_layer == 80 ? LLM_TYPE_456B : LLM_TYPE_UNKNOWN;
             } break;
         case LLM_ARCH_MINIMAX_M3:
             {
@@ -10624,6 +10652,45 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.attn_k_norm_b = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "bias",   i), { n_embd_head_k }, TENSOR_NOT_REQUIRED);
                     }
                 } break;
+            case LLM_ARCH_MINIMAX_01:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    if (output == nullptr) {
+                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                    }
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+                        const int64_t n_head = hparams.n_head(i);
+                        const int64_t n_q = n_embd_head_k * n_head;
+                        const int64_t n_ff = hparams.n_ff(i);
+
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+                        if (hparams.is_recurrent(i)) {
+                            layer.attn_norm_2 = create_tensor(tn(LLM_TENSOR_ATTN_NORM_2, "weight", i), {n_q}, 0);
+                            layer.wqkv = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "weight", i), {n_embd, 3 * n_q}, 0);
+                            layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_q}, 0);
+                        } else {
+                            create_tensor_qkv(layer, i, n_embd, n_q, hparams.n_embd_k_gqa(i), hparams.n_embd_v_gqa(i), 0);
+                        }
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_q, n_embd}, 0);
+
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+                        layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, 0);
+                        layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i),
+                                {n_embd, 2 * n_ff, n_expert}, TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
+                        if (layer.ffn_gate_up_exps == nullptr) {
+                            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i),
+                                    {n_embd, n_ff, n_expert}, TENSOR_NOT_REQUIRED);
+                            layer.ffn_up_exps = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS, "weight", i),
+                                    {n_embd, n_ff, n_expert}, 0);
+                        }
+                        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i),
+                                {n_ff, n_embd, n_expert}, 0);
+                    }
+                } break;
             case LLM_ARCH_MINIMAX_M3:
                 {
                     const int64_t n_expert_shared = hparams.n_expert_shared;
@@ -13375,6 +13442,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_apertus>(*this, params);
             } break;
+        case LLM_ARCH_MINIMAX_01:
+            {
+                llm = std::make_unique<llm_build_minimax_01>(*this, params);
+            } break;
         case LLM_ARCH_MINIMAX_M3:
             {
                 llm = std::make_unique<llm_build_minimax_m3>(*this, params);
@@ -13710,6 +13781,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_SEED_OSS:
         case LLM_ARCH_GROVEMOE:
         case LLM_ARCH_APERTUS:
+        case LLM_ARCH_MINIMAX_01:
         case LLM_ARCH_MINIMAX_M2:
         case LLM_ARCH_COGVLM:
         case LLM_ARCH_MINIMAX_M3:

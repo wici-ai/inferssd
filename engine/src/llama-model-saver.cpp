@@ -367,6 +367,11 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,      hparams.indexer_n_head);
     add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,      hparams.indexer_head_size);
     add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,           hparams.indexer_top_k);
+    if (model->arch == LLM_ARCH_MINIMAX_01) {
+        const auto recurrent = llm_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS);
+        gguf_set_arr_data(gguf_ctx, recurrent.c_str(), GGUF_TYPE_BOOL,
+                hparams.recurrent_layer_arr.data(), hparams.n_layer);
+    }
     if (model->arch == LLM_ARCH_MINIMAX_M3) {
         add_kv(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,   hparams.indexer_block_size);
         add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS, hparams.indexer_local_blocks);
