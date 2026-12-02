@@ -2,10 +2,11 @@
 """MAGI-2 uses the normal measured planner to prepare its native arguments."""
 
 import json
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
-from test_launch_strategy import X86_DRIVE, X86_FILE, runtime_record
+from test_launch_strategy import X86_DRIVE, X86_FILE, X86_GPU, runtime_record
 from test_strategy_inputs import muse_like, recorded_facts
 
 from inferssd.app import magi2
@@ -22,9 +23,19 @@ def preview(monkeypatch, tmp_path):
     model.write_text(json.dumps({"weight_map": {"a": weights.name, "b": weights.name}}))
     # One eligible card is full and another can hold the graph.
     devices = [
-        {"name": "CUDA0", "backend": "CUDA", "free_bytes": 256 << 20},
+        {"name": "CUDA0", "backend": "CUDA", "free_bytes": 30 << 30},
         {"name": "CUDA1", "backend": "CUDA", "free_bytes": 24 << 30},
     ]
+    second_gpu = "GPU-00000000-0000-4000-8000-000000000017"
+    characteristics = load(X86_FILE)
+    identity = dict(characteristics["identity"]["hard"]["gpus"][0], uuid=second_gpu)
+    characteristics["identity"]["hard"]["gpus"].append(identity)
+    measured = deepcopy(characteristics["gpus"][0])
+    measured.update(uuid=second_gpu, index=1, name="second card", pci_bus_id="0000:02:00.0")
+    for mode, rate in (("pinned", 3.3e9), ("pageable", 2.1e9)):
+        for copy in measured["h2d"][mode]:
+            copy["Bps"] = rate
+    characteristics["gpus"].append(measured)
 
     def inspect(argv, **kwargs):
         assert argv == [
@@ -62,11 +73,14 @@ def preview(monkeypatch, tmp_path):
                 assert fact.arguments == (str(model.resolve()), str(weights.resolve()))
                 return Reply(X86_DRIVE)
             assert fact.name == "runtime_facts"
-            return Reply(runtime_record())
+            live = runtime_record(gpus=((second_gpu, 24 << 30, 1), (X86_GPU, 256 << 20, 0)))
+            # Native CUDA order can differ from the management readings.
+            live["cuda_uuids"] = [X86_GPU, second_gpu]
+            return Reply(live)
 
     monkeypatch.setattr(magi2, "host_platform", lambda: "linux")
     monkeypatch.setattr(magi2, "run_captured", inspect)
-    monkeypatch.setattr(magi2, "characteristics", lambda *args: dumps(load(X86_FILE)))
+    monkeypatch.setattr(magi2, "characteristics", lambda *args: dumps(characteristics))
     monkeypatch.setattr(magi2, "LiveArtifacts", Artifacts)
     monkeypatch.setattr(magi2, "memory_limit_bytes", lambda host: 48 << 30)
     return model, devices
@@ -80,7 +94,12 @@ def test_preview_uses_planned_device_pools_and_settings(preview, tmp_path):
     assert int(native["--threads"]) > 0 and int(native["--batch-threads"]) == 60
     settings = parse((tmp_path / "preview.ssd").read_text())
     assert settings.at("cpu.io_cpus").value == (60,)
-    assert "drive_gbps" in dict(settings.at("place.costs").value)
+    costs = dict(settings.at("place.costs").value)
+    assert costs["link_gbps"] == 3.3
+    assert costs["pageable_gbps"] == 2.1
+    assert "second card host-to-device" in settings.at("place.costs").receipt
+    assert "drive_gbps" in costs
+    assert settings.at("vram.reserve_mib").value == 1024
 
 
 def test_preview_respects_explicit_threads_and_ssd_settings(preview, tmp_path):

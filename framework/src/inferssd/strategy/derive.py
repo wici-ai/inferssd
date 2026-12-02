@@ -18,8 +18,8 @@ from __future__ import annotations
 import hashlib
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import Optional
+from dataclasses import dataclass, replace
+from typing import Optional, Union
 
 from inferssd.configuration.settings import (
     PLATFORMS,
@@ -79,6 +79,43 @@ class Strategy:
     server_args: tuple[str, ...]
     inputs: Inputs
     notes: tuple[str, ...]
+    graph: Optional[GraphPlacement] = None
+
+
+@dataclass(frozen=True)
+class Device:
+    """Native capabilities, free memory and GGML ordinal of an eligible graph device."""
+
+    name: str
+    backend: str
+    free_bytes: int
+    shared_memory: bool = False
+    gpu_experts: bool = True
+
+    @property
+    def index(self) -> Optional[int]:
+        # GGML CUDA and ROCm name devices after their backend and native ordinal.
+        suffix = self.name.removeprefix(self.backend)
+        return int(suffix) if suffix.isdecimal() else None
+
+
+@dataclass(frozen=True)
+class WholeGraph:
+    """A workload whose resident weights and graph stay on one device."""
+
+    cpu: str
+    devices: tuple[Device, ...]
+    working_bytes: int
+    requested: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class GraphPlacement:
+    device: str
+    uuid: Optional[str]
+    reason: str
+    runtime: RuntimeFacts
+    cpu_experts: bool = False
 
 
 def span(cpus: Sequence[int]) -> str:
@@ -135,6 +172,85 @@ def tier_gpus(
 def gpu_reserve_mib(usable: Optional[Sequence[GPUState]]) -> int:
     """The launch's VRAM reserve for other compute processes on usable devices."""
     return SHARED_GPU_RESERVE_MIB if any(gpu.processes for gpu in usable or ()) else 0
+
+
+def cuda_order(
+    characteristics: Optional[Characteristics], runtime: RuntimeFacts
+) -> tuple[str, ...]:
+    """The identity of each native CUDA ordinal, with a fallback for old recordings."""
+    if runtime.cuda_uuids is not None:
+        return runtime.cuda_uuids
+    return cuda_device_order(characteristics) if characteristics is not None else ()
+
+
+def place_graph(
+    workload: WholeGraph,
+    characteristics: Optional[Characteristics],
+    runtime: RuntimeFacts,
+    reserve_mib: Optional[int],
+    budget: Union[str, int],
+    force_unified: bool,
+) -> GraphPlacement:
+    """Choose the device before pricing its links and setting the expert cache."""
+    states = tier_gpus(runtime, characteristics)
+    cuda = cuda_order(characteristics, runtime)
+
+    def live(device: Device) -> Optional[GPUState]:
+        same_backend = tuple(gpu for gpu in states or () if gpu.backend == device.backend)
+        if device.backend == "CUDA" and device.index is not None and device.index < len(cuda):
+            uuid = cuda[device.index]
+            return next((gpu for gpu in same_backend if gpu.uuid == uuid), None)
+        return same_backend[0] if len(same_backend) == 1 and device.index in (None, 0) else None
+
+    def room(device: Device, reading: Optional[GPUState]) -> int:
+        free = device.free_bytes
+        if reading is not None and reading.free_bytes is not None:
+            free = min(free, reading.free_bytes)
+        if device.shared_memory or (force_unified and device.backend == "CUDA"):
+            if runtime.available_bytes is not None:
+                free = min(free, runtime.available_bytes)
+        if device.backend in TIER_BACKENDS:
+            reserve = (
+                reserve_mib
+                if reserve_mib is not None
+                else gpu_reserve_mib([reading] if reading else ())
+            )
+            free -= reserve << 20
+        return free
+
+    eligible = []
+    for device in workload.devices:
+        if workload.requested is not None and device.name != workload.requested:
+            continue
+        reading = live(device)
+        free = room(device, reading)
+        if free >= workload.working_bytes and (device.gpu_experts or budget in (0, "auto")):
+            eligible.append((device, reading, free))
+    best = max(eligible, key=lambda row: (row[0].gpu_experts and budget != 0, row[2]), default=None)
+    if best is None:
+        if workload.requested not in (None, workload.cpu):
+            raise ValueError(
+                f"device {workload.requested} cannot run this graph with the current capabilities, "
+                "memory and SSD settings"
+            )
+        reason = (
+            "requested device" if workload.requested else "no GPU has room for the supported graph"
+        )
+        return GraphPlacement(
+            workload.cpu, None, reason, replace(runtime, gpu_backends=(), gpus=(), cuda_uuids=())
+        )
+    device, reading, free = best
+    reason = f"{device.backend} has {free} free bytes for the graph's working set"
+    if not device.gpu_experts:
+        reason += ", with SSD experts computed on the CPU"
+    uuid = reading.uuid if reading is not None else None
+    target = replace(
+        runtime,
+        gpu_backends=(device.backend,),
+        gpus=(reading,) if reading is not None else None,
+        cuda_uuids=(uuid,) if device.backend == "CUDA" and uuid else (),
+    )
+    return GraphPlacement(device.name, uuid, reason, target, cpu_experts=not device.gpu_experts)
 
 
 def _validated(choices: Mapping[str, tuple[str, str]], platform: str) -> dict[str, Choice]:
@@ -698,7 +814,7 @@ def cuda_placement(
     devices = tier_gpus(runtime, characteristics)
     if model.experts is None or not devices or len(devices) < 2:
         return ()
-    order = cuda_device_order(characteristics) if runtime.cuda_uuids is None else runtime.cuda_uuids
+    order = cuda_order(characteristics, runtime)
     readings = {device.uuid: device for device in devices}
     if len(order) != len(devices) or set(order) != readings.keys():
         return ()
@@ -736,6 +852,8 @@ def derive(
     vram_reserve_mib: Optional[int] = None,
     force_unified: bool = False,
     fit_layers: bool = False,
+    whole_graph: Optional[WholeGraph] = None,
+    vram_budget: Union[str, int] = "auto",
 ) -> Strategy:
     """The strategy for one launch of MODEL on this machine; see the module docstring."""
     if platform not in PLATFORMS:
@@ -745,6 +863,13 @@ def derive(
         raise ValueError("the machine characteristics describe another platform")
     notes: list[str] = []
     choices: dict[str, tuple[str, str]] = {}
+    graph = None
+    if whole_graph is not None:
+        graph = place_graph(
+            whole_graph, characteristics, runtime, vram_reserve_mib, vram_budget, force_unified
+        )
+        runtime = graph.runtime
+        notes.append(f"device: {graph.device}, {graph.reason}")
     threads, io, why = placement(characteristics, model, runtime, notes)
     choices["cpu.io_cpus"] = (span(io) if io else "", why)
     choices["cpu.decode_participants"] = ("0", "decode computes on every thread of its pool")
@@ -837,16 +962,18 @@ def derive(
                 "prefill: the SSD sink for every pass; it reads only what the VRAM tier and the "
                 "RAM cache do not hold"
             )
+    if graph is not None and graph.cpu_experts:
+        choices["vram.budget"] = ("0", graph.reason)
     # A prompt in one pass, on every platform: a pass reads every expert it routes to once, whatever
     # computes it. The engine reserves each prompt's own graph, a smaller one where that does not
     # fit, and the expert caches give back what it needs. A model without routed experts reads
     # none of its weights a pass, and keeps the launch's batch sizes.
-    if experts is not None:
+    if graph is None and experts is not None:
         notes.append(
             "prefill: one pass a prompt, -b and -ub as large as the context; a pass reads every "
             "expert it routes to once"
         )
-    else:
+    elif graph is None:
         notes.append(
             "prefill: the launch's batch sizes; a pass reads none of the model's weights, which "
             "has no routed experts"
@@ -859,14 +986,21 @@ def derive(
                 f"the memory budget of {runtime.memory_budget_bytes} bytes",
             )
             notes.append(f"host.budget_mib: {mib} from the memory budget")
-    arguments = SERVER_ARGS + cuda_placement(
-        characteristics, model, runtime, vram_reserve_mib or 0, force_unified, fit_layers
+    arguments = (
+        ()
+        if graph is not None
+        else SERVER_ARGS
+        + cuda_placement(
+            characteristics, model, runtime, vram_reserve_mib or 0, force_unified, fit_layers
+        )
     )
-    notes.append("server: " + " ".join(arguments))
+    if arguments:
+        notes.append("server: " + " ".join(arguments))
     return Strategy(
         settings=_validated(choices, platform),
         threads=threads,
         server_args=arguments,
         inputs=Inputs(hashlib.sha256(text.encode()).hexdigest(), model.paths, platform),
         notes=tuple(notes),
+        graph=graph,
     )

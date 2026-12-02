@@ -20,8 +20,9 @@ from inferssd.launch.resources import executable, installed_resources, probe_pat
 from inferssd.launch.typed import materialized_settings, threadpools
 from inferssd.launch.types import Fact, LaunchInput, Reply, State, Threads
 from inferssd.platform.captured_command import run_captured
+from inferssd.strategy.derive import Device, WholeGraph
 from inferssd.strategy.inputs import memory_limit_bytes, model_facts_from, read_runtime
-from inferssd.strategy.launch import Device, WholeGraph, plan
+from inferssd.strategy.launch import plan
 
 
 class _LiveStrategy(State):
