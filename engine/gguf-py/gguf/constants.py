@@ -6948,6 +6948,8 @@ class VisionProjectorType:
     MERALION = "meralion"  # audio: Whisper + gated MLP adaptor
     INKLING2V = "inkling2v"
     LFM3VL = "lfm3vl"
+    D1OMNI_V = "d1omni_v"
+    D1OMNI_A = "d1omni_a"
     LFM2 = "lfm2"
     KIMIVL = "kimivl"
     PADDLEOCR = "paddleocr"
