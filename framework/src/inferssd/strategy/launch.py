@@ -23,11 +23,24 @@ from typing import Any, Optional, Union, cast
 
 from inferssd.configuration.settings import Setting, Snapshot
 from inferssd.launch.types import State, Threads
-from inferssd.machine.characteristics import loads
-from inferssd.strategy.derive import Strategy, derive, tier_backends
+from inferssd.machine.characteristics import Characteristics, loads
+from inferssd.strategy.derive import (
+    GraphPlacement,
+    Strategy,
+    WholeGraph,
+    derive,
+    place_graph,
+    tier_backends,
+)
 from inferssd.strategy.drafting import drafting, routed_ms
 from inferssd.strategy.estimate import Estimate, decode_estimate
-from inferssd.strategy.inputs import ModelFacts, cuda_device_order, runtime_facts_from, visible_gpus
+from inferssd.strategy.inputs import (
+    ModelFacts,
+    RuntimeFacts,
+    cuda_device_order,
+    runtime_facts_from,
+    visible_gpus,
+)
 from inferssd.strategy.merge import apply, server_arguments
 
 
@@ -45,72 +58,6 @@ class Planned:
     # the MTP head the server drafts with, which the expert sources list too
     draft_head: Optional[str] = None
     device: Optional[str] = None
-
-
-@dataclass(frozen=True)
-class Device:
-    """An eligible whole-graph device and its free memory at the native probe."""
-
-    name: str
-    backend: str
-    free_bytes: int
-    shared_memory: bool = False
-    gpu_experts: bool = True
-
-
-@dataclass(frozen=True)
-class WholeGraph:
-    """A workload that places its resident weights and graph on one device."""
-
-    cpu: str
-    devices: tuple[Device, ...]
-    working_bytes: int
-    requested: Optional[str] = None
-
-    def choose(self, settings: Snapshot, available: Optional[int]) -> tuple[str, str, Snapshot]:
-        reserve = cast(int, settings.at("vram.reserve_mib").value) << 20
-        budget = settings.at("vram.budget").value
-
-        def room(device: Device) -> int:
-            free = device.free_bytes
-            if device.shared_memory and available is not None:
-                free = min(free, available)
-            return free - (reserve if device.backend in ("CUDA", "ROCm") else 0)
-
-        eligible = [
-            device
-            for device in self.devices
-            if room(device) >= self.working_bytes and (device.gpu_experts or budget in (0, "auto"))
-        ]
-        if self.requested == self.cpu:
-            return self.cpu, "requested device", settings
-        if self.requested is not None:
-            eligible = [device for device in eligible if device.name == self.requested]
-            if not eligible:
-                raise ValueError(
-                    f"device {self.requested} cannot run this graph with the current capabilities, "
-                    "memory and SSD settings"
-                )
-        best = max(eligible, key=lambda d: (d.gpu_experts and budget != 0, room(d)), default=None)
-        if best is None:
-            return self.cpu, "no compatible GPU has room for the graph's working set", settings
-        reason = f"{best.backend} has {room(best)} free bytes for the graph's working set"
-        if not best.gpu_experts and budget == "auto":
-            reason += ", and its unsupported expert layout runs on the CPU"
-            fallback = Setting(
-                "vram.budget",
-                0,
-                "strategy",
-                "device capabilities",
-                " source=strategy; input=" + reason,
-            )
-            settings = replace(
-                settings,
-                entries=tuple(
-                    fallback if item.key == fallback.key else item for item in settings.entries
-                ),
-            )
-        return best.name, reason, settings
 
 
 @dataclass(frozen=True)
@@ -166,16 +113,60 @@ def plan(
     pays as it runs, down to none.
     """
 
-    def skipped(reason: str) -> Planned:
+    reserve = settings.at("vram.reserve_mib")
+    reserve_mib = cast(int, reserve.value) if reserve.origin != "default" else None
+    vram_budget = cast(Union[str, int], settings.at("vram.budget").value)
+    force_unified = "GGML_CUDA_ENABLE_UNIFIED_MEMORY" in s.env
+
+    def graph_receipt(graph: GraphPlacement) -> dict[str, object]:
+        return {"device": graph.device, "device_uuid": graph.uuid, "device_reason": graph.reason}
+
+    def read_runtime(characteristics: Optional[Characteristics], routed: bool) -> RuntimeFacts:
+        backends = tier_backends(gpu_backends, characteristics) if routed else []
+        value = runtime_facts_from(s.value("runtime_facts", *backends))
+        if value.cuda_uuids is None and characteristics is not None:
+            # Legacy recordings kept memory readings and the unmasked native profile.
+            order = cuda_device_order(characteristics, s.env.get("CUDA_DEVICE_ORDER"))
+            visible = visible_gpus(list(enumerate(order)), s.env.get("CUDA_VISIBLE_DEVICES"))
+            value = replace(value, cuda_uuids=tuple(uuid for _, uuid in visible))
+        available = value.available_bytes
+        return replace(
+            value,
+            available_bytes=None if available is None else min(available, memory),
+            memory_budget_bytes=memory,
+            gpu_backends=gpu_backends,
+        )
+
+    def skipped(reason: str, runtime: Optional[RuntimeFacts] = None) -> Planned:
         s.emit("inferssd launch: no launch strategy: " + reason + "\n", "stderr")
         receipt: dict[str, object] = {"skipped": reason}
-        device = None
-        if whole_graph is not None:
-            device, why, configured = whole_graph.choose(settings, memory)
-            receipt.update(device=device, device_reason=why)
-        else:
-            configured = settings
-        return Planned(configured, threads, (), receipt, device=device)
+        if whole_graph is None:
+            return Planned(settings, threads, (), receipt)
+        graph = place_graph(
+            whole_graph,
+            None,
+            runtime or read_runtime(None, True),
+            reserve_mib,
+            vram_budget,
+            force_unified,
+        )
+        receipt.update(graph_receipt(graph))
+        configured = settings
+        if graph.cpu_experts and vram_budget == "auto":
+            fallback = Setting(
+                "vram.budget",
+                0,
+                "strategy",
+                "device capabilities",
+                " source=strategy; input=" + graph.reason,
+            )
+            configured = replace(
+                settings,
+                entries=tuple(
+                    fallback if entry.key == fallback.key else entry for entry in settings.entries
+                ),
+            )
+        return Planned(configured, threads, (), receipt, device=graph.device)
 
     text = s.value("machine_characteristics")
     if text is None:
@@ -183,22 +174,7 @@ def plan(
     characteristics = loads(cast(str, text))
     model = model_facts()
     key = cast(Optional[str], s.value("model_drive_key", *paths))
-    backends = tier_backends(gpu_backends, characteristics) if model.experts is not None else []
-    runtime = runtime_facts_from(s.value("runtime_facts", *backends))
-    if runtime.cuda_uuids is None:
-        # Legacy recordings kept memory readings and the unmasked native profile.
-        order = cuda_device_order(characteristics, s.env.get("CUDA_DEVICE_ORDER"))
-        visible = visible_gpus(list(enumerate(order)), s.env.get("CUDA_VISIBLE_DEVICES"))
-        runtime = replace(runtime, cuda_uuids=tuple(uuid for _, uuid in visible))
-    available = runtime.available_bytes
-    runtime = replace(
-        runtime,
-        available_bytes=None if available is None else min(available, memory),
-        memory_budget_bytes=memory,
-        gpu_backends=gpu_backends,
-    )
-    # Placement must use the reserve the native context will actually receive.
-    reserve = settings.at("vram.reserve_mib")
+    runtime = read_runtime(characteristics, model.experts is not None)
 
     def derived(facts: ModelFacts) -> Strategy:
         return derive(
@@ -207,28 +183,37 @@ def plan(
             runtime,
             platform,
             model_drive_key=key,
-            vram_reserve_mib=cast(int, reserve.value) if reserve.origin != "default" else None,
-            force_unified="GGML_CUDA_ENABLE_UNIFIED_MEMORY" in s.env,
+            vram_reserve_mib=reserve_mib,
+            force_unified=force_unified,
             fit_layers=fit_layers,
+            whole_graph=whole_graph,
+            vram_budget=vram_budget,
         )
 
     try:
         strategy = derived(model)
     except ValueError as error:
-        return skipped(str(error))
+        return skipped(str(error), runtime)
 
     def planned(
         strategy: Strategy, note: Optional[str] = None, head: Optional[str] = None
     ) -> Planned:
         if note is not None:
             strategy = replace(strategy, notes=strategy.notes + (note,))
-        applied = apply(strategy, settings, threads)
-        arguments = (
-            server_arguments(strategy, (*placement, *s.inputs.extra), s.env)
-            if whole_graph is None
-            else ()
-        )
-        pairs = strategy.server_args if whole_graph is None else ()
+        configured = settings
+        graph = strategy.graph
+        if graph is not None and graph.cpu_experts and vram_budget == "auto":
+            # The explicit auto spelling follows the device's policy too.
+            configured = replace(
+                settings,
+                entries=tuple(
+                    replace(item, origin="default") if item.key == "vram.budget" else item
+                    for item in settings.entries
+                ),
+            )
+        applied = apply(strategy, configured, threads)
+        arguments = server_arguments(strategy, (*placement, *s.inputs.extra), s.env)
+        pairs = strategy.server_args
         yielded = [option for option in pairs[::2] if option not in arguments[::2]]
         kept = list(applied.kept) + ["server " + option for option in yielded]
         left = set(kept) | set(applied.dropped)
@@ -260,21 +245,18 @@ def plan(
             "dropped": list(applied.dropped),
             "notes": list(strategy.notes),
         }
-        device = None
-        configured = applied.settings
-        if whole_graph is not None:
-            device, why, configured = whole_graph.choose(applied.settings, runtime.available_bytes)
-            receipt.update(device=device, device_reason=why)
+        if graph is not None:
+            receipt.update(graph_receipt(graph))
         # One pass a prompt saves the weight reads a pass makes: a model with routed experts reads
         # the experts each pass routes to; one without them reads none of its weights a pass.
         return Planned(
-            configured,
+            applied.settings,
             applied.threads,
             arguments,
             receipt,
-            one_pass=model.experts is not None,
+            one_pass=model.experts is not None and graph is None,
             draft_head=head,
-            device=device,
+            device=graph.device if graph is not None else None,
         )
 
     head = draft_head.find() if draft_head is not None else None
