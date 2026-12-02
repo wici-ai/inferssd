@@ -101,6 +101,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_GRANITE,          "granite"          },
     { LLM_ARCH_GRANITE_MOE,      "granitemoe"       },
     { LLM_ARCH_GRANITE_HYBRID,   "granitehybrid"    },
+    { LLM_ARCH_GRANITE_SWITCH,   "graniteswitch"    },
     { LLM_ARCH_CHAMELEON,        "chameleon"        },
     { LLM_ARCH_WAVTOKENIZER_DEC, "wavtokenizer-dec" },
     { LLM_ARCH_PLM,              "plm"              },
@@ -371,6 +372,12 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_TOKENIZER_FIM_PAD_ID,           "tokenizer.ggml.fim_pad_token_id"         },
     { LLM_KV_TOKENIZER_FIM_REP_ID,           "tokenizer.ggml.fim_rep_token_id"         },
     { LLM_KV_TOKENIZER_FIM_SEP_ID,           "tokenizer.ggml.fim_sep_token_id"         },
+
+    { LLM_KV_ADAPTER_COUNT,                   "%s.adapters.count"                },
+    { LLM_KV_ADAPTER_TOKEN_IDS_ACTIVATE,      "%s.adapters.token_ids_activate"   },
+    { LLM_KV_ADAPTER_TOKEN_IDS_SUBSTITUTE,    "%s.adapters.token_ids_substitute" },
+    { LLM_KV_ADAPTER_LORA_RANK,               "%s.adapters.lora_rank"            },
+    { LLM_KV_ADAPTER_ROUTER_GAIN,             "%s.adapters.router_gain"           },
 
     { LLM_KV_ADAPTER_TYPE,                    "adapter.type"               },
     { LLM_KV_ADAPTER_LORA_ALPHA,              "adapter.lora.alpha"         },
@@ -1113,6 +1120,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_K2_HORIZON:
+        case LLM_ARCH_GRANITE_SWITCH:
             return false;
         default:
             return true;

@@ -364,7 +364,33 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_TOKENIZER_FIM_REP_ID,              uint32_t(vocab.token_fim_rep()));
     add_kv(LLM_KV_TOKENIZER_FIM_SEP_ID,              uint32_t(vocab.token_fim_sep()));
 
-    // TODO: implement LoRA support
+    if (model->arch == LLM_ARCH_GRANITE_SWITCH) {
+        const auto & sw = model->granite_switch;
+        std::vector<llama_token> activate(sw.n_adapters);
+        std::vector<llama_token> substitute(sw.n_adapters);
+        for (const auto & entry : sw.adapter_token_to_slot) {
+            const size_t index = entry.second - 1;
+            activate[index] = entry.first;
+            substitute[index] = sw.adapter_token_to_substitute.at(entry.first);
+        }
+        add_kv(LLM_KV_ADAPTER_COUNT,                sw.n_adapters);
+        add_kv(LLM_KV_ADAPTER_LORA_RANK,            sw.max_lora_rank);
+        add_kv(LLM_KV_ADAPTER_ROUTER_GAIN,           sw.router_gain);
+        add_kv(LLM_KV_ADAPTER_TOKEN_IDS_ACTIVATE,   activate);
+        add_kv(LLM_KV_ADAPTER_TOKEN_IDS_SUBSTITUTE, substitute);
+        for (const char * key : {"graniteswitch.decision.type", "tokenizer.chat_template.systemone"}) {
+            const auto it = model->gguf_kv.find(key);
+            if (it != model->gguf_kv.end()) {
+                gguf_set_val_str(gguf_ctx, key, it->second.c_str());
+            }
+        }
+        if (model->gguf_kv.count("tokenizer.chat_template.systemone")) {
+            const char * templates[] = {"systemone"};
+            gguf_set_arr_str(gguf_ctx, "tokenizer.chat_templates", templates, 1);
+        }
+    }
+
+    // TODO: implement external LoRA support
     // add_kv(LLM_KV_ADAPTER_TYPE,                      ???);
     // add_kv(LLM_KV_ADAPTER_LORA_ALPHA,                ???);
     // add_kv(LLM_KV_ADAPTER_LORA_TASK_NAME,            ???);

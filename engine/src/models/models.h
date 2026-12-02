@@ -429,6 +429,40 @@ struct llm_build_gptneox : public llm_graph_context {
     llm_build_gptneox(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_granite_switch : public llm_graph_context {
+    llm_build_granite_switch(const llama_model & model, const llm_graph_params & params);
+
+private:
+    const llama_model & model;
+
+    ggml_tensor * build_switched_lora_delta(
+              ggml_tensor * lora_a,
+              ggml_tensor * lora_b,
+              ggml_tensor * cur,
+              ggml_tensor * ids);
+
+    ggml_tensor * build_switched_lora_mm(
+              ggml_tensor * w,
+              ggml_tensor * lora_a,
+              ggml_tensor * lora_b,
+              ggml_tensor * cur,
+              ggml_tensor * ids);
+
+    ggml_tensor * build_attention_layer(
+              ggml_tensor             * cur,
+              ggml_tensor             * inp_pos,
+              ggml_tensor             * adapter_ids,
+              llm_graph_input_attn_kv * inp_attn,
+        const int64_t                 n_embd_head,
+        const int                     il);
+
+    ggml_tensor * build_layer_ffn(
+              ggml_tensor       * cur,
+              ggml_tensor       * inpSA,
+              ggml_tensor       * adapter_ids,
+        const int                 il);
+};
+
 struct llm_build_granite : public llm_graph_context {
     llm_build_granite(const llama_model & model, const llm_graph_params & params);
 

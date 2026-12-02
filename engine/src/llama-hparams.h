@@ -103,6 +103,7 @@ struct llama_hparams {
     uint32_t moe_latent_size      = 0;
     uint32_t nextn_predict_layers = 0; // NextN blocks after the model's in the file
     uint32_t n_mtp = 0; // the NextN blocks loaded (layers n_layer .. n_layer + n_mtp - 1), the MTP draft head; 0 without
+    int32_t router_layer = -1; // extra KV layer for Granite Switch's weightless adapter router
 
     float f_norm_eps;
     float f_norm_rms_eps;
@@ -369,7 +370,7 @@ struct llama_hparams {
     uint32_t n_block() const;
 
     // the layers loaded: the model's and the MTP head's
-    uint32_t n_layer_all() const { return n_layer + n_mtp; }
+    uint32_t n_layer_all() const { return n_layer + n_mtp + (router_layer >= 0 ? 1 : 0); }
 
     // the hidden state of a token an MTP head reads: the residual before the final norm, all hc streams of qwen4exp
     uint32_t n_embd_h() const { return n_embd * (dsv4_hc_mult > 1 ? dsv4_hc_mult : 1); }

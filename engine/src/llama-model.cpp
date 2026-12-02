@@ -2859,6 +2859,58 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 // For Granite MoE Shared
                 ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, /* required */ false);
             } break;
+        case LLM_ARCH_GRANITE_SWITCH:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_LOGIT_SCALE,                 hparams.f_logit_scale);
+                ml.get_key(LLM_KV_RESIDUAL_SCALE,              hparams.f_residual_scale, false);
+                ml.get_key(LLM_KV_EMBEDDING_SCALE,             hparams.f_embedding_scale, false);
+                ml.get_key(LLM_KV_ATTENTION_SCALE,             hparams.f_attention_scale, false);
+
+                hparams.rope_finetuned = true;
+                ml.get_key(LLM_KV_ROPE_SCALING_FINETUNED, hparams.rope_finetuned, false);
+
+                switch (hparams.n_layer) {
+                    case 40: type = hparams.n_embd == 4096 ? LLM_TYPE_8B : LLM_TYPE_3B; break;
+                    case 64: type = LLM_TYPE_30B; break;
+                    default: type = LLM_TYPE_UNKNOWN; break;
+                }
+
+                auto & sw = granite_switch;
+                ml.get_key(LLM_KV_ADAPTER_COUNT, sw.n_adapters);
+                ml.get_key(LLM_KV_ADAPTER_LORA_RANK, sw.max_lora_rank);
+                ml.get_key(LLM_KV_ADAPTER_ROUTER_GAIN, sw.router_gain, false);
+                if (sw.n_adapters == 0 || sw.n_adapters > 4096 ||
+                        sw.max_lora_rank == 0 || sw.max_lora_rank > 4096 ||
+                        !std::isfinite(sw.router_gain) || sw.router_gain <= 0.0f) {
+                    throw std::runtime_error("graniteswitch: invalid adapter count, LoRA rank, or router gain");
+                }
+
+                std::vector<llama_token> activate;
+                std::vector<llama_token> substitute;
+                ml.get_arr(LLM_KV_ADAPTER_TOKEN_IDS_ACTIVATE, activate);
+                ml.get_arr(LLM_KV_ADAPTER_TOKEN_IDS_SUBSTITUTE, substitute);
+                if (activate.size() != sw.n_adapters || substitute.size() != sw.n_adapters) {
+                    throw std::runtime_error("graniteswitch: adapter token arrays do not match the adapter count");
+                }
+
+                for (uint32_t i = 0; i < sw.n_adapters; ++i) {
+                    // Slot 0 holds the zero delta for the base model.
+                    if (!sw.adapter_token_to_slot.emplace(activate[i], i + 1).second) {
+                        throw std::runtime_error("graniteswitch: duplicate adapter activation token");
+                    }
+                    sw.adapter_token_to_substitute.emplace(activate[i], substitute[i]);
+                }
+
+                // Append a single-head KV layer for the router, with no weights or MTP head.
+                const uint32_t router = hparams.n_layer;
+                if (router == 0 || router >= LLAMA_MAX_LAYERS) {
+                    throw std::runtime_error("graniteswitch: invalid block count for the router layer");
+                }
+                hparams.router_layer = router;
+                hparams.n_head_arr[router] = hparams.n_head_kv_arr[router] = 1;
+                hparams.n_ff_arr[router] = 0;
+            } break;
         case LLM_ARCH_GRANITE_HYBRID:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -3929,6 +3981,61 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         };
 
         switch (arch) {
+            case LLM_ARCH_GRANITE_SWITCH:
+                {
+                    const int64_t n_slots     = (int64_t) granite_switch.n_adapters + 1; // slot 0 = base/zero delta
+                    const int64_t n_rank      = (int64_t) granite_switch.max_lora_rank;
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+                    for (const auto & tokens : granite_switch.adapter_token_to_substitute) {
+                        if (tokens.first < 0 || tokens.first >= n_vocab || tokens.second < 0 || tokens.second >= n_vocab) {
+                            throw std::runtime_error("graniteswitch: adapter activation or substitute token is outside the vocabulary");
+                        }
+                    }
+
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    if (output == NULL) {
+                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                    }
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+                        const int64_t n_embd_q  = hparams.n_embd_head_k(i) * hparams.n_head(i);
+                        const int64_t n_embd_kv = hparams.n_embd_k_gqa(i);
+                        const int64_t n_ff      = hparams.n_ff(i);
+
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+
+                        layer.wqkv = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "weight", i), {n_embd, n_embd_q + 2*n_embd_kv}, 0);
+                        layer.wo   = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_q, n_embd}, 0);
+
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+
+                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, 0);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
+                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
+
+                        auto & sl = layer.switch_lora;
+
+                        sl.a_q = create_tensor(tn(LLM_TENSOR_ATTN_Q, "lora_a", i), {n_embd,  n_rank, n_slots}, 0);
+                        sl.b_q = create_tensor(tn(LLM_TENSOR_ATTN_Q, "lora_b", i), {n_rank, n_embd_q, n_slots}, 0);
+                        sl.a_k = create_tensor(tn(LLM_TENSOR_ATTN_K, "lora_a", i), {n_embd,  n_rank, n_slots}, 0);
+                        sl.b_k = create_tensor(tn(LLM_TENSOR_ATTN_K, "lora_b", i), {n_rank, n_embd_kv, n_slots}, 0);
+                        sl.a_v = create_tensor(tn(LLM_TENSOR_ATTN_V, "lora_a", i), {n_embd,  n_rank, n_slots}, 0);
+                        sl.b_v = create_tensor(tn(LLM_TENSOR_ATTN_V, "lora_b", i), {n_rank, n_embd_kv, n_slots}, 0);
+
+                        sl.a_o = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "lora_a", i), {n_embd_q, n_rank, n_slots}, 0);
+                        sl.b_o = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "lora_b", i), {n_rank,   n_embd, n_slots}, 0);
+
+                        sl.a_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "lora_a", i), {n_embd, n_rank, n_slots}, 0);
+                        sl.b_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "lora_b", i), {n_rank,  n_ff,  n_slots}, 0);
+                        sl.a_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "lora_a", i), {n_embd, n_rank, n_slots}, 0);
+                        sl.b_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "lora_b", i), {n_rank,  n_ff,  n_slots}, 0);
+                        sl.a_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "lora_a", i), {  n_ff, n_rank, n_slots}, 0);
+                        sl.b_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "lora_b", i), {n_rank, n_embd, n_slots}, 0);
+                    }
+                } break;
             case LLM_ARCH_LLAMA:
             case LLM_ARCH_REFACT:
             case LLM_ARCH_MINICPM:
@@ -9958,6 +10065,7 @@ void llama_model::print_info() const {
         if (arch == LLM_ARCH_MINICPM ||
                 arch == LLM_ARCH_GRANITE ||
                 arch == LLM_ARCH_GRANITE_MOE ||
+                arch == LLM_ARCH_GRANITE_SWITCH ||
                 arch == LLM_ARCH_GRANITE_HYBRID ||
                 arch == LLM_ARCH_NEMOTRON_H_MOE) {
             LLAMA_LOG_INFO("%s: f_embedding_scale     = %f\n", __func__, hparams.f_embedding_scale);
@@ -10653,6 +10761,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_granite>(*this, params);
             } break;
+        case LLM_ARCH_GRANITE_SWITCH:
+            {
+                llm = std::make_unique<llm_build_granite_switch>(*this, params);
+            } break;
         case LLM_ARCH_GRANITE_HYBRID:
             {
                 llm = std::make_unique<llm_build_granite_hybrid>(*this, params);
@@ -10945,6 +11057,8 @@ int32_t llama_n_head(const llama_model * model) {
 
 llama_rope_type llama_model_rope_type(const llama_model * model) {
     switch (model->arch) {
+        case LLM_ARCH_GRANITE_SWITCH:
+            return model->hparams.rope_finetuned ? LLAMA_ROPE_TYPE_NORM : LLAMA_ROPE_TYPE_NONE;
         // these models do not use RoPE
         case LLM_ARCH_CLIP:
         case LLM_ARCH_GPT2:

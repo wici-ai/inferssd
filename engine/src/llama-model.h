@@ -218,6 +218,32 @@ struct llama_layer_nextn {
     struct ggml_tensor * hc_head_up       = nullptr;
 };
 
+struct llama_layer_switch_lora {
+    ggml_tensor * a_q = nullptr;
+    ggml_tensor * b_q = nullptr;
+    ggml_tensor * a_k = nullptr;
+    ggml_tensor * b_k = nullptr;
+    ggml_tensor * a_v = nullptr;
+    ggml_tensor * b_v = nullptr;
+    ggml_tensor * a_o = nullptr;
+    ggml_tensor * b_o = nullptr;
+
+    ggml_tensor * a_gate = nullptr;
+    ggml_tensor * b_gate = nullptr;
+    ggml_tensor * a_up   = nullptr;
+    ggml_tensor * b_up   = nullptr;
+    ggml_tensor * a_down = nullptr;
+    ggml_tensor * b_down = nullptr;
+};
+
+struct llama_granite_switch {
+    uint32_t n_adapters = 0;
+    uint32_t max_lora_rank = 0;
+    float router_gain = 15.0f;
+    std::unordered_map<llama_token, int32_t> adapter_token_to_slot;
+    std::unordered_map<llama_token, llama_token> adapter_token_to_substitute;
+};
+
 struct llama_layer {
     ggml_tensor * index_q_proj = nullptr;
     ggml_tensor * index_k_proj = nullptr;
@@ -575,6 +601,7 @@ struct llama_layer {
     struct llama_layer_shortconv shortconv;
 
     struct llama_layer_nextn nextn;
+    llama_layer_switch_lora switch_lora;
 };
 
 struct llama_device {
@@ -603,6 +630,7 @@ struct llama_model {
 
     llama_hparams hparams = {};
     llama_vocab   vocab;
+    llama_granite_switch granite_switch;
 
     // for classifier models
     std::vector<std::string> classifier_labels;

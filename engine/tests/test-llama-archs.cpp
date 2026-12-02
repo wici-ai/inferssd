@@ -331,6 +331,14 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERTS_PER_GROUP,          uint32_t(1));
     }
 
+    if (arch == LLM_ARCH_GRANITE_SWITCH) {
+        ms.add_kv(LLM_KV_ADAPTER_COUNT, uint32_t(2));
+        ms.add_kv(LLM_KV_ADAPTER_LORA_RANK, uint32_t(8));
+        ms.add_kv(LLM_KV_ADAPTER_ROUTER_GAIN, 15.0f);
+        ms.add_kv(LLM_KV_ADAPTER_TOKEN_IDS_ACTIVATE, std::vector<uint32_t>{4, 5});
+        ms.add_kv(LLM_KV_ADAPTER_TOKEN_IDS_SUBSTITUTE, std::vector<uint32_t>{6, 7});
+    }
+
     ms.add_kv(LLM_KV_POSNET_EMBEDDING_LENGTH,   n_embd);
     ms.add_kv(LLM_KV_POSNET_BLOCK_COUNT,        n_layer);
     ms.add_kv(LLM_KV_CONVNEXT_EMBEDDING_LENGTH, n_embd);
