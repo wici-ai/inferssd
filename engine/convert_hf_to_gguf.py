@@ -14641,6 +14641,268 @@ class DeepseekV4Model(TextModel):
         self.ftype = gguf.LlamaFileType.MOSTLY_MXFP4_MOE
 
 
+# Engram hash constants from inference/engram.py, stored in the GGUF: the token map needs the HF tokenizers
+# normalizers and the multipliers numpy's PCG64 stream, neither of which the runtime has.
+
+def _is_prime(n: int) -> bool:
+    if n < 2 or n % 2 == 0:
+        return n == 2
+    return all(n % d for d in range(3, math.isqrt(n) + 1, 2))
+
+
+def engram_primes(n_layers: int, max_ngram_size: int, n_heads: int, vocab_size: int) -> list[list[list[int]]]:
+    """EngramLayout.from_args: [layer][ngram order 2..max][head] bucket moduli, never reused across layers."""
+    seen: set[int] = set()
+    out: list[list[list[int]]] = []
+    for _ in range(n_layers):
+        per_ngram = []
+        for _ in range(max_ngram_size - 1):
+            sizes, cur = [], vocab_size - 1
+            for _ in range(n_heads):
+                cand = cur + 1
+                while not _is_prime(cand) or cand in seen:
+                    cand += 1
+                cur = cand
+                seen.add(cur)
+                sizes.append(cur)
+            per_ngram.append(sizes)
+        out.append(per_ngram)
+    return out
+
+
+def engram_multipliers(layer_ids: list[int], max_ngram_size: int, compressed_vocab_size: int) -> list[list[int]]:
+    """compute_hash_multipliers: odd, bounded so that token_id * multiplier cannot overflow int64."""
+    bound = max(1, (np.iinfo(np.int64).max // compressed_vocab_size) // 2)
+    rows = []
+    for layer_id in layer_ids:
+        rng = np.random.default_rng(10007 * layer_id)
+        values = rng.integers(low=0, high=bound, size=(max_ngram_size,), dtype=np.int64)
+        rows.append([int(v) * 2 + 1 for v in values])
+    return rows
+
+
+def engram_compressed_token_map(tokenizer_dir: Path) -> tuple[list[int], int]:
+    """build_compressed_token_map: token id -> compressed id (tokens that normalize alike collapse)."""
+    from tokenizers import Regex, normalizers
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir, trust_remote_code=False)
+    assert tokenizer is not None
+    sentinel = "\ue000"
+    normalizer = normalizers.Sequence([
+        normalizers.NFKC(),
+        normalizers.NFD(),
+        normalizers.StripAccents(),
+        normalizers.Lowercase(),
+        normalizers.Replace(Regex(r"[ \t\r\n]+"), " "),
+        normalizers.Replace(Regex(r"^ $"), sentinel),
+        normalizers.Strip(),
+        normalizers.Replace(sentinel, " "),
+    ])
+    backend = tokenizer.backend_tokenizer
+    key_to_new: dict[str, int] = {}
+    lookup = [0] * len(tokenizer)
+    for token_id in range(len(tokenizer)):
+        text = backend.decode([token_id], skip_special_tokens=False)
+        if "\ufffd" in text:
+            key = backend.id_to_token(token_id)
+            assert key is not None
+        else:
+            normalized = normalizer.normalize_str(text)
+            key = normalized if normalized else text
+        lookup[token_id] = key_to_new.setdefault(key, len(key_to_new))
+    return lookup, len(key_to_new)
+
+
+def _e8m0_check(scale_u8: np.ndarray, name: str) -> None:
+    # e4m3 (|x| in [2^-9, 448]) * 2^(e - 127) is exact in BF16 for e in [3, 246]
+    if scale_u8.size and (int(scale_u8.min()) < 3 or int(scale_u8.max()) > 246):
+        raise ValueError(f"{name}: E8M0 scale exponents outside [3, 246], the dequantized values would not be exact")
+
+
+@ModelBase.register("DeepseekV41ForCausalLM")
+class DeepseekV41Model(DeepseekV4Model):
+    """Convert the backbone and streamed Engram table. DSpark and vision are separate exports."""
+    model_arch = gguf.MODEL_ARCH.DEEPSEEK41
+
+    _ENGRAM_EMBED_RE = re.compile(r"layers\.(\d+)\.engram\.embed\.(weight|scale)$")
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.hparams.setdefault("num_hash_layers", 0)  # no hash-routed layers in V4.1
+        self._f32 = self.ftype == gguf.LlamaFileType.ALL_F32
+        qc = self.hparams.get("quantization_config") or {}
+        self._fp8_block = tuple(qc.get("weight_block_size") or (32, 32))
+        if self._fp8_block != (32, 32):
+            raise ValueError(f"unsupported V4.1 FP8 block shape {self._fp8_block!r}")
+        if qc.get("scale_fmt", "ue8m0") != "ue8m0":
+            raise ValueError(f"unsupported FP8 scale format {qc.get('scale_fmt')!r}")
+        if self.hparams.get("gate_temp", 1.0) != 1.0:
+            raise ValueError("gate_temp != 1 is not supported (the router logits would need dividing by it)")
+
+        template = Path(__file__).parent / "models" / "templates" / "deepseek-ai-DeepSeek-V4.1.jinja"
+        self.gguf_writer.add_chat_template(template.read_text(encoding="utf-8"))
+
+    def lazy_local_tensor(self, tensor: gguf.utility.LocalTensor) -> Callable[[], Tensor]:
+        if tensor.dtype == "F8_E8M0":
+            # E8M0 stores base-2 exponents. Read the bytes directly on every PyTorch version.
+            tensor = gguf.utility.LocalTensor("U8", tensor.shape, tensor.data_range)
+        return super().lazy_local_tensor(tensor)
+
+    def set_gguf_parameters(self):
+        if self.remote_hf_model_id and self.hparams.get("engram_layer_ids"):
+            raise ValueError("download the local safetensors shards to stream the DeepSeek-V4.1 Engram table")
+        super().set_gguf_parameters()
+        hp = self.hparams
+        w = self.gguf_writer
+        w.add_attention_kv_source_layers(hp["kv_source_layer_ids"])
+        w.add_indexer_source_layers(hp["index_source_layer_ids"])
+        if hp.get("candidate_source_layer_id", -1) >= 0:
+            w.add_indexer_candidate_source_layer(hp["candidate_source_layer_id"])
+            w.add_indexer_candidate_top_k_blocks(hp["candidate_topk_blocks"])
+            w.add_indexer_candidate_block_size(hp["candidate_block_size"])
+
+        # GGUF cannot hold empty arrays: the Engram keys are omitted when the model has no Engram layers
+        layer_ids = list(hp.get("engram_layer_ids") or [])
+        if layer_ids:
+            max_ngram, n_heads = hp["engram_max_ngram_size"], hp["engram_n_heads"]
+            primes = engram_primes(len(layer_ids), max_ngram, n_heads, hp["engram_vocab_size"])
+            for li, layer_primes in enumerate(primes):
+                if sum(p for per in layer_primes for p in per) != hp["engram_num_embeddings"][li]:
+                    raise ValueError(f"engram layer {layer_ids[li]}: prime sum != num_embeddings")
+            token_map, cvocab = engram_compressed_token_map(self.dir_model)
+            if cvocab != hp["engram_compressed_vocab_size"] or len(token_map) != hp["vocab_size"]:
+                raise ValueError(f"compressed token map ({len(token_map)} -> {cvocab}) does not match the config")
+            # absolute row offsets into the concatenated table
+            sizes = [p for layer in primes for per in layer for p in per]
+            offsets = [sum(sizes[:i]) for i in range(len(sizes))]
+            w.add_key_value(gguf.Keys.PerLayerEmbedding.LAYERS.format(arch=w.arch), layer_ids,
+                            gguf.GGUFValueType.ARRAY, gguf.GGUFValueType.UINT32)
+            w.add_ple_ngram_size(max_ngram)
+            w.add_ple_heads_per_ngram(n_heads)
+            w.add_embedding_length_per_layer_input(hp["engram_head_dim"])
+            w.add_ple_layer_multipliers([m for row in engram_multipliers(layer_ids, max_ngram, cvocab) for m in row])
+            w.add_ple_head_offsets(offsets)
+            w.add_ple_head_vocab_sizes(sizes)
+            w.add_engram_pad_token_id(hp["engram_pad_token_id"])
+            w.add_engram_token_map(token_map)
+
+    def dequant_model(self):
+        bo, bi = self._fp8_block
+
+        def dequant(weight: Tensor, scale: Tensor) -> Tensor:
+            out_f, in_f = weight.shape
+            s = torch.exp2(scale.view(torch.uint8).float() - 127).repeat_interleave(bo, 0)[:out_f].repeat_interleave(bi, 1)[:, :in_f]
+            return weight.float() * s
+
+        for weight_name, dtype in self.source_dtypes.items():
+            if dtype != torch.float8_e4m3fn or self._ENGRAM_EMBED_RE.fullmatch(weight_name):
+                continue
+            scale_name = weight_name.removesuffix(".weight") + ".scale"
+            if scale_name not in self.model_tensors:
+                raise ValueError(f"DeepSeek V4.1 FP8 tensor {weight_name!r} requires {scale_name!r}")
+            weight = self.model_tensors[weight_name]
+            scale = self.model_tensors.pop(scale_name)
+            out_f, in_f = weight().shape
+            if tuple(scale().shape) != (-(-out_f // bo), -(-in_f // bi)):
+                raise ValueError(f"{weight_name}: scale shape {tuple(scale().shape)} does not match {(bo, bi)} blocks")
+            _e8m0_check(LazyTorchTensor.to_eager(scale()).view(torch.uint8).numpy(), scale_name)
+            self.model_tensors[weight_name] = lambda w=weight, s=scale: dequant(w(), s())
+            self.fp8_dequantized.add(weight_name)
+
+    def _engram_sources(self, names: set[str]) -> dict[str, gguf.utility.LocalTensor]:
+        index = self.dir_model / "model.safetensors.index.json"
+        if index.is_file():
+            with index.open(encoding="utf-8") as f:
+                weight_map = json.load(f)["weight_map"]
+            shards = {self.dir_model / weight_map[name] for name in names}
+        else:
+            shards = {self.dir_model / "model.safetensors"}
+        sources = {}
+        for shard in shards:
+            with gguf.utility.SafetensorsLocal(shard) as tensors:
+                sources.update((name, tensors[name]) for name in names & tensors.keys())
+        if set(sources) != names:
+            raise ValueError("missing DeepSeek-V4.1 Engram table tensors")
+        return sources
+
+    def _write_engram_tables(self, layer_ids: list[int]) -> None:
+        # official lookup e4m3 * 2^(e8m0 - 127), exact in BF16
+        pairs = [(f"layers.{bid}.engram.embed.weight", f"layers.{bid}.engram.embed.scale") for bid in layer_ids]
+        sources = self._engram_sources({name for pair in pairs for name in pair})
+        parts, dim = [], None
+        for wn, sn in pairs:
+            weight, scale = sources[wn], sources[sn]
+            if len(weight.shape) != 2 or weight.dtype != "F8_E4M3" or scale.dtype not in ("F8_E8M0", "U8"):
+                raise ValueError(f"{wn}: expected E4M3 weights and E8M0 scales")
+            rows, d = weight.shape
+            if d % 32 != 0 or scale.shape != (rows, d // 32) or d != (dim or d):
+                raise ValueError(f"{wn}: expected one e8m0 scale per 32 elements and the same width in every layer")
+            if rows != self.hparams["engram_num_embeddings"][len(parts)]:
+                raise ValueError(f"{wn}: {rows} rows, config says {self.hparams['engram_num_embeddings'][len(parts)]}")
+            del self.model_tensors[wn], self.model_tensors[sn]
+            dim = d
+            parts.append((rows, weight, scale))
+        assert dim is not None
+        name = self.format_tensor_name(gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD)
+        n_rows = sum(rows for rows, _, _ in parts)
+
+        def chunks() -> Iterable[np.ndarray]:
+            def read_rows(tensor: gguf.utility.LocalTensor, width: int, start: int, count: int):
+                source = tensor.data_range
+                offset = source.offset + start * width
+                if offset < source.offset or offset + count * width > source.offset + source.size:
+                    raise ValueError(f"invalid Engram tensor range in {source.filename}")
+                result = np.fromfile(source.filename, dtype=np.uint8, count=count * width, offset=offset)
+                if result.size != count * width:
+                    raise OSError(f"short Engram tensor read in {source.filename} at byte {offset}")
+                return result
+
+            # Cap the dequantized F32 chunk at 32 MiB regardless of table width.
+            chunk_rows = max(1, (32 << 20) // (4 * dim))
+            for rows, weight, scale in parts:
+                for first in range(0, rows, chunk_rows):
+                    count = min(chunk_rows, rows - first)
+                    q = torch.from_numpy(read_rows(weight, dim, first, count)).view(torch.float8_e4m3fn).reshape(-1, 32)
+                    e = read_rows(scale, dim // 32, first, count)
+                    _e8m0_check(e, str(scale.data_range.filename))
+                    v = (q.float() * torch.exp2(torch.from_numpy(e).float().reshape(-1, 1) - 127)).reshape(-1, dim)
+                    yield v.numpy() if self._f32 else v.bfloat16().view(torch.uint16).numpy()
+        qt = gguf.GGMLQuantizationType.F32 if self._f32 else gguf.GGMLQuantizationType.BF16
+        dtype = np.float32 if self._f32 else np.uint16
+        data = np.broadcast_to(np.zeros((), dtype=dtype), (n_rows, dim))
+        self.gguf_writer.add_tensor(name, data, raw_dtype=qt, chunks=chunks)
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        yield from super().generate_extra_tensors()
+        if self.hparams.get("engram_layer_ids"):
+            self._write_engram_tables(list(self.hparams["engram_layer_ids"]))
+
+    LAYER_TENSORS = {
+        **DeepseekV4Model.LAYER_TENSORS,
+        "attn.indexer.wk.weight": gguf.MODEL_TENSOR.INDEXER_ATTN_K,
+        "attn.indexer.k_norm.weight": gguf.MODEL_TENSOR.INDEXER_K_NORM,
+        "engram.wkv.weight": gguf.MODEL_TENSOR.ENGRAM_KV,
+    }
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.endswith(".engram.k_weight"):
+            return  # folded into engram_gate
+        if name.endswith(".engram.q_weight"):
+            # Engram gate weight = q_weight * k_weight (bf16 * bf16 is exact in f32)
+            k = self.model_tensors[name.removesuffix("q_weight") + "k_weight"]
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.ENGRAM_GATE, bid), data_torch.float() * k().float()
+            return
+        yield from super().modify_tensors(data_torch, name, bid)
+
+    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
+        if new_name.endswith((".engram_gate.weight", ".ffn_gate_inp.weight")) or self.source_dtypes.get(name) == torch.float32:
+            return gguf.GGMLQuantizationType.F32
+        if n_dims >= 2 and (name in self.fp8_dequantized or self.source_dtypes.get(name) == torch.bfloat16):
+            return gguf.GGMLQuantizationType.F32 if self._f32 else gguf.GGMLQuantizationType.BF16
+        return False
+
+
 @ModelBase.register(
     "Mistral3ForConditionalGeneration",
     "Ministral3ForCausalLM",
