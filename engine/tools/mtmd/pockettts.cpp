@@ -169,7 +169,7 @@ pockettts_weights::pockettts_weights(clip_ctx * ctx, const clip_pockettts_info &
     const auto codec = [&](pockettts_codec & c, const std::string & sea_prefix, const std::string & tfm_prefix, int layers) {
         pair(sea_prefix + ".conv_in", c.seanet.conv_in_w, c.seanet.conv_in_b);
         pair(sea_prefix + ".conv_out", c.seanet.conv_out_w, c.seanet.conv_out_b);
-        for (size_t i = 0; i < c.seanet.stages.size(); ++i) {
+        for (size_t i = 0; i < pockettts_ratios.size(); ++i) {
             auto & s = c.seanet.stages[i];
             const auto prefix = sea_prefix + ".blk." + std::to_string(i);
             pair(prefix + ".res_conv1", s.res_conv1_w, s.res_conv1_b);

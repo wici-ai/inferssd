@@ -20,7 +20,7 @@ struct pockettts_seanet {
     ggml_tensor * conv_in_b  = nullptr;
     ggml_tensor * conv_out_w = nullptr;
     ggml_tensor * conv_out_b = nullptr;
-    std::array<stage, 3> stages;
+    std::array<stage, 4> stages;
 };
 
 struct pockettts_flow_net {
@@ -90,12 +90,34 @@ struct pockettts_state_slot {
     int64_t ne1;
 };
 
-struct pockettts_graph : clip_graph {
+struct pockettts_codec_graph : clip_graph {
+    using clip_graph::clip_graph;
+
+protected:
+    std::map<std::string, ggml_tensor *> state_in;
+    mutable std::vector<std::pair<std::string, ggml_tensor *>> state_out;
+    bool f32_im2col = false;
+    bool pad_replicate_end = false;
+
+    ggml_tensor * conv1d(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, int stride, int dilation,
+            bool pad_replicate = false, const std::string & state_name = "") const;
+    ggml_tensor * conv_transpose1d(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, int stride,
+            const std::string & state_name = "") const;
+    ggml_tensor * res_unit(ggml_tensor * x, const pockettts_seanet::stage & stage, int dilation,
+            const std::string & state_prefix = "") const;
+    ggml_tensor * seanet_encode(ggml_tensor * x, const pockettts_seanet & seanet,
+            const int * strides = pockettts_ratios.data(), size_t n_stages = pockettts_ratios.size()) const;
+    ggml_tensor * seanet_decode(ggml_tensor * x, const pockettts_seanet & seanet) const;
+    ggml_tensor * transformer(ggml_tensor * x, const pockettts_codec & codec, int heads, float norm_eps,
+            int rope_type = GGML_ROPE_TYPE_NORMAL, ffn_op_type ffn_type = FFN_GELU) const;
+};
+
+struct pockettts_graph : pockettts_codec_graph {
     enum stage_type { STAGE_FLOW, STAGE_WAVEFORM, STAGE_SPEAKER };
 
     pockettts_graph(clip_ctx * ctx, const clip_image_f32 & shape, const pockettts_weights & weights,
             stage_type stage, int n_frames, int speaker_heads = 0, float speaker_eps = 0.0f)
-        : clip_graph(ctx, shape), weights(weights), stage(stage), n_frames(n_frames),
+        : pockettts_codec_graph(ctx, shape), weights(weights), stage(stage), n_frames(n_frames),
           speaker_heads(speaker_heads), speaker_eps(speaker_eps) {}
 
     ggml_cgraph * build() override;
@@ -107,8 +129,6 @@ private:
     const int n_frames;
     const int speaker_heads;
     const float speaker_eps;
-    std::map<std::string, ggml_tensor *> state_in;
-    mutable std::vector<std::pair<std::string, ggml_tensor *>> state_out;
 
     ggml_tensor * modulate(ggml_tensor * x, ggml_tensor * shift, ggml_tensor * scale) const;
     ggml_tensor * time_embed(const pockettts_flow_net::time_embd & te, float t) const;
@@ -116,16 +136,6 @@ private:
 
     void state_inputs(const std::vector<pockettts_state_slot> & slots);
     void state_outputs(ggml_cgraph * graph) const;
-    ggml_tensor * conv1d(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, int stride, int dilation,
-            bool pad_replicate = false, const std::string & state_name = "") const;
-    ggml_tensor * conv_transpose1d(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, int stride,
-            const std::string & state_name = "") const;
-    ggml_tensor * res_unit(ggml_tensor * x, const pockettts_seanet::stage & stage, int dilation,
-            const std::string & state_prefix = "") const;
-
-    ggml_tensor * seanet_encode(ggml_tensor * x, const pockettts_seanet & seanet) const;
-    ggml_tensor * seanet_decode(ggml_tensor * x, const pockettts_seanet & seanet) const;
-    ggml_tensor * transformer(ggml_tensor * x, const pockettts_codec & codec, int heads, float norm_eps) const;
     ggml_tensor * speak_encode();
     ggml_tensor * mimi_decode(ggml_tensor * x) const;
 };

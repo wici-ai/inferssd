@@ -14,7 +14,7 @@ static int64_t div_ceil(int64_t a, int64_t b) {
 
 // x: [T, IC], w: [K, IC, OC] -> [T / stride, OC]
 // the convs are causal, so the whole K - stride padding goes on the left
-ggml_tensor * pockettts_graph::conv1d(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, int stride, int dilation,
+ggml_tensor * pockettts_codec_graph::conv1d(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, int stride, int dilation,
                                                   bool pad_replicate, const std::string & state_name) const {
     const int64_t k_size  = (w->ne[0] - 1) * dilation + 1;
     const int64_t p_total = k_size - stride;
@@ -36,12 +36,27 @@ ggml_tensor * pockettts_graph::conv1d(ggml_tensor * x, ggml_tensor * w, ggml_ten
         ggml_tensor * first = ggml_view_2d(ctx0, x, 1, x->ne[1], x->nb[1], 0);
         ggml_tensor * left  = ggml_repeat_4d(ctx0, first, p_total, x->ne[1], 1, 1);
         x = ggml_concat(ctx0, left, x, 0);
-        x = ggml_pad_ext(ctx0, x, 0, p_extra, 0, 0, 0, 0, 0, 0);
+        if (pad_replicate_end && p_extra > 0) {
+            auto * last = ggml_view_2d(ctx0, x, 1, x->ne[1], x->nb[1], (x->ne[0] - 1) * x->nb[0]);
+            x = ggml_concat(ctx0, x, ggml_repeat_4d(ctx0, last, p_extra, x->ne[1], 1, 1), 0);
+        } else {
+            x = ggml_pad_ext(ctx0, x, 0, p_extra, 0, 0, 0, 0, 0, 0);
+        }
     } else {
         x = ggml_pad_ext(ctx0, x, p_total, p_extra, 0, 0, 0, 0, 0, 0);
     }
 
-    ggml_tensor * y = ggml_conv_1d(ctx0, w, x, stride, 0, dilation);
+    ggml_tensor * y;
+    if (f32_im2col) {
+        // Keep the kernel in the weight position so the native SSD matrix path can tile it.
+        auto * shape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, w->ne[0], w->ne[1]);
+        auto * cols = ggml_im2col(ctx0, shape, x, stride, 1, 0, 0, dilation, 1, false, GGML_TYPE_F32);
+        cols = ggml_reshape_2d(ctx0, cols, cols->ne[0], cols->ne[1]);
+        auto * kernel = ggml_reshape_2d(ctx0, w, w->ne[0] * w->ne[1], w->ne[2]);
+        y = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_mul_mat(ctx0, kernel, cols)));
+    } else {
+        y = ggml_conv_1d(ctx0, w, x, stride, 0, dilation);
+    }
     y = ggml_reshape_2d(ctx0, y, y->ne[0], y->ne[1]);
     if (b) {
         y = ggml_add(ctx0, y, ggml_reshape_2d(ctx0, b, 1, b->ne[0]));
@@ -51,7 +66,7 @@ ggml_tensor * pockettts_graph::conv1d(ggml_tensor * x, ggml_tensor * w, ggml_ten
 
 // x: [T, IC], w: [K, OC/groups, IC] -> [T * stride, OC]
 // the K - stride overlap tail belongs to the next call: added to its head when streaming, else dropped
-ggml_tensor * pockettts_graph::conv_transpose1d(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, int stride,
+ggml_tensor * pockettts_codec_graph::conv_transpose1d(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, int stride,
                                                             const std::string & state_name) const {
     const int64_t K         = w->ne[0];
     const int64_t T         = x->ne[0];
@@ -119,7 +134,7 @@ ggml_tensor * pockettts_graph::conv_transpose1d(ggml_tensor * x, ggml_tensor * w
     return out;
 }
 
-ggml_tensor * pockettts_graph::res_unit(ggml_tensor * x, const pockettts_seanet::stage & stage, int dilation,
+ggml_tensor * pockettts_codec_graph::res_unit(ggml_tensor * x, const pockettts_seanet::stage & stage, int dilation,
                                                     const std::string & state_prefix) const {
     ggml_tensor * h = ggml_elu(ctx0, x);
     h = conv1d(h, stage.res_conv1_w, stage.res_conv1_b, 1, dilation, false, state_prefix);
@@ -129,14 +144,16 @@ ggml_tensor * pockettts_graph::res_unit(ggml_tensor * x, const pockettts_seanet:
     return ggml_add(ctx0, x, h);
 }
 
-ggml_tensor * pockettts_graph::seanet_encode(ggml_tensor * x, const pockettts_seanet & seanet) const {
+ggml_tensor * pockettts_codec_graph::seanet_encode(ggml_tensor * x, const pockettts_seanet & seanet,
+                                                    const int * strides, size_t n_stages) const {
+    GGML_ASSERT(n_stages <= seanet.stages.size());
 
     ggml_tensor * cur = conv1d(x, seanet.conv_in_w, seanet.conv_in_b, 1, 1);
     cb(cur, "seanet_enc_in", -1);
 
-    for (int i = 0; i < (int) pockettts_ratios.size(); i++) {
+    for (size_t i = 0; i < n_stages; ++i) {
         const auto & stage  = seanet.stages[i];
-        const int    stride = pockettts_ratios[i];
+        const int    stride = strides[i];
 
         cur = res_unit(cur, stage, 1);
         cur = ggml_elu(ctx0, cur);
@@ -151,7 +168,7 @@ ggml_tensor * pockettts_graph::seanet_encode(ggml_tensor * x, const pockettts_se
     return cur;
 }
 
-ggml_tensor * pockettts_graph::seanet_decode(ggml_tensor * x, const pockettts_seanet & seanet) const {
+ggml_tensor * pockettts_codec_graph::seanet_decode(ggml_tensor * x, const pockettts_seanet & seanet) const {
 
     ggml_tensor * cur = conv1d(x, seanet.conv_in_w, seanet.conv_in_b, 1, 1, false,
                                "dec_in");
@@ -181,7 +198,8 @@ ggml_tensor * pockettts_graph::seanet_decode(ggml_tensor * x, const pockettts_se
 // pre-norm blocks with layer scale on both residual paths, see mimi_transformer.py
 // causal over a window of mimi_tfm_context frames, streams through the slots pos, tfm_k_<il>, tfm_v_<il>
 // x: [dim, n_pos] -> [dim, n_pos]
-ggml_tensor * pockettts_graph::transformer(ggml_tensor * cur, const pockettts_codec & codec, int heads, float norm_eps) const {
+ggml_tensor * pockettts_codec_graph::transformer(ggml_tensor * cur, const pockettts_codec & codec,
+                                                 int heads, float norm_eps, int rope_type, ffn_op_type ffn_type) const {
     const int64_t n_pos  = cur->ne[1];
     const int64_t d_head = cur->ne[0] / heads;
     const bool stream = !state_in.empty();
@@ -229,9 +247,9 @@ ggml_tensor * pockettts_graph::transformer(ggml_tensor * cur, const pockettts_co
         Qcur = ggml_reshape_3d(ctx0, Qcur, d_head, heads, n_pos);
         Kcur = ggml_reshape_3d(ctx0, Kcur, d_head, heads, n_pos);
 
-        Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr, d_head, GGML_ROPE_TYPE_NORMAL, 0,
+        Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr, d_head, rope_type, 0,
                              10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-        Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, nullptr, d_head, GGML_ROPE_TYPE_NORMAL, 0,
+        Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, nullptr, d_head, rope_type, 0,
                              10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
         // prepend the cached window, then keep this chunk's tail for the next call
@@ -258,7 +276,7 @@ ggml_tensor * pockettts_graph::transformer(ggml_tensor * cur, const pockettts_co
 
         inp = cur;
         cur = build_norm(cur, layer.ln_2_w, layer.ln_2_b, NORM_TYPE_NORMAL, norm_eps, il);
-        cur = build_ffn(cur, layer.ff_up_w, nullptr, nullptr, nullptr, layer.ff_down_w, nullptr, FFN_GELU, il);
+        cur = build_ffn(cur, layer.ff_up_w, nullptr, nullptr, nullptr, layer.ff_down_w, nullptr, ffn_type, il);
         cur = ggml_mul(ctx0, cur, layer.ls_2_w);
         cur = ggml_add(ctx0, cur, inp);
     }
