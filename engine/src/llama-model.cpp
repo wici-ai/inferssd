@@ -3291,6 +3291,32 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 ml.get_key(LLM_KV_LOGIT_SCALE, hparams.f_logit_scale);
                 type = hparams.n_layer == 40 ? LLM_TYPE_13B : LLM_TYPE_UNKNOWN;
             } break;
+        case LLM_ARCH_DOMYN_EDGE:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                ml.get_key(LLM_KV_ROPE_DIMENSION_COUNT_SWA, hparams.n_rot_swa);
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer);
+                auto rope_enabled = hparams.swa_layers;
+                ml.get_key_or_arr(LLM_KV_ATTENTION_ROPE_PATTERN, rope_enabled, hparams.n_layer, false);
+                hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                if (!hparams.n_swa || !hparams.is_swa_any()) {
+                    throw std::runtime_error("Domyn Edge requires sliding attention");
+                }
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    if (!hparams.n_embd_head_k(il) || hparams.n_embd_head_k(il) != hparams.n_embd_head_v(il)) {
+                        throw std::runtime_error(format("invalid Domyn Edge head dimensions at layer %u", il));
+                    }
+                    if (rope_enabled[il] && (!hparams.n_rot(il) || hparams.n_rot(il) % 2 ||
+                            hparams.n_rot(il) > hparams.n_embd_head_k(il))) {
+                        throw std::runtime_error(format("invalid Domyn Edge RoPE dimension at layer %u", il));
+                    }
+                    hparams.rope_disabled_layers[il] = !rope_enabled[il];
+                }
+                hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+                hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+                type = hparams.n_layer == 36 ? LLM_TYPE_4B : LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_FLINT:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -8499,6 +8525,33 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.out_scale = create_tensor(tn(LLM_TENSOR_LAYER_OUT_SCALE, "weight", i), {1}, 0);
                     }
                 } break;
+            case LLM_ARCH_DOMYN_EDGE:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    if (!output) {
+                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                    }
+
+                    for (int il = 0; il < n_layer; ++il) {
+                        auto & layer = layers[il];
+                        const int64_t head_width = hparams.n_embd_head_k(il);
+                        const int64_t q_width = head_width * hparams.n_head(il);
+                        const int64_t ff_width = hparams.n_ff(il);
+
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", il), {n_embd}, 0);
+                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", il), {n_embd}, 0);
+                        create_tensor_qkv(layer, il, n_embd, q_width, hparams.n_embd_k_gqa(il), hparams.n_embd_v_gqa(il), 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", il), {q_width, n_embd}, 0);
+                        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", il), {head_width}, 0);
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", il), {n_embd}, 0);
+                        layer.ffn_post_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", il), {n_embd}, 0);
+                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", il), {n_embd, ff_width}, 0);
+                        layer.ffn_up = create_tensor(tn(LLM_TENSOR_FFN_UP, "weight", il), {n_embd, ff_width}, 0);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", il), {ff_width, n_embd}, 0);
+                    }
+                } break;
             case LLM_ARCH_FLINT:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
@@ -10625,11 +10678,11 @@ const ggml_tensor * llama_model::get_tensor(const char * name) const {
 }
 
 float llama_model::get_rope_freq_base (const llama_cparams & cparams, int il) const {
-    return hparams.is_swa(il) && arch != LLM_ARCH_GRANITE_SWA && arch != LLM_ARCH_FLINT ? hparams.rope_freq_base_train_swa : cparams.rope_freq_base;
+    return hparams.is_swa(il) && arch != LLM_ARCH_GRANITE_SWA && arch != LLM_ARCH_FLINT && arch != LLM_ARCH_DOMYN_EDGE ? hparams.rope_freq_base_train_swa : cparams.rope_freq_base;
 }
 
 float llama_model::get_rope_freq_scale(const llama_cparams & cparams, int il) const {
-    return hparams.is_swa(il) && arch != LLM_ARCH_GRANITE_SWA && arch != LLM_ARCH_FLINT ? hparams.rope_freq_scale_train_swa : cparams.rope_freq_scale;
+    return hparams.is_swa(il) && arch != LLM_ARCH_GRANITE_SWA && arch != LLM_ARCH_FLINT && arch != LLM_ARCH_DOMYN_EDGE ? hparams.rope_freq_scale_train_swa : cparams.rope_freq_scale;
 }
 
 ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int il) const {
@@ -11297,6 +11350,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_maple>(*this, params);
             } break;
+        case LLM_ARCH_DOMYN_EDGE:
+            {
+                llm = std::make_unique<llm_build_domyn_edge>(*this, params);
+            } break;
         case LLM_ARCH_FLINT:
             {
                 llm = std::make_unique<llm_build_flint>(*this, params);
@@ -11659,6 +11716,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_MAPLE:
         case LLM_ARCH_FLINT:
         case LLM_ARCH_TALKIE:
+        case LLM_ARCH_DOMYN_EDGE:
             return LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_QWEN2VL:

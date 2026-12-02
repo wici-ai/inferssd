@@ -2310,6 +2310,20 @@ class TensorNameMap:
 
     # architecture-specific block mappings
     arch_block_mappings_cfg: dict[MODEL_ARCH, dict[MODEL_TENSOR, tuple[str, ...]]] = {
+        MODEL_ARCH.DOMYN_EDGE: {
+            MODEL_TENSOR.ATTN_NORM:      ("model.layers.{bid}.pre_attention_norm",),
+            MODEL_TENSOR.ATTN_POST_NORM: ("model.layers.{bid}.post_attention_norm",),
+            MODEL_TENSOR.ATTN_Q:         ("model.layers.{bid}.attention.q_proj",),
+            MODEL_TENSOR.ATTN_K:         ("model.layers.{bid}.attention.k_proj",),
+            MODEL_TENSOR.ATTN_V:         ("model.layers.{bid}.attention.v_proj",),
+            MODEL_TENSOR.ATTN_OUT:       ("model.layers.{bid}.attention.o_proj",),
+            MODEL_TENSOR.ATTN_K_NORM:    ("model.layers.{bid}.attention.k_norm",),
+            MODEL_TENSOR.FFN_PRE_NORM:   ("model.layers.{bid}.pre_feedforward_norm",),
+            MODEL_TENSOR.FFN_POST_NORM:  ("model.layers.{bid}.post_feedforward_norm",),
+            MODEL_TENSOR.FFN_UP:         ("model.layers.{bid}.feedforward.up_proj",),
+            MODEL_TENSOR.FFN_GATE:       ("model.layers.{bid}.feedforward.gate_proj",),
+            MODEL_TENSOR.FFN_DOWN:       ("model.layers.{bid}.feedforward.down_proj",),
+        },
         MODEL_ARCH.ARCTIC: {
             MODEL_TENSOR.FFN_NORM: (
                 "model.layers.{bid}.residual_layernorm",

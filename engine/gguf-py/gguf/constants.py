@@ -540,6 +540,7 @@ class MODEL_ARCH(IntEnum):
     GRANITE_SWA      = 142
     FLINT            = 143
     TALKIE           = 144
+    DOMYN_EDGE       = 145
 
 
 class VISION_PROJECTOR_TYPE(IntEnum):
@@ -1046,6 +1047,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.LFM2MOE:          "lfm2moe",
     MODEL_ARCH.LFM3:             "lfm3",
     MODEL_ARCH.TALKIE:           "talkie",
+    MODEL_ARCH.DOMYN_EDGE:       "domynedge",
     MODEL_ARCH.FLINT:            "flint",
     MODEL_ARCH.MAPLE:            "maple",
     MODEL_ARCH.DREAM:            "dream",
@@ -3588,6 +3590,23 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_DOWN,
         MODEL_TENSOR.FFN_UP,
         MODEL_TENSOR.LAYER_OUT_SCALE,
+    ],
+    MODEL_ARCH.DOMYN_EDGE: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_POST_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_K_NORM,
+        MODEL_TENSOR.FFN_PRE_NORM,
+        MODEL_TENSOR.FFN_POST_NORM,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.FFN_DOWN,
     ],
     MODEL_ARCH.FLINT: [
         MODEL_TENSOR.TOKEN_EMBD,

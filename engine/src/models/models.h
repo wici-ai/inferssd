@@ -181,6 +181,10 @@ struct llm_build_maple : public llm_graph_context {
     llm_build_maple(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_domyn_edge : public llm_graph_context {
+    llm_build_domyn_edge(const llama_model & model, const llm_graph_params & params);
+};
+
 struct llm_build_flint : public llm_graph_context {
     llm_build_flint(const llama_model & model, const llm_graph_params & params);
 };
