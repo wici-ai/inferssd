@@ -8135,6 +8135,15 @@ class Gemma4VisionAudioModel(MmprojModel):
 
         # vision params
         self.gguf_writer.add_clip_vision_projector_type(gguf.VisionProjectorType.GEMMA4V)
+        assert self.hparams_vision is not None
+        n_head = self.hparams_vision["num_attention_heads"]
+        n_embd = self.hparams_vision["hidden_size"]
+        head_dim = self.hparams_vision.get("head_dim", n_embd // n_head)
+        n_head_kv = self.hparams_vision.get("num_key_value_heads", n_head)
+        if head_dim * n_head != n_embd:
+            self.gguf_writer.add_uint32(gguf.Keys.ClipVision.Attention.HEAD_DIM, head_dim)
+        if n_head_kv != n_head:
+            self.gguf_writer.add_uint32(gguf.Keys.ClipVision.Attention.HEAD_COUNT_KV, n_head_kv)
         self.gguf_writer.add_vision_attention_layernorm_eps(self.hparams.get("layer_norm_eps", 1e-6))
 
         # audio params

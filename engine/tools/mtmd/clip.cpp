@@ -258,7 +258,7 @@ clip_graph::clip_graph(clip_ctx * ctx, const clip_image_f32 & img) :
         n_patches(n_patches_x * n_patches_y),
         n_embd(hparams.n_embd),
         n_head(hparams.n_head),
-        d_head(n_embd / n_head),
+        d_head(hparams.n_embd_head > 0 ? hparams.n_embd_head : n_embd / n_head),
         n_layer(hparams.n_layer),
         n_mmproj_embd(clip_n_mmproj_embd(ctx)),
         eps(hparams.eps),
@@ -413,8 +413,9 @@ ggml_tensor * clip_graph::build_vit(
                 }
 
                 Qcur = ggml_reshape_3d(ctx0, Qcur, d_head, n_head, n_pos);
-                Kcur = ggml_reshape_3d(ctx0, Kcur, d_head, n_head, n_pos);
-                Vcur = ggml_reshape_3d(ctx0, Vcur, d_head, n_head, n_pos);
+                const int64_t n_head_kv = hparams.n_head_kv > 0 ? hparams.n_head_kv : n_head;
+                Kcur = ggml_reshape_3d(ctx0, Kcur, d_head, n_head_kv, n_pos);
+                Vcur = ggml_reshape_3d(ctx0, Vcur, d_head, n_head_kv, n_pos);
 
                 if (norm_per_head) {
                     if (layer.q_norm) {
@@ -1371,6 +1372,11 @@ struct clip_model_loader {
 
                 case PROJECTOR_TYPE_GEMMA4V:
                     {
+                        get_u32("clip.vision.attention.head_dim", hparams.n_embd_head, false);
+                        get_u32("clip.vision.attention.head_count_kv", hparams.n_head_kv, false);
+                        if (hparams.n_head_kv > 0 && hparams.n_head % hparams.n_head_kv != 0) {
+                            throw std::runtime_error("Gemma 4 vision head count must be divisible by its KV head count");
+                        }
                         hparams.rope_theta = 100.0f;
                         hparams.n_merge = 3; // pooling_kernel_size
                         hparams.image_resize_algo = RESIZE_ALGO_BILINEAR;
