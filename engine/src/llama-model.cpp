@@ -3391,6 +3391,50 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
                 type = LLM_TYPE_UNKNOWN;
             } break;
+        case LLM_ARCH_LIMITE:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_SCALE, hparams.f_attention_scale);
+                ml.get_key(LLM_KV_ATTENTION_XSA_EPS, hparams.f_xsa_eps, false);
+                ml.get_arr(LLM_KV_FINAL_LOGIT_SIGMOID_CAPPING, hparams.final_logit_sigmoid_capping, false);
+
+                hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                if (!ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, false)) {
+                    uint32_t period = 4;
+                    ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, period, false);
+                    hparams.set_swa_pattern(period);
+                }
+                hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+                hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+
+                ml.get_key(LLM_KV_MUDD_TAP_COUNT, hparams.n_mudd_taps, false);
+                if (hparams.n_mudd_taps > 0) {
+                    const uint64_t count = uint64_t(hparams.n_layer) * hparams.n_mudd_taps;
+                    if (count > hparams.mudd_tap_idx.size()) {
+                        throw std::runtime_error("Limite MUDD tap count exceeds the layer metadata capacity");
+                    }
+                    ml.get_key(LLM_KV_MUDD_FEED_FORWARD_LENGTH, hparams.n_mudd_ff);
+                    hparams.mudd_tap_idx.fill(-1);
+                    ml.get_arr(LLM_KV_MUDD_TAP_INDICES, hparams.mudd_tap_idx);
+                    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                        const int32_t * layer_taps = hparams.mudd_tap_idx.data() + i * hparams.n_mudd_taps;
+                        if (layer_taps[0] < 0) {
+                            continue;
+                        }
+                        if (std::any_of(layer_taps, layer_taps + hparams.n_mudd_taps, [i](int32_t tap) {
+                                return tap < 0 || uint32_t(tap) > i;
+                            })) {
+                            throw std::runtime_error("Limite MUDD tap refers outside the available layer history");
+                        }
+                    }
+                }
+
+                if (!hparams.is_swa_any()) {
+                    throw std::runtime_error("Limite requires sliding-window attention layers");
+                }
+                type = hparams.n_layer == 48 ? LLM_TYPE_1B : LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_DOMYN_EDGE:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -8746,6 +8790,42 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         }
                     }
                 } break;
+            case LLM_ARCH_LIMITE:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
+                    value_embd = create_tensor(tn(LLM_TENSOR_VALUE_EMBD, "weight"), { hparams.n_embd_v_gqa(), n_vocab }, 0);
+                    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+                    if (!output) {
+                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+                    }
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+                        const int64_t n_head = hparams.n_head(i);
+                        const int64_t n_head_kv = hparams.n_head_kv(i);
+                        const int64_t n_embd_q = hparams.n_embd_head_k(i) * n_head;
+                        const int64_t n_ff = hparams.n_ff(i);
+                        create_tensor_qkv(layer, i, n_embd, n_embd_q, hparams.n_embd_k_gqa(i), hparams.n_embd_v_gqa(i), 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), { n_embd_q, n_embd }, 0);
+                        layer.wqkv_gate      = create_tensor(tn(LLM_TENSOR_ATTN_GATE,      "weight", i), { n_embd, n_head }, TENSOR_NOT_REQUIRED);
+                        layer.attn_ve_gate   = create_tensor(tn(LLM_TENSOR_ATTN_VE_GATE,   "weight", i), { n_embd, n_head_kv }, TENSOR_NOT_REQUIRED);
+                        layer.attn_xsa_alpha = create_tensor(tn(LLM_TENSOR_ATTN_XSA_ALPHA, "weight", i), { n_head }, TENSOR_NOT_REQUIRED);
+                        layer.attn_resid_scale = create_tensor(tn(LLM_TENSOR_ATTN_RESID_SCALE, "weight", i), { 1 }, 0);
+                        layer.ffn_resid_scale  = create_tensor(tn(LLM_TENSOR_FFN_RESID_SCALE,  "weight", i), { 1 }, 0);
+
+                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), { n_embd, n_ff }, 0);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), { n_ff, n_embd }, 0);
+                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), { n_embd, n_ff }, 0);
+
+                        const int64_t n_taps = hparams.n_mudd_taps;
+                        const int64_t n_mudd = hparams.n_mudd_ff;
+                        if (n_taps > 0 && hparams.mudd_tap_idx[i * n_taps] >= 0) {
+                            layer.mudd_down = create_tensor(tn(LLM_TENSOR_MUDD_DOWN, "weight", i), { n_embd, n_mudd }, 0);
+                            layer.mudd_up   = create_tensor(tn(LLM_TENSOR_MUDD_UP,   "weight", i), { n_mudd, 2 * n_taps }, 0);
+                            layer.mudd_up_b = create_tensor(tn(LLM_TENSOR_MUDD_UP,   "bias",   i), { 2 * n_taps }, 0);
+                        }
+                    }
+                } break;
             case LLM_ARCH_DOMYN_EDGE:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
@@ -11366,6 +11446,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_cohere2moe>(*this, params);
             } break;
+        case LLM_ARCH_LIMITE:
+            {
+                llm = std::make_unique<llm_build_limite>(*this, params);
+            } break;
         case LLM_ARCH_DBRX:
             {
                 llm = std::make_unique<llm_build_dbrx>(*this, params);
@@ -11872,6 +11956,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_COMMAND_R:
         case LLM_ARCH_COHERE2:
         case LLM_ARCH_COHERE2MOE:
+        case LLM_ARCH_LIMITE:
         case LLM_ARCH_OLMO:
         case LLM_ARCH_ARCTIC:
         case LLM_ARCH_DEEPSEEK:

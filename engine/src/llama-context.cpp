@@ -2314,6 +2314,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch & batch_inp) {
+    if (model.arch == LLM_ARCH_LIMITE && batch_inp.embd) {
+        LLAMA_LOG_ERROR("%s: Limite requires token IDs for its value embeddings\n", __func__);
+        return -1;
+    }
+
     cpu_sink_cache_batch_decode = false;
     if (cpu_sink_runtime) {
         if (sched) { synchronize(); }
@@ -2638,6 +2643,11 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch & batch_inp) {
+    if (model.arch == LLM_ARCH_LIMITE && batch_inp.embd) {
+        LLAMA_LOG_ERROR("%s: Limite requires token IDs for its value embeddings\n", __func__);
+        return -1;
+    }
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);

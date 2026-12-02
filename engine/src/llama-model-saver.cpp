@@ -303,7 +303,8 @@ void llama_model_saver::add_kv_from_model() {
             model->arch == LLM_ARCH_FLINT || model->arch == LLM_ARCH_DOMYN_EDGE || model->arch == LLM_ARCH_SPARK2_5) {
         add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, true);
     } else if (model->arch == LLM_ARCH_COHERE2MOE || model->arch == LLM_ARCH_MAION_CODER ||
-            model->arch == LLM_ARCH_KOLIBRI1 || model->arch == LLM_ARCH_GEMMA_EMBEDDING2 || model->arch == LLM_ARCH_ERGO) {
+            model->arch == LLM_ARCH_KOLIBRI1 || model->arch == LLM_ARCH_GEMMA_EMBEDDING2 || model->arch == LLM_ARCH_ERGO ||
+            model->arch == LLM_ARCH_LIMITE) {
         // A scalar encodes a window period, even when every layer uses the same attention type.
         add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
                 std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));
@@ -318,6 +319,16 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_DEEPSTACK_MAPPING, model->granite_swa_deepstack_mapping);
     }
     add_kv(LLM_KV_ATTENTION_SCALE,                   hparams.f_attention_scale);
+    if (model->arch == LLM_ARCH_LIMITE) {
+        add_kv(LLM_KV_ATTENTION_XSA_EPS, hparams.f_xsa_eps);
+        add_kv(LLM_KV_FINAL_LOGIT_SIGMOID_CAPPING, hparams.final_logit_sigmoid_capping);
+        if (hparams.n_mudd_taps > 0) {
+            add_kv(LLM_KV_MUDD_TAP_COUNT, hparams.n_mudd_taps);
+            add_kv(LLM_KV_MUDD_FEED_FORWARD_LENGTH, hparams.n_mudd_ff);
+            add_kv(LLM_KV_MUDD_TAP_INDICES, std::vector<int32_t>(hparams.mudd_tap_idx.begin(),
+                    hparams.mudd_tap_idx.begin() + hparams.n_layer * hparams.n_mudd_taps));
+        }
+    }
     add_kv(LLM_KV_ATTENTION_OUTPUT_SCALE,            hparams.f_attn_out_scale);
     add_kv(LLM_KV_ATTENTION_TEMPERATURE_LENGTH,      hparams.attn_temp_length);
     add_kv(LLM_KV_ATTENTION_TEMPERATURE_SCALE,       hparams.f_attn_temp_scale);
@@ -470,6 +481,7 @@ void llama_model_saver::add_tensors_from_model() {
             std::string(model->output->name) != std::string(model->tok_embd->name)) {
         add_tensor(model->tok_embd); // some models use the same tensor for tok_embd and output
     }
+    add_tensor(model->value_embd);
     add_tensor(model->type_embd);
     add_tensor(model->pos_embd);
     add_tensor(model->tok_norm);

@@ -119,6 +119,11 @@ struct llama_hparams {
     float f_attn_logit_softcapping   = 50.0f;
     float f_router_logit_softcapping = 30.0f;
     float f_final_logit_softcapping  = 30.0f;
+    float f_xsa_eps = 0.0f;
+    std::array<float, 3> final_logit_sigmoid_capping{};
+    uint32_t n_mudd_taps = 0;
+    uint32_t n_mudd_ff = 0;
+    std::array<int32_t, LLAMA_MAX_LAYERS> mudd_tap_idx{};
 
     // for RWKV
     uint32_t rescale_every_n_layers = 0;

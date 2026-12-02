@@ -365,6 +365,11 @@ struct llama_layer {
     struct ggml_tensor * ffn_pre_exp_norm  = nullptr;
     struct ggml_tensor * ffn_post_exp_norm = nullptr;
     struct ggml_tensor * attn_resid_scale = nullptr;
+    struct ggml_tensor * attn_ve_gate = nullptr;
+    struct ggml_tensor * attn_xsa_alpha = nullptr;
+    struct ggml_tensor * mudd_down = nullptr;
+    struct ggml_tensor * mudd_up = nullptr;
+    struct ggml_tensor * mudd_up_b = nullptr;
     struct ggml_tensor * ffn_resid_scale = nullptr;
     struct ggml_tensor * ffn_post_norm_shexp = nullptr;
     struct ggml_tensor * attn_resid_alpha = nullptr;
@@ -640,6 +645,7 @@ struct llama_model {
     std::vector<std::string> classifier_labels;
 
     struct ggml_tensor * tok_embd   = nullptr;
+    struct ggml_tensor * value_embd = nullptr;
     struct ggml_tensor * type_embd  = nullptr;
     struct ggml_tensor * pos_embd   = nullptr;
     struct ggml_tensor * tok_norm   = nullptr;

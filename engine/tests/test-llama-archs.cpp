@@ -130,6 +130,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_MAION_CODER) {
         n_head = 4;
         n_layer = 4;
+    } else if (arch == LLM_ARCH_LIMITE) {
+        n_layer = 4;
     } else if (arch == LLM_ARCH_GEMMA4) {
         n_embd = 128;
         n_head = 2;
@@ -246,6 +248,17 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ATTENTION_KV_LORA_RANK,           uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT, uint32_t(8));
     ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,         n_ctx/8);
+
+    if (arch == LLM_ARCH_LIMITE) {
+        ms.add_kv(LLM_KV_ATTENTION_SCALE, 0.1f);
+        ms.add_kv(LLM_KV_ATTENTION_XSA_EPS, 1e-4f);
+        gguf_set_arr_data(ret.get(), LLM_KV(arch)(LLM_KV_FINAL_LOGIT_SIGMOID_CAPPING).c_str(), GGUF_TYPE_FLOAT32,
+                std::array<float, 3>{23.0f, 5.0f, 7.5f}.data(), 3);
+        ms.add_kv(LLM_KV_MUDD_TAP_COUNT, uint32_t(3));
+        ms.add_kv(LLM_KV_MUDD_FEED_FORWARD_LENGTH, uint32_t(32));
+        gguf_set_arr_data(ret.get(), LLM_KV(arch)(LLM_KV_MUDD_TAP_INDICES).c_str(), GGUF_TYPE_INT32,
+                std::array<int32_t, 12>{-1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 3}.data(), 12);
+    }
 
     if (arch == LLM_ARCH_MAION_CODER) {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{1, 1, 0, 0});
