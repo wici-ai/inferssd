@@ -9095,10 +9095,12 @@ class ConformerAudioModel(MmprojModel):
 
 @ModelBase.register("DeepseekOCRForCausalLM")
 class DeepseekOCRVisionModel(MmprojModel):
+    clip_projector_type = gguf.VisionProjectorType.DEEPSEEKOCR
+
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
         hparams = self.hparams
-        self.gguf_writer.add_clip_projector_type(gguf.VisionProjectorType.DEEPSEEKOCR)
+        self.gguf_writer.add_clip_projector_type(self.clip_projector_type)
         # default values below are taken from HF tranformers code
         self.gguf_writer.add_vision_attention_layernorm_eps(hparams.get("layer_norm_eps", 1e-6))
         self.gguf_writer.add_vision_use_gelu(True)
@@ -9154,6 +9156,47 @@ class DeepseekOCRVisionModel(MmprojModel):
         if name.endswith("pos_embed") or name.endswith("rel_pos_h") or name.endswith("rel_pos_w"):
             name += ".weight"
 
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("DeepseekOCR2ForCausalLM")
+class DeepseekOCR2VisionModel(DeepseekOCRVisionModel):
+    clip_projector_type = gguf.VisionProjectorType.DEEPSEEKOCR2
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.preprocessor_config.setdefault("image_mean", [0.5] * 3)
+        self.preprocessor_config.setdefault("image_std", [0.5] * 3)
+
+    def get_vision_config(self) -> dict[str, Any]:
+        config = self.global_config["vision_config"]
+        width = config["width"]
+        # The publisher builds the query tower from fixed Qwen2-0.5B defaults.
+        return {
+            **config,
+            "sam": width["sam_vit_b"],
+            "hidden_size": width["qwen2-0-5b"]["dim"],
+            "patch_size": 16,
+            "intermediate_size": 4864,
+            "num_attention_heads": 14,
+            "layers": 24,
+        }
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_vision_head_count_kv(2)
+        self.gguf_writer.add_vision_preproc_min_tiles(2)
+        self.gguf_writer.add_vision_preproc_max_tiles(6)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.startswith(("model.qwen2_model.model.lm_head.", "model.qwen2_model.model.model.embed_tokens.")):
+            return
+        if name in ("model.qwen2_model.query_768.weight", "model.qwen2_model.query_1024.weight"):
+            resolution = name.removesuffix(".weight").rsplit("_", 1)[1]
+            yield (f"v.resample_query_{resolution}.weight", data_torch)
+            return
+        if name == "model.view_seperator":
+            data_torch = data_torch.reshape(1, -1)
         yield from super().modify_tensors(data_torch, name, bid)
 
 
@@ -11017,6 +11060,7 @@ class DeepseekModel(TextModel):
 @ModelBase.register(
     "DeepseekV2ForCausalLM",
     "DeepseekV3ForCausalLM",
+    "DeepseekOCR2ForCausalLM",
     "KimiVLForConditionalGeneration",
     "KimiK25ForConditionalGeneration",
     "YoutuForCausalLM",
@@ -11036,7 +11080,7 @@ class DeepseekV2Model(TextModel):
         self.origin_hf_arch = hparams.get('architectures', [None])[0]
 
         # special handling for Deepseek OCR
-        if self.origin_hf_arch == "DeepseekOCRForCausalLM":
+        if self.origin_hf_arch in ("DeepseekOCRForCausalLM", "DeepseekOCR2ForCausalLM"):
             self.model_arch = gguf.MODEL_ARCH.DEEPSEEK2OCR
             self.gguf_writer.arch = gguf.MODEL_ARCH_NAMES[self.model_arch]
             self.gguf_writer.add_architecture()
@@ -11171,6 +11215,7 @@ class DeepseekV2Model(TextModel):
                 or "image_newline" in name
                 or "model.projector" in name
                 or "sam_model" in name
+                or "qwen2_model" in name
                 or "view_seperator" in name):
             return
         if name.startswith("siglip2.") or name.startswith("merger."):

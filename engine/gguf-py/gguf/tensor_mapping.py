@@ -1854,6 +1854,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_Q: (
+            "model.qwen2_model.model.model.layers.{bid}.self_attn.q_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.vision_tower.layers.{bid}.self_attn.q_proj", # lfm3vl
             "model.vision_tower.layers.{bid}.attn.q_proj", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.self_attn.q_proj",
@@ -1880,6 +1881,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_K: (
+            "model.qwen2_model.model.model.layers.{bid}.self_attn.k_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.vision_tower.layers.{bid}.self_attn.k_proj", # lfm3vl
             "model.vision_tower.layers.{bid}.attn.k_proj", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.self_attn.k_proj",
@@ -1906,6 +1908,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_V: (
+            "model.qwen2_model.model.model.layers.{bid}.self_attn.v_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.vision_tower.layers.{bid}.self_attn.v_proj", # lfm3vl
             "model.vision_tower.layers.{bid}.attn.v_proj", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.self_attn.v_proj",
@@ -1924,6 +1927,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_INPUT_NORM: (
+            "model.qwen2_model.model.model.layers.{bid}.input_layernorm", # DeepSeek-OCR-2 Qwen2 tower
             "model.vision_tower.layers.{bid}.operator_norm", # lfm3vl
             "model.vision_tower.layers.{bid}.norm1", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.layer_norm1",
@@ -1946,6 +1950,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_O: (
+            "model.qwen2_model.model.model.layers.{bid}.self_attn.o_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.vision_tower.layers.{bid}.self_attn.out_proj", # lfm3vl
             "model.vision_tower.layers.{bid}.attn.proj", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.self_attn.out_proj",
@@ -1970,6 +1975,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_POST_ATTN_NORM: (
+            "model.qwen2_model.model.model.layers.{bid}.post_attention_layernorm", # DeepSeek-OCR-2 Qwen2 tower
             "model.vision_tower.layers.{bid}.ffn_norm", # lfm3vl
             "model.vision_tower.layers.{bid}.norm2", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.layer_norm2",
@@ -1993,6 +1999,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_FFN_UP: (
+            "model.qwen2_model.model.model.layers.{bid}.mlp.up_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.vision_tower.layers.{bid}.feed_forward.w3", # lfm3vl
             "model.vision_tower.layers.{bid}.mlp.fc1", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.mlp.fc1",
@@ -2016,6 +2023,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_FFN_GATE: (
+            "model.qwen2_model.model.model.layers.{bid}.mlp.gate_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.vision_tower.layers.{bid}.feed_forward.w1", # lfm3vl
             "vision_tower.transformer.layers.{bid}.feed_forward.gate_proj", # pixtral-hf
             "vision_encoder.transformer.layers.{bid}.feed_forward.w1", # pixtral
@@ -2024,6 +2032,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_FFN_DOWN: (
+            "model.qwen2_model.model.model.layers.{bid}.mlp.down_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.vision_tower.layers.{bid}.feed_forward.w2", # lfm3vl
             "model.vision_tower.layers.{bid}.mlp.fc2", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.mlp.fc2",
@@ -2082,6 +2091,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_POST_NORM: (
+            "model.qwen2_model.model.model.norm", # DeepSeek-OCR-2 Qwen2 tower
             "model.vision_tower.ln_post", # Muse Glimmer
             "vision_tower.vision_model.post_layernorm",
             "model.vision_model.post_layernorm", # SmolVLM
