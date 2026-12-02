@@ -115,7 +115,6 @@ bool runtime::stream_place(ggml_backend_t backend, const ggml_tensor * const * w
         }
         const uint64_t ring = std::min(total, ring_weights * largest);
         void * stream = gpu->stream(backend);
-        const auto pinned = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
         if (!ring_ || ggml_backend_buffer_get_size(ring_) < ring) {
             // the work queued before may still read the ring and copy into it
             ggml_backend_synchronize(backend);
@@ -129,21 +128,30 @@ bool runtime::stream_place(ggml_backend_t backend, const ggml_tensor * const * w
             // matrix in compute memory where its products read it, as for any weight copied in for a split
             ggml_backend_buffer_set_usage(ring_, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
         }
+        if (reserve_only_ && !items_.empty()) {
+            // A sizing graph cannot use or leave an earlier source plan live.
+            if (!gpu->transport->stream_plan(services_.gpu_transport, nullptr, 0, 0, 0, false, stream)) { return false; }
+            items_.clear();
+        }
         char * base = static_cast<char *>(ggml_backend_buffer_get_base(ring_));
-        std::vector<gpu::stream_item> items(static_cast<size_t>(n));
+        const auto pinned = reserve_only_ ? nullptr : ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+        std::vector<gpu::stream_item> items(reserve_only_ ? 0 : static_cast<size_t>(n));
         uint64_t at = 0;
         for (int k = 0; k < n; ++k) {
             const uint64_t size = bytes[size_t(k)];
             if (at % ring + size > ring) { at = (at / ring + 1) * ring; }
             if (ggml_backend_tensor_alloc(ring_, copies[k], base + at % ring) != GGML_STATUS_SUCCESS) { return false; }
-            const auto * weight = weights[k];
-            const auto * home = weight->view_src ? weight->view_src : weight;
-            const auto * host = static_cast<const char *>(home->data) + weight->view_offs;
-            const bool is_pinned = pinned && ggml_backend_buffer_get_type(home->buffer) == pinned;
-            const bool require_file = ggml_backend_buffer_get_usage(home->buffer) == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT;
-            items[size_t(k)] = {weight->name, host, ggml_nbytes(weight), base + at % ring, at, is_pinned, require_file};
+            if (!reserve_only_) {
+                const auto * weight = weights[k];
+                const auto * home = weight->view_src ? weight->view_src : weight;
+                const auto * host = static_cast<const char *>(home->data) + weight->view_offs;
+                const bool is_pinned = pinned && ggml_backend_buffer_get_type(home->buffer) == pinned;
+                const bool require_file = ggml_backend_buffer_get_usage(home->buffer) == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT;
+                items[size_t(k)] = {weight->name, host, ggml_nbytes(weight), base + at % ring, at, is_pinned, require_file};
+            }
             at += size;
         }
+        if (reserve_only_) { return true; }
         const uint64_t pass = (at + ring - 1) / ring * ring;
         if (!gpu->transport->stream_plan(services_.gpu_transport, items.data(), items.size(), ring, pass, repeat_graphs_, stream)) {
             return false;

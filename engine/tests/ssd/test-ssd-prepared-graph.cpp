@@ -4,6 +4,8 @@
 #include "ggml.h"
 #include "ggml-cpu.h"
 #include "ggml-backend-impl.h"
+#include "ggml-ssd/gpu/provider.h"
+#include "ggml-ssd/stream/runtime.h"
 
 #include <array>
 #include <cstdlib>
@@ -195,9 +197,100 @@ static void invalidation_and_failure() {
     }
 }
 
+static void stream_reservation_only() {
+    using namespace ssd::gpu;
+    struct source_state {
+        bool live = false;
+        unsigned reads = 0, uses = 0;
+    } source;
+    transport_v2 transport = {};
+    transport.stream_plan = [](void * state, const stream_item * items, size_t n, uint64_t, uint64_t, bool, void *) noexcept {
+        auto & file = *static_cast<source_state *>(state);
+        file.live = n != 0;
+        if (!n) { return true; }
+        if (n != 1) { return false; }
+        // Like drive lookahead, a submitted plan starts a source read immediately.
+        ++file.reads;
+        std::memcpy(items[0].device, items[0].host, items[0].bytes);
+        return true;
+    };
+    transport.stream_use = [](void * state, size_t i, void *, bool * ahead, stream_io * io) noexcept {
+        auto & file = *static_cast<source_state *>(state);
+        if (!file.live || i != 0) { return false; }
+        ++file.uses;
+        *ahead = true;
+        io->source = stream_source::direct;
+        return true;
+    };
+    transport.stream_release = [](void *, size_t, void *) noexcept { return true; };
+    provider_v1 gpu = {};
+    gpu.transport = &transport;
+    gpu.device_ordinal = [](ggml_backend_t) { return 0; };
+    gpu.stream = [](ggml_backend_t backend) -> void * { return backend; };
+    ssd::runtime_services services = {};
+    services.gpu = &gpu;
+    services.gpu_device = 0;
+    services.gpu_transport = &source;
+    executor executor;
+    ssd::stream::runtime stream(services);
+    auto * sched = executor.scheduler.get();
+    stream.attach(sched);
+
+    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> weights(
+        ggml_backend_alloc_buffer(executor.cpu.get(), 1024), ggml_backend_buffer_free);
+    require(bool(weights), "streamed fixture weight allocation");
+    ggml_backend_buffer_set_usage(weights.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    unsigned real_graphs = 0;
+    uint64_t ring = 0;
+    for (const bool sizing : {true, false, true, false}) {
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init({1 << 20, nullptr, true}), ggml_free);
+        require(bool(ctx), "streamed fixture metadata allocation");
+        auto * w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 16, 8);
+        auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 16, 2);
+        auto * y = ggml_mul_mat(ctx.get(), w, x);
+        ggml_set_input(x);
+        ggml_set_output(y);
+        require(ggml_backend_tensor_alloc(weights.get(), w, ggml_backend_buffer_get_base(weights.get())) ==
+            GGML_STATUS_SUCCESS, "streamed fixture weight placement");
+        std::array<float, 128> ones;
+        ones.fill(1);
+        ggml_backend_tensor_set(w, ones.data(), 0, sizeof(ones));
+        auto * graph = ggml_new_graph_custom(ctx.get(), 128, false);
+        ggml_build_forward_expand(graph, y);
+        ggml_backend_sched_set_tensor_backend(sched, y, &executor.domain.backend);
+        stream.set_reserve_only(sizing);
+        size_t sizes[2] = {};
+        require(ggml_backend_sched_prepare_graph(sched, graph, sizes) &&
+            ggml_backend_sched_ssd_prepared_streams(sched) == 1 &&
+            ggml_backend_sched_reserve_prepared(sched, graph), "could not reserve streamed graph");
+        require(stream.ring_bytes() >= sizeof(ones) && (!ring || stream.ring_bytes() == ring),
+            "sizing did not prepare the same device ring");
+        ring = stream.ring_bytes();
+        if (sizing) {
+            require(!source.live && source.reads == real_graphs && source.uses == real_graphs,
+                "reserve-only graph submitted a source read");
+        } else {
+            ++real_graphs;
+            require(source.live && source.reads == real_graphs && ggml_backend_sched_alloc_prepared(sched, graph),
+                "real graph could not submit its source plan");
+            std::array<float, 32> input;
+            input.fill(3);
+            ggml_backend_tensor_set(x, input.data(), 0, sizeof(input));
+            require(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS && source.uses == real_graphs,
+                "real graph could not consume its source");
+            std::array<float, 16> result;
+            ggml_backend_tensor_get(y, result.data(), 0, sizeof(result));
+            for (const auto value : result) { require(value == 48, "streamed product changed"); }
+        }
+        ggml_backend_sched_reset(sched);
+    }
+}
+
 int main() {
     try {
         numerical(false); numerical(true); invalidation_and_failure(); incompatible_output();
+        stream_reservation_only();
         std::cout << "prepared graph: three real copy splits, CPU custom math, parallel copies, reset/storage/scratch refusal passed\n";
+        std::cout << "SSD ring: two sizing graphs reserved storage without reads; two real graphs read and computed\n";
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }

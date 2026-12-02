@@ -329,6 +329,10 @@ uint64_t llama_magi2_preview_model::stream_ring_bytes() const noexcept {
     return stream_ ? stream_->ring_bytes() : 0;
 }
 
+void llama_magi2_preview_model::set_dense_reserve_only(bool enabled) noexcept {
+    if (stream_) { stream_->set_reserve_only(enabled); }
+}
+
 ssd::gpu::stream_totals llama_magi2_preview_model::copy_sources() const noexcept {
     return stream_ ? stream_->copy_sources() : ssd::gpu::stream_totals{};
 }

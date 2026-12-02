@@ -105,6 +105,14 @@ struct scheduler_scope {
     }
 };
 
+struct stream_reservation_scope {
+    llama_magi2_preview_model & model;
+    explicit stream_reservation_scope(llama_magi2_preview_model & model) : model(model) {
+        model.set_dense_reserve_only(true);
+    }
+    ~stream_reservation_scope() { model.set_dense_reserve_only(false); }
+};
+
 struct request_phase {
     llama_ssd_cpu_sink_runtime & runtime;
     bool completed = false;
@@ -389,6 +397,7 @@ preview_denoise_stats run_preview_denoiser(
     };
     ggml_backend_sched_reset(sched);
     if (model.needs_dense_placement()) {
+        stream_reservation_scope sizing(model);
         // Reserve the four production graph shapes while only mandatory weights are
         // resident. All dense blocks share a shape, as do the routed blocks.
         build_pre(0);

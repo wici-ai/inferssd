@@ -20,6 +20,9 @@ public:
     void attach(ggml_backend_sched_t scheduler);
     // whether the weights in host memory stream to the GPU (the default) or keep the scheduler's own rule
     void set_streaming(bool streaming) noexcept { streaming_ = streaming; }
+    // Prepare a graph's ring and copies for sizing without submitting source
+    // reads. Such a graph must be reset and rebuilt before compute.
+    void set_reserve_only(bool enabled) noexcept { reserve_only_ = enabled; }
     // the device bytes of the ring for streamed weights whose largest has `largest` bytes, at most
     static uint64_t ring_bytes_for(uint64_t largest) { return ring_weights * largest; }
     // the device bytes of the ring now
@@ -46,6 +49,7 @@ private:
     bool streaming_ = true;
     bool file_weights_ = false;
     bool repeat_graphs_ = true;
+    bool reserve_only_ = false;
     ggml_backend_dev_t file_device_ = nullptr;
     const std::set<const ggml_tensor *> * file_matrices_ = nullptr;
     uint64_t file_room_ = 0;

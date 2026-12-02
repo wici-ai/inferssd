@@ -74,6 +74,7 @@ public:
         return !device_budget_ || bytes <= device_budget_ - retained_device_bytes_;
     }
     bool needs_dense_placement() const noexcept { return dense_homes_ && !dense_placed_; }
+    void set_dense_reserve_only(bool enabled) noexcept;
     void hold_dense(uint64_t workspace, uint64_t extra_room);
     bool streams_block(int32_t layer) const noexcept;
     bool is_streamed_weight(const ggml_tensor * tensor) const noexcept;
