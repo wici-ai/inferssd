@@ -66,6 +66,7 @@ struct sink_vram {
     // The routed layers the tier serves: the sink's layout, declared to the tier once it is made.
     int routed_layers = 0, layer_experts = 0;
     void initialize(bool ready_first, const sink_configuration & configuration, const ssd_expert_layout & layout) {
+        if (!sink_layout_supports_gpu(layout)) { return; }
         routed_layers = layout.n_layers; layer_experts = layout.experts;
         if (!ssd::platform::process_cpus(process_cpus)) { process_cpus.clear(); }
         uint64_t bytes = configuration.policy.vram_budget;
