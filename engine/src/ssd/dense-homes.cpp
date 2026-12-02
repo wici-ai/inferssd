@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 
 bool llama_ssd_device_streams(ggml_backend_dev_t dev) {
@@ -214,7 +215,7 @@ size_t llama_dense_homes::device_bytes(const layer & l) const {
     return bytes;
 }
 
-size_t llama_dense_homes::hold(size_t budget, void * host) {
+size_t llama_dense_homes::hold(size_t budget, void * host, ssd::host::context_client * shared_room) {
     if (!dev) {
         return 0;
     }
@@ -226,6 +227,12 @@ size_t llama_dense_homes::hold(size_t budget, void * host) {
         const size_t bytes = device_bytes(l);
         if (bytes > budget - held) {
             break;
+        }
+        std::optional<ssd::host::allocation_ticket> ticket;
+        if (shared_room) {
+            auto room = shared_room->take(bytes, 0, ssd::host::requester::ram_cache);
+            if (!room) { break; }
+            ticket.emplace(std::move(room.value));
         }
         ggml_backend_buffer_t copy = ggml_backend_buft_alloc_buffer(buft, bytes);
         if (!copy) {
@@ -245,7 +252,12 @@ size_t llama_dense_homes::hold(size_t budget, void * host) {
                 placed = false;
                 break;
             }
-            if (ggml_ssd_tensor_is_weight(&from)) {
+            if (load_resident) {
+                if (!load_resident(t)) {
+                    placed = false;
+                    break;
+                }
+            } else if (ggml_ssd_tensor_is_weight(&from)) {
                 if (!ggml_ssd_tensor_upload(&from, t, host)) {
                     placed = false;
                     break;
@@ -278,6 +290,10 @@ size_t llama_dense_homes::hold(size_t budget, void * host) {
             }
         }
         l.copy = copy;
+        if (ticket) {
+            ticket->commit();
+            (void) shared_room->note_known_memory_change();
+        }
         held += bytes;
         ++n_held;
     }

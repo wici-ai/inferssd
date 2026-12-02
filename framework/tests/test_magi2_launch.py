@@ -4,6 +4,7 @@
 import json
 import sys
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,7 @@ from inferssd.configuration.settings import parse
 from inferssd.launch.live import LiveArtifacts
 from inferssd.launch.types import Reply
 from inferssd.machine.characteristics import dumps, load
+from inferssd.strategy.derive import Device, WholeGraph, place_graph
 from inferssd.strategy.inputs import read_runtime
 
 SECOND_GPU = "GPU-00000000-0000-4000-8000-000000000017"
@@ -302,6 +304,32 @@ def test_preview_prefers_full_gpu_residency_when_available(preview, tmp_path):
     assert dict(zip(args[::2], args[1::2]))["--device"] == "CUDA0"
     assert "--dense-device-budget" not in args
     assert "dense_device_budget_bytes" not in receipts[-1]
+
+
+@pytest.mark.parametrize("preview", ("CUDA",), indirect=True)
+def test_preview_metal_staging_uses_shared_host_allowance(preview):
+    _, _, _, _, _, runtime_host = preview
+    metal = Device(
+        "Metal",
+        "Metal",
+        12 << 30,
+        shared_memory=True,
+        staged_working_bytes=3 << 30,
+        resident_working_bytes=9 << 30,
+    )
+    workload = WholeGraph("CPU", (metal,), 9 << 30)
+    runtime = read_runtime(host=runtime_host)
+
+    def placement(available):
+        return place_graph(
+            workload, None, replace(runtime, available_bytes=available), None, "auto", False
+        )
+
+    staged = placement(4 << 30)
+    assert staged.device == "Metal" and staged.dense_device_budget_bytes == 4 << 30
+    assert placement((3 << 30) - 1).device == "CPU"
+    resident = placement(10 << 30)
+    assert resident.device == "Metal" and resident.dense_device_budget_bytes is None
 
 
 @pytest.mark.parametrize("preview", ("CUDA",), indirect=True)

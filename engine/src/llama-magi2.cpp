@@ -377,13 +377,22 @@ llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
                 // The planner's budget is already net of reserve. Refresh it from the same backend
                 // that fits GGUF models and intersect only once with its new net device room.
                 const auto reserve = result->runtime->services.gpu_reserve_bytes;
-                const uint64_t room = available > reserve ? available - reserve : 0;
+                uint64_t room = available > reserve ? available - reserve : 0;
+                const auto & services = result->runtime->services;
+                const bool shared = services.gpu->device_is_unified(services.gpu_device);
+                if (shared && services.host) {
+                    const auto host_room = services.host->measure(0);
+                    if (host_room) { room = std::min(room, host_room.value.surplus()); }
+                }
                 if (!room) { throw std::runtime_error("no MAGI-2 GPU placement room remains"); }
+                const auto resident = llama_magi2_preview_resident_bytes(resident_type);
                 if (workspace) {
-                    // A fit predicted from persistent tensors is provisional. The
-                    // first request reserves its graph before retaining any blocks.
-                    dense_budget = dense_budget ? std::min(dense_budget, room) : room;
-                } else if (llama_magi2_preview_resident_bytes(resident_type) > room) {
+                    // Shared devices can keep the complete model without creating a second host home.
+                    // A staged request reserves its graph before keeping optional blocks.
+                    if (dense_budget || !shared || workspace > room || resident > room - workspace) {
+                        dense_budget = dense_budget ? std::min(dense_budget, room) : room;
+                    }
+                } else if (resident > room) {
                     throw std::invalid_argument("MAGI-2 SSD staging requires the request dimensions and token counts");
                 }
             }

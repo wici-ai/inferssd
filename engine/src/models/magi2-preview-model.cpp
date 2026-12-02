@@ -5,6 +5,7 @@
 #include "llama-impl.h"
 #include "ssd/options.h"
 #include "ssd/dense-homes.h"
+#include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/platform/file.h"
 #include "ssd/resident-tensors.h"
 #include "magi2-transformer.h"
@@ -235,6 +236,18 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
 
     streamed_ctx_.reset(metadata_context(schema.resident.size() - always_resident.size()));
     dense_homes_ = std::make_unique<llama_dense_homes>();
+    using shared_dense = bool (*)(ggml_backend_dev_t);
+    const auto shared = reinterpret_cast<shared_dense>(ggml_backend_reg_get_proc_address(
+        ggml_backend_dev_backend_reg(dev), "ggml_backend_ssd_dev_shared_dense"));
+    if (shared && shared(dev)) {
+        dense_homes_->set_resident_loader([source = source_](ggml_tensor * tensor) {
+            const size_t bytes = ggml_nbytes(tensor);
+            int buffered = -1, direct = -1;
+            uint64_t offset = 0;
+            return source->resident_file_extent(ggml_get_name(tensor), bytes, buffered, direct, offset) &&
+                ssd::platform::pread_exact(direct, tensor->data, bytes, offset);
+        });
+    }
     layer_matrices_.resize(layer_count, nullptr);
     std::map<int, mapped_shard *> opened;
     for (int32_t layer = 0; layer < layer_count; ++layer) {
@@ -285,6 +298,7 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
     }
     runtime.stream.set_repeat_graphs(false);
     stream_ = &runtime.stream;
+    if (services.gpu->device_is_unified(services.gpu_device)) { shared_dense_room_ = services.host; }
     resident_.push_back(std::move(auxiliary));
     device_budget_ = device_budget;
     retained_device_bytes_ = auxiliary_bytes;
@@ -293,14 +307,14 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
 void llama_magi2_preview_model::hold_dense(uint64_t workspace, uint64_t extra_room) {
     if (!needs_dense_placement()) { return; }
     if (!device_workspace_fits(workspace)) {
-        throw std::runtime_error("MAGI-2 graph cannot fit the configured CUDA device budget");
+        throw std::runtime_error("MAGI-2 graph cannot fit the configured device budget");
     }
     auto * dev = dense_homes_->device();
     size_t free = 0, total = 0;
     ggml_backend_dev_memory(dev, &free, &total);
     uint64_t room = free > extra_room ? free - extra_room : 0;
     if (device_budget_) { room = std::min(room, device_budget_ - retained_device_bytes_ - workspace); }
-    retained_device_bytes_ += dense_homes_->hold(size_t(room), nullptr);
+    retained_device_bytes_ += dense_homes_->hold(size_t(room), nullptr, shared_dense_room_);
     dense_placed_ = true;
     LLAMA_LOG_INFO("MAGI-2 shared dense placement on %s: %.2f MiB resident, %.2f MiB streamed\n",
         ggml_backend_dev_name(dev), retained_device_bytes_ / 1048576.0, dense_homes_->streamed_bytes() / 1048576.0);
@@ -329,7 +343,7 @@ bool llama_magi2_preview_model::is_streamed_weight(const ggml_tensor * tensor) c
 }
 
 size_t llama_magi2_preview_model::pin_dense(ssd::host::context_client * host) {
-    return dense_homes_ && host ? dense_homes_->pin_available(*host) : 0;
+    return dense_homes_ && host && !shared_dense_room_ ? dense_homes_->pin_available(*host) : 0;
 }
 
 uint64_t llama_magi2_preview_model::stream_ring_bytes() const noexcept {

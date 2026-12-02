@@ -98,6 +98,7 @@ private:
     std::unique_ptr<llama_dense_homes> dense_homes_;
     std::vector<ggml_tensor *> layer_matrices_;
     ssd::stream::runtime * stream_ = nullptr;
+    ssd::host::context_client * shared_dense_room_ = nullptr;
     uint64_t retained_device_bytes_ = 0;
     uint64_t device_budget_ = 0;
     bool dense_placed_ = false;

@@ -49,7 +49,7 @@ void usage() {
         "    --batch-threads N            CPU prefill and media graph threads\n"
         "    --cpu-mask MASK              Strict hexadecimal CPU mask for both pools\n"
         "    --decode-cpu-mask MASK       Strict hexadecimal CPU mask for decode only\n"
-        "    --dense-device-budget BYTES  Bound native Windows CUDA dense staging\n"
+        "    --dense-device-budget BYTES  Bound native GPU dense staging\n"
         "    --ssd-settings FILE          InferSSD settings\n"
         "    --telemetry FILE             InferSSD JSONL telemetry\n"
         "Inputs are NFC UTF-8. The tool writes video.rgb and audio.f32le.");

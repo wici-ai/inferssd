@@ -242,7 +242,7 @@ preview_denoise_stats run_preview_denoiser(
         }
     }
 #endif
-    const auto keep_wddm_room = [&](int32_t layer) {
+    const auto keep_device_room = [&](int32_t layer) {
 #if defined(_WIN32)
         uint64_t live_room = 0;
         if (!wddm_reserve || !ssd::host::native::device_placement_room(live_room, device_props.device_id) ||
@@ -257,12 +257,23 @@ preview_denoise_stats run_preview_denoiser(
             LLAMA_LOG_INFO("MAGI-2 WDDM reclaim before layer %d: %llu bytes released (live room %llu, reserve %llu)\n",
                 layer, (unsigned long long) released, (unsigned long long) live_room, (unsigned long long) wddm_reserve);
         }
+#elif defined(__APPLE__)
+        if (model.stream_ring_bytes() && runtime.services.host) {
+            const auto room = runtime.services.host->measure(0);
+            if (room && room.value.shortage()) {
+                const auto released = model.give_back_dense(size_t(room.value.shortage()));
+                if (released) {
+                    note_memory_change();
+                    LLAMA_LOG_INFO("MAGI-2 shared memory reclaim before layer %d: %zu bytes released\n", layer, released);
+                }
+            }
+        }
 #else
         (void) layer;
 #endif
     };
     if (!is_host && !model.device_workspace_fits(persist_bytes + model.stream_ring_bytes() + ggml_backend_sched_get_buffer_size(sched, target))) {
-        throw std::runtime_error("MAGI-2 request buffers exceed the configured CUDA device budget");
+        throw std::runtime_error("MAGI-2 request buffers exceed the configured device budget");
     }
     auto room = runtime.take_room(is_host ? persist_bytes : 0, is_host ? 0 : persist_bytes);
     if (!room) { throw std::runtime_error("MAGI-2 Preview request buffer admission: " + room.error); }
@@ -343,7 +354,7 @@ preview_denoise_stats run_preview_denoiser(
             // The native Preview session always lists its target backend first.
             const auto graph_bytes = std::max(required.front(), ggml_backend_sched_get_buffer_size(sched, target));
             if (!model.device_workspace_fits(persist_bytes + model.stream_ring_bytes() + graph_bytes)) {
-                throw std::runtime_error("MAGI-2 prepared graph exceeds the configured CUDA device budget: " + label);
+                throw std::runtime_error("MAGI-2 prepared graph exceeds the configured device budget: " + label);
             }
         }
         int target_nodes = 0, other_nodes = 0, target_matmul = 0, target_flash = 0;
@@ -460,13 +471,13 @@ preview_denoise_stats run_preview_denoiser(
     }
     const auto denoise_start = ggml_time_us();
     for (size_t i = 0; i < schedule.size(); ++i) {
-        keep_wddm_room(-1);
+        keep_device_room(-1);
         const auto emb = preview_time_embedding(schedule.normalized_timestep(i));
         ggml_backend_tensor_set(t.time, emb.data(), 0, sizeof(emb));
         build_pre(i);
         compute("pre-adapter");
         for (int32_t layer = 0; layer < preview_layers; ++layer) {
-            keep_wddm_room(layer);
+            keep_device_room(layer);
             const auto before = ggml_time_us();
             ggml_backend_sched_ssd_copy_stats start{};
             const bool report_stream = model.streams_block(layer) && runtime.services.events;
@@ -503,7 +514,7 @@ preview_denoise_stats run_preview_denoiser(
             }
             if (progress) { progress(i, layer, uint64_t(ggml_time_us() - before)); }
         }
-        keep_wddm_room(preview_layers);
+        keep_device_room(preview_layers);
         build_post(i);
         compute("post-adapter and solver");
     }
