@@ -66,7 +66,15 @@ struct sink_vram {
     // The routed layers the tier serves: the sink's layout, declared to the tier once it is made.
     int routed_layers = 0, layer_experts = 0;
     void initialize(bool ready_first, const sink_configuration & configuration, const ssd_expert_layout & layout) {
-        if (!sink_layout_supports_gpu(layout) && !configuration.gpu_ungated_relu_sqr) { return; }
+        const bool all_gated = sink_layout_supports_gpu_residency(layout);
+        if (!all_gated) {
+            if (!configuration.gpu_ungated_relu_sqr) { return; }
+            // A native resident provider's prefill-only declaration accepts an entirely ungated layout.
+            if (configuration.gpu.residency && std::any_of(layout.formats, layout.formats + layout.n_formats,
+                    [](const ssd_expert_format & format) { return format.role[SSD_EXPERT_GATE].bytes != 0; })) {
+                return;
+            }
+        }
         routed_layers = layout.n_layers; layer_experts = layout.experts;
         if (!ssd::platform::process_cpus(process_cpus)) { process_cpus.clear(); }
         uint64_t bytes = configuration.policy.vram_budget;
@@ -109,14 +117,14 @@ struct sink_vram {
         if (!bytes) { return; }
         if (!ready_first) { throw std::runtime_error("GPU tier requires READY_FIRST=1 for ordered reduction"); }
         if (!configuration.has_gpu) { throw std::runtime_error("GPU provider was not injected; no fallback"); }
-        prefill_only = !configuration.gpu.residency;
+        prefill_only = !all_gated || !configuration.gpu.residency;
         if (prefill_only) { async_upload = deferred_upload = false; }
         api = configuration.gpu.api;
         if (!api || api->version != 3 || api->size != sizeof(*api) || !api->create || !api->destroy || !api->declare ||
                 !api->begin || !api->admit || !api->finish || !api->cancel) {
             throw std::runtime_error("GPU tier ABI mismatch");
         }
-        if (configuration.gpu.format) {
+        if (configuration.gpu.format && !prefill_only) {
             format = configuration.gpu.format;
             if (!format || format->version != 5 || format->size != sizeof(*format) || !format->prepare || !format->launch ||
                     !format->prepare_rows || !format->launch_rows) {
@@ -284,7 +292,7 @@ struct sink_vram {
     // At load, after the load's passes (ssd_cpu_sink_preload): the slots no entry holds, a tier made at load having
     // grown into the card first if its memory settled; 0 without a tier.
     size_t preload_slots() {
-        if (!context || !elastic) { return 0; }
+        if (!context || !elastic || prefill_only) { return 0; }
         int slots = 0;
         char error[512] = {};
         check(elastic->preload_slots(context, &slots, error, sizeof(error)), error);
@@ -436,7 +444,7 @@ struct sink_vram {
     }
     // The GPU can compute a decode expert from host memory in this layer (in place, or after a copy: costs2 says).
     bool host_ready() {
-        return context && host_api && decode && format_path && host_api->available(context);
+        return context && !prefill_only && host_api && decode && format_path && host_api->available(context);
     }
     void host_costs(double & resident_us, double & host_us) {
         resident_us = host_us = 0;

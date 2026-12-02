@@ -335,8 +335,7 @@ static void sink_copy_services(sink_configuration & value, const ssd::runtime_se
         value.gpu = *gpu;
         value.gpu_device = services->gpu_device;
         value.has_gpu = true;
-        value.gpu_ungated_relu_sqr = services->gpu_ungated_relu_sqr && !gpu->residency &&
-            gpu->device_is_unified(value.gpu_device);
+        value.gpu_ungated_relu_sqr = services->gpu_ungated_relu_sqr;
     }
 }
 
@@ -365,8 +364,8 @@ static ssd::host::client_config sink_host_configuration(const sink_configuration
 // factory has an isolated owner; no production backend creates a budget singleton.
 
 using sink_cache = ssd::host::expert_cache;
-// The existing GPU expert tier only implements gated formats.
-static bool sink_layout_supports_gpu(const ssd_expert_layout & layout) {
+// The resident GPU expert tier only implements gated formats.
+static bool sink_layout_supports_gpu_residency(const ssd_expert_layout & layout) {
     return std::all_of(layout.formats, layout.formats + layout.n_formats, [](const ssd_expert_format & format) {
         return format.role[SSD_EXPERT_GATE].bytes != 0;
     });
@@ -380,7 +379,7 @@ static ssd::host::expert_cache_options sink_cache_options(
     out.require_shared = value.production;
     const auto * tier = value.settings.vram_budget();
     // a tier that keeps experts: a provider with residency (the graph lane has none)
-    out.gpu_tier = sink_layout_supports_gpu(layout) &&
+    out.gpu_tier = sink_layout_supports_gpu_residency(layout) &&
         (value.production ? tier && tier->tier_bytes(value.has_gpu) && value.gpu.residency : value.policy.vram_budget != 0);
     const auto & policy = value.policy;
     out.cache_policy = policy.cache_policy;
@@ -2382,7 +2381,11 @@ struct ssd_cpu_sink {
         std::vector<std::pair<const void *, size_t>> buffers;
         size_t bytes = 0;
         for (const auto & slot : slots) {
-            for (const auto & buffer : slot.role) { buffers.push_back({ buffer.data, buffer.size }); bytes += buffer.size; }
+            for (const auto & buffer : slot.role) {
+                if (!buffer.size) { continue; }
+                buffers.push_back({ buffer.data, buffer.size });
+                bytes += buffer.size;
+            }
         }
         const auto start = sink_clock::now();
         std::string why;
