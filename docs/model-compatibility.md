@@ -51,6 +51,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | Dots3 Note Preview target text | `dots3note` with sparse and sliding-window MLA |
 | Tencent Hy4 target text | `hy_v4` with gated MLA and optional sparse attention with shared indexers |
 | Tencent Hy4 Flash text and images | `hy_v4_flash` with pooled sparse attention, sliding-window MLA, latent experts and the matching `hy_v4_flash` GGUF projector |
+| Nanbeige 4.2 | `nanbeige` with reused weight blocks and independent KV history per pass |
 | Ricursive Ripple target text | `ricursive` with gated sliding-window and full attention |
 | MiniMax M3 text and images | `minimax-m3` text with the matching `minimax_m3` image projector |
 | Kimi K3.1 Pro target text | `kimi-k31` with native KDA, sparse latent attention and routed/shared experts |

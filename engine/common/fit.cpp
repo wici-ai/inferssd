@@ -137,7 +137,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data(
         devs.push_back(llama_model_get_device(model, i));
     }
 
-    hp_ngl         = llama_model_n_layer(model);
+    hp_ngl         = llama_model_n_weight_layers(model);
     hp_n_ctx_train = llama_model_n_ctx_train(model);
     // Routed experts have already been placed in CPU buffers for SSD execution.
     hp_n_expert    = mparams_copy.defer_experts && cparams->ssd_options ? 0 : llama_model_n_expert(model);

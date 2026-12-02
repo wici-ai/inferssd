@@ -84,7 +84,7 @@ void llama_model_saver::add_kv(const enum llm_kv key, const char value) {
 template <typename Container>
 void llama_model_saver::add_kv(const enum llm_kv key, const Container & value, const bool per_layer) {
     GGML_ASSERT(model != nullptr || !per_layer);
-    const size_t n_values = per_layer ? size_t(model->hparams.n_layer) : value.size();
+    const size_t n_values = per_layer ? size_t(model->hparams.n_weight_layers()) : value.size();
     GGML_ASSERT(n_values <= value.size());
 
     if (n_values == 0) {
@@ -214,7 +214,11 @@ void llama_model_saver::add_kv_from_model() {
     if (model->arch == LLM_ARCH_GEMMA_EMBEDDING2) {
         add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER,    hparams.n_embd_per_layer);
     }
-    add_kv(LLM_KV_BLOCK_COUNT,                       hparams.n_layer);
+    add_kv(LLM_KV_BLOCK_COUNT,                       hparams.n_weight_layers());
+    if (model->arch == LLM_ARCH_NANBEIGE) {
+        add_kv(LLM_KV_NUM_LOOPS, hparams.num_loops);
+        add_kv(LLM_KV_SKIP_LOOP_FINAL_NORM, hparams.skip_loop_final_norm);
+    }
     add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead);
     add_kv(LLM_KV_FEED_FORWARD_LENGTH,               hparams.n_ff_arr, true);
     if (model->arch == LLM_ARCH_K2_HORIZON) {
@@ -624,7 +628,9 @@ void llama_model_saver::add_tensors_from_model() {
         add_tensor(model->per_layer_proj_norm);
     }
 
-    for (const struct llama_layer & layer : model->layers) {
+    const size_t weight_layers = model->layers.size() / model->hparams.num_loops;
+    for (size_t il = 0; il < weight_layers; ++il) {
+        const auto & layer = model->layers[il];
         for (size_t i = 0; i < sizeof(layer)/sizeof(struct ggml_tensor *); ++i) {
             add_tensor(reinterpret_cast<const struct ggml_tensor * const *>(&layer)[i]);
         }

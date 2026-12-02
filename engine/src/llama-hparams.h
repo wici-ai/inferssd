@@ -395,6 +395,10 @@ struct llama_hparams {
     uint32_t n_embd_s() const;
 
     // the blocks of the file, which per-block metadata covers: the model's and its NextN blocks
+    uint32_t num_loops = 1;
+    bool skip_loop_final_norm = false;
+    // Weight blocks can be reused across passes, each with its own KV history.
+    uint32_t n_weight_layers() const { return n_layer / num_loops; }
     uint32_t n_block() const;
 
     // the layers loaded: the model's and the MTP head's

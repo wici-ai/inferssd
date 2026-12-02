@@ -18,6 +18,7 @@ LLAMA_API bool llama_ssd_shared_device_room(ggml_backend_dev_t device, uint64_t 
 LLAMA_API bool llama_ssd_host_room(uint64_t & available);
 LLAMA_API bool llama_ssd_host_room_after_device_fit(uint64_t & available, uint64_t planned_device_commit);
 LLAMA_API bool llama_ssd_device_charges_host_commit(ggml_backend_dev_t device);
+LLAMA_API int32_t llama_model_n_weight_layers(const llama_model * model);
 LLAMA_API uint64_t llama_model_ssd_deferred_bytes(const llama_model * model);
 
 enum class llama_seq_rm_tail {

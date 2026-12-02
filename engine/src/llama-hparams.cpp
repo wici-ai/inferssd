@@ -250,7 +250,7 @@ bool llama_hparams::has_kv(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_block() const {
-    return n_layer + nextn_predict_layers;
+    return n_weight_layers() + nextn_predict_layers;
 }
 
 uint32_t llama_hparams::n_layer_kv() const {

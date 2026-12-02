@@ -1039,6 +1039,23 @@ void llama_model::load_hparams(llama_model_loader & ml) {
 
     // arch-specific KVs
     switch (arch) {
+        case LLM_ARCH_NANBEIGE:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_NUM_LOOPS, hparams.num_loops, false);
+                ml.get_key(LLM_KV_SKIP_LOOP_FINAL_NORM, hparams.skip_loop_final_norm, false);
+                const uint32_t blocks = hparams.n_layer;
+                if (!blocks || !hparams.num_loops || hparams.num_loops > LLAMA_MAX_LAYERS / blocks) {
+                    throw std::runtime_error("invalid Nanbeige block or loop count");
+                }
+                hparams.n_layer = blocks * hparams.num_loops;
+                for (uint32_t il = blocks; il < hparams.n_layer; ++il) {
+                    hparams.n_head_arr[il]    = hparams.n_head_arr[il % blocks];
+                    hparams.n_head_kv_arr[il] = hparams.n_head_kv_arr[il % blocks];
+                    hparams.n_ff_arr[il]      = hparams.n_ff_arr[il % blocks];
+                }
+                type = LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_LLAMA:
         case LLM_ARCH_LLAMA_EMBED:
             {
@@ -4922,6 +4939,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     const auto & tensor_split = params.tensor_split;
 
     const int n_layer      = hparams.n_layer;
+    const int weight_layers = hparams.n_weight_layers();
     const int n_gpu_layers = this->n_gpu_layers();
     const llama_model_tensor_buft_override * original_tensor_buft_overrides = ml.tensor_buft_overrides;
 
@@ -4979,11 +4997,11 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    const int i_gpu_start = std::max(int(hparams.n_layer) + 1 - n_gpu_layers, 0);
+    const int i_gpu_start = std::max(weight_layers + 1 - n_gpu_layers, 0);
     // A device can be visible without any placement room. Leave the layers on the CPU in that case.
-    const int act_gpu_layers = split_sum > 0.0f ? std::min(n_gpu_layers, int(n_layer) + 1) : 0;
+    const int act_gpu_layers = split_sum > 0.0f ? std::min(n_gpu_layers, weight_layers + 1) : 0;
     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
-        const bool is_swa = il < int(hparams.n_layer) && hparams.is_swa(il);
+        const bool is_swa = il < weight_layers && hparams.is_swa(il);
         if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
             LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(cpu_dev), is_swa);
             return {cpu_dev, &pimpl->cpu_buft_list};
@@ -5001,15 +5019,15 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     // assign the repeating layers to the devices according to the splits
     pimpl->dev_layer.resize(hparams.n_layer_all());
     for (int il = 0; il < n_layer; ++il) {
-        pimpl->dev_layer[il] = get_layer_buft_list(il);
+        pimpl->dev_layer[il] = get_layer_buft_list(il % weight_layers);
     }
     // the MTP head reads the model's output matrix: its block is where the output layer is
     for (uint32_t il = n_layer; il < hparams.n_layer_all(); ++il) {
-        pimpl->dev_layer[il] = get_layer_buft_list(n_layer);
+        pimpl->dev_layer[il] = get_layer_buft_list(weight_layers);
     }
 
     // assign the output layer
-    pimpl->dev_output = get_layer_buft_list(n_layer);
+    pimpl->dev_output = get_layer_buft_list(weight_layers);
 
     bool defer_expert_mmap = ml.should_defer_expert_mmaps();
     LLAMA_LOG_INFO("%s: defer expert mmap probe: defer_experts=%d use_mmap=%d expert_ranges=%zu dense=%.2f GiB deferred=%.2f GiB active=%d\n",
@@ -5241,6 +5259,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         sl.b_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "lora_b", i), {n_rank, n_embd, n_slots}, 0);
                     }
                 } break;
+            case LLM_ARCH_NANBEIGE:
             case LLM_ARCH_LLAMA:
             case LLM_ARCH_REFACT:
             case LLM_ARCH_MINICPM:
@@ -5260,7 +5279,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
                     }
 
-                    for (int i = 0; i < n_layer; ++i) {
+                    for (int i = 0; i < weight_layers; ++i) {
                         auto & layer = layers[i];
 
                         layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
@@ -11671,7 +11690,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
         // generic pass: load optional per-tensor/per-expert ".scale" tensors (e.g. NVFP4 scale2)
         // this avoids having to add scale loading to every architecture
-        for (int i = 0; i < n_layer; ++i) {
+        for (int i = 0; i < weight_layers; ++i) {
             auto & layer = layers[i];
 
             // attention weight scales (per-tensor, shape {1})
@@ -11800,6 +11819,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // Alias complete blocks, including optional quantization scales. KV uses the logical index.
+    for (int il = weight_layers; il < n_layer; ++il) {
+        layers[il] = layers[il % weight_layers];
+    }
     ml.done_getting_tensors();
 
     // populate tensors_by_name
@@ -12079,7 +12102,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             LLAMA_LOG_INFO("%s: offloading output layer to GPU\n", __func__);
         }
         LLAMA_LOG_INFO("%s: offloading %d repeating layers to GPU\n", __func__, std::max(act_gpu_layers - 1, 0));
-        LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, act_gpu_layers, n_layer + 1);
+        LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, act_gpu_layers, weight_layers + 1);
     }
 
     // print memory requirements per buffer type
@@ -12289,7 +12312,7 @@ const float * llama_model::tensor_split() const {
 }
 
 uint32_t llama_model::n_gpu_layers() const {
-    return params.n_gpu_layers >= 0 ? params.n_gpu_layers : hparams.n_layer + 1;
+    return params.n_gpu_layers >= 0 ? params.n_gpu_layers : hparams.n_weight_layers() + 1;
 }
 
 llama_split_mode llama_model::split_mode() const {
@@ -12863,6 +12886,7 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     std::unique_ptr<llm_graph_context> llm;
 
     switch (arch) {
+        case LLM_ARCH_NANBEIGE:
         case LLM_ARCH_LLAMA:
             {
                 llm = std::make_unique<llm_build_llama<false>>(*this, params);
@@ -13586,6 +13610,10 @@ int32_t llama_model_n_embd_out(const llama_model * model) {
     return model->hparams.n_embd_out();
 }
 
+int32_t llama_model_n_weight_layers(const llama_model * model) {
+    return model->hparams.n_weight_layers();
+}
+
 int32_t llama_model_n_layer(const llama_model * model) {
     return model->hparams.n_layer;
 }
@@ -13674,6 +13702,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
             return LLAMA_ROPE_TYPE_NONE;
 
         // use what we call a normal RoPE, operating on pairs of consecutive head values
+        case LLM_ARCH_NANBEIGE:
         case LLM_ARCH_LLAMA:
         case LLM_ARCH_LLADA:
         case LLM_ARCH_LLAMA4:

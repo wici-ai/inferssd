@@ -359,6 +359,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, uint32_t(2));
     }
 
+    if (arch == LLM_ARCH_NANBEIGE) {
+        ms.add_kv(LLM_KV_NUM_LOOPS, uint32_t(2));
+    }
+
     if (arch == LLM_ARCH_BAILINGMOE3) {
         ms.add_kv(LLM_KV_KDA_SAFE_GATE, true);
         ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND, -5.0f);

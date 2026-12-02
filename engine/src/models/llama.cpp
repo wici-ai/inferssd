@@ -128,6 +128,11 @@ llm_build_llama<embed>::llm_build_llama(const llama_model & model, const llm_gra
 
         // input for next layer
         inpL = cur;
+        if (hparams.num_loops > 1 && !hparams.skip_loop_final_norm && il + 1 < n_layer &&
+                (il + 1) % hparams.n_weight_layers() == 0) {
+            inpL = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, il);
+            cb(inpL, "loop_norm", il);
+        }
     }
     cur = inpL;
 
