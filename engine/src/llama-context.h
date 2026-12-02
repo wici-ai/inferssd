@@ -182,7 +182,7 @@ struct llama_context {
                        ggml_status & ret);
 
     int encode(const llama_batch & batch_inp);
-    int decode(const llama_batch & batch_inp, const int32_t * decision_order = nullptr);
+    int decode(const llama_batch & batch_inp, const int32_t * decision_order = nullptr, bool paired_embeddings = false);
     int decode_mtp(const llama_batch & batch_inp, const float * h);
 
     //
@@ -309,7 +309,7 @@ public:
 
 private:
     // Async-copy enabled target layer inputs into the paired-drafter staging buffers.
-    void extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
+    void extract_layer_inputs(const llm_graph_result * res, const std::vector<int32_t> & rows);
 
     void dense_graph_cache_begin_phase(int phase);
     void dense_pool_hold(bool hold);

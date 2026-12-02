@@ -28,7 +28,11 @@ llm_build_llama<embed>::llm_build_llama(const llama_model & model, const llm_gra
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    const bool capture_final = cparams.embeddings_layer_inp.size() > size_t(n_layer) &&
+            cparams.embeddings_layer_inp[n_layer];
+
     for (int il = 0; il < n_layer; ++il) {
+        res->t_layer_inp[il] = inpL;
         ggml_tensor * inpSA = inpL;
 
         // norm
@@ -74,7 +78,7 @@ llm_build_llama<embed>::llm_build_llama(const llama_model & model, const llm_gra
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(cur, "attn_out", il);
         }
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (il == n_layer - 1 && inp_out_ids && !capture_final) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -134,7 +138,8 @@ llm_build_llama<embed>::llm_build_llama(const llama_model & model, const llm_gra
             cb(inpL, "loop_norm", il);
         }
     }
-    cur = inpL;
+    res->t_layer_inp[n_layer] = inpL;
+    cur = capture_final && inp_out_ids ? ggml_get_rows(ctx0, inpL, inp_out_ids) : inpL;
 
     cur = build_norm(cur,
             model.output_norm, NULL,

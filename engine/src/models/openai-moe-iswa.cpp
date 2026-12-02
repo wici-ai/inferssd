@@ -13,7 +13,11 @@ llm_build_openai_moe_iswa::llm_build_openai_moe_iswa(const llama_model & model, 
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    const bool capture_final = cparams.embeddings_layer_inp.size() > size_t(n_layer) &&
+            cparams.embeddings_layer_inp[n_layer];
+
     for (int il = 0; il < n_layer; ++il) {
+        res->t_layer_inp[il] = inpL;
         const float freq_base_l  = model.get_rope_freq_base (cparams, il);
         const float freq_scale_l = model.get_rope_freq_scale(cparams, il);
 
@@ -53,7 +57,7 @@ llm_build_openai_moe_iswa::llm_build_openai_moe_iswa(const llama_model & model, 
 
             cb(cur, "attn_out", il);
         }
-        if (il == n_layer - 1) {
+        if (il == n_layer - 1 && inp_out_ids && !capture_final) {
             // skip computing output for unused tokens
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
@@ -89,7 +93,8 @@ llm_build_openai_moe_iswa::llm_build_openai_moe_iswa(const llama_model & model, 
         // input for next layer
         inpL = cur;
     }
-    cur = inpL;
+    res->t_layer_inp[n_layer] = inpL;
+    cur = capture_final && inp_out_ids ? ggml_get_rows(ctx0, inpL, inp_out_ids) : inpL;
 
     cur = build_norm(cur,
             model.output_norm, NULL,

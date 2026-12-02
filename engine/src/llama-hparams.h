@@ -396,6 +396,9 @@ struct llama_hparams {
     // dimension of main + auxiliary input embeddings
     uint32_t n_embd_inp() const;
 
+    bool eagle3_norm_before_residual = false;
+    bool eagle3_norm_before_fc = false;
+
     // Encoder input width can differ from the decoder/token embedding width.
     uint32_t n_embd_inp_enc() const;
 

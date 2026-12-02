@@ -609,6 +609,10 @@ struct llm_build_k2_horizon : public llm_graph_context {
     ggml_tensor * build_routed_value(const llama_layer & layer, ggml_tensor * cur, int il) const;
 };
 
+struct llm_build_eagle3 : public llm_graph_context {
+    llm_build_eagle3(const llama_model & model, const llm_graph_params & params);
+};
+
 struct llm_build_dflash : public llm_graph_context {
     llm_build_dflash(const llama_model & model, const llm_graph_params & params);
 };

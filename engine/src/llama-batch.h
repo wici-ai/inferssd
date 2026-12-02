@@ -72,6 +72,7 @@ struct llama_ubatch {
         std::vector<int32_t>        seq_idx;
         std::vector<int8_t>         output;
         std::vector<int32_t>        decision_order;
+        std::vector<int32_t>        batch_rows;
 
         std::vector<llama_seq_id> seq_id_data;
     };
@@ -95,7 +96,9 @@ public:
             uint32_t n_embd,
             uint32_t n_seq_max,
             bool output_all,
-            const int32_t * decision_order = nullptr);
+            const int32_t * decision_order = nullptr,
+            bool paired_embeddings = false,
+            bool record_rows = false);
 
     const llama_batch & get_batch() const;
 
@@ -139,6 +142,8 @@ private:
 
     llama_batch batch;
     const int32_t * decision_order = nullptr;
+    bool paired_embeddings = false;
+    bool record_rows = false;
 
     // only for debugging purposes
     const llama_vocab * vocab;

@@ -85,6 +85,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_BEAM,             "beam"           },
     { LLM_ARCH_METIS16,          "metis16"        },
     { LLM_ARCH_RAON1_MINI,       "raon1"          },
+    { LLM_ARCH_EAGLE3,           "eagle3"         },
     { LLM_ARCH_DFLASH,           "dflash"         },
     { LLM_ARCH_RICURSIVE,       "ricursive"      },
     { LLM_ARCH_MELLUM,          "mellum"         },
@@ -281,6 +282,9 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_HIDDEN_ACT,                        "%s.hidden_activation"                 },
     { LLM_KV_ATTENTION_VALUE_SCALE,                  "%s.attention.value_scale"                  },
     { LLM_KV_DFLASH_BLOCK_SIZE,                        "%s.block_size"                        },
+    { LLM_KV_TARGET_HIDDEN_SIZE,               "%s.target_hidden_size"               },
+    { LLM_KV_NORM_BEFORE_RESIDUAL,             "%s.norm_before_residual"             },
+    { LLM_KV_NORM_BEFORE_FC,                   "%s.norm_before_fc"                   },
     { LLM_KV_TARGET_LAYERS,                     "%s.target_layers"                     },
     { LLM_KV_NUM_DEEPSTACK_LAYERS,              "%s.n_deepstack_layers"                },
     { LLM_KV_POOLING_TYPE,                      "%s.pooling_type"                      },
@@ -844,6 +848,7 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_HC_FFN_FN,                              "blk.%d.hc_ffn_fn" },
     { LLM_TENSOR_HC_FFN_SCALE,                           "blk.%d.hc_ffn_scale" },
     { LLM_TENSOR_FFN_GATE_TID2EID,                       "blk.%d.ffn_gate_tid2eid" },
+    { LLM_TENSOR_D2T,                                    "d2t" },
     { LLM_TENSOR_FC,                                     "fc" },
     { LLM_TENSOR_DSPARK_MARKOV_W1,                       "markov_w1" },
     { LLM_TENSOR_DSPARK_MARKOV_W2,                       "markov_w2" },
@@ -1211,6 +1216,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_HC_FFN_FN,                  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_HC_FFN_SCALE,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_SCALE}},
     {LLM_TENSOR_FFN_GATE_TID2EID,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_D2T,                        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_SET_ROWS}},
     {LLM_TENSOR_FC,                         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
     {LLM_TENSOR_DSPARK_MARKOV_W1,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
     {LLM_TENSOR_DSPARK_MARKOV_W2,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
@@ -1402,6 +1408,7 @@ bool llm_arch_is_diffusion(const llm_arch & arch) {
 
 bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
     switch (arch) {
+        case LLM_ARCH_EAGLE3:
         case LLM_ARCH_RICURSIVE:
         case LLM_ARCH_DOTS3NOTE:
         case LLM_ARCH_HY_V4:

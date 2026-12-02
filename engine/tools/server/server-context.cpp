@@ -1298,6 +1298,8 @@ private:
             llama_model_meta_val_str(model_dft.get(), "general.architecture", draft_arch, sizeof(draft_arch));
             if (std::string(draft_arch) == "dflash") {
                 params_base.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+            } else if (std::string(draft_arch) == "eagle3") {
+                params_base.speculative.type = COMMON_SPECULATIVE_TYPE_EAGLE3;
             }
         }
 
@@ -1414,8 +1416,10 @@ private:
                     SLT_INF(slot, "%s", "speculative decoding context initialized\n");
                 }
             }
-            if (!slot.spec && params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) {
-                SRV_ERR("%s", "failed to initialize the requested DFlash draft context\n");
+            if (!slot.spec && (params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_EAGLE3)) {
+                SRV_ERR("failed to initialize the requested %s context\n",
+                        common_speculative_type_to_str(params_base.speculative.type).c_str());
                 return false;
             }
 

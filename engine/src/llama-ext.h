@@ -152,6 +152,9 @@ LLAMA_API int32_t llama_model_n_embd_h(const struct llama_model * model);
 // (llama_model_n_embd_h floats a token, in batch order), the model's or an earlier step's. The step enters the
 // head's attention cache alone, so llama_memory_seq_rm takes its positions back out; its logits and hidden states
 // are the outputs as a decode's are. Returns as llama_decode.
+// Decode EAGLE3 (token[p+1], fused target state[p]) pairs at position p.
+LLAMA_API int32_t llama_decode_eagle3(struct llama_context * ctx, struct llama_batch batch);
+
 LLAMA_API int32_t llama_decode_mtp(struct llama_context * ctx, struct llama_batch batch, const float * h);
 
 LLAMA_API void llama_set_embeddings_layer_inp(
@@ -161,6 +164,7 @@ LLAMA_API float * llama_get_embeddings_layer_inp(
 
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
+LLAMA_API uint32_t llama_model_n_embd_inp_enc(const struct llama_model * model);
 LLAMA_API const int32_t * llama_model_target_layer_ids(const struct llama_model * model);
 LLAMA_API uint32_t llama_model_target_layer_ids_n(const struct llama_model * model);
 

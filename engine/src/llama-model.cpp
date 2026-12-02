@@ -5027,6 +5027,22 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_EAGLE3:
+            {
+                uint32_t n_embd_tgt = 0;
+                ml.get_key(LLM_KV_TARGET_HIDDEN_SIZE, n_embd_tgt);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_NORM_BEFORE_RESIDUAL, hparams.eagle3_norm_before_residual, false);
+                ml.get_key(LLM_KV_NORM_BEFORE_FC, hparams.eagle3_norm_before_fc, false);
+                if (!ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false) || target_layer_ids.size() != 3 ||
+                        !hparams.n_embd || !n_embd_tgt || n_embd_tgt > UINT32_MAX/3 || hparams.n_layer != 1 ||
+                        !hparams.n_head_kv() || hparams.n_embd_head_k() != hparams.n_embd_head_v()) {
+                    throw std::runtime_error("invalid EAGLE3 target layer or decoder geometry");
+                }
+                hparams.n_embd_inp_enc_impl = 3*n_embd_tgt;
+                hparams.causal_attn = true;
+                type = LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_DFLASH:
             {
                 hparams.causal_attn = false;
@@ -11594,6 +11610,45 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, i), {n_expert}, 0);
                     }
                 } break;
+            case LLM_ARCH_EAGLE3:
+                {
+                    const auto * map = ml.get_tensor_meta("d2t");
+                    const int64_t n_draft_vocab = map ? map->ne[0] : n_vocab;
+                    if (map && (map->type != GGML_TYPE_I64 || n_draft_vocab <= 0 || n_draft_vocab > n_vocab ||
+                            !ggml_is_vector(map))) {
+                        throw std::runtime_error("invalid EAGLE3 draft-to-target vocabulary mapping");
+                    }
+                    d2t = create_tensor(tn(LLM_TENSOR_D2T), {n_draft_vocab}, TENSOR_NOT_REQUIRED);
+                    fc = create_tensor(tn(LLM_TENSOR_FC, "weight"), {hparams.n_embd_inp_enc(), n_embd}, 0);
+                    if (hparams.eagle3_norm_before_fc) {
+                        output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), {hparams.n_embd_inp_enc()}, 0);
+                    }
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_draft_vocab}, TENSOR_NOT_REQUIRED);
+                    const auto * embedding = ml.get_tensor_meta("token_embd.weight");
+                    if (embedding && embedding->ne[1] < n_vocab) {
+                        throw std::runtime_error("EAGLE3 token embeddings do not cover the target vocabulary");
+                    }
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"),
+                            {n_embd, embedding ? embedding->ne[1] : n_vocab}, TENSOR_NOT_REQUIRED);
+                    if (d2t && !output) {
+                        throw std::runtime_error("EAGLE3 with a mapped vocabulary requires its own output projection");
+                    }
+
+                    auto & layer = layers[0];
+                    const int64_t n_concat = 2*n_embd;
+                    layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", 0), {n_embd}, 0);
+                    layer.attn_norm_2 = create_tensor(tn(LLM_TENSOR_ATTN_NORM_2, "weight", 0), {n_embd}, 0);
+                    layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", 0), {n_concat, n_embd_head_k*n_head}, 0);
+                    layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K, "weight", 0), {n_concat, n_embd_k_gqa}, 0);
+                    layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V, "weight", 0), {n_concat, n_embd_v_gqa}, 0);
+                    layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", 0), {n_embd_head_k*n_head, n_embd}, 0);
+                    layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", 0), {n_embd}, 0);
+                    layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", 0), {n_embd, n_ff}, 0);
+                    layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", 0), {n_ff, n_embd}, 0);
+                    layer.ffn_up = create_tensor(tn(LLM_TENSOR_FFN_UP, "weight", 0), {n_embd, n_ff}, 0);
+                    layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", 0), {n_rot/2}, TENSOR_NOT_REQUIRED);
+                } break;
             case LLM_ARCH_DFLASH:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
@@ -14486,6 +14541,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_mimo2_iswa>(*this, params);
             } break;
+        case LLM_ARCH_EAGLE3:
+            {
+                llm = std::make_unique<llm_build_eagle3>(*this, params);
+            } break;
         case LLM_ARCH_DFLASH:
             {
                 llm = std::make_unique<llm_build_dflash>(*this, params);
@@ -14681,6 +14740,9 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KOKORO:
+        case LLM_ARCH_EAGLE3:
+            return LLAMA_ROPE_TYPE_NEOX;
+
         case LLM_ARCH_DFLASH:
             if (const auto & s = model->hparams.rope_sections; s[0] || s[1] || s[2] || s[3]) {
                 return LLAMA_ROPE_TYPE_MROPE;
@@ -14958,9 +15020,14 @@ uint64_t llama_model_n_params(const llama_model * model) {
 bool llama_model_has_encoder(const llama_model * model) {
     switch (model->arch) {
         case LLM_ARCH_T5:        return true;
+        case LLM_ARCH_EAGLE3:   return true;
         case LLM_ARCH_T5ENCODER: return true;
         default:                 return false;
     }
+}
+
+uint32_t llama_model_n_embd_inp_enc(const llama_model * model) {
+    return model->hparams.n_embd_inp_enc();
 }
 
 const int32_t * llama_model_target_layer_ids(const llama_model * model) {

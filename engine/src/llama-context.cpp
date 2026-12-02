@@ -106,16 +106,29 @@ llama_context::llama_context(
 
     cparams.embeddings_layer_inp.resize(hparams.n_layer + 1, false);
     embd_layer_inp.resize(hparams.n_layer + 1);
-    cparams.ctx_other = model.arch == LLM_ARCH_DFLASH ? params.ctx_other : nullptr;
-    if (model.arch == LLM_ARCH_DFLASH) {
+    const bool paired_draft = model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_EAGLE3;
+    cparams.ctx_other = paired_draft ? params.ctx_other : nullptr;
+    if (paired_draft) {
         const auto * target = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
         auto validate_shared = [&](const ggml_tensor * own, const ggml_tensor * other) {
             if (!own && (!other || other->ne[0] != hparams.n_embd || other->ne[1] < model.vocab.n_tokens())) {
-                throw std::runtime_error("DFlash requires the matching target model's embedding or output weights");
+                throw std::runtime_error("the draft requires the matching target model's embedding or output weights");
             }
         };
         validate_shared(model.tok_embd, target ? target->tok_embd : nullptr);
         validate_shared(model.output, target ? target->output : nullptr);
+
+        if (model.arch == LLM_ARCH_EAGLE3 && model.d2t && !hparams.no_alloc) {
+            // The GGUF maps draft columns to absolute target token IDs. Repeated
+            // or out-of-range IDs are invalid as concurrent scatter destinations.
+            std::vector<int64_t> ids(model.d2t->ne[0]);
+            ggml_backend_tensor_get(model.d2t, ids.data(), 0, ids.size() * sizeof(ids[0]));
+            std::sort(ids.begin(), ids.end());
+            if (ids.front() < 0 || ids.back() >= model.vocab.n_tokens() ||
+                    std::adjacent_find(ids.begin(), ids.end()) != ids.end()) {
+                throw std::runtime_error("invalid EAGLE3 vocabulary scatter indices");
+            }
+        }
     }
 
     cparams.n_ctx            = params.n_ctx           == 0    ? hparams.n_ctx_train           : params.n_ctx;
@@ -2366,6 +2379,11 @@ int llama_context::encode(const llama_batch & batch_inp) {
         return -1;
     }
 
+    if (model.arch == LLM_ARCH_EAGLE3 && batch_inp.token) {
+        LLAMA_LOG_ERROR("%s: EAGLE3 feature encoding requires target hidden state vectors\n", __func__);
+        return -1;
+    }
+
     llama_batch input = batch_inp;
     if (input.token && input.embd) {
         if (!llama_model_supports_mixed_input(&model)) {
@@ -2678,7 +2696,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch & batch_inp, const int32_t * decision_order) {
+int llama_context::decode(const llama_batch & batch_inp, const int32_t * decision_order, bool paired_embeddings) {
     if (decision_order && (model.arch != LLM_ARCH_VLLM_DECISION2 ||
             batch_inp.n_tokens > static_cast<int32_t>(cparams.n_ubatch))) {
         LLAMA_LOG_ERROR("%s: a decision must fit in one microbatch on a decision model\n", __func__);
@@ -2695,7 +2713,12 @@ int llama_context::decode(const llama_batch & batch_inp, const int32_t * decisio
         return encode(batch_inp);
     }
 
-    if (bool(batch_inp.token) == bool(batch_inp.embd)) {
+    if (paired_embeddings || model.arch == LLM_ARCH_EAGLE3) {
+        if (model.arch != LLM_ARCH_EAGLE3 || !paired_embeddings || !batch_inp.token || !batch_inp.embd) {
+            LLAMA_LOG_ERROR("%s: EAGLE3 decoding requires paired tokens and draft features\n", __func__);
+            return -1;
+        }
+    } else if (bool(batch_inp.token) == bool(batch_inp.embd)) {
         LLAMA_LOG_ERROR("%s: a decoder batch requires either tokens or embeddings\n", __func__);
         return -1;
     }
@@ -2749,7 +2772,10 @@ int llama_context::decode(const llama_batch & batch_inp, const int32_t * decisio
         return -1;
     }
 
-    if (!balloc->init(batch_inp, vocab, mem_batch, n_embd, n_seq_max, output_all, decision_order)) {
+    const bool capture_rows = std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(),
+            [](bool capture) { return capture; });
+    if (!balloc->init(batch_inp, vocab, mem_batch, n_embd, n_seq_max, output_all, decision_order,
+            paired_embeddings, capture_rows)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
@@ -3048,7 +3074,9 @@ int llama_context::decode(const llama_batch & batch_inp, const int32_t * decisio
             auto * t_embd   = cparams.embeddings ? res->get_embd() : nullptr;
             auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn() : nullptr;
 
-            extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+            if (capture_rows) {
+                extract_layer_inputs(res, ubatch.data->batch_rows);
+            }
 
             if (t_embd && res->get_embd_pooled()) {
                 t_embd = res->get_embd_pooled();
@@ -3395,7 +3423,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 }
 
 void llama_context::extract_layer_inputs(
-        const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
+        const llm_graph_result * res, const std::vector<int32_t> & rows) {
+    const size_t n_tokens = rows.size();
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {
             continue;
@@ -3407,13 +3436,23 @@ void llama_context::extract_layer_inputs(
         GGML_ASSERT(n_tokens > 0 && ggml_nbytes(tensor) % n_tokens == 0);
 
         const size_t row_bytes = ggml_nbytes(tensor) / n_tokens;
-        const size_t dst_offset = token_offset * row_bytes;
-        GGML_ASSERT(dst_offset + ggml_nbytes(tensor) <= embd_layer_inp[il].size * sizeof(float));
-
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), tensor);
         GGML_ASSERT(backend != nullptr);
-        ggml_backend_tensor_get_async(
-            backend, tensor, (uint8_t *) embd_layer_inp[il].data + dst_offset, 0, ggml_nbytes(tensor));
+
+        // Cache microbatches can reorder tokens across sequences. Restore the
+        // original decode-batch order, including rows without output logits.
+        for (size_t first = 0; first < rows.size();) {
+            size_t end = first + 1;
+            while (end < rows.size() && rows[end] == rows[end - 1] + 1) {
+                ++end;
+            }
+            const size_t bytes = (end - first) * row_bytes;
+            const size_t dst_offset = size_t(rows[first]) * row_bytes;
+            GGML_ASSERT(dst_offset + bytes <= embd_layer_inp[il].size * sizeof(float));
+            ggml_backend_tensor_get_async(backend, tensor,
+                    (uint8_t *) embd_layer_inp[il].data + dst_offset, first * row_bytes, bytes);
+            first = end;
+        }
     }
 }
 
@@ -5482,6 +5521,18 @@ bool llama_model_has_mtp(const llama_model * model) {
 
 int32_t llama_model_n_embd_h(const llama_model * model) {
     return (int32_t) model->hparams.n_embd_h();
+}
+
+int32_t llama_decode_eagle3(llama_context * ctx, llama_batch batch) {
+    try {
+        return ctx->decode(batch, nullptr, true);
+    } catch (const std::exception & error) {
+        LLAMA_LOG_ERROR("%s: graph/runtime error: %s\n", __func__, error.what());
+    } catch (...) {
+        LLAMA_LOG_ERROR("%s: unknown graph/runtime error\n", __func__);
+    }
+    ctx->discard_failed_graph();
+    return -3;
 }
 
 int32_t llama_decode_mtp(llama_context * ctx, llama_batch batch, const float * h) {

@@ -29,11 +29,15 @@ bool llama_batch_allocr::init(
         uint32_t n_embd,
         uint32_t n_seq_max,
         bool output_all,
-        const int32_t * decision_order) {
+        const int32_t * decision_order,
+        bool paired_embeddings,
+        bool record_rows) {
     clear();
 
     batch = batch_inp;
     this->decision_order = decision_order;
+    this->paired_embeddings = paired_embeddings;
+    this->record_rows = record_rows;
 
     this->vocab = &vocab;
 
@@ -50,7 +54,7 @@ bool llama_batch_allocr::init(
 
     if (batch.token) {
         for (int32_t i = 0; i < batch.n_tokens; ++i) {
-            if (batch.embd && batch.token[i] == LLAMA_TOKEN_NULL) {
+            if (!paired_embeddings && batch.embd && batch.token[i] == LLAMA_TOKEN_NULL) {
                 continue;
             }
             if (batch.token[i] < 0 || (uint32_t) batch.token[i] >= vocab.n_tokens()) {
@@ -705,6 +709,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     if (decision_order) {
         udata->decision_order.resize(n_tokens);
     }
+    if (record_rows) {
+        udata->batch_rows = idxs;
+    }
 
     udata->seq_id_data.reserve(n_tokens);
 
@@ -715,7 +722,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
             udata->token[i] = batch.token[idxs[i]];
         }
 
-        if (batch.embd && (!batch.token || batch.token[idxs[i]] == LLAMA_TOKEN_NULL)) {
+        if (batch.embd && (paired_embeddings || !batch.token || batch.token[idxs[i]] == LLAMA_TOKEN_NULL)) {
             memcpy(udata->embd.data() + i*n_embd, batch.embd + (int64_t) idxs[i]*n_embd, n_embd*sizeof(float));
         }
 
