@@ -36,6 +36,13 @@ std::string server_app_schema_sha256(const nlohmann::ordered_json & schema);
 // without texts of the app (the Claude desktop app's Claude mode has texts for macOS only).
 server_app_match server_app_texts_of(const std::string & user_agent, bool windows);
 
+// Watches a prefix-cache directory for external app profile files ("profile-*.json" or "prefix-profile-*.json",
+// schema "inferssd-app-profile 1"). External profiles reload automatically when the directory's modification time
+// changes and are authoritative for any app whose User-Agent pattern they declare (allowing an external max_version
+// cap to override the open-ended built-in table); apps not named by any external profile fall back to the built-in
+// default table. Pass an empty string to stop watching and use the built-in table only.
+void server_app_profiles_use_dir(const std::string & dir);
+
 // Gives a normalized function tool the descriptions the matched profile records for its name, when the tool is known
 // to the profile, allowed for the request's version (per-tool max_version), and its parameter schema matches the
 // profile's schema_sha256 digest. Only description strings (the tool's description and parameter descriptions where the

@@ -6,6 +6,7 @@
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-ssd-reservation.h"
+#include "inferssd/app-versions.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -1459,6 +1460,7 @@ private:
             SRV_WRN("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
         if (!params_base.prefix_cache.empty()) {
+            server_app_profiles_use_dir(params_base.prefix_cache);
             if (!prompt_cache || model_fp.empty()) {
                 SRV_WRN("prefix caches in %s are not used: %s\n", params_base.prefix_cache.c_str(),
                         prompt_cache ? "the model files cannot be read" : "the prompt cache is disabled");

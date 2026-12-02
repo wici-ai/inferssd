@@ -10,14 +10,19 @@ extern "C" {
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <regex>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -1444,6 +1449,7 @@ struct app_texts_app {
     std::vector<long>                       min_version;
     std::optional<std::vector<long>>        max_version;
     std::shared_ptr<const server_app_texts> texts[2];
+    bool                                    external = false;
 };
 
 std::vector<long> version_numbers(const std::string & version) {
@@ -1527,7 +1533,7 @@ nlohmann::json strip_schema_descriptions(const json & value) {
     return nullptr;
 }
 
-std::vector<app_texts_app> parse_app_profile_table(const json & table) {
+std::vector<app_texts_app> parse_app_profile_table(const json & table, bool external) {
     std::vector<app_texts_app> out;
     if (!table.is_object() || !table.contains("apps") || !table.at("apps").is_array()) {
         return out;
@@ -1537,7 +1543,12 @@ std::vector<app_texts_app> parse_app_profile_table(const json & table) {
             continue;
         }
         app_texts_app a;
-        a.user_agent = std::regex(app.at("user_agent").get<std::string>());
+        a.external   = external;
+        try {
+            a.user_agent = std::regex(app.at("user_agent").get<std::string>());
+        } catch (const std::regex_error &) {
+            continue;
+        }
         if (app.contains("min_version") && app.at("min_version").is_string()) {
             a.min_version = version_numbers(app.at("min_version").get<std::string>());
             if (app.contains("max_version") && app.at("max_version").is_string()) {
@@ -1611,13 +1622,110 @@ std::vector<app_texts_app> parse_app_profile_table(const json & table) {
     return out;
 }
 
-const std::vector<app_texts_app> & app_texts_apps() {
-    static const std::vector<app_texts_app> apps =
-        parse_app_profile_table(json::parse(app_texts_json, app_texts_json + app_texts_json_len));
+const std::shared_ptr<const std::vector<app_texts_app>> & embedded_app_texts() {
+    static const std::shared_ptr<const std::vector<app_texts_app>> apps = std::make_shared<std::vector<app_texts_app>>(
+        parse_app_profile_table(json::parse(app_texts_json, app_texts_json + app_texts_json_len), false));
     return apps;
 }
 
+bool is_profile_file_name(const std::string & filename) {
+    static const std::string ext = ".json";
+    if (filename.size() <= ext.size() || filename.compare(filename.size() - ext.size(), ext.size(), ext) != 0) {
+        return false;
+    }
+    return filename.rfind("profile-", 0) == 0 || filename.rfind("prefix-profile-", 0) == 0;
+}
+
+int64_t directory_mtime_ns(const std::string & dir, bool & exists) {
+    std::error_code ec;
+    const auto      wt = std::filesystem::last_write_time(std::filesystem::u8path(dir), ec);
+    if (ec) {
+        exists = false;
+        return -1;
+    }
+    exists = true;
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(wt.time_since_epoch()).count();
+}
+
+struct app_profile_store {
+    std::mutex                                        mutex;
+    std::string                                       dir;
+    int64_t                                           dir_mtime = -1;
+    std::shared_ptr<const std::vector<app_texts_app>> active    = embedded_app_texts();
+
+    void reload_locked(bool force) {
+        if (dir.empty()) {
+            active    = embedded_app_texts();
+            dir_mtime = -1;
+            return;
+        }
+        bool          exists = false;
+        const int64_t mtime  = directory_mtime_ns(dir, exists);
+        if (!force && exists && mtime == dir_mtime) {
+            return;
+        }
+        auto merged = std::make_shared<std::vector<app_texts_app>>();
+        if (exists) {
+            std::vector<std::filesystem::path> paths;
+            std::error_code                    ec;
+            for (const auto & entry : std::filesystem::directory_iterator(std::filesystem::u8path(dir), ec)) {
+                if (ec) {
+                    break;
+                }
+                if (entry.is_regular_file(ec) && is_profile_file_name(entry.path().filename().u8string())) {
+                    paths.push_back(entry.path());
+                }
+            }
+            std::sort(paths.begin(), paths.end());
+            for (const auto & path : paths) {
+                try {
+                    std::ifstream in(path, std::ios::binary);
+                    if (!in.good()) {
+                        continue;
+                    }
+                    std::ostringstream buf;
+                    buf << in.rdbuf();
+                    const json table = json::parse(buf.str());
+                    if (!table.is_object() || table.value("schema", std::string()) != "inferssd-app-profile 1") {
+                        continue;
+                    }
+                    auto parsed = parse_app_profile_table(table, true);
+                    merged->insert(merged->end(), std::make_move_iterator(parsed.begin()),
+                                   std::make_move_iterator(parsed.end()));
+                } catch (const std::exception &) {
+                    // ignore unreadable or malformed external profile files
+                }
+            }
+        }
+        const auto & built_in = *embedded_app_texts();
+        merged->insert(merged->end(), built_in.begin(), built_in.end());
+        active    = std::move(merged);
+        dir_mtime = exists ? mtime : -1;
+    }
+
+    std::shared_ptr<const std::vector<app_texts_app>> snapshot() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!dir.empty()) {
+            reload_locked(false);
+        }
+        return active;
+    }
+};
+
+app_profile_store & profile_store() {
+    static app_profile_store * store = new app_profile_store();
+    return *store;
+}
+
 } // namespace
+
+void server_app_profiles_use_dir(const std::string & dir) {
+    auto &                      store = profile_store();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    store.dir       = dir;
+    store.dir_mtime = -1;
+    store.reload_locked(true);
+}
 
 std::string server_app_schema_sha256(const json & schema) {
     const nlohmann::json canonical = strip_schema_descriptions(schema.is_object() ? schema : json::object());
@@ -1635,9 +1743,26 @@ server_app_match server_app_texts_of(const std::string & user_agent, bool window
     if (user_agent.empty()) {
         return {};
     }
-    server_app_match        best;
+    const auto apps = profile_store().snapshot();
+    // If any external profile declares this app's User-Agent pattern (regardless of version), external profiles are
+    // authoritative for this app so an external max_version cap cleanly blocks fallback to the built-in default table.
+    bool external_owns_app = false;
+    for (const app_texts_app & app : *apps) {
+        if (!app.external) {
+            continue;
+        }
+        std::smatch match;
+        if (std::regex_search(user_agent, match, app.user_agent) && match.size() >= 2) {
+            external_owns_app = true;
+            break;
+        }
+    }
+    server_app_match          best;
     const std::vector<long> * best_min = nullptr;
-    for (const app_texts_app & app : app_texts_apps()) {
+    for (const app_texts_app & app : *apps) {
+        if (external_owns_app && !app.external) {
+            continue;
+        }
         std::smatch match;
         if (!std::regex_search(user_agent, match, app.user_agent) || match.size() < 2) {
             continue;

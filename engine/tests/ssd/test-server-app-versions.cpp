@@ -10,6 +10,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -896,6 +897,110 @@ static void test_chatgpt_handoff_keeps_the_local_host() {
             "exec's API offers the local host only: " + ns.at("tools").at(0).at("description").get<std::string>());
 }
 
+// External profile files ("profile-*.json") in --prefix-cache override the built-in table, support multiple epochs,
+// enforce both app-level and per-tool max_version circuit breakers without falling back to the built-in table, and
+// ignore malformed JSON files gracefully.
+static void test_external_profile_directory_hot_reload_and_override() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "inferssd-test-app-profiles";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    require(!ec, "created temp profile dir");
+
+    const auto write_text = [&](const std::string & filename, const std::string & content) {
+        std::ofstream out(dir / filename, std::ios::binary);
+        require(out.good(), "open " + filename);
+        out << content;
+    };
+    const json sample_tool = exec_command(LOGIN_BEFORE_0_172);
+    const std::string sha = server_app_schema_sha256(sample_tool.at("parameters"));
+
+    // Epoch 1 external profile overrides Codex exec_command description and caps a single tool at 0.175.0, while
+    // capping the app at 0.179.999.
+    const json e1 = {
+        {"schema", "inferssd-app-profile 1"},
+        {"profile_id", "test-e1"},
+        {"apps", json::array({{
+            {"name", "codex"},
+            {"user_agent", "^codex-tui/(\\d+\\.\\d+\\.\\d+) "},
+            {"min_version", "0.160.0"},
+            {"max_version", "0.179.999"},
+            {"from", "0.172.0"},
+            {"tool_order", json::array({"exec_command"})},
+            {"tools", {
+                {"exec_command", {
+                    {"schema_sha256", sha},
+                    {"description", "External E1 exec_command."},
+                    {"max_version", "0.175.0"},
+                }},
+            }},
+            {"skills", json::object()},
+        }})},
+    };
+    write_text("profile-01.json", e1.dump());
+    write_text("profile-broken.json", "{not valid json");
+    server_app_profiles_use_dir(dir.u8string());
+
+    // 0.172.0 matches E1 external override (and malformed file is ignored).
+    {
+        const server_app_match m = server_app_texts_of(codex_agent("0.172.0"), false);
+        require(bool(m), "0.172.0 matches E1");
+        json t = sample_tool;
+        require(server_app_texts_tool(m, t) && t.at("description") == "External E1 exec_command.",
+                "external E1 description takes precedence over built-in: " + t.dump());
+    }
+    // 0.176.0 is within app max_version (0.179.999), but past per-tool max_version (0.175.0).
+    {
+        const server_app_match m = server_app_texts_of(codex_agent("0.176.0"), false);
+        require(bool(m), "0.176.0 matches app E1");
+        json t = sample_tool;
+        require(!server_app_texts_tool(m, t) && t == sample_tool, "per-tool max_version circuit breaker stops replacement");
+    }
+    // 0.180.0 exceeds external app max_version (0.179.999): MUST NOT fall back to open-ended built-in Codex table!
+    require(!server_app_texts_of(codex_agent("0.180.0"), false),
+            "external app max_version blocks fallback to built-in open-ended table");
+    // Apps NOT declared in external dir (Claude Code) still fall back to built-in table cleanly.
+    require(bool(server_app_texts_of(CLAUDE_CODE_2_1_328, false)),
+            "unmentioned app falls back to built-in table");
+
+    // Add Epoch 2 (min_version 0.180.0, open upper bound): both epochs coexist cleanly.
+    const json e2 = {
+        {"schema", "inferssd-app-profile 1"},
+        {"profile_id", "test-e2"},
+        {"apps", json::array({{
+            {"name", "codex"},
+            {"user_agent", "^codex-tui/(\\d+\\.\\d+\\.\\d+) "},
+            {"min_version", "0.180.0"},
+            {"max_version", nullptr},
+            {"from", "0.180.0"},
+            {"tool_order", json::array({"exec_command"})},
+            {"tools", {
+                {"exec_command", {
+                    {"schema_sha256", sha},
+                    {"description", "External E2 exec_command."},
+                }},
+            }},
+            {"skills", json::object()},
+        }})},
+    };
+    write_text("prefix-profile-02.json", e2.dump());
+    server_app_profiles_use_dir(dir.u8string());
+    {
+        json t1 = sample_tool;
+        require(server_app_texts_tool(server_app_texts_of(codex_agent("0.172.0"), false), t1) &&
+                    t1.at("description") == "External E1 exec_command.",
+                "0.172.0 stays on E1");
+        json t2 = sample_tool;
+        require(server_app_texts_tool(server_app_texts_of(codex_agent("0.181.0"), false), t2) &&
+                    t2.at("description") == "External E2 exec_command.",
+                "0.181.0 selects E2");
+    }
+
+    server_app_profiles_use_dir("");
+    fs::remove_all(dir, ec);
+}
+
 int main() {
     test_claude_code_prompt_variants_render_as_one();
     test_other_prompts_stay();
@@ -911,5 +1016,6 @@ int main() {
     test_canonical_tool_order_isolates_changes();
     test_codex_system_skills_render_as_the_version();
     test_claude_code_skills_render_as_the_version();
+    test_external_profile_directory_hot_reload_and_override();
     return 0;
 }
