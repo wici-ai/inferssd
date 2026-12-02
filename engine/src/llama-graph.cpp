@@ -1586,7 +1586,7 @@ ggml_tensor * llm_graph_context::build_ffn(
             if (gate && type_gate == LLM_FFN_PAR) {
                 // Step35: HF clamps gate (after SiLU) and up before multiplication
                 // DeepSeek-V4.1: same limit on the shared expert, computed by the fused swiglu_clamp op (as upstream)
-                if ((arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_DEEPSEEK41) && il >= 0) {
+                if ((arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_BAILINGMOE3) && il >= 0) {
                     const float limit = hparams.swiglu_clamp_shexp[il];
                     constexpr float eps = 1e-6f;
                     if (limit > eps) {
@@ -2272,7 +2272,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             if (gate_exps) {
                 // Step35: per-layer clamp for routed experts
                 // DeepSeek-V4.1 and Maple use the fused clamp as upstream.
-                if ((arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MAPLE) && il >= 0) {
+                if ((arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_BAILINGMOE3) && il >= 0) {
                     const float limit = hparams.swiglu_clamp_exp[il];
                     constexpr float eps = 1e-6f;
                     if (limit > eps) {

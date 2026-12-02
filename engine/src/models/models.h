@@ -728,6 +728,10 @@ struct llm_build_mellum : public llm_graph_context {
     llm_build_mellum(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_bailingmoe3 : public llm_build_delta_net_base {
+    llm_build_bailingmoe3(const llama_model & model, const llm_graph_params & params);
+};
+
 struct llm_build_minicpm5_moe : public llm_graph_context {
     llm_build_minicpm5_moe(const llama_model & model, const llm_graph_params & params);
 };

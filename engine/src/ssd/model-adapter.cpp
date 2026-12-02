@@ -15,6 +15,12 @@ expert_requirements describe_experts(
         case LLM_ARCH_DEEPSEEK41:
             return {expert_quantization::executor_checked, expert_activation::swiglu_clamp,
                 layer >= 0 ? hparams.swiglu_clamp_exp[layer] : 0.0f, true, false};
+        case LLM_ARCH_BAILINGMOE3:
+            if (layer >= 0 && hparams.swiglu_clamp_exp[layer] > 1e-6f) {
+                return {expert_quantization::executor_checked, expert_activation::swiglu_clamp,
+                    hparams.swiglu_clamp_exp[layer], true, false};
+            }
+            return {expert_quantization::executor_checked, expert_activation::swiglu};
         case LLM_ARCH_MUSE_SPARK:
             return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, true};
         case LLM_ARCH_MINICPM5_MOE:

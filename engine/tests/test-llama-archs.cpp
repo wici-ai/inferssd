@@ -152,6 +152,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_GLM_DSA
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_KIMI_K3
+            || arch == LLM_ARCH_BAILINGMOE3
             || arch == LLM_ARCH_MISTRAL4) {
         n_embd = 128;
         n_head = 1;
@@ -206,7 +207,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         }
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head_per_layer);
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head_per_layer);
-    } else if (arch == LLM_ARCH_KIMI_K3) {
+    } else if (arch == LLM_ARCH_KIMI_K3 || arch == LLM_ARCH_BAILINGMOE3) {
         // KDA layers keep their query heads and use a zero KV-head count to select recurrence.
         std::vector<uint32_t> kv_heads(n_block, n_head);
         kv_heads[1] = 0;
@@ -232,6 +233,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_GLM_DSA
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_KIMI_K3
+            || arch == LLM_ARCH_BAILINGMOE3
             || arch == LLM_ARCH_MISTRAL4) {
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,       uint32_t(576));
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,     uint32_t(512));
@@ -319,6 +321,16 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, uint32_t(2));
     }
 
+    if (arch == LLM_ARCH_BAILINGMOE3) {
+        ms.add_kv(LLM_KV_KDA_SAFE_GATE, true);
+        ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND, -5.0f);
+        ms.add_kv(LLM_KV_EXPERT_SHARED_COUNT, uint32_t(1));
+        ms.add_kv(LLM_KV_EXPERT_GATING_FUNC, uint32_t(2));
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
+        ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP, 7.0f);
+        ms.add_kv(LLM_KV_SWIGLU_CLAMP_SHEXP, 7.0f);
+    }
+
     if (arch == LLM_ARCH_KIMI_K3) {
         ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(2));
         ms.add_kv(LLM_KV_EXPERT_LATENT_LENGTH,        n_embd/2);
@@ -395,7 +407,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     if (arch != LLM_ARCH_KOLIBRI1) {
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, uint32_t(8));
     }
-    ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({n_embd_head/4, n_embd_head/4, n_embd_head/4, n_embd_head/4}));
+    if (arch != LLM_ARCH_BAILINGMOE3) {
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({n_embd_head/4, n_embd_head/4, n_embd_head/4, n_embd_head/4}));
+    }
     ms.add_kv(LLM_KV_TOKENIZER_MODEL,         "no_vocab");
     // ms.add_kv(LLM_KV_DENSE_2_FEAT_OUT,     n_embd);
     // ms.add_kv(LLM_KV_DENSE_3_FEAT_IN,      n_embd);
@@ -625,6 +639,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_COHERE2MOE:
         case LLM_ARCH_ERGO:
         case LLM_ARCH_MIMO2:
+        case LLM_ARCH_BAILINGMOE3:
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_STEP35:

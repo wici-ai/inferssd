@@ -224,6 +224,8 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_maple, true);
     } else if (model->arch == LLM_ARCH_COHERE2MOE) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_cohere2moe, true);
+    } else if (model->arch == LLM_ARCH_BAILINGMOE3) {
+        add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_bailingmoe3, true);
     } else if (model->arch == LLM_ARCH_MINICPM5_MOE) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_minicpm5, true);
     } else if (model->arch == LLM_ARCH_MELLUM) {
@@ -261,6 +263,10 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_EXPERT_SHARED_COUNT,               hparams.n_expert_shared);
     add_kv(LLM_KV_EXPERT_GROUP_COUNT,                hparams.n_expert_groups);
     add_kv(LLM_KV_EXPERT_GROUP_USED_COUNT,           hparams.n_group_used);
+    if (model->arch == LLM_ARCH_BAILINGMOE3) {
+        add_kv(LLM_KV_KDA_SAFE_GATE, true);
+        add_kv(LLM_KV_KDA_GATE_LOWER_BOUND, hparams.kda_gate_lower_bound);
+    }
     add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale);
     add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm);
     add_kv(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func);
