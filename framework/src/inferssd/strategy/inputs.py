@@ -227,8 +227,12 @@ def facts_from_engine(model: Mapping[str, Any]) -> ModelFacts:
             )
             for role in ROLES
         }
-        routed = {routed_tensor(layer, role) for layer, index in layers for role in ROLES
-                  if formats[index][role]["bytes"] > 0}
+        routed = {
+            routed_tensor(layer, role)
+            for layer, index in layers
+            for role in ROLES
+            if formats[index][role]["bytes"] > 0
+        }
         found = Experts(
             layers=len(layers),
             count=experts["count"],

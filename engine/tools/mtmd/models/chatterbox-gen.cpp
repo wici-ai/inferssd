@@ -344,10 +344,11 @@ ggml_cgraph * clip_graph_chatterbox::build() {
     const int n_steps = meanflow ? 2 : 10;
 
     // span points, same schedule as the host side sinusoid fill in mtmd-subcontext.cpp
+    constexpr float pi = 3.14159265358979323846f;
     float span[11];
     for (int i = 0; i <= n_steps; i++) {
         const float u = (float) i / n_steps;
-        span[i] = meanflow ? u : 1.0f - cosf(u * (float) M_PI / 2.0f);
+        span[i] = meanflow ? u : 1.0f - cosf(u * pi / 2.0f);
     }
 
     ggml_tensor * noise = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 80, T2);

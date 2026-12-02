@@ -489,10 +489,16 @@ def _resolve(
     routed = facts.experts
     legacy_experts = facts.architecture in SSD_ARCHITECTURES
     grouped = routed.grouped_executor if routed is not None else None
-    experts = routed is not None and not spec.no_ssd_experts and (
-        legacy_experts if grouped is None else grouped and (legacy_experts or streams_weights)
+    experts = (
+        routed is not None
+        and not spec.no_ssd_experts
+        and (legacy_experts if grouped is None else grouped and (legacy_experts or streams_weights))
     )
-    if experts and (not legacy_experts or facts.architecture == "qwen3next") and not s.inputs.profile:
+    if (
+        experts
+        and (not legacy_experts or facts.architecture == "qwen3next")
+        and not s.inputs.profile
+    ):
         experts = spec.weight_budget_mib is not None or facts.total_tensor_bytes > host_weight_room(
             host_limit
         )
@@ -554,7 +560,8 @@ def _resolve(
         and automatic_host_limit is not None
         or explicit_stream_mib is not None
         or profile in ("kimi-k3", "qwen3next")
-        or experts and not legacy_experts
+        or experts
+        and not legacy_experts
         or not experts
         and profile != "gemma4"
     )
