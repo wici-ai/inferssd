@@ -207,7 +207,8 @@ conditioning encode_text(const char * path, const std::string & prompt, const st
     params.ssd_enabled = true;
     params.ssd_options = std::move(ssd);
     uint64_t host_room = 0;
-    if (llama_ssd_host_room(host_room)) {
+    // The native fitter charges the actual device commitment after placement.
+    if (llama_ssd_host_room_after_device_fit(host_room, 0)) {
         // A long text request leaves room for pressure changes across physical batches on a shared Metal GPU.
         auto * metal = ggml_backend_dev_by_name("MTL0");
         uint64_t shared_room = 0;

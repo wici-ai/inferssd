@@ -49,6 +49,30 @@ bool llama_ssd_host_room(uint64_t & available) {
 #endif
 }
 
+bool llama_ssd_host_room_after_device_fit(uint64_t & available, uint64_t planned_device_commit) {
+    available = 0;
+#if defined(_WIN32)
+    return ssd::host::native::available_after_device_fit(available, planned_device_commit);
+#else
+    GGML_UNUSED(planned_device_commit);
+    return llama_ssd_host_room(available);
+#endif
+}
+
+bool llama_ssd_device_charges_host_commit(ggml_backend_dev_t device) {
+#if defined(_WIN32)
+    if (ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+        ggml_backend_dev_props props{};
+        ggml_backend_dev_get_props(device, &props);
+        uint64_t bytes;
+        return ssd::host::native::device_placement_room(bytes, props.device_id);
+    }
+#else
+    GGML_UNUSED(device);
+#endif
+    return false;
+}
+
 bool llama_ssd_shared_device_room(ggml_backend_dev_t device, uint64_t & available) {
     available = 0;
 #if defined(__APPLE__) || defined(_WIN32)
