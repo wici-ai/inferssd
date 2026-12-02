@@ -285,10 +285,12 @@ struct llama_layer {
     ggml_tensor * index_k_norm = nullptr;
 
     ggml_tensor * hc_attn_down = nullptr;
+    ggml_tensor * hc_attn_down_inject = nullptr;
     ggml_tensor * hc_attn_inject = nullptr;
     ggml_tensor * hc_attn_norm = nullptr;
     ggml_tensor * hc_attn_up = nullptr;
     ggml_tensor * hc_ffn_down = nullptr;
+    ggml_tensor * hc_ffn_down_inject = nullptr;
     ggml_tensor * hc_ffn_inject = nullptr;
     ggml_tensor * hc_ffn_norm = nullptr;
     ggml_tensor * hc_ffn_up = nullptr;
@@ -345,6 +347,7 @@ struct llama_layer {
     struct ggml_tensor * wv_enc    = nullptr;
     struct ggml_tensor * wo_enc    = nullptr;
     struct ggml_tensor * wqkv_gate   = nullptr;
+    ggml_tensor * wqkv_z = nullptr;
     struct ggml_tensor * wqkv_gate_b = nullptr;
     struct ggml_tensor * attn_vres_lambda = nullptr;
     struct ggml_tensor * attn_v_gate   = nullptr;
@@ -449,6 +452,7 @@ struct llama_layer {
 
     // qwen3next
     struct ggml_tensor * ssm_beta_alpha = nullptr;
+    ggml_tensor * ssm_beta_alpha_cat = nullptr;
 
     // qwen3.5
     struct ggml_tensor * ssm_alpha = nullptr;

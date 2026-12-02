@@ -51,6 +51,12 @@ struct llm_build_delta_net_base : public llm_graph_context {
 
     virtual ~llm_build_delta_net_base() = default;
 
+    std::pair<ggml_tensor *, ggml_tensor *> build_gdn_qkv_z(
+            const llama_layer & layer, ggml_tensor * input, int il);
+
+    std::pair<ggml_tensor *, ggml_tensor *> build_gdn_beta_alpha(
+            const llama_layer & layer, ggml_tensor * input, int il);
+
     ggml_tensor * build_gdn_layer(const llama_layer & weights, llm_graph_input_rs * input,
             ggml_tensor * hidden, int layer, float l2_epsilon);
 
@@ -1276,7 +1282,8 @@ struct llm_build_qwen4exp : public llm_build_delta_net_base {
                     ggml_tensor * w_up,
                     ggml_tensor * w_inject,
                     ggml_tensor ** inject,
-                            int   il);
+                            int   il,
+                    ggml_tensor * w_down_inject = nullptr);
 
         ggml_tensor * build_hc_combine(
                     ggml_tensor * residual,
@@ -1375,10 +1382,6 @@ struct llm_build_qwen4exp : public llm_build_delta_net_base {
                             int * sections);
 
         // returns pair of qkv, z
-        std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(
-                    ggml_tensor * input,
-                            int   il);
-
         const llama_model & model;
 
 };

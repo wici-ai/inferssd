@@ -14,6 +14,62 @@ static ggml_tensor * get_slice_2d(ggml_context * ctx0, ggml_tensor * t, int64_t 
 
 llm_build_delta_net_base::llm_build_delta_net_base(const llm_graph_params & params) : llm_graph_context(params) {}
 
+std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_gdn_qkv_z(
+        const llama_layer & layer, ggml_tensor * input, int il) {
+    const int64_t n_tokens = ubatch.n_seq_tokens;
+    const int64_t n_seqs = ubatch.n_seqs;
+    ggml_tensor * qkv = nullptr;
+    ggml_tensor * z = nullptr;
+    if (layer.wqkv_z) {
+        ggml_tensor * packed = build_lora_mm(layer.wqkv_z, input);
+        cb(packed, "linear_attn_qkvz", il);
+
+        const int64_t z_width = hparams.ssm_d_inner;
+        const int64_t qkv_width = packed->ne[0] - z_width;
+        qkv = ggml_view_3d(ctx0, packed, qkv_width, n_tokens, n_seqs,
+                packed->nb[1], packed->nb[1] * n_tokens, 0);
+        z = ggml_view_2d(ctx0, packed, z_width, n_tokens * n_seqs,
+                packed->nb[1], ggml_row_size(packed->type, qkv_width));
+        z = ggml_cont(ctx0, z);
+    } else {
+        qkv = build_lora_mm(layer.wqkv, input, layer.wqkv_s);
+        qkv = ggml_reshape_3d(ctx0, qkv, qkv->ne[0], n_tokens, n_seqs);
+        z = build_lora_mm(layer.wqkv_gate, input, layer.wqkv_gate_s);
+    }
+
+    cb(qkv, "linear_attn_qkv_mixed", il);
+    cb(z, "z", il);
+    return {qkv, z};
+}
+
+std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_gdn_beta_alpha(
+        const llama_layer & layer, ggml_tensor * input, int il) {
+    const int64_t n_heads = hparams.ssm_dt_rank;
+    const int64_t n_tokens = ubatch.n_seq_tokens;
+    const int64_t n_seqs = ubatch.n_seqs;
+    ggml_tensor * beta = nullptr;
+    ggml_tensor * alpha = nullptr;
+    if (layer.ssm_beta_alpha_cat) {
+        ggml_tensor * packed = build_lora_mm(layer.ssm_beta_alpha_cat, input);
+        cb(packed, "beta_alpha", il);
+
+        const size_t plane_stride = packed->nb[1] * n_tokens;
+        beta = ggml_view_4d(ctx0, packed, 1, n_heads, n_tokens, n_seqs,
+                ggml_element_size(packed), packed->nb[1], plane_stride, 0);
+        alpha = ggml_view_3d(ctx0, packed, n_heads, n_tokens, n_seqs,
+                packed->nb[1], plane_stride, ggml_row_size(packed->type, n_heads));
+    } else {
+        beta = build_lora_mm(layer.ssm_beta, input, layer.ssm_beta_s);
+        beta = ggml_reshape_4d(ctx0, beta, 1, n_heads, n_tokens, n_seqs);
+        alpha = build_lora_mm(layer.ssm_alpha, input, layer.ssm_alpha_s);
+        alpha = ggml_reshape_3d(ctx0, alpha, n_heads, n_tokens, n_seqs);
+    }
+
+    cb(beta, "beta", il);
+    cb(alpha, "alpha", il);
+    return {beta, alpha};
+}
+
 ggml_tensor * llm_build_delta_net_base::build_gdn_layer(
         const llama_layer & layer,
         llm_graph_input_rs * inp,
@@ -36,24 +92,11 @@ ggml_tensor * llm_build_delta_net_base::build_gdn_layer(
     GGML_ASSERT(ubatch.equal_seqs());
     GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
 
-    // Input projections.
-    ggml_tensor * qkv_mixed = build_lora_mm(layer.wqkv, cur, layer.wqkv_s);
-    qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
-    cb(qkv_mixed, "linear_attn_qkv_mixed", il);
-
-    ggml_tensor * z = build_lora_mm(layer.wqkv_gate, cur, layer.wqkv_gate_s);
-    cb(z, "z", il);
-
-    ggml_tensor * beta = build_lora_mm(layer.ssm_beta, cur, layer.ssm_beta_s);
-    beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
-    cb(beta, "beta", il);
+    auto [qkv_mixed, z] = build_gdn_qkv_z(layer, cur, il);
+    auto [beta, alpha] = build_gdn_beta_alpha(layer, cur, il);
 
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "beta_sigmoid", il);
-
-    ggml_tensor * alpha = build_lora_mm(layer.ssm_alpha, cur, layer.ssm_alpha_s);
-    alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
-    cb(alpha, "alpha", il);
 
     ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, layer.ssm_dt);
     ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);
