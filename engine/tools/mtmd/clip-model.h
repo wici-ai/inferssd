@@ -48,6 +48,7 @@ struct clip_hparams {
     int32_t n_embd_head = 0;
     int32_t n_layer = 0;
     // idefics3
+    int32_t n_expert_used = 0;
     int32_t n_merge = 0; // number of patch merges **per-side**
 
     // for preprocessor
@@ -198,6 +199,11 @@ struct clip_layer {
 
     ggml_tensor * ff_up_w = nullptr;
     ggml_tensor * ff_up_b = nullptr;
+    ggml_tensor * ff_gate_inp_w = nullptr;
+    ggml_tensor * ff_gate_exps_w = nullptr;
+    ggml_tensor * ff_up_exps_w = nullptr;
+    ggml_tensor * ff_down_exps_w = nullptr;
+    ggml_tensor * ff_exp_probs_b = nullptr;
     ggml_tensor * ff_gate_w = nullptr;
     ggml_tensor * ff_gate_b = nullptr;
     ggml_tensor * ff_down_w = nullptr;

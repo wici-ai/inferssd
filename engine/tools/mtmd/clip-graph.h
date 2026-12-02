@@ -83,6 +83,8 @@ struct clip_graph {
             float norm_eps,
             int il) const;
 
+    ggml_tensor * build_moe_ffn(ggml_tensor * cur, const clip_layer & layer, ffn_op_type type_op, int il) const;
+
     ggml_tensor * build_ffn(
             ggml_tensor * cur,
             ggml_tensor * up,

@@ -520,6 +520,7 @@ struct mtmd_context {
                     img_end = "<|im_end|>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_longest_edge>(ctx_v);
                 } break;
+            case PROJECTOR_TYPE_DOTS3NOTE_V:
             case PROJECTOR_TYPE_DOTS_OCR:
                 {
                     // <|img|> ... (image embeddings) ... <|endofimg|>
@@ -684,6 +685,12 @@ struct mtmd_context {
                     aud_beg = "<|audio>";
                     aud_end = "<audio|>";
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_gemma4ua>(ctx_a);
+                } break;
+            case PROJECTOR_TYPE_DOTS3NOTE_A:
+                {
+                    aud_beg = "<|audio_comp_start|>";
+                    aud_end = "<|audio_comp_end|>";
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_dots3note>(ctx_a);
                 } break;
             case PROJECTOR_TYPE_GEMMA4A:
                 {
