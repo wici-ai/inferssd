@@ -52,11 +52,11 @@ machine profile to choose a device, CPU thread pools, and SSD settings.
 Compatible CUDA devices can run the dense graph with SSD experts on the CPU
 when their grouped expert kernels lack the checkpoint's BF16 layout. InferSSD
 selects the CPU for the whole model if no GPU can hold and compute the graph.
-Use `--device` with an
-exact GGML name to override selection, or `--threads` and `--ssd-settings`
-to override the CPU thread counts and SSD settings.
-The Qwen encoder uses CPU and mapped GGUF weights, and is released before
-the denoiser starts.
+Use `--device` with an exact GGML name to override the denoiser device, or
+`--threads` and `--ssd-settings` to override the CPU thread counts and SSD
+settings. The Qwen encoder uses the standard GGUF placement planner with
+its own model and token counts. Its device and host allocations are released
+before the denoiser starts.
 
 ```sh
 inferssd magi2-preview \

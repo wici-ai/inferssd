@@ -24,7 +24,7 @@ def main():
                         help="native InferSSD executable, default inferssd-magi2-preview on PATH")
     for flag in ("model", "text-encoder", "turbo", "audio"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
-    parser.add_argument("--device", help="override automatic selection with an exact GGML device name")
+    parser.add_argument("--device", help="override denoiser placement with an exact GGML device name")
     positive = parser.add_mutually_exclusive_group(required=True)
     positive.add_argument("--prompt")
     positive.add_argument("--prompt-file", type=Path)

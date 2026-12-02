@@ -52,8 +52,8 @@ typedef void (*llama_magi2_preview_facts_sink)(const char * data, size_t length,
 LLAMA_API bool llama_magi2_preview_facts(const char * manifest, int32_t width, int32_t height, int32_t steps,
     llama_magi2_preview_facts_sink sink, void * userdata, char * error, size_t error_size);
 
-// Copy the host memory limits for the CPU text encoder. Other settings govern
-// the denoiser. Free the returned encoder options with llama_ssd_options_free.
+// Copy host memory limits for the separately fitted GGUF text encoder. Free
+// the returned encoder options with llama_ssd_options_free.
 LLAMA_API struct llama_ssd_options * llama_magi2_preview_encoder_options(
     const struct llama_ssd_options * denoiser, char * error, size_t error_size);
 

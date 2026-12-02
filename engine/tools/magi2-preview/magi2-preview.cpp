@@ -42,6 +42,7 @@ void usage() {
         "    --negative-prompt-file FILE  Override the official negative prompt (empty file disables it)\n"
         "    --width N --height N         Multiples of 16, default 448 by 256\n"
         "    --steps N --seed N           Denoising steps (1-100), default 100, seed 42\n"
+        "    --device GGML_NAME           Denoiser device; text placement uses its own GGUF fit\n"
         "    --threads N                  CPU decode threads\n"
         "    --batch-threads N            CPU prefill and media graph threads\n"
         "    --cpu-mask MASK              Strict hexadecimal CPU mask for both pools\n"
@@ -164,50 +165,63 @@ ggml_threadpool_params pool_parameters(int32_t count, const char * mask) {
     return params;
 }
 
+common_params text_encoder_params(const char * path) {
+    common_params params;
+    params.model.path = path;
+    params.kv_overrides.resize(2);
+    auto & pretokenizer = params.kv_overrides.front();
+    pretokenizer.tag = LLAMA_KV_OVERRIDE_TYPE_STR;
+    std::snprintf(pretokenizer.key, sizeof(pretokenizer.key), "tokenizer.ggml.pre");
+    std::snprintf(pretokenizer.val_str, sizeof(pretokenizer.val_str), "magi2-qwen35");
+    return params;
+}
+
+llama_model_ptr open_text_encoder_vocab(common_params & params) {
+    auto vocab_params = common_model_params_to_llama(params);
+    ggml_backend_dev_t no_devices[] = { nullptr };
+    vocab_params.devices = no_devices;
+    vocab_params.vocab_only = true;
+    llama_model_ptr vocab(common_model_load(params.model.get_paths(), vocab_params));
+    if (!vocab) { throw std::runtime_error("cannot read Qwen3.5 text encoder vocabulary"); }
+    return vocab;
+}
+
 conditioning encode_text(const char * path, const std::string & prompt, const std::string & negative,
         int32_t threads, int32_t batch_threads, ggml_threadpool_t decode, ggml_threadpool_t batch,
-        const llama_ssd_options * ssd) {
-    auto mp = llama_model_default_params();
-    ggml_backend_dev_t no_devices[] = { nullptr };
-    mp.devices = no_devices;
-    mp.n_gpu_layers = 0;
-    mp.use_mmap = true;
-    std::array<llama_model_kv_override, 2> overrides{};
-    overrides[0].tag = LLAMA_KV_OVERRIDE_TYPE_STR;
-    std::snprintf(overrides[0].key, sizeof(overrides[0].key), "tokenizer.ggml.pre");
-    std::snprintf(overrides[0].val_str, sizeof(overrides[0].val_str), "magi2-qwen35");
-    mp.kv_overrides = overrides.data();
-    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(llama_model_load_from_file(path, mp), llama_model_free);
-    if (!model) { throw std::runtime_error("cannot load Qwen3.5 text encoder"); }
-    const auto positive_ids = tokenize(model.get(), prompt);
-    const auto negative_ids = tokenize(model.get(), negative);
+        std::shared_ptr<llama_ssd_options> ssd) {
+    auto params = text_encoder_params(path);
+    // Tokenize before fitting so context and batch sizes reflect this request.
+    auto vocab = open_text_encoder_vocab(params);
+    const auto positive_ids = tokenize(vocab.get(), prompt);
+    const auto negative_ids = tokenize(vocab.get(), negative);
     if (positive_ids.empty()) { throw std::runtime_error("positive prompt has no tokens"); }
+    vocab.reset();
 
-    auto cp = llama_context_default_params();
-    cp.n_batch = uint32_t(std::max(positive_ids.size(), negative_ids.size()));
-    cp.n_ctx = cp.n_batch;
-    cp.n_ubatch = std::min(cp.n_batch, uint32_t(256));
-    cp.n_seq_max = 1;
-    cp.n_threads = threads;
-    cp.n_threads_batch = batch_threads;
-    cp.offload_kqv = false;
-    cp.op_offload = false;
-    cp.ssd_options = ssd;
-    std::unique_ptr<llama_context, decltype(&llama_free)> context(llama_init_from_model(model.get(), cp), llama_free);
+    params.n_batch = int32_t(std::max(positive_ids.size(), negative_ids.size()));
+    params.n_ctx = params.n_batch;
+    params.n_ubatch = std::min(params.n_batch, 256);
+    params.cpuparams.n_threads = threads;
+    params.cpuparams_batch.n_threads = batch_threads;
+    params.ssd_enabled = true;
+    params.ssd_options = std::move(ssd);
+    params.tensor_buft_overrides.resize(llama_max_tensor_buft_overrides());
+    params.warmup = false;
+    const auto encoder = common_init_from_params(params);
+    auto * context = encoder->context();
     if (!context) { throw std::runtime_error("cannot initialize Qwen3.5 text encoder"); }
-    llama_attach_threadpool(context.get(), decode, batch);
+    llama_attach_threadpool(context, decode, batch);
 
     char error[512]{};
     const auto branch = [&](const char * name, const std::vector<llama_token> & ids, std::vector<float> & values) {
         if (ids.empty()) { return; }
         const size_t elements = ids.size() * LLAMA_MAGI2_PREVIEW_TEXT_CHANNELS;
-        auto * grant = llama_ssd_host_reserve(context.get(), elements * sizeof(float), error, sizeof(error));
+        auto * grant = llama_ssd_host_reserve(context, elements * sizeof(float), error, sizeof(error));
         if (!grant) { throw std::runtime_error(error); }
         try { values.resize(elements); }
         catch (...) { llama_ssd_host_reservation_finish(grant, false); throw; }
         llama_ssd_host_reservation_finish(grant, true);
         const auto started = ggml_time_us();
-        if (!llama_magi2_preview_text_encode(context.get(), ids.data(), ids.size(), values.data(),
+        if (!llama_magi2_preview_text_encode(context, ids.data(), ids.size(), values.data(),
                 values.size(), error, sizeof(error))) {
             throw std::runtime_error(error);
         }
@@ -322,12 +336,12 @@ int run(const options & args) {
     if (!ssd) { throw std::runtime_error(error); }
 
     std::fprintf(stderr, "MAGI-2 encoding text\n");
-    // Do not attach the denoiser trace or CUDA model placement to the CPU-only Qwen context.
-    std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> text_ssd(
+    // The encoder uses its own GGUF fit; share only the process's host limits.
+    std::shared_ptr<llama_ssd_options> text_ssd(
         llama_magi2_preview_encoder_options(ssd.get(), error, sizeof(error)), llama_ssd_options_free);
     if (!text_ssd) { throw std::runtime_error(error); }
     const auto text = encode_text(text_encoder.c_str(), prompt, negative, threads, batch_threads,
-        decode.get(), batch.get(), text_ssd.get());
+        decode.get(), batch.get(), std::move(text_ssd));
     if (interrupted) { return 130; }
     const llama_magi2_preview_dense_budget budget{dense_budget, width, height, steps, text.positive_rows, text.negative_rows};
     std::unique_ptr<llama_magi2_preview_session, decltype(&llama_magi2_preview_close)> session(
@@ -383,6 +397,7 @@ int main(int argc, char ** argv) {
         if (args.front() == "--model-facts") {
             return inspect(parse({args.begin() + 1, args.end()}));
         }
+        common_init();
         std::signal(SIGINT, on_interrupt);
         return run(parse(args));
     } catch (const std::exception & e) {
