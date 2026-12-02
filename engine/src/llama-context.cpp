@@ -643,9 +643,7 @@ llama_context::llama_context(
 
 llama_context::~llama_context() {
     {
-        ggml_backend_sched_ssd_copy_stats now = {};
-        ggml_backend_sched_ssd_copy_stats_get(sched.get(), &now);
-        const std::string line = dense_stream.end(now);
+        const std::string line = dense_stream.end(dense_copy_stats());
         if (!line.empty()) {
             LLAMA_LOG_INFO("%s\n", line.c_str());
         }
@@ -1353,6 +1351,12 @@ void llama_context::host_note_memory_change() noexcept {
     }
 }
 
+ggml_backend_sched_ssd_copy_stats llama_context::dense_copy_stats() const {
+    ggml_backend_sched_ssd_copy_stats stats{};
+    ggml_backend_sched_ssd_copy_stats_get(sched.get(), &stats);
+    return stats;
+}
+
 bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_tokens, uint32_t prefill_tokens) {
     const int64_t transition_start_us = ggml_time_us();
     auto complete_vram_phase = [&](bool decode) {
@@ -1361,8 +1365,7 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
     // One line per request phase with the copies of the streamed weights: a request's start ends the
     // previous phase and begins its prefill, the prefill's end begins its decode, the request's end ends that
     {
-        ggml_backend_sched_ssd_copy_stats now = {};
-        ggml_backend_sched_ssd_copy_stats_get(sched.get(), &now);
+        const auto now = dense_copy_stats();
         const bool decode_begins = !active && dense_stream.phase != nullptr &&
             std::strcmp(dense_stream.phase, "prefill") == 0;
         if (active || dense_stream.phase != nullptr) {

@@ -93,6 +93,7 @@ struct llama_context {
     bool host_reserve(size_t bytes);
     ssd::result<ssd::host::allocation_ticket> host_take(size_t bytes);
     void host_note_memory_change() noexcept;
+    ggml_backend_sched_ssd_copy_stats dense_copy_stats() const;
 
 
     const llama_model   & get_model()   const;
