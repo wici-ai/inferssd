@@ -41,6 +41,10 @@ public:
     // The caller owns admission, destination/staging lifetime, and backend upload.
     [[nodiscard]] bool read_resident(const std::string & name, size_t tensor_bytes,
         size_t offset, void * destination, size_t bytes) const noexcept;
+    // Resolve a verified resident tensor into the source's borrowed direct
+    // handle. The caller pads and aligns reads at the platform boundary.
+    [[nodiscard]] bool resident_direct_extent(const char * name, size_t bytes,
+        int & fd, uint64_t & offset) const noexcept;
 private:
     struct implementation;
     static result<std::unique_ptr<source_index>> from_parsed(std::unique_ptr<implementation> state);

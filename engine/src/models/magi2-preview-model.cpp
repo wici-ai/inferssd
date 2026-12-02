@@ -156,8 +156,8 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
     };
     const auto note = [&] { if (services.host) { (void) services.host->note_known_memory_change(); } };
     const auto load = [&](const std::vector<ssd::store::safetensor_resident_tensor> & tensors,
-            ggml_backend_buffer_type_t type) {
-        return llama_ssd_materialize_resident_set(*source_, tensors, type, reserve, note);
+            ggml_backend_buffer_type_t type, bool direct = false) {
+        return llama_ssd_materialize_resident_set(*source_, tensors, type, reserve, note, direct);
     };
     try {
         resident_.push_back(load(schema.resident, resident_type));
@@ -179,11 +179,12 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
     std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> workspace(
         ggml_backend_buft_alloc_buffer(resident_type, workspace_bytes), ggml_backend_buffer_free);
     if (!workspace) { throw std::runtime_error("MAGI-2 Windows CUDA graph workspace allocation failed"); }
+    ggml_backend_buffer_clear(workspace.get(), 0);
     room.value.commit();
     note();
     std::vector<llama_ssd_admitted_tensor_set> groups;
     const auto retain = [&](const std::vector<ssd::store::safetensor_resident_tensor> & tensors) {
-        groups.push_back(load(tensors, resident_type));
+        groups.push_back(load(tensors, resident_type, true));
     };
     retain({schema.resident.begin() + schema.block_ends.back(), schema.resident.end()});
     int32_t first_streamed = -1;
@@ -215,7 +216,7 @@ llama_ssd_admitted_tensor_set llama_magi2_preview_model::stage_block(
     const auto & schema = llama_magi2_preview_tensor_schema();
     return llama_ssd_materialize_resident_set(*source_, block_tensors(schema, layer), resident_type_,
         [&](uint64_t host_bytes, uint64_t device_bytes) { return runtime.take_room(host_bytes, device_bytes); },
-        [&] { if (runtime.services.host) { (void) runtime.services.host->note_known_memory_change(); } });
+        [&] { if (runtime.services.host) { (void) runtime.services.host->note_known_memory_change(); } }, true);
 }
 
 ggml_tensor * llama_magi2_preview_model::resident(const char * name) const noexcept {

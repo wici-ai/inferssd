@@ -245,7 +245,7 @@ preview_denoise_stats run_preview_denoiser(
     scheduler_scope guard{sched};
     std::vector<size_t> required;
     size_t peak_device_workspace = is_host ? 0 : persist_bytes;
-    const auto compute = [&](const std::string & label, size_t step = 0, int32_t layer = -1) {
+    const auto compute = [&](const std::string & label, size_t step = 0, int32_t layer = -1, size_t staged_bytes = 0) {
         auto * gf = graph.get_gf();
         if (!llama_ssd_prepare_compute_graph(sched, gf, required, note_memory_change)) {
             throw std::runtime_error("cannot prepare native MAGI-2 graph: " + label);
@@ -276,7 +276,7 @@ preview_denoise_stats run_preview_denoiser(
         }
         if (!is_host) {
             peak_device_workspace = std::max(peak_device_workspace,
-                persist_bytes + ggml_backend_sched_get_buffer_size(sched, target));
+                persist_bytes + staged_bytes + ggml_backend_sched_get_buffer_size(sched, target));
         }
         if (profile) {
             const auto recorded = runtime.services.events->event("ssd.magi2.graph.placement", "{\"step\":" + std::to_string(step) +
@@ -318,7 +318,8 @@ preview_denoise_stats run_preview_denoiser(
         compute("pre-adapter");
         for (int32_t layer = 0; layer < preview_layers; ++layer) {
             const auto before = ggml_time_us();
-            const auto staged = model.stage_block(layer, runtime);
+            auto staged = model.stage_block(layer, runtime);
+            const auto staged_bytes = staged.buffer ? ggml_backend_buffer_get_size(staged.buffer.get()) : 0;
             preview_block_weights staged_weights;
             if (staged.buffer) {
                 staged_weights = bind_preview_block(layer, [&](const std::string & name) {
@@ -329,7 +330,9 @@ preview_denoise_stats run_preview_denoiser(
                 if (runtime.services.events) {
                     const auto recorded = runtime.services.events->event("ssd.magi2.dense.block", "{\"step\":" +
                         std::to_string(i) + ",\"layer\":" + std::to_string(layer) + ",\"staged_bytes\":" +
-                        std::to_string(ggml_backend_buffer_get_size(staged.buffer.get())) + ",\"wall_us\":" +
+                        std::to_string(staged_bytes) + ",\"logical_read_bytes\":" + std::to_string(staged.logical_read_bytes) +
+                        ",\"direct_read_bytes\":" + std::to_string(staged.direct_read_bytes) + ",\"direct_reads\":" +
+                        std::to_string(staged.direct_reads) + ",\"read_backend\":\"" + staged.read_backend + "\",\"wall_us\":" +
                         std::to_string(ggml_time_us() - before) + "}");
                     if (!recorded) { throw std::runtime_error(recorded.error); }
                 }
@@ -338,7 +341,22 @@ preview_denoise_stats run_preview_denoiser(
             auto * state = build_preview_block(ctx, sched, cpu, graph.cpu_sink_nodes, runtime, t.residual[layer % 2],
                 staged.buffer ? staged_weights : blocks[layer], t.order, t.sin, t.cos, offsets.data(), 2);
             append_copy(ctx, graph.get_gf(), state, t.residual[(layer + 1) % 2]);
-            compute("block " + std::to_string(layer), i, layer);
+            const auto release_stage = [&] {
+                staged.buffer.reset();
+                staged.ctx.reset();
+                note_memory_change();
+            };
+            try {
+                compute("block " + std::to_string(layer), i, layer, staged_bytes);
+            } catch (...) {
+                if (staged.buffer) {
+                    { scheduler_scope cleanup{sched}; }
+                    graph.reset();
+                    release_stage();
+                }
+                throw;
+            }
+            if (staged.buffer) { release_stage(); }
             if (progress) { progress(i, layer, uint64_t(ggml_time_us() - before)); }
         }
         auto * ctx = graph.get_ctx();

@@ -123,6 +123,23 @@ bool source_index::read_resident(const std::string & name, size_t tensor_bytes,
     return fd >= 0 && platform::pread_exact(fd, destination, bytes, extent.offset + offset);
 }
 
+bool source_index::resident_direct_extent(const char * name, size_t bytes, int & fd, uint64_t & offset) const noexcept {
+    if (!name || !bytes) { return false; }
+    try {
+        if (!state_->resident_names.count(name)) { return false; }
+        const auto & index = *state_->index;
+        c0::extent extent;
+        if (!index.locate(name, 0, bytes, extent, false) || extent.logical_bytes != bytes) { return false; }
+        const int direct = index.borrowed_direct_fd(extent.source_id);
+        if (!platform::is_direct(direct)) { return false; }
+        fd = direct;
+        offset = extent.offset;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 source_view source_index::view() noexcept {
     source_view view{this, [](void * opaque, const char * name, int expert, size_t bytes, int64_t experts,
                     int * fd, uint64_t * offset, size_t * logical_bytes) noexcept {
