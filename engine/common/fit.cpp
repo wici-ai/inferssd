@@ -5,6 +5,7 @@
 
 #include "../src/llama-ext.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <stdexcept>
@@ -170,8 +171,29 @@ static void common_params_fit_impl(
     // step 1: get data for default parameters and check whether any changes are necessary in the first place
 
     LOG_INF("%s: getting device memory data for initial parameters:\n", __func__);
-    const dmds_t dmds_full = common_get_device_memory_data(paths_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+    dmds_t dmds_full = common_get_device_memory_data(paths_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
     const size_t nd = devs.size(); // number of devices
+    if (mparams->ssd_weight_budget != 0) {
+        std::vector<size_t> shared_devices;
+        uint64_t host_free = UINT64_MAX;
+        for (size_t id = 0; id < nd; ++id) {
+            uint64_t available;
+            if (llama_ssd_shared_device_room(devs[id], available)) {
+                shared_devices.push_back(id);
+                host_free = std::min(host_free, available);
+            }
+        }
+        if (!shared_devices.empty()) {
+            const uint64_t staging = mparams->ssd_weight_budget;
+            const uint64_t per_device = (host_free > staging ? host_free - staging : 0) / shared_devices.size();
+            for (size_t id : shared_devices) {
+                dmds_full[id].free = std::min<int64_t>(std::max<int64_t>(0, dmds_full[id].free), per_device);
+            }
+            LOG_INF("%s: SSD unified memory fit: %" PRIu64 " MiB host room, %" PRIu64
+                    " MiB CPU weight budget, %" PRIu64 " MiB per shared device before its margin\n",
+                    __func__, host_free/MiB, staging/MiB, per_device/MiB);
+        }
+    }
 
     std::vector<int64_t> margins; // this function uses int64_t rather than size_t for memory sizes to more conveniently handle deficits
     margins.reserve(nd);
@@ -515,7 +537,7 @@ static void common_params_fit_impl(
             paths_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
 
         for (size_t id = 0; id < nd; id++) {
-            global_surplus_cpu_moe += dmds_cpu_moe[id].free;
+            global_surplus_cpu_moe += dmds_full[id].free;
             global_surplus_cpu_moe -= int64_t(dmds_cpu_moe[id].mb.total()) + margins[id];
         }
 

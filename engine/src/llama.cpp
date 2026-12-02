@@ -15,6 +15,10 @@
 #include "ggml-cpp.h"
 #include "ggml-backend.h"
 #include "ggml-ssd/stream/cpu-weights.h"
+#if defined(__APPLE__) || defined(_WIN32)
+#include "ggml-ssd/gpu/shared-memory.h"
+#include "ggml-ssd/host/ledger-native.h"
+#endif
 #include "gguf.h"
 
 #include <algorithm>
@@ -35,6 +39,21 @@
 //
 // interface implementation
 //
+
+bool llama_ssd_shared_device_room(ggml_backend_dev_t device, uint64_t & available) {
+    available = 0;
+#if defined(__APPLE__) || defined(_WIN32)
+    if (ssd::gpu::shares_host_memory(device)) {
+        if (!ssd::host::native::available(available)) {
+            LLAMA_LOG_WARN("%s: could not read live host memory for SSD device placement\n", __func__);
+        }
+        return true;
+    }
+#else
+    GGML_UNUSED(device);
+#endif
+    return false;
+}
 
 const char * llama_flash_attn_type_name(enum llama_flash_attn_type flash_attn_type) {
     switch (flash_attn_type) {

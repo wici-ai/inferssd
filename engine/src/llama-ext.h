@@ -13,6 +13,9 @@ namespace ssd { struct runtime_services; }
 // Borrowed by the native projector. Its context must be freed before this one.
 LLAMA_API const ssd::runtime_services * llama_ssd_context_services(const llama_context * ctx);
 
+// The live host allocation room for a device that shares DRAM on a native SSD platform.
+LLAMA_API bool llama_ssd_shared_device_room(ggml_backend_dev_t device, uint64_t & available);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,
