@@ -41,6 +41,12 @@ ggml_tensor * build_preview_attention(ggml_context * ctx, ggml_tensor * residual
         const preview_block_weights & weights, const llama_magi2_row_order & order,
         ggml_tensor * sin, ggml_tensor * cos, const int64_t * offsets, int64_t samples, bool fused_pre,
         int64_t mhc_rows = 0);
+// One CFG sample retains its entire independent attention sequence. Only its
+// modality-grouped slices are written back to the persistent residual.
+void build_preview_attention_sample(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * residual,
+        const preview_block_weights & weights, const std::array<int64_t, 3> & first,
+        const std::array<int64_t, 3> & counts, ggml_tensor * sin, ggml_tensor * cos,
+        int64_t rotary_first, bool fused_pre, int64_t mhc_rows);
 ggml_tensor * build_preview_mlp(ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
         std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes, llama_ssd_cpu_sink_runtime & runtime,
         ggml_tensor * residual, const preview_block_weights & weights, const llama_magi2_row_order & order,

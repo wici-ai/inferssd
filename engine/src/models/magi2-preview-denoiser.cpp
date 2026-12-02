@@ -342,6 +342,10 @@ preview_denoise_stats run_preview_denoiser(
     bool split_blocks = false;
     int64_t dense_mlp_rows = rows;
     int64_t routed_mhc_rows = rows;
+    std::array<bool, 2> separate_attention_samples{}; // routed and dense layer shapes
+    const auto samples_separate = [&](int32_t layer) -> bool & {
+        return separate_attention_samples[size_t(preview_layer_is_dense(layer))];
+    };
     const auto target_workspace = [&] {
         return persist_bytes + model.stream_ring_bytes() + ggml_backend_sched_get_buffer_size(sched, target);
     };
@@ -463,13 +467,23 @@ preview_denoise_stats run_preview_denoiser(
         // every read of the previous residual. Compute synchronizes before reuse.
         append_copy(ctx, graph.get_gf(), state, t.residual);
     };
-    const auto build_attention = [&](int32_t layer) {
+    const auto build_attention = [&](int32_t layer, int sample = -1) {
         auto * ctx = graph.get_ctx();
+        auto * gf = graph.get_gf();
         const auto * fused = runtime.settings.integer("model.hc_fused");
+        const bool fused_pre = fused && *fused != 0;
+        const auto mhc_rows = preview_layer_is_dense(layer) ? 0 : routed_mhc_rows;
+        if (sample >= 0) {
+            const auto & segment = segments[size_t(sample)];
+            const std::array<int64_t, 3> first{sample * nv, 2 * nv + sample * na, 2 * (nv + na) + (sample ? nc : 0)};
+            const std::array<int64_t, 3> counts{nv, na, segment.end - segment.text_begin};
+            build_preview_attention_sample(ctx, gf, t.residual, blocks[layer], first, counts, t.sin, t.cos,
+                segment.video_begin, fused_pre, mhc_rows);
+            return;
+        }
         auto * state = build_preview_attention(ctx, t.residual, blocks[layer],
-            t.order, t.sin, t.cos, offsets.data(), 2, fused && *fused != 0,
-            preview_layer_is_dense(layer) ? 0 : routed_mhc_rows);
-        append_copy(ctx, graph.get_gf(), state, t.residual);
+            t.order, t.sin, t.cos, offsets.data(), 2, fused_pre, mhc_rows);
+        append_copy(ctx, gf, state, t.residual);
     };
     const auto build_mlp = [&](int32_t layer, int64_t first, int64_t count) {
         auto * ctx = graph.get_ctx();
@@ -504,6 +518,12 @@ preview_denoise_stats run_preview_denoiser(
         routed_mhc_rows = (rows + 3) / 4;
         LLAMA_LOG_INFO("MAGI-2 retrying routed residual mix with up to %lld rows per tile: %s\n",
             static_cast<long long>(routed_mhc_rows), error.what());
+        return true;
+    };
+    const auto split_attention_samples = [&](int32_t layer, const preview_workspace_error & error) {
+        if (samples_separate(layer)) { return false; }
+        samples_separate(layer) = true;
+        LLAMA_LOG_INFO("MAGI-2 retrying attention with separate conditional and unconditional samples: %s\n", error.what());
         return true;
     };
     const auto execute = [&](const auto & build, const std::string & label, size_t step = 0, int32_t layer = -1) {
@@ -542,10 +562,12 @@ preview_denoise_stats run_preview_denoiser(
         bool sizing_block = false;
         bool sizing_dense_mlp = false;
         bool sizing_routed = false;
+        int32_t sizing_attention = -1;
         const auto templates = [&](graph_mode mode) {
             sizing_block = false;
             sizing_dense_mlp = false;
             sizing_routed = false;
+            sizing_attention = -1;
             build_pre(0);
             compute("pre-adapter reserve", 0, -1, mode);
             sizing_block = true;
@@ -553,8 +575,17 @@ preview_denoise_stats run_preview_denoiser(
                 const auto label = "block " + std::to_string(layer);
                 sizing_routed = !preview_layer_is_dense(layer);
                 if (split_blocks) {
-                    build_attention(layer);
-                    compute(label + " attention reserve", 0, layer, mode);
+                    sizing_attention = layer;
+                    if (samples_separate(layer)) {
+                        for (int sample = 0; sample < 2; ++sample) {
+                            build_attention(layer, sample);
+                            compute(label + " attention sample " + std::to_string(sample) + " reserve", 0, layer, mode);
+                        }
+                    } else {
+                        build_attention(layer);
+                        compute(label + " attention reserve", 0, layer, mode);
+                    }
+                    sizing_attention = -1;
                     sizing_dense_mlp = preview_layer_is_dense(layer);
                     const int64_t per_graph = sizing_dense_mlp ? dense_mlp_rows : rows;
                     for (int64_t first = 0; first < rows; first += per_graph) {
@@ -583,6 +614,7 @@ preview_denoise_stats run_preview_denoiser(
                 if (shrink_after_refusal(error)) { continue; }
                 if (sizing_dense_mlp && shrink_dense_mlp(error)) { continue; }
                 if (split_blocks && sizing_routed && tile_routed_mhc(error)) { continue; }
+                if (sizing_attention >= 0 && split_attention_samples(sizing_attention, error)) { continue; }
                 if (!sizing_block || split_blocks) { throw; }
                 split_blocks = true;
                 LLAMA_LOG_INFO("MAGI-2 reserving separate attention and MLP graphs: %s\n", error.what());
@@ -626,7 +658,18 @@ preview_denoise_stats run_preview_denoiser(
                 }
             }
             if (split_blocks) {
-                execute([&] { build_attention(layer); }, label + " attention", i, layer);
+                if (!samples_separate(layer)) {
+                    try {
+                        execute([&] { build_attention(layer); }, label + " attention", i, layer);
+                    } catch (const preview_workspace_error & error) {
+                        if (!split_attention_samples(layer, error)) { throw; }
+                    }
+                }
+                if (samples_separate(layer)) {
+                    for (int sample = 0; sample < 2; ++sample) {
+                        execute([&] { build_attention(layer, sample); }, label + " attention sample " + std::to_string(sample), i, layer);
+                    }
+                }
                 const bool dense = preview_layer_is_dense(layer);
                 for (int64_t first = 0; first < rows;) {
                     const auto count = dense ? std::min(dense_mlp_rows, rows - first) : rows;
@@ -662,6 +705,7 @@ preview_denoise_stats run_preview_denoiser(
                     ",\"split_graph\":" + std::string(split_blocks ? "true" : "false") +
                     ",\"dense_mlp_max_rows\":" + std::to_string(split_blocks && preview_layer_is_dense(layer) ? dense_mlp_rows : rows) +
                     ",\"routed_mhc_max_rows\":" + std::to_string(split_blocks && !preview_layer_is_dense(layer) ? routed_mhc_rows : rows) +
+                    ",\"attention_samples_separate\":" + (samples_separate(layer) ? "true" : "false") +
                     ",\"ring_slots\":" + std::to_string(model.stream_ring_weights()) +
                     ",\"ring_bytes\":" + std::to_string(model.stream_ring_bytes()) + "}");
                 if (!recorded) { throw std::runtime_error(recorded.error); }

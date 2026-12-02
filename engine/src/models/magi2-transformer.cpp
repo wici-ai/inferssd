@@ -131,6 +131,34 @@ ggml_tensor * build_preview_attention(ggml_context * ctx, ggml_tensor * residual
     return state;
 }
 
+void build_preview_attention_sample(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * residual,
+        const preview_block_weights & w, const std::array<int64_t, 3> & first,
+        const std::array<int64_t, 3> & counts, ggml_tensor * sin, ggml_tensor * cos,
+        int64_t rotary_first, bool fused_pre, int64_t mhc_rows) {
+    const auto slice = [&](ggml_tensor * t, int64_t start, int64_t count) {
+        return ggml_view_2d(ctx, t, t->ne[0], count, t->nb[1], start * t->nb[1]);
+    };
+    std::array<ggml_tensor *, 3> dest{};
+    ggml_tensor * packed = nullptr;
+    for (size_t i = 0; i < counts.size(); ++i) {
+        if (!counts[i]) { continue; }
+        dest[i] = slice(residual, first[i], counts[i]);
+        packed = packed ? ggml_concat(ctx, packed, dest[i], 1) : dest[i];
+    }
+    if (!packed) { throw std::invalid_argument("empty MAGI-2 attention sample"); }
+    const auto length = packed->ne[1];
+    const int64_t offsets[] = {0, length};
+    const llama_magi2_row_order order{counts};
+    auto * state = build_preview_attention(ctx, packed, w, order,
+        slice(sin, rotary_first, length), slice(cos, rotary_first, length), offsets, 1, fused_pre, mhc_rows);
+    int64_t next = 0;
+    for (size_t i = 0; i < counts.size(); ++i) {
+        if (!dest[i]) { continue; }
+        ggml_build_forward_expand(graph, ggml_cpy(ctx, slice(state, next, counts[i]), dest[i]));
+        next += counts[i];
+    }
+}
+
 ggml_tensor * build_preview_mlp(ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
         std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes, llama_ssd_cpu_sink_runtime & runtime,
         ggml_tensor * residual, const preview_block_weights & w, const llama_magi2_row_order & order,
