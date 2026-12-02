@@ -622,6 +622,9 @@ struct llama_layer {
     ggml_tensor * indexer_kpool_value = nullptr;
     ggml_tensor * indexer_kpool_gate = nullptr;
     ggml_tensor * indexer_kpool_ape = nullptr;
+    ggml_tensor * indexer_comp_wkv = nullptr;
+    ggml_tensor * indexer_comp_wgate = nullptr;
+    ggml_tensor * indexer_comp_ape = nullptr;
     ggml_tensor * indexer_comp_norm = nullptr;
     ggml_tensor * engram_kv = nullptr;
     ggml_tensor * engram_kv_b = nullptr;
@@ -661,6 +664,7 @@ struct llama_layer {
     struct ggml_tensor * attn_kv_norm       = nullptr;
     struct ggml_tensor * attn_comp_wkv      = nullptr;
     struct ggml_tensor * attn_comp_wgate    = nullptr;
+    struct ggml_tensor * attn_comp_ape      = nullptr;
     struct ggml_tensor * attn_comp_norm     = nullptr;
     struct ggml_tensor * ffn_exp_probs_b_vl = nullptr;
     struct ggml_tensor * engram_embd        = nullptr;

@@ -2,6 +2,7 @@
 #include "models.h"
 #include "deepseek41-candidate.h"
 #include "deepseek41-engram.h"
+#include "inferssd/state-dsv4-constants.h"
 
 #include "llama-engram.h"
 #include "llama-impl.h"
@@ -85,6 +86,14 @@ ggml_tensor * dsv41_hc_mean(ggml_context * ctx, ggml_tensor * x) {
         acc = ggml_add(ctx, acc, ggml_view_2d(ctx, x, x->ne[0], x->ne[2], x->nb[2], s*x->nb[1]));
     }
     return ggml_scale(ctx, acc, 1.0f/hc);
+}
+
+static ggml_tensor * dsv4_append_zero_row(ggml_context * ctx, ggml_tensor * t, bool neg_inf) {
+    ggml_tensor * row = ggml_view_1d(ctx, t, t->ne[0], 0);
+    row = ggml_fill(ctx, row, neg_inf ? -INFINITY : 0.0f);
+    row = ggml_reshape_2d(ctx, row, t->ne[0], 1);
+
+    return ggml_concat(ctx, t, row, 1);
 }
 
 struct dsv41_state_tensors {
@@ -276,7 +285,7 @@ void llm_graph_input_engram::compute_rows(const llama_ubatch * ubatch) {
 
 } // namespace
 
-llm_build_deepseek41::rope_cfg llm_build_deepseek41::layer_rope_cfg(int il) const {
+llm_build_deepseek4_family::rope_cfg llm_build_deepseek4_family::layer_rope_cfg(int il) const {
     // A layer that reads a compressed stream rotates with the compressor's base and YaRN; a plain
     // sliding window layer rotates with the model's base and no scaling.
     if (hparams.dsv4_compress_ratios[il] == 0) {
@@ -289,7 +298,7 @@ llm_build_deepseek41::rope_cfg llm_build_deepseek41::layer_rope_cfg(int il) cons
     };
 }
 
-ggml_tensor * llm_build_deepseek41::build_hc_pre(
+ggml_tensor * llm_build_deepseek4_family::build_hc_pre(
         ggml_tensor * x,
         ggml_tensor * weights,
         int           il) const {
@@ -315,7 +324,7 @@ ggml_tensor * llm_build_deepseek41::build_hc_pre(
     return result;
 }
 
-ggml_tensor * llm_build_deepseek41::build_hc_sinkhorn(
+ggml_tensor * llm_build_deepseek4_family::build_hc_sinkhorn(
         ggml_tensor * comb,
         int           il) const {
     GGML_UNUSED(il);
@@ -353,7 +362,7 @@ ggml_tensor * llm_build_deepseek41::build_hc_sinkhorn(
 }
 
 // derive the pre / post / comb coefficients from the stream, without collapsing it
-void llm_build_deepseek41::build_hc_mixes(
+void llm_build_deepseek4_family::build_hc_mixes(
         ggml_tensor *  x,
         ggml_tensor *  hc_fn,
         ggml_tensor *  hc_scale,
@@ -408,7 +417,7 @@ void llm_build_deepseek41::build_hc_mixes(
     cb(*comb, "hc_comb", il);
 }
 
-ggml_tensor * llm_build_deepseek41::build_hc_post(
+ggml_tensor * llm_build_deepseek4_family::build_hc_post(
         ggml_tensor * x,
         ggml_tensor * residual,
         ggml_tensor * post,
@@ -444,7 +453,7 @@ ggml_tensor * llm_build_deepseek41::build_hc_post(
     return out;
 }
 
-ggml_tensor * llm_build_deepseek41::build_inp_engram(int il) {
+ggml_tensor * llm_build_deepseek4_family::build_inp_engram(int il) {
     const int64_t n_cols  = (hparams.engram_max_ngram_size - 1) * hparams.engram_n_head;
     const int64_t key_len = hparams.engram_key_length;
 
@@ -474,7 +483,7 @@ ggml_tensor * llm_build_deepseek41::build_inp_engram(int il) {
     return emb;
 }
 
-ggml_tensor * llm_build_deepseek41::build_engram(
+ggml_tensor * llm_build_deepseek4_family::build_engram(
         ggml_tensor * x,
         ggml_tensor * emb,
         int il) const {
@@ -531,7 +540,7 @@ ggml_tensor * llm_build_deepseek41::build_engram(
     return ggml_add(ctx0, x, ggml_mul(ctx0, v, gate));
 }
 
-ggml_tensor * llm_build_deepseek41::build_compressed_kv_from_state(
+ggml_tensor * llm_build_deepseek4_family::build_compressed_kv_from_state(
         ggml_tensor * kv_state,
         ggml_tensor * score_state,
         ggml_tensor * state_read_idxs,
@@ -586,7 +595,80 @@ ggml_tensor * llm_build_deepseek41::build_compressed_kv_from_state(
     return comp;
 }
 
-ggml_tensor * llm_build_deepseek41::build_top_k_mask(
+ggml_tensor * llm_build_deepseek4_family::build_overlap_compressed_kv_from_state(
+        ggml_tensor * kv_state,
+        ggml_tensor * score_state,
+        ggml_tensor * state_read_idxs,
+        ggml_tensor * comp_pos,
+        ggml_tensor * norm,
+        int64_t ratio,
+        int64_t n_embd_head,
+        const char * name,
+        int il) const {
+    const int64_t n_embd_head_rope = hparams.n_rot();
+    const int64_t n_embd_head_nope = n_embd_head - n_embd_head_rope;
+    const int64_t n_blocks         = comp_pos ? comp_pos->ne[0] : 0;
+
+    GGML_ASSERT(n_blocks > 0);
+    GGML_ASSERT(state_read_idxs);
+    GGML_ASSERT(state_read_idxs->ne[0] == 2*ratio*n_blocks);
+    GGML_ASSERT(kv_state->ne[0] == 2*n_embd_head);
+    GGML_ASSERT(score_state->ne[0] == 2*n_embd_head);
+    GGML_ASSERT(n_embd_head >= n_embd_head_rope);
+
+    kv_state    = dsv4_append_zero_row(ctx0, kv_state,    false);
+    score_state = dsv4_append_zero_row(ctx0, score_state, true);
+
+    const int64_t n_read = ratio*n_blocks;
+
+    ggml_tensor * kv_rows = ggml_get_rows(ctx0, kv_state, state_read_idxs);
+    ggml_tensor * score_rows = ggml_get_rows(ctx0, score_state, state_read_idxs);
+
+    ggml_tensor * kv_prev = ggml_cont(ctx0,
+            ggml_view_2d(ctx0, kv_rows, n_embd_head, n_read, kv_rows->nb[1], 0));
+    kv_prev = ggml_reshape_3d(ctx0, kv_prev, n_embd_head, ratio, n_blocks);
+    cb(kv_prev, name, il);
+
+    ggml_tensor * score_prev = ggml_cont(ctx0,
+            ggml_view_2d(ctx0, score_rows, n_embd_head, n_read, score_rows->nb[1], 0));
+    score_prev = ggml_reshape_3d(ctx0, score_prev, n_embd_head, ratio, n_blocks);
+    cb(score_prev, name, il);
+
+    ggml_tensor * kv_cur = ggml_cont(ctx0,
+            ggml_view_2d(ctx0, kv_rows, n_embd_head, n_read, kv_rows->nb[1],
+                n_read*kv_rows->nb[1] + ggml_row_size(kv_rows->type, n_embd_head)));
+    kv_cur = ggml_reshape_3d(ctx0, kv_cur, n_embd_head, ratio, n_blocks);
+
+    ggml_tensor * score_cur = ggml_cont(ctx0,
+            ggml_view_2d(ctx0, score_rows, n_embd_head, n_read, score_rows->nb[1],
+                n_read*score_rows->nb[1] + ggml_row_size(score_rows->type, n_embd_head)));
+    score_cur = ggml_reshape_3d(ctx0, score_cur, n_embd_head, ratio, n_blocks);
+
+    ggml_tensor * values = ggml_concat(ctx0, kv_prev, kv_cur, 1);
+    ggml_tensor * scores = ggml_concat(ctx0, score_prev, score_cur, 1);
+
+    values = ggml_cont(ctx0, ggml_permute(ctx0, values, 1, 0, 2, 3));
+    scores = ggml_cont(ctx0, ggml_permute(ctx0, scores, 1, 0, 2, 3));
+
+    ggml_tensor * weights = ggml_soft_max(ctx0, scores);
+    ggml_tensor * comp = ggml_mul(ctx0, values, weights);
+    comp = ggml_sum_rows(ctx0, comp);
+    comp = ggml_cont(ctx0, ggml_permute(ctx0, comp, 1, 0, 2, 3));
+    cb(comp, name, il);
+
+    comp = build_norm(comp, norm, nullptr, LLM_NORM_RMS, il);
+    cb(comp, name, il);
+
+    comp = ggml_rope_ext(ctx0, comp, comp_pos, nullptr, n_embd_head_rope, rope_type, n_ctx_orig,
+            hparams.dsv4_compress_rope_base, freq_scale, ext_factor,
+            dsv41_rope_attn_factor(freq_scale, ext_factor), beta_fast, beta_slow);
+    comp = ggml_rope_set_offset(comp, n_embd_head_nope);
+    cb(comp, name, il);
+
+    return comp;
+}
+
+ggml_tensor * llm_build_deepseek4_family::build_top_k_mask(
         ggml_tensor * kq_mask,
         ggml_tensor * top_k,
         const char * name,
@@ -624,7 +706,7 @@ ggml_tensor * llm_build_deepseek41::build_top_k_mask(
     return kq_mask_top_k;
 }
 
-ggml_tensor * llm_build_deepseek41::build_raw_attention(
+ggml_tensor * llm_build_deepseek4_family::build_raw_attention(
         llm_graph_input_dsv4_raw * inp_attn,
         ggml_tensor * q,
         ggml_tensor * kv,
@@ -662,7 +744,7 @@ ggml_tensor * llm_build_deepseek41::build_raw_attention(
 
 // Undo the rotation the query carried into attention, then the grouped output projection. wo_a is
 // block diagonal over groups, each projecting only its own heads, hence a batched mul_mat.
-ggml_tensor * llm_build_deepseek41::build_attention_tail(
+ggml_tensor * llm_build_deepseek4_family::build_attention_tail(
         ggml_tensor * out,
         ggml_tensor * inp_pos,
         int64_t nt,
@@ -719,7 +801,7 @@ static int64_t dsv41_indexer_tile_tokens(int64_t n_comp, int64_t n_idx_head, int
 // Score this layer's queries against the shared index keys and open the best compressed positions
 // in the compressed-attention mask. The keys were published by an earlier layer, so this only
 // builds the query side.
-ggml_tensor * llm_build_deepseek41::build_indexer_mask(
+ggml_tensor * llm_build_deepseek4_family::build_indexer_mask(
         llm_graph_input_dsv4 * inp_dsv4,
         const llm_graph_input_dsv4::comp_input & inp_comp,
         ggml_tensor * qr,
@@ -775,7 +857,7 @@ ggml_tensor * llm_build_deepseek41::build_indexer_mask(
     *n_top_k_out = n_top_k;
 
     // below topk_blocks*block_size rows every block is a candidate and the filter changes nothing
-    const bool candidate = n_stream == 1 &&
+    const bool candidate = arch == LLM_ARCH_DEEPSEEK41 && n_stream == 1 &&
         il >= DSV41_CANDIDATE_SOURCE && DSV41_CANDIDATE_SOURCE < int32_t(n_layer) &&
         hparams.dsv41_is_index_source(DSV41_CANDIDATE_SOURCE) &&
         hparams.dsv4_compress_ratios[il] == hparams.dsv4_compress_ratios[DSV41_CANDIDATE_SOURCE] &&
@@ -885,31 +967,23 @@ ggml_tensor * llm_build_deepseek41::build_indexer_mask(
 //
 // Only a source layer compresses. The layers after it read the same rows, which the KV cache
 // hands them through the reuse callback, so a reader builds no compressor at all.
-ggml_tensor * llm_build_deepseek41::build_attention_v41(
-        llm_graph_input_dsv4 * inp_dsv4,
-        ggml_tensor * cur,
-        ggml_tensor * inp_pos,
-        int il) const {
+llm_build_deepseek4_family::attention_inputs llm_build_deepseek4_family::build_attention_inputs(
+        ggml_tensor * cur, ggml_tensor * inp_pos, int il, bool normalize_query) const {
     const auto & layer = model.layers[il];
-    llm_graph_input_dsv4_raw * inp_attn = inp_dsv4->get_raw();
-
-    const int64_t n_embd_head      = hparams.n_embd_head_k();
+    const int64_t n_embd_head = hparams.n_embd_head_k();
     const int64_t n_embd_head_rope = hparams.n_rot();
-    const int64_t nt               = cur->ne[1];
-    const int64_t ratio            = hparams.dsv4_compress_ratios[il];
-
-    GGML_ASSERT(n_embd_head == n_embd_head_v);
-    GGML_ASSERT(n_head % hparams.dsv4_o_group_count == 0);
-
+    const int64_t nt = cur->ne[1];
     const rope_cfg rc = layer_rope_cfg(il);
 
-    // Query. V4 normalizes again after wq_b; V4.1 normalizes only the low rank part.
     ggml_tensor * qr = build_lora_mm(layer.wq_a, cur);
     qr = build_norm(qr, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
     cb(qr, "qr", il);
 
     ggml_tensor * q = build_lora_mm(layer.wq_b, qr);
     q = ggml_reshape_3d(ctx0, q, n_embd_head, n_head, nt);
+    if (normalize_query) {
+        q = ggml_rms_norm(ctx0, q, norm_rms_eps);
+    }
     q = ggml_rope_ext(ctx0, q, inp_pos, nullptr, n_embd_head_rope, rope_type, rc.n_ctx_orig,
             rc.base, rc.scale, rc.ext_factor, rc.attn_factor, rc.beta_fast, rc.beta_slow);
     q = ggml_rope_set_offset(q, n_embd_head - n_embd_head_rope);
@@ -923,6 +997,26 @@ ggml_tensor * llm_build_deepseek41::build_attention_v41(
             rc.base, rc.scale, rc.ext_factor, rc.attn_factor, rc.beta_fast, rc.beta_slow);
     kv = ggml_rope_set_offset(kv, n_embd_head - n_embd_head_rope);
     cb(kv, "kv", il);
+
+    return {qr, q, kv};
+}
+
+ggml_tensor * llm_build_deepseek4_family::build_attention_v41(
+        llm_graph_input_dsv4 * inp_dsv4,
+        ggml_tensor * cur,
+        ggml_tensor * inp_pos,
+        int il) const {
+    const auto & layer = model.layers[il];
+    llm_graph_input_dsv4_raw * inp_attn = inp_dsv4->get_raw();
+
+    const int64_t n_embd_head      = hparams.n_embd_head_k();
+    const int64_t nt               = cur->ne[1];
+    const int64_t ratio            = hparams.dsv4_compress_ratios[il];
+
+    GGML_ASSERT(n_embd_head == n_embd_head_v);
+    GGML_ASSERT(n_head % hparams.dsv4_o_group_count == 0);
+
+    auto [qr, q, kv] = build_attention_inputs(cur, inp_pos, il, false);
 
     const float kq_scale = 1.0f/sqrtf(float(n_embd_head));
 
@@ -1056,6 +1150,22 @@ ggml_tensor * llm_build_deepseek41::build_attention_v41(
                     top_k_mask->ne[2] == inp_comp.kq_mask->ne[2] && top_k_mask->ne[3] == inp_comp.kq_mask->ne[3]);
     }
 
+    out = build_attention_pools(inp_attn, inp_dsv4->mctx->get_csa(), inp_comp.kq_mask, top_k_mask,
+            q, kv, layer.attn_sinks, kq_scale, n_top_k, il);
+    return build_attention_tail(out, inp_pos, nt, il);
+}
+
+ggml_tensor * llm_build_deepseek4_family::build_attention_pools(
+        llm_graph_input_dsv4_raw * inp_attn,
+        const llama_kv_cache_dsv4_comp_context * cache,
+        ggml_tensor * compressed_mask,
+        ggml_tensor * top_k_mask,
+        ggml_tensor * q,
+        ggml_tensor * kv,
+        ggml_tensor * sinks,
+        float kq_scale,
+        int64_t n_top_k,
+        int il) const {
     ggml_tensor * k_rot = inp_attn->self_k_rot;
     if (k_rot) {
         q  = llama_mul_mat_hadamard(ctx0, q, k_rot);
@@ -1072,9 +1182,9 @@ ggml_tensor * llm_build_deepseek41::build_attention_v41(
     ggml_tensor * raw_k = mctx_raw->get_k(ctx0, il);
     cb(raw_k, "raw_k", il);
 
-    ggml_tensor * comp_k = inp_dsv4->mctx->get_csa()->get_k(ctx0, il);
+    ggml_tensor * comp_k = cache->get_k(ctx0, il);
 
-    const int64_t n_comp = inp_comp.kq_mask->ne[0];
+    const int64_t n_comp = compressed_mask->ne[0];
     GGML_ASSERT(n_comp > 0);
     GGML_ASSERT(n_comp <= comp_k->ne[2]);
 
@@ -1087,7 +1197,11 @@ ggml_tensor * llm_build_deepseek41::build_attention_v41(
     cb(k_all, "k_all", il);
 
     ggml_tensor * raw_mask  = inp_attn->get_kq_mask();
-    ggml_tensor * comp_mask = top_k_mask ? top_k_mask : inp_comp.kq_mask;
+    ggml_tensor * comp_mask = top_k_mask ? top_k_mask : compressed_mask;
+    if (comp_mask->type != raw_mask->type) {
+        // Indexer masks use only zero and negative infinity, both exact in the flash mask type.
+        comp_mask = ggml_cast(ctx0, comp_mask, raw_mask->type);
+    }
 
     ggml_tensor * kq_mask = ggml_concat(ctx0, raw_mask, comp_mask, 0);
     cb(kq_mask, "kq_mask", il);
@@ -1096,18 +1210,174 @@ ggml_tensor * llm_build_deepseek41::build_attention_v41(
         ? std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + n_top_k
         : 0;
 
-    out = build_attn_mha(q, k_all, k_all, nullptr, kq_mask, layer.attn_sinks,
+    auto * out = build_attn_mha(q, k_all, k_all, nullptr, kq_mask, sinks,
             nullptr, n_kv_max, kq_scale, il);
     if (k_rot) {
         out = llama_mul_mat_hadamard(ctx0, out, k_rot);
     }
     cb(out, "attn_out_raw", il);
 
-    return build_attention_tail(out, inp_pos, nt, il);
+    return out;
 }
 
-llm_build_deepseek41::llm_build_deepseek41(const llama_model & model, const llm_graph_params & params) :
+void llm_build_deepseek4_family::write_v4_compressed(
+        const llm_graph_input_dsv4::comp_input & input,
+        const llama_dsv4_comp_state * state,
+        const llama_kv_cache_dsv4_comp_context * cache,
+        ggml_tensor * x,
+        ggml_tensor * value,
+        ggml_tensor * gate,
+        ggml_tensor * position,
+        ggml_tensor * norm,
+        int64_t ratio,
+        int64_t width,
+        int il) const {
+    if (!input.state_pos) {
+        return;
+    }
+
+    auto * keys = build_lora_mm(value, x);
+    auto * scores = ggml_add(ctx0, build_lora_mm(gate, x), ggml_get_rows(ctx0, position, input.state_pos));
+    const auto restored = dsv41_build_state_restore(ctx0, input, state, il);
+    if (input.state_write_idxs) {
+        auto * retained_keys = dsv41_view_2d(ctx0, restored.kv, restored.kv->ne[0], state->get_n_rows(), 0);
+        auto * retained_scores = dsv41_view_2d(ctx0, restored.score, restored.score->ne[0], state->get_n_rows(), 0);
+        auto * source_keys = ggml_concat(ctx0, retained_keys, keys, 1);
+        auto * source_scores = ggml_concat(ctx0, retained_scores, scores, 1);
+
+        auto * pooled = ratio == DSV4_CSA_RATIO
+            ? build_overlap_compressed_kv_from_state(source_keys, source_scores, input.state_read_idxs,
+                    input.state_write_pos, norm, ratio, width, "v4_overlap_kv", il)
+            : build_compressed_kv_from_state(source_keys, source_scores, input.state_read_idxs,
+                    input.state_write_pos, norm, ratio, width, "v4_compressed_kv", il, nullptr);
+        if (input.k_rot) {
+            pooled = llama_mul_mat_hadamard(ctx0, pooled, input.k_rot);
+        }
+        ggml_build_forward_expand(gf, cache->cpy_k(ctx0, pooled, input.state_write_idxs, il));
+    }
+
+    const auto snapshot = dsv41_build_state_snapshot(ctx0, input, state,
+            ggml_concat(ctx0, restored.kv, keys, 1), ggml_concat(ctx0, restored.score, scores, 1), il);
+    if (snapshot.kv) {
+        ggml_build_forward_expand(gf, snapshot.kv);
+    }
+    if (snapshot.score) {
+        ggml_build_forward_expand(gf, snapshot.score);
+    }
+
+    auto * persist_keys = ggml_get_rows(ctx0, keys, input.state_persist_src_idxs);
+    auto * persist_scores = ggml_get_rows(ctx0, scores, input.state_persist_src_idxs);
+    ggml_build_forward_expand(gf, state->cpy_kv(ctx0, persist_keys, input.state_persist_dst_idxs, il));
+    ggml_build_forward_expand(gf, state->cpy_score(ctx0, persist_scores, input.state_persist_dst_idxs, il));
+}
+
+ggml_tensor * llm_build_deepseek4_family::build_attention_v4(
+        llm_graph_input_dsv4 * input, ggml_tensor * x, ggml_tensor * pos, int il) const {
+    const auto & layer = model.layers[il];
+    const int64_t ratio = hparams.dsv4_compress_ratios[il];
+    const int64_t head = hparams.n_embd_head_k();
+    const float kq_scale = 1.0f/sqrtf(float(head));
+    auto * raw = input->get_raw();
+    auto [qr, q, kv] = build_attention_inputs(x, pos, il, true);
+
+    if (ratio == 0) {
+        return build_attention_tail(build_raw_attention(raw, q, kv, layer.attn_sinks, kq_scale, il), pos, x->ne[1], il);
+    }
+
+    const bool csa = ratio == DSV4_CSA_RATIO;
+    const auto & compressed = csa ? input->get_csa() : input->get_hca();
+    const auto * source_cache = csa ? input->mctx->get_csa() : input->mctx->get_hca();
+    const auto * source_state = csa ? input->mctx->get_csa_state() : input->mctx->get_hca_state();
+    write_v4_compressed(compressed, source_state, source_cache, x, layer.attn_comp_wkv, layer.attn_comp_wgate,
+            layer.attn_comp_ape, layer.attn_comp_norm, ratio, head, il);
+    if (csa) {
+        write_v4_compressed(input->get_lid(), input->mctx->get_lid_state(), input->mctx->get_lid(),
+                x, layer.indexer_comp_wkv, layer.indexer_comp_wgate, layer.indexer_comp_ape, layer.indexer_comp_norm,
+                ratio, hparams.indexer_head_size, il);
+    }
+
+    if (!compressed.kq_mask || (csa && !input->get_lid().kq_mask)) {
+        return build_attention_tail(build_raw_attention(raw, q, kv, layer.attn_sinks, kq_scale, il), pos, x->ne[1], il);
+    }
+
+    int64_t n_top_k = 0;
+    auto * top_k_mask = csa ? build_indexer_mask(input, input->get_lid(), qr, x, pos, &n_top_k, il) : nullptr;
+    auto * out = build_attention_pools(raw, source_cache, compressed.kq_mask, top_k_mask,
+            q, kv, layer.attn_sinks, kq_scale, n_top_k, il);
+    return build_attention_tail(out, pos, x->ne[1], il);
+}
+
+void llm_build_deepseek4_family::build_v4() {
+    auto * tokens = build_inp_embd(model.tok_embd);
+    auto * positions = build_inp_pos();
+    auto * outputs = build_inp_out_ids();
+    auto * attention = build_inp_dsv4();
+    ggml_build_forward_expand(gf, attention->get_raw()->self_kq_mask);
+
+    const int64_t hc = hparams.dsv4_hc_mult;
+    auto * state = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, tokens, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
+    const auto capture = [&](int il) {
+        if (size_t(il) < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            res->t_layer_inp[il] = dsv41_hc_mean(ctx0, state);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
+    };
+
+    for (int il = 0; il < n_layer; ++il) {
+        capture(il);
+        const auto & layer = model.layers[il];
+        ggml_tensor * pre;
+        ggml_tensor * post;
+        ggml_tensor * comb;
+        build_hc_mixes(state, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, &pre, &post, &comb, il);
+        auto * x = build_norm(build_hc_pre(state, pre, il), layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+        auto * out = build_attention_v4(attention, x, positions, il);
+        state = build_hc_post(out, state, post, comb, il);
+
+        build_hc_mixes(state, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, &pre, &post, &comb, il);
+        x = build_norm(build_hc_pre(state, pre, il), layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+
+        auto * selection_bias = ubatch.embd && layer.ffn_exp_probs_b_vl ? layer.ffn_exp_probs_b_vl : layer.ffn_exp_probs_b;
+        ggml_tensor * selected = nullptr;
+        if (ubatch.token && layer.ffn_gate_tid2eid) {
+            selected = ggml_get_rows(ctx0, layer.ffn_gate_tid2eid, res->t_inp_tokens);
+            selection_bias = nullptr;
+        }
+        auto * experts = build_moe_ffn(x, layer.ffn_gate_inp, layer.ffn_up_exps, layer.ffn_gate_exps,
+                layer.ffn_down_exps, selection_bias, n_expert, n_expert_used, LLM_FFN_SILU,
+                hparams.expert_weights_norm, hparams.expert_weights_scale,
+                (llama_expert_gating_func_type) hparams.expert_gating_func, il,
+                nullptr, nullptr, layer.ffn_up_exps_s, layer.ffn_gate_exps_s, layer.ffn_down_exps_s,
+                0, 0.0f, 0, nullptr, 1e-5f, selected);
+        auto * shared = build_ffn(x, layer.ffn_up_shexp, nullptr, layer.ffn_up_shexp_s,
+                layer.ffn_gate_shexp, nullptr, layer.ffn_gate_shexp_s, layer.ffn_down_shexp,
+                nullptr, layer.ffn_down_shexp_s, nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+        state = build_cvec(build_hc_post(ggml_add(ctx0, experts, shared), state, post, comb, il), il);
+    }
+    capture(n_layer);
+
+    auto * final_flat = ggml_reshape_2d(ctx0, state, n_embd*hc, n_tokens);
+    auto * final_rows = outputs ? ggml_get_rows(ctx0, final_flat, outputs) : final_flat;
+    res->t_h_nextn = cparams.embeddings_nextn_masked ? final_rows : final_flat;
+    if (outputs) {
+        state = ggml_reshape_3d(ctx0, final_rows, n_embd, hc, n_outputs);
+    }
+    auto * mix = build_lora_mm(model.hc_head_fn, ggml_rms_norm(ctx0, final_rows, norm_rms_eps));
+    auto * head = dsv41_hc_affine(ctx0, mix, model.hc_head_scale, model.hc_head_base);
+    head = ggml_scale_bias(ctx0, ggml_sigmoid(ctx0, head), 1.0f, hparams.dsv4_hc_eps);
+    auto * result = build_hc_pre(state, head, -1);
+    res->t_embd = build_norm(result, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+    res->t_logits = build_lora_mm(model.output, res->t_embd);
+    cb(res->t_logits, "result_output", -1);
+    ggml_build_forward_expand(gf, res->t_logits);
+}
+
+llm_build_deepseek4_family::llm_build_deepseek4_family(const llama_model & model, const llm_graph_params & params) :
     llm_graph_context(params), model(model) {
+    if (arch == LLM_ARCH_DEEPSEEK4) {
+        build_v4();
+        return;
+    }
     ggml_tensor * cur;
 
     ggml_tensor * inp = build_inp_embd(model.tok_embd);

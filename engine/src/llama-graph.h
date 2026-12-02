@@ -71,7 +71,7 @@ enum llm_norm_type {
 // These routers use an additive epsilon even when selected scores are below the F16 floor.
 inline ggml_tensor * llm_moe_weights_denominator(
         ggml_context * ctx, ggml_tensor * weights_sum, llm_arch arch) {
-    if (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP ||
+    if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP ||
             arch == LLM_ARCH_RAON1_MINI) {
         return ggml_scale_bias(ctx, weights_sum, 1.0f, 1e-20f);
     }

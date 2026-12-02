@@ -1211,7 +1211,7 @@ void llama_context::sched_reserve() {
     if (cparams.auto_fgdn) {
         LLAMA_LOG_INFO("%s: resolving fused Gated Delta Net support:\n", __func__);
 
-        if (model.arch == LLM_ARCH_DEEPSEEK41) {
+        if (model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41) {
             cparams.fused_gdn_ar = false;
             cparams.fused_gdn_ch = false;
         }
@@ -3569,8 +3569,8 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_CLOVER_MOE || model.arch == LLM_ARCH_QWEN4EXP) {
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
-    if (model.arch == LLM_ARCH_DEEPSEEK41) {
-        // same bound upstream uses for DeepSeek-V4.1
+    if (model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41) {
+        // Bound both V4 graph layouts, including their compression and hyper-connection nodes.
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
     uint32_t res = std::max<uint32_t>(1024u, 8u*model.n_tensors());

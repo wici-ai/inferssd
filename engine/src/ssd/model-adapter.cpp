@@ -15,6 +15,7 @@ expert_requirements describe_experts(
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_KIMI_K31:
             return {expert_quantization::executor_checked, expert_activation::situ};
+        case LLM_ARCH_DEEPSEEK4:
         case LLM_ARCH_DEEPSEEK41:
             return {expert_quantization::executor_checked, expert_activation::swiglu_clamp,
                 layer >= 0 ? hparams.swiglu_clamp_exp[layer] : 0.0f, true, false};

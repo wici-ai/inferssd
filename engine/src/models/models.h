@@ -338,9 +338,12 @@ private:
     ggml_tensor * build_hc_sinkhorn(ggml_tensor * comb) const;
 };
 
-// DeepSeek-V4.1, ported from upstream; see src/models/deepseek41.cpp
-struct llm_build_deepseek41 : public llm_graph_context {
-    llm_build_deepseek41(const llama_model & model, const llm_graph_params & params);
+class llama_kv_cache_dsv4_comp_context;
+class llama_dsv4_comp_state;
+
+// DeepSeek V4 and V4.1 use the same native compressed cache and hyper-connection primitives.
+struct llm_build_deepseek4_family : public llm_graph_context {
+    llm_build_deepseek4_family(const llama_model & model, const llm_graph_params & params);
 private:
     struct rope_cfg {
         float   base;
@@ -378,6 +381,25 @@ private:
                                      ggml_tensor * qr, ggml_tensor * cur, ggml_tensor * inp_pos, int64_t * n_top_k,
                                      int il) const;
     ggml_tensor * build_attention_v41(llm_graph_input_dsv4 * inp_dsv4, ggml_tensor * cur, ggml_tensor * inp_pos, int il) const;
+
+    struct attention_inputs {
+        ggml_tensor * qr;
+        ggml_tensor * q;
+        ggml_tensor * kv;
+    };
+    attention_inputs build_attention_inputs(ggml_tensor * cur, ggml_tensor * inp_pos, int il, bool normalize_query) const;
+    ggml_tensor * build_attention_pools(llm_graph_input_dsv4_raw * inp_attn, const llama_kv_cache_dsv4_comp_context * cache,
+            ggml_tensor * compressed_mask, ggml_tensor * top_k_mask, ggml_tensor * q, ggml_tensor * kv,
+            ggml_tensor * sinks, float kq_scale, int64_t n_top_k, int il) const;
+
+    void build_v4();
+    ggml_tensor * build_attention_v4(llm_graph_input_dsv4 * input, ggml_tensor * x, ggml_tensor * pos, int il) const;
+    ggml_tensor * build_overlap_compressed_kv_from_state(
+            ggml_tensor * kv_state, ggml_tensor * score_state, ggml_tensor * state_read_idxs, ggml_tensor * comp_pos,
+            ggml_tensor * norm, int64_t ratio, int64_t width, const char * name, int il) const;
+    void write_v4_compressed(const llm_graph_input_dsv4::comp_input & input, const llama_dsv4_comp_state * state,
+            const llama_kv_cache_dsv4_comp_context * cache, ggml_tensor * x, ggml_tensor * value, ggml_tensor * gate,
+            ggml_tensor * position, ggml_tensor * norm, int64_t ratio, int64_t width, int il) const;
 
     // top-k masks published by the index sources of this graph, for the layers that read them
     mutable std::array<ggml_tensor *, LLAMA_MAX_LAYERS> top_k_masks = {};
