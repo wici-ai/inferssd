@@ -987,6 +987,24 @@ struct llm_build_starcoder : public llm_graph_context {
     llm_build_starcoder(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_hy_v4 : public llm_graph_context {
+    llm_build_hy_v4(const llama_model & model, const llm_graph_params & params);
+
+private:
+    struct hc_pre {
+        ggml_tensor * cur;
+        ggml_tensor * post;
+    };
+
+    hc_pre build_hc_pre(ggml_tensor * x, ggml_tensor * hc_fn, ggml_tensor * hc_scale,
+                       ggml_tensor * hc_base, int il) const;
+    ggml_tensor * build_hc_head(ggml_tensor * x, ggml_tensor * hc_fn, ggml_tensor * hc_scale,
+                               ggml_tensor * hc_base) const;
+    ggml_tensor * build_attention(const llama_layer & layer, llm_graph_input_attn_k * inp_attn,
+                                 llm_graph_input_attn_k_dsa * inp_dsa, ggml_tensor * cur, ggml_tensor * inp_pos,
+                                 ggml_tensor *& top_k, float kq_scale, int il) const;
+};
+
 struct llm_build_hy_v3 : public llm_graph_context {
     llm_build_hy_v3(const llama_model & model, const llm_graph_params & params);
 };

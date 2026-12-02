@@ -564,7 +564,9 @@ bool llm_graph_input_attn_k::can_reuse(const llm_graph_params & params) {
 void llm_graph_input_attn_k_dsa::set_input(const llama_ubatch * ubatch) {
     mla->set_input(ubatch);
     indexer->set_input(ubatch);
-    indexer->mctx->set_input_k_rot(indexer_rotation);
+    if (indexer_rotation) {
+        indexer->mctx->set_input_k_rot(indexer_rotation);
+    }
 }
 
 bool llm_graph_input_attn_k_dsa::can_reuse(const llm_graph_params & params) {
@@ -2289,11 +2291,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             if (gate_exps) {
                 // Step35: per-layer clamp for routed experts
                 // DeepSeek-V4.1 and Maple use the fused clamp as upstream.
-                if ((arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_BAILINGMOE3) && il >= 0) {
+                if ((arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_BAILINGMOE3) && il >= 0) {
                     const float limit = hparams.swiglu_clamp_exp[il];
                     constexpr float eps = 1e-6f;
                     if (limit > eps) {
-                        if (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MAPLE) {
+                        if (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_HY_V4) {
                             cur = ggml_swiglu_clamp(ctx0, cur, up, limit);
                         } else {
                             ggml_tensor * gate_act = ggml_silu(ctx0, cur);
@@ -3098,7 +3100,6 @@ llm_graph_input_attn_k_dsa * llm_graph_context::build_attn_inp_k_dsa() const {
     indexer_params.flash_attn = true; // the Lightning score uses a binary F16 mask
     inp->indexer = build_attn_inp_k_impl(ctx0, ubatch, hparams, indexer_params, memory->get_indexer());
     inp->indexer_rotation = memory->get_indexer()->build_input_k_rot(ctx0);
-    GGML_ASSERT(inp->indexer_rotation);
     return static_cast<llm_graph_input_attn_k_dsa *>(res->add_input(std::move(inp)));
 }
 
@@ -3112,6 +3113,18 @@ ggml_tensor * llm_graph_context::build_dsa_top_k(
     const auto width = hparams.indexer_head_size;
     const auto heads = hparams.indexer_n_head;
     const auto apply_indexer_rope = [&](ggml_tensor * tensor) {
+        if (arch == LLM_ARCH_HY_V4) {
+            const auto prefix = width - n_rot;
+            const auto nb1 = tensor->nb[1];
+            const auto nb2 = tensor->nb[2];
+            const auto count = tensor->ne[1];
+            auto * nope = ggml_view_3d(ctx0, tensor, prefix, count, n_tokens, nb1, nb2, 0);
+            auto * rope = ggml_view_3d(ctx0, tensor, n_rot, count, n_tokens, nb1, nb2,
+                    ggml_row_size(tensor->type, prefix));
+            rope = ggml_rope_ext(ctx0, rope, pos, nullptr, n_rot, rope_type, n_ctx_orig,
+                    freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
+            return ggml_concat(ctx0, nope, rope, 0);
+        }
         tensor = ggml_rope_ext(ctx0, tensor, pos, nullptr, n_rot, LLAMA_ROPE_TYPE_NEOX, n_ctx_orig,
             freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
         return ggml_mul_mat(ctx0, inp->indexer_rotation, tensor);

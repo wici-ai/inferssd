@@ -2454,6 +2454,59 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_HY_V4:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT, hparams.n_layer_dense_lead, false);
+                ml.get_key(LLM_KV_ATTENTION_Q_LORA_RANK, hparams.n_lora_q);
+                ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK, hparams.n_lora_kv);
+                ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA, hparams.n_embd_head_k_mla_impl);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA, hparams.n_embd_head_v_mla_impl);
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, hparams.n_block());
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT, hparams.n_expert_shared);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE, hparams.expert_weights_scale, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM, hparams.expert_weights_norm, false);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC, hparams.expert_gating_func, false);
+                ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_EXP, hparams.swiglu_clamp_exp, hparams.n_block(), false);
+                ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult);
+                ml.get_key(LLM_KV_HYPER_CONNECTION_EPSILON, hparams.dsv4_hc_eps);
+                ml.get_key(LLM_KV_HYPER_CONNECTION_MAGNITUDE, hparams.hc_magnitude);
+                if (!hparams.dsv4_hc_mult || !std::isfinite(hparams.dsv4_hc_eps) || hparams.dsv4_hc_eps <= 0.0f ||
+                        !std::isfinite(hparams.hc_magnitude) || hparams.hc_magnitude <= 0.0f) {
+                    throw std::runtime_error("invalid Hy4 hyper-connection configuration");
+                }
+                if (!hparams.n_embd_head_k_mla_impl || !hparams.n_embd_head_v_mla_impl ||
+                        !hparams.n_lora_q || !hparams.n_lora_kv ||
+                        !hparams.n_rot() || hparams.n_rot() % 2 || hparams.n_rot() >= hparams.n_embd_head_k_mla_impl ||
+                        hparams.n_embd_head_k() != hparams.n_lora_kv + hparams.n_rot()) {
+                    throw std::runtime_error("invalid Hy4 MLA dimensions");
+                }
+                if (hparams.n_layer_dense_lead > hparams.n_layer ||
+                        (hparams.n_layer_dense_lead < hparams.n_layer && !hparams.n_expert_shared)) {
+                    throw std::runtime_error("invalid Hy4 dense layers or shared expert counts");
+                }
+                for (uint32_t il = hparams.n_layer_dense_lead; il < hparams.n_layer; ++il) {
+                    if (hparams.n_ff_exp_by_layer[il] == 0) {
+                        throw std::runtime_error(format("invalid Hy4 expert width at layer %u", il));
+                    }
+                }
+
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K, hparams.indexer_top_k, false);
+                if (hparams.indexer_top_k > 0) {
+                    hparams.f_norm_eps = hparams.f_norm_rms_eps;
+                    ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
+                    ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
+                    if (!hparams.indexer_n_head || hparams.indexer_head_size <= hparams.n_rot()) {
+                        throw std::runtime_error("invalid Hy4 indexer dimensions");
+                    }
+                    hparams.indexer_full.fill(true);
+                    ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.indexer_full, hparams.n_layer, false);
+                    if (!hparams.indexer_full[0]) {
+                        throw std::runtime_error("Hy4's first layer must own its indexer");
+                    }
+                }
+                type = LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_DEEPSEEK2:
         case LLM_ARCH_DEEPSEEK32:
         case LLM_ARCH_MISTRAL4:
@@ -7342,8 +7395,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             case LLM_ARCH_DEEPSEEK32:
             case LLM_ARCH_MISTRAL4:
             case LLM_ARCH_XING4_0:
+            case LLM_ARCH_HY_V4:
                 {
                     const bool xing = arch == LLM_ARCH_XING4_0;
+                    const bool hy_v4 = arch == LLM_ARCH_HY_V4;
                     const bool dsa = arch == LLM_ARCH_DEEPSEEK32;
                     const bool is_mla = hparams.is_mla();
 
@@ -7361,7 +7416,8 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     const int64_t n_expert_shared = hparams.n_expert_shared;
                     const int64_t hc = hparams.dsv4_hc_mult;
                     const int64_t hc_dim = hc * n_embd;
-                    const int64_t hc_mix_dim = (2 + hc) * hc;
+                    const int64_t hc_scale_dim = hy_v4 ? 2 : 3;
+                    const int64_t hc_mix_dim = hy_v4 ? 2 * hc : (2 + hc) * hc;
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
 
                     // output
@@ -7370,6 +7426,12 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
                     if (!output) {
                         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                    }
+
+                    if (hy_v4) {
+                        hc_head_fn    = create_tensor(tn(LLM_TENSOR_HC_HEAD_FN,    "weight"), {hc_dim, hc}, 0);
+                        hc_head_base  = create_tensor(tn(LLM_TENSOR_HC_HEAD_BASE,  "weight"), {hc}, 0);
+                        hc_head_scale = create_tensor(tn(LLM_TENSOR_HC_HEAD_SCALE, "weight"), {1}, 0);
                     }
 
                     for (int i = 0; i < n_layer; ++i) {
@@ -7401,18 +7463,23 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
                         layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_head * n_embd_head_v_mla, n_embd}, 0);
 
-                        if (xing) {
+                        if (hy_v4) {
+                            layer.attn_sinks = create_tensor(tn(LLM_TENSOR_ATTN_SINKS, "weight", i), {n_head}, 0);
+                            layer.wqkv_gate  = create_tensor(tn(LLM_TENSOR_ATTN_GATE,  "weight", i), {n_embd, n_head * n_embd_head_v_mla}, 0);
+                        }
+
+                        if (xing || hy_v4) {
                             layer.hc_attn_fn    = create_tensor(tn(LLM_TENSOR_HC_ATTN_FN,    "weight", i), {hc_dim, hc_mix_dim}, 0);
                             layer.hc_attn_base  = create_tensor(tn(LLM_TENSOR_HC_ATTN_BASE,  "weight", i), {hc_mix_dim}, 0);
-                            layer.hc_attn_scale = create_tensor(tn(LLM_TENSOR_HC_ATTN_SCALE, "weight", i), {3}, 0);
+                            layer.hc_attn_scale = create_tensor(tn(LLM_TENSOR_HC_ATTN_SCALE, "weight", i), {hc_scale_dim}, 0);
                             layer.hc_ffn_fn     = create_tensor(tn(LLM_TENSOR_HC_FFN_FN,     "weight", i), {hc_dim, hc_mix_dim}, 0);
                             layer.hc_ffn_base   = create_tensor(tn(LLM_TENSOR_HC_FFN_BASE,   "weight", i), {hc_mix_dim}, 0);
-                            layer.hc_ffn_scale  = create_tensor(tn(LLM_TENSOR_HC_FFN_SCALE,  "weight", i), {3}, 0);
+                            layer.hc_ffn_scale  = create_tensor(tn(LLM_TENSOR_HC_FFN_SCALE,  "weight", i), {hc_scale_dim}, 0);
                         }
 
                         layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
 
-                        if (dsa) {
+                        if (dsa || (hy_v4 && hparams.indexer_top_k && hparams.indexer_full[i])) {
                             const int64_t width = hparams.indexer_head_size;
                             layer.indexer_k_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "weight", i), {width}, 0);
                             layer.indexer_k_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "bias",   i), {width}, 0);
@@ -7426,7 +7493,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                             layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
                             layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
                         } else {
-                            const int64_t n_ff_exp = xing || dsa ? hparams.n_ff_exp_by_layer[i] : hparams.n_ff_exp;
+                            const int64_t n_ff_exp = (xing || dsa || hy_v4) ? hparams.n_ff_exp_by_layer[i] : hparams.n_ff_exp;
                             layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, 0);
                             layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, i), {n_expert}, TENSOR_NOT_REQUIRED);
                             if (!layer.ffn_exp_probs_b) {
@@ -11739,6 +11806,13 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     llama_memory_i * res;
 
+    if (arch == LLM_ARCH_HY_V4 && hparams.indexer_top_k > 0) {
+        return new llama_kv_cache_dsa(*this, params.type_k, params.type_v, !cparams.flash_attn,
+                cparams.offload_kqv, cparams.kv_unified, cparams.n_ctx_seq, cparams.n_seq_max, 1,
+                nullptr, llama_kv_cache::n_grow_default,
+                [&](int32_t il) { return hparams.indexer_full[il]; }, false);
+    }
+
     switch (arch) {
         case LLM_ARCH_DEEPSEEK32:
             {
@@ -12239,6 +12313,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_deepseek>(*this, params);
             } break;
+        case LLM_ARCH_HY_V4:
+            {
+                llm = std::make_unique<llm_build_hy_v4>(*this, params);
+            } break;
         case LLM_ARCH_XING4_0:
             {
                 llm = std::make_unique<llm_build_xing4_0>(*this, params);
@@ -12726,6 +12804,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_OLMO:
         case LLM_ARCH_ARCTIC:
         case LLM_ARCH_DEEPSEEK:
+        case LLM_ARCH_HY_V4:
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_DEEPSEEK2:
         case LLM_ARCH_DEEPSEEK2OCR:
