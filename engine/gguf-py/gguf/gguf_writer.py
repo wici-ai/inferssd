@@ -1408,6 +1408,9 @@ class GGUFWriter:
         self.add_float32(Keys.ClipGenAudio.Attention.LAYERNORM_EPS, value)
 
 
+    def add_gen_audio_model_variant(self, value: str) -> None:
+        self.add_string(Keys.ClipGenAudio.MODEL_VARIANT, value)
+
     def add_gen_audio_default_voice(self, value: str) -> None:
         self.add_string(Keys.ClipGenAudio.DEFAULT_VOICE, value)
 
