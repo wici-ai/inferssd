@@ -146,6 +146,7 @@ enum llm_arch {
     LLM_ARCH_UNKNOWN = 131,
     LLM_ARCH_ERGO = 132,
     LLM_ARCH_LFM3 = 133,
+    LLM_ARCH_GEMMA_EMBEDDING2 = 134,
 };
 
 enum llm_kv {

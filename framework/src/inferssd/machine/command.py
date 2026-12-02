@@ -252,6 +252,7 @@ def launch_refusal(raw: Mapping[str, Any]) -> Optional[str]:
             "eurobert",
             "llama-embed",
             "gemma-embedding",
+            "gemma-embedding2",
             "t5encoder",
         )
         or raw.get("metadata", {}).get(architecture + ".attention.causal") is False

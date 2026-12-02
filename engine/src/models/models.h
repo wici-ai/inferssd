@@ -402,6 +402,13 @@ struct llm_build_gemma_embedding : public llm_graph_context {
     llm_build_gemma_embedding(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_gemma_embedding2 : public llm_graph_context {
+    llm_build_gemma_embedding2(const llama_model & model, const llm_graph_params & params);
+
+private:
+    ggml_tensor * build_inp_per_layer(const llama_model & model, ggml_tensor * inp);
+};
+
 struct llm_build_gemma : public llm_graph_context {
     llm_build_gemma(const llama_model & model, const llm_graph_params & params);
 };

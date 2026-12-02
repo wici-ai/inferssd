@@ -7912,7 +7912,7 @@ class Gemma4Model(Gemma3Model):
         self.gguf_writer.add_key_length_swa(head_dim_swa)
         self.gguf_writer.add_value_length_swa(head_dim_swa)
 
-        expert_intermediate_size = self.find_hparam(["expert_intermediate_size", "moe_intermediate_size"])
+        expert_intermediate_size = self.find_hparam(["expert_intermediate_size", "moe_intermediate_size"], optional=True)
         if expert_intermediate_size is not None:
             self.gguf_writer.add_expert_feed_forward_length(expert_intermediate_size)
 
@@ -7976,6 +7976,36 @@ class Gemma4Model(Gemma3Model):
             name += ".weight"
 
         yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("EmbeddingGemma2Model")
+class EmbeddingGemma2Model(Gemma4Model):
+    model_arch = gguf.MODEL_ARCH.GEMMA_EMBEDDING2
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.hparams["num_kv_shared_layers"] = 0
+        # Transformers provides the full-attention dimensions as per-layer overrides.
+        layer_types = self.hparams["layer_types"]
+        for key, config in (self.hparams.get("per_layer_config") or {}).items():
+            layer_idx = int(key)
+            if 0 <= layer_idx < len(layer_types) and layer_types[layer_idx] == "full_attention":
+                if self.hparams.get("global_head_dim") is None and "head_dim" in config:
+                    self.hparams["global_head_dim"] = config["head_dim"]
+                if self.hparams.get("num_global_key_value_heads") is None and "num_key_value_heads" in config:
+                    self.hparams["num_global_key_value_heads"] = config["num_key_value_heads"]
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        # Transformers specifies one side of the symmetric window.
+        self.gguf_writer.add_sliding_window(2 * self.hparams["sliding_window"])
+        self.gguf_writer.add_embedding_length_out(self.hparams["embedding_dim"])
+        self.gguf_writer.add_causal_attention(False)
+        self._try_set_pooling_type()
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        # Default RoPE on both full and sliding-window layers needs no frequency tensor.
+        return iter(())
 
 
 @ModelBase.register("Gemma4ForConditionalGeneration")
