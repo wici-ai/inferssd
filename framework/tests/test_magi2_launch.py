@@ -310,8 +310,8 @@ def test_preview_prefers_full_gpu_residency_when_available(preview, tmp_path):
 def test_preview_metal_staging_uses_shared_host_allowance(preview):
     _, _, _, _, _, runtime_host = preview
     metal = Device(
-        "Metal",
-        "Metal",
+        "MTL0",
+        "MTL",
         12 << 30,
         shared_memory=True,
         staged_working_bytes=3 << 30,
@@ -326,10 +326,10 @@ def test_preview_metal_staging_uses_shared_host_allowance(preview):
         )
 
     staged = placement(4 << 30)
-    assert staged.device == "Metal" and staged.dense_device_budget_bytes == 4 << 30
+    assert staged.device == "MTL0" and staged.dense_device_budget_bytes == 4 << 30
     assert placement((3 << 30) - 1).device == "CPU"
     resident = placement(10 << 30)
-    assert resident.device == "Metal" and resident.dense_device_budget_bytes is None
+    assert resident.device == "MTL0" and resident.dense_device_budget_bytes is None
 
 
 @pytest.mark.parametrize("preview", ("CUDA",), indirect=True)
