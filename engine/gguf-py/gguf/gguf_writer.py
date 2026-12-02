@@ -862,6 +862,12 @@ class GGUFWriter:
     def add_indexer_top_k(self, top_k: int) -> None:
         self.add_uint32(Keys.Attention.Indexer.TOP_K.format(arch=self.arch), top_k)
 
+    def add_indexer_block_size(self, size: int) -> None:
+        self.add_uint32(Keys.Attention.Indexer.BLOCK_SIZE.format(arch=self.arch), size)
+
+    def add_indexer_local_blocks(self, count: int) -> None:
+        self.add_uint32(Keys.Attention.Indexer.LOCAL_BLOCKS.format(arch=self.arch), count)
+
     def add_indexer_types(self, value: Sequence[bool]) -> None:
         self.add_array(Keys.Attention.Indexer.TYPES.format(arch=self.arch), value)
 

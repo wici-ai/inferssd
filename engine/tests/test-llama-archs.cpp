@@ -234,7 +234,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, kv_heads);
     } else {
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head);
-        const uint32_t n_head_kv = arch == LLM_ARCH_DEEPSEEK41 ? 1 : arch == LLM_ARCH_MAION_CODER ? 2 : n_head;
+        const uint32_t n_head_kv = arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MINIMAX_M3
+            ? 1 : arch == LLM_ARCH_MAION_CODER ? 2 : n_head;
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head_kv);
     }
 
@@ -244,7 +245,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   head_dim);
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, head_dim);
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   head_dim);
-    } else if (arch == LLM_ARCH_DEEPSEEK41) {
+    } else if (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MINIMAX_M3) {
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   n_embd_head/2);
@@ -372,6 +373,16 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND,        -5.0f);
         ms.add_kv(LLM_KV_ACTIVATION_SITU_BETA,        4.0f);
         ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, 25.0f);
+    }
+
+    if (arch == LLM_ARCH_MINIMAX_M3) {
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,   uint32_t(8));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS, uint32_t(1));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,   uint32_t(1));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,   n_embd_head);
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,        uint32_t(2));
+        ms.add_kv(LLM_KV_EXPERT_GATING_FUNC,             uint32_t(2));
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,            true);
     }
 
     if (arch == LLM_ARCH_DOTS3NOTE) {
@@ -754,6 +765,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_LLADA_MOE:
         case LLM_ARCH_GROVEMOE:
         case LLM_ARCH_MINIMAX_M2:
+        case LLM_ARCH_MINIMAX_M3:
         case LLM_ARCH_RND1:
         case LLM_ARCH_PADDLEOCR:
         case LLM_ARCH_COHERE2MOE:

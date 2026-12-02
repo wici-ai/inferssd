@@ -696,6 +696,13 @@ struct llm_build_minicpm3 : public llm_graph_context {
     llm_build_minicpm3(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_minimax_m3 : public llm_graph_context {
+    llm_build_minimax_m3(const llama_model & model, const llm_graph_params & params);
+
+    ggml_tensor * build_attn_msa_fa(ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
+            ggml_tensor * mask, int64_t groups, float scale, int il) const;
+};
+
 struct llm_build_minimax_m2 : public llm_graph_context {
     llm_build_minimax_m2(const llama_model & model, const llm_graph_params & params);
 };

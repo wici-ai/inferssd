@@ -495,6 +495,7 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    const llama_kv_cache & cache() const { return *kv; }
 
     ggml_type type_k() const;
     ggml_type type_v() const;

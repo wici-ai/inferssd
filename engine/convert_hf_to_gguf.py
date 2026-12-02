@@ -11810,7 +11810,7 @@ class MiniMaxM2Model(TextModel):
             name = name.replace("e_score_correction_bias", "e_score_correction.bias")
 
         # merge expert weights
-        if 'experts' in name:
+        if "block_sparse_moe.experts." in name:
             n_experts = self.find_hparam(["num_local_experts", "num_experts"])
             assert bid is not None
 
@@ -11838,6 +11838,51 @@ class MiniMaxM2Model(TextModel):
             del self._experts_cache[bid]
             return
 
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration")
+class MiniMaxM3Model(MiniMaxM2Model):
+    model_arch = gguf.MODEL_ARCH.MINIMAXM3
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._experts_cache = {}
+        raw = json.loads((self.dir_model / "config.json").read_text(encoding="utf-8"))
+        for key, value in raw.get("text_config", raw).items():
+            self.hparams.setdefault(key, value)
+        self.hparams.setdefault("scoring_func", "sigmoid")
+        if "dense_intermediate_size" in self.hparams:
+            self.hparams.setdefault("prefix_dense_intermediate_size", self.hparams["dense_intermediate_size"])
+
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        if ".indexer." in new_name:
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_expert_shared_count(self.hparams["n_shared_experts"])
+        self.gguf_writer.add_expert_weights_scale(self.hparams["routed_scaling_factor"])
+        self.gguf_writer.add_expert_weights_norm(True)
+
+        config = self.hparams["sparse_attention_config"]
+        self.gguf_writer.add_indexer_head_count(config["sparse_num_index_heads"])
+        self.gguf_writer.add_indexer_key_length(config["sparse_index_dim"])
+        self.gguf_writer.add_indexer_top_k(config["sparse_topk_blocks"])
+        self.gguf_writer.add_indexer_block_size(config["sparse_block_size"])
+        self.gguf_writer.add_indexer_local_blocks(config["sparse_local_block"])
+        self.gguf_writer.add_indexer_types([bool(v) for v in config["sparse_attention_freq"]])
+
+        moe = self.hparams["moe_layer_freq"]
+        self.gguf_writer.add_leading_dense_block_count(next((i for i, value in enumerate(moe) if value), len(moe)))
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None):
+        if name.startswith(("vision_tower.", "multi_modal_projector.", "patch_merge_mlp.")):
+            return
+        name = name.removeprefix("language_model.")
+        if name.endswith("norm.weight"):
+            data_torch = data_torch.float() + 1.0
         yield from super().modify_tensors(data_torch, name, bid)
 
 

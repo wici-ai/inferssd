@@ -257,6 +257,10 @@ llama_context::llama_context(
         LLAMA_LOG_INFO("%s: using unified KV for the pooled indexer\n", __func__);
         cparams.kv_unified = true;
     }
+    if (model.arch == LLM_ARCH_MINIMAX_M3 && cparams.n_seq_max > 1 && cparams.kv_unified) {
+        LLAMA_LOG_INFO("%s: using separate KV streams for MiniMax sparse attention\n", __func__);
+        cparams.kv_unified = false;
+    }
 
     // initialized later
     cparams.pipeline_parallel = false;

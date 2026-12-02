@@ -527,9 +527,11 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
-    const auto * mctx = static_cast<const llama_kv_cache_context *>(params.mctx);
+    return can_reuse_kv(params, static_cast<const llama_kv_cache_context *>(params.mctx));
+}
 
-    this->mctx = mctx;
+bool llm_graph_input_attn_kv::can_reuse_kv(const llm_graph_params & params, const llama_kv_cache_context * cache) {
+    mctx = cache;
 
     bool res = true;
 
@@ -1674,6 +1676,12 @@ ggml_tensor * llm_graph_context::build_ffn(
                 cur = ggml_swiglu(ctx0, cur);
                 cb(cur, "ffn_swiglu", il);
             } break;
+        case LLM_FFN_SWIGLU_OAI_MOE:
+            GGML_ASSERT(gate && type_gate == LLM_FFN_PAR);
+            cur = ggml_swiglu_oai(ctx0, cur, tmp, 1.702f, 7.0f);
+            cb(cur, "ffn_swiglu_oai", il);
+            type_gate = LLM_FFN_SEQ;
+            break;
         case LLM_FFN_GEGLU:
             {
                 cur = ggml_geglu(ctx0, cur);
@@ -2959,14 +2967,15 @@ ggml_tensor * llm_graph_context::build_attn(
     return cur;
 }
 
-static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
+template<class Input = llm_graph_input_attn_kv>
+static std::unique_ptr<Input> build_attn_inp_kv_impl(
            ggml_context * ctx0,
      const llama_ubatch & ubatch,
     const llama_hparams & hparams,
     const llama_cparams & cparams,
     const llama_kv_cache_context * mctx_cur) {
 
-    auto inp = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx_cur);
+    auto inp = std::make_unique<Input>(hparams, cparams, mctx_cur);
 
     {
         GGML_ASSERT(hparams.swa_type == LLAMA_SWA_TYPE_NONE && "Use llama_kv_cache_iswa for SWA");
@@ -2990,6 +2999,23 @@ llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
     auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
 
     return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
+}
+
+namespace {
+class llm_graph_input_attn_kv_indexed final : public llm_graph_input_attn_kv {
+public:
+    using llm_graph_input_attn_kv::llm_graph_input_attn_kv;
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return can_reuse_kv(params, static_cast<const llama_kv_cache_dsa_context *>(params.mctx)->get_mla());
+    }
+};
+} // namespace
+
+llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv_indexed() const {
+    const auto * memory = static_cast<const llama_kv_cache_dsa_context *>(mctx);
+    return static_cast<llm_graph_input_attn_kv *>(res->add_input(
+            build_attn_inp_kv_impl<llm_graph_input_attn_kv_indexed>(ctx0, ubatch, hparams, cparams, memory->get_mla())));
 }
 
 ggml_tensor * llm_graph_context::build_attn(

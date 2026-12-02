@@ -367,6 +367,9 @@ public:
     const llama_cparams cparams;
 
     const llama_kv_cache_context * mctx;
+
+protected:
+    bool can_reuse_kv(const llm_graph_params & params, const llama_kv_cache_context * cache);
 };
 
 // V-less input for the KV cache
@@ -1127,6 +1130,7 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
+    llm_graph_input_attn_kv * build_attn_inp_kv_indexed() const;
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,
