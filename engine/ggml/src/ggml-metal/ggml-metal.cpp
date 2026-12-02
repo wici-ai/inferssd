@@ -982,6 +982,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     if (strcmp(name, "ggml_backend_ssd_dev_shares_host_memory") == 0) {
         return (void *)ggml_backend_metal_device_shares_host_memory;
     }
+    if (strcmp(name, "ggml_backend_ssd_dev_ungated_relu_sqr") == 0) {
+        return (void *)ggml_backend_metal_device_shares_host_memory;
+    }
     if (strcmp(name, "ggml_backend_dev_buffer_type_growable") == 0) {
         return (void *)ggml_backend_metal_device_buffer_type_growable;
     }
