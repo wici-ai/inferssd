@@ -3,6 +3,7 @@
 #include "ggml.h"
 #include "clip-model.h"
 
+#include <cmath>
 #include <vector>
 #include <string>
 
@@ -62,7 +63,9 @@ struct mtmd_image_preprocessor_llava_uhd : mtmd_image_preprocessor {
 
     std::vector<clip_image_u8_ptr> slice_image(const clip_image_u8 & img, const slice_instructions & inst, bool overview_first = true);
 
-private:
+protected:
+    virtual int get_slice_align() const { return hparams.patch_size; }
+    virtual int align_round(double v) const { return static_cast<int>(std::round(static_cast<float>(v))); }
     clip_image_size get_best_resize(const clip_image_size & original_size, int scale_resolution, int patch_size, bool allow_upscale = false);
 
     clip_image_size resize_maintain_aspect_ratio(const clip_image_size & orig, const clip_image_size & target_max);
@@ -89,6 +92,20 @@ private:
     int ensure_divide(int length, int patch_size);
     clip_image_size get_refine_size(const clip_image_size & original_size, const clip_image_size & grid, int scale_resolution, int patch_size, bool allow_upscale = false);
     clip_image_size get_best_grid(const int max_slice_nums, const int multiple, const float log_ratio);
+};
+
+struct mtmd_image_preprocessor_minicpmv : mtmd_image_preprocessor_llava_uhd {
+    mtmd_image_preprocessor_minicpmv(const clip_ctx * ctx, bool is_ocr) :
+        mtmd_image_preprocessor_llava_uhd(ctx), is_ocr(is_ocr) {}
+
+    slice_instructions get_slice_instructions(const clip_image_size & original_size) override;
+
+protected:
+    int get_slice_align() const override;
+    int align_round(double value) const override;
+
+private:
+    const bool is_ocr;
 };
 
 struct mtmd_image_preprocessor_granite4 : mtmd_image_preprocessor_llava_uhd {

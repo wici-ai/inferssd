@@ -621,7 +621,7 @@ bool mtmd_image_preprocessor_llava_uhd::preprocess(const clip_image_u8 & img, cl
 
 mtmd_image_preprocessor_llava_uhd::slice_instructions mtmd_image_preprocessor_llava_uhd::get_slice_instructions(const clip_image_size & original_size) {
     mtmd_image_preprocessor_llava_uhd::slice_instructions res;
-    const int patch_size      = hparams.patch_size;
+    const int patch_size      = get_slice_align();
     const int slice_size      = hparams.image_size;
     const int original_width  = original_size.width;
     const int original_height = original_size.height;
@@ -680,7 +680,7 @@ mtmd_image_preprocessor_llava_uhd::slice_instructions mtmd_image_preprocessor_ll
     res.overview_size = best_size;
 
     {
-        const int max_slice_nums = 9; // TODO: this is only used by minicpmv, maybe remove it
+        const int max_slice_nums = hparams.max_slice_nums;
         const float log_ratio = log((float)original_width / original_height);
         const float ratio = (float)original_width * original_height / (slice_size * slice_size);
         const int multiple = fmin(ceil(ratio), max_slice_nums);
@@ -763,6 +763,27 @@ std::vector<clip_image_u8_ptr> mtmd_image_preprocessor_llava_uhd::slice_image(co
     }
 
     return output;
+}
+
+int mtmd_image_preprocessor_minicpmv::get_slice_align() const {
+    const int merge = is_ocr ? hparams.n_merge : 4;
+    return hparams.patch_size * merge;
+}
+
+int mtmd_image_preprocessor_minicpmv::align_round(double value) const {
+    const int lower = static_cast<int>(std::floor(value));
+    const double fraction = value - lower;
+    return lower + (fraction > 0.5 || (fraction == 0.5 && lower % 2 != 0));
+}
+
+mtmd_image_preprocessor_llava_uhd::slice_instructions mtmd_image_preprocessor_minicpmv::get_slice_instructions(
+        const clip_image_size & original_size) {
+    const int size = hparams.image_size;
+    const double area = static_cast<double>(original_size.width) * original_size.height;
+    if (area <= static_cast<double>(size) * size || hparams.max_slice_nums == 1) {
+        return {get_best_resize(original_size, size, get_slice_align(), true), {}, {}, {}};
+    }
+    return mtmd_image_preprocessor_llava_uhd::get_slice_instructions(original_size);
 }
 
 bool mtmd_image_preprocessor_granite4::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
@@ -857,7 +878,7 @@ clip_image_size mtmd_image_preprocessor_llava_uhd::select_best_resolution(const 
 }
 
 int mtmd_image_preprocessor_llava_uhd::ensure_divide(int length, int patch_size) {
-    return std::max(static_cast<int>(std::round(static_cast<float>(length) / patch_size) * patch_size), patch_size);
+    return std::max(align_round(static_cast<double>(length) / patch_size) * patch_size, patch_size);
 }
 
 clip_image_size mtmd_image_preprocessor_llava_uhd::get_refine_size(const clip_image_size & original_size, const clip_image_size & grid, int scale_resolution, int patch_size, bool allow_upscale) {

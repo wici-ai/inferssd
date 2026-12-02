@@ -63,6 +63,7 @@ struct clip_hparams {
     std::vector<clip_image_size> image_res_candidates;
     int32_t preproc_min_tiles = 0;
     int32_t preproc_max_tiles = 0;
+    int32_t max_slice_nums = 9;
     resize_algo image_resize_algo_rf = RESIZE_ALGO_BICUBIC;
     resize_algo image_resize_algo_ov = RESIZE_ALGO_BILINEAR;
     bool image_pad_rf = true;  // if true, refined image will be padded (e.g. llava-1.6)
@@ -88,6 +89,7 @@ struct clip_hparams {
     std::unordered_set<int32_t> vision_feature_layer;
     int32_t attn_window_size = 0;
     int32_t n_wa_pattern = 0;
+    int32_t minicpmv_merger_layer = 0;
     std::unordered_set<int32_t> wa_layer_indexes; // explicit layer indexes that use full attention (for irregular patterns like YoutuVL)
 
     // Granite4 keeps the converter's projector order, including repeated feature layers.
@@ -426,6 +428,24 @@ struct clip_model {
     ggml_tensor * mm_model_mlp_2_b = nullptr;
     ggml_tensor * mm_model_peg_0_w = nullptr;
     ggml_tensor * mm_model_peg_0_b = nullptr;
+
+    // MiniCPM-V 4.6 intermediate attention and downsample merger.
+    ggml_tensor * vit_merger_ln1_w = nullptr;
+    ggml_tensor * vit_merger_ln1_b = nullptr;
+    ggml_tensor * vit_merger_attn_q_w = nullptr;
+    ggml_tensor * vit_merger_attn_q_b = nullptr;
+    ggml_tensor * vit_merger_attn_k_w = nullptr;
+    ggml_tensor * vit_merger_attn_k_b = nullptr;
+    ggml_tensor * vit_merger_attn_v_w = nullptr;
+    ggml_tensor * vit_merger_attn_v_b = nullptr;
+    ggml_tensor * vit_merger_attn_o_w = nullptr;
+    ggml_tensor * vit_merger_attn_o_b = nullptr;
+    ggml_tensor * vit_merger_ds_ln_w = nullptr;
+    ggml_tensor * vit_merger_ds_ln_b = nullptr;
+    ggml_tensor * vit_merger_ds_up_w = nullptr;
+    ggml_tensor * vit_merger_ds_up_b = nullptr;
+    ggml_tensor * vit_merger_ds_down_w = nullptr;
+    ggml_tensor * vit_merger_ds_down_b = nullptr;
 
     // MINICPMV projection
     ggml_tensor * mm_model_pos_embed_k = nullptr;
