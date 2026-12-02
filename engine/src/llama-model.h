@@ -802,6 +802,8 @@ struct llama_model {
     struct ggml_tensor * output_norm_enc = nullptr;
 
     // DFlash/DSpark feature fusion and semi-autoregressive heads.
+    struct ggml_tensor * nextn_proj_pre     = nullptr;
+    struct ggml_tensor * nextn_proj_post    = nullptr;
     struct ggml_tensor * d2t                = nullptr;
     struct ggml_tensor * fc                 = nullptr;
     struct ggml_tensor * dspark_markov_w1   = nullptr;

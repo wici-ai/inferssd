@@ -71,6 +71,9 @@ uint32_t llama_hparams::n_rot(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_embd_inp() const {
+    if (n_embd_inp_impl) {
+        return n_embd_inp_impl;
+    }
     uint32_t n_embd_inp = n_embd;
 
     if (n_deepstack_layers > 0) {

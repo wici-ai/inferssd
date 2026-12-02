@@ -30,6 +30,7 @@ const std::vector<enum common_speculative_type> common_speculative_types = {
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,
     COMMON_SPECULATIVE_TYPE_DRAFT_MTP,
+    COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT,
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,
 };
 
@@ -44,6 +45,7 @@ const std::map<std::string, enum common_speculative_type> common_speculative_typ
     {"ngram_mod",     COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
     {"ngram_cache",   COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
     {"draft_mtp",     COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
+    {"draft-gemma4-assistant", COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT},
     {"draft-dflash",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
 };
 
@@ -746,6 +748,15 @@ struct common_speculative_state_dflash : public common_speculative_state {
 
 // Each target slot has an independent draft KV cache. Cache position p pairs
 // the token at p+1 with the fused target state at p.
+static bool batch_includes_seq(const llama_batch & batch, int32_t row, llama_seq_id id) {
+    if (!batch.seq_id) {
+        return id == 0;
+    }
+    const auto * begin = batch.seq_id[row];
+    const auto * end = begin + batch.n_seq_id[row];
+    return std::find(begin, end, id) != end;
+}
+
 struct common_speculative_state_eagle3 : public common_speculative_state {
     llama_context * target;
     std::unique_ptr<llama_context, decltype(&llama_free)> draft_context;
@@ -822,9 +833,7 @@ struct common_speculative_state_eagle3 : public common_speculative_state {
         }
         std::vector<int32_t> rows;
         for (int32_t row = 0; row < batch.n_tokens; ++row) {
-            if (!batch.seq_id ? target_seq_id == 0 :
-                    std::find(batch.seq_id[row], batch.seq_id[row] + batch.n_seq_id[row], target_seq_id) !=
-                            batch.seq_id[row] + batch.n_seq_id[row]) {
+            if (batch_includes_seq(batch, row, target_seq_id)) {
                 rows.push_back(row);
             }
         }
@@ -889,14 +898,14 @@ struct common_speculative_state_eagle3 : public common_speculative_state {
         }
         for (size_t i = 0; i + 1 < rows.size(); ++i) {
             if (pairs.n_tokens == capacity) {
-                if (llama_decode_eagle3(draft, pairs) != 0) {
+                if (llama_decode_target_draft(draft, pairs) != 0) {
                     return false;
                 }
                 common_batch_clear(pairs);
             }
             append_pair(batch.token[rows[i + 1]], batch.pos[rows[i]], verified_features.data() + i*draft_width, false);
         }
-        if (pairs.n_tokens && llama_decode_eagle3(draft, pairs) != 0) {
+        if (pairs.n_tokens && llama_decode_target_draft(draft, pairs) != 0) {
             return false;
         }
         set_pending(rows.size() - 1);
@@ -918,7 +927,7 @@ struct common_speculative_state_eagle3 : public common_speculative_state {
         for (int32_t i = 0; i < count; ++i) {
             common_batch_clear(pairs);
             append_pair(last, pending + i, state, true);
-            if (llama_decode_eagle3(draft, pairs) != 0) {
+            if (llama_decode_target_draft(draft, pairs) != 0) {
                 break;
             }
             common_sampler_sample(sampler.get(), draft, 0, true);
@@ -950,6 +959,116 @@ struct common_speculative_state_eagle3 : public common_speculative_state {
         }
         set_pending(std::min<size_t>(n_accepted, verified_features.size()/draft_width - 1));
         llama_memory_seq_rm(llama_get_memory(draft_context.get()), 0, pending, -1);
+    }
+
+    int32_t n_max(const common_params_speculative & params) const override { return params.draft.n_max; }
+    int32_t n_min(const common_params_speculative & params) const override { return params.draft.n_min; }
+};
+
+struct common_speculative_state_gemma4_assistant : public common_speculative_state {
+    llama_context * target;
+    std::unique_ptr<llama_context, decltype(&llama_free)> draft_context;
+    common_sampler_ptr sampler;
+    std::vector<float> verified;
+    std::vector<llama_pos> verified_positions;
+    std::vector<float> hidden;
+    llama_pos pending_pos = -1;
+    llama_seq_id sequence = 0;
+
+    common_speculative_state_gemma4_assistant(llama_context * target,
+            std::unique_ptr<llama_context, decltype(&llama_free)> draft_context) :
+        common_speculative_state(COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT),
+        target(target), draft_context(std::move(draft_context)) {
+        auto * draft = this->draft_context.get();
+        const auto * tm = llama_get_model(target);
+        const auto * dm = llama_get_model(draft);
+        if (llama_model_n_embd_h(tm) != llama_model_n_embd_h(dm) || !common_speculative_are_compatible(tm, dm)) {
+            throw std::runtime_error("Gemma 4 assistant geometry or vocabulary does not match the target");
+        }
+        hidden.resize(llama_model_n_embd_h(tm));
+
+        common_params_sampling settings;
+        settings.top_k = 10;
+        settings.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+        sampler.reset(common_sampler_init(dm, settings));
+        llama_set_embeddings_nextn(target, true, true);
+        llama_set_embeddings_nextn(draft, true, true);
+    }
+
+    void begin(const llama_tokens &) override {}
+
+    bool process(const llama_batch & batch, llama_seq_id target_seq_id) override {
+        if (!batch.pos || !batch.logits) {
+            return true;
+        }
+        verified.clear();
+        verified_positions.clear();
+        sequence = target_seq_id;
+
+        for (int32_t row = 0; row < batch.n_tokens; ++row) {
+            if (!batch.logits[row] || !batch_includes_seq(batch, row, target_seq_id)) {
+                continue;
+            }
+            const float * state = llama_get_embeddings_nextn_ith(target, row);
+            if (!state) {
+                return false;
+            }
+            verified.insert(verified.end(), state, state + hidden.size());
+            verified_positions.push_back(batch.pos[row]);
+        }
+
+        if (!verified_positions.empty()) {
+            keep(verified_positions.size() - 1);
+        }
+        return true;
+    }
+
+    void draft(const common_params_speculative & params, const llama_tokens & prompt,
+            llama_token last, llama_tokens & result) override {
+        if (pending_pos < 0 || size_t(pending_pos + 1) != prompt.size()) {
+            return;
+        }
+        auto * ctx = draft_context.get();
+
+        // Every tentative token queries the same committed target cache and
+        // position. Only the token and the assistant's projected state change.
+        llama_pos pos = pending_pos + 1;
+        int32_t n_seq_id = 1;
+        llama_seq_id seq = sequence;
+        llama_seq_id * seq_ids = &seq;
+        int8_t output = true;
+        std::vector<float> state = hidden;
+        llama_batch input{1, &last, state.data(), &pos, &n_seq_id, &seq_ids, &output};
+        common_sampler_reset(sampler.get());
+
+        for (int i = 0; i < n_max(params); ++i) {
+            if (llama_decode_target_draft(ctx, input) != 0) {
+                return;
+            }
+            common_sampler_sample(sampler.get(), ctx, 0, true);
+            const auto * candidates = common_sampler_get_candidates(sampler.get(), true);
+            const float * next = llama_get_embeddings_nextn_ith(ctx, 0);
+            if (!next || !candidates->size || candidates->data[0].p < params.draft.p_min) {
+                return;
+            }
+            last = candidates->data[0].id;
+            result.push_back(last);
+            std::copy_n(next, state.size(), state.data());
+            common_sampler_accept(sampler.get(), last, true);
+            LOG_DBG("%s: Gemma 4 assistant candidate %d at position %d (p=%.9g)\n",
+                    __func__, last, pos, double(candidates->data[0].p));
+        }
+    }
+
+    void accept(uint16_t n_accepted) override {
+        if (!verified_positions.empty()) {
+            keep(std::min<size_t>(n_accepted, verified_positions.size() - 1));
+        }
+    }
+
+    void keep(size_t row) {
+        pending_pos = verified_positions[row];
+        std::copy_n(verified.data() + row*hidden.size(), hidden.size(), hidden.data());
     }
 
     int32_t n_max(const common_params_speculative & params) const override { return params.draft.n_max; }
@@ -1452,6 +1571,7 @@ std::string common_speculative_type_to_str(enum common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:     return "ngram_mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:   return "ngram_cache";
         case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:     return "draft_mtp";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT: return "draft-gemma4-assistant";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:  return "draft-dflash";
         default:                                    return "unknown";
     }
@@ -1476,11 +1596,18 @@ common_speculative * common_speculative_init(
     }
     const bool dflash = std::strcmp(draft_arch, "dflash") == 0;
     const bool eagle3 = std::strcmp(draft_arch, "eagle3") == 0;
-    if (dflash || eagle3 || params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || params.type == COMMON_SPECULATIVE_TYPE_EAGLE3) {
+    const bool gemma_assistant = std::strcmp(draft_arch, "gemma4-assistant") == 0;
+    if (dflash || eagle3 || gemma_assistant || params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+            params.type == COMMON_SPECULATIVE_TYPE_EAGLE3 || params.type == COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT) {
         char target_arch[32] = {};
         llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", target_arch, sizeof(target_arch));
         const bool qwen3 = std::strcmp(target_arch, "qwen3") == 0;
-        if (eagle3 || params.type == COMMON_SPECULATIVE_TYPE_EAGLE3) {
+        if (gemma_assistant || params.type == COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT) {
+            if (!gemma_assistant || std::strcmp(target_arch, "gemma4") != 0) {
+                LOG_ERR("%s: draft-gemma4-assistant requires a Gemma 4 target and its assistant GGUF\n", __func__);
+                return nullptr;
+            }
+        } else if (eagle3 || params.type == COMMON_SPECULATIVE_TYPE_EAGLE3) {
             const bool supported_target = qwen3 || std::strcmp(target_arch, "llama") == 0 ||
                     std::strcmp(target_arch, "gpt-oss") == 0;
             if (!eagle3 || !supported_target) {
@@ -1494,18 +1621,25 @@ common_speculative * common_speculative_init(
         auto cparams = params.draft.cparams;
         cparams.ctx_other = ctx_tgt;
         cparams.n_seq_max = 1;
+        if (gemma_assistant) {
+            // One query per step borrows the server slot's original sequence.
+            cparams.n_batch = cparams.n_ubatch = 1;
+            cparams.kv_unified = true;
+        }
         std::unique_ptr<llama_context, decltype(&llama_free)> draft(llama_init_from_model(params.draft.model, cparams), llama_free);
         if (!draft) {
             return nullptr;
         }
         try {
             auto spec = std::make_unique<common_speculative>();
-            if (eagle3) {
+            if (gemma_assistant) {
+                spec->impls.push_back(std::make_unique<common_speculative_state_gemma4_assistant>(ctx_tgt, std::move(draft)));
+            } else if (eagle3) {
                 spec->impls.push_back(std::make_unique<common_speculative_state_eagle3>(ctx_tgt, std::move(draft)));
             } else {
                 spec->impls.push_back(std::make_unique<common_speculative_state_dflash>(ctx_tgt, std::move(draft)));
             }
-            LOG_INF("%s: initialized native %s\n", __func__, eagle3 ? "draft-eagle3" : "draft-dflash");
+            LOG_INF("%s: initialized native %s\n", __func__, common_speculative_type_to_str(spec->impls.front()->type).c_str());
             return spec.release();
         } catch (const std::exception & err) {
             LOG_ERR("%s: %s\n", __func__, err.what());
@@ -1733,7 +1867,8 @@ llama_tokens common_speculative_draft(
 
 void common_speculative_accept(common_speculative * spec, uint16_t n_accepted) {
     common_speculative_state * impl = spec->curr_impl;
-    if (n_accepted == 0 && (!impl || impl->type != COMMON_SPECULATIVE_TYPE_EAGLE3)) {
+    if (n_accepted == 0 && (!impl || (impl->type != COMMON_SPECULATIVE_TYPE_EAGLE3 &&
+            impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT))) {
         return;
     }
 

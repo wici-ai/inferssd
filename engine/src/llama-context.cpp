@@ -107,7 +107,33 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp.resize(hparams.n_layer + 1, false);
     embd_layer_inp.resize(hparams.n_layer + 1);
     const bool paired_draft = model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_EAGLE3;
-    cparams.ctx_other = paired_draft ? params.ctx_other : nullptr;
+    const bool gemma_assistant = model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
+    cparams.ctx_other = paired_draft || gemma_assistant ? params.ctx_other : nullptr;
+    if (gemma_assistant) {
+        const auto * target = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
+        if (!target || target->arch != LLM_ARCH_GEMMA4 || !target->tok_embd ||
+                target->hparams.n_embd != hparams.n_embd_inp() ||
+                target->vocab.n_tokens() != model.vocab.n_tokens()) {
+            throw std::runtime_error("Gemma 4 assistant requires a matching Gemma 4 target");
+        }
+        const auto & th = target->hparams;
+        for (uint32_t il = 0; il < th.n_layer; ++il) {
+            if (th.has_kv(il)) {
+                (th.is_swa(il) ? cparams.assistant_kv_swa : cparams.assistant_kv_full) = il;
+            }
+        }
+        if (cparams.assistant_kv_full < 0 || cparams.assistant_kv_swa < 0) {
+            throw std::runtime_error("Gemma 4 assistant requires both target attention types");
+        }
+        for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+            const int32_t source = hparams.is_swa(il) ? cparams.assistant_kv_swa : cparams.assistant_kv_full;
+            if (!th.n_head_kv(source) || hparams.n_head(il) % th.n_head_kv(source) ||
+                    hparams.n_embd_head_k(il) != th.n_embd_head_k(source) ||
+                    hparams.n_embd_head_v(il) != th.n_embd_head_v(source)) {
+                throw std::runtime_error("Gemma 4 assistant attention does not match the target KV geometry");
+            }
+        }
+    }
     if (paired_draft) {
         const auto * target = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
         auto validate_shared = [&](const ggml_tensor * own, const ggml_tensor * other) {
@@ -242,6 +268,12 @@ llama_context::llama_context(
 
     cparams.flash_attn = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cparams.auto_fa    = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO;
+
+    if (gemma_assistant) {
+        // The target owns the physical KV representation and rotation.
+        cparams.flash_attn = cparams.ctx_other->get_cparams().flash_attn;
+        cparams.auto_fa = false;
+    }
 
     cparams.fused_gdn_ar = true;
     cparams.fused_gdn_ch = true;
@@ -2379,6 +2411,10 @@ int llama_context::encode(const llama_batch & batch_inp) {
         return -1;
     }
 
+    if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+        LLAMA_LOG_ERROR("%s: a Gemma 4 assistant uses target-conditioned decoding\n", __func__);
+        return -1;
+    }
     if (model.arch == LLM_ARCH_EAGLE3 && batch_inp.token) {
         LLAMA_LOG_ERROR("%s: EAGLE3 feature encoding requires target hidden state vectors\n", __func__);
         return -1;
@@ -2713,9 +2749,10 @@ int llama_context::decode(const llama_batch & batch_inp, const int32_t * decisio
         return encode(batch_inp);
     }
 
-    if (paired_embeddings || model.arch == LLM_ARCH_EAGLE3) {
-        if (model.arch != LLM_ARCH_EAGLE3 || !paired_embeddings || !batch_inp.token || !batch_inp.embd) {
-            LLAMA_LOG_ERROR("%s: EAGLE3 decoding requires paired tokens and draft features\n", __func__);
+    const bool paired_model = model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
+    if (paired_embeddings || paired_model) {
+        if (!paired_model || !paired_embeddings || !batch_inp.token || !batch_inp.embd) {
+            LLAMA_LOG_ERROR("%s: target-conditioned decoding requires paired tokens and draft features\n", __func__);
             return -1;
         }
     } else if (bool(batch_inp.token) == bool(batch_inp.embd)) {
@@ -5523,7 +5560,7 @@ int32_t llama_model_n_embd_h(const llama_model * model) {
     return (int32_t) model->hparams.n_embd_h();
 }
 
-int32_t llama_decode_eagle3(llama_context * ctx, llama_batch batch) {
+int32_t llama_decode_target_draft(llama_context * ctx, llama_batch batch) {
     try {
         return ctx->decode(batch, nullptr, true);
     } catch (const std::exception & error) {

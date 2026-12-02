@@ -862,13 +862,21 @@ void llama_model::load_hparams(llama_model_loader & ml) {
         // block_count includes the NextN (multi-token prediction) blocks, the last nextn_predict_layers
         // of them. They are not part of the model: this engine runs none.
         ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.nextn_predict_layers, false);
-        if (hparams.nextn_predict_layers >= hparams.n_layer) {
-            throw std::runtime_error(format("%s = %u leaves none of the %u blocks to run",
-                ml.llm_kv(LLM_KV_NEXTN_PREDICT_LAYERS).c_str(), hparams.nextn_predict_layers, hparams.n_layer));
+        if (arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+            // A standalone assistant contains only decoder blocks. Treat them as its
+            // ordinary blocks so the native loader keeps all of the sidecar's weights.
+            if (!hparams.n_layer || hparams.nextn_predict_layers != hparams.n_layer) {
+                throw std::runtime_error("invalid Gemma 4 assistant block count");
+            }
+            hparams.nextn_predict_layers = 0;
+        } else {
+            if (hparams.nextn_predict_layers >= hparams.n_layer) {
+                throw std::runtime_error(format("%s = %u leaves none of the %u blocks to run",
+                    ml.llm_kv(LLM_KV_NEXTN_PREDICT_LAYERS).c_str(), hparams.nextn_predict_layers, hparams.n_layer));
+            }
+            // The arrays of per-block metadata cover all n_block() blocks of the file.
+            hparams.n_layer -= hparams.nextn_predict_layers;
         }
-        // From here on n_layer counts the blocks of the model; the arrays of per-block metadata cover
-        // all n_block() blocks of the file.
-        hparams.n_layer -= hparams.nextn_predict_layers;
     }
     ml.get_key(LLM_KV_EMBEDDING_LENGTH_OUT,    hparams.n_embd_out_impl, false);
     ml.get_key(LLM_KV_ATTENTION_CAUSAL,        hparams.causal_attn,     false);
@@ -2169,6 +2177,25 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     case 30: type = LLM_TYPE_E2B; break;
                     case 35: type = LLM_TYPE_E4B; break;
                     default: type = LLM_TYPE_UNKNOWN;
+                }
+            } break;
+        case LLM_ARCH_GEMMA4_ASSISTANT:
+            {
+                hparams.n_embd_inp_impl = hparams.n_embd_out();
+                hparams.n_embd_h_impl = hparams.n_embd_out();
+                hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                hparams.causal_attn = true;
+                hparams.f_attention_scale = 1.0f;
+                ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers);
+                ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_SWA, hparams.n_embd_head_k_swa);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_SWA, hparams.n_embd_head_v_swa);
+                if (!hparams.n_embd_out_impl || hparams.n_embd_out() == hparams.n_embd ||
+                        !hparams.n_swa || hparams.n_embd_head_k() != hparams.n_embd_head_v() ||
+                        hparams.n_embd_head_k_swa != hparams.n_embd_head_v_swa) {
+                    throw std::runtime_error("invalid Gemma 4 assistant embedding or attention geometry");
                 }
             } break;
         case LLM_ARCH_GEMMA4:
@@ -7586,6 +7613,43 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.laurel_l             = create_tensor(tn(LLM_TENSOR_LAUREL_L,            "weight", i), {n_embd, laurel_rank}, 0);
                         layer.laurel_r             = create_tensor(tn(LLM_TENSOR_LAUREL_R,            "weight", i), {laurel_rank, n_embd}, 0);
                         layer.laurel_post_norm     = create_tensor(tn(LLM_TENSOR_LAUREL_POST_NORM,    "weight", i), {n_embd}, 0);
+                    }
+                } break;
+            case LLM_ARCH_GEMMA4_ASSISTANT:
+                {
+                    const int64_t backbone_width = hparams.n_embd_inp();
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+                    output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+
+                    // Upstream's full-vocabulary projection accepts both the dense and
+                    // masked-embedding checkpoint layouts.
+                    create_tensor(tn(LLM_TENSOR_MASKED_EMBD_CENTROIDS, "weight"), {}, TENSOR_NOT_REQUIRED);
+                    create_tensor(tn(LLM_TENSOR_MASKED_EMBD_ORDERING), {}, TENSOR_NOT_REQUIRED);
+                    nextn_proj_pre = create_tensor(tn(LLM_TENSOR_NEXTN_PROJ_PRE, "weight", 0), {2*backbone_width, n_embd}, 0);
+                    nextn_proj_post = create_tensor(tn(LLM_TENSOR_NEXTN_PROJ_POST, "weight"), {n_embd, backbone_width}, 0);
+
+                    int rope_flags = 0;
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+                        const int64_t head = hparams.n_embd_head_k(i);
+                        const int64_t attn = head*hparams.n_head(i);
+                        const int64_t ff = hparams.n_ff(i);
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+                        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", i), {n_embd, attn}, 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {attn, n_embd}, 0);
+                        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {head}, 0);
+                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), {n_embd}, 0);
+                        layer.out_scale = create_tensor(tn(LLM_TENSOR_LAYER_OUT_SCALE, "weight", i), {1}, 0);
+                        if (!hparams.is_swa(i)) {
+                            layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), {head/2}, rope_flags);
+                            rope_flags = TENSOR_DUPLICATED;
+                        }
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, ff}, 0);
+                        layer.ffn_up = create_tensor(tn(LLM_TENSOR_FFN_UP, "weight", i), {n_embd, ff}, 0);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {ff, n_embd}, 0);
+                        layer.ffn_post_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", i), {n_embd}, 0);
                     }
                 } break;
             case LLM_ARCH_GEMMA4:
@@ -13688,6 +13752,15 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 [&](int32_t il) { return hparams.indexer_full[il]; }, false);
     }
 
+    if (arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+        auto * target = cparams.ctx_other ?
+                dynamic_cast<llama_kv_cache_iswa *>(llama_get_memory(cparams.ctx_other)) : nullptr;
+        if (!target) {
+            throw std::runtime_error("Gemma 4 assistant requires its target's full and sliding KV caches");
+        }
+        return new llama_kv_cache_iswa_readonly(*target);
+    }
+
     switch (arch) {
         case LLM_ARCH_MISTRAL_LARGE4:
             {
@@ -14121,6 +14194,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
         case LLM_ARCH_GEMMA3N:
             {
                 llm = std::make_unique<llm_build_gemma3n_iswa>(*this, params);
+            } break;
+        case LLM_ARCH_GEMMA4_ASSISTANT:
+            {
+                llm = std::make_unique<llm_build_gemma4_assistant>(*this, params);
             } break;
         case LLM_ARCH_GEMMA4:
             {
@@ -14856,6 +14933,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_GEMMA2:
         case LLM_ARCH_GEMMA3:
         case LLM_ARCH_GEMMA3N:
+        case LLM_ARCH_GEMMA4_ASSISTANT:
         case LLM_ARCH_GEMMA4:
         case LLM_ARCH_GEMMA_EMBEDDING:
         case LLM_ARCH_GEMMA_EMBEDDING2:

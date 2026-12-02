@@ -243,6 +243,7 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+    res->t_h_nextn = cur; // the assistant consumes the target's post-final-norm state
 
     // lm_head
     cur = build_lora_mm(model.output, cur);

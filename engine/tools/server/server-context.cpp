@@ -1300,6 +1300,8 @@ private:
                 params_base.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
             } else if (std::string(draft_arch) == "eagle3") {
                 params_base.speculative.type = COMMON_SPECULATIVE_TYPE_EAGLE3;
+            } else if (std::string(draft_arch) == "gemma4-assistant") {
+                params_base.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT;
             }
         }
 
@@ -1417,7 +1419,8 @@ private:
                 }
             }
             if (!slot.spec && (params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
-                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_EAGLE3)) {
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_EAGLE3 ||
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT)) {
                 SRV_ERR("failed to initialize the requested %s context\n",
                         common_speculative_type_to_str(params_base.speculative.type).c_str());
                 return false;

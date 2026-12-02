@@ -467,6 +467,10 @@ struct llm_build_gemma3n_iswa : public llm_graph_context {
     ggml_tensor * altup_correct(ggml_tensor * predictions, ggml_tensor * activated, int il);
 };
 
+struct llm_build_gemma4_assistant : llm_graph_context {
+    llm_build_gemma4_assistant(const llama_model & model, const llm_graph_params & params);
+};
+
 struct llm_build_gemma4_iswa : public llm_graph_context {
     const llama_model & model;
 

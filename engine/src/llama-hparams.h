@@ -251,6 +251,8 @@ struct llama_hparams {
     uint32_t n_cls_out = 1;
 
     // output embedding dimension (0 = use n_embd)
+    uint32_t n_embd_h_impl   = 0;
+    uint32_t n_embd_inp_impl = 0;
     uint32_t n_embd_out_impl = 0;
 
     // llama4 smallthinker
@@ -454,7 +456,7 @@ struct llama_hparams {
     uint32_t n_layer_all() const { return n_layer + n_mtp + (router_layer >= 0 ? 1 : 0); }
 
     // the hidden state of a token an MTP head reads: the residual before the final norm, all hc streams of qwen4exp
-    uint32_t n_embd_h() const { return n_embd * (dsv4_hc_mult > 1 ? dsv4_hc_mult : 1); }
+    uint32_t n_embd_h() const { return n_embd_h_impl ? n_embd_h_impl : n_embd * (dsv4_hc_mult > 1 ? dsv4_hc_mult : 1); }
 
     // whether or not the given layer is recurrent (for hybrid models)
     bool is_recurrent(uint32_t il) const;
