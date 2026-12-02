@@ -76,6 +76,14 @@ bool device_commit(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 // The video memory the process may still allocate in the local segments of the discrete adapters it holds memory on
 // (each one's budget less its usage), which WDDM will charge to its commit when it does; 0 without one.
 bool device_claimable(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
+// Placement room on one matched discrete WDDM device, including a selected device with no local usage yet.
+// False means the PCI identity or WDDM query was unavailable. True with 0 bytes means a budget is exhausted.
+bool device_placement_room(uint64_t & bytes, const char * pci_bus_id);
+
+constexpr uint64_t device_placement_room(uint64_t budget, uint64_t usage, uint64_t commit_room) noexcept {
+    return std::min(budget > usage ? budget - usage : uint64_t{0}, commit_room);
+}
+
 #endif
 // Memory available to a new allocation (the system term before the floor).
 bool available(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());

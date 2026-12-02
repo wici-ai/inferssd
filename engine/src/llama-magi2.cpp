@@ -13,6 +13,9 @@
 #if defined(LLAMA_SSD_STORE)
 #include "../vendor/nlohmann/json.hpp"
 #include "ggml-ssd/gpu/provider.h"
+#ifdef _WIN32
+#include "ggml-ssd/host/ledger-native.h"
+#endif
 #include "models/magi2-preview-model.h"
 #include "models/magi2-turbo-runtime.h"
 #include "models/magi2-audio-runtime.h"
@@ -65,6 +68,17 @@ uint64_t preview_request_workspace(const llama_magi2::preview_t2v_layout & reque
     return 2 * sizeof(uint16_t) * preview_hidden * preview_streams * request.packed_rows()
             + (steps > 1 ? 9 : 4) * sizeof(float) * latent_elements;
 }
+
+#ifdef _WIN32
+bool preview_wddm_room(const ggml_backend_dev_props & props, const char * backend, uint64_t & room) {
+    if (std::strcmp(backend, "CUDA") != 0 || !props.device_id ||
+            !ssd::host::native::device_placement_room(room, props.device_id)) {
+        return false;
+    }
+    room = std::min<uint64_t>(props.memory_free, room);
+    return true;
+}
+#endif
 #endif
 } // namespace
 
@@ -161,6 +175,8 @@ bool llama_magi2_preview_facts(const char * manifest, int32_t width, int32_t hei
             if (std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0) {
                 candidate["staged_working_bytes"] = schema.adapter_bytes + 2 * schema.largest_block_bytes + workspace;
             }
+            uint64_t room = 0;
+            if (preview_wddm_room(props, ggml_backend_reg_name(reg), room)) { candidate["free_bytes"] = room; }
 #endif
             devices.push_back(std::move(candidate));
         }
@@ -276,7 +292,22 @@ llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
         ggml_backend_t backends[] = {result->target, result->cpu.get()};
         ggml_backend_buffer_type_t bufts[] = {ggml_backend_get_default_buffer_type(result->target),
             ggml_backend_get_default_buffer_type(result->cpu.get())};
-        result->model->materialize(*result->runtime, result->cpu.get(), bufts[0], budget ? budget->bytes : 0, workspace);
+        uint64_t dense_budget = budget ? budget->bytes : 0;
+#ifdef _WIN32
+        if (result->gpu) {
+            ggml_backend_dev_props props{};
+            ggml_backend_dev_get_props(target_device, &props);
+            uint64_t room = 0;
+            const auto * backend = ggml_backend_reg_name(ggml_backend_dev_backend_reg(target_device));
+            if (preview_wddm_room(props, backend, room)) {
+                if (!room) { throw std::runtime_error("no Windows CUDA placement room remains"); }
+                if (dense_budget || room < llama_magi2_preview_tensor_schema().resident_bytes) {
+                    dense_budget = dense_budget ? std::min(dense_budget, room) : room;
+                }
+            }
+        }
+#endif
+        result->model->materialize(*result->runtime, result->cpu.get(), bufts[0], dense_budget, workspace);
         result->model->bind_experts(*result->runtime, result->experts, llama_ssd_next_context_epoch());
         result->sched.reset(ggml_backend_sched_new(backends, bufts, result->gpu ? 2 : 1,
             llama_magi2::preview_graph_nodes, false, false));

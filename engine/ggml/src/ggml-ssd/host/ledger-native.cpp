@@ -11,6 +11,8 @@
 #include <winternl.h>
 
 #include <algorithm>
+#include <charconv>
+#include <cstring>
 #include <string>
 #include <vector>
 #elif defined(__APPLE__)
@@ -99,6 +101,27 @@ struct discrete_adapters {
         }
     }
 };
+// D3DKMT reports only bus, device and function. A nonzero PCI domain cannot be matched.
+bool local_pci_address(const char * id, uint32_t & address) {
+    if (!id) { return false; }
+    const char * end = id + std::strlen(id);
+    const char separators[] = {':', ':', '.', '\0'};
+    unsigned parts[4]{};
+    for (size_t i = 0; i < 4; ++i) {
+        const auto parsed = std::from_chars(id, end, parts[i], 16);
+        if (parsed.ec != std::errc{} ||
+                (parsed.ptr == end ? separators[i] != '\0' : *parsed.ptr != separators[i])) {
+            return false;
+        }
+        id = parsed.ptr == end ? end : parsed.ptr + 1;
+    }
+    if (parts[0] != 0 || parts[1] > 0xff || parts[2] > 0x1f || parts[3] > 7) {
+        return false;
+    }
+    address = parts[1] << 16 | parts[2] << 8 | parts[3];
+    return true;
+}
+
 const discrete_adapters & discrete() {
     static const discrete_adapters adapters;
     return adapters;
@@ -182,6 +205,30 @@ bool device_commit(uint64_t & bytes, const gpu_set & gpus) {
 bool device_claimable(uint64_t & bytes, const gpu_set & gpus) {
     uint64_t used = 0;
     return discrete_memory(gpus, used, bytes);
+}
+
+bool device_placement_room(uint64_t & bytes, const char * pci_bus_id) {
+    uint32_t pci = 0;
+    if (!local_pci_address(pci_bus_id, pci)) { return false; }
+
+    const discrete_adapters & adapters = discrete();
+    const auto match = std::find(adapters.addresses.begin(), adapters.addresses.end(), pci);
+    if (match == adapters.addresses.end() || std::find(match + 1, adapters.addresses.end(), pci) != adapters.addresses.end()) {
+        return false;
+    }
+
+    kmt_video_memory_info local{};
+    local.adapter = adapters.handles[match - adapters.addresses.begin()];
+    local.group = kmt_local;
+    if (adapters.query(&local) != 0) { return false; }
+
+    // A device-local WDDM allocation also consumes Windows commit. Use the current process's commit
+    // room to plan the allocation without counting on pagefile growth.
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    const uint64_t commit = GlobalMemoryStatusEx(&status) ? uint64_t(status.ullAvailPageFile) : UINT64_MAX;
+    bytes = device_placement_room(local.budget, local.current_usage, commit);
+    return true;
 }
 
 bool process_use(uint64_t & bytes, const gpu_set & gpus) {
