@@ -1938,6 +1938,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 }
             } break;
         case LLM_ARCH_QWEN3VL:
+        case LLM_ARCH_QWEN3TTS:
             {
                 ml.get_key(LLM_KV_NUM_DEEPSTACK_LAYERS, hparams.n_deepstack_layers, false);
                 ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, true);
@@ -6990,11 +6991,22 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             case LLM_ARCH_SENSENOVA_U1:
             case LLM_ARCH_QWEN3:
             case LLM_ARCH_QWEN3VL:
+            case LLM_ARCH_QWEN3TTS:
             case LLM_ARCH_VLLM_DECISION2:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
                     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
-                    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    if (arch == LLM_ARCH_QWEN3TTS) {
+                        const auto name = tn(LLM_TENSOR_OUTPUT, "weight");
+                        const auto * head = ml.get_tensor_meta(name.str().c_str());
+                        const int64_t n_vocab_out = head ? head->ne[1] : 3072;
+                        if (n_vocab_out < 1 || n_vocab_out > n_vocab) {
+                            throw std::runtime_error("invalid Qwen3-TTS codec output width");
+                        }
+                        output = create_tensor(name, {n_embd, n_vocab_out}, TENSOR_NOT_REQUIRED);
+                    } else {
+                        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    }
                     if (arch == LLM_ARCH_VLLM_DECISION2) {
                         const bool legacy = ml.get_arch() == LLM_ARCH_QWEN3;
                         const auto head_tn = LLM_TN(ml.get_arch());
@@ -14423,6 +14435,7 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
                 llm = std::make_unique<llm_build_qwen3moe>(*this, params);
             } break;
         case LLM_ARCH_QWEN3VL:
+        case LLM_ARCH_QWEN3TTS:
             {
                 llm = std::make_unique<llm_build_qwen3vl>(*this, params);
             } break;
@@ -15304,6 +15317,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_QWEN2VL:
         case LLM_ARCH_PADDLEOCR:
             return LLAMA_ROPE_TYPE_MROPE;
+        case LLM_ARCH_QWEN3TTS:
         case LLM_ARCH_QWEN3VL:
         case LLM_ARCH_QWEN3VLMOE:
         case LLM_ARCH_QWEN35:

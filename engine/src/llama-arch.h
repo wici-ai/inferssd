@@ -194,6 +194,7 @@ enum llm_arch {
     LLM_ARCH_GEMMA4_ASSISTANT = 181,
     LLM_ARCH_GLM5_NEXT = 182,
     LLM_ARCH_DEEPSEEK4 = 183,
+    LLM_ARCH_QWEN3TTS = 184,
 };
 
 enum llm_kv {
