@@ -976,6 +976,9 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
             {
                 builder = std::make_unique<clip_graph_minimax_m3>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_INKLING2V:
+            builder = std::make_unique<clip_graph_inkling2v>(ctx, img);
+            break;
         case PROJECTOR_TYPE_LFM3VL:
             builder = std::make_unique<clip_graph_lfm3vl>(ctx, img);
             break;
@@ -1618,6 +1621,20 @@ struct clip_model_loader {
                         }
                         hparams.set_limit_image_tokens(8, 576);
                         hparams.set_warmup_n_tokens(16 * 16);
+                    } break;
+                case PROJECTOR_TYPE_INKLING2V:
+                    {
+                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge);
+                        const int64_t grid = int64_t(hparams.n_merge) * hparams.patch_size;
+                        const int64_t max_tokens = std::max({4096, hparams.custom_image_min_tokens, hparams.custom_image_max_tokens});
+                        if (hparams.n_merge <= 0 || hparams.patch_size <= 0 ||
+                                grid > std::numeric_limits<int>::max() / max_tokens / grid) {
+                            throw std::runtime_error("invalid Inkling2 vision patch geometry");
+                        }
+                        hparams.ffn_op = FFN_GELU_ERF;
+                        hparams.rope_theta = 10000.0f;
+                        hparams.set_limit_image_tokens(1, 4096);
+                        hparams.set_warmup_n_tokens(32 * 32);
                     } break;
                 case PROJECTOR_TYPE_LFM3VL:
                     {
@@ -2280,6 +2297,17 @@ struct clip_model_loader {
                     model.mm_merger_fc1_b = get_tensor(string_format(TN_MM_MERGER_FC1, "bias"));
                     model.mm_merger_fc2_w = get_tensor(string_format(TN_MM_MERGER_FC2, "weight"));
                     model.mm_merger_fc2_b = get_tensor(string_format(TN_MM_MERGER_FC2, "bias"));
+                } break;
+            case PROJECTOR_TYPE_INKLING2V:
+                {
+                    if (!model.class_embedding || !model.position_embeddings || !model.pre_ln_w || !model.pre_ln_b) {
+                        throw std::runtime_error("missing Inkling2 vision embedding or pre-layernorm tensors");
+                    }
+                    model.class_position_embedding = get_tensor("v.class_position_embd.weight");
+                    model.mm_1_w = get_tensor(string_format(TN_LLAVA_PROJ, 1, "weight"));
+                    model.mm_1_b = get_tensor(string_format(TN_LLAVA_PROJ, 1, "bias"), false);
+                    model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, "weight"));
+                    model.mm_2_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, "bias"), false);
                 } break;
             case PROJECTOR_TYPE_LFM3VL:
                 model.lfm3vl_embedding_norm_w = get_tensor("v.embedding_norm.weight");
@@ -3682,6 +3710,7 @@ int clip_n_output_tokens_x(const struct clip_ctx * ctx, struct clip_image_f32 * 
             return (img->nx / params.patch_size) / 2;
         case PROJECTOR_TYPE_HY_V4_FLASH:
             return img->nx / (params.patch_size * params.n_merge) + 1;
+        case PROJECTOR_TYPE_INKLING2V:
         case PROJECTOR_TYPE_MINIMAX_M3:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
         case PROJECTOR_TYPE_STEP3VL:
@@ -3708,6 +3737,7 @@ int clip_n_output_tokens_y(const struct clip_ctx * ctx, struct clip_image_f32 * 
             return (img->ny / params.patch_size) / 2;
         case PROJECTOR_TYPE_HY_V4_FLASH:
             return img->ny / (params.patch_size * params.n_merge);
+        case PROJECTOR_TYPE_INKLING2V:
         case PROJECTOR_TYPE_MINIMAX_M3:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
         case PROJECTOR_TYPE_STEP3VL:
@@ -3788,6 +3818,7 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
                 int y_patch = img->ny / (params.patch_size * 2);
                 n_patches = x_patch * y_patch;
             } break;
+        case PROJECTOR_TYPE_INKLING2V:
         case PROJECTOR_TYPE_MINIMAX_M3:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
         case PROJECTOR_TYPE_STEP3VL:
@@ -4061,6 +4092,19 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
 
     // set input per projector
     switch (ctx->model.proj_type) {
+        case PROJECTOR_TYPE_INKLING2V:
+            {
+                // CLS is at position 0, the patches are 1-indexed
+                std::vector<int32_t> positions_w{0}, positions_h{0};
+                for (int y = 0; y < pos_h; ++y) {
+                    for (int x = 0; x < pos_w; ++x) {
+                        positions_w.push_back(x + 1);
+                        positions_h.push_back(y + 1);
+                    }
+                }
+                set_input_i32("pos_w", positions_w);
+                set_input_i32("pos_h", positions_h);
+            } break;
         case PROJECTOR_TYPE_MUSE_GLIMMER:
             {
                 const int grid_w = pos_w;            // image_size_width  / patch_size
@@ -4782,6 +4826,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_LIGHTONOCR:
         case PROJECTOR_TYPE_DOTS_OCR:
         case PROJECTOR_TYPE_COHERE2V:
+        case PROJECTOR_TYPE_INKLING2V:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
             return ctx->model.mm_2_w->ne[1];
         case PROJECTOR_TYPE_MLP_NORM:

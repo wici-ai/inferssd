@@ -303,6 +303,7 @@ struct clip_model {
     clip_hparams hparams;
 
     // embeddings
+    ggml_tensor * class_position_embedding = nullptr;
     ggml_tensor * class_embedding = nullptr;
     ggml_tensor * patch_embeddings_0 = nullptr;
     ggml_tensor * patch_embeddings_1 = nullptr;  // second Conv2D kernel when we decouple Conv3D along temporal dimension (Qwen2VL)

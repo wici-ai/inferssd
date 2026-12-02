@@ -16975,6 +16975,63 @@ class LFM2Model(TextModel):
         return "vision_tower" in name or "multi_modal_projector" in name
 
 
+@ModelBase.register("Inkling2ForConditionalGeneration", "Inkling2LoopForConditionalGeneration")
+class Inkling2VisionModel(MmprojModel):
+    model_arch = gguf.MODEL_ARCH.MMPROJ
+
+    def get_vision_config(self):
+        config = self.global_config.get("vision_config")
+        if not config:
+            return None
+        config = dict(config)
+        config["patch_size"] = config.get("native_patch_size", config.get("patch_size", 20))
+        config["spatial_merge_size"] = config.get("adapter_merge_size", config.get("spatial_merge_size", 2))
+        config["intermediate_size"] = config.get("intermediate_size") or int(config["hidden_size"] * config.get("mlp_ratio", 4.0))
+        config["image_size"] = config["posemb_grid_size"] * config["patch_size"]
+        if config.get("num_channels", 3) != 3 or config.get("hidden_act", "gelu") != "gelu":
+            raise ValueError("Inkling2 vision requires RGB patches and exact GELU")
+        return config
+
+    def set_gguf_parameters(self):
+        self.preprocessor_config.setdefault("image_mean", [0.5, 0.5, 0.5])
+        self.preprocessor_config.setdefault("image_std", [0.5, 0.5, 0.5])
+        super().set_gguf_parameters()
+        config = self.hparams
+        rope = config.get("rope_parameters") or {"rope_type": "axial", "rope_theta": 10000.0}
+        if rope["rope_type"] != "axial" or rope["rope_theta"] != 10000.0:
+            raise ValueError("Inkling2 vision requires axial RoPE with theta 10000")
+        w = self.gguf_writer
+        w.add_clip_vision_projector_type(gguf.VisionProjectorType.INKLING2V)
+        w.add_vision_attention_layernorm_eps(config["layer_norm_eps"])
+        w.add_vision_spatial_merge_size(config["spatial_merge_size"])
+
+    def dequant_model(self):
+        # vision tensors are BF16, only the text experts are quantized
+        return
+
+    def get_tensors(self) -> Iterator[tuple[str, Tensor]]:
+        for name, load in self.model_tensors.items():
+            if name.startswith(("model.visual.", "model.vision_tower.")):
+                yield name, load()
+
+    # mm.{bid} takes the projector layer index, the mapping table cannot derive it from these names
+    _projector_layers = {"model.visual.proj_in": 1, "model.visual.proj_out": 2, "model.vision_tower.merger.linear_1": 1, "model.vision_tower.merger.linear_2": 2}
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        module, _, suffix = name.rpartition(".")
+        if module in self._projector_layers:
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.V_MMPROJ, self._projector_layers[module], "." + suffix), data_torch
+            return
+        # lay out the linear patch embedding (HWC patches) as a conv2d for build_inp()
+        if name.endswith(".patch_embedding.weight"):
+            ps = self.hparams["patch_size"]
+            data_torch = data_torch.reshape(data_torch.shape[0], ps, ps, 3).permute(0, 3, 1, 2)
+        # these are bare parameters, they have no .weight
+        if name.endswith(("position_embedding", ".lambda_1", ".lambda_2", ".gamma")):
+            name = name.removesuffix(".gamma") + ".weight"
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
 @ModelBase.register("Lfm3VlForConditionalGeneration")
 class LFM3VLVisionModel(MmprojModel):
     """Convert the LFM3-VL vision tower and projector."""

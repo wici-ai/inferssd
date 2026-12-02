@@ -33,6 +33,11 @@ struct clip_graph_qwen3vl : clip_graph {
     ggml_cgraph * build() override;
 };
 
+struct clip_graph_inkling2v : clip_graph {
+    using clip_graph::clip_graph;
+    ggml_cgraph * build() override;
+};
+
 struct clip_graph_lfm3vl : clip_graph {
     using clip_graph::clip_graph;
     ggml_cgraph * build() override;

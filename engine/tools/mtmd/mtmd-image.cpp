@@ -890,6 +890,39 @@ bool mtmd_image_preprocessor_fixed_size::preprocess(const clip_image_u8 & img, c
 }
 
 //
+// mtmd_image_preprocessor_inkling2v
+//
+
+bool mtmd_image_preprocessor_inkling2v::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
+    const int align = hparams.patch_size * hparams.n_merge;
+    auto pad_to_grid = [align](int n) { return (int64_t(n) + align - 1) / align * align; };
+    clip_image_u8 resized;
+    const clip_image_u8 * source = &img;
+    if (pad_to_grid(img.nx) * pad_to_grid(img.ny) > hparams.image_max_pixels) {
+        const auto size = img_tool::calc_size_preserved_ratio({img.nx, img.ny}, align, 0, hparams.image_max_pixels);
+        img_tool::resize(img, resized, size, hparams.image_resize_algo, false);
+        source = &resized;
+    }
+    clip_image_f32_ptr padded(clip_image_f32_init());
+    padded->nx = int(pad_to_grid(source->nx));
+    padded->ny = int(pad_to_grid(source->ny));
+    padded->buf.resize(size_t(padded->nx) * padded->ny * 3);
+    for (int y = 0; y < padded->ny; ++y) {
+        for (int x = 0; x < padded->nx; ++x) {
+            for (int c = 0; c < 3; ++c) {
+                // The processor pads with -1 in the source pixel domain before normalization.
+                const float pixel = x < source->nx && y < source->ny ?
+                    source->buf[(size_t(y) * source->nx + x) * 3 + c] : -1.0f;
+                padded->buf[(size_t(y) * padded->nx + x) * 3 + c] =
+                    (pixel - hparams.image_mean[c] * 255.0f) / (hparams.image_std[c] * 255.0f);
+            }
+        }
+    }
+    output.entries.push_back(std::move(padded));
+    return true;
+}
+
+//
 // mtmd_image_preprocessor_muse_glimmer
 //
 

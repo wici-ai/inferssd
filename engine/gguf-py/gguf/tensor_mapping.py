@@ -1782,7 +1782,13 @@ class TensorNameMap:
             "model.mm_projector.peg.peg.{bid}",
         ),
 
+        MODEL_TENSOR.V_ENC_EMBD_CLS_POS: (
+            "model.visual.backbone.embeddings.cls_position_embedding", # inkling2
+            "model.vision_tower.embeddings.cls_position_embedding", # inkling2
+        ),
         MODEL_TENSOR.V_ENC_EMBD_CLS: (
+            "model.visual.backbone.embeddings.class_embedding", # inkling2
+            "model.vision_tower.embeddings.class_embedding", # inkling2
             "vision_tower.vision_model.embeddings.class_embedding",
             "model.vision_tower.embeddings.cls_token", # Intern-S1
             "vision_model.class_embedding", # llama 4
@@ -1792,6 +1798,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_EMBD_PATCH: (
+            "model.visual.backbone.embeddings.patch_embedding", # inkling2
             "model.vision_tower.patch_embedder.patch_embedding", # Muse Glimmer
             "vision_tower.vision_model.embeddings.patch_embedding",
             "model.vision_tower.embeddings.patch_embeddings.projection", # Intern-S1
@@ -1818,6 +1825,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_EMBD_POS: (
+            "model.visual.backbone.embeddings.position_embedding", # inkling2
             "vision_tower.vision_model.embeddings.position_embedding",
             "model.vision_tower.embeddings.position_embeddings", # Intern-S1
             "vpm.embeddings.position_embedding",
@@ -1855,6 +1863,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_ENC_ATTN_Q: (
             "model.qwen2_model.model.model.layers.{bid}.self_attn.q_proj", # DeepSeek-OCR-2 Qwen2 tower
+            "model.visual.backbone.layers.{bid}.self_attn.q_proj", # inkling2
             "model.vision_tower.layers.{bid}.self_attn.q_proj", # lfm3vl
             "model.vision_tower.layers.{bid}.attn.q_proj", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.self_attn.q_proj",
@@ -1882,6 +1891,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_ENC_ATTN_K: (
             "model.qwen2_model.model.model.layers.{bid}.self_attn.k_proj", # DeepSeek-OCR-2 Qwen2 tower
+            "model.visual.backbone.layers.{bid}.self_attn.k_proj", # inkling2
             "model.vision_tower.layers.{bid}.self_attn.k_proj", # lfm3vl
             "model.vision_tower.layers.{bid}.attn.k_proj", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.self_attn.k_proj",
@@ -1909,6 +1919,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_ENC_ATTN_V: (
             "model.qwen2_model.model.model.layers.{bid}.self_attn.v_proj", # DeepSeek-OCR-2 Qwen2 tower
+            "model.visual.backbone.layers.{bid}.self_attn.v_proj", # inkling2
             "model.vision_tower.layers.{bid}.self_attn.v_proj", # lfm3vl
             "model.vision_tower.layers.{bid}.attn.v_proj", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.self_attn.v_proj",
@@ -1928,6 +1939,8 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_ENC_INPUT_NORM: (
             "model.qwen2_model.model.model.layers.{bid}.input_layernorm", # DeepSeek-OCR-2 Qwen2 tower
+            "model.visual.backbone.layers.{bid}.ln_1", # inkling2
+            "model.vision_tower.layers.{bid}.layernorm_before", # inkling2
             "model.vision_tower.layers.{bid}.operator_norm", # lfm3vl
             "model.vision_tower.layers.{bid}.norm1", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.layer_norm1",
@@ -1951,6 +1964,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_ENC_ATTN_O: (
             "model.qwen2_model.model.model.layers.{bid}.self_attn.o_proj", # DeepSeek-OCR-2 Qwen2 tower
+            "model.visual.backbone.layers.{bid}.self_attn.out_proj", # inkling2
             "model.vision_tower.layers.{bid}.self_attn.out_proj", # lfm3vl
             "model.vision_tower.layers.{bid}.attn.proj", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.self_attn.out_proj",
@@ -1976,6 +1990,8 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_ENC_POST_ATTN_NORM: (
             "model.qwen2_model.model.model.layers.{bid}.post_attention_layernorm", # DeepSeek-OCR-2 Qwen2 tower
+            "model.visual.backbone.layers.{bid}.ln_2", # inkling2
+            "model.vision_tower.layers.{bid}.layernorm_after", # inkling2
             "model.vision_tower.layers.{bid}.ffn_norm", # lfm3vl
             "model.vision_tower.layers.{bid}.norm2", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.layer_norm2",
@@ -2000,6 +2016,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_ENC_FFN_UP: (
             "model.qwen2_model.model.model.layers.{bid}.mlp.up_proj", # DeepSeek-OCR-2 Qwen2 tower
+            "model.visual.backbone.layers.{bid}.mlp.c_fc", # inkling2
             "model.vision_tower.layers.{bid}.feed_forward.w3", # lfm3vl
             "model.vision_tower.layers.{bid}.mlp.fc1", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.mlp.fc1",
@@ -2033,6 +2050,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_ENC_FFN_DOWN: (
             "model.qwen2_model.model.model.layers.{bid}.mlp.down_proj", # DeepSeek-OCR-2 Qwen2 tower
+            "model.visual.backbone.layers.{bid}.mlp.c_proj", # inkling2
             "model.vision_tower.layers.{bid}.feed_forward.w2", # lfm3vl
             "model.vision_tower.layers.{bid}.mlp.fc2", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.mlp.fc2",
@@ -2064,12 +2082,16 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_LAYER_SCALE_1: (
+            "model.visual.backbone.layers.{bid}.ls_1", # inkling2
+            "model.vision_tower.layers.{bid}.lambda_1", # inkling2
             "vision_tower.vision_model.encoder.layers.{bid}.ls1", # InternVL
             "model.vision_tower.encoder.layer.{bid}.lambda_1", # Intern-S1
             "vision_model.transformer.resblocks.{bid}.ls_1", # Step3-VL
         ),
 
         MODEL_TENSOR.V_LAYER_SCALE_2: (
+            "model.visual.backbone.layers.{bid}.ls_2", # inkling2
+            "model.vision_tower.layers.{bid}.lambda_2", # inkling2
             "vision_tower.vision_model.encoder.layers.{bid}.ls2", # InternVL
             "model.vision_tower.encoder.layer.{bid}.lambda_2", # Intern-S1
             "vision_model.transformer.resblocks.{bid}.ls_2", # Step3-VL
@@ -2080,6 +2102,8 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_PRE_NORM: (
+            "model.visual.backbone.ln_pre", # inkling2
+            "model.vision_tower.pre_layernorm", # inkling2
             "model.vision_tower.ln_pre", # Muse Glimmer
             "vision_tower.vision_model.pre_layrnorm",
             "vision_tower.ln_pre", # pixtral-hf

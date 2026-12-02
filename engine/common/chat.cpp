@@ -2255,6 +2255,41 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
     return std::nullopt;
 }
 
+// The Inkling template emits one role-delimited block per content part. Preserve
+// the server's exact media sentinel as a block so mtmd can insert its image opener.
+static std::vector<std::string> inkling_media_blocks(json & messages, const std::vector<common_chat_msg> & originals) {
+    std::vector<std::string> markers;
+    for (size_t i = 0; i < originals.size(); ++i) {
+        const auto & parts = originals[i].content_parts;
+        if (std::none_of(parts.begin(), parts.end(), [](const auto & p) { return p.type == "media_marker"; })) {
+            continue;
+        }
+        auto & content = messages[i]["content"];
+        content = json::array();
+        std::string text;
+        auto flush_text = [&]() {
+            if (!text.empty()) {
+                content.push_back({{"type", "text"}, {"text", text}});
+                text.clear();
+            }
+        };
+        for (const auto & part : parts) {
+            if (part.type == "media_marker") {
+                flush_text();
+                markers.push_back(part.text);
+                content.push_back({{"type", "text"}, {"text", part.text}});
+            } else {
+                if (!text.empty()) {
+                    text += '\n';
+                }
+                text += part.text;
+            }
+        }
+        flush_text();
+    }
+    return markers;
+}
+
 static common_chat_params common_chat_templates_apply_jinja(const struct common_chat_templates *        tmpls,
                                                             const struct common_chat_templates_inputs & inputs) {
     autoparser::generation_params params;
@@ -2264,6 +2299,8 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     const auto & src        = tmpl.source();
     const auto & caps       = tmpl.original_caps();
     params.messages         = render_message_to_json(inputs.messages, tmpl.original_caps());
+    const bool inkling = src.find("<|message_user|>") != std::string::npos && src.find("<|content_image|>") != std::string::npos;
+    const auto media_blocks = inkling ? inkling_media_blocks(params.messages, inputs.messages) : std::vector<std::string>{};
     params.tool_choice      = inputs.tool_choice;
     params.reasoning_format = inputs.reasoning_format;
     params.enable_thinking  = inputs.enable_thinking;
@@ -2360,6 +2397,25 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         struct autoparser::autoparser autoparser;
         autoparser.analyze_template(tmpl);
         auto auto_params = autoparser::peg_generator::generate_parser(tmpl, params, autoparser);
+        size_t media_pos = 0;
+        for (const auto & marker : media_blocks) {
+            static const std::string text_opener = "<|content_text|>";
+            const std::string block = text_opener + marker + "<|end_message|>";
+            const size_t pos = auto_params.prompt.find(block, media_pos);
+            if (pos == std::string::npos) {
+                throw std::runtime_error("Inkling template did not render the input media block");
+            }
+            const size_t end = pos + text_opener.size();
+            for (auto & span : auto_params.prompt_input_spans) {
+                if (size_t(span.offset) >= end) {
+                    span.offset -= int32_t(text_opener.size());
+                } else if (size_t(span.offset) + span.length > pos) {
+                    throw std::runtime_error("Inkling media opener overlaps user-provided text");
+                }
+            }
+            auto_params.prompt.erase(pos, text_opener.size());
+            media_pos = pos + marker.size();
+        }
         auto_params.supports_thinking = autoparser.reasoning.mode != autoparser::reasoning_mode::NONE;
         if (auto_params.supports_thinking) {
             auto_params.thinking_start_tag = autoparser.reasoning.start;
