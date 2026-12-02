@@ -1948,6 +1948,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_EMBD_PATCH: (
+            "model.vision_tower.embeddings.patch_embedding", # minicpmv4_6
             "model.visual.backbone.embeddings.patch_embedding", # inkling2
             "model.vision_tower.patch_embedder.patch_embedding", # Muse Glimmer
             "vision_tower.vision_model.embeddings.patch_embedding",
@@ -1975,6 +1976,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_EMBD_POS: (
+            "model.vision_tower.embeddings.position_embedding", # minicpmv4_6
             "model.visual.backbone.embeddings.position_embedding", # inkling2
             "vision_tower.vision_model.embeddings.position_embedding",
             "model.vision_tower.embeddings.position_embeddings", # Intern-S1
@@ -2012,6 +2014,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_Q: (
+            "model.vision_tower.encoder.layers.{bid}.self_attn.q_proj", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.self_attn.q_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.self_attn.q_proj", # inkling2
             "model.vision_tower.layers.{bid}.self_attn.q_proj", # lfm3vl
@@ -2040,6 +2043,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_K: (
+            "model.vision_tower.encoder.layers.{bid}.self_attn.k_proj", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.self_attn.k_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.self_attn.k_proj", # inkling2
             "model.vision_tower.layers.{bid}.self_attn.k_proj", # lfm3vl
@@ -2068,6 +2072,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_V: (
+            "model.vision_tower.encoder.layers.{bid}.self_attn.v_proj", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.self_attn.v_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.self_attn.v_proj", # inkling2
             "model.vision_tower.layers.{bid}.self_attn.v_proj", # lfm3vl
@@ -2088,6 +2093,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_INPUT_NORM: (
+            "model.vision_tower.encoder.layers.{bid}.layer_norm1", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.input_layernorm", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.ln_1", # inkling2
             "model.vision_tower.layers.{bid}.layernorm_before", # inkling2
@@ -2113,6 +2119,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_O: (
+            "model.vision_tower.encoder.layers.{bid}.self_attn.out_proj", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.self_attn.o_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.self_attn.out_proj", # inkling2
             "model.vision_tower.layers.{bid}.self_attn.out_proj", # lfm3vl
@@ -2139,6 +2146,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_POST_ATTN_NORM: (
+            "model.vision_tower.encoder.layers.{bid}.layer_norm2", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.post_attention_layernorm", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.ln_2", # inkling2
             "model.vision_tower.layers.{bid}.layernorm_after", # inkling2
@@ -2165,6 +2173,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_FFN_UP: (
+            "model.vision_tower.encoder.layers.{bid}.mlp.fc1", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.mlp.up_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.mlp.c_fc", # inkling2
             "model.vision_tower.layers.{bid}.feed_forward.w3", # lfm3vl
@@ -2199,6 +2208,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_FFN_DOWN: (
+            "model.vision_tower.encoder.layers.{bid}.mlp.fc2", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.mlp.down_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.mlp.c_proj", # inkling2
             "model.vision_tower.layers.{bid}.feed_forward.w2", # lfm3vl
@@ -2265,6 +2275,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_POST_NORM: (
+            "model.vision_tower.post_layernorm", # minicpmv4_6
             "model.qwen2_model.model.model.norm", # DeepSeek-OCR-2 Qwen2 tower
             "model.vision_tower.ln_post", # Muse Glimmer
             "vision_tower.vision_model.post_layernorm",
@@ -2288,6 +2299,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_MM_INP_NORM: (
+            "model.merger.mlp.0.pre_norm", # minicpmv4_6
             "multi_modal_projector.norm",
             "multi_modal_projector.layer_norm",
             "multi_modal_projector.pre_norm",
@@ -2426,12 +2438,46 @@ class TensorNameMap:
             "model.vision.linear_proj.norm1", # cogvlm
         ),
 
+        MODEL_TENSOR.V_MERGER_LN1: (
+            "model.vision_tower.vit_merger.layer_norm1", # minicpmv4_6
+        ),
+
+        MODEL_TENSOR.V_MERGER_ATTN_Q: (
+            "model.vision_tower.vit_merger.self_attn.q_proj", # minicpmv4_6
+        ),
+
+        MODEL_TENSOR.V_MERGER_ATTN_K: (
+            "model.vision_tower.vit_merger.self_attn.k_proj", # minicpmv4_6
+        ),
+
+        MODEL_TENSOR.V_MERGER_ATTN_V: (
+            "model.vision_tower.vit_merger.self_attn.v_proj", # minicpmv4_6
+        ),
+
+        MODEL_TENSOR.V_MERGER_ATTN_O: (
+            "model.vision_tower.vit_merger.self_attn.out_proj", # minicpmv4_6
+        ),
+
+        MODEL_TENSOR.V_MERGER_DS_LN: (
+            "model.vision_tower.vit_merger.pre_norm", # minicpmv4_6
+        ),
+
+        MODEL_TENSOR.V_MERGER_DS_UP: (
+            "model.vision_tower.vit_merger.linear_1", # minicpmv4_6
+        ),
+
+        MODEL_TENSOR.V_MERGER_DS_DOWN: (
+            "model.vision_tower.vit_merger.linear_2", # minicpmv4_6
+        ),
+
         MODEL_TENSOR.V_MM_UP: (
+            "model.merger.mlp.0.linear_1", # minicpmv4_6
             "model.vision.linear_proj.dense_h_to_4h", # cogvlm
             "visual.merger.up_proj", # glm4v
         ),
 
         MODEL_TENSOR.V_MM_DOWN: (
+            "model.merger.mlp.0.linear_2", # minicpmv4_6
             "model.vision.linear_proj.dense_4h_to_h", # cogvlm
             "visual.merger.down_proj", # glm4v
         ),

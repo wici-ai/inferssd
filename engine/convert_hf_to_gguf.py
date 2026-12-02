@@ -7151,6 +7151,55 @@ class Qwen3_5MoeTextModel(_LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN35MOE
 
 
+@ModelBase.register("MiniCPMV4_6ForConditionalGeneration", "MiniCPMOcrForConditionalGeneration")
+class MiniCPMV4_6TextModel(Qwen3_5TextModel):
+    model_arch = gguf.MODEL_ARCH.QWEN35
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id)
+        return {name.replace("model.language_model.", "model.", 1): read for name, read in tensors.items()
+                if not name.startswith(("model.vision_tower.", "model.merger.", "mtp"))}
+
+
+@ModelBase.register("MiniCPMV4_6ForConditionalGeneration")
+class MiniCPMV4_6VisionModel(MmprojModel):
+    projector_type = gguf.VisionProjectorType.MINICPMV4_6
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.downsample_mode = self.preprocessor_config.get("downsample_mode", "16x")
+        if self.downsample_mode not in {"4x", "16x"}:
+            raise ValueError(f"Unsupported MiniCPM downsample mode: {self.downsample_mode}")
+        if self.downsample_mode == "4x":
+            self.model_tensors = {name: read for name, read in self.model_tensors.items()
+                                  if ".vit_merger." not in name}
+        if self.hparams_vision is not None and "scale_resolution" in self.preprocessor_config:
+            # The input slice size is independent of SigLIP's learned position bucket grid.
+            self.hparams_vision["image_size"] = int(self.preprocessor_config["scale_resolution"])
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id)
+        return {name: read for name, read in tensors.items()
+                if name.startswith(("model.vision_tower.", "model.merger."))}
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        assert self.hparams_vision is not None
+        self.gguf_writer.add_clip_projector_type(self.projector_type)
+        self.gguf_writer.add_vision_projector_scale_factor(2 if self.downsample_mode == "4x" else 4)
+        if (max_slices := self.preprocessor_config.get("max_slice_nums")) is not None:
+            self.gguf_writer.add_uint32("clip.vision.max_slice_nums", int(max_slices))
+        insert_layer = self.global_config.get("insert_layer_id", self.hparams_vision.get("insert_layer_id", 6))
+        self.gguf_writer.add_vision_wa_layer_indexes([int(insert_layer)])
+        self.gguf_writer.add_vision_use_gelu(True)
+        self.gguf_writer.add_vision_attention_layernorm_eps(self.hparams_vision.get("layer_norm_eps", 1e-6))
+
+
+@ModelBase.register("MiniCPMOcrForConditionalGeneration")
+class MiniCPMOCR1_0VisionModel(MiniCPMV4_6VisionModel):
+    projector_type = gguf.VisionProjectorType.MINICPM_OCR_1_0
+
+
 @ModelBase.register("CloverMoeModelLM")
 class CloverMoeModel(_LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.CLOVER_MOE
