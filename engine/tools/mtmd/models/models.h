@@ -264,6 +264,12 @@ struct clip_graph_glm4v : clip_graph {
     ggml_cgraph * build() override;
 };
 
+struct clip_graph_mimo_audio : clip_graph {
+    using clip_graph::clip_graph;
+    ggml_cgraph * build() override;
+    ggml_tensor * build_mm(ggml_tensor * w, ggml_tensor * x) const override;
+};
+
 struct clip_graph_mimovl : clip_graph {
     using clip_graph::clip_graph;
     ggml_cgraph * build() override;

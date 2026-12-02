@@ -216,6 +216,25 @@
 
 // ultravox
 #define TN_CONV1D       "a.conv1d.%d.%s"
+#define KEY_A_RVQ_NUM_QUANTIZERS   "clip.audio.rvq.num_quantizers"
+#define KEY_A_RVQ_CODEBOOK_SIZE    "clip.audio.rvq.codebook_size"
+#define KEY_A_WA_PATTERN_MODE      "clip.audio.wa_pattern_mode"
+#define KEY_A_ATTN_WINDOW_SIZE     "clip.audio.window_size"
+#define KEY_A_LOCAL_BLOCK_COUNT    "clip.audio.local_block_count"
+#define KEY_A_LOCAL_GROUP_SIZE     "clip.audio.local_group_size"
+#define TN_A_DOWNSAMPLE_NORM "a.downsample.norm.%s"
+#define TN_A_RVQ_CODEBOOK    "a.rvq.codebook.%s"
+#define TN_MM_A_CODE_EMBD    "mm.a.code_embd.%s"
+#define TN_MM_A_LOCAL_ATTN_Q   "mm.a.local_blk.%d.attn_q.%s"
+#define TN_MM_A_LOCAL_ATTN_K   "mm.a.local_blk.%d.attn_k.%s"
+#define TN_MM_A_LOCAL_ATTN_V   "mm.a.local_blk.%d.attn_v.%s"
+#define TN_MM_A_LOCAL_ATTN_OUT "mm.a.local_blk.%d.attn_out.%s"
+#define TN_MM_A_LOCAL_FFN_GATE "mm.a.local_blk.%d.ffn_gate.%s"
+#define TN_MM_A_LOCAL_FFN_UP   "mm.a.local_blk.%d.ffn_up.%s"
+#define TN_MM_A_LOCAL_FFN_DOWN "mm.a.local_blk.%d.ffn_down.%s"
+#define TN_MM_A_LOCAL_LN1      "mm.a.local_blk.%d.ln1.%s"
+#define TN_MM_A_LOCAL_LN2      "mm.a.local_blk.%d.ln2.%s"
+#define TN_MM_A_LOCAL_NORM     "mm.a.local_norm.%s"
 #define TN_A_DOWNSAMPLE_CONV "a.downsample.conv.%s"
 #define TN_CONV2D       "a.conv2d.%d.%s"
 #define TN_CONV_OUT     "a.conv_out.%s"
@@ -431,6 +450,7 @@ enum projector_type {
     PROJECTOR_TYPE_MINICPM_OCR_1_0,
     PROJECTOR_TYPE_GEMMA4UV,
     PROJECTOR_TYPE_GEMMA4UA,
+    PROJECTOR_TYPE_MIMO_AUDIO,
     PROJECTOR_TYPE_MIMOVL,
     PROJECTOR_TYPE_MAGEVL,
     PROJECTOR_TYPE_PARAKEET,
@@ -503,6 +523,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_GRANITE_SPEECH, "granite_speech"},
     { PROJECTOR_TYPE_PARAKEET, "parakeet"},
     { PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE, "nemotron_transcribe"},
+    { PROJECTOR_TYPE_MIMO_AUDIO, "mimo_audio"},
     { PROJECTOR_TYPE_MIMOVL, "mimovl"},
     { PROJECTOR_TYPE_MAGEVL,   "magevl"},
     { PROJECTOR_TYPE_GEMMA4UV, "gemma4uv"},

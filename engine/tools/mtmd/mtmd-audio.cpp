@@ -998,6 +998,57 @@ bool mtmd_audio_preprocessor_gemma4ua::preprocess(
     return true;
 }
 
+void mtmd_audio_preprocessor_mimo::initialize() {
+    cache.fill_sin_cos_table(hparams.audio_n_fft);
+    cache.fill_hann_window(hparams.audio_window_len, true);
+    cache.fill_mel_filterbank_matrix(
+        hparams.n_mel_bins, hparams.audio_n_fft, hparams.audio_sample_rate,
+        0.0f, hparams.audio_sample_rate / 2.0f,
+        /*slaney_area_norm=*/ false,
+        /*scale=*/ 1.0f,
+        /*use_htk=*/ true
+    );
+
+
+}
+
+bool mtmd_audio_preprocessor_mimo::preprocess(
+        const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) {
+    if (!samples || n_samples == 0 || n_samples > size_t(INT32_MAX - hparams.audio_n_fft)) {
+        return false;
+    }
+    GGML_ASSERT(!cache.sin_vals.empty());
+    GGML_ASSERT(!cache.cos_vals.empty());
+    GGML_ASSERT(!cache.filters.data.empty());
+
+    const int pad = hparams.audio_n_fft / 2;
+
+    std::vector<float> padded(n_samples + 2 * pad, 0.0f);
+    for (int i = 0; i < pad; i++) {
+        int src = pad - i;
+        padded[i] = (src < (int)n_samples) ? samples[src] : 0.0f;
+    }
+    std::copy(samples, samples + n_samples, padded.begin() + pad);
+    for (int i = 0; i < pad; i++) {
+        int src = (int)n_samples - 2 - i;
+        padded[n_samples + pad + i] = (src >= 0) ? samples[src] : 0.0f;
+    }
+
+    filter_params params = {hparams.n_mel_bins, hparams.audio_n_fft / 2 + 1,
+                            hparams.audio_window_len, hparams.audio_hop_len, hparams.audio_sample_rate};
+    params.no_padding = true;
+    params.use_natural_log = true;
+    params.use_magnitude = true;
+    params.mel_floor = 1e-7f;
+    mtmd_audio_mel mel;
+    if (!log_mel_spectrogram(padded.data(), int(padded.size()), 4, params, cache, mel) || mel.n_len < 3) {
+        return false;
+    }
+    output.clear();
+    output.push_back(std::move(mel));
+    return true;
+}
+
 bool mtmd_audio_preprocessor_muse_spark::preprocess(
         const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) {
     if (!samples || n_samples == 0 || n_samples > INT32_MAX) {

@@ -85,6 +85,14 @@ private:
     mtmd_audio_cache cache;
 };
 
+struct mtmd_audio_preprocessor_mimo : mtmd_audio_preprocessor {
+    using mtmd_audio_preprocessor::mtmd_audio_preprocessor;
+    void initialize() override;
+    bool preprocess(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) override;
+private:
+    mtmd_audio_cache cache;
+};
+
 struct mtmd_audio_preprocessor_higgs_audio : mtmd_audio_preprocessor_dots3note {
     using mtmd_audio_preprocessor_dots3note::mtmd_audio_preprocessor_dots3note;
     bool preprocess(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) override;

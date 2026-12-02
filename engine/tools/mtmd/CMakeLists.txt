@@ -40,6 +40,7 @@ add_library(mtmd
             models/lfm3vl.cpp
             models/magevl.cpp
             models/mimovl.cpp
+            models/mimo-audio.cpp
             models/minimax-m3.cpp
             models/gemma4a.cpp
             models/gemma4ua.cpp

@@ -124,6 +124,10 @@ struct clip_hparams {
     int32_t audio_n_ctx = 0;
     int32_t audio_samples_per_token = 0;
     std::vector<int> audio_hidden_sizes;
+    int32_t rvq_num_quantizers = 0;
+    std::vector<int> rvq_codebook_size;
+    int32_t audio_local_n_layer = 0;
+    int32_t audio_local_group_size = 0;
     std::vector<int> audio_patch_sizes;
     std::vector<int> audio_depths;
     int32_t audio_max_pos_emb          = 0;
@@ -600,6 +604,12 @@ struct clip_model {
     ggml_tensor * conv1d_2_w = nullptr;
     ggml_tensor * conv1d_2_b = nullptr;
     ggml_tensor * downsample_conv_w = nullptr;
+    ggml_tensor * downsample_norm_w = nullptr;
+    ggml_tensor * downsample_norm_b = nullptr;
+    ggml_tensor * rvq_codebook = nullptr;
+    ggml_tensor * mm_a_code_embd = nullptr;
+    std::vector<clip_layer> mm_a_local_layers;
+    ggml_tensor * mm_a_local_norm_w = nullptr;
     ggml_tensor * downsample_conv_b = nullptr;
     ggml_tensor * conv_out_w = nullptr;
     ggml_tensor * conv_out_b = nullptr;
