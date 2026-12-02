@@ -852,9 +852,10 @@ void llama_model::load_hparams(llama_model_loader & ml) {
         if (arch == LLM_ARCH_GRANITE_SWA) {
             ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, granite_swa_experts_used, hparams.n_layer, false);
             hparams.n_expert_used = *std::max_element(granite_swa_experts_used.begin(), granite_swa_experts_used.end());
-        } else if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
-            ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, hparams.inkling2_experts_used, hparams.n_layer);
-            hparams.n_expert_used = *std::max_element(hparams.inkling2_experts_used.begin(), hparams.inkling2_experts_used.end());
+        } else if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP || arch == LLM_ARCH_NEMOTRON_H_MOE) {
+            ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used_by_layer, hparams.n_layer,
+                arch != LLM_ARCH_NEMOTRON_H_MOE);
+            hparams.n_expert_used = *std::max_element(hparams.n_expert_used_by_layer.begin(), hparams.n_expert_used_by_layer.end());
         } else {
             ml.get_key(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used, false);
         }
@@ -1273,8 +1274,8 @@ void llama_model::load_hparams(llama_model_loader & ml) {
 
                 for (uint32_t il = 0; il < hparams.n_layer; ++il) {
                     if (!hparams.n_embd_head_k(il) || !hparams.n_head_kv(il) || hparams.n_head(il) % hparams.n_head_kv(il) ||
-                        hparams.n_embd_head_k(il) != hparams.n_embd_head_v(il) || !hparams.inkling2_experts_used[il] ||
-                        hparams.inkling2_experts_used[il] > hparams.n_expert || !hparams.n_ff_exp_by_layer[il]) {
+                        hparams.n_embd_head_k(il) != hparams.n_embd_head_v(il) || !hparams.n_expert_used_by_layer[il] ||
+                        hparams.n_expert_used_by_layer[il] > hparams.n_expert || !hparams.n_ff_exp_by_layer[il]) {
                         throw std::runtime_error("inkling2: invalid attention or expert dimensions");
                     }
 
@@ -1317,7 +1318,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                         hparams.n_head_kv_arr[il] = hparams.n_head_kv_arr[phys];
                         hparams.n_ff_arr[il] = hparams.n_ff_arr[phys];
                         hparams.n_ff_exp_by_layer[il] = hparams.n_ff_exp_by_layer[phys];
-                        hparams.inkling2_experts_used[il] = hparams.inkling2_experts_used[phys];
+                        hparams.n_expert_used_by_layer[il] = hparams.n_expert_used_by_layer[phys];
                         hparams.swa_layers[il] = hparams.swa_layers[phys];
                     }
                 }
@@ -3841,7 +3842,9 @@ void llama_model::load_hparams(llama_model_loader & ml) {
 
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
 
-                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp,        false);
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, hparams.n_block(), false);
+                hparams.n_ff_exp = *std::max_element(hparams.n_ff_exp_by_layer.begin(),
+                    hparams.n_ff_exp_by_layer.begin() + hparams.n_layer);
                 ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp,      false);
                 ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,               hparams.n_expert_shared, false);
                 ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm, false);
@@ -10168,21 +10171,29 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                             layer.wo_b = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "bias", i), {n_embd}, TENSOR_NOT_REQUIRED);
                         }  else {
                             if (n_expert != 0) {
-                                const int64_t n_ff_exp = hparams.n_ff_exp ? hparams.n_ff_exp : n_ff / n_expert_used;
+                                const auto * router_meta = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i).str().c_str());
+                                const int64_t n_expert_layer = router_meta ? router_meta->ne[1] : n_expert;
+                                const int64_t n_expert_used_layer = hparams.n_expert_used_by_layer[i];
+                                if (n_expert_used_layer <= 0 || n_expert_used_layer > n_expert_layer || n_expert_layer > n_expert ||
+                                        (hparams.n_expert_groups > 1 && n_expert_layer % hparams.n_expert_groups)) {
+                                    throw std::runtime_error("invalid Nemotron routed expert geometry in layer " + std::to_string(i));
+                                }
+                                const int64_t n_ff_exp = hparams.n_ff_exp_by_layer[i]
+                                    ? hparams.n_ff_exp_by_layer[i] : hparams.n_ff(i) / n_expert_used_layer;
                                 const int64_t n_ff_shexp = hparams.n_ff_shexp;
 
-                                layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", i), { n_embd, n_expert}, 0);
-                                layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, i), {n_expert}, TENSOR_NOT_REQUIRED);
+                                layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", i), {n_embd, n_expert_layer}, 0);
+                                layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, i), {n_expert_layer}, TENSOR_NOT_REQUIRED);
                                 if (!layer.ffn_exp_probs_b) {
-                                    layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert}, 0);
+                                    layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert_layer}, 0);
                                 }
 
                                 // MoE branch
                                 layer.ffn_latent_down = create_tensor(tn(LLM_TENSOR_FFN_LATENT_DOWN, "weight", i), {n_embd, moe_n_embd}, TENSOR_NOT_REQUIRED);
                                 layer.ffn_latent_up   = create_tensor(tn(LLM_TENSOR_FFN_LATENT_UP,   "weight", i), {moe_n_embd, n_embd}, TENSOR_NOT_REQUIRED);
 
-                                layer.ffn_down_exps   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp,   moe_n_embd, n_expert}, 0);
-                                layer.ffn_up_exps     = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {moe_n_embd, n_ff_exp, n_expert}, 0);
+                                layer.ffn_down_exps   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp,   moe_n_embd, n_expert_layer}, 0);
+                                layer.ffn_up_exps     = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {moe_n_embd, n_ff_exp, n_expert_layer}, 0);
 
                                 // Shared expert branch
                                 layer.ffn_down_shexp  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd}, 0);

@@ -297,6 +297,10 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_ergo, true);
     } else if (model->arch == LLM_ARCH_HY_V3) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_hy_v3, true);
+    } else if (model->arch == LLM_ARCH_NEMOTRON_H_MOE &&
+            std::any_of(hparams.n_ff_exp_by_layer.begin(), hparams.n_ff_exp_by_layer.begin() + hparams.n_layer,
+                [&](uint32_t width) { return width != hparams.n_ff_exp; })) {
+        add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, true);
     } else {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
     }
@@ -309,8 +313,11 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_EXPERT_COUNT,                      hparams.n_expert);
     if (model->arch == LLM_ARCH_GRANITE_SWA) {
         add_kv(LLM_KV_EXPERT_USED_COUNT, model->granite_swa_experts_used, true);
-    } else if (model->arch == LLM_ARCH_INKLING2) {
-        add_kv(LLM_KV_EXPERT_USED_COUNT, hparams.inkling2_experts_used, true);
+    } else if (model->arch == LLM_ARCH_INKLING2 ||
+            (model->arch == LLM_ARCH_NEMOTRON_H_MOE &&
+                std::any_of(hparams.n_expert_used_by_layer.begin(), hparams.n_expert_used_by_layer.begin() + hparams.n_layer,
+                    [&](uint32_t top_k) { return top_k != hparams.n_expert_used; }))) {
+        add_kv(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used_by_layer, true);
     } else {
         add_kv(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used);
     }

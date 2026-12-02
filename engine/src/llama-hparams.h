@@ -107,7 +107,8 @@ struct llama_hparams {
     uint32_t inkling2_loop_end = 0;
     uint32_t inkling2_loop_passes = 0;
     uint32_t inkling2_loop_gate_rank = 0;
-    std::array<uint32_t, LLAMA_MAX_LAYERS> inkling2_experts_used{};
+    // Some routed checkpoints vary expert selection by block.
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_expert_used_by_layer{};
     uint32_t inkling2_weight_layer(uint32_t slot) const;
     float    f_log_scale_alpha = 0.0f;
     float    f_qk_clip         = 0.0f;
