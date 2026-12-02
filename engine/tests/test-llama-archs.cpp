@@ -3148,7 +3148,7 @@ static void test_default_ssd_context(size_t seed) {
                     kv_resident_bytes(llama_get_memory(unarmed.get())) != kv_resident_bytes(llama_get_memory(reference.get()))) {
                 throw std::runtime_error("standalone telemetry unexpectedly enabled KV spill");
             }
-            tokens = get_tokens(35, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
+            tokens = get_tokens(36, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
             const auto first = decode_range(context.get(), tokens, 0, 32);
             if (first != decode_range(reference.get(), tokens, 0, 32)) {
                 throw std::runtime_error("the compact cache changed the resident logits");
@@ -3163,6 +3163,15 @@ static void test_default_ssd_context(size_t seed) {
                     decode_range(context.get(), tokens, 32, 33) != decode_range(reference.get(), tokens, 32, 33)) {
                 throw std::runtime_error("compact transposed KV did not grow in resident memory with the same state");
             }
+            const auto trimmed_state = seq_state(reference.get());
+            if (!cache->fit_cells(1) || seq_state(context.get()) != trimmed_state) {
+                throw std::runtime_error("trimming resident transposed KV changed the saved state");
+            }
+            if (llama_state_seq_set_data(context.get(), trimmed_state.data(), trimmed_state.size(), 0) != trimmed_state.size() ||
+                    decode_range(context.get(), tokens, 33, 34) != decode_range(reference.get(), tokens, 33, 34) ||
+                    seq_state(context.get()) != seq_state(reference.get())) {
+                throw std::runtime_error("trimmed resident transposed KV changed the restored state or logits");
+            }
         }
         uint32_t refused = 0;
         cache->set_commit([&](size_t host, size_t device, const std::function<bool()> & allocate) {
@@ -3174,12 +3183,12 @@ static void test_default_ssd_context(size_t seed) {
         }
         if (transposed) {
             if (refused != 1 || kv_resident_bytes(cache) != 0 || seq_state(context.get()) != seq_state(reference.get()) ||
-                    decode_range(context.get(), tokens, 33, 34) != decode_range(reference.get(), tokens, 33, 34)) {
+                    decode_range(context.get(), tokens, 34, 35) != decode_range(reference.get(), tokens, 34, 35)) {
                 throw std::runtime_error("transposed KV changed across the spill boundary");
             }
             cache->set_commit({});
             if (!cache->fit_cells(1) || kv_resident_bytes(cache) == 0 ||
-                    decode_range(context.get(), tokens, 34, 35) != decode_range(reference.get(), tokens, 34, 35) ||
+                    decode_range(context.get(), tokens, 35, 36) != decode_range(reference.get(), tokens, 35, 36) ||
                     seq_state(context.get()) != seq_state(reference.get())) {
                 throw std::runtime_error("transposed KV changed when returning to resident memory");
             }

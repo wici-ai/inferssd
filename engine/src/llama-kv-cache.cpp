@@ -1951,8 +1951,8 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
             }
         }
     } else {
-        // The file-backed V rows are separated by the full tensor stride.
-        const int64_t kv_size = spill ? size_max : get_size();
+        // Backing storage can hold more cells than the stream currently uses.
+        const int64_t kv_size = layers.empty() ? get_size() : layers.front().k->ne[1];
 
         const int64_t n_embd_v_gqa = hparams.n_embd_v_gqa_max();
 
@@ -2657,8 +2657,6 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         }
     } else {
         // When v is transposed, we also need the element size and get the element ranges from each row
-        const uint32_t kv_size = spill ? size_max : cells.size();
-
         for (const auto & layer : layers) {
             const uint32_t il = layer.il;
 
@@ -2668,6 +2666,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             if (!v) {
                 continue;
             }
+            const size_t kv_size = v->ne[1];
 
             // Write value type
             const int32_t v_type_i = (int32_t) v->type;
@@ -2977,7 +2976,6 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
     } else {
         // For each layer, read the values for each cell (transposed)
-        const uint32_t kv_size = spill ? size_max : cells.size();
         for (const auto & layer : layers) {
             const uint32_t il = layer.il;
 
@@ -2987,6 +2985,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             if (!v) {
                 continue;
             }
+            const size_t kv_size = v->ne[1];
 
             // Read type of value
             int32_t v_type_i_ref;
