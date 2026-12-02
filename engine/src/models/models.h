@@ -697,6 +697,14 @@ struct llm_build_minicpm3 : public llm_graph_context {
     llm_build_minicpm3(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_zaya1 : public llm_graph_context {
+    llm_build_zaya1(const llama_model & model, const llm_graph_params & params);
+    ggml_tensor * build_cca_block(const llama_model & model, ggml_tensor * cur,
+            ggml_tensor * inp_pos, llm_graph_input_mem_hybrid * inp, int il);
+    ggml_tensor * build_router_moe(const llama_model & model, ggml_tensor * cur,
+            ggml_tensor *& router_state, int il);
+};
+
 struct llm_build_minimax_01 : public llm_graph_context {
     llm_build_minimax_01(const llama_model & model, const llm_graph_params & params);
 };

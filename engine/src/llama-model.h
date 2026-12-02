@@ -247,7 +247,26 @@ struct llama_granite_switch {
     std::unordered_map<llama_token, llama_token> adapter_token_to_substitute;
 };
 
+struct llama_layer_zaya1 {
+    ggml_tensor * cca_conv_grp   = nullptr;
+    ggml_tensor * cca_conv_grp_b = nullptr;
+    ggml_tensor * cca_temp       = nullptr;
+    ggml_tensor * attn_res_hs    = nullptr;
+    ggml_tensor * attn_res_b     = nullptr;
+    ggml_tensor * ffn_res_hs     = nullptr;
+    ggml_tensor * ffn_res_b      = nullptr;
+    ggml_tensor * router_eda     = nullptr;
+    ggml_tensor * router_norm    = nullptr;
+    ggml_tensor * router_fc1     = nullptr;
+    ggml_tensor * router_fc1_b   = nullptr;
+    ggml_tensor * router_fc2     = nullptr;
+    ggml_tensor * router_fc2_b   = nullptr;
+    ggml_tensor * router_out     = nullptr;
+};
+
 struct llama_layer {
+    llama_layer_zaya1 zaya1;
+
     ggml_tensor * index_q_proj = nullptr;
     ggml_tensor * index_k_proj = nullptr;
     ggml_tensor * index_q_norm = nullptr;
@@ -669,6 +688,8 @@ struct llama_model {
     std::vector<std::string> classifier_labels;
 
     struct ggml_tensor * tok_embd   = nullptr;
+    struct ggml_tensor * res_scale_in   = nullptr;
+    struct ggml_tensor * res_scale_in_b = nullptr;
     struct ggml_tensor * value_embd = nullptr;
     struct ggml_tensor * type_embd  = nullptr;
     struct ggml_tensor * pos_embd   = nullptr;

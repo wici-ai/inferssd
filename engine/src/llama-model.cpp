@@ -4324,6 +4324,33 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_ZAYA1:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL, hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_ROUTER_HIDDEN_SIZE, hparams.n_router_hidden);
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, hparams.n_block());
+
+                const uint64_t head = hparams.n_head();
+                const uint64_t width = hparams.n_embd_head_k();
+                if (hparams.ssm_d_conv != 2 || hparams.n_router_hidden == 0 || hparams.n_expert_used != 1 ||
+                        head == 0 || head % 2 != 0 || width == 0 ||
+                        (head + 2) * width > std::numeric_limits<uint32_t>::max() / 2) {
+                    throw std::runtime_error("invalid ZAYA1 CCA or router geometry");
+                }
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    if (hparams.n_head(il) != head || hparams.n_head_kv(il) != 2 ||
+                            hparams.n_embd_head_v(il) != width || hparams.n_embd_head_k(il) != width ||
+                            hparams.n_ff_exp_by_layer[il] == 0) {
+                        throw std::runtime_error("inconsistent ZAYA1 attention or expert dimensions");
+                    }
+                    hparams.recurrent_layer_arr[il] = true;
+                }
+                hparams.n_cca_qk = uint32_t((head + 2) * width);
+                hparams.n_ff_exp = *std::max_element(hparams.n_ff_exp_by_layer.begin(),
+                        hparams.n_ff_exp_by_layer.begin() + hparams.n_layer);
+                type = hparams.n_layer == 40 ? LLM_TYPE_8B_A1B : LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_MINIMAX_01:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -10671,6 +10698,70 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.attn_k_norm_b = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "bias",   i), { n_embd_head_k }, TENSOR_NOT_REQUIRED);
                     }
                 } break;
+            case LLM_ARCH_ZAYA1:
+                {
+                    const int64_t n_embd_head = n_embd_head_k;
+                    const int64_t n_group     = n_head + n_head_kv;
+                    const int64_t n_qk        = hparams.n_cca_qk;
+                    const int64_t d_conv      = hparams.ssm_d_conv;
+
+                    const int64_t n_router    = hparams.n_router_hidden;
+
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+                    res_scale_in   = create_tensor(tn(LLM_TENSOR_RES_SCALE_IN, "weight", 0), {n_embd}, 0);
+                    res_scale_in_b = create_tensor(tn(LLM_TENSOR_RES_SCALE_IN, "bias",   0), {n_embd}, 0);
+
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    if (output == nullptr) {
+                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                    }
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+                        auto & z     = layer.zaya1;
+                        const int64_t n_ff_exp = hparams.n_ff_exp_by_layer[i];
+
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+
+                        // the two value heads are v_cur and v_del
+                        create_tensor_qkv(layer, i, n_embd, n_embd_head * n_head, n_embd_head * n_head_kv, n_embd_v_gqa, 0);
+
+                        layer.ssm_conv1d   = create_tensor(tn(LLM_TENSOR_SSM_CONV1D,   "weight", i), {d_conv, n_qk}, 0);
+                        layer.ssm_conv1d_b = create_tensor(tn(LLM_TENSOR_SSM_CONV1D,   "bias",   i), {n_qk}, 0);
+                        z.cca_conv_grp     = create_tensor(tn(LLM_TENSOR_CCA_CONV_GRP, "weight", i), {n_embd_head, n_embd_head, n_group, d_conv}, 0);
+                        z.cca_conv_grp_b   = create_tensor(tn(LLM_TENSOR_CCA_CONV_GRP, "bias",   i), {n_qk}, 0);
+                        z.cca_temp         = create_tensor(tn(LLM_TENSOR_CCA_TEMP,     "weight", i), {n_head_kv}, 0);
+
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head * n_head, n_embd}, 0);
+
+                        z.attn_res_hs            = create_tensor(tn(LLM_TENSOR_ATTN_RES_SCALE_HS, "weight", i), {n_embd}, 0);
+                        layer.attn_resid_scale   = create_tensor(tn(LLM_TENSOR_ATTN_RESID_SCALE,  "weight", i), {n_embd}, 0);
+                        z.attn_res_b = create_tensor(tn(LLM_TENSOR_ATTN_RESID_SCALE,  "bias",   i), {n_embd}, 0);
+
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+
+                        layer.ffn_gate_inp   = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_router}, 0);
+                        layer.ffn_gate_inp_b = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "bias",   i), {n_router}, 0);
+                        z.router_eda   = create_tensor(tn(LLM_TENSOR_ROUTER_EDA,  "weight", i), {n_router}, i == 0 ? TENSOR_NOT_REQUIRED : 0);
+                        z.router_norm  = create_tensor(tn(LLM_TENSOR_ROUTER_NORM, "weight", i), {n_router}, 0);
+                        z.router_fc1   = create_tensor(tn(LLM_TENSOR_ROUTER_FC1,  "weight", i), {n_router, n_router}, 0);
+                        z.router_fc1_b = create_tensor(tn(LLM_TENSOR_ROUTER_FC1,  "bias",   i), {n_router}, 0);
+                        z.router_fc2   = create_tensor(tn(LLM_TENSOR_ROUTER_FC2,  "weight", i), {n_router, n_router}, 0);
+                        z.router_fc2_b = create_tensor(tn(LLM_TENSOR_ROUTER_FC2,  "bias",   i), {n_router}, 0);
+                        // one extra class for the skip expert
+                        z.router_out   = create_tensor(tn(LLM_TENSOR_ROUTER_OUT,  "weight", i), {n_router, n_expert + 1}, 0);
+                        layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert + 1}, 0);
+
+                        layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2 * n_ff_exp, n_expert}, 0);
+                        layer.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+
+                        z.ffn_res_hs            = create_tensor(tn(LLM_TENSOR_FFN_RES_SCALE_HS, "weight", i), {n_embd}, 0);
+                        layer.ffn_resid_scale   = create_tensor(tn(LLM_TENSOR_FFN_RESID_SCALE,  "weight", i), {n_embd}, 0);
+                        z.ffn_res_b = create_tensor(tn(LLM_TENSOR_FFN_RESID_SCALE,  "bias",   i), {n_embd}, 0);
+                    }
+                } break;
             case LLM_ARCH_MINIMAX_01:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
@@ -12762,7 +12853,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     // layer filters, so pick the right one here
                     llama_memory_hybrid::layer_filter_cb filter_attn = nullptr;
                     llama_memory_hybrid::layer_filter_cb filter_recr = nullptr;
-                    if (arch == LLM_ARCH_FALCON_H1) {
+                    if (arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_ZAYA1) {
                         filter_attn = [&](int32_t) { return true; };
                         filter_recr = [&](int32_t) { return true; };
                     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
@@ -13466,6 +13557,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_apertus>(*this, params);
             } break;
+        case LLM_ARCH_ZAYA1:
+            {
+                llm = std::make_unique<llm_build_zaya1>(*this, params);
+            } break;
         case LLM_ARCH_MINIMAX_01:
             {
                 llm = std::make_unique<llm_build_minimax_01>(*this, params);
@@ -13810,6 +13905,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_SEED_OSS:
         case LLM_ARCH_GROVEMOE:
         case LLM_ARCH_APERTUS:
+        case LLM_ARCH_ZAYA1:
         case LLM_ARCH_MINIMAX_01:
         case LLM_ARCH_MINIMAX_M2:
         case LLM_ARCH_COGVLM:

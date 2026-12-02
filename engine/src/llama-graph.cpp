@@ -1803,7 +1803,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                float   expert_mass_threshold,
              int64_t   expert_mass_min,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         ggml_tensor * selected_experts_override) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -1828,7 +1829,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         expert_mass_threshold,
         expert_mass_min,
         post_exp_norm,
-        post_exp_norm_eps
+        post_exp_norm_eps,
+        selected_experts_override
     );
 }
 
@@ -1860,7 +1862,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                float   expert_mass_threshold,
              int64_t   expert_mass_min,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         ggml_tensor * selected_experts_override) const {
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
     // A prefill microbatch can request no logits. Last-layer output pruning
@@ -1931,7 +1934,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // select top n_group_used expert groups
     // https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/e815299b0bcbac849fa540c768ef21845365c9eb/modeling_deepseek.py#L440-L457
-    if (!bias_logits && hparams.n_expert_groups > 1 && n_tokens > 0) {
+    if (selected_experts_override == nullptr && !bias_logits && hparams.n_expert_groups > 1 && n_tokens > 0) {
         const int64_t n_exp_per_group = n_expert / hparams.n_expert_groups;
 
         // organize experts into n_expert_groups
@@ -1954,12 +1957,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(selection_probs, "ffn_moe_probs_masked", il);
     }
 
-    // select experts
-    ggml_tensor * selected_experts =
-        !bias_logits && llama_moe_should_use_plain_top_k(arch, hparams)
-        ? ggml_top_k(ctx0, selection_probs, n_expert_used)
-        : ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
-    cb(selected_experts->src[0], "ffn_moe_argsort", il);
+    ggml_tensor * selected_experts = selected_experts_override;
+    if (selected_experts == nullptr) {
+        selected_experts = !bias_logits && llama_moe_should_use_plain_top_k(arch, hparams)
+            ? ggml_top_k(ctx0, selection_probs, n_expert_used)
+            : ggml_argsort_top_k(ctx0, selection_probs, n_expert_used);
+        cb(selected_experts->src[0], "ffn_moe_argsort", il);
+    }
     cb(selected_experts, "ffn_moe_topk", il);
 
     const bool expert_hard_reduction =
