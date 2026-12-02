@@ -5617,7 +5617,10 @@ class NemotronNanoV2VLModel(MmprojModel):
 
         super().set_gguf_parameters()
         hparams = self.global_config
-        self.gguf_writer.add_clip_projector_type(gguf.VisionProjectorType.NEMOTRON_V2_VL)
+        if self.has_audio_encoder:
+            self.gguf_writer.add_clip_vision_projector_type(gguf.VisionProjectorType.NEMOTRON_V2_VL)
+        else:
+            self.gguf_writer.add_clip_projector_type(gguf.VisionProjectorType.NEMOTRON_V2_VL)
         self.gguf_writer.add_vision_attention_layernorm_eps(1e-6)
         self.gguf_writer.add_vision_use_gelu(True)
         downsample_ratio = hparams.get("downsample_ratio", 0.5)
@@ -5661,6 +5664,49 @@ class NemotronNanoV2VLModel(MmprojModel):
 
         if name.startswith("vision_model.radio_model.model.") or name.startswith("mlp1."):
             yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("NemotronH_Nano_Omni_Reasoning_V3")
+class NemotronOmniParakeetModel(NemotronNanoV2VLModel):
+    has_audio_encoder = True
+
+    def get_audio_config(self) -> dict[str, Any] | None:
+        return self.global_config.get("sound_config")
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        audio = self.hparams_audio
+        if audio is None or audio.get("model_type") != "parakeet" or audio.get("sampling_rate") != 16000:
+            raise ValueError("Nemotron Omni requires its 16 kHz Parakeet sound configuration")
+        self.gguf_writer.add_clip_audio_projector_type(gguf.VisionProjectorType.PARAKEET)
+        self.gguf_writer.add_audio_num_mel_bins(audio["num_mel_bins"])
+        self.gguf_writer.add_audio_attention_layernorm_eps(1e-5)
+        self.gguf_writer.add_uint32("clip.audio.subsampling_factor", audio["subsampling_factor"])
+        self.gguf_writer.add_uint32("clip.audio.conv_kernel_size", audio["conv_kernel_size"])
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id)
+        return {name: read for name, read in tensors.items()
+                if name.startswith(("vision_model.radio_model.model.", "mlp1.", "sound_encoder.", "sound_projection."))
+                and ".num_batches_tracked" not in name and ".video_embedder." not in name}
+
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        if new_name in ("a.mel_filters", "a.window") or (new_name.startswith("a.") and "conv" in new_name):
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if not name.startswith(("sound_encoder.", "sound_projection.")):
+            yield from super().modify_tensors(data_torch, name, bid)
+            return
+
+        if "depthwise_conv.weight" in name:
+            data_torch = data_torch.unsqueeze(-1).permute(3, 1, 0, 2).contiguous()
+        elif "pointwise_conv" in name and name.endswith(".weight") and data_torch.ndim == 3:
+            data_torch = data_torch.squeeze(-1)
+        elif name.endswith(".bias") and ("subsampling.layers" in name or "pointwise_conv" in name) and data_torch.ndim == 1:
+            data_torch = data_torch.reshape(1, -1, 1, 1)
+        yield from MmprojModel.modify_tensors(self, data_torch, name, bid)
 
 
 @ModelBase.register("WavTokenizerDec")
@@ -23763,6 +23809,9 @@ def get_model_architecture(hparams: dict[str, Any], model_type: ModelType) -> st
     if model_type == ModelType.TEXT and arch in (
         "StepVLForConditionalGeneration", "KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration",
     ):
+        return arch
+
+    if model_type == ModelType.MMPROJ and arch == "NemotronH_Nano_Omni_Reasoning_V3":
         return arch
 
     if model_type == ModelType.TEXT and arch == "NEOChatModel" and vision_config.get("model_type") == "neo_vision":

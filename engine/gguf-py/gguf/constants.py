@@ -1135,6 +1135,10 @@ class MODEL_TENSOR(IntEnum):
     A_ENC_OUT              = auto()
     A_ENC_CONV_DW          = auto() # SSM conv
     A_ENC_CONV_NORM        = auto() # SSM conv
+    A_ENC_WINDOW = auto()
+    A_ENC_MEL_FILTERS = auto()
+    A_ENC_CONV_NORM_VAR = auto()
+    A_ENC_CONV_NORM_MEAN = auto()
     A_ENC_CONV_PW1         = auto()
     A_ENC_CONV_PW2         = auto()
     ATTN_V_GATE            = auto()
@@ -2192,6 +2196,10 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.A_ENC_OUT:                 "a.pre_encode.out",
     MODEL_TENSOR.A_ENC_CONV_DW:             "a.blk.{bid}.conv_dw",
     MODEL_TENSOR.A_ENC_CONV_NORM:           "a.blk.{bid}.conv_norm",
+    MODEL_TENSOR.A_ENC_WINDOW:              "a.window",
+    MODEL_TENSOR.A_ENC_MEL_FILTERS:         "a.mel_filters",
+    MODEL_TENSOR.A_ENC_CONV_NORM_VAR:       "a.blk.{bid}.conv_norm_var",
+    MODEL_TENSOR.A_ENC_CONV_NORM_MEAN:      "a.blk.{bid}.conv_norm_mean",
     MODEL_TENSOR.A_ENC_CONV_PW1:            "a.blk.{bid}.conv_pw1",
     MODEL_TENSOR.A_ENC_CONV_PW2:            "a.blk.{bid}.conv_pw2",
     MODEL_TENSOR.ATTN_V_GATE:               "blk.{bid}.attn_v_gate",
@@ -2497,6 +2505,10 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.A_ENC_OUT,
         MODEL_TENSOR.A_ENC_CONV_DW,
         MODEL_TENSOR.A_ENC_CONV_NORM,
+        MODEL_TENSOR.A_ENC_WINDOW,
+        MODEL_TENSOR.A_ENC_MEL_FILTERS,
+        MODEL_TENSOR.A_ENC_CONV_NORM_VAR,
+        MODEL_TENSOR.A_ENC_CONV_NORM_MEAN,
         MODEL_TENSOR.A_ENC_CONV_PW1,
         MODEL_TENSOR.A_ENC_CONV_PW2,
         MODEL_TENSOR.A_MM_INP_PROJ,
@@ -6954,6 +6966,7 @@ class VisionProjectorType:
     GLM4V = "glm4v"
     YOUTUVL = "youtuvl"
     NEMOTRON_V2_VL = "nemotron_v2_vl"
+    PARAKEET = "parakeet"
     HUNYUANOCR     = "hunyuanocr"
     HUNYUANVL      = "hunyuanvl"
 
