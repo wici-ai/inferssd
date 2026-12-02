@@ -101,6 +101,7 @@ class Keys:
         LANGUAGES                  = "general.languages"
 
     class LLM:
+        CLASSIFIER_FREE_GUIDANCE = "{arch}.classifier_free_guidance"
         POST_NORM_EPS = "{arch}.post_norm_epsilon"
         BLOCK_SIZE                        = "{arch}.block_size"
         TARGET_LAYERS                     = "{arch}.target_layers"
@@ -7052,6 +7053,8 @@ class VisionProjectorType:
     ZONOS3_SPKENC = "zonos3_spkenc" # audio: MECT-B2 speaker encoder
     MOSHI = "moshi"
     MOSHI_GEN = "moshi_gen"
+    CHATTERBOX = "chatterbox"
+    CHATTERBOX_SPKENC = "chatterbox_spkenc"
     POCKETTTS_SPKENC = "pockettts_spkenc"
     POCKETTTS_GEN = "pockettts_gen"
     GEMMA3 = "gemma3"
