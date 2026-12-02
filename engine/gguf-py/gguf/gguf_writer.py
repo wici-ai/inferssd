@@ -182,7 +182,11 @@ class GGUFWriter:
 
         if self.path is not None:
             filenames = self.print_plan()
-            self.fout = [open(filename, "wb", buffering=GGUF_WRITE_BUFFER_SIZE) for filename in filenames]
+            # Chunk payloads write through NumPy's direct file interface. Avoid
+            # reserving a large Python buffer for every shard in that case.
+            chunked = any(info.chunks is not None for shard in self.tensors for info in shard.values())
+            buffer_size = -1 if chunked else GGUF_WRITE_BUFFER_SIZE
+            self.fout = [open(filename, "wb", buffering=buffer_size) for filename in filenames]
             self.state = WriterState.EMPTY
 
     def print_plan(self) -> list[Path]:
