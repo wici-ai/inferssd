@@ -254,6 +254,14 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         pattern[0] = 1;
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
         ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA, 10000.0f);
+    } else if (arch == LLM_ARCH_SPARK2_5) {
+        std::vector<uint32_t> pattern(n_block);
+        for (uint32_t il = 0; il < n_block; ++il) {
+            pattern[il] = il % 2;
+        }
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT_SWA, n_embd_head / 2);
+        ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA, 10000.0f);
     } else if (arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT) {
         std::vector<uint32_t> pattern;
         pattern.reserve(n_block);

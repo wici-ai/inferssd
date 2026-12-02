@@ -3291,6 +3291,28 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 ml.get_key(LLM_KV_LOGIT_SCALE, hparams.f_logit_scale);
                 type = hparams.n_layer == 40 ? LLM_TYPE_13B : LLM_TYPE_UNKNOWN;
             } break;
+        case LLM_ARCH_SPARK2_5:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer);
+                hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+                hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+                ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+
+                if (!hparams.n_swa) {
+                    throw std::runtime_error("Spark-X2.5 requires a positive sliding window");
+                }
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    const auto head = hparams.n_embd_head_k(il);
+                    const auto rotated = hparams.n_rot(il);
+                    if (!head || head != hparams.n_embd_head_v(il) || !rotated || rotated % 2 || rotated > head) {
+                        throw std::runtime_error(format("invalid Spark-X2.5 head or RoPE dimensions at layer %u", il));
+                    }
+                }
+                type = hparams.n_layer == 28 ? LLM_TYPE_1_7B : LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_DOMYN_EDGE:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -8525,6 +8547,31 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.out_scale = create_tensor(tn(LLM_TENSOR_LAYER_OUT_SCALE, "weight", i), {1}, 0);
                     }
                 } break;
+            case LLM_ARCH_SPARK2_5:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    if (!output) {
+                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                    }
+
+                    for (int il = 0; il < n_layer; ++il) {
+                        auto & layer = layers[il];
+                        const int64_t heads = hparams.n_head(il);
+                        const int64_t q_width = hparams.n_embd_head_k(il) * heads;
+                        const int64_t ff_width = hparams.n_ff(il);
+
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", il), {n_embd}, 0);
+                        create_tensor_qkv(layer, il, n_embd, q_width, hparams.n_embd_k_gqa(il), hparams.n_embd_v_gqa(il), 0);
+                        layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", il), {n_embd, heads}, 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", il), {q_width, n_embd}, 0);
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", il), {n_embd}, 0);
+                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", il), {n_embd, ff_width}, 0);
+                        layer.ffn_up = create_tensor(tn(LLM_TENSOR_FFN_UP, "weight", il), {n_embd, ff_width}, 0);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", il), {ff_width, n_embd}, 0);
+                    }
+                } break;
             case LLM_ARCH_DOMYN_EDGE:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
@@ -11354,6 +11401,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_domyn_edge>(*this, params);
             } break;
+        case LLM_ARCH_SPARK2_5:
+            {
+                llm = std::make_unique<llm_build_spark2_5>(*this, params);
+            } break;
         case LLM_ARCH_FLINT:
             {
                 llm = std::make_unique<llm_build_flint>(*this, params);
@@ -11717,6 +11768,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_FLINT:
         case LLM_ARCH_TALKIE:
         case LLM_ARCH_DOMYN_EDGE:
+        case LLM_ARCH_SPARK2_5:
             return LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_QWEN2VL:

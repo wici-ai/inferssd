@@ -156,6 +156,7 @@ enum llm_arch {
     LLM_ARCH_FLINT = 143,
     LLM_ARCH_TALKIE = 144,
     LLM_ARCH_DOMYN_EDGE = 145,
+    LLM_ARCH_SPARK2_5 = 148,
 };
 
 enum llm_kv {

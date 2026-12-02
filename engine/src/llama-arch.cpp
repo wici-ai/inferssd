@@ -127,6 +127,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_MAPLE,            "maple"            },
     { LLM_ARCH_FLINT,            "flint"            },
     { LLM_ARCH_DOMYN_EDGE,       "domynedge"        },
+    { LLM_ARCH_SPARK2_5,         "spark2_5"         },
     { LLM_ARCH_TALKIE,           "talkie"           },
     { LLM_ARCH_DREAM,            "dream"            },
     { LLM_ARCH_SMALLTHINKER,     "smallthinker"     },
