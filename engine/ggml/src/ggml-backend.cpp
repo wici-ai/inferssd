@@ -2353,6 +2353,20 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     sched->is_alloc = false;
 }
 
+size_t ggml_backend_sched_release_compute_buffers(ggml_backend_sched_t sched) {
+    ggml_backend_sched_synchronize(sched);
+    ggml_backend_sched_reset(sched);
+    size_t bytes = 0;
+    for (int b = 0; b < sched->n_backends; ++b) {
+        bytes += ggml_gallocr_get_buffer_size(sched->galloc, b);
+    }
+    if (bytes) {
+        ggml_gallocr_free(sched->galloc);
+        sched->galloc = ggml_gallocr_new_n(sched->bufts, sched->n_backends);
+    }
+    return bytes;
+}
+
 void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);

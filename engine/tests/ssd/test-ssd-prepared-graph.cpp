@@ -194,6 +194,23 @@ static void invalidation_and_failure() {
         }
         require(!ggml_backend_sched_reserve_prepared(executor.scheduler.get(), graph.graph), "cancelled transaction remained reservable");
         require(!ggml_backend_sched_alloc_prepared(executor.scheduler.get(), graph.graph), "cancelled transaction remained executable");
+        if (mode == 3) {
+            auto * sched = executor.scheduler.get();
+            const size_t device = ggml_backend_sched_get_buffer_size(sched, &executor.domain.backend);
+            const size_t host = ggml_backend_sched_get_buffer_size(sched, executor.cpu.get());
+            require(device && host, "refused scratch reservation did not retain both compute arenas");
+            require(ggml_backend_sched_release_compute_buffers(sched) == device + host,
+                "the retry did not report all retained graph workspace");
+            require(!ggml_backend_sched_get_buffer_size(sched, &executor.domain.backend) &&
+                    !ggml_backend_sched_get_buffer_size(sched, executor.cpu.get()), "abandoned compute arenas survived release");
+            require(!ggml_backend_sched_release_compute_buffers(sched), "empty scheduler reported released workspace");
+            executor.domain.fail_scratch = false;
+            graph_case retry(executor);
+            require(ggml_backend_sched_prepare_graph(sched, retry.graph, sizes) &&
+                    ggml_backend_sched_reserve_prepared(sched, retry.graph) &&
+                    ggml_backend_sched_alloc_prepared(sched, retry.graph), "new allocator could not prepare a retry graph");
+            retry.compute(executor);
+        }
     }
 }
 

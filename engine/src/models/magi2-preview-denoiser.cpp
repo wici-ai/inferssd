@@ -502,11 +502,18 @@ preview_denoise_stats run_preview_denoiser(
         save_step(ctx, gf, update.video, t.video, i);
         save_step(ctx, gf, update.audio, t.audio, i);
     };
+    const auto discard_compute = [&] {
+        // A refused reservation can still grow one backend's arena before
+        // another backend refuses. Rebuild the new shape without that memory.
+        note_memory_change();
+        const auto released = ggml_backend_sched_release_compute_buffers(sched);
+        if (released) { LLAMA_LOG_INFO("MAGI-2 released %zu bytes of abandoned graph workspace\n", released); }
+    };
     const auto shrink_after_refusal = [&](const preview_workspace_error & error) {
         ggml_backend_sched_reset(sched);
         graph.reset();
         if (!model.shrink_stream_ring()) { return false; }
-        note_memory_change();
+        discard_compute();
         LLAMA_LOG_INFO("MAGI-2 retrying graph admission with %u dense ring slots: %s\n",
             model.stream_ring_weights(), error.what());
         return true;
@@ -516,6 +523,7 @@ preview_denoise_stats run_preview_denoiser(
         // Partition only the row-local residual mix. Attention sequences and
         // the routed expert pass still see the full batch.
         routed_mhc_rows = (rows + 3) / 4;
+        discard_compute();
         LLAMA_LOG_INFO("MAGI-2 retrying routed residual mix with up to %lld rows per tile: %s\n",
             static_cast<long long>(routed_mhc_rows), error.what());
         return true;
@@ -523,6 +531,7 @@ preview_denoise_stats run_preview_denoiser(
     const auto split_attention_samples = [&](int32_t layer, const preview_workspace_error & error) {
         if (samples_separate(layer)) { return false; }
         samples_separate(layer) = true;
+        discard_compute();
         LLAMA_LOG_INFO("MAGI-2 retrying attention with separate conditional and unconditional samples: %s\n", error.what());
         return true;
     };
@@ -542,6 +551,7 @@ preview_denoise_stats run_preview_denoiser(
     const auto shrink_dense_mlp = [&](const preview_workspace_error & error) {
         if (dense_mlp_rows <= 1) { return false; }
         dense_mlp_rows = (dense_mlp_rows + 1) / 2;
+        discard_compute();
         LLAMA_LOG_INFO("MAGI-2 retrying dense MLP with at most %lld rows per graph: %s\n",
             static_cast<long long>(dense_mlp_rows), error.what());
         return true;
@@ -617,6 +627,7 @@ preview_denoise_stats run_preview_denoiser(
                 if (sizing_attention >= 0 && split_attention_samples(sizing_attention, error)) { continue; }
                 if (!sizing_block || split_blocks) { throw; }
                 split_blocks = true;
+                discard_compute();
                 LLAMA_LOG_INFO("MAGI-2 reserving separate attention and MLP graphs: %s\n", error.what());
             }
         }
@@ -654,6 +665,7 @@ preview_denoise_stats run_preview_denoiser(
                 } catch (const preview_workspace_error & error) {
                     // Workspace failure occurs before submission, so both phases can reuse the untouched residual.
                     split_blocks = true;
+                    discard_compute();
                     LLAMA_LOG_INFO("MAGI-2 using separate attention and MLP graphs: %s\n", error.what());
                 }
             }

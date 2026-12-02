@@ -409,6 +409,8 @@ extern "C" {
     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.
     // The correct way to use this API is to discard the deallocated tensors and create new ones.
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
+    // Synchronize and reset the scheduler, then release its retained compute arenas. The next graph must be rebuilt.
+    GGML_API size_t               ggml_backend_sched_release_compute_buffers(ggml_backend_sched_t sched);
 
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
