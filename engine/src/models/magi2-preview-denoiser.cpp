@@ -341,6 +341,7 @@ preview_denoise_stats run_preview_denoiser(
     uint64_t peak_device_workspace = is_host ? 0 : persist_bytes;
     bool split_blocks = false;
     int64_t dense_mlp_rows = rows;
+    int64_t routed_mhc_rows = rows;
     const auto target_workspace = [&] {
         return persist_bytes + model.stream_ring_bytes() + ggml_backend_sched_get_buffer_size(sched, target);
     };
@@ -374,7 +375,8 @@ preview_denoise_stats run_preview_denoiser(
             const auto needed = persist_bytes + model.stream_ring_bytes() + graph_bytes;
             if (!model.device_workspace_fits(needed)) {
                 throw preview_workspace_error("MAGI-2 prepared graph exceeds the configured device budget: " + label +
-                    " needs " + std::to_string(needed) + " bytes (" + std::to_string(graph_bytes) + " graph bytes)");
+                    " needs " + std::to_string(needed) + " bytes (" + std::to_string(graph_bytes) + " graph bytes), " +
+                    std::to_string(model.device_workspace_room()) + " bytes available after resident weights");
             }
         }
         if (mode == graph_mode::measure) {
@@ -465,13 +467,14 @@ preview_denoise_stats run_preview_denoiser(
         auto * ctx = graph.get_ctx();
         const auto * fused = runtime.settings.integer("model.hc_fused");
         auto * state = build_preview_attention(ctx, t.residual, blocks[layer],
-            t.order, t.sin, t.cos, offsets.data(), 2, fused && *fused != 0);
+            t.order, t.sin, t.cos, offsets.data(), 2, fused && *fused != 0,
+            preview_layer_is_dense(layer) ? 0 : routed_mhc_rows);
         append_copy(ctx, graph.get_gf(), state, t.residual);
     };
     const auto build_mlp = [&](int32_t layer, int64_t first, int64_t count) {
         auto * ctx = graph.get_ctx();
         auto * updated = build_preview_mlp_update(ctx, sched, cpu, graph.cpu_sink_nodes, runtime, t.residual,
-            blocks[layer], t.order, first, count);
+            blocks[layer], t.order, first, count, preview_layer_is_dense(layer) ? 0 : routed_mhc_rows);
         ggml_build_forward_expand(graph.get_gf(), updated);
     };
     const auto build_post = [&](size_t i) {
@@ -494,6 +497,15 @@ preview_denoise_stats run_preview_denoiser(
             model.stream_ring_weights(), error.what());
         return true;
     };
+    const auto tile_routed_mhc = [&](const preview_workspace_error & error) {
+        if (routed_mhc_rows < rows || rows <= 1) { return false; }
+        // Partition only the row-local residual mix. Attention sequences and
+        // the routed expert pass still see the full batch.
+        routed_mhc_rows = (rows + 3) / 4;
+        LLAMA_LOG_INFO("MAGI-2 retrying routed residual mix with up to %lld rows per tile: %s\n",
+            static_cast<long long>(routed_mhc_rows), error.what());
+        return true;
+    };
     const auto execute = [&](const auto & build, const std::string & label, size_t step = 0, int32_t layer = -1) {
         for (;;) {
             build();
@@ -501,7 +513,9 @@ preview_denoise_stats run_preview_denoiser(
                 compute(label, step, layer);
                 return;
             } catch (const preview_workspace_error & error) {
-                if (!shrink_after_refusal(error)) { throw; }
+                if (shrink_after_refusal(error)) { continue; }
+                if (split_blocks && layer >= 0 && !preview_layer_is_dense(layer) && tile_routed_mhc(error)) { continue; }
+                throw;
             }
         }
     };
@@ -527,14 +541,17 @@ preview_denoise_stats run_preview_denoiser(
         }
         bool sizing_block = false;
         bool sizing_dense_mlp = false;
+        bool sizing_routed = false;
         const auto templates = [&](graph_mode mode) {
             sizing_block = false;
             sizing_dense_mlp = false;
+            sizing_routed = false;
             build_pre(0);
             compute("pre-adapter reserve", 0, -1, mode);
             sizing_block = true;
             for (int32_t layer : {0, model.routed_layers().front().id}) {
                 const auto label = "block " + std::to_string(layer);
+                sizing_routed = !preview_layer_is_dense(layer);
                 if (split_blocks) {
                     build_attention(layer);
                     compute(label + " attention reserve", 0, layer, mode);
@@ -552,6 +569,7 @@ preview_denoise_stats run_preview_denoiser(
                 }
             }
             sizing_block = false;
+            sizing_routed = false;
             build_post(longest_step);
             compute("post-adapter and solver reserve", 0, -1, mode);
         };
@@ -564,6 +582,7 @@ preview_denoise_stats run_preview_denoiser(
             } catch (const preview_workspace_error & error) {
                 if (shrink_after_refusal(error)) { continue; }
                 if (sizing_dense_mlp && shrink_dense_mlp(error)) { continue; }
+                if (split_blocks && sizing_routed && tile_routed_mhc(error)) { continue; }
                 if (!sizing_block || split_blocks) { throw; }
                 split_blocks = true;
                 LLAMA_LOG_INFO("MAGI-2 reserving separate attention and MLP graphs: %s\n", error.what());
@@ -642,6 +661,7 @@ preview_denoise_stats run_preview_denoiser(
                     ",\"read_us\":" + std::to_string(final.dense_read_us - start.dense_read_us) +
                     ",\"split_graph\":" + std::string(split_blocks ? "true" : "false") +
                     ",\"dense_mlp_max_rows\":" + std::to_string(split_blocks && preview_layer_is_dense(layer) ? dense_mlp_rows : rows) +
+                    ",\"routed_mhc_max_rows\":" + std::to_string(split_blocks && !preview_layer_is_dense(layer) ? routed_mhc_rows : rows) +
                     ",\"ring_slots\":" + std::to_string(model.stream_ring_weights()) +
                     ",\"ring_bytes\":" + std::to_string(model.stream_ring_bytes()) + "}");
                 if (!recorded) { throw std::runtime_error(recorded.error); }

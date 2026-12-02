@@ -32,4 +32,4 @@ llama_magi2_mhc_stage llama_magi2_mhc_prepare(
 
 ggml_tensor * llama_magi2_mhc_finish(
         ggml_context * ctx, ggml_tensor * residual, ggml_tensor * block_output,
-        const llama_magi2_mhc_stage & stage);
+        const llama_magi2_mhc_stage & stage, int64_t row_limit = 0);

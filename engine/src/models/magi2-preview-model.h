@@ -5,6 +5,7 @@
 #include "ggml-ssd/store/expert-layout.h"
 #include "ggml-backend.h"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
@@ -73,8 +74,11 @@ public:
     void materialize(llama_ssd_context & runtime, ggml_backend_t cpu,
             ggml_backend_buffer_type_t resident_type, uint64_t device_budget = 0, uint64_t request_bytes = 0);
     bool materialized() const noexcept;
+    uint64_t device_workspace_room() const noexcept {
+        return !device_budget_ ? UINT64_MAX : device_budget_ - std::min(device_budget_, retained_device_bytes_);
+    }
     bool device_workspace_fits(uint64_t bytes) const noexcept {
-        return !device_budget_ || bytes <= device_budget_ - retained_device_bytes_;
+        return bytes <= device_workspace_room();
     }
     bool needs_dense_placement() const noexcept { return dense_homes_ && !dense_placed_; }
     void set_dense_reserve_only(bool enabled) noexcept;

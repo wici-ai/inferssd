@@ -39,16 +39,17 @@ preview_block_weights bind_preview_block(int32_t layer, const preview_parameter_
 // The two arithmetic boundaries share the same BF16 residual as the complete block.
 ggml_tensor * build_preview_attention(ggml_context * ctx, ggml_tensor * residual,
         const preview_block_weights & weights, const llama_magi2_row_order & order,
-        ggml_tensor * sin, ggml_tensor * cos, const int64_t * offsets, int64_t samples, bool fused_pre);
+        ggml_tensor * sin, ggml_tensor * cos, const int64_t * offsets, int64_t samples, bool fused_pre,
+        int64_t mhc_rows = 0);
 ggml_tensor * build_preview_mlp(ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
         std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes, llama_ssd_cpu_sink_runtime & runtime,
         ggml_tensor * residual, const preview_block_weights & weights, const llama_magi2_row_order & order,
-        llama_ssd::head_routes * observed_routes = nullptr);
+        llama_ssd::head_routes * observed_routes = nullptr, int64_t mhc_rows = 0);
 // Dense MLP rows are independent. Commit this range into the existing state.
 ggml_tensor * build_preview_mlp_update(ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
         std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes, llama_ssd_cpu_sink_runtime & runtime,
         ggml_tensor * residual, const preview_block_weights & weights, const llama_magi2_row_order & order,
-        int64_t first, int64_t count);
+        int64_t first, int64_t count, int64_t mhc_rows = 0);
 
 // Model graph only. The owner reserves/executes it on its existing scheduler and preserves
 // grouped BF16 residual, routing state and source/cache ownership across all 40 blocks.
