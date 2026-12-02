@@ -21,6 +21,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | Qwen, Qwen2/2.5, Qwen3, Qwen3-Next, Qwen3.5 and later Qwen variants using these IDs | `qwen`, `qwen2`, `qwen2moe`, `qwen2vl`, `qwen3`, `qwen3moe`, `qwen3next`, `qwen3vl`, `qwen3vlmoe`, `qwen35`, `qwen35moe`, `qwen4exp` |
 | DeepSeek, GigaChat-20B-A3B, DeepSeek-V2/V3 and R1 GGUFs using the V2 graph, DeepSeek-OCR, DeepSeek-V4.1 | `deepseek`, `deepseek2`, `deepseek2-ocr`, `deepseek41` |
 | Amazon Ergo | `ergo` ([conversion and inference](ergo.md)) |
+| Recursive Superintelligence Flint | `flint` ([GGUF checkpoint](https://huggingface.co/unsloth/flint-GGUF/tree/20468edfc38ab43d6914cc88b08cbecb05d0fc62)) |
 | Gemma 1–4, Gemma 3n | `gemma`, `gemma2`, `gemma3`, `gemma3n`, `gemma4` |
 | Kimi Linear, Kimi K3 (text), Muse Spark, MiniMax M2, MiMo, Step | `kimi-linear`, `kimi-k3`, `muse-spark`, `minimax-m2`, `mimo2`, `step35` |
 | IFM K2 Horizon | `k2-horizon` ([publisher GGUF](https://huggingface.co/IFM/K2-Horizon-0.9B-GGUF)) |
@@ -30,6 +31,8 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | GPT-2, GPT-NeoX/Pythia, gpt-oss, Falcon, BLOOM (including Poro 34B), MPT, Phi | `gpt2`, `gptneox`, `gpt-oss`, `falcon`, `falcon-h1`, `bloom`, `mpt`, `phi2`, `phi3`, `phimoe` |
 | Command R, Cohere, Granite, Nemotron, OLMo | `command-r`, `cohere2`, `granite`, `granitemoe`, `granitehybrid`, `nemotron`, `nemotron_h`, `nemotron_h_moe`, `olmo`, `olmo2`, `olmoe` |
 | IBM Granite Switch 4.1 | `graniteswitch` (text generation with embedded adapters) |
+| IBM Granite 4.1 and Granite Vision 4.1 text backbone | `granite_swa` (dense or routed experts) |
+| Cohere North Mini and Command A+ | `cohere2moe` with optional `cohere2v` projector |
 | IBM Granite Swash | `granite_swa` (dense and mixture-of-experts text generation) |
 | Mamba, Jamba, LFM2, RWKV | `mamba`, `mamba2`, `jamba`, `lfm2`, `lfm2moe`, `rwkv6`, `rwkv6qwen2`, `rwkv7`, `arwkv7` |
 | LiquidAI LFM3 causal text | `lfm3` ([publisher GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF)) |
@@ -37,7 +40,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | DBRX, Grok, Arctic, AFMoE, GroveMoE, dots, SmallThinker | `dbrx`, `grok`, `arctic`, `afmoe`, `grovemoe`, `dots1`, `smallthinker` |
 | Apertus, Arcee, BitNet, Deci, Jais, Orion, Pangu Embedded, PLM, Seed-OSS, Xverse | `apertus`, `arcee`, `bitnet`, `deci`, `jais`, `jais2`, `orion`, `pangu-embedded`, `plm`, `seed_oss`, `xverse` |
 | BERT and related encoders, Llama Embed, Gemma Embedding | `bert`, `modern-bert`, `neo-bert`, `nomic-bert`, `nomic-bert-moe`, `jina-bert-v2`, `jina-bert-v3`, `eurobert`, `llama-embed`, `gemma-embedding` |
-| EmbeddingGemma 2 text embeddings | `gemma-embedding2` |
+| EmbeddingGemma 2 text, image and audio embeddings | `gemma-embedding2` with optional Gemma 4 vision/audio projector |
 | T5/Flan-T5 and T5 encoder | `t5`, `t5encoder` |
 | Dream, LLaDA, RND1 (diffusion) | `dream`, `llada`, `llada-moe`, `rnd1` |
 | CogVLM, PaddleOCR, Chameleon (text output), WavTokenizer (audio decoder) | `cogvlm`, `paddleocr`, `chameleon`, `wavtokenizer-dec` |
