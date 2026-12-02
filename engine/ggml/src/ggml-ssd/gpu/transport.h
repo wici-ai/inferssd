@@ -6,6 +6,8 @@
 #include <cstdint>
 
 namespace ssd { namespace gpu {
+inline constexpr uint32_t transport_version = 6;
+
 // A streamed weight's bytes in host memory, copied into its place in a device ring for each graph. Its place is
 // `device`; `start` is where it begins in the ring's virtual order: a graph's items follow each other at increasing
 // starts, never across a multiple of the ring's bytes, and the next graph's begin a pass (the pass bytes, a multiple
@@ -17,6 +19,8 @@ struct stream_item {
     void * device;
     uint64_t start;
     bool pinned = false;
+    // GGUF SSD buffers identify the file extent without exposing readable host data.
+    bool require_file = false;
 };
 
 // A model file the context maps at `base` (its first `bytes`), and a descriptor of it that reads around the page

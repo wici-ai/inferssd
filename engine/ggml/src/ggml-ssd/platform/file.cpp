@@ -548,4 +548,23 @@ bool pread_exact(int fd, void * data, size_t bytes, uint64_t offset, int * error
     return true;
 }
 
+int open_direct_matching(const char * path, int indexed_fd, std::string * error) {
+    file_identity indexed;
+    if (!identity(indexed_fd, indexed)) {
+        if (error) { *error = "cannot identify the indexed file"; }
+        return -1;
+    }
+    const int fd = open_direct(path, error);
+    if (fd < 0) {
+        return -1;
+    }
+    file_identity opened;
+    if (!identity(fd, opened) || opened != indexed) {
+        close_fd(fd);
+        if (error) { *error = "direct handle differs from the indexed file"; }
+        return -1;
+    }
+    return fd;
+}
+
 } } // namespace ssd::platform

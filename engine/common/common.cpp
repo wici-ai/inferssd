@@ -1153,7 +1153,16 @@ common_init_result::common_init_result(common_params & params) :
             params.tensor_buft_overrides.data(),
             params.fit_params_target.data(),
             params.fit_params_min_ctx,
-            params.verbosity >= 4 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+            params.verbosity >= 4 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+            params.ssd_weight_auto_host_bytes.value_or(UINT64_MAX));
+    }
+    if (params.ssd_weight_auto_host_bytes) {
+        try {
+            mparams.ssd_weight_budget = common_auto_weight_budget(params, mparams, cparams);
+        } catch (const std::runtime_error & error) {
+            LOG_ERR("%s: %s\n", __func__, error.what());
+            return;
+        }
     }
 
     llama_model * model = common_model_load(params.model.get_paths(), mparams);
@@ -1507,6 +1516,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
     mparams.defer_experts   = params.defer_experts;
+    mparams.ssd_weight_budget = params.ssd_weight_budget;
     mparams.ssd_homes       = params.ssd_enabled;
     mparams.mtp             = params.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
 

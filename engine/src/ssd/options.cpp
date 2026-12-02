@@ -212,7 +212,7 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
         throw std::runtime_error("GPU backend has no compatible SSD provider table");
     }
     const auto * transport = provider->transport;
-    if (transport && (transport->version != 5 || transport->size != sizeof(*transport) ||
+    if (transport && (transport->version != ssd::gpu::transport_version || transport->size != sizeof(*transport) ||
             transport->runtime_services_size != sizeof(services) || !transport->create ||
             !transport->quiesce || !transport->destroy || !transport->stream_plan || !transport->stream_use ||
             !transport->stream_release || !transport->stream_files)) {

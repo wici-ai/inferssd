@@ -251,6 +251,9 @@ add_test(NAME gallocr_shared_size COMMAND test-gallocr-shared-size)
 set_property(TEST gallocr_shared_size PROPERTY LABELS main)
 inferssd_ci_test(test-gallocr-shared-size gallocr_shared_size)
 
+llama_build_and_test(ssd/test-ssd-weight-budget.cpp)
+inferssd_ci_test(test-ssd-weight-budget test-ssd-weight-budget)
+
 add_executable(test-ssd-runtime-policy ssd/test-ssd-runtime-policy.cpp)
 target_compile_features(test-ssd-runtime-policy PRIVATE cxx_std_17)
 target_compile_options(test-ssd-runtime-policy PRIVATE -ffp-contract=off)

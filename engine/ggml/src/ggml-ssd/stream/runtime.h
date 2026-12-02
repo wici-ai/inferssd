@@ -4,6 +4,7 @@
 #include "../runtime-services.h"
 #include "../gpu/transport.h"
 #include <mutex>
+#include <set>
 #include <vector>
 
 namespace ssd { namespace stream {
@@ -28,6 +29,8 @@ public:
     // the model files the context maps, with descriptors that read around the page cache (the transport owns them):
     // a streamed weight in a mapping is read from the drive; false when there is no GPU transport (closed then)
     bool stream_files(const gpu::stream_file * files, size_t n) noexcept;
+    void use_file_weights() noexcept { file_weights_ = true; }
+    void use_spilled_matrices(ggml_backend_dev_t device, const std::set<const ggml_tensor *> & matrices) noexcept;
     void set_repeat_graphs(bool repeat) noexcept { repeat_graphs_ = repeat; }
     gpu::stream_totals copy_sources() noexcept;
 private:
@@ -41,9 +44,14 @@ private:
     gpu::stream_totals copy_sources_{};
     int phase_ = 0;
     bool streaming_ = true;
+    bool file_weights_ = false;
     bool repeat_graphs_ = true;
+    ggml_backend_dev_t file_device_ = nullptr;
+    const std::set<const ggml_tensor *> * file_matrices_ = nullptr;
+    uint64_t file_room_ = 0;
     ggml_backend_buffer_t ring_ = nullptr;
     std::vector<gpu::stream_item> items_;
+    void refresh_file_room() noexcept;
     bool stream_home(const ggml_tensor *) const noexcept;
     bool stream_place(ggml_backend_t, const ggml_tensor * const *, ggml_tensor * const *, int) noexcept;
     bool stream_copy(ggml_backend_t, int) noexcept;

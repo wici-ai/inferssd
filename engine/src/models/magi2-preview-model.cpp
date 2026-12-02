@@ -300,7 +300,7 @@ void llama_magi2_preview_model::hold_dense(uint64_t workspace, uint64_t extra_ro
     ggml_backend_dev_memory(dev, &free, &total);
     uint64_t room = free > extra_room ? free - extra_room : 0;
     if (device_budget_) { room = std::min(room, device_budget_ - retained_device_bytes_ - workspace); }
-    retained_device_bytes_ += dense_homes_->hold(size_t(room));
+    retained_device_bytes_ += dense_homes_->hold(size_t(room), nullptr);
     dense_placed_ = true;
     LLAMA_LOG_INFO("MAGI-2 shared dense placement on %s: %.2f MiB resident, %.2f MiB streamed\n",
         ggml_backend_dev_name(dev), retained_device_bytes_ / 1048576.0, dense_homes_->streamed_bytes() / 1048576.0);

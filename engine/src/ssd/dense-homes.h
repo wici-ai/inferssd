@@ -41,8 +41,11 @@ public:
         std::string path;
         const void * base;
         size_t bytes;
+        int indexed_fd;
     };
-    void add_file(std::string path, const void * base, size_t bytes) { files_.push_back({std::move(path), base, bytes}); }
+    void add_file(std::string path, const void * base, size_t bytes, int indexed_fd = -1) {
+        files_.push_back({std::move(path), base, bytes, indexed_fd});
+    }
     const std::vector<file> & files() const { return files_; }
     // drops the file pages behind host bytes of the model's mapping (nothing for other memory): a layer's mapped pages
     // go once a device or pinned copy holds its matrices, read from the file again if it streams from them later
@@ -67,7 +70,7 @@ public:
 
     // holds the next layers in order while their copies fit in `budget` bytes of the device's memory: the bytes held
     // anew; a layer held gives up its pinned copy. The work queued on the device must not read the matrices meanwhile.
-    size_t hold(size_t budget);
+    size_t hold(size_t budget, void * host);
     // a pinned copy of the next streamed layer without one, the last in order first (the last to be held again): false
     // when there is none or it cannot be had
     bool pin_next();

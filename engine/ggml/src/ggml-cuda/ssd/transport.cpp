@@ -51,6 +51,7 @@ struct stream_item_state {
     int64_t used = -1;              // the position of its last use
     int file = -1;                  // the registered file it is read from, -1 for an item in host memory
     uint64_t file_offset = 0;
+    bool require_file = false;
     int64_t copied = -1;            // a drive item: the position the worker copied last
     ssd::gpu::stream_io io;
 };
@@ -443,7 +444,7 @@ bool stream_plan_impl(transport_owner & owner, const ssd::gpu::stream_item * ite
     for (size_t i = 0; same && i < n; ++i) {
         const auto & a = s.items[i];
         same = a.name == items[i].name && a.host == items[i].host && a.bytes == items[i].bytes &&
-            a.device == items[i].device && a.start == items[i].start &&
+            a.device == items[i].device && a.start == items[i].start && a.require_file == items[i].require_file &&
             (a.io.source == ssd::gpu::stream_source::pinned) == items[i].pinned;
     }
     if (same) return true;
@@ -475,6 +476,7 @@ bool stream_plan_impl(transport_owner & owner, const ssd::gpu::stream_item * ite
         item.bytes = items[i].bytes;
         item.device = items[i].device;
         item.start = items[i].start;
+        item.require_file = items[i].require_file;
         bool mapped = false;
         if (!items[i].pinned) {
             for (size_t f = 0; f < owner.files.size(); ++f) {
@@ -490,6 +492,11 @@ bool stream_plan_impl(transport_owner & owner, const ssd::gpu::stream_item * ite
                 }
                 break;
             }
+        }
+        if (item.require_file && item.file < 0) {
+            std::fprintf(stderr, "[ssd.transport] no direct source for %s\n", item.name.c_str());
+            if (!stream_drop(s)) fatal("stream copies");
+            return false;
         }
         item.io.source = ssd::gpu::select_stream_source(items[i].pinned, mapped, drive_slots_ready);
         mapped_copies += item.io.source == ssd::gpu::stream_source::mapped;
@@ -673,7 +680,7 @@ bool stream_files(void * p, const ssd::gpu::stream_file * files, size_t n) noexc
 }
 } // namespace
 extern "C" const ssd::gpu::transport_v2 * ggml_backend_cuda_ssd_transport_v2() {
-    static const ssd::gpu::transport_v2 api{5, sizeof(ssd::gpu::transport_v2), sizeof(ssd::runtime_services),
+    static const ssd::gpu::transport_v2 api{ssd::gpu::transport_version, sizeof(ssd::gpu::transport_v2), sizeof(ssd::runtime_services),
         create, quiesce, destroy, stream_plan, stream_use, stream_release, stream_files};
     return &api;
 }
