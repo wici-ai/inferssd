@@ -148,6 +148,12 @@ requires a separate speculative-decoding implementation.
 
 The port follows the [llama.cpp b12900 DeepSeek V3.2 target graph](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/src/models/deepseek32.cpp).
 
+## Mistral Large 4
+
+The native `mistral-large4` target graph loads the published text GGUFs and streams routed experts through the shared SSD path. Sparse indexer layers share the appropriate MLA history, including layers with different RoPE placement. This entry covers text generation. Vision input and the DSpark draft need their matching native graphs.
+
+The port follows [llama.cpp Mistral Large 4 support](https://github.com/ggml-org/llama.cpp/pull/31376). The [pinned ggml-org GGUFs](https://huggingface.co/ggml-org/Mistral-Large-4-1T-A52B-GGUF/tree/7d4f13b81e55e1223b3c125a58af4c19bb1ddf6a) include split checkpoints.
+
 ## Multimodal models
 
 The native server accepts a matching projector GGUF with `--mmproj`. Supported image-input families include LLaVA 1.5/1.6, MiniCPM-V, Pixtral, InternVL 2.5/3, Qwen2-VL, Qwen2.5-VL, Qwen3-VL, LFM2-VL and the vision-capable Gemma 3/4 variants. Supported audio-input families include Ultravox 0.5, Voxtral Mini, Qwen2-Audio, Qwen3-ASR and Gemma 4 E2B/E4B. Qwen2.5-Omni supports image and audio input. [InferSSD projector dispatch](../engine/tools/mtmd/clip.cpp) · [llama.cpp multimodal model list](https://github.com/ggml-org/llama.cpp/blob/08dc1cea9e96f2f6fab5ba0dcb29d5f2b802090d/docs/multimodal.md#pre-quantized-models)
