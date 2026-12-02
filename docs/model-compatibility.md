@@ -51,6 +51,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | Dots3 Note Preview target text | `dots3note` with sparse and sliding-window MLA |
 | Tencent Hy4 target text | `hy_v4` with gated MLA and optional sparse attention with shared indexers |
 | Tencent Hy4 Flash target text | `hy_v4_flash` with pooled sparse attention, sliding-window MLA, latent experts and Engram tables |
+| Ricursive Ripple target text | `ricursive` with gated sliding-window and full attention |
 | Xing4.0 29B A4B target text | `xing4_0` with multi-head latent attention, four-stream hyper-connections and shared/routed experts |
 | Poolside Laguna XS.2, S-2.1 and M.1 text | `laguna` with full and sliding-window attention and per-head or per-element output gating |
 | inclusionAI Ling 3.0 text | `bailingmoe3` hybrid KDA and gated MLA with routed and shared experts |
@@ -95,6 +96,12 @@ The implementation follows [Granite SWA support](https://github.com/ggml-org/lla
 The native `dots3note` graph keeps sparse and sliding-window attention in separate caches. The SSD loader streams dense and expert weights for target generation. The converter accepts the published BF16 and block-scaled FP8 text weights and keeps bundled NextN metadata. Media input and NextN execution have separate support paths.
 
 The port follows [llama.cpp Dots3 Note support](https://github.com/ggml-org/llama.cpp/commit/5a32f7b66ef6cfb3e60deea26e3454cc6ad3438c), the [partial-state correction](https://github.com/ggml-org/llama.cpp/commit/e467e5b5e5ba43071d6151b3d881deb9300d000e), and the [b12900 text graph](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/src/models/dots3note.cpp). The quantized releases are available as [ggml-org GGUFs](https://huggingface.co/ggml-org/dots3-note-prev-GGUF/tree/e5e7f6692337c0782c2bb4e2395174fd99879448).
+
+## Ricursive Ripple
+
+Ripple GGUFs use the native `ricursive` text graph. Sliding-window layers use RoPE and full-attention layers use no positional encoding. Both share the model's scaled embeddings for the learned value residual. The native SSD reader supplies the dense attention and feed-forward weights as needed.
+
+Use the [published Ripple GGUF](https://huggingface.co/AtomicChat/Ripple-65B-Preview-GGUF/tree/df550a7178a87bbfb6ee2bdbd37603c553d536ee) or convert the [original Safetensors](https://huggingface.co/ricursiveAI/Ripple-65B-Preview/tree/d58dbcf43344e27494a40cec6727e180450f4a6b) with `engine/convert_hf_to_gguf.py`. The loader supports the current `attn_vres_lambda` GGUF key and the earlier `attn_valres` spelling. The graph follows [llama.cpp b12900](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/src/models/ricursive.cpp).
 
 ## Tencent Hy4
 

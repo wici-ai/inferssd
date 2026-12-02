@@ -2214,6 +2214,45 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 }
                 type = LLM_TYPE_UNKNOWN;
             } break;
+        case LLM_ARCH_RICURSIVE:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_EMBEDDING_SCALE, hparams.f_embedding_scale, false);
+                ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP, hparams.swiglu_clamp_exp, hparams.n_block(), false);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                if (!hparams.n_swa) {
+                    throw std::runtime_error("Ricursive requires a positive sliding window");
+                }
+                if (ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, false)) {
+                    uint32_t count = 0;
+                    ml.get_arr_n(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, count);
+                    if (count != hparams.n_layer) {
+                        throw std::runtime_error("Ricursive requires a sliding-window flag for every layer");
+                    }
+                } else {
+                    hparams.set_swa_pattern(5);
+                }
+                if (!hparams.is_swa_any()) {
+                    throw std::runtime_error("Ricursive requires a sliding-window attention layer");
+                }
+                auto rope = hparams.swa_layers;
+                ml.get_key_or_arr(LLM_KV_ATTENTION_ROPE_PATTERN, rope, hparams.n_layer, false);
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    const auto head = hparams.n_embd_head_k(il);
+                    const auto rotate = hparams.n_rot(il);
+                    const auto clamp = hparams.swiglu_clamp_exp[il];
+                    if (!head || head != hparams.n_embd_head_v(il) || !std::isfinite(clamp) || clamp < 0 ||
+                            bool(rope[il]) != hparams.is_swa(il) ||
+                            (hparams.is_swa(il) && (!rotate || rotate > head || rotate % 2))) {
+                        throw std::runtime_error(format("invalid Ricursive attention or SwiGLU metadata at layer %u", il));
+                    }
+                }
+                hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+                hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+                ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+                type = hparams.n_layer == 80 ? LLM_TYPE_65B : LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_LAGUNA:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -7355,6 +7394,44 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                             layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
                             layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
                         }
+                    }
+                } break;
+            case LLM_ARCH_RICURSIVE:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    if (!output) {
+                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                    }
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+                        const int64_t head = hparams.n_embd_head_k(i);
+                        const int64_t q = head * hparams.n_head(i);
+                        const int64_t kv = head * hparams.n_head_kv(i);
+                        const int64_t ff = hparams.n_ff(i);
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+                        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", i), {n_embd, q}, 0);
+                        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K, "weight", i), {n_embd, kv}, 0);
+                        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V, "weight", i), {n_embd, kv}, 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {q, n_embd}, 0);
+                        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {head}, 0);
+                        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {head}, 0);
+                        layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, q}, TENSOR_NOT_REQUIRED);
+                        layer.attn_vres_lambda = create_tensor(tn(LLM_TENSOR_ATTN_VRES_LAMBDA, "weight", i), {1}, TENSOR_NOT_REQUIRED);
+                        if (!layer.attn_vres_lambda) {
+                            layer.attn_vres_lambda = create_tensor(tn(LLM_TENSOR_ATTN_VALRES_LEGACY, "weight", i), {1}, TENSOR_NOT_REQUIRED);
+                        }
+                        if (bool(layer.wqkv_gate) != bool(layers[0].wqkv_gate) ||
+                                bool(layer.attn_vres_lambda) != bool(layers[0].attn_vres_lambda)) {
+                            throw std::runtime_error("Ricursive requires consistent attention gate and value residual tensors across layers");
+                        }
+                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), {n_embd}, 0);
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+                        layer.ffn_up = create_tensor(tn(LLM_TENSOR_FFN_UP, "weight", i), {n_embd, ff}, 0);
+                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, ff}, 0);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {ff, n_embd}, 0);
+                        layer.ffn_post_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", i), {n_embd}, 0);
                     }
                 } break;
             case LLM_ARCH_LAGUNA:
@@ -12858,6 +12935,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_laguna>(*this, params);
             } break;
+        case LLM_ARCH_RICURSIVE:
+            {
+                llm = std::make_unique<llm_build_ricursive>(*this, params);
+            } break;
         case LLM_ARCH_MELLUM:
             {
                 if (hparams.swa_type == LLAMA_SWA_TYPE_STANDARD) {
@@ -13493,6 +13574,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_PANGU_EMBED:
         case LLM_ARCH_ERGO:
         case LLM_ARCH_MINICPM5_MOE:
+        case LLM_ARCH_RICURSIVE:
         case LLM_ARCH_LAGUNA:
         case LLM_ARCH_MELLUM:
         case LLM_ARCH_AFMOE:

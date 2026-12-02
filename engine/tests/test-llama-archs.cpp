@@ -130,6 +130,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_MAION_CODER) {
         n_head = 4;
         n_layer = 4;
+    } else if (arch == LLM_ARCH_RICURSIVE) {
+        n_head = 4;
+        n_layer = 4;
     } else if (arch == LLM_ARCH_LIMITE) {
         n_layer = 4;
     } else if (arch == LLM_ARCH_GEMMA4) {
@@ -339,6 +342,16 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             ms.add_kv(LLM_KV_EXPERT_GATING_FUNC, uint32_t(2));
             ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
         }
+    } else if (arch == LLM_ARCH_RICURSIVE) {
+        const std::array<bool, 4> pattern{true, false, true, false};
+        const std::array<float, 4> clamps{2.0f, 0.0f, 2.0f, 0.0f};
+        const LLM_KV kv(arch);
+        gguf_set_arr_data(ret.get(), kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(),
+                GGUF_TYPE_BOOL, pattern.data(), pattern.size());
+        gguf_set_arr_data(ret.get(), kv(LLM_KV_ATTENTION_ROPE_PATTERN).c_str(),
+                GGUF_TYPE_BOOL, pattern.data(), pattern.size());
+        gguf_set_arr_data(ret.get(), kv(LLM_KV_SWIGLU_CLAMP).c_str(), GGUF_TYPE_FLOAT32, clamps.data(), clamps.size());
+        ms.add_kv(LLM_KV_EMBEDDING_SCALE, 16.0f);
     } else if (arch != LLM_ARCH_DOTS3NOTE) {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, uint32_t(2));
     }

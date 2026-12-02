@@ -386,6 +386,8 @@ class TensorNameMap:
             "model.layers.{bid}.self_attn.linear_gate", # hy-v4
         ),
 
+        MODEL_TENSOR.ATTN_VRES_LAMBDA: ("model.layers.{bid}.self_attn.value_res_lambda",),
+
         # Feed-forward norm
         MODEL_TENSOR.FFN_NORM: (
             "gpt_neox.layers.{bid}.post_attention_layernorm",                # gptneox

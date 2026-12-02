@@ -2341,6 +2341,82 @@ class MmprojModel(ModelBase):
         return False
 
 
+@ModelBase.register("RicursiveForCausalLM")
+class RicursiveModel(TextModel):
+    model_arch = gguf.MODEL_ARCH.RICURSIVE
+    # norms: post_attention_layernorm -> ATTN_POST_NORM, pre_feedforward_layernorm -> FFN_PRE_NORM (blk.N.ffn_norm); FFN_NORM is not in the arch's tensor list, it would claim post_attention_layernorm
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        hp = self.hparams
+
+        if (act := hp.get("hidden_act", "silu")) != "silu":
+            raise ValueError(f"Ricursive: unsupported hidden_act {act!r}")
+
+        if (layer_types := hp.get("layer_types")) is None:
+            # RicursiveConfig default: every 5th layer is full attention
+            layer_types = ["full_attention" if i % 5 == 4 else "sliding_attention" for i in range(self.block_count)]
+        if len(layer_types) != self.block_count:
+            raise ValueError(f"Ricursive: layer_types has {len(layer_types)} entries, expected {self.block_count}")
+        if unknown := set(layer_types) - {"sliding_attention", "full_attention"}:
+            raise ValueError(f"Ricursive: unsupported layer_types {sorted(unknown)}")
+        self.is_swa = [t == "sliding_attention" for t in layer_types]
+        # RicursiveConfig discards the stored hybrid_layer_pattern and derives it from layer_types
+        if (pattern := hp.get("hybrid_layer_pattern")) is not None and pattern != [int(swa) for swa in self.is_swa]:
+            logger.warning("Ricursive: hybrid_layer_pattern does not match layer_types, ignoring it")
+        if not any(self.is_swa):
+            raise ValueError("Ricursive: layer_types has no sliding_attention layer, all-full-attention models are not supported")
+
+        if not hp.get("gate_full_precision", True):
+            logger.warning("Ricursive: gate_full_precision is false, llama.cpp computes the attention gate in f32")
+
+        self.use_valres = hp.get("use_valres", False)
+        self.use_gate = hp.get("use_gated_attention", True)
+        names = list(self.model_tensors)
+        if bias := [name for name in names if name.endswith("bias")]:
+            raise ValueError(f"Ricursive: bias tensors are not supported, found {bias[0]!r}")
+        for enabled, suffix in ((self.use_valres, ".self_attn.value_res_lambda"), (self.use_gate, ".self_attn.g_proj.weight")):
+            if enabled and sum(name.endswith(suffix) for name in names) != self.block_count:
+                raise ValueError(f"Ricursive: expected one {suffix!r} tensor per layer")
+
+    def set_vocab(self) -> None:
+        self._set_vocab_gpt2()
+        eos = self.hparams.get("eos_token_id")
+        if isinstance(eos, list):
+            bos = self.hparams.get("bos_token_id")
+            if (eot := next((token for token in eos if token != bos), None)) is not None:
+                self.gguf_writer.add_eot_token_id(eot)
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        hp = self.hparams
+
+        self.gguf_writer.add_vocab_size(hp["vocab_size"])
+        self.gguf_writer.add_rope_dimension_count(hp["head_dim"])
+        self.gguf_writer.add_sliding_window(hp["sliding_window"])
+        self.gguf_writer.add_sliding_window_pattern(self.is_swa)
+        # sliding layers use RoPE, full attention layers use no positional encoding
+        self.gguf_writer.add_attention_rope_pattern(self.is_swa)
+
+        if (embed_scale := hp.get("embed_scale")) is not None:
+            if embed_scale == 0.0:
+                raise ValueError(f"Ricursive: unsupported embed_scale {embed_scale!r}")
+            self.gguf_writer.add_embedding_scale(embed_scale)
+        if (clamp := hp.get("ffn_clamp_threshold")) is not None:
+            if clamp < 0 or not math.isfinite(clamp):
+                raise ValueError(f"Ricursive: unsupported ffn_clamp_threshold {clamp!r}")
+            self.gguf_writer.add_swiglu_clamp([float(clamp)] * self.block_count)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.endswith(".value_res_lambda"):
+            if not self.use_valres:
+                return
+            name += ".weight"
+        elif name.endswith(".g_proj.weight") and not self.use_gate:
+            return
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
 @ModelBase.register("LagunaForCausalLM")
 class LagunaModel(TextModel):
     model_arch = gguf.MODEL_ARCH.LAGUNA

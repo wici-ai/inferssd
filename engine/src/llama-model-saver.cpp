@@ -331,6 +331,17 @@ void llama_model_saver::add_kv_from_model() {
                 [](uint32_t disabled) { return uint32_t(!disabled); });
         add_kv(LLM_KV_ATTENTION_ROPE_PATTERN, rope_enabled, true);
     }
+    if (model->arch == LLM_ARCH_RICURSIVE) {
+        std::array<bool, LLAMA_MAX_LAYERS> use_rope{};
+        for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+            use_rope[il] = hparams.is_swa(il);
+        }
+        for (auto key : {LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, LLM_KV_ATTENTION_ROPE_PATTERN}) {
+            gguf_set_arr_data(gguf_ctx, llm_kv(key).c_str(), GGUF_TYPE_BOOL, use_rope.data(), hparams.n_layer);
+        }
+        add_kv(LLM_KV_SWIGLU_CLAMP, std::vector<float>(
+                hparams.swiglu_clamp_exp.begin(), hparams.swiglu_clamp_exp.begin() + hparams.n_layer));
+    }
     if (model->arch == LLM_ARCH_GRANITE_SWA) {
         add_kv(LLM_KV_DEEPSTACK_MAPPING, model->granite_swa_deepstack_mapping);
     }
