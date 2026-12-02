@@ -116,6 +116,12 @@ llama_ssd_options * llama_magi2_preview_encoder_options(const llama_ssd_options 
 
 bool llama_magi2_preview_facts(const char * manifest, int32_t width, int32_t height, int32_t steps,
         llama_magi2_preview_facts_sink sink, void * userdata, char * error, size_t error_size) {
+    return llama_magi2_preview_facts_for_request(manifest, width, height, steps, 1, 0, sink, userdata, error, error_size);
+}
+
+bool llama_magi2_preview_facts_for_request(const char * manifest, int32_t width, int32_t height, int32_t steps,
+        int32_t cond_rows, int32_t uncond_rows, llama_magi2_preview_facts_sink sink, void * userdata,
+        char * error, size_t error_size) {
     error_to(error, error_size, "");
 #if defined(LLAMA_SSD_STORE)
     try {
@@ -124,7 +130,7 @@ bool llama_magi2_preview_facts(const char * manifest, int32_t width, int32_t hei
         }
         using nlohmann::json;
         using namespace llama_magi2;
-        const preview_t2v_layout request(width, height, 1, 0);
+        const preview_t2v_layout request(width, height, cond_rows, uncond_rows);
         const auto model = llama_magi2_preview_model::open(manifest);
         const auto layout = ssd::store::expert_layout::build(model->routed_layers(), model->source());
         const auto & experts = *layout.abi(); // This checkpoint has one logical BF16 expert layout.
@@ -212,7 +218,8 @@ bool llama_magi2_preview_facts(const char * manifest, int32_t width, int32_t hei
 #endif
             devices.push_back(std::move(candidate));
         }
-        const auto payload = json{{"model", facts}, {"cpu", ggml_backend_dev_name(cpu)},
+        const auto payload = json{{"model", facts}, {"cpu", ggml_backend_dev_name(cpu)}, {"cond_rows", cond_rows},
+            {"uncond_rows", uncond_rows},
             {"devices", devices}, {"minimum_workspace_bytes", workspace},
             {"checkpoint_format", experts.nvfp4 ? "NVFP4" : "BF16"}}.dump();
         sink(payload.data(), payload.size(), userdata);
@@ -223,7 +230,8 @@ bool llama_magi2_preview_facts(const char * manifest, int32_t width, int32_t hei
         error_to(error, error_size, "unknown native MAGI-2 planning error");
     }
 #else
-    (void) manifest; (void) width; (void) height; (void) steps; (void) sink; (void) userdata;
+    (void) manifest; (void) width; (void) height; (void) steps; (void) cond_rows; (void) uncond_rows;
+    (void) sink; (void) userdata;
     error_to(error, error_size, "this build lacks the native InferSSD source store");
 #endif
     return false;
@@ -275,8 +283,8 @@ llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
         }
         uint64_t workspace = 0;
         if (budget) {
-            if (!budget->bytes || budget->steps < 1 || budget->steps > llama_magi2::preview_inference_steps) {
-                throw std::invalid_argument("invalid MAGI-2 staged CUDA device budget or request");
+            if (budget->steps < 1 || budget->steps > llama_magi2::preview_inference_steps) {
+                throw std::invalid_argument("invalid MAGI-2 placement request");
             }
             workspace = preview_request_workspace(llama_magi2::preview_t2v_layout(budget->width, budget->height,
                     budget->cond_rows, budget->uncond_rows), budget->steps);
@@ -337,12 +345,14 @@ llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
                 const auto reserve = result->runtime->services.gpu_reserve_bytes;
                 room = room > reserve ? room - reserve : 0;
                 if (!room) { throw std::runtime_error("no Windows CUDA placement room remains"); }
-                if (dense_budget || room < llama_magi2_preview_tensor_schema().resident_bytes) {
-                    dense_budget = dense_budget ? std::min(dense_budget, room) : room;
-                }
+                dense_budget = llama_magi2::preview_dense_budget(dense_budget, room,
+                    llama_magi2_preview_tensor_schema().resident_bytes, workspace);
             }
         }
 #endif
+        if (dense_budget && !workspace) {
+            throw std::invalid_argument("MAGI-2 SSD staging requires the request dimensions and token counts");
+        }
         result->model->materialize(*result->runtime, result->cpu.get(), bufts[0], dense_budget, workspace);
         result->model->bind_experts(*result->runtime, result->experts, llama_ssd_next_context_epoch());
         result->sched.reset(ggml_backend_sched_new(backends, bufts, result->gpu ? 2 : 1,

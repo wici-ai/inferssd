@@ -463,6 +463,18 @@ int main(int argc, char ** argv) {
         const auto & schema = llama_magi2_preview_tensor_schema();
         require(schema.experts.size() == 108 && schema.resident.size() == 1227, "Preview geometry changed");
         require(schema.resident_bytes == 10674696448ull, "Preview resident byte total changed");
+        const uint64_t short_workspace = 60ull << 20;
+        const uint64_t long_workspace = short_workspace + (48ull << 20);
+        const uint64_t full_room = schema.resident_bytes + long_workspace;
+        const auto bound = llama_magi2::preview_dense_budget;
+        require(bound(0, full_room, schema.resident_bytes, long_workspace) == 0,
+                "fully resident MAGI-2 weights and actual request should fit");
+        require(bound(0, full_room - 1, schema.resident_bytes, long_workspace) == full_room - 1 &&
+                bound(0, full_room - 1, schema.resident_bytes, short_workspace) == 0,
+                "shrinking device room must account for the actual request before switching to staging");
+        require(bound(full_room - 1, full_room - 2, schema.resident_bytes, long_workspace) == full_room - 2 &&
+                bound(full_room - 1, full_room, schema.resident_bytes, long_workspace) == full_room - 1,
+                "an explicit staging limit must intersect the refreshed device budget");
         size_t f32 = 0, bf16 = 0, ema = 0;
         std::set<std::string> names;
         for (const auto & tensor : schema.experts) {

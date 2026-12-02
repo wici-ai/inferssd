@@ -184,7 +184,7 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
             resident_.push_back(load(schema.resident, resident_type));
             return;
         } catch (const llama_ssd_resident_allocation_error &) {
-            if (!can_stream) { throw; }
+            if (!can_stream || !request_bytes) { throw; }
         }
     }
 #ifdef _WIN32

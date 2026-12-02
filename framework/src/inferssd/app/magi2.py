@@ -46,6 +46,10 @@ def planned_arguments(
     device: Optional[str],
     threads: Optional[int],
     staging: Path,
+    *,
+    text_encoder: Optional[Path] = None,
+    prompt_file: Optional[Path] = None,
+    negative_prompt_file: Optional[Path] = None,
 ) -> tuple[str, ...]:
     platform = host_platform()
     model = model.expanduser().resolve(strict=True)
@@ -61,6 +65,10 @@ def planned_arguments(
         "--steps",
         str(steps),
     ]
+    if text_encoder is not None and prompt_file is not None:
+        command.extend(("--text-encoder", str(text_encoder), "--prompt-file", str(prompt_file)))
+        if negative_prompt_file is not None:
+            command.extend(("--negative-prompt-file", str(negative_prompt_file)))
     result = run_captured(command, timeout=120)
     if result.returncode:
         detail = result.stderr.strip().splitlines()

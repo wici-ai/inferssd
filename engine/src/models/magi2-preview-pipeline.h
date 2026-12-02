@@ -48,6 +48,14 @@ private:
     std::array<preview_t2v_segment, 2> segments_{};
 };
 
+inline uint64_t preview_dense_budget(uint64_t planned, uint64_t room,
+        uint64_t resident, uint64_t request_workspace) {
+    if (planned) {
+        return planned < room ? planned : room;
+    }
+    return room < resident || request_workspace > room - resident ? room : 0;
+}
+
 // Fill already-reserved host input spans for the same native request.
 // Draw video first (channel-major), transpose into [48,video_rows], then
 // draw audio directly into [64,audio_rows]. Reuse the same spans in both

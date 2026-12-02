@@ -51,6 +51,9 @@ typedef bool (*llama_magi2_preview_progress)(size_t step, int32_t layer, uint64_
 typedef void (*llama_magi2_preview_facts_sink)(const char * data, size_t length, void * userdata);
 LLAMA_API bool llama_magi2_preview_facts(const char * manifest, int32_t width, int32_t height, int32_t steps,
     llama_magi2_preview_facts_sink sink, void * userdata, char * error, size_t error_size);
+LLAMA_API bool llama_magi2_preview_facts_for_request(const char * manifest, int32_t width, int32_t height, int32_t steps,
+    int32_t cond_rows, int32_t uncond_rows, llama_magi2_preview_facts_sink sink, void * userdata,
+    char * error, size_t error_size);
 
 // Copy host memory limits for the separately fitted GGUF text encoder. Free
 // the returned encoder options with llama_ssd_options_free.
@@ -68,8 +71,8 @@ struct llama_magi2_preview_dense_budget {
     uint64_t bytes;
     int32_t width, height, steps, cond_rows, uncond_rows;
 };
-// Use bounded native SSD staging on Windows CUDA with a per-request device
-// budget. The budget is separate from the expert tier cache configuration.
+// Describe the request before computing native dense placement. A zero byte
+// limit uses the current device room. The limit is separate from the expert cache.
 LLAMA_API struct llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
     const char * manifest, const char * exact_device, int32_t cpu_threads,
     const struct llama_ssd_options * options, const struct llama_magi2_preview_dense_budget * budget,

@@ -75,14 +75,17 @@ def main():
                 value = getattr(args, flag)
                 if value is not None:
                     command.extend(("--" + flag.replace("_", "-"), str(value)))
-            from inferssd.app.magi2 import planned_arguments
-
-            command.extend(planned_arguments(native, args.model, args.width, args.height, args.steps,
-                                             args.ssd_settings, args.device, args.threads, staging))
+            negative_file = None
             if args.negative_prompt is not None or args.negative_prompt_file is not None:
                 negative_file = staging / "negative.txt"
                 negative_file.write_bytes(normalize_prompt(args.negative_prompt, args.negative_prompt_file))
                 command.extend(("--negative-prompt-file", str(negative_file)))
+            from inferssd.app.magi2 import planned_arguments
+
+            command.extend(planned_arguments(native, args.model, args.width, args.height, args.steps,
+                                             args.ssd_settings, args.device, args.threads, staging,
+                                             text_encoder=args.text_encoder, prompt_file=prompt_file,
+                                             negative_prompt_file=negative_file))
             subprocess.run(command, stdin=subprocess.DEVNULL, check=True)
 
             media = Path(__file__).with_name("encode-magi2-preview-media.py")

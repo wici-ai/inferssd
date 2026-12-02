@@ -262,10 +262,26 @@ int inspect(const options & args) {
         std::fwrite(data, 1, length, stdout);
         std::fputc('\n', stdout);
     };
-    if (!llama_magi2_preview_facts(model.c_str(),
+    const char * text_encoder = optional(args, "--text-encoder");
+    const char * prompt_path = optional(args, "--prompt-file");
+    const char * negative_path = optional(args, "--negative-prompt-file");
+    if ((text_encoder == nullptr) != (prompt_path == nullptr) || (negative_path && !prompt_path)) {
+        throw std::invalid_argument("prompt-specific MAGI-2 facts require both --text-encoder and --prompt-file");
+    }
+    int32_t cond_rows = 1, uncond_rows = 0;
+    if (text_encoder) {
+        ggml_backend_load_all();
+        auto params = text_encoder_params(text_encoder);
+        const auto vocab = open_text_encoder_vocab(params);
+        cond_rows = int32_t(tokenize(vocab.get(), prompt_file(prompt_path)).size());
+        const auto negative = negative_path ? prompt_file(negative_path) : llama_magi2_preview_default_negative_prompt();
+        uncond_rows = int32_t(tokenize(vocab.get(), negative).size());
+        if (!cond_rows) { throw std::runtime_error("positive prompt has no tokens"); }
+    }
+    if (!llama_magi2_preview_facts_for_request(model.c_str(),
             number<int32_t>(args, "--width", 448, 16, INT32_MAX),
             number<int32_t>(args, "--height", 256, 16, INT32_MAX),
-            number<int32_t>(args, "--steps", 100, 1, 100), write, nullptr, error, sizeof(error))) {
+            number<int32_t>(args, "--steps", 100, 1, 100), cond_rows, uncond_rows, write, nullptr, error, sizeof(error))) {
         throw std::runtime_error(error);
     }
     return 0;
@@ -346,7 +362,7 @@ int run(const options & args) {
     const llama_magi2_preview_dense_budget budget{dense_budget, width, height, steps, text.positive_rows, text.negative_rows};
     std::unique_ptr<llama_magi2_preview_session, decltype(&llama_magi2_preview_close)> session(
         llama_magi2_preview_open_budgeted(model.c_str(), device.c_str(), batch_threads, ssd.get(),
-            dense_budget ? &budget : nullptr, error, sizeof(error)),
+            &budget, error, sizeof(error)),
         llama_magi2_preview_close);
     if (!session) { throw std::runtime_error(error); }
     if (!llama_magi2_preview_set_threadpool(session.get(), shared_pool ? decode.get() : batch.get(), error, sizeof(error))) {

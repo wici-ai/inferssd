@@ -290,3 +290,37 @@ def test_preview_prefers_full_gpu_residency_when_available(preview, tmp_path):
     assert dict(zip(args[::2], args[1::2]))["--device"] == "CUDA0"
     assert "--dense-device-budget" not in args
     assert "dense_device_budget_bytes" not in receipts[-1]
+
+
+@pytest.mark.parametrize("preview", ("CUDA",), indirect=True)
+def test_preview_passes_actual_prompt_files_to_staged_admission(preview, tmp_path, monkeypatch):
+    _, model, found, _, _, _ = preview
+    found["minimum_workspace_bytes"] = (18 << 30) - found["model"]["dense_bytes"]
+    found["devices"][1].update(free_bytes=11 << 30, gpu_experts=False)
+    encoder = tmp_path / "encoder.gguf"
+    positive = tmp_path / "prompt.txt"
+    negative = tmp_path / "negative.txt"
+    positive.write_text("word " * 1025, encoding="utf-8")
+    negative.write_text("", encoding="utf-8")
+
+    def inspect(argv, **kwargs):
+        assert argv[10:] == [
+            "--text-encoder", str(encoder), "--prompt-file", str(positive),
+            "--negative-prompt-file", str(negative),
+        ]
+        assert len(positive.read_text(encoding="utf-8").split()) == 1025
+        assert negative.read_text(encoding="utf-8") == ""
+        return SimpleNamespace(stdout=json.dumps(found), returncode=0)
+
+    monkeypatch.setattr(magi2, "run_captured", inspect)
+    found["devices"][1]["staged_working_bytes"] = 10 << 30
+    def get_plan():
+        return magi2.planned_arguments(
+            "native", model, 16, 16, 1, None, None, None, tmp_path,
+            text_encoder=encoder, prompt_file=positive, negative_prompt_file=negative,
+        )
+
+    assert get_plan()[1] == "CUDA1"
+    found["minimum_workspace_bytes"] += 48 << 20
+    found["devices"][1]["staged_working_bytes"] += 48 << 20
+    assert get_plan()[1] == "CPU"
