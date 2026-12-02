@@ -1421,6 +1421,10 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     common_context_seq_rm_type res = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
 
     llama_memory_clear(mem, true);
+    if (llama_n_rs_seq(ctx) == 0 && llama_memory_guarantees_partial_seq_rm(mem)) {
+        llama_synchronize(ctx);
+        return res;
+    }
 
     // eval 2 tokens to check if the context is compatible
     std::vector<llama_token> tmp;

@@ -111,6 +111,7 @@ def run_model(
         )
     captured = []
     chat_tokens = None
+    startup_read_bytes = None
     with log.open("wb") as stream:
         process = subprocess.Popen(
             command,
@@ -134,6 +135,16 @@ def run_model(
                 except (URLError, TimeoutError):
                     pass
                 time.sleep(0.15)
+            if name == "ssd":
+                startup = log.read_text(encoding="utf-8", errors="replace")
+                startup_entries = IO_STATS.findall(startup)
+                startup_read_bytes = (
+                    json.loads(startup_entries[-1])["direct_read_bytes"] if startup_entries else 0
+                )
+                if startup_read_bytes:
+                    raise RuntimeError(
+                        f"SSD startup read model weights with warmup disabled, see {log}"
+                    )
             actual_vocab = request(port, "v1/models")["data"][0]["meta"]["n_vocab"]
             if actual_vocab < 7 or vocabulary_size not in (None, actual_vocab):
                 raise RuntimeError(
@@ -239,6 +250,8 @@ def run_model(
     if not entries:
         raise RuntimeError(f"{name} did not report SSD reads, see {log}")
     stats = entries[-1]
+    if startup_read_bytes is not None:
+        stats["startup_direct_read_bytes"] = startup_read_bytes
     if (
         stats["direct_read_bytes"] <= 0
         or not 0 < stats["peak_weight_bytes"] <= weight_budget

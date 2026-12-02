@@ -13,6 +13,8 @@
 #include "ggml-ssd/platform/file.h"
 #include "ggml-ssd/stream/cpu-weights.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -32,6 +34,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <typeinfo>
 #include <vector>
 
 //
@@ -5033,6 +5036,12 @@ bool llama_memory_seq_rm(
     }
 
     return mem->seq_rm(seq_id, p0, p1);
+}
+
+bool llama_memory_guarantees_partial_seq_rm(llama_memory_t mem) {
+    // These concrete implementations use position-tagged KV cells. Their
+    // restricted or recurrent counterparts still need the runtime probe.
+    return mem && (typeid(*mem) == typeid(llama_kv_cache) || typeid(*mem) == typeid(llama_kv_cache_iswa));
 }
 
 void llama_memory_seq_cp(

@@ -726,6 +726,10 @@ extern "C" {
                  llama_pos p0,
                  llama_pos p1);
 
+    // True for memory implementations that guarantee removal of any valid sequence range.
+    // False means this capability is not guaranteed without checking the context.
+    LLAMA_API bool llama_memory_guarantees_partial_seq_rm(llama_memory_t mem);
+
     // Copy all tokens that belong to the specified sequence to another sequence
     // p0 < 0 : [0,  p1]
     // p1 < 0 : [p0, inf)
