@@ -1104,7 +1104,7 @@ class TextModel(ModelBase):
             self.gguf_writer.add_embedding_length(n_embd)
             logger.info(f"gguf: embedding length = {n_embd}")
 
-        if (n_ff := self.find_hparam(["intermediate_size", "n_inner", "hidden_dim"], optional=True)) is not None:
+        if (n_ff := self.find_hparam(["prefix_dense_intermediate_size", "intermediate_size", "n_inner", "hidden_dim"], optional=True)) is not None:
             self.gguf_writer.add_feed_forward_length(n_ff)
             logger.info(f"gguf: feed forward length = {n_ff}")
 
@@ -1398,6 +1398,9 @@ class TextModel(ModelBase):
         if chkhsh == "d772b220ace2baec124bed8cfafce0ead7d6c38a4b65ef11261cf9d5d62246d1":
             # ref: https://huggingface.co/CohereLabs/tiny-aya-base
             res = "tiny_aya"
+        if chkhsh == "52df12b4c8d4176e7481aab4b6e8454d1fd0a210a04a574f6d4e067d10e23c3e":
+            # ref: https://huggingface.co/CohereLabs/North-Mini-Code-1.0
+            res = "cohere2moe"
         if chkhsh == "e636dc30a262dcc0d8c323492e32ae2b70728f4df7dfe9737d9f920a282b8aea":
             # ref: https://huggingface.co/Qwen/Qwen1.5-7B
             res = "qwen2"
@@ -8821,6 +8824,78 @@ class Cohere2Model(TextModel):
             return
 
         yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("Cohere2MoeForCausalLM")
+class Cohere2MoeModel(TextModel):
+    model_arch = gguf.MODEL_ARCH.COHERE2MOE
+    _expert_tensor_re = re.compile(r"model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(down_proj|gate_proj|up_proj)\.weight")
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.n_nextn = int(self.hparams.get("num_nextn_predict_layers", 0) or 0)
+        if self.n_nextn:
+            self.block_count += self.n_nextn
+            self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+        self._experts: dict[tuple[int, str], dict[int, Tensor]] = {}
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id)
+        return {
+            name.replace("language_model.", "", 1): load for name, load in tensors.items()
+            if not name.startswith(("model.vision_tower.", "model.multi_modal_projector."))
+        }
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        hparams = self.hparams
+        n_dense_lead = hparams.get("first_k_dense_replace", 0)
+        if (mlp_layer_types := hparams.get("mlp_layer_types")) is not None:
+            n_dense_lead = next((i for i, layer_type in enumerate(mlp_layer_types) if layer_type != "dense"), len(mlp_layer_types))
+
+        self.gguf_writer.add_logit_scale(hparams["logit_scale"])
+        self.gguf_writer.add_sliding_window(hparams["sliding_window"])
+        self.gguf_writer.add_sliding_window_pattern([layer_type == "sliding_attention" for layer_type in hparams["layer_types"]])
+        self.gguf_writer.add_vocab_size(hparams["vocab_size"])
+        self.gguf_writer.add_expert_feed_forward_length(hparams["intermediate_size"])
+        self.gguf_writer.add_leading_dense_block_count(n_dense_lead)
+        self.gguf_writer.add_expert_weights_norm(hparams.get("norm_topk_prob", False))
+        if (n_shared := hparams.get("num_shared_experts", 0)) > 0:
+            if hparams.get("shared_expert_combination_strategy", "average") != "average":
+                raise ValueError("Cohere2 MoE requires averaging shared and routed experts")
+            self.gguf_writer.add_expert_shared_count(n_shared)
+            self.gguf_writer.add_expert_shared_feed_forward_length(hparams["intermediate_size"] * n_shared)
+        if self.n_nextn:
+            self.gguf_writer.add_nextn_predict_layers(self.n_nextn)
+        self.gguf_writer.add_rope_dimension_count(hparams["head_dim"])
+        self.gguf_writer.add_rope_scaling_type(gguf.RopeScalingType.NONE)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.endswith(".bias"):
+            if torch.any(LazyTorchTensor.to_eager(data_torch) != 0):
+                raise ValueError(f"Bias tensor {name!r} is not zero.")
+            return
+
+        if (match := self._expert_tensor_re.fullmatch(name)) is not None:
+            layer, expert = int(match[1]), int(match[2])
+            weight_name = match[3]
+            key = (layer, weight_name)
+            experts = self._experts.setdefault(key, {})
+            experts[expert] = data_torch
+            n_experts = self.hparams["num_experts"]
+            if len(experts) == n_experts:
+                tensor = torch.stack([experts[i] for i in range(n_experts)], dim=0)
+                del self._experts[key]
+                merged_name = f"model.layers.{layer}.mlp.experts.{weight_name}.weight"
+                yield from super().modify_tensors(tensor, merged_name, layer)
+            return
+
+        yield from super().modify_tensors(data_torch, name, bid)
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+        if self._experts:
+            raise ValueError(f"Incomplete Cohere2 MoE expert groups: {list(self._experts)}")
 
 
 @ModelBase.register("OlmoForCausalLM")
