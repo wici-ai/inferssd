@@ -1161,10 +1161,19 @@ void ggml_set_f32_nd(const struct ggml_tensor * tensor, int i0, int i1, int i2, 
 
 // ggml_compute_forward_mul_mat
 
+static bool ggml_cpu_matmul_keep_src1_f32(const struct ggml_tensor * node) {
+    return node->src[0]->type == GGML_TYPE_F16 && node->src[1]->type == GGML_TYPE_F32 &&
+        ggml_get_op_params_i32(node, 1) == GGML_HINT_KEEP_SRC1_F32;
+}
+
+static enum ggml_type ggml_cpu_mul_mat_vec_dot_type(const struct ggml_tensor * node) {
+    return ggml_cpu_matmul_keep_src1_f32(node) ? GGML_TYPE_F32 : type_traits_cpu[node->src[0]->type].vec_dot_type;
+}
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
-    const enum ggml_type type,
+    const enum ggml_type vec_dot_type,
     const int64_t num_rows_per_vec_dot,
     const int64_t ir0_start,
     const int64_t ir0_end,
@@ -1178,8 +1187,8 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 
     const bool src1_cont = ggml_is_contiguous(src1);
 
-    ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
-    enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
+    ggml_vec_dot_t const vec_dot = src0->type == GGML_TYPE_F16 && vec_dot_type == GGML_TYPE_F32
+        ? (ggml_vec_dot_t) ggml_vec_dot_f16_f32 : type_traits_cpu[src0->type].vec_dot;
 
     // broadcast factors
     const int64_t r2 = ne12 / ne02;
@@ -1263,7 +1272,7 @@ void ggml_compute_forward_mul_mat(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    enum ggml_type           const vec_dot_type         = type_traits_cpu[src0->type].vec_dot_type;
+    const enum ggml_type            vec_dot_type         = ggml_cpu_mul_mat_vec_dot_type(dst);
     ggml_from_float_t        const from_float           = type_traits_cpu[vec_dot_type].from_float;
     int64_t                  const vec_dot_num_rows     = type_traits_cpu[src0->type].nrows;
 
@@ -1293,7 +1302,7 @@ void ggml_compute_forward_mul_mat(
 
     const bool src1_cont = ggml_is_contiguous(src1);
 
-    if (src1_cont) {
+    if (src1_cont && !ggml_cpu_matmul_keep_src1_f32(dst)) {
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
@@ -1435,7 +1444,7 @@ UseGgmlGemm2:;
         if ((nr0 % 2 != 0) || (ne11 % 2 != 0) || ((ir0_end - ir0_start) % 2 != 0) || ((ir1_end - ir1_start) % 2 != 0)) {
             num_rows_per_vec_dot = 1;
         }
-        ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
+        ggml_compute_forward_mul_mat_one_chunk(params, dst, vec_dot_type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
 
         if (nth >= nchunk0 * nchunk1) {
             break;
@@ -2930,7 +2939,7 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_MUL_MAT:
                     {
-                        const enum ggml_type vec_dot_type = type_traits_cpu[node->src[0]->type].vec_dot_type;
+                        const enum ggml_type vec_dot_type = ggml_cpu_mul_mat_vec_dot_type(node);
 
                         if (node->src[1]->type != vec_dot_type) {
                             cur = ggml_row_size(vec_dot_type, ggml_nelements(node->src[1]));

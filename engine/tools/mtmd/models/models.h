@@ -63,6 +63,7 @@ private:
     const int n_tiles;
     const int tile_side; // patches per tile side
 
+    ggml_tensor * build_mm(ggml_tensor * w, ggml_tensor * x) const override;
     ggml_tensor * build_tile_inp();
     ggml_tensor * gather(ggml_tensor * src, const std::string & name, int idx_len);
     ggml_tensor * interp_down(ggml_tensor * src, int side, int new_side);

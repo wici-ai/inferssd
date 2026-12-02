@@ -20,6 +20,14 @@
 // Member method implementations
 // ---------------------------------------------------------------------------
 
+ggml_tensor * clip_graph_granite4_vision::build_mm(ggml_tensor * w, ggml_tensor * x) const {
+    auto * out = clip_graph::build_mm(w, x);
+    if (w->type == GGML_TYPE_F16 && x->type == GGML_TYPE_F32) {
+        ggml_mul_mat_set_hint(out, GGML_HINT_KEEP_SRC1_F32);
+    }
+    return out;
+}
+
 // split the stacked tiles into the batch axis, then run the usual patch embedding
 ggml_tensor * clip_graph_granite4_vision::build_tile_inp() {
     ggml_tensor * inp_raw = build_inp_raw();

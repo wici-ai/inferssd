@@ -447,6 +447,7 @@ extern "C" {
     enum ggml_op_hint {
         GGML_HINT_NONE             = 0,
         GGML_HINT_SRC0_IS_HADAMARD = 1,
+        GGML_HINT_KEEP_SRC1_F32    = 2, // CPU MUL_MAT with F16 weights and F32 activations
     };
 
     // model file types
@@ -1510,7 +1511,6 @@ extern "C" {
             enum ggml_prec       prec);
 
     // change the hint of a matrix multiplication (op_params[1])
-    // note: currently informational only, the kernels do not read it
     GGML_API void ggml_mul_mat_set_hint(
             struct ggml_tensor * a,
             enum ggml_op_hint    hint);
