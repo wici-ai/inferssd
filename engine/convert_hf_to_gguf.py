@@ -17866,6 +17866,16 @@ class NemotronHModel(GraniteHybridModel):
                 raise ValueError(f"Unprocessed experts: {experts}")
 
 
+@ModelBase.register("NemotronH_Nano_Omni_Reasoning_V3")
+class NemotronOmniTextModel(NemotronHModel):
+    model_arch = gguf.MODEL_ARCH.NEMOTRON_H_MOE
+    is_moe = True
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id)
+        return {name: load for name, load in tensors.items() if name.startswith("language_model.")}
+
+
 @ModelBase.register("LlamaBidirectionalModel")
 class LlamaEmbedNemotronModel(LlamaModel):
     model_arch = gguf.MODEL_ARCH.LLAMA_EMBED
@@ -23978,7 +23988,7 @@ def get_model_architecture(hparams: dict[str, Any], model_type: ModelType) -> st
     ):
         return arch
 
-    if model_type == ModelType.MMPROJ and arch == "NemotronH_Nano_Omni_Reasoning_V3":
+    if arch == "NemotronH_Nano_Omni_Reasoning_V3":
         return arch
 
     if model_type == ModelType.TEXT and arch == "NEOChatModel" and vision_config.get("model_type") == "neo_vision":
