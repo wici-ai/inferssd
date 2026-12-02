@@ -199,7 +199,8 @@ struct tier {
     // The grouped engine's fixed device bytes as its last reservation measured them (vram_group_geometry): a release
     // frees them with the pass's buffers, and the same format reserves the same again. 0 before the first.
     size_t group_fixed_bytes=0;
-    bool group_pass=false,group_in_place=false;
+    bool group_pass=false,group_in_place=false,ungated_prefill=false;
+    std::vector<int32_t> prefill_expert_ids;
     std::vector<int32_t> group_tokens,group_first,group_request,group_transient;
     std::vector<vram_group_route> group_routes;
     std::vector<double> group_us;
@@ -506,7 +507,8 @@ struct tier {
     // "up/down" of every format, "up/gate/down" where gate's type is not up's, in declaration order (receipts)
     static std::string format_name(const expert_format & x){
         std::string s=ggml_type_name(ggml_type(x.type[0]));
-        if(x.type[1]!=x.type[0])s+=std::string("/")+ggml_type_name(ggml_type(x.type[1]));
+        if(!x.payload[1])s+="/ungated";
+        else if(x.type[1]!=x.type[0])s+=std::string("/")+ggml_type_name(ggml_type(x.type[1]));
         return s+"/"+ggml_type_name(ggml_type(x.type[2]));
     }
     std::string format_names() const{
@@ -516,7 +518,7 @@ struct tier {
     }
     // An expert's three roles at `base`, laid out as its format's.
     static vram_compute_expert roles_at(const char * base,const expert_format & f){
-        return {base,base+f.role_bytes[0],base+f.role_bytes[0]+f.role_bytes[1]};
+        return {base,f.payload[1]?base+f.role_bytes[0]:nullptr,base+f.role_bytes[0]+f.role_bytes[1]};
     }
     // A request names each role by its bytes in the layout (format k's payload); one that names another is refused.
     void check_roles(size_t k,const ssd_vram_source * role,const char * refused) const{
@@ -530,7 +532,7 @@ struct tier {
     void copy_roles(char * dst,const void * const src[3],const expert_format & f,cudaMemcpyKind kind,cudaStream_t stream) const{
         for(int i=0;i<3;++i){
             const size_t n=f.payload[i];
-            cuda_check(cudaMemcpyAsync(dst,src[i],n,kind,stream));
+            if(n)cuda_check(cudaMemcpyAsync(dst,src[i],n,kind,stream));
             if(f.role_bytes[i]>n)cuda_check(cudaMemsetAsync(dst+n,0,f.role_bytes[i]-n,stream));
             dst+=f.role_bytes[i];
         }
@@ -1053,7 +1055,7 @@ struct tier {
     // or at the first decode token at the latest. Only an automatic elastic tier starts from one block: a byte budget
     // is its base, taken at the first decode token as before.
     void reserve(){
-        if(table || has_storage() || priority.empty())return;
+        if(ungated_prefill || table || has_storage() || priority.empty())return;
         const auto & q=ggml_memory_query::instance();
         int current=device;
         if(current<0)cuda_check(cudaGetDevice(&current));else cuda_check(cudaSetDevice(current));
@@ -1119,8 +1121,8 @@ struct tier {
     void reserve_prefill_engine(int ntokens){
         if(ntokens<1)throw std::runtime_error("invalid grouped prefill engine reserve");
         // a cold prefill's first layer announces its pass before prepare creates the engine, which reserves then
-        group_wanted_rows=ntokens>vector_tokens?ntokens:0;
-        if(ntokens>vector_tokens && group)reserve_group(ntokens);
+        group_wanted_rows=ungated_prefill || ntokens>vector_tokens?ntokens:0;
+        if(group_wanted_rows && group)reserve_group_optional(group_wanted_rows);
     }
     // The engine for a pass of ntokens as the prompt's graph is reserved (ssd_vram_elastic_api reserve_pass): its
     // buffers then come from the room the graph's ubatch is sized in, while the tier can still give blocks back;
@@ -1128,7 +1130,7 @@ struct tier {
     // Held at exactly this size: a smaller ubatch tried after a larger one was refused gives the larger's rows back.
     void reserve_prefill_pass(int ntokens){
         if(ntokens<1)throw std::runtime_error("invalid grouped prefill pass reserve");
-        const int rows=ntokens>vector_tokens?ntokens:0;
+        const int rows=ungated_prefill || ntokens>vector_tokens?ntokens:0;
         if(group && group_rows>rows){drain();release_group();}
         reserve_prefill_engine(ntokens);
     }
@@ -1178,6 +1180,17 @@ struct tier {
             (unsigned long long)l.route_bytes,(unsigned long long)l.token_bytes,(unsigned long long)l.output_bytes,
             (unsigned long long)l.fixed_bytes,(unsigned long long)l.bytes_per_token,rows,group_api->device_bytes(group),
             group_api->host_bytes(group));
+    }
+    void reserve_group_optional(int rows){
+        if(!ungated_prefill){reserve_group(rows);return;}
+        try{
+            reserve_group(rows);
+        }catch(const std::exception & e){
+            char error[512]={};
+            if(group_api->release(group,error,sizeof(error)))throw std::runtime_error(error);
+            group_rows=0;group_output=nullptr;publish_engine_held();
+            std::fprintf(stderr,"[ssd_vram_prefill_engine] ungated grouped workspace unavailable: %s fallback=cpu\n",e.what());
+        }
     }
     void release_group(){
         if(!group || !group_rows)return;
@@ -1773,12 +1786,16 @@ struct tier {
             expert_format x;
             for(int r=0;r<3;++r){
                 const ssd_expert_role & role=L.formats[k].role[r];
+                if(r==SSD_EXPERT_GATE && !role.bytes){x.type[r]=GGML_TYPE_COUNT;continue;}
                 if(role.type<0 || role.type>=int(GGML_TYPE_COUNT) || !role.bytes)throw std::runtime_error("invalid VRAM expert format");
                 x.type[r]=role.type;x.payload[r]=size_t(role.bytes);x.role_bytes[r]=(x.payload[r]+4095)&~size_t(4095);
             }
             x.bytes=x.role_bytes[0]+x.role_bytes[1]+x.role_bytes[2];
             found.push_back(x);
         }
+        ungated_prefill=!found.empty() && !found.front().payload[SSD_EXPERT_GATE];
+        if(std::any_of(found.begin(),found.end(),[&](const expert_format & f){return (f.payload[SSD_EXPERT_GATE]==0)!=ungated_prefill;}))
+            throw std::runtime_error("cannot mix gated and ungated CUDA expert formats");
         std::vector<int> map(SSD_VRAM_MAX_LAYERS,-1),order;
         for(int i=0;i<L.n_layers;++i){
             const int layer=L.layers[i].id,k=L.layers[i].format;
@@ -1799,7 +1816,7 @@ struct tier {
             const size_t b=formats[size_t(layer_format[size_t(layer)])].bytes;
             layer_class[size_t(layer)]=uint8_t(std::lower_bound(class_bytes.begin(),class_bytes.end(),b)-class_bytes.begin());
         }
-        pool_classes=vram_slot_table::sequence(layer_class,priority,priority.size()*size_t(L.experts));
+        if(!ungated_prefill)pool_classes=vram_slot_table::sequence(layer_class,priority,priority.size()*size_t(L.experts));
         latent=L.latent;hidden=L.hidden;n_experts=L.experts;
     }
     // The format a layer's jobs run with until the next layer is prepared.
@@ -1824,7 +1841,7 @@ struct tier {
                     !format_api->launch || !format_api->host_rows)
                 throw std::runtime_error("explicit-format VRAM engine ABI mismatch");
             for(auto & x:formats){
-                if(x.engine)continue;
+                if(x.engine || ungated_prefill)continue;
                 char error[512]={};
                 x.engine=format_api->create(device,latent,hidden,x.rows,x.type[0],x.type[1],x.type[2],error,sizeof(error));
                 if(!x.engine)throw std::runtime_error(error);
@@ -1837,7 +1854,7 @@ struct tier {
             // The batched prefill engine, one for all the formats. Formats the CUDA backend's products do not serve keep
             // the CPU for their grouped prefill.
             group_api=ssd_vram_group_compute_get_api();
-            if(!group_api || group_api->version!=4 || group_api->size!=sizeof(*group_api) || !group_api->create ||
+            if(!group_api || group_api->version!=5 || group_api->size!=sizeof(*group_api) || !group_api->create ||
                     !group_api->reserve || !group_api->release || !group_api->begin_layer || !group_api->compute ||
                     !group_api->finish_layer || !group_api->input_rows || !group_api->geometry || !group_api->destroy ||
                     !group_api->device_bytes || !group_api->host_bytes)
@@ -1846,7 +1863,7 @@ struct tier {
             for(const auto & x:formats){ups.push_back(x.type[0]);gates.push_back(x.type[1]);downs.push_back(x.type[2]);}
             char error[512]={};
             group_fixed_bytes=0; // a new engine, maybe of another format: nothing measured it yet
-            group=group_api->create(device,latent,hidden,int(formats.size()),ups.data(),gates.data(),downs.data(),error,sizeof(error));
+            group=group_api->create(device,latent,hidden,n_experts,int(formats.size()),ups.data(),gates.data(),downs.data(),error,sizeof(error));
             if(!group)std::fprintf(stderr,"[ssd_vram_prefill_engine] status=unavailable format=%s error=%s fallback=cpu\n",
                 format_names().c_str(),error);
             publish_engine_held();
@@ -1861,7 +1878,7 @@ struct tier {
         }
         // A cold prefill only needs the transient slots and the engine's workspace. Defer the large decode arena until
         // the graph has created its cuBLAS handles and finished capture.
-        if(!allocate_cache)return;
+        if(!allocate_cache || ungated_prefill)return;
         // The tier takes memory from here on: what the card offers now, after the first graph's library allocations
         // (kernels, cuBLAS handles) that nothing counts, is what the reserve is kept against.
         ggml_memory_query::instance().anchor(device);
@@ -1902,7 +1919,7 @@ struct tier {
     void prepare_format(const ssd_vram_request * r,int count,int * slots,int counted=-1){
         if(count<0 || count>(counted<0?16:256) || counted>count || (count && (!r || !slots)))throw std::runtime_error("VRAM request count");
         if(count)std::fill(slots,slots+count,-1);
-        if(!active || !count)return;
+        if(ungated_prefill || !active || !count)return;
         initialize_format(r[0].layer);
         for(int j=0;j<count;++j){
             if(!std::isfinite(r[j].weight) || r[j].weight<0)throw std::runtime_error("VRAM routing weight");
@@ -2294,7 +2311,7 @@ struct tier {
         sink_seed_slot.clear();sink_seed_pending.clear();
         if(prefill_live || prefill_queued || active || have_token)
             throw std::runtime_error("grouped prefill outside a retained prefill phase");
-        if(!keep_across_requests || !count)return;
+        if((!keep_across_requests && !ungated_prefill) || !count)return;
         if(growth_deferred)observe_settle();
         if(unified)reclaim_host(0,"floor");
         // A prefill without a tier yet (none made at load) reserves its engine and transient scratch here; its decode
@@ -2306,10 +2323,12 @@ struct tier {
                 throw std::runtime_error("invalid grouped-prefill expert key");
             check_roles(cur,r[j].role,"grouped-prefill role bytes are not the layout's");
         }
+        prefill_expert_ids.clear();
+        if(ungated_prefill)for(int j=0;j<count;++j)prefill_expert_ids.push_back(r[j].expert);
         // no prefill lane (the CUDA backend's products do not serve the formats): the CPU's
         if(!group)return;
         // the batched engine for the pass sizes announced (reserve_accumulate), before any read starts
-        if(group && group_wanted_rows>group_rows)reserve_group(group_wanted_rows);
+        if(group && group_wanted_rows>group_rows)reserve_group_optional(group_wanted_rows);
         prefill_slots.resize(size_t(count));
         if(!table){
             std::fill(prefill_slots.begin(),prefill_slots.end(),-1);
@@ -2327,14 +2346,15 @@ struct tier {
         prefill_live=true;
     }
     int transient_prefill_available() const{
-        return format_mode && group && prefill_transient_arena && prefill_transient_bytes==stride*prefill_transient_slots;
+        return format_mode && group && (!ungated_prefill || (group_rows>0 && group_rows>=group_wanted_rows)) &&
+            prefill_transient_arena && prefill_transient_bytes==stride*prefill_transient_slots;
     }
     // The prepared layer's grouped-prefill lane (ssd_vram_prefill_api v9): one engine serves every declared format.
     void lane(ssd_vram_prefill_lane & l) const{
         l={};
-        if(!format_mode || !group)return;
+        if(!format_mode || !group || (ungated_prefill && (!group_rows || group_wanted_rows>group_rows)))return;
         l.engine=SSD_VRAM_PREFILL_ENGINE_BATCHED;
-        l.vector_tokens=vector_tokens;
+        l.vector_tokens=ungated_prefill?0:vector_tokens;
         l.in_place=host_readable;l.post_norm=1;
         vram_group_geometry g={};group_api->geometry(group,&g);
         l.route_bytes=g.route_bytes;l.token_bytes=g.token_bytes;l.output_bytes=g.output_bytes;
@@ -2351,13 +2371,14 @@ struct tier {
         const ssd_vram_activation * a=&options->activation;
         // a pass of more than vector_tokens tokens runs the batched engine; the post norm: the batched engine applies
         // it, and so does the vector path of a one-token pass (as decode's CPU does to the tier's unweighted rows)
-        const bool batched=ntokens>vector_tokens;
+        const bool ungated=a->kind==SSD_VRAM_ACTIVATION_RELU_SQR;
+        const bool batched=ungated || ntokens>vector_tokens;
         if(!group)throw std::runtime_error("grouped prefill without the batched engine");
         if(options->post_norm && (!std::isfinite(options->post_norm_eps) || options->post_norm_eps<=0))
             throw std::runtime_error("invalid grouped-prefill post norm");
-        if(input_stride!=size_t(latent)*sizeof(float) ||
+        if(input_stride!=size_t(latent)*sizeof(float) || ungated!=ungated_prefill ||
                 (a->kind!=SSD_VRAM_ACTIVATION_SITU && a->kind!=SSD_VRAM_ACTIVATION_SWIGLU_CLAMP &&
-                 a->kind!=SSD_VRAM_ACTIVATION_SWIGLU))
+                 a->kind!=SSD_VRAM_ACTIVATION_SWIGLU && !ungated))
             throw std::runtime_error("grouped-prefill input or activation format");
         const size_t route_count=size_t(nslots)*size_t(ntokens);
         for(size_t i=0;i<route_count;++i){
@@ -2375,8 +2396,10 @@ struct tier {
                 if(transient[i].source!=SSD_VRAM_PREFILL_TRANSIENT_RAM &&
                         transient[i].source!=SSD_VRAM_PREFILL_TRANSIENT_SSD)
                     throw std::runtime_error("invalid grouped-prefill transient source");
-                for(int role=0;role<3;++role)if(!transient[i].role[role])
-                    throw std::runtime_error("null grouped-prefill transient payload");
+                for(int role=0;role<3;++role){
+                    if(bool(transient[i].role[role])!=bool(now().payload[role]))
+                        throw std::runtime_error("invalid grouped-prefill transient role");
+                }
                 for(int j=0;j<i;++j)if(transient[j].request_index==request)
                     throw std::runtime_error("duplicate grouped-prefill transient request");
             }
@@ -2391,14 +2414,25 @@ struct tier {
         prefill_transient.clear();
         if(transient_count)prefill_transient.assign(transient,transient+transient_count);
         prefill_input_stride=input_stride;prefill_nslots=nslots;prefill_ntokens=ntokens;prefill_activation=*a;
-        if(options->post_norm){prefill_post_norm.assign(options->post_norm,options->post_norm+latent);prefill_post_norm_eps=options->post_norm_eps;}
-        else prefill_post_norm.clear();
+        prefill_post_norm.clear();
+        prefill_post_norm_eps=options->post_norm_eps;
+        if(options->post_norm && !ungated){
+            prefill_post_norm.assign(options->post_norm,options->post_norm+latent);
+        }
         group_pass=batched;
         group_in_place=batched && host_readable && options->in_place;
         if(group_pass){
             // the input rows of the tokens with GPU work go straight into the engine's page-locked staging
             prefill_input.clear();prefill_output.clear();
             build_group_layer(static_cast<const uint8_t *>(q),input_stride);
+            if(ungated && options->post_norm){
+                if(prefill_expert_ids.size()!=prefill_slots.size())throw std::runtime_error("missing grouped-prefill expert IDs");
+                prefill_post_norm.resize(group_request.size()*size_t(latent));
+                for(size_t g=0;g<group_request.size();++g){
+                    const float * scale=options->post_norm+size_t(prefill_expert_ids[size_t(group_request[g])])*latent;
+                    std::copy_n(scale,latent,prefill_post_norm.data()+g*latent);
+                }
+            }
         }else{
             prefill_input.assign(static_cast<const uint8_t *>(q),
                     static_cast<const uint8_t *>(q)+size_t(ntokens)*input_stride);
