@@ -112,7 +112,7 @@ struct llama_model_loader {
     std::vector<std::pair<int, ggml_tensor *>> homed_matrices;
     bool no_alloc;
     size_t ssd_weight_budget = 0;
-    const struct llama_model_ssd_file * user_ssd_file = nullptr;
+    const struct llama_model_ssd_index * user_ssd_index = nullptr;
     const struct ggml_ssd_weights * shared_ssd_weights = nullptr;
 
     llama_files files;

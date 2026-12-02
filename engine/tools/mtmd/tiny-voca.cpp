@@ -3,9 +3,11 @@
 
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "ggml/src/ggml-ssd/platform/file.h"
 #include "gguf.h"
 #include "llama-cpp.h"
 #include "src/llama-ext.h"
+#include "src/llama-gguf-shards.h"
 
 #include <algorithm>
 #include <cmath>
@@ -32,24 +34,17 @@ constexpr int n_embd = 192;
 
 class projector_source {
 public:
-    explicit projector_source(const char * path) : path(path), file(ggml_fopen(path, "rb"), std::fclose) {
-        if (!file) {
-            throw std::runtime_error("unable to open the Tiny-Voca projector");
+    explicit projector_source(const char * path)
+        : shards(llama_gguf_open_shards(path, true)), metadata(shards.front().header.get()) {
+        files.reserve(shards.size());
+        for (const auto & shard : shards) {
+            const int fd = ssd::platform::stream_fd(shard.file.get());
+            uint64_t size;
+            if (!ssd::platform::file_size(fd, size) || size > SIZE_MAX) {
+                throw std::runtime_error("unable to determine Tiny-Voca projector length: " + shard.path);
+            }
+            files.push_back({shard.path.c_str(), size_t(size), fd});
         }
-        ggml_context * tensors = nullptr;
-        metadata.reset(gguf_init_from_file_ptr(file.get(), {true, &tensors}));
-        tensor_meta.reset(tensors);
-        if (!metadata || !tensor_meta) {
-            throw std::runtime_error("unable to index the Tiny-Voca projector");
-        }
-        if (std::fseek(file.get(), 0, SEEK_END) != 0) {
-            throw std::runtime_error("unable to determine the Tiny-Voca projector length");
-        }
-        const auto end = std::ftell(file.get());
-        if (end < 0) {
-            throw std::runtime_error("unable to determine the Tiny-Voca projector length");
-        }
-        size = end;
     }
 
     llama_model_ptr stack(const std::string & prefix, uint32_t layers, const llama_model * main, size_t budget,
@@ -65,30 +60,36 @@ public:
         const uint32_t heads = u32("clip.gen.audio.attention.head_count");
         gguf_set_val_u32(out.get(), "tiny-voca.attention.head_count", heads);
         gguf_set_val_u32(out.get(), "tiny-voca.attention.head_count_kv", heads);
-        const int64_t eps_key = gguf_find_key(metadata.get(), "clip.gen.audio.attention.layer_norm_epsilon");
+        const int64_t eps_key = gguf_find_key(metadata, "clip.gen.audio.attention.layer_norm_epsilon");
         if (eps_key < 0) {
             throw std::runtime_error("Tiny-Voca projector is missing the attention epsilon");
         }
-        gguf_set_val_f32(out.get(), "tiny-voca.attention.layer_norm_epsilon", gguf_get_val_f32(metadata.get(), eps_key));
+        gguf_set_val_f32(out.get(), "tiny-voca.attention.layer_norm_epsilon", gguf_get_val_f32(metadata, eps_key));
         gguf_set_val_f32(out.get(), "tiny-voca.rope.freq_base", tiny_voca::rope_theta);
         gguf_set_val_bool(out.get(), "tiny-voca.attention.causal", false);
 
         ranges.clear();
-        const size_t base = gguf_get_data_offset(metadata.get());
-        for (int64_t i = 0; i < gguf_get_n_tensors(metadata.get()); ++i) {
-            const std::string name = gguf_get_tensor_name(metadata.get(), i);
-            if (name.rfind(prefix, 0) != 0) {
-                continue;
+        for (size_t shard_idx = 0; shard_idx < shards.size(); ++shard_idx) {
+            const auto & shard = shards[shard_idx];
+            const size_t size = files[shard_idx].bytes;
+            const size_t base = gguf_get_data_offset(shard.header.get());
+            for (int64_t i = 0; i < gguf_get_n_tensors(shard.header.get()); ++i) {
+                const std::string name = gguf_get_tensor_name(shard.header.get(), i);
+                if (name.rfind(prefix, 0) != 0) {
+                    continue;
+                }
+                ggml_tensor tensor = *ggml_get_tensor(shard.tensors.get(), name.c_str());
+                ggml_set_name(&tensor, name.substr(prefix.size()).c_str());
+                const size_t off = gguf_get_tensor_offset(shard.header.get(), i);
+                const size_t bytes = ggml_nbytes(&tensor);
+                if (base > size || off > size - base || bytes > size - base - off) {
+                    throw std::runtime_error("invalid Tiny-Voca frame stack tensor extent: " + shard.path + ": " + name);
+                }
+                if (!ranges.emplace(tensor.name, extent{shard_idx, base + off, bytes}).second) {
+                    throw std::runtime_error("duplicate Tiny-Voca frame stack tensor: " + name);
+                }
+                gguf_add_tensor(out.get(), &tensor);
             }
-            ggml_tensor tensor = *ggml_get_tensor(tensor_meta.get(), name.c_str());
-            ggml_set_name(&tensor, name.substr(prefix.size()).c_str());
-            const size_t off = gguf_get_tensor_offset(metadata.get(), i);
-            const size_t bytes = ggml_nbytes(&tensor);
-            if (base > size || off > size - base || bytes > size - base - off) {
-                throw std::runtime_error("invalid Tiny-Voca frame stack tensor extent");
-            }
-            ranges.emplace(tensor.name, extent{base + off, bytes});
-            gguf_add_tensor(out.get(), &tensor);
         }
         if (ranges.size() != layers * 18 + 2) {
             throw std::runtime_error("unexpected Tiny-Voca frame stack tensor count");
@@ -106,8 +107,8 @@ public:
         auto * shared_weights = llama_model_ssd_weights(main);
         llama_model_ptr model;
         if (shared_weights) {
-            const llama_model_ssd_file indexed{path, size, get_extent, shared_weights};
-            model.reset(llama_model_init_from_user_ssd(out.get(), read_tensor, this, params, indexed));
+            const llama_model_ssd_index indexed{files.data(), files.size(), get_extent, this, shared_weights};
+            model.reset(llama_model_init_from_user_ssd_index(out.get(), read_tensor, this, params, indexed));
         } else {
             model.reset(llama_model_init_from_user(out.get(), read_tensor, this, params));
         }
@@ -119,25 +120,24 @@ public:
 
 private:
     struct extent {
+        size_t file;
         size_t offset;
         size_t bytes;
     };
-    const char * path;
-    std::unique_ptr<FILE, decltype(&std::fclose)> file;
-    gguf_context_ptr metadata;
-    ggml_context_ptr tensor_meta;
+    std::vector<llama_gguf_shard> shards;
+    const gguf_context * metadata;
+    std::vector<llama_model_ssd_index::file> files;
     std::map<std::string, extent> ranges;
-    size_t size = 0;
 
     uint32_t u32(const char * key) const {
-        const auto id = gguf_find_key(metadata.get(), key);
+        const auto id = gguf_find_key(metadata, key);
         if (id < 0) {
             throw std::runtime_error(std::string("Tiny-Voca projector is missing ") + key);
         }
-        return gguf_get_val_u32(metadata.get(), id);
+        return gguf_get_val_u32(metadata, id);
     }
 
-    static bool get_extent(const ggml_tensor * tensor, void * userdata, size_t * offset) {
+    static bool get_extent(const ggml_tensor * tensor, void * userdata, size_t * file, size_t * offset) {
         const auto & self = *static_cast<projector_source *>(userdata);
         const auto it = self.ranges.find(tensor->name);
         if (it == self.ranges.end()) {
@@ -146,6 +146,7 @@ private:
         if (it->second.bytes != ggml_nbytes(tensor)) {
             throw std::runtime_error(std::string("incorrect Tiny-Voca tensor size: ") + tensor->name);
         }
+        *file = it->second.file;
         *offset = it->second.offset;
         return true;
     }
@@ -153,8 +154,9 @@ private:
     static void read_tensor(ggml_tensor * tensor, void * userdata) {
         auto & self = *static_cast<projector_source *>(userdata);
         const size_t bytes = ggml_nbytes(tensor);
+        size_t file = 0;
         size_t offset = 0;
-        if (!get_extent(tensor, userdata, &offset)) {
+        if (!get_extent(tensor, userdata, &file, &offset)) {
             // Frame stacks take input embeddings. The generated token table is unused.
             if (tensor->type == GGML_TYPE_F32 && std::string(tensor->name).find(".scale") != std::string::npos) {
                 std::vector<float> ones(ggml_nelements(tensor), 1.0f);
@@ -165,8 +167,7 @@ private:
             return;
         }
         std::vector<uint8_t> data(bytes);
-        if (std::fseek(self.file.get(), long(offset), SEEK_SET) != 0 ||
-                std::fread(data.data(), 1, bytes, self.file.get()) != bytes) {
+        if (!ssd::platform::pread_exact(self.files[file].indexed_fd, data.data(), bytes, offset)) {
             throw std::runtime_error(std::string("unable to read Tiny-Voca tensor ") + tensor->name);
         }
         ggml_backend_tensor_set(tensor, data.data(), 0, bytes);

@@ -187,6 +187,21 @@ struct llama_model_ssd_file {
     const struct ggml_ssd_weights * weights;
 };
 
+struct llama_model_ssd_index {
+    struct file {
+        const char * path;
+        size_t bytes;
+        int indexed_fd;
+    };
+    const file * files;
+    size_t n_files;
+    // Resolve a tensor to an original indexed file and absolute byte offset.
+    // Return false for generated data.
+    bool (*locate)(const struct ggml_tensor * tensor, void * data, size_t * file_index, size_t * offset);
+    void * locate_data;
+    const struct ggml_ssd_weights * weights;
+};
+
 // Load a graph with caller-supplied metadata and file offsets into an existing
 // SSD budget. Only synthetic tensors call set_tensor_data. The callbacks and
 // their userdata are needed during loading only.
@@ -196,3 +211,11 @@ LLAMA_API struct llama_model * llama_model_init_from_user_ssd(
         void * set_tensor_data_ud,
         struct llama_model_params params,
         const struct llama_model_ssd_file & source);
+
+// The supplied read-only descriptors must stay open until this call returns.
+LLAMA_API struct llama_model * llama_model_init_from_user_ssd_index(
+        struct gguf_context * metadata,
+        llama_model_set_tensor_data_t set_tensor_data,
+        void * set_tensor_data_ud,
+        struct llama_model_params params,
+        const struct llama_model_ssd_index & source);

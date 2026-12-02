@@ -13407,15 +13407,9 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    const auto * user_source = ml.user_ssd_file;
-    std::unique_ptr<llama_file> user_file;
-    if (user_source) {
-        user_file = std::make_unique<llama_file>(user_source->path, "rb");
-        if (user_file->size() != user_source->bytes) {
-            throw std::runtime_error("SSD source size changed after indexing");
-        }
-    }
-    std::vector<ggml_backend_buffer_t> shard_buffers(ml.ssd_weight_budget ? (user_file ? 1 : ml.files.size()) : 0);
+    const auto * user_source = ml.user_ssd_index;
+    const size_t n_files = user_source ? user_source->n_files : ml.files.size();
+    std::vector<ggml_backend_buffer_t> shard_buffers(ml.ssd_weight_budget ? n_files : 0);
     if (ml.ssd_weight_budget) {
         const auto * shared_weights = user_source ? user_source->weights : ml.shared_ssd_weights;
         pimpl->ssd_weights.reset(shared_weights ?
@@ -13430,10 +13424,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         std::vector<ggml_tensor *> generated;
         for (ggml_tensor * tensor = ggml_get_first_tensor(ctx_ptr.get()); tensor;
                 tensor = ggml_get_next_tensor(ctx_ptr.get(), tensor)) {
-            uint32_t idx = 0;
+            size_t idx = 0;
             size_t offset;
             if (user_source) {
-                if (!user_source->offset(tensor, ml.set_tensor_data_ud, &offset)) {
+                if (!user_source->locate(tensor, user_source->locate_data, &idx, &offset)) {
                     if (gguf_find_tensor(ml.metadata, tensor->name) >= 0) {
                         throw std::runtime_error(format("missing SSD extent for %s", tensor->name));
                     }
@@ -13450,11 +13444,12 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             }
             auto & buffer = shard_buffers.at(idx);
             if (!buffer) {
-                const char * path = user_source ? user_source->path : ml.paths.at(idx).c_str();
-                const auto & file = user_file ? *user_file : *ml.files.at(idx);
-                ggml_backend_buffer_ptr opened(ggml_ssd_buffer_open(pimpl->ssd_weights.get(), path, file.file_id(), 0, file.size()));
+                const auto file = user_source ? user_source->files[idx] : llama_model_ssd_index::file{
+                        ml.paths.at(idx).c_str(), ml.files.at(idx)->size(), ml.files.at(idx)->file_id()};
+                ggml_backend_buffer_ptr opened(ggml_ssd_buffer_open(
+                        pimpl->ssd_weights.get(), file.path, file.indexed_fd, 0, file.bytes));
                 if (!opened) {
-                    throw std::runtime_error(format("cannot open SSD extent in %s", path));
+                    throw std::runtime_error(format("cannot open SSD extent in %s", file.path));
                 }
                 buffer = opened.get();
                 bufs.push_back(std::move(opened));
@@ -13789,7 +13784,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         homes->finish();
         for (size_t i = 0; i < shard_buffers.size(); ++i) {
             if (auto * buffer = shard_buffers[i]) {
-                homes->add_file(user_source ? user_source->path : ml.paths[i], ggml_backend_buffer_get_base(buffer),
+                homes->add_file(user_source ? user_source->files[i].path : ml.paths[i], ggml_backend_buffer_get_base(buffer),
                     ggml_backend_buffer_get_size(buffer), ggml_ssd_weight_fd(buffer));
             }
         }
