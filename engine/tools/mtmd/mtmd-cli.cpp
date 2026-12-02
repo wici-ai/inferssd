@@ -10,6 +10,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "mtmd-ssd-fit.h"
+#include "inferssd/options.h"
 
 #include <vector>
 #include <limits.h>
@@ -98,15 +99,15 @@ struct mtmd_cli_context {
         llama_init = common_init_from_params(params);
         model = llama_init->model();
         lctx = llama_init->context();
+        if (!model || !lctx) {
+            exit(1);
+        }
+
         vocab = llama_model_get_vocab(model);
         smpl = common_sampler_init(model, params.sampling);
         n_threads = params.cpuparams.n_threads;
         batch = llama_batch_init(1, 0, 1); // batch for next token generation
         n_batch = params.n_batch;
-
-        if (!model || !lctx) {
-            exit(1);
-        }
 
         if (!llama_model_chat_template(model, nullptr) && params.chat_template.empty()) {
             LOG_ERR("Model does not have chat template.\n");
@@ -299,6 +300,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    common_ssd_enable_auto_host_limit(params);
     mtmd_cli_context ctx(params);
     LOG_INF("%s: loading model: %s\n", __func__, params.model.path.c_str());
 

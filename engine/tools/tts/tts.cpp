@@ -16,7 +16,7 @@
 #include "qwen3tts.h"
 #include "mtmd-zonos3-codec.h"
 #include "zonos3.h"
-#include "../../src/llama-ext.h"
+#include "inferssd/options.h"
 
 #define JSON_ASSERT GGML_ASSERT
 #include <nlohmann/json.hpp>
@@ -650,13 +650,7 @@ static std::optional<int> run_audio_generator(common_params params) {
             params.n_ubatch = std::min(params.n_ubatch, params.n_batch);
         }
         params.n_parallel = 1;
-        if (!params.ssd_weight_budget && !params.ssd_weight_auto_host_bytes) {
-            uint64_t available;
-            if (llama_ssd_host_room(available)) {
-                params.ssd_weight_auto_host_bytes = available;
-                params.ssd_enabled = true;
-            }
-        }
+        common_ssd_enable_auto_host_limit(params);
         auto initialized = common_init_from_params(params);
         const auto * model = initialized->model();
         auto * ctx = initialized->context();
