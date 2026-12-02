@@ -7,6 +7,14 @@ from .constants import MODEL_ARCH, MODEL_TENSOR, MODEL_TENSORS, TENSOR_NAMES
 
 class TensorNameMap:
     mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
+        MODEL_TENSOR.DECISION_OPTION_NORM: ("decision_head.candidate_norm",),
+        MODEL_TENSOR.DECISION_QUERY_NORM: ("decision_head.query_norm",),
+        MODEL_TENSOR.DECISION_KEY: ("decision_head.key",),
+        MODEL_TENSOR.DECISION_QUERY: ("decision_head.query",),
+        MODEL_TENSOR.DECISION_OPTION_MLP: ("decision_head.candidate_mlp",),
+        MODEL_TENSOR.DECISION_QUERY_MLP: ("decision_head.query_mlp",),
+        MODEL_TENSOR.DECISION_SCORER_OUT: ("decision_head.scalar",),
+
         MODEL_TENSOR.RES_SCALE_IN: (
             "model.input_hidden_states",  # zaya1
         ),

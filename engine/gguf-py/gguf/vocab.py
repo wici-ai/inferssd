@@ -53,6 +53,7 @@ class SpecialVocab:
     special_token_ids: dict[str, int]
     chat_template: str | Sequence[Mapping[str, str]] | None
     clean_spaces: bool | None
+    normalizer_nfc: bool
 
     def __init__(
         self, path: str | os.PathLike[str], load_merges: bool = False,
@@ -68,6 +69,7 @@ class SpecialVocab:
         self.merges = []
         self.chat_template = None
         self.clean_spaces = None
+        self.normalizer_nfc = False
         self.prefer_post_processor = prefer_post_processor
         if special_token_types is not None:
             self.special_token_types = special_token_types
@@ -157,6 +159,8 @@ class SpecialVocab:
         if tokenizer_file.is_file():
             with open(tokenizer_file, encoding = 'utf-8') as f:
                 tokenizer = json.load(f)
+            normalizer = tokenizer.get('normalizer')
+            self.normalizer_nfc = isinstance(normalizer, dict) and normalizer.get('type') == 'NFC'
             if self.load_merges:
                 merges = tokenizer.get('model', {}).get('merges')
                 if isinstance(merges, list) and merges:
@@ -202,6 +206,9 @@ class SpecialVocab:
                 tokenizer_config['eos_token'] = special_eos = special_sep
             if post_processor := tokenizer.get('post_processor'):
                 for processor in post_processor.get('processors', [post_processor]):
+                    if self.prefer_post_processor and processor.get('type') == 'ByteLevel':
+                        self.add_special_token.setdefault('bos', False)
+                        self.add_special_token.setdefault('eos', False)
                     if processor.get('type') == 'RobertaProcessing':
                         self.add_special_token['bos'] = True
                         self.add_special_token['eos'] = True

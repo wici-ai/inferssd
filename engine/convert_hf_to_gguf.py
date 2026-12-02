@@ -1008,7 +1008,8 @@ class ModelBase:
     @staticmethod
     def load_hparams(dir_model: Path, is_mistral_format: bool):
         if not is_mistral_format:
-            for load_hparams in (load_tiny_voca_hparams, load_kokoro_hparams, load_pockettts_hparams):
+            for load_hparams in (load_tiny_voca_hparams, load_kokoro_hparams, load_pockettts_hparams,
+                                 load_vllm_decision2_hparams):
                 if (hparams := load_hparams(dir_model)) is not None:
                     return hparams
 
@@ -1664,15 +1665,20 @@ class TextModel(ModelBase):
     def _set_vocab_none(self) -> None:
         self.gguf_writer.add_tokenizer_model("none")
 
-    def _set_vocab_gpt2(self) -> None:
+    def _set_vocab_gpt2(self, *, preserve_tokenizer_options: bool = False) -> None:
         tokens, toktypes, tokpre = self.get_vocab_base()
         self.gguf_writer.add_tokenizer_model("gpt2")
         self.gguf_writer.add_tokenizer_pre(tokpre)
         self.gguf_writer.add_token_list(tokens)
         self.gguf_writer.add_token_types(toktypes)
 
-        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
+        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True, prefer_post_processor=preserve_tokenizer_options)
         special_vocab.add_to_gguf(self.gguf_writer)
+        if preserve_tokenizer_options:
+            if special_vocab.normalizer_nfc:
+                self.gguf_writer.add_normalizer_nfc(True)
+            if special_vocab.clean_spaces is not None:
+                self.gguf_writer.add_clean_spaces(special_vocab.clean_spaces)
 
     def _set_vocab_qwen(self):
         dir_model = self.dir_model
@@ -5920,6 +5926,106 @@ class Qwen3Model(Qwen2Model):
                 return
 
         yield from super().modify_tensors(data_torch, name, bid)
+
+
+def load_vllm_decision2_hparams(dir_model: Path) -> dict[str, Any] | None:
+    config_path = dir_model / "config.json"
+    if not config_path.is_file():
+        return None
+    with config_path.open(encoding="utf-8") as f:
+        package = json.load(f)
+    if package.get("decision_format") != "vllm-sr-decision" or package.get("model_type") != "decision2":
+        return None
+
+    backbone_config = Path(package["backbone"]["config"])
+    head_config = Path(package["model_config"])
+    if backbone_config != Path("backbone/config.json") or head_config.is_absolute() or ".." in head_config.parts:
+        raise ValueError("unsupported Decision 2.0 package config paths")
+
+    logger.info("gguf: detected vllm-sr Decision 2.0 checkpoint")
+    hparams = ModelBase.load_hparams(dir_model / backbone_config.parent, False)
+    hparams["architectures"] = ["VllmDecision2Model"]
+    with (dir_model / head_config).open(encoding="utf-8") as f:
+        hparams["decision"] = json.load(f)
+    with (dir_model / "score_bias.json").open(encoding="utf-8") as f:
+        hparams["decision"]["score_bias"] = json.load(f)["offsets"]
+    return hparams
+
+
+@ModelBase.register("VllmDecision2Model")
+class VllmDecision2Model(Qwen3Model):
+    model_arch = gguf.MODEL_ARCH.VLLM_DECISION2
+
+    # torch.nn.LayerNorm default, used by the head
+    _HEAD_NORM_EPS = 1e-5
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        head = self.hparams["decision"]
+        if head["architecture"] != "qwen3-text-endpoints-global-query-shared-bilinear-mlp" or head["head_variant"] != "shared":
+            raise ValueError(f"unsupported decision head: {head['architecture']}")
+
+    def index_tensors(self, *args, **kwargs) -> dict[str, Callable[[], Tensor]]:
+        # the backbone weights are in their own directory
+        dir_model, self.dir_model = self.dir_model, self.dir_model / "backbone"
+        try:
+            return super().index_tensors(*args, **kwargs)
+        finally:
+            self.dir_model = dir_model
+
+    def get_tensors(self) -> Iterator[tuple[str, Tensor]]:
+        yield from super().get_tensors()
+        from safetensors.torch import load_file
+        for name, data in load_file(self.dir_model / "decision_head.safetensors").items():
+            yield "decision_head." + name, data
+
+    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
+        # the head is computed in F32
+        if new_name.startswith("decision."):
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+    def set_vocab(self):
+        try:
+            self._set_vocab_sentencepiece()
+        except FileNotFoundError:
+            self._set_vocab_gpt2(preserve_tokenizer_options=True)
+        self.gguf_writer.add_chat_template([{"name": "systemone", "template": self._systemone_template()}])
+
+    @classmethod
+    def _systemone_template(cls) -> str:
+        # prompt follows decision2/_vendor/dev2model/decision_model.py (segments) of the model repo
+        # the pieces of the prompt are tokenized one by one, the server gives the text that separates them (sep)
+        # and the text that starts the span of a question or of an option (mark_question, mark_option)
+        # the head reads the last token of each option and the last token of the question
+        # the start of an option is a piece of its own, so that the spans of two options are not joined
+        # the keys of JSON objects are given in sorted order
+        def text(value: str) -> str:
+            return "{{ " + json.dumps(value) + " }}"
+
+        def render(name: str) -> str:
+            return "{{ " + name + " if " + name + " is string else " + name + " | tojson(separators=[',', ':']) }}"
+
+        option = (
+            "{% set d = o.description %}"
+            "{% if q.type == 'noul' and d is none %}{% set d = 'Yes' if o.key == 'true' else 'No' %}{% endif %}"
+            "{{ {'description': d, 'key': o.key} | tojson(separators=[',', ':']) }}"
+        )
+        return (
+            "{% for q in questions %}"
+            + text("Context:\n") + render("state")
+            + text("\n\nTask type: ") + "{{ q.type }}" + text("\nQuestion:\n") + render("q.instructions") + text("\nOptions:")
+            + "{% for o in q.options %}{{ sep }}" + text("\n<option>\n") + "{{ sep }}{{ mark_option }}" + option + text("\n</option>") + "{% endfor %}"
+            + "{{ sep }}{{ mark_question }}" + text("\n\nSelect the single option best supported by the context and instructions.\nDecision:")
+            + "{% endfor %}"
+        )
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_decision_type("vllm-decision2")
+        self.gguf_writer.add_layer_norm_eps(self._HEAD_NORM_EPS)
+        for offsets in self.hparams["decision"]["score_bias"].values():
+            self.gguf_writer.add_decision_score_bias(offsets)
 
 
 @ModelBase.register("Qwen3MoeForCausalLM")
