@@ -461,9 +461,10 @@ enum projector_type {
     PROJECTOR_TYPE_LFM3A,
     PROJECTOR_TYPE_LFM3A_GEN,
     PROJECTOR_TYPE_VOXTRAL_RT,
-
     PROJECTOR_TYPE_CHATTERBOX,
     PROJECTOR_TYPE_CHATTERBOX_SPKENC,
+    PROJECTOR_TYPE_FISH_S2_GEN,
+    PROJECTOR_TYPE_DRAMA3_GEN,
 };
 
 static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
@@ -555,6 +556,8 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_MOSHI_GEN, "moshi_gen"},
     { PROJECTOR_TYPE_QWEN3TTS_GEN, "qwen3tts_gen"},
     { PROJECTOR_TYPE_ZONOS3_GEN,   "zonos3_gen"},
+    { PROJECTOR_TYPE_FISH_S2_GEN,  "fish_s2_gen"},
+    { PROJECTOR_TYPE_DRAMA3_GEN,   "drama3_gen"},
 };
 
 static projector_type clip_projector_type_from_string(const std::string & str) {

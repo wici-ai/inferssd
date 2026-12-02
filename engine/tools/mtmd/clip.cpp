@@ -4428,14 +4428,8 @@ struct clip_model_loader {
         load_audio_generator_tensors(clip, false, true);
     }
 
-    void load_qwen3tts(clip_ctx & clip, int expected_width, bool & has_speaker) {
-        std::string proj;
-        get_string("clip.gen.audio.projector_type", proj);
-        if (proj != "qwen3tts_gen") {
-            throw std::runtime_error("Qwen3-TTS requires the matching audio generator GGUF");
-        }
+    void load_code_predictor_geometry(clip_ctx & clip, int expected_width) {
         auto & hp = clip.model.hparams;
-        clip.model.proj_type = PROJECTOR_TYPE_QWEN3TTS_GEN;
         hp.patch_size = 1;
         hp.rope_theta = 1000000.0f;
         get_u32("clip.gen.audio.projection_dim", hp.projection_dim, true);
@@ -4447,13 +4441,46 @@ struct clip_model_loader {
         if (hp.projection_dim != expected_width || hp.n_embd <= 0 || hp.n_head <= 0 || hp.n_head_kv <= 0 ||
                 hp.n_head % hp.n_head_kv != 0 || hp.n_embd % hp.n_head != 0 || hp.n_layer <= 0 || hp.n_layer > 64 ||
                 !std::isfinite(hp.eps) || hp.eps <= 0.0f) {
-            throw std::runtime_error("invalid Qwen3-TTS code predictor geometry");
+            throw std::runtime_error("invalid audio code predictor geometry");
         }
+    }
+
+    void load_qwen3tts(clip_ctx & clip, int expected_width, bool & has_speaker) {
+        std::string proj;
+        get_string("clip.gen.audio.projector_type", proj);
+        if (proj != "qwen3tts_gen") {
+            throw std::runtime_error("Qwen3-TTS requires the matching audio generator GGUF");
+        }
+        clip.model.proj_type = PROJECTOR_TYPE_QWEN3TTS_GEN;
+        load_code_predictor_geometry(clip, expected_width);
         proj.clear();
         get_string("clip.audio.projector_type", proj, false);
         has_speaker = proj == "qwen3tts_spkenc" && tensor_meta("a.conv1d.0.weight");
         const bool has_reference = tensor_meta("a.gen.enc.quant.rest.codebook.weight") != nullptr;
         load_audio_generator_tensors(clip, false, has_speaker || has_reference);
+    }
+
+    void load_fish_tts(clip_ctx & clip, int expected_width, bool drama, bool speaker) {
+        std::string projector;
+        get_string("clip.gen.audio.projector_type", projector);
+        if (projector != (drama ? "drama3_gen" : "fish_s2_gen")) {
+            throw std::runtime_error("Fish Audio speech requires the matching GGUF sidecar");
+        }
+        clip.model.proj_type = drama ? PROJECTOR_TYPE_DRAMA3_GEN : PROJECTOR_TYPE_FISH_S2_GEN;
+        load_code_predictor_geometry(clip, expected_width);
+        auto & hp = clip.model.hparams;
+        hp.audio_sample_rate = 44100;
+        if (hp.n_embd != expected_width) {
+            throw std::runtime_error("Fish Audio sidecar and backbone have different embedding widths");
+        }
+        if (speaker) {
+            std::string encoder;
+            get_string("clip.audio.projector_type", encoder, true);
+            if (drama || encoder != "fish_s2_spkenc") {
+                throw std::runtime_error("the Fish Audio sidecar has no matching reference speaker encoder");
+            }
+        }
+        load_audio_generator_tensors(clip, false, speaker);
     }
 
     void load_zonos3(clip_ctx & clip, int expected_width, std::vector<std::string> & voices) {
@@ -5323,6 +5350,16 @@ clip_ctx * clip_init_qwen3tts(const char * fname, clip_context_params params, gg
     return ctx.release();
 }
 
+clip_ctx * clip_init_fish_tts(const char * fname, clip_context_params params, ggml_ssd_weights * weights,
+        int expected_width, bool drama, bool speaker) {
+    auto ctx = std::make_unique<clip_ctx>(params);
+    clip_model_loader loader(fname, weights);
+    loader.load_fish_tts(*ctx, expected_width, drama, speaker);
+    ctx->buf_compute_meta.resize(ctx->max_nodes * ggml_tensor_overhead() +
+            ggml_graph_overhead_custom(ctx->max_nodes, false));
+    return ctx.release();
+}
+
 clip_ctx * clip_init_zonos3(const char * fname, clip_context_params params, ggml_ssd_weights * weights,
         int expected_width, std::vector<std::string> & voices) {
     auto ctx = std::make_unique<clip_ctx>(params);
@@ -5418,6 +5455,40 @@ void clip_audio_generator_eval(clip_ctx * ctx, int n_threads, ggml_cgraph * grap
         throw;
     }
     ggml_backend_sched_reset(ctx->sched.get());
+}
+
+ggml_backend_buffer_t clip_audio_generator_alloc_state(clip_ctx * ctx, ggml_context * tensors) {
+    for (auto backend : ctx->backend_ptrs) {
+        const auto buft = ggml_backend_get_default_buffer_type(backend);
+        const size_t bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(tensors, buft);
+        if (!bytes || bytes > ggml_backend_buft_get_max_size(buft)) {
+            continue;
+        }
+        ssd::host::allocation_ticket ticket;
+        if (ctx->ssd_services && ctx->ssd_services->host) {
+            const auto dev = ggml_backend_get_device(backend);
+            const bool accelerator = backend != ctx->backend_cpu && !ssd::gpu::shares_host_memory(dev);
+            if (accelerator) {
+                size_t available = 0, total = 0;
+                ggml_backend_dev_memory(dev, &available, &total);
+                const size_t reserve = ctx->ssd_services->gpu_reserve_bytes;
+                if (available < reserve || bytes > available - reserve) {
+                    continue;
+                }
+            }
+            auto room = ctx->ssd_services->host->take(accelerator ? 0 : bytes, accelerator ? bytes : 0);
+            if (!room) {
+                continue;
+            }
+            ticket = std::move(room.value);
+        }
+        if (auto buffer = ggml_backend_alloc_ctx_tensors_from_buft(tensors, buft)) {
+            ggml_backend_buffer_clear(buffer, 0);
+            ticket.commit();
+            return buffer;
+        }
+    }
+    throw std::runtime_error("could not admit persistent audio generator state");
 }
 
 bool clip_tiny_voca_compute(clip_ctx * ctx, int n_threads, bool duration,
@@ -7679,6 +7750,8 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_MOSHI:
         case PROJECTOR_TYPE_MOSHI_GEN:
         case PROJECTOR_TYPE_QWEN3TTS_GEN:
+        case PROJECTOR_TYPE_FISH_S2_GEN:
+        case PROJECTOR_TYPE_DRAMA3_GEN:
         case PROJECTOR_TYPE_ZONOS3_GEN:
         case PROJECTOR_TYPE_GEMMA4A:
             return ctx->model.hparams.projection_dim;

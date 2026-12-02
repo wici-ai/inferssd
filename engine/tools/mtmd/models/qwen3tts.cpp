@@ -333,6 +333,16 @@ ggml_tensor * qwen3tts_graph::quant_decode(ggml_tensor * inp_codes) const {
     };
 
     ggml_tensor * sem     = ggml_get_rows(ctx0, c2w.quant_first_cb_w, group_ids(0)); // [256, T]
+    const bool folded = c2w.family == qwen3tts_codec_weights::variant::fish;
+    if (folded) {
+        for (int g = 1; g < weights.n_codebooks(); ++g) {
+            auto * table = ggml_view_2d(ctx0, c2w.quant_rest_cb_w, c2w.quant_rest_cb_w->ne[0], c2w.quant_rest_cb_w->ne[1],
+                    c2w.quant_rest_cb_w->nb[1], (size_t) (g - 1) * c2w.quant_rest_cb_w->nb[2]);
+            sem = ggml_add(ctx0, sem, ggml_get_rows(ctx0, table, group_ids(g)));
+        }
+        cb(sem, "wav_quant_hidden", -1);
+        return sem;
+    }
     ggml_tensor * sem_out = ggml_mul_mat(ctx0, c2w.quant_first_out_w, sem);          // [512, T]
 
     ggml_tensor * acc = nullptr;
@@ -353,12 +363,12 @@ ggml_tensor * qwen3tts_graph::quant_decode(ggml_tensor * inp_codes) const {
 // one pre_transformer layer over a batch of N = sliding_window new frames
 // attention runs over [(W-1)-frame prefix from the last batch] + [N new frames]
 // RoPE positions come from a persisted counter, so phases line up across batches
-ggml_tensor * qwen3tts_graph::tfm_layer_forward(ggml_tensor * cur, const clip_layer & layer, int il) const {
+ggml_tensor * qwen3tts_graph::tfm_layer_forward(ggml_tensor * cur, const clip_layer & layer, int il, int window) const {
     const int     n_head    = wav_heads;
     const int     n_head_kv = wav_heads;
     const int64_t d_head    = layer.q_w->ne[1] / n_head;
     const float   kq_scale  = 1.0f / sqrtf((float) d_head);
-    const int64_t W         = wav_window;
+    const int64_t W         = window ? window : weights.c2w.attention_window();
     const int64_t N         = cur->ne[1];
     const int64_t prefix    = W - 1;
     const int64_t total_kv  = prefix + N;
@@ -385,7 +395,7 @@ ggml_tensor * qwen3tts_graph::tfm_layer_forward(ggml_tensor * cur, const clip_la
                       wav_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
     // the position counter is the same for all layers, push it once from layer 0
-    if (il == 0) {
+    if (il == 0 && !window) {
         state_out.push_back({"tfm_pos", ggml_scale_bias(ctx0, state_in.at("tfm_pos"), 1.0f, (float) N)});
     }
 
@@ -399,10 +409,12 @@ ggml_tensor * qwen3tts_graph::tfm_layer_forward(ggml_tensor * cur, const clip_la
     ggml_tensor * v_full = ggml_concat(ctx0, old_v, v_new, 1);
 
     // next batch's prefix: the last (W-1) frames of this batch
-    state_out.push_back({"tfm_k_" + std::to_string(il),
-        ggml_cont(ctx0, ggml_view_2d(ctx0, k_full, k_full->ne[0], prefix, k_full->nb[1], (size_t) N * k_full->nb[1]))});
-    state_out.push_back({"tfm_v_" + std::to_string(il),
-        ggml_cont(ctx0, ggml_view_2d(ctx0, v_full, v_full->ne[0], prefix, v_full->nb[1], (size_t) N * v_full->nb[1]))});
+    if (!window) {
+        state_out.push_back({"tfm_k_" + std::to_string(il),
+            ggml_cont(ctx0, ggml_view_2d(ctx0, k_full, k_full->ne[0], prefix, k_full->nb[1], (size_t) N * k_full->nb[1]))});
+        state_out.push_back({"tfm_v_" + std::to_string(il),
+            ggml_cont(ctx0, ggml_view_2d(ctx0, v_full, v_full->ne[0], prefix, v_full->nb[1], (size_t) N * v_full->nb[1]))});
+    }
 
     // banded causal mask: key j is visible to query i iff 0 <= (prefix+i) - j < W
     ggml_tensor * pos_k = ggml_reshape_2d(ctx0, ggml_arange(ctx0, 0.0f, (float) total_kv, 1.0f), total_kv, 1);
@@ -462,7 +474,7 @@ ggml_tensor * qwen3tts_graph::convnext_block(ggml_tensor * x, const qwen3tts_cod
 
     ggml_tensor * g = ggml_mul_mat(ctx0, blk.pw1_w, hc);
     g = ggml_add(ctx0, g, blk.pw1_b);
-    g = ggml_gelu(ctx0, g);
+    g = weights.c2w.family == qwen3tts_codec_weights::variant::fish ? ggml_gelu_erf(ctx0, g) : ggml_gelu(ctx0, g);
     g = ggml_mul_mat(ctx0, blk.pw2_w, g);
     g = ggml_add(ctx0, g, blk.pw2_b);
     g = ggml_mul(ctx0, g, blk.gamma);
@@ -490,14 +502,16 @@ ggml_tensor * qwen3tts_graph::decode(ggml_tensor * inp_codes) const {
     ggml_tensor * hidden = quant_decode(inp_codes);
 
     // 2. pre_conv: [512, N] -> T-first [N, 512] -> causal conv k=3 -> [N, 1024]
-    ggml_tensor * x = ggml_cont(ctx0, ggml_transpose(ctx0, hidden)); // [N, 512]
-    x = causal_conv1d(x, c2w.pre_conv_w, c2w.pre_conv_b, 1, "pre_conv"); // [N, 1024]
-    cb(x, "wav_pre_conv_out", -1);
-
-    // 3. pre_transformer: back to C-first [1024, N], project down, run the layers, project back up
-    ggml_tensor * cur = ggml_cont(ctx0, ggml_transpose(ctx0, x)); // [1024, N]
-    cur = ggml_mul_mat(ctx0, c2w.tfm_in_proj_w, cur);
-    cur = ggml_add(ctx0, cur, c2w.tfm_in_proj_b); // [512 (tfm hidden), N]
+    ggml_tensor * cur = hidden;
+    if (c2w.pre_conv_w) {
+        auto * x = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
+        x = causal_conv1d(x, c2w.pre_conv_w, c2w.pre_conv_b, 1, "pre_conv");
+        cb(x, "wav_pre_conv_out", -1);
+        cur = ggml_cont(ctx0, ggml_transpose(ctx0, x));
+    }
+    if (c2w.tfm_in_proj_w) {
+        cur = ggml_add(ctx0, ggml_mul_mat(ctx0, c2w.tfm_in_proj_w, cur), c2w.tfm_in_proj_b);
+    }
 
     for (int il = 0; il < wav_layers; il++) {
         cur = tfm_layer_forward(cur, c2w.tfm_layers[il], il);
@@ -505,13 +519,14 @@ ggml_tensor * qwen3tts_graph::decode(ggml_tensor * inp_codes) const {
 
     cur = ggml_rms_norm(ctx0, cur, wav_eps);
     cur = ggml_mul(ctx0, cur, c2w.tfm_output_norm_w);
-    cur = ggml_mul_mat(ctx0, c2w.tfm_out_proj_w, cur);
-    cur = ggml_add(ctx0, cur, c2w.tfm_out_proj_b); // [1024, N]
+    if (c2w.tfm_out_proj_w) {
+        cur = ggml_add(ctx0, ggml_mul_mat(ctx0, c2w.tfm_out_proj_w, cur), c2w.tfm_out_proj_b);
+    }
     cb(cur, "wav_tfm_out", -1);
 
     // 4. upsample: 2x (causal ConvTranspose1d, stride 2 + ConvNeXt block), back to T-first
     // kernel == stride here, so there is no overlap tail to persist
-    x = ggml_cont(ctx0, ggml_transpose(ctx0, cur)); // [N, 1024]
+    auto * x = ggml_cont(ctx0, ggml_transpose(ctx0, cur)); // [N, 1024]
     for (size_t il = 0; il < c2w.upsample.size(); il++) {
         const auto & up = c2w.upsample[il];
         x = causal_conv_transpose1d(x, up.conv_w, up.conv_b, 2, "");
@@ -540,7 +555,7 @@ ggml_tensor * qwen3tts_graph::decode(ggml_tensor * inp_codes) const {
     x = snake(x, c2w.dac_post_snake_alpha, c2w.dac_post_snake_beta);
     x = causal_conv1d(x, c2w.dac_post_conv_w, c2w.dac_post_conv_b, 1, "dac_post_conv"); // [n_samples, 1]
 
-    x = ggml_clamp(ctx0, x, -1.0f, 1.0f);
+    x = c2w.family == qwen3tts_codec_weights::variant::fish ? ggml_tanh(ctx0, x) : ggml_clamp(ctx0, x, -1.0f, 1.0f);
     x = ggml_reshape_1d(ctx0, x, x->ne[0]);
     cb(x, "wav_audio_out", -1);
     return x;
@@ -561,7 +576,7 @@ std::vector<qwen3tts_state_slot> qwen3tts_graph::state_slots(const qwen3tts_weig
     // prefix is (W-1) frames, the batch itself gives the other N=W frames (see tfm_layer_forward)
     const int64_t d_head = c2w.tfm_layers[0].q_w->ne[1] / wav_heads;
     const int64_t kv_ch  = d_head * wav_heads;
-    const int64_t prefix = wav_window - 1;
+    const int64_t prefix = c2w.attention_window() - 1;
     for (int il = 0; il < wav_layers; il++) {
         slots.push_back({"tfm_k_" + std::to_string(il), kv_ch, prefix});
         slots.push_back({"tfm_v_" + std::to_string(il), kv_ch, prefix});
@@ -597,7 +612,287 @@ std::vector<qwen3tts_state_slot> qwen3tts_graph::state_slots(const qwen3tts_weig
 }
 
 ggml_cgraph * qwen3tts_graph::build() {
-    return part == stage::predict ? build_predictor() : build_waveform();
+    if (part == stage::waveform) {
+        return build_waveform();
+    }
+    if (part == stage::reference) {
+        return build_fish_reference();
+    }
+    if (weights.family == qwen3tts_weights::variant::drama3) {
+        return build_drama_tower();
+    }
+    return weights.family == qwen3tts_weights::variant::fish_s2 ? build_fish_predictor() : build_predictor();
+}
+
+// Fish S2 and Drama 3 GGUF graph contracts follow llama.cpp b12900 (441d04598).
+ggml_cgraph * qwen3tts_graph::build_fish_predictor() {
+    const int groups = weights.n_codebooks();
+    auto * hidden = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, hparams.projection_dim);
+    ggml_set_name(hidden, "inp_raw");
+    ggml_set_input(hidden);
+    auto * semantic = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
+    ggml_set_name(semantic, "inp_code0");
+    ggml_set_input(semantic);
+
+    const size_t layers = weights.layers.size();
+    const int64_t kv_width = weights.layers.front().k_w->ne[1];
+    std::vector<ggml_tensor *> k_cache(layers), v_cache(layers);
+    for (size_t il = 0; il < layers; ++il) {
+        k_cache[il] = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kv_width, groups), 0.0f);
+        v_cache[il] = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kv_width, groups), 0.0f);
+    }
+    auto * codes = cache_set(ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, groups), 0, semantic);
+    for (int pos = 0; pos < groups; ++pos) {
+        auto * cur = pos == 0 ? hidden : ggml_reshape_1d(ctx0,
+                ggml_get_rows(ctx0, weights.gen_code_tok_embd_w,
+                    ggml_view_1d(ctx0, codes, 1, size_t(pos - 1) * codes->nb[1])), hparams.n_embd);
+        auto * mask = causal_mask_row(groups, pos);
+        auto * position = const_i32(k_cache.front(), float(pos));
+        for (size_t il = 0; il < layers; ++il) {
+            cur = layer_forward(cur, weights.layers[il], position, mask, k_cache[il], v_cache[il], groups, pos, int(il));
+        }
+        if (pos > 0) {
+            cur = ggml_mul(ctx0, ggml_rms_norm(ctx0, cur, hparams.eps), weights.gen_code_norm_w);
+            codes = cache_set(codes, pos, ggml_argmax(ctx0, ggml_mul_mat(ctx0, weights.gen_code_head_w, cur)));
+        }
+    }
+
+    std::vector<ggml_tensor *> groups_by_code;
+    groups_by_code.reserve(groups);
+    for (int group = 0; group < groups; ++group) {
+        groups_by_code.push_back(ggml_view_1d(ctx0, codes, 1, size_t(group) * codes->nb[1]));
+    }
+    auto * next = fish_backbone_rows(groups_by_code);
+    codes = ggml_cast(ctx0, codes, GGML_TYPE_F32);
+    ggml_set_name(codes, "out_codes");
+    ggml_set_output(codes);
+    ggml_build_forward_expand(gf, codes);
+    cb(next, "gen_audio_out", -1);
+    ggml_set_output(next);
+    ggml_build_forward_expand(gf, next);
+    return gf;
+}
+
+ggml_tensor * qwen3tts_graph::fish_backbone_rows(const std::vector<ggml_tensor *> & codes) const {
+    auto * result = ggml_get_rows(ctx0, weights.gen_code_out_embd_w, codes.front());
+    auto * tables = weights.gen_code_embd_w;
+    for (size_t group = 0; group < codes.size(); ++group) {
+        auto * table = ggml_view_2d(ctx0, tables, tables->ne[0], tables->ne[1], tables->nb[1], group * tables->nb[2]);
+        result = ggml_add(ctx0, result, ggml_get_rows(ctx0, table, codes[group]));
+    }
+    return ggml_scale(ctx0, result, 1.0f / sqrtf(float(codes.size() + 1)));
+}
+
+ggml_tensor * qwen3tts_graph::reference_conv(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, int stride, int dilation) const {
+    const int64_t taps = w->ne[2];
+    const int pad = int(taps - 1) * stride * dilation;
+    if (pad > 0) {
+        x = ggml_pad_ext(ctx0, x, 0, 0, pad, 0, 0, 0, 0, 0);
+    }
+    if (stride > 1) {
+        x = ggml_reshape_2d(ctx0, x, x->ne[0] * stride, x->ne[1] / stride);
+    }
+    const int64_t count = x->ne[1] - (taps - 1) * dilation;
+    ggml_tensor * result = nullptr;
+    for (int64_t tap = 0; tap < taps; ++tap) {
+        auto * kernel = ggml_view_2d(ctx0, w, w->ne[0], w->ne[1], w->nb[1], size_t(tap) * w->nb[2]);
+        auto * samples = ggml_view_2d(ctx0, x, x->ne[0], count, x->nb[1], size_t(tap * dilation) * x->nb[1]);
+        auto * part = ggml_mul_mat(ctx0, kernel, samples);
+        result = result ? ggml_add(ctx0, result, part) : part;
+    }
+    return ggml_add(ctx0, result, b);
+}
+
+ggml_tensor * qwen3tts_graph::reference_convnext(ggml_tensor * x, const qwen3tts_codec_weights::upsample_block & blk) const {
+    const int64_t taps = blk.dwconv_w->ne[1];
+    auto * padded = ggml_pad_ext(ctx0, x, 0, 0, int(taps - 1), 0, 0, 0, 0, 0);
+    ggml_tensor * depthwise = nullptr;
+    for (int64_t tap = 0; tap < taps; ++tap) {
+        auto * weight = ggml_view_1d(ctx0, blk.dwconv_w, blk.dwconv_w->ne[0], size_t(tap) * blk.dwconv_w->nb[1]);
+        auto * samples = ggml_view_2d(ctx0, padded, padded->ne[0], x->ne[1], padded->nb[1], size_t(tap) * padded->nb[1]);
+        auto * part = ggml_mul(ctx0, samples, weight);
+        depthwise = depthwise ? ggml_add(ctx0, depthwise, part) : part;
+    }
+    auto * cur = ggml_norm(ctx0, ggml_add(ctx0, depthwise, blk.dwconv_b), 1e-6f);
+    cur = ggml_add(ctx0, ggml_mul(ctx0, cur, blk.norm_w), blk.norm_b);
+    cur = ggml_gelu_erf(ctx0, ggml_add(ctx0, ggml_mul_mat(ctx0, blk.pw1_w, cur), blk.pw1_b));
+    cur = ggml_add(ctx0, ggml_mul_mat(ctx0, blk.pw2_w, cur), blk.pw2_b);
+    return ggml_add(ctx0, x, ggml_mul(ctx0, cur, blk.gamma));
+}
+
+ggml_cgraph * qwen3tts_graph::build_fish_reference() {
+    const auto & ref = *weights.reference;
+    const auto & w = ref.weights;
+    auto * x = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, img.nx);
+    ggml_set_name(x, "inp_raw");
+    ggml_set_input(x);
+
+    const auto snake_channels = [&](ggml_tensor * a, ggml_tensor * alpha, ggml_tensor * inverse_beta) {
+        auto * sin = ggml_sin(ctx0, ggml_mul(ctx0, a, alpha));
+        return ggml_add(ctx0, a, ggml_mul(ctx0, ggml_sqr(ctx0, sin), inverse_beta));
+    };
+    const auto transformer = [&](ggml_tensor * cur, int begin, int end, int window, ggml_tensor * norm) {
+        const auto zero = [&](int64_t cols, int64_t rows) {
+            return ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, cols, rows), 0.0f);
+        };
+        state_in["tfm_pos"] = zero(1, 1);
+        for (int layer = begin; layer < end; ++layer) {
+            const auto & block = w.tfm_layers[layer];
+            state_in["tfm_k_" + std::to_string(layer)] = zero(block.k_w->ne[1], window - 1);
+            state_in["tfm_v_" + std::to_string(layer)] = zero(block.v_w->ne[1], window - 1);
+            cur = tfm_layer_forward(cur, block, layer, window);
+        }
+        return ggml_mul(ctx0, ggml_rms_norm(ctx0, cur, wav_eps), norm);
+    };
+    x = reference_conv(x, w.dac_entry_w, w.dac_entry_b);
+    static constexpr int dilations[] = {1, 3, 9};
+    for (const auto & block : w.dac) {
+        for (size_t i = 0; i < block.res.size(); ++i) {
+            const auto & residual = block.res[i];
+            auto * h = snake_channels(x, residual.act1_alpha, residual.act1_beta);
+            h = reference_conv(h, residual.conv1_w, residual.conv1_b, 1, dilations[i]);
+            h = snake_channels(h, residual.act2_alpha, residual.act2_beta);
+            h = reference_conv(h, residual.conv2_w, residual.conv2_b);
+            x = ggml_add(ctx0, x, h);
+        }
+        x = snake_channels(x, block.snake_alpha, block.snake_beta);
+        x = reference_conv(x, block.conv_w, block.conv_b, int(block.conv_w->ne[0] / x->ne[0]));
+    }
+    constexpr int encoder_layers = 4;
+    x = transformer(x, 0, encoder_layers, 512, ref.encoder_norm);
+    x = snake_channels(x, w.dac_post_snake_alpha, w.dac_post_snake_beta);
+    x = reference_conv(x, w.dac_post_conv_w, w.dac_post_conv_b);
+    for (const auto & down : w.upsample) {
+        x = reference_conv(x, down.conv_w, down.conv_b, int(down.conv_w->ne[0] / x->ne[0]));
+        x = reference_convnext(x, down);
+    }
+    auto * hidden = transformer(x, encoder_layers, w.tfm_layers.size(), weights.c2w.attention_window(), w.tfm_output_norm_w);
+    const auto quantize = [&](ggml_tensor * matrix, ggml_tensor * bias, ggml_tensor * normalized_book, ggml_tensor * book) {
+        auto * projected = ggml_add(ctx0, ggml_mul_mat(ctx0, matrix, hidden), bias);
+        projected = ggml_l2_norm(ctx0, projected, 1e-12f);
+        auto * code = ggml_argmax(ctx0, ggml_mul_mat(ctx0, normalized_book, projected));
+        hidden = ggml_sub(ctx0, hidden, ggml_get_rows(ctx0, book, code));
+        return code;
+    };
+    const auto page = [&](ggml_tensor * t, int group) {
+        return ggml_view_2d(ctx0, t, t->ne[0], t->ne[1], t->nb[1], size_t(group) * t->nb[2]);
+    };
+    std::vector<ggml_tensor *> codes{quantize(ref.first_in_w, ref.first_in_b, ref.first_cb_norm, weights.c2w.quant_first_cb_w)};
+    for (int group = 0; group < weights.n_codebooks() - 1; ++group) {
+        auto * bias = ggml_view_1d(ctx0, ref.rest_in_b, ref.rest_in_b->ne[0], size_t(group) * ref.rest_in_b->nb[1]);
+        codes.push_back(quantize(page(ref.rest_in_w, group), bias, page(ref.rest_cb_norm, group),
+                    page(weights.c2w.quant_rest_cb_w, group)));
+    }
+    auto * rows = fish_backbone_rows(codes);
+    ggml_set_name(rows, "spk_rows");
+    ggml_set_output(rows);
+    ggml_build_forward_expand(gf, rows);
+    return gf;
+}
+
+ggml_cgraph * qwen3tts_graph::build_drama_tower() {
+    const auto & cache = *drama_cache;
+    const int pos = cache.position;
+    const bool prompt = part == stage::drama_prompt;
+    const int groups = weights.n_codebooks();
+    const int heads = groups - 1;
+    const int shared = int(weights.layers.size()) - heads;
+    const auto input = [&](ggml_type type, int64_t count, const char * name) {
+        auto * tensor = ggml_new_tensor_1d(ctx0, type, count);
+        ggml_set_name(tensor, name);
+        ggml_set_input(tensor);
+        return tensor;
+    };
+    auto * cur = input(GGML_TYPE_F32, hparams.projection_dim, "inp_raw");
+    auto * position = const_i32(cur, float(pos));
+    auto * code = prompt ? const_i32(cur, 0.0f) : input(GGML_TYPE_I32, 1, "inp_code0");
+    auto * semantic = code;
+    auto * codes = prompt ? nullptr : cache_set(ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, groups), 0, code);
+    auto * random = !prompt && drama_temperature != 0.0f ? input(GGML_TYPE_F32, heads, "inp_rand") : nullptr;
+    ggml_tensor * extra = nullptr;
+    if (!prompt && pos > 0) {
+        auto * rows = input(GGML_TYPE_I32, groups - 2, "inp_extra");
+        auto * table = weights.gen_code_embd_w;
+        auto * all_tables = ggml_reshape_2d(ctx0, table, table->ne[0], table->ne[1] * groups);
+        auto * chosen = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_get_rows(ctx0, all_tables, rows)));
+        auto * speech = input(GGML_TYPE_F32, 1, "inp_previous_speech");
+        extra = ggml_mul(ctx0, ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, chosen), table->ne[0], 1), speech);
+    }
+    const auto get_norm = [&](ggml_tensor * tensor, ggml_tensor * weight) {
+        return ggml_mul(ctx0, ggml_rms_norm(ctx0, tensor, hparams.eps), weight);
+    };
+    const int n_head = hparams.n_head;
+    const int n_kv_head = hparams.n_head_kv;
+    for (size_t il = 0; il < weights.layers.size(); ++il) {
+        const auto & w = weights.layers[il];
+        const auto & l = weights.drama_layers[il];
+        const int64_t d_head = w.q_w->ne[1] / n_head;
+        const int64_t kv_width = d_head * n_kv_head;
+        auto * hidden = get_norm(cur, l.hnorm);
+        auto * embd = prompt ? ggml_scale(ctx0, hidden, 0.0f) : ggml_get_rows(ctx0, l.embedding, code);
+        if (il == 0 && extra) {
+            embd = ggml_add(ctx0, embd, extra);
+        }
+        embd = get_norm(embd, l.enorm);
+        auto * mixed = ggml_mul_mat(ctx0, l.mix, ggml_concat(ctx0, embd, hidden, 0));
+        cur = get_norm(mixed, w.ln_1_w);
+        auto * query = get_norm(ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, w.q_w, cur), d_head, n_head, 1), w.q_norm);
+        auto * key = get_norm(ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, w.k_w, cur), d_head, n_kv_head, 1), w.k_norm);
+        const auto rope = [&](ggml_tensor * tensor) {
+            return ggml_rope_ext(ctx0, tensor, position, nullptr, 64, GGML_ROPE_TYPE_NORMAL, 0,
+                    1e7f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+        };
+        query = rope(query);
+        key = ggml_reshape_2d(ctx0, rope(key), kv_width, 1);
+        auto * value = ggml_mul_mat(ctx0, w.v_w, cur);
+        auto * gate = ggml_mul_mat(ctx0, l.attn_gate, cur);
+        const auto append = [&](ggml_tensor * dst, ggml_tensor * row) {
+            const size_t stride = dst->nb[1];
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, row, ggml_view_2d(ctx0, dst, kv_width, 1, stride, size_t(pos) * stride)));
+            return pos == 0 ? row : ggml_concat(ctx0, ggml_view_2d(ctx0, dst, kv_width, pos, stride, 0), row, 1);
+        };
+        key = append(cache.k[il], key);
+        value = append(cache.v[il], value);
+        auto * attended = build_attn(nullptr, nullptr, ggml_reshape_4d(ctx0, query, d_head, n_head, 1, 1),
+                ggml_reshape_4d(ctx0, key, d_head, n_kv_head, pos + 1, 1),
+                ggml_reshape_4d(ctx0, value, d_head, n_kv_head, pos + 1, 1),
+                nullptr, 1.0f / sqrtf(float(d_head)), int(il));
+        attended = ggml_mul(ctx0, attended, ggml_sigmoid(ctx0, gate));
+        cur = ggml_add(ctx0, mixed, ggml_mul_mat(ctx0, w.o_w, attended));
+        auto * ff = get_norm(cur, w.ln_2_w);
+        ff = ggml_swiglu_split(ctx0, ggml_mul_mat(ctx0, w.ff_gate_w, ff), ggml_mul_mat(ctx0, w.ff_up_w, ff));
+        cur = get_norm(ggml_add(ctx0, cur, ggml_mul_mat(ctx0, w.ff_down_w, ff)), l.output_norm);
+        if (!prompt && int(il) >= shared) {
+            const int group = int(il) - shared;
+            const auto * all = weights.gen_code_head_w;
+            auto * head = ggml_view_2d(ctx0, weights.gen_code_head_w, all->ne[0], weights.c2w.quant_rest_cb_w->ne[1],
+                    all->nb[1], size_t(group) * all->nb[2]);
+            auto * logits = ggml_mul_mat(ctx0, head, cur);
+            if (random) {
+                logits = ggml_scale(ctx0, logits, 1.0f / drama_temperature);
+                auto * rand = ggml_view_1d(ctx0, random, 1, size_t(group) * sizeof(float));
+                code = sample_audio_code(logits, rand, 30, 0.9f);
+            } else {
+                code = ggml_argmax(ctx0, logits);
+            }
+            codes = cache_set(codes, group + 1, code);
+        }
+    }
+    if (!prompt) {
+        auto * table = weights.gen_code_embd_w;
+        auto * second_table = ggml_view_2d(ctx0, table, table->ne[0], table->ne[1], table->nb[1], table->nb[2]);
+        auto * second_code = ggml_view_1d(ctx0, codes, 1, codes->nb[1]);
+        auto * next = ggml_add(ctx0, ggml_get_rows(ctx0, weights.gen_code_out_embd_w, semantic), ggml_get_rows(ctx0, second_table, second_code));
+        next = ggml_scale(ctx0, next, 1.0f / sqrtf(2.0f));
+        codes = ggml_cast(ctx0, codes, GGML_TYPE_F32);
+        ggml_set_name(codes, "out_codes");
+        ggml_set_output(codes);
+        ggml_build_forward_expand(gf, codes);
+        cb(next, "gen_audio_out", -1);
+        ggml_set_output(next);
+        ggml_build_forward_expand(gf, next);
+    }
+    return gf;
 }
 
 ggml_cgraph * qwen3tts_graph::build_predictor() {
@@ -673,7 +968,7 @@ ggml_cgraph * qwen3tts_graph::build_predictor() {
 }
 
 ggml_cgraph * qwen3tts_graph::build_waveform() {
-    auto * codes = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, wav_window, codebooks);
+    auto * codes = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, waveform_frames, weights.n_codebooks());
     ggml_set_name(codes, "inp_codes");
     ggml_set_input(codes);
     for (const auto & slot : state_slots(weights)) {

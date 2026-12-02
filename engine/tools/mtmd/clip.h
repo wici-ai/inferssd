@@ -75,6 +75,8 @@ struct clip_ctx * clip_init_moshi(const char * fname, struct clip_context_params
 
 struct clip_ctx * clip_init_qwen3tts(const char * fname, struct clip_context_params params,
         struct ggml_ssd_weights * weights, int expected_width, bool & has_speaker);
+struct clip_ctx * clip_init_fish_tts(const char * fname, struct clip_context_params params,
+        struct ggml_ssd_weights * weights, int expected_width, bool drama, bool speaker);
 struct clip_ctx * clip_init_zonos3(const char * fname, struct clip_context_params params,
         struct ggml_ssd_weights * weights, int expected_width, std::vector<std::string> & voices);
 struct clip_lfm3a_generation {
@@ -108,6 +110,7 @@ struct clip_audio_output {
 
 void clip_audio_generator_eval(struct clip_ctx * ctx, int n_threads, struct ggml_cgraph * graph,
         const std::vector<clip_audio_input> & inputs, const std::vector<clip_audio_output> & outputs);
+ggml_backend_buffer_t clip_audio_generator_alloc_state(struct clip_ctx * ctx, struct ggml_context * tensors);
 bool clip_tiny_voca_compute(struct clip_ctx * ctx, int n_threads, bool duration,
                            const std::vector<float> & rows, std::vector<float> & out);
 

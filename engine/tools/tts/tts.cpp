@@ -649,7 +649,18 @@ static std::optional<int> run_audio_generator(common_params params) {
                 std::string_view(gguf_get_arr_str(header.get(), tokens_key, bos)) == "<|speech_6561|>";
     };
     const bool chatterbox = is_chatterbox();
-    if (arch != "tiny-voca" && arch != "kokoro" && !pockettts && !qwen3tts && !zonos3 && !moshi && !lfm3a && !soprano && !chatterbox) {
+    bool fish = false, drama = false;
+    if ((arch == "qwen3" || arch == "qwen35moe") && !params.mmproj.path.empty()) {
+        gguf_context_ptr sidecar(gguf_init_from_file(params.mmproj.path.c_str(), {true, nullptr}));
+        const auto key = sidecar ? gguf_find_key(sidecar.get(), "clip.gen.audio.projector_type") : -1;
+        if (key >= 0 && gguf_get_kv_type(sidecar.get(), key) == GGUF_TYPE_STRING) {
+            const std::string projector = gguf_get_val_str(sidecar.get(), key);
+            fish = arch == "qwen3" && projector == "fish_s2_gen";
+            drama = arch == "qwen35moe" && projector == "drama3_gen";
+        }
+    }
+    if (arch != "tiny-voca" && arch != "kokoro" && !pockettts && !qwen3tts && !zonos3 && !moshi && !lfm3a &&
+            !soprano && !chatterbox && !fish && !drama) {
         return std::nullopt;
     }
     try {
@@ -659,11 +670,11 @@ static std::optional<int> run_audio_generator(common_params params) {
         if (!moshi && params.prompt.empty()) {
             throw std::runtime_error("speech generation requires both --mmproj and --prompt");
         }
-        if (!pockettts && !qwen3tts && !zonos3 && !moshi && !chatterbox && !params.vocoder.speaker_file.empty()) {
+        if (!pockettts && !qwen3tts && !zonos3 && !moshi && !fish && !chatterbox && !params.vocoder.speaker_file.empty()) {
             throw std::runtime_error("select a built-in voice with --tts-voice");
         }
-        if (!params.vocoder.speaker_text.empty() && (!qwen3tts || params.vocoder.speaker_file.empty())) {
-            throw std::runtime_error("--tts-speaker-text requires Qwen3-TTS and --tts-speaker-file");
+        if (!params.vocoder.speaker_text.empty() && ((!qwen3tts && !fish) || params.vocoder.speaker_file.empty())) {
+            throw std::runtime_error("--tts-speaker-text requires a reference-capable TTS model and --tts-speaker-file");
         }
 
         if (moshi && (params.image.size() != 1 || !params.prompt.empty() || !params.vocoder.speaker_file.empty())) {
@@ -671,7 +682,7 @@ static std::optional<int> run_audio_generator(common_params params) {
         }
         params.embedding = true;
         params.pooling_type = LLAMA_POOLING_TYPE_NONE;
-        const bool causal = pockettts || qwen3tts || zonos3 || moshi || lfm3a || soprano || chatterbox;
+        const bool causal = pockettts || qwen3tts || zonos3 || moshi || lfm3a || soprano || chatterbox || fish || drama;
         params.attention_type = causal ? LLAMA_ATTENTION_TYPE_CAUSAL : LLAMA_ATTENTION_TYPE_NON_CAUSAL;
         params.warmup = false;
         if (!causal) {
@@ -681,7 +692,9 @@ static std::optional<int> run_audio_generator(common_params params) {
         }
         params.n_parallel = chatterbox && arch == "llama" ? 2 : 1;
         common_ssd_enable_auto_host_limit(params);
-        auto initialized = common_init_from_params(params);
+        const auto sidecar_bytes = (fish || drama) && params.ssd_weight_auto_host_bytes ?
+                llama_gguf_weight_bytes(params.mmproj.path) : 0;
+        auto initialized = common_init_from_params(params, nullptr, sidecar_bytes);
         const auto * model = initialized->model();
         auto * ctx = initialized->context();
         if (!model || !ctx) {
@@ -709,6 +722,15 @@ static std::optional<int> run_audio_generator(common_params params) {
             }
             LOG("%s\n", text.c_str());
             audio = std::move(translated.pcm);
+        } else if (fish || drama) {
+            if (!voice.empty()) {
+                throw std::runtime_error("set the Fish Audio speaker tag in the speech prompt");
+            }
+            const float temperature = params.sampling.user_sampling_config & COMMON_PARAMS_SAMPLING_CONFIG_TEMP ?
+                    params.sampling.temp : -1.0f;
+            audio = mtmd_fish_tts_speak(params.mmproj.path.c_str(), model, ctx, placement, params.mmproj_use_gpu,
+                    params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED, drama, params.prompt,
+                    params.vocoder.speaker_file, params.vocoder.speaker_text, params.n_predict, temperature, params.sampling.seed);
         } else if (pockettts) {
             audio = mtmd_pockettts_speak(params.mmproj.path.c_str(), model, ctx, placement, params.mmproj_use_gpu,
                     params.prompt, voice, params.vocoder.speaker_file, params.n_predict,
@@ -804,11 +826,14 @@ static std::optional<int> run_audio_generator(common_params params) {
             audio = mtmd_tiny_voca_speak(projector.get(), phonemes, voice, 1.0f, params.sampling.seed);
         }
 
-        const int sample_rate = soprano ? soprano_sample_rate : zonos3 ? zonos3_sample_rate : chatterbox ? chatterbox_sample_rate : 24000;
+        const int sample_rate = fish || drama ? 44100 : soprano ? soprano_sample_rate : zonos3 ? zonos3_sample_rate :
+                chatterbox ? chatterbox_sample_rate : 24000;
         if (!save_wav16(params.out_file, audio, sample_rate, causal)) {
             throw std::runtime_error("failed to write speech audio");
         }
-        LOG_INF("%s wrote %zu samples to %s\n", soprano ? "soprano" : chatterbox ? "chatterbox" : arch.c_str(), audio.size(), params.out_file.c_str());
+        const char * name = fish ? "Fish S2 Pro" : drama ? "Drama 3" : soprano ? "soprano" :
+                chatterbox ? "chatterbox" : arch.c_str();
+        LOG_INF("%s wrote %zu samples to %s\n", name, audio.size(), params.out_file.c_str());
         return 0;
     } catch (const std::exception & err) {
         LOG_ERR("%s: %s\n", arch.c_str(), err.what());
