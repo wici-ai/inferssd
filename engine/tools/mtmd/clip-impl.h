@@ -39,6 +39,9 @@
 #define KEY_IMAGE_SIZE          "clip.vision.image_size"
 #define KEY_IMAGE_MIN_PIXELS    "clip.vision.image_min_pixels"
 #define KEY_IMAGE_MAX_PIXELS    "clip.vision.image_max_pixels"
+#define KEY_PREPROC_TILE_SIZE       "clip.vision.preproc_tile_size"
+#define KEY_PREPROC_MAX_PIXELS_TOLERANCE "clip.vision.preproc_max_pixels_tolerance"
+#define KEY_IMAGE_RESIZE_ALGO       "clip.vision.image_resize_algo"
 #define KEY_PREPROC_MIN_TILES   "clip.vision.preproc_min_tiles"
 #define KEY_PREPROC_MAX_TILES   "clip.vision.preproc_max_tiles"
 #define KEY_PREPROC_IMAGE_SIZE  "clip.vision.preproc_image_size"
@@ -374,6 +377,8 @@ enum projector_type {
     PROJECTOR_TYPE_LIGHTONOCR,
     PROJECTOR_TYPE_COGVLM,
     PROJECTOR_TYPE_JANUS_PRO,
+    PROJECTOR_TYPE_D1OMNI_V,
+    PROJECTOR_TYPE_D1OMNI_A,
     PROJECTOR_TYPE_DOTS3NOTE_V,
     PROJECTOR_TYPE_DOTS3NOTE_A,
     PROJECTOR_TYPE_DOTS_OCR,
@@ -457,6 +462,8 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_LIGHTONOCR,"lightonocr"},
     { PROJECTOR_TYPE_COGVLM,    "cogvlm"},
     { PROJECTOR_TYPE_JANUS_PRO, "janus_pro"},
+    { PROJECTOR_TYPE_D1OMNI_V, "d1omni_v"},
+    { PROJECTOR_TYPE_D1OMNI_A, "d1omni_a"},
     { PROJECTOR_TYPE_DOTS3NOTE_V, "dots3note_v"},
     { PROJECTOR_TYPE_DOTS3NOTE_A, "dots3note_a"},
     { PROJECTOR_TYPE_DOTS_OCR,  "dots_ocr"},

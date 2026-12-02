@@ -64,6 +64,8 @@ struct clip_hparams {
 
     // (preprocessor) for llava-uhd style models
     std::vector<clip_image_size> image_res_candidates;
+    int32_t preproc_tile_size = 512;
+    float preproc_max_pixels_tolerance = 2.0f;
     int32_t preproc_min_tiles = 0;
     int32_t preproc_max_tiles = 0;
     int32_t max_slice_nums = 9;
@@ -430,6 +432,10 @@ struct clip_model {
     ggml_tensor * mm_1_b = nullptr;
     ggml_tensor * mm_3_w = nullptr;
     ggml_tensor * mm_3_b = nullptr;
+    ggml_tensor * mm_5_w = nullptr;
+    ggml_tensor * mm_5_b = nullptr;
+    ggml_tensor * mm_6_w = nullptr;
+    ggml_tensor * mm_6_b = nullptr;
     ggml_tensor * mm_4_w = nullptr;
     ggml_tensor * mm_4_b = nullptr;
 

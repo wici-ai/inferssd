@@ -1196,15 +1196,51 @@ bool mtmd_image_preprocessor_longest_edge::preprocess(const clip_image_u8 & img,
 // mtmd_image_preprocessor_lfm2
 //
 
+bool mtmd_image_preprocessor_lfm2::should_tile(
+        const clip_image_size & original_size) const {
+    const int align_size = hparams.patch_size * hparams.n_merge;
+
+    const auto round_by_factor = [align_size](float x) {
+        // see https://github.com/ggml-org/llama.cpp/pull/27057#discussion_r3796264887
+        return static_cast<int>(std::nearbyint(static_cast<double>(x) / align_size)) * align_size;
+    };
+
+    const int h_bar = std::max(hparams.patch_size, round_by_factor(original_size.height));
+    const int w_bar = std::max(hparams.patch_size, round_by_factor(original_size.width));
+
+    return hparams.preproc_max_tiles > 1 &&
+           static_cast<double>(h_bar) * static_cast<double>(w_bar) >
+           static_cast<double>(hparams.image_max_pixels) * hparams.preproc_max_pixels_tolerance;
+}
+
+// same as Lfm2VlImageProcessor.smart_resize: Python's round half to even, double precision
+clip_image_size mtmd_image_preprocessor_lfm2::smart_resize(
+        const clip_image_size & original_size) const {
+    const int    align_size = hparams.patch_size * hparams.n_merge;
+    const double height     = original_size.height;
+    const double width      = original_size.width;
+
+    int h_bar = std::max(align_size, static_cast<int>(std::nearbyint(height / align_size)) * align_size);
+    int w_bar = std::max(align_size, static_cast<int>(std::nearbyint(width  / align_size)) * align_size);
+
+    if (static_cast<double>(h_bar) * w_bar > hparams.image_max_pixels) {
+        const double beta = std::sqrt(height * width / hparams.image_max_pixels);
+        h_bar = std::max(align_size, static_cast<int>(std::floor(height / beta / align_size)) * align_size);
+        w_bar = std::max(align_size, static_cast<int>(std::floor(width  / beta / align_size)) * align_size);
+    } else if (static_cast<double>(h_bar) * w_bar < hparams.image_min_pixels) {
+        const double beta = std::sqrt(hparams.image_min_pixels / (height * width));
+        h_bar = static_cast<int>(std::ceil(height * beta / align_size)) * align_size;
+        w_bar = static_cast<int>(std::ceil(width  * beta / align_size)) * align_size;
+    }
+
+    return {w_bar, h_bar};
+}
+
 mtmd_image_preprocessor_llava_uhd::slice_instructions mtmd_image_preprocessor_lfm2::get_slice_instructions(const clip_image_size & original_size) {
     mtmd_image_preprocessor_llava_uhd::slice_instructions inst;
-    const int align_size = hparams.patch_size * hparams.n_merge;
-    inst.overview_size = img_tool::calc_size_preserved_ratio(
-                            original_size, align_size,
-                            hparams.image_min_pixels, hparams.image_max_pixels);
-    // tile if either dimension exceeds tile_size with tolerance
-    const bool needs_tiling = original_size.width > tile_size * max_pixels_tolerance || original_size.height > tile_size * max_pixels_tolerance;
-
+    inst.overview_size = smart_resize(original_size);
+    const bool needs_tiling = should_tile(original_size);
+    const int tile_size = hparams.preproc_tile_size;
     if (!needs_tiling) {
         inst.refined_size = clip_image_size{0, 0};
         inst.grid_size    = clip_image_size{0, 0};
@@ -1254,7 +1290,7 @@ clip_image_size mtmd_image_preprocessor_lfm2::find_closest_aspect_ratio(
             best_ratio_diff = ratio_diff;
             best_ratio = ratio;
         } else if (ratio_diff == best_ratio_diff) {
-            const float target_area = static_cast<float>(tile_size * tile_size * ratio.width * ratio.height);
+            const float target_area = static_cast<float>(hparams.preproc_tile_size * hparams.preproc_tile_size * ratio.width * ratio.height);
             if (area > 0.5f * target_area) {
                 best_ratio = ratio;
             }
@@ -1265,10 +1301,10 @@ clip_image_size mtmd_image_preprocessor_lfm2::find_closest_aspect_ratio(
 
 std::vector<clip_image_size> mtmd_image_preprocessor_lfm2::get_target_ratios() {
     std::vector<clip_image_size> ratios;
-    for (int n = min_tiles; n <= max_tiles; n++) {
+    for (int n = hparams.preproc_min_tiles; n <= hparams.preproc_max_tiles; n++) {
         for (int w = 1; w <= n; w++) {
             for (int h = 1; h <= n; h++) {
-                if (w * h >= min_tiles && w * h <= max_tiles) {
+                if (w * h >= hparams.preproc_min_tiles && w * h <= hparams.preproc_max_tiles) {
                     bool found = false;
                     for (const auto & r : ratios) {
                         if (r.width == w && r.height == h) {

@@ -532,6 +532,12 @@ struct mtmd_context {
                 {
                     image_preproc = std::make_unique<mtmd_image_preprocessor_fixed_size>(ctx_v);
                 } break;
+            case PROJECTOR_TYPE_D1OMNI_V:
+                {
+                    // Emit tiles before the overview, without separator tokens.
+                    slice_tmpl = MTMD_SLICE_TMPL_LFM2;
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_lfm2>(ctx_v);
+                } break;
             case PROJECTOR_TYPE_LFM2:
                 {
                     // multi-tile:
@@ -679,6 +685,10 @@ struct mtmd_context {
             case PROJECTOR_TYPE_PARAKEET:
                 audio_preproc = std::make_unique<mtmd_audio_preprocessor_parakeet>(ctx_a);
                 break;
+            case PROJECTOR_TYPE_D1OMNI_A:
+                {
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_d1omni>(ctx_a);
+                } break;
             case PROJECTOR_TYPE_LFM2A:
                 {
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_conformer>(ctx_a);
