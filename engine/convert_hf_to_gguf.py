@@ -18364,7 +18364,9 @@ class NemotronHModel(GraniteHybridModel):
         vocab_size = -(vocab_size // -pad_vocab) * pad_vocab
         self.hparams["vocab_size"] = vocab_size
 
-        assert max(tokenizer.vocab.values()) < vocab_size  # ty: ignore[unresolved-attribute]
+        vocab_skip = getattr(self, "_vocab_skip", ())
+        printed_tokens = getattr(self, "_printed_tokens", None)
+        assert max(id_ for tok, id_ in tokenizer.vocab.items() if tok not in vocab_skip) < vocab_size
 
         tokpre = self.get_vocab_base_pre(tokenizer)
 
@@ -18386,7 +18388,8 @@ class NemotronHModel(GraniteHybridModel):
                         if previous_token != token:
                             logger.info(f"{repr(previous_token)} is encoded and decoded back to {repr(token)} using AutoTokenizer")
 
-                    if added_tokens_decoder[i].special or self.does_token_look_special(token):
+                    printed = printed_tokens is not None and printed_tokens.fullmatch(token)
+                    if (added_tokens_decoder[i].special or self.does_token_look_special(token)) and not printed:
                         toktypes.append(gguf.TokenType.CONTROL)
                     else:
                         token = token.replace(b"\xe2\x96\x81".decode("utf-8"), " ")  # pre-normalize user-defined spaces
@@ -18505,6 +18508,169 @@ class NemotronOmniTextModel(NemotronHModel):
     def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
         tensors = super().index_tensors(remote_hf_model_id)
         return {name: load for name, load in tensors.items() if name.startswith("language_model.")}
+
+
+@ModelBase.register("Nemotron3_5TranscribeForConditionalGeneration")
+class NemotronTranscribeTextModel(NemotronHModel):
+    model_arch = gguf.MODEL_ARCH.NEMOTRON_H_MOE
+    is_moe = True
+    _vocab_skip = ("<|audio|>",)
+    _printed_tokens = re.compile(r"<spk:\d+>|<ev:[a-z_]+>|<sty:(?:stt|end):[a-z_]+>")
+    _renames = {
+        "llm.model.embed_tokens.weight": "backbone.embeddings.weight",
+        "llm.model.norm.weight": "backbone.norm_f.weight",
+        "llm.lm_head.weight": "lm_head.weight",
+    }
+    _grouped_experts = {"gate_and_up_projs": "up_proj", "down_projs": "down_proj"}
+
+    def __init__(self, dir_model: Path, *args, **kwargs):
+        hparams = dict(kwargs.pop("hparams", None) or ModelBase.load_hparams(dir_model, self.is_mistral_format))
+        decoder = dict(hparams["text_config"])
+        decoder["num_hidden_layers"] = len(decoder["layers_block_type"])
+        decoder["num_heads"] = decoder["mamba_num_heads"]
+        hparams["text_config"] = decoder
+        hparams["llm_config"] = decoder
+        super().__init__(dir_model, *args, hparams=hparams, **kwargs)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id)
+        decoder = {}
+        for name, read in tensors.items():
+            if "_extra_state" in name or name.startswith(("perception.", "ctc_timestamp.", "llm.mtp.")):
+                continue
+            if name in self._renames:
+                mapped = self._renames[name]
+            elif name.startswith("llm.model.layers."):
+                mapped = "backbone.layers." + name.removeprefix("llm.model.layers.").replace("._fp32_params.", ".")
+            else:
+                raise ValueError(f"Unexpected Nemotron Transcribe decoder tensor: {name}")
+            if mapped in decoder:
+                raise ValueError(f"Duplicate Nemotron Transcribe decoder tensor: {mapped}")
+            decoder[mapped] = read
+        return decoder
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        leaf = name.rsplit(".", 1)[-1]
+        if ".mixer.experts." in name and leaf in self._grouped_experts:
+            assert bid is not None
+            name = f"model.layers.{bid}.mlp.experts.{self._grouped_experts[leaf]}.weight"
+            yield from ModelBase.modify_tensors(self, data_torch.permute(0, 2, 1).contiguous(), name, bid)
+            return
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("Nemotron3_5TranscribeForConditionalGeneration")
+class NemotronTranscribeMmprojModel(MmprojModel):
+    has_vision_encoder = False
+    has_audio_encoder = True
+    _asr = "perception.encoder.asr_encoder."
+    _speaker = "perception.encoder.diarization_model.encoder."
+    _sortformer = "perception.encoder.diarization_model.sortformer_modules."
+    _layer_weights = {
+        "norm1": "ln1",
+        "norm2": "ln2",
+        "attn.w_qkv": "attn_qkv",
+        "attn.out_proj": "attn_out",
+        "attn.q_norm": "attn_q_norm",
+        "attn.k_norm": "attn_k_norm",
+        "ffn.net.0": "ffn_up",
+        "ffn.net.3": "ffn_down",
+    }
+    _tower_weights = {"pre_encode.proj": "input_projection", "embed_norm": "pre_ln", "final_norm": "post_ln"}
+    _head_weights = {"encoder_proj": "proj", "subpixel_upsample": "upsample",
+                     "first_hidden_to_hidden": "fc1", "single_hidden_to_spks": "fc2"}
+
+    def get_audio_config(self) -> dict[str, Any]:
+        asr = self.global_config["pe_encoder_config"]["asr_encoder_cfg"]
+        return {"hidden_size": asr["d_model"], "intermediate_size": int(asr["ff_expansion"] * asr["d_model"]),
+                "num_hidden_layers": asr["n_layers"], "num_attention_heads": asr["n_heads"]}
+
+    @staticmethod
+    def _rope_dims(cfg: dict[str, Any]) -> int:
+        assert cfg.get("self_attention_model") == "rope" and cfg.get("subsampling", "feature_stacking") == "feature_stacking"
+        assert cfg.get("attn_mode", "full") == "full" and not cfg.get("xscaling", False) and cfg.get("pre_block_norm", True)
+        assert float(cfg.get("rope_base", 10000.0)) == 10000.0
+        dims = int(cfg["d_model"] // cfg["n_heads"] * float(cfg.get("rotary_fraction", 1.0)))
+        assert dims >= 2 and dims % 2 == 0
+        return dims
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        pe = self.global_config["pe_encoder_config"]
+        asr, diar = pe["asr_encoder_cfg"], pe["diarization_model_cfg"]
+        speaker, sortformer = diar["encoder"], diar["sortformer_modules"]
+        assert pe["asr_encoder_type"] == "transformer" and pe.get("speaker_feature_mode", "thresholded") == "thresholded"
+        assert pe["asr_normalize_type"] == "per_feature" and pe.get("diar_normalize_type") in (None, "NA")
+        assert asr["subsampling_factor"] == speaker["subsampling_factor"] == 8 and asr["feat_in"] == speaker["feat_in"]
+        assert self._rope_dims(speaker) == speaker["d_model"] // speaker["n_heads"] and not speaker.get("qkv_bias", False)
+        assert diar["high_resolution"]
+        window = (pe.get("online_inference_length", 500), pe.get("chunk_left_context", 50), pe.get("chunk_right_context", 50),
+                  pe.get("diar_spkcache_len", 188), pe.get("diar_fifo_len", 40), pe.get("diar_spkcache_update_period", 300),
+                  pe.get("speaker_activity_threshold", 0.5))
+        assert window == (500, 50, 50, 188, 40, 300, 0.5), "Unsupported Nemotron Transcribe speaker window settings"
+        cache = tuple(sortformer[k] for k in ("spkcache_sil_frames_per_spk", "pred_score_threshold", "scores_boost_latest",
+                      "strong_boost_rate", "weak_boost_rate", "min_pos_scores_rate", "use_learnable_sil_emb"))
+        assert cache == (1, 0.25, 0.05, 0.75, 1.5, 0.5, True), "Unsupported Nemotron Transcribe speaker cache settings"
+
+        self.gguf_writer.add_clip_projector_type("nemotron_transcribe")
+        self.gguf_writer.add_audio_num_mel_bins(asr["feat_in"])
+        self.gguf_writer.add_audio_attention_layernorm_eps(1e-5)
+        self.gguf_writer.add_uint32("clip.audio.subsampling_factor", asr["subsampling_factor"])
+        self.gguf_writer.add_uint32("clip.audio.rope_dims", self._rope_dims(asr))
+        self.gguf_writer.add_uint32("clip.audio.spk.block_count", speaker["n_layers"])
+        self.gguf_writer.add_uint32("clip.audio.spk.head_count", speaker["n_heads"])
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id)
+        skip = ("perception.encoder.diarization_model.preprocessor.", self._sortformer + "hidden_to_spks.")
+        return {name: read for name, read in tensors.items()
+                if name.startswith("perception.") and not name.startswith(skip) and "_extra_state" not in name}
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        pe = self.global_config["pe_encoder_config"]
+        n_spk = pe["diarization_model_cfg"]["sortformer_modules"]["num_spks"]
+        width = pe["asr_encoder_cfg"]["d_model"]
+        positions = torch.arange(n_spk, dtype=torch.float32)[:, None]
+        frequencies = torch.exp(torch.arange(0, width, 2, dtype=torch.float32) * -(np.log(10000.0) / width))
+        angles = positions * frequencies
+        interleaved = torch.stack((torch.sin(angles), torch.cos(angles)), dim=2).reshape(n_spk, width)
+        yield "a.fusion.spk_kernel", (interleaved * pe.get("spk_kernel_scale", 1.0)).T.contiguous()
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name == "a.fusion.spk_kernel":
+            yield name, data_torch
+            return
+        if name == "perception.preprocessor.featurizer.fb":
+            yield "a.mel_filters", data_torch.squeeze(0)
+            return
+        if name == "perception.preprocessor.featurizer.window":
+            yield "a.window", data_torch
+            return
+        if name == self._sortformer + "learnable_sil_emb":
+            yield "a.spk.head.sil_emb", data_torch
+            return
+        stem, suffix = name.rsplit(".", 1)
+        for path, prefix in ((self._asr, "a"), (self._speaker, "a.spk")):
+            if not stem.startswith(path):
+                continue
+            item = stem.removeprefix(path)
+            if item.startswith("layers."):
+                _, layer, tail = item.split(".", 2)
+                yield f"{prefix}.blk.{layer}.{self._layer_weights[tail]}.{suffix}", data_torch
+            else:
+                yield f"{prefix}.{self._tower_weights[item]}.{suffix}", data_torch
+            return
+        if stem.startswith(self._sortformer):
+            mapped = "a.spk.head." + self._head_weights[stem.removeprefix(self._sortformer)]
+        else:
+            mapped = {"perception.proj": "mm.a.fc", "perception.encoder.asr_norm": "a.fusion.asr_norm",
+                      "perception.encoder.diar_norm": "a.fusion.spk_norm"}[stem]
+        yield f"{mapped}.{suffix}", data_torch
+
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        if new_name == "a.spk.head.upsample.weight":
+            return gguf.GGMLQuantizationType.F16
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
 
 
 @ModelBase.register("LlamaBidirectionalModel")
@@ -24665,7 +24831,7 @@ def get_model_architecture(hparams: dict[str, Any], model_type: ModelType) -> st
     ):
         return arch
 
-    if arch == "NemotronH_Nano_Omni_Reasoning_V3":
+    if arch in ("NemotronH_Nano_Omni_Reasoning_V3", "Nemotron3_5TranscribeForConditionalGeneration"):
         return arch
 
     if model_type == ModelType.TEXT and arch == "NEOChatModel" and vision_config.get("model_type") == "neo_vision":
