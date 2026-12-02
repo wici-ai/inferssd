@@ -219,13 +219,13 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_ATTENTION_VALUE_EXPERT_USED_COUNT, hparams.n_value_expert_used);
     } else if (model->arch == LLM_ARCH_MAPLE) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_maple, true);
+    } else if (model->arch == LLM_ARCH_COHERE2MOE) {
+        add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_cohere2moe, true);
     } else {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
     }
     add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp);
-    if (model->arch != LLM_ARCH_GRANITE_SWA) {
-        add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_chexp);
-    }
+    add_kv(LLM_KV_EXPERT_CHUNK_FEED_FORWARD_LENGTH,  hparams.n_ff_chexp);
     add_kv(LLM_KV_SWIGLU_CLAMP_EXP,                  hparams.swiglu_clamp_exp, true);
     add_kv(LLM_KV_SWIGLU_CLAMP_SHEXP,                hparams.swiglu_clamp_shexp, true);
     add_kv(LLM_KV_USE_PARALLEL_RESIDUAL,             hparams.use_par_res);
@@ -285,6 +285,10 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,          hparams.n_swa);
     if (model->arch == LLM_ARCH_MAPLE || model->arch == LLM_ARCH_GRANITE_SWA) {
         add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, true);
+    } else if (model->arch == LLM_ARCH_COHERE2MOE) {
+        // A scalar encodes a window period, even when every layer uses the same attention type.
+        add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
+                std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));
     }
     if (model->arch == LLM_ARCH_GRANITE_SWA) {
         auto rope_enabled = hparams.rope_disabled_layers;

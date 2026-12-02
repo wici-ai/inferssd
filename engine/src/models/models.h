@@ -249,6 +249,10 @@ struct llm_build_cohere2_iswa : public llm_graph_context {
     llm_build_cohere2_iswa(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_cohere2moe : public llm_graph_context {
+    llm_build_cohere2moe(const llama_model & model, const llm_graph_params & params);
+};
+
 struct llm_build_command_r : public llm_graph_context {
     llm_build_command_r(const llama_model & model, const llm_graph_params & params);
 };

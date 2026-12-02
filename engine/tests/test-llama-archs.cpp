@@ -503,6 +503,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_MINIMAX_M2:
         case LLM_ARCH_RND1:
         case LLM_ARCH_PADDLEOCR:
+        case LLM_ARCH_COHERE2MOE:
         case LLM_ARCH_MIMO2:
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:
