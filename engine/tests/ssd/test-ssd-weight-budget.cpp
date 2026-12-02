@@ -16,4 +16,9 @@ int main() {
     GGML_ASSERT(common_ssd_weight_room(640 * mib, 96 * mib, 320 * mib) == 64 * mib);
     GGML_ASSERT(common_ssd_weights_spill(64 * mib, 80 * mib, 0));
     GGML_ASSERT(common_ssd_weight_room(640 * mib, 576 * mib) == 64 * mib);
+    GGML_ASSERT(common_ssd_refit_ubatch(512, 512) == 128);
+    GGML_ASSERT(common_ssd_refit_ubatch(256, 128) == 32);
+    GGML_ASSERT(common_ssd_refit_ubatch(64, 512) == 32);
+    GGML_ASSERT(common_ssd_refit_ubatch(32, 32) == 0);
+    GGML_ASSERT(common_ssd_refit_ubatch(8, 512) == 0);
 }

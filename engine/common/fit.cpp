@@ -883,7 +883,7 @@ uint64_t common_auto_weight_budget(const common_params & params,
             __func__, available/MiB, working/MiB, shared/MiB, device_commit/MiB, text/MiB, projector/MiB,
             stream ? remaining/MiB : 0);
     if (stream && remaining < COMMON_SSD_MIN_STAGING_BYTES) {
-        throw std::runtime_error("insufficient available host memory for the native SSD weight buffers after placement");
+        throw common_ssd_staging_unavailable("insufficient available host memory for the native SSD weight buffers after placement");
     }
     return stream ? remaining : 0;
 }

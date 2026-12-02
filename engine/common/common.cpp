@@ -1143,28 +1143,60 @@ struct common_init_result::impl {
     std::vector<llama_sampler_seq_config> samplers_seq_config;
 };
 
+static bool fit_initial_parameters(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
+    if (params.fit_params) {
+        LOG_INF("%s: fitting params to device memory, for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on\n", __func__);
+    }
+    const auto initial_context = cparams;
+    const auto split = std::vector<float>(std::begin(params.tensor_split), std::end(params.tensor_split));
+    const auto overrides = params.tensor_buft_overrides;
+    const auto paths = params.model.get_paths();
+    for (;;) {
+        if (params.fit_params) {
+            common_fit_params(paths, &mparams, &cparams,
+                params.tensor_split,
+                params.tensor_buft_overrides.data(),
+                params.fit_params_target.data(),
+                params.fit_params_min_ctx,
+                params.verbosity >= 4 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+                params.ssd_weight_auto_host_bytes.value_or(UINT64_MAX));
+        }
+        if (!params.ssd_weight_auto_host_bytes) {
+            return true;
+        }
+        try {
+            mparams.ssd_weight_budget = common_auto_weight_budget(params, mparams, cparams);
+            params.n_batch = cparams.n_batch;
+            params.n_ubatch = cparams.n_ubatch;
+            return true;
+        } catch (const common_ssd_staging_unavailable & error) {
+            const uint32_t next = params.fit_params ? common_ssd_refit_ubatch(cparams.n_batch, cparams.n_ubatch) : 0;
+            if (next == 0) {
+                LOG_ERR("%s: %s\n", __func__, error.what());
+                return false;
+            }
+            LOG_WRN("%s: %s; retrying with prompt batch and micro-batch of %u tokens\n", __func__, error.what(), next);
+
+            // Each device probe populates these buffers. Re-run from the original placement
+            // and context so the smaller compute reservation can change the fitted layers.
+            std::copy(split.begin(), split.end(), params.tensor_split);
+            params.tensor_buft_overrides = overrides;
+            mparams = common_model_params_to_llama(params);
+            cparams = initial_context;
+            cparams.n_batch = cparams.n_ubatch = next;
+        } catch (const std::runtime_error & error) {
+            LOG_ERR("%s: %s\n", __func__, error.what());
+            return false;
+        }
+    }
+}
+
 common_init_result::common_init_result(common_params & params) :
     pimpl(new impl{}) {
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
-
-    if (params.fit_params) {
-        LOG_INF("%s: fitting params to device memory, for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on\n", __func__);
-        common_fit_params(params.model.get_paths(), &mparams, &cparams,
-            params.tensor_split,
-            params.tensor_buft_overrides.data(),
-            params.fit_params_target.data(),
-            params.fit_params_min_ctx,
-            params.verbosity >= 4 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
-            params.ssd_weight_auto_host_bytes.value_or(UINT64_MAX));
-    }
-    if (params.ssd_weight_auto_host_bytes) {
-        try {
-            mparams.ssd_weight_budget = common_auto_weight_budget(params, mparams, cparams);
-        } catch (const std::runtime_error & error) {
-            LOG_ERR("%s: %s\n", __func__, error.what());
-            return;
-        }
+    if (!fit_initial_parameters(params, mparams, cparams)) {
+        return;
     }
 
     llama_model * model = common_model_load(params.model.get_paths(), mparams);

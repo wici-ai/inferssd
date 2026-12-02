@@ -3,6 +3,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -13,6 +14,18 @@ enum common_params_fit_status {
 };
 
 constexpr uint64_t COMMON_SSD_MIN_STAGING_BYTES = 2 << 20;
+
+struct common_ssd_staging_unavailable : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+inline uint32_t common_ssd_refit_ubatch(uint32_t batch, uint32_t ubatch) {
+    const auto effective = std::min(batch, ubatch);
+    if (effective > 128) {
+        return 128;
+    }
+    return effective > 32 ? 32 : 0;
+}
 
 inline uint64_t common_ssd_weight_room(uint64_t available, uint64_t working = 0, uint64_t shared = 0) {
     const uint64_t reserve = std::max({uint64_t(256) << 20, available / 4, working});
