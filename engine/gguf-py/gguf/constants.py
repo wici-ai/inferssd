@@ -6824,6 +6824,8 @@ class VisionProjectorType:
     GEMMA3NA = "gemma3na"
     GEMMA4V = "gemma4v"
     GEMMA4A = "gemma4a"
+    GEMMA4UV = "gemma4uv"
+    GEMMA4UA = "gemma4ua"
     PHI4 = "phi4"
     IDEFICS3 = "idefics3"
     COHERE2V = "cohere2v"

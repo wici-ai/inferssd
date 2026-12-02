@@ -10136,6 +10136,20 @@ class Gemma4Model(Gemma3Model):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
+@ModelBase.register("Gemma4UnifiedForConditionalGeneration")
+class Gemma4UnifiedModel(Gemma4Model):
+    model_arch = gguf.MODEL_ARCH.GEMMA4
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        generation_config = self.dir_model / "generation_config.json"
+        if generation_config.is_file():
+            with generation_config.open(encoding="utf-8") as f:
+                suppress_tokens = json.load(f).get("suppress_tokens")
+            if suppress_tokens:
+                self.gguf_writer.add_suppress_tokens(suppress_tokens)
+
+
 @ModelBase.register("Gemma4AssistantForCausalLM", "Gemma4UnifiedAssistantForCausalLM")
 class Gemma4AssistantModel(Gemma4Model):
     model_arch = gguf.MODEL_ARCH.GEMMA4_ASSISTANT
@@ -10259,6 +10273,79 @@ class Gemma4VisionAudioModel(MmprojModel):
                 data_torch = data_torch.permute(0, 3, 1, 2).contiguous()
             mapped_name = self.map_tensor_name(name, (".weight", ".bias", ".input_max", ".input_min", ".output_max", ".output_min"))
             yield (mapped_name, data_torch)
+
+
+@ModelBase.register("Gemma4UnifiedForConditionalGeneration")
+class Gemma4UnifiedVisionAudioModel(MmprojModel):
+    has_audio_encoder = True
+    has_vision_encoder = True
+
+    _tensors = {
+        "model.embed_audio.embedding_projection.weight": "mm.a.input_projection.weight",
+        "model.embed_vision.embedding_projection.weight": "mm.input_projection.weight",
+        "model.vision_embedder.patch_dense.bias": "v.patch_embd.bias",
+        "model.vision_embedder.patch_dense.weight": "v.patch_embd.weight",
+        "model.vision_embedder.patch_ln1.bias": "v.patch_norm.1.bias",
+        "model.vision_embedder.patch_ln1.weight": "v.patch_norm.1.weight",
+        "model.vision_embedder.patch_ln2.bias": "v.patch_norm.2.bias",
+        "model.vision_embedder.patch_ln2.weight": "v.patch_norm.2.weight",
+        "model.vision_embedder.pos_embedding": "v.position_embd.weight",
+        "model.vision_embedder.pos_norm.bias": "v.patch_norm.3.bias",
+        "model.vision_embedder.pos_norm.weight": "v.patch_norm.3.weight",
+    }
+
+    def get_vision_config(self) -> dict[str, Any] | None:
+        config = super().get_vision_config()
+        if config is None:
+            return None
+        return {
+            **config, "hidden_size": config["mm_embed_dim"], "image_size": 224,
+            "num_layers": 0, "num_attention_heads": 0, "intermediate_size": 0,
+        }
+
+    def get_audio_config(self) -> dict[str, Any] | None:
+        config = super().get_audio_config()
+        if config is None:
+            return None
+        return {
+            **config, "hidden_size": config["audio_embed_dim"],
+            "num_layers": 0, "num_attention_heads": 0, "intermediate_size": 0,
+        }
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        assert self.hparams_vision is not None and self.hparams_audio is not None
+        vision = self.hparams_vision
+        audio = self.hparams_audio
+        assert audio["audio_samples_per_token"] == audio["audio_embed_dim"] == 640
+        self.gguf_writer.add_clip_vision_projector_type(gguf.VisionProjectorType.GEMMA4UV)
+        self.gguf_writer.add_clip_audio_projector_type(gguf.VisionProjectorType.GEMMA4UA)
+        self.gguf_writer.add_vision_projector_scale_factor(vision["pooling_kernel_size"])
+        self.gguf_writer.add_vision_attention_layernorm_eps(vision["rms_norm_eps"])
+        self.gguf_writer.add_audio_num_mel_bins(audio["audio_samples_per_token"])
+        self.gguf_writer.add_audio_attention_layernorm_eps(audio["rms_norm_eps"])
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id)
+        return {name: read for name, read in tensors.items() if name in self._tensors}
+
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        if new_name in ("v.patch_embd.weight", "v.position_embd.weight"):
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        mapped = self._tensors[name]
+        if mapped == "v.position_embd.weight":
+            data_torch = data_torch.permute(1, 0, 2)
+        elif mapped == "v.patch_embd.weight" or mapped.startswith("v.patch_norm.1."):
+            assert self.hparams_vision is not None
+            cfg = self.hparams_vision
+            patch = cfg["patch_size"] * cfg["pooling_kernel_size"]
+            # im2col produces CHW patch rows, while the checkpoint uses HWC.
+            chw_to_hwc = torch.arange(patch * patch * 3).reshape(patch, patch, 3).permute(2, 0, 1).reshape(-1)
+            data_torch = data_torch[..., chw_to_hwc]
+        yield mapped, data_torch
 
 
 @ModelBase.register("EmbeddingGemma2Model")
