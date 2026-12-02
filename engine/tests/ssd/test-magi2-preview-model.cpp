@@ -79,6 +79,92 @@ static void reject_invalid_cpu_weight_sources(const char * fixture_path) {
     require(!buffer, "CPU SSD reader accepted a range beyond its verified source");
 }
 
+static int compare_routed_heads(const char * manifest) {
+    using namespace llama_magi2;
+    constexpr int rows = 3, heads = preview_routed_heads, slots = 3, latent = preview_hidden / heads;
+    std::vector<float> input(latent * heads * rows);
+    std::vector<int32_t> ids(slots * heads * rows);
+    std::vector<float> weights(ids.size());
+    for (size_t i = 0; i < input.size(); ++i) { input[i] = .03f * std::sin(float(i) * .013f); }
+    for (size_t i = 0; i < ids.size(); i += slots) {
+        ids[i] = 13;
+        ids[i + 1] = 89;
+        ids[i + 2] = 13;
+        weights[i] = .3f;
+        weights[i + 1] = .4f;
+        weights[i + 2] = .2f;
+    }
+    struct result {
+        std::vector<float> output;
+        uint64_t reads, bytes;
+    };
+    const auto run = [&](bool segmented) {
+        char error[512] = {};
+        const llama_ssd_override edits[] = {{"host.budget_mib", "3072"}, {"vram.budget", "0"},
+            {"host.headroom_mib", segmented ? "65536" : "512"}};
+        const std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(
+            llama_ssd_options_create(nullptr, edits, 3, nullptr, error, sizeof(error)), llama_ssd_options_free);
+        require(bool(options), error);
+        auto model = llama_magi2_preview_model::open(manifest);
+        auto runtime = model->make_runtime(*options);
+        const std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(ggml_backend_init_by_type(
+            GGML_BACKEND_DEVICE_TYPE_CPU, nullptr), ggml_backend_free);
+        require(bool(backend), "CPU backend unavailable");
+        auto * cpu = backend.get();
+        ggml_backend_cpu_set_n_threads(cpu, 2);
+        auto * buft = ggml_backend_get_default_buffer_type(cpu);
+        llama_ssd_executor_group executors;
+        model->bind_experts(*runtime, executors, llama_ssd_next_context_epoch());
+        auto & executor = executors.primary();
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(cpu));
+        executor.prepare_graph(reg);
+        executor.begin_request();
+        llm_graph_result graph(preview_graph_nodes);
+        const std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> sched(
+            ggml_backend_sched_new(&cpu, &buft, 1, preview_graph_nodes, false, false), ggml_backend_sched_free);
+        require(bool(sched), "CPU scheduler unavailable");
+        auto * ctx = graph.get_ctx();
+        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, latent, heads, rows);
+        auto * i = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, slots, heads, rows);
+        auto * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, slots, heads, rows);
+        ggml_set_input(x);
+        ggml_set_input(i);
+        ggml_set_input(w);
+        const ssd_cpu_sink_activation activation{SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16, 0, 0, 7, nullptr, 0};
+        auto * out = llama_ssd_multihead_expert_graph_node(ctx, sched.get(), cpu, graph.cpu_sink_nodes, executor, 2,
+            activation, executor.layout.abi()->experts / heads, x, i, w);
+        ggml_set_output(out);
+        auto * g = graph.get_gf();
+        ggml_build_forward_expand(g, out);
+        std::vector<size_t> sizes;
+        require(llama_ssd_prepare_compute_graph(sched.get(), g, sizes, {}), "cannot prepare the routed head fixture");
+        require(llama_ssd_reserve_prepared_compute_graph(sched.get(), g, sizes, executor, UINT64_MAX, {}) &&
+            ggml_backend_sched_alloc_prepared(sched.get(), g), "cannot allocate the routed head fixture");
+        ggml_backend_tensor_set(x, input.data(), 0, input.size() * sizeof(input.front()));
+        ggml_backend_tensor_set(i, ids.data(), 0, ids.size() * sizeof(ids.front()));
+        ggml_backend_tensor_set(w, weights.data(), 0, weights.size() * sizeof(weights.front()));
+        require(ggml_backend_sched_graph_compute(sched.get(), g) == GGML_STATUS_SUCCESS, "routed head compute failed");
+        require(executor.prefill_headwise == segmented, "the live host budget selected the wrong prefill shape");
+        require(executor.calls == 1 && executor.read_requests && !executor.read_errors && !executor.fallback_count,
+            "not a single successful native routed layer with direct SSD reads");
+        result evidence{std::vector<float>(input.size()), executor.read_requests, executor.read_bytes};
+        ggml_backend_tensor_get(out, evidence.output.data(), 0, evidence.output.size() * sizeof(float));
+        return evidence;
+    };
+    const auto grouped = run(false);
+    const auto segmented = run(true);
+    require(grouped.reads == segmented.reads && grouped.bytes == segmented.bytes,
+        "separate head passes changed direct expert reads");
+    require(std::all_of(segmented.output.begin(), segmented.output.end(), [](float value) { return std::isfinite(value); }),
+        "nonfinite head-pass output");
+    require(!std::memcmp(grouped.output.data(), segmented.output.data(), grouped.output.size() * sizeof(float)),
+        "separate head passes changed expert output or duplicate-slot reduction");
+    const auto sha = sha_hex(segmented.output.data(), segmented.output.size() * sizeof(float));
+    std::printf("MAGI2_SSD_HEAD_PASSES_PASS heads=%d rows=%d direct_reads=%llu direct_bytes=%llu fp32_sha256=%s\n",
+        heads, rows, (unsigned long long) segmented.reads, (unsigned long long) segmented.bytes, sha.c_str());
+    return 0;
+}
+
 static int compare_cpu_ssd_first_block(const char * manifest, const char * headroom) {
     using namespace llama_magi2;
     constexpr int rows = 12, columns = preview_hidden * preview_streams, phases = 3 * preview_head_dim / 8;
@@ -528,6 +614,9 @@ static native_smoke_conditioning read_native_conditioning(const char * manifest)
 int main(int argc, char ** argv) {
     try {
 #if defined(LLAMA_MAGI2_TEST_SCHEMA)
+        if (argc == 3 && std::string(argv[1]) == "--compare-routed-heads") {
+            return compare_routed_heads(argv[2]);
+        }
         if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--compare-cpu-ssd-first-block") {
             return compare_cpu_ssd_first_block(argv[2], argc == 4 ? argv[3] : "512");
         }
