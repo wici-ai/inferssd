@@ -3,6 +3,7 @@
 
 #include "ggml.h"
 #include <algorithm>
+#include <cmath>
 
 #ifndef GGML_COMMON_DECL
 #define GGML_COMMON_DECL_CPP
@@ -52,5 +53,5 @@ inline double ergo_output_nmse(const float * output, const float * reference) {
         error += delta * delta;
         expected += double(reference[i]) * reference[i];
     }
-    return expected > 0 ? error / expected : 1;
+    return expected > 0 && std::isfinite(error) && std::isfinite(expected) ? error / expected : 1;
 }
