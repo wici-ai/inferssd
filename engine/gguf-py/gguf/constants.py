@@ -1017,6 +1017,25 @@ class MODEL_TENSOR(IntEnum):
     A_ENC_EMBD_POS        = auto()
     A_ENC_EMBD_NORM       = auto()
     A_ENC_EMBD_TO_LOGITS  = auto() # lfm2
+    A_CTC_OUT              = auto()
+    A_CTC_OUT_MID          = auto()
+    A_ENC_ATTN_REL_POS_EMB = auto()
+    A_QF_CROSS_ATTN_K      = auto()
+    A_QF_CROSS_ATTN_NORM   = auto()
+    A_QF_CROSS_ATTN_O      = auto()
+    A_QF_CROSS_ATTN_Q      = auto()
+    A_QF_CROSS_ATTN_V      = auto()
+    A_QF_FFN_DOWN          = auto()
+    A_QF_FFN_NORM          = auto()
+    A_QF_FFN_UP            = auto()
+    A_QF_PROJ_LINEAR       = auto()
+    A_QF_PROJ_NORM         = auto()
+    A_QF_PROJ_QUERY        = auto()
+    A_QF_SELF_ATTN_K       = auto()
+    A_QF_SELF_ATTN_NORM    = auto()
+    A_QF_SELF_ATTN_O       = auto()
+    A_QF_SELF_ATTN_Q       = auto()
+    A_QF_SELF_ATTN_V       = auto()
     A_ENC_INP_PROJ        = auto() # gemma4
     A_ENC_CONV1D          = auto()
     A_ENC_CONV1D_NORM     = auto() # gemma3n
@@ -2010,6 +2029,25 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.A_ENC_EMBD_POS:            "a.position_embd",
     MODEL_TENSOR.A_ENC_EMBD_NORM:           "a.position_embd_norm",
     MODEL_TENSOR.A_ENC_EMBD_TO_LOGITS:      "a.embd_to_logits",
+    MODEL_TENSOR.A_CTC_OUT:                  "a.enc_ctc_out",
+    MODEL_TENSOR.A_CTC_OUT_MID:              "a.enc_ctc_out_mid",
+    MODEL_TENSOR.A_ENC_ATTN_REL_POS_EMB:     "a.blk.{bid}.attn_rel_pos_emb",
+    MODEL_TENSOR.A_QF_CROSS_ATTN_K:          "a.proj_blk.{bid}.cross_attn_k",
+    MODEL_TENSOR.A_QF_CROSS_ATTN_NORM:       "a.proj_blk.{bid}.cross_attn_norm",
+    MODEL_TENSOR.A_QF_CROSS_ATTN_O:          "a.proj_blk.{bid}.cross_attn_out",
+    MODEL_TENSOR.A_QF_CROSS_ATTN_Q:          "a.proj_blk.{bid}.cross_attn_q",
+    MODEL_TENSOR.A_QF_CROSS_ATTN_V:          "a.proj_blk.{bid}.cross_attn_v",
+    MODEL_TENSOR.A_QF_FFN_DOWN:              "a.proj_blk.{bid}.ffn_down",
+    MODEL_TENSOR.A_QF_FFN_NORM:              "a.proj_blk.{bid}.ffn_norm",
+    MODEL_TENSOR.A_QF_FFN_UP:                "a.proj_blk.{bid}.ffn_up",
+    MODEL_TENSOR.A_QF_PROJ_LINEAR:           "a.proj_linear",
+    MODEL_TENSOR.A_QF_PROJ_NORM:             "a.proj_norm",
+    MODEL_TENSOR.A_QF_PROJ_QUERY:            "a.proj_query",
+    MODEL_TENSOR.A_QF_SELF_ATTN_K:           "a.proj_blk.{bid}.self_attn_k",
+    MODEL_TENSOR.A_QF_SELF_ATTN_NORM:        "a.proj_blk.{bid}.self_attn_norm",
+    MODEL_TENSOR.A_QF_SELF_ATTN_O:           "a.proj_blk.{bid}.self_attn_out",
+    MODEL_TENSOR.A_QF_SELF_ATTN_Q:           "a.proj_blk.{bid}.self_attn_q",
+    MODEL_TENSOR.A_QF_SELF_ATTN_V:           "a.proj_blk.{bid}.self_attn_v",
     MODEL_TENSOR.A_ENC_INP_PROJ:            "a.input_projection",
     MODEL_TENSOR.A_ENC_CONV1D:              "a.conv1d.{bid}",
     MODEL_TENSOR.A_ENC_CONV2D:              "a.conv2d.{bid}",
@@ -2279,6 +2317,25 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.A_ENC_EMBD_POS,
         MODEL_TENSOR.A_ENC_EMBD_NORM,
         MODEL_TENSOR.A_ENC_EMBD_TO_LOGITS,
+        MODEL_TENSOR.A_CTC_OUT,
+        MODEL_TENSOR.A_CTC_OUT_MID,
+        MODEL_TENSOR.A_ENC_ATTN_REL_POS_EMB,
+        MODEL_TENSOR.A_QF_CROSS_ATTN_K,
+        MODEL_TENSOR.A_QF_CROSS_ATTN_NORM,
+        MODEL_TENSOR.A_QF_CROSS_ATTN_O,
+        MODEL_TENSOR.A_QF_CROSS_ATTN_Q,
+        MODEL_TENSOR.A_QF_CROSS_ATTN_V,
+        MODEL_TENSOR.A_QF_FFN_DOWN,
+        MODEL_TENSOR.A_QF_FFN_NORM,
+        MODEL_TENSOR.A_QF_FFN_UP,
+        MODEL_TENSOR.A_QF_PROJ_LINEAR,
+        MODEL_TENSOR.A_QF_PROJ_NORM,
+        MODEL_TENSOR.A_QF_PROJ_QUERY,
+        MODEL_TENSOR.A_QF_SELF_ATTN_K,
+        MODEL_TENSOR.A_QF_SELF_ATTN_NORM,
+        MODEL_TENSOR.A_QF_SELF_ATTN_O,
+        MODEL_TENSOR.A_QF_SELF_ATTN_Q,
+        MODEL_TENSOR.A_QF_SELF_ATTN_V,
         MODEL_TENSOR.A_ENC_INP_PROJ,
         MODEL_TENSOR.A_ENC_CONV1D,
         MODEL_TENSOR.A_ENC_CONV2D,
@@ -6550,6 +6607,7 @@ class GGUFValueType(IntEnum):
 
 class VisionProjectorType:
     GRANITE4_VISION = "granite4_vision"
+    GRANITE_SPEECH = "granite_speech"
     MINICPMV4_6 = "minicpmv4_6"
     MINICPMV4_7 = "minicpmv4_7"
     MINICPM_OCR_1_0 = "minicpm_ocr_1_0"

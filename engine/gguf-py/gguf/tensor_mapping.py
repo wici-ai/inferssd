@@ -1947,6 +1947,26 @@ class TensorNameMap:
             "model.vision_model.embeddings.class_embedding", # Deepseek-OCR
         ),
 
+        MODEL_TENSOR.A_CTC_OUT: (
+            "encoder.out", # Granite Speech
+        ),
+
+        MODEL_TENSOR.A_CTC_OUT_MID: (
+            "encoder.out_mid", # Granite Speech
+        ),
+
+        MODEL_TENSOR.A_QF_PROJ_LINEAR: (
+            "projector.linear", # Granite Speech
+        ),
+
+        MODEL_TENSOR.A_QF_PROJ_NORM: (
+            "projector.qformer.layernorm", # Granite Speech
+        ),
+
+        MODEL_TENSOR.A_QF_PROJ_QUERY: (
+            "projector.query", # Granite Speech
+        ),
+
         MODEL_TENSOR.V_ENC_EMBD_PATCH: (
             "model.vision_tower.embeddings.patch_embedding", # minicpmv4_6
             "model.visual.backbone.embeddings.patch_embedding", # inkling2
@@ -2543,7 +2563,64 @@ class TensorNameMap:
             "conformer.subsample_conv_projection.layer{bid}.norm", # gemma4
         ),
 
+        MODEL_TENSOR.A_ENC_ATTN_REL_POS_EMB: (
+            "encoder.layers.{bid}.attn.rel_pos_emb.weight", # Granite Speech
+        ),
+
+        MODEL_TENSOR.A_QF_CROSS_ATTN_K: (
+            "projector.qformer.encoder.layer.{bid}.crossattention.attention.key", # Granite Speech
+        ),
+
+        MODEL_TENSOR.A_QF_CROSS_ATTN_NORM: (
+            "projector.qformer.encoder.layer.{bid}.crossattention.output.LayerNorm", # Granite Speech
+        ),
+
+        MODEL_TENSOR.A_QF_CROSS_ATTN_O: (
+            "projector.qformer.encoder.layer.{bid}.crossattention.output.dense", # Granite Speech
+        ),
+
+        MODEL_TENSOR.A_QF_CROSS_ATTN_Q: (
+            "projector.qformer.encoder.layer.{bid}.crossattention.attention.query", # Granite Speech
+        ),
+
+        MODEL_TENSOR.A_QF_CROSS_ATTN_V: (
+            "projector.qformer.encoder.layer.{bid}.crossattention.attention.value", # Granite Speech
+        ),
+
+        MODEL_TENSOR.A_QF_FFN_DOWN: (
+            "projector.qformer.encoder.layer.{bid}.output_query.dense", # Granite Speech
+        ),
+
+        MODEL_TENSOR.A_QF_FFN_NORM: (
+            "projector.qformer.encoder.layer.{bid}.output_query.LayerNorm", # Granite Speech
+        ),
+
+        MODEL_TENSOR.A_QF_FFN_UP: (
+            "projector.qformer.encoder.layer.{bid}.intermediate_query.dense", # Granite Speech
+        ),
+
+        MODEL_TENSOR.A_QF_SELF_ATTN_K: (
+            "projector.qformer.encoder.layer.{bid}.attention.attention.key", # Granite Speech
+        ),
+
+        MODEL_TENSOR.A_QF_SELF_ATTN_NORM: (
+            "projector.qformer.encoder.layer.{bid}.attention.output.LayerNorm", # Granite Speech
+        ),
+
+        MODEL_TENSOR.A_QF_SELF_ATTN_O: (
+            "projector.qformer.encoder.layer.{bid}.attention.output.dense", # Granite Speech
+        ),
+
+        MODEL_TENSOR.A_QF_SELF_ATTN_Q: (
+            "projector.qformer.encoder.layer.{bid}.attention.attention.query", # Granite Speech
+        ),
+
+        MODEL_TENSOR.A_QF_SELF_ATTN_V: (
+            "projector.qformer.encoder.layer.{bid}.attention.attention.value", # Granite Speech
+        ),
+
         MODEL_TENSOR.A_ENC_INP_PROJ: (
+            "encoder.input_linear", # Granite Speech
             "conformer.subsample_conv_projection.input_proj_linear", # gemma4
         ),
 
@@ -2564,6 +2641,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_Q: (
+            "encoder.layers.{bid}.attn.to_q", # Granite Speech
             "audio_tower.layers.{bid}.self_attn.q_proj", # ultravox
             "conformer.layers.{bid}.self_attn.linear_q", # lfm2
             "conformer.layers.{bid}.attention.attn.q_proj", # gemma3n
@@ -2571,6 +2649,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_K: (
+            "encoder.layers.{bid}.attn.to_k", # Granite Speech
             "audio_tower.layers.{bid}.self_attn.k_proj", # ultravox
             "conformer.layers.{bid}.self_attn.linear_k", # lfm2
             "conformer.layers.{bid}.attention.attn.k_proj", # gemma3n
@@ -2578,6 +2657,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_V: (
+            "encoder.layers.{bid}.attn.to_v", # Granite Speech
             "audio_tower.layers.{bid}.self_attn.v_proj", # ultravox
             "conformer.layers.{bid}.self_attn.linear_v", # lfm2
             "conformer.layers.{bid}.attention.attn.v_proj", # gemma3n
@@ -2606,12 +2686,14 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_INPUT_NORM: (
+            "encoder.layers.{bid}.attn.pre_norm", # Granite Speech
             "audio_tower.layers.{bid}.self_attn_layer_norm", # ultravox
             "conformer.layers.{bid}.norm_self_att", # lfm2
             "conformer.layers.{bid}.attention.pre_attn_norm", # gemma3n
         ),
 
         MODEL_TENSOR.A_ENC_OUTPUT: (
+            "encoder.layers.{bid}.attn.to_out", # Granite Speech
             "audio_tower.layers.{bid}.self_attn.out_proj", # ultravox
             "conformer.layers.{bid}.self_attn.linear_out", # lfm2
             "conformer.layers.{bid}.attention.post", # gemma3n
@@ -2619,12 +2701,14 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_OUTPUT_NORM: (
+            "encoder.layers.{bid}.post_norm", # Granite Speech
             "audio_tower.layers.{bid}.final_layer_norm", # ultravox
             "conformer.layers.{bid}.norm_out", # lfm2
             "conformer.layers.{bid}.attention.post_norm", # gemma3n
         ),
 
         MODEL_TENSOR.A_ENC_FFN_NORM: (
+            "encoder.layers.{bid}.ff1.pre_norm", # Granite Speech
             "conformer.layers.{bid}.norm_feed_forward1", # lfm2
             "conformer.layers.{bid}.ffw_layer_start.pre_layer_norm", # gemma3n
             "conformer.layers.{bid}.feed_forward1.pre_layer_norm", # gemma4
@@ -2640,6 +2724,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_FFN_UP: (
+            "encoder.layers.{bid}.ff1.up_proj", # Granite Speech
             "audio_tower.layers.{bid}.fc1", # ultravox
             "conformer.layers.{bid}.feed_forward1.linear1", # lfm2
             "conformer.layers.{bid}.ffw_layer_start.ffw_layer_1", # gemma3n
@@ -2649,6 +2734,7 @@ class TensorNameMap:
         MODEL_TENSOR.A_ENC_FFN_GATE: (),
 
         MODEL_TENSOR.A_ENC_FFN_DOWN: (
+            "encoder.layers.{bid}.ff1.down_proj", # Granite Speech
             "audio_tower.layers.{bid}.fc2", # ultravox
             "conformer.layers.{bid}.feed_forward1.linear2", # lfm2
             "conformer.layers.{bid}.ffw_layer_start.ffw_layer_2", # gemma3n
@@ -2656,18 +2742,21 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_FFN_UP_1: (
+            "encoder.layers.{bid}.ff2.up_proj", # Granite Speech
             "conformer.layers.{bid}.feed_forward2.linear1", # lfm2
             "conformer.layers.{bid}.ffw_layer_end.ffw_layer_1", # gemma3n
             "conformer.layers.{bid}.feed_forward2.ffw_layer_1", # gemma4
         ),
 
         MODEL_TENSOR.A_ENC_FFN_DOWN_1: (
+            "encoder.layers.{bid}.ff2.down_proj", # Granite Speech
             "conformer.layers.{bid}.feed_forward2.linear2", # lfm2
             "conformer.layers.{bid}.ffw_layer_end.ffw_layer_2", # gemma3n
             "conformer.layers.{bid}.feed_forward2.ffw_layer_2", # gemma4
         ),
 
         MODEL_TENSOR.A_ENC_FFN_NORM_1: (
+            "encoder.layers.{bid}.ff2.pre_norm", # Granite Speech
             "conformer.layers.{bid}.norm_feed_forward2", # lfm2
             "conformer.layers.{bid}.ffw_layer_end.pre_layer_norm", # gemma3n
             "conformer.layers.{bid}.feed_forward2.pre_layer_norm", # gemma4
@@ -2726,28 +2815,33 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_CONV_DW: (
+            "encoder.layers.{bid}.conv.depth_conv.conv", # Granite Speech
             "conformer.layers.{bid}.conv.depthwise_conv", # lfm2
             "conformer.layers.{bid}.lconv1d.depthwise_conv1d", # gemma3n
         ),
 
         MODEL_TENSOR.A_ENC_CONV_NORM: (
+            "encoder.layers.{bid}.conv.batch_norm", # Granite Speech
             "conformer.layers.{bid}.conv.batch_norm", # lfm2
             "conformer.layers.{bid}.lconv1d.pre_layer_norm", # gemma3n
         ),
 
         MODEL_TENSOR.A_ENC_CONV_PW1: (
+            "encoder.layers.{bid}.conv.up_conv", # Granite Speech
             "speaker_encoder.blocks.{bid}.tdnn1.conv",
             "conformer.layers.{bid}.conv.pointwise_conv1", # lfm2
             "conformer.layers.{bid}.lconv1d.linear_start", # gemma3n
         ),
 
         MODEL_TENSOR.A_ENC_CONV_PW2: (
+            "encoder.layers.{bid}.conv.down_conv", # Granite Speech
             "speaker_encoder.blocks.{bid}.tdnn2.conv",
             "conformer.layers.{bid}.conv.pointwise_conv2", # lfm2
             "conformer.layers.{bid}.lconv1d.linear_end", # gemma3n
         ),
 
         MODEL_TENSOR.A_ENC_NORM_CONV: (
+            "encoder.layers.{bid}.conv.norm", # Granite Speech
             "conformer.layers.{bid}.norm_conv", # lfm2
             "conformer.layers.{bid}.lconv1d.conv_norm", # gemma3n
         ),
