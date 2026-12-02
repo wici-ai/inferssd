@@ -157,6 +157,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_GLM_DSA
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_KIMI_K3
+            || arch == LLM_ARCH_KIMI_K31
             || arch == LLM_ARCH_BAILINGMOE3
             || arch == LLM_ARCH_XING4_0
             || arch == LLM_ARCH_HY_V4
@@ -226,7 +227,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         }
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, heads);
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, uint32_t(1));
-    } else if (arch == LLM_ARCH_KIMI_K3 || arch == LLM_ARCH_BAILINGMOE3) {
+    } else if (arch == LLM_ARCH_KIMI_K3 || arch == LLM_ARCH_KIMI_K31 || arch == LLM_ARCH_BAILINGMOE3) {
         // KDA layers keep their query heads and use a zero KV-head count to select recurrence.
         std::vector<uint32_t> kv_heads(n_block, n_head);
         kv_heads[1] = 0;
@@ -255,6 +256,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_GLM_DSA
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_KIMI_K3
+            || arch == LLM_ARCH_KIMI_K31
             || arch == LLM_ARCH_BAILINGMOE3
             || arch == LLM_ARCH_XING4_0
             || arch == LLM_ARCH_HY_V4
@@ -367,12 +369,17 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_SWIGLU_CLAMP_SHEXP, 7.0f);
     }
 
-    if (arch == LLM_ARCH_KIMI_K3) {
+    if (arch == LLM_ARCH_KIMI_K3 || arch == LLM_ARCH_KIMI_K31) {
         ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(2));
         ms.add_kv(LLM_KV_EXPERT_LATENT_LENGTH,        n_embd/2);
         ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND,        -5.0f);
         ms.add_kv(LLM_KV_ACTIVATION_SITU_BETA,        4.0f);
         ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, 25.0f);
+        if (arch == LLM_ARCH_KIMI_K31) {
+            const std::array<bool, 2> indexers{true, false};
+            gguf_set_arr_data(ret.get(), LLM_KV(arch)(LLM_KV_ATTENTION_INDEXER_TYPES).c_str(),
+                    GGUF_TYPE_BOOL, indexers.data(), indexers.size());
+        }
     }
 
     if (arch == LLM_ARCH_MINIMAX_M3) {
@@ -774,6 +781,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_BAILINGMOE3:
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:
+        case LLM_ARCH_KIMI_K31:
         case LLM_ARCH_STEP35:
         case LLM_ARCH_MISTRAL4:
         case LLM_ARCH_MAPLE:

@@ -11,6 +11,7 @@ expert_requirements describe_experts(
         llm_arch architecture, const llama_hparams & hparams, int layer) noexcept {
     switch (architecture) {
         case LLM_ARCH_KIMI_K3:
+        case LLM_ARCH_KIMI_K31:
             return {expert_quantization::executor_checked, expert_activation::situ};
         case LLM_ARCH_DEEPSEEK41:
             return {expert_quantization::executor_checked, expert_activation::swiglu_clamp,

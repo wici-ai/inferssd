@@ -595,6 +595,7 @@ struct llm_build_kimi_k3 : public llm_build_delta_net_base {
     const llama_model & model;
 
     ggml_tensor * resi_stack = nullptr;
+    ggml_tensor * sparse_top_k = nullptr;
 
     void res_push(ggml_tensor * cur, int64_t n_embd, int64_t n_tokens);
     ggml_tensor * res_mix(ggml_tensor * cur, ggml_tensor * score_w, int64_t n_tokens, int il);

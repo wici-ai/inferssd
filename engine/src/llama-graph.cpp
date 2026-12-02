@@ -3171,15 +3171,24 @@ ggml_tensor * llm_graph_context::build_dsa_top_k(
                     ggml_tensor * k,
                     ggml_tensor * weights,
                             int   il) const {
-    const auto width = hparams.indexer_head_size;
-    const auto heads = hparams.indexer_n_head;
     if (inp->indexer_rotation) {
         q = ggml_mul_mat(ctx0, inp->indexer_rotation, q);
         k = ggml_mul_mat(ctx0, inp->indexer_rotation, k);
     }
+    return build_dsa_top_k(inp->indexer->mctx, inp->indexer->get_k_idxs(), inp->indexer->get_kq_mask(), q, k, weights, il);
+}
 
-    const auto * cache = inp->indexer->mctx;
-    ggml_build_forward_expand(gf, cache->cpy_k(ctx0, k, inp->indexer->get_k_idxs(), il));
+ggml_tensor * llm_graph_context::build_dsa_top_k(
+        const llama_kv_cache_context * cache,
+                        ggml_tensor * cells,
+                        ggml_tensor * mask,
+                        ggml_tensor * q,
+                        ggml_tensor * k,
+                        ggml_tensor * weights,
+                                int   il) const {
+    const auto width = hparams.indexer_head_size;
+    const auto heads = hparams.indexer_n_head;
+    ggml_build_forward_expand(gf, cache->cpy_k(ctx0, k, cells, il));
     k = cache->get_k(ctx0, il);
 
     const auto streams = k->ne[3];
@@ -3190,7 +3199,10 @@ ggml_tensor * llm_graph_context::build_dsa_top_k(
             weights->nb[1], weights->nb[1] * tokens_per_stream, weights->nb[1] * tokens_per_stream, 0);
     weights = ggml_scale(ctx0, weights, 1.0f / sqrtf(float(width) * float(heads)));
 
-    auto * score = ggml_lightning_indexer(ctx0, q, k, weights, inp->indexer->get_kq_mask());
+    if (mask->type != GGML_TYPE_F16) {
+        mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
+    }
+    auto * score = ggml_lightning_indexer(ctx0, q, k, weights, mask);
     cb(score, "indexer_score", il);
     auto * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, score, std::min<int64_t>(score->ne[0], hparams.indexer_top_k)));
     cb(top_k, "top_k", il);

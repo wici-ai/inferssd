@@ -232,7 +232,8 @@ void llama_model_saver::add_kv_from_model() {
     } else if (model->arch == LLM_ARCH_MELLUM || model->arch == LLM_ARCH_LAGUNA ||
             model->arch == LLM_ARCH_XING4_0 || model->arch == LLM_ARCH_DEEPSEEK32 ||
             model->arch == LLM_ARCH_HY_V4 || model->arch == LLM_ARCH_MISTRAL_LARGE4 ||
-            model->arch == LLM_ARCH_DOTS3NOTE || model->arch == LLM_ARCH_HY_V4_FLASH || model->arch == LLM_ARCH_MINIMAX_M3) {
+            model->arch == LLM_ARCH_DOTS3NOTE || model->arch == LLM_ARCH_HY_V4_FLASH || model->arch == LLM_ARCH_MINIMAX_M3 ||
+            model->arch == LLM_ARCH_KIMI_K3 || model->arch == LLM_ARCH_KIMI_K31) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, true);
     } else if (model->arch == LLM_ARCH_FLINT) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_flint, true);
@@ -476,13 +477,17 @@ void llama_model_saver::add_kv_from_model() {
 
     add_kv(LLM_KV_KDA_HEAD_DIM,                      hparams.n_embd_head_kda);
 
-    if (model->arch == LLM_ARCH_KIMI_K3) {
+    if (model->arch == LLM_ARCH_KIMI_K3 || model->arch == LLM_ARCH_KIMI_K31) {
         add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         hparams.attn_res_block_size);
         add_kv(LLM_KV_EXPERT_LATENT_LENGTH,        hparams.n_expert_latent);
         add_kv(LLM_KV_ACTIVATION_SITU_BETA,        hparams.situ_beta);
         add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, hparams.situ_linear_beta);
         if (hparams.kda_gate_lower_bound > -INFINITY) {
             add_kv(LLM_KV_KDA_GATE_LOWER_BOUND, hparams.kda_gate_lower_bound);
+        }
+        if (model->arch == LLM_ARCH_KIMI_K31) {
+            const auto types = llm_kv(LLM_KV_ATTENTION_INDEXER_TYPES);
+            gguf_set_arr_data(gguf_ctx, types.c_str(), GGUF_TYPE_BOOL, hparams.indexer_full.data(), hparams.n_layer);
         }
     }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "models.h"
 #include "llama-impl.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
 
@@ -343,11 +344,11 @@ ggml_tensor * llm_build_kimi_k3::build_mla_layer(
 
     ggml_tensor * inp_gate = cur; // the output gate reads the *normed* layer input
 
+    ggml_tensor * qr = nullptr;
     ggml_tensor * Qcur;
     if (layer.wq_a) {
-        Qcur = ggml_mul_mat(ctx0, layer.wq_a, cur);
-        Qcur = build_norm(Qcur, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
-        Qcur = ggml_mul_mat(ctx0, layer.wq_b, Qcur);
+        qr = build_norm(ggml_mul_mat(ctx0, layer.wq_a, cur), layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
+        Qcur = ggml_mul_mat(ctx0, layer.wq_b, qr);
     } else {
         Qcur = ggml_mul_mat(ctx0, layer.wq, cur);
     }
@@ -383,8 +384,24 @@ ggml_tensor * llm_build_kimi_k3::build_mla_layer(
         ggml_tensor * K = ggml_concat(ctx0, kv_cmpr_3d, k_pe, 0);
         ggml_tensor * V = kv_cmpr_3d;
 
-        // wo == NULL: the output projection is applied after the gate below
-        out = build_attn(inp_attn_k, nullptr, NULL, nullptr, Q, K, V, nullptr, nullptr, layer.wv_b, kq_scale, il);
+        if (arch == LLM_ARCH_KIMI_K31) {
+            if (hparams.indexer_full[il]) {
+                const auto * memory = static_cast<const llama_memory_hybrid_idx_context *>(mctx);
+                const auto width = hparams.indexer_head_size;
+                const auto heads = hparams.indexer_n_head;
+                auto * q = ggml_reshape_3d(ctx0, build_lora_mm(layer.indexer_attn_q_b, qr), width, heads, n_tokens);
+                auto * k = build_norm(build_lora_mm(layer.indexer_attn_k, cur),
+                        layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, il);
+                k = ggml_reshape_3d(ctx0, k, width, 1, n_tokens);
+                sparse_top_k = build_dsa_top_k(memory->get_idx(), inp_attn_k->get_k_idxs(),
+                        inp_attn_k->get_kq_mask(), q, k, build_lora_mm(layer.indexer_proj, cur), il);
+            }
+            GGML_ASSERT(sparse_top_k);
+        }
+
+        // The output projection follows the gate below.
+        out = build_attn(inp_attn_k, nullptr, nullptr, nullptr, Q, K, V, nullptr, nullptr,
+                layer.wv_b, sparse_top_k, kq_scale, il);
     } else {
         ggml_tensor * Q = ggml_reshape_3d(ctx0, Qcur, n_embd_head_k_mla, n_head, n_tokens);
         ggml_tensor * kv = ggml_mul_mat(ctx0, layer.wkv_b, kv_cmpr);

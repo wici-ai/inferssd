@@ -53,6 +53,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | Tencent Hy4 Flash text and images | `hy_v4_flash` with pooled sparse attention, sliding-window MLA, latent experts and the matching `hy_v4_flash` GGUF projector |
 | Ricursive Ripple target text | `ricursive` with gated sliding-window and full attention |
 | MiniMax M3 text and images | `minimax-m3` text with the matching `minimax_m3` image projector |
+| Kimi K3.1 Pro target text | `kimi-k31` with native KDA, sparse latent attention and routed/shared experts |
 | Xing4.0 29B A4B target text | `xing4_0` with multi-head latent attention, four-stream hyper-connections and shared/routed experts |
 | Poolside Laguna XS.2, S-2.1 and M.1 text | `laguna` with full and sliding-window attention and per-head or per-element output gating |
 | inclusionAI Ling 3.0 text | `bailingmoe3` hybrid KDA and gated MLA with routed and shared experts |
@@ -97,6 +98,12 @@ The implementation follows [Granite SWA support](https://github.com/ggml-org/lla
 The native `dots3note` graph keeps sparse and sliding-window attention in separate caches. The SSD loader streams dense and expert weights for target generation. The converter accepts the published BF16 and block-scaled FP8 text weights and keeps bundled NextN metadata. Media input and NextN execution have separate support paths.
 
 The port follows [llama.cpp Dots3 Note support](https://github.com/ggml-org/llama.cpp/commit/5a32f7b66ef6cfb3e60deea26e3454cc6ad3438c), the [partial-state correction](https://github.com/ggml-org/llama.cpp/commit/e467e5b5e5ba43071d6151b3d881deb9300d000e), and the [b12900 text graph](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/src/models/dots3note.cpp). The quantized releases are available as [ggml-org GGUFs](https://huggingface.co/ggml-org/dots3-note-prev-GGUF/tree/e5e7f6692337c0782c2bb4e2395174fd99879448).
+
+## Kimi K3.1 Pro
+
+The native `kimi-k31` graph uses Kimi Delta Attention in recurrent layers and gated sparse latent attention in full-attention layers. The sparse indexer follows the same native cache slots as attention. KDA, cross-layer attention residuals, SiTU and experts share the Kimi K3 implementation. Compatible separate expert tensors can use the native grouped SSD executor.
+
+Use the [KarLexAI Kimi K3.1 Pro GGUFs](https://huggingface.co/KarLexAI/Kimi-K3.1-Pro-GGUF/tree/0f362b9a0f7072f21571972189142a9ad219811b) or the small [public architecture fixture](https://huggingface.co/akopytko/tiny-kimi-k3.1-pro-GGUF/tree/9eec6eb221aed543ee1efdc5e918c0fee036dadc). The sparse attention graph follows [llama.cpp b12900](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/src/models/kimi-k31.cpp).
 
 ## MiniMax M3
 

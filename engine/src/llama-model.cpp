@@ -4666,6 +4666,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 }
             } break;
         case LLM_ARCH_KIMI_K3:
+        case LLM_ARCH_KIMI_K31:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
                 ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,    hparams.n_embd_head_k_mla_impl);
@@ -4684,7 +4685,9 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     hparams.recurrent_layer_arr[i] = hparams.n_head_kv(i) == 0;
                 }
 
-                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, hparams.n_layer);
+                hparams.n_ff_exp = *std::max_element(hparams.n_ff_exp_by_layer.begin(),
+                        hparams.n_ff_exp_by_layer.begin() + hparams.n_layer);
                 ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,        hparams.n_expert_shared);
                 ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,  hparams.n_layer_dense_lead, false);
                 ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,       hparams.expert_weights_scale, false);
@@ -4700,6 +4703,27 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                         !std::isfinite(hparams.situ_linear_beta) || hparams.ssm_d_conv <= 1 ||
                         hparams.n_embd_head_kda == 0) {
                     throw std::runtime_error("invalid Kimi K3 recurrent or SiTU parameters");
+                }
+                if (arch == LLM_ARCH_KIMI_K31) {
+                    hparams.f_norm_eps = 1e-5f;
+                    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,       hparams.f_norm_eps, false);
+                    ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,  hparams.indexer_n_head);
+                    ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,  hparams.indexer_head_size);
+                    ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,       hparams.indexer_top_k);
+                    hparams.indexer_full.fill(true);
+                    ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.indexer_full, hparams.n_layer, false);
+                    if (!hparams.is_mla() || !hparams.n_lora_q || !hparams.indexer_n_head ||
+                            !hparams.indexer_head_size || !hparams.indexer_top_k) {
+                        throw std::runtime_error("invalid Kimi K3.1 sparse MLA dimensions");
+                    }
+                    bool have_selection = false;
+                    for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                        hparams.indexer_full[il] = hparams.indexer_full[il] && !hparams.is_recurrent(il);
+                        have_selection = have_selection || hparams.indexer_full[il];
+                        if (!hparams.is_recurrent(il) && !have_selection) {
+                            throw std::runtime_error("Kimi K3.1 sparse attention uses a selection before its indexer layer");
+                        }
+                    }
                 }
                 type = LLM_TYPE_UNKNOWN;
             } break;
@@ -10678,7 +10702,9 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     }
                 } break;
             case LLM_ARCH_KIMI_K3:
+            case LLM_ARCH_KIMI_K31:
                 {
+                    const bool sparse = arch == LLM_ARCH_KIMI_K31;
                     const int64_t n_embd_latent =
                         hparams.n_expert_latent > 0 ? hparams.n_expert_latent : n_embd;
 
@@ -10747,7 +10773,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                             layer.attn_q_a_norm = create_tensor(
                                 tn(LLM_TENSOR_ATTN_Q_A_NORM, "weight", i),
                                 {q_lora_rank},
-                                TENSOR_NOT_REQUIRED);
+                                sparse ? 0 : TENSOR_NOT_REQUIRED);
                             layer.attn_kv_a_norm = create_tensor(
                                 tn(LLM_TENSOR_ATTN_KV_A_NORM, "weight", i),
                                 {kv_lora_rank},
@@ -10773,10 +10799,12 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                                 tn(LLM_TENSOR_ATTN_KV_A_MQA, "weight", i),
                                 {n_embd, kv_lora_rank + qk_rope_head_dim},
                                 0);
-                            layer.wkv_b = create_tensor(
-                                tn(LLM_TENSOR_ATTN_KV_B, "weight", i),
-                                {kv_lora_rank, n_head * (qk_nope_head_dim + n_embd_head_v_mla)},
-                                TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
+                            if (!sparse) {
+                                layer.wkv_b = create_tensor(
+                                    tn(LLM_TENSOR_ATTN_KV_B, "weight", i),
+                                    {kv_lora_rank, n_head * (qk_nope_head_dim + n_embd_head_v_mla)},
+                                    TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
+                            }
                             if (!layer.wkv_b) {
                                 layer.wk_b = create_tensor(
                                     tn(LLM_TENSOR_ATTN_K_B, "weight", i),
@@ -10786,6 +10814,18 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                                     tn(LLM_TENSOR_ATTN_V_B, "weight", i),
                                     {kv_lora_rank, n_embd_head_v_mla, n_head},
                                     0);
+                            }
+
+                            if (sparse && hparams.indexer_full[i]) {
+                                const int64_t index_width = hparams.indexer_head_size;
+                                const int64_t index_heads = hparams.indexer_n_head;
+                                layer.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", i),
+                                        {q_lora_rank, index_width * index_heads}, 0);
+                                layer.indexer_attn_k = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K, "weight", i),
+                                        {n_embd, index_width}, 0);
+                                layer.indexer_k_norm = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", i), {index_width}, 0);
+                                layer.indexer_k_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "bias", i), {index_width}, 0);
+                                layer.indexer_proj = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ, "weight", i), {n_embd, index_heads}, 0);
                             }
 
                             layer.wqkv_gate = create_tensor(
@@ -10806,7 +10846,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                             layer.ffn_up =
                                 create_tensor(tn(LLM_TENSOR_FFN_UP, "weight", i), {n_embd, n_ff}, 0);
                         } else {
-                            const int64_t n_ff_exp = hparams.n_ff_exp;
+                            const int64_t n_ff_exp = hparams.n_ff_exp_by_layer[i];
 
                             layer.ffn_gate_inp = create_tensor(
                                 tn(LLM_TENSOR_FFN_GATE_INP, "weight", i),
@@ -12644,8 +12684,14 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         };
                     }
 
-                    if (arch == LLM_ARCH_QWEN4EXP) {
-                        llama_memory_i::layer_filter_cb idx = hparams.indexer_n_head > 0 ? llama_memory_i::layer_filter_cb([&](int32_t il) { return il < (int32_t) hparams.n_layer && !hparams.is_recurrent(il); }) : nullptr;
+                    if (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_KIMI_K31) {
+                        llama_memory_i::layer_filter_cb idx;
+                        if (hparams.indexer_n_head > 0) {
+                            idx = [&](int32_t il) {
+                                return il < (int32_t) hparams.n_layer && !hparams.is_recurrent(il) &&
+                                    (arch != LLM_ARCH_KIMI_K31 || hparams.indexer_full[il]);
+                            };
+                        }
                         res = new llama_memory_hybrid_idx(*this, params.type_k, params.type_v, !cparams.flash_attn,
                             cparams.n_ctx_seq, 1, hparams.n_swa, hparams.swa_type,
                             GGML_TYPE_F32, GGML_TYPE_F32, std::max((uint32_t) 1, cparams.n_seq_max),
@@ -13370,6 +13416,7 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
                 llm = std::make_unique<llm_build_mimo2_iswa>(*this, params);
             } break;
         case LLM_ARCH_KIMI_K3:
+        case LLM_ARCH_KIMI_K31:
             {
                 llm = std::make_unique<llm_build_kimi_k3>(*this, params);
             } break;
@@ -13552,6 +13599,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KOKORO:
         case LLM_ARCH_KIMI_K3:
+        case LLM_ARCH_KIMI_K31:
             return LLAMA_ROPE_TYPE_NONE;
 
         // use what we call a normal RoPE, operating on pairs of consecutive head values
