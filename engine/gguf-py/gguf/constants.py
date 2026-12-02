@@ -373,6 +373,7 @@ class Keys:
 
     class ClipVision:
         PROJECTOR_TYPE      = "clip.vision.projector_type" # for mixed modality models
+        IMAGE_RESIZE_ALGO   = "clip.vision.image_resize_algo"
         IMAGE_SIZE          = "clip.vision.image_size"
         IMAGE_MIN_PIXELS    = "clip.vision.image_min_pixels"
         IMAGE_MAX_PIXELS    = "clip.vision.image_max_pixels"
@@ -395,6 +396,7 @@ class Keys:
         WINDOW_SIZE         = "clip.vision.window_size"
 
         class Attention:
+            HEAD_COUNT_KV   = "clip.vision.attention.head_count_kv"
             HEAD_COUNT      = "clip.vision.attention.head_count"
             HEAD_COUNT_KV   = "clip.vision.attention.head_count_kv"
             HEAD_DIM        = "clip.vision.attention.head_dim"
@@ -5655,6 +5657,7 @@ class VisionProjectorType:
     QWEN25O = "qwen2.5o" # omni
     VOXTRAL = "voxtral"
     MERALION = "meralion"  # audio: Whisper + gated MLP adaptor
+    LFM3VL = "lfm3vl"
     LFM2 = "lfm2"
     KIMIVL = "kimivl"
     PADDLEOCR = "paddleocr"

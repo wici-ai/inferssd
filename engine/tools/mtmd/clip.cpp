@@ -976,6 +976,9 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
             {
                 builder = std::make_unique<clip_graph_minimax_m3>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_LFM3VL:
+            builder = std::make_unique<clip_graph_lfm3vl>(ctx, img);
+            break;
         case PROJECTOR_TYPE_EXAONE4_5:
             {
                 builder = std::make_unique<clip_graph_exaone4_5>(ctx, img);
@@ -1612,6 +1615,31 @@ struct clip_model_loader {
                         hparams.set_limit_image_tokens(8, 576);
                         hparams.set_warmup_n_tokens(16 * 16);
                     } break;
+                case PROJECTOR_TYPE_LFM3VL:
+                    {
+                        std::string resize;
+                        get_string("clip.vision.image_resize_algo", resize);
+                        if (resize == "bilinear") { hparams.image_resize_algo = RESIZE_ALGO_BILINEAR_TORCH; }
+                        else if (resize == "bicubic") { hparams.image_resize_algo = RESIZE_ALGO_BICUBIC_TORCH; }
+                        else { throw std::runtime_error("unsupported LFM3-VL image resize algorithm: " + resize); }
+                        hparams.image_resize_pad = false;
+                        hparams.image_round_half_even = true;
+                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge);
+                        get_u32("clip.vision.attention.head_count_kv", hparams.n_head_kv);
+                        int lo = 0, hi = 0;
+                        get_u32(KEY_IMAGE_MIN_PIXELS, lo);
+                        get_u32(KEY_IMAGE_MAX_PIXELS, hi);
+                        if (hparams.n_merge != 2 || hparams.patch_size <= 0 || hparams.patch_size > 16384 ||
+                                hparams.n_head <= 0 || hparams.n_head_kv <= 0 || hparams.n_head % hparams.n_head_kv ||
+                                hparams.n_embd % hparams.n_head || (hparams.n_embd / hparams.n_head) % 4 ||
+                                lo <= 0 || hi < lo) {
+                            throw std::runtime_error("invalid LFM3-VL vision geometry");
+                        }
+                        hparams.rope_theta = 1000000.0f;
+                        const int area = 4 * hparams.patch_size * hparams.patch_size;
+                        hparams.set_limit_image_tokens(lo / area, std::min(4096, hi / area));
+                        hparams.set_warmup_n_tokens(46 * 46);
+                    } break;
                 case PROJECTOR_TYPE_EXAONE4_5:
                     {
                         hparams.n_merge = 2;
@@ -2036,7 +2064,17 @@ struct clip_model_loader {
             layer.k_w    = get_tensor(string_format(TN_ATTN_K,      prefix, il, "weight"), false);
             layer.q_w    = get_tensor(string_format(TN_ATTN_Q,      prefix, il, "weight"), false);
             layer.v_w    = get_tensor(string_format(TN_ATTN_V,      prefix, il, "weight"), false);
-            layer.o_w    = get_tensor(string_format(TN_ATTN_OUTPUT, prefix, il, "weight"));
+            const bool lfm3vl = model.proj_type == PROJECTOR_TYPE_LFM3VL;
+            if (lfm3vl) {
+                layer.conv2d_in_proj_w = get_tensor(string_format("v.blk.%d.conv2d_in_proj.weight", il), false);
+                layer.conv2d_spatial_w = get_tensor(string_format("v.blk.%d.conv2d_spatial.weight", il), false);
+                layer.conv2d_out_proj_w = get_tensor(string_format("v.blk.%d.conv2d_out_proj.weight", il), false);
+            }
+            layer.o_w    = get_tensor(string_format(TN_ATTN_OUTPUT, prefix, il, "weight"), !lfm3vl);
+            if (lfm3vl && ((layer.conv2d_in_proj_w != nullptr) != (layer.conv2d_out_proj_w != nullptr) ||
+                    (layer.conv2d_in_proj_w != nullptr) == bool(layer.q_w && layer.k_w && layer.v_w && layer.o_w))) {
+                throw std::runtime_error("invalid LFM3-VL convolution or attention weights in layer " + std::to_string(il));
+            }
             layer.qkv_w  = get_tensor(string_format(TN_ATTN_QKV,    prefix, il, "weight"), false);
             layer.k_norm = get_tensor(string_format(TN_ATTN_K_NORM, prefix, il, "weight"), false);
             layer.q_norm = get_tensor(string_format(TN_ATTN_Q_NORM, prefix, il, "weight"), false);
@@ -2222,6 +2260,12 @@ struct clip_model_loader {
                     model.mm_merger_fc2_w = get_tensor(string_format(TN_MM_MERGER_FC2, "weight"));
                     model.mm_merger_fc2_b = get_tensor(string_format(TN_MM_MERGER_FC2, "bias"));
                 } break;
+            case PROJECTOR_TYPE_LFM3VL:
+                model.lfm3vl_embedding_norm_w = get_tensor("v.embedding_norm.weight");
+                model.mm_input_norm_w = get_tensor(TN_MM_INP_NORM);
+                model.mm_input_norm_b = get_tensor(TN_MM_INP_NORM_B);
+                // fall through to the common two-layer projector
+                [[fallthrough]];
             case PROJECTOR_TYPE_QWEN25VL:
             case PROJECTOR_TYPE_EXAONE4_5:
                 {
@@ -3590,6 +3634,7 @@ int clip_n_output_tokens_x(const struct clip_ctx * ctx, struct clip_image_f32 * 
     switch (proj) {
         case PROJECTOR_TYPE_QWEN2VL:
         case PROJECTOR_TYPE_QWEN25VL:
+        case PROJECTOR_TYPE_LFM3VL:
         case PROJECTOR_TYPE_QWEN3VL:
         case PROJECTOR_TYPE_EXAONE4_5:
         case PROJECTOR_TYPE_GLM4V:
@@ -3616,6 +3661,7 @@ int clip_n_output_tokens_y(const struct clip_ctx * ctx, struct clip_image_f32 * 
     switch (proj) {
         case PROJECTOR_TYPE_QWEN2VL:
         case PROJECTOR_TYPE_QWEN25VL:
+        case PROJECTOR_TYPE_LFM3VL:
         case PROJECTOR_TYPE_QWEN3VL:
         case PROJECTOR_TYPE_EXAONE4_5:
         case PROJECTOR_TYPE_GLM4V:
@@ -3694,6 +3740,7 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
             } break;
         case PROJECTOR_TYPE_QWEN2VL:
         case PROJECTOR_TYPE_QWEN25VL:
+        case PROJECTOR_TYPE_LFM3VL:
         case PROJECTOR_TYPE_QWEN3VL:
         case PROJECTOR_TYPE_EXAONE4_5:
         case PROJECTOR_TYPE_GLM4V:
@@ -4199,6 +4246,24 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                 set_input_i32("positions", positions);
             } break;
         case PROJECTOR_TYPE_QWEN25VL:
+        case PROJECTOR_TYPE_LFM3VL:
+            {
+                // patches in raster-scan order (no interleave before encoder layers)
+                const int pw = image_size_width  / patch_size;
+                const int ph = image_size_height / patch_size;
+                std::vector<int> positions(n_pos * 4);
+                int ptr = 0;
+                for (int y = 0; y < ph; y++) {
+                    for (int x = 0; x < pw; x++) {
+                        positions[                  ptr] = y;
+                        positions[    num_patches + ptr] = x;
+                        positions[2 * num_patches + ptr] = y;
+                        positions[3 * num_patches + ptr] = x;
+                        ptr++;
+                    }
+                }
+                set_input_i32("positions", positions);
+            } break;
         case PROJECTOR_TYPE_EXAONE4_5:
         case PROJECTOR_TYPE_YOUTUVL:
             {
@@ -4673,6 +4738,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
             return ctx->model.mm_model_mlp_3_w->ne[1];
         case PROJECTOR_TYPE_QWEN2VL:
         case PROJECTOR_TYPE_QWEN25VL:
+        case PROJECTOR_TYPE_LFM3VL:
         case PROJECTOR_TYPE_EXAONE4_5:
         case PROJECTOR_TYPE_JANUS_PRO:
         case PROJECTOR_TYPE_YOUTUVL:

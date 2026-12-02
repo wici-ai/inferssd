@@ -44,6 +44,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | IBM Granite Swash | `granite_swa` (dense and mixture-of-experts text generation) |
 | Mamba, Jamba, LFM2, RWKV | `mamba`, `mamba2`, `jamba`, `lfm2`, `lfm2moe`, `rwkv6`, `rwkv6qwen2`, `rwkv7`, `arwkv7` |
 | LiquidAI LFM3 causal text | `lfm3` ([publisher GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF)) |
+| LiquidAI LFM3-VL-2B still images and text | `lfm3` and the `lfm3vl` projector. The Q4_K_M text model and F16 vision tower ran with the native SSD reader. [Publisher GGUF pair](https://huggingface.co/LiquidAI/LFM3-VL-2B-GGUF/tree/1add221a5ea6c047fcf1eaaf2d247939d7cf8849) · [Upstream graph](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/tools/mtmd/models/lfm3vl.cpp) |
 | StarCoder, CodeShell, MainCoder, Refact, StableLM, SmolLM3, OpenELM | `starcoder`, `starcoder2`, `codeshell`, `maincoder`, `refact`, `stablelm`, `smollm3`, `openelm` |
 | DBRX, Grok, Arctic, AFMoE, GroveMoE, dots, SmallThinker | `dbrx`, `grok`, `arctic`, `afmoe`, `grovemoe`, `dots1`, `smallthinker` |
 | Apertus, Arcee, BitNet, Deci, Jais, Orion, Pangu Embedded, PLM, Seed-OSS, Xverse | `apertus`, `arcee`, `bitnet`, `deci`, `jais`, `jais2`, `orion`, `pangu-embedded`, `plm`, `seed_oss`, `xverse` |

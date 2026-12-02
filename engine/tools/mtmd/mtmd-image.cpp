@@ -60,6 +60,7 @@ struct img_tool {
                     resize_bicubic(src, dst, target_resolution.width, target_resolution.height);
                     break;
                 case RESIZE_ALGO_BICUBIC_PILLOW:
+                case RESIZE_ALGO_BILINEAR_TORCH:
                 case RESIZE_ALGO_BICUBIC_TORCH:
                 case RESIZE_ALGO_LANCZOS:
                     resize_pillow(src, dst, target_resolution.width, target_resolution.height, algo);
@@ -84,6 +85,7 @@ struct img_tool {
                     resize_bicubic(src, resized_image, new_width, new_height);
                     break;
                 case RESIZE_ALGO_BICUBIC_PILLOW:
+                case RESIZE_ALGO_BILINEAR_TORCH:
                 case RESIZE_ALGO_BICUBIC_TORCH:
                 case RESIZE_ALGO_LANCZOS:
                     resize_pillow(src, resized_image, new_width, new_height, algo);
@@ -319,12 +321,13 @@ private:
         // Fixed-point precision: 22 bits = 32 (int32_t) - 8 (uint8_t pixels) - 2 (headroom for accumulation)
         // This allows encoding fractional weights as integers: weight * 2^22
         const int PRECISION_BITS = 32 - 8 - 2;
-        const bool torch_coefficients = algo == RESIZE_ALGO_BICUBIC_TORCH;
+        const bool torch_coefficients = algo == RESIZE_ALGO_BICUBIC_TORCH || algo == RESIZE_ALGO_BILINEAR_TORCH;
 
         // Bicubic filter function with a = -0.5 (Note that GGML/PyTorch takes a = -0.75)
         // Returns filter weight for distance x from pixel center
         // Support: [-2, 2], meaning the filter influences pixels within 2 units of distance
         auto resample_filter = [algo](double x) -> double {
+            if (algo == RESIZE_ALGO_BILINEAR_TORCH) { return std::max(0.0, 1.0 - std::abs(x)); }
             if (algo == RESIZE_ALGO_LANCZOS) {
                 if (-3.0 <= x && x < 3.0) {
                     auto sinc = [](double v) {
@@ -351,7 +354,7 @@ private:
             return 0.0;  // Zero outside [-2, 2]
         };
 
-        const double filter_support = algo == RESIZE_ALGO_LANCZOS ? 3.0 : 2.0;
+        const double filter_support = algo == RESIZE_ALGO_LANCZOS ? 3.0 : algo == RESIZE_ALGO_BILINEAR_TORCH ? 1.0 : 2.0;
 
         // Clipping function for 8-bit values
         auto clip8 = [](int val) -> uint8_t {

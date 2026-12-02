@@ -1700,6 +1700,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_Q: (
+            "model.vision_tower.layers.{bid}.self_attn.q_proj", # lfm3vl
             "model.vision_tower.layers.{bid}.attn.q_proj", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.self_attn.q_proj",
             "model.vision_tower.encoder.layer.{bid}.attention.q_proj", # Intern-S1
@@ -1717,6 +1718,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_Q_NORM: (
+            "model.vision_tower.layers.{bid}.self_attn.q_layernorm", # lfm3vl
             "vision_tower.vision_model.encoder.layers.{bid}.attn.q_norm", # InternVL
             "model.vision_tower.encoder.layer.{bid}.attention.q_norm", # Intern-S1
             "visual.blocks.{bid}.attn.q_norm", # GLM-OCR
@@ -1724,6 +1726,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_K: (
+            "model.vision_tower.layers.{bid}.self_attn.k_proj", # lfm3vl
             "model.vision_tower.layers.{bid}.attn.k_proj", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.self_attn.k_proj",
             "model.vision_tower.encoder.layer.{bid}.attention.k_proj", # Intern-S1
@@ -1741,6 +1744,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_K_NORM: (
+            "model.vision_tower.layers.{bid}.self_attn.k_layernorm", # lfm3vl
             "vision_tower.vision_model.encoder.layers.{bid}.attn.k_norm", # InternVL
             "model.vision_tower.encoder.layer.{bid}.attention.k_norm", # Intern-S1
             "visual.blocks.{bid}.attn.k_norm", # GLM-OCR
@@ -1748,6 +1752,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_V: (
+            "model.vision_tower.layers.{bid}.self_attn.v_proj", # lfm3vl
             "model.vision_tower.layers.{bid}.attn.v_proj", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.self_attn.v_proj",
             "model.vision_tower.encoder.layer.{bid}.attention.v_proj", # Intern-S1
@@ -1765,6 +1770,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_INPUT_NORM: (
+            "model.vision_tower.layers.{bid}.operator_norm", # lfm3vl
             "model.vision_tower.layers.{bid}.norm1", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.layer_norm1",
             "vision_tower.vision_model.encoder.layers.{bid}.norm1", # InternVL
@@ -1786,6 +1792,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_O: (
+            "model.vision_tower.layers.{bid}.self_attn.out_proj", # lfm3vl
             "model.vision_tower.layers.{bid}.attn.proj", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.self_attn.out_proj",
             "vision_tower.vision_model.encoder.layers.{bid}.attn.proj", # InternVL
@@ -1809,6 +1816,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_POST_ATTN_NORM: (
+            "model.vision_tower.layers.{bid}.ffn_norm", # lfm3vl
             "model.vision_tower.layers.{bid}.norm2", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.layer_norm2",
             "vision_tower.vision_model.encoder.layers.{bid}.norm2", # InternVL
@@ -1831,6 +1839,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_FFN_UP: (
+            "model.vision_tower.layers.{bid}.feed_forward.w3", # lfm3vl
             "model.vision_tower.layers.{bid}.mlp.fc1", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.mlp.fc1",
             "model.vision_tower.encoder.layer.{bid}.mlp.fc1", # Intern-S1
@@ -1853,6 +1862,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_FFN_GATE: (
+            "model.vision_tower.layers.{bid}.feed_forward.w1", # lfm3vl
             "vision_tower.transformer.layers.{bid}.feed_forward.gate_proj", # pixtral-hf
             "vision_encoder.transformer.layers.{bid}.feed_forward.w1", # pixtral
             "visual.blocks.{bid}.mlp.gate_proj", # qwen2.5vl
@@ -1860,6 +1870,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_FFN_DOWN: (
+            "model.vision_tower.layers.{bid}.feed_forward.w2", # lfm3vl
             "model.vision_tower.layers.{bid}.mlp.fc2", # Muse Glimmer
             "vision_tower.vision_model.encoder.layers.{bid}.mlp.fc2",
             "model.vision_tower.encoder.layer.{bid}.mlp.fc2", # Intern-S1

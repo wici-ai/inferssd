@@ -34,6 +34,7 @@ enum resize_algo {
     RESIZE_ALGO_BICUBIC_PILLOW,
     RESIZE_ALGO_BICUBIC_TORCH,
     RESIZE_ALGO_LANCZOS,
+    RESIZE_ALGO_BILINEAR_TORCH,
 };
 
 struct clip_hparams {
@@ -146,6 +147,9 @@ struct clip_hparams {
 };
 
 struct clip_layer {
+    ggml_tensor * conv2d_in_proj_w = nullptr;
+    ggml_tensor * conv2d_spatial_w = nullptr;
+    ggml_tensor * conv2d_out_proj_w = nullptr;
     // layernorm 1 (or layer input norm, or pre-attention norm)
     ggml_tensor * ln_1_w = nullptr;
     ggml_tensor * ln_1_b = nullptr;
@@ -329,6 +333,7 @@ struct clip_model {
     ggml_tensor * mm_post_norm_b = nullptr;
 
     // LLaVA projection
+    ggml_tensor * lfm3vl_embedding_norm_w = nullptr;
     ggml_tensor * mm_input_norm_w = nullptr;
     ggml_tensor * mm_input_norm_b = nullptr;
     ggml_tensor * mm_0_w = nullptr;
