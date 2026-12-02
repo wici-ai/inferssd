@@ -253,6 +253,10 @@ llama_context::llama_context(
 
     cparams.op_offload = params.op_offload;
     cparams.kv_unified = params.kv_unified;
+    if (model.arch == LLM_ARCH_HY_V4_FLASH && cparams.n_seq_max > 1 && !cparams.kv_unified) {
+        LLAMA_LOG_INFO("%s: using unified KV for the pooled indexer\n", __func__);
+        cparams.kv_unified = true;
+    }
 
     // initialized later
     cparams.pipeline_parallel = false;

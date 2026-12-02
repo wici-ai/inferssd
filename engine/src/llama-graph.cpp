@@ -2291,14 +2291,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     switch (type_op) {
         case LLM_FFN_SILU:
-            if (gate_exps) {
+            if (gate_exps || (arch == LLM_ARCH_HY_V4_FLASH && gate_up_exps)) {
                 // Step35: per-layer clamp for routed experts
                 // DeepSeek-V4.1 and Maple use the fused clamp as upstream.
-                if ((arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_BAILINGMOE3) && il >= 0) {
+                if ((arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH || arch == LLM_ARCH_BAILINGMOE3) && il >= 0) {
                     const float limit = hparams.swiglu_clamp_exp[il];
                     constexpr float eps = 1e-6f;
                     if (limit > eps) {
-                        if (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_HY_V4) {
+                        if (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH) {
                             cur = ggml_swiglu_clamp(ctx0, cur, up, limit);
                         } else {
                             ggml_tensor * gate_act = ggml_silu(ctx0, cur);

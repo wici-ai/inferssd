@@ -629,6 +629,15 @@ struct llama_mistral_large4_layer {
 
     ggml_tensor * attn_ssmax_s = nullptr;
     ggml_tensor * attn_ssmax_b = nullptr;
+    ggml_tensor * indexer_kpool_value = nullptr;
+    ggml_tensor * indexer_kpool_gate = nullptr;
+    ggml_tensor * indexer_kpool_ape = nullptr;
+    ggml_tensor * indexer_comp_norm = nullptr;
+    ggml_tensor * engram_kv = nullptr;
+    ggml_tensor * engram_kv_b = nullptr;
+    ggml_tensor * engram_lookup_norm = nullptr;
+    ggml_tensor * engram_pre_gamma = nullptr;
+    ggml_tensor * engram_hc_scale = nullptr;
     ggml_tensor * indexer_q_norm   = nullptr;
     ggml_tensor * indexer_q_norm_b = nullptr;
     ggml_tensor * indexer_ssmax_s = nullptr;

@@ -2460,6 +2460,186 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_HY_V4_FLASH:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                hparams.f_norm_eps = hparams.f_norm_rms_eps;
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead, false);
+                ml.get_key(LLM_KV_ATTENTION_Q_LORA_RANK,       hparams.n_lora_q);
+                ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK,      hparams.n_lora_kv);
+                ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,    hparams.n_embd_head_k_mla_impl);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA,  hparams.n_embd_head_v_mla_impl);
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, hparams.n_block());
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,         hparams.n_expert_shared);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,        hparams.expert_weights_scale, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,         hparams.expert_weights_norm,  false);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,          hparams.expert_gating_func,   false);
+                ml.get_key(LLM_KV_EXPERT_LATENT_LENGTH,        hparams.n_expert_latent,      false);
+
+                // routed experts only; the shared and dense FFNs are not clamped
+                ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_EXP, hparams.swiglu_clamp_exp, hparams.n_block(), false);
+
+                ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT,     hparams.dsv4_hc_mult);
+                ml.get_key(LLM_KV_HYPER_CONNECTION_EPSILON,   hparams.dsv4_hc_eps);
+                ml.get_key(LLM_KV_HYPER_CONNECTION_MAGNITUDE, hparams.hc_magnitude);
+
+                hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA,       hparams.rope_freq_base_train_swa);
+                hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_block());
+
+                // the sections are only used by the VL path (M-RoPE), a text-only file runs the normal rope
+                ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false);
+                if (hparams.use_mrope()) {
+                    const auto & s = hparams.rope_sections;
+                    if (s[0] < 0 || s[1] < 0 || s[2] < 0 || s[3] < 0 || 2 * ((int64_t) s[0] + s[1] + s[2] + s[3]) != (int64_t) hparams.n_rot()) {
+                        throw std::runtime_error("hy_v4_flash: rope sections must sum to n_rot / 2");
+                    }
+                }
+
+                // the sparse layers select their context with a pooled indexer
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K, hparams.indexer_top_k);
+                {
+                    ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,        hparams.indexer_n_head);
+                    ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,        hparams.indexer_head_size);
+                    ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL,             hparams.indexer_kpool);
+                    ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, hparams.indexer_kpool_select_tail, false);
+                    ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.indexer_full, hparams.n_block());
+
+                    // indexer.types says which layers own an indexer, none means no indexer
+                    bool any = false;
+                    for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                        any = any || hparams.indexer_full[il];
+                    }
+
+                    if (!hparams.indexer_n_head || !hparams.indexer_top_k) {
+                        throw std::runtime_error("hy_v4_flash: invalid sparse indexer dimensions");
+                    }
+                    if (!any) {
+                        throw std::runtime_error("hy_v4_flash: no layer owns an indexer");
+                    } else {
+                        if (hparams.indexer_kpool < 2 || hparams.indexer_top_k % hparams.indexer_kpool != 0) {
+                            throw std::runtime_error(format(
+                                        "hy_v4_flash: indexer top_k %u must be a multiple of the pool size %u",
+                                        hparams.indexer_top_k, hparams.indexer_kpool));
+                        }
+                        if (hparams.indexer_kpool_select_tail && hparams.indexer_top_k / hparams.indexer_kpool < 2) {
+                            throw std::runtime_error("hy_v4_flash: indexer top_k must reserve at least one history group and one tail group");
+                        }
+                        // the indexer cache mirrors the full-attention child, so a window layer cannot own one
+                        for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                            if (hparams.is_swa(il) == hparams.indexer_full[il]) {
+                                throw std::runtime_error(format(
+                                            "hy_v4_flash: layer %u must use exactly one of pooled indexing and sliding attention", il));
+                            }
+                            // the indexer splits each head into a nope front and a rope tail, so the tail must fit
+                            if (hparams.indexer_full[il] && hparams.n_rot(il) >= hparams.indexer_head_size) {
+                                throw std::runtime_error(format(
+                                            "hy_v4_flash: layer %u indexer key length %u must be larger than the rope dimension %u",
+                                            il, hparams.indexer_head_size, hparams.n_rot(il)));
+                            }
+                        }
+                    }
+                }
+
+                const auto rotary = hparams.n_rot();
+                if (!hparams.n_lora_q || !hparams.n_lora_kv || !rotary || rotary % 2 ||
+                        hparams.n_embd_head_k_mla_impl <= rotary || !hparams.n_embd_head_v_mla_impl ||
+                        hparams.n_embd_head_k_full != hparams.n_lora_kv + rotary ||
+                        hparams.n_embd_head_v_full != hparams.n_lora_kv ||
+                        hparams.n_embd_head_k_swa != hparams.n_embd_head_k_full ||
+                        hparams.n_embd_head_v_swa != hparams.n_embd_head_v_full || hparams.n_rot_swa != rotary ||
+                        !hparams.dsv4_hc_mult || !std::isfinite(hparams.dsv4_hc_eps) || hparams.dsv4_hc_eps <= 0.0f ||
+                        !std::isfinite(hparams.hc_magnitude) || hparams.hc_magnitude <= 0.0f) {
+                    throw std::runtime_error("hy_v4_flash: invalid MLA or hyper-connection dimensions");
+                }
+
+                if (hparams.n_layer_dense_lead > hparams.n_layer ||
+                        (hparams.n_layer_dense_lead < hparams.n_layer && !hparams.n_expert_shared)) {
+                    throw std::runtime_error("hy_v4_flash: invalid dense layers or shared expert counts");
+                }
+                for (uint32_t il = hparams.n_layer_dense_lead; il < hparams.n_layer; ++il) {
+                    if (!hparams.n_ff_exp_by_layer[il]) {
+                        throw std::runtime_error(format("hy_v4_flash: invalid expert width at layer %u", il));
+                    }
+                }
+
+                if (!hparams.is_swa_any()) {
+                    throw std::runtime_error("hy_v4_flash: no sliding-window layer, expected a hybrid stack");
+                }
+
+                // both layer types share one MLA geometry, only the head count differs
+                uint32_t n_embd_head_k_mla_swa = 0;
+                uint32_t n_embd_head_v_mla_swa = 0;
+                ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA_SWA,   n_embd_head_k_mla_swa, false);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA_SWA, n_embd_head_v_mla_swa, false);
+
+                if ((n_embd_head_k_mla_swa && n_embd_head_k_mla_swa != hparams.n_embd_head_k_mla()) ||
+                    (n_embd_head_v_mla_swa && n_embd_head_v_mla_swa != hparams.n_embd_head_v_mla())) {
+                    throw std::runtime_error(format(
+                                "hy_v4_flash: needs one MLA geometry for both layer types, but the "
+                                "sliding-window layers declare key/value %u/%u against %u/%u",
+                                n_embd_head_k_mla_swa, n_embd_head_v_mla_swa,
+                                hparams.n_embd_head_k_mla(), hparams.n_embd_head_v_mla()));
+                }
+
+                // MLA runs as MQA: one latent row per token
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    if (hparams.n_head_kv(il) != 1) {
+                        throw std::runtime_error(format(
+                                    "hy_v4_flash: layer %u has n_head_kv %u, expected 1 for MLA",
+                                    il, hparams.n_head_kv(il)));
+                    }
+                }
+
+                // Engram is optional: deepseek41 n-gram hash tables, one module per Engram layer
+                // multipliers, primes and offsets are flat [module][...] arrays, so their lengths give the module count
+                std::vector<uint32_t> e_layers;
+                ml.get_arr(LLM_KV_PLE_LAYERS, e_layers, false);
+                if (!e_layers.empty()) {
+                    std::vector<uint64_t> mult;
+                    std::vector<uint64_t> offsets;
+                    std::vector<uint64_t> primes;
+                    ml.get_key(LLM_KV_PLE_NGRAM_SIZE,             hparams.ple_ngram_size);
+                    ml.get_key(LLM_KV_PLE_HEADS_PER_NGRAM,        hparams.ple_heads_per_ngram);
+                    ml.get_key(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, hparams.ple_head_dim);
+                    ml.get_arr(LLM_KV_PLE_LAYER_MULTIPLIERS,      mult);
+                    ml.get_arr(LLM_KV_PLE_HEAD_OFFSETS,           offsets);
+                    ml.get_arr(LLM_KV_PLE_HEAD_VOCAB_SIZES,       primes);
+                    ml.get_key(LLM_KV_ENGRAM_PAD_TOKEN_ID,        engram_pad_id);
+                    ml.get_arr(LLM_KV_ENGRAM_TOKEN_MAP,           engram_token_map);
+
+                    const size_t n_e    = e_layers.size();
+                    const size_t n_gram = hparams.ple_ngram_size;
+                    const size_t n_cols = n_gram >= 2 ? (n_gram - 1)*hparams.ple_heads_per_ngram : 0;
+                    if (n_cols == 0 || hparams.ple_head_dim == 0 ||
+                            mult.size() != n_e*n_gram || primes.size() != n_e*n_cols || offsets.size() != n_e*n_cols ||
+                            primes.size() > LLAMA_MAX_PLE_HEADS ||
+                            engram_pad_id >= engram_token_map.size()) {
+                        throw std::runtime_error("hy_v4_flash engram metadata is inconsistent");
+                    }
+                    for (size_t e = 0; e < n_e; ++e) {
+                        if (e_layers[e] >= hparams.n_layer || (e > 0 && e_layers[e] <= e_layers[e - 1])) {
+                            throw std::runtime_error(format("hy_v4_flash engram layer %u is out of range or out of order", e_layers[e]));
+                        }
+                        hparams.is_ple_impl.set(e_layers[e]);
+                    }
+                    for (size_t c = 0; c < n_e*n_cols; ++c) {
+                        // a bucket count of 0 traps in the hash; row ids are int32
+                        if (primes[c] < 2 || offsets[c] > (uint64_t) INT32_MAX || primes[c] > (uint64_t) INT32_MAX - offsets[c]) {
+                            throw std::runtime_error(format("hy_v4_flash engram head %zu: bucket range out of range", c));
+                        }
+                        hparams.ple_head_offsets[c]     = (uint32_t) offsets[c];
+                        hparams.ple_head_vocab_sizes[c] = (uint32_t) primes[c];
+                    }
+                    engram_multipliers = std::move(mult);
+                    hparams.ple_n_heads   = (uint32_t) n_cols;
+                    hparams.ple_n_modules = (uint32_t) n_e;
+                }
+
+                type = LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_DOTS3NOTE:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -7566,6 +7746,127 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         }
                     }
                 } break;
+            case LLM_ARCH_HY_V4_FLASH:
+                {
+                    const int64_t n_embd_head_k_mla   = hparams.n_embd_head_k_mla();
+                    const int64_t n_embd_head_v_mla   = hparams.n_embd_head_v_mla();
+                    const int64_t n_embd_head_qk_rope = hparams.n_rot();
+                    const int64_t n_embd_head_qk_nope = n_embd_head_k_mla - n_embd_head_qk_rope;
+                    GGML_ASSERT(n_embd_head_qk_nope >= 1);
+
+                    const int64_t q_lora_rank     = hparams.n_lora_q;
+                    const int64_t kv_lora_rank    = hparams.n_lora_kv;
+                    const int64_t n_expert_shared = hparams.n_expert_shared;
+                    const int64_t hc              = hparams.dsv4_hc_mult;
+                    const int64_t n_embd_latent   = hparams.n_expert_latent ? hparams.n_expert_latent : n_embd;
+
+                    tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+
+                    hc_head_fn    = create_tensor(tn(LLM_TENSOR_HC_HEAD_FN,    "weight"), {hc * n_embd, hc}, 0);
+                    hc_head_base  = create_tensor(tn(LLM_TENSOR_HC_HEAD_BASE,  "weight"), {hc}, 0);
+                    hc_head_scale = create_tensor(tn(LLM_TENSOR_HC_HEAD_SCALE, "weight"), {1}, 0);
+
+                    const int64_t ple_n_heads = hparams.ple_n_heads;
+                    const int64_t ple_head_dim = hparams.ple_head_dim;
+                    if (ple_n_heads > 0) {
+                        // all modules share one table, so the row count is the end of the last bucket
+                        int64_t n_rows = 0;
+                        for (size_t c = 0; c < (size_t) hparams.ple_n_modules*ple_n_heads; ++c) {
+                            n_rows = std::max(n_rows, (int64_t) hparams.ple_head_offsets[c] + hparams.ple_head_vocab_sizes[c]);
+                        }
+                        const auto name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight");
+                        if (!ml.ssd_weight_budget && ml.use_mmap && !ml.check_tensors) {
+                            ml.mark_ple_lazy(ml.require_weight(name.str().c_str()));
+                        }
+                        per_layer_tok_embd = create_tensor(name, {ple_head_dim, n_rows}, 0);
+                    }
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+                        const int64_t n_ff = hparams.n_ff(i);
+                        const int64_t n_ff_exp = hparams.n_ff_exp_by_layer[i];
+
+                        // the sliding-window layers carry more heads over the same latent geometry
+                        const int64_t n_head_l = hparams.n_head(i);
+
+                        layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", i), {n_embd}, 0);
+                        layer.attn_sinks     = create_tensor(tn(LLM_TENSOR_ATTN_SINKS,     "weight", i), {n_head_l}, 0);
+
+                        layer.wq_a           = create_tensor(tn(LLM_TENSOR_ATTN_Q_A,       "weight", i), {n_embd, q_lora_rank}, 0);
+                        layer.attn_q_a_norm  = create_tensor(tn(LLM_TENSOR_ATTN_Q_A_NORM,  "weight", i), {q_lora_rank}, 0);
+                        layer.wq_b           = create_tensor(tn(LLM_TENSOR_ATTN_Q_B,       "weight", i), {q_lora_rank, n_head_l * n_embd_head_k_mla}, 0);
+                        layer.wkv_a_mqa      = create_tensor(tn(LLM_TENSOR_ATTN_KV_A_MQA,  "weight", i), {n_embd, kv_lora_rank + n_embd_head_qk_rope}, 0);
+                        layer.attn_kv_a_norm = create_tensor(tn(LLM_TENSOR_ATTN_KV_A_NORM, "weight", i), {kv_lora_rank}, 0);
+                        layer.wk_b           = create_tensor(tn(LLM_TENSOR_ATTN_K_B,       "weight", i), {n_embd_head_qk_nope, kv_lora_rank, n_head_l}, 0);
+                        layer.wv_b           = create_tensor(tn(LLM_TENSOR_ATTN_V_B,       "weight", i), {kv_lora_rank, n_embd_head_v_mla, n_head_l}, 0);
+                        layer.wo             = create_tensor(tn(LLM_TENSOR_ATTN_OUT,       "weight", i), {n_head_l * n_embd_head_v_mla, n_embd}, 0);
+                        layer.wqkv_gate      = create_tensor(tn(LLM_TENSOR_ATTN_GATE,      "weight", i), {n_embd, n_head_l * n_embd_head_v_mla}, 0);
+                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), {n_embd}, 0);
+
+                        layer.hc_attn_fn    = create_tensor(tn(LLM_TENSOR_HC_ATTN_FN,    "weight", i), {hc * n_embd, 2 * hc}, 0);
+                        layer.hc_attn_base  = create_tensor(tn(LLM_TENSOR_HC_ATTN_BASE,  "weight", i), {2 * hc}, 0);
+                        layer.hc_attn_scale = create_tensor(tn(LLM_TENSOR_HC_ATTN_SCALE, "weight", i), {2}, 0);
+                        layer.hc_ffn_fn     = create_tensor(tn(LLM_TENSOR_HC_FFN_FN,     "weight", i), {hc * n_embd, 2 * hc}, 0);
+                        layer.hc_ffn_base   = create_tensor(tn(LLM_TENSOR_HC_FFN_BASE,   "weight", i), {2 * hc}, 0);
+                        layer.hc_ffn_scale  = create_tensor(tn(LLM_TENSOR_HC_FFN_SCALE,  "weight", i), {2}, 0);
+
+                        layer.ffn_norm      = create_tensor(tn(LLM_TENSOR_FFN_NORM,      "weight", i), {n_embd}, 0);
+                        layer.ffn_post_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", i), {n_embd}, 0);
+
+                        if (hparams.indexer_full[i]) {
+                            const int64_t n_idx      = hparams.indexer_head_size;
+                            const int64_t n_idx_head = hparams.indexer_n_head;
+                            const int64_t kpool      = hparams.indexer_kpool;
+
+                            layer.indexer_attn_k     = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K,      "weight", i), {n_embd, n_idx}, 0);
+                            layer.indexer_k_norm     = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,      "weight", i), {n_idx}, 0);
+                            // the pool averages a projection of the normed key, weighted by another projection of it
+                            layer.indexer_kpool_value = create_tensor(tn(LLM_TENSOR_INDEXER_KPOOL_VALUE, "weight", i), {n_idx, n_idx}, 0);
+                            layer.indexer_kpool_gate  = create_tensor(tn(LLM_TENSOR_INDEXER_KPOOL_GATE,  "weight", i), {n_idx, n_idx}, 0);
+                            layer.indexer_kpool_ape   = create_tensor(tn(LLM_TENSOR_INDEXER_KPOOL_APE,   "weight", i), {n_idx, kpool}, 0);
+                            layer.indexer_comp_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_COMPRESSOR_NORM, "weight", i), {n_idx}, 0);
+                            layer.indexer_attn_q_b   = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B,    "weight", i), {q_lora_rank, n_idx*n_idx_head}, 0);
+                            layer.indexer_proj       = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,        "weight", i), {n_embd, n_idx_head}, 0);
+                        }
+
+                        if (hparams.is_ple(i)) {
+                            // hc key projections and the value projection fused into one matmul, as deepseek41, plus a bias
+                            layer.engram_kv          = create_tensor(tn(LLM_TENSOR_ENGRAM_KV,          "weight", i), {ple_n_heads * ple_head_dim, n_embd * (hc + 1)}, 0);
+                            layer.engram_kv_b        = create_tensor(tn(LLM_TENSOR_ENGRAM_KV_B,        "weight", i), {n_embd, hc + 1}, 0);
+                            layer.engram_gate        = create_tensor(tn(LLM_TENSOR_ENGRAM_GATE,        "weight", i), {n_embd, hc}, 0);
+                            layer.engram_lookup_norm = create_tensor(tn(LLM_TENSOR_ENGRAM_LOOKUP_NORM, "weight", i), {ple_head_dim, ple_n_heads}, 0);
+                            layer.engram_pre_gamma   = create_tensor(tn(LLM_TENSOR_ENGRAM_PRE_GAMMA,   "weight", i), {n_embd}, 0);
+                            layer.engram_hc_scale    = create_tensor(tn(LLM_TENSOR_ENGRAM_HC_SCALE,    "weight", i), {n_embd, hc}, 0);
+                        }
+
+                        if (i < (int) hparams.n_layer_dense_lead) {
+                            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, 0);
+                            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
+                            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
+                        } else {
+                            if (n_expert == 0 || n_expert_used == 0) {
+                                throw std::runtime_error("hy_v4_flash: n_expert and n_expert_used must be > 0");
+                            }
+
+                            layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, 0);
+                            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert}, TENSOR_NOT_REQUIRED);
+
+                            if (hparams.n_expert_latent) {
+                                layer.ffn_routed_down = create_tensor(tn(LLM_TENSOR_FFN_ROUTED_DOWN, "weight", i), {n_embd, n_embd_latent}, 0);
+                                layer.ffn_routed_up   = create_tensor(tn(LLM_TENSOR_FFN_ROUTED_UP,   "weight", i), {n_embd_latent, n_embd}, 0);
+                            }
+
+                            create_tensor_gate_up_exps(layer, i, n_embd_latent, n_ff_exp, n_expert, 0);
+                            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp,      n_embd_latent, n_expert}, 0);
+
+                            layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_exp * n_expert_shared}, 0);
+                            layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_exp * n_expert_shared, n_embd}, 0);
+                            layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_exp * n_expert_shared}, 0);
+                        }
+                    }
+                } break;
             case LLM_ARCH_DOTS3NOTE:
                 {
                     const int64_t n_embd_head_qk_rope = hparams.n_rot();
@@ -12061,11 +12362,11 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     llama_memory_i * res;
 
-    if (arch == LLM_ARCH_DOTS3NOTE) {
+    if (arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_HY_V4_FLASH) {
         return new llama_kv_cache_dsa(*this, params.type_k, params.type_v, !cparams.flash_attn,
                 cparams.offload_kqv, cparams.kv_unified, cparams.n_ctx_seq, cparams.n_seq_max, 1,
                 nullptr, llama_kv_cache::n_grow_default,
-                [&](int32_t il) { return hparams.indexer_full[il]; }, true, {},
+                [&](int32_t il) { return hparams.indexer_full[il]; }, arch == LLM_ARCH_DOTS3NOTE, {},
                 llama_kv_cache_dsa::sliding_window{cparams.n_ubatch, params.swa_full});
     }
 
@@ -12590,6 +12891,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
         case LLM_ARCH_DEEPSEEK:
             {
                 llm = std::make_unique<llm_build_deepseek>(*this, params);
+            } break;
+        case LLM_ARCH_HY_V4_FLASH:
+            {
+                llm = std::make_unique<llm_build_hy_v4_flash>(*this, params);
             } break;
         case LLM_ARCH_DOTS3NOTE:
             {
@@ -13213,6 +13518,9 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_QWEN35MOE:
             return LLAMA_ROPE_TYPE_IMROPE;
+
+        case LLM_ARCH_HY_V4_FLASH:
+            return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_IMROPE : LLAMA_ROPE_TYPE_NORM;
 
         case LLM_ARCH_GLM4:
             return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_MROPE : LLAMA_ROPE_TYPE_NORM;

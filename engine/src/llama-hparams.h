@@ -250,6 +250,7 @@ struct llama_hparams {
     uint32_t indexer_top_k     = 0;
     std::array<bool, LLAMA_MAX_LAYERS> indexer_full{};
     uint32_t indexer_kpool     = 0; // k-pool size: the indexer keys are pooled per block of this many cells
+    bool     indexer_kpool_select_tail = false;
 
     // DeepSeek-V4.1 (LLM_ARCH_DEEPSEEK41). Field names follow upstream so the model code ports as is;
     // this fork's own DEEPSEEK4 port does not read them.
@@ -271,6 +272,7 @@ struct llama_hparams {
     uint32_t ple_conv_kernel     = 0;
     uint32_t ple_n_heads         = 0;   // (ngram_size - 1) * heads_per_ngram
     uint32_t ple_head_dim        = 0;
+    uint32_t ple_n_modules      = 0;
     uint32_t ple_eos_token_id    = 0;
     // the id the PLE hash stands in at image positions; 0 makes the loader fall back to EOS
     uint32_t ple_image_token_id  = 0;

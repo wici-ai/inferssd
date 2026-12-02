@@ -15,8 +15,8 @@ static ggml_tensor * hy_v4_view_2d(ggml_context * ctx, ggml_tensor * t, int64_t 
     return ggml_view_2d(ctx, t, ne0, ne1, t->nb[1], hy_v4_elem_offset(t, i0));
 }
 
-llm_build_hy_v4::hc_pre
-llm_build_hy_v4::build_hc_pre(
+llm_build_hy_v4_hc::hc_pre
+llm_build_hy_v4_hc::build_hc_pre(
         ggml_tensor * x,
         ggml_tensor * hc_fn,
         ggml_tensor * hc_scale,
@@ -57,7 +57,7 @@ llm_build_hy_v4::build_hc_pre(
     return { ggml_cast(ctx0, cur, x->type), post };
 }
 
-ggml_tensor * llm_build_hy_v4::build_hc_head(
+ggml_tensor * llm_build_hy_v4_hc::build_hc_head(
         ggml_tensor * x,
         ggml_tensor * hc_fn,
         ggml_tensor * hc_scale,
@@ -156,7 +156,7 @@ ggml_tensor * llm_build_hy_v4::build_attention(
 }
 
 llm_build_hy_v4::llm_build_hy_v4(const llama_model & model, const llm_graph_params & params) :
-    llm_graph_context(params) {
+    llm_build_hy_v4_hc(params) {
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t n_embd_head_k = hparams.n_embd_head_k_mla();
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head_k));
