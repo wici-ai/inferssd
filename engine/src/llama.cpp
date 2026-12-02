@@ -391,12 +391,16 @@ static struct llama_model * llama_model_load_from_file_impl(
         ggml_backend_dev_props props;
         ggml_backend_dev_get_props(dev.dev, &props);
         // The CUDA-family backend reports zero capacity after a failed context or memory probe.
-        const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev.dev));
-        if (props.memory_total == 0 && (strcmp(reg_name, "CUDA") == 0 || strcmp(reg_name, "ROCm") == 0 || strcmp(reg_name, "MUSA") == 0)) {
-            LLAMA_LOG_ERROR("%s: memory probe failed for selected device %s; free VRAM or exclude the device\n",
-                            __func__, props.name);
-            llama_model_free(model);
-            return nullptr;
+        // A virtual tensor-split device has no backend registry of its own.
+        if (props.memory_total == 0) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev.dev);
+            const char * reg_name = reg == nullptr ? "" : ggml_backend_reg_name(reg);
+            if (strcmp(reg_name, "CUDA") == 0 || strcmp(reg_name, "ROCm") == 0 || strcmp(reg_name, "MUSA") == 0) {
+                LLAMA_LOG_ERROR("%s: memory probe failed for selected device %s; free VRAM or exclude the device\n",
+                                __func__, props.name);
+                llama_model_free(model);
+                return nullptr;
+            }
         }
         LLAMA_LOG_INFO("%s: using device %s (%s) (%s) - %zu MiB free\n", __func__,
                 ggml_backend_dev_name(dev.dev), ggml_backend_dev_description(dev.dev),
