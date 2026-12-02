@@ -2950,7 +2950,56 @@ private:
             scores.reserve(task.decisions.size());
             const size_t ubatch = llama_n_ubatch(ctx);
 
-            if (decision2.joint_head()) {
+            if (decision2.lfm2_d1_omni()) {
+                std::vector<float> media_rows;
+                std::vector<llama_pos> media_positions;
+                if (task.tokens.has_mtmd) {
+                    prepare_joint_decision_media(task.tokens, media_rows, media_positions);
+                }
+                const size_t n_media = task.tokens.size();
+                for (auto & item : task.decisions) {
+                    if (item.tokens.size() > ubatch) {
+                        throw std::invalid_argument("the complete decision must fit in one microbatch");
+                    }
+                    const int64_t started = ggml_time_us();
+                    llama_batch batch = llama_batch_get_one(item.tokens.data(), item.tokens.size());
+                    if (task.tokens.has_mtmd) {
+                        media_rows.resize(item.tokens.size() * llama_model_n_embd_inp(model), 0.0f);
+                        media_positions.resize(item.tokens.size());
+                        const llama_pos first_text = task.tokens.pos_next();
+                        for (size_t i = n_media; i < item.tokens.size(); ++i) {
+                            media_positions[i] = first_text + (i - n_media);
+                        }
+                        batch.embd = media_rows.data();
+                        batch.pos = media_positions.data();
+                    }
+                    if (llama_encode(ctx, batch) != 0) {
+                        throw std::runtime_error("failed to evaluate the LFM2 D1 Omni decision");
+                    }
+                    const float * values = llama_get_embeddings(ctx);
+                    if (!values) {
+                        throw std::runtime_error("failed to read the LFM2 D1 Omni decision scores");
+                    }
+                    const size_t type = static_cast<size_t>(item.type);
+                    auto & result_scores = scores.emplace_back();
+                    for (size_t i = 0; i < item.output.size(); ++i) {
+                        if (item.output[i]) {
+                            const float score = values[3 * i + type];
+                            if (!std::isfinite(score)) {
+                                throw std::runtime_error("failed to read a finite LFM2 D1 Omni score");
+                            }
+                            result_scores.push_back(score);
+                        }
+                    }
+                    const double elapsed_ms = (ggml_time_us() - started) / 1000.0;
+                    metrics.on_decoded(slots);
+                    metrics.on_prompt_eval(item.tokens.size(), item.tokens.size(), elapsed_ms);
+                    if (task.usage) {
+                        task.usage->add(item.tokens.size(), 0);
+                        task.usage->add_work(0, elapsed_ms, 0);
+                    }
+                }
+            } else if (decision2.joint_head()) {
                 const int64_t started = ggml_time_us();
                 auto & prompt = task.decisions.front();
                 if (prompt.tokens.size() > ubatch) {

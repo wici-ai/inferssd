@@ -45,6 +45,7 @@ public:
     void init(const llama_model * model);
     bool supported() const { return tmpl != nullptr; }
     bool joint_head() const { return is_joint; }
+    bool lfm2_d1_omni() const { return is_d1_omni; }
 
     // Prepare one complete sequence per question. Every option and question span has one output endpoint.
     // Invalid client input throws std::invalid_argument, with a separate error for unsupported media.
@@ -60,6 +61,8 @@ public:
 private:
     bool legacy_prompt = false;
     bool is_joint = false;
+    bool is_d1_omni = false;
+    llama_token decision_mask = LLAMA_TOKEN_NULL;
     const llama_vocab * vocab = nullptr;
     std::shared_ptr<const common_chat_template> tmpl;
     std::map<std::string, float> temperatures;
@@ -68,6 +71,9 @@ private:
     void tokenize(
             const nlohmann::ordered_json & state, size_t max_input_tokens,
             const nlohmann::ordered_json & instructions, server_decision2_item & item) const;
+    void tokenize_d1_omni(const nlohmann::ordered_json & state, size_t max_input_tokens,
+            const nlohmann::ordered_json & instructions, server_decision2_item & item,
+            const server_tokens * media, size_t media_files, bool audio) const;
     void tokenize_joint(const nlohmann::ordered_json & state, size_t max_input_tokens,
             const nlohmann::ordered_json & questions, std::vector<server_decision2_item> & items,
             mtmd_context * mctx, server_tokens * media_prompt, std::vector<std::vector<uint8_t>> files) const;
