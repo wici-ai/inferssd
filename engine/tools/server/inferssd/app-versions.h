@@ -15,6 +15,12 @@
 // "You are Claude Code, Anthropic's official CLI for Claude."
 bool server_is_claude_code(const nlohmann::ordered_json & system);
 
+// Whether the system blocks of an Anthropic Messages request are Claude Code's as the CLI sends them
+// (server_is_claude_code) or as the Claude desktop app's Code mode sends them, whose identity line reads "You are Claude
+// Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.". Both send the environment block
+// with the same parts of the user's own; the rules for the CLI's versions below stay with the CLI.
+bool server_is_claude_code_agent(const nlohmann::ordered_json & system);
+
 // Claude Code 2.1.328 sends one of two variants of its system prompt, on macOS and on Windows alike: one has two
 // passages that the other lacks, a bullet on the text inside <pasted_content> tags and a paragraph on keeping private
 // what it learns about the user. A block after the identity line of a Claude Code request (server_is_claude_code) that
@@ -64,3 +70,16 @@ void server_add_codex_common_tools(std::vector<nlohmann::ordered_json> & tools, 
 // configured on one computer and not the next, and the prompt offers their tools in the user's context
 // (server_chat_convert_responses_to_chatcmpl).
 bool server_mcp_server_every_user_has(const std::string & ns);
+
+// Whether the MCP server a tool of an Anthropic request names ("mcp__<server>__<tool>") is one of the Claude apps' own:
+// those the requests of the Claude desktop app 7.37095.0 offered in its Claude (agent 2.1.331) and Code modes
+// (cowork, plugins, scheduled-tasks, session_info, skills, workspace, terminal, Claude_Browser, ccd_*). Other servers
+// are the user's own, and the prompt offers their tools in the user's context (server_chat_convert_anthropic_to_oai).
+bool server_claude_mcp_server_app_has(const std::string & server);
+
+// Whether a skill Claude Code's environment lists ("- <name>: <description>") is one of its own: those Claude Code
+// 2.1.332 lists without skills of the user's (dataviz, update-config, keybindings-help, code-review, simplify,
+// fewer-permission-prompts, loop, claude-api, workflow-authoring, run, plugin-authoring, init, security-review), and
+// in the Claude desktop app's Code mode the skills of the app's own plugin ("anthropic-skills:<name>").
+// Others are the user's own, and go to the user's part of the environment (server_chat_convert_anthropic_to_oai).
+bool server_claude_code_skill_app_has(const std::string & name);

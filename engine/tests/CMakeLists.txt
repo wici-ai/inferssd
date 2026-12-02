@@ -273,6 +273,12 @@ if (APPLE)
     inferssd_ci_test(test-graph-lane graph_lane)
 endif()
 
+add_executable(test-vulkan-vram-tier ssd/test-vulkan-vram-tier.cpp)
+target_compile_features(test-vulkan-vram-tier PRIVATE cxx_std_17)
+target_include_directories(test-vulkan-vram-tier PRIVATE ../ggml/src ../ggml/src/ggml-ssd)
+target_link_libraries(test-vulkan-vram-tier PRIVATE ggml ggml-ssd)
+add_test(NAME vulkan_vram_tier COMMAND test-vulkan-vram-tier)
+
 add_executable(test-ssd-gpu-contract ssd/test-ssd-gpu-contract.cpp)
 target_compile_features(test-ssd-gpu-contract PRIVATE cxx_std_17)
 target_include_directories(test-ssd-gpu-contract PRIVATE ../ggml/src ../ggml/include)
@@ -1019,6 +1025,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_test(test-llama-archs NAME test-kv-cache-grow ARGS --kv-grow -s 42)
     llama_test(test-llama-archs NAME test-dsv41-engram-layouts ARGS --engram-layouts -s 42)
     llama_test(test-llama-archs NAME test-llama-archs-dense-ssd ARGS --dense-ssd -s 42)
+    llama_test(test-llama-archs NAME test-llama-archs-gpu-splits ARGS --gpu-splits -s 42)
     # On the hosted macOS runner's paravirtual GPU it aborts on a MUL_MAT the Metal backend does not encode.
     if (NOT APPLE)
         inferssd_ci_test(test-llama-archs test-kv-cache-grow test-dsv41-engram-layouts test-llama-archs-dense-ssd)
@@ -1058,6 +1065,8 @@ llama_build_and_test(test-chat-auto-parser.cpp WORKING_DIRECTORY ${PROJECT_SOURC
 llama_build_and_test(test-chat-template.cpp)
 llama_build_and_test(test-json-partial.cpp)
 llama_build_and_test(test-log.cpp)
+llama_build_and_test(test-log-timestamps.cpp)
+inferssd_ci_test(test-log-timestamps test-log-timestamps)
 llama_build_and_test(
     test-peg-parser.cpp
     peg-parser/simple-tokenize.cpp

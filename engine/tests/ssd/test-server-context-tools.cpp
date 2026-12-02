@@ -229,9 +229,82 @@ static void test_rendered(const std::string & template_path, bool json_tool_line
     }
 }
 
+// A Claude desktop app request: the tools of the user's own MCP servers go between the environment block and the
+// user's words, past the state kept where the context ends; the app's own servers stay with the template's tools.
+static const std::string CLAUDE_ENV =
+    "<system-reminder>\n# Environment\nYou have been invoked in the following environment: \n"
+    " - Primary working directory: /private/var/empty\n</system-reminder>\n\n"
+    "<system-reminder>\nToday's date is 2026-12-01.\n</system-reminder>";
+
+static json claude_request(bool user_server, bool environment = true) {
+    const auto tool = [](const std::string & name, const std::string & description) {
+        return json{ { "name", name }, { "description", description },
+                     { "input_schema", { { "type", "object" }, { "properties", { { "id", { { "type", "string" } } } } } } } };
+    };
+    json tools = json::array({ tool("Read", "Reads a file."), tool("mcp__cowork__present_files", "Presents files."),
+                               tool("mcp__ccd_session__spawn_task", "Spawns a task.") });
+    if (user_server) {
+        tools.push_back(tool("mcp__tickets__lookup_ticket", "Look up a support ticket by its id."));
+    }
+    json messages = json::array({ { { "role", "user" }, { "content", json::array({ { { "type", "text" }, { "text", "hi" } } }) } } });
+    if (environment) {
+        messages.push_back({ { "role", "system" }, { "content", CLAUDE_ENV } });
+    }
+    return { { "system", json::array({ { { "type", "text" }, { "text", "You are a Claude agent, built on Anthropic's Claude Agent SDK." } },
+                                       { { "type", "text" }, { "text", "Claude is operating as an agent inside the Claude desktop app." } } }) },
+             { "messages", messages }, { "tools", tools }, { "max_tokens", 16 } };
+}
+
+static void test_claude_conversion() {
+    const json chat = server_chat_convert_anthropic_to_oai(claude_request(true));
+    require(chat.at(SERVER_CONTEXT_TOOLS) == json::array({ "mcp__tickets__lookup_ticket" }),
+            "the user's server is the context's, the app's stay: " + json_value(chat, SERVER_CONTEXT_TOOLS, json()).dump());
+    const std::string first = chat.at("messages").at(1).at("content").at(0).at("text");
+    const std::string text =
+        "# More tools\n\nThe user's MCP servers add the functions below. Call them the way you call the functions declared "
+        "earlier in this prompt, with a tool call, not through a shell or another tool. When a request matches one of "
+        "them, call it directly.\n\n<tools>\n"
+        R"({"type": "function", "function": {"name": "mcp__tickets__lookup_ticket", "description": "Look up a support )"
+        R"(ticket by its id.", "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}}})"
+        "\n</tools>";
+    require(first == CLAUDE_ENV + "\n\n" + text + "\n\nhi", "between the block and the words: " + first);
+    require(chat.at(SERVER_FIRST_USER_CONTEXT_CHARS) == CLAUDE_ENV.find("Today's date is "),
+            "the context still ends before the date");
+    require(chat.at("tools").size() == 4, "the request keeps every tool");
+    const json without = server_chat_convert_anthropic_to_oai(claude_request(true, false));
+    require(!without.contains(SERVER_CONTEXT_TOOLS) && without.at("tools").size() == 4,
+            "without the environment block, the tools stay together");
+    const json none = server_chat_convert_anthropic_to_oai(claude_request(false));
+    require(!none.contains(SERVER_CONTEXT_TOOLS) &&
+                none.at("messages").at(1).at("content").at(0).at("text") == CLAUDE_ENV + "\n\nhi",
+            "a user without servers of their own: as before");
+
+    // rendered: once, after the date; the grammar takes it; a user without it shares the prompt up to the context's end
+    server_chat_params opt{};
+    opt.use_jinja         = true;
+    opt.prefill_assistant = true;
+    opt.reasoning_format  = COMMON_REASONING_FORMAT_DEEPSEEK;
+    opt.tmpls             = common_chat_templates_init(nullptr, read_file("models/templates/unsloth-Qwen3.6-35B-A3B.jinja"));
+    opt.reasoning         = common_chat_templates_reasoning(opt.tmpls.get());
+    json body = chat;
+    const rendered with = render(opt, body);
+    require(count_of(with.prompt, "mcp__tickets__lookup_ticket") == 1 &&
+                with.prompt.find("mcp__tickets__lookup_ticket") > with.prompt.find("Today's date is "),
+            "offered once, after the date: " + with.prompt.substr(0, 300));
+    require(json_value(with.params, "grammar", std::string()).find("mcp__tickets__lookup_ticket") != std::string::npos,
+            "the grammar takes it");
+    json other_body = none;
+    const rendered other = render(opt, other_body);
+    const size_t at = json_value(with.params, "context_prefix_chars", (size_t) 0);
+    require(at > 0 && at == json_value(other.params, "context_prefix_chars", (size_t) 0) &&
+                other.prompt.compare(0, at, with.prompt, 0, at) == 0,
+            "both share the prompt up to the context's end");
+}
+
 int main() {
     test_conversion();
     test_rendered("models/templates/unsloth-Qwen3.6-35B-A3B.jinja", true);
     test_rendered("models/templates/google-gemma-4-31B-it.jinja", false);
+    test_claude_conversion();
     return 0;
 }

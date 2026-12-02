@@ -1298,6 +1298,13 @@ bool server_is_claude_code(const json & system) {
            system[1].at("text") == "You are Claude Code, Anthropic's official CLI for Claude.";
 }
 
+bool server_is_claude_code_agent(const json & system) {
+    return server_is_claude_code(system) ||
+           (system.is_array() && system.size() > 1 && system[1].is_object() && system[1].contains("text") &&
+            system[1].at("text") ==
+                "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.");
+}
+
 void server_unify_claude_code_system(json & system) {
     if (!system.is_array()) {
         return;
@@ -1436,4 +1443,22 @@ void server_unify_claude_desktop_tool(json & tool) {
             tool["description"] = d.to;
         }
     }
+}
+
+bool server_claude_mcp_server_app_has(const std::string & server) {
+    // the servers the requests of the Claude desktop app 7.37095.0 offered in its Claude (agent 2.1.331) and Code modes
+    static const char * const own[] = { "cowork", "plugins", "scheduled-tasks", "session_info",
+                                        "skills", "workspace", "terminal",        "Claude_Browser" };
+    return server.rfind("ccd_", 0) == 0 ||
+           std::any_of(std::begin(own), std::end(own), [&](const char * name) { return server == name; });
+}
+
+bool server_claude_code_skill_app_has(const std::string & name) {
+    // the skills Claude Code 2.1.332 listed in a setup without skills of the user's
+    static const char * const own[] = { "dataviz", "update-config", "keybindings-help", "code-review", "simplify",
+                                        "fewer-permission-prompts", "loop", "claude-api", "workflow-authoring", "run",
+                                        "plugin-authoring", "init", "security-review" };
+    // and those of the Claude desktop app's own plugin, which its Code mode (agent 2.1.330) lists before them
+    return name.rfind("anthropic-skills:", 0) == 0 ||
+           std::any_of(std::begin(own), std::end(own), [&](const char * own_name) { return name == own_name; });
 }
