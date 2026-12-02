@@ -306,6 +306,13 @@ void llama_magi2_preview_model::hold_dense(uint64_t workspace, uint64_t extra_ro
         ggml_backend_dev_name(dev), retained_device_bytes_ / 1048576.0, dense_homes_->streamed_bytes() / 1048576.0);
 }
 
+size_t llama_magi2_preview_model::give_back_dense(size_t bytes) {
+    if (!dense_placed_) { return 0; }
+    const size_t released = dense_homes_->give_back(bytes);
+    retained_device_bytes_ -= released;
+    return released;
+}
+
 bool llama_magi2_preview_model::materialized() const noexcept { return !resident_.empty(); }
 
 bool llama_magi2_preview_model::streams_block(int32_t layer) const noexcept {

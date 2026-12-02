@@ -8,7 +8,11 @@
 #include "magi2-transformer.h"
 #include "ggml-alloc.h"
 #include "ggml-ssd/gpu/transport.h"
+#if defined(_WIN32)
+#include "ggml-ssd/host/ledger-native.h"
+#endif
 #include "llama-graph.h"
+#include "llama-impl.h"
 #include "ssd/compute-graph.h"
 #include "ssd/resident-tensors.h"
 
@@ -224,6 +228,39 @@ preview_denoise_stats run_preview_denoiser(
     auto t = declare_request_tensors(s, layout, steps);
     const auto persist_bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(s, buft);
     const bool is_host = ggml_backend_buft_is_host(buft);
+    uint64_t wddm_reserve = 0;
+#if defined(_WIN32)
+    ggml_backend_dev_props device_props{};
+    if (!is_host && runtime.services.gpu_transport) {
+        ggml_backend_dev_get_props(ggml_backend_get_device(target), &device_props);
+        uint64_t live_room = 0;
+        if (ssd::host::native::device_placement_room(live_room, device_props.device_id)) {
+            // Windows charges these otherwise independent reserves to the same commit pool.
+            const auto * headroom = runtime.settings.integer("host.headroom_mib");
+            wddm_reserve = runtime.services.gpu_reserve_bytes +
+                (headroom && *headroom > 0 ? uint64_t(*headroom) << 20 : 0);
+        }
+    }
+#endif
+    const auto keep_wddm_room = [&](int32_t layer) {
+#if defined(_WIN32)
+        uint64_t live_room = 0;
+        if (!wddm_reserve || !ssd::host::native::device_placement_room(live_room, device_props.device_id) ||
+                live_room >= wddm_reserve) {
+            return;
+        }
+        // The preceding compute synchronized and reset its graph. The next
+        // graph can bind these tensors to their existing direct-file extents.
+        const auto released = model.give_back_dense(size_t(wddm_reserve - live_room));
+        if (released) {
+            note_memory_change();
+            LLAMA_LOG_INFO("MAGI-2 WDDM reclaim before layer %d: %llu bytes released (live room %llu, reserve %llu)\n",
+                layer, (unsigned long long) released, (unsigned long long) live_room, (unsigned long long) wddm_reserve);
+        }
+#else
+        (void) layer;
+#endif
+    };
     if (!is_host && !model.device_workspace_fits(persist_bytes + model.stream_ring_bytes() + ggml_backend_sched_get_buffer_size(sched, target))) {
         throw std::runtime_error("MAGI-2 request buffers exceed the configured CUDA device budget");
     }
@@ -412,7 +449,7 @@ preview_denoise_stats run_preview_denoiser(
         }
         build_post(longest_step);
         compute("post-adapter and solver reserve", 0, -1, true);
-        model.hold_dense(peak_device_workspace, peak_device_workspace - target_workspace());
+        model.hold_dense(peak_device_workspace, peak_device_workspace - target_workspace() + wddm_reserve);
         const auto pinned = model.pin_dense(runtime.services.host);
         if (pinned && runtime.services.events) {
             const auto recorded = runtime.services.events->event("ssd.magi2.dense.pin",
@@ -423,11 +460,13 @@ preview_denoise_stats run_preview_denoiser(
     }
     const auto denoise_start = ggml_time_us();
     for (size_t i = 0; i < schedule.size(); ++i) {
+        keep_wddm_room(-1);
         const auto emb = preview_time_embedding(schedule.normalized_timestep(i));
         ggml_backend_tensor_set(t.time, emb.data(), 0, sizeof(emb));
         build_pre(i);
         compute("pre-adapter");
         for (int32_t layer = 0; layer < preview_layers; ++layer) {
+            keep_wddm_room(layer);
             const auto before = ggml_time_us();
             ggml_backend_sched_ssd_copy_stats start{};
             const bool report_stream = model.streams_block(layer) && runtime.services.events;
@@ -464,6 +503,7 @@ preview_denoise_stats run_preview_denoiser(
             }
             if (progress) { progress(i, layer, uint64_t(ggml_time_us() - before)); }
         }
+        keep_wddm_room(preview_layers);
         build_post(i);
         compute("post-adapter and solver");
     }

@@ -76,6 +76,8 @@ public:
     bool needs_dense_placement() const noexcept { return dense_homes_ && !dense_placed_; }
     void set_dense_reserve_only(bool enabled) noexcept;
     void hold_dense(uint64_t workspace, uint64_t extra_room);
+    // Between completed graphs, send optional device copies back to their verified file homes.
+    size_t give_back_dense(size_t bytes);
     bool streams_block(int32_t layer) const noexcept;
     bool is_streamed_weight(const ggml_tensor * tensor) const noexcept;
     size_t pin_dense(ssd::host::context_client * host);
