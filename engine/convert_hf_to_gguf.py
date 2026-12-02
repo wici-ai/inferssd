@@ -7164,23 +7164,30 @@ class MiniCPMV4_6TextModel(Qwen3_5TextModel):
 @ModelBase.register("MiniCPMV4_6ForConditionalGeneration")
 class MiniCPMV4_6VisionModel(MmprojModel):
     projector_type = gguf.VisionProjectorType.MINICPMV4_6
+    default_slice_resolution: int | None = None
+    separator_embedding_source: str | None = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.downsample_mode = self.preprocessor_config.get("downsample_mode", "16x")
+        self.downsample_mode = self.get_downsample_mode()
         if self.downsample_mode not in {"4x", "16x"}:
             raise ValueError(f"Unsupported MiniCPM downsample mode: {self.downsample_mode}")
         if self.downsample_mode == "4x":
             self.model_tensors = {name: read for name, read in self.model_tensors.items()
                                   if ".vit_merger." not in name}
-        if self.hparams_vision is not None and "scale_resolution" in self.preprocessor_config:
+        resolution = self.preprocessor_config.get("scale_resolution", self.default_slice_resolution)
+        if resolution is not None and self.hparams_vision is not None:
             # The input slice size is independent of SigLIP's learned position bucket grid.
-            self.hparams_vision["image_size"] = int(self.preprocessor_config["scale_resolution"])
+            self.hparams_vision["image_size"] = int(resolution)
+
+    def get_downsample_mode(self) -> str:
+        return self.preprocessor_config.get("downsample_mode", "16x")
 
     def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
         tensors = super().index_tensors(remote_hf_model_id)
         return {name: read for name, read in tensors.items()
-                if name.startswith(("model.vision_tower.", "model.merger."))}
+                if name.startswith(("model.vision_tower.", "model.merger."))
+                or name == self.separator_embedding_source}
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
@@ -7198,6 +7205,51 @@ class MiniCPMV4_6VisionModel(MmprojModel):
 @ModelBase.register("MiniCPMOcrForConditionalGeneration")
 class MiniCPMOCR1_0VisionModel(MiniCPMV4_6VisionModel):
     projector_type = gguf.VisionProjectorType.MINICPM_OCR_1_0
+
+
+@ModelBase.register("MiniCPMV4_7ForConditionalGeneration")
+class MiniCPMV4_7TextModel(MiniCPMV4_6TextModel):
+    model_arch = gguf.MODEL_ARCH.QWEN35
+
+    def __init__(self, dir_model, ftype, fname_out, *, hparams: dict | None = None, **kwargs):
+        if hparams is None:
+            hparams = ModelBase.load_hparams(dir_model, is_mistral_format=False)
+        if hparams.get("text_config", {}).get("model_type") == "qwen3_5_moe_text":
+            self.model_arch = gguf.MODEL_ARCH.QWEN35MOE
+        super().__init__(dir_model, ftype, fname_out, hparams=hparams, **kwargs)
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_rope_section_order("zyxt")
+
+
+@ModelBase.register("MiniCPMV4_7ForConditionalGeneration")
+class MiniCPMV4_7VisionModel(MiniCPMV4_6VisionModel):
+    projector_type = gguf.VisionProjectorType.MINICPMV4_7
+    default_slice_resolution = 448
+    separator_embedding_source = "model.language_model.embed_tokens.weight"
+
+    def get_downsample_mode(self) -> str:
+        return self.preprocessor_config.get("downsample_mode", self.global_config.get("downsample_mode", "16x"))
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name != self.separator_embedding_source:
+            yield from super().modify_tensors(data_torch, name, bid)
+            return
+
+        from transformers import AutoTokenizer
+        tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        # The projector appends the selected rows in this order.
+        separators = ("</image>", "<slice>", "</slice>", "\n")
+        rows = []
+        for separator in separators:
+            token_ids = tokenizer.encode(separator, add_special_tokens=False)
+            if len(token_ids) != 1:
+                raise ValueError(f"MiniCPM separator {separator!r} must map to a single tokenizer ID")
+            rows.append(token_ids[0])
+        if len(set(rows)) != len(rows) or min(rows) < 0 or max(rows) >= data_torch.shape[0]:
+            raise ValueError("Invalid MiniCPM separator embedding indices")
+        yield "v.tok_embd_sep", data_torch[rows]
 
 
 @ModelBase.register("CloverMoeModelLM")

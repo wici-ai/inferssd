@@ -6516,6 +6516,7 @@ class GGUFValueType(IntEnum):
 class VisionProjectorType:
     GRANITE4_VISION = "granite4_vision"
     MINICPMV4_6 = "minicpmv4_6"
+    MINICPMV4_7 = "minicpmv4_7"
     MINICPM_OCR_1_0 = "minicpm_ocr_1_0"
     GLM5V = "glm5v"
     MINIMAXM3 = "minimax_m3"
