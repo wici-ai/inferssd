@@ -624,6 +624,8 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->hc_head_base);
     add_tensor(model->hc_head_fn);
     add_tensor(model->hc_head_scale);
+    add_tensor(model->res_scale_in);
+    add_tensor(model->res_scale_in_b);
     if (model->arch == LLM_ARCH_HY_V4_FLASH) {
         add_tensor(model->per_layer_tok_embd);
     }

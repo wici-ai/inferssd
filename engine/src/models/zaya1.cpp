@@ -178,7 +178,7 @@ ggml_tensor * llm_build_zaya1::build_router_moe(const llama_model & model, ggml_
             nullptr,
             layer.ffn_down_exps,
             nullptr,
-            n_expert + 1, n_expert_used,
+            n_expert, n_expert_used,
             LLM_FFN_SILU, false,
             0.0f,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,

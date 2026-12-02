@@ -1985,7 +1985,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         selected_experts = ggml_cast(ctx0, ggml_scale(ctx0, f_sel, 1.0f / float(hparams.n_group_experts)), GGML_TYPE_I32);
         probs = ggml_reshape_3d(ctx0, probs, 1, hparams.n_expert, n_tokens);
     } else {
-        probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
+        // A caller may include a virtual skip class in the routing probabilities.
+        const int64_t n_router_classes = selected_experts_override ? probs->ne[0] : n_expert;
+        probs = ggml_reshape_3d(ctx0, probs, 1, n_router_classes, n_tokens);
     }
 
     ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
