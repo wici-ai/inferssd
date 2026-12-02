@@ -209,6 +209,7 @@ class TensorNameMap:
             "rwkv.blocks.{bid}.ln2",                        # rwkv6
             "model.layers.{bid}.ln2",                       # rwkv7
             "model.layers.{bid}.post_attention_layernorm",  # cogvlm
+            "model.layers.{bid}.self_attn.norm",                    # minimax-01
         ),
 
         # Attention query-key-value
@@ -384,6 +385,7 @@ class TensorNameMap:
             "model.layers.{bid}.self_attn.gate",      # lfm3
             "model.layers.{bid}.self_attn.attn_gate_proj", # k2-horizon
             "model.layers.{bid}.self_attn.linear_gate", # hy-v4
+            "model.layers.{bid}.self_attn.output_gate", # minimax-01
         ),
 
         MODEL_TENSOR.ATTN_VRES_LAMBDA: ("model.layers.{bid}.self_attn.value_res_lambda",),

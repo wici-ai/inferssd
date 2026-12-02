@@ -11841,6 +11841,65 @@ class MiniMaxM2Model(TextModel):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
+
+@ModelBase.register("MiniMaxText01ForCausalLM", "MiniMaxM1ForCausalLM")
+class MiniMaxText01Model(MiniMaxM2Model):
+    model_arch = gguf.MODEL_ARCH.MINIMAX01
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._experts_cache = {}
+
+    def set_vocab(self) -> None:
+        from transformers import PreTrainedTokenizerFast
+
+        # GPT2Tokenizer can replace the published custom pre-tokenizer with plain ByteLevel.
+        config = json.loads((self.dir_model / "tokenizer_config.json").read_text(encoding="utf-8"))
+        tokenizer = PreTrainedTokenizerFast(tokenizer_file=str(self.dir_model / "tokenizer.json"), **config)
+        tokens, toktypes, tokpre = self.get_vocab_base(tokenizer)
+        self.gguf_writer.add_tokenizer_model("gpt2")
+        self.gguf_writer.add_tokenizer_pre(tokpre)
+        self.gguf_writer.add_token_list(tokens)
+        self.gguf_writer.add_token_types(toktypes)
+        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
+        special_vocab.add_to_gguf(self.gguf_writer)
+
+        # The publisher pads the embedding table beyond the base BPE vocabulary.
+        embedding = self.model_tensors.get("model.embed_tokens.weight")
+        if embedding is not None:
+            weights = embedding()
+            if tokenizer.vocab_size < weights.shape[0]:
+                tail = LazyTorchTensor.to_eager(weights[tokenizer.vocab_size:])
+                zero_rows = torch.nonzero(torch.all(tail == 0, dim=1), as_tuple=False).flatten()
+                if zero_rows.numel() != 0:
+                    self.gguf_writer.add_suppress_tokens((zero_rows + tokenizer.vocab_size).tolist())
+
+        if special_vocab.chat_template is None:
+            template = Path(__file__).parent / "models" / "templates" / "MiniMax-M1.jinja"
+            if template.is_file():
+                self.gguf_writer.add_chat_template(template.read_text(encoding="utf-8"))
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+
+        # The source applies the same residual multiplier after both attention variants and the MoE.
+        alpha = self.hparams["layernorm_full_attention_alpha"]
+        for block in ("full_attention", "linear_attention", "mlp"):
+            if self.hparams[f"layernorm_{block}_alpha"] != alpha or self.hparams[f"layernorm_{block}_beta"] != 1.0:
+                raise ValueError("MiniMax 01 requires one residual alpha and unit layernorm betas")
+        self.gguf_writer.add_residual_scale(alpha)
+
+        if (attention_types := self.hparams.get("attn_type_list")) is not None:
+            if len(attention_types) != self.block_count or any(t not in (0, 1) for t in attention_types):
+                raise ValueError("invalid MiniMax 01 attention layer types")
+            self.gguf_writer.add_recurrent_layers([t == 0 for t in attention_types])
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+        if self._experts_cache:
+            raise ValueError(f"incomplete MiniMax 01 expert weights in layers {sorted(self._experts_cache)}")
+
+
 @ModelBase.register("MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration")
 class MiniMaxM3Model(MiniMaxM2Model):
     model_arch = gguf.MODEL_ARCH.MINIMAXM3
