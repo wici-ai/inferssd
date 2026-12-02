@@ -1963,6 +1963,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_MMPROJ: (
+            "vision_encoder.adapter.mlp.{bid}", # dots3note
             "aligner.w{bid}", # deepseek4v (w1 -> mm.1, w2 -> mm.2)
             "multi_modal_projector.linear_{bid}",
             "mm_projector.proj.linear_{bid}", # Kimi-K2.5
@@ -2032,6 +2033,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_EMBD_PATCH: (
+            "vision_encoder.patch_embed.proj", # dots3note
             "vision.patch_embed.proj", # deepseek4v
             "visual.embeddings.patch_embedding", # Mage-VL
             "model.vision_tower.embeddings.patch_embedding", # minicpmv4_6
@@ -2091,6 +2093,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_QKV: (
+            "vision_encoder.blocks.{bid}.attn.qkv", # dots3note
             "vision.blocks.{bid}.attn.wqkv", # deepseek4v
             "visual.encoder.layers.{bid}.self_attn.qkv", # Mage-VL
             "visual.blocks.{bid}.attn.qkv", # qwen3vl
@@ -2124,6 +2127,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_Q_NORM: (
+            "vision_encoder.blocks.{bid}.attn.q_norm", # dots3note
             "model.vision_tower.layers.{bid}.self_attn.q_layernorm", # lfm3vl
             "vision_tower.vision_model.encoder.layers.{bid}.attn.q_norm", # InternVL
             "model.vision_tower.encoder.layer.{bid}.attention.q_norm", # Intern-S1
@@ -2153,6 +2157,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_K_NORM: (
+            "vision_encoder.blocks.{bid}.attn.k_norm", # dots3note
             "model.vision_tower.layers.{bid}.self_attn.k_layernorm", # lfm3vl
             "vision_tower.vision_model.encoder.layers.{bid}.attn.k_norm", # InternVL
             "model.vision_tower.encoder.layer.{bid}.attention.k_norm", # Intern-S1
@@ -2182,6 +2187,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_INPUT_NORM: (
+            "vision_encoder.blocks.{bid}.norm_1", # dots3note
             "vision.blocks.{bid}.norm1", # deepseek4v
             "visual.encoder.layers.{bid}.layer_norm1", # Mage-VL
             "model.vision_tower.encoder.layers.{bid}.layer_norm1", # minicpmv4_6
@@ -2210,6 +2216,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_O: (
+            "vision_encoder.blocks.{bid}.attn.proj", # dots3note
             "vision.blocks.{bid}.attn.wo", # deepseek4v
             "visual.encoder.layers.{bid}.self_attn.proj", # Mage-VL
             "model.vision_tower.encoder.layers.{bid}.self_attn.out_proj", # minicpmv4_6
@@ -2239,6 +2246,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_POST_ATTN_NORM: (
+            "vision_encoder.blocks.{bid}.norm_2", # dots3note
             "vision.blocks.{bid}.norm2", # deepseek4v
             "visual.encoder.layers.{bid}.layer_norm2", # Mage-VL
             "model.vision_tower.encoder.layers.{bid}.layer_norm2", # minicpmv4_6
@@ -2268,6 +2276,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_FFN_UP: (
+            "vision_encoder.blocks.{bid}.mlp.fc3", # dots3note
             "vision.blocks.{bid}.mlp.w1_up", # deepseek4v (split from fused w1)
             "visual.encoder.layers.{bid}.mlp.fc1", # Mage-VL
             "model.vision_tower.encoder.layers.{bid}.mlp.fc1", # minicpmv4_6
@@ -2295,7 +2304,28 @@ class TensorNameMap:
             "vision_model.transformer.resblocks.{bid}.mlp.c_fc", # Step3-VL
         ),
 
+        MODEL_TENSOR.V_ENC_FFN_GATE_INP: (
+            "vision_encoder.blocks.{bid}.mlp.gate_weight", # dots3note
+        ),
+
+        MODEL_TENSOR.V_ENC_FFN_EXP_PROBS_B: (
+            "vision_encoder.blocks.{bid}.mlp.router_bias", # dots3note
+        ),
+
+        MODEL_TENSOR.V_ENC_FFN_GATE_EXPS: (
+            "vision_encoder.blocks.{bid}.mlp.experts.fc1", # dots3note
+        ),
+
+        MODEL_TENSOR.V_ENC_FFN_UP_EXPS: (
+            "vision_encoder.blocks.{bid}.mlp.experts.fc3", # dots3note
+        ),
+
+        MODEL_TENSOR.V_ENC_FFN_DOWN_EXPS: (
+            "vision_encoder.blocks.{bid}.mlp.experts.fc2", # dots3note
+        ),
+
         MODEL_TENSOR.V_ENC_FFN_GATE: (
+            "vision_encoder.blocks.{bid}.mlp.fc1", # dots3note
             "vision.blocks.{bid}.mlp.w1_gate", # deepseek4v (split from fused w1)
             "model.qwen2_model.model.model.layers.{bid}.mlp.gate_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.vision_tower.layers.{bid}.feed_forward.w1", # lfm3vl
@@ -2306,6 +2336,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_FFN_DOWN: (
+            "vision_encoder.blocks.{bid}.mlp.fc2", # dots3note
             "vision.blocks.{bid}.mlp.w2", # deepseek4v
             "visual.encoder.layers.{bid}.mlp.fc2", # Mage-VL
             "model.vision_tower.encoder.layers.{bid}.mlp.fc2", # minicpmv4_6
@@ -2363,6 +2394,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_PRE_NORM: (
             "visual.layernorm_pre", # Mage-VL
+            "vision_encoder.patch_embed.norm", # dots3note
             "model.visual.backbone.ln_pre", # inkling2
             "model.vision_tower.pre_layernorm", # inkling2
             "model.vision_tower.ln_pre", # Muse Glimmer
@@ -2390,6 +2422,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_MM_POST_NORM: (
+            "vision_encoder.post_trunk_norm", # dots3note
             "visual.merger.post_projection_norm", # glm4v
             "mm_projector.post_norm", # Kimi-K3.1
             "vision_tower.post_trunk_norm", # dots.ocr
@@ -2401,6 +2434,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_MM_INP_NORM: (
+            "vision_encoder.adapter.ln_q", # dots3note
             "model.merger.mlp.0.pre_norm", # minicpmv4_6
             "multi_modal_projector.norm",
             "multi_modal_projector.layer_norm",
@@ -2719,10 +2753,12 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_CONV2D: (
+            "audio_encoder.dots_encoder.speech_encoder.conv2d{bid}", # dots3note
             "audio_tower.conv2d{bid}", # qwen3omni
         ),
 
         MODEL_TENSOR.A_ENC_CONV_OUT: (
+            "audio_encoder.dots_encoder.speech_encoder.conv_out", # dots3note
             "speaker_encoder.mfa.conv",
             "audio_tower.conv_out", # qwen3omni
         ),
@@ -2730,11 +2766,13 @@ class TensorNameMap:
         MODEL_TENSOR.A_PRE_NORM: (),
 
         MODEL_TENSOR.A_POST_NORM: (
+            "audio_encoder.dots_encoder.speech_encoder.layer_norm", # dots3note
             "audio_tower.layer_norm", # ultravox
             "audio_tower.ln_post", # qwen2omni
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_Q: (
+            "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.self_attn.q_proj", # dots3note
             "encoder.layers.{bid}.attn.to_q", # Granite Speech
             "audio_tower.layers.{bid}.self_attn.q_proj", # ultravox
             "conformer.layers.{bid}.self_attn.linear_q", # lfm2
@@ -2743,6 +2781,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_K: (
+            "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.self_attn.k_proj", # dots3note
             "encoder.layers.{bid}.attn.to_k", # Granite Speech
             "audio_tower.layers.{bid}.self_attn.k_proj", # ultravox
             "conformer.layers.{bid}.self_attn.linear_k", # lfm2
@@ -2751,6 +2790,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_V: (
+            "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.self_attn.v_proj", # dots3note
             "encoder.layers.{bid}.attn.to_v", # Granite Speech
             "audio_tower.layers.{bid}.self_attn.v_proj", # ultravox
             "conformer.layers.{bid}.self_attn.linear_v", # lfm2
@@ -2780,6 +2820,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_INPUT_NORM: (
+            "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.self_attn_layer_norm", # dots3note
             "encoder.layers.{bid}.attn.pre_norm", # Granite Speech
             "audio_tower.layers.{bid}.self_attn_layer_norm", # ultravox
             "conformer.layers.{bid}.norm_self_att", # lfm2
@@ -2787,6 +2828,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_OUTPUT: (
+            "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.self_attn.out_proj", # dots3note
             "encoder.layers.{bid}.attn.to_out", # Granite Speech
             "audio_tower.layers.{bid}.self_attn.out_proj", # ultravox
             "conformer.layers.{bid}.self_attn.linear_out", # lfm2
@@ -2795,6 +2837,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_OUTPUT_NORM: (
+            "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.final_layer_norm", # dots3note
             "encoder.layers.{bid}.post_norm", # Granite Speech
             "audio_tower.layers.{bid}.final_layer_norm", # ultravox
             "conformer.layers.{bid}.norm_out", # lfm2
@@ -2818,6 +2861,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_FFN_UP: (
+            "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.fc1_up", # dots3note (split from fc1 in conversion code)
             "encoder.layers.{bid}.ff1.up_proj", # Granite Speech
             "audio_tower.layers.{bid}.fc1", # ultravox
             "conformer.layers.{bid}.feed_forward1.linear1", # lfm2
@@ -2825,9 +2869,12 @@ class TensorNameMap:
             "conformer.layers.{bid}.feed_forward1.ffw_layer_1", # gemma4
         ),
 
-        MODEL_TENSOR.A_ENC_FFN_GATE: (),
+        MODEL_TENSOR.A_ENC_FFN_GATE: (
+            "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.fc1_gate", # dots3note (split from fc1 in conversion code)
+        ),
 
         MODEL_TENSOR.A_ENC_FFN_DOWN: (
+            "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.fc2", # dots3note
             "encoder.layers.{bid}.ff1.down_proj", # Granite Speech
             "audio_tower.layers.{bid}.fc2", # ultravox
             "conformer.layers.{bid}.feed_forward1.linear2", # lfm2
@@ -2888,6 +2935,7 @@ class TensorNameMap:
         # this prefix is added in the conversion code in modify_tensors()
 
         MODEL_TENSOR.A_MMPROJ: (
+            "audio_encoder.audio_adapter.proj.{bid}", # dots3note (proj.1, proj.3)
             "audio.multi_modal_projector.linear_{bid}", # ultravox, meralion
             "audio_adapter.model.{bid}", # lfm2
             "audio_tower.proj{bid}", # qwen3omni
@@ -2901,6 +2949,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_MM_NORM_PRE: (
+            "audio_encoder.audio_adapter.proj.0", # dots3note
             "audio.multi_modal_projector.ln_pre", # ultravox
         ),
 
