@@ -437,6 +437,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff/2);
     }
 
+    if (arch == LLM_ARCH_MOSHI) {
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW, uint32_t(16));
+    }
     if (arch == LLM_ARCH_GLM5_NEXT) {
         ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT, uint32_t(4));
         ms.add_kv(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, uint32_t(2));

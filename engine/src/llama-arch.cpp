@@ -160,6 +160,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_DOMYN_EDGE,       "domynedge"        },
     { LLM_ARCH_LIMITE,           "limite"           },
     { LLM_ARCH_KOKORO,           "kokoro"           },
+    { LLM_ARCH_MOSHI,            "moshi"            },
     { LLM_ARCH_POCKETTTS,        "pockettts"        },
     { LLM_ARCH_SPARK2_5,         "spark2_5"         },
     { LLM_ARCH_TALKIE,           "talkie"           },

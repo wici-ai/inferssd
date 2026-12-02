@@ -5233,6 +5233,15 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 }
                 type = LLM_TYPE_UNKNOWN;
             } break;
+        case LLM_ARCH_MOSHI:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                if (hparams.n_swa == 0) {
+                    throw std::runtime_error("Moshi requires a nonzero attention window");
+                }
+                type = hparams.n_layer == 16 ? LLM_TYPE_1B : hparams.n_layer == 24 ? LLM_TYPE_2B : LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_GLM5_NEXT:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -12024,6 +12033,35 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), { n_embd, hparams.n_ff(i) }, 0);
                     }
                 } break;
+            case LLM_ARCH_MOSHI:
+                {
+                    // the last vocab entries are input-only (e.g. the initial text token), the head has no logits for them
+                    // a model built from metadata only has no tensor to read it from
+                    const ggml_tensor * meta = ml.get_tensor_meta(tn(LLM_TENSOR_OUTPUT, "weight").str().c_str());
+                    const int64_t n_vocab_out = meta ? meta->ne[1] : n_vocab;
+                    if (n_vocab_out < 1 || n_vocab_out > n_vocab) {
+                        throw std::runtime_error(format("tensor 'output.weight' has invalid head size %lld (vocab size %lld)", (long long) n_vocab_out, (long long) n_vocab));
+                    }
+
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab_out}, 0);
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+
+                        create_tensor_qkv(layer, i, n_embd, n_embd, n_embd_gqa, n_embd_gqa, 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd, n_embd}, 0);
+
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
+                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
+                    }
+                } break;
             case LLM_ARCH_GLM5_NEXT:
                 {
                     const int64_t hc         = hparams.dsv4_hc_mult;
@@ -14212,6 +14250,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     }
 
     switch (arch) {
+        case LLM_ARCH_MOSHI:
+            // Hibiki attends to the same window in every layer. A single KV cache holds those frames.
+            res = new llama_kv_cache(*this, params.type_k, params.type_v, !cparams.flash_attn,
+                    cparams.offload_kqv, cparams.kv_unified, cparams.n_ctx_seq, cparams.n_seq_max,
+                    1, hparams.n_swa, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr);
+            break;
         case LLM_ARCH_MISTRAL_LARGE4:
             {
                 const auto own_kv = [&](int32_t il) {
@@ -14445,6 +14489,7 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
                 llm = std::make_unique<llm_build_inkling2_loop>(*this, params);
             } break;
         case LLM_ARCH_NANBEIGE:
+        case LLM_ARCH_MOSHI:
         case LLM_ARCH_LLAMA:
             {
                 llm = std::make_unique<llm_build_llama<false>>(*this, params);
@@ -15358,6 +15403,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_LLAMA_EMBED:
         case LLM_ARCH_MAINCODER:
         case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_MOSHI:
         case LLM_ARCH_POCKETTTS:
         case LLM_ARCH_TINY_VOCA:
         case LLM_ARCH_ZONOS3:

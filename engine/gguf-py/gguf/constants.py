@@ -673,6 +673,7 @@ class MODEL_ARCH(IntEnum):
     GLM5_NEXT       = 182
     DEEPSEEK4       = 183
     QWEN3TTS        = 184
+    MOSHI           = 185
     ZONOS3          = 186
 
 
@@ -1375,6 +1376,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.DFLASH:          "dflash",
     MODEL_ARCH.EAGLE3:          "eagle3",
     MODEL_ARCH.DEEPSEEK4:        "deepseek4",
+    MODEL_ARCH.MOSHI:            "moshi",
     MODEL_ARCH.QWEN3TTS:         "qwen3tts",
     MODEL_ARCH.ZONOS3:           "zonos3",
     MODEL_ARCH.QWEN3VL:          "qwen3vl",
@@ -6304,6 +6306,20 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_GATE_EXP,
         MODEL_TENSOR.FFN_DOWN_EXP,
         MODEL_TENSOR.FFN_UP_EXP,
+    ],
+    MODEL_ARCH.MOSHI: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_UP,
     ],
     MODEL_ARCH.QWEN3TTS: [
         MODEL_TENSOR.TOKEN_EMBD,

@@ -152,6 +152,13 @@ llm_build_llama<embed>::llm_build_llama(const llama_model & model, const llm_gra
         // lm_head
         cur = build_lora_mm(model.output, cur);
 
+        if (model.arch == LLM_ARCH_MOSHI && model.output->ne[1] < model.tok_embd->ne[1]) {
+            // Input-only text stream control tokens must never be sampled.
+            const int64_t pad = model.tok_embd->ne[1] - model.output->ne[1];
+            ggml_tensor * tail = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, pad, cur->ne[1]);
+            cur = ggml_concat(ctx0, cur, ggml_fill(ctx0, tail, -INFINITY), 0);
+        }
+
         cb(cur, "result_output", -1);
         res->t_logits = cur;
     }
