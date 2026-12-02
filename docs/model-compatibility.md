@@ -54,6 +54,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | CogVLM, PaddleOCR, Chameleon (text output), WavTokenizer (audio decoder) | `cogvlm`, `paddleocr`, `chameleon`, `wavtokenizer-dec` |
 | Tiny-Voca English speech synthesis | `tiny-voca` with the matching `tiny_voca` audio generator GGUF |
 | hexgrad Kokoro 82M speech synthesis | `kokoro` with the matching Kokoro audio generator GGUF ([GGUF checkpoint](https://huggingface.co/prithivMLmods/Kokoro-82M-GGUF/tree/0561aa042111af213bde635518b7589cc4955e76)) |
+| Kyutai Pocket TTS speech synthesis | `pockettts` with its `pockettts_gen` audio generator GGUF. Supports plain text, built-in voices packaged with the generator, and conditioning from a local audio file. [Kyutai checkpoint](https://huggingface.co/kyutai/pocket-tts) |
 
 Run Tiny-Voca with `inferssd llama tts -m MODEL.gguf -mm MMPROJ.gguf -p "Hello!" --output speech.wav`.
 Use `--tts-voice F2` for the other built-in voice. `--ssd-weight-budget-mib 2` explicitly runs the encoder,
@@ -63,6 +64,10 @@ Kokoro uses the same tool with its paired `--mmproj` and a built-in voice such a
 Pass `--tts-phonemes -p "həlˈO wˈɜɹld."` for GGUFs that ship without the English pronunciation dictionaries.
 When a GGUF embeds the English text-to-phoneme template and dictionaries, `-p "Hello world."` accepts plain text.
 The encoder and audio generator share the SSD weight budget.
+
+Run Pocket TTS with `inferssd llama tts -m MODEL.gguf -mm GENERATOR.gguf -p "Hello world." --output speech.wav`.
+Add `--tts-voice NAME` for a built-in voice or `--tts-speaker-file reference.wav` for a reference recording.
+The causal text model, audio generator and reference encoder use the same native SSD weight placement.
 
 ## IBM Granite Switch
 
