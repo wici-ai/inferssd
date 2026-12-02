@@ -270,6 +270,12 @@ struct sink_vram {
         char error[512] = {};
         check(elastic->reserve_accumulate(context, tokens, max_graph_rows, error, sizeof(error)), error);
     }
+    void retry_prefill_accumulate(int tokens, int graph_rows) {
+        // Smaller shared graphs still fit every expert. The format is now known and no layer reads have started.
+        if (graph_rows > 0 && prefill_batched && !has_residency && !prefill_api->transient_available(context)) {
+            reserve_accumulate(tokens, graph_rows);
+        }
+    }
     // The working memory a pass of `tokens` tokens cannot run without, held at that size while its prompt graph is
     // reserved (ssd_vram_elastic_api reserve_pass).
     void reserve_pass(int tokens) {

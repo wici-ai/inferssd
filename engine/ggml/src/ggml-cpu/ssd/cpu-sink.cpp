@@ -2389,10 +2389,11 @@ struct ssd_cpu_sink {
     // the driver), and unregistered before the ring reallocates or frees it (reserve_ring, the destructor). A refused
     // registration leaves the ring pageable and is not retried before the next allocation.
     void ring_lock() {
+        if (ring_pages.tried || !vram.context || !vram.host_api || slots.empty()) { return; }
         const bool prefill_ready = vram.prefill_enabled && vram.prefill_api &&
             vram.prefill_api->transient_available(vram.context);
         const bool decode_host = vram.host_ready();
-        if (ring_pages.tried || !vram.context || !vram.host_api || (!prefill_ready && !decode_host) || slots.empty()) { return; }
+        if (!prefill_ready && !decode_host) { return; }
         ssd_vram_host_costs c = {};
         vram.host_api->costs2(vram.context, &c);
         if (c.in_place && !c.in_place_only) { return; }  // the GPU reads the ring in place: nothing to page-lock
@@ -4375,6 +4376,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         }
         phase = "GPU tier layer metadata";
         batch->gpu_experts = sink->vram.prepare_prefill(sink->requests, layer, batch->activation);
+        sink->vram.retry_prefill_accumulate(batch->ntokens, batch->retry_graph_rows);
         // the batched lane streams its SSD transients through the ring
         streaming_ssd = sink->vram.prefill_batched;
         route_bytes = double(sink->vram.prefill_lane.route_bytes);

@@ -392,7 +392,7 @@ struct lane {
                 (values > accumulator.capacity() ? uint64_t(values) * sizeof(float) : 0) +
                 (size_t(tokens) > touched.capacity() ? uint64_t(tokens) : 0);
             if (host && growth) {
-                auto grant = host->take(growth, 0, ssd::host::requester::outside, false,
+                auto grant = host->take(growth, 0, ssd::host::requester::gpu_tier, true,
                     ssd::host::allocation_class::tracked);
                 if (!grant) { throw std::runtime_error(grant.error); }
                 ticket = std::move(grant.value);

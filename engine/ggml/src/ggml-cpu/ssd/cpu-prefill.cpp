@@ -639,6 +639,8 @@ extern "C" bool ssd_cpu_prefill_run_activation(
         batch.weights = weights;
         batch.nslots = nslots;
         batch.ntokens = ntokens;
+        const int expert_rows = int(prefill->current.max_group_tokens);
+        batch.retry_graph_rows = expert_rows < prefill->max_graph_rows ? expert_rows : 0;
         batch.activation = *activation;
         batch.output = output;
         const bool ok = ssd_cpu_sink_stream_hybrid(prefill->sink, layer,
