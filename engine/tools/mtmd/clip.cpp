@@ -1390,6 +1390,8 @@ struct clip_model_loader {
                             throw std::runtime_error("Gemma 4 vision head count must be divisible by its KV head count");
                         }
                         hparams.rope_theta = 100.0f;
+                        hparams.ffn_op = FFN_GELU;
+                        log_ffn_op = "gelu";
                         hparams.n_merge = 3; // pooling_kernel_size
                         hparams.image_resize_algo = RESIZE_ALGO_BICUBIC_PILLOW;
                         hparams.image_resize_pad = false;

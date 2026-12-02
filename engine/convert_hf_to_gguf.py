@@ -8145,6 +8145,8 @@ class Gemma4VisionAudioModel(MmprojModel):
         if n_head_kv != n_head:
             self.gguf_writer.add_uint32(gguf.Keys.ClipVision.Attention.HEAD_COUNT_KV, n_head_kv)
         self.gguf_writer.add_vision_attention_layernorm_eps(self.hparams.get("layer_norm_eps", 1e-6))
+        assert self.hparams_vision.get("hidden_activation", "gelu_pytorch_tanh") == "gelu_pytorch_tanh"
+        self.gguf_writer.add_vision_use_gelu(True)
 
         # audio params
         if self.hparams_audio:
