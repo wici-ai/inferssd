@@ -2027,8 +2027,13 @@ class TensorNameMap:
             "projector.query", # Granite Speech
         ),
 
+        MODEL_TENSOR.V_ENC_ROPE_FREQS: (
+            "visual.rope_freqs", # Mage-VL
+        ),
+
         MODEL_TENSOR.V_ENC_EMBD_PATCH: (
             "vision.patch_embed.proj", # deepseek4v
+            "visual.embeddings.patch_embedding", # Mage-VL
             "model.vision_tower.embeddings.patch_embedding", # minicpmv4_6
             "model.visual.backbone.embeddings.patch_embedding", # inkling2
             "model.vision_tower.patch_embedder.patch_embedding", # Muse Glimmer
@@ -2087,6 +2092,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_ENC_ATTN_QKV: (
             "vision.blocks.{bid}.attn.wqkv", # deepseek4v
+            "visual.encoder.layers.{bid}.self_attn.qkv", # Mage-VL
             "visual.blocks.{bid}.attn.qkv", # qwen3vl
             "vision_tower.blocks.{bid}.attn.qkv", # dots.ocr
             "model.vision.transformer.layers.{bid}.attention.query_key_value", # cogvlm
@@ -2177,6 +2183,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_ENC_INPUT_NORM: (
             "vision.blocks.{bid}.norm1", # deepseek4v
+            "visual.encoder.layers.{bid}.layer_norm1", # Mage-VL
             "model.vision_tower.encoder.layers.{bid}.layer_norm1", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.input_layernorm", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.ln_1", # inkling2
@@ -2204,6 +2211,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_ENC_ATTN_O: (
             "vision.blocks.{bid}.attn.wo", # deepseek4v
+            "visual.encoder.layers.{bid}.self_attn.proj", # Mage-VL
             "model.vision_tower.encoder.layers.{bid}.self_attn.out_proj", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.self_attn.o_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.self_attn.out_proj", # inkling2
@@ -2232,6 +2240,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_ENC_POST_ATTN_NORM: (
             "vision.blocks.{bid}.norm2", # deepseek4v
+            "visual.encoder.layers.{bid}.layer_norm2", # Mage-VL
             "model.vision_tower.encoder.layers.{bid}.layer_norm2", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.post_attention_layernorm", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.ln_2", # inkling2
@@ -2260,6 +2269,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_ENC_FFN_UP: (
             "vision.blocks.{bid}.mlp.w1_up", # deepseek4v (split from fused w1)
+            "visual.encoder.layers.{bid}.mlp.fc1", # Mage-VL
             "model.vision_tower.encoder.layers.{bid}.mlp.fc1", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.mlp.up_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.mlp.c_fc", # inkling2
@@ -2297,6 +2307,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_ENC_FFN_DOWN: (
             "vision.blocks.{bid}.mlp.w2", # deepseek4v
+            "visual.encoder.layers.{bid}.mlp.fc2", # Mage-VL
             "model.vision_tower.encoder.layers.{bid}.mlp.fc2", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.mlp.down_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.mlp.c_proj", # inkling2
@@ -2351,6 +2362,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_PRE_NORM: (
+            "visual.layernorm_pre", # Mage-VL
             "model.visual.backbone.ln_pre", # inkling2
             "model.vision_tower.pre_layernorm", # inkling2
             "model.vision_tower.ln_pre", # Muse Glimmer
