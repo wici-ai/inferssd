@@ -101,7 +101,9 @@ bool mmq_rows_whole(const moe_stream_mm & mm, ggml_type type, int64_t ncols) {
 }
 
 bool bf16_output_inner_widens(int cc) {
-    return cc == GGML_CUDA_CC_TURING;
+    // A CUDA build can see the Turing device even when its cast and gather
+    // kernels were compiled only for newer devices.
+    return cc == GGML_CUDA_CC_TURING && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING;
 }
 
 bool bf16_output_inner_supported(int cc) {
