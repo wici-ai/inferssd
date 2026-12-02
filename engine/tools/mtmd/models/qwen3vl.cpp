@@ -1,7 +1,8 @@
 #include "models.h"
 
 ggml_cgraph * clip_graph_qwen3vl::build() {
-    GGML_ASSERT(model.patch_bias != nullptr);
+    const bool ling = proj_type == PROJECTOR_TYPE_LING3VL;
+    GGML_ASSERT(ling || model.patch_bias != nullptr);
     GGML_ASSERT(model.position_embeddings != nullptr);
     GGML_ASSERT(model.class_embedding == nullptr);
 
@@ -44,7 +45,9 @@ ggml_cgraph * clip_graph_qwen3vl::build() {
     }
 
     // calculate absolute position embedding and apply
-    ggml_tensor * learned_pos_embd = resize_position_embeddings();
+    ggml_tensor * learned_pos_embd = ling
+        ? resize_position_embeddings(GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ALIGN_CORNERS)
+        : resize_position_embeddings();
     learned_pos_embd = ggml_cont_4d(
         ctx0, learned_pos_embd,
         n_embd * 2, n_patches_x / 2, n_patches_y, batch_size);
@@ -63,6 +66,23 @@ ggml_cgraph * clip_graph_qwen3vl::build() {
     ggml_tensor * positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, num_position_ids);
     ggml_set_name(positions, "positions");
     ggml_set_input(positions);
+
+    // Ling shares the patch and rotary layout. Its separate projector applies
+    // merger LayerNorm to each patch before concatenating the 2x2 block.
+    if (ling) {
+        inpL = build_vit(inp, n_pos, norm_t, hparams.ffn_op, nullptr,
+            [&](ggml_tensor * cur, const clip_layer &) {
+                return ggml_rope_multi(ctx0, cur, positions, nullptr, d_head / 2, mrope_sections,
+                    GGML_ROPE_TYPE_VISION, 32768, 10000, 1, 0, 1, 32, 1);
+            });
+        inpL = build_norm(inpL, model.mm_input_norm_w, model.mm_input_norm_b, norm_t, eps, -1);
+        cb(inpL, "merger_norm", -1);
+        inpL = ggml_reshape_3d(ctx0, inpL, n_embd * 4, n_pos / 4, batch_size);
+        inpL = build_ffn(inpL, model.mm_0_w, model.mm_0_b, nullptr, nullptr,
+            model.mm_1_w, model.mm_1_b, FFN_GELU, -1);
+        ggml_build_forward_expand(gf, inpL);
+        return gf;
+    }
 
     // pre-layernorm
     if (model.pre_ln_w) {
