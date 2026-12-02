@@ -716,9 +716,7 @@ static std::optional<int> run_audio_generator(common_params params) {
         if (music3 || yue2) {
             mtmd_configure_ssd_projector_fit(params);
         }
-        const auto sidecar_bytes = (fish || drama) && params.ssd_weight_auto_host_bytes ?
-                llama_gguf_weight_bytes(params.mmproj.path) : 0;
-        auto initialized = common_init_from_params(params, nullptr, sidecar_bytes);
+        auto initialized = common_init_from_params(params);
         const auto * model = initialized->model();
         auto * ctx = initialized->context();
         if (!model || !ctx) {
