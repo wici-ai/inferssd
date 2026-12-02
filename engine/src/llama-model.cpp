@@ -5787,6 +5787,12 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
                 tn, ne, flags);
         };
+        // The decision blocks have their own index space and execute after the backbone.
+        auto create_decision_tensor = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) -> ggml_tensor * {
+            return ml.create_tensor(
+                hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list,
+                pimpl->dev_output.buft_list, tn, ne, flags);
+        };
 
         layers.resize(hparams.n_layer_all());
 
@@ -7151,7 +7157,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     // output
                     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
                     if (arch == LLM_ARCH_CLEF_OMNI) {
-                        clef.load_tensors(ml, *this, create_tensor);
+                        clef.load_tensors(ml, *this, create_decision_tensor);
                     } else {
                         output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
                         if (output == nullptr) {
@@ -13008,7 +13014,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     // output
                     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
                     if (arch == LLM_ARCH_CLEF) {
-                        clef.load_tensors(ml, *this, create_tensor);
+                        clef.load_tensors(ml, *this, create_decision_tensor);
                     } else {
                         output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
                         if (output == nullptr) {
