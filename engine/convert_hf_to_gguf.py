@@ -6659,7 +6659,7 @@ class MiniMaxMusic3TextModel(Qwen3Model):
         self.dir_model = root / MUSIC3_TOK_DIR
         try:
             tokens, toktypes, tokpre = self.get_vocab_base()
-            special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
+            special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True, prefer_post_processor=True)
         finally:
             self.dir_model = root
 
@@ -6679,6 +6679,10 @@ class MiniMaxMusic3TextModel(Qwen3Model):
         self.gguf_writer.add_token_list(tokens)
         self.gguf_writer.add_token_types(toktypes)
         special_vocab.add_to_gguf(self.gguf_writer)
+        if special_vocab.normalizer_nfc:
+            self.gguf_writer.add_normalizer_nfc(True)
+        if special_vocab.clean_spaces is not None:
+            self.gguf_writer.add_clean_spaces(special_vocab.clean_spaces)
 
 
 @ModelBase.register("MiniMaxMusic3ForConditionalGeneration")
