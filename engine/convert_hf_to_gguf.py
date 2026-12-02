@@ -15108,6 +15108,53 @@ class HunyuanVLVisionModel(MmprojModel):
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
 
+@ModelBase.register("HYV4FlashForCausalLM", "HYV4FlashForConditionalGeneration")
+class HYV4FlashVisionModel(HunyuanVLVisionModel):
+    """Export the native HY V4 Flash SigLIP encoder and convolutional projector."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        assert self.hparams_vision is not None
+        cfg = self.hparams_vision
+        # The projector uses mm.0 and mm.2 regardless of the encoder depth.
+        self.tensor_map = gguf.get_tensor_name_map(self.model_arch, max(self.block_count, 3))
+        # The official raw release carries these values in the vision config and omits a sidecar.
+        patch = int(cfg["patch_size"]) * int(cfg.get("spatial_merge_size", 2))
+        self.preprocessor_config.setdefault("image_mean", [0.5, 0.5, 0.5])
+        self.preprocessor_config.setdefault("image_std", [0.5, 0.5, 0.5])
+        self.preprocessor_config.setdefault("min_pixels", 4 * patch**2)
+        self.preprocessor_config.setdefault("max_pixels", int(cfg["image_size"])**2)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None):
+        tensors = super().index_tensors(remote_hf_model_id=remote_hf_model_id)
+        return {name: tensor for name, tensor in tensors.items() if name.startswith("vit.")}
+
+    def set_gguf_parameters(self):
+        super(HunyuanVLVisionModel, self).set_gguf_parameters()
+        assert self.hparams_vision is not None
+        vcfg = self.hparams_vision
+        if vcfg.get("projector_type") != "rmsnorm_mlp_adapter":
+            raise ValueError(f"unsupported HY V4 Flash projector type {vcfg.get('projector_type')!r}")
+        supported = {
+            "use_2d_rope": False,
+            "cat_extra_token": False,
+            "use_image_newline_token": True,
+            "perceive_post_norm": False,
+            "hidden_act": "gelu",
+            "interpolate_mode": "bilinear",
+        }
+        for key, expected in supported.items():
+            if vcfg.get(key, expected) != expected:
+                raise ValueError(f"unsupported HY V4 Flash vision option {key}={vcfg[key]!r}")
+
+        self.gguf_writer.add_clip_projector_type(gguf.VisionProjectorType.HY_V4_FLASH)
+        self.gguf_writer.add_vision_use_gelu(True)
+        self.gguf_writer.add_vision_attention_layernorm_eps(float(vcfg.get("rms_norm_eps", 1e-5)))
+        self.gguf_writer.add_vision_spatial_merge_size(int(vcfg.get("spatial_merge_size", 2)))
+        self.gguf_writer.add_vision_min_pixels(int(self.preprocessor_config["min_pixels"]))
+        self.gguf_writer.add_vision_max_pixels(int(self.preprocessor_config["max_pixels"]))
+
+
 @ModelBase.register("HunYuanVLForConditionalGeneration")
 class HunyuanVLTextModel(HunYuanModel):
     # The "HunYuanVLForConditionalGeneration" HF architecture covers both HunyuanOCR

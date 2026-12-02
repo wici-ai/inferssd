@@ -5290,6 +5290,7 @@ class GGUFValueType(IntEnum):
 
 
 class VisionProjectorType:
+    HY_V4_FLASH = "hy_v4_flash"
     TINY_VOCA = "tiny_voca"
     MUSE_GLIMMER = "muse-glimmer"
     KOKORO = "kokoro"

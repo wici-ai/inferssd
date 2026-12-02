@@ -50,7 +50,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | BERT and related encoders, Llama Embed, Gemma Embedding | `bert`, `modern-bert`, `neo-bert`, `nomic-bert`, `nomic-bert-moe`, `jina-bert-v2`, `jina-bert-v3`, `eurobert`, `llama-embed`, `gemma-embedding` |
 | Dots3 Note Preview target text | `dots3note` with sparse and sliding-window MLA |
 | Tencent Hy4 target text | `hy_v4` with gated MLA and optional sparse attention with shared indexers |
-| Tencent Hy4 Flash target text | `hy_v4_flash` with pooled sparse attention, sliding-window MLA, latent experts and Engram tables |
+| Tencent Hy4 Flash text and images | `hy_v4_flash` with pooled sparse attention, sliding-window MLA, latent experts and the matching `hy_v4_flash` GGUF projector |
 | Ricursive Ripple target text | `ricursive` with gated sliding-window and full attention |
 | Xing4.0 29B A4B target text | `xing4_0` with multi-head latent attention, four-stream hyper-connections and shared/routed experts |
 | Poolside Laguna XS.2, S-2.1 and M.1 text | `laguna` with full and sliding-window attention and per-head or per-element output gating |
@@ -112,7 +112,7 @@ The port follows [llama.cpp Hy4 support](https://github.com/ggml-org/llama.cpp/c
 
 ## Tencent Hy4 Flash
 
-The native `hy_v4_flash` graph shares InferSSD's sparse and sliding-window KV caches. It uses pooled attention, independently routed latent experts, and n-gram Engram row lookups. The native SSD reader can fetch raw E4M3 lookup rows from a separate GGUF shard. The text converter accepts the publisher's BF16 and block-scaled FP8 checkpoints and preserves bundled NextN metadata where present. Vision and speculative decoding have separate runtime paths.
+The native `hy_v4_flash` graph shares InferSSD's sparse and sliding-window KV caches. It uses pooled attention, independently routed latent experts, and n-gram Engram row lookups. The native SSD reader can fetch raw E4M3 lookup rows from a separate GGUF shard. The text converter accepts the publisher's BF16 and block-scaled FP8 checkpoints and preserves bundled NextN metadata where present. For image input, use a text GGUF with M-RoPE sections and pass the matching `hy_v4_flash` projector with `--mmproj`. The projector uses the native SSD weight reader. The raw converter exports text and projector GGUFs separately.
 
 The port follows [llama.cpp HY V4 Flash support](https://github.com/ggml-org/llama.cpp/pull/32960) and the [b12900 model graph](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/src/models/hy-v4-flash.cpp). The original conversion inputs are [Tencent BF16](https://huggingface.co/tencent/Hy4-flash/tree/1e3e4005da28b6ef7f53c1298b09c8e00bfc659e) and [Tencent FP8](https://huggingface.co/tencent/Hy4-flash-FP8/tree/8ae0de2741c06143d5f6132f980c52cc46abf287). Quantized GGUFs are available from [AngelSlim](https://huggingface.co/AngelSlim/Hy4-flash-GGUF/tree/c50d4dd30be42f2b91138e5731de0e2f32ad56b2).
 
