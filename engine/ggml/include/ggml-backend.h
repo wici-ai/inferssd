@@ -332,6 +332,8 @@ extern "C" {
     // Do not mutate or re-split it. Reset/failure invalidates the transaction;
     // discard that graph before starting another one.
     GGML_API bool ggml_backend_sched_prepare_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph, size_t * sizes);
+    // Scratch backing required in addition to a prepared graph's allocator buffers. The query does not reserve it.
+    GGML_API bool ggml_backend_sched_prepared_scratch_size(ggml_backend_sched_t sched, struct ggml_cgraph * graph, size_t * sizes);
     GGML_API bool ggml_backend_sched_reserve_prepared(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API bool ggml_backend_sched_alloc_prepared(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
 
