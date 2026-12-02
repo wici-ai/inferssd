@@ -15,7 +15,9 @@ llm_build_nemotron_h::llm_build_nemotron_h(const llama_model & model, const llm_
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    const bool capture_final = (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer];
     for (int il = 0; il < n_layer; ++il) {
+        res->t_layer_inp[il] = inpL;
         struct ggml_tensor * inpSA = inpL;
 
         // norm
@@ -32,7 +34,7 @@ llm_build_nemotron_h::llm_build_nemotron_h(const llama_model & model, const llm_
             cur = build_ffn_layer(cur, model, il);
         }
 
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (il == n_layer - 1 && inp_out_ids && !capture_final) {
             cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -46,6 +48,12 @@ llm_build_nemotron_h::llm_build_nemotron_h(const llama_model & model, const llm_
     }
 
     cur = inpL;
+    if (capture_final) {
+        res->t_layer_inp[n_layer] = cur;
+        if (inp_out_ids) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+    }
 
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
 

@@ -5263,34 +5263,53 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     throw std::runtime_error("invalid DFlash target layer or block geometry");
                 }
                 hparams.n_embd_inp_enc_impl = target_layer_ids.size() * hparams.n_embd;
-                if (ml.get_tensor_meta("selector_hidden.weight")) {
+                const bool has_selector = ml.get_tensor_meta("selector_hidden.weight");
+                const bool has_lilicorr = ml.get_key(LLM_KV_LILICORR_HIDDEN_SIZE, hparams.lilicorr_hidden_size, false);
+                if (has_selector || has_lilicorr) {
                     ml.get_key(LLM_KV_DFLASH_CONV_KERNEL_SIZE, hparams.dflash_conv_kernel_size);
                     ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE, hparams.dflash_conv_group_size);
+                    const auto group_size = hparams.dflash_conv_group_size;
+                    const auto kernel = hparams.dflash_conv_kernel_size;
+                    if (!group_size || hparams.n_embd % group_size ||
+                            !kernel || kernel > INT64_MAX / 2 / (hparams.n_embd / group_size)) {
+                        throw std::runtime_error("invalid DFlash convolution geometry");
+                    }
+                }
+                if (has_selector) {
                     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK, hparams.dflash_selector_rank);
                     ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K, hparams.dflash_selector_top_k);
                     ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, hparams.dflash_softcap_post, false);
                     ml.get_key(LLM_KV_LOGIT_SCALE, hparams.f_logit_scale, false);
                     ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING, hparams.f_final_logit_softcapping, false);
                     const uint64_t k = hparams.dflash_selector_top_k;
-                    const auto group_size = hparams.dflash_conv_group_size;
-                    const auto kernel = hparams.dflash_conv_kernel_size;
-                    if (!k || k > hparams.n_embd / (k + 1) || !hparams.dflash_selector_rank ||
-                            !group_size || hparams.n_embd % group_size ||
-                            !kernel || kernel > INT64_MAX / 2 / (hparams.n_embd / group_size)) {
-                        throw std::runtime_error("invalid DFlash2 convolution or selector geometry");
+                    if (!k || k > hparams.n_embd / (k + 1) || !hparams.dflash_selector_rank) {
+                        throw std::runtime_error("invalid DFlash2 selector geometry");
+                    }
+                }
+                if (has_lilicorr) {
+                    ml.get_key(LLM_KV_LILICORR_CANDIDATE_TOPK, hparams.lilicorr_candidate_topk);
+                    ml.get_key(LLM_KV_LILICORR_NUM_HEADS, hparams.lilicorr_num_heads);
+                    ml.get_key(LLM_KV_LILICORR_NUM_LAYERS, hparams.lilicorr_layers);
+                    ml.get_key(LLM_KV_LILICORR_VECTOR_EPS, hparams.lilicorr_vector_eps);
+                    ml.get_key(LLM_KV_LILICORR_LOGIT_SCALE, hparams.lilicorr_logit_scale);
+                    const uint64_t k = hparams.lilicorr_candidate_topk;
+                    const auto heads = hparams.lilicorr_num_heads;
+                    if (has_selector || !hparams.lilicorr_hidden_size || !heads || hparams.lilicorr_hidden_size % heads ||
+                            !hparams.lilicorr_layers || hparams.lilicorr_layers > hparams.n_layer ||
+                            !k || k > hparams.n_embd / (k + 1)) {
+                        throw std::runtime_error("invalid LiLiCorr scorer geometry");
                     }
                 }
                 const bool dspark = ml.get_tensor_meta("markov_w1.weight") != nullptr;
                 if (dspark) {
                     ml.get_key("dflash.sample_from_anchor", hparams.dspark_sample_from_anchor, false);
-                    if (hparams.dflash_selector_top_k || hparams.n_embd < 2) {
+                    if (hparams.dflash_selector_top_k || has_lilicorr || hparams.n_embd < 2) {
                         throw std::runtime_error("invalid DSpark head geometry");
                     }
                 }
                 uint32_t specialized = 0;
                 if (ml.get_tensor_meta("blk.0.ctx_mix.weight") || ml.get_tensor_meta("mask_embd.weight") ||
                         ml.get_tensor_meta("joint_proj.weight") || (!dspark && ml.get_tensor_meta("d2t")) ||
-                        ml.get_key("lilicorr.hidden_size", specialized, false) ||
                         ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK, specialized, false) ||
                         (ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, specialized, false) && specialized > 0)) {
                     throw std::runtime_error("this DFlash draft requires a specialized draft graph");
@@ -5867,8 +5886,8 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
                 tn, ne, flags);
         };
-        // The decision blocks have their own index space and execute after the backbone.
-        auto create_decision_tensor = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) -> ggml_tensor * {
+        // Auxiliary scoring blocks have their own index space and execute after the backbone.
+        auto create_output_layer_tensor = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) -> ggml_tensor * {
             return ml.create_tensor(
                 hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list,
                 pimpl->dev_output.buft_list, tn, ne, flags);
@@ -7288,7 +7307,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     // output
                     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
                     if (arch == LLM_ARCH_CLEF_OMNI) {
-                        clef.load_tensors(ml, *this, create_decision_tensor);
+                        clef.load_tensors(ml, *this, create_output_layer_tensor);
                     } else {
                         output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
                         if (output == nullptr) {
@@ -12241,10 +12260,73 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, rank }, 0);
                     }
 
+                    if (hparams.lilicorr_candidate_topk) {
+                        const int64_t hidden = hparams.lilicorr_hidden_size;
+                        const int64_t top_k  = hparams.lilicorr_candidate_topk;
+                        const int64_t heads  = hparams.lilicorr_num_heads;
+                        uint32_t factor = 0, mlp = 0;
+                        ml.get_key(LLM_KV_LILICORR_FACTOR_DIM, factor);
+                        ml.get_key(LLM_KV_LILICORR_MLP_HIDDEN_SIZE, mlp);
+                        const int64_t slots = hparams.dflash_block_size - 1;
+                        const int feature_bid = n_layer + hparams.lilicorr_layers;
+                        if (factor == 0 || mlp == 0 || top_k > n_vocab) {
+                            throw std::runtime_error("invalid LiLiCorr head dimensions");
+                        }
+                        dflash_fc_s = create_tensor(tn(LLM_TENSOR_FC, "scale"), {1}, TENSOR_NOT_REQUIRED);
+                        lilicorr_token_proj_s = create_tensor(tn(LLM_TENSOR_LILICORR_TOKEN_PROJ, "scale"), {1}, TENSOR_NOT_REQUIRED);
+                        lilicorr_pass_hidden_proj_s = create_tensor(tn(LLM_TENSOR_LILICORR_PASS_HIDDEN_PROJ, "scale"), {1}, TENSOR_NOT_REQUIRED);
+                        lilicorr_context_proj_s = create_tensor(tn(LLM_TENSOR_LILICORR_CONTEXT_PROJ, "scale"), {1}, TENSOR_NOT_REQUIRED);
+                        if (hidden != n_embd) {
+                            lilicorr_token_proj         = create_tensor(tn(LLM_TENSOR_LILICORR_TOKEN_PROJ, "weight"), { n_embd, hidden }, 0);
+                            lilicorr_token_proj_b       = create_tensor(tn(LLM_TENSOR_LILICORR_TOKEN_PROJ, "bias"),   { hidden },         0);
+                        }
+                        lilicorr_pass_hidden_proj       = create_tensor(tn(LLM_TENSOR_LILICORR_PASS_HIDDEN_PROJ, "weight"), { hparams.n_embd, hidden }, 0);
+                        lilicorr_pass_hidden_proj_b     = create_tensor(tn(LLM_TENSOR_LILICORR_PASS_HIDDEN_PROJ, "bias"),   { hidden },                 0);
+                        lilicorr_feature_norm           = create_output_layer_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", feature_bid), { 5 }, 0);
+                        lilicorr_feature_norm_b         = create_output_layer_tensor(tn(LLM_TENSOR_FFN_NORM, "bias", feature_bid),   { 5 }, 0);
+                        lilicorr_feature_mlp_1          = create_output_layer_tensor(tn(LLM_TENSOR_FFN_UP, "weight", feature_bid), { 5, hidden }, 0);
+                        lilicorr_feature_mlp_1_b        = create_output_layer_tensor(tn(LLM_TENSOR_FFN_UP, "bias", feature_bid),   { hidden },    0);
+                        lilicorr_feature_mlp_3          = create_output_layer_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", feature_bid), { hidden, hidden }, 0);
+                        lilicorr_feature_mlp_3_b        = create_output_layer_tensor(tn(LLM_TENSOR_FFN_DOWN, "bias", feature_bid),   { hidden },         0);
+                        lilicorr_slot_embedding         = create_tensor(tn(LLM_TENSOR_LILICORR_SLOT_EMBD, "weight"), { hidden, slots }, 0);
+                        lilicorr_rank_embedding         = create_tensor(tn(LLM_TENSOR_LILICORR_RANK_EMBD, "weight"), { hidden, top_k }, 0);
+                        lilicorr_attention_bias         = create_tensor(tn(LLM_TENSOR_LILICORR_ATTN_BIAS, "bias"), { slots * top_k, slots * top_k, heads }, 0);
+                        lilicorr_context_proj           = create_tensor(tn(LLM_TENSOR_LILICORR_CONTEXT_PROJ, "weight"), { n_embd, hidden }, 0);
+                        lilicorr_context_proj_b         = create_tensor(tn(LLM_TENSOR_LILICORR_CONTEXT_PROJ, "bias"),   { hidden },         0);
+                        lilicorr_layers.resize(hparams.lilicorr_layers);
+                        for (uint32_t i = 0; i < hparams.lilicorr_layers; ++i) {
+                            const int bid = n_layer + i;
+                            auto & layer = lilicorr_layers[i];
+                            layer.lilicorr_attn_norm       = create_output_layer_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", bid), { hidden }, 0);
+                            layer.lilicorr_mlp_norm        = create_output_layer_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", bid), { hidden },  0);
+                            layer.lilicorr_attn_in_proj    = create_output_layer_tensor(tn(LLM_TENSOR_LILICORR_ATTN_IN_PROJ, "weight", i), { hidden, 3 * hidden }, 0);
+                            layer.lilicorr_attn_in_proj_b  = create_output_layer_tensor(tn(LLM_TENSOR_LILICORR_ATTN_IN_PROJ, "bias", i), { 3 * hidden },           0);
+                            layer.lilicorr_attn_out_proj   = create_output_layer_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", bid), { hidden, hidden }, 0);
+                            layer.lilicorr_attn_out_proj_b = create_output_layer_tensor(tn(LLM_TENSOR_ATTN_OUT, "bias", bid), { hidden },           0);
+                            layer.lilicorr_mlp_0           = create_output_layer_tensor(tn(LLM_TENSOR_FFN_UP, "weight", bid), { hidden, mlp }, 0);
+                            layer.lilicorr_mlp_0_b         = create_output_layer_tensor(tn(LLM_TENSOR_FFN_UP, "bias", bid), { mlp },           0);
+                            layer.lilicorr_mlp_2           = create_output_layer_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", bid), { mlp, hidden }, 0);
+                            layer.lilicorr_mlp_2_b         = create_output_layer_tensor(tn(LLM_TENSOR_FFN_DOWN, "bias", bid), { hidden },        0);
+                            layer.lilicorr_attn_out_proj_s = create_output_layer_tensor(tn(LLM_TENSOR_ATTN_OUT, "scale", bid), {1}, TENSOR_NOT_REQUIRED);
+                            layer.lilicorr_mlp_0_s = create_output_layer_tensor(tn(LLM_TENSOR_FFN_UP, "scale", bid), {1}, TENSOR_NOT_REQUIRED);
+                            layer.lilicorr_mlp_2_s = create_output_layer_tensor(tn(LLM_TENSOR_FFN_DOWN, "scale", bid), {1}, TENSOR_NOT_REQUIRED);
+                        }
+                        lilicorr_output_norm            = create_tensor(tn(LLM_TENSOR_LILICORR_OUTPUT_NORM, "weight"), { hidden }, 0);
+                        lilicorr_anchor_norm            = create_tensor(tn(LLM_TENSOR_LILICORR_ANCHOR_NORM, "weight"), { hidden }, 0);
+                        lilicorr_factor_input_proj      = create_tensor(tn(LLM_TENSOR_LILICORR_FACTOR_INPUT_PROJ, "weight"), { 3 * hidden, hidden }, 0);
+                        lilicorr_factor_input_proj_b    = create_tensor(tn(LLM_TENSOR_LILICORR_FACTOR_INPUT_PROJ, "bias"), { hidden },               0);
+                        lilicorr_out_head               = create_tensor(tn(LLM_TENSOR_LILICORR_OUT_HEAD, "weight"), { hidden, factor }, 0);
+                        lilicorr_out_head_b             = create_tensor(tn(LLM_TENSOR_LILICORR_OUT_HEAD, "bias"), { factor },           0);
+                        lilicorr_in_head                = create_tensor(tn(LLM_TENSOR_LILICORR_IN_HEAD, "weight"), { hidden, factor }, 0);
+                        lilicorr_in_head_b              = create_tensor(tn(LLM_TENSOR_LILICORR_IN_HEAD, "bias"), { factor },           0);
+                        lilicorr_anchor_out_head        = create_tensor(tn(LLM_TENSOR_LILICORR_ANCHOR_OUT_HEAD, "weight"), { hidden, factor }, 0);
+                        lilicorr_anchor_out_head_b      = create_tensor(tn(LLM_TENSOR_LILICORR_ANCHOR_OUT_HEAD, "bias"), { factor },           0);
+                    }
+
                     for (int i = 0; i < n_layer; ++i) {
                         auto & layer = layers[i];
 
-                        if (dflash_selector_hidden) {
+                        if (hparams.dflash_conv_kernel_size) {
                             const int64_t kernel = hparams.dflash_conv_kernel_size;
                             const int64_t groups = n_embd / hparams.dflash_conv_group_size;
                             const int64_t projected = 2 * kernel * groups;
@@ -12253,7 +12335,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                             layer.dflash_ffn_conv_base  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_BASE, i), { n_embd, kernel, 2 }, 0);
                             layer.dflash_ffn_conv_proj  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_PROJ, "weight", i), { n_embd, projected }, 0);
                             if (layer.dflash_attn_conv_base->type != GGML_TYPE_F32 || layer.dflash_ffn_conv_base->type != GGML_TYPE_F32) {
-                                throw std::runtime_error("DFlash2 convolution base must be F32");
+                                throw std::runtime_error("DFlash convolution base must be F32");
                             }
                         }
 
@@ -13246,7 +13328,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     // output
                     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
                     if (arch == LLM_ARCH_CLEF) {
-                        clef.load_tensors(ml, *this, create_decision_tensor);
+                        clef.load_tensors(ml, *this, create_output_layer_tensor);
                     } else {
                         output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
                         if (output == nullptr) {
@@ -15964,6 +16046,10 @@ bool llama_model_dspark_has_confidence(const llama_model * model) {
 
 bool llama_model_dspark_samples_anchor(const llama_model * model) {
     return model->hparams.dspark_sample_from_anchor;
+}
+
+uint32_t llama_model_dflash_lilicorr_top_k(const llama_model * model) {
+    return model->hparams.lilicorr_candidate_topk;
 }
 
 bool llama_model_has_decoder(const llama_model * model) {

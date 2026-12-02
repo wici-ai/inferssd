@@ -2786,7 +2786,8 @@ int llama_context::decode(const llama_batch & batch_inp, const int32_t * decisio
         return encode(batch_inp, decision_order);
     }
 
-    const bool paired_model = model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
+    const bool lilicorr_block = model.arch == LLM_ARCH_DFLASH && model.hparams.lilicorr_candidate_topk && paired_embeddings;
+    const bool paired_model = model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_GEMMA4_ASSISTANT || lilicorr_block;
     if (paired_embeddings || paired_model) {
         if (!paired_model || !paired_embeddings || !batch_inp.token || !batch_inp.embd) {
             LLAMA_LOG_ERROR("%s: target-conditioned decoding requires paired tokens and draft features\n", __func__);
@@ -2806,7 +2807,12 @@ int llama_context::decode(const llama_batch & batch_inp, const int32_t * decisio
     const auto & hparams = model.hparams;
 
     const int64_t n_vocab = vocab.n_tokens();
-    const int64_t n_embd  = model.arch == LLM_ARCH_DFLASH && batch_inp.embd
+    if (lilicorr_block && (batch_inp.n_tokens != static_cast<int32_t>(hparams.dflash_block_size) ||
+            batch_inp.n_tokens > static_cast<int32_t>(cparams.n_ubatch))) {
+        LLAMA_LOG_ERROR("%s: a LiLiCorr score requires one complete draft block\n", __func__);
+        return -1;
+    }
+    const int64_t n_embd  = model.arch == LLM_ARCH_DFLASH && batch_inp.embd && !lilicorr_block
             ? hparams.n_embd_inp_enc() : hparams.n_embd_inp();
 
     // when computing embeddings, all tokens are output

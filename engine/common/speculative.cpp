@@ -35,6 +35,7 @@ const std::vector<enum common_speculative_type> common_speculative_types = {
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,
     COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,
+    COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR,
 };
 
 const std::map<std::string, enum common_speculative_type> common_speculative_type_from_name_map = {
@@ -52,6 +53,7 @@ const std::map<std::string, enum common_speculative_type> common_speculative_typ
     {"draft-dflash",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
     {"draft-dflash2", COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
     {"draft-dspark",  COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
+    {"draft-lilicorr", COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR},
 };
 
 struct common_speculative_config {
@@ -607,6 +609,10 @@ struct common_speculative_state_dflash : public common_speculative_state {
     int32_t selector_top_k;
     bool dspark;
     int32_t first_draft;
+    bool lilicorr;
+    std::vector<llama_pos> anchor_positions;
+    std::vector<float> anchors;
+    std::vector<float> noise_anchors;
     llama_batch inject = {};
     llama_batch noise = {};
     common_sampler_ptr sampler;
@@ -616,7 +622,8 @@ struct common_speculative_state_dflash : public common_speculative_state {
             common_speculative_type type) :
             common_speculative_state(type), target(target),
             draft_context(std::move(draft_context)), selector_top_k(selector_top_k),
-            dspark(type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) {
+            dspark(type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK),
+            lilicorr(type == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) {
         auto * draft = this->draft_context.get();
         const auto * target_model = llama_get_model(target);
         const auto * draft_model = llama_get_model(draft);
@@ -633,7 +640,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
         taps.assign(ids, ids + count);
         char target_arch[32] = {};
         llama_model_meta_val_str(target_model, "general.architecture", target_arch, sizeof(target_arch));
-        const bool has_final_tap = std::strcmp(target_arch, "qwen3") == 0 ||
+        const bool has_final_tap = lilicorr || std::strcmp(target_arch, "qwen3") == 0 ||
                 std::strcmp(target_arch, "inkling2") == 0 || std::strcmp(target_arch, "inkling2_loop") == 0;
         const int32_t last_tap = llama_model_n_layer(target_model) - (has_final_tap ? 0 : 1);
         for (int32_t layer : taps) {
@@ -651,7 +658,16 @@ struct common_speculative_state_dflash : public common_speculative_state {
             std::strcpy(val, "16");
         }
         first_draft = dspark && llama_model_dspark_samples_anchor(draft_model) ? 0 : 1;
-        block_limit = std::min(capacity, std::stoi(val)) - first_draft;
+        const int32_t block_size = std::stoi(val);
+        block_limit = std::min(capacity, block_size) - first_draft;
+        if (lilicorr) {
+            if (capacity < block_size) {
+                throw std::runtime_error("LiLiCorr draft context needs a complete block in one microbatch");
+            }
+            anchor_positions.assign(block_size + 1, -1);
+            anchors.resize((size_t) anchor_positions.size() * hidden);
+            noise_anchors.resize((size_t) block_size * hidden);
+        }
         if (block_limit < 1) {
             throw std::runtime_error("DFlash draft context needs an ubatch with at least two tokens");
         }
@@ -676,6 +692,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
 
     ~common_speculative_state_dflash() override {
         llama_batch_free(inject);
+        noise.embd = nullptr; // borrows storage from noise_anchors for LiLiCorr
         llama_batch_free(noise);
     }
 
@@ -727,6 +744,18 @@ struct common_speculative_state_dflash : public common_speculative_state {
             if (llama_decode(ctx, inject) != 0) {
                 return false;
             }
+            if (lilicorr) {
+                const float * projected = llama_get_embeddings_nextn(ctx);
+                if (!projected) {
+                    return false;
+                }
+                for (int32_t i = 0; i < inject.n_tokens; ++i) {
+                    const llama_pos pos = inject.pos[i];
+                    const auto slot = (size_t) pos % anchor_positions.size();
+                    std::copy_n(projected + (size_t) i * hidden, hidden, anchors.data() + slot * hidden);
+                    anchor_positions[slot] = pos;
+                }
+            }
             begin += inject.n_tokens;
         }
         return true;
@@ -745,11 +774,26 @@ struct common_speculative_state_dflash : public common_speculative_state {
         if (count < 1) {
             return;
         }
+        const int32_t noise_count = (lilicorr ? block_limit : count) + first_draft;
+        if (lilicorr) {
+            if (start <= 0 || start + noise_count > (int32_t) llama_n_ctx_seq(ctx)) {
+                return;
+            }
+            const auto slot = (size_t) (start - 1) % anchor_positions.size();
+            if (anchor_positions[slot] != start - 1) {
+                return;
+            }
+            const float * anchor = anchors.data() + slot * hidden;
+            for (int32_t i = 0; i < noise_count; ++i) {
+                std::copy_n(anchor, hidden, noise_anchors.data() + (size_t) i * hidden);
+            }
+        }
         common_batch_clear(noise);
-        for (int32_t i = 0; i < count + first_draft; ++i) {
+        for (int32_t i = 0; i < noise_count; ++i) {
             common_batch_add(noise, i == 0 ? last : mask, start + i, {0}, !selector_top_k && !dspark && i != 0);
         }
-        const int rc = llama_decode(ctx, noise);
+        noise.embd = lilicorr ? noise_anchors.data() : nullptr;
+        const int rc = lilicorr ? llama_decode_target_draft(ctx, noise) : llama_decode(ctx, noise);
         if (rc == 0 && dspark) {
             if (const float * selected = llama_get_embeddings_nextn(ctx)) {
                 for (int32_t i = first_draft; i < count + first_draft; ++i) {
@@ -1635,6 +1679,7 @@ std::string common_speculative_type_to_str(enum common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:  return "draft-dflash";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2: return "draft-dflash2";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:  return "draft-dspark";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR: return "draft-lilicorr";
         default:                                    return "unknown";
     }
 }
@@ -1669,12 +1714,14 @@ common_speculative * common_speculative_init(
         llama_model_meta_val_str(params.draft.model, "general.architecture", draft_arch, sizeof(draft_arch));
     }
     const bool dflash = std::strcmp(draft_arch, "dflash") == 0;
+    const int32_t lilicorr_top_k = dflash ? (int32_t) llama_model_dflash_lilicorr_top_k(params.draft.model) : 0;
     const int32_t selector_top_k = dflash ? (int32_t) llama_model_dflash_selector_top_k(params.draft.model) : 0;
     const bool dspark = dflash && llama_model_dflash_is_dspark(params.draft.model);
     const bool eagle3 = std::strcmp(draft_arch, "eagle3") == 0;
     const bool gemma_assistant = std::strcmp(draft_arch, "gemma4-assistant") == 0;
     if (dflash || eagle3 || gemma_assistant || params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
             params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 || params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+            params.type == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
             params.type == COMMON_SPECULATIVE_TYPE_EAGLE3 || params.type == COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT) {
         char target_arch[32] = {};
         llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", target_arch, sizeof(target_arch));
@@ -1692,13 +1739,16 @@ common_speculative * common_speculative_init(
                 return nullptr;
             }
         } else {
-            const bool supported_target = qwen3 || ((selector_top_k || dspark) &&
-                    (std::strcmp(target_arch, "qwen35") == 0 || std::strcmp(target_arch, "qwen35moe") == 0 ||
-                        std::strcmp(target_arch, "qwen4exp") == 0 || std::strcmp(target_arch, "inkling2") == 0 ||
-                        std::strcmp(target_arch, "inkling2_loop") == 0));
+            const bool supported_target = lilicorr_top_k
+                    ? std::strcmp(target_arch, "nemotron_h") == 0 || std::strcmp(target_arch, "nemotron_h_moe") == 0
+                    : qwen3 || ((selector_top_k || dspark) &&
+                        (std::strcmp(target_arch, "qwen35") == 0 || std::strcmp(target_arch, "qwen35moe") == 0 ||
+                            std::strcmp(target_arch, "qwen4exp") == 0 || std::strcmp(target_arch, "inkling2") == 0 ||
+                            std::strcmp(target_arch, "inkling2_loop") == 0));
             if (!dflash || !supported_target ||
                     (params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 && !selector_top_k) ||
-                    (params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK && !dspark)) {
+                    (params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK && !dspark) ||
+                    (params.type == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR && !lilicorr_top_k)) {
                 LOG_ERR("%s: %s requires a compatible target and matching DFlash draft GGUF\n",
                         __func__, common_speculative_type_to_str(params.type).c_str());
                 return nullptr;
@@ -1720,9 +1770,11 @@ common_speculative * common_speculative_init(
             } else if (eagle3) {
                 spec->impls.push_back(std::make_unique<common_speculative_state_eagle3>(ctx_tgt, std::move(draft)));
             } else {
-                const auto type = dspark ? COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK :
-                    selector_top_k ? COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 : COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
-                spec->impls.push_back(std::make_unique<common_speculative_state_dflash>(ctx_tgt, std::move(draft), selector_top_k, type));
+                const auto type = lilicorr_top_k ? COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR :
+                        dspark ? COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK :
+                        selector_top_k ? COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 : COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+                spec->impls.push_back(std::make_unique<common_speculative_state_dflash>(ctx_tgt, std::move(draft),
+                        lilicorr_top_k ? lilicorr_top_k : selector_top_k, type));
             }
             LOG_INF("%s: initialized native %s\n", __func__, common_speculative_type_to_str(spec->impls.front()->type).c_str());
             return spec.release();

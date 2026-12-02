@@ -177,6 +177,7 @@ LLAMA_API uint32_t llama_model_dflash_selector_top_k(const struct llama_model * 
 LLAMA_API bool llama_model_dflash_is_dspark(const struct llama_model * model);
 LLAMA_API bool llama_model_dspark_has_confidence(const struct llama_model * model);
 LLAMA_API bool llama_model_dspark_samples_anchor(const struct llama_model * model);
+LLAMA_API uint32_t llama_model_dflash_lilicorr_top_k(const struct llama_model * model);
 
 LLAMA_API uint32_t llama_model_n_tokens_delay(const llama_model * model);
 

@@ -186,13 +186,18 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
                 rope_type, n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
     };
 
-    if (ubatch.embd) {
+    if (ubatch.embd && !ubatch.token) {
         // Fuse the target's captured inputs; only the draft's own cache is updated.
         const int64_t width = hparams.n_embd_inp_enc();
         auto features = std::make_unique<llm_graph_input_embd>(width);
         features->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, width, n_tokens);
         ggml_set_input(features->embd);
-        auto * fused = build_norm(build_lora_mm(model.fc, features->embd), model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
+        auto * fused = build_norm(build_lora_mm(model.fc, features->embd, model.dflash_fc_s),
+                model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
+        if (hparams.lilicorr_candidate_topk) {
+            cb(fused, "lilicorr_projected_context", -1);
+            res->t_h_nextn = fused;
+        }
         res->add_input(std::move(features));
 
         for (int il = 0; il < n_layer; ++il) {
@@ -229,6 +234,12 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
     tokens->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
     ggml_set_input(tokens->tokens);
     res->t_inp_tokens = tokens->tokens;
+    ggml_tensor * lilicorr_anchor = nullptr;
+    if (hparams.lilicorr_candidate_topk && ubatch.embd) {
+        tokens->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_input(tokens->embd);
+        lilicorr_anchor = tokens->embd;
+    }
     auto * x = ggml_get_rows(ctx0, embeddings, tokens->tokens);
     res->add_input(std::move(tokens));
     if (model.tok_norm) {
@@ -290,7 +301,7 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
             x = ggml_mul(ctx0, x, layer.out_scale);
         }
     }
-    const bool has_aux_head = model.dflash_selector_hidden || model.dspark_markov_w1;
+    const bool has_aux_head = model.dflash_selector_hidden || model.dspark_markov_w1 || lilicorr_anchor;
     if (!has_aux_head) {
         if (auto * out_ids = build_inp_out_ids()) {
             x = ggml_get_rows(ctx0, x, out_ids);
@@ -330,6 +341,10 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
         res->t_logits = nullptr; // only the selector lattice is consumed by the draft driver
     } else if (model.dspark_markov_w1) {
         build_dspark_output(model, res->t_inp_tokens, head_hidden, x);
+    } else if (lilicorr_anchor) {
+        res->t_logits = x;
+        build_lilicorr_scores(model, embeddings, lilicorr_anchor);
+        res->t_logits = nullptr;
     } else {
         cb(x, "result_output", -1);
         res->t_logits = x;
