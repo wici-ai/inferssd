@@ -40,6 +40,7 @@
 #include "test-ssd-cpu-sink.cpp"
 #undef main
 #include "vram-compute-api.h"
+#include "ergo-iq2s-fixture.h"
 
 #include "gpu-runtime.h"
 #include <strings.h>
@@ -944,23 +945,28 @@ void run_reserve_reclaim(size_t & checks) {
 }
 
 void run_ergo_ungated() {
-    constexpr int width = 64, hidden = 96, tokens = 3, experts = 2;
-    constexpr size_t matrix = size_t(width) * hidden;
+    constexpr int width = ergo_width, hidden = ergo_width, tokens = 3, experts = 2;
+    constexpr size_t matrix = ergo_elements;
+    const auto dequantize = ggml_get_type_traits(GGML_TYPE_IQ2_S)->to_float;
+    require(dequantize != nullptr, "IQ2_S CPU reference unavailable");
     constexpr float eps = 1e-5f;
     std::vector<float> weights(experts * 2 * matrix), norms(size_t(experts) * width), input(size_t(tokens) * width);
-    for (size_t i = 0; i < weights.size(); ++i) { weights[i] = 0.2f * std::sin(float(i) * 0.027f); }
+    std::vector<block_iq2_s> quantized(experts * 2 * width);
+    for (int role = 0; role < experts * 2; ++role) {
+        ergo_iq2s_matrix(quantized.data() + size_t(role) * width, weights.data() + size_t(role) * matrix, role, dequantize);
+    }
     for (size_t i = 0; i < norms.size(); ++i) { norms[i] = 0.5f + std::cos(float(i + 3) * 0.19f); }
     for (size_t i = 0; i < input.size(); ++i) { input[i] = std::cos(float(i + 7) * 0.17f); }
 
-    float * device_weights = nullptr;
-    cuda(cudaMalloc(reinterpret_cast<void **>(&device_weights), weights.size() * sizeof(float)), "Ergo weights reserve");
-    const std::unique_ptr<float, decltype(&cudaFree)> allocation(device_weights, cudaFree);
-    cuda(cudaMemcpy(device_weights, weights.data(), weights.size() * sizeof(float), cudaMemcpyHostToDevice), "Ergo weights copy");
+    block_iq2_s * device_weights = nullptr;
+    cuda(cudaMalloc(reinterpret_cast<void **>(&device_weights), quantized.size() * sizeof(block_iq2_s)), "Ergo weights reserve");
+    const std::unique_ptr<block_iq2_s, decltype(&cudaFree)> allocation(device_weights, cudaFree);
+    cuda(cudaMemcpy(device_weights, quantized.data(), quantized.size() * sizeof(block_iq2_s), cudaMemcpyHostToDevice), "Ergo weights copy");
     const auto * api = engine_api();
     char error[512] = {};
-    const int32_t f32 = GGML_TYPE_F32, missing = GGML_TYPE_COUNT;
+    const int32_t type = GGML_TYPE_IQ2_S, missing = GGML_TYPE_COUNT;
     const std::unique_ptr<void, decltype(api->destroy)> engine(
-        api->create(0, width, hidden, experts, 1, &f32, &missing, &f32, error, sizeof(error)), api->destroy);
+        api->create(0, width, hidden, experts, 1, &type, &missing, &type, error, sizeof(error)), api->destroy);
     require(bool(engine), error);
     constexpr vram_group_route routes[] = {{0, 0.8f}, {2, 0.35f}, {0, 0.2f}, {1, 1.0f}, {2, 0.65f}};
     constexpr int32_t first[] = {0, 2, 5};
@@ -972,27 +978,16 @@ void run_ergo_ungated() {
     std::vector<float> expected(input.size());
     for (int e = 0; e < experts; ++e) {
         const size_t offset = size_t(e) * 2 * matrix;
-        const vram_compute_expert roles = {device_weights + offset, nullptr, device_weights + offset + matrix};
+        const vram_compute_expert roles = {device_weights + size_t(e) * 2 * width, nullptr, device_weights + (size_t(e) * 2 + 1) * width};
         const float * norm = norms.data() + size_t(e) * width;
         require(!api->compute(engine.get(), e, &roles, nullptr, nullptr, error, sizeof(error)), error);
         const float * up = weights.data() + offset, * down = up + matrix;
         for (int r = first[e]; r < first[e + 1]; ++r) {
             const float * x = input.data() + size_t(routes[r].row) * width;
-            std::array<float, hidden> act = {};
             std::array<float, width> output = {};
-            for (int h = 0; h < hidden; ++h) {
-                double dot = 0;
-                for (int i = 0; i < width; ++i) { dot += double(up[h * width + i]) * x[i]; }
-                const float positive = std::max(0.f, float(dot));
-                act[h] = positive * positive;
-            }
+            ergo_raw_output(up, down, x, output.data());
             double squares = 0;
-            for (int i = 0; i < width; ++i) {
-                double dot = 0;
-                for (int h = 0; h < hidden; ++h) { dot += double(down[i * hidden + h]) * act[h]; }
-                output[i] = float(dot);
-                squares += double(output[i] * output[i]);
-            }
+            for (const float value : output) { squares += double(value * value); }
             const float scale = 1.f / std::sqrt(float(squares / width) + eps);
             for (int i = 0; i < width; ++i) {
                 expected[size_t(routes[r].row) * width + i] += (output[i] * scale) * norm[i] * routes[r].weight;
@@ -1004,13 +999,13 @@ void run_ergo_ungated() {
     require(!api->finish_layer(engine.get(), &output, &statistics, nullptr, error, sizeof(error)), error);
     double worst = 0;
     for (int i = 0; i < tokens; ++i) {
-        worst = std::max(worst, token_nmse(output + i * width, expected.data() + i * width, width));
+        worst = std::max(worst, ergo_output_nmse(output + i * width, expected.data() + i * width));
     }
-    require(worst < 1e-8 && statistics.h2d_bytes == (input.size() + norms.size()) * sizeof(float) +
+    require(worst < 0.001 && statistics.h2d_bytes == (input.size() + norms.size()) * sizeof(float) +
         route_count * (sizeof(int32_t) + sizeof(float)), "Ergo ungated output or per-expert norm transport differs");
     require(!api->release(engine.get(), error, sizeof(error)) && api->device_bytes(engine.get()) == 0,
         "Ergo ungated scratch leaked");
-    std::printf("SSD_VRAM_GROUP_ERGO_UNGATED_PASS nmse=%.9g routes=%d\n", worst, route_count);
+    std::printf("SSD_VRAM_GROUP_ERGO_UNGATED_PASS type=iq2_s nmse=%.9g routes=%d\n", worst, route_count);
 }
 
 int main(int argc, char ** argv) {

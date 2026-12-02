@@ -6,18 +6,21 @@
 #include "gpu-services.h"
 #include "vram-tier.cpp"
 #include "test-ssd-vram-format-fixture.h"
+#include "ergo-iq2s-fixture.h"
 #include <cstdio>
 
 namespace {
 void require(bool ok,const char * message){if(!ok)throw std::runtime_error(message);}
 
 void ungated_decode(fixture_inputs & inputs) {
-    constexpr int width = 64, count = 2;
-    constexpr uint64_t role_bytes = uint64_t(width) * width * sizeof(float);
-    constexpr size_t elements = size_t(width) * width;
+    constexpr int width = ergo_width, count = 2;
+    constexpr uint64_t role_bytes = ergo_role_bytes;
+    constexpr size_t elements = ergo_elements;
+    const auto dequantize = ggml_get_type_traits(GGML_TYPE_IQ2_S)->to_float;
+    require(dequantize != nullptr, "IQ2_S CPU reference unavailable");
     ssd_expert_format format = {};
     format.role[SSD_EXPERT_UP] = format.role[SSD_EXPERT_DOWN] =
-        {GGML_TYPE_F32, width, width, width * sizeof(float), role_bytes};
+        {GGML_TYPE_IQ2_S, width, width, sizeof(block_iq2_s), role_bytes};
     const ssd_expert_layer layer = {0, 0, nullptr};
     ssd_expert_layout layout = {};
     layout.version = SSD_EXPERT_LAYOUT_VERSION;
@@ -34,26 +37,23 @@ void ungated_decode(fixture_inputs & inputs) {
     t.begin(37, 1, true);
     require(!t.table && !t.arena && !t.decode_engine_device, "ungated residency was allocated before decode prepare");
 
-    float * source = nullptr;
+    block_iq2_s * source = nullptr;
     cuda_check(cudaMallocHost(reinterpret_cast<void **>(&source), count * 2 * role_bytes));
-    const std::unique_ptr<float, decltype(&cudaFreeHost)> pinned(source, cudaFreeHost);
-    std::fill_n(source, count * 2 * elements, 0.f);
+    const std::unique_ptr<block_iq2_s, decltype(&cudaFreeHost)> pinned(source, cudaFreeHost);
+    std::vector<float> reference(count * 2 * elements);
     std::array<ssd_vram_request, count> requests = {};
     std::vector<float> input(width), output(count * width), expected(output.size());
-    for (int i = 0; i < width; ++i) { input[i] = float(i - 16) / 32; }
+    for (int i = 0; i < width; ++i) { input[i] = std::cos(float(i + 5) * 0.13f); }
     for (int e = 0; e < count; ++e) {
         auto & req = requests[e];
         req.expert = e;
         req.weight = 1.f;
         req.role[SSD_EXPERT_UP] = {1, 2, 4 * role_bytes, 2 * e * role_bytes, role_bytes, 3, 4, 5, 6};
         req.role[SSD_EXPERT_DOWN] = {1, 2, 4 * role_bytes, (2 * e + 1) * role_bytes, role_bytes, 3, 4, 5, 6};
-        float * up = source + 2 * e * elements, * down = up + elements;
-        for (int i = 0; i < width; ++i) {
-            up[i * width + i] = 0.5f + e;
-            down[i * width + i] = float(i - 21) / 16;
-            const float positive = std::max(0.f, input[i] * up[i * width + i]);
-            expected[e * width + i] = positive * positive * down[i * width + i];
-        }
+        float * up = reference.data() + 2 * e * elements, * down = up + elements;
+        ergo_iq2s_matrix(source + 2 * e * width, up, 2 * e, dequantize);
+        ergo_iq2s_matrix(source + (2 * e + 1) * width, down, 2 * e + 1, dequantize);
+        ergo_raw_output(up, down, input.data(), expected.data() + size_t(e) * width);
     }
     const ssd_vram_activation activation = {SSD_VRAM_ACTIVATION_RELU_SQR, 0, 0, 0};
     constexpr size_t stride = width * sizeof(float);
@@ -61,7 +61,7 @@ void ungated_decode(fixture_inputs & inputs) {
     t.prepare_format(requests.data(), 1, slots);
     require(t.table && t.decode_engine_device && slots[0] == -1, "ungated lazy cache did not initialize");
     t.launch_activation(input.data(), stride, &activation);
-    const void * first_roles[] = {source, nullptr, source + elements};
+    const void * first_roles[] = {source, nullptr, source + width};
     t.admit(requests[0], first_roles, true);
     t.finish(output.data(), width);
 
@@ -69,15 +69,16 @@ void ungated_decode(fixture_inputs & inputs) {
     t.prepare_format(requests.data(), count, slots);
     require(slots[0] >= 0 && slots[1] == -1, "ungated resident slot was not reused");
     t.launch_activation(input.data(), stride, &activation);
-    const ssd_vram_host_job job = {1, 1.f, {source + 2 * elements, nullptr, source + 3 * elements}};
+    const ssd_vram_host_job job = {1, 1.f, {source + 2 * width, nullptr, source + 3 * width}};
     int accepted = 0;
     t.launch_host(&job, 1, &accepted);
     require(accepted == 1, "ungated host expert was not accepted");
     t.finish(output.data(), width);
-    for (size_t i = 0; i < output.size(); ++i) {
-        require(std::abs(output[i] - expected[i]) < 1e-6f, "ungated decode wrote incorrect raw expert values");
-    }
-    std::puts("REAL_CUDA_ERGO_UNGATED_DECODE_PASS resident=1 host=1");
+    const double resident_nmse = ergo_output_nmse(output.data(), expected.data());
+    const double pinned_nmse = ergo_output_nmse(output.data() + width, expected.data() + width);
+    // The CUDA lane quantizes both activations to Q8; the reference uses dequantized weights and FP32 operands.
+    require(resident_nmse < 0.001 && pinned_nmse < 0.001, "incorrect unweighted two-role IQ2_S expert contribution");
+    std::printf("REAL_CUDA_ERGO_UNGATED_DECODE_PASS resident=1 host=1 type=iq2_s nmse=%.9g/%.9g\n", resident_nmse, pinned_nmse);
 }
 }
 int main(int argc,char ** argv){
