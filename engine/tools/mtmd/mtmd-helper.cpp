@@ -9,10 +9,12 @@
 
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "mtmd-audio-file.h"
 #include "llama.h"
 
 #include <algorithm>
 #include <cinttypes>
+#include <filesystem>
 #include <vector>
 
 //#define MTMD_AUDIO_DEBUG
@@ -477,6 +479,29 @@ static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int 
 }
 
 } // namespace audio_helpers
+
+std::vector<float> mtmd_read_audio_file(const std::string & path, int sample_rate, size_t max_samples) {
+    const auto config = ma_decoder_config_init(ma_format_f32, 1, sample_rate);
+    ma_decoder decoder;
+#ifdef _WIN32
+    const auto wpath = std::filesystem::u8path(path).wstring();
+    const auto opened = ma_decoder_init_file_w(wpath.c_str(), &config, &decoder);
+#else
+    const auto opened = ma_decoder_init_file(path.c_str(), &config, &decoder);
+#endif
+    if (opened != MA_SUCCESS) {
+        return {};
+    }
+    std::vector<float> samples(max_samples);
+    ma_uint64 count = 0;
+    const auto status = ma_decoder_read_pcm_frames(&decoder, samples.data(), samples.size(), &count);
+    ma_decoder_uninit(&decoder);
+    if (status != MA_SUCCESS && status != MA_AT_END) {
+        return {};
+    }
+    samples.resize(count);
+    return samples;
+}
 
 mtmd_bitmap * mtmd_helper_bitmap_init_from_buf(mtmd_context * ctx, const unsigned char * buf, size_t len) {
     if (audio_helpers::is_audio_file((const char *)buf, len)) {

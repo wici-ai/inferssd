@@ -11,6 +11,7 @@
 #include "gguf.h"
 #include "tiny-voca.h"
 #include "kokoro.h"
+#include "pockettts.h"
 
 #define JSON_ASSERT GGML_ASSERT
 #include <nlohmann/json.hpp>
@@ -99,7 +100,7 @@ struct wav_header {
     uint32_t data_size;
 };
 
-static bool save_wav16(const std::string & fname, const std::vector<float> & data, int sample_rate) {
+static bool save_wav16(const std::string & fname, const std::vector<float> & data, int sample_rate, bool round_pcm = false) {
     std::ofstream file(fname, std::ios::binary);
     if (!file) {
         LOG_ERR("%s: Failed to open file '%s' for writing.\n", __func__, fname.c_str());
@@ -116,7 +117,9 @@ static bool save_wav16(const std::string & fname, const std::vector<float> & dat
     file.write(reinterpret_cast<const char*>(&header), sizeof(header));
 
     for (const auto & sample : data) {
-        int16_t pcm_sample = static_cast<int16_t>(std::clamp(sample * 32767.0, -32768.0, 32767.0));
+        const auto pcm_sample = round_pcm ?
+            static_cast<int16_t>(std::lround(std::clamp(sample, -1.0f, 1.0f) * 32767.0f)) :
+            static_cast<int16_t>(std::clamp(sample * 32767.0, -32768.0, 32767.0));
         file.write(reinterpret_cast<const char*>(&pcm_sample), sizeof(pcm_sample));
     }
 
@@ -607,36 +610,43 @@ static std::optional<int> run_audio_generator(common_params params) {
     gguf_context_ptr header(gguf_init_from_file(params.model.path.c_str(), {true, nullptr}));
     const auto index = header ? gguf_find_key(header.get(), "general.architecture") : -1;
     const std::string arch = index >= 0 ? gguf_get_val_str(header.get(), index) : "";
-    if (arch != "tiny-voca" && arch != "kokoro") {
+    const bool pockettts = arch == "pockettts";
+    if (arch != "tiny-voca" && arch != "kokoro" && !pockettts) {
         return std::nullopt;
     }
     try {
         if (params.mmproj.path.empty() || params.prompt.empty()) {
             throw std::runtime_error("speech generation requires both --mmproj and --prompt");
         }
-        if (!params.vocoder.speaker_file.empty()) {
+        if (!pockettts && !params.vocoder.speaker_file.empty()) {
             throw std::runtime_error("select a built-in voice with --tts-voice");
         }
 
         params.embedding = true;
         params.pooling_type = LLAMA_POOLING_TYPE_NONE;
-        params.attention_type = LLAMA_ATTENTION_TYPE_NON_CAUSAL;
+        params.attention_type = pockettts ? LLAMA_ATTENTION_TYPE_CAUSAL : LLAMA_ATTENTION_TYPE_NON_CAUSAL;
         params.warmup = false;
-        params.n_ctx = params.n_ctx ? std::min(params.n_ctx, 512) : 512;
-        params.n_batch = std::min(params.n_batch, params.n_ctx);
-        params.n_ubatch = std::min(params.n_ubatch, params.n_batch);
+        if (!pockettts) {
+            params.n_ctx = params.n_ctx ? std::min(params.n_ctx, 512) : 512;
+            params.n_batch = std::min(params.n_batch, params.n_ctx);
+            params.n_ubatch = std::min(params.n_ubatch, params.n_batch);
+        }
         params.n_parallel = 1;
         auto initialized = common_init_from_params(params);
         const auto * model = initialized->model();
         auto * ctx = initialized->context();
         if (!model || !ctx) {
-            throw std::runtime_error("failed to initialize the phoneme encoder");
+            throw std::runtime_error("failed to initialize the speech backbone");
         }
 
         const auto placement = common_model_params_to_llama(params);
         std::string voice = params.vocoder.voice;
         std::vector<float> audio;
-        if (arch == "kokoro") {
+        if (pockettts) {
+            audio = mtmd_pockettts_speak(params.mmproj.path.c_str(), model, ctx, placement, params.mmproj_use_gpu,
+                    params.prompt, voice, params.vocoder.speaker_file, params.n_predict,
+                    params.sampling.temp, params.sampling.seed);
+        } else if (arch == "kokoro") {
             std::unique_ptr<mtmd_kokoro_context, decltype(&mtmd_kokoro_free)> projector(
                 mtmd_kokoro_init(params.mmproj.path.c_str(), model, ctx, placement, params.mmproj_use_gpu), mtmd_kokoro_free);
             if (voice.empty()) {
@@ -660,7 +670,7 @@ static std::optional<int> run_audio_generator(common_params params) {
             audio = mtmd_tiny_voca_speak(projector.get(), phonemes, voice, 1.0f, params.sampling.seed);
         }
 
-        if (!save_wav16(params.out_file, audio, 24000)) {
+        if (!save_wav16(params.out_file, audio, 24000, pockettts)) {
             throw std::runtime_error("failed to write speech audio");
         }
         LOG_INF("%s wrote %zu samples to %s\n", arch.c_str(), audio.size(), params.out_file.c_str());

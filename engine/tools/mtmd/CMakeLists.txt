@@ -5,8 +5,12 @@ find_package(Threads REQUIRED)
 add_library(mtmd
             mtmd.cpp
             mtmd-audio.cpp
+            mtmd-audio-file.h
             tiny-voca.cpp
             kokoro.cpp
+            pockettts.cpp
+            pockettts.h
+            pockettts-graph.h
             mtmd-image.cpp
             mtmd.h
             mtmd-helper.cpp
@@ -45,6 +49,8 @@ add_library(mtmd
             models/yasa2.cpp
             models/tiny-voca.cpp
             models/kokoro.cpp
+            models/pockettts.cpp
+            models/pockettts-codec.cpp
             )
 
 set_target_properties(mtmd PROPERTIES

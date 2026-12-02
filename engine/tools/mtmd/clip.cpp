@@ -2713,7 +2713,7 @@ struct clip_model_loader {
         }
     }
 
-    void load_audio_generator_tensors(clip_ctx & clip, bool skip_tiny_voca_stacks) {
+    void load_audio_generator_tensors(clip_ctx & clip, bool skip_tiny_voca_stacks, bool include_speaker = false) {
         const size_t n_tensors = gguf_get_n_tensors(ctx_gguf.get());
         clip.ctx_data.reset(ggml_init({n_tensors * ggml_tensor_overhead(), nullptr, true}));
         if (!clip.ctx_data) {
@@ -2727,7 +2727,7 @@ struct clip_model_loader {
                 // The model loader registers both frame stacks against their original extents.
                 continue;
             }
-            if (name.rfind("a.gen.", 0) != 0 && name.rfind("voice.", 0) != 0) {
+            if (name.rfind(include_speaker ? "a." : "a.gen.", 0) != 0 && name.rfind("voice.", 0) != 0) {
                 continue;
             }
             auto * source = ggml_get_tensor(ctx_meta.get(), name.c_str());
@@ -2744,6 +2744,49 @@ struct clip_model_loader {
             }
         }
         load_tensor_data(clip, tensors, offsets, fin, gguf_get_data_offset(ctx_gguf.get()));
+    }
+
+    void load_pockettts(clip_ctx & clip, int expected_width, clip_pockettts_info & info) {
+        std::string proj;
+        get_string("clip.gen.audio.projector_type", proj, true);
+        if (proj != "pockettts_gen") {
+            throw std::runtime_error("Pocket TTS requires the matching audio generator GGUF");
+        }
+        auto & hp = clip.model.hparams;
+        clip.model.proj_type = PROJECTOR_TYPE_POCKETTTS_GEN;
+        hp.patch_size = 1;
+        get_u32("clip.gen.audio.projection_dim", hp.projection_dim, true);
+        get_u32("clip.gen.audio.embedding_length", hp.n_embd, true);
+        get_u32("clip.gen.audio.attention.head_count", hp.n_head, true);
+        get_u32("clip.gen.audio.block_count", hp.n_layer, true);
+        get_f32("clip.gen.audio.attention.layer_norm_epsilon", hp.eps, true);
+        if (hp.projection_dim != expected_width || hp.n_embd <= 0 || hp.n_head <= 0 ||
+                hp.n_embd % hp.n_head != 0 || hp.n_layer <= 0 || !(hp.eps > 0.0f)) {
+            throw std::runtime_error("invalid Pocket TTS projector geometry");
+        }
+        get_string("clip.gen.audio.model_variant", info.variant, false);
+        get_string("clip.gen.audio.default_voice", info.default_voice, false);
+        get_string("clip.audio.projector_type", proj, false);
+        info.has_speaker_encoder = proj == "pockettts_spkenc";
+        if (info.has_speaker_encoder) {
+            get_u32("clip.audio.attention.head_count", info.speaker_heads, true);
+            get_u32("clip.audio.block_count", info.speaker_layers, true);
+            get_f32("clip.audio.attention.layer_norm_epsilon", info.speaker_eps, true);
+            if (info.speaker_heads <= 0 || info.speaker_layers <= 0 || !(info.speaker_eps > 0.0f)) {
+                throw std::runtime_error("invalid Pocket TTS speaker encoder geometry");
+            }
+        }
+        load_audio_generator_tensors(clip, false, info.has_speaker_encoder);
+        if (info.default_voice.empty()) {
+            for (auto * tensor = ggml_get_first_tensor(clip.ctx_data.get()); tensor;
+                    tensor = ggml_get_next_tensor(clip.ctx_data.get(), tensor)) {
+                const std::string name(tensor->name);
+                if (name.rfind("voice.", 0) == 0) {
+                    info.default_voice = name.substr(6);
+                    break;
+                }
+            }
+        }
     }
 
     void load_kokoro(clip_ctx & clip, int expected_width, std::string & default_voice) {
@@ -3155,6 +3198,16 @@ ggml_tensor * clip_audio_generator_tensor(const clip_ctx * ctx, const char * nam
     return ggml_get_tensor(ctx->ctx_data.get(), name);
 }
 
+clip_ctx * clip_init_pockettts(const char * fname, clip_context_params params, ggml_ssd_weights * weights,
+        int expected_width, clip_pockettts_info & info) {
+    auto ctx = std::make_unique<clip_ctx>(params);
+    clip_model_loader loader(fname, weights);
+    loader.load_pockettts(*ctx, expected_width, info);
+    ctx->buf_compute_meta.resize(ctx->max_nodes * ggml_tensor_overhead() +
+            ggml_graph_overhead_custom(ctx->max_nodes, false));
+    return ctx.release();
+}
+
 clip_ctx * clip_init_kokoro(const char * fname, clip_context_params params, ggml_ssd_weights * weights,
         int expected_width, std::string & default_voice) {
     auto ctx = std::make_unique<clip_ctx>(params);
@@ -3164,7 +3217,7 @@ clip_ctx * clip_init_kokoro(const char * fname, clip_context_params params, ggml
 }
 
 void clip_audio_generator_eval(clip_ctx * ctx, int n_threads, ggml_cgraph * graph,
-        std::initializer_list<clip_audio_input> inputs, std::initializer_list<clip_audio_output> outputs) {
+        const std::vector<clip_audio_input> & inputs, const std::vector<clip_audio_output> & outputs) {
     ggml_backend_sched_reset(ctx->sched.get());
     try {
         if (!ggml_backend_sched_alloc_graph(ctx->sched.get(), graph)) {
@@ -4392,6 +4445,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
             return ctx->model.mm_fc_w->ne[1];
         case PROJECTOR_TYPE_LFM2A:
             return ctx->model.position_embeddings->ne[0];
+        case PROJECTOR_TYPE_POCKETTTS_GEN:
         case PROJECTOR_TYPE_GEMMA4A:
             return ctx->model.hparams.projection_dim;
         case PROJECTOR_TYPE_GLM4V:

@@ -5,7 +5,6 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -60,6 +59,16 @@ struct clip_init_result clip_init(const char * fname, struct clip_context_params
 // Tiny-Voca audio generator, indexed in the same projection loader as input models.
 struct clip_ctx * clip_init_tiny_voca(const char * fname, struct clip_context_params params,
                                     struct ggml_ssd_weights * weights);
+struct clip_pockettts_info {
+    std::string variant;
+    std::string default_voice;
+    bool has_speaker_encoder = false;
+    int speaker_heads = 0;
+    int speaker_layers = 0;
+    float speaker_eps = 0.0f;
+};
+struct clip_ctx * clip_init_pockettts(const char * fname, struct clip_context_params params,
+        struct ggml_ssd_weights * weights, int expected_width, clip_pockettts_info & info);
 struct clip_ctx * clip_init_kokoro(const char * fname, struct clip_context_params params,
         struct ggml_ssd_weights * weights, int expected_width, std::string & default_voice);
 struct ggml_tensor * clip_audio_generator_tensor(const struct clip_ctx * ctx, const char * name);
@@ -76,7 +85,7 @@ struct clip_audio_output {
 };
 
 void clip_audio_generator_eval(struct clip_ctx * ctx, int n_threads, struct ggml_cgraph * graph,
-        std::initializer_list<clip_audio_input> inputs, std::initializer_list<clip_audio_output> outputs);
+        const std::vector<clip_audio_input> & inputs, const std::vector<clip_audio_output> & outputs);
 bool clip_tiny_voca_compute(struct clip_ctx * ctx, int n_threads, bool duration,
                            const std::vector<float> & rows, std::vector<float> & out);
 
