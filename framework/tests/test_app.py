@@ -314,6 +314,19 @@ def test_serve_forwards_the_requested_api_mode(ready_app, monkeypatch, flag):
     assert command.typed_command.inputs(launch.call_args.args[0]).extra == (flag,)
 
 
+@pytest.mark.parametrize("flag", ["--model-draft", "--spec-draft-model"])
+def test_serve_forwards_a_local_draft_model(ready_app, monkeypatch, flag):
+    draft = ready_app.with_name("draft model.gguf")
+    draft.write_bytes(b"GGUF")
+    launch = Mock(return_value=0)
+    monkeypatch.setattr(command.typed_command, "run", launch)
+    assert main(["serve", "-m", str(ready_app), flag, str(draft)]) == 0
+    assert command.typed_command.inputs(launch.call_args.args[0]).extra == (
+        "--spec-draft-model",
+        str(draft),
+    )
+
+
 def test_generic_hf_model_reuses_the_native_owned_launch(ready_app, monkeypatch):
     launch = Mock(return_value=0)
     download = Mock(return_value=hub.Download(ready_app))
