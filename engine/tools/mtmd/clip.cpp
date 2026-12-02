@@ -16,6 +16,7 @@
 #include "ggml/src/ggml-ssd/runtime-services.h"
 #include "ggml/src/ggml-ssd/stream/cpu-weights.h"
 #include "ggml/src/ggml-ssd/stream/runtime.h"
+#include "src/llama-gguf-shards.h"
 #include "src/ssd/dense-homes.h"
 #include "gguf.h"
 
@@ -25,11 +26,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
-#include <map>
 #include <stdexcept>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include <cinttypes>
@@ -178,7 +177,8 @@ struct clip_weight_stream {
         }
     }
 
-    bool open(ggml_backend_t backend, const char * path, ggml_backend_buffer_t file_buffer) {
+    bool open(ggml_backend_t backend, const std::vector<llama_gguf_shard> & shards,
+            const std::vector<std::shared_ptr<ggml_backend_buffer>> & buffers) {
         const auto device = ggml_backend_get_device(backend);
         services.gpu = ssd::gpu::provider_for_device(device);
         const auto * transport = ssd::gpu::dense_transport(services.gpu);
@@ -195,15 +195,26 @@ struct clip_weight_stream {
             LOG_WRN("%s: could not create projector GPU transport: %s\n", __func__, error);
             return false;
         }
-        const int fd = ssd::platform::open_direct_matching(path, ggml_ssd_weight_fd(file_buffer));
-        if (fd < 0) {
-            LOG_WRN("%s: could not open direct projector GPU file %s\n", __func__, path);
-            return false;
+        std::vector<ssd::gpu::stream_file> files;
+        files.reserve(shards.size());
+        for (size_t i = 0; i < shards.size(); ++i) {
+            auto * buffer = buffers[i].get();
+            if (!buffer) {
+                continue;
+            }
+            const auto & path = shards[i].path;
+            const int fd = ssd::platform::open_direct_matching(path.c_str(), ggml_ssd_weight_fd(buffer));
+            if (fd < 0) {
+                for (const auto & file : files) {
+                    ssd::platform::close_fd(file.fd);
+                }
+                LOG_WRN("%s: could not open direct projector GPU file %s\n", __func__, path.c_str());
+                return false;
+            }
+            files.push_back({ggml_backend_buffer_get_base(buffer), ggml_backend_buffer_get_size(buffer), fd});
         }
-        const ssd::gpu::stream_file file {ggml_backend_buffer_get_base(file_buffer),
-            ggml_backend_buffer_get_size(file_buffer), fd};
-        if (!runtime.stream_files(&file, 1)) {
-            LOG_WRN("%s: GPU transport could not register the projector file %s\n", __func__, path);
+        if (!runtime.stream_files(files.data(), files.size())) {
+            LOG_WRN("%s: GPU transport could not register projector shards\n", __func__);
             return false;
         }
         if (!services.gpu->attach_services(backend, &services, error, sizeof(error))) {
@@ -233,6 +244,7 @@ struct clip_ctx {
     ggml_backend_t backend = nullptr;
     ggml_backend_t backend_cpu = nullptr;
     std::shared_ptr<ggml_backend_buffer> buf;
+    std::vector<std::shared_ptr<ggml_backend_buffer>> ssd_buffers;
     llama_dense_homes ssd_homes;
     std::unique_ptr<clip_weight_stream> ssd_stream;
     const ssd::runtime_services * ssd_services;
@@ -1334,35 +1346,69 @@ static clip_projector_placement clip_plan_projector(ggml_context * tensors, ggml
 }
 
 struct clip_model_loader {
-    ggml_context_ptr ctx_meta;
-    gguf_context_ptr ctx_gguf;
-    std::shared_ptr<ggml_backend_buffer> ssd_buffer;
+    struct tensor_location {
+        ggml_tensor * meta;
+        size_t shard;
+        size_t offset;
+    };
+
+    std::vector<llama_gguf_shard> shards;
+    const gguf_context * ctx_gguf;
+    std::vector<tensor_location> tensors;
+    std::unordered_map<std::string, size_t> tensor_index;
+    std::vector<std::shared_ptr<ggml_backend_buffer>> ssd_buffers;
 
     std::string fname;
 
     size_t model_size = 0; // in bytes
+    size_t metadata_size = 0;
 
     bool has_vision = false;
     bool has_audio  = false;
 
     // TODO @ngxson : we should not pass clip_ctx here, it should be clip_model
-    clip_model_loader(const char * fname, ggml_ssd_weights * ssd_weights) : fname(fname) {
-        struct ggml_context * meta = nullptr;
-
-        struct gguf_init_params params = {
-            /*.no_alloc = */ true,
-            /*.ctx      = */ &meta,
-        };
-
-        std::unique_ptr<FILE, decltype(&std::fclose)> indexed(ggml_fopen(fname, "rb"), std::fclose);
-        ctx_gguf.reset(indexed ? gguf_init_from_file_ptr(indexed.get(), params) : nullptr);
-        if (!ctx_gguf.get()) {
-            throw std::runtime_error(string_format("%s: failed to load CLIP model from %s. Does this file exist?\n", __func__, fname));
+    clip_model_loader(const char * fname, ggml_ssd_weights * ssd_weights)
+        : shards(llama_gguf_open_shards(fname, true)), ctx_gguf(shards.front().header.get()), fname(fname) {
+        if (ssd_weights) {
+            ssd_buffers.resize(shards.size());
         }
-
-        ctx_meta.reset(meta);
-
-        const int n_tensors = gguf_get_n_tensors(ctx_gguf.get());
+        for (size_t i = 0; i < shards.size(); ++i) {
+            const auto & shard = shards[i];
+            const size_t data_offset = gguf_get_data_offset(shard.header.get());
+            const int fd = ssd::platform::stream_fd(shard.file.get());
+            uint64_t file_size = 0;
+            if (!ssd::platform::file_size(fd, file_size) || file_size < data_offset) {
+                throw std::runtime_error("invalid projector shard extent: " + shard.path);
+            }
+            size_t data_end = data_offset;
+            auto * cur = ggml_get_first_tensor(shard.tensors.get());
+            for (int64_t j = 0; j < gguf_get_n_tensors(shard.header.get()); ++j) {
+                const size_t offset = gguf_get_tensor_offset(shard.header.get(), j);
+                const size_t bytes = ggml_nbytes(cur);
+                if (offset > file_size - data_offset || bytes > file_size - data_offset - offset ||
+                        offset > SIZE_MAX - data_offset || bytes > SIZE_MAX - data_offset - offset ||
+                        bytes > SIZE_MAX - model_size) {
+                    throw std::runtime_error("invalid projector tensor extent: " + shard.path + ": " + cur->name);
+                }
+                if (!tensor_index.emplace(cur->name, tensors.size()).second) {
+                    throw std::runtime_error(std::string("duplicate projector tensor: ") + cur->name);
+                }
+                tensors.push_back({cur, i, data_offset + offset});
+                model_size += bytes;
+                data_end = std::max(data_end, data_offset + offset + bytes);
+                LOG_DBG("%s: projector shard %zu, tensor %s, file offset %zu, bytes %zu, type %s\n",
+                        __func__, i + 1, cur->name, data_offset + offset, bytes, ggml_type_name(cur->type));
+                cur = ggml_get_next_tensor(shard.tensors.get(), cur);
+            }
+            metadata_size += ggml_get_mem_size(shard.tensors.get());
+            if (ssd_weights && data_end > data_offset) {
+                auto * buffer = ggml_ssd_buffer_open(ssd_weights, shard.path.c_str(), fd, 0, data_end);
+                if (!buffer) {
+                    throw std::runtime_error("failed to open SSD projector weights: " + shard.path);
+                }
+                ssd_buffers[i].reset(buffer, ggml_backend_buffer_free);
+            }
+        }
 
         // print gguf info
         {
@@ -1372,10 +1418,10 @@ struct clip_model_loader {
             get_string(KEY_DESCRIPTION, description, false);
             LOG_INF("%s: model name:   %s\n",  __func__, name.c_str());
             LOG_INF("%s: description:  %s\n",  __func__, description.c_str());
-            LOG_INF("%s: GGUF version: %d\n",  __func__, gguf_get_version(ctx_gguf.get()));
-            LOG_INF("%s: alignment:    %zu\n", __func__, gguf_get_alignment(ctx_gguf.get()));
-            LOG_INF("%s: n_tensors:    %d\n",  __func__, n_tensors);
-            LOG_INF("%s: n_kv:         %d\n",  __func__, (int)gguf_get_n_kv(ctx_gguf.get()));
+            LOG_INF("%s: GGUF version: %d\n",  __func__, gguf_get_version(ctx_gguf));
+            LOG_INF("%s: alignment:    %zu\n", __func__, gguf_get_alignment(ctx_gguf));
+            LOG_INF("%s: n_tensors:    %zu across %zu file(s)\n", __func__, tensors.size(), shards.size());
+            LOG_INF("%s: n_kv:         %d\n",  __func__, (int)gguf_get_n_kv(ctx_gguf));
             LOG_INF("\n");
         }
 
@@ -1392,36 +1438,30 @@ struct clip_model_loader {
             }
         }
 
-        size_t data_size = 0;
-        {
-            for (int i = 0; i < n_tensors; ++i) {
-                const char * name = gguf_get_tensor_name(ctx_gguf.get(), i);
-                const size_t offset = gguf_get_tensor_offset(ctx_gguf.get(), i);
-                enum ggml_type type = gguf_get_tensor_type(ctx_gguf.get(), i);
-                ggml_tensor * cur = ggml_get_tensor(meta, name);
-                size_t tensor_size = ggml_nbytes(cur);
-                if (tensor_size > SIZE_MAX - offset || tensor_size > SIZE_MAX - model_size) {
-                    throw std::runtime_error("projector tensor extents exceed the supported range");
-                }
-                data_size = std::max(data_size, offset + tensor_size);
-                model_size += tensor_size;
-                LOG_DBG("%s: tensor[%d]: n_dims = %d, name = %s, tensor_size=%zu, offset=%zu, shape:[%" PRIu64 ", %" PRIu64 ", %" PRIu64 ", %" PRIu64 "], type = %s\n",
-                    __func__, i, ggml_n_dims(cur), cur->name, tensor_size, offset, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3], ggml_type_name(type));
-            }
-        }
-
-        const size_t data_offset = gguf_get_data_offset(ctx_gguf.get());
-        if (data_size > SIZE_MAX - data_offset) {
-            throw std::runtime_error("projector data exceeds the supported file range");
-        }
         if (ssd_weights) {
-            auto * buffer = ggml_ssd_buffer_open(ssd_weights, fname, ssd::platform::stream_fd(indexed.get()),
-                0, data_offset + data_size);
-            if (!buffer) {
-                throw std::runtime_error("failed to open SSD projector weights");
-            }
-            ssd_buffer.reset(buffer, ggml_backend_buffer_free);
             LOG_INF("%s: InferSSD direct projector weights, %zu bytes\n", __func__, model_size);
+        }
+    }
+
+    const tensor_location * find_tensor(const char * name) const {
+        const auto it = tensor_index.find(name);
+        return it == tensor_index.end() ? nullptr : &tensors[it->second];
+    }
+
+    const ggml_tensor * tensor_meta(const char * name) const {
+        const auto * location = find_tensor(name);
+        return location ? location->meta : nullptr;
+    }
+
+    void read_tensor(const tensor_location & location, void * dst, size_t bytes) const {
+        const auto & shard = shards[location.shard];
+#ifdef _WIN32
+        const int seek = _fseeki64(shard.file.get(), location.offset, SEEK_SET);
+#else
+        const int seek = fseeko(shard.file.get(), location.offset, SEEK_SET);
+#endif
+        if (seek != 0 || std::fread(dst, 1, bytes, shard.file.get()) != bytes) {
+            throw std::runtime_error(std::string("failed to read projector tensor ") + location.meta->name + ": " + shard.path);
         }
     }
 
@@ -1559,12 +1599,12 @@ struct clip_model_loader {
             }
 
             if (is_vision) {
-                int idx_mean = gguf_find_key(ctx_gguf.get(), KEY_IMAGE_MEAN);
-                int idx_std  = gguf_find_key(ctx_gguf.get(), KEY_IMAGE_STD);
+                int idx_mean = gguf_find_key(ctx_gguf, KEY_IMAGE_MEAN);
+                int idx_std  = gguf_find_key(ctx_gguf, KEY_IMAGE_STD);
                 GGML_ASSERT(idx_mean >= 0 && "image_mean not found");
                 GGML_ASSERT(idx_std >= 0  && "image_std not found");
-                const float * mean_data = (const float *) gguf_get_arr_data(ctx_gguf.get(), idx_mean);
-                const float * std_data  = (const float *) gguf_get_arr_data(ctx_gguf.get(), idx_std);
+                const float * mean_data = (const float *) gguf_get_arr_data(ctx_gguf, idx_mean);
+                const float * std_data  = (const float *) gguf_get_arr_data(ctx_gguf, idx_std);
                 for (int i = 0; i < 3; ++i) {
                     hparams.image_mean[i] = mean_data[i];
                     hparams.image_std[i]  = std_data[i];
@@ -2401,7 +2441,7 @@ struct clip_model_loader {
             }
             LOG_INF("\n");
             LOG_INF("%s: model size:         %.2f MiB\n", __func__, model_size / 1024.0 / 1024.0);
-            LOG_INF("%s: metadata size:      %.2f MiB\n", __func__, ggml_get_mem_size(ctx_meta.get()) / 1024.0 / 1024.0);
+            LOG_INF("%s: metadata size:      %.2f MiB\n", __func__, metadata_size / 1024.0 / 1024.0);
         }
     }
 
@@ -2465,7 +2505,7 @@ struct clip_model_loader {
                 stream->matrices.insert(slot.tensor);
             }
         }
-        if (!stream->matrices.empty() && stream->open(clip.backend, fname.c_str(), ssd_buffer.get())) {
+        if (!stream->matrices.empty() && stream->open(clip.backend, shards, ssd_buffers)) {
             stream->runtime.use_spilled_matrices(device, stream->matrices);
             stream->runtime.attach(clip.sched.get());
             clip.ssd_stream = std::move(stream);
@@ -2475,28 +2515,14 @@ struct clip_model_loader {
     void load_tensors(clip_ctx & ctx_clip, bool metadata_only = false) {
         auto & model = ctx_clip.model;
         auto & hparams = model.hparams;
-        std::map<std::string, size_t> tensor_offset;
-        std::vector<ggml_tensor *> tensors_to_load;
-        std::ifstream fin;
-        if (!ssd_buffer) {
-            fin.open(std::filesystem::u8path(fname), std::ios::binary);
-            if (!fin) {
-                throw std::runtime_error(string_format("%s: failed to open %s\n", __func__, fname.c_str()));
-            }
-        }
+        std::vector<const tensor_location *> tensors_to_load;
 
         // TODO @ngxson : support both audio and video in the future
         const char * prefix = model.modality == CLIP_MODALITY_AUDIO ? "a" : "v";
 
-        const size_t data_offset = gguf_get_data_offset(ctx_gguf.get());
-        for (int64_t i = 0; i < gguf_get_n_tensors(ctx_gguf.get()); ++i) {
-            const char * name = gguf_get_tensor_name(ctx_gguf.get(), i);
-            tensor_offset[name] = gguf_get_tensor_offset(ctx_gguf.get(), i);
-        }
-
         // create data context
         struct ggml_init_params params = {
-            /*.mem_size =*/ static_cast<size_t>(gguf_get_n_tensors(ctx_gguf.get()) + 1) * ggml_tensor_overhead(),
+            /*.mem_size =*/ (tensors.size() + 1) * ggml_tensor_overhead(),
             /*.mem_buffer =*/ NULL,
             /*.no_alloc =*/ true,
         };
@@ -2507,41 +2533,41 @@ struct clip_model_loader {
 
         // helper function
         std::unordered_set<std::string> loaded_tensor_names;
-        auto get_tensor = [&](const std::string & name, bool required = true) {
+        auto get_tensor = [&](const std::string & name, bool required = true) -> ggml_tensor * {
             // Each tensor should only be loaded once; duplicates indicate a bug
             if (loaded_tensor_names.count(name)) {
                 throw std::runtime_error(string_format("%s: tensor already loaded: %s\n", __func__, name.c_str()));
             }
-            ggml_tensor * cur = ggml_get_tensor(ctx_meta.get(), name.c_str());
-            if (!cur && required) {
+            const auto * location = find_tensor(name.c_str());
+            if (!location && required) {
                 throw std::runtime_error(string_format("%s: unable to find tensor %s\n", __func__, name.c_str()));
             }
-            if (cur) {
-                tensors_to_load.push_back(cur);
-                ggml_tensor * data_tensor = ggml_dup_tensor(ctx_clip.ctx_data.get(), cur);
-                ggml_set_name(data_tensor, cur->name);
-                loaded_tensor_names.insert(name);
-                cur = data_tensor;
+            if (!location) {
+                return nullptr;
             }
+            tensors_to_load.push_back(location);
+            ggml_tensor * cur = ggml_dup_tensor(ctx_clip.ctx_data.get(), location->meta);
+            ggml_set_name(cur, location->meta->name);
+            loaded_tensor_names.insert(name);
             return cur;
         };
 
         auto get_scalar = [&](const std::string & name, float default_val) {
-            auto it = tensor_offset.find(name);
-            if (it == tensor_offset.end()) {
+            const auto * location = find_tensor(name.c_str());
+            if (!location || metadata_only) {
                 return default_val;
             }
-            float value;
-            if (ssd_buffer) {
-                ggml_tensor source = *ggml_get_tensor(ctx_meta.get(), name.c_str());
-                source.buffer = ssd_buffer.get();
-                source.data = static_cast<char *>(ggml_backend_buffer_get_base(ssd_buffer.get())) + data_offset + it->second;
-                ggml_backend_tensor_get(&source, &value, 0, sizeof(value));
-                return value;
+            if (location->meta->type != GGML_TYPE_F32 || ggml_nelements(location->meta) != 1) {
+                throw std::runtime_error("invalid projector scalar: " + name);
             }
-            fin.seekg(data_offset + it->second, std::ios::beg);
-            if (!fin.read(reinterpret_cast<char *>(&value), sizeof(value))) {
-                throw std::runtime_error(string_format("%s: failed to read scalar %s\n", __func__, name.c_str()));
+            float value;
+            if (!ssd_buffers.empty()) {
+                auto source = *location->meta;
+                source.buffer = ssd_buffers[location->shard].get();
+                source.data = static_cast<char *>(ggml_backend_buffer_get_base(source.buffer)) + location->offset;
+                ggml_backend_tensor_get(&source, &value, 0, sizeof(value));
+            } else {
+                read_tensor(*location, &value, sizeof(value));
             }
             return value;
         };
@@ -3012,7 +3038,7 @@ struct clip_model_loader {
                     model.std_scale = get_tensor(TN_STD_SCALE, false);
                     // load scalar for Gemma4ClippableLinear
                     for (auto * tensor : tensors_to_load) {
-                        std::string name = tensor->name;
+                        std::string name = tensor->meta->name;
                         if (string_ends_with(name, ".weight")) {
                             std::string name_inp_max = name;
                             std::string name_inp_min = name;
@@ -3679,7 +3705,7 @@ struct clip_model_loader {
 
                     // Load clamp info for ClippableLinear AFTER all tensors are loaded
                     for (auto * tensor : tensors_to_load) {
-                        std::string name = tensor->name;
+                        std::string name = tensor->meta->name;
                         if (string_ends_with(name, ".weight")) {
                             std::string name_inp_max = name;
                             std::string name_inp_min = name;
@@ -3749,20 +3775,18 @@ struct clip_model_loader {
         }
 
         if (!metadata_only) {
-            load_tensor_data(ctx_clip, tensors_to_load, tensor_offset, fin, data_offset);
+            load_tensor_data(ctx_clip, tensors_to_load);
         }
     }
 
     void load_audio_generator_tensors(clip_ctx & clip, bool skip_tiny_voca_stacks, bool include_speaker = false) {
-        const size_t n_tensors = gguf_get_n_tensors(ctx_gguf.get());
-        clip.ctx_data.reset(ggml_init({n_tensors * ggml_tensor_overhead(), nullptr, true}));
+        clip.ctx_data.reset(ggml_init({tensors.size() * ggml_tensor_overhead(), nullptr, true}));
         if (!clip.ctx_data) {
             throw std::runtime_error("failed to initialize audio generator tensor metadata");
         }
-        std::map<std::string, size_t> offsets;
-        std::vector<ggml_tensor *> tensors;
-        for (size_t i = 0; i < n_tensors; ++i) {
-            const std::string name = gguf_get_tensor_name(ctx_gguf.get(), i);
+        std::vector<const tensor_location *> generator_tensors;
+        for (const auto & location : tensors) {
+            const std::string name = location.meta->name;
             if (skip_tiny_voca_stacks && (name.rfind("a.gen.prosody.", 0) == 0 || name.rfind("a.gen.acoustic.", 0) == 0)) {
                 // The model loader registers both frame stacks against their original extents.
                 continue;
@@ -3772,20 +3796,11 @@ struct clip_model_loader {
                     !(include_speaker && clip.model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN && name.rfind("mm.a.fc.", 0) == 0)) {
                 continue;
             }
-            auto * source = ggml_get_tensor(ctx_meta.get(), name.c_str());
-            auto * tensor = ggml_dup_tensor(clip.ctx_data.get(), source);
+            auto * tensor = ggml_dup_tensor(clip.ctx_data.get(), location.meta);
             ggml_set_name(tensor, name.c_str());
-            offsets.emplace(name, gguf_get_tensor_offset(ctx_gguf.get(), i));
-            tensors.push_back(source);
+            generator_tensors.push_back(&location);
         }
-        std::ifstream fin;
-        if (!ssd_buffer) {
-            fin.open(std::filesystem::u8path(fname), std::ios::binary);
-            if (!fin) {
-                throw std::runtime_error("failed to open audio generator projector weights");
-            }
-        }
-        load_tensor_data(clip, tensors, offsets, fin, gguf_get_data_offset(ctx_gguf.get()));
+        load_tensor_data(clip, generator_tensors);
     }
 
     void load_moshi(clip_ctx & clip, int expected_width) {
@@ -3840,8 +3855,8 @@ struct clip_model_loader {
         }
         proj.clear();
         get_string("clip.audio.projector_type", proj, false);
-        has_speaker = proj == "qwen3tts_spkenc" && ggml_get_tensor(ctx_meta.get(), "a.conv1d.0.weight");
-        const bool has_reference = ggml_get_tensor(ctx_meta.get(), "a.gen.enc.quant.rest.codebook.weight") != nullptr;
+        has_speaker = proj == "qwen3tts_spkenc" && tensor_meta("a.conv1d.0.weight");
+        const bool has_reference = tensor_meta("a.gen.enc.quant.rest.codebook.weight") != nullptr;
         load_audio_generator_tensors(clip, false, has_speaker || has_reference);
     }
 
@@ -3861,13 +3876,13 @@ struct clip_model_loader {
             throw std::runtime_error("Zonos3 projector and talker have different embedding widths");
         }
 
-        for (int64_t i = 0; i < gguf_get_n_tensors(ctx_gguf.get()); ++i) {
-            const std::string name = gguf_get_tensor_name(ctx_gguf.get(), i);
+        for (const auto & location : tensors) {
+            const auto * voice = location.meta;
+            const std::string name = voice->name;
             if (name.rfind("voice.", 0) != 0) {
                 continue;
             }
-            const auto * voice = ggml_get_tensor(ctx_meta.get(), name.c_str());
-            if (name.size() == 6 || !voice || voice->type != GGML_TYPE_F32 ||
+            if (name.size() == 6 || voice->type != GGML_TYPE_F32 ||
                     !ggml_is_matrix(voice) || voice->ne[0] != expected_width) {
                 throw std::runtime_error("invalid Zonos3 voice tensor " + name);
             }
@@ -3884,8 +3899,8 @@ struct clip_model_loader {
         get_string("clip.audio.projector_type", speaker_projector, false);
         const bool has_speaker = speaker_projector == "zonos3_spkenc";
         if (has_speaker) {
-            const auto * projection = ggml_get_tensor(ctx_meta.get(), "a.spk.proj.weight");
-            const auto * embedding = ggml_get_tensor(ctx_meta.get(), "a.spk.linear.weight");
+            const auto * projection = tensor_meta("a.spk.proj.weight");
+            const auto * embedding = tensor_meta("a.spk.linear.weight");
             if (!projection || !embedding || projection->ne[1] != expected_width ||
                     projection->ne[0] != embedding->ne[1]) {
                 throw std::runtime_error("invalid Zonos3 speaker projection geometry");
@@ -4002,24 +4017,24 @@ struct clip_model_loader {
         v.noise_b     = tensor("a.gen.voc.noise.bias",       {36});
     }
 
-    void load_tensor_data(clip_ctx & ctx_clip, const std::vector<ggml_tensor *> & tensors_to_load,
-            const std::map<std::string, size_t> & tensor_offset, std::ifstream & fin, size_t data_offset) {
-        const auto buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
-        if (ssd_buffer) {
-            auto * const base = static_cast<char *>(ggml_backend_buffer_get_base(ssd_buffer.get()));
-            for (const auto * t : tensors_to_load) {
-                auto * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), t->name);
+    void load_tensor_data(clip_ctx & ctx_clip, const std::vector<const tensor_location *> & tensors_to_load) {
+        if (!ssd_buffers.empty()) {
+            for (const auto * location : tensors_to_load) {
+                auto * const buffer = ssd_buffers[location->shard].get();
+                auto * const base = static_cast<char *>(ggml_backend_buffer_get_base(buffer));
+                auto * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), location->meta->name);
                 cur->buffer = nullptr;
                 cur->data = nullptr;
-                if (ggml_backend_tensor_alloc(ssd_buffer.get(), cur, base + data_offset + tensor_offset.at(t->name)) != GGML_STATUS_SUCCESS) {
-                    throw std::runtime_error(string_format("failed to bind SSD projector tensor %s", t->name));
+                if (ggml_backend_tensor_alloc(buffer, cur, base + location->offset) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error(string_format("failed to bind SSD projector tensor %s", cur->name));
                 }
             }
-            ctx_clip.buf = ssd_buffer;
+            ctx_clip.ssd_buffers = ssd_buffers;
             place_ssd_weights(ctx_clip);
             return;
         }
 
+        const auto buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
         auto * buffer = ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft);
         if (!buffer) {
             throw std::runtime_error("failed to allocate resident projector weights");
@@ -4029,18 +4044,15 @@ struct clip_model_loader {
 
         const bool host_buffer = ggml_backend_buft_is_host(buft);
         std::vector<uint8_t> read_buf;
-        for (const auto * t : tensors_to_load) {
-            ggml_tensor * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), t->name);
+        for (const auto * location : tensors_to_load) {
+            ggml_tensor * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), location->meta->name);
             GGML_ASSERT(cur && "tensor not found in ctx_data");
-            const size_t offset = tensor_offset.at(t->name);
             const size_t num_bytes = ggml_nbytes(cur);
             if (!host_buffer) {
                 read_buf.resize(num_bytes);
             }
             auto * dst = host_buffer ? static_cast<char *>(cur->data) : reinterpret_cast<char *>(read_buf.data());
-            if (!fin.seekg(data_offset + offset, std::ios::beg).read(dst, num_bytes)) {
-                throw std::runtime_error(string_format("%s: failed to read tensor %s\n", __func__, t->name));
-            }
+            read_tensor(*location, dst, num_bytes);
             if (!host_buffer) {
                 ggml_backend_tensor_set(cur, dst, 0, num_bytes);
             }
@@ -4193,71 +4205,71 @@ struct clip_model_loader {
     }
 
     void get_bool(const std::string & key, bool & output, bool required = true) const {
-        const int i = gguf_find_key(ctx_gguf.get(), key.c_str());
+        const int i = gguf_find_key(ctx_gguf, key.c_str());
         if (i < 0) {
             if (required) {
                 throw std::runtime_error("Key not found: " + key);
             }
             return;
         }
-        output = gguf_get_val_bool(ctx_gguf.get(), i);
+        output = gguf_get_val_bool(ctx_gguf, i);
     }
 
     void get_i32(const std::string & key, int & output, bool required = true) const {
-        const int i = gguf_find_key(ctx_gguf.get(), key.c_str());
+        const int i = gguf_find_key(ctx_gguf, key.c_str());
         if (i < 0) {
             if (required) {
                 throw std::runtime_error("Key not found: " + key);
             }
             return;
         }
-        output = gguf_get_val_i32(ctx_gguf.get(), i);
+        output = gguf_get_val_i32(ctx_gguf, i);
     }
 
     void get_u32(const std::string & key, int & output, bool required = true) const {
-        const int i = gguf_find_key(ctx_gguf.get(), key.c_str());
+        const int i = gguf_find_key(ctx_gguf, key.c_str());
         if (i < 0) {
             if (required) {
                 throw std::runtime_error("Key not found: " + key);
             }
             return;
         }
-        output = gguf_get_val_u32(ctx_gguf.get(), i);
+        output = gguf_get_val_u32(ctx_gguf, i);
     }
 
     void get_f32(const std::string & key, float & output, bool required = true) const {
-        const int i = gguf_find_key(ctx_gguf.get(), key.c_str());
+        const int i = gguf_find_key(ctx_gguf, key.c_str());
         if (i < 0) {
             if (required) {
                 throw std::runtime_error("Key not found: " + key);
             }
             return;
         }
-        output = gguf_get_val_f32(ctx_gguf.get(), i);
+        output = gguf_get_val_f32(ctx_gguf, i);
     }
 
     void get_string(const std::string & key, std::string & output, bool required = true) const {
-        const int i = gguf_find_key(ctx_gguf.get(), key.c_str());
+        const int i = gguf_find_key(ctx_gguf, key.c_str());
         if (i < 0) {
             if (required) {
                 throw std::runtime_error("Key not found: " + key);
             }
             return;
         }
-        output = std::string(gguf_get_val_str(ctx_gguf.get(), i));
+        output = std::string(gguf_get_val_str(ctx_gguf, i));
     }
 
     void get_arr_int(const std::string & key, std::vector<int> & output, bool required = true) const {
-        const int i = gguf_find_key(ctx_gguf.get(), key.c_str());
+        const int i = gguf_find_key(ctx_gguf, key.c_str());
         if (i < 0) {
             if (required) {
                 throw std::runtime_error("Key not found: " + key);
             }
             return;
         }
-        int n = gguf_get_arr_n(ctx_gguf.get(), i);
+        int n = gguf_get_arr_n(ctx_gguf, i);
         output.resize(n);
-        const int32_t * values = (const int32_t *)gguf_get_arr_data(ctx_gguf.get(), i);
+        const int32_t * values = (const int32_t *)gguf_get_arr_data(ctx_gguf, i);
         for (int i = 0; i < n; ++i) {
             output[i] = values[i];
         }

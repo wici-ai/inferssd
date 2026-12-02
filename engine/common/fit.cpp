@@ -1,10 +1,10 @@
 #include "fit.h"
 
 #include "common.h"
-#include "gguf.h"
 #include "log.h"
 
 #include "../src/llama-ext.h"
+#include "../src/llama-gguf-shards.h"
 
 #include <algorithm>
 #include <array>
@@ -864,13 +864,15 @@ uint64_t common_auto_weight_budget(const common_params & params,
     uint64_t projector = 0;
     bool partial_projector = false;
     if (!params.mmproj.path.empty()) {
-        const std::unique_ptr<gguf_context, decltype(&gguf_free)> weights(
-            gguf_init_from_file(params.mmproj.path.c_str(), { true, nullptr }), gguf_free);
-        if (!weights) {
-            throw std::runtime_error("cannot read projector tensor metadata for SSD placement");
-        }
-        for (int64_t i = 0; i < gguf_get_n_tensors(weights.get()); ++i) {
-            projector += gguf_get_tensor_size(weights.get(), i);
+        for (const auto & shard : llama_gguf_open_shards(params.mmproj.path, false)) {
+            const auto * header = shard.header.get();
+            for (int64_t i = 0; i < gguf_get_n_tensors(header); ++i) {
+                const auto size = gguf_get_tensor_size(header, i);
+                if (size > UINT64_MAX - projector) {
+                    throw std::runtime_error("projector weights exceed the supported size range");
+                }
+                projector += size;
+            }
         }
         if (params.mmproj_use_gpu && params.ssd_projector_gpu_bytes) {
             if (const auto on_gpu = params.ssd_projector_gpu_bytes(room)) {
