@@ -361,13 +361,13 @@ class ComputeGPU:
     gpu_id: str  # amdkfd's ID of the GPU, which names its entries under /sys/class/kfd/kfd/proc
 
 
-def amd_compute(host: Host) -> list[ComputeGPU]:
+def amd_compute(host: Host, *, native: bool = False) -> list[ComputeGPU]:
     """The AMD GPUs that run on ROCm: those amdkfd lists, when the ROCm runtime is installed.
 
     ROCm installs rocminfo with its runtime, as NVIDIA's driver installs nvidia-smi. Without it
-    the GPUs run on Vulkan (linux_adapters).
+    the GPUs run on Vulkan (linux_adapters), unless a native ROCm process has found them.
     """
-    if not host.which("rocminfo"):
+    if not native and not host.which("rocminfo"):
         return []
     try:
         nodes = sorted((node for node in host.listdir(KFD_NODES) if node.isdigit()), key=int)

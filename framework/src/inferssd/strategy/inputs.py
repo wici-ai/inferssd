@@ -441,6 +441,7 @@ class GPUState:
     free_bytes: Optional[int]  # None where the driver reports no dedicated memory
     processes: int  # compute processes running on it
     backend: str = "CUDA"  # the backend that runs it: CUDA, or ROCm for an AMD GPU
+    pci_bus_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -474,7 +475,8 @@ class Host(identity.Host, Protocol):
 
 # A record made before GPUs carried their backend came from nvidia-smi: CUDA's.
 GPU_RECORD = record(
-    {"uuid": TEXT, "free_bytes": nullable(COUNT), "processes": COUNT}, {"backend": TEXT}
+    {"uuid": TEXT, "free_bytes": nullable(COUNT), "processes": COUNT},
+    {"backend": TEXT, "pci_bus_id": TEXT},
 )
 RUNTIME_RECORD = record(
     {
@@ -498,6 +500,7 @@ def runtime_facts_json(facts: RuntimeFacts) -> dict[str, object]:
                 "free_bytes": gpu.free_bytes,
                 "processes": gpu.processes,
                 "backend": gpu.backend,
+                **({"pci_bus_id": gpu.pci_bus_id} if gpu.pci_bus_id is not None else {}),
             }
             for gpu in facts.gpus
         ],
@@ -525,6 +528,7 @@ def runtime_facts_from(value: object) -> RuntimeFacts:
                 cast(Optional[int], gpu["free_bytes"]),
                 cast(int, gpu["processes"]),
                 cast(str, gpu.get("backend", "CUDA")),
+                cast(Optional[str], gpu.get("pci_bus_id")),
             )
             for gpu in gpus
         ),
@@ -599,12 +603,17 @@ def cuda_device_order(
 
 
 def _gpus(
-    host: Host, native_cuda: bool
+    host: Host, native_cuda: bool, rocm_pci: Sequence[str]
 ) -> tuple[Optional[tuple[GPUState, ...]], Optional[tuple[str, ...]]]:
     """The tier backends' GPUs the launch can use: NVIDIA's (nvidia-smi) and AMD's on ROCm
     (amdkfd); None when NVIDIA's cannot be read."""
     nvidia, order = _nvidia(host, native_cuda)
-    return (None if nvidia is None else nvidia + _rocm(host)), order
+    if nvidia is None and not rocm_pci:
+        return None, order
+    rocm = _rocm(host, rocm_pci)
+    if nvidia is None and not rocm:
+        return None, order
+    return (nvidia or ()) + rocm, order
 
 
 # amdkfd lists each process that uses an AMD GPU, with its memory on every GPU it opened. It tears
@@ -612,9 +621,9 @@ def _gpus(
 KFD_PROCESSES = "/sys/class/kfd/kfd/proc"
 
 
-def _rocm(host: Host) -> tuple[GPUState, ...]:
-    """The GPUs ROCm runs (identity.amd_compute) that the launch's environment leaves visible."""
-    listed = identity.amd_compute(host)
+def _rocm(host: Host, native_pci: Sequence[str]) -> tuple[GPUState, ...]:
+    """Use native device addresses when supplied, or the launch's visibility environment."""
+    listed = identity.amd_compute(host, native=bool(native_pci))
     if not listed:
         return ()
     busy: Counter[str] = Counter()
@@ -631,14 +640,18 @@ def _rocm(host: Host) -> tuple[GPUState, ...]:
     # ROCm applies ROCR_VISIBLE_DEVICES to amdkfd's order, then HIP_VISIBLE_DEVICES (or
     # CUDA_VISIBLE_DEVICES, which HIP reads for it) to the devices that leaves.
     environment = host.environment()
-    chosen = visible_gpus(
-        [(index, gpu.uuid) for index, gpu in enumerate(listed)],
-        environment.get("ROCR_VISIBLE_DEVICES"),
-    )
-    chosen = visible_gpus(
-        [(index, uuid) for index, (_, uuid) in enumerate(chosen)],
-        environment.get("HIP_VISIBLE_DEVICES", environment.get("CUDA_VISIBLE_DEVICES")),
-    )
+    if native_pci:
+        addresses = {address.lower() for address in native_pci}
+        chosen = [(index, gpu.uuid) for index, gpu in enumerate(listed) if gpu.address in addresses]
+    else:
+        chosen = visible_gpus(
+            [(index, gpu.uuid) for index, gpu in enumerate(listed)],
+            environment.get("ROCR_VISIBLE_DEVICES"),
+        )
+        chosen = visible_gpus(
+            [(index, uuid) for index, (_, uuid) in enumerate(chosen)],
+            environment.get("HIP_VISIBLE_DEVICES", environment.get("CUDA_VISIBLE_DEVICES")),
+        )
     address = {gpu.uuid: gpu.address for gpu in listed}
     states = []
     for _, uuid in chosen:
@@ -649,7 +662,7 @@ def _rocm(host: Host) -> tuple[GPUState, ...]:
             if total and used and total.isdigit() and used.isdigit()
             else None
         )
-        states.append(GPUState(uuid, free, busy[uuid], "ROCm"))
+        states.append(GPUState(uuid, free, busy[uuid], "ROCm", address[uuid]))
     return tuple(states)
 
 
@@ -800,6 +813,7 @@ def read_runtime(
     memory_budget_bytes: Optional[int] = None,
     host: Optional[Host] = None,
     native_cuda: bool = False,
+    rocm_pci: Sequence[str] = (),
 ) -> RuntimeFacts:
     """Read this machine's runtime facts now."""
     live: Host = host or NativeHost()
@@ -808,7 +822,7 @@ def read_runtime(
     if system == "linux":
         allowed = live.affinity()
         cpus = allowed if allowed is not None else identity.online_cpus(live)
-        gpus, cuda_uuids = _gpus(live, native_cuda)
+        gpus, cuda_uuids = _gpus(live, native_cuda, rocm_pci)
     elif system == "darwin":
         # macOS has no affinity: every logical CPU is usable.
         cpus = cpu_list(f"0-{identity.sysctl_int(live, 'hw.logicalcpu') - 1}")
@@ -816,7 +830,7 @@ def read_runtime(
     elif system == "windows":
         # Group-qualified logical processor indices, as the Windows topology numbers them.
         cpus = live.windows().process_cpus()
-        gpus, cuda_uuids = _gpus(live, native_cuda)
+        gpus, cuda_uuids = _gpus(live, native_cuda, rocm_pci)
     else:
         raise identity.UnsupportedPlatform(f"runtime facts are not read on {system} yet")
     return RuntimeFacts(

@@ -149,6 +149,7 @@ bool llama_magi2_preview_facts(const char * manifest, int32_t width, int32_t hei
             if (!supports_preview_graph(dev)) { continue; }
             devices.push_back({{"name", props.name}, {"backend", ggml_backend_reg_name(reg)},
                 {"free_bytes", props.memory_free}, {"gpu_experts", !bf16 || bf16(dev)},
+                {"pci_bus_id", props.device_id ? json(props.device_id) : json(nullptr)},
                 {"shared_memory", shared ? shared(dev) : type == GGML_BACKEND_DEVICE_TYPE_IGPU}});
         }
         const auto payload = json{{"model", facts}, {"cpu", ggml_backend_dev_name(cpu)},
