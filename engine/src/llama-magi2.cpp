@@ -5,6 +5,7 @@
 #include "ggml-cpu.h"
 #include "models/magi2-preview-denoiser.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -92,14 +93,6 @@ bool supports_preview_graph(ggml_backend_dev_t device) {
     ggml_flash_attn_ext_add_sinks(attention, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, preview_attention_heads));
     return ggml_backend_dev_supports_op(device, ggml_mul_mat(ctx, weights, input)) &&
            ggml_backend_dev_supports_op(device, attention);
-}
-
-uint64_t preview_request_workspace(const llama_magi2::preview_t2v_layout & request, int32_t steps) {
-    using namespace llama_magi2;
-    const uint64_t latent_elements = request.video_rows() * preview_video_channels +
-            request.audio_rows() * preview_audio_channels;
-    return 2 * sizeof(uint16_t) * preview_hidden * preview_streams * request.packed_rows()
-            + (steps > 1 ? 9 : 4) * sizeof(float) * latent_elements;
 }
 
 #endif
@@ -195,13 +188,10 @@ bool llama_magi2_preview_facts_for_request(const char * manifest, int32_t width,
                 {"expert_bytes", cache_bytes}, {"expert_read_bytes", read_bytes},
                 {"format_bytes", json::array({{"BF16", cache_bytes * experts.experts * experts.n_layers}})}}},
         };
-        // A lower bound from the two persistent residuals and the latents that
-        // span denoising steps. The runtime still admits the actual graphs and decoders.
-        const uint64_t workspace = preview_request_workspace(request, steps);
-
         ggml_backend_load_all();
         auto * cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         if (!cpu) { throw std::runtime_error("MAGI-2 Preview requires a CPU backend"); }
+        const auto workspace = preview_request_bytes(request, steps, ggml_backend_dev_buffer_type(cpu));
         json devices = json::array();
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             auto * dev = ggml_backend_dev_get(i);
@@ -227,12 +217,17 @@ bool llama_magi2_preview_facts_for_request(const char * manifest, int32_t width,
             ggml_backend_dev_get_props(dev, &props);
             if (!bf16 && type != GGML_BACKEND_DEVICE_TYPE_IGPU && !props.caps.buffer_from_host_ptr) { continue; }
             if (!supports_preview_graph(dev)) { continue; }
+            const auto buft = ggml_backend_dev_buffer_type(dev);
+            if (!buft) { continue; }
+            const uint64_t request_bytes = preview_request_bytes(request, steps, buft);
             json candidate = {{"name", props.name}, {"backend", ggml_backend_reg_name(reg)},
                 {"free_bytes", props.memory_free}, {"gpu_experts", !bf16 || bf16(dev)},
                 {"pci_bus_id", props.device_id ? json(props.device_id) : json(nullptr)},
-                {"shared_memory", shared ? shared(dev) : type == GGML_BACKEND_DEVICE_TYPE_IGPU}};
+                {"shared_memory", shared ? shared(dev) : type == GGML_BACKEND_DEVICE_TYPE_IGPU},
+                {"resident_working_bytes", llama_magi2_preview_resident_bytes(buft) + request_bytes}};
             if (llama_ssd_device_streams(dev)) {
-                candidate["staged_working_bytes"] = schema.always_resident_bytes + llama_magi2_preview_stream_workspace(workspace);
+                candidate["staged_working_bytes"] = llama_magi2_preview_resident_bytes(buft, true) +
+                    llama_magi2_preview_stream_workspace(request_bytes);
             }
             devices.push_back(std::move(candidate));
         }
@@ -299,13 +294,8 @@ llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
         if (!manifest || !manifest[0] || !device || !device[0] || cpu_threads < 1) {
             throw std::invalid_argument("missing MAGI-2 Preview manifest, exact device name or CPU thread count");
         }
-        uint64_t workspace = 0;
-        if (budget) {
-            if (budget->steps < 1 || budget->steps > llama_magi2::preview_inference_steps) {
-                throw std::invalid_argument("invalid MAGI-2 placement request");
-            }
-            workspace = preview_request_workspace(llama_magi2::preview_t2v_layout(budget->width, budget->height,
-                    budget->cond_rows, budget->uncond_rows), budget->steps);
+        if (budget && (budget->steps < 1 || budget->steps > llama_magi2::preview_inference_steps)) {
+            throw std::invalid_argument("invalid MAGI-2 placement request");
         }
         ggml_backend_load_all();
         auto * cpu_device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -347,8 +337,12 @@ llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
                 throw std::runtime_error("requested GPU lacks a native InferSSD expert provider");
             }
         }
+        const auto resident_type = ggml_backend_get_default_buffer_type(result->target);
+        const uint64_t workspace = budget ? llama_magi2::preview_request_bytes(
+                llama_magi2::preview_t2v_layout(budget->width, budget->height, budget->cond_rows, budget->uncond_rows),
+                budget->steps, resident_type) : 0;
         uint64_t dense_budget = budget ? budget->bytes : 0;
-        if (result->gpu && result->runtime->services.gpu_transport) {
+        if (result->gpu && result->runtime->services.gpu_transport && llama_ssd_device_streams(target_device)) {
             size_t available = 0, total = 0;
             ggml_backend_dev_memory(target_device, &available, &total);
             if (total) {
@@ -357,15 +351,20 @@ llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
                 const auto reserve = result->runtime->services.gpu_reserve_bytes;
                 const uint64_t room = available > reserve ? available - reserve : 0;
                 if (!room) { throw std::runtime_error("no MAGI-2 GPU placement room remains"); }
-                dense_budget = llama_magi2::preview_dense_budget(dense_budget, room,
-                    llama_magi2_preview_tensor_schema().resident_bytes, workspace);
+                if (workspace) {
+                    // A fit predicted from persistent tensors is provisional. The
+                    // first request reserves its graph before retaining any blocks.
+                    dense_budget = dense_budget ? std::min(dense_budget, room) : room;
+                } else if (llama_magi2_preview_resident_bytes(resident_type) > room) {
+                    throw std::invalid_argument("MAGI-2 SSD staging requires the request dimensions and token counts");
+                }
             }
         }
         if (dense_budget && !workspace) {
             throw std::invalid_argument("MAGI-2 SSD staging requires the request dimensions and token counts");
         }
         result->model->materialize(*result->runtime, result->cpu.get(),
-            ggml_backend_get_default_buffer_type(result->target), dense_budget, workspace);
+            resident_type, dense_budget, workspace);
         result->model->bind_experts(*result->runtime, result->experts, llama_ssd_next_context_epoch());
         result->create_scheduler();
         result->runtime->stream.attach(result->sched.get());

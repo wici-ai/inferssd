@@ -108,6 +108,17 @@ const llama_magi2_preview_schema & llama_magi2_preview_tensor_schema() {
     return schema;
 }
 
+size_t llama_magi2_preview_resident_bytes(ggml_backend_buffer_type_t buft, bool mandatory_only) {
+    const auto & schema = llama_magi2_preview_tensor_schema();
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(metadata_context(schema.resident.size()), ggml_free);
+    for (const auto & tensor : schema.resident) {
+        if (!mandatory_only || !streams_matrix(tensor)) {
+            llama_ssd_resident_tensor_metadata(ctx.get(), tensor);
+        }
+    }
+    return ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
+}
+
 uint64_t llama_magi2_preview_stream_workspace(uint64_t request_bytes) {
     const auto & schema = llama_magi2_preview_tensor_schema();
     const auto matrix = schema.largest_streamed_matrix_bytes;
@@ -212,27 +223,14 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
         }
     }
 
-    const auto workspace_bytes = llama_magi2_preview_stream_workspace(request_bytes);
-    if (device_budget && (workspace_bytes >= device_budget || schema.always_resident_bytes > device_budget - workspace_bytes)) {
-        throw std::runtime_error("MAGI-2 device budget cannot hold resident parameters and the streaming workspace");
-    }
-    auto workspace_room = reserve(0, workspace_bytes);
-    if (!workspace_room) { throw std::runtime_error("MAGI-2 graph workspace admission: " + workspace_room.error); }
-    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> workspace(
-        ggml_backend_buft_alloc_buffer(resident_type, workspace_bytes), ggml_backend_buffer_free);
-    if (!workspace) { throw std::runtime_error("MAGI-2 graph workspace allocation failed"); }
-    ggml_backend_buffer_clear(workspace.get(), 0);
-    workspace_room.value.commit();
-    note();
-
     std::vector<ssd::store::safetensor_resident_tensor> always_resident;
     for (const auto & spec : schema.resident) {
         if (!streams_matrix(spec)) { always_resident.push_back(spec); }
     }
     auto auxiliary = load(always_resident);
     const auto auxiliary_bytes = ggml_backend_buffer_get_size(auxiliary.buffer.get());
-    if (device_budget && auxiliary_bytes > device_budget - workspace_bytes) {
-        throw std::runtime_error("MAGI-2 device budget cannot hold the aligned resident parameters");
+    if (device_budget && (auxiliary_bytes >= device_budget || request_bytes > device_budget - auxiliary_bytes)) {
+        throw std::runtime_error("MAGI-2 device budget cannot hold the aligned resident parameters and request tensors");
     }
 
     streamed_ctx_.reset(metadata_context(schema.resident.size() - always_resident.size()));
@@ -287,17 +285,24 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
     }
     runtime.stream.set_repeat_graphs(false);
     stream_ = &runtime.stream;
-    size_t free = 0, total = 0;
-    ggml_backend_dev_memory(dev, &free, &total);
-    auto room = uint64_t(free);
-    if (device_budget) { room = std::min(room, device_budget - workspace_bytes - auxiliary_bytes); }
-    const size_t held = dense_homes_->hold(size_t(room));
-    workspace.reset();
-    note();
     resident_.push_back(std::move(auxiliary));
     device_budget_ = device_budget;
-    retained_device_bytes_ = auxiliary_bytes + held;
-    LLAMA_LOG_INFO("MAGI-2 shared dense placement on %s: %.2f MiB resident, %.2f MiB directly streamed\n",
+    retained_device_bytes_ = auxiliary_bytes;
+}
+
+void llama_magi2_preview_model::hold_dense(uint64_t workspace, uint64_t extra_room) {
+    if (!needs_dense_placement()) { return; }
+    if (!device_workspace_fits(workspace)) {
+        throw std::runtime_error("MAGI-2 graph cannot fit the configured CUDA device budget");
+    }
+    auto * dev = dense_homes_->device();
+    size_t free = 0, total = 0;
+    ggml_backend_dev_memory(dev, &free, &total);
+    uint64_t room = free > extra_room ? free - extra_room : 0;
+    if (device_budget_) { room = std::min(room, device_budget_ - retained_device_bytes_ - workspace); }
+    retained_device_bytes_ += dense_homes_->hold(size_t(room));
+    dense_placed_ = true;
+    LLAMA_LOG_INFO("MAGI-2 shared dense placement on %s: %.2f MiB resident, %.2f MiB streamed\n",
         ggml_backend_dev_name(dev), retained_device_bytes_ / 1048576.0, dense_homes_->streamed_bytes() / 1048576.0);
 }
 

@@ -34,6 +34,7 @@ struct llama_magi2_preview_schema {
 };
 
 const llama_magi2_preview_schema & llama_magi2_preview_tensor_schema();
+size_t llama_magi2_preview_resident_bytes(ggml_backend_buffer_type_t buft, bool mandatory_only = false);
 uint64_t llama_magi2_preview_stream_workspace(uint64_t request_bytes);
 
 // Model-load phase for the native engine. This is intentionally not an alternate
@@ -72,6 +73,8 @@ public:
     bool device_workspace_fits(uint64_t bytes) const noexcept {
         return !device_budget_ || bytes <= device_budget_ - retained_device_bytes_;
     }
+    bool needs_dense_placement() const noexcept { return dense_homes_ && !dense_placed_; }
+    void hold_dense(uint64_t workspace, uint64_t extra_room);
     bool streams_block(int32_t layer) const noexcept;
     bool is_streamed_weight(const ggml_tensor * tensor) const noexcept;
     size_t pin_dense(ssd::host::context_client * host);
@@ -94,4 +97,5 @@ private:
     ssd::stream::runtime * stream_ = nullptr;
     uint64_t retained_device_bytes_ = 0;
     uint64_t device_budget_ = 0;
+    bool dense_placed_ = false;
 };

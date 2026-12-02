@@ -94,6 +94,7 @@ class Device:
     pci_bus_id: Optional[str] = None
     # The request's minimum device working set when dense blocks can stream from SSD.
     staged_working_bytes: Optional[int] = None
+    resident_working_bytes: Optional[int] = None
 
     @property
     def index(self) -> Optional[int]:
@@ -263,7 +264,7 @@ def place_graph(
         if not device.gpu_experts and budget not in (0, "auto"):
             continue
         staged_budget = None
-        if free < workload.working_bytes:
+        if free < (device.resident_working_bytes or workload.working_bytes):
             floor = device.staged_working_bytes
             if floor is None or not 0 < floor <= free:
                 continue

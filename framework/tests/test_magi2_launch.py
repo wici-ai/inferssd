@@ -293,6 +293,30 @@ def test_preview_prefers_full_gpu_residency_when_available(preview, tmp_path):
 
 
 @pytest.mark.parametrize("preview", ("CUDA",), indirect=True)
+def test_preview_uses_native_candidate_residency_at_aligned_request_boundary(preview, tmp_path):
+    _, model, found, _, _, _ = preview
+    available = 10263 << 20
+    dense = 10674696448
+    found["model"]["dense_bytes"] = dense
+    found["minimum_workspace_bytes"] = 78383104
+    found["devices"][1].update(
+        free_bytes=available,
+        resident_working_bytes=dense + 99998504,
+        staged_working_bytes=1 << 30,
+    )
+    reserve = tmp_path / "reserve.ssd"
+    reserve.write_text("inferssd-settings 1\nvram.reserve_mib = 0\n")
+
+    staged = magi2.planned_arguments("native", model, 16, 16, 1, reserve, "CUDA1", None, tmp_path)
+    args = dict(zip(staged[::2], staged[1::2]))
+    assert int(args["--dense-device-budget"]) == available
+
+    found["devices"][1]["resident_working_bytes"] = available
+    resident = magi2.planned_arguments("native", model, 16, 16, 1, reserve, "CUDA1", None, tmp_path)
+    assert "--dense-device-budget" not in resident
+
+
+@pytest.mark.parametrize("preview", ("CUDA",), indirect=True)
 def test_preview_passes_actual_prompt_files_to_staged_admission(preview, tmp_path, monkeypatch):
     _, model, found, _, _, _ = preview
     found["minimum_workspace_bytes"] = (18 << 30) - found["model"]["dense_bytes"]

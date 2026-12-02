@@ -2,6 +2,7 @@
 #include "llama-magi2.h"
 
 #if defined(LLAMA_MAGI2_TEST_SCHEMA)
+#include "models/magi2-preview-denoiser.h"
 #include "models/magi2-preview-model.h"
 #include "models/magi2-preview-pipeline.h"
 #include "ssd/options.h"
@@ -472,18 +473,18 @@ int main(int argc, char ** argv) {
         const auto & schema = llama_magi2_preview_tensor_schema();
         require(schema.experts.size() == 108 && schema.resident.size() == 1227, "Preview geometry changed");
         require(schema.resident_bytes == 10674696448ull, "Preview resident byte total changed");
-        const uint64_t short_workspace = 60ull << 20;
-        const uint64_t long_workspace = short_workspace + (48ull << 20);
-        const uint64_t full_room = schema.resident_bytes + long_workspace;
-        const auto bound = llama_magi2::preview_dense_budget;
-        require(bound(0, full_room, schema.resident_bytes, long_workspace) == 0,
-                "fully resident MAGI-2 weights and actual request should fit");
-        require(bound(0, full_room - 1, schema.resident_bytes, long_workspace) == full_room - 1 &&
-                bound(0, full_room - 1, schema.resident_bytes, short_workspace) == 0,
-                "shrinking device room must account for the actual request before switching to staging");
-        require(bound(full_room - 1, full_room - 2, schema.resident_bytes, long_workspace) == full_room - 2 &&
-                bound(full_room - 1, full_room, schema.resident_bytes, long_workspace) == full_room - 1,
-                "an explicit staging limit must intersect the refreshed device budget");
+        const auto buft = ggml_backend_cpu_buffer_type();
+        const llama_magi2::preview_t2v_layout short_request(16, 16, 1, 0), long_request(16, 16, 1025, 0);
+        const auto short_workspace = llama_magi2::preview_request_bytes(short_request, 1, buft);
+        const auto long_workspace = llama_magi2::preview_request_bytes(long_request, 1, buft);
+        const auto multi_step = llama_magi2::preview_request_bytes(long_request, 2, buft);
+        const auto aligned_weights = llama_magi2_preview_resident_bytes(buft);
+        const uint64_t room = 10263ull << 20;
+        require(long_workspace >= 99998504 && multi_step > long_workspace &&
+                aligned_weights + short_workspace <= room && aligned_weights + long_workspace > room,
+                "native MAGI-2 residency omits aligned conditioning, rotary tables, indices, times or solver history");
+        std::printf("MAGI2_PREVIEW_REQUEST_BYTES positive=1025 negative=0 aligned=%zu full=%zu multi_step=%zu\n",
+                long_workspace, aligned_weights + long_workspace, multi_step);
         size_t f32 = 0, bf16 = 0, ema = 0;
         std::set<std::string> names;
         for (const auto & tensor : schema.experts) {
