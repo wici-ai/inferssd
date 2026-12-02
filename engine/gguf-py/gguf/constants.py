@@ -1037,6 +1037,15 @@ class MODEL_TENSOR(IntEnum):
     A_QF_SELF_ATTN_O       = auto()
     A_QF_SELF_ATTN_Q       = auto()
     A_QF_SELF_ATTN_V       = auto()
+    A_ENC_CNX_CONV        = auto()
+    A_ENC_CNX_NORM        = auto()
+    A_ENC_CNX_DW          = auto()
+    A_ENC_CNX_LS1         = auto()
+    A_ENC_CNX_FFN_NORM    = auto()
+    A_ENC_CNX_FFN_UP      = auto()
+    A_ENC_CNX_FFN_DOWN    = auto()
+    A_ENC_CNX_LS2         = auto()
+    A_MMPROJ_NORM         = auto()
     A_ENC_INP_PROJ        = auto() # gemma4
     A_ENC_CONV1D          = auto()
     A_ENC_CONV1D_NORM     = auto() # gemma3n
@@ -2056,6 +2065,15 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.A_QF_SELF_ATTN_O:           "a.proj_blk.{bid}.self_attn_out",
     MODEL_TENSOR.A_QF_SELF_ATTN_Q:           "a.proj_blk.{bid}.self_attn_q",
     MODEL_TENSOR.A_QF_SELF_ATTN_V:           "a.proj_blk.{bid}.self_attn_v",
+    MODEL_TENSOR.A_ENC_CNX_CONV:            "a.cnx.{bid}.conv.{xid}",
+    MODEL_TENSOR.A_ENC_CNX_NORM:            "a.cnx.{bid}.blk.{xid}.norm",
+    MODEL_TENSOR.A_ENC_CNX_DW:              "a.cnx.{bid}.blk.{xid}.dw",
+    MODEL_TENSOR.A_ENC_CNX_LS1:             "a.cnx.{bid}.blk.{xid}.ls1",
+    MODEL_TENSOR.A_ENC_CNX_FFN_NORM:        "a.cnx.{bid}.blk.{xid}.ffn_norm",
+    MODEL_TENSOR.A_ENC_CNX_FFN_UP:          "a.cnx.{bid}.blk.{xid}.ffn_up",
+    MODEL_TENSOR.A_ENC_CNX_FFN_DOWN:        "a.cnx.{bid}.blk.{xid}.ffn_down",
+    MODEL_TENSOR.A_ENC_CNX_LS2:             "a.cnx.{bid}.blk.{xid}.ls2",
+    MODEL_TENSOR.A_MMPROJ_NORM:             "mm.a.mlp_norm.{bid}",
     MODEL_TENSOR.A_ENC_INP_PROJ:            "a.input_projection",
     MODEL_TENSOR.A_ENC_CONV1D:              "a.conv1d.{bid}",
     MODEL_TENSOR.A_ENC_CONV2D:              "a.conv2d.{bid}",
@@ -2350,6 +2368,15 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.A_QF_SELF_ATTN_O,
         MODEL_TENSOR.A_QF_SELF_ATTN_Q,
         MODEL_TENSOR.A_QF_SELF_ATTN_V,
+        MODEL_TENSOR.A_ENC_CNX_CONV,
+        MODEL_TENSOR.A_ENC_CNX_NORM,
+        MODEL_TENSOR.A_ENC_CNX_DW,
+        MODEL_TENSOR.A_ENC_CNX_LS1,
+        MODEL_TENSOR.A_ENC_CNX_FFN_NORM,
+        MODEL_TENSOR.A_ENC_CNX_FFN_UP,
+        MODEL_TENSOR.A_ENC_CNX_FFN_DOWN,
+        MODEL_TENSOR.A_ENC_CNX_LS2,
+        MODEL_TENSOR.A_MMPROJ_NORM,
         MODEL_TENSOR.A_ENC_INP_PROJ,
         MODEL_TENSOR.A_ENC_CONV1D,
         MODEL_TENSOR.A_ENC_CONV2D,
@@ -6642,6 +6669,7 @@ class GGUFValueType(IntEnum):
 class VisionProjectorType:
     GRANITE4_VISION = "granite4_vision"
     GRANITE_SPEECH = "granite_speech"
+    VIBEVOICE_ASR = "vibevoice_asr"
     MINICPMV4_6 = "minicpmv4_6"
     MINICPMV4_7 = "minicpmv4_7"
     MINICPM_OCR_1_0 = "minicpm_ocr_1_0"
