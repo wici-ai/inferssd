@@ -164,15 +164,22 @@ def test_tuned_route_keeps_the_native_deferred_expert_budget(tmp_path):
 
 
 @pytest.mark.parametrize("platform", ["darwin", "windows"])
-def test_tuned_model_streams_oversized_dense_weights_with_native_experts(tmp_path, platform):
+@pytest.mark.parametrize("architecture", ["muse-spark", "qwen3next"])
+def test_tuned_model_streams_oversized_dense_weights_with_native_experts(
+    tmp_path, platform, architecture
+):
     inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
-    spec = replace(spec, template=str(tmp_path / "repo/engine/models/templates/muse-spark.jinja"))
+    if architecture == "muse-spark":
+        template = tmp_path / "repo/engine/models/templates/muse-spark.jinja"
+        spec = replace(spec, template=str(template))
+    else:
+        inputs = replace(inputs, profile=None)
     model_file(
         Path(spec.model),
         host,
         [("blk.0.attn_q.weight", (4096, 4096, 7), F32)]
         + [(f"blk.0.ffn_{r}_exps.weight", (4096, 4096, 32), Q8_0) for r in ("up", "gate", "down")],
-        {"general.architecture": "muse-spark"},
+        {"general.architecture": architecture},
     )
     host["available_memory"] = 640 << 20
 
@@ -185,6 +192,23 @@ def test_tuned_model_streams_oversized_dense_weights_with_native_experts(tmp_pat
     receipt = json.loads(result.outputs[-1].text)
     assert receipt["ssd_weights"]["resident_bytes"] == 448 << 20
     assert receipt["effective"]["values"]["expert.source"] == [spec.model]
+
+
+def test_qwen3next_keeps_experts_resident_when_they_fit(tmp_path):
+    inputs, spec, host, adapter, out = setup(tmp_path, "darwin", automatic=True)
+    model_file(
+        Path(spec.model),
+        host,
+        [("blk.0.attn_norm.weight", (256,), F32)]
+        + [(f"blk.0.ffn_{r}_exps.weight", (256, 256, 4), Q8_0) for r in ("up", "gate", "down")],
+        {"general.architecture": "qwen3next"},
+    )
+    host["available_memory"] = 640 << 20
+
+    result = resolve(replace(inputs, profile=None), spec, adapter, out, "darwin")
+
+    assert "--defer-experts" not in result.argv
+    assert json.loads(result.outputs[-1].text)["effective"]["values"]["expert.source"] == []
 
 
 def test_explicit_cap_selects_the_native_reader_and_respects_available_memory(tmp_path):
@@ -802,7 +826,7 @@ def test_qwen_profiles_launch_with_the_template_in_their_gguf(tmp_path, profile)
 
 def test_unknown_profile_refused_before_native_file(tmp_path):
     inputs, spec, _, adapter, out = setup(tmp_path)
-    with pytest.raises(ValueError, match="dsv, muse, kimi-k3, qwen4exp, qwen35moe"):
+    with pytest.raises(ValueError, match="dsv, muse, kimi-k3, qwen4exp, qwen3next, qwen35moe"):
         resolve(replace(inputs, profile="qwen"), spec, adapter, out)
     assert not (out / "settings.ssd").exists()
 

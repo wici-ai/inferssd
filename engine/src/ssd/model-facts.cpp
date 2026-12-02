@@ -136,6 +136,12 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
         }
     }
     if (routed.empty()) { out += "null"; return; }
+    // Every Qwen3-Next block is routed. A file can pack gate/up together, so
+    // select the grouped executor only if every layer has its separate triple.
+    if (ml.get_arch() == LLM_ARCH_QWEN3NEXT && routed.size() != hparams.n_layer_all()) {
+        out += "null";
+        return;
+    }
 #if defined(LLAMA_SSD_STORE)
     auto opened = ssd::store::source_index::open(ml.paths);
     if (!opened) { out += "null"; return; }

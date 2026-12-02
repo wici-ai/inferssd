@@ -99,6 +99,7 @@ PROFILES: dict[str, Optional[str]] = {
     "muse": "muse-spark.jinja",
     "kimi-k3": None,
     "qwen4exp": None,  # Qwen3.8-Flash-Next
+    "qwen3next": None,  # Qwen3-Next GGUFs that expose separate routed weights
     "qwen35moe": None,  # Qwen3.6-35B-A3B; its GGUF carries the model's sampling
     "gemma4": None,  # Gemma 4
 }
@@ -108,6 +109,7 @@ SSD_ARCHITECTURES = {
     "muse-spark": "muse",
     "kimi-k3": "kimi-k3",
     "qwen4exp": "qwen4exp",
+    "qwen3next": "qwen3next",
     "qwen35moe": "qwen35moe",
 }
 # The default launch profile also covers ordinary-graph models.
@@ -475,10 +477,17 @@ def _resolve(
         if not s.value("is_file", path):
             raise ValueError("missing GGUF file: " + path)
     profile = s.inputs.profile or ARCHITECTURES.get(facts.architecture or "")
+    streams_weights = platform in WEIGHT_STREAMING_PLATFORMS
+    available = cast(Optional[int], s.value("available_memory")) if streams_weights else None
+    host_limit = memory if available is None else min(memory, available)
     routed = facts.experts
     experts = (
         routed is not None and facts.architecture in SSD_ARCHITECTURES and not spec.no_ssd_experts
     )
+    if experts and facts.architecture == "qwen3next" and not s.inputs.profile:
+        experts = spec.weight_budget_mib is not None or facts.total_tensor_bytes > host_weight_room(
+            host_limit
+        )
     mmproj = s.text("absolute_path", spec.mmproj) if spec.mmproj else None
     if mmproj is not None and not s.value("is_file", mmproj):
         raise ValueError("missing multimodal projector: " + mmproj)
@@ -486,14 +495,12 @@ def _resolve(
     explicit_stream_mib = None
     may_stream = False
     stream_inputs: dict[str, object] = {}
-    if platform in WEIGHT_STREAMING_PLATFORMS:
+    if streams_weights:
         # Host-only size selects preflight defaults. Only the native fitter decides
         # whether the final text, draft and projector placement needs staging.
         resident = facts.dense_bytes if experts else facts.total_tensor_bytes
         if mmproj is not None:
             resident += cast(int, s.value("file_size", mmproj))
-        available = cast(Optional[int], s.value("available_memory"))
-        host_limit = memory if available is None else min(memory, available)
         may_stream = resident > host_weight_room(host_limit)
         stream_inputs = {
             "resident_bytes": resident,
@@ -531,7 +538,7 @@ def _resolve(
         or mmproj is not None
         and automatic_host_limit is not None
         or explicit_stream_mib is not None
-        or profile == "kimi-k3"
+        or profile in ("kimi-k3", "qwen3next")
         or not experts
         and profile != "gemma4"
     )
