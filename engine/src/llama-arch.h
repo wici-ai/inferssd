@@ -168,6 +168,7 @@ enum llm_arch {
     LLM_ARCH_MELLUM = 155,
     LLM_ARCH_MINICPM5_MOE = 157,
     LLM_ARCH_BAILINGMOE3 = 158,
+    LLM_ARCH_LAGUNA = 159,
 };
 
 enum llm_kv {

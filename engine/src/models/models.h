@@ -723,6 +723,10 @@ struct llm_build_olmo2 : public llm_graph_context {
     llm_build_olmo2(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_laguna : public llm_graph_context {
+    llm_build_laguna(const llama_model & model, const llm_graph_params & params);
+};
+
 template<bool iswa>
 struct llm_build_mellum : public llm_graph_context {
     llm_build_mellum(const llama_model & model, const llm_graph_params & params);

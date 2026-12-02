@@ -2207,10 +2207,69 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 }
                 type = LLM_TYPE_UNKNOWN;
             } break;
+        case LLM_ARCH_LAGUNA:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT, hparams.n_layer_dense_lead, false);
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, hparams.n_block());
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC, hparams.expert_gating_func, false);
+                if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_NONE) {
+                    hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
+                }
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE, hparams.expert_weights_scale, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM, hparams.expert_weights_norm, false);
+                if (!hparams.n_expert || !hparams.n_expert_used || hparams.n_expert_used > hparams.n_expert ||
+                        hparams.n_layer_dense_lead >= hparams.n_layer) {
+                    throw std::runtime_error("invalid Laguna expert counts or dense prefix");
+                }
+
+                hparams.n_expert_shared = 1;
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT, hparams.n_expert_shared, false);
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+                if (hparams.n_ff_shexp == 0) {
+                    hparams.n_ff_shexp = hparams.n_ff_exp_by_layer[hparams.n_layer_dense_lead] * hparams.n_expert_shared;
+                }
+                if (!hparams.n_ff_shexp) {
+                    throw std::runtime_error("Laguna requires a positive shared expert width");
+                }
+
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false);
+                if (hparams.n_swa > 0) {
+                    if (ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, false)) {
+                        uint32_t count = 0;
+                        ml.get_arr_n(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, count);
+                        if (count != hparams.n_block()) {
+                            throw std::runtime_error("Laguna requires a sliding-window flag for every block");
+                        }
+                    } else {
+                        uint32_t period = 4;
+                        ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, period, false);
+                        hparams.set_swa_pattern(period, true);
+                    }
+                    hparams.swa_type = hparams.is_swa_any() ? LLAMA_SWA_TYPE_STANDARD : LLAMA_SWA_TYPE_NONE;
+                    hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+                    hparams.rope_freq_scale_train_swa = 1.0f;
+                    ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+                }
+
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    const auto head = hparams.n_embd_head_k(il);
+                    const auto rotated = hparams.n_rot(il);
+                    if (!head || head != hparams.n_embd_head_v(il) || !rotated || rotated % 2 || rotated > head ||
+                            (il >= hparams.n_layer_dense_lead && !hparams.n_ff_exp_by_layer[il])) {
+                        throw std::runtime_error(format("invalid Laguna attention dimensions or expert width at layer %u", il));
+                    }
+                }
+                switch (hparams.n_layer) {
+                    case 40: type = LLM_TYPE_30B_A3B; break;
+                    case 70: type = LLM_TYPE_230B_A10B; break;
+                    default: type = LLM_TYPE_UNKNOWN;
+                }
+            } break;
         case LLM_ARCH_MELLUM:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
-                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_mellum, hparams.n_block());
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, hparams.n_block());
                 ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false);
                 hparams.expert_weights_norm = true;
                 hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX;
@@ -2243,10 +2302,10 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     if (!head || head % 2 || head != hparams.n_embd_head_v(il) || head != hparams.n_rot(il)) {
                         throw std::runtime_error(format("invalid Mellum attention dimensions at layer %u", il));
                     }
-                    if (hparams.n_ff_exp_mellum[il] == 0) {
-                        hparams.n_ff_exp_mellum[il] = hparams.n_ff(il) / hparams.n_expert_used;
+                    if (hparams.n_ff_exp_by_layer[il] == 0) {
+                        hparams.n_ff_exp_by_layer[il] = hparams.n_ff(il) / hparams.n_expert_used;
                     }
-                    if (hparams.n_ff_exp_mellum[il] == 0) {
+                    if (hparams.n_ff_exp_by_layer[il] == 0) {
                         throw std::runtime_error(format("invalid Mellum expert width at layer %u", il));
                     }
                 }
@@ -6898,6 +6957,74 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         }
                     }
                 } break;
+            case LLM_ARCH_LAGUNA:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    if (output == nullptr) {
+                        // tied embeddings fallback
+                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                    }
+
+                    const int64_t n_ff_shexp = hparams.n_ff_shexp;
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+                        const int64_t n_embd_head_k = hparams.n_embd_head_k(i);
+                        const int64_t n_embd_head_v = hparams.n_embd_head_v(i);
+                        const int64_t n_ff_exp = hparams.n_ff_exp_by_layer[i];
+                        const int64_t n_ff = hparams.n_ff(i);
+
+                        // Per-layer head count — Laguna varies n_head between full and SWA
+                        // layers (48 vs 64 in XS.2). KV head count is uniform.
+                        const int64_t n_head_il    = hparams.n_head(i);
+                        const int64_t n_head_kv_il = hparams.n_head_kv(i);
+                        const int64_t n_embd_q_il  = n_embd_head_k * n_head_il;
+                        const int64_t n_embd_k_il  = n_embd_head_k * n_head_kv_il;
+                        const int64_t n_embd_v_il  = n_embd_head_v * n_head_kv_il;
+
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+
+                        create_tensor_qkv(layer, i, n_embd, n_embd_q_il, n_embd_k_il, n_embd_v_il, 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_q_il, n_embd}, 0);
+
+                        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, 0);
+                        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, 0);
+
+                        // The gate projects either one scalar per head or one per output element.
+                        const auto gate = tn(LLM_TENSOR_ATTN_GATE, "weight", i);
+                        const auto * gate_meta = ml.get_tensor_meta(gate.str().c_str());
+                        const int64_t n_gate_out = gate_meta ? gate_meta->ne[1] : n_head_il;
+                        if (n_gate_out != n_head_il && n_gate_out != n_embd_q_il) {
+                            throw std::runtime_error(format("Laguna layer %d: invalid attention gate width %lld", i, (long long) n_gate_out));
+                        }
+                        layer.wqkv_gate = create_tensor(gate, {n_embd, n_gate_out}, 0);
+
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+
+                        if ((uint32_t)i >= hparams.n_layer_dense_lead) {
+                            // MoE layer
+                            layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, 0);
+                            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert}, 0);
+
+                            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd,   n_ff_exp, n_expert}, 0);
+                            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd,   n_ff_exp, n_expert}, 0);
+                            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd,   n_expert}, 0);
+
+                            // Always-on shared expert.
+                            layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd,    n_ff_shexp}, 0);
+                            layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd,    n_ff_shexp}, 0);
+                            layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd},    0);
+                        } else {
+                            // Dense layer (the leading n_layer_dense_lead layers)
+                            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
+                            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+                            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff,   n_embd}, 0);
+                        }
+                    }
+                } break;
             case LLM_ARCH_MELLUM:
                 {
                     tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
@@ -6908,7 +7035,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         auto & layer = layers[i];
                         const int64_t head_dim = hparams.n_embd_head_k(i);
                         const int64_t q_dim = head_dim * hparams.n_head(i);
-                        const int64_t n_ff_exp = hparams.n_ff_exp_mellum[i];
+                        const int64_t n_ff_exp = hparams.n_ff_exp_by_layer[i];
                         layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
                         create_tensor_qkv(layer, i, n_embd, q_dim, hparams.n_embd_k_gqa(i), hparams.n_embd_v_gqa(i), 0);
                         layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {q_dim, n_embd}, 0);
@@ -11985,6 +12112,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_minicpm5_moe>(*this, params);
             } break;
+        case LLM_ARCH_LAGUNA:
+            {
+                llm = std::make_unique<llm_build_laguna>(*this, params);
+            } break;
         case LLM_ARCH_MELLUM:
             {
                 if (hparams.swa_type == LLAMA_SWA_TYPE_STANDARD) {
@@ -12594,6 +12725,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_PANGU_EMBED:
         case LLM_ARCH_ERGO:
         case LLM_ARCH_MINICPM5_MOE:
+        case LLM_ARCH_LAGUNA:
         case LLM_ARCH_MELLUM:
         case LLM_ARCH_AFMOE:
         case LLM_ARCH_QWEN3NEXT:

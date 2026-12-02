@@ -339,6 +339,14 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, 25.0f);
     }
 
+    if (arch == LLM_ARCH_LAGUNA) {
+        ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE, 1.0f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
+        ms.add_kv(LLM_KV_EXPERT_GATING_FUNC, uint32_t(2));
+        ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA, 10000.0f);
+    }
+
     if (arch == LLM_ARCH_MINICPM5_MOE) {
         ms.add_kv(LLM_KV_EXPERT_SHARED_COUNT, uint32_t(1));
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE, 1.0f);
@@ -612,6 +620,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_DBRX:
         case LLM_ARCH_OLMOE:
         case LLM_ARCH_MINICPM5_MOE:
+        case LLM_ARCH_LAGUNA:
         case LLM_ARCH_MELLUM:
         case LLM_ARCH_MUSE_SPARK:
         case LLM_ARCH_ARCTIC:
