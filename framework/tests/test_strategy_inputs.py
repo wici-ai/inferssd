@@ -536,8 +536,8 @@ def test_linux_runtime_reads_rocm_gpus_through_amdkfd(tmp_path):
     first, second = "GPU-b8dff1e274ce6c9f", "GPU-0000000000001111"
     gpus = read_runtime(host=RuntimeHost(tmp_path, affinity=(0,), commands=commands)).gpus
     assert gpus == (
-        GPUState(first, 34208743424 - (2 << 30), 1, "ROCm"),
-        GPUState(second, 15 << 30, 0, "ROCm"),
+        GPUState(first, 34208743424 - (2 << 30), 1, "ROCm", "0000:03:00.0"),
+        GPUState(second, 15 << 30, 0, "ROCm", "0000:08:00.0"),
     )
     # ROCR_VISIBLE_DEVICES selects among amdkfd's GPUs, then HIP_VISIBLE_DEVICES (or
     # CUDA_VISIBLE_DEVICES, which HIP reads for it) among those it leaves.

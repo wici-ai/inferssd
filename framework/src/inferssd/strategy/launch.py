@@ -123,7 +123,16 @@ def plan(
 
     def read_runtime(characteristics: Optional[Characteristics], routed: bool) -> RuntimeFacts:
         backends = tier_backends(gpu_backends, characteristics) if routed else []
-        value = runtime_facts_from(s.value("runtime_facts", *backends))
+        addresses = (
+            ()
+            if whole_graph is None
+            else tuple(
+                f"ROCm@{device.pci_bus_id}"
+                for device in whole_graph.devices
+                if device.backend == "ROCm" and device.pci_bus_id is not None
+            )
+        )
+        value = runtime_facts_from(s.value("runtime_facts", *backends, *addresses))
         if value.cuda_uuids is None and characteristics is not None:
             # Legacy recordings kept memory readings and the unmasked native profile.
             order = cuda_device_order(characteristics, s.env.get("CUDA_DEVICE_ORDER"))
