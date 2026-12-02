@@ -1148,7 +1148,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 ml.get_key(LLM_KV_METIS_CONTINUATION_LOGIT_LIMIT,    hparams.metis_cont_limit);
 
                 const uint32_t n_pass = hparams.metis_n_pass;
-                if (!n_pass || hparams.n_layer % n_pass != 0 || hparams.nextn_predict_layers ||
+                if (!n_pass || hparams.n_layer % n_pass != 0 ||
                         !hparams.dsv4_hc_mult || !hparams.metis_n_mem || !hparams.metis_n_route ||
                         !hparams.metis_pass_lora_rank || !std::isfinite(hparams.metis_cont_limit) || hparams.metis_cont_limit < 0 ||
                         !std::isfinite(hparams.ssm_norm_eps) || hparams.ssm_norm_eps < 0 ||

@@ -125,6 +125,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     uint32_t n_head  = 2;
     uint32_t n_ff    = 384;
     uint32_t n_layer = 2;
+    if (arch == LLM_ARCH_QWEN3TTS) {
+        n_vocab = 3072; // Match the codec output width used by the talker.
+    }
     if (arch == LLM_ARCH_HRM_TEXT) {
         n_layer = 12; // Two layers per stack, two high cycles and two low cycles.
     } else if (arch == LLM_ARCH_GLM5_NEXT) {
@@ -168,6 +171,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head  = 8;
         n_ff    = 1024;
         n_layer = 6;
+    } else if (arch == LLM_ARCH_DEEPSEEK4) {
+        n_embd = 128;
+        n_ff   = 192;
+        n_layer = 3;
     } else if (arch == LLM_ARCH_DEEPSEEK2
             || arch == LLM_ARCH_DEEPSEEK32
             || arch == LLM_ARCH_MISTRAL_LARGE4
@@ -239,17 +246,21 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head_per_layer);
     } else if (arch == LLM_ARCH_RAON1_MINI || arch == LLM_ARCH_GLM5_NEXT) {
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head);
-        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, std::vector<uint32_t>{0, 1});
+        std::vector<uint32_t> heads(n_block, 1);
+        heads[0] = 0;
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, heads);
     } else if (arch == LLM_ARCH_HY_V4_FLASH) {
-        std::vector<uint32_t> heads(n_layer);
-        for (uint32_t il = 0; il < n_layer; ++il) {
+        std::vector<uint32_t> heads(n_block);
+        for (uint32_t il = 0; il < n_block; ++il) {
             heads[il] = n_head * (1 + il % 2);
         }
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, heads);
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, uint32_t(1));
     } else if (arch == LLM_ARCH_METIS16) {
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head);
-        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, std::vector<uint32_t>{0, n_head, 0, n_head});
+        std::vector<uint32_t> heads(n_block, n_head);
+        heads[0] = heads[2] = 0;
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, heads);
     } else if (arch == LLM_ARCH_KIMI_K3 || arch == LLM_ARCH_KIMI_K31 || arch == LLM_ARCH_BAILINGMOE3) {
         // KDA layers keep their query heads and use a zero KV-head count to select recurrence.
         std::vector<uint32_t> kv_heads(n_block, n_head);
@@ -258,7 +269,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, kv_heads);
     } else {
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head);
-        const uint32_t n_head_kv = arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MINIMAX_M3
+        const uint32_t n_head_kv = arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MINIMAX_M3
             ? 1 : (arch == LLM_ARCH_MAION_CODER || arch == LLM_ARCH_ZAYA1 || arch == LLM_ARCH_BEAM) ? 2 : n_head;
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head_kv);
     }
@@ -269,7 +280,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   head_dim);
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, head_dim);
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   head_dim);
-    } else if (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MINIMAX_M3) {
+    } else if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MINIMAX_M3) {
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   n_embd_head/2);
@@ -299,7 +310,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,      1e-5f);
     ms.add_kv(LLM_KV_ATTENTION_GROUPNORM_EPS,          1e-5f);
     ms.add_kv(LLM_KV_ATTENTION_GROUPNORM_GROUPS,       uint32_t(8));
-    ms.add_kv(LLM_KV_ATTENTION_Q_LORA_RANK,            arch == LLM_ARCH_DEEPSEEK41 ? uint32_t(64) : uint32_t(512));
+    ms.add_kv(LLM_KV_ATTENTION_Q_LORA_RANK,            arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 ? uint32_t(64) : uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_KV_LORA_RANK,           uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT, uint32_t(8));
     ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,         n_ctx/8);
@@ -379,7 +390,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_TEMPERATURE_LENGTH, uint32_t(8));
     } else if (arch == LLM_ARCH_RICURSIVE) {
         const std::array<bool, 4> pattern{true, false, true, false};
-        const std::array<float, 4> clamps{2.0f, 0.0f, 2.0f, 0.0f};
+        std::vector<float> clamps(n_block, 0.0f);
+        clamps[0] = clamps[2] = 2.0f;
         const LLM_KV kv(arch);
         gguf_set_arr_data(ret.get(), kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(),
                 GGUF_TYPE_BOOL, pattern.data(), pattern.size());
@@ -578,10 +590,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>(n_block, 4));
     }
 
-    if (arch == LLM_ARCH_DEEPSEEK41) {
-        ms.add_kv(LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,         uint32_t(8));
+    if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) {
+        ms.add_kv(LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,         n_head);
         ms.add_kv(LLM_KV_ATTENTION_OUTPUT_LORA_RANK,           uint32_t(32));
-        std::vector<uint32_t> compress_ratios = {0, 0, 2, 2, 1, 1};
+        std::vector<uint32_t> compress_ratios = arch == LLM_ARCH_DEEPSEEK4 ?
+            std::vector<uint32_t>{0, 4, 128} : std::vector<uint32_t>{0, 0, 2, 2, 1, 1};
         compress_ratios.resize(n_block, compress_ratios.back());
         ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,            compress_ratios);
         ms.add_kv(LLM_KV_ATTENTION_COMPRESS_ROPE_FREQ_BASE,    160000.0f);
@@ -591,7 +604,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_HASH_LAYER_COUNT,                     uint32_t(0));
         ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP,                     10.0f);
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,                  true);
+    }
 
+    if (arch == LLM_ARCH_DEEPSEEK41) {
         std::vector<int32_t> token_map(n_vocab);
         for (uint32_t i = 0; i < n_vocab; ++i) {
             token_map[i] = (int32_t) (i % 61);
@@ -641,7 +656,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERT_COUNT,               uint32_t(2));
         ms.add_kv(LLM_KV_EXPERT_USED_COUNT,          uint32_t(1));
         ms.add_kv(LLM_KV_EXPERT_SHARED_COUNT,        uint32_t(1));
-        const uint32_t gating = arch == LLM_ARCH_DEEPSEEK41 ? LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS :
+        const uint32_t gating = arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 ? LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS :
             arch == LLM_ARCH_MISTRAL_LARGE4 ? LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX : LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
         ms.add_kv(LLM_KV_EXPERT_GATING_FUNC,         gating);
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,       1.0f);
@@ -710,7 +725,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_XIELU_BETA,                1.0f);
     ms.add_kv(LLM_KV_XIELU_EPS,                 1.0e-7f);
     ms.add_kv(LLM_KV_SSM_INNER_SIZE,            arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE ||
-                arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_ZONOS3 ? 256 : 2*n_embd);
+                arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_CLEF || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_ZONOS3 ? 256 : 2*n_embd);
     if (arch == LLM_ARCH_ZONOS3) {
         ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, uint32_t(4));
         ms.add_kv(LLM_KV_MOE_LATENT_SIZE, n_embd / 2);
@@ -722,6 +737,22 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_KDA_HEAD_DIM,              uint32_t(128));
     ms.add_kv(LLM_KV_WKV_HEAD_SIZE,             n_embd/n_head);
     ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,         uint32_t(3));
+
+    if (llm_arch_uses_clef_head(arch)) {
+        ms.add_kv(LLM_KV_DECISION_ROUTING_BLOCK_COUNT, uint32_t(1));
+        ms.add_kv(LLM_KV_DECISION_BLOCK_COUNT,         uint32_t(1));
+        ms.add_kv(LLM_KV_DECISION_HEAD_COUNT,          uint32_t(2));
+
+        // The decision loader infers its hidden and feed-forward widths from these shapes.
+        const LLM_TN tn(arch);
+        ggml_context_ptr meta(ggml_init({2 * ggml_tensor_overhead(), nullptr, true}));
+        auto * memory = ggml_new_tensor_2d(meta.get(), GGML_TYPE_F32, n_embd, 32);
+        auto * expand = ggml_new_tensor_2d(meta.get(), GGML_TYPE_F32, 32, 64);
+        ggml_set_name(memory, tn(LLM_TENSOR_DECISION_PROJ_MEMORY, "weight").str().c_str());
+        ggml_set_name(expand, tn(LLM_TENSOR_DEC_FFN_UP, "weight", 0).str().c_str());
+        gguf_add_tensor(ret.get(), memory);
+        gguf_add_tensor(ret.get(), expand);
+    }
 
     for (uint32_t il = 0; il < n_layer; il++) {
         ggml_tensor t;
@@ -747,7 +778,7 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
 // than threads the spinning threads slow everything down (4 of them made --nextn 25 times slower on 3 cores, the
 // hosted macOS runner's).
 static bool test_returns_embeddings(const llama_model & model) {
-    return model.arch == LLM_ARCH_GEMMA_EMBEDDING2 || model.arch == LLM_ARCH_TINY_VOCA;
+    return model.arch == LLM_ARCH_GEMMA_EMBEDDING2 || model.arch == LLM_ARCH_TINY_VOCA || llm_arch_uses_clef_head(model.arch);
 }
 
 static llama_context_params get_ctx_params(const llama_model & model, bool encode) {
@@ -755,7 +786,7 @@ static llama_context_params get_ctx_params(const llama_model & model, bool encod
     ctx_params.n_ctx = 0;
     ctx_params.n_threads = 1;
     ctx_params.n_threads_batch = 1;
-    if (!encode && model.hparams.causal_attn) {
+    if (!encode && model.hparams.causal_attn && !llm_arch_uses_clef_head(model.arch)) {
         ctx_params.n_ubatch = 64;
     }
     if (test_returns_embeddings(model)) {
@@ -792,6 +823,26 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
 
 static std::vector<float> get_test_outputs(
         llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, bool encode = false) {
+    if (llm_arch_uses_clef_head(model->arch)) {
+        GGML_ASSERT(tokens.size() >= 6);
+        std::vector<llama_token> token_ids(tokens);
+        llama_batch batch = llama_batch_get_one(token_ids.data(), token_ids.size());
+        std::vector<int32_t> tags(tokens.size(), LLAMA_DECISION_ORDER_NONE);
+        const int32_t question = (1 << LLAMA_DECISION_CLEF_TAG_SHIFT) | LLAMA_DECISION_ORDER_QUESTION_CHOICE;
+        const int32_t option_a = (2 << LLAMA_DECISION_CLEF_TAG_SHIFT) | LLAMA_DECISION_ORDER_OPTION;
+        const int32_t option_b = (3 << LLAMA_DECISION_CLEF_TAG_SHIFT) | LLAMA_DECISION_ORDER_OPTION;
+        tags[0] = tags[1] = question;
+        tags[2] = tags[3] = option_a;
+        tags[4] = tags[5] = option_b;
+        if (llama_decode_with_decision_order(lctx, batch, tags.data()) != 0) {
+            throw std::runtime_error("failed to evaluate the decision head");
+        }
+        const float * scores = llama_get_embeddings(lctx);
+        if (!scores || !std::isfinite(scores[0]) || !std::isfinite(scores[1])) {
+            throw std::runtime_error("missing decision option scores");
+        }
+        return {scores[0], scores[1]};
+    }
     const bool embeddings = test_returns_embeddings(*model);
     const uint32_t output_width = embeddings ? model->hparams.n_embd_out() : llama_vocab_n_tokens(llama_model_get_vocab(model));
     const uint32_t n_ctx    = llama_n_ctx(lctx);
@@ -835,6 +886,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_QWEN3MOE:
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_QWEN3VLMOE:
+        case LLM_ARCH_CLEF_OMNI:
         case LLM_ARCH_ZONOS3:
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_CLOVER_MOE:
@@ -857,6 +909,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_DEEPSEEK2:
         case LLM_ARCH_DEEPSEEK32:
         case LLM_ARCH_MISTRAL_LARGE4:
+        case LLM_ARCH_DEEPSEEK4:
         case LLM_ARCH_DEEPSEEK41:
         case LLM_ARCH_GLM4_MOE:
         case LLM_ARCH_GLM_DSA:
@@ -955,8 +1008,8 @@ static bool arch_supported(const llm_arch arch) {
     if (arch == LLM_ARCH_VLLM_DECISION2) {
         return false; // the decision head requires tagged endpoint embeddings instead of generation logits
     }
-    if (arch == LLM_ARCH_DFLASH) {
-        return false; // requires a target graph, target features, and the draft cache
+    if (arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+        return false; // These sidecars require a paired target and cannot run standalone.
     }
 
     // FIXME some models are segfaulting with WebGPU:
