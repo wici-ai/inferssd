@@ -29,4 +29,5 @@ struct provider_v1 {
     void * (*stream)(ggml_backend_t);
 };
 using get_provider_v1 = const provider_v1 * (*)();
+using get_dev_provider_v1 = const provider_v1 * (*)(ggml_backend_dev_t);
 }} // namespace ssd::gpu

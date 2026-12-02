@@ -6,6 +6,7 @@
 ## Using InferSSD
 
 - [Quick start](quickstart.md): build and launch on macOS or Linux.
+- [Supported models](model-compatibility.md): downloads, SSD expert adapters, native GGUF families and multimodal input.
 - [macOS package](macos-package.md): the prebuilt Apple Silicon package, how it is made and published.
 - [Docker](docker.md): the Linux image for NVIDIA GPUs, and the options a container needs.
 - [Apple Silicon deployment](mac-launcher.md): Metal build, cache and thread settings.
