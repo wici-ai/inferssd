@@ -89,7 +89,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--kv-grow] [--nextn] [--engram-layouts] [--dense-ssd] [--default-ssd-context] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--kv-grow] [--nextn] [--engram-layouts] [--dense-ssd] [--default-ssd-context] [--ssd-context-device] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -2958,12 +2958,45 @@ static std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> spi
     return options;
 }
 
-static void test_flash_spill_backend(const std::filesystem::path & directory, size_t seed) {
+struct reported_device_room {
+    static inline size_t available = 0;
+    ggml_backend_dev_t device;
+    decltype(ggml_backend_device_i::get_memory) original;
+
+    reported_device_room(ggml_backend_dev_t device, size_t bytes) : device(device), original(device->iface.get_memory) {
+        available = bytes;
+        device->iface.get_memory = [](ggml_backend_dev_t, size_t * free, size_t * total) {
+            *free = available;
+            *total = std::max(available, size_t(1) << 30);
+        };
+    }
+    ~reported_device_room() { device->iface.get_memory = original; }
+};
+
+struct fixed_device_kv {
+    static inline decltype(ggml_backend_reg_i::get_proc_address) original = nullptr;
+    ggml_backend_reg_t registry;
+
+    explicit fixed_device_kv(ggml_backend_dev_t device) : registry(ggml_backend_dev_backend_reg(device)) {
+        original = registry->iface.get_proc_address;
+        registry->iface.get_proc_address = [](ggml_backend_reg_t reg, const char * name) -> void * {
+            return std::strcmp(name, "ggml_backend_dev_buffer_type_growable") == 0 || !original ? nullptr : original(reg, name);
+        };
+    }
+    ~fixed_device_kv() { registry->iface.get_proc_address = original; }
+};
+
+static ggml_backend_dev_t physical_kv_device() {
     auto * gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
     if (!gpu) {
         gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
     }
-    if (!gpu || std::strstr(ggml_backend_dev_description(gpu), "Paravirtual")) {
+    return gpu && !std::strstr(ggml_backend_dev_description(gpu), "Paravirtual") ? gpu : nullptr;
+}
+
+static void test_flash_spill_backend(const std::filesystem::path & directory, size_t seed) {
+    auto * gpu = physical_kv_device();
+    if (!gpu) {
         printf("KV Flash Attention placement: skipped (no physical GPU backend)\n");
         return;
     }
@@ -3027,17 +3060,7 @@ static void test_flash_spill_backend(const std::filesystem::path & directory, si
         // without constraining the physical device while running the fixture.
         llama_context_ptr context;
         {
-            struct restore_report {
-                ggml_backend_dev_t device;
-                decltype(ggml_backend_device_i::get_memory) get_memory;
-                ~restore_report() { device->iface.get_memory = get_memory; }
-            } restore{gpu, gpu->iface.get_memory};
-            static size_t reported_free;
-            reported_free = available;
-            gpu->iface.get_memory = [](ggml_backend_dev_t, size_t * free, size_t * total) {
-                *free = reported_free;
-                *total = size_t(1) << 30;
-            };
+            reported_device_room measured(gpu, available);
             context.reset(llama_init_from_model(model.get(), params));
         }
         if (!context) { throw std::runtime_error("failed to create the Flash Attention placement test context"); }
@@ -3082,7 +3105,102 @@ static void test_flash_spill_backend(const std::filesystem::path & directory, si
     }
 }
 
-static void test_default_ssd_context(size_t seed) {
+static void test_resident_dsv4_backend(const std::filesystem::path & directory, size_t seed) {
+    auto * gpu = physical_kv_device();
+    if (!gpu) {
+        printf("KV resident DeepSeek context: skipped (no physical GPU backend)\n");
+        return;
+    }
+
+    // A fixed resident DeepSeek compressed cache should retain the normal storage while backing is armed.
+    const uint32_t trained = 262144;
+    const uint32_t prompt = 523;
+    auto fixture = get_gguf_ctx(LLM_ARCH_DEEPSEEK41, moe_mandatory(LLM_ARCH_DEEPSEEK41), trained);
+    ggml_backend_dev_t devices[] = {gpu, nullptr};
+    auto model_params = llama_model_default_params();
+    model_params.devices = devices;
+    model_params.n_gpu_layers = 999;
+    model_params.progress_callback = silent_model_load_progress;
+    llama_model_ptr model(llama_model_init_from_user(fixture.get(), set_tensor_data, &seed, model_params));
+    if (!model) { throw std::runtime_error("failed to create the resident DeepSeek fixture"); }
+    const auto tokens = get_tokens(prompt + 1, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
+    auto params = llama_context_default_params();
+    params.n_ctx = 32768 + 256;
+    params.n_batch = params.n_ubatch = prompt;
+    params.n_threads = params.n_threads_batch = 1;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    const auto request = [&](llama_context * context) {
+        if (!llama_ssd_prefill_phase(context, true, prompt, prompt)) {
+            throw std::runtime_error("failed to reserve the resident DeepSeek prefill");
+        }
+        auto logits = decode_range(context, tokens, 0, prompt);
+        if (!llama_ssd_prefill_phase(context, false, 0, 0)) {
+            throw std::runtime_error("failed to restore the resident DeepSeek decode graph");
+        }
+        const auto next = decode_range(context, tokens, prompt, prompt + 1);
+        logits.insert(logits.end(), next.begin(), next.end());
+        return logits;
+    };
+
+    auto backing = spill_options(directory, (directory / "flash-resident.jsonl").u8string());
+    {
+        // Exercise fixed device buffers even on a backend that can otherwise grow in place.
+        fixed_device_kv fixed(gpu);
+        llama_context_ptr reference(llama_init_from_model(model.get(), params));
+        auto armed_params = params;
+        armed_params.ssd_options = backing.get();
+        llama_context_ptr armed;
+        {
+            reported_device_room measured(gpu, size_t(8) << 30);
+            armed.reset(llama_init_from_model(model.get(), armed_params));
+        }
+        if (!reference || !armed ||
+                kv_resident_bytes(llama_get_memory(reference.get())) != kv_resident_bytes(llama_get_memory(armed.get()))) {
+            throw std::runtime_error("arming DeepSeek KV backing changed its resident storage");
+        }
+        const double deviation = nmse(request(reference.get()), request(armed.get()));
+        if (!std::isfinite(deviation) || deviation > 1e-7) {
+            throw std::runtime_error("arming DeepSeek KV backing changed its resident output");
+        }
+    }
+
+    // Model metadata gives the complete KV allocation with no compute allowance at the maximum context.
+    // Report exactly that budget, so automatic context selection must leave room for the decode graph.
+    model_params.no_alloc = true;
+    llama_model_ptr metadata(llama_model_init_from_user(fixture.get(), set_tensor_data, &seed, model_params));
+    if (!metadata) { throw std::runtime_error("failed to size the resident DeepSeek fixture"); }
+    params.n_ctx = trained;
+    llama_context_ptr maximum(llama_init_from_model(metadata.get(), params));
+    if (!maximum) { throw std::runtime_error("failed to measure the maximum DeepSeek cache"); }
+    auto sizes = llama_get_memory(maximum.get())->memory_breakdown();
+    const size_t kv_only = sizes.at(ggml_backend_dev_buffer_type(gpu));
+    maximum.reset();
+    metadata.reset();
+
+    const llama_ssd_override disabled = {"kv.spill_directory", "[]"};
+    char error[512] = {};
+    std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> no_backing(
+            llama_ssd_options_create(nullptr, &disabled, 1, nullptr, error, sizeof(error)), llama_ssd_options_free);
+    if (!no_backing) { throw std::runtime_error(error); }
+    params.n_ctx = 0;
+    params.ssd_options = no_backing.get();
+    llama_context_ptr bounded;
+    {
+        reported_device_room measured(gpu, kv_only);
+        bounded.reset(llama_init_from_model(model.get(), params));
+    }
+    if (!bounded || llama_n_ctx_seq(bounded.get()) <= prompt || llama_n_ctx_seq(bounded.get()) >= trained) {
+        throw std::runtime_error("automatic DeepSeek context ignored decode memory with KV backing disabled");
+    }
+    const auto logits = request(bounded.get());
+    if (std::any_of(logits.begin(), logits.end(), [](float value) { return !std::isfinite(value); })) {
+        throw std::runtime_error("bounded DeepSeek context produced non-finite logits in prefill or decode");
+    }
+    printf("KV resident DeepSeek prefill and decode: %u -> %u cells within the KV-only budget\n",
+            trained, llama_n_ctx_seq(bounded.get()));
+}
+
+static void test_default_ssd_context(size_t seed, bool device_only) {
     namespace fs = std::filesystem;
     struct run_directory {
         fs::path path;
@@ -3095,6 +3213,11 @@ static void test_default_ssd_context(size_t seed) {
     do {
         run.path = fs::temp_directory_path() / ("test-default-ssd-context-" + std::to_string(entropy()));
     } while (!fs::create_directory(run.path));
+
+    if (device_only) {
+        test_resident_dsv4_backend(run.path, seed);
+        return;
+    }
 
     struct fixture_case { llm_arch arch; uint32_t trained; uint32_t reserve; bool transposed = false; };
     for (const auto & [arch, trained, reserve, transposed] : {fixture_case{LLM_ARCH_LLAMA, 131073, 8193},
@@ -3204,6 +3327,7 @@ static void test_default_ssd_context(size_t seed) {
         }
     }
     test_flash_spill_backend(run.path, seed);
+    test_resident_dsv4_backend(run.path, seed);
 }
 
 static std::string describe_node_signature(const ggml_tensor * t) {
@@ -3560,6 +3684,7 @@ int main(int argc, char ** argv) {
     bool engram_layouts = false;
     bool dense_ssd = false;
     bool default_ssd_context = false;
+    bool ssd_context_device = false;
     bool keep_at = false;
     bool keep_random = false;
     bool gpu_splits = false;
@@ -3584,6 +3709,10 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--default-ssd-context") == 0) {
             default_ssd_context = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--ssd-context-device") == 0) {
+            ssd_context_device = true;
             continue;
         }
         if (strcmp(argv[i], "--keep-at") == 0) {
@@ -3654,8 +3783,8 @@ int main(int argc, char ** argv) {
         if (dense_ssd) {
             return test_dense_ssd(seed, log_level);
         }
-        if (default_ssd_context) {
-            test_default_ssd_context(seed);
+        if (default_ssd_context || ssd_context_device) {
+            test_default_ssd_context(seed, ssd_context_device);
             return 0;
         }
         if (keep_at) {

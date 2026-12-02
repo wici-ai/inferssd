@@ -492,7 +492,9 @@ bool llama_kv_cache::set_kv_spill(const std::string & directory, uint32_t reside
         return false;
     }
     spill_directory = directory;
-    resident_cells = std::min(resident, size_max);
+    // The last resident row can require the rest of its allocation block, especially the
+    // compressed caches' padding row. Actual growth still needs to pass the commit callback.
+    resident_cells = std::min<uint32_t>(GGML_PAD(resident, n_grow), size_max);
     synchronize_spill = synchronize;
     return true;
 }

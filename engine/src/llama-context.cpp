@@ -448,75 +448,6 @@ llama_context::llama_context(
         }
     }
 
-    uint32_t resident_cells = 0;
-
-    // init the memory module
-    if (!hparams.vocab_only) {
-        llama_memory_params params_mem = {
-            /*.type_k   =*/ params.type_k,
-            /*.type_v   =*/ params.type_v,
-            /*.swa_full =*/ params.swa_full,
-            /*.compact_kv =*/ !spill_directory.empty(),
-        };
-
-        // The fit decides where the KV lives. The logical context is set before sizing any buffers.
-        bool staging_needs_host = false;
-        if (!hparams.no_alloc && !spill_directory.empty()) {
-            resident_cells = fit_context_residency(params_mem, staging_needs_host);
-        }
-        const bool resident_offload = cparams.offload_kqv;
-
-        memory.reset(model.create_memory(params_mem, cparams));
-        if (resident_cells && (!memory || !memory->set_kv_spill(spill_directory, resident_cells, [this, resident_offload, staging_needs_host](bool spilling) {
-                if (sched) {
-                    ggml_backend_sched_synchronize(sched.get());
-                    ggml_backend_sched_reset(sched.get());
-                }
-                if (gf_res_prev) { gf_res_prev->reset(); }
-                sched_need_reserve = true;
-                // Where decode runs each node was recorded for the cache's old storage: a spilled cache is written on
-                // the CPU and read through staging, a restored one on its devices again. A prompt graph is compared with
-                // the decode graph of the same storage, recorded again when the decode graph is next reserved.
-                decode_gpu_nodes.clear();
-                if (spilling) {
-                    ++kv_spilled_caches;
-                } else {
-                    GGML_ASSERT(kv_spilled_caches > 0);
-                    --kv_spilled_caches;
-                }
-                cparams.offload_kqv = resident_offload && (!staging_needs_host || kv_spilled_caches == 0);
-                cparams.pipeline_parallel = kv_spilled_caches == 0 && kv_default_pipeline;
-            }))) {
-            throw std::runtime_error("the chosen context does not support SSD-backed cache growth");
-        }
-
-        // The KV cache allocates its cells as they are used. Before it allocates more, the expert caches give the room
-        // (on unified memory the device's bytes are the host's DRAM; a discrete GPU's tier gives its own in the
-        // allocation); where they have none left, the layers the GPU holds give theirs; a refusal fails the batch that
-        // needed them.
-        if (memory) {
-            memory->set_commit([this](size_t host_bytes, size_t device_bytes, const std::function<bool()> & allocate) {
-                const auto grow = [&] {
-                    return allocate() || (device_bytes && give_dense_layers(device_bytes) && allocate());
-                };
-                if (!cpu_sink_runtime) {
-                    return grow();
-                }
-                auto granted = cpu_sink_runtime->primary().take_room(host_bytes, device_bytes);
-                if (!granted) {
-                    LLAMA_LOG_ERROR("%s: no room for more KV cache: %s\n", __func__, granted.error.c_str());
-                    return false;
-                }
-                if (!grow()) {
-                    granted.value.cancel();
-                    return false;
-                }
-                granted.value.commit();
-                return true;
-            });
-        }
-    }
-
     // init backends
     if (!hparams.vocab_only) {
         LLAMA_LOG_DEBUG("%s: enumerating backends\n", __func__);
@@ -581,6 +512,91 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
+    }
+
+    uint32_t resident_cells = 0;
+
+    // init the memory module
+    if (!hparams.vocab_only) {
+        llama_memory_params params_mem = {
+            /*.type_k   =*/ params.type_k,
+            /*.type_v   =*/ params.type_v,
+            /*.swa_full =*/ params.swa_full,
+            /*.compact_kv =*/ false,
+        };
+
+        // The fit decides where the KV lives. The logical context is set before sizing any buffers.
+        bool staging_needs_host = false;
+        const bool backing = !spill_directory.empty();
+        if (!hparams.no_alloc && (automatic_ssd_context || backing)) {
+            const auto fit = fit_context_residency(params_mem, backing);
+            params_mem.compact_kv = fit.compact;
+            staging_needs_host = fit.staging_needs_host;
+            if (fit.can_spill) {
+                resident_cells = fit.cells;
+            } else if (automatic_ssd_context && fit.cells < cparams.n_ctx_seq) {
+                cparams.n_ctx = cparams.n_ctx_seq = logical_n_ctx = fit.cells;
+                cparams.n_batch = std::min(cparams.n_batch, fit.cells);
+                cparams.n_ubatch = std::min(cparams.n_ubatch, cparams.n_batch);
+                if (cpu_prefill_actual_shape_enabled) { cpu_prefill_configured_ubatch = cparams.n_ubatch; }
+                LLAMA_LOG_INFO("%s: automatic context limited to %u cells by resident KV and decode memory\n",
+                        __func__, fit.cells);
+            }
+        }
+        const bool resident_offload = cparams.offload_kqv;
+
+        memory.reset(model.create_memory(params_mem, cparams));
+        if (resident_cells && (!memory || !memory->set_kv_spill(spill_directory, resident_cells, [this, resident_offload, staging_needs_host](bool spilling) {
+                if (sched) {
+                    ggml_backend_sched_synchronize(sched.get());
+                    ggml_backend_sched_reset(sched.get());
+                }
+                if (gf_res_prev) { gf_res_prev->reset(); }
+                sched_need_reserve = true;
+                // Where decode runs each node was recorded for the cache's old storage: a spilled cache is written on
+                // the CPU and read through staging, a restored one on its devices again. A prompt graph is compared with
+                // the decode graph of the same storage, recorded again when the decode graph is next reserved.
+                decode_gpu_nodes.clear();
+                if (spilling) {
+                    ++kv_spilled_caches;
+                } else {
+                    GGML_ASSERT(kv_spilled_caches > 0);
+                    --kv_spilled_caches;
+                }
+                cparams.offload_kqv = resident_offload && (!staging_needs_host || kv_spilled_caches == 0);
+                cparams.pipeline_parallel = kv_spilled_caches == 0 && kv_default_pipeline;
+            }))) {
+            throw std::runtime_error("the chosen context does not support SSD-backed cache growth");
+        }
+
+        // The KV cache allocates its cells as they are used. Before it allocates more, the expert caches give the room
+        // (on unified memory the device's bytes are the host's DRAM; a discrete GPU's tier gives its own in the
+        // allocation); where they have none left, the layers the GPU holds give theirs; a refusal fails the batch that
+        // needed them.
+        if (memory) {
+            memory->set_commit([this](size_t host_bytes, size_t device_bytes, const std::function<bool()> & allocate) {
+                const auto grow = [&] {
+                    return allocate() || (device_bytes && give_dense_layers(device_bytes) && allocate());
+                };
+                if (!cpu_sink_runtime) {
+                    return grow();
+                }
+                auto granted = cpu_sink_runtime->primary().take_room(host_bytes, device_bytes);
+                if (!granted) {
+                    LLAMA_LOG_ERROR("%s: no room for more KV cache: %s\n", __func__, granted.error.c_str());
+                    return false;
+                }
+                if (!grow()) {
+                    granted.value.cancel();
+                    return false;
+                }
+                granted.value.commit();
+                return true;
+            });
+        }
+    }
+
+    if (!hparams.vocab_only) {
         // Nothing is cached yet: the first reserve covers one ubatch of positions and
         // grows with the context (decode) or is sized per request (actual-shape prefill).
         reserve_horizon_min = std::max<uint32_t>(1, std::min(cparams.n_ubatch, cparams.n_ctx));
@@ -741,134 +757,142 @@ llama_memory_context_ptr llama_context::memory_init_reserve() {
     return memory->init_reserve(sched_reserve_n_ctx);
 }
 
-// The KV cache memory of a context of n cells, by buffer type: the memory module built as a model loaded with no_alloc
-// builds it, its tensors sized and no memory taken.
-static std::map<ggml_backend_buffer_type_t, size_t> llama_memory_size(const llama_model & model,
-        const llama_memory_params & params_mem, llama_cparams cparams, uint32_t n, bool * can_spill = nullptr,
-        std::map<ggml_backend_dev_t, size_t> * staging = nullptr) {
-    cparams.n_ctx = cparams.n_ctx_seq = n;
-    cparams.n_batch = std::min(cparams.n_batch, n);
-    cparams.n_ubatch = std::min(cparams.n_ubatch, n);
-    auto & hparams = const_cast<llama_hparams &>(model.hparams);
-    const bool no_alloc = hparams.no_alloc;
-    hparams.no_alloc = true;
-    std::map<ggml_backend_buffer_type_t, size_t> sizes;
-    try {
-        std::unique_ptr<llama_memory_i> memory(model.create_memory(params_mem, cparams));
-        // read while no_alloc holds: the sizes come from the tensors, not the placeholder buffers
-        if (memory) {
-            sizes = memory->memory_breakdown();
-        }
-        if (can_spill) {
-            *can_spill = memory && memory->can_spill();
-        }
-        if (staging && memory) {
-            *staging = memory->kv_stage_bytes();
-        }
-    } catch (...) {
-        hparams.no_alloc = no_alloc;
-        throw;
-    }
-    hparams.no_alloc = no_alloc;
-    return sizes;
-}
-
-uint32_t llama_context::fit_context_residency(const llama_memory_params & params_mem, bool & staging_needs_host) const {
-    constexpr uint32_t step = llama_kv_cache::n_grow_default;
+llama_context::context_residency llama_context::fit_context_residency(
+        const llama_memory_params & params_mem, bool backing) {
     const uint32_t target = cparams.n_ctx_seq;
-    staging_needs_host = false;
+    constexpr uint32_t step = llama_kv_cache::n_grow_default;
     if (target <= step) {
-        return 0;
+        return {target};
     }
-    std::map<ggml_backend_buffer_type_t, size_t> small, large;
-    std::map<ggml_backend_dev_t, size_t> staging;
-    bool can_spill = false;
-    try {
-        large = llama_memory_size(model, params_mem, cparams, target, &can_spill, &staging);
-        if (!can_spill) {
-            LLAMA_LOG_INFO("%s: this KV cache uses resident memory\n", __func__);
-            return 0;
-        }
-        small = llama_memory_size(model, params_mem, cparams, step);
-    } catch (const std::exception & error) {
-        LLAMA_LOG_WARN("%s: cannot estimate KV residency: %s\n", __func__, error.what());
-        return can_spill ? step : 0;
-    }
-    // The room the expert caches would otherwise take: host memory (with a device's that is the host's) as the host
-    // arbiter measures it, and each device's free memory less vram.reserve_mib. A device that shares the host's memory
-    // has that limit of its own as well (Metal: the working set it keeps resident).
+
     const auto measured = ssd_runtime->host->measure(0);
     if (!measured) {
-        LLAMA_LOG_WARN("%s: cannot measure host memory: %s\n", __func__, measured.error.c_str());
-        return step;
+        throw std::runtime_error("cannot measure host memory for context residency: " + measured.error);
     }
     const auto * reserve_mib = ssd_runtime->settings.integer("vram.reserve_mib");
     const uint64_t reserve = reserve_mib ? uint64_t(*reserve_mib) << 20 : 0;
     const auto device_room = [reserve](ggml_backend_dev_t dev) {
         size_t free = 0, total = 0;
         ggml_backend_dev_memory(dev, &free, &total);
-        return ssd::gpu::shares_host_memory(dev) && total == 0 ? HUGE_VAL :
-            free > reserve ? double(free - reserve) : 0.0;
+        return ssd::gpu::shares_host_memory(dev) && total == 0 ? UINT64_MAX :
+            free > reserve ? uint64_t(free) - reserve : 0;
     };
-    // what each memory holds of a context: fixed bytes and bytes a cell, between the two sizes
-    struct term { double fixed = 0, cell = 0, room = 0; };
-    term host;
-    host.room = double(measured.value.surplus());
-    std::map<ggml_backend_dev_t, term> devices;
-    for (const auto & [buft, bytes] : large) {
-        const double at_small = small.count(buft) ? double(small.at(buft)) : 0.0;
-        const double cell = (double(bytes) - at_small) / double(target - step);
-        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
-        const bool device = dev && !ggml_backend_buft_is_host(buft);
-        const bool shared = device && ssd::gpu::shares_host_memory(dev);
-        std::vector<term *> terms;
-        if (!device || shared) {
-            terms.push_back(&host);
+
+    // Use the same memory provider and one-token graph as the real decode reserve. Metadata buffers
+    // carry placement and strides while the scheduler sizes its buffers without allocating storage.
+    auto & hparams = const_cast<llama_hparams &>(model.hparams);
+    struct restore_probe {
+        llama_context & context;
+        llama_cparams params;
+        ~restore_probe() {
+            context.drop_scheduler();
+            context.cparams = std::move(params);
         }
-        if (device) {
-            auto inserted = devices.emplace(dev, term{});
-            if (inserted.second) {
-                inserted.first->second.room = device_room(dev);
+    } probe{*this, cparams};
+    make_scheduler(graph_max_nodes(1));
+    const auto host_room = measured.value.surplus();
+    std::map<ggml_backend_dev_t, uint64_t> device_rooms;
+    bool can_spill = false;
+    std::map<ggml_backend_dev_t, size_t> staging;
+
+    const auto fits = [&](uint32_t cells) {
+        cparams.n_ctx = cparams.n_ctx_seq = cells;
+        cparams.n_batch = std::min(probe.params.n_batch, cells);
+        cparams.n_ubatch = std::min(probe.params.n_ubatch, cparams.n_batch);
+        auto probe_params = params_mem;
+        probe_params.compact_kv = backing;
+        llama_memory_ptr candidate;
+        llama_memory_context_ptr full;
+        std::map<ggml_backend_buffer_type_t, size_t> sizes;
+        {
+            struct restore_allocation {
+                bool & no_alloc;
+                ~restore_allocation() { no_alloc = false; }
+            } restore{hparams.no_alloc};
+            hparams.no_alloc = true;
+            candidate.reset(model.create_memory(probe_params, cparams));
+            if (!candidate) {
+                return true;
             }
-            terms.push_back(&inserted.first->second);
+            if (backing && cells == target) {
+                can_spill = candidate->can_spill();
+                staging = candidate->kv_stage_bytes();
+            }
+            sizes = candidate->memory_breakdown();
+            full = candidate->init_full();
         }
-        for (term * t : terms) {
-            t->fixed += at_small - cell*step;
-            t->cell  += cell;
+        if (!full) {
+            throw std::runtime_error("failed to initialize context residency graph");
         }
-    }
-    const auto fits = [&](uint32_t n) {
-        const auto holds = [n](const term & t) { return t.fixed + t.cell*n <= t.room; };
-        if (!holds(host)) {
+        cparams.n_ubatch = 1;
+        std::vector<size_t> compute(backend_buft.size());
+        if (!graph_reserve(1, 1, 1, full.get(), true, compute.data())) {
+            throw std::runtime_error("failed to measure context residency graph");
+        }
+        ggml_backend_sched_reset(sched.get());
+        for (size_t i = 0; i < compute.size(); ++i) {
+            sizes[backend_buft[i]] += compute[i];
+        }
+        uint64_t host_bytes = 0;
+        std::map<ggml_backend_dev_t, uint64_t> device_bytes;
+        for (const auto & [buft, bytes] : sizes) {
+            auto * dev = ggml_backend_buft_get_device(buft);
+            const bool device = dev && !ggml_backend_buft_is_host(buft);
+            if (!device || ssd::gpu::shares_host_memory(dev)) { host_bytes += bytes; }
+            if (device) { device_bytes[dev] += bytes; }
+        }
+        if (host_bytes > host_room) {
+            LLAMA_LOG_DEBUG("%s: %u cells require %" PRIu64 " host bytes with %" PRIu64 " available\n",
+                    "fit_context_residency", cells, host_bytes, host_room);
             return false;
         }
-        for (const auto & device : devices) {
-            if (!holds(device.second)) {
+        for (const auto & [dev, bytes] : device_bytes) {
+            auto room = device_rooms.find(dev);
+            if (room == device_rooms.end()) { room = device_rooms.emplace(dev, device_room(dev)).first; }
+            if (bytes > room->second) {
+                LLAMA_LOG_DEBUG("%s: %u cells require %" PRIu64 " %s bytes with %" PRIu64 " available\n",
+                        "fit_context_residency", cells, bytes, ggml_backend_dev_name(dev), room->second);
                 return false;
             }
         }
         return true;
     };
-    // Arm spill even if the full cache fits at load. An allocation can be refused later as other
-    // processes consume memory or an expert tier refills.
-    uint32_t n = fits(target) ? target : target / step * step;
-    while (n > step && !fits(n)) {
-        n -= step;
-    }
-    if (!staging.empty()) {
-        // A device needs a layer of spilled KV and a row of the decode mask. Use the host for
-        // KV/attention if staging that window would exceed the device or shared-memory budget.
-        const double mask = double(target)*sizeof(float);
-        double shared_scratch = mask;
-        for (const auto & [dev, bytes] : staging) {
-            const double scratch = double(bytes) + mask;
-            staging_needs_host |= scratch > device_room(dev);
-            if (ssd::gpu::shares_host_memory(dev)) { shared_scratch += scratch; }
+
+    uint32_t cells = target;
+    if (!fits(target)) {
+        uint32_t unit = step;
+        if (!can_spill && !fits(step)) {
+            unit = 256;
+            if (!fits(unit)) {
+                throw std::runtime_error("no room for the minimum resident KV and decode graph");
+            }
         }
-        staging_needs_host |= shared_scratch > host.room;
+        uint32_t low = 1;
+        uint32_t high = (target - 1)/unit;
+        while (low < high) {
+            const uint32_t mid = low + (high - low + 1)/2;
+            if (fits(mid*unit)) { low = mid; } else { high = mid - 1; }
+        }
+        cells = low*unit;
     }
-    LLAMA_LOG_INFO("%s: %u logical cells, up to %u resident cells before SSD KV spill\n", __func__, target, n);
-    return n;
+
+    context_residency fit{cells, can_spill};
+    if (!can_spill) {
+        return fit;
+    }
+    // A fixed device buffer that fits keeps its normal shape during prefill and decode. Compact
+    // allocations provide growth when only a prefix fits or when serving an all-host context.
+    fit.compact = cells < target || staging.empty();
+    const uint64_t mask = uint64_t(target)*sizeof(float);
+    uint64_t shared_scratch = mask;
+    for (const auto & [dev, bytes] : staging) {
+        const uint64_t scratch = bytes + mask;
+        fit.staging_needs_host |= scratch > device_room(dev);
+        if (ssd::gpu::shares_host_memory(dev)) { shared_scratch += scratch; }
+    }
+    fit.staging_needs_host |= shared_scratch > host_room;
+    LLAMA_LOG_INFO("%s: %u logical cells, up to %u resident cells before SSD KV spill\n", __func__, target, cells);
+    return fit;
 }
 
 void llama_context::hold_dense_layers() {

@@ -313,8 +313,13 @@ private:
     // positions currently held by the memory module (max over sequences of pos_max + 1)
     uint32_t memory_n_pos() const;
 
-    // A resident cell limit if the KV cache needs SSD backing. The logical context stays fixed.
-    uint32_t fit_context_residency(const llama_memory_params & params_mem, bool & staging_needs_host) const;
+    struct context_residency {
+        uint32_t cells;
+        bool can_spill = false;
+        bool compact = false;
+        bool staging_needs_host = false;
+    };
+    context_residency fit_context_residency(const llama_memory_params & params_mem, bool backing);
     uint32_t kv_spilled_caches = 0;
     bool kv_default_pipeline = false;
 

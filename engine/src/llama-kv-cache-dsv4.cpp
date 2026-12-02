@@ -1406,15 +1406,16 @@ void llama_kv_cache_dsv4::set_commit(const commit_cb & commit) {
 
 bool llama_kv_cache_dsv4::set_kv_spill(const std::string & directory, uint32_t resident,
         const std::function<void(bool)> & synchronize) {
-    const auto compressed_resident = [&](uint32_t ratio) {
-        return std::max(llama_kv_cache::n_grow_default, dsv4_comp_size(resident, ratio) + 1);
+    const bool fully_resident = resident >= kv_raw->get_base()->get_size_max();
+    const auto set_compressed_spill = [&](llama_kv_cache & cache, uint32_t ratio) {
+        const uint32_t limit = fully_resident ? cache.get_size_max() :
+            std::max(llama_kv_cache::n_grow_default, dsv4_comp_size(resident, ratio) + 1);
+        return cache.set_kv_spill(directory, limit, synchronize);
     };
-    const uint32_t csa = compressed_resident(ratio_kv);
-    const uint32_t hca = compressed_resident(hca_state->get_ratio());
     return kv_raw->set_kv_spill(directory, resident, synchronize) &&
-        kv_csa->set_kv_spill(directory, csa, synchronize) &&
-        kv_lid->set_kv_spill(directory, csa, synchronize) &&
-        kv_hca->set_kv_spill(directory, hca, synchronize);
+        set_compressed_spill(*kv_csa, ratio_kv) &&
+        set_compressed_spill(*kv_lid, ratio_kv) &&
+        set_compressed_spill(*kv_hca, hca_state->get_ratio());
 }
 
 bool llama_kv_cache_dsv4::can_spill() const {
