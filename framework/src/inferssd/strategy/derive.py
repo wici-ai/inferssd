@@ -91,6 +91,7 @@ class Device:
     free_bytes: int
     shared_memory: bool = False
     gpu_experts: bool = True
+    pci_bus_id: Optional[str] = None
 
     @property
     def index(self) -> Optional[int]:
@@ -214,6 +215,12 @@ def place_graph(
 
     def live(device: Device) -> Optional[GPUState]:
         devices = readings.get(device.backend, ())
+        if device.backend == "ROCm":
+            if device.pci_bus_id is None:
+                return None
+            address = device.pci_bus_id.lower()
+            matched = [item for item in devices if item and item.pci_bus_id == address]
+            return matched[0] if len(matched) == 1 else None
         index = device.index
         return devices[index] if index is not None and index < len(devices) else None
 
@@ -236,6 +243,8 @@ def place_graph(
         if workload.requested is not None and device.name != workload.requested:
             continue
         reading = live(device)
+        if device.backend == "ROCm" and reading is None:
+            continue
         free = room(device, reading)
         if free >= workload.working_bytes and (device.gpu_experts or budget in (0, "auto")):
             eligible.append((device, reading, free))
