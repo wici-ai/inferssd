@@ -254,6 +254,13 @@ int main() {
     explicit_budget();
 #if defined(_WIN32)
     host_use_and_commit();
+    require(native::device_placement_room(14 * GiB, 0, 9 * GiB) == 9 * GiB, "idle WDDM card still observes commit");
+    require(native::device_placement_room(14 * GiB, 8 * GiB, 9 * GiB) == 6 * GiB, "current WDDM usage is subtracted");
+    require(native::device_placement_room(14 * GiB, 15 * GiB, 9 * GiB) == 0, "exhausted WDDM budget clamps to zero");
+    require(native::device_placement_room(14 * GiB, 0, 0) == 0, "exhausted commit clamps to zero");
+    uint64_t bytes = MiB;
+    require(!native::device_placement_room(bytes, "0001:00:04.0") && bytes == MiB, "PCI domain is not inferred");
+    require(!native::device_placement_room(bytes, "0000:00:04.0garbage") && bytes == MiB, "malformed PCI is unavailable");
     job_limit(); // last: the process stays in the job
 #endif
     std::printf("ok\n");
