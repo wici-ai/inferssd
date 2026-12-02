@@ -493,6 +493,9 @@ void llama_model_saver::add_kv_from_model() {
     const float rope_scaling_factor = hparams.rope_freq_scale_train == 1.0f ? 0.0f : 1.0f/hparams.rope_freq_scale_train;
 
     add_kv(LLM_KV_ROPE_DIMENSION_COUNT,              hparams.n_rot_full);
+    if (hparams.rope_section_order == LLAMA_ROPE_SECTION_ORDER_ZYXT) {
+        add_kv(LLM_KV_ROPE_SECTION_ORDER, "zyxt");
+    }
     add_kv(LLM_KV_ROPE_DIMENSION_COUNT_SWA,          hparams.n_rot_swa);
     add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS,           hparams.rope_sections);
     if (model->arch == LLM_ARCH_SENSENOVA_U1) {

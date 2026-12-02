@@ -500,6 +500,7 @@ enum llm_kv {
     LLM_KV_HRM_H_CYCLES,
     LLM_KV_HRM_L_CYCLES,
     LLM_KV_HRM_PREFIX_LM,
+    LLM_KV_ROPE_SECTION_ORDER,
 };
 
 enum llm_tensor {

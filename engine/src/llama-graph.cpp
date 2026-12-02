@@ -169,7 +169,17 @@ void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && pos) {
         const int64_t n_tokens = ubatch->n_tokens;
 
-        if (ubatch->token && n_pos_per_embd == 4) {
+        if (rope_section_order == LLAMA_ROPE_SECTION_ORDER_ZYXT && !ubatch->token) {
+            GGML_ASSERT(n_pos_per_embd == 4);
+            // Batch position 0 still tracks KV progression. Only RoPE sees z,y,x,t.
+            static constexpr std::array<int, 4> slot_of_section = { 3, 1, 2, 0 };
+            std::vector<llama_pos> pos_data(n_tokens * n_pos_per_embd);
+            for (size_t section = 0; section < slot_of_section.size(); ++section) {
+                std::copy_n(ubatch->pos + slot_of_section[section] * n_tokens,
+                            n_tokens, pos_data.data() + section * n_tokens);
+            }
+            ggml_backend_tensor_set(pos, pos_data.data(), 0, pos_data.size() * sizeof(llama_pos));
+        } else if (ubatch->token && n_pos_per_embd == 4) {
             // in case we're using M-RoPE with text tokens, convert the 1D positions to 4D
             // the 3 first dims are the same, and 4th dim is all 0
             std::vector<llama_pos> pos_data(n_tokens*n_pos_per_embd);
@@ -2648,7 +2658,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float te
 }
 
 ggml_tensor * llm_graph_context::build_inp_pos() const {
-    auto inp = std::make_unique<llm_graph_input_pos>(hparams.n_pos_per_embd());
+    auto inp = std::make_unique<llm_graph_input_pos>(hparams.n_pos_per_embd(), hparams.rope_section_order);
 
     auto & cur = inp->pos;
 

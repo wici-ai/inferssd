@@ -5464,6 +5464,17 @@ void llama_model::load_hparams(llama_model_loader & ml) {
     }
 
     hparams.rope_type = llama_model_rope_type(this);
+
+    std::string rope_order = "tyxz";
+    ml.get_key(LLM_KV_ROPE_SECTION_ORDER, rope_order, false);
+    if (rope_order == "zyxt") {
+        if (hparams.n_pos_per_embd() != 4) {
+            throw std::runtime_error("RoPE section order zyxt requires M-RoPE");
+        }
+        hparams.rope_section_order = LLAMA_ROPE_SECTION_ORDER_ZYXT;
+    } else if (rope_order != "tyxz") {
+        throw std::runtime_error("unknown RoPE section order: " + rope_order);
+    }
 }
 
 // A draft head published as a file of its own (an MTP head) holds the NextN block after the model's last one, the

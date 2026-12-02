@@ -1202,6 +1202,11 @@ class GGUFWriter:
     def add_rope_dimension_count_swa(self, count: int) -> None:
         self.add_uint32(Keys.Rope.DIMENSION_COUNT_SWA.format(arch=self.arch), count)
 
+    def add_rope_section_order(self, order: str) -> None:
+        if order not in ("tyxz", "zyxt"):
+            raise ValueError(f"Unknown RoPE section order: {order}")
+        self.add_string(Keys.Rope.SECTION_ORDER.format(arch=self.arch), order)
+
     def add_rope_dimension_sections(self, dims: Sequence[int]) -> None:
         self.add_array(Keys.Rope.DIMENSION_SECTIONS.format(arch=self.arch), dims)
 

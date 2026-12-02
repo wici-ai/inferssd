@@ -39,12 +39,18 @@ struct llama_hparams_convnext {
 #define LLAMA_MAX_PLE_NGRAM 8  // qwen4exp
 #define LLAMA_MAX_PLE_HEADS 64 // qwen4exp
 
+enum llama_rope_section_order : uint8_t {
+    LLAMA_ROPE_SECTION_ORDER_TYXZ = 0,
+    LLAMA_ROPE_SECTION_ORDER_ZYXT = 1,
+};
+
 struct llama_hparams {
     bool vocab_only;
     bool no_alloc;
     bool rope_finetuned;
     bool use_par_res;
     bool swin_norm;
+    llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ;
 
     uint32_t n_ctx_train; // context size the model was trained on
     uint32_t n_embd;
