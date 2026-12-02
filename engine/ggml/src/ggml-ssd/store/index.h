@@ -41,6 +41,11 @@ public:
     // The caller owns admission, destination/staging lifetime, and backend upload.
     [[nodiscard]] bool read_resident(const std::string & name, size_t tensor_bytes,
         size_t offset, void * destination, size_t bytes) const noexcept;
+    // Resolve an entire declared resident tensor to the indexed byte offset and
+    // its identity-matched buffered and direct descriptors. Borrowed descriptors
+    // stay valid until the index is destroyed. Outputs change only on success.
+    [[nodiscard]] bool resident_file_extent(const char * name, size_t bytes,
+        int & buffered_fd, int & direct_fd, uint64_t & offset) const noexcept;
     // Resolve a verified resident tensor into the source's borrowed direct
     // handle. The caller pads and aligns reads at the platform boundary.
     [[nodiscard]] bool resident_direct_extent(const char * name, size_t bytes,

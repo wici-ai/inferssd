@@ -123,21 +123,29 @@ bool source_index::read_resident(const std::string & name, size_t tensor_bytes,
     return fd >= 0 && platform::pread_exact(fd, destination, bytes, extent.offset + offset);
 }
 
-bool source_index::resident_direct_extent(const char * name, size_t bytes, int & fd, uint64_t & offset) const noexcept {
+bool source_index::resident_file_extent(const char * name, size_t bytes,
+        int & buffered_fd, int & direct_fd, uint64_t & offset) const noexcept {
     if (!name || !bytes) { return false; }
     try {
         if (!state_->resident_names.count(name)) { return false; }
         const auto & index = *state_->index;
         c0::extent extent;
         if (!index.locate(name, 0, bytes, extent, false) || extent.logical_bytes != bytes) { return false; }
+        const int buffered = index.borrowed_fd(extent.source_id);
         const int direct = index.borrowed_direct_fd(extent.source_id);
-        if (!platform::is_direct(direct)) { return false; }
-        fd = direct;
+        if (buffered < 0 || !platform::is_direct(direct)) { return false; }
+        buffered_fd = buffered;
+        direct_fd = direct;
         offset = extent.offset;
         return true;
     } catch (...) {
         return false;
     }
+}
+
+bool source_index::resident_direct_extent(const char * name, size_t bytes, int & fd, uint64_t & offset) const noexcept {
+    int buffered = -1;
+    return resident_file_extent(name, bytes, buffered, fd, offset);
 }
 
 source_view source_index::view() noexcept {
