@@ -9121,20 +9121,36 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         bool buffer_from_host_ptr_supported = props.caps.buffer_from_host_ptr;
         bool is_default_buft = buft == ggml_backend_dev_buffer_type(dev);
 
-        // A mapped buffer spans the whole file range of its tensors. Where a GGUF interleaves
-        // the dense tensors with tensors that live outside this context unpinned, routed experts
-        // on the CPU or deferred to the SSD executor (as Muse's and the Qwen MoE GGUFs do) or a
-        // lazily mapped per-layer embedding table (as Gemma 4's), one enclosing Metal mmap would
-        // pin those too. Allocate the GPU tensors compactly instead; load_all_data copies only
-        // them, while the tensors outside keep their original mmap.
 #if defined(__APPLE__)
+        // Metal reports residency for the whole mapped file span, including tensors interleaved inside.
+        // The fitter sizes the tensors assigned to the GPU. Use its compact allocation if the mapped
+        // span would exceed the live working set or pin deferred experts or per-layer embedding tables.
         if (ml.use_mmap && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft &&
                 ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
-                std::strncmp(ggml_backend_dev_name(dev), "MTL", 3) == 0 &&
-                ml.mapping_range_encloses_unpinned(ctx)) {
-            buffer_from_host_ptr_supported = false;
-            LLAMA_LOG_INFO("%s: compact Metal allocation for %s: its mapped range would enclose tensors held elsewhere\n",
-                    __func__, ggml_backend_buft_name(buft));
+                std::strncmp(ggml_backend_dev_name(dev), "MTL", 3) == 0) {
+            size_t room = props.memory_free;
+            const size_t page = getpagesize();
+            const char * reason = nullptr;
+            for (uint32_t idx = 0; props.memory_total && idx < ml.files.size(); ++idx) {
+                size_t first, last;
+                void * addr;
+                ml.get_mapping_range(&first, &last, &addr, idx, ctx);
+                if (first >= last) { continue; }
+                const size_t span = ((last + page - 1) / page - first / page) * page;
+                if (span > room) {
+                    reason = "its page-aligned file spans exceed the available Metal working set";
+                    break;
+                }
+                room -= span;
+            }
+            if (!reason && ml.mapping_range_encloses_unpinned(ctx)) {
+                reason = "its mapped range would enclose tensors held elsewhere";
+            }
+            if (reason) {
+                buffer_from_host_ptr_supported = false;
+                LLAMA_LOG_INFO("%s: compact Metal allocation for %s: %s\n",
+                        __func__, ggml_backend_buft_name(buft), reason);
+            }
         }
 #endif
         std::vector<ggml_backend_buffer_ptr> bufs;
