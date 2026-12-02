@@ -12226,6 +12226,117 @@ class ZayaModel(TextModel):
             raise ValueError(f"Incomplete ZAYA1 tensor groups: {sorted(self._parts)}")
 
 
+@ModelBase.register("HrmTextForCausalLM")
+class HrmTextModel(TextModel):
+    model_arch = gguf.MODEL_ARCH.HRM_TEXT
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+        # training-style configs store the per-stack count in num_hidden_layers,
+        # transformers-style configs keep it in num_layers_per_stack
+        self.layers_per_stack = self.hparams.get("num_layers_per_stack") or self.hparams["num_hidden_layers"]
+        self.h_cycles = self.hparams["H_cycles"]
+        self.l_cycles = self.hparams["L_cycles"]
+
+        # block_count is the expanded cache-slot count; the file only holds
+        # 2 * layers_per_stack physical blocks
+        self.block_count = self.layers_per_stack * self.h_cycles * (self.l_cycles + 1)
+        self.tensor_map = gguf.get_tensor_name_map(self.model_arch, 2 * self.layers_per_stack)
+
+    def set_vocab(self):
+        from transformers import AutoTokenizer
+        from tokenizers.normalizers import NFC
+        from tokenizers.processors import ByteLevel
+
+        tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        tokens, toktypes, tokpre = self.get_vocab_base(tokenizer)
+        self.gguf_writer.add_tokenizer_model("gpt2")
+        self.gguf_writer.add_tokenizer_pre(tokpre)
+        self.gguf_writer.add_token_list(tokens)
+        self.gguf_writer.add_token_types(toktypes)
+
+        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True, prefer_post_processor=True)
+        if isinstance(tokenizer.backend_tokenizer.post_processor, ByteLevel):
+            # The Sapient tokenizer's post-processor does not insert BOS or EOS.
+            special_vocab.add_special_token["bos"] = False
+            special_vocab.add_special_token["eos"] = False
+        special_vocab.add_to_gguf(self.gguf_writer)
+        if isinstance(tokenizer.backend_tokenizer.normalizer, NFC):
+            self.gguf_writer.add_normalizer_nfc(True)
+        if special_vocab.clean_spaces is not None:
+            self.gguf_writer.add_clean_spaces(special_vocab.clean_spaces)
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        backend = tokenizer.backend_tokenizer
+        normalizer = json.loads(backend.normalizer.__getstate__()) if backend.normalizer is not None else None
+        pre = json.loads(backend.pre_tokenizer.__getstate__()) if backend.pre_tokenizer is not None else None
+
+        # DFM-Mimir's published tokenizer fingerprint collides with a Granite
+        # tokenizer. Identify the whitespace-marker pipeline within HRM-Text.
+        if normalizer == {"type": "Replace", "pattern": {"String": " "}, "content": "▁"} and pre == {
+            "type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious", "invert": False,
+        }:
+            return "gemma4"
+
+        # Sapient's published tokenizer uses the same byte-level split as Qwen2.
+        qwen2_pattern = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        if normalizer == {"type": "NFC"} and isinstance(pre, dict) and pre.get("type") == "Sequence":
+            splitters = pre.get("pretokenizers", [])
+            if len(splitters) == 2 and splitters[0] == {
+                "type": "Split", "pattern": {"Regex": qwen2_pattern}, "behavior": "Isolated", "invert": False,
+            } and splitters[1].get("type") == "ByteLevel" and not (
+                splitters[1].get("add_prefix_space") or splitters[1].get("use_regex")
+            ):
+                return "qwen2"
+        return super().get_vocab_base_pre(tokenizer)
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+
+        head_dim = self.hparams.get("head_dim") or self.hparams["hidden_size"] // self.hparams["num_attention_heads"]
+        self.gguf_writer.add_rope_dimension_count(head_dim)
+        self.gguf_writer.add_embedding_scale(self.hparams["embedding_scale"])
+        self.gguf_writer.add_hrm_layers_per_stack(self.layers_per_stack)
+        self.gguf_writer.add_hrm_h_cycles(self.h_cycles)
+        self.gguf_writer.add_hrm_l_cycles(self.l_cycles)
+        self.gguf_writer.add_hrm_prefix_lm(bool(self.hparams.get("prefix_lm", False)))
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name == "model.embed_tokens.weight":
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.TOKEN_EMBD), data_torch
+            return
+        if name == "lm_head.weight":
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.OUTPUT), data_torch
+            return
+        if name == "model.z_L_init":
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.HRM_Z_L_INIT, suffix=""), data_torch
+            return
+
+        match = re.fullmatch(r"model\.([LH])_module\.layers\.(\d+)\.(.+)", name)
+        if match is None:
+            raise ValueError(f"can not map tensor: {name}")
+
+        stack, layer_s, tensor_name = match.groups()
+        # the L stack occupies blocks [0, layers_per_stack), the H stack follows it
+        layer_idx = int(layer_s) + (self.layers_per_stack if stack == "H" else 0)
+
+        if tensor_name == "attn.gqkv_proj.weight":
+            gate, q, k, v = data_torch.chunk(4, dim=0)
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_GATE, layer_idx), gate.contiguous()
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_Q, layer_idx), q.contiguous()
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_K, layer_idx), k.contiguous()
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_V, layer_idx), v.contiguous()
+        elif tensor_name == "mlp.gate_up_proj.weight":
+            gate, up = data_torch.chunk(2, dim=0)
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.FFN_GATE, layer_idx), gate.contiguous()
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.FFN_UP, layer_idx), up.contiguous()
+        else:
+            if tensor_name.startswith("attn."):
+                tensor_name = "self_attn." + tensor_name[len("attn."):]
+            yield from super().modify_tensors(data_torch, f"model.layers.{layer_idx}.{tensor_name}", layer_idx)
+
+
 @ModelBase.register("Xing4_0ForCausalLM")
 class Xing4_0Model(DeepseekV2Model):
     model_arch = gguf.MODEL_ARCH.XING4_0
