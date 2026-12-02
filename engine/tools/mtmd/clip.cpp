@@ -3114,8 +3114,6 @@ size_t mtmd_projector_gpu_bytes(const char * fname, ggml_backend_dev_t device, s
 }
 
 clip_ctx * clip_init_tiny_voca(const char * fname, clip_context_params params, ggml_ssd_weights * weights) {
-    // The audio heads and both frame stacks share the CPU weight budget.
-    params.use_gpu = false;
     auto ctx = std::make_unique<clip_ctx>(params);
     clip_model_loader loader(fname, weights);
     loader.load_tiny_voca(*ctx);

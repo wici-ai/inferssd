@@ -473,7 +473,6 @@ struct llama_model * llama_model_init_from_user_ssd(
     }
     params.use_mmap = false;
     params.use_extra_bufts = false;
-    params.n_gpu_layers = 0;
     params.ssd_weight_budget = ggml_ssd_weights_budget(source.weights);
     std::vector<std::string> splits;
     return llama_model_load_from_file_impl(metadata, set_tensor_data, set_tensor_data_ud, {}, splits, nullptr, params, &source);

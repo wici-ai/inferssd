@@ -597,7 +597,6 @@ static std::optional<int> run_tiny_voca(common_params params) {
         params.pooling_type = LLAMA_POOLING_TYPE_NONE;
         params.attention_type = LLAMA_ATTENTION_TYPE_NON_CAUSAL;
         params.warmup = false;
-        params.n_gpu_layers = 0;
         params.n_ctx = params.n_ctx ? std::min(params.n_ctx, 512) : 512;
         params.n_batch = std::min(params.n_batch, params.n_ctx);
         params.n_ubatch = std::min(params.n_ubatch, params.n_batch);
@@ -609,8 +608,10 @@ static std::optional<int> run_tiny_voca(common_params params) {
             throw std::runtime_error("failed to initialize Tiny-Voca encoder");
         }
         const int threads = llama_n_threads(ctx);
+        const auto placement = common_model_params_to_llama(params);
         std::unique_ptr<mtmd_tiny_voca_context, decltype(&mtmd_tiny_voca_free)> projector(
-            mtmd_tiny_voca_init(params.mmproj.path.c_str(), model, ctx, params.ssd_weight_budget, threads), mtmd_tiny_voca_free);
+            mtmd_tiny_voca_init(params.mmproj.path.c_str(), model, ctx, params.ssd_weight_budget, threads,
+                placement, params.mmproj_use_gpu), mtmd_tiny_voca_free);
         std::string phonemes = params.prompt;
         if (!params.vocoder.prompt_is_phonemes) {
             const char * source = llama_model_chat_template(model, "tts");

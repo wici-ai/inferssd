@@ -77,7 +77,8 @@ struct mtmd_tiny_voca_graph {
 
 struct mtmd_tiny_voca_context;
 MTMD_API mtmd_tiny_voca_context * mtmd_tiny_voca_init(const char * projector_path, const llama_model * model,
-        llama_context * ctx, size_t budget, int threads);
+        llama_context * ctx, size_t budget, int threads, const llama_model_params & placement,
+        bool projector_use_gpu);
 MTMD_API void mtmd_tiny_voca_free(mtmd_tiny_voca_context * ctx);
 MTMD_API std::string mtmd_tiny_voca_phonemize_word(const mtmd_tiny_voca_context * ctx, const std::string & word);
 MTMD_API std::vector<float> mtmd_tiny_voca_speak(const mtmd_tiny_voca_context * ctx, const std::string & phonemes,

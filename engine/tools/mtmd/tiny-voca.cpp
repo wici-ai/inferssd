@@ -52,7 +52,8 @@ public:
         size = end;
     }
 
-    llama_model_ptr stack(const std::string & prefix, uint32_t layers, const llama_model * main, size_t budget) {
+    llama_model_ptr stack(const std::string & prefix, uint32_t layers, const llama_model * main, size_t budget,
+            const llama_model_params & placement) {
         gguf_context_ptr out(gguf_init_empty());
         gguf_set_val_str(out.get(), "general.architecture", "tiny-voca");
         gguf_set_val_str(out.get(), "tokenizer.ggml.model", "none");
@@ -94,7 +95,12 @@ public:
         }
 
         auto params = llama_model_default_params();
-        params.n_gpu_layers = 0;
+        params.devices = placement.devices;
+        params.n_gpu_layers = placement.n_gpu_layers;
+        params.split_mode = placement.split_mode;
+        params.main_gpu = placement.main_gpu;
+        params.tensor_split = placement.tensor_split;
+        params.tensor_buft_overrides = placement.tensor_buft_overrides;
         params.use_mmap = false;
         params.ssd_weight_budget = budget;
         auto * shared_weights = llama_model_ssd_weights(main);
@@ -297,7 +303,7 @@ void synthesize(const mtmd_tiny_voca_context & ctx, const std::vector<llama_toke
 } // namespace
 
 mtmd_tiny_voca_context * mtmd_tiny_voca_init(const char * path, const llama_model * model, llama_context * ctx,
-        size_t budget, int threads) {
+        size_t budget, int threads, const llama_model_params & placement, bool projector_use_gpu) {
     if (llama_model_n_embd(model) != n_embd) {
         throw std::runtime_error("unexpected Tiny-Voca encoder dimensions");
     }
@@ -307,10 +313,17 @@ mtmd_tiny_voca_context * mtmd_tiny_voca_init(const char * path, const llama_mode
     result->threads = threads;
     clip_context_params clip{};
     clip.ssd_services = llama_ssd_context_services(ctx);
+    clip.use_gpu = projector_use_gpu && placement.n_gpu_layers != 0 && llama_model_n_devices(model) > 0;
+    if (clip.use_gpu) {
+        clip.preferred_device = llama_model_get_device(model, 0);
+        if (ggml_backend_dev_type(clip.preferred_device) == GGML_BACKEND_DEVICE_TYPE_META) {
+            clip.preferred_device = placement.devices ? placement.devices[0] : nullptr;
+        }
+    }
     result->projector.reset(clip_init_tiny_voca(path, clip, llama_model_ssd_weights(model)));
     projector_source indexed(path);
-    result->prosody = indexed.stack("a.gen.prosody.", tiny_voca::n_prosody_layer, model, budget);
-    result->acoustic = indexed.stack("a.gen.acoustic.", tiny_voca::n_acoustic_layer, model, budget);
+    result->prosody = indexed.stack("a.gen.prosody.", tiny_voca::n_prosody_layer, model, budget, placement);
+    result->acoustic = indexed.stack("a.gen.acoustic.", tiny_voca::n_acoustic_layer, model, budget, placement);
     return result.release();
 }
 
