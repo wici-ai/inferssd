@@ -7365,6 +7365,8 @@ class VisionProjectorType:
     ZONOS3_SPKENC = "zonos3_spkenc" # audio: MECT-B2 speaker encoder
     MOSHI = "moshi"
     MOSHI_GEN = "moshi_gen"
+    VOXCPM2_GEN = "voxcpm2_gen"
+    VOXCPM2_SPKENC = "voxcpm2_spkenc"
     CHATTERBOX = "chatterbox"
     CHATTERBOX_SPKENC = "chatterbox_spkenc"
     POCKETTTS_SPKENC = "pockettts_spkenc"
