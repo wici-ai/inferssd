@@ -149,7 +149,8 @@ def test_a_cuda_tier_setting_needs_an_engine_with_cuda(tmp_path, platform):
         assert resolve(inputs, launch, adapter, out, platform).code == 0
     else:
         with pytest.raises(
-            ValueError, match="vram.max_slots .* configures the expert tier of CUDA or ROCm or Vulkan"
+            ValueError,
+            match="vram.max_slots .* configures the expert tier of CUDA or ROCm or Vulkan",
         ):
             resolve(inputs, launch, adapter, out, platform)
 
