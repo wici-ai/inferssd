@@ -71,6 +71,9 @@ struct pockettts_codec {
     ggml_tensor * projection = nullptr;
 };
 
+void load_mimi_codec(clip_ctx * ctx, pockettts_codec & codec, const std::string & seanet_prefix,
+        const std::string & transformer_prefix, int layers, size_t stages);
+
 struct pockettts_weights {
     pockettts_flow_net flow;
     pockettts_codec decoder;
@@ -92,10 +95,18 @@ struct pockettts_state_slot {
 
 struct pockettts_codec_graph : clip_graph {
     using clip_graph::clip_graph;
+    static std::vector<pockettts_state_slot> state_slots(const pockettts_codec & codec,
+            int resample_stride = pockettts_codec_ratio, const int * strides = pockettts_ratios.data(),
+            size_t n_stages = pockettts_ratios.size());
 
 protected:
     std::map<std::string, ggml_tensor *> state_in;
     mutable std::vector<std::pair<std::string, ggml_tensor *>> state_out;
+    void state_inputs(const std::vector<pockettts_state_slot> & slots);
+    void state_outputs(ggml_cgraph * graph) const;
+    ggml_tensor * mimi_decode(ggml_tensor * x, const pockettts_codec & codec, int heads, float norm_eps,
+            int resample_stride = pockettts_codec_ratio, const int * strides = pockettts_ratios.data(),
+            size_t n_stages = pockettts_ratios.size()) const;
     bool f32_im2col = false;
     bool pad_replicate_end = false;
 
@@ -107,7 +118,7 @@ protected:
             const std::string & state_prefix = "") const;
     ggml_tensor * seanet_encode(ggml_tensor * x, const pockettts_seanet & seanet,
             const int * strides = pockettts_ratios.data(), size_t n_stages = pockettts_ratios.size()) const;
-    ggml_tensor * seanet_decode(ggml_tensor * x, const pockettts_seanet & seanet) const;
+    ggml_tensor * seanet_decode(ggml_tensor * x, const pockettts_seanet & seanet, const int * strides, size_t n_stages) const;
     ggml_tensor * transformer(ggml_tensor * x, const pockettts_codec & codec, int heads, float norm_eps,
             int rope_type = GGML_ROPE_TYPE_NORMAL, ffn_op_type ffn_type = FFN_GELU) const;
 };
@@ -121,7 +132,7 @@ struct pockettts_graph : pockettts_codec_graph {
           speaker_heads(speaker_heads), speaker_eps(speaker_eps) {}
 
     ggml_cgraph * build() override;
-    static std::vector<pockettts_state_slot> state_slots(const pockettts_codec & codec);
+
 
 private:
     const pockettts_weights & weights;
@@ -134,8 +145,6 @@ private:
     ggml_tensor * time_embed(const pockettts_flow_net::time_embd & te, float t) const;
     ggml_tensor * flow_forward(ggml_tensor * cond, ggml_tensor * x, float s, float t) const;
 
-    void state_inputs(const std::vector<pockettts_state_slot> & slots);
-    void state_outputs(ggml_cgraph * graph) const;
     ggml_tensor * speak_encode();
-    ggml_tensor * mimi_decode(ggml_tensor * x) const;
+
 };

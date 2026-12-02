@@ -356,6 +356,78 @@ clip_graph::clip_graph(clip_ctx * ctx, const clip_image_f32 & img) :
     gf = ggml_new_graph_custom(ctx0, ctx->max_nodes, false);
 }
 
+ggml_tensor * clip_graph::nearest_audio_code(ggml_tensor * rows, ggml_tensor * book) const {
+    // The input norm is shared by all codebook entries and drops out of argmax.
+    auto * dots = build_mm(book, rows);
+    auto * norms = ggml_sum_rows(ctx0, ggml_sqr(ctx0, book));
+    norms = ggml_reshape_2d(ctx0, norms, norms->ne[1], 1);
+    return ggml_argmax(ctx0, ggml_sub(ctx0, ggml_scale(ctx0, dots, 2.0f), norms));
+}
+
+ggml_tensor * clip_graph::sample_audio_code(ggml_tensor * logits, ggml_tensor * inp_rand, int top_k, float top_p) const {
+    logits = ggml_reshape_1d(ctx0, logits, ggml_nelements(logits));
+    const int64_t n_vocab = logits->ne[0];
+
+    // sort a's rows by idx
+    auto sort_by = [this](ggml_tensor * a, ggml_tensor * idx) {
+        ggml_tensor * a2d = ggml_reshape_2d(ctx0, a, 1, a->ne[0]);
+        return ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, a2d, idx), idx->ne[0]);
+    };
+
+    ggml_tensor * cur        = logits;
+    ggml_tensor * candidates = nullptr; // maps row index back to vocab id
+
+    if (top_k > 0 && top_k < n_vocab) {
+        ggml_tensor * idx = ggml_top_k(ctx0, cur, top_k);
+        candidates = idx;
+        cur        = sort_by(cur, idx);
+        cb(cur, "sample_top_k_logits", -1);
+    }
+
+    if (top_p < 1.0f) {
+        ggml_tensor * sorted_idx    = ggml_argsort(ctx0, cur, GGML_SORT_ORDER_DESC);
+        ggml_tensor * sorted_logits = sort_by(cur, sorted_idx);
+        candidates = candidates ? sort_by(candidates, sorted_idx) : sorted_idx;
+
+        ggml_tensor * probs = ggml_soft_max(ctx0, sorted_logits);
+        ggml_tensor * cdf   = ggml_cumsum(ctx0, probs);
+
+        // keep_mask[i] = 1 once cdf[i] crosses top_p
+        ggml_tensor * cdf_scaled = ggml_scale_bias(ctx0, cdf, -1.0f, top_p);
+        ggml_tensor * keep_mask  = ggml_step(ctx0, cdf_scaled);
+        ggml_tensor * idxf       = ggml_sum(ctx0, keep_mask);
+        idxf = ggml_clamp(ctx0, idxf, 0.0f, (float) keep_mask->ne[0] - 1);
+        ggml_tensor * ones = ggml_scale_bias(ctx0, idxf, 0.0f, 1.0f);
+
+        // top-p must include the crossing element, so force it to 1
+        ggml_tensor * keep_mask_2d = ggml_reshape_2d(ctx0, keep_mask, 1, keep_mask->ne[0]);
+        keep_mask_2d = ggml_set_rows(ctx0, keep_mask_2d, ones, ggml_cast(ctx0, idxf, GGML_TYPE_I32));
+        keep_mask    = ggml_reshape_1d(ctx0, keep_mask_2d, keep_mask->ne[0]);
+
+        // log(1) = 0 (keep), log(0) = -inf (drop)
+        ggml_tensor * bias = ggml_log(ctx0, keep_mask);
+        cur = ggml_add(ctx0, sorted_logits, bias);
+        cb(cur, "sample_top_p_logits", -1);
+    }
+
+    // draw one token: find where the cdf crosses inp_rand
+    ggml_tensor * probs  = ggml_soft_max(ctx0, cur);
+    ggml_tensor * cumsum = ggml_cumsum(ctx0, probs);
+
+    ggml_tensor * diff       = ggml_sub(ctx0, cumsum, inp_rand);
+    ggml_tensor * cross_mask = ggml_step(ctx0, diff);
+    ggml_tensor * idxf       = ggml_sum(ctx0, cross_mask);
+    ggml_tensor * idx        = ggml_cast(ctx0, ggml_scale_bias(ctx0, idxf, -1.0f, (float) cross_mask->ne[0]), GGML_TYPE_I32);
+
+    if (candidates) {
+        ggml_tensor * cand_2d = ggml_reshape_2d(ctx0, candidates, 1, candidates->ne[0]);
+        idx = ggml_get_rows(ctx0, cand_2d, idx);
+    }
+    cb(idx, "sample_token_id", -1);
+
+    return idx;
+}
+
 ggml_tensor * clip_graph::build_mm(ggml_tensor * w, ggml_tensor * x) const {
     return ggml_mul_mat(ctx0, w, x);
 }
@@ -3345,7 +3417,8 @@ struct clip_model_loader {
                 // The model loader registers both frame stacks against their original extents.
                 continue;
             }
-            if (name.rfind(include_speaker ? "a." : "a.gen.", 0) != 0 && name.rfind("voice.", 0) != 0 &&
+            const bool moshi_table = clip.model.proj_type == PROJECTOR_TYPE_MOSHI_GEN && name == "mm.a.code_embd.weight";
+            if (!moshi_table && name.rfind(include_speaker ? "a." : "a.gen.", 0) != 0 && name.rfind("voice.", 0) != 0 &&
                     !(include_speaker && clip.model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN && name.rfind("mm.a.fc.", 0) == 0)) {
                 continue;
             }
@@ -3363,6 +3436,35 @@ struct clip_model_loader {
             }
         }
         load_tensor_data(clip, tensors, offsets, fin, gguf_get_data_offset(ctx_gguf.get()));
+    }
+
+    void load_moshi(clip_ctx & clip, int expected_width) {
+        std::string encoder, generator, variant;
+        get_string("clip.audio.projector_type", encoder, true);
+        get_string("clip.gen.audio.projector_type", generator, true);
+        get_string("clip.gen.audio.model_variant", variant, true);
+        if (encoder != "moshi" || generator != "moshi_gen" || variant != "hibiki") {
+            throw std::runtime_error("Hibiki requires its matching Mimi encoder and audio generator");
+        }
+        auto & hp = clip.model.hparams;
+        clip.model.proj_type = PROJECTOR_TYPE_MOSHI_GEN;
+        hp.patch_size = 1;
+        hp.rope_theta = 10000.0f;
+        get_u32("clip.gen.audio.projection_dim", hp.projection_dim, true);
+        get_u32("clip.gen.audio.embedding_length", hp.n_embd, true);
+        get_u32("clip.gen.audio.attention.head_count", hp.n_head, true);
+        get_u32("clip.gen.audio.block_count", hp.n_layer, true);
+        get_f32("clip.gen.audio.attention.layer_norm_epsilon", hp.eps, true);
+        int input_width = 0, input_heads = 0, input_layers = 0;
+        get_u32("clip.audio.projection_dim", input_width, true);
+        get_u32("clip.audio.attention.head_count", input_heads, true);
+        get_u32("clip.audio.block_count", input_layers, true);
+        if (hp.projection_dim != expected_width || input_width != expected_width || hp.n_head <= 0 ||
+                hp.n_embd <= 0 || hp.n_embd % hp.n_head != 0 || hp.n_layer <= 0 || hp.n_layer > 128 ||
+                !(hp.eps > 0) || input_heads != 8 || input_layers != 8) {
+            throw std::runtime_error("incompatible Hibiki projector geometry");
+        }
+        load_audio_generator_tensors(clip, false, true);
     }
 
     void load_qwen3tts(clip_ctx & clip, int expected_width, bool & has_speaker) {
@@ -3899,6 +4001,16 @@ clip_ctx * clip_init_pockettts(const char * fname, clip_context_params params, g
     auto ctx = std::make_unique<clip_ctx>(params);
     clip_model_loader loader(fname, weights);
     loader.load_pockettts(*ctx, expected_width, info);
+    ctx->buf_compute_meta.resize(ctx->max_nodes * ggml_tensor_overhead() +
+            ggml_graph_overhead_custom(ctx->max_nodes, false));
+    return ctx.release();
+}
+
+clip_ctx * clip_init_moshi(const char * fname, clip_context_params params, ggml_ssd_weights * weights,
+        int expected_width) {
+    auto ctx = std::make_unique<clip_ctx>(params);
+    clip_model_loader loader(fname, weights);
+    loader.load_moshi(*ctx, expected_width);
     ctx->buf_compute_meta.resize(ctx->max_nodes * ggml_tensor_overhead() +
             ggml_graph_overhead_custom(ctx->max_nodes, false));
     return ctx.release();
@@ -5650,6 +5762,8 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_LFM2A:
             return ctx->model.position_embeddings->ne[0];
         case PROJECTOR_TYPE_POCKETTTS_GEN:
+        case PROJECTOR_TYPE_MOSHI:
+        case PROJECTOR_TYPE_MOSHI_GEN:
         case PROJECTOR_TYPE_QWEN3TTS_GEN:
         case PROJECTOR_TYPE_ZONOS3_GEN:
         case PROJECTOR_TYPE_GEMMA4A:

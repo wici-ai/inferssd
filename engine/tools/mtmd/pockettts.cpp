@@ -160,39 +160,50 @@ struct prompt_decoder {
 
 } // namespace
 
+void load_mimi_codec(clip_ctx * ctx, pockettts_codec & c, const std::string & sea_prefix,
+        const std::string & tfm_prefix, int layers, size_t stages) {
+    if (stages > c.seanet.stages.size() || layers <= 0) {
+        throw std::runtime_error("invalid Mimi codec dimensions");
+    }
+    const auto lookup = [&](const std::string & name) { return required(ctx, name); };
+    const auto pair = [&](const std::string & name, ggml_tensor * & w, ggml_tensor * & b) {
+        w = lookup(name + ".weight");
+        b = lookup(name + ".bias");
+    };
+    pair(sea_prefix + ".conv_in", c.seanet.conv_in_w, c.seanet.conv_in_b);
+    pair(sea_prefix + ".conv_out", c.seanet.conv_out_w, c.seanet.conv_out_b);
+    for (size_t i = 0; i < stages; ++i) {
+        auto & s = c.seanet.stages[i];
+        const auto prefix = sea_prefix + ".blk." + std::to_string(i);
+        pair(prefix + ".res_conv1", s.res_conv1_w, s.res_conv1_b);
+        pair(prefix + ".res_conv2", s.res_conv2_w, s.res_conv2_b);
+        pair(prefix + ".scale_conv", s.scale_conv_w, s.scale_conv_b);
+    }
+
+    c.layers.resize(layers);
+    for (int i = 0; i < layers; ++i) {
+        auto & l = c.layers[i];
+        const auto p = tfm_prefix + ".blk." + std::to_string(i);
+        pair(p + ".ln1", l.ln_1_w, l.ln_1_b);
+        pair(p + ".ln2", l.ln_2_w, l.ln_2_b);
+        l.q_w       = lookup(p + ".attn_q.weight");
+        l.k_w       = lookup(p + ".attn_k.weight");
+        l.v_w       = lookup(p + ".attn_v.weight");
+        l.o_w       = lookup(p + ".attn_out.weight");
+        l.ls_1_w    = lookup(p + ".ls1.weight");
+        l.ls_2_w    = lookup(p + ".ls2.weight");
+        l.ff_up_w   = lookup(p + ".ffn_up.weight");
+        l.ff_down_w = lookup(p + ".ffn_down.weight");
+    }
+}
+
 pockettts_weights::pockettts_weights(clip_ctx * ctx, const clip_pockettts_info & info) {
     const auto lookup = [&](const std::string & name) { return required(ctx, name); };
     const auto pair = [&](const std::string & name, ggml_tensor * & w, ggml_tensor * & b) {
         w = lookup(name + ".weight");
         b = lookup(name + ".bias");
     };
-    const auto codec = [&](pockettts_codec & c, const std::string & sea_prefix, const std::string & tfm_prefix, int layers) {
-        pair(sea_prefix + ".conv_in", c.seanet.conv_in_w, c.seanet.conv_in_b);
-        pair(sea_prefix + ".conv_out", c.seanet.conv_out_w, c.seanet.conv_out_b);
-        for (size_t i = 0; i < pockettts_ratios.size(); ++i) {
-            auto & s = c.seanet.stages[i];
-            const auto prefix = sea_prefix + ".blk." + std::to_string(i);
-            pair(prefix + ".res_conv1", s.res_conv1_w, s.res_conv1_b);
-            pair(prefix + ".res_conv2", s.res_conv2_w, s.res_conv2_b);
-            pair(prefix + ".scale_conv", s.scale_conv_w, s.scale_conv_b);
-        }
 
-        c.layers.resize(layers);
-        for (int i = 0; i < layers; ++i) {
-            auto & l = c.layers[i];
-            const auto p = tfm_prefix + ".blk." + std::to_string(i);
-            pair(p + ".ln1", l.ln_1_w, l.ln_1_b);
-            pair(p + ".ln2", l.ln_2_w, l.ln_2_b);
-            l.q_w       = lookup(p + ".attn_q.weight");
-            l.k_w       = lookup(p + ".attn_k.weight");
-            l.v_w       = lookup(p + ".attn_v.weight");
-            l.o_w       = lookup(p + ".attn_out.weight");
-            l.ls_1_w    = lookup(p + ".ls1.weight");
-            l.ls_2_w    = lookup(p + ".ls2.weight");
-            l.ff_up_w   = lookup(p + ".ffn_up.weight");
-            l.ff_down_w = lookup(p + ".ffn_down.weight");
-        }
-    };
 
     pair("a.gen.flow.input_proj", flow.input_proj_w, flow.input_proj_b);
     pair("a.gen.flow.cond_embd", flow.cond_embd_w, flow.cond_embd_b);
@@ -224,9 +235,9 @@ pockettts_weights::pockettts_weights(clip_ctx * ctx, const clip_pockettts_info &
     stddev             = lookup("a.gen.emb_std");
     decoder.projection = lookup("a.gen.wav.quant_out.weight");
     decoder.resample   = lookup("a.gen.wav.upsample.weight");
-    codec(decoder, "a.gen.wav.seanet", "a.gen.wav.tfm", clip_get_hparams(ctx)->n_layer);
+    load_mimi_codec(ctx, decoder, "a.gen.wav.seanet", "a.gen.wav.tfm", clip_get_hparams(ctx)->n_layer, pockettts_ratios.size());
     if (info.has_speaker_encoder) {
-        codec(speaker, "a.seanet", "a", info.speaker_layers);
+        load_mimi_codec(ctx, speaker, "a.seanet", "a", info.speaker_layers, pockettts_ratios.size());
         speaker.projection = lookup("a.speaker_proj.weight");
         speaker.resample   = lookup("a.downsample.conv.weight");
     }

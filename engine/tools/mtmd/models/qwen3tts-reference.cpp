@@ -137,13 +137,13 @@ struct reference_graph final : pockettts_codec_graph {
         cur = conv1d(cur, codec.resample, nullptr, downsample_stride, 1, true);
         cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
 
-        auto * semantic = nearest(build_mm(first_proj, cur), first_book);
+        auto * semantic = nearest_audio_code(build_mm(first_proj, cur), first_book);
         auto * rows = ggml_get_rows(ctx0, first_embd, semantic);
         auto * codes = ggml_reshape_2d(ctx0, semantic, semantic->ne[0], 1);
         auto * residual = build_mm(rest_proj, cur);
         for (int g = 0; g < code_groups - 1; ++g) {
             auto * book = group(rest_book, g);
-            auto * code = nearest(residual, book);
+            auto * code = nearest_audio_code(residual, book);
             if (g < code_groups - 2) {
                 residual = ggml_sub(ctx0, residual, ggml_get_rows(ctx0, book, code));
             }
@@ -171,13 +171,7 @@ private:
         return ggml_view_2d(ctx0, weights, weights->ne[0], weights->ne[1], weights->nb[1], index * weights->nb[2]);
     }
 
-    ggml_tensor * nearest(ggml_tensor * rows, ggml_tensor * book) const {
-        // The input norm is shared by all codebook entries and drops out of argmax.
-        auto * dots = build_mm(book, rows);
-        auto * norms = ggml_sum_rows(ctx0, ggml_sqr(ctx0, book));
-        norms = ggml_reshape_2d(ctx0, norms, norms->ne[1], 1);
-        return ggml_argmax(ctx0, ggml_sub(ctx0, ggml_scale(ctx0, dots, 2.0f), norms));
-    }
+
 };
 
 } // namespace

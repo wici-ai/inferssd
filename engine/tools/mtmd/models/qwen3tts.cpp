@@ -2,70 +2,6 @@
 
 #include <cmath>
 
-ggml_tensor * qwen3tts_graph::do_sampling(ggml_tensor * logits, ggml_tensor * inp_rand) const {
-    logits = ggml_reshape_1d(ctx0, logits, ggml_nelements(logits));
-    const int64_t n_vocab = logits->ne[0];
-
-    // sort a's rows by idx
-    auto sort_by = [this](ggml_tensor * a, ggml_tensor * idx) {
-        ggml_tensor * a2d = ggml_reshape_2d(ctx0, a, 1, a->ne[0]);
-        return ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, a2d, idx), idx->ne[0]);
-    };
-
-    ggml_tensor * cur        = logits;
-    ggml_tensor * candidates = nullptr; // maps row index back to vocab id
-
-    if (top_k > 0 && top_k < n_vocab) {
-        ggml_tensor * idx = ggml_top_k(ctx0, cur, top_k);
-        candidates = idx;
-        cur        = sort_by(cur, idx);
-        cb(cur, "sample_top_k_logits", -1);
-    }
-
-    if (top_p < 1.0f) {
-        ggml_tensor * sorted_idx    = ggml_argsort(ctx0, cur, GGML_SORT_ORDER_DESC);
-        ggml_tensor * sorted_logits = sort_by(cur, sorted_idx);
-        candidates = candidates ? sort_by(candidates, sorted_idx) : sorted_idx;
-
-        ggml_tensor * probs = ggml_soft_max(ctx0, sorted_logits);
-        ggml_tensor * cdf   = ggml_cumsum(ctx0, probs);
-
-        // keep_mask[i] = 1 once cdf[i] crosses top_p
-        ggml_tensor * cdf_scaled = ggml_scale_bias(ctx0, cdf, -1.0f, top_p);
-        ggml_tensor * keep_mask  = ggml_step(ctx0, cdf_scaled);
-        ggml_tensor * idxf       = ggml_sum(ctx0, keep_mask);
-        idxf = ggml_clamp(ctx0, idxf, 0.0f, (float) keep_mask->ne[0] - 1);
-        ggml_tensor * ones = ggml_scale_bias(ctx0, idxf, 0.0f, 1.0f);
-
-        // top-p must include the crossing element, so force it to 1
-        ggml_tensor * keep_mask_2d = ggml_reshape_2d(ctx0, keep_mask, 1, keep_mask->ne[0]);
-        keep_mask_2d = ggml_set_rows(ctx0, keep_mask_2d, ones, ggml_cast(ctx0, idxf, GGML_TYPE_I32));
-        keep_mask    = ggml_reshape_1d(ctx0, keep_mask_2d, keep_mask->ne[0]);
-
-        // log(1) = 0 (keep), log(0) = -inf (drop)
-        ggml_tensor * bias = ggml_log(ctx0, keep_mask);
-        cur = ggml_add(ctx0, sorted_logits, bias);
-        cb(cur, "sample_top_p_logits", -1);
-    }
-
-    // draw one token: find where the cdf crosses inp_rand
-    ggml_tensor * probs  = ggml_soft_max(ctx0, cur);
-    ggml_tensor * cumsum = ggml_cumsum(ctx0, probs);
-
-    ggml_tensor * diff       = ggml_sub(ctx0, cumsum, inp_rand);
-    ggml_tensor * cross_mask = ggml_step(ctx0, diff);
-    ggml_tensor * idxf       = ggml_sum(ctx0, cross_mask);
-    ggml_tensor * idx        = ggml_cast(ctx0, ggml_scale_bias(ctx0, idxf, -1.0f, (float) cross_mask->ne[0]), GGML_TYPE_I32);
-
-    if (candidates) {
-        ggml_tensor * cand_2d = ggml_reshape_2d(ctx0, candidates, 1, candidates->ne[0]);
-        idx = ggml_get_rows(ctx0, cand_2d, idx);
-    }
-    cb(idx, "sample_token_id", -1);
-
-    return idx;
-}
-
 // returns a new cache with row row_idx set to value
 ggml_tensor * qwen3tts_graph::cache_set(ggml_tensor * cache, int row_idx, ggml_tensor * value) const {
     const int64_t n_embd  = cache->ne[0];
@@ -228,7 +164,7 @@ void qwen3tts_graph::prefill(
         ggml_tensor * head_g = ggml_view_2d(ctx0, head_w, head_w->ne[0], head_w->ne[1], head_w->nb[1], 0); // lm_head[0]
         ggml_tensor * logits = ggml_mul_mat(ctx0, head_g, cur);
 
-        ggml_tensor * sampled = do_sampling(logits, inp_rand);
+        ggml_tensor * sampled = sample_audio_code(logits, inp_rand, top_k, top_p);
         out_code_cache = cache_set(out_code_cache, 1, sampled);
     }
 }
@@ -284,7 +220,7 @@ ggml_tensor * qwen3tts_graph::step(
     ggml_tensor * logits = ggml_mul_mat(ctx0, head_g, cur);
     cb(logits, "step_logits", step_idx);
 
-    ggml_tensor * sampled = do_sampling(logits, inp_rand);
+    ggml_tensor * sampled = sample_audio_code(logits, inp_rand, top_k, top_p);
     cb(sampled, "step_sampled", step_idx);
 
     return cache_set(out_code_cache, pos, sampled);

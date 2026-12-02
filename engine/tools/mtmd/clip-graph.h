@@ -43,6 +43,8 @@ struct clip_graph {
 
     // wrapper around ggml_mul_mat, allow hooking (e.g. LoRA, clamping) depending on the model
     // tensor w should be the weight matrix, and tensor x should be the input
+    ggml_tensor * nearest_audio_code(ggml_tensor * rows, ggml_tensor * book) const;
+    ggml_tensor * sample_audio_code(ggml_tensor * logits, ggml_tensor * uniform, int top_k, float top_p) const;
     virtual ggml_tensor * build_mm(ggml_tensor * w, ggml_tensor * x) const;
     // TODO: build_mm(w, b, x) to support bias
 

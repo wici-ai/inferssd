@@ -115,7 +115,6 @@ private:
     ggml_cgraph * build_waveform();
 
     ggml_tensor * cache_set(ggml_tensor * cache, int row_idx, ggml_tensor * value) const;
-    ggml_tensor * do_sampling(ggml_tensor * logits, ggml_tensor * inp_rand) const;
 
     ggml_tensor * const_i32(ggml_tensor * anchor, float value) const;
     ggml_tensor * causal_mask_row(int64_t n_kv_pad, int pos) const;

@@ -99,7 +99,8 @@ ggml_tensor * pockettts_graph::flow_forward(ggml_tensor * cond, ggml_tensor * x,
 
 // state carried between GEN_WAV calls: rope offset, per-layer KV window, conv left context
 // and the transposed-conv overlap tails
-std::vector<pockettts_state_slot> pockettts_graph::state_slots(const pockettts_codec & codec) {
+std::vector<pockettts_state_slot> pockettts_codec_graph::state_slots(const pockettts_codec & codec,
+        int resample_stride, const int * strides, size_t n_stages) {
     std::vector<pockettts_state_slot> slots;
     slots.push_back({"pos", 1, 1});
 
@@ -111,12 +112,12 @@ std::vector<pockettts_state_slot> pockettts_graph::state_slots(const pockettts_c
     }
 
     // upsample is depthwise, its output channel count is the input one
-    slots.push_back({"up", codec.resample->ne[0] - pockettts_codec_ratio, codec.resample->ne[2]});
+    slots.push_back({"up", codec.resample->ne[0] - resample_stride, codec.resample->ne[2]});
 
     slots.push_back({"dec_in", codec.seanet.conv_in_w->ne[0] - 1, codec.seanet.conv_in_w->ne[1]});
-    for (int i = 0; i < (int) pockettts_ratios.size(); i++) {
+    for (int i = 0; i < (int) n_stages; i++) {
         const auto & stage  = codec.seanet.stages[i];
-        const int    stride = pockettts_ratios[(int) pockettts_ratios.size() - 1 - i];
+        const int    stride = strides[(int) n_stages - 1 - i];
         slots.push_back({"dec_up_" + std::to_string(i), stage.scale_conv_w->ne[0] - stride, stage.scale_conv_w->ne[1]});
         slots.push_back({"dec_res_" + std::to_string(i), stage.res_conv1_w->ne[0] - 1, stage.res_conv1_w->ne[1]});
     }
@@ -181,7 +182,7 @@ ggml_cgraph * pockettts_graph::build() {
     cb(cur, "quant_out", -1);
 
     state_inputs(state_slots(weights.decoder));
-    cur = mimi_decode(cur);
+    cur = mimi_decode(cur, weights.decoder, n_head, eps);
     state_outputs(gf);
 
     // [n_samples, 1] -> [n_samples], clamped like the reference output

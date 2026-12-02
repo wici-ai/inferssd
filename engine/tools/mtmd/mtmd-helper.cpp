@@ -480,7 +480,11 @@ static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int 
 
 } // namespace audio_helpers
 
-std::vector<float> mtmd_read_audio_file(const std::string & path, int sample_rate, size_t max_samples) {
+bool mtmd_read_audio_chunks(const std::string & path, int sample_rate, size_t chunk_samples,
+        const std::function<bool(const float *, size_t)> & consume) {
+    if (chunk_samples == 0) {
+        return false;
+    }
     const auto config = ma_decoder_config_init(ma_format_f32, 1, sample_rate);
     ma_decoder decoder;
 #ifdef _WIN32
@@ -490,17 +494,31 @@ std::vector<float> mtmd_read_audio_file(const std::string & path, int sample_rat
     const auto opened = ma_decoder_init_file(path.c_str(), &config, &decoder);
 #endif
     if (opened != MA_SUCCESS) {
-        return {};
+        return false;
     }
-    std::vector<float> samples(max_samples);
-    ma_uint64 count = 0;
-    const auto status = ma_decoder_read_pcm_frames(&decoder, samples.data(), samples.size(), &count);
-    ma_decoder_uninit(&decoder);
-    if (status != MA_SUCCESS && status != MA_AT_END) {
-        return {};
+    const auto close = [](ma_decoder * dec) { ma_decoder_uninit(dec); };
+    const std::unique_ptr<ma_decoder, decltype(close)> guard(&decoder, close);
+    std::vector<float> chunk(chunk_samples);
+    for (;;) {
+        ma_uint64 count = 0;
+        const auto status = ma_decoder_read_pcm_frames(&decoder, chunk.data(), chunk.size(), &count);
+        if (status != MA_SUCCESS && status != MA_AT_END) {
+            return false;
+        }
+        if ((count && !consume(chunk.data(), count)) || count < chunk.size() || status == MA_AT_END) {
+            return true;
+        }
     }
-    samples.resize(count);
-    return samples;
+}
+
+std::vector<float> mtmd_read_audio_file(const std::string & path, int rate, size_t limit) {
+    std::vector<float> result;
+    const bool ok = mtmd_read_audio_chunks(path, rate, std::min<size_t>(limit, rate), [&](const float * pcm, size_t n) {
+        const size_t take = std::min(n, limit - result.size());
+        result.insert(result.end(), pcm, pcm + take);
+        return result.size() < limit;
+    });
+    return ok ? std::move(result) : std::vector<float>{};
 }
 
 mtmd_bitmap * mtmd_helper_bitmap_init_from_buf(mtmd_context * ctx, const unsigned char * buf, size_t len) {

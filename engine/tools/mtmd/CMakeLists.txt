@@ -8,6 +8,7 @@ add_library(mtmd
             mtmd-audio-file.h
             tiny-voca.cpp
             kokoro.cpp
+            moshi.cpp
             pockettts.cpp
             qwen3tts.cpp
             qwen3tts.h
@@ -65,6 +66,7 @@ add_library(mtmd
             models/yasa2.cpp
             models/tiny-voca.cpp
             models/kokoro.cpp
+            models/moshi.cpp
             models/pockettts.cpp
             models/pockettts-codec.cpp
             models/zonos3-codec.cpp

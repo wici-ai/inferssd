@@ -148,36 +148,38 @@ ggml_tensor * pockettts_codec_graph::seanet_encode(ggml_tensor * x, const pocket
                                                     const int * strides, size_t n_stages) const {
     GGML_ASSERT(n_stages <= seanet.stages.size());
 
-    ggml_tensor * cur = conv1d(x, seanet.conv_in_w, seanet.conv_in_b, 1, 1);
+    ggml_tensor * cur = conv1d(x, seanet.conv_in_w, seanet.conv_in_b, 1, 1, false, state_in.empty() ? "" : "enc_in");
     cb(cur, "seanet_enc_in", -1);
 
     for (size_t i = 0; i < n_stages; ++i) {
         const auto & stage  = seanet.stages[i];
         const int    stride = strides[i];
 
-        cur = res_unit(cur, stage, 1);
+        cur = res_unit(cur, stage, 1, state_in.empty() ? "" : "enc_res_" + std::to_string(i));
         cur = ggml_elu(ctx0, cur);
-        cur = conv1d(cur, stage.scale_conv_w, stage.scale_conv_b, stride, 1);
+        cur = conv1d(cur, stage.scale_conv_w, stage.scale_conv_b, stride, 1, false,
+                state_in.empty() ? "" : "enc_down_" + std::to_string(i));
         cb(cur, "seanet_enc_stage", i);
     }
 
     cur = ggml_elu(ctx0, cur);
-    cur = conv1d(cur, seanet.conv_out_w, seanet.conv_out_b, 1, 1);
+    cur = conv1d(cur, seanet.conv_out_w, seanet.conv_out_b, 1, 1, false, state_in.empty() ? "" : "enc_out");
     cb(cur, "seanet_enc_out", -1);
 
     return cur;
 }
 
-ggml_tensor * pockettts_codec_graph::seanet_decode(ggml_tensor * x, const pockettts_seanet & seanet) const {
+ggml_tensor * pockettts_codec_graph::seanet_decode(ggml_tensor * x, const pockettts_seanet & seanet,
+        const int * strides, size_t n_stages) const {
 
     ggml_tensor * cur = conv1d(x, seanet.conv_in_w, seanet.conv_in_b, 1, 1, false,
                                "dec_in");
     cb(cur, "seanet_dec_in", -1);
 
-    for (int i = 0; i < (int) pockettts_ratios.size(); i++) {
+    for (int i = 0; i < (int) n_stages; i++) {
         const auto & stage = seanet.stages[i];
         // the decoder mirrors the encoder, so the ratios are walked backwards
-        const int    stride = pockettts_ratios[(int) pockettts_ratios.size() - 1 - i];
+        const int    stride = strides[(int) n_stages - 1 - i];
         const std::string id = std::to_string(i);
 
         cur = ggml_elu(ctx0, cur);
@@ -283,18 +285,19 @@ ggml_tensor * pockettts_codec_graph::transformer(ggml_tensor * cur, const pocket
     return cur;
 }
 
-ggml_tensor * pockettts_graph::mimi_decode(ggml_tensor * x) const {
+ggml_tensor * pockettts_codec_graph::mimi_decode(ggml_tensor * x, const pockettts_codec & codec,
+        int heads, float norm_eps, int resample_stride, const int * strides, size_t n_stages) const {
     // model frame rate -> encoder frame rate, depthwise transposed conv
     ggml_tensor * cur = ggml_cont(ctx0, ggml_transpose(ctx0, x));
-    cur = conv_transpose1d(cur, weights.decoder.resample, nullptr, pockettts_codec_ratio, "up");
+    cur = conv_transpose1d(cur, codec.resample, nullptr, resample_stride, "up");
     cb(cur, "mimi_upsample", -1);
 
     cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
-    cur = transformer(cur, weights.decoder, n_head, eps);
+    cur = transformer(cur, codec, heads, norm_eps);
     cb(cur, "mimi_dec_tfm", -1);
 
     cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
-    return seanet_decode(cur, weights.decoder.seanet);
+    return seanet_decode(cur, codec.seanet, strides, n_stages);
 }
 
 ggml_tensor * pockettts_graph::speak_encode() {
@@ -311,7 +314,7 @@ ggml_tensor * pockettts_graph::speak_encode() {
     return build_mm(codec.projection, ggml_cont(ctx0, ggml_transpose(ctx0, cur)));
 }
 
-void pockettts_graph::state_inputs(const std::vector<pockettts_state_slot> & slots) {
+void pockettts_codec_graph::state_inputs(const std::vector<pockettts_state_slot> & slots) {
     for (const auto & slot : slots) {
         ggml_tensor * t = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, slot.ne0, slot.ne1);
         ggml_set_name(t, ("state_in_" + slot.name).c_str());
@@ -320,7 +323,7 @@ void pockettts_graph::state_inputs(const std::vector<pockettts_state_slot> & slo
     }
 }
 
-void pockettts_graph::state_outputs(ggml_cgraph * graph) const {
+void pockettts_codec_graph::state_outputs(ggml_cgraph * graph) const {
     for (const auto & s : state_out) {
         ggml_set_name(s.second, ("state_out_" + s.first).c_str());
         ggml_set_output(s.second);
