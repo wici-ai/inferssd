@@ -3359,7 +3359,50 @@ static bool ggml_cpu_ssd_conv_packed(const struct ggml_compute_params * params, 
     return true;
 }
 
+// ggml_cast is a copy into a new tensor. Convert contiguous file-backed rows
+// in bounded tiles, retaining the native copy kernel and its type conversion.
+static bool ggml_cpu_ssd_cast(const struct ggml_compute_params * params, struct ggml_tensor * node) {
+    const struct ggml_tensor * weight = node->src[0];
+    const size_t src_size = ggml_type_size(weight->type);
+    const size_t dst_size = ggml_type_size(node->type);
+    const size_t limit = ggml_ssd_payload_budget(node) / src_size;
+    const size_t width = MIN(limit, (size_t) weight->ne[0]);
+    if (!width) {
+        return false;
+    }
+    const size_t max_rows = limit / width;
+    const size_t total = ggml_nelements(weight);
+    struct ggml_tensor src = *weight;
+    struct ggml_tensor dst = *node;
+    dst.src[0] = &src;
+    dst.src[1] = &dst;
+    src.ne[2] = dst.ne[2] = src.ne[3] = dst.ne[3] = 1;
+    for (size_t first = 0; first < total; ) {
+        const size_t columns = MIN(width, total - first);
+        const size_t rows = MIN(max_rows, (total - first) / columns);
+        src.ne[0] = dst.ne[0] = columns;
+        src.ne[1] = dst.ne[1] = rows;
+        src.nb[1] = columns * src_size;
+        dst.nb[1] = columns * dst_size;
+        src.nb[2] = src.nb[3] = rows * src.nb[1];
+        dst.nb[2] = dst.nb[3] = rows * dst.nb[1];
+        src.data = (char *) weight->data + first * src_size;
+        dst.data = (char *) node->data + first * dst_size;
+        if (!ggml_cpu_ssd_compute_bound(params, &dst)) {
+            return false;
+        }
+        first += columns * rows;
+    }
+    return true;
+}
+
 static bool ggml_cpu_ssd_compute(const struct ggml_compute_params * params, struct ggml_tensor * node) {
+    if (node->op == GGML_OP_CPY && node->src[1] == node && ggml_ssd_tensor_is_weight(node->src[0]) &&
+            ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node) &&
+            ggml_blck_size(node->src[0]->type) == 1 && ggml_blck_size(node->type) == 1 &&
+            !ggml_ssd_node_fits(node)) {
+        return ggml_cpu_ssd_cast(params, node);
+    }
     if (node->op == GGML_OP_MUL_MAT) {
         const int axis = ggml_cpu_ssd_mul_mat_axis(node);
         if (axis >= 0) {

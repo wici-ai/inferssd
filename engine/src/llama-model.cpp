@@ -1875,6 +1875,16 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_SENSENOVA_U1:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ROPE_FREQ_BASE_SPATIAL, hparams.rope_freq_base_spatial);
+                if (hparams.n_embd_head_k() % 4 != 0 || hparams.n_embd_head_k() != hparams.n_embd_head_v() ||
+                        !(hparams.rope_freq_base_spatial > 0.0f)) {
+                    throw std::runtime_error("invalid SenseNova U1 rotary geometry");
+                }
+                type = hparams.n_layer == 42 ? LLM_TYPE_8B : LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_QWEN3:
         case LLM_ARCH_VLLM_DECISION2:
             {
@@ -6841,6 +6851,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {    n_embd, n_ff_shexp}, 0);
                     }
                 } break;
+            case LLM_ARCH_SENSENOVA_U1:
             case LLM_ARCH_QWEN3:
             case LLM_ARCH_QWEN3VL:
             case LLM_ARCH_VLLM_DECISION2:
@@ -14018,6 +14029,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_qwen2moe>(*this, params);
             } break;
+        case LLM_ARCH_SENSENOVA_U1:
+            {
+                llm = std::make_unique<llm_build_sensenova_u1>(*this, params);
+            } break;
         case LLM_ARCH_QWEN3:
             {
                 llm = std::make_unique<llm_build_qwen3>(*this, params);
@@ -14896,6 +14911,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_BEAM:
             return LLAMA_ROPE_TYPE_NEOX;
 
+        case LLM_ARCH_SENSENOVA_U1:
         case LLM_ARCH_QWEN2VL:
         case LLM_ARCH_PADDLEOCR:
             return LLAMA_ROPE_TYPE_MROPE;

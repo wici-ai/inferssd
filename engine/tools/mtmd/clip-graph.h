@@ -68,7 +68,8 @@ struct clip_graph {
 
     // build the input after conv2d (inp_raw --> patches)
     // returns tensor with shape [n_embd, n_patches]
-    ggml_tensor * build_inp();
+    ggml_tensor * build_inp(bool f32_conv = false);
+    ggml_tensor * build_conv_2d_f32(ggml_tensor * kernel, ggml_tensor * image, int stride);
 
     ggml_tensor * build_inp_raw(int channels = 3);
 

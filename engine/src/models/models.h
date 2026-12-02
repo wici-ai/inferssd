@@ -988,6 +988,10 @@ struct llm_build_qwen3moe : public llm_graph_context {
     llm_build_qwen3moe(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_sensenova_u1 : public llm_graph_context {
+    llm_build_sensenova_u1(const llama_model & model, const llm_graph_params & params);
+};
+
 struct llm_build_qwen3vl : public llm_graph_context {
     llm_build_qwen3vl(const llama_model & model, const llm_graph_params & params);
 };

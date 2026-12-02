@@ -605,11 +605,23 @@ ggml_tensor * clip_graph::build_vit(
     return inpL;
 }
 
+// Match encoders that round patches to FP16 and accumulate against FP32 weights.
+ggml_tensor * clip_graph::build_conv_2d_f32(ggml_tensor * kernel, ggml_tensor * image, int stride) {
+    if (kernel->type != GGML_TYPE_BF16) {
+        image = ggml_cast(ctx0, ggml_cast(ctx0, image, GGML_TYPE_F16), GGML_TYPE_F32);
+    }
+    if (kernel->type != GGML_TYPE_F32) {
+        kernel = ggml_cast(ctx0, kernel, GGML_TYPE_F32);
+    }
+    return ggml_conv_2d(ctx0, kernel, image, stride, stride, 0, 0, 1, 1);
+}
+
 // build the input after conv2d (inp_raw --> patches)
 // returns tensor with shape [n_embd, n_patches]
-ggml_tensor * clip_graph::build_inp() {
+ggml_tensor * clip_graph::build_inp(bool f32_conv) {
     ggml_tensor * inp_raw = build_inp_raw();
-    ggml_tensor * inp = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
+    ggml_tensor * inp = f32_conv ? build_conv_2d_f32(model.patch_embeddings_0, inp_raw, patch_size)
+                                : ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
     inp = ggml_reshape_2d(ctx0, inp, n_patches, n_embd);
     inp = ggml_cont(ctx0, ggml_transpose(ctx0, inp));
     if (model.patch_bias) {
@@ -1070,6 +1082,9 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
             {
                 builder = std::make_unique<clip_graph_gemma4a>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_SENSENOVA_U1:
+            builder = std::make_unique<clip_graph_sensenova_u1>(ctx, img);
+            break;
         case PROJECTOR_TYPE_GLM4V:
         case PROJECTOR_TYPE_GLM5V:
             {
@@ -1734,6 +1749,20 @@ struct clip_model_loader {
                         // reka model performs better when using resize_bicubic, which stretches
                         // the image to fit fixed square size
                         hparams.image_resize_pad = false;
+                    } break;
+                case PROJECTOR_TYPE_SENSENOVA_U1:
+                    {
+                        hparams.n_merge = 2;
+                        hparams.image_resize_algo = RESIZE_ALGO_BICUBIC_PILLOW;
+                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
+                        get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
+                        get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
+                        hparams.rope_theta = 10000.0f;
+                        hparams.set_limit_image_tokens(16, 4096);
+                        if (hparams.n_merge != 2) {
+                            throw std::runtime_error(string_format("%s: SenseNova U1 requires spatial_merge_size=2, got %u", __func__, hparams.n_merge));
+                        }
+                        hparams.set_warmup_n_tokens(16*16);
                     } break;
                 case PROJECTOR_TYPE_GLM5V:
                     {
@@ -2437,6 +2466,11 @@ struct clip_model_loader {
                         }
                         model.yasa_stages.push_back(std::move(stage));
                     }
+                } break;
+            case PROJECTOR_TYPE_SENSENOVA_U1:
+                {
+                    model.mm_0_w = get_tensor(string_format(TN_LLAVA_PROJ, 0, "weight"));
+                    model.mm_0_b = get_tensor(string_format(TN_LLAVA_PROJ, 0, "bias"));
                 } break;
             case PROJECTOR_TYPE_GLM4V:
             case PROJECTOR_TYPE_GLM5V:
@@ -3736,6 +3770,7 @@ int clip_n_output_tokens_x(const struct clip_ctx * ctx, struct clip_image_f32 * 
         case PROJECTOR_TYPE_QWEN3VL:
         case PROJECTOR_TYPE_EXAONE4_5:
         case PROJECTOR_TYPE_GLM4V:
+        case PROJECTOR_TYPE_SENSENOVA_U1:
         case PROJECTOR_TYPE_GLM5V:
         case PROJECTOR_TYPE_PADDLEOCR:
         case PROJECTOR_TYPE_HUNYUANOCR:
@@ -3765,6 +3800,7 @@ int clip_n_output_tokens_y(const struct clip_ctx * ctx, struct clip_image_f32 * 
         case PROJECTOR_TYPE_QWEN3VL:
         case PROJECTOR_TYPE_EXAONE4_5:
         case PROJECTOR_TYPE_GLM4V:
+        case PROJECTOR_TYPE_SENSENOVA_U1:
         case PROJECTOR_TYPE_GLM5V:
         case PROJECTOR_TYPE_PADDLEOCR:
         case PROJECTOR_TYPE_HUNYUANVL:
@@ -3846,6 +3882,7 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
         case PROJECTOR_TYPE_QWEN3VL:
         case PROJECTOR_TYPE_EXAONE4_5:
         case PROJECTOR_TYPE_GLM4V:
+        case PROJECTOR_TYPE_SENSENOVA_U1:
         case PROJECTOR_TYPE_GLM5V:
         case PROJECTOR_TYPE_YOUTUVL:
             {
@@ -4285,6 +4322,19 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                 }
 
                 set_input_i32("positions", positions);
+            } break;
+        case PROJECTOR_TYPE_SENSENOVA_U1:
+            {
+                const int n_patches_per_row = image_size_width / patch_size;
+                std::vector<int> pos_data(n_pos);
+                for (int i = 0; i < n_pos; i++) {
+                    pos_data[i] = i / n_patches_per_row;
+                }
+                set_input_i32("pos_y", pos_data);
+                for (int i = 0; i < n_pos; i++) {
+                    pos_data[i] = i % n_patches_per_row;
+                }
+                set_input_i32("pos_x", pos_data);
             } break;
         case PROJECTOR_TYPE_STEP3VL:
             {
@@ -4930,6 +4980,8 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
             return ctx->model.position_embeddings->ne[0];
         case PROJECTOR_TYPE_POCKETTTS_GEN:
         case PROJECTOR_TYPE_GEMMA4A:
+            return ctx->model.hparams.projection_dim;
+        case PROJECTOR_TYPE_SENSENOVA_U1:
             return ctx->model.hparams.projection_dim;
         case PROJECTOR_TYPE_GLM4V:
         case PROJECTOR_TYPE_GLM5V:

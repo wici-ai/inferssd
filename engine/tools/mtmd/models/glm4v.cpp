@@ -10,14 +10,7 @@ ggml_cgraph * clip_graph_glm4v::build() {
 
     auto conv = [&](ggml_tensor * kernel, ggml_tensor * image, int stride) {
         if (proj_type == PROJECTOR_TYPE_GLM5V) {
-            // The GLM-5V encoder uses FP16 patch values with FP32 weight
-            // multiplication. BF16 convolution kernels keep FP32 patches.
-            if (kernel->type != GGML_TYPE_BF16) {
-                image = ggml_cast(ctx0, ggml_cast(ctx0, image, GGML_TYPE_F16), GGML_TYPE_F32);
-            }
-            if (kernel->type != GGML_TYPE_F32) {
-                kernel = ggml_cast(ctx0, kernel, GGML_TYPE_F32);
-            }
+            return build_conv_2d_f32(kernel, image, stride);
         }
         return ggml_conv_2d(ctx0, kernel, image, stride, stride, 0, 0, 1, 1);
     };
