@@ -96,8 +96,9 @@ user approved, can resume from that checkpoint. So can one with MCP servers of t
 desktop app requests the server offers their tools as text with that data, at the end of the user's context, and the
 template's tool list at the top of the prompt keeps the tools every user has, the app's own and those of the MCP
 servers another installed app adds, which the server gives every request. The model still calls them as any other
-tool. Codex's list of skills is split the same way: Codex's system skills and the OpenAI plugins the apps bundle stay,
-and the skills the user installed go to the end of the context.
+tool. Codex's list of skills is split the same way: only Codex's system skills stay, and every other skill goes to
+the end of the context, the plugins' too. The ChatGPT desktop app's plugins update on their own, and a plugin of the
+user's account can take the place of one the app bundles, so they differ from one user to the next.
 
 The stand-ins are those of the system the server runs on, so a server renders another system's requests as that
 system's servers do only when told which system they come from. With `INFERSSD_IDENTIFIERS_OS` set to `macos`,
