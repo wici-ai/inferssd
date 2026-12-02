@@ -356,6 +356,7 @@ struct mtmd_context {
                         ctx_v, proj == PROJECTOR_TYPE_MINICPM_OCR_1_0);
                 } break;
             case PROJECTOR_TYPE_QWEN2VL:
+            case PROJECTOR_TYPE_MIMOVL:
             case PROJECTOR_TYPE_MAGEVL:
             case PROJECTOR_TYPE_QWEN25VL:
             case PROJECTOR_TYPE_QWEN3VL:

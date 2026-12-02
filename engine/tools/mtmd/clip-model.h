@@ -93,6 +93,7 @@ struct clip_hparams {
     float swiglu_clamp = 0.0f;
     std::unordered_set<int32_t> vision_feature_layer;
     int32_t attn_window_size = 0;
+    std::vector<int> wa_pattern_mode;
     int32_t n_wa_pattern = 0;
     int32_t minicpmv_merger_layer = 0;
     std::unordered_set<int32_t> wa_layer_indexes; // explicit layer indexes that use full attention (for irregular patterns like YoutuVL)
@@ -208,6 +209,7 @@ struct clip_layer {
     ggml_tensor * k_norm_b = nullptr;
     ggml_tensor * q_norm_b = nullptr;
 
+    ggml_tensor * attn_sinks = nullptr;
     ggml_tensor * attn_post_norm_w = nullptr;
 
     ggml_tensor * ff_up_w = nullptr;
