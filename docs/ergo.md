@@ -5,6 +5,15 @@ InferSSD's bundled engine reads `ergo` GGUF weights. Use `inferssd serve` or `in
 
 Amazon publishes the original model as 65 Hugging Face safetensors shards with MXFP4 routed experts and BF16 weights. Use the backported converter to create GGUF before launching those weights. The source tensor data totals about 626 GB. Plan for about 1.25 TB of space if the source and GGUF will share a disk, plus working space. Keep all converted GGUF shards together on a local SSD and pass the first shard as `-m`. [Amazon Ergo checkpoint](https://huggingface.co/Amazon-FMR/Ergo)
 
+## Use a published GGUF
+
+Firworks publishes a nine-shard community IQ2_S GGUF totaling 361.23 GB. To use that quantization, download all nine shards from the same revision into one directory and pass the first shard to the managed CLI. [Firworks Ergo IQ2_S](https://huggingface.co/Firworks/Ergo-IQ2_S-GGUF/tree/d9f5050821b1be00fac006edf8cb0619db8960b4)
+
+```sh
+inferssd cli -m /ssd/Ergo-IQ2_S-00001-of-00009.gguf --context 256 --no-mmproj \
+  -p "The capital of France is" -n 4
+```
+
 ## Prepare the converter
 
 From the InferSSD checkout, install the bundled converter's dependencies in a Python virtual environment.
