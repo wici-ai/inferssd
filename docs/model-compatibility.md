@@ -39,6 +39,11 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | T5/Flan-T5 and T5 encoder | `t5`, `t5encoder` |
 | Dream, LLaDA, RND1 (diffusion) | `dream`, `llada`, `llada-moe`, `rnd1` |
 | CogVLM, PaddleOCR, Chameleon (text output), WavTokenizer (audio decoder) | `cogvlm`, `paddleocr`, `chameleon`, `wavtokenizer-dec` |
+| Tiny-Voca English speech synthesis | `tiny-voca` with the matching `tiny_voca` audio generator GGUF |
+
+Run Tiny-Voca with `inferssd llama tts -m MODEL.gguf -mm MMPROJ.gguf -p "Hello!" --output speech.wav`.
+Use `--tts-voice F2` for the other built-in voice. `--ssd-weight-budget-mib 2` explicitly runs the encoder,
+the projector and the two frame stacks with a shared SSD weight budget. [Publisher GGUFs](https://huggingface.co/ggml-org/tiny-voca-GGUF/tree/cd50a37f77b8b75923624e1d70f9ea202fe4e969)
 
 ## IBM Granite Switch
 

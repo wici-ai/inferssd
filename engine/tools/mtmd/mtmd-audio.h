@@ -50,6 +50,9 @@ struct mtmd_audio_cache {
     );
 };
 
+void mtmd_audio_fft(const mtmd_audio_cache & cache, float * in, int n, float * out);
+void mtmd_audio_ifft(const mtmd_audio_cache & cache, float * in, int n, float * out);
+
 struct mtmd_audio_preprocessor {
     const clip_hparams & hparams;
 

@@ -3,6 +3,7 @@
 #include "clip-model.h"
 #include "clip-graph.h"
 #include "models/models.h"
+#include "tiny-voca.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -148,6 +149,7 @@ static void clip_image_convert_f32_to_u8(const clip_image_f32& src, clip_image_u
 
 struct clip_ctx {
     clip_model model;
+    mtmd_tiny_voca tiny_voca;
 
     gguf_context_ptr ctx_gguf;
     ggml_context_ptr ctx_data;
@@ -2504,6 +2506,78 @@ struct clip_model_loader {
                 GGML_ASSERT(false && "unknown projector type");
         }
 
+        load_tensor_data(ctx_clip, tensors_to_load, tensor_offset, fin, data_offset);
+    }
+
+    void load_tiny_voca(clip_ctx & clip) {
+        std::string proj;
+        get_string("clip.gen.audio.projector_type", proj, true);
+        if (proj != "tiny_voca") {
+            throw std::runtime_error("Tiny-Voca requires the matching audio generator GGUF");
+        }
+        get_u32("clip.gen.audio.embedding_length", clip.model.hparams.n_embd, true);
+        get_f32("clip.gen.audio.attention.layer_norm_epsilon", clip.model.hparams.eps, true);
+        if (clip.model.hparams.n_embd != 192 || !(clip.model.hparams.eps > 0.0f)) {
+            throw std::runtime_error("unsupported Tiny-Voca projector dimensions");
+        }
+
+        const size_t n_tensors = gguf_get_n_tensors(ctx_gguf.get());
+        clip.ctx_data.reset(ggml_init({n_tensors * ggml_tensor_overhead(), nullptr, true}));
+        if (!clip.ctx_data) {
+            throw std::runtime_error("failed to initialize Tiny-Voca tensor metadata");
+        }
+        std::map<std::string, size_t> offsets;
+        std::vector<ggml_tensor *> tensors;
+        for (size_t i = 0; i < n_tensors; ++i) {
+            const std::string name = gguf_get_tensor_name(ctx_gguf.get(), i);
+            if (name.rfind("a.gen.prosody.", 0) == 0 || name.rfind("a.gen.acoustic.", 0) == 0) {
+                // The model loader registers both frame stacks against their original extents.
+                continue;
+            }
+            if (name.rfind("a.gen.", 0) != 0 && name.rfind("voice.", 0) != 0) {
+                continue;
+            }
+            auto * source = ggml_get_tensor(ctx_meta.get(), name.c_str());
+            auto * tensor = ggml_dup_tensor(clip.ctx_data.get(), source);
+            ggml_set_name(tensor, name.c_str());
+            offsets.emplace(name, gguf_get_tensor_offset(ctx_gguf.get(), i));
+            tensors.push_back(source);
+        }
+        std::ifstream fin;
+        if (!ssd_buffer) {
+            fin.open(std::filesystem::u8path(fname), std::ios::binary);
+            if (!fin) {
+                throw std::runtime_error("failed to open Tiny-Voca projector weights");
+            }
+        }
+        load_tensor_data(clip, tensors, offsets, fin, gguf_get_data_offset(ctx_gguf.get()));
+
+        auto tensor = [&](const char * name, std::initializer_list<int64_t> dims) {
+            auto * t = ggml_get_tensor(clip.ctx_data.get(), name);
+            if (!t || ggml_n_dims(t) != int(dims.size()) || !std::equal(dims.begin(), dims.end(), t->ne)) {
+                throw std::runtime_error(string_format("invalid Tiny-Voca tensor %s", name));
+            }
+            return t;
+        };
+        auto & v = clip.tiny_voca;
+        v.dur_conv1_w = tensor("a.gen.dur.conv1.weight",   {3, 192, 128});
+        v.dur_conv1_b = tensor("a.gen.dur.conv1.bias",     {128});
+        v.dur_norm1_w = tensor("a.gen.dur.norm1.weight",   {128});
+        v.dur_norm1_b = tensor("a.gen.dur.norm1.bias",     {128});
+        v.dur_conv2_w = tensor("a.gen.dur.conv2.weight",   {3, 128, 128});
+        v.dur_conv2_b = tensor("a.gen.dur.conv2.bias",     {128});
+        v.dur_norm2_w = tensor("a.gen.dur.norm2.weight",   {128});
+        v.dur_norm2_b = tensor("a.gen.dur.norm2.bias",     {128});
+        v.dur_out_w   = tensor("a.gen.dur.out.weight",     {128, 2});
+        v.dur_out_b   = tensor("a.gen.dur.out.bias",       {2});
+        v.harm_w      = tensor("a.gen.voc.harmonic.weight", {192, 98});
+        v.harm_b      = tensor("a.gen.voc.harmonic.bias",   {98});
+        v.noise_w     = tensor("a.gen.voc.noise.weight",     {192, 36});
+        v.noise_b     = tensor("a.gen.voc.noise.bias",       {36});
+    }
+
+    void load_tensor_data(clip_ctx & ctx_clip, const std::vector<ggml_tensor *> & tensors_to_load,
+            const std::map<std::string, size_t> & tensor_offset, std::ifstream & fin, size_t data_offset) {
         const auto buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
         if (ssd_buffer) {
             if (load_ssd_on_gpu(ctx_clip, tensors_to_load, tensor_offset)) {
@@ -2801,6 +2875,59 @@ struct clip_model_loader {
         }
     }
 };
+
+clip_ctx * clip_init_tiny_voca(const char * fname, clip_context_params params, ggml_ssd_weights * weights) {
+    // The audio heads and both frame stacks share the CPU weight budget.
+    params.use_gpu = false;
+    auto ctx = std::make_unique<clip_ctx>(params);
+    clip_model_loader loader(fname, weights);
+    loader.load_tiny_voca(*ctx);
+    return ctx.release();
+}
+
+const ggml_tensor * clip_tiny_voca_tensor(const clip_ctx * ctx, const char * name) {
+    return ggml_get_tensor(ctx->ctx_data.get(), name);
+}
+
+bool clip_tiny_voca_compute(clip_ctx * ctx, int n_threads, bool duration,
+        const std::vector<float> & rows, std::vector<float> & out) {
+    const int n_embd = ctx->model.hparams.n_embd;
+    if (rows.empty() || rows.size() % n_embd != 0 || rows.size() / n_embd > mtmd_tiny_voca_graph::n_max_frames) {
+        return false;
+    }
+    constexpr size_t max_nodes = 128;
+    ggml_context_ptr graph_ctx(ggml_init({ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false), nullptr, true}));
+    if (!graph_ctx) {
+        return false;
+    }
+    auto * gc = graph_ctx.get();
+    auto * gf = ggml_new_graph_custom(gc, max_nodes, false);
+    auto * input = ggml_new_tensor_2d(gc, GGML_TYPE_F32, n_embd, rows.size() / n_embd);
+    ggml_set_input(input);
+    auto * output = mtmd_tiny_voca_graph::run(gc, ctx->tiny_voca, input, duration, ctx->model.hparams.eps);
+    ggml_set_output(output);
+    ggml_build_forward_expand(gf, output);
+
+    ggml_backend_sched_reset(ctx->sched.get());
+    if (!ggml_backend_sched_alloc_graph(ctx->sched.get(), gf)) {
+        return false;
+    }
+    auto dev = ggml_backend_get_device(ctx->backend_cpu);
+    auto reg = ggml_backend_dev_backend_reg(dev);
+    auto set_threads = (ggml_backend_set_n_threads_t)
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
+    if (set_threads) {
+        set_threads(ctx->backend_cpu, n_threads);
+    }
+    ggml_backend_tensor_set(input, rows.data(), 0, rows.size() * sizeof(float));
+    const bool ok = ggml_backend_sched_graph_compute(ctx->sched.get(), gf) == GGML_STATUS_SUCCESS;
+    if (ok) {
+        out.resize(ggml_nelements(output));
+        ggml_backend_tensor_get(output, out.data(), 0, out.size() * sizeof(float));
+    }
+    ggml_backend_sched_reset(ctx->sched.get());
+    return ok;
+}
 
 struct clip_init_result clip_init(const char * fname, struct clip_context_params ctx_params, ggml_ssd_weights * ssd_weights) {
     clip_ctx * ctx_vision = nullptr;

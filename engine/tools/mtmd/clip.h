@@ -5,6 +5,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <vector>
 
 // !!! Internal header, to be used by mtmd only !!!
 
@@ -52,6 +53,13 @@ struct clip_init_result {
 
 struct clip_init_result clip_init(const char * fname, struct clip_context_params ctx_params,
                                   struct ggml_ssd_weights * ssd_weights);
+
+// Tiny-Voca audio generator, indexed in the same projection loader as input models.
+struct clip_ctx * clip_init_tiny_voca(const char * fname, struct clip_context_params params,
+                                    struct ggml_ssd_weights * weights);
+const struct ggml_tensor * clip_tiny_voca_tensor(const struct clip_ctx * ctx, const char * name);
+bool clip_tiny_voca_compute(struct clip_ctx * ctx, int n_threads, bool duration,
+                           const std::vector<float> & rows, std::vector<float> & out);
 
 void clip_free(struct clip_ctx * ctx);
 

@@ -5,6 +5,7 @@ find_package(Threads REQUIRED)
 add_library(mtmd
             mtmd.cpp
             mtmd-audio.cpp
+            tiny-voca.cpp
             mtmd-image.cpp
             mtmd.h
             mtmd-helper.cpp
@@ -41,6 +42,7 @@ add_library(mtmd
             models/mobilenetv5.cpp
             models/youtuvl.cpp
             models/yasa2.cpp
+            models/tiny-voca.cpp
             )
 
 set_target_properties(mtmd PROPERTIES

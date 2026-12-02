@@ -256,12 +256,12 @@ static void fft_impl(const mtmd_audio_cache & cache, float * in, int N, float * 
 }
 
 // Forward FFT for real input (used by mel spectrogram)
-static void fft(const mtmd_audio_cache & cache, float * in, int N, float * out) {
+void mtmd_audio_fft(const mtmd_audio_cache & cache, float * in, int N, float * out) {
     fft_impl<false, true>(cache, in, N, out);
 }
 
 // Inverse FFT for complex input
-static void ifft(const mtmd_audio_cache & cache, float * in, int N, float * out) {
+void mtmd_audio_ifft(const mtmd_audio_cache & cache, float * in, int N, float * out) {
     fft_impl<true, false>(cache, in, N, out);
 }
 
@@ -316,7 +316,7 @@ static void log_mel_spectrogram_worker_thread(int                        ith,
         }
 
         // FFT
-        fft(cache, fft_in.data(), frame_size, fft_out.data());
+        mtmd_audio_fft(cache, fft_in.data(), frame_size, fft_out.data());
 
         // Calculate modulus^2 (power) or modulus (magnitude)
         for (int j = 0; j < n_fft_bins; j++) {
@@ -771,7 +771,7 @@ std::vector<float> mtmd_audio_streaming_istft::process_frame(const float * frame
         ifft_in[mirror_idx * 2 + 1] = -ifft_in[j * 2 + 1];  // conjugate
     }
 
-    ifft(cache, ifft_in.data(), n_fft, ifft_out.data());
+    mtmd_audio_ifft(cache, ifft_in.data(), n_fft, ifft_out.data());
 
     // update window sum and overlap buffer
     for (int j = 0; j < n_fft; j++) {

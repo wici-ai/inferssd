@@ -5,6 +5,11 @@
 #include "sampling.h"
 #include "log.h"
 #include "llama.h"
+#include "chat-tts-norm.h"
+#include "chat.h"
+#include "ggml-cpp.h"
+#include "gguf.h"
+#include "tiny-voca.h"
 
 #define JSON_ASSERT GGML_ASSERT
 #include <nlohmann/json.hpp>
@@ -15,6 +20,9 @@
 #include <cstdio>
 #include <fstream>
 #include <map>
+#include <memory>
+#include <optional>
+#include <stdexcept>
 #include <regex>
 #include <string>
 #include <thread>
@@ -536,6 +544,107 @@ static std::string audio_data_from_speaker(json speaker, const outetts_version t
     return audio_data;
 }
 
+
+static std::shared_ptr<common_tts_dicts> load_tts_dicts(const gguf_context * metadata) {
+    auto result = std::make_shared<common_tts_dicts>();
+    const auto list = gguf_find_key(metadata, "tokenizer.tts_dicts");
+    if (list < 0) {
+        return result;
+    }
+    auto strings = [&](const std::string & name) {
+        const auto key = gguf_find_key(metadata, name.c_str());
+        std::vector<std::string> out;
+        if (key < 0 || gguf_get_kv_type(metadata, key) != GGUF_TYPE_ARRAY ||
+                gguf_get_arr_type(metadata, key) != GGUF_TYPE_STRING) {
+            throw std::runtime_error("invalid TTS dictionary field " + name);
+        }
+        out.reserve(gguf_get_arr_n(metadata, key));
+        for (size_t i = 0; i < gguf_get_arr_n(metadata, key); ++i) {
+            out.emplace_back(gguf_get_arr_str(metadata, key, i));
+        }
+        return out;
+    };
+    for (const auto & name : strings("tokenizer.tts_dicts")) {
+        auto & dict = (*result)[name];
+        dict.keys = strings("tokenizer.tts_dict." + name + ".keys");
+        dict.values = strings("tokenizer.tts_dict." + name + ".values");
+        if (dict.keys.size() != dict.values.size() || !std::is_sorted(dict.keys.begin(), dict.keys.end())) {
+            throw std::runtime_error("invalid TTS dictionary " + name);
+        }
+    }
+    return result;
+}
+
+static std::optional<int> run_tiny_voca(common_params params) {
+    if (params.model.path.empty()) {
+        return std::nullopt;
+    }
+    gguf_context_ptr header(gguf_init_from_file(params.model.path.c_str(), {true, nullptr}));
+    const auto architecture = header ? gguf_find_key(header.get(), "general.architecture") : -1;
+    if (architecture < 0 || std::string(gguf_get_val_str(header.get(), architecture)) != "tiny-voca") {
+        return std::nullopt;
+    }
+    try {
+        if (params.mmproj.path.empty() || params.prompt.empty()) {
+            throw std::runtime_error("Tiny-Voca requires a projector (--mmproj) and a prompt (--prompt)");
+        }
+        if (!params.vocoder.speaker_file.empty()) {
+            throw std::runtime_error("Tiny-Voca uses fixed voices M2 and F2 (--tts-voice)");
+        }
+
+        const std::string voice = params.vocoder.voice.empty() ? "M2" : params.vocoder.voice;
+        params.embedding = true;
+        params.pooling_type = LLAMA_POOLING_TYPE_NONE;
+        params.attention_type = LLAMA_ATTENTION_TYPE_NON_CAUSAL;
+        params.warmup = false;
+        params.n_gpu_layers = 0;
+        params.n_ctx = params.n_ctx ? std::min(params.n_ctx, 512) : 512;
+        params.n_batch = std::min(params.n_batch, params.n_ctx);
+        params.n_ubatch = std::min(params.n_ubatch, params.n_batch);
+        params.n_parallel = 1;
+        auto initialized = common_init_from_params(params);
+        const auto * model = initialized->model();
+        auto * ctx = initialized->context();
+        if (!model || !ctx) {
+            throw std::runtime_error("failed to initialize Tiny-Voca encoder");
+        }
+        const int threads = llama_n_threads(ctx);
+        std::unique_ptr<mtmd_tiny_voca_context, decltype(&mtmd_tiny_voca_free)> projector(
+            mtmd_tiny_voca_init(params.mmproj.path.c_str(), model, ctx, params.ssd_weight_budget, threads), mtmd_tiny_voca_free);
+        std::string phonemes = params.prompt;
+        if (!params.vocoder.prompt_is_phonemes) {
+            const char * source = llama_model_chat_template(model, "tts");
+            if (!source || !*source) {
+                throw std::runtime_error("Tiny-Voca model is missing its TTS template");
+            }
+            jinja::lexer lexer;
+            auto parsed = lexer.tokenize(source);
+            auto program = jinja::parse_from_tokens(parsed);
+            jinja::context render(parsed.source);
+            common_chat_tts_norm_add_builtins(render, load_tts_dicts(header.get()), [&](const std::string & word) {
+                return mtmd_tiny_voca_phonemize_word(projector.get(), word);
+            });
+            const json inputs = {
+                {"messages", json::array({{{"role", "user"}, {"content", params.prompt}}})},
+                {"language", "en"},
+                {"voice", voice},
+            };
+            jinja::global_from_json(render, inputs, false);
+            jinja::runtime runtime(render);
+            phonemes = jinja::runtime::gather_string_parts(runtime.execute(program))->as_string().str();
+        }
+        const auto audio = mtmd_tiny_voca_speak(projector.get(), phonemes, voice, 1.0f, params.sampling.seed);
+        if (!save_wav16(params.out_file, audio, 24000)) {
+            throw std::runtime_error("failed to write Tiny-Voca WAV");
+        }
+        LOG_INF("Tiny-Voca wrote %zu samples to %s\n", audio.size(), params.out_file.c_str());
+        return 0;
+    } catch (const std::exception & err) {
+        LOG_ERR("Tiny-Voca: %s\n", err.what());
+        return 1;
+    }
+}
+
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
 
@@ -564,6 +673,10 @@ int main(int argc, char ** argv) {
 
     llama_backend_init();
     llama_numa_init(params.numa);
+
+    if (const auto status = run_tiny_voca(params)) {
+        return *status;
+    }
 
     llama_model * model_ttc = NULL; // text-to-codes
     llama_model * model_cts = NULL; // codes-to-speech

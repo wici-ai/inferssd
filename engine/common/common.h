@@ -386,6 +386,8 @@ struct common_params_vocoder {
     struct common_params_model model;
 
     std::string speaker_file; // speaker file path
+    std::string voice;
+    bool prompt_is_phonemes = false;
 
     bool use_guide_tokens = false; // enable guide tokens to improve TTS accuracy
 };
