@@ -350,6 +350,15 @@ KFD_NODES = "/sys/class/kfd/kfd/topology/nodes"
 AMD_VENDOR = 0x1002
 
 
+def normalize_pci_bus_id(address: str) -> Optional[str]:
+    """Use the same PCI address spelling for CUDA, NVIDIA management tools and Linux sysfs."""
+    match = re.fullmatch(r"([0-9a-f]{1,8}):([0-9a-f]{2}):([0-9a-f]{2})\.([0-7])", address.lower())
+    if match is None:
+        return None
+    domain, bus, device, function = match.groups()
+    return f"{int(domain, 16):04x}:{bus}:{device}.{function}"
+
+
 @dataclass(frozen=True)
 class ComputeGPU:
     """An AMD GPU that amdkfd lists, in its topology order, the order ROCm numbers them in."""

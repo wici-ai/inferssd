@@ -33,7 +33,7 @@ from inferssd.configuration.settings import (
 )
 from inferssd.launch.types import GPU_LAYERS, Threads
 from inferssd.machine.characteristics import GPU, Characteristics, ComputeRow, dumps
-from inferssd.machine.identity import TIER_BACKENDS
+from inferssd.machine.identity import TIER_BACKENDS, normalize_pci_bus_id
 from inferssd.strategy.inputs import Experts, GPUState, ModelFacts, RuntimeFacts, cuda_device_order
 
 # The engine's GB/s cost terms are 1e9 bytes per second: it prices a copy or a
@@ -117,6 +117,7 @@ class GraphPlacement:
     reason: str
     runtime: RuntimeFacts
     cpu_experts: bool = False
+    reserve_mib: int = 0
 
 
 def span(cpus: Sequence[int]) -> str:
@@ -175,6 +176,13 @@ def gpu_reserve_mib(usable: Optional[Sequence[GPUState]]) -> int:
     return SHARED_GPU_RESERVE_MIB if any(gpu.processes for gpu in usable or ()) else 0
 
 
+def gpu_reserve_reason(usable: Sequence[GPUState], reserve_mib: int) -> str:
+    busy = [
+        f"{gpu.uuid} runs {gpu.processes} compute process(es)" for gpu in usable if gpu.processes
+    ]
+    return ", ".join(busy) + f"; {reserve_mib} MiB stays free for them"
+
+
 def tier_device_order(
     characteristics: Optional[Characteristics], runtime: RuntimeFacts, backend: str
 ) -> tuple[Optional[GPUState], ...]:
@@ -190,7 +198,7 @@ def tier_device_order(
     states = {gpu.uuid: gpu for gpu in matching}
     if order:
         return tuple(states.get(uuid) for uuid in order)
-    return matching if len(matching) == 1 else ()
+    return matching if order is None and len(matching) == 1 else ()
 
 
 def gpu_room(
@@ -209,45 +217,48 @@ def place_graph(
     force_unified: bool,
 ) -> GraphPlacement:
     """Choose the device before pricing its links and setting the expert cache."""
-    readings = {
-        backend: tier_device_order(characteristics, runtime, backend) for backend in TIER_BACKENDS
-    }
+    readings = tier_gpus(runtime, characteristics) or ()
+    cuda_order = tier_device_order(characteristics, runtime, "CUDA")
+    candidates = [
+        (device.backend, normalize_pci_bus_id(device.pci_bus_id))
+        for device in workload.devices
+        if device.pci_bus_id is not None
+    ]
 
     def live(device: Device) -> Optional[GPUState]:
-        devices = readings.get(device.backend, ())
-        if device.backend == "ROCm":
-            if device.pci_bus_id is None:
+        known = [item for item in readings if item.backend == device.backend and item.pci_bus_id]
+        if device.pci_bus_id is not None and known:
+            address = normalize_pci_bus_id(device.pci_bus_id)
+            if candidates.count((device.backend, address)) != 1:
                 return None
-            address = device.pci_bus_id.lower()
-            matched = [item for item in devices if item and item.pci_bus_id == address]
+            matched = [item for item in known if item.pci_bus_id == address]
             return matched[0] if len(matched) == 1 else None
+        if device.backend != "CUDA":
+            return None
         index = device.index
-        return devices[index] if index is not None and index < len(devices) else None
-
-    def room(device: Device, reading: Optional[GPUState]) -> int:
-        reserve = (
-            reserve_mib
-            if reserve_mib is not None
-            else gpu_reserve_mib([reading] if reading else ())
-        )
-        shared = device.shared_memory or (force_unified and device.backend == "CUDA")
-        return gpu_room(
-            device.free_bytes,
-            reserve if device.backend in TIER_BACKENDS else 0,
-            live=reading.free_bytes if reading else None,
-            host=runtime.available_bytes if shared else None,
-        )
+        return cuda_order[index] if index is not None and index < len(cuda_order) else None
 
     eligible = []
     for device in workload.devices:
         if workload.requested is not None and device.name != workload.requested:
             continue
         reading = live(device)
-        if device.backend == "ROCm" and reading is None:
+        if device.backend in TIER_BACKENDS and reading is None:
             continue
-        free = room(device, reading)
+        reserve = (
+            0
+            if reading is None
+            else (reserve_mib if reserve_mib is not None else gpu_reserve_mib((reading,)))
+        )
+        shared = device.shared_memory or (force_unified and device.backend == "CUDA")
+        free = gpu_room(
+            device.free_bytes,
+            reserve,
+            live=reading.free_bytes if reading else None,
+            host=runtime.available_bytes if shared else None,
+        )
         if free >= workload.working_bytes and (device.gpu_experts or budget in (0, "auto")):
-            eligible.append((device, reading, free))
+            eligible.append((device, reading, free, reserve))
     best = max(eligible, key=lambda row: (row[0].gpu_experts and budget != 0, row[2]), default=None)
     if best is None:
         if workload.requested not in (None, workload.cpu):
@@ -261,7 +272,7 @@ def place_graph(
         return GraphPlacement(
             workload.cpu, None, reason, replace(runtime, gpu_backends=(), gpus=(), cuda_uuids=())
         )
-    device, reading, free = best
+    device, reading, free, reserve = best
     reason = f"{device.backend} has {free} free bytes for the graph's working set"
     if not device.gpu_experts:
         reason += ", with SSD experts computed on the CPU"
@@ -272,7 +283,9 @@ def place_graph(
         gpus=(reading,) if reading is not None else None,
         cuda_uuids=(uuid,) if device.backend == "CUDA" and uuid else (),
     )
-    return GraphPlacement(device.name, uuid, reason, target, cpu_experts=not device.gpu_experts)
+    return GraphPlacement(
+        device.name, uuid, reason, target, cpu_experts=not device.gpu_experts, reserve_mib=reserve
+    )
 
 
 def _validated(choices: Mapping[str, tuple[str, str]], platform: str) -> dict[str, Choice]:
@@ -954,14 +967,9 @@ def derive(
                     "vram.budget: default auto; the usable GPU is not in the characteristics, "
                     "run inferssd profile again"
                 )
-            reserve = gpu_reserve_mib(usable)
-            if reserve:
-                busy = [
-                    f"{gpu.uuid} runs {gpu.processes} compute process(es)"
-                    for gpu in usable
-                    if gpu.processes
-                ]
-                why = ", ".join(busy) + f"; {reserve} MiB stays free for them"
+            reserve = graph.reserve_mib if graph is not None else gpu_reserve_mib(usable)
+            if reserve and (graph is None or vram_reserve_mib is None):
+                why = gpu_reserve_reason(usable, reserve)
                 choices["vram.reserve_mib"] = (str(reserve), why)
                 notes.append("vram.reserve_mib: " + why)
                 if vram_reserve_mib is None:
