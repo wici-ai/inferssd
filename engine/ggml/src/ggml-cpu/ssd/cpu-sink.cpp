@@ -205,6 +205,7 @@ struct sink_configuration {
     ssd::gpu::provider_v1 gpu{};
     bool has_gpu = false;
     bool gpu_ungated_relu_sqr = false;
+    bool gpu_ungated_relu_sqr_decode = false;
     int gpu_device = 0;
     const ssd::store::source_view * source = nullptr;
     void * gpu_transport = nullptr;
@@ -336,6 +337,7 @@ static void sink_copy_services(sink_configuration & value, const ssd::runtime_se
         value.gpu_device = services->gpu_device;
         value.has_gpu = true;
         value.gpu_ungated_relu_sqr = services->gpu_ungated_relu_sqr;
+        value.gpu_ungated_relu_sqr_decode = services->gpu_ungated_relu_sqr_decode && gpu->residency;
     }
 }
 
@@ -364,11 +366,20 @@ static ssd::host::client_config sink_host_configuration(const sink_configuration
 // factory has an isolated owner; no production backend creates a budget singleton.
 
 using sink_cache = ssd::host::expert_cache;
-// The resident GPU expert tier only implements gated formats.
-static bool sink_layout_supports_gpu_residency(const ssd_expert_layout & layout) {
-    return std::all_of(layout.formats, layout.formats + layout.n_formats, [](const ssd_expert_format & format) {
-        return format.role[SSD_EXPERT_GATE].bytes != 0;
-    });
+static bool sink_format_has_gate(const ssd_expert_format & format) {
+    return format.role[SSD_EXPERT_GATE].bytes != 0;
+}
+
+static bool sink_layout_all_gated(const ssd_expert_layout & layout) {
+    return std::all_of(layout.formats, layout.formats + layout.n_formats, sink_format_has_gate);
+}
+
+static bool sink_layout_all_ungated(const ssd_expert_layout & layout) {
+    return std::none_of(layout.formats, layout.formats + layout.n_formats, sink_format_has_gate);
+}
+
+static bool sink_layout_uses_ungated_gpu_decode(const sink_configuration & value, const ssd_expert_layout & layout) {
+    return value.gpu_ungated_relu_sqr_decode && sink_layout_all_ungated(layout);
 }
 
 static ssd::host::expert_cache_options sink_cache_options(
@@ -379,7 +390,7 @@ static ssd::host::expert_cache_options sink_cache_options(
     out.require_shared = value.production;
     const auto * tier = value.settings.vram_budget();
     // a tier that keeps experts: a provider with residency (the graph lane has none)
-    out.gpu_tier = sink_layout_supports_gpu_residency(layout) &&
+    out.gpu_tier = (sink_layout_all_gated(layout) || sink_layout_uses_ungated_gpu_decode(value, layout)) &&
         (value.production ? tier && tier->tier_bytes(value.has_gpu) && value.gpu.residency : value.policy.vram_budget != 0);
     const auto & policy = value.policy;
     out.cache_policy = policy.cache_policy;
@@ -2056,7 +2067,10 @@ struct ssd_cpu_sink {
             for (auto & r : batch) {
                 if (r.failed) { ++failed; continue; }
                 const void * data[3];
-                for (int role = 0; role < 3; ++role) { data[role] = r.target[role] + r.expert.role[role].data_offset; }
+                for (int role = 0; role < 3; ++role) {
+                    const auto & source = r.expert.role[role];
+                    data[role] = source.nbytes ? r.target[role] + source.data_offset : nullptr;
+                }
                 tier_experts += vram.preload(r.layer, r.expert, data);
             }
             batch.clear();

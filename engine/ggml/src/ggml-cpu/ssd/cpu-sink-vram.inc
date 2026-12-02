@@ -26,6 +26,7 @@ struct sink_vram {
     bool decode = false, prefill_open = false, async_upload = false, prefill_enabled = false;
     // A tier with no residency table holds nothing across layers: it serves grouped prefill alone, decode never calls it.
     bool prefill_only = false;
+    bool lazy_ungated_residency = false;
     bool prefill_job_active = false;
     // The start values of the cost table's lines the sink fits (ggml-ssd/place/layer-plan.h, ssd_place_table) and the fitted
     // lines. Typed place.costs overlays named priors; each calibrated line reports the same names.
@@ -66,15 +67,12 @@ struct sink_vram {
     // The routed layers the tier serves: the sink's layout, declared to the tier once it is made.
     int routed_layers = 0, layer_experts = 0;
     void initialize(bool ready_first, const sink_configuration & configuration, const ssd_expert_layout & layout) {
-        const bool all_gated = sink_layout_supports_gpu_residency(layout);
-        if (!all_gated) {
-            if (!configuration.gpu_ungated_relu_sqr) { return; }
-            // A native resident provider's prefill-only declaration accepts an entirely ungated layout.
-            if (configuration.gpu.residency && std::any_of(layout.formats, layout.formats + layout.n_formats,
-                    [](const ssd_expert_format & format) { return format.role[SSD_EXPERT_GATE].bytes != 0; })) {
-                return;
-            }
-        }
+        const bool all_gated = sink_layout_all_gated(layout);
+        // A native resident provider declares an entirely ungated layout for either new phase.
+        const bool ungated_prefill = configuration.gpu_ungated_relu_sqr &&
+            (!configuration.gpu.residency || sink_layout_all_ungated(layout));
+        lazy_ungated_residency = sink_layout_uses_ungated_gpu_decode(configuration, layout);
+        if (!all_gated && !ungated_prefill && !lazy_ungated_residency) { return; }
         routed_layers = layout.n_layers; layer_experts = layout.experts;
         if (!ssd::platform::process_cpus(process_cpus)) { process_cpus.clear(); }
         uint64_t bytes = configuration.policy.vram_budget;
@@ -117,7 +115,8 @@ struct sink_vram {
         if (!bytes) { return; }
         if (!ready_first) { throw std::runtime_error("GPU tier requires READY_FIRST=1 for ordered reduction"); }
         if (!configuration.has_gpu) { throw std::runtime_error("GPU provider was not injected; no fallback"); }
-        prefill_only = !all_gated || !configuration.gpu.residency;
+        prefill_enabled = prefill_enabled && (all_gated || ungated_prefill);
+        prefill_only = !configuration.gpu.residency || (!all_gated && !lazy_ungated_residency);
         if (prefill_only) { async_upload = deferred_upload = false; }
         api = configuration.gpu.api;
         if (!api || api->version != 3 || api->size != sizeof(*api) || !api->create || !api->destroy || !api->declare ||
@@ -285,14 +284,14 @@ struct sink_vram {
     }
     // At load (unified memory): the tier's storage before any request, for the declared layout's experts.
     void reserve() {
-        if (!context || !elastic || (!format && !prefill_only)) { return; }
+        if (!context || !elastic || lazy_ungated_residency || (!format && !prefill_only)) { return; }
         char error[512] = {};
         check(elastic->reserve(context, error, sizeof(error)), error);
     }
     // At load, after the load's passes (ssd_cpu_sink_preload): the slots no entry holds, a tier made at load having
     // grown into the card first if its memory settled; 0 without a tier.
     size_t preload_slots() {
-        if (!context || !elastic || prefill_only) { return 0; }
+        if (!context || !elastic || prefill_only || lazy_ungated_residency) { return 0; }
         int slots = 0;
         char error[512] = {};
         check(elastic->preload_slots(context, &slots, error, sizeof(error)), error);
