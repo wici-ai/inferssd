@@ -104,7 +104,7 @@ void run() {
     params.n_embd_head_v_full = 64;
     params.n_embd_head_k_mla_impl = 96;
     params.n_embd_head_v_mla_impl = 64;
-    params.indexer_head_size = 32;
+    params.indexer_head_size = 64;
     scratch_dir scratch;
     llama_kv_cache_dsa mem(model, GGML_TYPE_F32, GGML_TYPE_F32, false, false, true, 256, 2, 32,
         [](int32_t layer) { return layer < 2; }, 64);
@@ -113,7 +113,7 @@ void run() {
             mem.get_indexer().get_layer_ids() == std::vector<uint32_t>({0, 1}), "NextN appeared in sparse histories");
     auto * mla_k = mem.get_mla().get_k_storage(0);
     auto * idx_k = mem.get_indexer().get_k_storage(0);
-    require(mla_k != idx_k && mla_k->ne[0] == 96 && idx_k->ne[0] == 32, "indexer used the MLA storage or dimensions");
+    require(mla_k != idx_k && mla_k->ne[0] == 96 && idx_k->ne[0] == 64, "indexer used the MLA storage or dimensions");
 
     append(mem, model.vocab, 6, false);
     append(mem, model.vocab, 3, true);

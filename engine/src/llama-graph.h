@@ -402,6 +402,15 @@ public:
     const llama_kv_cache_context * mctx;
 };
 
+class llm_graph_input_attn_k_dsa : public llm_graph_input_i {
+public:
+    std::unique_ptr<llm_graph_input_attn_k> mla, indexer;
+    ggml_tensor * indexer_rotation = nullptr;
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+};
+
 class llm_graph_input_attn_kv_iswa : public llm_graph_input_i {
 public:
     llm_graph_input_attn_kv_iswa(
@@ -1134,6 +1143,15 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
+    llm_graph_input_attn_k_dsa * build_attn_inp_k_dsa() const;
+
+    ggml_tensor * build_dsa_top_k(
+            llm_graph_input_attn_k_dsa * inp,
+                  const llama_layer & layer,
+                        ggml_tensor * cur,
+                        ggml_tensor * qr,
+                        ggml_tensor * pos,
+                                int   il) const;
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_k * inp,
@@ -1146,6 +1164,21 @@ struct llm_graph_context {
             ggml_tensor * kq_b,
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
+                  float   kq_scale,
+                    int   il) const;
+
+    ggml_tensor * build_attn(
+            llm_graph_input_attn_k * inp,
+            ggml_tensor * wo,
+            ggml_tensor * wo_b,
+            ggml_tensor * wo_s,
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+            ggml_tensor * kq_b,
+            ggml_tensor * sinks,
+            ggml_tensor * v_mla,
+            ggml_tensor * top_k,
                   float   kq_scale,
                     int   il) const;
 

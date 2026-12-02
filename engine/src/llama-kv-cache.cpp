@@ -356,25 +356,29 @@ llama_kv_cache::llama_kv_cache(
     // TODO: in the future, we can make copies in the backend buffers to avoid host -> device transfers
     if (attn_rot_k || attn_rot_v) {
         for (int64_t n = 64; n <= std::max(n_embd_head_k_all, n_embd_head_v_all); n *= 2) {
-            attn_rot_hadamard[n] = std::vector<float>(n*n);
-
-            ggml_init_params params = {
-                /* .mem_size   = */ 1*ggml_tensor_overhead(),
-                /* .mem_buffer = */ nullptr,
-                /* .no_alloc   = */ true,
-            };
-
-            ggml_context_ptr ctx { ggml_init(params) };
-
-            ggml_tensor * tmp = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n, n);
-            tmp->data = attn_rot_hadamard[n].data();
-
-            ggml_gen_hadamard(tmp);
+            prepare_hadamard(n);
         }
     }
 
     const char * LLAMA_KV_CACHE_DEBUG = getenv("LLAMA_KV_CACHE_DEBUG");
     debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
+}
+
+void llama_kv_cache::prepare_hadamard(int64_t n) {
+    auto & data = attn_rot_hadamard[n];
+    if (!data.empty()) { return; }
+    data.resize(n*n);
+    ggml_context_ptr ctx { ggml_init({ggml_tensor_overhead(), nullptr, true}) };
+    auto * matrix = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n, n);
+    matrix->data = data.data();
+    ggml_gen_hadamard(matrix);
+}
+
+void llama_kv_cache::enable_indexer_rotation() {
+    const auto width = n_embd_head_k_all;
+    GGML_ASSERT(width >= 64 && (width & (width - 1)) == 0);
+    attn_rot_k = true;
+    prepare_hadamard(width);
 }
 
 void llama_kv_cache::clear(bool data) {

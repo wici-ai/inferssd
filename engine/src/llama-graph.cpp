@@ -9,6 +9,7 @@
 #include "ssd/model-adapter.h"
 
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-mmap.h"
 #include "llama-kv-cache-dsv4.h"
@@ -558,6 +559,22 @@ bool llm_graph_input_attn_k::can_reuse(const llm_graph_params & params) {
     res &= can_reuse_kq_mask(self_kq_mask, mctx, params.ubatch, params.cparams);
 
     return res;
+}
+
+void llm_graph_input_attn_k_dsa::set_input(const llama_ubatch * ubatch) {
+    mla->set_input(ubatch);
+    indexer->set_input(ubatch);
+    indexer->mctx->set_input_k_rot(indexer_rotation);
+}
+
+bool llm_graph_input_attn_k_dsa::can_reuse(const llm_graph_params & params) {
+    const auto * memory = static_cast<const llama_kv_cache_dsa_context *>(params.mctx);
+    auto member = params;
+    member.mctx = memory->get_mla();
+    const bool mla_reusable = mla->can_reuse(member);
+    member.mctx = memory->get_indexer();
+    const bool indexer_reusable = indexer->can_reuse(member);
+    return mla_reusable && indexer_reusable;
 }
 
 void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
@@ -3073,6 +3090,58 @@ llm_graph_input_attn_k * llm_graph_context::build_attn_inp_k() const {
     return (llm_graph_input_attn_k *) res->add_input(std::move(inp));
 }
 
+llm_graph_input_attn_k_dsa * llm_graph_context::build_attn_inp_k_dsa() const {
+    const auto * memory = static_cast<const llama_kv_cache_dsa_context *>(mctx);
+    auto inp = std::make_unique<llm_graph_input_attn_k_dsa>();
+    inp->mla = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, memory->get_mla());
+    auto indexer_params = cparams;
+    indexer_params.flash_attn = true; // the Lightning score uses a binary F16 mask
+    inp->indexer = build_attn_inp_k_impl(ctx0, ubatch, hparams, indexer_params, memory->get_indexer());
+    inp->indexer_rotation = memory->get_indexer()->build_input_k_rot(ctx0);
+    GGML_ASSERT(inp->indexer_rotation);
+    return static_cast<llm_graph_input_attn_k_dsa *>(res->add_input(std::move(inp)));
+}
+
+ggml_tensor * llm_graph_context::build_dsa_top_k(
+        llm_graph_input_attn_k_dsa * inp,
+              const llama_layer & layer,
+                    ggml_tensor * cur,
+                    ggml_tensor * qr,
+                    ggml_tensor * pos,
+                            int   il) const {
+    const auto width = hparams.indexer_head_size;
+    const auto heads = hparams.indexer_n_head;
+    const auto apply_indexer_rope = [&](ggml_tensor * tensor) {
+        tensor = ggml_rope_ext(ctx0, tensor, pos, nullptr, n_rot, LLAMA_ROPE_TYPE_NEOX, n_ctx_orig,
+            freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
+        return ggml_mul_mat(ctx0, inp->indexer_rotation, tensor);
+    };
+    auto * q = build_lora_mm(layer.indexer_attn_q_b, qr);
+    q = apply_indexer_rope(ggml_reshape_3d(ctx0, q, width, heads, n_tokens));
+    auto * k = build_lora_mm(layer.indexer_attn_k, cur);
+    k = build_norm(k, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, il);
+    k = apply_indexer_rope(ggml_reshape_3d(ctx0, k, width, 1, n_tokens));
+
+    const auto * cache = inp->indexer->mctx;
+    ggml_build_forward_expand(gf, cache->cpy_k(ctx0, k, inp->indexer->get_k_idxs(), il));
+    k = cache->get_k(ctx0, il);
+
+    auto * weights = build_lora_mm(layer.indexer_proj, cur);
+    const auto streams = k->ne[3];
+    const auto tokens_per_stream = n_tokens / streams;
+    q = ggml_view_4d(ctx0, q, width, heads, tokens_per_stream, streams,
+            q->nb[1], q->nb[2], q->nb[2] * tokens_per_stream, 0);
+    weights = ggml_view_4d(ctx0, weights, heads, tokens_per_stream, 1, streams,
+            weights->nb[1], weights->nb[1] * tokens_per_stream, weights->nb[1] * tokens_per_stream, 0);
+    weights = ggml_scale(ctx0, weights, 1.0f / sqrtf(float(width) * float(heads)));
+
+    auto * score = ggml_lightning_indexer(ctx0, q, k, weights, inp->indexer->get_kq_mask());
+    cb(score, "indexer_score", il);
+    auto * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, score, std::min<int64_t>(score->ne[0], hparams.indexer_top_k)));
+    cb(top_k, "top_k", il);
+    return top_k;
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_k * inp,
         ggml_tensor * wo,
@@ -3084,6 +3153,23 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * kq_b,
         ggml_tensor * sinks,
         ggml_tensor * v_mla,
+            float     kq_scale,
+            int       il) const {
+    return build_attn(inp, wo, wo_b, wo_s, q_cur, k_cur, v_cur, kq_b, sinks, v_mla, nullptr, kq_scale, il);
+}
+
+ggml_tensor * llm_graph_context::build_attn(
+        llm_graph_input_attn_k * inp,
+        ggml_tensor * wo,
+        ggml_tensor * wo_b,
+        ggml_tensor * wo_s,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        ggml_tensor * kq_b,
+        ggml_tensor * sinks,
+        ggml_tensor * v_mla,
+        ggml_tensor * top_k,
             float     kq_scale,
             int       il) const {
     // these nodes are added to the graph together so that they are not reordered
@@ -3102,13 +3188,19 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
     }
 
-    const auto & kq_mask = inp->get_kq_mask();
+    ggml_tensor * kq_mask = inp->get_kq_mask();
+    if (top_k) {
+        // Keep the original mask at each selected position, including padded ties.
+        top_k = ggml_reshape_4d(ctx0, top_k, top_k->ne[0], kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3]);
+        kq_mask = ggml_top_k_mask(ctx0, kq_mask, top_k, nullptr, nullptr, nullptr);
+        cb(kq_mask, "dsa_attn_mask", il);
+    }
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, top_k ? top_k->ne[0] : 0, kq_scale, il);
     cb(cur, "kqv_out", il);
 
     if (wo) {

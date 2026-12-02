@@ -12,8 +12,9 @@
 
 namespace {
 llama_hparams indexer_hparams(const llama_hparams & model) {
-    if (!model.is_mla() || !model.indexer_head_size) {
-        throw std::invalid_argument("DSA requires MLA and a positive indexer key width");
+    const auto width = model.indexer_head_size;
+    if (!model.is_mla() || width < 64 || (width & (width - 1))) {
+        throw std::invalid_argument("DSA requires MLA and a power-of-two indexer width of at least 64");
     }
     auto result = model;
     std::fill(result.n_head_kv_arr.begin(), result.n_head_kv_arr.end(), 1);
@@ -37,6 +38,7 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(const llama_model & model, ggml_type type
     indexer(model, hparams_indexer, type_k, type_k, false, offload, unified, kv_size, n_seq_max, n_pad,
         0, LLAMA_SWA_TYPE_NONE, trunk, nullptr, "idx_", mla.get_can_grow() ? n_grow : 0) {
     GGML_ASSERT(mla.get_size() == indexer.get_size());
+    indexer.enable_indexer_rotation();
 }
 
 llama_memory_context_ptr llama_kv_cache_dsa::init_batch(
