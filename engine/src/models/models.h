@@ -185,6 +185,10 @@ struct llm_build_flint : public llm_graph_context {
     llm_build_flint(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_talkie : public llm_graph_context {
+    llm_build_talkie(const llama_model & model, const llm_graph_params & params);
+};
+
 struct llm_build_afmoe : public llm_graph_context {
     llm_build_afmoe(const llama_model & model, const llm_graph_params & params);
 };
