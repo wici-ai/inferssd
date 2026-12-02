@@ -890,10 +890,15 @@ def _resolve(
             else None
         )
         # The strategy fills what the user left unset; the checks below see the result.
+        # Size optional expert retention against the same live host envelope used for
+        # dense SSD placement. Streaming file pages may become reclaimable during decode.
+        plan_memory = memory
+        if experts and streams_weights and facts.total_tensor_bytes > host_weight_room(host_limit):
+            plan_memory = max(1 << 20, host_limit)
         planned = plan(
             s,
             platform,
-            memory,
+            plan_memory,
             paths,
             lambda: facts,
             value,

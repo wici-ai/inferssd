@@ -866,6 +866,32 @@ def test_runtime_profiles_after_auto_desktop_streaming_is_decided(
     assert "runtime_facts" in asked
 
 
+@pytest.mark.parametrize("platform", ["darwin", "windows"])
+def test_streaming_expert_plan_uses_the_live_host_envelope(tmp_path, platform):
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
+    inputs = replace(inputs, profile=None)
+    machine_file = "macos-m5.json" if platform == "darwin" else "windows-x64-igpu.json"
+    machine = json.loads(X86_FILE.with_name(machine_file).read_text())
+    host.update(
+        machine_characteristics=machine,
+        model_drive_key=machine["storage"][0]["drive_key"],
+        runtime_facts=runtime_record(),
+        available_memory=2 << 30,
+    )
+    model_file(
+        Path(spec.model),
+        host,
+        [("blk.0.attn_norm.weight", (4096,), F32)]
+        + [
+            (f"blk.0.ffn_{role}_exps.weight", (4096, 4096, 256), Q8_0)
+            for role in ("up", "gate", "down")
+        ],
+        {"general.architecture": "qwen3next"},
+    )
+    _, receipt, _ = resolved(inputs, replace(spec, strategy=True), adapter, out, platform)
+    assert receipt["effective"]["values"]["host.budget_mib"] == 2048
+
+
 def launch_arguments(tmp_path, *extra):
     inputs, spec, host, _, out = setup(tmp_path)
     contract = tmp_path / "policy.json"
