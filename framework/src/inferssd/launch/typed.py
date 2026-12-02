@@ -508,7 +508,10 @@ def _resolve(
         # whether the final text, draft and projector placement needs staging.
         resident = facts.dense_bytes if experts else facts.total_tensor_bytes
         if mmproj is not None:
-            resident += cast(int, s.value("file_size", mmproj))
+            if re.search(r"-[0-9]{5}-of-[0-9]{5}\.gguf$", mmproj):
+                resident += cast(int, s.value("projector_bytes", binary, mmproj))
+            else:
+                resident += cast(int, s.value("file_size", mmproj))
         may_stream = resident > host_weight_room(host_limit)
         stream_inputs = {
             "resident_bytes": resident,

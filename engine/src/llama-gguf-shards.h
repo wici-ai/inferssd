@@ -93,3 +93,18 @@ inline std::vector<llama_gguf_shard> llama_gguf_open_shards(const std::string & 
     }
     return shards;
 }
+
+inline uint64_t llama_gguf_weight_bytes(const std::string & path) {
+    uint64_t total = 0;
+    for (const auto & shard : llama_gguf_open_shards(path, false)) {
+        const auto * header = shard.header.get();
+        for (int64_t i = 0; i < gguf_get_n_tensors(header); ++i) {
+            const auto bytes = gguf_get_tensor_size(header, i);
+            if (bytes > UINT64_MAX - total) {
+                throw std::runtime_error("GGUF weights exceed the supported size range: " + path);
+            }
+            total += bytes;
+        }
+    }
+    return total;
+}

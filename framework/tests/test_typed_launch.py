@@ -115,7 +115,7 @@ def test_settings_file_and_cli_provenance_reach_native_argv(tmp_path, platform):
 
 
 @pytest.mark.parametrize("platform", ["darwin", "windows"])
-@pytest.mark.parametrize("projector", [False, True])
+@pytest.mark.parametrize("projector", [False, True, "split"])
 def test_large_engine_tensor_facts_request_native_ssd_planning(tmp_path, platform, projector):
     inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
     inputs = replace(inputs, profile="")
@@ -129,7 +129,12 @@ def test_large_engine_tensor_facts_request_native_ssd_planning(tmp_path, platfor
         {"general.architecture": "ergo"},
     )
     host["available_memory"] = 640 << 20
-    if projector:
+    if projector == "split":
+        mmproj = model.with_name("mmproj-00002-of-00002.gguf")
+        mmproj.write_bytes(b"GGUF")
+        host["projector_bytes"] = 80 << 20
+        spec = replace(spec, mmproj=str(mmproj))
+    elif projector:
         mmproj = model.with_name("mmproj.gguf")
         with mmproj.open("wb") as stream:
             stream.truncate(80 << 20)
@@ -144,6 +149,8 @@ def test_large_engine_tensor_facts_request_native_ssd_planning(tmp_path, platfor
     assert result.argv[result.argv.index("--fit") + 1] == "on"
     receipt = json.loads(result.outputs[-1].text)["ssd_weights"]
     assert receipt["mode"] == "auto" and receipt["available_memory_bytes"] == 640 << 20
+    if projector:
+        assert receipt["resident_bytes"] == 400 << 20
 
 
 def test_tuned_route_keeps_the_native_deferred_expert_budget(tmp_path):

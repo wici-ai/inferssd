@@ -864,16 +864,7 @@ uint64_t common_auto_weight_budget(const common_params & params,
     uint64_t projector = 0;
     bool partial_projector = false;
     if (!params.mmproj.path.empty()) {
-        for (const auto & shard : llama_gguf_open_shards(params.mmproj.path, false)) {
-            const auto * header = shard.header.get();
-            for (int64_t i = 0; i < gguf_get_n_tensors(header); ++i) {
-                const auto size = gguf_get_tensor_size(header, i);
-                if (size > UINT64_MAX - projector) {
-                    throw std::runtime_error("projector weights exceed the supported size range");
-                }
-                projector += size;
-            }
-        }
+        projector = llama_gguf_weight_bytes(params.mmproj.path);
         if (params.mmproj_use_gpu && params.ssd_projector_gpu_bytes) {
             if (const auto on_gpu = params.ssd_projector_gpu_bytes(room)) {
                 projector -= std::min(projector, *on_gpu);

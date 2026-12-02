@@ -123,7 +123,7 @@ HOST_FACTS = frozenset(
     "euid memory_kib filesystem gpu_memory gpu_processes port_busy scope_suffix "
     "platform_system platform_machine default_threads physical_memory available_memory disk_free "
     "runtime_facts model_drive_key engine_gpu_backends cpu_topology model_facts "
-    "draft_model_facts decode_steps decode_probe".split()
+    "draft_model_facts projector_bytes decode_steps decode_probe".split()
 )
 
 
@@ -261,6 +261,16 @@ class LiveArtifacts:
                 lambda argv: host.command(argv, timeout=engine_model.TIMEOUT_S),
                 args[2:],
             )
+        if name == "projector_bytes":
+            result = host.command(
+                [args[0], "--ssd-projector-bytes", args[1]], timeout=engine_model.TIMEOUT_S
+            )
+            if result.returncode != 0:
+                raise ValueError(result.stderr.strip() or f"cannot size the projector {args[1]}")
+            size = result.stdout.strip()
+            if not size.isdecimal():
+                raise ValueError(f"invalid projector byte count for {args[1]}")
+            return int(size)
         if name == "draft_model_facts":
             # The engine's facts of the model ARGS[1] with its shards ARGS[3:] and the MTP head
             # ARGS[2] loaded, as the server ARGS[0] would load them. Where the engine reads none,

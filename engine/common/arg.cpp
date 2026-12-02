@@ -953,6 +953,9 @@ static void common_params_answer_query(int argc, char ** argv) {
     if (argc == 2 && arg == "--ssd-hub-plan") {
         exit(common_print_hf_plan() ? 0 : 1);
     }
+    if (argc == 3 && arg == "--ssd-projector-bytes") {
+        exit(common_ssd_print_projector_bytes(argv[2]) ? 0 : 1);
+    }
     // the model's extra shards may come from LLAMA_ARG_SHARD, which the parser reads
     if (argc == 3 && arg == "--ssd-model-facts" && !getenv("LLAMA_ARG_SHARD")) {
         exit(common_ssd_print_model_facts(argv[2]) ? 0 : 1);

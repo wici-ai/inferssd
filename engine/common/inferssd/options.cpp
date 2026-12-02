@@ -2,9 +2,11 @@
 #include "options.h"
 #include "../common.h"
 #include "../../src/llama-ext.h"
+#include "../../src/llama-gguf-shards.h"
 #include "llama-ssd.h"
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstdio>
 #include <stdexcept>
 
@@ -50,6 +52,15 @@ void common_ssd_print_schema() {
         throw std::runtime_error("SSD settings schema changed while serializing");
     }
     std::puts(output.data());
+}
+
+bool common_ssd_print_projector_bytes(const char * path) {
+    try {
+        return std::printf("%" PRIu64 "\n", llama_gguf_weight_bytes(path)) > 0 && std::fflush(stdout) == 0;
+    } catch (const std::exception & error) {
+        std::fprintf(stderr, "error: %s\n", error.what());
+        return false;
+    }
 }
 
 bool common_ssd_print_model_facts(const std::string & path, const std::vector<std::string> & shards, bool mtp) {
