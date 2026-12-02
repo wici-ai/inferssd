@@ -598,7 +598,10 @@ void server_decision2_context::tokenize_d1_omni(const json & state, size_t max_i
     }
 
     body.resize(std::min(body.size(), n_max - std::min(n_max, head.size() + tail.size())));
-    item.tokens = n_media ? media->get_tokens() : llama_tokens{};
+    item.tokens.reserve(n_media + head.size() + body.size() + tail.size());
+    for (size_t i = 0; i < n_media; ++i) {
+        item.tokens.push_back((*media)[i]);
+    }
     item.tokens.insert(item.tokens.end(), head.begin(), head.end());
     item.tokens.insert(item.tokens.end(), body.begin(), body.end());
     item.tokens.insert(item.tokens.end(), tail.begin(), tail.end());
