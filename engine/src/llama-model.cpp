@@ -2455,9 +2455,11 @@ void llama_model::load_hparams(llama_model_loader & ml) {
             } break;
         case LLM_ARCH_DEEPSEEK2:
         case LLM_ARCH_MISTRAL4:
+        case LLM_ARCH_XING4_0:
             {
                 // lite variants include DeepSeek-V2-Lite, GigaChat3-10B-A1.8B, Kanana-2-30B-A3B
-                const bool is_lite = (hparams.n_layer == 27 || hparams.n_layer == 26 || (hparams.n_layer == 48 && n_vocab == 128256));
+                const bool xing = arch == LLM_ARCH_XING4_0;
+                const bool is_lite = !xing && (hparams.n_layer == 27 || hparams.n_layer == 26 || (hparams.n_layer == 48 && n_vocab == 128256));
 
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
                 ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead, false);
@@ -2467,7 +2469,11 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK,     hparams.n_lora_kv);
                 ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,   hparams.n_embd_head_k_mla_impl, false);
                 ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA, hparams.n_embd_head_v_mla_impl, false);
-                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
+                if (xing) {
+                    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, hparams.n_block());
+                } else {
+                    ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
+                }
                 ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,        hparams.n_expert_shared);
                 ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,       hparams.expert_weights_scale, false);
                 ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,        hparams.expert_weights_norm, false);
@@ -2475,7 +2481,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_NONE) {
                     // for compatibility with existing DeepSeek V2 and V2.5 GGUFs
                     // that have no expert_gating_func model parameter set
-                    if ((hparams.n_layer == 47 || hparams.n_layer == 48) && n_vocab == 154880) {
+                    if (!xing && (hparams.n_layer == 47 || hparams.n_layer == 48) && n_vocab == 154880) {
                         // GLM 4.7 Lite
                         hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
                     } else {
@@ -2484,12 +2490,39 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 }
 
                 if (ml.get_key(LLM_KV_ROPE_SCALING_YARN_LOG_MUL, hparams.rope_yarn_log_mul, 0.0f) &&
-                        !llama_model_name_is_kimi(name)) {
+                        (xing || !llama_model_name_is_kimi(name))) {
                     // [TAG_DEEPSEEK2_YARN_LOG_MUL_FIX]
                     // Cancel the factor from the convert script for DeepSeek2.
                     // Kimi K2 GGUFs also report deepseek2, but their accepted
                     // path uses the stored multiplier directly.
                     hparams.rope_yarn_log_mul /= 0.1f;
+                }
+
+                if (xing) {
+                    ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult);
+                    ml.get_key(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, hparams.dsv4_hc_sinkhorn_iters);
+                    ml.get_key(LLM_KV_HYPER_CONNECTION_EPSILON, hparams.dsv4_hc_eps);
+                    if (hparams.dsv4_hc_mult != 4 || hparams.dsv4_hc_sinkhorn_iters == 0 ||
+                            !std::isfinite(hparams.dsv4_hc_eps) || hparams.dsv4_hc_eps <= 0.0f) {
+                        throw std::runtime_error("invalid Xing4.0 hyper-connection configuration");
+                    }
+                    if (!hparams.is_mla() || !hparams.n_lora_q || !hparams.n_lora_kv ||
+                            !hparams.n_rot() || hparams.n_rot() % 2 ||
+                            hparams.n_rot() >= hparams.n_embd_head_k_mla() || !hparams.n_embd_head_v_mla()) {
+                        throw std::runtime_error("invalid Xing4.0 MLA dimensions");
+                    }
+                    if (!hparams.n_expert_shared || hparams.n_layer_dense_lead >= hparams.n_layer ||
+                            !hparams.n_expert || !hparams.n_expert_used) {
+                        throw std::runtime_error("invalid Xing4.0 routed or shared expert counts");
+                    }
+                    for (uint32_t il = hparams.n_layer_dense_lead; il < hparams.n_layer; ++il) {
+                        if (hparams.n_ff_exp_by_layer[il] == 0) {
+                            throw std::runtime_error(format("invalid Xing4.0 expert width at layer %u", il));
+                        }
+                    }
+
+                    type = LLM_TYPE_UNKNOWN;
+                    break;
                 }
 
                 // (optional) temperature tuning - used by mistral-large
@@ -7286,7 +7319,9 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 } break;
             case LLM_ARCH_DEEPSEEK2:
             case LLM_ARCH_MISTRAL4:
+            case LLM_ARCH_XING4_0:
                 {
+                    const bool xing = arch == LLM_ARCH_XING4_0;
                     const bool is_mla = hparams.is_mla();
 
                     // note: these are the actual head sizes you get when treating as MHA or after "decompression" using wv_b for MLA
@@ -7300,8 +7335,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     const int64_t q_lora_rank  = hparams.n_lora_q;
                     const int64_t kv_lora_rank = hparams.n_lora_kv;
 
-                    const int64_t n_ff_exp        = hparams.n_ff_exp;
                     const int64_t n_expert_shared = hparams.n_expert_shared;
+                    const int64_t hc = hparams.dsv4_hc_mult;
+                    const int64_t hc_dim = hc * n_embd;
+                    const int64_t hc_mix_dim = (2 + hc) * hc;
 
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
 
@@ -7342,6 +7379,15 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
                         layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_head * n_embd_head_v_mla, n_embd}, 0);
 
+                        if (xing) {
+                            layer.hc_attn_fn    = create_tensor(tn(LLM_TENSOR_HC_ATTN_FN,    "weight", i), {hc_dim, hc_mix_dim}, 0);
+                            layer.hc_attn_base  = create_tensor(tn(LLM_TENSOR_HC_ATTN_BASE,  "weight", i), {hc_mix_dim}, 0);
+                            layer.hc_attn_scale = create_tensor(tn(LLM_TENSOR_HC_ATTN_SCALE, "weight", i), {3}, 0);
+                            layer.hc_ffn_fn     = create_tensor(tn(LLM_TENSOR_HC_FFN_FN,     "weight", i), {hc_dim, hc_mix_dim}, 0);
+                            layer.hc_ffn_base   = create_tensor(tn(LLM_TENSOR_HC_FFN_BASE,   "weight", i), {hc_mix_dim}, 0);
+                            layer.hc_ffn_scale  = create_tensor(tn(LLM_TENSOR_HC_FFN_SCALE,  "weight", i), {3}, 0);
+                        }
+
                         layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
 
                         if (i < (int) hparams.n_layer_dense_lead) {
@@ -7349,6 +7395,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                             layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
                             layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
                         } else {
+                            const int64_t n_ff_exp = xing ? hparams.n_ff_exp_by_layer[i] : hparams.n_ff_exp;
                             layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, 0);
                             layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, i), {n_expert}, TENSOR_NOT_REQUIRED);
                             if (!layer.ffn_exp_probs_b) {
@@ -12152,6 +12199,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_deepseek>(*this, params);
             } break;
+        case LLM_ARCH_XING4_0:
+            {
+                llm = std::make_unique<llm_build_xing4_0>(*this, params);
+            } break;
         case LLM_ARCH_DEEPSEEK2:
         case LLM_ARCH_DEEPSEEK2OCR:
         case LLM_ARCH_GLM_DSA:
@@ -12634,6 +12685,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_OLMO:
         case LLM_ARCH_ARCTIC:
         case LLM_ARCH_DEEPSEEK:
+        case LLM_ARCH_XING4_0:
         case LLM_ARCH_DEEPSEEK2:
         case LLM_ARCH_DEEPSEEK2OCR:
         case LLM_ARCH_DEEPSEEK41:

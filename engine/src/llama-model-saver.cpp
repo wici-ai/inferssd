@@ -228,7 +228,7 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_bailingmoe3, true);
     } else if (model->arch == LLM_ARCH_MINICPM5_MOE) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_minicpm5, true);
-    } else if (model->arch == LLM_ARCH_MELLUM || model->arch == LLM_ARCH_LAGUNA) {
+    } else if (model->arch == LLM_ARCH_MELLUM || model->arch == LLM_ARCH_LAGUNA || model->arch == LLM_ARCH_XING4_0) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, true);
     } else if (model->arch == LLM_ARCH_FLINT) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_flint, true);
@@ -365,7 +365,13 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ROPE_SCALING_ATTN_FACTOR,          hparams.rope_attn_factor);
     add_kv(LLM_KV_ROPE_SCALING_ORIG_CTX_LEN,         hparams.n_ctx_orig_yarn);
     add_kv(LLM_KV_ROPE_SCALING_FINETUNED,            hparams.rope_finetuned);
-    add_kv(LLM_KV_ROPE_SCALING_YARN_LOG_MUL,         hparams.rope_yarn_log_mul);
+    const float yarn_log_mul = model->arch == LLM_ARCH_XING4_0 ? 0.1f * hparams.rope_yarn_log_mul : hparams.rope_yarn_log_mul;
+    add_kv(LLM_KV_ROPE_SCALING_YARN_LOG_MUL,         yarn_log_mul);
+    if (model->arch == LLM_ARCH_XING4_0) {
+        add_kv(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult);
+        add_kv(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, hparams.dsv4_hc_sinkhorn_iters);
+        add_kv(LLM_KV_HYPER_CONNECTION_EPSILON, hparams.dsv4_hc_eps);
+    }
     add_kv(LLM_KV_ROPE_SCALING_YARN_EXT_FACTOR,      hparams.yarn_ext_factor);
     add_kv(LLM_KV_ROPE_SCALING_YARN_ATTN_FACTOR,     hparams.yarn_attn_factor);
     add_kv(LLM_KV_ROPE_SCALING_YARN_BETA_FAST,       hparams.yarn_beta_fast);

@@ -25,6 +25,7 @@ expert_requirements describe_experts(
             return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, true};
         case LLM_ARCH_MINICPM5_MOE:
         case LLM_ARCH_LAGUNA:
+        case LLM_ARCH_XING4_0:
         case LLM_ARCH_MELLUM:
         case LLM_ARCH_MAION_CODER:
         case LLM_ARCH_KOLIBRI1:

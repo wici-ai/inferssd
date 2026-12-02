@@ -3455,6 +3455,14 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
     uint32_t res = std::max<uint32_t>(1024u, 8u*model.n_tensors());
+    if (model.arch == LLM_ARCH_XING4_0) {
+        // Each extra normalization round emits nine nodes at each of two hyper-connections.
+        const uint64_t sinkhorn_nodes = uint64_t{18} * (model.hparams.dsv4_hc_sinkhorn_iters - 1) * model.hparams.n_layer;
+        if (sinkhorn_nodes > UINT32_MAX - res) {
+            throw std::runtime_error("Xing4.0 hyper-connection graph exceeds the node limit");
+        }
+        res += static_cast<uint32_t>(sinkhorn_nodes);
+    }
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
     }

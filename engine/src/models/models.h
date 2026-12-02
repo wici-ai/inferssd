@@ -305,6 +305,15 @@ struct llm_build_deepseek2 : public llm_graph_context {
     llm_build_deepseek2(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_xing4_0 : public llm_graph_context {
+    llm_build_xing4_0(const llama_model & model, const llm_graph_params & params);
+
+private:
+    ggml_tensor * build_hc_pre(ggml_tensor * x, ggml_tensor * hc_fn, ggml_tensor * hc_scale, ggml_tensor * hc_base,
+                               ggml_tensor ** post, ggml_tensor ** comb, int il) const;
+    ggml_tensor * build_hc_sinkhorn(ggml_tensor * comb) const;
+};
+
 // DeepSeek-V4.1, ported from upstream; see src/models/deepseek41.cpp
 struct llm_build_deepseek41 : public llm_graph_context {
     llm_build_deepseek41(const llama_model & model, const llm_graph_params & params);
