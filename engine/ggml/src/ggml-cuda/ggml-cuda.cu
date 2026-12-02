@@ -7126,6 +7126,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *)ggml_backend_cuda_device_shares_host_memory;
     }
 #ifdef GGML_SSD_CUDA_EXECUTOR
+    if (strcmp(name, "ggml_backend_ssd_dev_bf16_output_inner") == 0) {
+        return (void *) +[](ggml_backend_dev_t dev) {
+            const auto * ctx = static_cast<const ggml_backend_cuda_device_context *>(dev->context);
+            return bf16_mma_hardware_available(ggml_cuda_info().devices[ctx->device].cc);
+        };
+    }
     if (strcmp(name, "ggml_backend_ssd_provider_v1") == 0) {
         return (void *) ggml_backend_cuda_ssd_api_v1;
     }

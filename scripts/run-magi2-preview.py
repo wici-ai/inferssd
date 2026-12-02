@@ -24,7 +24,7 @@ def main():
                         help="native InferSSD executable, default inferssd-magi2-preview on PATH")
     for flag in ("model", "text-encoder", "turbo", "audio"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
-    parser.add_argument("--device", required=True, help="exact GGML device name, e.g. CUDA0")
+    parser.add_argument("--device", help="override automatic selection with an exact GGML device name")
     positive = parser.add_mutually_exclusive_group(required=True)
     positive.add_argument("--prompt")
     positive.add_argument("--prompt-file", type=Path)
@@ -70,11 +70,15 @@ def main():
             prompt_file = staging / "prompt.txt"
             prompt_file.write_bytes(prompt)
             command = [native, "--prompt-file", str(prompt_file), "--output-dir", str(raw)]
-            for flag in ("model", "text_encoder", "turbo", "audio", "device", "width", "height",
-                         "steps", "seed", "threads", "ssd_settings", "telemetry"):
+            for flag in ("model", "text_encoder", "turbo", "audio", "width", "height",
+                         "steps", "seed", "telemetry"):
                 value = getattr(args, flag)
                 if value is not None:
                     command.extend(("--" + flag.replace("_", "-"), str(value)))
+            from inferssd.app.magi2 import planned_arguments
+
+            command.extend(planned_arguments(native, args.model, args.width, args.height, args.steps,
+                                             args.ssd_settings, args.device, args.threads, staging))
             if args.negative_prompt is not None or args.negative_prompt_file is not None:
                 negative_file = staging / "negative.txt"
                 negative_file.write_bytes(normalize_prompt(args.negative_prompt, args.negative_prompt_file))
@@ -90,7 +94,7 @@ def main():
             subprocess.run(command, stdin=subprocess.DEVNULL, check=True)
     except KeyboardInterrupt:
         return 130
-    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
         print(f"MAGI-2 Preview: {error}", file=sys.stderr)
         return 1
     return 0

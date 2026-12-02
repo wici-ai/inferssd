@@ -46,6 +46,12 @@ enum llama_magi2_preview_status {
 // publishing output tensors. The callback may not call back into this session.
 typedef bool (*llama_magi2_preview_progress)(size_t step, int32_t layer, uint64_t wall_us, void * userdata);
 
+// Report the verified checkpoint's planning facts and eligible native devices as UTF-8 JSON.
+// The callback borrows the JSON bytes only until it returns. Tensor payloads are never loaded.
+typedef void (*llama_magi2_preview_facts_sink)(const char * data, size_t length, void * userdata);
+LLAMA_API bool llama_magi2_preview_facts(const char * manifest, int32_t width, int32_t height, int32_t steps,
+    llama_magi2_preview_facts_sink sink, void * userdata, char * error, size_t error_size);
+
 // Use one device identified by its exact GGML name. An unavailable device
 // or incompatible SSD GPU provider is an error, not a silent CPU downgrade.
 // SSD settings are copied; the caller keeps ownership of the options object.
@@ -53,6 +59,9 @@ LLAMA_API struct llama_magi2_preview_session * llama_magi2_preview_open(
     const char * manifest, const char * exact_device, int32_t cpu_threads,
     const struct llama_ssd_options * options, char * error, size_t error_size);
 LLAMA_API void llama_magi2_preview_close(struct llama_magi2_preview_session * session);
+// The caller keeps the optional CPU pool alive until the session is closed.
+LLAMA_API bool llama_magi2_preview_set_threadpool(struct llama_magi2_preview_session * session,
+    ggml_threadpool_t threadpool, char * error, size_t error_size);
 
 // Counts are float elements, not bytes. This API represents the official
 // Preview 10-second T2V geometry with caller-selected compatible resolution.

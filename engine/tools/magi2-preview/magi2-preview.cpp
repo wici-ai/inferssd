@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "llama-magi2.h"
+#include "common.h"
+#include "ggml-cpu.h"
 #include "models/magi2-preview-conditioning.h"
 
 #include <algorithm>
@@ -14,7 +16,6 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -41,8 +42,11 @@ void usage() {
         "    --negative-prompt-file FILE  Override the official negative prompt (empty file disables it)\n"
         "    --width N --height N         Multiples of 16, default 448 by 256\n"
         "    --steps N --seed N           Denoising steps (1-100), default 100, seed 42\n"
-        "    --threads N                  CPU threads\n"
-        "    --ssd-settings FILE          InferSSD settings TOML\n"
+        "    --threads N                  CPU decode threads\n"
+        "    --batch-threads N            CPU prefill and media graph threads\n"
+        "    --cpu-mask MASK              Strict hexadecimal CPU mask for both pools\n"
+        "    --decode-cpu-mask MASK       Strict hexadecimal CPU mask for decode only\n"
+        "    --ssd-settings FILE          InferSSD settings\n"
         "    --telemetry FILE             InferSSD JSONL telemetry\n"
         "Inputs are NFC UTF-8. The tool writes video.rgb and audio.f32le.");
 }
@@ -72,14 +76,14 @@ std::vector<std::string> arguments(int argc, char ** argv) {
 }
 
 options parse(const std::vector<std::string> & args) {
-    const std::array<std::string, 13> allowed = { "--model", "--text-encoder", "--turbo", "--audio",
+    const std::array<std::string, 18> allowed = { "--model", "--text-encoder", "--turbo", "--audio",
         "--prompt-file", "--negative-prompt-file", "--output-dir", "--device", "--width", "--height",
-        "--steps", "--seed", "--threads" };
+        "--steps", "--seed", "--threads", "--batch-threads", "--cpu-mask", "--decode-cpu-mask",
+        "--ssd-settings", "--telemetry" };
     options result;
     for (size_t i = 0; i < args.size(); i += 2) {
         const auto & key = args[i];
-        if (std::find(allowed.begin(), allowed.end(), key) == allowed.end() &&
-                key != "--ssd-settings" && key != "--telemetry") {
+        if (std::find(allowed.begin(), allowed.end(), key) == allowed.end()) {
             throw std::runtime_error("unknown option " + key);
         }
         if (i + 1 >= args.size() || args[i + 1].empty() || args[i + 1].compare(0, 2, "--") == 0 ||
@@ -144,8 +148,24 @@ struct conditioning {
     int32_t positive_rows = 0, negative_rows = 0;
 };
 
+ggml_threadpool_params pool_parameters(int32_t count, const char * mask) {
+    common_cpu_params cpu;
+    cpu.n_threads = count;
+    if (mask) {
+        cpu.mask_valid = parse_cpu_mask(mask, cpu.cpumask);
+        if (!cpu.mask_valid || std::count(std::begin(cpu.cpumask), std::end(cpu.cpumask), true) < count) {
+            throw std::runtime_error("strict CPU mask must name at least as many CPUs as threads");
+        }
+        cpu.strict_cpu = true;
+    }
+    auto params = ggml_threadpool_params_from_cpu_params(cpu);
+    params.paused = true;
+    return params;
+}
+
 conditioning encode_text(const char * path, const std::string & prompt, const std::string & negative,
-        int32_t threads, const llama_ssd_options * ssd) {
+        int32_t threads, int32_t batch_threads, ggml_threadpool_t decode, ggml_threadpool_t batch,
+        const llama_ssd_options * ssd) {
     auto mp = llama_model_default_params();
     ggml_backend_dev_t no_devices[] = { nullptr };
     mp.devices = no_devices;
@@ -167,12 +187,14 @@ conditioning encode_text(const char * path, const std::string & prompt, const st
     cp.n_ctx = cp.n_batch;
     cp.n_ubatch = std::min(cp.n_batch, uint32_t(256));
     cp.n_seq_max = 1;
-    cp.n_threads = cp.n_threads_batch = threads;
+    cp.n_threads = threads;
+    cp.n_threads_batch = batch_threads;
     cp.offload_kqv = false;
     cp.op_offload = false;
     cp.ssd_options = ssd;
     std::unique_ptr<llama_context, decltype(&llama_free)> context(llama_init_from_model(model.get(), cp), llama_free);
     if (!context) { throw std::runtime_error("cannot initialize Qwen3.5 text encoder"); }
+    llama_attach_threadpool(context.get(), decode, batch);
 
     char error[512]{};
     const auto branch = [&](const std::vector<llama_token> & ids, std::vector<float> & values) {
@@ -214,6 +236,22 @@ void write_raw(const fs::path & path, const void * data, size_t size) {
     fs::rename(temporary, path);
 }
 
+int inspect(const options & args) {
+    const auto & model = required(args, "--model");
+    char error[512]{};
+    const auto write = [](const char * data, size_t length, void *) {
+        std::fwrite(data, 1, length, stdout);
+        std::fputc('\n', stdout);
+    };
+    if (!llama_magi2_preview_facts(model.c_str(),
+            number<int32_t>(args, "--width", 448, 16, INT32_MAX),
+            number<int32_t>(args, "--height", 256, 16, INT32_MAX),
+            number<int32_t>(args, "--steps", 100, 1, 100), write, nullptr, error, sizeof(error))) {
+        throw std::runtime_error(error);
+    }
+    return 0;
+}
+
 int run(const options & args) {
     const auto & model = required(args, "--model");
     const auto & text_encoder = required(args, "--text-encoder");
@@ -235,8 +273,9 @@ int run(const options & args) {
     const int32_t height = number<int32_t>(args, "--height", 256, 16, INT32_MAX);
     const int32_t steps = number<int32_t>(args, "--steps", 100, 1, 100);
     const uint64_t seed = number<uint64_t>(args, "--seed", 42, 0, UINT64_MAX);
-    const auto default_threads = int32_t(std::max(1u, std::thread::hardware_concurrency()));
-    const int32_t threads = number<int32_t>(args, "--threads", default_threads, 1, INT32_MAX);
+    const auto default_threads = std::clamp(common_cpu_get_num_math(), 1, GGML_MAX_N_THREADS);
+    const int32_t threads = number<int32_t>(args, "--threads", default_threads, 1, GGML_MAX_N_THREADS);
+    const int32_t batch_threads = number<int32_t>(args, "--batch-threads", threads, 1, GGML_MAX_N_THREADS);
 
     char error[512]{};
     size_t nv = 0, na = 0;
@@ -254,12 +293,26 @@ int run(const options & args) {
 
     ggml_backend_load_all();
     if (!ggml_backend_dev_by_name(device.c_str())) { throw std::runtime_error("GGML device not found: " + device); }
+    const auto * cpu_mask = optional(args, "--cpu-mask");
+    const auto * decode_mask = optional(args, "--decode-cpu-mask");
+    if (cpu_mask && decode_mask) { throw std::runtime_error("the CPU and decode masks are mutually exclusive"); }
+    auto decode_params = pool_parameters(threads, decode_mask ? decode_mask : cpu_mask);
+    auto batch_params = pool_parameters(batch_threads, cpu_mask);
+    auto * cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    auto * reg = cpu ? ggml_backend_dev_backend_reg(cpu) : nullptr;
+    const auto make_pool = reg ? reinterpret_cast<decltype(ggml_threadpool_new) *>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_new")) : nullptr;
+    const auto free_pool = reg ? reinterpret_cast<decltype(ggml_threadpool_free) *>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free")) : nullptr;
+    if (!make_pool || !free_pool) { throw std::runtime_error("MAGI-2 Preview requires CPU threadpool support"); }
+    std::unique_ptr<ggml_threadpool, decltype(free_pool)> decode(make_pool(&decode_params), free_pool);
+    const bool shared_pool = ggml_threadpool_params_match(&decode_params, &batch_params);
+    std::unique_ptr<ggml_threadpool, decltype(free_pool)> batch(shared_pool ? nullptr : make_pool(&batch_params), free_pool);
+    if (!decode || (!shared_pool && !batch)) { throw std::runtime_error("cannot create MAGI-2 CPU threadpools"); }
     const char * settings = optional(args, "--ssd-settings");
     const char * telemetry = optional(args, "--telemetry");
-    const llama_ssd_override automatic[] = {{ "vram.budget", "auto" }};
     std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> ssd(
-        llama_ssd_options_create(settings, settings ? nullptr : automatic, settings ? 0 : 1,
-            telemetry, error, sizeof(error)), llama_ssd_options_free);
+        llama_ssd_options_create(settings, nullptr, 0, telemetry, error, sizeof(error)), llama_ssd_options_free);
     if (!ssd) { throw std::runtime_error(error); }
 
     std::fprintf(stderr, "MAGI-2 encoding text\n");
@@ -267,12 +320,16 @@ int run(const options & args) {
     std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> text_ssd(
         llama_ssd_options_create(settings, nullptr, 0, nullptr, error, sizeof(error)), llama_ssd_options_free);
     if (!text_ssd) { throw std::runtime_error(error); }
-    const auto text = encode_text(text_encoder.c_str(), prompt, negative, threads, text_ssd.get());
+    const auto text = encode_text(text_encoder.c_str(), prompt, negative, threads, batch_threads,
+        decode.get(), batch.get(), text_ssd.get());
     if (interrupted) { return 130; }
     std::unique_ptr<llama_magi2_preview_session, decltype(&llama_magi2_preview_close)> session(
-        llama_magi2_preview_open(model.c_str(), device.c_str(), threads, ssd.get(), error, sizeof(error)),
+        llama_magi2_preview_open(model.c_str(), device.c_str(), batch_threads, ssd.get(), error, sizeof(error)),
         llama_magi2_preview_close);
     if (!session) { throw std::runtime_error(error); }
+    if (!llama_magi2_preview_set_threadpool(session.get(), shared_pool ? decode.get() : batch.get(), error, sizeof(error))) {
+        throw std::runtime_error(error);
+    }
 
     std::vector<float> v(nv), a(na), out_v(nv), out_a(na);
     if (!llama_magi2_preview_initialize_noise(width, height, seed, {v.data(), nv}, {a.data(), na}, error, sizeof(error))) {
@@ -314,6 +371,9 @@ int main(int argc, char ** argv) {
         if (args.empty() || (args.size() == 1 && args.front() == "--help")) {
             usage();
             return args.empty() ? 2 : 0;
+        }
+        if (args.front() == "--model-facts") {
+            return inspect(parse({args.begin() + 1, args.end()}));
         }
         std::signal(SIGINT, on_interrupt);
         return run(parse(args));
