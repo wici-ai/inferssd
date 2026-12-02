@@ -399,6 +399,7 @@ enum projector_type {
     PROJECTOR_TYPE_MINICPM_OCR_1_0,
     PROJECTOR_TYPE_GEMMA4UV,
     PROJECTOR_TYPE_GEMMA4UA,
+    PROJECTOR_TYPE_MAGEVL,
 };
 
 static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
@@ -459,6 +460,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_LFM3VL,    "lfm3vl"},
     { PROJECTOR_TYPE_GRANITE4_VISION, "granite4_vision"},
     { PROJECTOR_TYPE_GRANITE_SPEECH, "granite_speech"},
+    { PROJECTOR_TYPE_MAGEVL,   "magevl"},
     { PROJECTOR_TYPE_GEMMA4UV, "gemma4uv"},
     { PROJECTOR_TYPE_GEMMA4UA, "gemma4ua"},
     { PROJECTOR_TYPE_VIBEVOICE_ASR, "vibevoice_asr"},

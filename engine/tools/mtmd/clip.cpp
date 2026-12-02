@@ -1068,6 +1068,9 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
             {
                 builder = std::make_unique<clip_graph_qwen3vl>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_MAGEVL:
+            builder = std::make_unique<clip_graph_magevl>(ctx, img);
+            break;
         case PROJECTOR_TYPE_MINIMAX_M3:
             {
                 builder = std::make_unique<clip_graph_minimax_m3>(ctx, img);
@@ -1829,6 +1832,24 @@ struct clip_model_loader {
                             LOG_WRN("%s: if you encounter problems with accuracy, try adding --image-min-tokens 1024\n", __func__);
                             LOG_WRN("%s: more info: https://github.com/ggml-org/llama.cpp/issues/16842\n\n", __func__);
                         }
+                    } break;
+                case PROJECTOR_TYPE_MAGEVL:
+                    {
+                        hparams.ffn_op = FFN_GELU_ERF;
+                        log_ffn_op = "gelu_erf";
+                        hparams.image_resize_algo = RESIZE_ALGO_BICUBIC_PILLOW;
+                        hparams.image_resize_pad = false;
+                        hparams.image_round_half_even = true;
+                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge);
+                        if (hparams.n_merge != 2) {
+                            throw std::runtime_error("Mage-VL requires a 2x2 spatial patch merger");
+                        }
+                        get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
+                        get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
+                        if (hparams.image_min_pixels < 1 || hparams.image_max_pixels < hparams.image_min_pixels) {
+                            throw std::runtime_error("invalid Mage-VL image pixel bounds");
+                        }
+                        hparams.set_warmup_n_tokens(46 * 46);
                     } break;
                 case PROJECTOR_TYPE_MINIMAX_M3:
                     {
@@ -2735,6 +2756,20 @@ struct clip_model_loader {
                     model.mm_1_b = get_tensor(string_format(TN_LLAVA_PROJ, 1, "bias"), false);
                     model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, "weight"));
                     model.mm_2_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, "bias"), false);
+                } break;
+            case PROJECTOR_TYPE_MAGEVL:
+                {
+                    model.magevl_rope_freqs = get_tensor("v.rope_freqs.weight");
+                    const int head_size = hparams.n_head > 0 ? hparams.n_embd / hparams.n_head : 0;
+                    if (head_size <= 0 || hparams.n_embd % hparams.n_head != 0 || head_size % 32 != 0 ||
+                            model.magevl_rope_freqs->type != GGML_TYPE_F32 ||
+                            ggml_nelements(model.magevl_rope_freqs) != head_size) {
+                        throw std::runtime_error("Mage-VL head size does not match its RoPE frequencies");
+                    }
+                    model.mm_0_w = get_tensor(string_format(TN_LLAVA_PROJ, 0, "weight"));
+                    model.mm_0_b = get_tensor(string_format(TN_LLAVA_PROJ, 0, "bias"));
+                    model.mm_1_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, "weight"));
+                    model.mm_1_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, "bias"));
                 } break;
             case PROJECTOR_TYPE_LFM3VL:
                 model.lfm3vl_embedding_norm_w = get_tensor("v.embedding_norm.weight");
@@ -4501,6 +4536,7 @@ int clip_n_output_tokens_x(const struct clip_ctx * ctx, struct clip_image_f32 * 
     const auto & proj = ctx->proj_type();
     switch (proj) {
         case PROJECTOR_TYPE_QWEN2VL:
+        case PROJECTOR_TYPE_MAGEVL:
         case PROJECTOR_TYPE_QWEN25VL:
         case PROJECTOR_TYPE_LFM3VL:
         case PROJECTOR_TYPE_QWEN3VL:
@@ -4535,6 +4571,7 @@ int clip_n_output_tokens_y(const struct clip_ctx * ctx, struct clip_image_f32 * 
     const auto & proj = ctx->proj_type();
     switch (proj) {
         case PROJECTOR_TYPE_QWEN2VL:
+        case PROJECTOR_TYPE_MAGEVL:
         case PROJECTOR_TYPE_QWEN25VL:
         case PROJECTOR_TYPE_LFM3VL:
         case PROJECTOR_TYPE_QWEN3VL:
@@ -4647,6 +4684,7 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
                 }
             } break;
         case PROJECTOR_TYPE_QWEN2VL:
+        case PROJECTOR_TYPE_MAGEVL:
         case PROJECTOR_TYPE_QWEN25VL:
         case PROJECTOR_TYPE_LFM3VL:
         case PROJECTOR_TYPE_QWEN3VL:
@@ -5302,6 +5340,24 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                     }
                 }
 
+                set_input_i32("positions", positions);
+            } break;
+        case PROJECTOR_TYPE_MAGEVL:
+            {
+                const int cols = image_size_width  / (patch_size * 2);
+                const int rows = image_size_height / (patch_size * 2);
+                std::vector<int> positions(num_patches * 4, 0);
+                int i = 0;
+                for (int y = 0; y < rows; ++y) {
+                    for (int x = 0; x < cols; ++x) {
+                        for (int dy = 0; dy < 2; ++dy) {
+                            for (int dx = 0; dx < 2; ++dx, ++i) {
+                                positions[    num_patches + i] = y * 2 + dy;
+                                positions[2 * num_patches + i] = x * 2 + dx;
+                            }
+                        }
+                    }
+                }
                 set_input_i32("positions", positions);
             } break;
         case PROJECTOR_TYPE_QWEN25VL:
@@ -5985,6 +6041,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_GLM_EDGE:
             return ctx->model.mm_model_mlp_3_w->ne[1];
         case PROJECTOR_TYPE_QWEN2VL:
+        case PROJECTOR_TYPE_MAGEVL:
         case PROJECTOR_TYPE_QWEN25VL:
         case PROJECTOR_TYPE_LFM3VL:
         case PROJECTOR_TYPE_EXAONE4_5:

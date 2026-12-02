@@ -35,6 +35,7 @@ add_library(mtmd
             models/exaone4_5.cpp
             models/inkling2v.cpp
             models/lfm3vl.cpp
+            models/magevl.cpp
             models/minimax-m3.cpp
             models/gemma4a.cpp
             models/gemma4ua.cpp

@@ -634,6 +634,8 @@ struct clip_model {
     ggml_tensor * patch_norm_3_w = nullptr;
     ggml_tensor * patch_norm_3_b = nullptr;
 
+    ggml_tensor * magevl_rope_freqs = nullptr;
+
     bool audio_has_avgpool() const {
         return proj_type == PROJECTOR_TYPE_QWEN2A
             || proj_type == PROJECTOR_TYPE_VOXTRAL
