@@ -3314,7 +3314,18 @@ struct clip_model_loader {
         if (it != voices.end()) {
             std::rotate(voices.begin(), it, it + 1);
         }
-        load_audio_generator_tensors(clip, false);
+        std::string speaker_projector;
+        get_string("clip.audio.projector_type", speaker_projector, false);
+        const bool has_speaker = speaker_projector == "zonos3_spkenc";
+        if (has_speaker) {
+            const auto * projection = ggml_get_tensor(ctx_meta.get(), "a.spk.proj.weight");
+            const auto * embedding = ggml_get_tensor(ctx_meta.get(), "a.spk.linear.weight");
+            if (!projection || !embedding || projection->ne[1] != expected_width ||
+                    projection->ne[0] != embedding->ne[1]) {
+                throw std::runtime_error("invalid Zonos3 speaker projection geometry");
+            }
+        }
+        load_audio_generator_tensors(clip, false, has_speaker);
     }
 
     void load_pockettts(clip_ctx & clip, int expected_width, clip_pockettts_info & info) {

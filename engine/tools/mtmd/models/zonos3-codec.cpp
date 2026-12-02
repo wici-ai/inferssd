@@ -2,6 +2,7 @@
 
 #include "../clip-graph.h"
 #include "../mtmd-audio.h"
+#include "../zonos3-speaker.h"
 #include "src/llama-ext.h"
 
 #include <algorithm>
@@ -570,6 +571,17 @@ std::vector<float> mtmd_zonos3_codec_logits(const mtmd_zonos3_codec * codec, con
         throw std::runtime_error("Zonos3 requires a talker hidden state");
     }
     return codec->compute(codec_stage::logits, {hidden_input, hidden, size_t(codec->width) * sizeof(float)});
+}
+
+bool mtmd_zonos3_codec_has_speaker(const mtmd_zonos3_codec * codec) {
+    return clip_audio_generator_tensor(codec->clip.get(), "a.spk.proj.weight") != nullptr;
+}
+
+std::vector<float> mtmd_zonos3_codec_speaker(const mtmd_zonos3_codec * codec, const std::vector<float> & pcm) {
+    if (!mtmd_zonos3_codec_has_speaker(codec)) {
+        throw std::runtime_error("this Zonos3 projector has no speaker reference encoder");
+    }
+    return zonos3_encode_mect_speaker(codec->clip.get(), codec->n_threads, codec->width, pcm);
 }
 
 std::vector<float> mtmd_zonos3_codec_embed(const mtmd_zonos3_codec * codec, const std::vector<int32_t> & row) {

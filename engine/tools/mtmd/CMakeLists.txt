@@ -65,6 +65,7 @@ add_library(mtmd
             models/pockettts.cpp
             models/pockettts-codec.cpp
             models/zonos3-codec.cpp
+            models/zonos3-speaker.cpp
             models/qwen3tts.cpp
             models/qwen3tts-speaker.cpp
             models/qwen3tts-reference.cpp

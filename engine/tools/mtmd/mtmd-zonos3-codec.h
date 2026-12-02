@@ -19,6 +19,9 @@ MTMD_API mtmd_zonos3_codec * mtmd_zonos3_codec_init(const char * path, const lla
 MTMD_API void mtmd_zonos3_codec_free(mtmd_zonos3_codec * codec);
 MTMD_API const std::vector<std::string> & mtmd_zonos3_codec_voices(const mtmd_zonos3_codec * codec);
 MTMD_API std::vector<float> mtmd_zonos3_codec_voice(const mtmd_zonos3_codec * codec, const std::string & name);
+MTMD_API bool mtmd_zonos3_codec_has_speaker(const mtmd_zonos3_codec * codec);
+// Accepts mono 16 kHz PCM, using up to the first 60 seconds.
+MTMD_API std::vector<float> mtmd_zonos3_codec_speaker(const mtmd_zonos3_codec * codec, const std::vector<float> & pcm);
 MTMD_API std::vector<float> mtmd_zonos3_codec_logits(const mtmd_zonos3_codec * codec, const float * hidden);
 MTMD_API std::vector<float> mtmd_zonos3_codec_embed(const mtmd_zonos3_codec * codec, const std::vector<int32_t> & row);
 
