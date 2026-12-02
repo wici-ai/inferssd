@@ -22,6 +22,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | DeepSeek, GigaChat-20B-A3B, DeepSeek-V2/V3 and R1 GGUFs using the V2 graph, DeepSeek-OCR, DeepSeek-V4.1 | `deepseek`, `deepseek2`, `deepseek2-ocr`, `deepseek41` |
 | Amazon Ergo | `ergo` ([conversion and inference](ergo.md)) |
 | Recursive Superintelligence Flint | `flint` ([GGUF checkpoint](https://huggingface.co/unsloth/flint-GGUF/tree/20468edfc38ab43d6914cc88b08cbecb05d0fc62)) |
+| Talkie 1930 | `talkie` ([GGUF checkpoint](https://huggingface.co/mradermacher/talkie-1930-13b-it-hf-i1-GGUF/tree/300e21c00da3c792adea0fd38ac5fe4219195b0b)) |
 | Gemma 1–4, Gemma 3n | `gemma`, `gemma2`, `gemma3`, `gemma3n`, `gemma4` |
 | Kimi Linear, Kimi K3 (text), Muse Spark, MiniMax M2, MiMo, Step | `kimi-linear`, `kimi-k3`, `muse-spark`, `minimax-m2`, `mimo2`, `step35` |
 | IFM K2 Horizon | `k2-horizon` ([publisher GGUF](https://huggingface.co/IFM/K2-Horizon-0.9B-GGUF)) |
