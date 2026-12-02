@@ -27,6 +27,7 @@
 namespace {
 
 constexpr size_t io_block = 1 << 20;
+constexpr size_t io_request_bytes = 16 * io_block;
 constexpr size_t arena_alignment = 65536;
 static_assert(io_block % arena_alignment == 0, "direct read chunks must be aligned");
 
@@ -92,7 +93,6 @@ public:
 
 private:
     static constexpr unsigned depth = 4;
-    static constexpr size_t chunk = 16 * io_block;
 
     template<class Ring>
     static bool read_batches(Ring & ring, weight_state & state, int fd, const weight_read * ranges, size_t count) {
@@ -103,7 +103,7 @@ private:
             unsigned requests = 0;
             while (requests < depth && range < count) {
                 const auto & current = ranges[range];
-                const size_t bytes = std::min(chunk, current.physical - at);
+                const size_t bytes = std::min(io_request_bytes, current.physical - at);
                 expected[requests] = std::min(bytes, current.logical - at);
                 offsets[requests] = current.offset + at;
                 const auto queued = ring.queue({fd, offsets[requests], bytes}, current.dest + at, requests, false);
@@ -367,7 +367,7 @@ public:
     arena & operator=(const arena &) = delete;
     ~arena() { release(); }
 
-    bool ensure(size_t bytes) {
+    bool ensure(size_t bytes, bool report_denial = true) {
         if (capacity >= bytes) {
             return true;
         }
@@ -379,7 +379,9 @@ public:
         auto admitted = host ? host->take(bytes) : ssd::result<ssd::host::allocation_ticket>{};
         if (!admitted) {
             weights.state.resident_weights.fetch_sub(bytes, std::memory_order_relaxed);
-            GGML_LOG_ERROR("InferSSD CPU staging admission (%zu bytes): %s\n", bytes, admitted.error.c_str());
+            if (report_denial) {
+                GGML_LOG_ERROR("InferSSD CPU staging admission (%zu bytes): %s\n", bytes, admitted.error.c_str());
+            }
             return false;
         }
         data = static_cast<char *>(ssd::platform::aligned_alloc_bytes(arena_alignment, bytes));
@@ -588,13 +590,19 @@ bool ggml_ssd_tensor_upload(const ggml_tensor * src, ggml_tensor * dst, void * h
     const size_t bytes = ggml_nbytes(src);
     const uint64_t offset = file.file_offset(src, 0, bytes);
     arena bounce(*file.weights, static_cast<ssd::host::context_client *>(host));
-    if (!bounce.ensure(io_block)) {
+    // The backend's tensor set consumes its host buffer synchronously. Use a
+    // full direct request where the shared weight budget and host allow it,
+    // reducing both ring submissions and synchronous device copies.
+    const size_t preferred = std::min({ bytes, io_request_bytes, file.weights->state.budget / 2 }) &
+            ~(arena_alignment - 1);
+    const size_t upload = preferred > io_block && bounce.ensure(preferred, false) ? preferred : io_block;
+    if (!bounce.ensure(upload)) {
         return false;
     }
     for (size_t at = 0; at < bytes;) {
         const uint64_t start = offset + at;
         const size_t prefix = start % file.alignment;
-        const size_t count = std::min(bytes - at, io_block - prefix);
+        const size_t count = std::min(bytes - at, upload - prefix);
         if (!file.read(bounce.data, start - prefix, prefix + count, bounce.host)) {
             return false;
         }
