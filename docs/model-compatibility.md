@@ -48,6 +48,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | DBRX, Grok, Arctic, AFMoE, GroveMoE, dots, SmallThinker | `dbrx`, `grok`, `arctic`, `afmoe`, `grovemoe`, `dots1`, `smallthinker` |
 | Apertus, Arcee, BitNet, Deci, Jais, Orion, Pangu Embedded, PLM, Seed-OSS, Xverse | `apertus`, `arcee`, `bitnet`, `deci`, `jais`, `jais2`, `orion`, `pangu-embedded`, `plm`, `seed_oss`, `xverse` |
 | BERT and related encoders, Llama Embed, Gemma Embedding | `bert`, `modern-bert`, `neo-bert`, `nomic-bert`, `nomic-bert-moe`, `jina-bert-v2`, `jina-bert-v3`, `eurobert`, `llama-embed`, `gemma-embedding` |
+| OpenBMB MiniCPM5 MoE text | `minicpm5_moe` gated attention with shared and routed experts |
 | JetBrains Mellum2 and Mellum2.1 coding models | `mellum` target generation with full and sliding-window attention ([JetBrains GGUFs](https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF/tree/a7b59537ac5f9405d641b1dbef6ba3a6ba8c0ab1)) |
 | Meta Muse Glimmer 30B text and image input | `muse-glimmer` with the matching vision projector ([Meta GGUFs](https://huggingface.co/meta-models/Muse-Glimmer-30B-GGUF/tree/b44f1072cf75e918a1b82a3a17b45c4389b076e7)) |
 | EmbeddingGemma 2 text, image and audio embeddings | `gemma-embedding2` with optional Gemma 4 vision/audio projector |
@@ -82,6 +83,12 @@ The port uses llama.cpp [Granite Switch support](https://github.com/ggml-org/lla
 The native `granite_swa` graph runs GraniteSWA and GraniteMoeSWA GGUFs. It uses the shared cache for full and sliding-window attention, reads attention sinks from the checkpoint, and streams dense and routed expert weights with the native SSD budget. The converter accepts both `GraniteSWAForCausalLM` and `GraniteMoeSWAForCausalLM`.
 
 The implementation follows [Granite SWA support](https://github.com/ggml-org/llama.cpp/commit/7221e24f579efbb5fd2a2ced1fffaef1aff2fe0d) and the [b12900 graph and converter](https://github.com/ggml-org/llama.cpp/tree/441d0459869d534e94919e61c2193b4b7e8ef4a4). IBM publishes [Granite Swash 2B](https://huggingface.co/ibm-granite/granite-swash-2b) and [Granite Swash 3B A600M](https://huggingface.co/ibm-granite/granite-swash-3b-a600m) source checkpoints.
+
+## MiniCPM5 MoE
+
+The native `minicpm5_moe` text graph uses gated attention, a dense prefix, and shared and routed experts. Its GGUF converter keeps the MiniCPM5 tokenizer and separates the combined query and gate tensor. The compatibility entry covers target generation. DSpark uses a separate speculative-decoding path.
+
+The port follows [llama.cpp MiniCPM5 MoE support](https://github.com/ggml-org/llama.cpp/commit/e18d1b21505423004e48b85403e3c699407e97c1) and the [MiniCPM5 tokenizer](https://github.com/ggml-org/llama.cpp/commit/9777256c3130fa3201327bfab44bae187f7caea2).
 
 ## JetBrains Mellum
 

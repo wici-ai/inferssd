@@ -1356,6 +1356,9 @@ class TextModel(ModelBase):
         if chkhsh == "f728162c1315c26e40249849799b4ba3fe584c32084b4795b03eb295e63cb5af":
             # ref: https://huggingface.co/lewtun/talkie-1930-13b-it-hf
             res = "talkie"
+        if chkhsh == "36f3066e97b7f3994b379aaacde306c1444c6ae84e81a5ae3cd2b7ed3b8c42d4":
+            # ref: https://huggingface.co/openbmb/MiniCPM5-1B
+            res = "minicpm5"
         if chkhsh == "d5420e601e979078c670bc503d9ac411c311fa76b76a76267c31e0d6ba816637":
             # ref: https://huggingface.co/RecursiveSI/flint
             res = "flint"
@@ -4372,6 +4375,69 @@ class MiniCPMModel(TextModel):
             data_torch = LlamaModel.permute(data_torch, n_head, n_kv_head)
 
         yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("MiniCPM5MoEForCausalLM", "MiniCPM5MoeForCausalLM")
+class MiniCPM5MoEModel(TextModel):
+    model_arch = gguf.MODEL_ARCH.MINICPM5_MOE
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not self.hparams.get("use_gated_attention", False):
+            raise ValueError("MiniCPM5 MoE requires gated attention")
+        self._experts: list[dict[str, Tensor]] = [{} for _ in range(self.block_count)]
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_vocab_size(self.hparams["vocab_size"])
+        if self.find_hparam(["num_local_experts", "num_experts"], optional=True) is None:
+            self.gguf_writer.add_expert_count(self.hparams["n_routed_experts"])
+        head_dim = self.hparams.get("head_dim", self.hparams["hidden_size"] // self.hparams["num_attention_heads"])
+        self.gguf_writer.add_rope_dimension_count(head_dim)
+        self.gguf_writer.add_expert_feed_forward_length(self.hparams["moe_intermediate_size"])
+        self.gguf_writer.add_expert_shared_count(self.hparams["n_shared_experts"])
+        if (n_dense := self.hparams.get("first_k_dense_replace")) is None:
+            layer_types = self.hparams["mlp_layer_types"]
+            n_dense = next((i for i, kind in enumerate(layer_types) if kind != "dense"), len(layer_types))
+        self.gguf_writer.add_leading_dense_block_count(n_dense)
+        self.gguf_writer.add_expert_weights_norm(self.hparams.get("norm_topk_prob", True))
+        self.gguf_writer.add_expert_weights_scale(self.hparams["routed_scaling_factor"])
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.endswith("self_attn.q_proj.weight"):
+            n_head = self.hparams["num_attention_heads"]
+            head_dim = self.hparams.get("head_dim", self.hparams["hidden_size"] // n_head)
+            # Each HF head stores its query rows followed by its gate rows.
+            query, gate = data_torch.reshape(n_head, 2 * head_dim, -1).chunk(2, dim=1)
+            query = query.reshape(n_head * head_dim, -1)
+            gate = gate.reshape(n_head * head_dim, -1)
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_Q, bid), query
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_GATE, bid), gate
+            return
+
+        if ".mlp.experts." in name:
+            n_experts = self.hparams["n_routed_experts"]
+            assert bid is not None
+            self._experts[bid][name] = data_torch
+            if len(self._experts[bid]) == n_experts * 3:
+                for projection in ("gate_proj", "up_proj", "down_proj"):
+                    tensors = [
+                        self._experts[bid].pop(f"model.layers.{bid}.mlp.experts.{eid}.{projection}.weight")
+                        for eid in range(n_experts)
+                    ]
+                    merged = torch.stack(tensors, dim=0)
+                    yield from super().modify_tensors(merged, f"model.layers.{bid}.mlp.experts.{projection}.weight", bid)
+            return
+
+        if name.endswith("e_score_correction_bias"):
+            name = name.removesuffix("e_score_correction_bias") + "e_score_correction.bias"
+        yield from super().modify_tensors(data_torch, name, bid)
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+        incomplete = [i for i, tensors in enumerate(self._experts) if tensors]
+        if incomplete:
+            raise ValueError(f"Incomplete MiniCPM5 MoE expert groups in layers {incomplete}")
 
 
 @ModelBase.register("MiniCPM3ForCausalLM")
