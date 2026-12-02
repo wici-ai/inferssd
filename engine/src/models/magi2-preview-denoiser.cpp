@@ -9,6 +9,7 @@
 #include "ggml-alloc.h"
 #include "ggml-ssd/gpu/transport.h"
 #if defined(_WIN32)
+#include "ggml-ssd/gpu/vram-tier-api.h"
 #include "ggml-ssd/host/ledger-native.h"
 #endif
 #include "llama-graph.h"
@@ -119,6 +120,9 @@ struct stream_reservation_scope {
 
 struct preview_workspace_error : std::runtime_error {
     using std::runtime_error::runtime_error;
+    bool expert_overlap = false;
+    preview_workspace_error(const std::string & error, bool expert_overlap)
+        : std::runtime_error(error), expert_overlap(expert_overlap) {}
 };
 
 struct request_phase {
@@ -233,6 +237,7 @@ preview_denoise_stats run_preview_denoiser(
     const auto persist_bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(s, buft);
     const bool is_host = ggml_backend_buft_is_host(buft);
     uint64_t wddm_reserve = 0;
+    bool place_expert_scratch = false;
 #if defined(_WIN32)
     ggml_backend_dev_props device_props{};
     if (!is_host && runtime.services.gpu_transport) {
@@ -243,6 +248,7 @@ preview_denoise_stats run_preview_denoiser(
             const auto * headroom = runtime.settings.integer("host.headroom_mib");
             wddm_reserve = runtime.services.gpu_reserve_bytes +
                 (headroom && *headroom > 0 ? uint64_t(*headroom) << 20 : 0);
+            place_expert_scratch = model.needs_dense_placement() && runtime.vram_budget;
         }
     }
 #endif
@@ -342,6 +348,9 @@ preview_denoise_stats run_preview_denoiser(
     bool split_blocks = false;
     int64_t dense_mlp_rows = rows;
     int64_t routed_mhc_rows = rows;
+#if defined(_WIN32)
+    std::vector<size_t> measured_graph_bytes(ggml_backend_sched_get_n_backends(sched));
+#endif
     std::array<bool, 2> separate_attention_samples{}; // routed and dense layer shapes
     const auto samples_separate = [&](int32_t layer) -> bool & {
         return separate_attention_samples[size_t(preview_layer_is_dense(layer))];
@@ -383,6 +392,36 @@ preview_denoise_stats run_preview_denoiser(
                     std::to_string(model.device_workspace_room()) + " bytes available after resident weights");
             }
         }
+#if defined(_WIN32)
+        // The prepared arenas are retained through the routed graph. On WDDM, its concurrently live
+        // contribution storage, host gathers and CUDA group buffers must fit the same commit pool.
+        if (mode == graph_mode::measure && place_expert_scratch) {
+            uint64_t available = 0;
+            if (ssd::host::native::available_after_device_fit(available, 0)) {
+                uint64_t growth = 0;
+                for (size_t i = 0; i < required.size(); ++i) {
+                    measured_graph_bytes[i] = std::max(measured_graph_bytes[i], required[i]);
+                    const auto held = ggml_backend_sched_get_buffer_size(sched, ggml_backend_sched_get_backend(sched, int(i)));
+                    if (measured_graph_bytes[i] > held) {
+                        growth = ssd::host::add(growth, measured_graph_bytes[i]);
+                    }
+                }
+                const uint64_t latent = layout_abi->latent;
+                const uint64_t slots = preview_routes_per_head;
+                // Price a single independent head, including the CPU sink's worst expert receiving every row.
+                const uint64_t cpu_bytes = uint64_t(rows) * ((slots + 2) * latent * sizeof(float) +
+                    slots * (sizeof(int32_t) + sizeof(float)) + latent * sizeof(ggml_bf16_t) +
+                    uint64_t(layout_abi->hidden) * (sizeof(float) + sizeof(ggml_bf16_t))) +
+                    SSD_EXPERT_ROLES * latent * uint64_t(layout_abi->hidden) * sizeof(ggml_bf16_t);
+                const uint64_t routed_bytes = cpu_bytes + ssd_vram_grouped_pass_bytes(rows, latent);
+                if (ssd::host::add(growth, routed_bytes) > available) {
+                    throw preview_workspace_error("MAGI-2 graph and routed expert buffers share the Windows commit limit: " +
+                        label + " needs " + std::to_string(growth) + " graph bytes and " + std::to_string(routed_bytes) +
+                        " expert bytes, " + std::to_string(available) + " bytes available", true);
+                }
+            }
+        }
+#endif
         if (mode == graph_mode::measure) {
             ggml_backend_sched_reset(sched);
             graph.reset();
@@ -449,7 +488,11 @@ preview_denoise_stats run_preview_denoiser(
     request_phase phase{runtime};
     const auto read_start = runtime.read_requests, bytes_start = runtime.read_bytes,
         calls_start = runtime.calls, errors_start = runtime.read_errors, fallback_start = runtime.fallback_count;
-    if (!runtime.reserve_pass(uint32_t(rows * preview_routed_heads))) {
+    if (place_expert_scratch) {
+        // Per-head math preserves gate and slot order while bounding the host contribution and CUDA accumulator.
+        runtime.prefill_headwise = true;
+        LLAMA_LOG_INFO("MAGI-2 WDDM shared commit: routing through %d independent expert heads\n", preview_routed_heads);
+    } else if (!runtime.reserve_pass(uint32_t(rows * preview_routed_heads))) {
         throw std::runtime_error("cannot reserve shared MAGI-2 expert pass");
     }
     const std::array<int64_t, 3> offsets{0, segments[0].end, rows};
@@ -574,6 +617,11 @@ preview_denoise_stats run_preview_denoiser(
         bool sizing_routed = false;
         int32_t sizing_attention = -1;
         const auto templates = [&](graph_mode mode) {
+#if defined(_WIN32)
+            if (mode == graph_mode::measure) {
+                std::fill(measured_graph_bytes.begin(), measured_graph_bytes.end(), 0);
+            }
+#endif
             sizing_block = false;
             sizing_dense_mlp = false;
             sizing_routed = false;
@@ -622,13 +670,27 @@ preview_denoise_stats run_preview_denoiser(
                 break;
             } catch (const preview_workspace_error & error) {
                 if (shrink_after_refusal(error)) { continue; }
-                if (sizing_dense_mlp && shrink_dense_mlp(error)) { continue; }
+                if (sizing_dense_mlp && (!error.expert_overlap || dense_mlp_rows > (rows + 7) / 8) &&
+                        shrink_dense_mlp(error)) { continue; }
                 if (split_blocks && sizing_routed && tile_routed_mhc(error)) { continue; }
                 if (sizing_attention >= 0 && split_attention_samples(sizing_attention, error)) { continue; }
-                if (!sizing_block || split_blocks) { throw; }
-                split_blocks = true;
-                discard_compute();
-                LLAMA_LOG_INFO("MAGI-2 reserving separate attention and MLP graphs: %s\n", error.what());
+                if (sizing_block && !split_blocks) {
+                    split_blocks = true;
+                    discard_compute();
+                    LLAMA_LOG_INFO("MAGI-2 reserving separate attention and MLP graphs: %s\n", error.what());
+                    continue;
+                }
+                if (error.expert_overlap && place_expert_scratch) {
+                    // Separate an earlier dense template as well if its reusable arena bound this routed graph.
+                    if (split_blocks && split_attention_samples(0, error)) { continue; }
+                    // Keep the smaller shapes. The required graph still attempts its normal reservation,
+                    // and the optional group can decline before its first read if the live room falls short.
+                    place_expert_scratch = false;
+                    discard_compute();
+                    LLAMA_LOG_INFO("MAGI-2 will admit CUDA expert scratch per layer: %s\n", error.what());
+                    continue;
+                }
+                throw;
             }
         }
         LLAMA_LOG_INFO("MAGI-2 dense SSD ring: %u slots, %llu allocated bytes\n",
