@@ -2473,12 +2473,10 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK,     hparams.n_lora_kv);
                 ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,   hparams.n_embd_head_k_mla_impl, false);
                 ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA, hparams.n_embd_head_v_mla_impl, false);
-                if (xing) {
+                if (xing || dsa) {
                     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, hparams.n_block());
-                } else if (dsa) {
-                    std::array<uint32_t, LLAMA_MAX_LAYERS> widths{};
-                    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, widths, hparams.n_block());
-                    hparams.n_ff_exp = *std::max_element(widths.begin(), widths.begin() + hparams.n_layer);
+                    hparams.n_ff_exp = *std::max_element(
+                            hparams.n_ff_exp_by_layer.begin(), hparams.n_ff_exp_by_layer.begin() + hparams.n_layer);
                 } else {
                     ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
                 }
@@ -7364,11 +7362,6 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     const int64_t hc = hparams.dsv4_hc_mult;
                     const int64_t hc_dim = hc * n_embd;
                     const int64_t hc_mix_dim = (2 + hc) * hc;
-                    std::array<uint32_t, LLAMA_MAX_LAYERS> dsa_expert_widths{};
-                    if (dsa) {
-                        ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, dsa_expert_widths, hparams.n_block());
-                    }
-
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
 
                     // output
@@ -7433,7 +7426,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                             layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
                             layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
                         } else {
-                            const int64_t n_ff_exp = xing ? hparams.n_ff_exp_by_layer[i] : hparams.n_ff_exp;
+                            const int64_t n_ff_exp = xing || dsa ? hparams.n_ff_exp_by_layer[i] : hparams.n_ff_exp;
                             layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, 0);
                             layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, i), {n_expert}, TENSOR_NOT_REQUIRED);
                             if (!layer.ffn_exp_probs_b) {
@@ -7447,7 +7440,6 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                                 throw std::runtime_error("n_expert_used must be > 0");
                             }
 
-                            const int64_t n_ff_exp = dsa ? dsa_expert_widths[i] : hparams.n_ff_exp;
                             if (dsa && n_ff_exp == 0) {
                                 throw std::runtime_error("DeepSeek V3.2 routed expert width must be > 0");
                             }

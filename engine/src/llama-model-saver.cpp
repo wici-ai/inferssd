@@ -228,7 +228,8 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_bailingmoe3, true);
     } else if (model->arch == LLM_ARCH_MINICPM5_MOE) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_minicpm5, true);
-    } else if (model->arch == LLM_ARCH_MELLUM || model->arch == LLM_ARCH_LAGUNA || model->arch == LLM_ARCH_XING4_0) {
+    } else if (model->arch == LLM_ARCH_MELLUM || model->arch == LLM_ARCH_LAGUNA ||
+            model->arch == LLM_ARCH_XING4_0 || model->arch == LLM_ARCH_DEEPSEEK32) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, true);
     } else if (model->arch == LLM_ARCH_FLINT) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_flint, true);
