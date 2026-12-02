@@ -397,7 +397,8 @@ static FILE * get_handcrafted_file(const unsigned int seed, const enum handcraft
         {
             const int32_t type32 = hft == HANDCRAFTED_TENSORS_BAD_TYPE ? GGML_TYPE_COUNT :
                 hft == HANDCRAFTED_TENSORS_REMOVED_TYPE ? 42 :
-                hft == HANDCRAFTED_TENSORS_RESERVED_TYPE ? 4 : int32_t(type);
+                hft == HANDCRAFTED_TENSORS_RESERVED_TYPE ? 4 :
+                type == GGML_TYPE_F8_E4M3 ? GGML_TYPE_MXFP8 : int32_t(type);
             helper_write(file, type32);
         }
 

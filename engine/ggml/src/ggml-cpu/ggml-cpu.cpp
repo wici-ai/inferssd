@@ -638,12 +638,13 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
-    // MXFP8 tables are only read by GET_ROWS: nothing computes with them or writes them
-    if (op->type == GGML_TYPE_MXFP8) {
+    // CPU support for FP8 lookup tables only.
+    const auto fp8_table = [](ggml_type type) { return type == GGML_TYPE_MXFP8 || type == GGML_TYPE_F8_E4M3; };
+    if (fp8_table(op->type)) {
         return false;
     }
     for (int i = 0; i < GGML_MAX_SRC; i++) {
-        if (op->src[i] && op->src[i]->type == GGML_TYPE_MXFP8 && !(op->op == GGML_OP_GET_ROWS && i == 0)) {
+        if (op->src[i] && fp8_table(op->src[i]->type) && !(op->op == GGML_OP_GET_ROWS && i == 0)) {
             return false;
         }
     }

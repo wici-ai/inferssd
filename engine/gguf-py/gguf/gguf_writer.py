@@ -273,7 +273,8 @@ class GGUFWriter:
                 ti_data += self._pack("I", n_dims)
                 for j in range(n_dims):
                     ti_data += self._pack("Q", ti.shape[n_dims - 1 - j])
-                ti_data += self._pack("I", ti.dtype)
+                dtype = GGMLQuantizationType.F8_E4M3 if ti.dtype == GGMLQuantizationType.MXFP8 else ti.dtype
+                ti_data += self._pack("I", dtype)
                 ti_data += self._pack("Q", offset_tensor)
                 offset_tensor += GGUFWriter.ggml_pad(ti.nbytes, self.data_alignment)
 

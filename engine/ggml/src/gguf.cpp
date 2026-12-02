@@ -647,13 +647,17 @@ struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_para
         // tensor type
         {
             ok = ok && gr.read(info.t.type);
-
             // check that tensor type is within defined range
-            if (info.t.type < 0 || info.t.type >= GGML_TYPE_COUNT) {
+            if (info.t.type < 0 || info.t.type >= GGML_TYPE_F8_E4M3) {
                 GGML_LOG_ERROR("%s: tensor '%s' has invalid ggml type %d. should be in [0, %d)\n",
-                    __func__, info.t.name, info.t.type, GGML_TYPE_COUNT);
+                    __func__, info.t.name, info.t.type, GGML_TYPE_F8_E4M3);
                 ok = false;
                 break;
+            }
+            if (info.t.type == GGML_TYPE_MXFP8) {
+                // GGUF type 43 also appeared in pre-standard MXFP8 files. Start with
+                // standard geometry and resolve the legacy encoding from disk offsets.
+                info.t.type = GGML_TYPE_F8_E4M3;
             }
             const size_t  type_size = ggml_type_size(info.t.type);
             const int64_t blck_size = ggml_blck_size(info.t.type);
@@ -720,13 +724,30 @@ struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_para
     {
         ctx->size = 0;
         for (size_t i = 0; i < ctx->info.size(); ++i) {
-            const gguf_tensor_info & ti = ctx->info[i];
+            gguf_tensor_info & ti = ctx->info[i];
             if (ti.offset != ctx->size) {
                 GGML_LOG_ERROR("%s: tensor '%s' has offset %" PRIu64 ", expected %zu\n",
                     __func__, ti.t.name, ti.offset, ctx->size);
                 GGML_LOG_ERROR("%s: failed to read tensor data\n", __func__);
                 gguf_free(ctx);
                 return nullptr;
+            }
+            if (ti.t.type == GGML_TYPE_F8_E4M3 && ti.t.ne[0] % ggml_blck_size(GGML_TYPE_MXFP8) == 0) {
+                const bool has_next = i + 1 < ctx->info.size();
+                const uint64_t end = has_next ? ctx->info[i + 1].offset : gguf_reader::file_remain(file);
+                const uint64_t span = end >= ti.offset ? end - ti.offset : 0;
+                const size_t packed_block = ggml_type_size(GGML_TYPE_MXFP8);
+                const uint64_t packed = uint64_t(ggml_nelements(&ti.t)) / ggml_blck_size(GGML_TYPE_MXFP8) * packed_block;
+                const uint64_t raw = ggml_nbytes(&ti.t);
+                if (packed <= SIZE_MAX - ctx->alignment &&
+                        (has_next ? span == GGML_PAD(packed, ctx->alignment) : span >= packed || span < raw)) {
+                    ti.t.type = GGML_TYPE_MXFP8;
+                    ti.t.nb[0] = packed_block;
+                    ti.t.nb[1] = packed_block * (ti.t.ne[0] / ggml_blck_size(GGML_TYPE_MXFP8));
+                    for (int j = 2; j < GGML_MAX_DIMS; ++j) {
+                        ti.t.nb[j] = ti.t.nb[j - 1] * ti.t.ne[j - 1];
+                    }
+                }
             }
             size_t padded_size = GGML_PAD(ggml_nbytes(&ti.t), ctx->alignment);
             if (SIZE_MAX - ctx->size < padded_size) {
@@ -1381,7 +1402,7 @@ struct gguf_writer_base {
         for (uint32_t j = 0; j < n_dims; ++j) {
             write(info.t.ne[j]);
         }
-        write(info.t.type);
+        write(info.t.type == GGML_TYPE_F8_E4M3 ? GGML_TYPE_MXFP8 : info.t.type);
         write(info.offset);
     }
 
