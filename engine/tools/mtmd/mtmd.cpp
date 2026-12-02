@@ -39,6 +39,7 @@ enum mtmd_pos_type {
     MTMD_POS_TYPE_NORMAL,    // number of positions equals to number of tokens
     MTMD_POS_TYPE_MROPE,     // qwen-vl mrope style, each image takes max(t,h,w) position indexes
     MTMD_POS_TYPE_SENSENOVA_U1,
+    MTMD_POS_TYPE_CANVAS,
     MTMD_POS_TYPE_HUNYUANVL, // HunyuanVL mrope + BOI/EOI/newline layout with XD-RoPE dim-3
 };
 
@@ -52,7 +53,21 @@ struct mtmd_image_tokens {
             // [BOI] [row0 tokens + newline] ... [row(ny-1) tokens + newline] [EOI]
             return (nx + 1) * ny + 2;
         }
+        if (pos == MTMD_POS_TYPE_CANVAS) {
+            uint32_t n = 0;
+            for (size_t k = 0; k < batch_f32.entries.size(); ++k) {
+                const auto [width, height] = canvas_tile_grid(k);
+                n += width * height + clip_minicpm_suffix_rows(batch_f32.entries[k]->minicpm_suffix).size();
+            }
+            return n;
+        }
         return nx * ny;
+    }
+
+    std::pair<uint32_t, uint32_t> canvas_tile_grid(size_t k) const {
+        const auto & ref = *batch_f32.entries.back();
+        const auto & tile = *batch_f32.entries[k];
+        return {uint32_t(tile.nx) * nx / ref.nx, uint32_t(tile.ny) * ny / ref.ny};
     }
     clip_image_f32_batch batch_f32; // preprocessed image patches
     std::string id; // optional user-defined ID, useful for KV cache tracking
@@ -321,8 +336,12 @@ struct mtmd_context {
                     image_preproc = std::make_unique<mtmd_image_preprocessor_llava_uhd>(ctx_v);
                 } break;
             case PROJECTOR_TYPE_MINICPMV4_6:
+            case PROJECTOR_TYPE_MINICPMV4_7:
             case PROJECTOR_TYPE_MINICPM_OCR_1_0:
                 {
+                    if (proj == PROJECTOR_TYPE_MINICPMV4_7 && pos_type != MTMD_POS_TYPE_MROPE) {
+                        throw std::runtime_error("MiniCPM-V 4.7 requires an M-RoPE text model");
+                    }
                     slice_tmpl        = MTMD_SLICE_TMPL_MINICPMV_2_6;
                     tok_ov_img_start  = {lookup_token("<image>")};
                     tok_ov_img_end    = {lookup_token("</image>")};
@@ -883,7 +902,11 @@ struct mtmd_tokenizer {
 
             // handle llava-uhd style preprocessing
             const bool has_tiling_grid = batch_f32.grid_x > 0 && batch_f32.grid_y > 0;
-            if (
+            if (ctx->proj_type_v() == PROJECTOR_TYPE_MINICPMV4_7) {
+                add_text("<image_id>" + std::to_string(n_images_added) + "</image_id>", true);
+                add_text(ctx->tok_ov_img_start);
+                add_minicpm_canvas(std::move(batch_f32), bitmap->id);
+            } else if (
                 ctx->slice_tmpl == MTMD_SLICE_TMPL_MINICPMV_2_5
                 || ctx->slice_tmpl == MTMD_SLICE_TMPL_MINICPMV_2_6
                 || ctx->slice_tmpl == MTMD_SLICE_TMPL_LLAMA4
@@ -1068,6 +1091,36 @@ struct mtmd_tokenizer {
         return 0;
     }
 
+    void add_minicpm_canvas(clip_image_f32_batch && batch, const std::string & id) {
+        const int cols = batch.grid_x;
+        const int rows = batch.grid_y;
+        GGML_ASSERT(batch.entries.size() == 1 + size_t(cols) * rows);
+        auto & overview = *batch.entries.front();
+        overview.minicpm_suffix = batch.entries.size() == 1 ? CLIP_SUFFIX_MINICPMV_OV : CLIP_SUFFIX_MINICPMV_OV_SLICE;
+        overview.anyres.grid_x = cols;
+        overview.anyres.grid_y = rows;
+        for (int y = 0; y < rows; ++y) {
+            for (int x = 0; x < cols; ++x) {
+                auto & tile = *batch.entries[1 + size_t(y) * cols + x];
+                if (y == rows - 1 && x == cols - 1) {
+                    tile.minicpm_suffix = CLIP_SUFFIX_MINICPMV_LAST;
+                } else if (x == cols - 1) {
+                    tile.minicpm_suffix = CLIP_SUFFIX_MINICPMV_ROW_END;
+                } else {
+                    tile.minicpm_suffix = CLIP_SUFFIX_MINICPMV_SLICE;
+                }
+            }
+        }
+
+        auto image_tokens = std::make_unique<mtmd_image_tokens>();
+        image_tokens->pos = MTMD_POS_TYPE_CANVAS;
+        image_tokens->id  = id;
+        image_tokens->nx = clip_n_output_tokens_x(ctx->ctx_v, batch.entries.back().get());
+        image_tokens->ny = clip_n_output_tokens_y(ctx->ctx_v, batch.entries.back().get());
+        image_tokens->batch_f32 = std::move(batch);
+        cur.entries.push_back({MTMD_INPUT_CHUNK_TYPE_IMAGE, {}, std::move(image_tokens), nullptr});
+    }
+
     std::vector<mtmd_input_chunk> split_batch_to_chunk(clip_image_f32_batch && batch_f32, const std::string & id) {
         std::vector<mtmd_input_chunk> chunks;
 
@@ -1203,7 +1256,8 @@ int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) 
         || clip_is_minicpmv(ctx_clip)
         || clip_is_glm(ctx_clip)
         || proj_type == PROJECTOR_TYPE_INTERNVL
-        || proj_type == PROJECTOR_TYPE_DEEPSEEKOCR2) {
+        || proj_type == PROJECTOR_TYPE_DEEPSEEKOCR2
+        || proj_type == PROJECTOR_TYPE_MINICPMV4_7) {
         // TODO @ngxson : llava does not support batched encoding ; this should be fixed inside clip_image_batch_encode()
         const auto & entries = image_tokens->batch_f32.entries;
         size_t offset = 0;
@@ -1452,6 +1506,67 @@ size_t mtmd_image_tokens_get_ny(const mtmd_image_tokens * image_tokens) {
     return image_tokens->ny;
 }
 
+// map a tile coordinate onto the canvas like the reference: round(linspace(0, canvas - 1, grid)), round() breaks ties to even
+static uint32_t mtmd_canvas_scale(uint32_t coord, uint32_t grid, uint32_t canvas) {
+    if (grid <= 1 || canvas <= 1) {
+        return 0;
+    }
+    const double v = (double) coord * (double) (canvas - 1) / (double) (grid - 1);
+    return std::min((uint32_t) std::nearbyint(v), canvas - 1);
+}
+
+// MTMD_POS_TYPE_CANVAS: every tile shares the <image> token before the chunk as origin
+// the overview is stretched over the whole canvas, each slice fills its own cell; the time component is the origin, in slot z
+// a tile takes one position in slot t (the KV cache position), the separators after it take one position each
+static mtmd_decoder_pos mtmd_canvas_decoder_pos(const mtmd_image_tokens * image_tokens, llama_pos pos_0, size_t i) {
+    const auto & entries = image_tokens->batch_f32.entries;
+    const auto & grid    = entries[0]->anyres;
+    const uint32_t nx = image_tokens->nx;
+    const uint32_t ny = image_tokens->ny;
+    const uint32_t canvas_w = grid.is_tiled() ? grid.grid_x * nx : nx;
+    const uint32_t canvas_h = grid.is_tiled() ? grid.grid_y * ny : ny;
+    const uint32_t base = pos_0 - 1;
+
+    mtmd_decoder_pos pos;
+    uint32_t t = pos_0;
+    for (size_t k = 0; k < entries.size(); ++k) {
+        const auto [gw, gh] = image_tokens->canvas_tile_grid(k);
+        if (i < gw * gh) {
+            const uint32_t row = i / gw;
+            const uint32_t col = i % gw;
+            uint32_t h;
+            uint32_t w;
+            if (k == 0) {
+                h = mtmd_canvas_scale(row, gh, canvas_h);
+                w = mtmd_canvas_scale(col, gw, canvas_w);
+            } else {
+                const uint32_t s = k - 1;
+                h = (s / grid.grid_x) * ny + row;
+                w = (s % grid.grid_x) * nx + col;
+            }
+            pos.t = t;
+            pos.x = base + w;
+            pos.y = base + h;
+            pos.z = base;
+            return pos;
+        }
+        i -= gw * gh;
+
+        const size_t n_sep = clip_minicpm_suffix_rows(entries[k]->minicpm_suffix).size();
+        if (i < n_sep) {
+            const uint32_t p = t + 1 + i;
+            pos.t = p;
+            pos.x = p;
+            pos.y = p;
+            pos.z = p;
+            return pos;
+        }
+        i -= n_sep;
+        t += 1 + n_sep;
+    }
+    GGML_ABORT("token index out of range");
+}
+
 mtmd_decoder_pos mtmd_image_tokens_get_decoder_pos(const mtmd_image_tokens * image_tokens, llama_pos pos_0, size_t i) {
     mtmd_decoder_pos pos;
     switch (image_tokens->pos) {
@@ -1508,6 +1623,8 @@ mtmd_decoder_pos mtmd_image_tokens_get_decoder_pos(const mtmd_image_tokens * ima
                     pos.z = image_tokens->image_idx;
                 }
             } break;
+        case MTMD_POS_TYPE_CANVAS:
+            return mtmd_canvas_decoder_pos(image_tokens, pos_0, i);
         default:
             GGML_ABORT("invalid position type");
     }
@@ -1530,6 +1647,14 @@ llama_pos mtmd_image_tokens_get_n_pos(const mtmd_image_tokens * image_tokens) {
             // HunyuanVL: the sequential (dim-0) position advances by the full token count
             // (includes BOI/EOI and row newline tokens), not by max(nx, ny)
             return image_tokens->n_tokens();
+        case MTMD_POS_TYPE_CANVAS:
+            {
+                llama_pos n_pos = 0;
+                for (const auto & tile : image_tokens->batch_f32.entries) {
+                    n_pos += 1 + (llama_pos)clip_minicpm_suffix_rows(tile->minicpm_suffix).size();
+                }
+                return n_pos;
+            }
         default:
             GGML_ABORT("invalid position type");
     }

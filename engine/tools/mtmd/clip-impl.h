@@ -146,6 +146,7 @@
 #define TN_DEEPSTACK_FC2   "v.deepstack.%d.fc2.%s"      // qwen3vl deepstack
 
 // mimicpmv
+#define TN_MINICPM_TOK_EMBD_SEP "v.tok_embd_sep"
 #define TN_VIT_MERGER_LN1      "v.vit_merger.ln1.%s"
 #define TN_VIT_MERGER_ATTN_Q   "v.vit_merger.attn_q.%s"
 #define TN_VIT_MERGER_ATTN_K   "v.vit_merger.attn_k.%s"
@@ -357,6 +358,7 @@ enum projector_type {
     PROJECTOR_TYPE_GRANITE4_VISION,
     PROJECTOR_TYPE_DEEPSEEKOCR2,
     PROJECTOR_TYPE_MINICPMV4_6,
+    PROJECTOR_TYPE_MINICPMV4_7,
     PROJECTOR_TYPE_MINICPM_OCR_1_0,
 };
 
@@ -366,6 +368,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_LDPV2,     "ldpv2"},
     { PROJECTOR_TYPE_MINICPMV,        "resampler"},
     { PROJECTOR_TYPE_MINICPMV4_6,    "minicpmv4_6"},
+    { PROJECTOR_TYPE_MINICPMV4_7,    "minicpmv4_7"},
     { PROJECTOR_TYPE_MINICPM_OCR_1_0, "minicpm_ocr_1_0"},
     { PROJECTOR_TYPE_GLM_EDGE,  "adapter"},
     { PROJECTOR_TYPE_QWEN2VL,   "qwen2vl_merger"},
@@ -444,6 +447,37 @@ struct clip_image_u8 {
 //     Memory layout: RGBRGBRGB...
 // For audio, only one channel is used, buf.size() == nx*ny
 //     nx will be n_frames and ny will be n_mel
+// separators appended after the image tokens of one entry, as rows of v.tok_embd_sep
+enum clip_minicpm_suffix_type : int32_t {
+    CLIP_SUFFIX_NONE = 0,
+    // MiniCPM-V 4.7 tiles
+    CLIP_SUFFIX_MINICPMV_OV,       // </image>
+    CLIP_SUFFIX_MINICPMV_OV_SLICE, // </image><slice>
+    CLIP_SUFFIX_MINICPMV_SLICE,    // </slice><slice>
+    CLIP_SUFFIX_MINICPMV_ROW_END,  // </slice>\n<slice>
+    CLIP_SUFFIX_MINICPMV_LAST,     // </slice>
+};
+
+// rows of v.tok_embd_sep for each suffix type
+// MiniCPM-V 4.7 rows (set by the converter): 0 = </image>, 1 = <slice>, 2 = </slice>, 3 = \n
+static inline const std::vector<int> & clip_minicpm_suffix_rows(clip_minicpm_suffix_type type) {
+    static const std::vector<int> none;
+    static const std::vector<int> minicpmv_ov       = { 0 };
+    static const std::vector<int> minicpmv_ov_slice = { 0, 1 };
+    static const std::vector<int> minicpmv_slice    = { 2, 1 };
+    static const std::vector<int> minicpmv_row_end  = { 2, 3, 1 };
+    static const std::vector<int> minicpmv_last     = { 2 };
+    switch (type) {
+        case CLIP_SUFFIX_NONE:              return none;
+        case CLIP_SUFFIX_MINICPMV_OV:       return minicpmv_ov;
+        case CLIP_SUFFIX_MINICPMV_OV_SLICE: return minicpmv_ov_slice;
+        case CLIP_SUFFIX_MINICPMV_SLICE:    return minicpmv_slice;
+        case CLIP_SUFFIX_MINICPMV_ROW_END:  return minicpmv_row_end;
+        case CLIP_SUFFIX_MINICPMV_LAST:     return minicpmv_last;
+        default: GGML_ABORT("invalid suffix type");
+    }
+}
+
 struct clip_image_f32 {
     int nx;
     int ny;
@@ -455,6 +489,7 @@ struct clip_image_f32 {
         int orig_nx = 0, orig_ny = 0;
         bool is_tiled() const { return grid_x > 0 && grid_y > 0; }
     } anyres{};
+    clip_minicpm_suffix_type minicpm_suffix = CLIP_SUFFIX_NONE;
 };
 
 // token area kept after removing the padding added by the anyres resize

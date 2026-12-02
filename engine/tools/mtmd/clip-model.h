@@ -429,6 +429,8 @@ struct clip_model {
     ggml_tensor * mm_model_peg_0_w = nullptr;
     ggml_tensor * mm_model_peg_0_b = nullptr;
 
+    ggml_tensor * minicpm_sep_embd = nullptr;
+
     // MiniCPM-V 4.6 intermediate attention and downsample merger.
     ggml_tensor * vit_merger_ln1_w = nullptr;
     ggml_tensor * vit_merger_ln1_b = nullptr;

@@ -361,6 +361,14 @@ ggml_cgraph * clip_graph_minicpmv4_6::build() {
         inpL = cur;
     }
 
+    for (int row_index : clip_minicpm_suffix_rows(img.minicpm_suffix)) {
+        GGML_ASSERT(model.minicpm_sep_embd);
+        const size_t row_stride = model.minicpm_sep_embd->nb[1];
+        auto * row = ggml_view_2d(ctx0, model.minicpm_sep_embd, model.minicpm_sep_embd->ne[0], 1,
+                                  row_stride, row_index * row_stride);
+        inpL = ggml_concat(ctx0, inpL, ggml_cast(ctx0, row, inpL->type), 1);
+    }
+
     ggml_build_forward_expand(gf, inpL);
     return gf;
 }
