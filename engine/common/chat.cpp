@@ -597,7 +597,13 @@ std::string common_chat_format_example(const struct common_chat_templates *     
     add_simple_msg("user", "Hello");
     add_simple_msg("assistant", "Hi there");
     add_simple_msg("user", "How are you?");
-    return common_chat_templates_apply(tmpls, inputs).prompt;
+    try {
+        return common_chat_templates_apply(tmpls, inputs).prompt;
+    } catch (const std::exception &) {
+        // Some templates inject their own fixed system prompt and reject a supplied one.
+        inputs.messages.erase(inputs.messages.begin());
+        return common_chat_templates_apply(tmpls, inputs).prompt;
+    }
 }
 
 #define CHATML_TEMPLATE_SRC                                                               \
