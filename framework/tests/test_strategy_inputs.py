@@ -422,7 +422,11 @@ class RuntimeHost(FakeHost):
         return self.cuda_uuids
 
 
-SMI_GPUS = ("nvidia-smi", "--query-gpu=index,uuid,memory.free", "--format=csv,noheader,nounits")
+SMI_GPUS = (
+    "nvidia-smi",
+    "--query-gpu=index,uuid,memory.free,pci.bus_id",
+    "--format=csv,noheader,nounits",
+)
 SMI_APPS = ("nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader")
 
 
@@ -435,7 +439,8 @@ def linux_runtime(root, *, gpus="0, GPU-aaaa, 30000\n1, GPU-bbbb, [N/A]\n", apps
     write(root, "/sys/fs/cgroup/user.slice/memory.stat", stat)
     write(root, "/sys/fs/cgroup/user.slice/run.scope/memory.max", "max\n")
     write(root, "/sys/fs/cgroup/user.slice/run.scope/memory.current", "4096\n")
-    return {SMI_GPUS: ok(gpus), SMI_APPS: ok(apps)}
+    rows = (line + ", [N/A]" if line.count(",") == 2 else line for line in gpus.splitlines())
+    return {SMI_GPUS: ok("\n".join(rows)), SMI_APPS: ok(apps)}
 
 
 def test_linux_runtime_facts(tmp_path):

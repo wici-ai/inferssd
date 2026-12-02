@@ -641,7 +641,7 @@ def _rocm(host: Host, native_pci: Sequence[str]) -> tuple[GPUState, ...]:
     # CUDA_VISIBLE_DEVICES, which HIP reads for it) to the devices that leaves.
     environment = host.environment()
     if native_pci:
-        addresses = {address.lower() for address in native_pci}
+        addresses = {identity.normalize_pci_bus_id(address) for address in native_pci}
         chosen = [(index, gpu.uuid) for index, gpu in enumerate(listed) if gpu.address in addresses]
     else:
         chosen = visible_gpus(
@@ -674,7 +674,7 @@ def _nvidia(
     listed = host.command(
         [
             "nvidia-smi",
-            "--query-gpu=index,uuid,memory.free",
+            "--query-gpu=index,uuid,memory.free,pci.bus_id",
             "--format=csv,noheader,nounits",
         ]
     )
@@ -682,34 +682,34 @@ def _nvidia(
         if "No devices were found" in listed.stdout + listed.stderr:
             return (), None
         return None, None
-    rows: list[tuple[int, str, Optional[int]]] = []
+    rows: list[tuple[int, str, Optional[int], Optional[str]]] = []
     for line in listed.stdout.splitlines():
         fields = [field.strip() for field in line.split(",")]
-        if len(fields) != 3 or not fields[0].isdigit():
+        if len(fields) != 4 or not fields[0].isdigit():
             continue
         free = int(fields[2]) * 1048576 if fields[2].isdigit() else None
-        rows.append((int(fields[0]), fields[1], free))
+        rows.append((int(fields[0]), fields[1], free, identity.normalize_pci_bus_id(fields[3])))
     apps = host.command(
         ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader"]
     )
     if apps.returncode:
         return None, None
     busy = Counter(line.split(",")[0].strip() for line in apps.stdout.splitlines() if line.strip())
-    memory = {uuid: value for _, uuid, value in rows}
-    listed_uuids = [(index, uuid) for index, uuid, _ in rows]
+    states = {uuid: GPUState(uuid, free, busy[uuid], pci_bus_id=pci) for _, uuid, free, pci in rows}
+    listed_uuids = [(index, uuid) for index, uuid, _, _ in rows]
     mask = host.environment().get("CUDA_VISIBLE_DEVICES")
     order = None
     if native_cuda and len(rows) > 1:
         order = host.cuda_devices()
-        if order is not None and len(set(order)) == len(order) and set(order) <= memory.keys():
-            return tuple(GPUState(uuid, memory[uuid], busy[uuid]) for uuid in order), order
+        if order is not None and len(set(order)) == len(order) and set(order) <= states.keys():
+            return tuple(states[uuid] for uuid in order), order
         # Retain management readings for reserve and budget decisions where the
         # mask still identifies the cards. Numeric masks need the driver's order.
         if mask is not None and any(token.strip().isdigit() for token in mask.split(",")):
             return None, ()
         order = ()
     chosen = visible_gpus(listed_uuids, mask)
-    return tuple(GPUState(uuid, memory[uuid], busy[uuid]) for _, uuid in chosen), order
+    return tuple(states[uuid] for _, uuid in chosen), order
 
 
 def _cgroup_limits(host: identity.Host) -> list[tuple[str, int]]:
