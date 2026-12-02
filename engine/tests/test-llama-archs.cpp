@@ -368,7 +368,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     // ms.add_kv(LLM_KV_DENSE_3_FEAT_IN,      n_embd);
 
     if (moe) {
-        if (arch == LLM_ARCH_COHERE2MOE || arch == LLM_ARCH_MAION_CODER) {
+        if (arch == LLM_ARCH_COHERE2MOE || arch == LLM_ARCH_MAION_CODER || arch == LLM_ARCH_CLOVER_MOE) {
             std::vector<uint32_t> expert_widths(n_block, n_ff);
             expert_widths[1] = n_ff / 2;
             ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, expert_widths);
@@ -393,6 +393,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ADAPTER_TOKEN_IDS_SUBSTITUTE, std::vector<uint32_t>{6, 7});
     }
 
+    if (arch == LLM_ARCH_CLOVER_MOE) {
+        const std::array<bool, 2> recurrent = {false, true};
+        const auto key = LLM_KV(arch)(LLM_KV_ATTENTION_RECURRENT_LAYERS);
+        gguf_set_arr_data(ms.gguf_ctx, key.c_str(), GGUF_TYPE_BOOL, recurrent.data(), recurrent.size());
+        ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff / 2);
+    }
+
     if (arch == LLM_ARCH_GRANITE_SWA) {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{0, 1});
         ms.add_kv(LLM_KV_ATTENTION_ROPE_PATTERN, std::vector<uint32_t>{1, 0});
@@ -413,11 +420,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_XIELU_ALPHA_P,             1.0f);
     ms.add_kv(LLM_KV_XIELU_BETA,                1.0f);
     ms.add_kv(LLM_KV_XIELU_EPS,                 1.0e-7f);
-    ms.add_kv(LLM_KV_SSM_INNER_SIZE,            arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP ? 256 : 2*n_embd);
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE,            arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP ? 256 : 2*n_embd);
     ms.add_kv(LLM_KV_SSM_CONV_KERNEL,           uint32_t(4));
     ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(128));
     ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        n_head);
-    ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : uint32_t(2));
+    ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : arch == LLM_ARCH_CLOVER_MOE ? uint32_t(1) : uint32_t(2));
     ms.add_kv(LLM_KV_KDA_HEAD_DIM,              uint32_t(128));
     ms.add_kv(LLM_KV_WKV_HEAD_SIZE,             n_embd/n_head);
     ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,         uint32_t(3));
@@ -526,6 +533,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_QWEN3VLMOE:
         case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_CLOVER_MOE:
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_PHIMOE:
         case LLM_ARCH_DBRX:
@@ -1187,6 +1195,8 @@ static int test_seq_rm_startup(size_t seed) {
         { LLM_ARCH_LFM3,       0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, false },
         { LLM_ARCH_QWEN4EXP,   0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, false },
         { LLM_ARCH_QWEN4EXP,   2, COMMON_CONTEXT_SEQ_RM_TYPE_RS,   true  },
+        { LLM_ARCH_CLOVER_MOE, 0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, false },
+        { LLM_ARCH_CLOVER_MOE, 2, COMMON_CONTEXT_SEQ_RM_TYPE_RS,   true  },
         { LLM_ARCH_DEEPSEEK41, 0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, true  },
     };
     for (const auto & test : cases) {
