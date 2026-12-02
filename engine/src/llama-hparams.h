@@ -90,6 +90,7 @@ struct llama_hparams {
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_flint{};
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_maion{};
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_clover{};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_kolibri{};
     uint32_t n_value_expert      = 0;
     uint32_t n_value_expert_used = 0;
     uint32_t n_ff_shexp         = 0;

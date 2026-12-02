@@ -1857,12 +1857,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
     cb(probs, "ffn_moe_probs", il);
 
-    // add experts selection bias - introduced in DeepSeek V3
-    // leave probs unbiased as it's later used to get expert weights
+    // Kolibri selects from biased logits. Expert weights use the unbiased probabilities.
+    const bool bias_logits = arch == LLM_ARCH_KOLIBRI1;
     ggml_tensor * selection_probs = probs;
     if (exp_probs_b != nullptr) {
-        selection_probs = ggml_add(ctx0, probs, exp_probs_b);
-        cb(selection_probs, "ffn_moe_probs_biased", il);
+        selection_probs = ggml_add(ctx0, bias_logits ? logits : probs, exp_probs_b);
+        cb(selection_probs, bias_logits ? "ffn_moe_logits_biased" : "ffn_moe_probs_biased", il);
     }
 
     // llama4 doesn't have exp_probs_b, and sigmoid is only used after top_k
@@ -1878,7 +1878,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // select top n_group_used expert groups
     // https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/e815299b0bcbac849fa540c768ef21845365c9eb/modeling_deepseek.py#L440-L457
-    if (hparams.n_expert_groups > 1 && n_tokens > 0) {
+    if (!bias_logits && hparams.n_expert_groups > 1 && n_tokens > 0) {
         const int64_t n_exp_per_group = n_expert / hparams.n_expert_groups;
 
         // organize experts into n_expert_groups
@@ -1903,7 +1903,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // select experts
     ggml_tensor * selected_experts =
-        llama_moe_should_use_plain_top_k(arch, hparams)
+        !bias_logits && llama_moe_should_use_plain_top_k(arch, hparams)
         ? ggml_top_k(ctx0, selection_probs, n_expert_used)
         : ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
     cb(selected_experts->src[0], "ffn_moe_argsort", il);

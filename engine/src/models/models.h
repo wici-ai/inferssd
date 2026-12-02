@@ -189,6 +189,10 @@ struct llm_build_maion_coder : public llm_graph_context {
     llm_build_maion_coder(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_kolibri1 : public llm_graph_context {
+    llm_build_kolibri1(const llama_model & model, const llm_graph_params & params);
+};
+
 struct llm_build_domyn_edge : public llm_graph_context {
     llm_build_domyn_edge(const llama_model & model, const llm_graph_params & params);
 };

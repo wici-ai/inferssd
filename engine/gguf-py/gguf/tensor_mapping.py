@@ -2310,6 +2310,11 @@ class TensorNameMap:
 
     # architecture-specific block mappings
     arch_block_mappings_cfg: dict[MODEL_ARCH, dict[MODEL_TENSOR, tuple[str, ...]]] = {
+        MODEL_ARCH.KOLIBRI1: {
+            MODEL_TENSOR.ATTN_POST_NORM: ("model.layers.{bid}.post_attn_norm",),
+            MODEL_TENSOR.FFN_POST_NORM: ("model.layers.{bid}.post_ffn_norm",),
+            MODEL_TENSOR.FFN_EXP_PROBS_B: ("model.layers.{bid}.moe.router.expert_bias",),
+        },
         MODEL_ARCH.DOMYN_EDGE: {
             MODEL_TENSOR.ATTN_NORM:      ("model.layers.{bid}.pre_attention_norm",),
             MODEL_TENSOR.ATTN_POST_NORM: ("model.layers.{bid}.post_attention_norm",),

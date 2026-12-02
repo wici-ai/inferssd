@@ -230,6 +230,8 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_clover, true);
         const auto key = llm_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS);
         gguf_set_arr_data(gguf_ctx, key.c_str(), GGUF_TYPE_BOOL, hparams.recurrent_layer_arr.data(), hparams.n_block());
+    } else if (model->arch == LLM_ARCH_KOLIBRI1) {
+        add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_kolibri, true);
     } else {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
     }
@@ -295,7 +297,8 @@ void llama_model_saver::add_kv_from_model() {
     if (model->arch == LLM_ARCH_MAPLE || model->arch == LLM_ARCH_GRANITE_SWA || model->arch == LLM_ARCH_LFM3 ||
             model->arch == LLM_ARCH_FLINT || model->arch == LLM_ARCH_DOMYN_EDGE || model->arch == LLM_ARCH_SPARK2_5) {
         add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, true);
-    } else if (model->arch == LLM_ARCH_COHERE2MOE || model->arch == LLM_ARCH_MAION_CODER) {
+    } else if (model->arch == LLM_ARCH_COHERE2MOE || model->arch == LLM_ARCH_MAION_CODER ||
+            model->arch == LLM_ARCH_KOLIBRI1) {
         // A scalar encodes a window period, even when every layer uses the same attention type.
         add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
                 std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));

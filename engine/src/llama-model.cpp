@@ -1125,6 +1125,47 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
                 hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
             } break;
+        case LLM_ARCH_KOLIBRI1:
+            {
+                uint32_t sparse_attention = 0;
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K, sparse_attention, false);
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT, hparams.n_layer_dense_lead, false);
+                if (sparse_attention || hparams.n_layer_dense_lead) {
+                    throw std::runtime_error("Kolibri 1.1 requires sparse attention, shared K/V and NVFP4 activation rounding");
+                }
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_kolibri, hparams.n_layer);
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT, hparams.n_expert_shared);
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM, hparams.expert_weights_norm);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC, hparams.expert_gating_func);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                uint32_t pattern_layers = 0;
+                ml.get_arr_n(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern_layers);
+                if (!hparams.n_swa || pattern_layers != hparams.n_layer || hparams.n_expert_shared != 1 ||
+                        !hparams.n_ff_shexp || !hparams.n_expert || !hparams.n_expert_used) {
+                    throw std::runtime_error("Kolibri 1 has invalid sliding attention or expert metadata");
+                }
+                if (hparams.expert_gating_func != LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID) {
+                    throw std::runtime_error("Kolibri 1 requires sigmoid expert weighting");
+                }
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer);
+                hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    const auto head_width = hparams.n_embd_head_k(il);
+                    if (!head_width || head_width != hparams.n_embd_head_v(il) ||
+                            (hparams.is_swa(il) && (!hparams.n_rot(il) || hparams.n_rot(il) % 2 || hparams.n_rot(il) > head_width))) {
+                        throw std::runtime_error(format("invalid Kolibri 1 attention dimensions at layer %u", il));
+                    }
+                    if (!hparams.n_ff_exp_kolibri[il]) {
+                        throw std::runtime_error(format("invalid Kolibri 1 expert width at layer %u", il));
+                    }
+                    hparams.rope_disabled_layers[il] = !hparams.is_swa(il);
+                }
+                hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+                hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+                type = LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_AFMOE:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -8276,6 +8317,36 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         }
                     }
                 } break;
+            case LLM_ARCH_KOLIBRI1:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, 0);
+                    const int64_t shared_width = hparams.n_ff_shexp;
+
+                    for (int il = 0; il < n_layer; ++il) {
+                        auto & layer = layers[il];
+                        const int64_t head_width = hparams.n_embd_head_k(il);
+                        const int64_t q_width = head_width * hparams.n_head(il);
+                        const int64_t expert_width = hparams.n_ff_exp_kolibri[il];
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", il), {n_embd}, 0);
+                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", il), {n_embd}, 0);
+                        create_tensor_qkv(layer, il, n_embd, q_width, hparams.n_embd_k_gqa(il), hparams.n_embd_v_gqa(il), 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", il), {q_width, n_embd}, 0);
+                        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", il), {head_width}, 0);
+                        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", il), {head_width}, 0);
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", il), {n_embd}, 0);
+                        layer.ffn_post_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", il), {n_embd}, 0);
+                        layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", il), {n_embd, n_expert}, 0);
+                        layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", il), {n_expert}, 0);
+                        layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", il), {n_embd, expert_width, n_expert}, 0);
+                        layer.ffn_up_exps = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS, "weight", il), {n_embd, expert_width, n_expert}, 0);
+                        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), {expert_width, n_embd, n_expert}, 0);
+                        layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", il), {n_embd, shared_width}, 0);
+                        layer.ffn_up_shexp = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP, "weight", il), {n_embd, shared_width}, 0);
+                        layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", il), {shared_width, n_embd}, 0);
+                    }
+                } break;
             case LLM_ARCH_AFMOE:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
@@ -11460,6 +11531,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_ergo>(*this, params);
             } break;
+        case LLM_ARCH_KOLIBRI1:
+            {
+                llm = std::make_unique<llm_build_kolibri1>(*this, params);
+            } break;
         case LLM_ARCH_AFMOE:
             {
                 llm = std::make_unique<llm_build_afmoe>(*this, params);
@@ -11880,6 +11955,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_SPARK2_5:
         case LLM_ARCH_MAION_CODER:
         case LLM_ARCH_CLOVER_MOE:
+        case LLM_ARCH_KOLIBRI1:
             return LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_QWEN2VL:

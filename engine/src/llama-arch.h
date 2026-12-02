@@ -159,6 +159,7 @@ enum llm_arch {
     LLM_ARCH_CLOVER_MOE = 146,
     LLM_ARCH_MAION_CODER = 147,
     LLM_ARCH_SPARK2_5 = 148,
+    LLM_ARCH_KOLIBRI1 = 149,
 };
 
 enum llm_kv {
