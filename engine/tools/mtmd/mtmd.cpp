@@ -352,6 +352,11 @@ struct mtmd_context {
                     img_end = "<|vision_end|>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
                 } break;
+            case PROJECTOR_TYPE_GRANITE4_VISION:
+                {
+                    img_end = "\n";
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_granite4>(ctx_v);
+                } break;
             case PROJECTOR_TYPE_EXAONE4_5:
                 {
                     img_beg = "<vision>";

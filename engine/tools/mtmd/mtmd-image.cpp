@@ -765,6 +765,49 @@ std::vector<clip_image_u8_ptr> mtmd_image_preprocessor_llava_uhd::slice_image(co
     return output;
 }
 
+bool mtmd_image_preprocessor_granite4::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
+    const int side = hparams.image_size;
+    if (img.nx <= 0 || img.ny <= 0) { return false; }
+    const auto refined_size = select_best_resolution({img.nx, img.ny}, hparams.image_res_candidates);
+    const int grid_x = refined_size.width / side;
+    const int grid_y = refined_size.height / side;
+    if (grid_x <= 0 || grid_y <= 0 || refined_size.width % side || refined_size.height % side ||
+            int64_t(side) * side * (1 + int64_t(grid_x) * grid_y) > std::numeric_limits<int>::max() / 3) {
+        return false;
+    }
+
+    clip_image_u8 overview, refined;
+    img_tool::resize(img, overview, {side, side}, hparams.image_resize_algo_ov,
+        hparams.image_pad_ov, hparams.image_pad_color_ov);
+    img_tool::resize(img, refined, refined_size, hparams.image_resize_algo_rf,
+        hparams.image_pad_rf, hparams.image_pad_color_rf);
+
+    // Stack the overview followed by the raster-ordered tiles along the image's Y axis.
+    clip_image_u8 stacked;
+    stacked.nx = side;
+    stacked.ny = side * (1 + grid_x * grid_y);
+    stacked.buf.resize(size_t(stacked.nx) * stacked.ny * 3);
+    const auto copy_tile = [&](const clip_image_u8 & src, int x, int y, int index) {
+        for (int row = 0; row < side; ++row) {
+            const size_t from = (size_t(y + row) * src.nx + x) * 3;
+            const size_t to = (size_t(index) * side + row) * side * 3;
+            std::copy_n(src.buf.data() + from, size_t(side) * 3, stacked.buf.data() + to);
+        }
+    };
+    copy_tile(overview, 0, 0, 0);
+    for (int y = 0; y < grid_y; ++y) {
+        for (int x = 0; x < grid_x; ++x) {
+            copy_tile(refined, x * side, y * side, 1 + y * grid_x + x);
+        }
+    }
+
+    clip_image_f32_ptr entry(clip_image_f32_init());
+    img_u8_to_f32(stacked, *entry, hparams.image_mean, hparams.image_std);
+    entry->anyres = {grid_x, grid_y, img.nx, img.ny};
+    output.entries.push_back(std::move(entry));
+    return true;
+}
+
 clip_image_size mtmd_image_preprocessor_llava_uhd::get_best_resize(const clip_image_size & original_size, int scale_resolution, int patch_size, bool allow_upscale) {
     int width  = original_size.width;
     int height = original_size.height;

@@ -391,8 +391,8 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_SWIGLU_CLAMP, std::vector<float>(
                 hparams.swiglu_clamp_exp.begin(), hparams.swiglu_clamp_exp.begin() + hparams.n_layer));
     }
-    if (model->arch == LLM_ARCH_GRANITE_SWA) {
-        add_kv(LLM_KV_DEEPSTACK_MAPPING, model->granite_swa_deepstack_mapping);
+    if (!model->granite_deepstack_mapping.empty()) {
+        add_kv(LLM_KV_DEEPSTACK_MAPPING, model->granite_deepstack_mapping);
     }
     add_kv(LLM_KV_ATTENTION_SCALE,                   hparams.f_attention_scale);
     if (model->arch == LLM_ARCH_LIMITE) {

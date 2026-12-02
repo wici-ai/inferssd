@@ -90,6 +90,12 @@ struct clip_hparams {
     int32_t n_wa_pattern = 0;
     std::unordered_set<int32_t> wa_layer_indexes; // explicit layer indexes that use full attention (for irregular patterns like YoutuVL)
 
+    // Granite4 keeps the converter's projector order, including repeated feature layers.
+    std::vector<int> granite4_vision_layers;
+    std::vector<int> proj_spatial_offsets;
+    int32_t downsample_query_side = 0;
+    int32_t downsample_window_side = 0;
+
     // deepseek-ocr (sam)
     int32_t sam_n_layer = 0;
     int32_t sam_n_head  = 0;
@@ -298,6 +304,31 @@ struct yasa2_stage {
     std::vector<yasa2_block> blocks;
 };
 
+struct granite4_qformer : clip_layer {
+    ggml_tensor * cross_attn_q_w = nullptr;
+    ggml_tensor * cross_attn_q_b = nullptr;
+    ggml_tensor * cross_attn_k_w = nullptr;
+    ggml_tensor * cross_attn_k_b = nullptr;
+    ggml_tensor * cross_attn_v_w = nullptr;
+    ggml_tensor * cross_attn_v_b = nullptr;
+    ggml_tensor * cross_attn_o_w = nullptr;
+    ggml_tensor * cross_attn_o_b = nullptr;
+    ggml_tensor * cross_attn_norm_w = nullptr;
+    ggml_tensor * cross_attn_norm_b = nullptr;
+};
+
+struct granite4_projector {
+    ggml_tensor * qf_proj_query       = nullptr;
+    ggml_tensor * qf_proj_norm_w      = nullptr;
+    ggml_tensor * qf_proj_norm_b      = nullptr;
+    ggml_tensor * qf_proj_linear_w    = nullptr;
+    ggml_tensor * qf_proj_linear_b    = nullptr;
+    ggml_tensor * qf_proj_post_norm_w = nullptr;
+    ggml_tensor * qf_proj_post_norm_b = nullptr;
+    ggml_tensor * qf_proj_img_pos     = nullptr;
+    granite4_qformer qformer;
+};
+
 struct clip_model {
     clip_modality modality = CLIP_MODALITY_VISION;
     projector_type proj_type = PROJECTOR_TYPE_MLP;
@@ -344,6 +375,7 @@ struct clip_model {
     ggml_tensor * mm_2_b = nullptr;
 
     ggml_tensor * image_newline = nullptr;
+    std::vector<granite4_projector> qf_proj_blocks;
     ggml_tensor * view_seperator = nullptr;
     ggml_tensor * resample_query_768 = nullptr;
     ggml_tensor * resample_query_1024 = nullptr;

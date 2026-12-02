@@ -28,8 +28,8 @@ llm_build_granite::llm_build_granite(
 
     for (int il = 0; il < n_layer; ++il) {
         // Granite Vision injects the projector entry for this decoder layer.
-        if (!model.granite_swa_deepstack_mapping.empty() && il > 0) {
-            const int32_t index = model.granite_swa_deepstack_mapping[il];
+        if (!model.granite_deepstack_mapping.empty() && il > 0) {
+            const int32_t index = model.granite_deepstack_mapping[il];
             if (index >= 0) {
                 ggml_tensor * input = res->t_inp_embd;
                 ggml_tensor * projected = ggml_view_2d(ctx0, input, n_embd, n_tokens,

@@ -1061,6 +1061,26 @@ void llama_model::load_hparams(llama_model_loader & ml) {
         hparams.n_cls_out = classifier_labels.size();
     }
 
+    const auto load_granite_deepstack = [&] {
+        if (ml.get_arr(LLM_KV_DEEPSTACK_MAPPING, granite_deepstack_mapping, false)) {
+            if (granite_deepstack_mapping.size() != hparams.n_layer) {
+                throw std::runtime_error("granite: invalid deepstack mapping length");
+            }
+            std::set<int32_t> projector_ids;
+            for (const int32_t index : granite_deepstack_mapping) {
+                if (index >= 0) {
+                    projector_ids.insert(index);
+                } else if (index != -1) {
+                    throw std::runtime_error("granite: invalid negative deepstack mapping index");
+                }
+            }
+            hparams.n_deepstack_layers = projector_ids.size();
+            if (!projector_ids.empty() && *projector_ids.rbegin() > (int32_t) hparams.n_deepstack_layers) {
+                throw std::runtime_error("granite: deepstack projector index is out of range");
+            }
+        }
+    };
+
     // arch-specific KVs
     switch (arch) {
         case LLM_ARCH_METIS16:
@@ -3920,6 +3940,10 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 ml.get_key(LLM_KV_EMBEDDING_SCALE,             hparams.f_embedding_scale, false);
                 ml.get_key(LLM_KV_ATTENTION_SCALE,             hparams.f_attention_scale, false);
 
+                if (arch == LLM_ARCH_GRANITE) {
+                    load_granite_deepstack();
+                }
+
                 // Granite uses rope_finetuned as a switch for rope, so default to true
                 bool rope_finetuned = true;
                 ml.get_key(LLM_KV_ROPE_SCALING_FINETUNED, rope_finetuned, false);
@@ -3969,23 +3993,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     }
                 }
 
-                if (ml.get_arr(LLM_KV_DEEPSTACK_MAPPING, granite_swa_deepstack_mapping, false)) {
-                    if (granite_swa_deepstack_mapping.size() != hparams.n_layer) {
-                        throw std::runtime_error("granite_swa: invalid deepstack mapping length");
-                    }
-                    std::set<int32_t> projector_ids;
-                    for (const int32_t index : granite_swa_deepstack_mapping) {
-                        if (index >= 0) {
-                            projector_ids.insert(index);
-                        } else if (index != -1) {
-                            throw std::runtime_error("granite_swa: invalid negative deepstack mapping index");
-                        }
-                    }
-                    hparams.n_deepstack_layers = projector_ids.size();
-                    if (!projector_ids.empty() && *projector_ids.rbegin() > (int32_t) hparams.n_deepstack_layers) {
-                        throw std::runtime_error("granite_swa: deepstack projector index is out of range");
-                    }
-                }
+                load_granite_deepstack();
 
                 switch (hparams.n_layer) {
                     case 24: type = LLM_TYPE_2B; break;

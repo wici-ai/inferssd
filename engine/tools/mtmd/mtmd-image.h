@@ -67,6 +67,7 @@ private:
 
     clip_image_size resize_maintain_aspect_ratio(const clip_image_size & orig, const clip_image_size & target_max);
 
+protected:
     /**
      * Selects the best resolution from a list of possible resolutions based on the original size.
      *
@@ -83,9 +84,16 @@ private:
      * @return The best fit resolution
      */
     clip_image_size select_best_resolution(const clip_image_size & original_size, const std::vector<clip_image_size> & possible_resolutions);
+
+private:
     int ensure_divide(int length, int patch_size);
     clip_image_size get_refine_size(const clip_image_size & original_size, const clip_image_size & grid, int scale_resolution, int patch_size, bool allow_upscale = false);
     clip_image_size get_best_grid(const int max_slice_nums, const int multiple, const float log_ratio);
+};
+
+struct mtmd_image_preprocessor_granite4 : mtmd_image_preprocessor_llava_uhd {
+    using mtmd_image_preprocessor_llava_uhd::mtmd_image_preprocessor_llava_uhd;
+    bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
 };
 
 // downscale or upscale the input image to fixed size
