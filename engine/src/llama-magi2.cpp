@@ -5,6 +5,7 @@
 #include "ggml-cpu.h"
 #include "models/magi2-preview-denoiser.h"
 
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -81,6 +82,37 @@ bool preview_wddm_room(const ggml_backend_dev_props & props, const char * backen
 #endif
 #endif
 } // namespace
+
+llama_ssd_options * llama_magi2_preview_encoder_options(const llama_ssd_options * denoiser,
+        char * error, size_t error_size) {
+    error_to(error, error_size, "");
+#if defined(LLAMA_SSD_STORE)
+    try {
+        constexpr std::array<const char *, 2> host_keys = {"host.budget_mib", "host.headroom_mib"};
+        std::array<std::string, host_keys.size()> literals;
+        std::array<llama_ssd_override, host_keys.size()> overrides{};
+        size_t count = 0;
+        if (denoiser) {
+            for (const auto * key : host_keys) {
+                const auto * setting = denoiser->settings.find(key);
+                if (!setting || setting->origin == "default") { continue; }
+                literals[count] = std::to_string(*denoiser->settings.integer(key));
+                overrides[count] = {key, literals[count].c_str()};
+                ++count;
+            }
+        }
+        return llama_ssd_options_create(nullptr, overrides.data(), count, nullptr, error, error_size);
+    } catch (const std::exception & e) {
+        error_to(error, error_size, e.what());
+    } catch (...) {
+        error_to(error, error_size, "cannot prepare MAGI-2 text encoder host limits");
+    }
+#else
+    (void) denoiser;
+    error_to(error, error_size, "this build lacks the native InferSSD source store");
+#endif
+    return nullptr;
+}
 
 bool llama_magi2_preview_facts(const char * manifest, int32_t width, int32_t height, int32_t steps,
         llama_magi2_preview_facts_sink sink, void * userdata, char * error, size_t error_size) {

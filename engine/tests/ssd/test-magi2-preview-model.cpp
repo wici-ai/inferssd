@@ -439,6 +439,20 @@ int main(int argc, char ** argv) {
         require(!llama_magi2_preview_latent_sizes(0, 0, &v, &a, msg, sizeof(msg)) && msg[0],
             "public geometry did not reject an invalid shape");
 #if defined(LLAMA_MAGI2_TEST_SCHEMA)
+        const llama_ssd_override settings[] = {{"host.budget_mib", "1536"}, {"host.headroom_mib", "128"},
+            {"vram.budget", "536870912"}, {"vram.reserve_mib", "128"}};
+        std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> denoiser(
+            llama_ssd_options_create(nullptr, settings, 4, "denoiser.jsonl", msg, sizeof(msg)), llama_ssd_options_free);
+        require(bool(denoiser), msg);
+        std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> encoder(
+            llama_magi2_preview_encoder_options(denoiser.get(), msg, sizeof(msg)), llama_ssd_options_free);
+        require(bool(encoder), msg);
+        require(encoder->telemetry_file.empty() && *encoder->settings.integer("host.budget_mib") == 1536 &&
+                *encoder->settings.integer("host.headroom_mib") == 128 &&
+                encoder->settings.find("vram.budget")->origin == "default" &&
+                encoder->settings.find("vram.reserve_mib")->origin == "default" &&
+                *denoiser->settings.integer("vram.reserve_mib") == 128,
+                "MAGI-2 CPU encoder has incorrect host limits or denoiser settings");
         const llama_magi2::preview_t2v_layout direct_layout(16, 16, 2, 1);
         std::vector<float> direct_v(size_t(direct_layout.video_rows()*48)), direct_a(size_t(direct_layout.audio_rows()*64));
         std::vector<float> api_v(direct_v.size()), api_a(direct_a.size());

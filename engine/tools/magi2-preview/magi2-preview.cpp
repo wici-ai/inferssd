@@ -198,7 +198,7 @@ conditioning encode_text(const char * path, const std::string & prompt, const st
     llama_attach_threadpool(context.get(), decode, batch);
 
     char error[512]{};
-    const auto branch = [&](const std::vector<llama_token> & ids, std::vector<float> & values) {
+    const auto branch = [&](const char * name, const std::vector<llama_token> & ids, std::vector<float> & values) {
         if (ids.empty()) { return; }
         const size_t elements = ids.size() * LLAMA_MAGI2_PREVIEW_TEXT_CHANNELS;
         auto * grant = llama_ssd_host_reserve(context.get(), elements * sizeof(float), error, sizeof(error));
@@ -206,14 +206,18 @@ conditioning encode_text(const char * path, const std::string & prompt, const st
         try { values.resize(elements); }
         catch (...) { llama_ssd_host_reservation_finish(grant, false); throw; }
         llama_ssd_host_reservation_finish(grant, true);
+        const auto started = ggml_time_us();
         if (!llama_magi2_preview_text_encode(context.get(), ids.data(), ids.size(), values.data(),
                 values.size(), error, sizeof(error))) {
             throw std::runtime_error(error);
         }
+        const double seconds = std::max<int64_t>(1, ggml_time_us() - started) / 1e6;
+        std::fprintf(stderr, "MAGI-2 text prefill %s: %zu tokens, %.3f s, %.3f tokens/s\n",
+            name, ids.size(), seconds, ids.size() / seconds);
     };
     conditioning result;
-    branch(positive_ids, result.positive);
-    branch(negative_ids, result.negative);
+    branch("positive", positive_ids, result.positive);
+    branch("negative", negative_ids, result.negative);
     result.positive_rows = int32_t(positive_ids.size());
     result.negative_rows = int32_t(negative_ids.size());
     return result;
@@ -320,7 +324,7 @@ int run(const options & args) {
     std::fprintf(stderr, "MAGI-2 encoding text\n");
     // Do not attach the denoiser trace or CUDA model placement to the CPU-only Qwen context.
     std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> text_ssd(
-        llama_ssd_options_create(settings, nullptr, 0, nullptr, error, sizeof(error)), llama_ssd_options_free);
+        llama_magi2_preview_encoder_options(ssd.get(), error, sizeof(error)), llama_ssd_options_free);
     if (!text_ssd) { throw std::runtime_error(error); }
     const auto text = encode_text(text_encoder.c_str(), prompt, negative, threads, batch_threads,
         decode.get(), batch.get(), text_ssd.get());
