@@ -305,8 +305,12 @@ def test_preview_passes_actual_prompt_files_to_staged_admission(preview, tmp_pat
 
     def inspect(argv, **kwargs):
         assert argv[10:] == [
-            "--text-encoder", str(encoder), "--prompt-file", str(positive),
-            "--negative-prompt-file", str(negative),
+            "--text-encoder",
+            str(encoder),
+            "--prompt-file",
+            str(positive),
+            "--negative-prompt-file",
+            str(negative),
         ]
         assert len(positive.read_text(encoding="utf-8").split()) == 1025
         assert negative.read_text(encoding="utf-8") == ""
@@ -314,10 +318,21 @@ def test_preview_passes_actual_prompt_files_to_staged_admission(preview, tmp_pat
 
     monkeypatch.setattr(magi2, "run_captured", inspect)
     found["devices"][1]["staged_working_bytes"] = 10 << 30
+
     def get_plan():
         return magi2.planned_arguments(
-            "native", model, 16, 16, 1, None, None, None, tmp_path,
-            text_encoder=encoder, prompt_file=positive, negative_prompt_file=negative,
+            "native",
+            model,
+            16,
+            16,
+            1,
+            None,
+            None,
+            None,
+            tmp_path,
+            text_encoder=encoder,
+            prompt_file=positive,
+            negative_prompt_file=negative,
         )
 
     assert get_plan()[1] == "CUDA1"
