@@ -1688,6 +1688,21 @@ class TextModel(ModelBase):
         if chkhsh == "62f6fb0a6fd5098caeabb19b07a5c1099cafc8b9c40eab6ea89ece4ec02fbc57":
             # https://huggingface.co/sarvamai/sarvam-30b
             res = "sarvam-moe"
+        if chkhsh == "6e4d72c6e5260b90606e26a0931fa15e4b42ec6e97719d12919f2b1f93478262":
+            # ref: https://huggingface.co/domyn/Domyn-Small-v1.0
+            res = "domyn-small"
+        if chkhsh == "789696f5946cc0fc59371f39f6097cafed196b3acded6140432f26bbb1ae1669":
+            # ref: https://huggingface.co/ibm-granite/granite-embedding-311m-multilingual-r2
+            res = "granite-embed-multi-311m"
+        if chkhsh == "f241072145675bf8322086f115aebad05e9f869557a238bf2150a2a417d1bf60":
+            # ref: https://huggingface.co/ibm-granite/granite-embedding-97m-multilingual-r2
+            res = "granite-embed-multi-97m"
+        if chkhsh == "4b05e02dad1c5ae07d266fd3342ddb644c6f6be058d728bc0a33af31a1d6ee66":
+            # ref: https://huggingface.co/jhu-clsp/mmBERT-base
+            res = "mmbert"
+        if chkhsh == "653660222fb704f61cbf2b618a8ae6502b7f8b20c980f9a5de07ed78e13319cd":
+            # ref: https://huggingface.co/ufakai/ufakzeka-1
+            res = "ufakzeka"
 
         if res is None:
             logger.warning("\n")
@@ -1726,7 +1741,9 @@ class TextModel(ModelBase):
 
         special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True, prefer_post_processor=preserve_tokenizer_options)
         special_vocab.add_to_gguf(self.gguf_writer)
-        if preserve_tokenizer_options:
+        if tokpre in {"glm4", "glm5", "granite-embed-multi-311m", "granite-embed-multi-97m", "mmbert", "ufakzeka"}:
+            special_vocab.add_tokenizer_options_to_gguf(self.gguf_writer)
+        elif preserve_tokenizer_options:
             if special_vocab.normalizer_nfc:
                 self.gguf_writer.add_normalizer_nfc(True)
             if special_vocab.clean_spaces is not None:
@@ -2075,6 +2092,7 @@ class TextModel(ModelBase):
         special_vocab._set_special_token("unk", tokenizer.get_added_vocab()["<|endoftext|>"])  # ty: ignore[unresolved-attribute]  # 151329
         special_vocab._set_special_token("eom", tokenizer.get_added_vocab()["<|observation|>"])  # ty: ignore[unresolved-attribute]  # 151338
         special_vocab.add_to_gguf(self.gguf_writer)
+        special_vocab.add_tokenizer_options_to_gguf(self.gguf_writer)
 
     def _set_vocab_interns1(self):
         tokens: list[str] = []
@@ -13680,7 +13698,23 @@ class JinaBertV2Model(BertModel):
         if tokenizer_class == 'BertTokenizer':
             super().set_vocab()
         elif tokenizer_class == 'RobertaTokenizer':
-            self._set_vocab_gpt2()
+            path = self.dir_model / "tokenizer.json"
+            if path.is_file():
+                with path.open(encoding="utf-8") as f:
+                    kind = (json.load(f).get("pre_tokenizer") or {}).get("type")
+            else:
+                kind = None
+            if kind == "Whitespace":
+                tokens, toktypes, _ = self.get_vocab_base()
+                self.gguf_writer.add_tokenizer_model("whitespace")
+                self.gguf_writer.add_tokenizer_pre("whitespace")
+                self.gguf_writer.add_token_list(tokens)
+                self.gguf_writer.add_token_types(toktypes)
+                special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
+                special_vocab.add_to_gguf(self.gguf_writer)
+                special_vocab.add_tokenizer_options_to_gguf(self.gguf_writer)
+            else:
+                self._set_vocab_gpt2()
             self.gguf_writer.add_token_type_count(2)
         else:
             raise NotImplementedError(f'Tokenizer {tokenizer_class} is not supported for JinaBertModel')
@@ -19576,9 +19610,21 @@ class NemotronModel(TextModel):
     model_arch = gguf.MODEL_ARCH.NEMOTRON
 
     def set_vocab(self):
-        self._set_vocab_sentencepiece()
-        self.gguf_writer.add_pad_token_id(0)
-        self.gguf_writer.add_unk_token_id(1)
+        if (self.dir_model / "tokenizer.model").exists():
+            self._set_vocab_sentencepiece()
+            self.gguf_writer.add_pad_token_id(0)
+            self.gguf_writer.add_unk_token_id(1)
+        else:
+            # Domyn uses SentencePiece-style metaspace and byte fallback in a BPE tokenizer.
+            tokens, toktypes, tokpre = self.get_vocab_base()
+            toktypes = [gguf.TokenType.BYTE if re.fullmatch(r"<0x[0-9A-F]{2}>", tok) else typ for tok, typ in zip(tokens, toktypes)]
+            self.gguf_writer.add_tokenizer_model("gpt2")
+            self.gguf_writer.add_tokenizer_pre(tokpre)
+            self.gguf_writer.add_token_list(tokens)
+            self.gguf_writer.add_token_types(toktypes)
+            special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
+            special_vocab.add_to_gguf(self.gguf_writer)
+            special_vocab.add_tokenizer_options_to_gguf(self.gguf_writer)
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
@@ -23820,6 +23866,16 @@ class ModernBertModel(BertModel):
         self.gguf_writer.add_add_eos_token(True)
         self.gguf_writer.add_add_sep_token(True)
         self._set_vocab_gpt2()
+
+    def get_vocab_base(self, tokenizer=None) -> tuple[list[str], list[int], str]:
+        tokens, toktypes, tokpre = super().get_vocab_base(tokenizer)
+        if tokpre == "mmbert":
+            # The reference BPE encodes runs of spaces as Metaspace tokens.
+            for index, token in enumerate(tokens):
+                if toktypes[index] == gguf.TokenType.USER_DEFINED and token and not token.strip(" "):
+                    tokens[index] = "\u2581" * len(token)
+                    toktypes[index] = gguf.TokenType.NORMAL
+        return tokens, toktypes, tokpre
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()

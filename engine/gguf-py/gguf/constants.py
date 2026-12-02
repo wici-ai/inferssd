@@ -395,6 +395,8 @@ class Keys:
         SUPPRESS_TOKENS      = "tokenizer.ggml.suppress_tokens"
         NORMALIZER_NFC       = "tokenizer.ggml.normalizer.nfc"
         NORMALIZER_LOWERCASE = "tokenizer.ggml.normalizer.lowercase"
+        NORMALIZER_STRIP_ACCENTS = "tokenizer.ggml.normalizer.strip_accents"
+        METASPACE_PREPEND_SCHEME = "tokenizer.ggml.metaspace.prepend_scheme"
         HF_JSON              = "tokenizer.huggingface.json"
         RWKV                 = "tokenizer.rwkv.world"
         CHAT_TEMPLATE        = "tokenizer.chat_template"

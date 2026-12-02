@@ -70,6 +70,8 @@ class SpecialVocab:
         self.chat_template = None
         self.clean_spaces = None
         self.normalizer_nfc = False
+        self.tokenizer_normalization: dict[str, bool] = {}
+        self.metaspace_prepend_scheme: str | None = None
         self.prefer_post_processor = prefer_post_processor
         if special_token_types is not None:
             self.special_token_types = special_token_types
@@ -109,6 +111,42 @@ class SpecialVocab:
             if not quiet:
                 logger.info(f'Setting chat_template to {self.chat_template}')
             gw.add_chat_template(self.chat_template)
+
+    def add_tokenizer_options_to_gguf(self, gw: GGUFWriter) -> None:
+        if self.clean_spaces is not None:
+            gw.add_clean_spaces(self.clean_spaces)
+        if "nfc" in self.tokenizer_normalization:
+            gw.add_normalizer_nfc(self.tokenizer_normalization["nfc"])
+        if "lowercase" in self.tokenizer_normalization:
+            gw.add_normalizer_lowercase(self.tokenizer_normalization["lowercase"])
+        if "strip_accents" in self.tokenizer_normalization:
+            gw.add_normalizer_strip_accents(self.tokenizer_normalization["strip_accents"])
+        if self.metaspace_prepend_scheme is not None:
+            gw.add_metaspace_prepend_scheme(self.metaspace_prepend_scheme)
+
+    def _parse_normalizer(self, normalizer: dict) -> None:
+        normalizer_type = normalizer.get("type")
+        if normalizer_type == "NFC":
+            self.tokenizer_normalization["nfc"] = True
+        elif normalizer_type == "Lowercase":
+            self.tokenizer_normalization["lowercase"] = True
+        elif normalizer_type == "StripAccents":
+            self.tokenizer_normalization["strip_accents"] = True
+        elif normalizer_type == "BertNormalizer":
+            for key in ("lowercase", "strip_accents"):
+                if isinstance(normalizer.get(key), bool):
+                    self.tokenizer_normalization[key] = normalizer[key]
+        elif normalizer_type == "Sequence":
+            for step in normalizer.get("normalizers", []):
+                self._parse_normalizer(step)
+
+    def _parse_pre_tokenizer(self, pre_tokenizer: dict) -> None:
+        pre_tokenizer_type = pre_tokenizer.get("type")
+        if pre_tokenizer_type == "Metaspace" and isinstance(pre_tokenizer.get("prepend_scheme"), str):
+            self.metaspace_prepend_scheme = pre_tokenizer["prepend_scheme"]
+        elif pre_tokenizer_type == "Sequence":
+            for step in pre_tokenizer.get("pretokenizers", []):
+                self._parse_pre_tokenizer(step)
 
     def _load(self, path: Path) -> None:
         self._try_load_from_tokenizer_json(path)
@@ -161,6 +199,10 @@ class SpecialVocab:
                 tokenizer = json.load(f)
             normalizer = tokenizer.get('normalizer')
             self.normalizer_nfc = isinstance(normalizer, dict) and normalizer.get('type') == 'NFC'
+            if isinstance(normalizer, dict):
+                self._parse_normalizer(normalizer)
+            if isinstance(pre_tokenizer := tokenizer.get('pre_tokenizer'), dict):
+                self._parse_pre_tokenizer(pre_tokenizer)
             if self.load_merges:
                 merges = tokenizer.get('model', {}).get('merges')
                 if isinstance(merges, list) and merges:
