@@ -4,15 +4,22 @@
 #include "llama-hparams.h"
 #include "llama-kv-cache.h"
 
+#include <optional>
+
 // DSA keeps independent MLA and Lightning key tensors at matching sequence
 // cells. The MLA cache owns placement; the indexer mirrors its slot layout.
 class llama_kv_cache_dsa final : public llama_memory_i {
 public:
+    struct sliding_window {
+        uint32_t n_ubatch;
+        bool full;
+    };
+
     llama_kv_cache_dsa(const llama_model & model, ggml_type type_k, ggml_type type_v,
         bool v_trans, bool offload, bool unified, uint32_t kv_size, uint32_t n_seq_max, uint32_t n_pad,
-        const layer_filter_cb & mla_layers, uint32_t n_grow = llama_kv_cache::n_grow_default,
+        const layer_filter_cb & trunk, uint32_t n_grow = llama_kv_cache::n_grow_default,
         const layer_filter_cb & indexer_layers = {}, bool indexer_hadamard = true,
-        const layer_reuse_cb & reuse_mla = {});
+        const layer_reuse_cb & reuse_mla = {}, std::optional<sliding_window> window = std::nullopt);
 
     llama_memory_context_ptr init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) override;
     llama_memory_context_ptr init_full() override;
@@ -43,7 +50,7 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const override;
     void state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) override;
-    uint32_t state_write_at_align() const override { return 1; }
+    uint32_t state_write_at_align() const override;
     bool state_can_write_at(llama_seq_id seq_id, llama_pos n_tokens) const override;
     void state_write_at(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags,
         llama_pos n_tokens) const override;
@@ -51,19 +58,24 @@ public:
 
     const llama_kv_cache & get_mla() const { return mla; }
     const llama_kv_cache & get_indexer() const { return indexer; }
+    const llama_kv_cache * get_swa() const { return swa.get(); }
 
 private:
     bool indexer_follow();
+    llama_pos window_start(llama_pos n_tokens) const;
 
+    const llama_hparams & hparams;
     const llama_hparams hparams_indexer;
     llama_kv_cache mla;
     llama_kv_cache indexer;
+    std::unique_ptr<llama_kv_cache> swa;
 };
 
 class llama_kv_cache_dsa_context final : public llama_memory_context_i {
 public:
     explicit llama_kv_cache_dsa_context(llama_memory_status status);
-    llama_kv_cache_dsa_context(llama_memory_context_ptr mla, llama_memory_context_ptr indexer);
+    llama_kv_cache_dsa_context(llama_memory_context_ptr mla, llama_memory_context_ptr indexer,
+            llama_memory_context_ptr swa = nullptr);
 
     bool next() override;
     bool apply() override;
@@ -75,9 +87,11 @@ public:
 
     const llama_kv_cache_context * get_mla() const;
     const llama_kv_cache_context * get_indexer() const;
+    const llama_kv_cache_context * get_swa() const;
 
 private:
     llama_memory_context_ptr mla;
     llama_memory_context_ptr indexer;
+    llama_memory_context_ptr swa;
     llama_memory_status status;
 };

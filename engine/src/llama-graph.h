@@ -404,7 +404,7 @@ public:
 
 class llm_graph_input_attn_k_dsa : public llm_graph_input_i {
 public:
-    std::unique_ptr<llm_graph_input_attn_k> mla, indexer;
+    std::unique_ptr<llm_graph_input_attn_k> mla, indexer, swa;
     ggml_tensor * indexer_rotation = nullptr;
 
     void set_input(const llama_ubatch * ubatch) override;

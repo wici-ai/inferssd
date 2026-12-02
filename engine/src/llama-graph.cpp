@@ -564,6 +564,7 @@ bool llm_graph_input_attn_k::can_reuse(const llm_graph_params & params) {
 void llm_graph_input_attn_k_dsa::set_input(const llama_ubatch * ubatch) {
     mla->set_input(ubatch);
     indexer->set_input(ubatch);
+    if (swa) { swa->set_input(ubatch); }
     if (indexer_rotation) {
         indexer->mctx->set_input_k_rot(indexer_rotation);
     }
@@ -576,7 +577,9 @@ bool llm_graph_input_attn_k_dsa::can_reuse(const llm_graph_params & params) {
     const bool mla_reusable = mla->can_reuse(member);
     member.mctx = memory->get_indexer();
     const bool indexer_reusable = indexer->can_reuse(member);
-    return mla_reusable && indexer_reusable;
+    member.mctx = memory->get_swa();
+    const bool swa_reusable = !swa || swa->can_reuse(member);
+    return mla_reusable && indexer_reusable && swa_reusable;
 }
 
 void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
@@ -3100,6 +3103,9 @@ llm_graph_input_attn_k_dsa * llm_graph_context::build_attn_inp_k_dsa() const {
     indexer_params.flash_attn = true; // the Lightning score uses a binary F16 mask
     inp->indexer = build_attn_inp_k_impl(ctx0, ubatch, hparams, indexer_params, memory->get_indexer());
     inp->indexer_rotation = memory->get_indexer()->build_input_k_rot(ctx0);
+    if (memory->get_swa()) {
+        inp->swa = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, memory->get_swa());
+    }
     return static_cast<llm_graph_input_attn_k_dsa *>(res->add_input(std::move(inp)));
 }
 

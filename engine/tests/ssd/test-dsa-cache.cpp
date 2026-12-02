@@ -93,6 +93,58 @@ struct scratch_dir {
     ~scratch_dir() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
 };
 
+void run_windowed() {
+    llama_model model(llama_model_default_params());
+    auto & params = model.hparams;
+    params.n_layer = 3;
+    params.n_head_kv_arr.fill(1);
+    params.n_embd_head_k_full = 96;
+    params.n_embd_head_v_full = 64;
+    params.n_embd_head_k_swa = 96;
+    params.n_embd_head_v_swa = 64;
+    params.n_embd_head_k_mla_impl = 96;
+    params.n_embd_head_v_mla_impl = 64;
+    params.indexer_head_size = 64;
+    params.n_swa = 4;
+    params.swa_type = LLAMA_SWA_TYPE_STANDARD;
+    params.swa_layers[1] = true;
+    llama_kv_cache_dsa mem(model, GGML_TYPE_F32, GGML_TYPE_F32, false, false, true, 1024, 2, 32,
+        {}, 64, [](int32_t layer) { return layer == 0; }, true, {}, llama_kv_cache_dsa::sliding_window{8, false});
+    const auto * swa = mem.get_swa();
+    require(swa && swa->get_size_max() == 256, "sliding cache did not use its bounded capacity");
+    require(mem.get_mla().get_layer_ids() == std::vector<uint32_t>({0, 2}) &&
+            mem.get_indexer().get_layer_ids() == std::vector<uint32_t>({0}) &&
+            swa->get_layer_ids() == std::vector<uint32_t>({1}), "the three caches own the wrong layers");
+
+    append(mem, model.vocab, 8, false);
+    append(mem, model.vocab, 2, true);
+    require(swa->seq_pos_max(0) == 7 && mem.get_mla().seq_pos_max(0) == 7, "rollback split the sparse and window states");
+    require(mem.state_can_write_at(0, 5) && mem.state_pos_min_at(0, 5) == 1, "the earlier window is unavailable");
+    state_writer full;
+    mem.state_write_at(full, 0, 0, 5);
+    state_reader saved(full.data);
+    mem.state_read(saved, 1, 0);
+    same_slots(mem, 1);
+    require(saved.n_bytes() == full.data.size() && mem.get_mla().seq_pos_max(1) == 4 &&
+            swa->seq_pos_min(1) == 1 && swa->seq_pos_max(1) == 4, "restoring the three caches lost an earlier prefix");
+
+    const auto partial_flag = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+    state_writer partial;
+    mem.state_write_at(partial, 0, partial_flag, 5);
+    state_reader window(partial.data);
+    mem.state_read(window, 1, partial_flag);
+    require(partial.data.size() < full.data.size() && window.n_bytes() == partial.data.size() &&
+            mem.get_mla().seq_pos_max(1) == 4 && swa->seq_pos_min(1) == 1, "partial checkpoint did not restore only the window");
+    partial.data.pop_back();
+    state_reader truncated(partial.data);
+    bool rejected = false;
+    try { mem.state_read(truncated, 1, partial_flag); } catch (const std::runtime_error &) { rejected = true; }
+    require(rejected && mem.get_mla().seq_pos_max(1) == 4 && swa->seq_pos_max(1) == -1,
+            "a corrupt partial checkpoint changed a full sparse history");
+    same_slots(mem, 1);
+    std::puts("DSA sliding cache: layer assignment, shared indexer, window rollback and full/partial checkpoints passed");
+}
+
 void run() {
     ggml_backend_load_all();
     llama_model model(llama_model_default_params());
@@ -163,6 +215,7 @@ void run() {
     require(key_value(mem.get_mla(), 1) == mla_value && key_value(mem.get_indexer(), 1) == idx_value,
         "return to resident storage lost one of the independent tensor values");
     std::puts("DSA cache: mirrored growth, spill/restore, precompute rollback, partial tail, and checkpoint payloads passed");
+    run_windowed();
 }
 } // namespace
 
