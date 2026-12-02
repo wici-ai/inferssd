@@ -182,19 +182,29 @@ def test_preview_uses_planned_device_pools_and_settings(preview, tmp_path, monke
     assert parse((tmp_path / "preview.ssd").read_text()).at("vram.reserve_mib").value == 512
 
 
-def test_preview_reconciles_cuda_pci_when_the_ordinal_probe_fails(preview, tmp_path):
+@pytest.mark.parametrize("mask", (None, "0"))
+def test_preview_reconciles_cuda_pci_when_the_ordinal_probe_fails(preview, tmp_path, mask):
     backend, model, found, receipts, second, host = preview
     if backend != "CUDA":
         pytest.skip("CUDA runtime-order probe")
     host.cuda_uuids = None
+    selected = "CUDA1"
+    if mask is not None:
+        host.env["CUDA_VISIBLE_DEVICES"] = mask
+        found["devices"] = [dict(found["devices"][1], name="CUDA0")]
+        selected = "CUDA0"
     found["minimum_workspace_bytes"] = (10 << 30) - found["model"]["dense_bytes"]
-    with_pci = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
-    assert dict(zip(with_pci[::2], with_pci[1::2]))["--device"] == "CUDA1"
+    with_pci = magi2.planned_arguments(
+        "native", model, 16, 16, 1, None, selected if mask else None, None, tmp_path
+    )
+    assert dict(zip(with_pci[::2], with_pci[1::2]))["--device"] == selected
     assert receipts[-1]["device_uuid"] == second
     settings = parse((tmp_path / "preview.ssd").read_text())
     costs = dict(settings.at("place.costs").value)
     assert (costs["link_gbps"], costs["pageable_gbps"]) == (3.3, 2.1)
     assert settings.at("vram.reserve_mib").value == 1024
+    automatic = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+    assert dict(zip(automatic[::2], automatic[1::2]))["--device"] == selected
 
     for candidate in found["devices"]:
         del candidate["pci_bus_id"]
