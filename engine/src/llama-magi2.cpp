@@ -236,10 +236,9 @@ bool llama_magi2_preview_facts_for_request(const char * manifest, int32_t width,
             using device_support = bool (*)(ggml_backend_dev_t);
             const auto bf16 = reinterpret_cast<device_support>(
                     ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_bf16_output_inner"));
-            // The graph lane transposes these weights. CUDA can keep the dense
-            // graph on the GPU while the CPU computes the unsupported expert layout.
-            // The discrete Vulkan tier has not been qualified for this graph.
-            if (!bf16 && provider->format) { continue; }
+            // The shared graph lane transposes these weights even if it also exposes a decode format.
+            // A device-resident tier must report its output-inner support explicitly.
+            if (!bf16 && provider->residency) { continue; }
             const auto shared = reinterpret_cast<device_support>(
                     ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_shares_host_memory"));
             ggml_backend_dev_props props{};
