@@ -55,6 +55,9 @@
 #define KEY_PROJ_SAMPLE_QUERY_SIDE  "clip.vision.projector.query_side"
 #define KEY_PROJ_SAMPLE_WINDOW_SIDE "clip.vision.projector.window_side"
 #define KEY_PROJ_SPATIAL_OFFSETS    "clip.vision.projector.spatial_offsets"
+#define TN_QF_PROJ_QUERY   "%s.proj_query"
+#define TN_QF_PROJ_NORM    "%s.proj_norm.%s"
+#define TN_QF_PROJ_LINEAR  "%s.proj_linear.%s"
 #define TN_QF_SELF_ATTN_Q  "%s.proj_blk.%d.self_attn_q.%s"
 #define TN_QF_SELF_ATTN_K  "%s.proj_blk.%d.self_attn_k.%s"
 #define TN_QF_SELF_ATTN_V  "%s.proj_blk.%d.self_attn_v.%s"
@@ -68,6 +71,18 @@
 #define TN_QF_FFN_UP       "%s.proj_blk.%d.ffn_up.%s"
 #define TN_QF_FFN_DOWN     "%s.proj_blk.%d.ffn_down.%s"
 #define TN_QF_FFN_NORM     "%s.proj_blk.%d.ffn_norm.%s"
+#define KEY_A_CHUNK_SIZE           "clip.audio.chunk_size"
+#define KEY_A_CONV_KERNEL_SIZE     "clip.audio.conv_kernel_size"
+#define KEY_A_MAX_POS_EMB          "clip.audio.max_pos_emb"
+#define KEY_A_PROJ_WINDOW_SIZE     "clip.audio.projector.window_size"
+#define KEY_A_PROJ_DOWNSAMPLE_RATE "clip.audio.projector.downsample_rate"
+#define KEY_A_PROJ_HEAD_COUNT      "clip.audio.projector.head_count"
+#define TN_INP_PROJ        "a.input_projection.%s"
+#define TN_CTC_OUT         "a.enc_ctc_out.%s"
+#define TN_CTC_OUT_MID     "a.enc_ctc_out_mid.%s"
+#define TN_ATTN_REL_POS_EMB "%s.blk.%d.attn_rel_pos_emb"
+#define KEY_A_FEATURE_LAYERS "clip.audio.feature_layer"
+
 #define TN_MULTI_PROJ_IMG_POS   "v.proj_blk.%d.img_pos"
 #define TN_MULTI_PROJ_QUERY     "%s.proj_blk.%d.query"
 #define TN_MULTI_PROJ_LINEAR    "%s.proj_blk.%d.linear.%s"
@@ -358,6 +373,7 @@ enum projector_type {
     PROJECTOR_TYPE_LFM3VL,
     PROJECTOR_TYPE_GRANITE4_VISION,
     PROJECTOR_TYPE_DEEPSEEKOCR2,
+    PROJECTOR_TYPE_GRANITE_SPEECH,
     PROJECTOR_TYPE_MINICPMV4_6,
     PROJECTOR_TYPE_MINICPMV4_7,
     PROJECTOR_TYPE_MINICPM_OCR_1_0,
@@ -418,6 +434,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_INKLING2V,  "inkling2v"},
     { PROJECTOR_TYPE_LFM3VL,    "lfm3vl"},
     { PROJECTOR_TYPE_GRANITE4_VISION, "granite4_vision"},
+    { PROJECTOR_TYPE_GRANITE_SPEECH, "granite_speech"},
     { PROJECTOR_TYPE_KIMIK31,   "kimik31"},
     { PROJECTOR_TYPE_NEMOTRON_V2_VL, "nemotron_v2_vl"},
     { PROJECTOR_TYPE_HUNYUANOCR, "hunyuanocr"},

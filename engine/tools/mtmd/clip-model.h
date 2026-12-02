@@ -111,6 +111,15 @@ struct clip_hparams {
     int32_t audio_chunk_len   = -1; // in seconds
     int32_t audio_sample_rate = -1;
     int32_t audio_n_fft       = -1;
+
+    // Granite Speech local Conformer blocks and Q-Former window.
+    int32_t audio_chunk_size           = 0;
+    int32_t audio_conv_kernel_size     = 0;
+    int32_t audio_max_pos_emb          = 0;
+    int32_t audio_proj_window_size     = 0;
+    int32_t audio_proj_downsample_rate = 0;
+    int32_t audio_proj_head_count      = 0;
+    std::vector<int> granite_speech_feature_layers;
     int32_t audio_window_len  = -1;
     int32_t audio_hop_len     = -1;
 
@@ -225,6 +234,7 @@ struct clip_layer {
     ggml_tensor * norm_conv_b   = nullptr;
     ggml_tensor * linear_pos_w  = nullptr;
 
+    ggml_tensor * attn_rel_pos_emb = nullptr;
     ggml_tensor * conv_norm_w   = nullptr;
     ggml_tensor * conv_norm_b   = nullptr;
     ggml_tensor * conv_dw_w     = nullptr;
@@ -378,6 +388,7 @@ struct clip_model {
 
     ggml_tensor * image_newline = nullptr;
     std::vector<granite4_projector> qf_proj_blocks;
+    std::array<granite4_qformer, 2> granite_speech_qformer;
     ggml_tensor * view_seperator = nullptr;
     ggml_tensor * resample_query_768 = nullptr;
     ggml_tensor * resample_query_1024 = nullptr;
@@ -582,6 +593,13 @@ struct clip_model {
     std::array<ggml_tensor *, 2> sscp_conv_w = {nullptr};
     std::array<ggml_tensor *, 2> sscp_conv_b = {nullptr};
     std::array<ggml_tensor *, 2> sscp_norm_w = {nullptr};
+    ggml_tensor * inp_proj_w    = nullptr;
+    ggml_tensor * inp_proj_b    = nullptr;
+    ggml_tensor * ctc_out_w     = nullptr;
+    ggml_tensor * ctc_out_b     = nullptr;
+    ggml_tensor * ctc_out_mid_w = nullptr;
+    ggml_tensor * ctc_out_mid_b = nullptr;
+
     ggml_tensor * sscp_inp_proj_w = nullptr;
     ggml_tensor * sscp_inp_proj_b = nullptr;
     ggml_tensor * audio_out_proj_w = nullptr;

@@ -40,6 +40,7 @@ add_library(mtmd
             models/glm4v.cpp
             models/sensenova-u1.cpp
             models/granite4-vision.cpp
+    models/granite-speech.cpp
             models/hunyuanocr.cpp
             models/internvl.cpp
             models/kimivl.cpp
