@@ -372,6 +372,7 @@ class TensorNameMap:
             "model.layers.{bid}.self_attn.softmax_offset", # flint
             "model.layers.{bid}.self_attn.sinks", # openai-moe
             "model.layers.{bid}.self_attn.attention_sink_bias", # mimov2
+            "model.layers.{bid}.self_attn.learnable_sink_param", # hy-v4
             "layers.{bid}.attn.attn_sink",        # deepseek-v4
         ),
 
@@ -381,6 +382,7 @@ class TensorNameMap:
             "model.layers.{bid}.self_attn.g_proj",    # step3.5 head-wise attention gate
             "model.layers.{bid}.self_attn.gate",      # lfm3
             "model.layers.{bid}.self_attn.attn_gate_proj", # k2-horizon
+            "model.layers.{bid}.self_attn.linear_gate", # hy-v4
         ),
 
         # Feed-forward norm
@@ -1225,38 +1227,47 @@ class TensorNameMap:
 
         MODEL_TENSOR.HC_HEAD_BASE: (
             "hc_head_base",                                # deepseek-v4
+            "model.hc_head.hc_head_base",                   # hy-v4
         ),
 
         MODEL_TENSOR.HC_HEAD_FN: (
             "hc_head_fn",                                  # deepseek-v4
+            "model.hc_head.hc_head_fn",                     # hy-v4
         ),
 
         MODEL_TENSOR.HC_HEAD_SCALE: (
             "hc_head_scale",                               # deepseek-v4
+            "model.hc_head.hc_head_scale",                  # hy-v4
         ),
 
         MODEL_TENSOR.HC_ATTN_BASE: (
             "layers.{bid}.hc_attn_base",                  # deepseek-v4
+            "model.layers.{bid}.hc_attn_layer.hc_pre.hc_base", # hy-v4
         ),
 
         MODEL_TENSOR.HC_ATTN_FN: (
             "layers.{bid}.hc_attn_fn",                    # deepseek-v4
+            "model.layers.{bid}.hc_attn_layer.hc_pre.hc_fn", # hy-v4
         ),
 
         MODEL_TENSOR.HC_ATTN_SCALE: (
             "layers.{bid}.hc_attn_scale",                 # deepseek-v4
+            "model.layers.{bid}.hc_attn_layer.hc_pre.hc_scale", # hy-v4
         ),
 
         MODEL_TENSOR.HC_FFN_BASE: (
             "layers.{bid}.hc_ffn_base",                   # deepseek-v4
+            "model.layers.{bid}.hc_mlp_layer.hc_pre.hc_base", # hy-v4
         ),
 
         MODEL_TENSOR.HC_FFN_FN: (
             "layers.{bid}.hc_ffn_fn",                     # deepseek-v4
+            "model.layers.{bid}.hc_mlp_layer.hc_pre.hc_fn", # hy-v4
         ),
 
         MODEL_TENSOR.HC_FFN_SCALE: (
             "layers.{bid}.hc_ffn_scale",                  # deepseek-v4
+            "model.layers.{bid}.hc_mlp_layer.hc_pre.hc_scale", # hy-v4
         ),
 
         MODEL_TENSOR.FFN_GATE_TID2EID: (
