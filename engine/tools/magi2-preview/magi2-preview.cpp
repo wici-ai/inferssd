@@ -382,6 +382,9 @@ int run(const options & args) {
     if (status != LLAMA_MAGI2_PREVIEW_OK) { throw std::runtime_error(error); }
     std::fprintf(stderr, "MAGI-2 denoise %.3f s, %llu expert reads, %llu read bytes\n",
         stats.denoise_us / 1e6, (unsigned long long) stats.expert_reads, (unsigned long long) stats.expert_read_bytes);
+    if (!llama_magi2_preview_begin_media(session.get(), error, sizeof(error))) {
+        throw std::runtime_error(error);
+    }
 
     std::fprintf(stderr, "MAGI-2 decoding video\n");
     std::vector<uint8_t> rgb(size_t(width) * size_t(height) * rgb_stride);

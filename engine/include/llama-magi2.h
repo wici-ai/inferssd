@@ -97,6 +97,11 @@ LLAMA_API enum llama_magi2_preview_status llama_magi2_preview_denoise(
     struct llama_magi2_preview_stats * stats, llama_magi2_preview_progress progress, void * userdata,
     char * error, size_t error_size);
 
+// Release the denoiser's weights, expert cache and graph buffers before
+// admitting the media decoders. Further denoising requires a new session.
+LLAMA_API bool llama_magi2_preview_begin_media(struct llama_magi2_preview_session * session,
+    char * error, size_t error_size);
+
 // Decode the Preview video latent with verified Turbo decoder weights on the
 // same native session/scheduler. For the 10s geometry, output is 125 packed
 // RGB8 frames (12.5 fps), exactly width*height*125*3 caller-owned bytes.

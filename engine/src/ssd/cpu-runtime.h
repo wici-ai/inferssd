@@ -117,6 +117,12 @@ struct llama_ssd_cpu_sink_runtime {
     }
 
     ~llama_ssd_cpu_sink_runtime() {
+        release_storage();
+    }
+
+    // Once its graph has drained, the context can retain admission services
+    // for another stage without holding any routed weights or workspace.
+    void release_storage() {
         prefill.reset();
         if (sink) {
             GGML_LOG_INFO(
@@ -126,6 +132,7 @@ struct llama_ssd_cpu_sink_runtime {
                 calls, read_requests, read_bytes, total_us, read_errors, fallback_count);
             print_cache_stats("before_destroy", cache_decode_active, 0);
             destroy(sink);
+            sink = nullptr;
         }
     }
 
