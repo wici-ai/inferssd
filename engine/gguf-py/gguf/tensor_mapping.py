@@ -733,6 +733,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.ATTN_K_NORM: (
+            "model.layers.{bid}.self_attn.k_rope_only_layernorm",
             "layers.{bid}.attention.k_norm",  # ergo
             "language_model.encoder.layers.{bid}.self_attention.k_layernorm",
             "model.layers.{bid}.self_attn.k_layernorm",                       # persimmon

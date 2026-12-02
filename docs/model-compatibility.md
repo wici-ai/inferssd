@@ -48,6 +48,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | DBRX, Grok, Arctic, AFMoE, GroveMoE, dots, SmallThinker | `dbrx`, `grok`, `arctic`, `afmoe`, `grovemoe`, `dots1`, `smallthinker` |
 | Apertus, Arcee, BitNet, Deci, Jais, Orion, Pangu Embedded, PLM, Seed-OSS, Xverse | `apertus`, `arcee`, `bitnet`, `deci`, `jais`, `jais2`, `orion`, `pangu-embedded`, `plm`, `seed_oss`, `xverse` |
 | BERT and related encoders, Llama Embed, Gemma Embedding | `bert`, `modern-bert`, `neo-bert`, `nomic-bert`, `nomic-bert-moe`, `jina-bert-v2`, `jina-bert-v3`, `eurobert`, `llama-embed`, `gemma-embedding` |
+| Dots3 Note Preview target text | `dots3note` with sparse and sliding-window MLA |
 | Tencent Hy4 target text | `hy_v4` with gated MLA and optional sparse attention with shared indexers |
 | Xing4.0 29B A4B target text | `xing4_0` with multi-head latent attention, four-stream hyper-connections and shared/routed experts |
 | Poolside Laguna XS.2, S-2.1 and M.1 text | `laguna` with full and sliding-window attention and per-head or per-element output gating |
@@ -87,6 +88,12 @@ The port uses llama.cpp [Granite Switch support](https://github.com/ggml-org/lla
 The native `granite_swa` graph runs GraniteSWA and GraniteMoeSWA GGUFs. It uses the shared cache for full and sliding-window attention, reads attention sinks from the checkpoint, and streams dense and routed expert weights with the native SSD budget. The converter accepts both `GraniteSWAForCausalLM` and `GraniteMoeSWAForCausalLM`.
 
 The implementation follows [Granite SWA support](https://github.com/ggml-org/llama.cpp/commit/7221e24f579efbb5fd2a2ced1fffaef1aff2fe0d) and the [b12900 graph and converter](https://github.com/ggml-org/llama.cpp/tree/441d0459869d534e94919e61c2193b4b7e8ef4a4). IBM publishes [Granite Swash 2B](https://huggingface.co/ibm-granite/granite-swash-2b) and [Granite Swash 3B A600M](https://huggingface.co/ibm-granite/granite-swash-3b-a600m) source checkpoints.
+
+## Dots3 Note Preview
+
+The native `dots3note` graph keeps sparse and sliding-window attention in separate caches. The SSD loader streams dense and expert weights for target generation. The converter accepts the published BF16 and block-scaled FP8 text weights and keeps bundled NextN metadata. Media input and NextN execution have separate support paths.
+
+The port follows [llama.cpp Dots3 Note support](https://github.com/ggml-org/llama.cpp/commit/5a32f7b66ef6cfb3e60deea26e3454cc6ad3438c), the [partial-state correction](https://github.com/ggml-org/llama.cpp/commit/e467e5b5e5ba43071d6151b3d881deb9300d000e), and the [b12900 text graph](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/src/models/dots3note.cpp). The quantized releases are available as [ggml-org GGUFs](https://huggingface.co/ggml-org/dots3-note-prev-GGUF/tree/e5e7f6692337c0782c2bb4e2395174fd99879448).
 
 ## Tencent Hy4
 
