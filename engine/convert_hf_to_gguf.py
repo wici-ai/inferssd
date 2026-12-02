@@ -16611,6 +16611,8 @@ class KimiVLModel(MmprojModel):
 class KimiK25Model(MmprojModel):
     """Kimi-K2.5 with MoonViT3d vision encoder"""
 
+    projector_type = gguf.VisionProjectorType.KIMIK25
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
@@ -16632,7 +16634,7 @@ class KimiK25Model(MmprojModel):
         super().set_gguf_parameters()
         assert self.hparams_vision is not None
 
-        self.gguf_writer.add_clip_projector_type(gguf.VisionProjectorType.KIMIK25)
+        self.gguf_writer.add_clip_projector_type(self.projector_type)
 
         # Position embedding parameters (for interpolation)
         self.gguf_writer.add_uint32("vision.pos_emb_height", self.hparams_vision.get("init_pos_emb_height", 64))
@@ -16641,7 +16643,10 @@ class KimiK25Model(MmprojModel):
 
         # Projector parameters
         self.gguf_writer.add_vision_use_gelu(self.hparams_vision.get("projector_hidden_act", "gelu") == "gelu")
-        self.gguf_writer.add_vision_attention_layernorm_eps(self.hparams_vision.get("projector_ln_eps", 1e-5))
+        norm_eps = self.hparams_vision.get("projector_ln_eps", 1e-5)
+        if self.projector_type == gguf.VisionProjectorType.KIMIK31:
+            norm_eps = torch.finfo(torch.float32).eps
+        self.gguf_writer.add_vision_attention_layernorm_eps(norm_eps)
         self.gguf_writer.add_vision_projector_scale_factor(self.merge_kernel_size[0])
 
         # Image size limits
@@ -16668,7 +16673,7 @@ class KimiK25Model(MmprojModel):
             return
 
         assert self.hparams_vision is not None
-        n_head = self.hparams_vision.get("num_attention_heads", 16)
+        n_head = self.hparams_vision.get("num_attention_heads", self.hparams_vision.get("vt_num_attention_heads", 16))
 
         # Permute Q/K weights/biases from interleaved to split RoPE format
         # This allows using build_rope_2d at runtime without post-permutation.
@@ -16702,6 +16707,35 @@ class KimiK25Model(MmprojModel):
             name = name.replace(".proj.2.", ".proj.linear_2.")
 
         yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("KimiK31ForConditionalGeneration")
+class KimiK31VisionModel(KimiK25Model):
+    projector_type = gguf.VisionProjectorType.KIMIK31
+
+    def get_tensors(self) -> Iterator[tuple[str, Tensor]]:
+        for name, read in self.model_tensors.items():
+            if name.startswith(("vision_tower.", "mm_projector.")):
+                yield name, read()
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # These two projector layers are independent of the number of ViT blocks.
+        if name in ("mm_projector.proj.0.weight", "mm_projector.proj.2.weight"):
+            projection = 1 if name == "mm_projector.proj.0.weight" else 2
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.V_MMPROJ, projection), data_torch
+            return
+        yield from super().modify_tensors(data_torch, name, bid)
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        assert self.hparams_vision is not None
+        if self.hparams_vision.get("norm_type") != "rmsnorm" or self.hparams_vision.get("mm_projector_type") != "patchmergerv2":
+            raise ValueError("Kimi K3.1 vision requires RMSNorm and the patchmergerv2 projector")
+        heads = self.find_vparam(["vt_num_attention_heads", "num_attention_heads"])
+        qkv_width = self.hparams_vision["qkv_hidden_size"]
+        if heads <= 0 or qkv_width <= 0 or qkv_width % (heads * 4) != 0:
+            raise ValueError("invalid Kimi K3.1 vision heads or QKV width")
+        self.gguf_writer.add_vision_head_dim(qkv_width // heads)
 
 
 @ModelBase.register("CogVLMForCausalLM")
