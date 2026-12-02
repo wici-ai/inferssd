@@ -7,6 +7,14 @@ from .constants import MODEL_ARCH, MODEL_TENSOR, MODEL_TENSORS, TENSOR_NAMES
 
 class TensorNameMap:
     mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
+        MODEL_TENSOR.A_ENC_ASP_TDNN: (
+            "speaker_encoder.asp.tdnn.conv",
+        ),
+
+        MODEL_TENSOR.A_ENC_ASP_ATTN: (
+            "speaker_encoder.asp.conv",
+        ),
+
         MODEL_TENSOR.OUTPUT_RES_QUERY: (
             "model.final_input.query",      # inkling2
             "model.attn_res.output_query",  # inkling2
@@ -202,6 +210,14 @@ class TensorNameMap:
     }
 
     block_mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
+        MODEL_TENSOR.A_ENC_SE_CONV2: (
+            "speaker_encoder.blocks.{bid}.se_block.conv2",
+        ),
+
+        MODEL_TENSOR.A_ENC_SE_CONV1: (
+            "speaker_encoder.blocks.{bid}.se_block.conv1",
+        ),
+
         MODEL_TENSOR.ATTN_PASS_LORA_DOWN: (
             "layers.{bid}.mixer.pass_lora_down",  # metis16
         ),
@@ -2470,6 +2486,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_CONV1D: (
+            "speaker_encoder.blocks.{bid}.conv",
             "audio_tower.conv{bid}", # ultravox
             "conformer.pre_encode.conv.{bid}", # lfm2
             "model.audio_tower.subsample_conv_projection.conv_{bid}.conv", # gemma3n
@@ -2489,6 +2506,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_CONV_OUT: (
+            "speaker_encoder.mfa.conv",
             "audio_tower.conv_out", # qwen3omni
         ),
 
@@ -2647,6 +2665,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_MMPROJ_FC: (
+            "speaker_encoder.fc",
             "audio.multi_modal_projector.linear", # qwen2audio
             "audio_tower.proj", # qwen2omni
             "model.audio_tower.output_proj" # gemma4
@@ -2671,11 +2690,13 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_CONV_PW1: (
+            "speaker_encoder.blocks.{bid}.tdnn1.conv",
             "conformer.layers.{bid}.conv.pointwise_conv1", # lfm2
             "conformer.layers.{bid}.lconv1d.linear_start", # gemma3n
         ),
 
         MODEL_TENSOR.A_ENC_CONV_PW2: (
+            "speaker_encoder.blocks.{bid}.tdnn2.conv",
             "conformer.layers.{bid}.conv.pointwise_conv2", # lfm2
             "conformer.layers.{bid}.lconv1d.linear_end", # gemma3n
         ),
