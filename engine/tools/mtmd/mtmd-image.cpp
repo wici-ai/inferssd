@@ -143,12 +143,16 @@ struct img_tool {
     // calculate the size of the **resized** image, while preserving the aspect ratio
     // the calculated size will have min_pixels <= W*H <= max_pixels
     // this is referred as "smart_resize" in transformers code
-    static clip_image_size calc_size_preserved_ratio(const clip_image_size & inp_size, const int align_size, const int min_pixels, const int max_pixels) {
+    static clip_image_size calc_size_preserved_ratio(const clip_image_size & inp_size, const int align_size,
+            const int min_pixels, const int max_pixels, const bool round_half_even = false) {
         GGML_ASSERT(align_size > 0);
         const int width  = inp_size.width;
         const int height = inp_size.height;
 
-        auto round_by_factor = [f = align_size](float x) { return static_cast<int>(std::round(x / static_cast<float>(f))) * f; };
+        auto round_by_factor = [f = align_size, round_half_even](float x) {
+            const float result = x / static_cast<float>(f);
+            return static_cast<int>(round_half_even ? std::nearbyint(result) : std::round(result)) * f;
+        };
         auto ceil_by_factor  = [f = align_size](float x) { return static_cast<int>(std::ceil(x / static_cast<float>(f))) * f; };
         auto floor_by_factor = [f = align_size](float x) { return static_cast<int>(std::floor(x / static_cast<float>(f))) * f; };
 
@@ -943,7 +947,8 @@ bool mtmd_image_preprocessor_dyn_size::preprocess(const clip_image_u8 & img, cli
         original_size,
         hparams.patch_size * cur_merge,
         hparams.image_min_pixels,
-        hparams.image_max_pixels);
+        hparams.image_max_pixels,
+        hparams.image_round_half_even);
     img_tool::resize(img, resized_image, target_size,
                         hparams.image_resize_algo,
                         hparams.image_resize_pad,

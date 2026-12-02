@@ -144,3 +144,11 @@ The port follows the [llama.cpp b12900 DeepSeek V3.2 target graph](https://githu
 ## Multimodal models
 
 The native server accepts a matching projector GGUF with `--mmproj`. Supported image-input families include LLaVA 1.5/1.6, MiniCPM-V, Pixtral, InternVL 2.5/3, Qwen2-VL, Qwen2.5-VL, Qwen3-VL, LFM2-VL and the vision-capable Gemma 3/4 variants. Supported audio-input families include Ultravox 0.5, Voxtral Mini, Qwen2-Audio, Qwen3-ASR and Gemma 4 E2B/E4B. Qwen2.5-Omni supports image and audio input. [InferSSD projector dispatch](../engine/tools/mtmd/clip.cpp) · [llama.cpp multimodal model list](https://github.com/ggml-org/llama.cpp/blob/08dc1cea9e96f2f6fab5ba0dcb29d5f2b802090d/docs/multimodal.md#pre-quantized-models)
+
+### EXAONE 4.5
+
+Use the publisher's `exaone4` text GGUF with its `exaone4_5` vision projector. The
+native projector uses the shared GGUF weight budget and supports grouped-query
+vision attention, mixed full and windowed attention, and the publisher's image
+resizing and marker tokens. The bundled NextN weights are reserved for a
+speculative decoder. [Publisher GGUFs](https://huggingface.co/LGAI-EXAONE/EXAONE-4.5-33B-GGUF/tree/0e969634ef24db05151b435970297a6dee634b7e) · [upstream vision port](https://github.com/ggml-org/llama.cpp/pull/21733)
