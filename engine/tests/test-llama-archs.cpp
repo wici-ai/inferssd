@@ -913,8 +913,8 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_file_model_and_ctx(cons
 }
 
 // Writes the GGUF file PATH: the metadata KV and every tensor of MODEL. With NEXTN it also holds the
-// tensors of one NextN block after the model's blocks, as KV must then count: each tensor of the model's
-// last block once more, under the next block's index and zero, and a tensor only a NextN block has.
+// tensors of one NextN block after the model's blocks. Copy the last decoder block's tensors when they
+// use the blk. prefix and always add a NextN-only tensor, including for encoder-only models.
 static void save_model_file(const llama_model * model, const gguf_context * kv, const std::string & path, bool nextn) {
     gguf_context_ptr out(gguf_init_empty());
     gguf_set_kv(out.get(), kv);
@@ -936,7 +936,6 @@ static void save_model_file(const llama_model * model, const gguf_context * kv, 
                 bytes += ggml_nbytes(named.second);
             }
         }
-        GGML_ASSERT(!block.empty());
         const ggml_init_params params = { bytes + (block.size() + 1) * (ggml_tensor_overhead() + GGML_MEM_ALIGN), nullptr, false };
         ctx.reset(ggml_init(params));
         std::vector<ggml_tensor *> head;
