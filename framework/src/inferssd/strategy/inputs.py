@@ -28,6 +28,7 @@ from inferssd.machine.characteristics import (
     TEXT,
     Characteristics,
     array,
+    flag,
     nullable,
     record,
 )
@@ -84,6 +85,8 @@ class Experts:
     # Ordered, distinct (up, gate, down) combinations when counts cannot recover the GPU result.
     # Only these models need an additional field in the existing recording format.
     layer_formats: tuple[tuple[str, str, str], ...] = ()
+    # None preserves recordings made before the engine reported its capability.
+    grouped_executor: Optional[bool] = None
 
     @property
     def roles(self) -> tuple[Role, Role, Role]:
@@ -232,6 +235,7 @@ def facts_from_engine(model: Mapping[str, Any]) -> ModelFacts:
             expert_bytes=experts["expert_bytes"],
             expert_read_bytes=experts["expert_read_bytes"],
             format_bytes=_ranked(per_format),
+            grouped_executor=experts.get("grouped_executor"),
         )
         possible_retired = "IQ2_XXS" in counts["up"] and "Q2_K" in counts["down"]
         if len(formats) > 1 and (possible_retired or not GPU_EXPERT_TYPES.issuperset(per_format)):
@@ -307,7 +311,10 @@ EXPERTS_RECORD = record(
         "expert_read_bytes": POSITIVE,
         "format_bytes": _type_bytes,
     },
-    optional={"layer_formats": array(record({role: TEXT for role in ROLES}), minimum=1)},
+    optional={
+        "layer_formats": array(record({role: TEXT for role in ROLES}), minimum=1),
+        "grouped_executor": flag,
+    },
 )
 MODEL_RECORD = record(
     {
@@ -367,6 +374,11 @@ def model_facts_json(facts: ModelFacts) -> dict[str, object]:
             "expert_bytes": experts.expert_bytes,
             "expert_read_bytes": experts.expert_read_bytes,
             "format_bytes": [list(item) for item in experts.format_bytes],
+            **(
+                {"grouped_executor": experts.grouped_executor}
+                if experts.grouped_executor is not None
+                else {}
+            ),
         },
     }
 
@@ -405,6 +417,7 @@ def model_facts_from(value: object) -> ModelFacts:
                 (fmt["up"].upper(), fmt["gate"].upper(), fmt["down"].upper())
                 for fmt in experts.get("layer_formats", ())
             ),
+            grouped_executor=experts.get("grouped_executor"),
         )
     return ModelFacts(
         paths=tuple(item["paths"]),

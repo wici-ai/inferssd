@@ -211,6 +211,32 @@ def test_qwen3next_keeps_experts_resident_when_they_fit(tmp_path):
     assert json.loads(result.outputs[-1].text)["effective"]["values"]["expert.source"] == []
 
 
+@pytest.mark.parametrize("platform", ["darwin", "windows"])
+@pytest.mark.parametrize("grouped_executor", [True, False, None])
+def test_native_capability_selects_grouped_experts_for_oversized_models(
+    tmp_path, platform, grouped_executor
+):
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
+    model_file(
+        Path(spec.model),
+        host,
+        [("blk.0.attn_norm.weight", (4096,), F32)]
+        + [(f"blk.0.ffn_{r}_exps.weight", (4096, 4096, 32), Q8_0) for r in ("up", "gate", "down")],
+        {"general.architecture": "deepseek32"},
+    )
+    if grouped_executor is not None:
+        host["model_facts"]["experts"]["grouped_executor"] = grouped_executor
+    host["available_memory"] = 640 << 20
+
+    result = resolve(replace(inputs, profile=None), spec, adapter, out, platform)
+
+    assert ("--defer-experts" in result.argv) is (grouped_executor is True)
+    receipt = json.loads(result.outputs[-1].text)
+    assert receipt["effective"]["values"]["expert.source"] == (
+        [spec.model] if grouped_executor is True else []
+    )
+
+
 def test_explicit_cap_selects_the_native_reader_and_respects_available_memory(tmp_path):
     inputs, spec, host, adapter, out = setup(tmp_path, "darwin", automatic=True)
     host["available_memory"] = 640 << 20

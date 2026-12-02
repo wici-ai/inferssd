@@ -220,6 +220,7 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
     number(out, expert_bytes);
     out += ",\"expert_read_bytes\":";
     number(out, expert_read_bytes);
+    out += tuned ? ",\"grouped_executor\":true" : ",\"grouped_executor\":false";
     out += '}';
 #else
     out += "null";

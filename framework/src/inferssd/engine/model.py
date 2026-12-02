@@ -21,6 +21,7 @@ from inferssd.machine.characteristics import (
     TEXT,
     Check,
     array,
+    flag,
     integer,
     mapping,
     nullable,
@@ -68,7 +69,8 @@ EXPERTS = record(
         "read_bytes": record({role: POSITIVE for role in ROLES}),
         "expert_bytes": POSITIVE,
         "expert_read_bytes": POSITIVE,
-    }
+    },
+    optional={"grouped_executor": flag},
 )
 TENSOR = record(
     {

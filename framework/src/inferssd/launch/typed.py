@@ -93,7 +93,7 @@ MODEL_OPTIONS = frozenset(
 
 # Each model profile's chat template: a bundled template replaces the GGUF's,
 # and None keeps the template in the GGUF. The expert count comes from the model.
-# SSD expert streaming is selected by architecture. Other models use the ordinary graph.
+# Profiles supply optional templates and sampling defaults.
 PROFILES: dict[str, Optional[str]] = {
     "dsv": "deepseek-ai-DeepSeek-V4.1.jinja",
     "muse": "muse-spark.jinja",
@@ -103,7 +103,7 @@ PROFILES: dict[str, Optional[str]] = {
     "qwen35moe": None,  # Qwen3.6-35B-A3B; its GGUF carries the model's sampling
     "gemma4": None,  # Gemma 4
 }
-# Architectures with a routed SSD executor in llama_ssd::describe_experts.
+# Profile mapping and capability fallback for older engine recordings.
 SSD_ARCHITECTURES = {
     "deepseek41": "dsv",
     "muse-spark": "muse",
@@ -481,10 +481,12 @@ def _resolve(
     available = cast(Optional[int], s.value("available_memory")) if streams_weights else None
     host_limit = memory if available is None else min(memory, available)
     routed = facts.experts
-    experts = (
-        routed is not None and facts.architecture in SSD_ARCHITECTURES and not spec.no_ssd_experts
+    legacy_experts = facts.architecture in SSD_ARCHITECTURES
+    grouped = routed.grouped_executor if routed is not None else None
+    experts = routed is not None and not spec.no_ssd_experts and (
+        legacy_experts if grouped is None else grouped and (legacy_experts or streams_weights)
     )
-    if experts and facts.architecture == "qwen3next" and not s.inputs.profile:
+    if experts and (not legacy_experts or facts.architecture == "qwen3next") and not s.inputs.profile:
         experts = spec.weight_budget_mib is not None or facts.total_tensor_bytes > host_weight_room(
             host_limit
         )
@@ -539,6 +541,7 @@ def _resolve(
         and automatic_host_limit is not None
         or explicit_stream_mib is not None
         or profile in ("kimi-k3", "qwen3next")
+        or experts and not legacy_experts
         or not experts
         and profile != "gemma4"
     )
