@@ -1433,6 +1433,9 @@ class GGUFWriter:
     def add_normalizer_nfc(self, value: bool) -> None:
         self.add_bool(Keys.Tokenizer.NORMALIZER_NFC, value)
 
+    def add_normalizer_lowercase(self, value: bool) -> None:
+        self.add_bool(Keys.Tokenizer.NORMALIZER_LOWERCASE, value)
+
     def add_remove_extra_whitespaces(self, value: bool) -> None:
         self.add_bool(Keys.Tokenizer.REMOVE_EXTRA_WS, value)
 

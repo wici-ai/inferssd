@@ -372,6 +372,7 @@ class Keys:
         PRECOMPILED_CHARSMAP = "tokenizer.ggml.precompiled_charsmap"
         SUPPRESS_TOKENS      = "tokenizer.ggml.suppress_tokens"
         NORMALIZER_NFC       = "tokenizer.ggml.normalizer.nfc"
+        NORMALIZER_LOWERCASE = "tokenizer.ggml.normalizer.lowercase"
         HF_JSON              = "tokenizer.huggingface.json"
         RWKV                 = "tokenizer.rwkv.world"
         CHAT_TEMPLATE        = "tokenizer.chat_template"
@@ -1409,6 +1410,10 @@ class MODEL_TENSOR(IntEnum):
     A_GEN_WAV_UP_NORM = auto()
     A_GEN_WAV_UP_PW1 = auto()
     A_GEN_WAV_UP_PW2 = auto()
+    A_GEN_WAV_INPUT = auto()
+    A_GEN_WAV_NORM = auto()
+    A_GEN_WAV_OUTPUT_NORM = auto()
+    A_GEN_WAV_OUTPUT = auto()
 
     ATTN_RESID_ALPHA = auto()
     ATTN_RESID_BETA = auto()
@@ -1693,6 +1698,10 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.A_GEN_WAV_UP_NORM:         "a.gen.wav.up.blk.{bid}.norm",
     MODEL_TENSOR.A_GEN_WAV_UP_PW1:          "a.gen.wav.up.blk.{bid}.pw1",
     MODEL_TENSOR.A_GEN_WAV_UP_PW2:          "a.gen.wav.up.blk.{bid}.pw2",
+    MODEL_TENSOR.A_GEN_WAV_INPUT:           "a.gen.wav.input",
+    MODEL_TENSOR.A_GEN_WAV_NORM:            "a.gen.wav.norm",
+    MODEL_TENSOR.A_GEN_WAV_OUTPUT_NORM:     "a.gen.wav.output_norm",
+    MODEL_TENSOR.A_GEN_WAV_OUTPUT:          "a.gen.wav.output",
     MODEL_TENSOR.OUTPUT_RES_QUERY:          "output_res_query",
     MODEL_TENSOR.ATTN_REL:                  "blk.{bid}.attn_rel",
     MODEL_TENSOR.ATTN_REL_BIAS:             "blk.{bid}.attn_rel_bias",
@@ -2385,6 +2394,10 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.A_GEN_WAV_UP_NORM,
         MODEL_TENSOR.A_GEN_WAV_UP_PW1,
         MODEL_TENSOR.A_GEN_WAV_UP_PW2,
+        MODEL_TENSOR.A_GEN_WAV_INPUT,
+        MODEL_TENSOR.A_GEN_WAV_NORM,
+        MODEL_TENSOR.A_GEN_WAV_OUTPUT_NORM,
+        MODEL_TENSOR.A_GEN_WAV_OUTPUT,
         MODEL_TENSOR.V_MMPROJ,
         MODEL_TENSOR.V_MMPROJ_FC,
         MODEL_TENSOR.V_MMPROJ_MLP,
@@ -7029,6 +7042,7 @@ class VisionProjectorType:
     MUSE_GLIMMER = "muse-glimmer"
     MUSE_SPARK_AUDIO = "muse-spark-audio"
     KOKORO = "kokoro"
+    SOPRANO = "soprano"
     QWEN3TTS_SPKENC = "qwen3tts_spkenc" # audio: ECAPA-TDNN speaker encoder
     QWEN3TTS_GEN = "qwen3tts_gen" # audio generation: code_predictor
     ZONOS3_GEN = "zonos3_gen" # audio generation: codebook heads and ZAC decoder

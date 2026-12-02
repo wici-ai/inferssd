@@ -1012,7 +1012,8 @@ class ModelBase:
         if not is_mistral_format:
             for load_hparams in (load_tiny_voca_hparams, load_kokoro_hparams, load_pockettts_hparams,
                                  load_vllm_decision2_hparams, load_inkling2_hparams,
-                                 load_zonos3_hparams, load_moshi_hparams, load_d1_omni_hparams):
+                                 load_zonos3_hparams, load_moshi_hparams, load_d1_omni_hparams,
+                                 load_soprano_hparams):
                 if (hparams := load_hparams(dir_model)) is not None:
                     return hparams
 
@@ -23475,6 +23476,95 @@ def _is_kokoro_checkpoint(dir_model: Path) -> bool:
     with open(dir_model / "config.json", encoding="utf-8") as f:
         config = json.load(f)
     return "plbert" in config and "istftnet" in config and "vocab" in config
+
+
+def load_soprano_hparams(dir_model: Path) -> dict[str, Any] | None:
+    if not all((dir_model / name).is_file() for name in ("decoder.pth", "config.json", "tokenizer.json")):
+        return None
+    config = json.loads((dir_model / "config.json").read_text(encoding="utf-8"))
+    if config.get("model_type") != "qwen3" or config.get("bos_token_id") != 3 or config.get("eos_token_id") != 3:
+        return None
+    tokenizer = json.loads((dir_model / "tokenizer.json").read_text(encoding="utf-8"))
+    added = {token["id"]: token["content"] for token in tokenizer.get("added_tokens", [])}
+    if [added.get(i) for i in range(4)] != ["[UNK]", "[TEXT]", "[START]", "[STOP]"]:
+        return None
+    config["text_config"] = {"architectures": ["SopranoTextModel"]}
+    config["architectures"] = ["SopranoModel"]
+    return config
+
+
+@ModelBase.register("SopranoTextModel")
+class SopranoTextModel(Qwen3Model):
+    model_arch = gguf.MODEL_ARCH.QWEN3
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        return "soprano"
+
+    def set_vocab(self):
+        super().set_vocab()
+        self.gguf_writer.add_unk_token_id(0)
+        self.gguf_writer.add_normalizer_lowercase(True)
+
+
+@ModelBase.register("SopranoModel")
+class SopranoModel(MmprojModel):
+    has_vision_encoder = False
+    has_audio_encoder = False
+
+    def _load_decoder(self) -> dict[str, Tensor]:
+        state = torch.load(self.dir_model / "decoder.pth", map_location="cpu", mmap=True, weights_only=True)
+        return state.get("state_dict", state)
+
+    def get_audio_config(self):
+        state = self._load_decoder()
+        n_embd, n_inp, _ = state["decoder.embed.weight"].shape
+        n_ff = state["decoder.convnext.0.pwconv1.weight"].shape[0]
+        n_layer = sum(name.endswith(".pwconv1.weight") for name in state)
+        if n_inp != self.n_embd_text:
+            raise ValueError(f"Soprano decoder expects {n_inp} inputs but the backbone has {self.n_embd_text}")
+        return {"num_hidden_layers": n_layer, "hidden_size": n_embd, "intermediate_size": n_ff}
+
+    def set_gguf_parameters(self):
+        self.gguf_writer.add_file_type(self.ftype)
+        self.gguf_writer.add_clip_has_gen_audio_encoder(True)
+        self.gguf_writer.add_clip_gen_audio_projector_type(gguf.VisionProjectorType.SOPRANO)
+        self.gguf_writer.add_gen_audio_projection_dim(self.n_embd_text)
+        self.gguf_writer.add_gen_audio_embedding_length(self.hparams["hidden_size"])
+        self.gguf_writer.add_gen_audio_feed_forward_length(self.hparams["intermediate_size"])
+        self.gguf_writer.add_gen_audio_block_count(self.hparams["num_hidden_layers"])
+        self.gguf_writer.add_gen_audio_head_count(1)
+        self.gguf_writer.add_gen_audio_attention_layernorm_eps(1e-6)
+
+    def get_tensors(self):
+        yield from self._load_decoder().items()
+
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        if "dwconv.weight" in new_name or (name == "decoder.embed.weight" and n_dims == 3):
+            return gguf.GGMLQuantizationType.F16
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+    def modify_tensors(self, data_torch, name, bid):
+        if name == "head.istft.window":
+            # Vectorized cosine can round differently across ATen builds.
+            if not torch.allclose(data_torch.float(), torch.hann_window(data_torch.shape[0]),
+                                  rtol=0, atol=torch.finfo(torch.float32).eps):
+                raise ValueError("Soprano requires a periodic Hann window")
+            return
+        if name == "decoder.embed.weight" and data_torch.shape[-1] == 1:
+            data_torch = data_torch.squeeze(-1)
+
+        T = gguf.MODEL_TENSOR
+        if name.startswith("decoder.convnext."):
+            _, _, block, key, *suffix = name.split(".")
+            block_map = {"dwconv": T.A_GEN_WAV_UP_DWCONV, "norm": T.A_GEN_WAV_UP_NORM,
+                         "pwconv1": T.A_GEN_WAV_UP_PW1, "pwconv2": T.A_GEN_WAV_UP_PW2,
+                         "gamma": T.A_GEN_WAV_UP_GAMMA}
+            yield self.format_tensor_name(block_map[key], int(block), suffix="".join("." + s for s in suffix)), data_torch
+            return
+        tensor_map = {"decoder.embed": T.A_GEN_WAV_INPUT, "decoder.norm": T.A_GEN_WAV_NORM,
+                      "decoder.final_layer_norm": T.A_GEN_WAV_OUTPUT_NORM, "head.out": T.A_GEN_WAV_OUTPUT}
+        key, suffix = name.rsplit(".", 1)
+        yield self.format_tensor_name(tensor_map[key], suffix="." + suffix), data_torch
 
 
 def load_kokoro_hparams(dir_model: Path) -> dict[str, Any] | None:
