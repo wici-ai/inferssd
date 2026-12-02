@@ -10009,7 +10009,7 @@ class Gemma4Model(Gemma3Model):
         if name.endswith("per_dim_scale") or name.endswith("layer_scalar"):
             name = name + ".weight"
 
-        if "language_model." not in name and "rope_freqs" not in name:
+        if self.model_arch != gguf.MODEL_ARCH.GEMMA4_ASSISTANT and "language_model." not in name and "rope_freqs" not in name:
             return # skip non-language model tensors
 
         name = name.replace("language_model.", "")
@@ -10026,6 +10026,21 @@ class Gemma4Model(Gemma3Model):
             name += ".weight"
 
         yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("Gemma4AssistantForCausalLM", "Gemma4UnifiedAssistantForCausalLM")
+class Gemma4AssistantModel(Gemma4Model):
+    model_arch = gguf.MODEL_ARCH.GEMMA4_ASSISTANT
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id=remote_hf_model_id)
+        # The GGUF assistant uses dense logits, like the upstream runtime.
+        return {name: load for name, load in tensors.items() if "masked_embedding" not in name}
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_embedding_length_out(self.hparams["backbone_hidden_size"])
+        self.gguf_writer.add_nextn_predict_layers(self.block_count)
 
 
 @ModelBase.register("EmbeddingGemma2Model")
