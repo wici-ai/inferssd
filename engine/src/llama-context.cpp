@@ -3476,6 +3476,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
     uint32_t res = std::max<uint32_t>(1024u, 8u*model.n_tensors());
+    if (model.arch == LLM_ARCH_HRM_TEXT) {
+        // Node count follows the unrolled stack invocations, rather than the number of stored tensors.
+        res = std::max(res, 1024u + 64u * model.hparams.n_layer);
+    }
     if (model.arch == LLM_ARCH_XING4_0) {
         // Each extra normalization round emits nine nodes at each of two hyper-connections.
         const uint64_t sinkhorn_nodes = uint64_t{18} * (model.hparams.dsv4_hc_sinkhorn_iters - 1) * model.hparams.n_layer;

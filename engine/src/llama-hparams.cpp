@@ -258,7 +258,13 @@ bool llama_hparams::has_kv(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_block() const {
-    return n_weight_layers() + nextn_predict_layers;
+    return (n_hrm_layers_per_stack ? n_layer : n_weight_layers()) + nextn_predict_layers;
+}
+
+uint32_t llama_hparams::hrm_weight_layer(uint32_t slot) const {
+    const uint32_t pass = slot / n_hrm_layers_per_stack;
+    const bool high = pass % (n_hrm_l_cycles + 1) == n_hrm_l_cycles;
+    return slot % n_hrm_layers_per_stack + (high ? n_hrm_layers_per_stack : 0);
 }
 
 uint32_t llama_hparams::n_layer_kv() const {

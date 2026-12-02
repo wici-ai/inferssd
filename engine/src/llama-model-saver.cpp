@@ -214,7 +214,13 @@ void llama_model_saver::add_kv_from_model() {
     if (model->arch == LLM_ARCH_GEMMA_EMBEDDING2) {
         add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER,    hparams.n_embd_per_layer);
     }
-    add_kv(LLM_KV_BLOCK_COUNT,                       hparams.n_weight_layers());
+    add_kv(LLM_KV_BLOCK_COUNT, model->arch == LLM_ARCH_HRM_TEXT ? hparams.n_layer : hparams.n_weight_layers());
+    if (model->arch == LLM_ARCH_HRM_TEXT) {
+        add_kv(LLM_KV_HRM_LAYERS_PER_STACK, hparams.n_hrm_layers_per_stack);
+        add_kv(LLM_KV_HRM_H_CYCLES, hparams.n_hrm_h_cycles);
+        add_kv(LLM_KV_HRM_L_CYCLES, hparams.n_hrm_l_cycles);
+        add_kv(LLM_KV_HRM_PREFIX_LM, hparams.hrm_prefix_lm);
+    }
     if (model->arch == LLM_ARCH_NANBEIGE) {
         add_kv(LLM_KV_NUM_LOOPS, hparams.num_loops);
         add_kv(LLM_KV_SKIP_LOOP_FINAL_NORM, hparams.skip_loop_final_norm);
@@ -626,6 +632,7 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->hc_head_scale);
     add_tensor(model->res_scale_in);
     add_tensor(model->res_scale_in_b);
+    add_tensor(model->hrm_z_l_init);
     if (model->arch == LLM_ARCH_HY_V4_FLASH) {
         add_tensor(model->per_layer_tok_embd);
     }
@@ -634,7 +641,8 @@ void llama_model_saver::add_tensors_from_model() {
         add_tensor(model->per_layer_proj_norm);
     }
 
-    const size_t weight_layers = model->layers.size() / model->hparams.num_loops;
+    const size_t weight_layers = model->arch == LLM_ARCH_HRM_TEXT
+            ? model->hparams.n_weight_layers() : model->layers.size() / model->hparams.num_loops;
     for (size_t il = 0; il < weight_layers; ++il) {
         const auto & layer = model->layers[il];
         for (size_t i = 0; i < sizeof(layer)/sizeof(struct ggml_tensor *); ++i) {

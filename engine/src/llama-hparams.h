@@ -400,7 +400,16 @@ struct llama_hparams {
     uint32_t num_loops = 1;
     bool skip_loop_final_norm = false;
     // Weight blocks can be reused across passes, each with its own KV history.
-    uint32_t n_weight_layers() const { return n_layer / num_loops; }
+    uint32_t n_hrm_layers_per_stack = 0;
+    uint32_t n_hrm_h_cycles = 0;
+    uint32_t n_hrm_l_cycles = 0;
+    bool     hrm_prefix_lm = false;
+
+    uint32_t n_weight_layers() const {
+        return n_hrm_layers_per_stack ? 2 * n_hrm_layers_per_stack : n_layer / num_loops;
+    }
+
+    uint32_t hrm_weight_layer(uint32_t slot) const;
     uint32_t n_block() const;
 
     // the layers loaded: the model's and the MTP head's

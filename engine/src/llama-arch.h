@@ -181,6 +181,7 @@ enum llm_arch {
     LLM_ARCH_MINIMAX_01 = 168,
     LLM_ARCH_NANBEIGE = 169,
     LLM_ARCH_ZAYA1 = 170,
+    LLM_ARCH_HRM_TEXT = 171,
 };
 
 enum llm_kv {
@@ -456,6 +457,10 @@ enum llm_kv {
     LLM_KV_ATTENTION_KV_SOURCE_MAP,
     LLM_KV_TOKENIZER_SUPPRESS_TOKENS,
     LLM_KV_ROUTER_HIDDEN_SIZE,
+    LLM_KV_HRM_LAYERS_PER_STACK,
+    LLM_KV_HRM_H_CYCLES,
+    LLM_KV_HRM_L_CYCLES,
+    LLM_KV_HRM_PREFIX_LM,
 };
 
 enum llm_tensor {
@@ -775,6 +780,7 @@ enum llm_tensor {
     LLM_TENSOR_ROUTER_FC1,
     LLM_TENSOR_ROUTER_FC2,
     LLM_TENSOR_ROUTER_OUT,
+    LLM_TENSOR_HRM_Z_L_INIT,
 };
 
 enum llm_tensor_layer {

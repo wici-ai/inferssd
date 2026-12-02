@@ -125,7 +125,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     uint32_t n_head  = 2;
     uint32_t n_ff    = 384;
     uint32_t n_layer = 2;
-    if (arch == LLM_ARCH_ZAYA1) {
+    if (arch == LLM_ARCH_HRM_TEXT) {
+        n_layer = 12; // Two layers per stack, two high cycles and two low cycles.
+    } else if (arch == LLM_ARCH_ZAYA1) {
         n_head = 4;
     } else if (arch == LLM_ARCH_LLAMA4) {
         n_layer = 4; // hparams.n_no_rope_layer_step is hard-coded to 4
@@ -386,6 +388,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             gguf_set_arr_data(ret.get(), LLM_KV(arch)(LLM_KV_ATTENTION_INDEXER_TYPES).c_str(),
                     GGUF_TYPE_BOOL, indexers.data(), indexers.size());
         }
+    }
+
+    if (arch == LLM_ARCH_HRM_TEXT) {
+        ms.add_kv(LLM_KV_HRM_LAYERS_PER_STACK, uint32_t(2));
+        ms.add_kv(LLM_KV_HRM_H_CYCLES, uint32_t(2));
+        ms.add_kv(LLM_KV_HRM_L_CYCLES, uint32_t(2));
+        ms.add_kv(LLM_KV_HRM_PREFIX_LM, true);
     }
 
     if (arch == LLM_ARCH_ZAYA1) {

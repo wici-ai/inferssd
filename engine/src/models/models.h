@@ -705,6 +705,13 @@ struct llm_build_zaya1 : public llm_graph_context {
             ggml_tensor *& router_state, int il);
 };
 
+struct llm_build_hrm_text : public llm_graph_context {
+    llm_build_hrm_text(const llama_model & model, const llm_graph_params & params);
+
+    ggml_tensor * build_stack(const llama_model & model, llm_graph_input_attn_kv * inp_attn,
+            ggml_tensor * inp_pos, ggml_tensor * cur, int slot_base) const;
+};
+
 struct llm_build_minimax_01 : public llm_graph_context {
     llm_build_minimax_01(const llama_model & model, const llm_graph_params & params);
 };

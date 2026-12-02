@@ -690,6 +690,7 @@ struct llama_model {
     struct ggml_tensor * tok_embd   = nullptr;
     struct ggml_tensor * res_scale_in   = nullptr;
     struct ggml_tensor * res_scale_in_b = nullptr;
+    struct ggml_tensor * hrm_z_l_init = nullptr;
     struct ggml_tensor * value_embd = nullptr;
     struct ggml_tensor * type_embd  = nullptr;
     struct ggml_tensor * pos_embd   = nullptr;

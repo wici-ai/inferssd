@@ -78,6 +78,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_OLMOE,            "olmoe"            },
     { LLM_ARCH_LAGUNA,          "laguna"         },
     { LLM_ARCH_NANBEIGE,        "nanbeige"       },
+    { LLM_ARCH_HRM_TEXT,        "hrm_text"       },
     { LLM_ARCH_RICURSIVE,       "ricursive"      },
     { LLM_ARCH_MELLUM,          "mellum"         },
     { LLM_ARCH_MUSE_GLIMMER, "muse-glimmer"   },
@@ -261,6 +262,10 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_ATTN_LOGIT_SOFTCAPPING,            "%s.attn_logit_softcapping"            },
     { LLM_KV_ROUTER_LOGIT_SOFTCAPPING,          "%s.router_logit_softcapping"          },
     { LLM_KV_ROUTER_HIDDEN_SIZE,                "%s.router_hidden_size"                },
+    { LLM_KV_HRM_LAYERS_PER_STACK,                "%s.hrm.layers_per_stack" },
+    { LLM_KV_HRM_H_CYCLES,                        "%s.hrm.h_cycles" },
+    { LLM_KV_HRM_L_CYCLES,                        "%s.hrm.l_cycles" },
+    { LLM_KV_HRM_PREFIX_LM,                       "%s.hrm.prefix_lm" },
     { LLM_KV_FINAL_LOGIT_SOFTCAPPING,           "%s.final_logit_softcapping"           },
     { LLM_KV_ATTENTION_XSA_EPS,                "%s.attention.xsa_epsilon"              },
     { LLM_KV_FINAL_LOGIT_SIGMOID_CAPPING,      "%s.final_logit_sigmoid_capping"        },
@@ -453,6 +458,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
 };
 
 static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+    { LLM_TENSOR_HRM_Z_L_INIT,                           "hrm.z_l_init" },
     { LLM_TENSOR_CCA_CONV_GRP,                           "blk.%d.cca_conv_grp" },
     { LLM_TENSOR_CCA_TEMP,                               "blk.%d.cca_temp" },
     { LLM_TENSOR_RES_SCALE_IN,                           "res_scale_in" },
@@ -778,6 +784,7 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
 // example: https://github.com/ggml-org/llama.cpp/pull/17548
 //
 static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+    {LLM_TENSOR_HRM_Z_L_INIT,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
     {LLM_TENSOR_CCA_CONV_GRP,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_CCA_TEMP,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_RES_SCALE_IN,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},

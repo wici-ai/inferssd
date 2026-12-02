@@ -148,6 +148,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     };
 
     auto get_tensor_config = [&]() -> tensor_config {
+        if (ud->model->arch == LLM_ARCH_HRM_TEXT) {
+            // Repeated weights and independent cache slots have different indices.
+            return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
+        }
         // standard attention
         if (std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_kv_weight)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
@@ -1039,6 +1043,35 @@ void llama_model::load_hparams(llama_model_loader & ml) {
 
     // arch-specific KVs
     switch (arch) {
+        case LLM_ARCH_HRM_TEXT:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_EMBEDDING_SCALE, hparams.f_embedding_scale, false);
+                ml.get_key(LLM_KV_HRM_LAYERS_PER_STACK, hparams.n_hrm_layers_per_stack);
+                ml.get_key(LLM_KV_HRM_H_CYCLES, hparams.n_hrm_h_cycles);
+                ml.get_key(LLM_KV_HRM_L_CYCLES, hparams.n_hrm_l_cycles);
+                // b12900 stores this flag and evaluates the graph with causal attention.
+                ml.get_key(LLM_KV_HRM_PREFIX_LM, hparams.hrm_prefix_lm, false);
+
+                const uint32_t lps = hparams.n_hrm_layers_per_stack;
+                const uint32_t h_cycles = hparams.n_hrm_h_cycles;
+                const uint32_t l_cycles = hparams.n_hrm_l_cycles;
+                if (!lps || lps >= hparams.n_layer || !h_cycles || h_cycles > LLAMA_MAX_LAYERS/2 ||
+                        !l_cycles || l_cycles >= LLAMA_MAX_LAYERS ||
+                        uint64_t(lps) * h_cycles * (l_cycles + 1) != hparams.n_layer) {
+                    throw std::runtime_error("invalid HRM-Text stack geometry or expanded block count");
+                }
+                if (hparams.n_embd_head_k() != hparams.n_embd_head_v()) {
+                    throw std::runtime_error("HRM-Text expects equal key and value head dimensions");
+                }
+                for (uint32_t il = 1; il < hparams.n_layer; ++il) {
+                    if (hparams.n_head(il) != hparams.n_head() || hparams.n_head_kv(il) != hparams.n_head_kv() ||
+                            hparams.n_ff(il) != hparams.n_ff()) {
+                        throw std::runtime_error("HRM-Text expects uniform stack layer dimensions");
+                    }
+                }
+                type = hparams.n_embd == 1536 ? LLM_TYPE_1B : LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_NANBEIGE:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -5284,6 +5317,27 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         sl.b_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "lora_b", i), {n_rank,  n_ff,  n_slots}, 0);
                         sl.a_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "lora_a", i), {  n_ff, n_rank, n_slots}, 0);
                         sl.b_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "lora_b", i), {n_rank, n_embd, n_slots}, 0);
+                    }
+                } break;
+            case LLM_ARCH_HRM_TEXT:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+                    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    if (output == nullptr) {
+                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                    }
+
+                    hrm_z_l_init = create_tensor(tn(LLM_TENSOR_HRM_Z_L_INIT, nullptr, 0), {n_embd}, 0);
+
+                    for (int i = 0; i < weight_layers; ++i) {
+                        auto & layer = layers[i];
+                        const int64_t n_q = n_embd_head_k * n_head;
+                        create_tensor_qkv(layer, i, n_embd, n_q, n_embd_k_gqa, n_embd_v_gqa, 0);
+                        layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_q}, 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_q, n_embd}, 0);
+                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
+                        layer.ffn_up = create_tensor(tn(LLM_TENSOR_FFN_UP, "weight", i), {n_embd, n_ff}, 0);
                     }
                 } break;
             case LLM_ARCH_NANBEIGE:
@@ -11910,9 +11964,17 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    // Alias complete blocks, including optional quantization scales. KV uses the logical index.
-    for (int il = weight_layers; il < n_layer; ++il) {
-        layers[il] = layers[il % weight_layers];
+    if (arch == LLM_ARCH_HRM_TEXT) {
+        // Weight tensors use physical layer numbers. Each invocation owns a KV slot on the
+        // device holding that physical layer, with the stack schedule selecting its weights.
+        for (int il = 0; il < n_layer; ++il) {
+            pimpl->dev_layer[il] = get_layer_buft_list(hparams.hrm_weight_layer(il));
+        }
+    } else {
+        // Alias complete blocks, including optional quantization scales. KV uses the logical index.
+        for (int il = weight_layers; il < n_layer; ++il) {
+            layers[il] = layers[il % weight_layers];
+        }
     }
     ml.done_getting_tensors();
 
@@ -12977,6 +13039,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     std::unique_ptr<llm_graph_context> llm;
 
     switch (arch) {
+        case LLM_ARCH_HRM_TEXT:
+            {
+                llm = std::make_unique<llm_build_hrm_text>(*this, params);
+            } break;
         case LLM_ARCH_NANBEIGE:
         case LLM_ARCH_LLAMA:
             {
@@ -13924,6 +13990,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_MAPLE:
         case LLM_ARCH_FLINT:
         case LLM_ARCH_TALKIE:
+        case LLM_ARCH_HRM_TEXT:
         case LLM_ARCH_DOMYN_EDGE:
         case LLM_ARCH_SPARK2_5:
         case LLM_ARCH_MAION_CODER:
