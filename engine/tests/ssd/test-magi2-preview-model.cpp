@@ -172,6 +172,13 @@ static int run_denoise_smoke(const char * source, const char * device, const cha
             static_cast<unsigned long long>(final_counters.disk_read_bytes - denoise_counters.disk_read_bytes),
             static_cast<unsigned long long>(final_counters.lifetime_peak_footprint));
     }
+    require(llama_magi2_preview_begin_media(session.get(), error, sizeof(error)), error);
+    require(llama_magi2_preview_begin_media(session.get(), error, sizeof(error)), error);
+    llama_magi2_preview_stats released_stats{};
+    require(llama_magi2_preview_denoise(session.get(), &request, &released_stats, nullptr, nullptr,
+                error, sizeof(error)) == LLAMA_MAGI2_PREVIEW_ERROR && error[0] && released_stats.expert_calls == 0,
+            "denoising after media transition must fail before running experts");
+    std::puts("MAGI2_PREVIEW_MEDIA_PHASE_PASS");
     if (media.turbo_manifest && media.rgb_output) {
         // Keep the validated full-shape denoised latents independently
         // recoverable. A later codec/device refusal must not turn into an
@@ -438,6 +445,8 @@ int main(int argc, char ** argv) {
             "public Preview geometry for official workload changed");
         require(!llama_magi2_preview_latent_sizes(0, 0, &v, &a, msg, sizeof(msg)) && msg[0],
             "public geometry did not reject an invalid shape");
+        require(!llama_magi2_preview_begin_media(nullptr, msg, sizeof(msg)) && msg[0],
+            "media transition did not reject a null session");
 #if defined(LLAMA_MAGI2_TEST_SCHEMA)
         const llama_ssd_override settings[] = {{"host.budget_mib", "1536"}, {"host.headroom_mib", "128"},
             {"vram.budget", "536870912"}, {"vram.reserve_mib", "128"}};
