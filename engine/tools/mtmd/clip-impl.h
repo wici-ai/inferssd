@@ -107,6 +107,7 @@
 #define TN_MVLM_PROJ_PEG   "mm.model.peg.%d.%s"
 #define TN_IMAGE_NEWLINE   "v.image_newline"
 #define TN_IMAGE_SEPERATOR "v.view_seperator"
+#define TN_DEEPSEEK_RESAMPLE_QUERY "v.resample_query_%d.weight"
 #define TN_MM_INP_NORM     "mm.input_norm.weight"
 #define TN_MM_INP_NORM_B   "mm.input_norm.bias"
 #define TN_MM_INP_PROJ     "mm.input_projection.weight" // gemma3
@@ -315,6 +316,7 @@ enum projector_type {
     PROJECTOR_TYPE_MUSE_GLIMMER,
     PROJECTOR_TYPE_KIMIK31,
     PROJECTOR_TYPE_LFM3VL,
+    PROJECTOR_TYPE_DEEPSEEKOCR2,
 };
 
 static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
@@ -357,6 +359,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_JANUS_PRO, "janus_pro"},
     { PROJECTOR_TYPE_DOTS_OCR,  "dots_ocr"},
     { PROJECTOR_TYPE_DEEPSEEKOCR,"deepseekocr"},
+    { PROJECTOR_TYPE_DEEPSEEKOCR2, "deepseekocr2"},
     { PROJECTOR_TYPE_LFM2A,     "lfm2a"},
     { PROJECTOR_TYPE_GLM4V,     "glm4v"},
     { PROJECTOR_TYPE_YOUTUVL,   "youtuvl"},
@@ -397,6 +400,7 @@ struct clip_image_f32 {
     int ny;
 
     std::vector<float> buf;
+    bool add_viewsep = false;
 };
 
 //

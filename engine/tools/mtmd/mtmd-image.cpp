@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 //
@@ -39,7 +40,8 @@ struct img_tool {
             const clip_image_size & target_resolution,
             resize_algo algo,
             bool add_padding = true, // TODO: define the behavior for add_padding = false
-            std::array<uint8_t, 3> pad_color = {0, 0, 0}) {
+            std::array<uint8_t, 3> pad_color = {0, 0, 0},
+            bool pad_round_nearest = false) {
         dst.nx = target_resolution.width;
         dst.ny = target_resolution.height;
         dst.buf.resize(3 * dst.nx * dst.ny);
@@ -74,8 +76,11 @@ struct img_tool {
             float scale_w = static_cast<float>(target_resolution.width) / src.nx;
             float scale_h = static_cast<float>(target_resolution.height) / src.ny;
             float scale = std::min(scale_w, scale_h);
-            int new_width  = std::min(static_cast<int>(std::ceil(src.nx * scale)), target_resolution.width);
-            int new_height = std::min(static_cast<int>(std::ceil(src.ny * scale)), target_resolution.height);
+            const auto round_size = [pad_round_nearest](float value) {
+                return std::max(1, static_cast<int>(pad_round_nearest ? std::round(value) : std::ceil(value)));
+            };
+            int new_width  = std::min(round_size(src.nx * scale), target_resolution.width);
+            int new_height = std::min(round_size(src.ny * scale), target_resolution.height);
 
             switch (algo) {
                 case RESIZE_ALGO_BILINEAR:
@@ -97,8 +102,8 @@ struct img_tool {
             // fill dst with pad_color
             fill(dst, pad_color);
 
-            int offset_x = (target_resolution.width  - new_width)  / 2;
-            int offset_y = (target_resolution.height - new_height) / 2;
+            const int offset_x = (target_resolution.width  - new_width  + int(pad_round_nearest)) / 2;
+            const int offset_y = (target_resolution.height - new_height + int(pad_round_nearest)) / 2;
 
             composite(dst, resized_image, offset_x, offset_y);
         }
@@ -1284,6 +1289,60 @@ bool mtmd_image_preprocessor_deepseekocr::preprocess(const clip_image_u8 & img, 
 
     output.grid_x = 1;
     output.grid_y = 1;
+    return true;
+}
+
+//
+// mtmd_image_preprocessor_deepseekocr2
+//
+
+bool mtmd_image_preprocessor_deepseekocr2::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
+    constexpr int tile_size = 768;
+    const auto append_view = [&](const clip_image_u8 & pixels, bool separator) {
+        clip_image_f32_ptr view(clip_image_f32_init());
+        img_u8_to_f32(pixels, *view, hparams.image_mean, hparams.image_std);
+        view->add_viewsep = separator;
+        output.entries.push_back(std::move(view));
+    };
+
+    if (img.nx > tile_size || img.ny > tile_size) {
+        const float aspect = float(img.nx) / img.ny;
+        const float area = float(img.nx) * img.ny;
+        float best_diff = std::numeric_limits<float>::max();
+        clip_image_size best_grid = {1, 1};
+        for (int tiles = hparams.preproc_min_tiles; tiles <= hparams.preproc_max_tiles; ++tiles) {
+            for (int width = 1; width <= tiles; ++width) {
+                if (tiles % width != 0) {
+                    continue;
+                }
+                const int height = tiles / width;
+                const float diff = std::abs(aspect - float(width) / height);
+                if (diff < best_diff || (diff == best_diff && area > 0.5f * tile_size * tile_size * tiles)) {
+                    best_diff = diff;
+                    best_grid = {width, height};
+                }
+            }
+        }
+
+        clip_image_u8 refined;
+        img_tool::resize(img, refined, {tile_size * best_grid.width, tile_size * best_grid.height},
+            hparams.image_resize_algo, false);
+        for (int row = 0; row < best_grid.height; ++row) {
+            for (int col = 0; col < best_grid.width; ++col) {
+                clip_image_u8 tile;
+                img_tool::crop(refined, tile, col * tile_size, row * tile_size, tile_size, tile_size);
+                append_view(tile, false);
+            }
+        }
+        output.grid_x = best_grid.width;
+        output.grid_y = best_grid.height;
+    }
+
+    // The Qwen text decoder consumes local features first, then the global view and its separator.
+    clip_image_u8 overview;
+    img_tool::resize(img, overview, {hparams.image_size, hparams.image_size},
+        hparams.image_resize_algo, true, hparams.image_pad_color, true);
+    append_view(overview, true);
     return true;
 }
 

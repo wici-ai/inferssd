@@ -117,7 +117,15 @@ struct clip_graph_whisper_enc : clip_graph {
 };
 
 struct clip_graph_deepseekocr : clip_graph {
-    clip_graph_deepseekocr(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    using clip_graph::clip_graph;
+    ggml_cgraph * build() override;
+
+protected:
+    ggml_tensor * build_sam(ggml_tensor * inp_raw);
+};
+
+struct clip_graph_deepseekocr2 : clip_graph_deepseekocr {
+    using clip_graph_deepseekocr::clip_graph_deepseekocr;
     ggml_cgraph * build() override;
 };
 
