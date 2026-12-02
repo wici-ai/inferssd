@@ -998,6 +998,27 @@ bool mtmd_audio_preprocessor_gemma4ua::preprocess(
     return true;
 }
 
+bool mtmd_audio_preprocessor_muse_spark::preprocess(
+        const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) {
+    if (!samples || n_samples == 0 || n_samples > INT32_MAX) {
+        return false;
+    }
+    const int64_t hop = hparams.audio_samples_per_token;
+    const int64_t padded = (int64_t(n_samples) + hop - 1) / hop * hop;
+    if (padded > INT32_MAX) {
+        return false;
+    }
+
+    output.clear();
+    auto & pcm = output.emplace_back();
+    pcm.n_len = int(padded);
+    pcm.n_len_org = int(n_samples);
+    pcm.n_mel = 1;
+    pcm.data.assign(samples, samples + n_samples);
+    pcm.data.resize(padded, 0.0f);
+    return true;
+}
+
 //
 // mtmd_audio_preprocessor_vibevoice_asr
 //

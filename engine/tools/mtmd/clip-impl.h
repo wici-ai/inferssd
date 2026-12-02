@@ -95,6 +95,7 @@
 #define TN_A_CNX_FFN_DOWN    "a.cnx.%d.blk.%d.ffn_down.%s"
 #define TN_A_CNX_LS2         "a.cnx.%d.blk.%d.ls2.%s"
 #define TN_MM_AUDIO_MLP_NORM "mm.a.mlp_norm.%d.%s"
+#define KEY_A_HIDDEN_SIZES         "clip.audio.hidden_sizes"
 #define KEY_A_DEPTHS               "clip.audio.depths"
 #define KEY_A_PATCH_SIZES          "clip.audio.patch_sizes"
 #define TN_CTC_OUT         "a.enc_ctc_out.%s"
@@ -278,6 +279,8 @@
 #define TN_A_MM_SOFT_EMB_N   "mm.a.soft_emb_norm.%s"
 #define TN_A_INP_PROJ        "a.input_projection.%s"
 #define TN_A_CONV1D          "a.conv1d.%d.%s"
+#define TN_A_PATCH           "a.patch.%d.%s"
+#define TN_A_PATCH_NORM      "a.patch.%d.norm.%s"
 #define TN_A_CONV1D_NORM     "a.conv1d.%d.norm.%s"
 #define TN_A_OUT_PROJ        "a.pre_encode.out.%s"
 #define TN_A_ATTN_PRE_NORM   "%s.blk.%d.attn_pre_norm.%s"
@@ -412,6 +415,7 @@ enum projector_type {
     PROJECTOR_TYPE_UNKNOWN,
     PROJECTOR_TYPE_COHERE2V,
     PROJECTOR_TYPE_MUSE_GLIMMER,
+    PROJECTOR_TYPE_MUSE_SPARK_AUDIO,
     PROJECTOR_TYPE_KIMIK31,
     PROJECTOR_TYPE_INKLING2V,
     PROJECTOR_TYPE_LFM3VL,
@@ -456,6 +460,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_IDEFICS3,  "idefics3"},
     { PROJECTOR_TYPE_COHERE2V,   "cohere2v"},
     { PROJECTOR_TYPE_MUSE_GLIMMER, "muse-glimmer"},
+    { PROJECTOR_TYPE_MUSE_SPARK_AUDIO, "muse-spark-audio"},
     { PROJECTOR_TYPE_PIXTRAL,   "pixtral"},
     { PROJECTOR_TYPE_ULTRAVOX,  "ultravox"},
     { PROJECTOR_TYPE_INTERNVL,  "internvl"},

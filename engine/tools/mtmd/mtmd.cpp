@@ -164,7 +164,7 @@ struct mtmd_context {
     bool print_timings;
     int n_threads;
     std::string media_marker;
-    const int n_embd_text;
+    int n_embd_text;
     mtmd_pos_type pos_type;
 
     // these are not token, but strings used to mark the beginning and end of image/audio embeddings
@@ -265,7 +265,10 @@ struct mtmd_context {
 
         // The text model reads full-width rows, including any vision deepstack slices.
         int n_embd_clip = clip_n_mmproj_embd(ctx_v ? ctx_v : ctx_a);
-        if (n_embd_text != n_embd_clip) {
+        // Vocabulary-only handles can tokenize media without loading decoder geometry.
+        if (n_embd_text == 0) {
+            n_embd_text = n_embd_clip;
+        } else if (n_embd_text != n_embd_clip) {
             throw std::runtime_error(string_format(
                 "mismatch between text model (n_embd = %d) and mmproj (n_embd = %d)\n"
                 "hint: you may be using wrong mmproj\n",
@@ -640,6 +643,11 @@ struct mtmd_context {
 
         // set preprocessor
         switch (proj) {
+            case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
+                aud_beg = "<|soft_audio_start|>";
+                aud_end = "<|soft_audio_end|>";
+                audio_preproc = std::make_unique<mtmd_audio_preprocessor_muse_spark>(ctx_a);
+                break;
             case PROJECTOR_TYPE_VIBEVOICE_ASR:
                 {
                     aud_beg = "<|object_ref_start|>";

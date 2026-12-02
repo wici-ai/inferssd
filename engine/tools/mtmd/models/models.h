@@ -216,6 +216,11 @@ struct clip_graph_conformer : clip_graph {
     ggml_cgraph * build() override;
 };
 
+struct clip_graph_muse_spark_audio : clip_graph {
+    using clip_graph::clip_graph;
+    ggml_cgraph * build() override;
+};
+
 struct clip_graph_vibevoice_asr : clip_graph {
     using clip_graph::clip_graph;
     ggml_cgraph * build() override;

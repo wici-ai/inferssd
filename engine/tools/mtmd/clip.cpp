@@ -1260,6 +1260,9 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
             {
                 builder = std::make_unique<clip_graph_glm4v>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
+            builder = std::make_unique<clip_graph_muse_spark_audio>(ctx, img);
+            break;
         case PROJECTOR_TYPE_VIBEVOICE_ASR:
             {
                 builder = std::make_unique<clip_graph_vibevoice_asr>(ctx, img);
@@ -2367,6 +2370,38 @@ struct clip_model_loader {
                         hparams.audio_window_len       = 400;
                         hparams.audio_hop_len          = 160;
                     } break;
+                case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
+                    {
+                        hparams.audio_sample_rate = 24000;
+                        get_u32(KEY_A_CONV_KERNEL_SIZE, hparams.audio_conv_kernel_size);
+                        get_arr_int(KEY_A_HIDDEN_SIZES, hparams.audio_hidden_sizes, true);
+                        get_arr_int(KEY_A_PATCH_SIZES, hparams.audio_patch_sizes, true);
+                        get_arr_int(KEY_A_DEPTHS, hparams.audio_depths, true);
+
+                        const size_t stages = hparams.audio_patch_sizes.size();
+                        if (stages == 0 || hparams.audio_hidden_sizes.size() != stages ||
+                                hparams.audio_depths.size() != stages || hparams.n_mel_bins != 1 ||
+                                hparams.audio_conv_kernel_size < 1 || hparams.n_head < 1 ||
+                                hparams.n_layer < 0 || size_t(hparams.n_layer) > tensors.size()) {
+                            throw std::runtime_error("invalid Muse Spark audio geometry");
+                        }
+                        int32_t hop = 1;
+                        int64_t blocks = 0;
+                        for (size_t i = 0; i < stages; ++i) {
+                            const int patch = hparams.audio_patch_sizes[i];
+                            if (patch < 1 || hop > INT32_MAX / patch || hparams.audio_hidden_sizes[i] < 1 ||
+                                    hparams.audio_depths[i] < 0) {
+                                throw std::runtime_error("invalid Muse Spark audio stage");
+                            }
+                            hop *= patch;
+                            blocks += hparams.audio_depths[i];
+                        }
+                        if (blocks != hparams.n_layer) {
+                            throw std::runtime_error("Muse Spark audio depths do not match the block count");
+                        }
+                        hparams.audio_samples_per_token = hop;
+                        hparams.warmup_audio_size = hop;
+                    } break;
                 case PROJECTOR_TYPE_VIBEVOICE_ASR:
                     {
                         hparams.audio_sample_rate = 24000; // mono waveform, no frontend
@@ -2689,8 +2724,10 @@ struct clip_model_loader {
             hparams.n_layer = 0; // gemma3n does not use normal layer structure
         }
 
-        // VibeVoice loads its two ConvNeXt towers separately.
-        const int n_standard_layers = model.proj_type == PROJECTOR_TYPE_VIBEVOICE_ASR ? 0 : hparams.n_layer;
+        // Waveform convolution towers load their own stage weights below.
+        const bool waveform_layers = model.proj_type == PROJECTOR_TYPE_VIBEVOICE_ASR ||
+                                     model.proj_type == PROJECTOR_TYPE_MUSE_SPARK_AUDIO;
+        const int n_standard_layers = waveform_layers ? 0 : hparams.n_layer;
         model.layers.resize(n_standard_layers);
         for (int il = 0; il < n_standard_layers; ++il) {
             auto & layer = model.layers[il];
@@ -3512,6 +3549,42 @@ struct clip_model_loader {
                     model.mm_0_b = get_tensor(string_format(TN_LLAVA_PROJ, 0, "bias"));
                     model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, "weight"));
                     model.mm_2_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, "bias"));
+                } break;
+            case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
+                {
+                    model.layers.resize(hparams.n_layer);
+                    model.a_patches.resize(hparams.audio_patch_sizes.size());
+                    for (size_t i = 0; i < model.a_patches.size(); ++i) {
+                        auto & pe = model.a_patches[i];
+                        pe.proj_w = get_tensor(string_format(TN_A_PATCH,      (int) i, "weight"));
+                        pe.proj_b = get_tensor(string_format(TN_A_PATCH,      (int) i, "bias"));
+                        pe.norm_w = get_tensor(string_format(TN_A_PATCH_NORM, (int) i, "weight"));
+                        const int64_t in = i == 0 ? 1 : hparams.audio_hidden_sizes[i - 1];
+                        if (pe.proj_w->ne[0] != in * hparams.audio_patch_sizes[i] ||
+                                pe.proj_w->ne[1] != hparams.audio_hidden_sizes[i] ||
+                                ggml_nelements(pe.proj_b) != pe.proj_w->ne[1] ||
+                                ggml_nelements(pe.norm_w) != pe.proj_w->ne[1]) {
+                            throw std::runtime_error("Muse Spark audio patch tensor dimensions do not match its stage");
+                        }
+                    }
+
+                    for (int il = 0; il < hparams.n_layer; ++il) {
+                        auto & layer = model.layers[il];
+                        layer.conv_dw_w      = get_tensor(string_format(TN_CONV1D, il, "weight"));
+                        layer.conv_dw_b      = get_tensor(string_format(TN_CONV1D, il, "bias"));
+                        layer.conv_norm_w = get_tensor(string_format(TN_A_CONV1D_NORM, il, "weight"));
+                        layer.ff_up_w     = get_tensor(string_format(TN_FFN_UP,   "a", il, "weight"));
+                        layer.ff_up_b     = get_tensor(string_format(TN_FFN_UP,   "a", il, "bias"));
+                        layer.ff_down_w   = get_tensor(string_format(TN_FFN_DOWN, "a", il, "weight"));
+                        layer.ff_down_b   = get_tensor(string_format(TN_FFN_DOWN, "a", il, "bias"));
+                    }
+
+                    // pre_ln and post_ln come from the generic path above, where they are optional
+                    if (!model.pre_ln_w || !model.post_ln_w) {
+                        throw std::runtime_error(string_format("%s: missing pre_ln or post_ln weight\n", __func__));
+                    }
+                    model.mm_fc_w   = get_tensor(string_format(TN_MM_AUDIO_FC, "weight"));
+                    model.mm_fc_b   = get_tensor(string_format(TN_MM_AUDIO_FC, "bias"));
                 } break;
             case PROJECTOR_TYPE_VIBEVOICE_ASR:
                 {
@@ -5173,6 +5246,9 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
                     n_patches /= 2;
                 }
             } break;
+        case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
+            n_patches = img->nx / params.audio_samples_per_token;
+            break;
         case PROJECTOR_TYPE_VIBEVOICE_ASR:
             {
                 n_patches = (img->nx - img->audio_n_ctx) / params.audio_samples_per_token;
@@ -6151,6 +6227,7 @@ static bool clip_encode_graph(clip_ctx * ctx, int n_threads, const clip_image_f3
         case PROJECTOR_TYPE_QWEN3A:
         case PROJECTOR_TYPE_GLMA:
         case PROJECTOR_TYPE_VIBEVOICE_ASR:
+        case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
         case PROJECTOR_TYPE_ULTRAVOX:
         case PROJECTOR_TYPE_D1OMNI_V:
         case PROJECTOR_TYPE_LFM2:
@@ -6592,6 +6669,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_GEMMA4V:
             return ctx->model.mm_input_proj_w->ne[1];
         case PROJECTOR_TYPE_IDEFICS3:
+        case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
             return ctx->model.mm_fc_w->ne[1];
         case PROJECTOR_TYPE_ULTRAVOX:
         case PROJECTOR_TYPE_VOXTRAL:

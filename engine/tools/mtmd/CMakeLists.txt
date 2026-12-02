@@ -64,6 +64,7 @@ add_library(mtmd
             models/qwen3a.cpp
             models/step3vl.cpp
             models/muse-glimmer.cpp
+            models/muse-spark-audio.cpp
             models/siglip.cpp
             models/whisper-enc.cpp
             models/deepseekocr.cpp
