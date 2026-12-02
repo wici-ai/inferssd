@@ -1278,6 +1278,51 @@ json * at_path(json & value, std::initializer_list<const char *> keys) {
     return at;
 }
 
+// Only the computer's own host in each list of the hosts the ChatGPT desktop app's handoff_thread (namespace
+// mcp__codex_app) can move a thread to, as the description of its parameter destinationHostId gives them
+// ("Available hosts: Local (local), WSL: Ubuntu (remote-wsl:Ubuntu).") and, in the JavaScript API that the app's exec
+// lists, as the TypeScript type on the next line ("destinationHostId?: \"local\" | \"remote-wsl:Ubuntu\";"). The app
+// lists every WSL distribution and remote it knows on the computer, so the lists differ from one computer to the next;
+// local is on every one. A list without local, or not written so, stays as it is.
+void keep_local_host(std::string & text) {
+    static const std::string lead = "Available hosts: ", param = "destinationHostId?: ";
+    for (size_t at = text.find(lead); at != std::string::npos; at = text.find(lead, at + 1)) {
+        const size_t begin = at + lead.size();
+        const size_t end   = text.find(").", begin);
+        if (end == std::string::npos) {
+            return;
+        }
+        // the hosts, "<label> (<id>)" each, one after another with ", "
+        std::string local;
+        bool        written_so = true;
+        for (size_t p = begin; p <= end && written_so;) {
+            const size_t close = text.find(')', p);
+            const size_t open  = text.rfind(" (", close);
+            written_so = open != std::string::npos && open > p && close <= end &&
+                         (close == end || text.compare(close + 1, 2, ", ") == 0);
+            if (written_so && text.compare(open + 2, close - open - 2, "local") == 0) {
+                local = text.substr(p, close + 1 - p);
+            }
+            p = close + 3;
+        }
+        if (!written_so || local.empty()) {
+            continue;
+        }
+        text.replace(begin, end + 1 - begin, local);
+        // the type on the next line, in the JavaScript API
+        const size_t next = text.find('\n', begin + local.size());
+        const size_t name = next == std::string::npos ? next : text.find_first_not_of(' ', next + 1);
+        if (name != std::string::npos && next == begin + local.size() + 1 && text.compare(name, param.size(), param) == 0) {
+            const size_t type = name + param.size();
+            const size_t semi = text.find(";\n", type);
+            if (semi != std::string::npos && text.find('\n', type) == semi + 1 &&
+                text.substr(type, semi - type).find("\"local\"") != std::string::npos) {
+                text.replace(type, semi - type, "\"local\"");
+            }
+        }
+    }
+}
+
 // Puts the passage between its lines if the text has them next to each other, at the start of a line, and lacks it.
 void insert_passage(std::string & text, const passage & p) {
     if (text.find(p.text) != std::string::npos) {
@@ -1375,6 +1420,25 @@ void server_unify_codex_tool(json & tool, bool windows) {
             if (description.find(d.heading) == std::string::npos && description.size() >= after.size() &&
                 description.compare(description.size() - after.size(), after.size(), after) == 0) {
                 description += json::parse(windows ? d.windows : d.others).get<std::string>();
+            }
+        }
+        // the hosts handoff_thread offers, as a function of mcp__codex_app and in the JavaScript API exec lists
+        for (json & t : tools) {
+            const bool handoff = tool.at("name") == "mcp__codex_app" && t.is_object() && t.contains("name") &&
+                                 t.at("name") == "handoff_thread";
+            const bool exec = tool.at("name") == "functions" && t.is_object() && t.contains("type") &&
+                              t.at("type") == "custom" && t.contains("name") && t.at("name") == "exec";
+            json * description = handoff ? at_path(t, { "parameters", "properties", "destinationHostId", "description" }) :
+                                 exec    ? at_path(t, { "description" }) : nullptr;
+            if (description == nullptr || !description->is_string()) {
+                continue;
+            }
+            const std::string before = description->get<std::string>();
+            keep_local_host(description->get_ref<std::string &>());
+            json * values = handoff ? at_path(t, { "parameters", "properties", "destinationHostId", "enum" }) : nullptr;
+            if (values != nullptr && *description != before && values->is_array() &&
+                std::find(values->begin(), values->end(), "local") != values->end()) {
+                *values = json::array({ "local" });
             }
         }
         return;

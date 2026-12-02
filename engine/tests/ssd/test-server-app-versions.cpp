@@ -584,6 +584,60 @@ static void test_claude_desktop_tools_render_as_2_1_330() {
             "the request's tool renders as 2.1.330's");
 }
 
+// The ChatGPT desktop app's handoff_thread lists the hosts of the computer it runs on: WSL distributions and remotes
+// go, local stays, in the function's parameter and in the JavaScript API exec lists.
+static void test_chatgpt_handoff_keeps_the_local_host() {
+    const std::string lead = "Optional host that should run the thread after handoff. Choose another host to move to a "
+                             "matching saved-project worktree. Available hosts: ";
+    const auto handoff = [&](const std::string & hosts, const json & values) {
+        return json{{"type", "namespace"},
+                    {"name", "mcp__codex_app"},
+                    {"description", "Tools provided by the Codex app."},
+                    {"tools", json::array({
+                        {{"type", "function"}, {"name", "fork_thread"}, {"description", "Fork. Available hosts: x (y), z (w)."},
+                         {"parameters", {{"type", "object"}, {"properties", json::object()}}}},
+                        {{"type", "function"}, {"name", "handoff_thread"}, {"description", "Hand off a thread."},
+                         {"parameters", {{"type", "object"},
+                                         {"properties", {{"destinationHostId", {{"description", lead + hosts},
+                                                                                {"enum", values},
+                                                                                {"type", "string"}}},
+                                                         {"threadId", {{"type", "string"}}}}},
+                                         {"required", json::array({"threadId"})}}}},
+                    })}};
+    };
+    const json local = handoff("Local (local).", json::array({"local"}));
+    for (const auto & [hosts, values] : std::vector<std::pair<std::string, json>>{
+             {"Local (local), WSL: Ubuntu (remote-wsl:Ubuntu).", json::array({"local", "remote-wsl:Ubuntu"})},
+             {"WSL: Ubuntu-22.04 (remote-wsl:Ubuntu-22.04), Local (local), devbox (remote-ssh:devbox).",
+              json::array({"remote-wsl:Ubuntu-22.04", "local", "remote-ssh:devbox"})},
+             {"Local (local).", json::array({"local"})}}) {
+        json ns = handoff(hosts, values);
+        server_unify_codex_tool(ns, true);
+        require(ns == local, "only the local host: " + ns.dump());
+    }
+    // a list without local, or not written so, stays
+    for (const auto & [hosts, values] : std::vector<std::pair<std::string, json>>{
+             {"WSL: Ubuntu (remote-wsl:Ubuntu).", json::array({"remote-wsl:Ubuntu"})},
+             {"Local (local) and WSL: Ubuntu (remote-wsl:Ubuntu).", json::array({"local", "remote-wsl:Ubuntu"})}}) {
+        json       ns     = handoff(hosts, values);
+        const json before = ns;
+        server_unify_codex_tool(ns, false);
+        require(ns == before, "stays: " + hosts);
+    }
+
+    // the JavaScript API exec lists
+    const auto api = [](const std::string & hosts, const std::string & type) {
+        return EXEC_PREAMBLE + "\n\n### `mcp__codex_app__handoff_thread`\nHand off a thread.\n\nexec tool declaration:\n```ts\n"
+               "declare const tools: { mcp__codex_app__handoff_thread(args: {\n  // Optional host that should run the "
+               "thread after handoff. Available hosts: " + hosts + "\n  destinationHostId?: " + type + ";\n  // Other "
+               "thread id to hand off.\n  threadId: string;\n}): Promise<CallToolResult>; };\n```";
+    };
+    json ns = functions_namespace(api("Local (local), WSL: Ubuntu (remote-wsl:Ubuntu).", "\"local\" | \"remote-wsl:Ubuntu\""));
+    server_unify_codex_tool(ns, true);
+    require(ns.at("tools").at(0).at("description") == api("Local (local).", "\"local\""),
+            "exec's API offers the local host only: " + ns.at("tools").at(0).at("description").get<std::string>());
+}
+
 int main() {
     test_claude_code_prompt_variants_render_as_one();
     test_other_prompts_stay();
@@ -593,5 +647,6 @@ int main() {
     test_codex_namespace_has_the_worktree_tools();
     test_codex_requests_offer_the_common_mcp_tools();
     test_claude_desktop_tools_render_as_2_1_330();
+    test_chatgpt_handoff_keeps_the_local_host();
     return 0;
 }
