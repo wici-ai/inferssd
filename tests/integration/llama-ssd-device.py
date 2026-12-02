@@ -502,7 +502,12 @@ def main():
         raise RuntimeError("the engine did not report its native SSD weight placement")
     selected = report.pop("launch_ssd_weights")
     gguf_bytes = selected["resident_bytes"]
-    weight_budget = selected["budget_mib"] * MIB
+    if selected.get("mode") == "auto":
+        if budget is not None:
+            raise RuntimeError("the installed launcher did not preserve the explicit budget")
+        weight_budget = int(route[2])
+    else:
+        weight_budget = selected["budget_mib"] * MIB
     available, physical = selected["available_memory_bytes"], physical_at_start
     threshold = {
         "physical": physical,
