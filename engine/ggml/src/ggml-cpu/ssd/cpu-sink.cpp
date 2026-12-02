@@ -4251,6 +4251,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
     sink->reset_nvfp4_read_timing();
     sink->requests.clear();
     sink->begin_observation(layer, false);
+    const char * phase = "prefill admission";
     try {
         if (index < 0) { throw std::runtime_error("CPU sink prefill of a layer that is not a routed layer"); }
         sink->begin_participants(false);
@@ -4285,13 +4286,16 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         batch->gpu_ssd_transient_upload_us = 0.0;
         batch->ram_experts = batch->ram_routes = batch->ram_bytes = 0;
         batch->ssd_experts = batch->ssd_routes = batch->ssd_bytes = 0;
+        phase = "expert request weights";
         std::vector<float> weights(static_cast<size_t>(nexperts), 1.0f);
+        phase = "expert request descriptors";
         sink->prepare(index, ids, weights.data(), nexperts, false);
         if (sink->requests.size() != static_cast<size_t>(nexperts)) {
             throw std::runtime_error("CPU expert stream requires nonnegative expert IDs");
         }
         // The next layer's read-ahead plan and its RAM cache slots, taken here: the read-ahead is stopped, and neither
         // this layer's reads nor its GPU work has started.
+        phase = "expert read-ahead plan";
         sink->lookahead_measure(layer, *batch);
         sink->lookahead_plan_next(layer, batch->ntokens, batch->nslots);
         std::vector<size_t> ssd_transient_requests;
@@ -4327,6 +4331,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         };
         {
             // each request's routes in this pass: the tier seeds the layer's empty slots with the experts routed most
+            phase = "GPU route seed vector";
             std::vector<int32_t> routes(sink->requests.size(), 0);
             const size_t route_count = size_t(batch->nslots) * size_t(batch->ntokens);
             for (size_t route = 0; route < route_count; ++route) {
@@ -4335,11 +4340,13 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             }
             sink->vram.prefill_seed_routes.swap(routes);
         }
+        phase = "GPU tier layer metadata";
         batch->gpu_experts = sink->vram.prepare_prefill(sink->requests, layer, batch->activation);
         // the batched lane streams its SSD transients through the ring
         streaming_ssd = sink->vram.prefill_batched;
         route_bytes = double(sink->vram.prefill_lane.route_bytes);
         // no read of this layer has started and the tier is idle: a quiescent point to page-lock the ring
+        phase = "expert ring registration";
         if (streaming_ssd) { sink->ring_lock(); }
         if (batch->gpu_experts) {
             const size_t route_count = size_t(batch->nslots) * size_t(batch->ntokens);
@@ -4354,6 +4361,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         // Source order is strict: retained VRAM, then a read-only leased
         // RAM entry, then a direct read. This lookup does not train or admit the
         // decode cache and an SSD miss never receives a duplicate RAM slot.
+        phase = "RAM expert lookup";
         sink->cache.prepare_prefill_read(sink->requests, layer, sink->current);
         // among the hits, the experts the previous layer's call read ahead
         sink->lookahead_count_used();
@@ -4365,6 +4373,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
                 "[ssd_prefill_staging] selected_cap=%zu ring_buffers=%zu streaming=1\n",
                 staging_limit, sink->slots.size());
         }
+        phase = "expert streaming and compute";
         sink->vram.select_prefill_transient(
             sink->requests, *batch, sink->cache, staging_limit, sink->slots.size(),
             sink->place_table(batch->ntokens, route_bytes));
@@ -4631,6 +4640,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         if (!published) { sink_error(error, error_size, published.error.c_str()); return false; }
         return true;
     } catch (const std::exception & e) {
+        GGML_LOG_ERROR("[ssd_prefill_failure] layer=%d phase=%s: %s\n", layer, phase, e.what());
         // Stop new submissions and drain before returning, including an
         // unexpected exception in a consumer. No user buffer may outlive I/O.
         sink->cancel_and_wait();
