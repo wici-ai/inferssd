@@ -11886,6 +11886,66 @@ class MiniMaxM3Model(MiniMaxM2Model):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
+@ModelBase.register("MiniMaxM3SparseForConditionalGeneration", "MiniMaxM3VLForConditionalGeneration")
+class MiniMaxM3VisionModel(MmprojModel):
+    vision_prefixes = ("vision_tower.", "multi_modal_projector.", "patch_merge_mlp.")
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # The projector uses mm.1 and mm.2 independently of vision encoder depth.
+        self.tensor_map = gguf.get_tensor_name_map(self.model_arch, max(self.block_count, 3))
+
+    def index_tensors(self, remote_hf_model_id: str | None = None):
+        tensors = super().index_tensors(remote_hf_model_id=remote_hf_model_id)
+        return {name: reader for name, reader in tensors.items() if name.startswith(self.vision_prefixes)}
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        assert self.hparams_vision is not None
+        cfg = self.hparams_vision
+        comp = cfg.get("img_token_compression_config", {})
+        self.gguf_writer.add_clip_projector_type(gguf.VisionProjectorType.MINIMAXM3)
+        self.gguf_writer.add_vision_use_gelu(True)
+        self.gguf_writer.add_vision_attention_layernorm_eps(float(cfg.get("layer_norm_eps", 1e-5)))
+        self.gguf_writer.add_vision_spatial_merge_size(int(comp.get("spatial_merge_size", 2)))
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None):
+        if name == "vision_tower.vision_model.embeddings.patch_embedding.weight":
+            if data_torch.ndim != 5 or data_torch.shape[2] != 2:
+                raise ValueError(f"MiniMax M3 needs two temporal patch slices, got {data_torch.shape}")
+            target = gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.V_ENC_EMBD_PATCH]
+            yield target + ".weight", data_torch[:, :, 0, ...]
+            yield target + ".weight.1", data_torch[:, :, 1, ...]
+            return
+
+        for target, weight in super().modify_tensors(data_torch, name, bid):
+            if ".attn_q." in target or ".attn_k." in target:
+                weight = self._permute_vit_qk(weight, target)
+            yield target, weight
+
+    def _permute_vit_qk(self, weight: Tensor, name: str) -> Tensor:
+        assert self.hparams_vision is not None
+        heads = int(self.hparams_vision["num_attention_heads"])
+        if heads <= 0:
+            raise ValueError(f"invalid MiniMax M3 vision head count {heads}")
+        width = weight.shape[0] // heads
+        if weight.shape[0] != heads * width or width < 6:
+            raise ValueError(f"invalid MiniMax M3 vision head width for {name}: {weight.shape}")
+        # HF interleaves the first and second halves of time, height and width.
+        # The native vision RoPE applies NeoX rotation to each complete spatial axis.
+        half_axis = width // 6
+        order = []
+        for axis in range(3):
+            start = axis * half_axis
+            order.extend(range(start, start + half_axis))
+            start += 3 * half_axis
+            order.extend(range(start, start + half_axis))
+        order.extend(range(6 * half_axis, width))
+        indices = torch.tensor(order, dtype=torch.long)
+        shaped = weight.reshape(heads, width, *weight.shape[1:])
+        return shaped[:, indices, ...].reshape(weight.shape)
+
+
 @ModelBase.register("MiMoV2FlashForCausalLM")
 class MimoV2Model(TextModel):
     model_arch = gguf.MODEL_ARCH.MIMO2
