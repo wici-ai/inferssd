@@ -77,6 +77,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | Tiny-Voca English speech synthesis | `tiny-voca` with the matching `tiny_voca` audio generator GGUF |
 | hexgrad Kokoro 82M speech synthesis | `kokoro` with the matching Kokoro audio generator GGUF ([GGUF checkpoint](https://huggingface.co/prithivMLmods/Kokoro-82M-GGUF/tree/0561aa042111af213bde635518b7589cc4955e76)) |
 | Kyutai Pocket TTS speech synthesis | `pockettts` with its `pockettts_gen` audio generator GGUF. Supports plain text, built-in voices packaged with the generator, and conditioning from a local audio file. [Kyutai checkpoint](https://huggingface.co/kyutai/pocket-tts) |
+| Qwen3-TTS 12Hz speech synthesis | `qwen3tts` with a matching `qwen3tts_gen` audio generator GGUF. The `qwen3tts_spkenc` sidecar tensors add reference voice conditioning. [Published 0.6B Base pair](https://huggingface.co/mradermacher/Qwen3-TTS-12Hz-0.6B-Base-GGUF/tree/0762b31e9cd99274d49dca4e895bd81863134f08) |
 
 Run Tiny-Voca with `inferssd llama tts -m MODEL.gguf -mm MMPROJ.gguf -p "Hello!" --output speech.wav`.
 Use `--tts-voice F2` for the other built-in voice. `--ssd-weight-budget-mib 2` explicitly runs the encoder,
@@ -90,6 +91,11 @@ The encoder and audio generator share the SSD weight budget.
 Run Pocket TTS with `inferssd llama tts -m MODEL.gguf -mm GENERATOR.gguf -p "Hello world." --output speech.wav`.
 Add `--tts-voice NAME` for a built-in voice or `--tts-speaker-file reference.wav` for a reference recording.
 The causal text model, audio generator and reference encoder use the same native SSD weight placement.
+
+Run Qwen3-TTS with `inferssd llama tts -m TALKER.gguf -mm GENERATOR.gguf -p "Hello world." --tts-lang en --output speech.wav`.
+Add `--tts-speaker-file reference.wav` to condition on a recording. If the generator includes the reference tokenizer, `--tts-speaker-text "Transcript of the recording"` also conditions the speech on its codec frames. This mode uses reference clips up to 30 seconds. The talker, code predictor, waveform decoder and optional reference encoders share the native SSD path. On Windows and macOS, the native audio tool selects SSD placement when the combined weights exceed the available host weight budget. An explicit `--ssd-weight-budget-mib` overrides that selection.
+
+The native path follows [Qwen3-TTS support](https://github.com/ggml-org/llama.cpp/commit/07132750825a4f2d27a547cd9cdde1c6f6001885) and [reference transcript conditioning](https://github.com/ggml-org/llama.cpp/commit/8c16babba5d4c66e28a19d86e572e4b04f522d52).
 
 ## IBM Granite Switch
 

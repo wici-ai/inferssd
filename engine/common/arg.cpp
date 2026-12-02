@@ -3999,6 +3999,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_TTS}));
 
+    add_opt(common_arg(
+        {"--tts-speaker-text"}, "TEXT",
+        "transcript of the reference audio for Qwen3-TTS with a reference tokenizer",
+        [](common_params & params, const std::string & value) {
+            params.vocoder.speaker_text = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_TTS}));
+
     //
     // diffusion params
     //

@@ -3197,7 +3197,8 @@ struct clip_model_loader {
         proj.clear();
         get_string("clip.audio.projector_type", proj, false);
         has_speaker = proj == "qwen3tts_spkenc" && ggml_get_tensor(ctx_meta.get(), "a.conv1d.0.weight");
-        load_audio_generator_tensors(clip, false, has_speaker);
+        const bool has_reference = ggml_get_tensor(ctx_meta.get(), "a.gen.enc.quant.rest.codebook.weight") != nullptr;
+        load_audio_generator_tensors(clip, false, has_speaker || has_reference);
     }
 
     void load_pockettts(clip_ctx & clip, int expected_width, clip_pockettts_info & info) {

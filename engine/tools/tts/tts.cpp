@@ -624,6 +624,9 @@ static std::optional<int> run_audio_generator(common_params params) {
         if (!pockettts && !qwen3tts && !params.vocoder.speaker_file.empty()) {
             throw std::runtime_error("select a built-in voice with --tts-voice");
         }
+        if (!params.vocoder.speaker_text.empty() && (!qwen3tts || params.vocoder.speaker_file.empty())) {
+            throw std::runtime_error("--tts-speaker-text requires Qwen3-TTS and --tts-speaker-file");
+        }
 
         params.embedding = true;
         params.pooling_type = LLAMA_POOLING_TYPE_NONE;
@@ -666,7 +669,7 @@ static std::optional<int> run_audio_generator(common_params params) {
             }
             audio = mtmd_qwen3tts_speak(params.mmproj.path.c_str(), model, ctx, placement, params.mmproj_use_gpu,
                     params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED,
-                    params.prompt, params.vocoder.language, params.vocoder.speaker_file, params.n_predict,
+                    params.prompt, params.vocoder.language, params.vocoder.speaker_file, params.vocoder.speaker_text, params.n_predict,
                     params.sampling.top_k, params.sampling.top_p, params.sampling.seed, [&] {
                         const auto sampled = common_sampler_sample(sampler, ctx, -1);
                         common_sampler_accept(sampler, sampled, true);

@@ -390,6 +390,7 @@ struct common_params_vocoder {
     struct common_params_model model;
 
     std::string speaker_file; // speaker file path
+    std::string speaker_text; // transcript of the reference audio
     std::string voice;
     std::string language;
     bool prompt_is_phonemes = false;

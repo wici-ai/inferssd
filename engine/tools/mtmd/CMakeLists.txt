@@ -13,6 +13,7 @@ add_library(mtmd
             qwen3tts.h
             qwen3tts-graph.h
             qwen3tts-speaker.h
+            qwen3tts-reference.h
             pockettts.h
             pockettts-graph.h
             mtmd-image.cpp
@@ -65,6 +66,7 @@ add_library(mtmd
             models/pockettts-codec.cpp
             models/qwen3tts.cpp
             models/qwen3tts-speaker.cpp
+            models/qwen3tts-reference.cpp
             )
 
 set_target_properties(mtmd PROPERTIES
