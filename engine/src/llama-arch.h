@@ -153,6 +153,7 @@ enum llm_arch {
     LLM_ARCH_MAPLE = 140,
     LLM_ARCH_COHERE2MOE = 141,
     LLM_ARCH_GRANITE_SWA = 142,
+    LLM_ARCH_FLINT = 143,
 };
 
 enum llm_kv {

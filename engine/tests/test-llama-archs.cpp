@@ -251,13 +251,21 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         pattern[0] = 1;
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
         ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA, 10000.0f);
-    } else if (arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_MAPLE) {
+    } else if (arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT) {
         std::vector<uint32_t> pattern;
         pattern.reserve(n_block);
         for (uint32_t il = 0; il < n_block; il++) {
             pattern.push_back(il % 2);
         }
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
+        if (arch == LLM_ARCH_FLINT) {
+            ms.add_kv(LLM_KV_ATTENTION_ROPE_PATTERN, pattern);
+            ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, n_ff);
+            ms.add_kv(LLM_KV_EXPERT_SHARED_COUNT, uint32_t(1));
+            ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff);
+            ms.add_kv(LLM_KV_EXPERT_GATING_FUNC, uint32_t(2));
+            ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
+        }
     } else {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, uint32_t(2));
     }
@@ -527,6 +535,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_STEP35:
         case LLM_ARCH_MISTRAL4:
         case LLM_ARCH_MAPLE:
+        case LLM_ARCH_FLINT:
             return true;
         default:
             return false;

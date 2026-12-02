@@ -221,6 +221,8 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_maple, true);
     } else if (model->arch == LLM_ARCH_COHERE2MOE) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_cohere2moe, true);
+    } else if (model->arch == LLM_ARCH_FLINT) {
+        add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_flint, true);
     } else {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
     }
@@ -283,18 +285,20 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_GATE_LORA_RANK,          hparams.n_lora_gate);
     add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT,  hparams.n_rel_attn_bkts);
     add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,          hparams.n_swa);
-    if (model->arch == LLM_ARCH_MAPLE || model->arch == LLM_ARCH_GRANITE_SWA || model->arch == LLM_ARCH_LFM3) {
+    if (model->arch == LLM_ARCH_MAPLE || model->arch == LLM_ARCH_GRANITE_SWA || model->arch == LLM_ARCH_LFM3 || model->arch == LLM_ARCH_FLINT) {
         add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, true);
     } else if (model->arch == LLM_ARCH_COHERE2MOE) {
         // A scalar encodes a window period, even when every layer uses the same attention type.
         add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
                 std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));
     }
-    if (model->arch == LLM_ARCH_GRANITE_SWA) {
+    if (model->arch == LLM_ARCH_GRANITE_SWA || model->arch == LLM_ARCH_FLINT) {
         auto rope_enabled = hparams.rope_disabled_layers;
         std::transform(rope_enabled.begin(), rope_enabled.end(), rope_enabled.begin(),
                 [](uint32_t disabled) { return uint32_t(!disabled); });
         add_kv(LLM_KV_ATTENTION_ROPE_PATTERN, rope_enabled, true);
+    }
+    if (model->arch == LLM_ARCH_GRANITE_SWA) {
         add_kv(LLM_KV_DEEPSTACK_MAPPING, model->granite_swa_deepstack_mapping);
     }
     add_kv(LLM_KV_ATTENTION_SCALE,                   hparams.f_attention_scale);

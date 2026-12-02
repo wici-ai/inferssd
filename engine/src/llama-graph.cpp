@@ -2318,7 +2318,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             GGML_ABORT("fatal error");
     }
 
+    ggml_tensor * down_scale = nullptr;
+    if (arch == LLM_ARCH_FLINT) {
+        const int width = int(cur->ne[0]);
+        ggml_tensor * maximum = ggml_pool_1d(ctx0, ggml_abs(ctx0, cur), GGML_OP_POOL_MAX, width, width, 0);
+        // Leave range for the sum of 32 values in an F16 Q8 activation block.
+        ggml_tensor * exponent = ggml_scale(ctx0, maximum, 1.0f / 1024.0f);
+        exponent = ggml_scale(ctx0, ggml_log(ctx0, exponent), 1.4426950408889634f);
+        exponent = ggml_clamp(ctx0, ggml_ceil(ctx0, exponent), 0.0f, 127.0f);
+        down_scale = ggml_exp(ctx0, ggml_scale(ctx0, exponent, 0.6931471805599453f));
+        cur = ggml_div(ctx0, cur, down_scale);
+    }
     experts = build_lora_mm_id(down_exps, cur, selected_experts); // [n_embd, n_expert_used, n_tokens]
+    if (down_scale) {
+        experts = ggml_mul(ctx0, experts, down_scale);
+    }
     cb(experts, "ffn_moe_down", il);
 
     if (down_exps_b) {

@@ -125,6 +125,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_LFM2MOE,          "lfm2moe"          },
     { LLM_ARCH_LFM3,             "lfm3"             },
     { LLM_ARCH_MAPLE,            "maple"            },
+    { LLM_ARCH_FLINT,            "flint"            },
     { LLM_ARCH_DREAM,            "dream"            },
     { LLM_ARCH_SMALLTHINKER,     "smallthinker"     },
     { LLM_ARCH_LLADA,            "llada"            },
@@ -1128,6 +1129,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_K2_HORIZON:
         case LLM_ARCH_GRANITE_SWITCH:
+        case LLM_ARCH_FLINT:
             return false;
         default:
             return true;
