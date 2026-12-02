@@ -1108,7 +1108,7 @@ struct ssd_cpu_sink {
             throw std::runtime_error("DYNAMIC_ROWS and ROW_WEIGHTS are mutually exclusive row schedulers");
         }
         vram.initialize(ready_first, configuration, layout);
-        if (vram.context && !vram.prefill_only) {
+        if (vram.holds_experts()) {
             cache.tier_held = [](void * p, int32_t layer, const int32_t * experts, int count, uint8_t * out) {
                 static_cast<const sink_vram *>(p)->held(layer, experts, count, out); };
             cache.tier_held_arg = &vram;
@@ -2291,21 +2291,24 @@ struct ssd_cpu_sink {
     // (run_nonblocking_down_schedule). On a discrete GPU only from page-locked memory (the RAM slot, or the ring once
     // registered) at a measured copy rate, and with a device target (the expert's admission reservation, else one of
     // the tier's free scratch slots). A RAM hit the plan would have moved had its slot been page-locked goes to the
-    // front of the registrar's queue. A run of several rows computes every expert the tier does not hold on the CPU:
-    // the tier's host jobs take a one-row layer's input.
+    // front of the registrar's queue. A run of several rows moves host experts only on an in-place-only graph lane
+    // (which serves multi-row launch_rows); residency tiers keep non-resident multi-row experts on the CPU.
     void plan_decode_layer() {
         plan.valid = false;
         plan.gpu.assign(requests.size(), 0);
-        if (!host_gpu_enabled || !nonblocking_down_sched || !vram.host_ready() || !(learning.cpu_expert_us > 0) ||
-                io_requests.size() > slots.size() || run_rows > 1) { return; }
+        if (!host_gpu_enabled || !nonblocking_down_sched || !vram.host_ready() || !(learning.cpu_expert_us > 0)) { return; }
         ssd_vram_host_costs c = {};
         vram.host_api->costs2(vram.context, &c);
         const bool in_place = c.in_place != 0;
+        const bool multi_row_host = c.in_place_only != 0;
+        const bool ring_wraps = io_requests.size() > slots.size();
+        if ((run_rows > 1 || ring_wraps) && !multi_row_host) { return; }
         if (!in_place) { host_lock_decide(); }
         if (!in_place && !host_lock.enabled) { return; }
         auto reserved = [&](size_t i) { return i < 64 && ((c.reserved_rows >> i) & 1u); };
-        auto items = vram.place_items(requests, [](size_t) { return 1; },
-            [](size_t) { return true; }, [&](size_t i) { return !reserved(i); });
+        auto items = vram.place_items(requests, [&](size_t i) { return int(route_begin[i + 1] - route_begin[i]); },
+            [&](size_t i) { return !ring_wraps || requests[i].cache_hit >= 0; },
+            [&](size_t i) { return !reserved(i); });
         const auto pending = prefetch_pending_mb();
         ssd::place::describe_decode(plan, items, pending);
         ssd_place_limits limits;
@@ -2386,8 +2389,10 @@ struct ssd_cpu_sink {
     // the driver), and unregistered before the ring reallocates or frees it (reserve_ring, the destructor). A refused
     // registration leaves the ring pageable and is not retried before the next allocation.
     void ring_lock() {
-        if (ring_pages.tried || !vram.context || !vram.prefill_enabled || !vram.host_api || !vram.prefill_api ||
-                !vram.prefill_api->transient_available(vram.context) || slots.empty()) { return; }
+        const bool prefill_ready = vram.prefill_enabled && vram.prefill_api &&
+            vram.prefill_api->transient_available(vram.context);
+        const bool decode_host = vram.host_ready();
+        if (ring_pages.tried || !vram.context || !vram.host_api || (!prefill_ready && !decode_host) || slots.empty()) { return; }
         ssd_vram_host_costs c = {};
         vram.host_api->costs2(vram.context, &c);
         if (c.in_place && !c.in_place_only) { return; }  // the GPU reads the ring in place: nothing to page-lock
@@ -2469,6 +2474,25 @@ struct ssd_cpu_sink {
             cache.page_slots() && uintptr_t(cache.arena) % cache.page_size == 0;
         GGML_LOG_INFO("[ssd_host_import] reason=decided enabled=%d in_place=%d in_place_only=%d stride=%zu\n",
             int(slot_imports.enabled), int(c.in_place), int(c.in_place_only), cache.stride);
+    }
+    // Ensures a RAM cache slot is persistently registered for zero-copy in-place GPU reads (decode).
+    // Unregistered on slot discard (host_unlock / sink_cache::before_discard) and sink teardown (host_lock_stop).
+    void slot_import_ensure(int entry) {
+        if (entry < 0) { return; }
+        slot_import_decide();
+        if (!slot_imports.enabled) { return; }
+        auto & imported = slot_imports.imported;
+        if (imported.size() != cache.entries.size()) { imported.resize(cache.entries.size(), 0); }
+        if (size_t(entry) >= imported.size() || imported[size_t(entry)]) { return; }
+        const auto start = sink_clock::now();
+        if (vram.register_host(cache.arena + cache.offsets[size_t(entry)], size_t(cache.slot_bytes(size_t(entry))))) {
+            imported[size_t(entry)] = 1;
+            ++slot_imports.registered;
+        } else {
+            ++slot_imports.failures;
+        }
+        slot_imports.register_us += elapsed_us(start);
+        slot_imports.report = true;
     }
     // Before a prefill pass launches on the GPU: each slot it moves an expert from, registered for in-place reads. A
     // refusal leaves that expert to be copied, as before. What an earlier pass left registered (it failed before its
@@ -4050,13 +4074,22 @@ struct ssd_cpu_sink {
                 }
                 std::vector<ssd_vram_host_job> jobs;
                 std::vector<std::array<const void *, 3>> payloads;
+                bool needs_ring_import = false;
                 for (size_t i : gpu_batch) {
                     const auto & r = requests[i];
+                    const int entry = r.cache_hit >= 0 ? r.cache_hit : r.cache_admit;
+                    if (entry >= 0) { slot_import_ensure(entry); }
+                    else if (!ring_pages.tried) { needs_ring_import = true; }
                     const std::array<const void *, 3> roles = { payload(i, 0), payload(i, 1), payload(i, 2) };
                     payloads.push_back(roles);
                     // A post-norm model weights each expert after its norm (the reduction below), as the
                     // resident tier requests do: the GPU returns the unweighted output.
                     jobs.push_back({ int32_t(i), post_exp_norm ? 1.0f : r.weight, { roles[0], roles[1], roles[2] } });
+                }
+                if (needs_ring_import && vram.context && vram.host_api) {
+                    ssd_vram_host_costs c = {};
+                    vram.host_api->costs2(vram.context, &c);
+                    if (c.in_place && c.in_place_only) { ring_lock(); }
                 }
                 if (vram.launch_host(jobs)) {
                     place.gpu_experts += jobs.size();

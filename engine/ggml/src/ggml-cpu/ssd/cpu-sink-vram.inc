@@ -25,7 +25,8 @@ struct sink_vram {
     ssd_vram_prefill_lane prefill_lane = {};
     bool prefill_batched = false, prefill_in_place = false;
     bool decode = false, prefill_open = false, async_upload = false, prefill_enabled = false;
-    // A tier with no residency table holds nothing across layers: it serves grouped prefill alone, decode never calls it.
+    // has_residency: the tier holds resident experts across layers; prefill_only: neither residency nor decode host compute.
+    bool has_residency = false;
     bool prefill_only = false;
     bool prefill_job_active = false;
     // The start values of the cost table's lines the sink fits (ggml-ssd/place/layer-plan.h, ssd_place_table) and the fitted
@@ -109,8 +110,8 @@ struct sink_vram {
         if (!bytes) { return; }
         if (!ready_first) { throw std::runtime_error("GPU tier requires READY_FIRST=1 for ordered reduction"); }
         if (!configuration.has_gpu) { throw std::runtime_error("GPU provider was not injected; no fallback"); }
-        prefill_only = !configuration.gpu.residency;
-        if (prefill_only) { async_upload = deferred_upload = false; }
+        has_residency = configuration.gpu.residency != nullptr;
+        if (!has_residency) { async_upload = deferred_upload = false; }
         api = configuration.gpu.api;
         if (!api || api->version != 3 || api->size != sizeof(*api) || !api->create || !api->destroy || !api->declare ||
                 !api->begin || !api->admit || !api->finish || !api->cancel) {
@@ -132,7 +133,7 @@ struct sink_vram {
                     !prefill_api->seed_host || !prefill_api->seed_wait) {
                 throw std::runtime_error("GPU tier grouped-prefill ABI missing or incompatible; no fallback");
             }
-            if (!format && !prefill_only) { throw std::runtime_error("GPU tier grouped prefill requires the explicit-format ABI"); }
+            if (!format && has_residency) { throw std::runtime_error("GPU tier grouped prefill requires the explicit-format ABI"); }
         }
         if (configuration.gpu.elastic) {
             elastic = configuration.gpu.elastic;
@@ -142,7 +143,7 @@ struct sink_vram {
                 throw std::runtime_error("GPU tier elastic lifecycle ABI mismatch");
             }
         }
-        if (!prefill_only) {
+        if (has_residency) {
             // what the tier holds: the next-layer prefetch asks, and the RAM cache, whose copy of such an expert is a backup
             residency = configuration.gpu.residency;
             if (!residency || residency->version != 3 || residency->size != sizeof(*residency) || !residency->held) {
@@ -197,6 +198,7 @@ struct sink_vram {
                 throw std::runtime_error("GPU tier host-memory ABI mismatch");
             }
         }
+        prefill_only = !has_residency && !(format && host_api);
     }
     ~sink_vram() {
         if (host_experts) { GGML_LOG_INFO("[ssd_vram_host_sink] gpu_host_experts=%llu\n", (unsigned long long) host_experts); }
@@ -277,7 +279,7 @@ struct sink_vram {
     }
     // At load (unified memory): the tier's storage before any request, for the declared layout's experts.
     void reserve() {
-        if (!context || !elastic || (!format && !prefill_only)) { return; }
+        if (!context || !elastic || (!format && has_residency)) { return; }
         char error[512] = {};
         check(elastic->reserve(context, error, sizeof(error)), error);
     }
@@ -318,6 +320,10 @@ struct sink_vram {
         if (!context || prefill_only) { return; }
         place_threads();
         const bool rows = counted != SIZE_MAX;
+        if (!has_residency && (layer < 0 || layer >= SSD_VRAM_MAX_LAYERS || source.size() > (rows ? 256u : 16u))) {
+            format_path = false;
+            return;
+        }
         if (layer < 0 || layer >= SSD_VRAM_MAX_LAYERS || source.size() > (rows ? 256u : 16u)) {
             throw std::runtime_error(rows ? "GPU tier requires a routed layer and <=256 experts a decode step" :
                 "GPU tier requires a routed layer and <=16 slots");
@@ -349,7 +355,7 @@ struct sink_vram {
     }
     // The tier's engines take the f32 input row.
     void launch(const float * input, size_t bytes, const ssd_cpu_sink_activation & activation) {
-        if (!context || prefill_only) { return; }
+        if (!context || prefill_only || (!has_residency && !format_path)) { return; }
         char error[512] = {};
         int result;
         if (format_path) {
@@ -365,7 +371,7 @@ struct sink_vram {
     // unweighted, as a one-row layer's requests do.
     void launch_rows(const float * input, int latent, const std::vector<sink_route> & routes,
             const ssd_cpu_sink_activation & activation, bool unweighted) {
-        if (!context || prefill_only) { return; }
+        if (!context || prefill_only || (!has_residency && !format_path)) { return; }
         if (!format_path) { throw std::runtime_error("GPU launch requires an explicit expert format"); }
         route_request.clear(); route_row.clear(); route_weight.clear();
         for (const auto & r : routes) {
@@ -390,7 +396,7 @@ struct sink_vram {
         }
     }
     void admit(size_t index, const void * const * data, bool borrow_until_finish) {
-        if (!context || prefill_only) { return; }
+        if (!context || !has_residency) { return; }
         char error[512] = {};
         if (deferred_upload && borrow_until_finish) {
             int queued = 0;
@@ -407,8 +413,8 @@ struct sink_vram {
         std::fill(out, out + count, uint8_t(0));
         if (context && residency) { residency->held(context, layer, experts, count, out); }
     }
-    // A tier that keeps experts across layers, not one that serves grouped prefill alone (the graph lane).
-    bool holds_experts() const { return context && !prefill_only; }
+    // A tier that keeps experts across layers, not one that serves transient compute alone (the graph lane).
+    bool holds_experts() const { return context && has_residency; }
     void set_host_demand(uint64_t bytes) {
         if (context && policy_api) { policy_api->set_host_demand(context, bytes); }
     }
@@ -465,11 +471,11 @@ struct sink_vram {
         return accepted != 0;
     }
     void finish(float * contributions, size_t stride, sink_cache & cache, const std::vector<sink_request> & source) {
-        if (!context || prefill_only) { return; }
+        if (!context || prefill_only || (!has_residency && !format_path)) { return; }
         char error[512] = {};
         const int result = api->finish(context, contributions, stride, error, sizeof(error));
         check(result, error);
-        if (!decode) { return; }
+        if (!decode || !has_residency) { return; }
         if (deferred_upload) { retain_deferred(cache, source); }
         release_ram_batch(cache);
         if (deferred_upload) { collect_deferred(cache, SSD_VRAM_COLLECT_NONE); }

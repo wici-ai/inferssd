@@ -239,11 +239,13 @@ std::string server_chat_custom_tool_input(const std::string & arguments, bool pa
 // The skills of the user's own skill roots, taken out of a skills_instructions part (`text`) and returned as a part of
 // their own; empty, and the text as it was, when it has none or is not laid out as Codex 0.172 writes it. Codex lists
 // the skill roots in a table whose short labels (r0, r1, ...) the skills' paths use, the user's own roots first, so one
-// skill of the user's own renumbers every other skill. The roots every user of the app has, Codex's system skills
-// (skills/.system) and the OpenAI plugins the apps bundle (plugins/cache/openai-*), stay with their skills, numbered
-// from r0 in the order sent, as for a user without skills of their own; the user's roots, numbered after them, and
-// their skills go to the returned part, with a line that says how to use them, as a small model passes over skills
-// offered there otherwise.
+// skill of the user's own renumbers every other skill. Only Codex's system skills (skills/.system), which every user of
+// Codex and of the ChatGPT desktop app has as Codex ships them, stay, numbered from r0 in the order sent, as for a user
+// without skills of their own. Every other root, plugins included (plugins/cache/...), goes with its skills to the
+// returned part, numbered after them, with a line that says how to use them, as a small model passes over skills
+// offered there otherwise: the plugins the ChatGPT desktop app installs update on their own and change their
+// descriptions, and a plugin of the user's account can take the place of one the app bundles (openai-curated-remote's
+// visualize for openai-bundled's), so they differ from one user to the next.
 static std::string responses_move_user_skills(std::string & text) {
     static const std::string open = "<skills_instructions>", roots_heading = "### Skill roots\n",
                              skills_heading = "### Available skills\n", close = "</skills_instructions>";
@@ -282,8 +284,7 @@ static std::string responses_move_user_skills(std::string & text) {
         std::string slashes = path;
         std::replace(slashes.begin(), slashes.end(), '\\', '/');
         const std::string sys = "/skills/.system";
-        const bool shared = (slashes.size() >= sys.size() && slashes.compare(slashes.size() - sys.size(), sys.size(), sys) == 0) ||
-                            slashes.find("/plugins/cache/openai-") != std::string::npos;
+        const bool shared = slashes.size() >= sys.size() && slashes.compare(slashes.size() - sys.size(), sys.size(), sys) == 0;
         roots.push_back({ line.substr(3, eq - 3), std::move(path), shared });
     }
     std::map<std::string, std::string> label;
