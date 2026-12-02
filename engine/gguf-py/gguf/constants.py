@@ -137,6 +137,7 @@ class Keys:
         MOE_LATENT_SIZE                   = "{arch}.moe_latent_size"
         NEXTN_PREDICT_LAYERS              = "{arch}.nextn_predict_layers"
         NUM_DEEPSTACK_LAYERS              = "{arch}.n_deepstack_layers"
+        DEEPSTACK_MAPPING                 = "{arch}.deepstack_mapping"
         POOLING_TYPE                      = "{arch}.pooling_type"
         LOGIT_SCALE                       = "{arch}.logit_scale"
         DECODER_START_TOKEN_ID            = "{arch}.decoder_start_token_id"
@@ -402,6 +403,11 @@ class Keys:
             LAYERNORM_EPS   = "clip.gen.audio.attention.layer_norm_epsilon"
 
     class ClipVision:
+        FEATURE_LAYERS        = "clip.vision.feature_layer"
+        PROJ_QUERY_SIDE       = "clip.vision.projector.query_side"
+        PROJ_WINDOW_SIDE      = "clip.vision.projector.window_side"
+        PROJ_SPATIAL_OFFSETS  = "clip.vision.projector.spatial_offsets"
+        IMAGE_GRID_PINPOINTS  = "clip.vision.image_grid_pinpoints"
         SWIGLU_CLAMP = "clip.vision.swiglu_clamp"
         PROJECTOR_TYPE      = "clip.vision.projector_type" # for mixed modality models
         IMAGE_RESIZE_ALGO   = "clip.vision.image_resize_algo"
@@ -6144,6 +6150,7 @@ class GGUFValueType(IntEnum):
 
 
 class VisionProjectorType:
+    GRANITE4_VISION = "granite4_vision"
     GLM5V = "glm5v"
     MINIMAXM3 = "minimax_m3"
     HY_V4_FLASH = "hy_v4_flash"

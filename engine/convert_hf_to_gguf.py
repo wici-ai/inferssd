@@ -19,7 +19,7 @@ from enum import IntEnum
 from functools import partial
 from pathlib import Path
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any, Callable, ContextManager, Iterable, Iterator, Literal, Sequence, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, ContextManager, Iterable, Iterator, Literal, Sequence, TypeVar, cast
 from itertools import chain
 from transformers import AutoConfig
 
@@ -15581,10 +15581,44 @@ class ExaoneMoEModel(Exaone4Model):
                 raise ValueError(f"Unprocessed experts: {experts}")
 
 
-@ModelBase.register("GraniteForCausalLM")
+def _granite4_projectors(config: dict[str, Any]) -> list[tuple[int, int, str, int]]:
+    text_layers = config["text_config"]["num_hidden_layers"]
+    vision_layers = config["vision_config"]["num_hidden_layers"]
+    projectors = []
+    for index, (vision, text) in enumerate(sorted(config.get("deepstack_layer_map", []))):
+        projectors.append((vision, text, "layerwise", index))
+    vision = config.get("spatial_vision_layer", -1)
+    for index, text in enumerate(config.get("spatial_target_layers", [])):
+        projectors.append((vision, text, "spatial", index))
+
+    normalized = []
+    for vision, text, kind, index in projectors:
+        vision = vision + vision_layers if vision < 0 else vision
+        text = text + text_layers if text < 0 else text
+        if not 0 <= vision < vision_layers or not 0 <= text < text_layers:
+            raise ValueError("Granite4 Vision projector layer index is out of range")
+        normalized.append((vision, text, kind, index))
+    if not normalized or len({projector[1] for projector in normalized}) != len(normalized):
+        raise ValueError("Granite4 Vision needs distinct target layers for its projectors")
+    return sorted(normalized, key=lambda projector: projector[1])
+
+
+@ModelBase.register("GraniteForCausalLM", "Granite4VisionForConditionalGeneration")
 class GraniteModel(LlamaModel):
     """Conversion for IBM's GraniteForCausalLM"""
     model_arch = gguf.MODEL_ARCH.GRANITE
+
+    def get_tensors(self) -> Iterator[tuple[str, Tensor]]:
+        if self.hparams.get("model_type") != "granite4_vision" and not (
+            self.hparams.get("deepstack_layer_map") or self.hparams.get("spatial_target_layers")
+        ):
+            yield from super().get_tensors()
+            return
+        for name, gen in self.model_tensors.items():
+            if name.startswith("model.language_model."):
+                yield "model." + name.removeprefix("model.language_model."), gen()
+            elif name.startswith("lm_head."):
+                yield name, gen()
 
     def set_gguf_parameters(self):
         """Granite uses standard llama parameters with the following differences:
@@ -15613,6 +15647,78 @@ class GraniteModel(LlamaModel):
         if logits_scale := self.hparams.get("logits_scaling"):
             self.gguf_writer.add_logit_scale(logits_scale)
             logger.info("gguf: (granite) logits_scale = %s", logits_scale)
+
+        if self.hparams.get("deepstack_layer_map") or self.hparams.get("spatial_target_layers"):
+            mapping = [-1] * self.block_count
+            for index, (_, text_layer, _, _) in enumerate(_granite4_projectors(self.hparams)):
+                if index:
+                    mapping[text_layer] = index
+            self.gguf_writer.add_array(gguf.Keys.LLM.DEEPSTACK_MAPPING.format(arch=self.gguf_writer.arch), mapping)
+
+
+@ModelBase.register("Granite4VisionForConditionalGeneration")
+class Granite4VisionMmprojModel(MmprojModel):
+    _projector_names: ClassVar[dict[str, str]] = {
+        "image_positions": "img_pos",
+        "query": "query",
+        "norm": "norm",
+        "out_linear": "linear",
+        "qformer.layernorm": "post_norm",
+        "qformer.encoder.layer.0.attention.attention.query": "self_attn_q",
+        "qformer.encoder.layer.0.attention.attention.key": "self_attn_k",
+        "qformer.encoder.layer.0.attention.attention.value": "self_attn_v",
+        "qformer.encoder.layer.0.attention.output.dense": "self_attn_out",
+        "qformer.encoder.layer.0.attention.output.LayerNorm": "self_attn_norm",
+        "qformer.encoder.layer.0.crossattention.attention.query": "cross_attn_q",
+        "qformer.encoder.layer.0.crossattention.attention.key": "cross_attn_k",
+        "qformer.encoder.layer.0.crossattention.attention.value": "cross_attn_v",
+        "qformer.encoder.layer.0.crossattention.output.dense": "cross_attn_out",
+        "qformer.encoder.layer.0.crossattention.output.LayerNorm": "cross_attn_norm",
+        "qformer.encoder.layer.0.intermediate_query.dense": "ffn_up",
+        "qformer.encoder.layer.0.output_query.dense": "ffn_down",
+        "qformer.encoder.layer.0.output_query.LayerNorm": "ffn_norm",
+    }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.projectors = _granite4_projectors(self.global_config)
+        self.projector_ids = {(kind, source): index for index, (_, _, kind, source) in enumerate(self.projectors)}
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_clip_projector_type(gguf.VisionProjectorType.GRANITE4_VISION)
+        self.gguf_writer.add_vision_attention_layernorm_eps(self.hparams.get("layer_norm_eps", 1e-6))
+        self.gguf_writer.add_vision_use_gelu(True)
+        self.gguf_writer.add_vision_preproc_image_size(self.image_size)
+
+        query_side, window_side = map(int, self.global_config["downsample_rate"].split("/"))
+        self.gguf_writer.add_uint32(gguf.Keys.ClipVision.PROJ_QUERY_SIDE, query_side)
+        self.gguf_writer.add_uint32(gguf.Keys.ClipVision.PROJ_WINDOW_SIDE, window_side)
+        self.gguf_writer.add_array(gguf.Keys.ClipVision.FEATURE_LAYERS, [vision for vision, _, _, _ in self.projectors])
+        self.gguf_writer.add_array(gguf.Keys.ClipVision.PROJ_SPATIAL_OFFSETS,
+            [source if kind == "spatial" else -1 for _, _, kind, source in self.projectors])
+        pinpoints = self.global_config.get("image_grid_pinpoints") or self.preprocessor_config["image_grid_pinpoints"]
+        self.gguf_writer.add_array(gguf.Keys.ClipVision.IMAGE_GRID_PINPOINTS, [axis for height, width in pinpoints for axis in (width, height)])
+
+    def get_tensors(self) -> Iterator[tuple[str, Tensor]]:
+        for name, gen in self.model_tensors.items():
+            if name == "model.image_newline" or name.startswith(("model.layerwise_projectors.", "model.spatial_projectors.")):
+                yield name, gen()
+            elif name.startswith("model.vision_tower.") and ".vision_model.head." not in name:
+                yield name.removeprefix("model."), gen()
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.startswith(("model.layerwise_projectors.", "model.spatial_projectors.")):
+            _, group, index, parameter = name.split(".", 3)
+            projector = self.projector_ids[group.removesuffix("_projectors"), int(index)]
+            stem, suffix = parameter, ""
+            for ending in (".weight", ".bias"):
+                if parameter.endswith(ending):
+                    stem, suffix = parameter.removesuffix(ending), ending
+                    break
+            yield f"v.proj_blk.{projector}.{self._projector_names[stem]}{suffix}", data_torch
+            return
+        yield from super().modify_tensors(data_torch, name, bid)
 
 
 @ModelBase.register("GraniteSWAForCausalLM")
