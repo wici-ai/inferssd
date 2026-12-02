@@ -147,6 +147,7 @@ struct llama_hparams {
 
     float f_norm_eps;
     float f_norm_rms_eps;
+    float    f_norm_rms_eps_latent = 0.0f;
     float f_norm_group_eps;
     float f_post_norm_eps = 0.0f;
 

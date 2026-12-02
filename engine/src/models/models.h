@@ -17,6 +17,22 @@ static inline ggml_tensor * build_gdn_l2_norm(ggml_context * ctx, ggml_tensor * 
 }
 
 //
+// situ activation:
+//   situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * linear_beta*tanh(up/linear_beta)
+// linear_beta <= 0 disables the transform on the up branch.
+//
+static inline ggml_tensor * build_situ_glu(ggml_context * ctx0, ggml_tensor * gate, ggml_tensor * up,
+                                  float beta, float linear_beta) {
+    ggml_tensor * a = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, gate, 1.0f/beta)), beta);
+    a = ggml_mul(ctx0, a, ggml_sigmoid(ctx0, gate));
+
+    if (linear_beta > 0.0f) {
+        up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/linear_beta)), linear_beta);
+    }
+    return ggml_mul(ctx0, a, up);
+}
+
+//
 // base classes
 //
 
@@ -34,6 +50,10 @@ struct llm_build_delta_net_base : public llm_graph_context {
     llm_build_delta_net_base(const llm_graph_params & params);
 
     virtual ~llm_build_delta_net_base() = default;
+
+    ggml_tensor * build_kda_conv1d(ggml_tensor * states, ggml_tensor * sequence_states,
+            int64_t qkv, ggml_tensor * projected, ggml_tensor * weight, int64_t kernel,
+            int64_t head_dim, int64_t heads, int64_t sequence_tokens, int64_t sequences, int64_t cache_head) const;
 
     // returns pair of output and new state
     std::pair<ggml_tensor *, ggml_tensor *> build_delta_net_chunking(
@@ -587,6 +607,23 @@ struct llm_build_k2_horizon : public llm_graph_context {
     llm_build_k2_horizon(const llama_model & model, const llm_graph_params & params);
 
     ggml_tensor * build_routed_value(const llama_layer & layer, ggml_tensor * cur, int il) const;
+};
+
+struct llm_build_raon1 : public llm_build_delta_net_base {
+    llm_build_raon1(const llama_model & model, const llm_graph_params & params);
+
+private:
+    ggml_tensor * helmert = nullptr;
+    ggml_tensor * identity = nullptr;
+    ggml_tensor * chart_base = nullptr;
+
+    ggml_tensor * build_rda_gate(ggml_tensor * x, ggml_tensor * ssm_a);
+    ggml_tensor * build_rda_layer(ggml_tensor * cur, const llama_layer & layer, llm_graph_input_rs * input, int il);
+    ggml_tensor * build_hc_pre(ggml_tensor * x, ggml_tensor * fn, ggml_tensor * scale, ggml_tensor * base,
+            ggml_tensor ** post, ggml_tensor ** comb, int il);
+    ggml_tensor * build_hc_post(ggml_tensor * x, ggml_tensor * branch, ggml_tensor * post, ggml_tensor * comb);
+    ggml_tensor * build_mla_layer(ggml_tensor * cur, const llama_layer & layer, llm_graph_input_attn_k * input, int il);
+    ggml_tensor * build_situ_ffn(ggml_tensor * cur, ggml_tensor * up, ggml_tensor * gate, ggml_tensor * down, int il);
 };
 
 struct llm_build_kimi_k3 : public llm_build_delta_net_base {

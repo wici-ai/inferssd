@@ -19,22 +19,6 @@
 //
 
 //
-// situ activation:
-//   situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * linear_beta*tanh(up/linear_beta)
-// linear_beta <= 0 disables the transform on the up branch.
-//
-static ggml_tensor * kimi_k3_situ(ggml_context * ctx0, ggml_tensor * gate, ggml_tensor * up,
-                                  float beta, float linear_beta) {
-    ggml_tensor * a = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, gate, 1.0f/beta)), beta);
-    a = ggml_mul(ctx0, a, ggml_sigmoid(ctx0, gate));
-
-    if (linear_beta > 0.0f) {
-        up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/linear_beta)), linear_beta);
-    }
-    return ggml_mul(ctx0, a, up);
-}
-
-//
 // cross-layer residual attention
 //
 
@@ -163,7 +147,7 @@ llm_build_kimi_k3::llm_build_kimi_k3(const llama_model & model, const llm_graph_
         if ((uint32_t) il < hparams.n_layer_dense_lead) {
             ggml_tensor * g = ggml_mul_mat(ctx0, layer.ffn_gate, cur);
             ggml_tensor * u = ggml_mul_mat(ctx0, layer.ffn_up,   cur);
-            cur = kimi_k3_situ(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
+            cur = build_situ_glu(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
             cur = ggml_mul_mat(ctx0, layer.ffn_down, cur);
             cb(cur, "ffn_out", il);
         } else {
@@ -202,43 +186,6 @@ llm_build_kimi_k3::llm_build_kimi_k3(const llama_model & model, const llm_graph_
 // KDA layer
 //
 
-// Causal conv1d over one of Q/K/V. `qkv` selects which third of the conv state to use.
-static ggml_tensor * kimi_k3_conv1d(ggml_cgraph * gf, ggml_context * ctx0,
-                                    ggml_tensor * conv_states_all, ggml_tensor * conv_state_all,
-                                    int64_t qkv, ggml_tensor * projected, ggml_tensor * conv_w,
-                                    int64_t d_conv, int64_t head_dim, int64_t n_head,
-                                    int64_t n_seq_tokens, int64_t n_seqs, int64_t n_tokens, int64_t kv_head) {
-    const int64_t d_inner         = head_dim * n_head;
-    const int64_t conv_state_size = (d_conv - 1) * d_inner;
-    const int64_t n_embd_r_total  = 3 * conv_state_size;
-
-    ggml_tensor * conv_state_x = ggml_view_3d(ctx0, conv_state_all, d_conv - 1, d_inner, n_seqs,
-        (d_conv - 1)   * ggml_element_size(conv_state_all),
-        n_embd_r_total * ggml_element_size(conv_state_all),
-        qkv * conv_state_size * ggml_element_size(conv_state_all));
-
-    ggml_tensor * x_3d = ggml_is_contiguous(projected) ?
-        ggml_reshape_3d(ctx0, projected, d_inner, n_seq_tokens, n_seqs) :
-        ggml_cont_3d(ctx0, projected, d_inner, n_seq_tokens, n_seqs);
-    ggml_tensor * conv_x = ggml_concat(ctx0, conv_state_x, ggml_transpose(ctx0, x_3d), 0);
-
-    ggml_tensor * last_conv_x = ggml_view_3d(ctx0, conv_x, d_conv - 1, d_inner, n_seqs,
-        conv_x->nb[1], conv_x->nb[2], n_seq_tokens * conv_x->nb[0]);
-    ggml_build_forward_expand(gf,
-        ggml_cpy(ctx0, last_conv_x,
-            ggml_view_3d(ctx0, conv_states_all, d_conv - 1, d_inner, n_seqs,
-                (d_conv - 1)   * ggml_element_size(conv_states_all),
-                n_embd_r_total * ggml_element_size(conv_states_all),
-                (kv_head * n_embd_r_total + qkv * conv_state_size) * ggml_element_size(conv_states_all))));
-
-    ggml_tensor * conv_weight = ggml_reshape_2d(ctx0, conv_w, d_conv, d_inner);
-    ggml_tensor * Xcur = ggml_ssm_conv(ctx0, conv_x, conv_weight);
-    Xcur = ggml_reshape_2d(ctx0, Xcur, d_inner, n_tokens);
-    Xcur = ggml_silu(ctx0, Xcur);
-
-    return ggml_reshape_4d(ctx0, Xcur, head_dim, n_head, n_seq_tokens, n_seqs);
-}
-
 ggml_tensor * llm_build_kimi_k3::build_kda_layer(
         ggml_tensor * cur, const llama_layer & layer, llm_graph_input_rs * inp_rs,
         int64_t d_conv, int64_t head_dim, int64_t n_head_kda,
@@ -251,9 +198,9 @@ ggml_tensor * llm_build_kimi_k3::build_kda_layer(
     ggml_tensor * conv_state_all  = build_rs(inp_rs, conv_states_all, hparams.n_embd_r(), n_seqs);
 
     const auto qkv = build_qkv(layer, cur, head_dim, n_head_kda, n_head_kda, il);
-    ggml_tensor * Qcur = kimi_k3_conv1d(gf, ctx0, conv_states_all, conv_state_all, 0, qkv.q, layer.ssm_q_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, n_tokens, kv_head);
-    ggml_tensor * Kcur = kimi_k3_conv1d(gf, ctx0, conv_states_all, conv_state_all, 1, qkv.k, layer.ssm_k_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, n_tokens, kv_head);
-    ggml_tensor * Vcur = kimi_k3_conv1d(gf, ctx0, conv_states_all, conv_state_all, 2, qkv.v, layer.ssm_v_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, n_tokens, kv_head);
+    ggml_tensor * Qcur = build_kda_conv1d(conv_states_all, conv_state_all, 0, qkv.q, layer.ssm_q_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, kv_head);
+    ggml_tensor * Kcur = build_kda_conv1d(conv_states_all, conv_state_all, 1, qkv.k, layer.ssm_k_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, kv_head);
+    ggml_tensor * Vcur = build_kda_conv1d(conv_states_all, conv_state_all, 2, qkv.v, layer.ssm_v_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, kv_head);
     cb(Qcur, "kda_q_conv", il);
     cb(Kcur, "kda_k_conv", il);
     cb(Vcur, "kda_v_conv", il);
@@ -477,7 +424,7 @@ ggml_tensor * llm_build_kimi_k3::build_latent_moe(
     if (layer.ffn_gate_shexp) {
         ggml_tensor * g = ggml_mul_mat(ctx0, layer.ffn_gate_shexp, identity);
         ggml_tensor * u = ggml_mul_mat(ctx0, layer.ffn_up_shexp,   identity);
-        ggml_tensor * sh = kimi_k3_situ(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
+        ggml_tensor * sh = build_situ_glu(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
         sh = ggml_mul_mat(ctx0, layer.ffn_down_shexp, sh);
         cb(sh, "ffn_shexp", il);
         moe_out = ggml_add(ctx0, moe_out, sh);

@@ -3487,6 +3487,11 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
     uint32_t res = std::max<uint32_t>(1024u, 8u*model.n_tensors());
+    if (model.arch == LLM_ARCH_RAON1_MINI) {
+        const uint32_t streams = model.hparams.dsv4_hc_mult;
+        // Each layer applies two Helmert projections and residual stream mixes.
+        res = std::max(res, 1024u + model.hparams.n_layer * (256u + 8u * streams * streams));
+    }
     if (model.arch == LLM_ARCH_HRM_TEXT) {
         // Node count follows the unrolled stack invocations, rather than the number of stored tensors.
         res = std::max(res, 1024u + 64u * model.hparams.n_layer);
