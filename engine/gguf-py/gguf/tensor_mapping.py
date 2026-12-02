@@ -26,6 +26,7 @@ class TensorNameMap:
 
         # Token embeddings
         MODEL_TENSOR.TOKEN_EMBD: (
+            "embedding",  # metis16
             "model.embed",                               # talkie
             "gpt_neox.embed_in",                         # gptneox
             "transformer.wte",                           # gpt2 gpt-j mpt refact qwen dbrx jais exaone
@@ -184,6 +185,77 @@ class TensorNameMap:
     }
 
     block_mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
+        MODEL_TENSOR.ATTN_PASS_LORA_DOWN: (
+            "layers.{bid}.mixer.pass_lora_down",  # metis16
+        ),
+        MODEL_TENSOR.ATTN_PASS_LORA_UP: (
+            "layers.{bid}.mixer.pass_lora_up",  # metis16
+        ),
+        MODEL_TENSOR.ATTN_PASS_GATE: (
+            "layers.{bid}.mixer.pass_gates",  # metis16
+        ),
+        MODEL_TENSOR.FFN_EXP_EMBD: (
+            "layers.{bid}.moe.expert_embeddings",  # metis16
+        ),
+
+        MODEL_TENSOR.STREAM_EMBD: (
+            "stream_embeddings",  # metis16
+        ),
+        MODEL_TENSOR.DEPTH_MEM_STATE_WRITE: (
+            "depth_memory.state_write",  # metis16
+        ),
+        MODEL_TENSOR.DEPTH_MEM_META_WRITE: (
+            "depth_memory.metadata_write",  # metis16
+        ),
+        MODEL_TENSOR.DEPTH_MEM_QUERY: (
+            "depth_memory.query",  # metis16
+        ),
+        MODEL_TENSOR.DEPTH_MEM_KEY: (
+            "depth_memory.key",  # metis16
+        ),
+        MODEL_TENSOR.DEPTH_MEM_VALUE: (
+            "depth_memory.value",  # metis16
+        ),
+        MODEL_TENSOR.DEPTH_MEM_OUT: (
+            "depth_memory.output",  # metis16
+        ),
+        MODEL_TENSOR.DEPTH_MEM_ROUTE_STATE: (
+            "depth_memory.route_state",  # metis16
+        ),
+        MODEL_TENSOR.DEPTH_MEM_ROUTE_RETR: (
+            "depth_memory.route_retr",  # metis16
+        ),
+        MODEL_TENSOR.DEPTH_MEM_ROUTE_DIFF: (
+            "depth_memory.route_diff",  # metis16
+        ),
+        MODEL_TENSOR.DEPTH_MEM_ROUTE_HIST: (
+            "depth_memory.route_hist",  # metis16
+        ),
+        MODEL_TENSOR.DEPTH_MEM_ROUTE: (
+            "depth_memory.route_projection",  # metis16
+        ),
+        MODEL_TENSOR.DEPTH_MEM_STREAM_GATE: (
+            "depth_memory.stream_gate",  # metis16
+        ),
+        MODEL_TENSOR.CONT_HIDDEN_STATE: (
+            "continuation.hidden_state",  # metis16
+        ),
+        MODEL_TENSOR.CONT_HIDDEN_RETR: (
+            "continuation.hidden_retr",  # metis16
+        ),
+        MODEL_TENSOR.CONT_HIDDEN_DIFF: (
+            "continuation.hidden_diff",  # metis16
+        ),
+        MODEL_TENSOR.CONT_HIDDEN_ROUTE: (
+            "continuation.hidden_route",  # metis16
+        ),
+        MODEL_TENSOR.CONT_HIDDEN: (
+            "continuation.hidden",  # metis16
+        ),
+        MODEL_TENSOR.CONT_OUTPUT: (
+            "continuation.output",  # metis16
+        ),
+
         MODEL_TENSOR.LOOP_FFN_CTRL_FORGET: (
             "model.layers.{bid}.mlp_controller.forget_proj",    # inkling2_loop
             "model.layers.{bid}.controllers.mlp.forget_weight",  # inkling2_loop
@@ -325,6 +397,7 @@ class TensorNameMap:
 
         # Attention norm
         MODEL_TENSOR.ATTN_NORM: (
+            "layers.{bid}.mixer_connection.norm",  # metis16
             "gpt_neox.layers.{bid}.input_layernorm",                # gptneox
             "transformer.h.{bid}.ln_1",                             # gpt2 gpt-j refact qwen jais exaone
             "transformer.blocks.{bid}.norm_1",                      # mpt
@@ -374,6 +447,7 @@ class TensorNameMap:
 
         # Attention query-key-value
         MODEL_TENSOR.ATTN_QKV: (
+            "layers.{bid}.mixer.qkv",  # metis16
             "layers.{bid}.attention.wqkv",  # ergo
             "gpt_neox.layers.{bid}.attention.query_key_value",                     # gptneox
             "transformer.h.{bid}.attn.c_attn",                                     # gpt2 qwen jais
@@ -467,6 +541,7 @@ class TensorNameMap:
 
         # Attention output
         MODEL_TENSOR.ATTN_OUT: (
+            "layers.{bid}.mixer.out",  # metis16
             "model.layers.{bid}.attention.o_proj",                          # bailingmoe3
             "model.blocks.{bid}.attn.attn_resid",                           # talkie
             "gpt_neox.layers.{bid}.attention.dense",                        # gptneox
@@ -557,6 +632,7 @@ class TensorNameMap:
 
         # Feed-forward norm
         MODEL_TENSOR.FFN_NORM: (
+            "layers.{bid}.moe_connection.norm",  # metis16
             "gpt_neox.layers.{bid}.post_attention_layernorm",                # gptneox
             "transformer.h.{bid}.ln_2",                                      # gpt2 refact qwen jais exaone
             "h.{bid}.post_attention_layernorm",                              # bloom
@@ -627,6 +703,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.FFN_GATE_INP: (
+            "layers.{bid}.moe.expert_router",  # metis16
             "layers.{bid}.feed_forward.gate_kernel",            # ergo
             "layers.{bid}.feed_forward.gate",                   # mixtral
             "model.layers.{bid}.block_sparse_moe.gate",         # mixtral phimoe
@@ -654,6 +731,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.FFN_EXP_PROBS_B: (
+            "layers.{bid}.moe.selection_bias",  # metis16
             "layers.{bid}.feed_forward.router_bias",  # ergo
             "model.layers.{bid}.mlp.gate.e_score_correction",               # deepseek-v3 dots1
             "model.layers.{bid}.mlp.gate.e_score_correction_bias",          # HY V3
@@ -730,6 +808,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.FFN_UP_SHEXP: (
+            "layers.{bid}.moe.shared_expert.up",  # metis16
             "layers.{bid}.feed_forward.shared_up_proj",  # ergo
             "model.layers.{bid}.mlp.shared_expert.up_proj",          # qwen2moe
             "model.layers.{bid}.mlp.shared_experts.up_proj",         # deepseek deepseek2
@@ -786,6 +865,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.FFN_GATE_SHEXP: (
+            "layers.{bid}.moe.shared_expert.gate",  # metis16
             "model.layers.{bid}.mlp.shared_expert.gate_proj",          # qwen2moe
             "model.layers.{bid}.mlp.shared_experts.gate_proj",         # deepseek deepseek2
             "model.layers.{bid}.feed_forward.shared_expert.gate_proj", # llama4
@@ -801,15 +881,18 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.FFN_GATE_UP_EXP: (
+            "layers.{bid}.moe.local_experts.gate_up",  # metis16
             "model.layers.{bid}.mlp.experts.gate_up_proj",
             "model.layers.{bid}.experts.gate_up_proj", # gemma4
         ),
 
         MODEL_TENSOR.MOE_LATENT_DOWN: (
+            "layers.{bid}.moe.latent_down",  # metis16
             "backbone.layers.{bid}.mixer.fc1_latent_proj",                 # nemotron 3 super
         ),
 
         MODEL_TENSOR.MOE_LATENT_UP: (
+            "layers.{bid}.moe.latent_up",  # metis16
             "backbone.layers.{bid}.mixer.fc2_latent_proj",                 # nemotron 3 super
         ),
 
@@ -854,6 +937,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.FFN_DOWN_EXP: (
+            "layers.{bid}.moe.local_experts.down",  # metis16
             "layers.{bid}.feed_forward.down_proj",  # ergo
             "layers.{bid}.feed_forward.experts.w2",                 # mixtral (merged)
             "transformer.decoder_layer.{bid}.moe.linear_1",         # Grok (merged)
@@ -870,6 +954,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.FFN_DOWN_SHEXP: (
+            "layers.{bid}.moe.shared_expert.down",  # metis16
             "layers.{bid}.feed_forward.shared_down_proj",  # ergo
             "model.layers.{bid}.mlp.shared_expert.down_proj",          # qwen2moe
             "model.layers.{bid}.mlp.shared_experts.down_proj",         # deepseek deepseek2
@@ -1013,6 +1098,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.SSM_IN: (
+            "layers.{bid}.mixer.impl.mixer.in_proj",  # metis16
             "model.layers.{bid}.in_proj",                   # mamba-hf
             "backbone.layers.{bid}.mixer.in_proj",          # mamba
             "model.layers.{bid}.mamba.in_proj",             # jamba falcon-h1 granite-hybrid
@@ -1021,6 +1107,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.SSM_CONV1D: (
+            "layers.{bid}.mixer.impl.mixer.conv1d",  # metis16
             "model.layers.{bid}.conv1d",               # mamba-hf
             "backbone.layers.{bid}.mixer.conv1d",      # mamba
             "model.layers.{bid}.mamba.conv1d",         # jamba falcon-h1 granite-hybrid
@@ -1036,6 +1123,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.SSM_DT: (
+            "layers.{bid}.mixer.impl.mixer.dt_bias",  # metis16
             "model.layers.{bid}.attention.dt_proj",     # bailingmoe3
             "model.layers.{bid}.dt_proj",               # mamba-hf
             "backbone.layers.{bid}.mixer.dt_proj",      # mamba
@@ -1052,6 +1140,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.SSM_A: (
+            "layers.{bid}.mixer.impl.mixer.A_log",  # metis16
             "model.layers.{bid}.attention.A_log",     # bailingmoe3
             "model.layers.{bid}.A_log",               # mamba-hf
             "backbone.layers.{bid}.mixer.A_log",      # mamba
@@ -1074,6 +1163,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.SSM_D: (
+            "layers.{bid}.mixer.impl.mixer.D",  # metis16
             "model.layers.{bid}.D",               # mamba-hf
             "backbone.layers.{bid}.mixer.D",      # mamba
             "model.layers.{bid}.mamba.D",         # jamba falcon-h1 granite-hybrid
@@ -1081,6 +1171,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.SSM_NORM: (
+            "layers.{bid}.mixer.impl.mixer.norm",  # metis16
             "model.layers.{bid}.attention.o_norm",  # bailingmoe3
             "model.layers.{bid}.mamba.norm",        # falcon-h1 granite-hybrid
             "model.layers.{bid}.linear_attn.norm",  # qwen3next
@@ -1089,6 +1180,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.SSM_OUT: (
+            "layers.{bid}.mixer.impl.mixer.out_proj",  # metis16
             "model.layers.{bid}.out_proj",               # mamba-hf
             "backbone.layers.{bid}.mixer.out_proj",      # mamba
             "model.layers.{bid}.mamba.out_proj",         # jamba falcon-h1 granite-hybrid
