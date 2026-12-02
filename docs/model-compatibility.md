@@ -48,6 +48,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | DBRX, Grok, Arctic, AFMoE, GroveMoE, dots, SmallThinker | `dbrx`, `grok`, `arctic`, `afmoe`, `grovemoe`, `dots1`, `smallthinker` |
 | Apertus, Arcee, BitNet, Deci, Jais, Orion, Pangu Embedded, PLM, Seed-OSS, Xverse | `apertus`, `arcee`, `bitnet`, `deci`, `jais`, `jais2`, `orion`, `pangu-embedded`, `plm`, `seed_oss`, `xverse` |
 | BERT and related encoders, Llama Embed, Gemma Embedding | `bert`, `modern-bert`, `neo-bert`, `nomic-bert`, `nomic-bert-moe`, `jina-bert-v2`, `jina-bert-v3`, `eurobert`, `llama-embed`, `gemma-embedding` |
+| Poolside Laguna XS.2, S-2.1 and M.1 text | `laguna` with full and sliding-window attention and per-head or per-element output gating |
 | inclusionAI Ling 3.0 text | `bailingmoe3` hybrid KDA and gated MLA with routed and shared experts |
 | OpenBMB MiniCPM5 MoE text | `minicpm5_moe` gated attention with shared and routed experts |
 | JetBrains Mellum2 and Mellum2.1 coding models | `mellum` target generation with full and sliding-window attention ([JetBrains GGUFs](https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF/tree/a7b59537ac5f9405d641b1dbef6ba3a6ba8c0ab1)) |
@@ -84,6 +85,12 @@ The port uses llama.cpp [Granite Switch support](https://github.com/ggml-org/lla
 The native `granite_swa` graph runs GraniteSWA and GraniteMoeSWA GGUFs. It uses the shared cache for full and sliding-window attention, reads attention sinks from the checkpoint, and streams dense and routed expert weights with the native SSD budget. The converter accepts both `GraniteSWAForCausalLM` and `GraniteMoeSWAForCausalLM`.
 
 The implementation follows [Granite SWA support](https://github.com/ggml-org/llama.cpp/commit/7221e24f579efbb5fd2a2ced1fffaef1aff2fe0d) and the [b12900 graph and converter](https://github.com/ggml-org/llama.cpp/tree/441d0459869d534e94919e61c2193b4b7e8ef4a4). IBM publishes [Granite Swash 2B](https://huggingface.co/ibm-granite/granite-swash-2b) and [Granite Swash 3B A600M](https://huggingface.co/ibm-granite/granite-swash-3b-a600m) source checkpoints.
+
+## Poolside Laguna
+
+The native `laguna` text graph streams dense, routed and shared expert weights through the shared SSD loader. It supports checkpoints with full attention alone or mixed full and sliding-window attention, including per-head and per-element output gates. Poolside supplies a separate DFlash draft GGUF for speculative decoding. This compatibility entry covers target generation.
+
+The port follows [llama.cpp Laguna support](https://github.com/ggml-org/llama.cpp/commit/1f66c3ce1c26c95db3fadb734086c7d9fba23bb9) and the [b12900 text graph and converter](https://github.com/ggml-org/llama.cpp/tree/441d0459869d534e94919e61c2193b4b7e8ef4a4). Poolside publishes the [Laguna S-2.1 GGUFs](https://huggingface.co/poolside/Laguna-S-2.1-GGUF/tree/19036076775e9ba6758595f78af99cb976ef8ff0).
 
 ## BailingMoE3
 
