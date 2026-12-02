@@ -337,6 +337,7 @@ enum projector_type {
     PROJECTOR_TYPE_HUNYUANVL,
     PROJECTOR_TYPE_HY_V4_FLASH,
     PROJECTOR_TYPE_POCKETTTS_GEN,
+    PROJECTOR_TYPE_QWEN3TTS_GEN,
     PROJECTOR_TYPE_UNKNOWN,
     PROJECTOR_TYPE_COHERE2V,
     PROJECTOR_TYPE_MUSE_GLIMMER,
@@ -405,6 +406,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_HUNYUANVL,  "hunyuanvl"},
     { PROJECTOR_TYPE_HY_V4_FLASH, "hy_v4_flash"},
     { PROJECTOR_TYPE_POCKETTTS_GEN, "pockettts_gen"},
+    { PROJECTOR_TYPE_QWEN3TTS_GEN, "qwen3tts_gen"},
 };
 
 static projector_type clip_projector_type_from_string(const std::string & str) {

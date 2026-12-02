@@ -12,6 +12,8 @@
 #include "tiny-voca.h"
 #include "kokoro.h"
 #include "pockettts.h"
+#include "qwen3tts.h"
+#include "../../src/llama-ext.h"
 
 #define JSON_ASSERT GGML_ASSERT
 #include <nlohmann/json.hpp>
@@ -611,27 +613,35 @@ static std::optional<int> run_audio_generator(common_params params) {
     const auto index = header ? gguf_find_key(header.get(), "general.architecture") : -1;
     const std::string arch = index >= 0 ? gguf_get_val_str(header.get(), index) : "";
     const bool pockettts = arch == "pockettts";
-    if (arch != "tiny-voca" && arch != "kokoro" && !pockettts) {
+    const bool qwen3tts = arch == "qwen3tts";
+    if (arch != "tiny-voca" && arch != "kokoro" && !pockettts && !qwen3tts) {
         return std::nullopt;
     }
     try {
         if (params.mmproj.path.empty() || params.prompt.empty()) {
             throw std::runtime_error("speech generation requires both --mmproj and --prompt");
         }
-        if (!pockettts && !params.vocoder.speaker_file.empty()) {
+        if (!pockettts && !qwen3tts && !params.vocoder.speaker_file.empty()) {
             throw std::runtime_error("select a built-in voice with --tts-voice");
         }
 
         params.embedding = true;
         params.pooling_type = LLAMA_POOLING_TYPE_NONE;
-        params.attention_type = pockettts ? LLAMA_ATTENTION_TYPE_CAUSAL : LLAMA_ATTENTION_TYPE_NON_CAUSAL;
+        params.attention_type = pockettts || qwen3tts ? LLAMA_ATTENTION_TYPE_CAUSAL : LLAMA_ATTENTION_TYPE_NON_CAUSAL;
         params.warmup = false;
-        if (!pockettts) {
+        if (!pockettts && !qwen3tts) {
             params.n_ctx = params.n_ctx ? std::min(params.n_ctx, 512) : 512;
             params.n_batch = std::min(params.n_batch, params.n_ctx);
             params.n_ubatch = std::min(params.n_ubatch, params.n_batch);
         }
         params.n_parallel = 1;
+        if (!params.ssd_weight_budget && !params.ssd_weight_auto_host_bytes) {
+            uint64_t available;
+            if (llama_ssd_host_room(available)) {
+                params.ssd_weight_auto_host_bytes = available;
+                params.ssd_enabled = true;
+            }
+        }
         auto initialized = common_init_from_params(params);
         const auto * model = initialized->model();
         auto * ctx = initialized->context();
@@ -646,6 +656,22 @@ static std::optional<int> run_audio_generator(common_params params) {
             audio = mtmd_pockettts_speak(params.mmproj.path.c_str(), model, ctx, placement, params.mmproj_use_gpu,
                     params.prompt, voice, params.vocoder.speaker_file, params.n_predict,
                     params.sampling.temp, params.sampling.seed);
+        } else if (qwen3tts) {
+            if (!voice.empty()) {
+                throw std::runtime_error("Qwen3-TTS selects the speaker with --tts-speaker-file");
+            }
+            auto * sampler = initialized->sampler(0);
+            if (!sampler) {
+                throw std::runtime_error("failed to initialize the Qwen3-TTS talker sampler");
+            }
+            audio = mtmd_qwen3tts_speak(params.mmproj.path.c_str(), model, ctx, placement, params.mmproj_use_gpu,
+                    params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED,
+                    params.prompt, params.vocoder.language, params.vocoder.speaker_file, params.n_predict,
+                    params.sampling.top_k, params.sampling.top_p, params.sampling.seed, [&] {
+                        const auto sampled = common_sampler_sample(sampler, ctx, -1);
+                        common_sampler_accept(sampler, sampled, true);
+                        return sampled;
+                    });
         } else if (arch == "kokoro") {
             std::unique_ptr<mtmd_kokoro_context, decltype(&mtmd_kokoro_free)> projector(
                 mtmd_kokoro_init(params.mmproj.path.c_str(), model, ctx, placement, params.mmproj_use_gpu), mtmd_kokoro_free);
@@ -670,7 +696,7 @@ static std::optional<int> run_audio_generator(common_params params) {
             audio = mtmd_tiny_voca_speak(projector.get(), phonemes, voice, 1.0f, params.sampling.seed);
         }
 
-        if (!save_wav16(params.out_file, audio, 24000, pockettts)) {
+        if (!save_wav16(params.out_file, audio, 24000, pockettts || qwen3tts)) {
             throw std::runtime_error("failed to write speech audio");
         }
         LOG_INF("%s wrote %zu samples to %s\n", arch.c_str(), audio.size(), params.out_file.c_str());
@@ -693,9 +719,6 @@ int main(int argc, char ** argv) {
     params.n_batch   = 8192;
     params.n_ctx     = 8192;
 
-    params.sampling.top_k = 4;
-    params.sampling.samplers = { COMMON_SAMPLER_TYPE_TOP_K, };
-
     common_init();
 
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_TTS, print_usage)) {
@@ -712,6 +735,13 @@ int main(int argc, char ** argv) {
 
     if (const auto status = run_audio_generator(params)) {
         return *status;
+    }
+
+    if (!(params.sampling.user_sampling_config & COMMON_PARAMS_SAMPLING_CONFIG_TOP_K)) {
+        params.sampling.top_k = 4;
+    }
+    if (!(params.sampling.user_sampling_config & COMMON_PARAMS_SAMPLING_CONFIG_SAMPLERS)) {
+        params.sampling.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
     }
 
     llama_model * model_ttc = NULL; // text-to-codes

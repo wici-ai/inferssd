@@ -69,6 +69,8 @@ struct clip_pockettts_info {
 };
 struct clip_ctx * clip_init_pockettts(const char * fname, struct clip_context_params params,
         struct ggml_ssd_weights * weights, int expected_width, clip_pockettts_info & info);
+struct clip_ctx * clip_init_qwen3tts(const char * fname, struct clip_context_params params,
+        struct ggml_ssd_weights * weights, int expected_width, bool & has_speaker);
 struct clip_ctx * clip_init_kokoro(const char * fname, struct clip_context_params params,
         struct ggml_ssd_weights * weights, int expected_width, std::string & default_voice);
 struct ggml_tensor * clip_audio_generator_tensor(const struct clip_ctx * ctx, const char * name);

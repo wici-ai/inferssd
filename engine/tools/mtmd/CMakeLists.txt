@@ -9,6 +9,10 @@ add_library(mtmd
             tiny-voca.cpp
             kokoro.cpp
             pockettts.cpp
+            qwen3tts.cpp
+            qwen3tts.h
+            qwen3tts-graph.h
+            qwen3tts-speaker.h
             pockettts.h
             pockettts-graph.h
             mtmd-image.cpp
@@ -59,6 +63,8 @@ add_library(mtmd
             models/kokoro.cpp
             models/pockettts.cpp
             models/pockettts-codec.cpp
+            models/qwen3tts.cpp
+            models/qwen3tts-speaker.cpp
             )
 
 set_target_properties(mtmd PROPERTIES

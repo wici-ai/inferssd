@@ -13644,6 +13644,27 @@ ggml_ssd_weights * llama_model::ssd_weights() const {
     return pimpl->ssd_weights.get();
 }
 
+bool llama_model_read_token_embedding(const llama_model * model, llama_token token, float * output) {
+    const auto * weights = model->tok_embd;
+    if (!weights || !weights->buffer || !output || token < 0 || token >= weights->ne[1]) {
+        return false;
+    }
+    const size_t offset = size_t(token) * weights->nb[1];
+    const size_t bytes = ggml_row_size(weights->type, weights->ne[0]);
+    if (weights->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_get(weights, output, offset, bytes);
+        return true;
+    }
+    const auto * traits = ggml_get_type_traits(weights->type);
+    if (!traits->to_float) {
+        return false;
+    }
+    std::vector<uint8_t> row(bytes);
+    ggml_backend_tensor_get(weights, row.data(), offset, bytes);
+    traits->to_float(row.data(), output, weights->ne[0]);
+    return true;
+}
+
 ggml_ssd_weights * llama_model_ssd_weights(const llama_model * model) {
     return model ? model->ssd_weights() : nullptr;
 }

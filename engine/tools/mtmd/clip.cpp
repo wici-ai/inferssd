@@ -3153,7 +3153,8 @@ struct clip_model_loader {
                 // The model loader registers both frame stacks against their original extents.
                 continue;
             }
-            if (name.rfind(include_speaker ? "a." : "a.gen.", 0) != 0 && name.rfind("voice.", 0) != 0) {
+            if (name.rfind(include_speaker ? "a." : "a.gen.", 0) != 0 && name.rfind("voice.", 0) != 0 &&
+                    !(include_speaker && clip.model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN && name.rfind("mm.a.fc.", 0) == 0)) {
                 continue;
             }
             auto * source = ggml_get_tensor(ctx_meta.get(), name.c_str());
@@ -3170,6 +3171,33 @@ struct clip_model_loader {
             }
         }
         load_tensor_data(clip, tensors, offsets, fin, gguf_get_data_offset(ctx_gguf.get()));
+    }
+
+    void load_qwen3tts(clip_ctx & clip, int expected_width, bool & has_speaker) {
+        std::string proj;
+        get_string("clip.gen.audio.projector_type", proj);
+        if (proj != "qwen3tts_gen") {
+            throw std::runtime_error("Qwen3-TTS requires the matching audio generator GGUF");
+        }
+        auto & hp = clip.model.hparams;
+        clip.model.proj_type = PROJECTOR_TYPE_QWEN3TTS_GEN;
+        hp.patch_size = 1;
+        hp.rope_theta = 1000000.0f;
+        get_u32("clip.gen.audio.projection_dim", hp.projection_dim, true);
+        get_u32("clip.gen.audio.embedding_length", hp.n_embd, true);
+        get_u32("clip.gen.audio.attention.head_count", hp.n_head, true);
+        get_u32("clip.gen.audio.attention.head_count_kv", hp.n_head_kv, true);
+        get_u32("clip.gen.audio.block_count", hp.n_layer, true);
+        get_f32("clip.gen.audio.attention.layer_norm_epsilon", hp.eps, true);
+        if (hp.projection_dim != expected_width || hp.n_embd <= 0 || hp.n_head <= 0 || hp.n_head_kv <= 0 ||
+                hp.n_head % hp.n_head_kv != 0 || hp.n_embd % hp.n_head != 0 || hp.n_layer <= 0 || hp.n_layer > 64 ||
+                !std::isfinite(hp.eps) || hp.eps <= 0.0f) {
+            throw std::runtime_error("invalid Qwen3-TTS code predictor geometry");
+        }
+        proj.clear();
+        get_string("clip.audio.projector_type", proj, false);
+        has_speaker = proj == "qwen3tts_spkenc" && ggml_get_tensor(ctx_meta.get(), "a.conv1d.0.weight");
+        load_audio_generator_tensors(clip, false, has_speaker);
     }
 
     void load_pockettts(clip_ctx & clip, int expected_width, clip_pockettts_info & info) {
@@ -3629,6 +3657,16 @@ clip_ctx * clip_init_pockettts(const char * fname, clip_context_params params, g
     auto ctx = std::make_unique<clip_ctx>(params);
     clip_model_loader loader(fname, weights);
     loader.load_pockettts(*ctx, expected_width, info);
+    ctx->buf_compute_meta.resize(ctx->max_nodes * ggml_tensor_overhead() +
+            ggml_graph_overhead_custom(ctx->max_nodes, false));
+    return ctx.release();
+}
+
+clip_ctx * clip_init_qwen3tts(const char * fname, clip_context_params params, ggml_ssd_weights * weights,
+        int expected_width, bool & has_speaker) {
+    auto ctx = std::make_unique<clip_ctx>(params);
+    clip_model_loader loader(fname, weights);
+    loader.load_qwen3tts(*ctx, expected_width, has_speaker);
     ctx->buf_compute_meta.resize(ctx->max_nodes * ggml_tensor_overhead() +
             ggml_graph_overhead_custom(ctx->max_nodes, false));
     return ctx.release();
@@ -5203,6 +5241,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_LFM2A:
             return ctx->model.position_embeddings->ne[0];
         case PROJECTOR_TYPE_POCKETTTS_GEN:
+        case PROJECTOR_TYPE_QWEN3TTS_GEN:
         case PROJECTOR_TYPE_GEMMA4A:
             return ctx->model.hparams.projection_dim;
         case PROJECTOR_TYPE_SENSENOVA_U1:

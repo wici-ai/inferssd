@@ -169,6 +169,8 @@ LLAMA_API const int32_t * llama_model_target_layer_ids(const struct llama_model 
 LLAMA_API uint32_t llama_model_target_layer_ids_n(const struct llama_model * model);
 
 // The CPU weight pool shared by the text model and its associated projector.
+// Read a single token row from the model's resident or file-backed token embedding table.
+LLAMA_API bool llama_model_read_token_embedding(const llama_model * model, llama_token token, float * output);
 LLAMA_API struct ggml_ssd_weights * llama_model_ssd_weights(const struct llama_model * model);
 
 struct llama_model_ssd_file {
