@@ -1,5 +1,6 @@
 #include "ggml-vulkan.h"
 #include "gpu/graph-lane.h"
+#include "vulkan-vram-tier.h"
 #include <vulkan/vulkan_core.h>
 #if defined(GGML_VULKAN_RUN_TESTS) || defined(GGML_VULKAN_CHECK_RESULTS)
 #include <chrono>
@@ -245,6 +246,84 @@ struct vk_command_pool {
 // This could be per vk_queue if we stopped having two vk_queue structures
 // sharing the same vk::Queue.
 static std::mutex queue_mutex;
+
+static constexpr size_t GGML_VK_MAX_OOM_DEVICES = 32;
+struct ggml_vk_oom_reclaimer_entry {
+    std::mutex mutex;
+    ssd::gpu::vk_oom_reclaimer_fn callback = nullptr;
+    void * userdata = nullptr;
+};
+static std::array<ggml_vk_oom_reclaimer_entry, GGML_VK_MAX_OOM_DEVICES> g_vk_oom_reclaimers;
+static thread_local bool g_vk_oom_reclaimer_active = false;
+static thread_local bool g_vk_oom_reclaimer_suppressed = false;
+
+namespace ssd { namespace gpu {
+bool vk_oom_reclaimer_register(int device, vk_oom_reclaimer_fn callback, void * userdata) {
+    if (device < 0 || size_t(device) >= GGML_VK_MAX_OOM_DEVICES || !callback) {
+        return false;
+    }
+    auto & entry = g_vk_oom_reclaimers[size_t(device)];
+    std::lock_guard<std::mutex> lock(entry.mutex);
+    if (entry.callback != nullptr) {
+        return false;
+    }
+    entry.callback = callback;
+    entry.userdata = userdata;
+    return true;
+}
+
+bool vk_oom_reclaimer_unregister(int device, vk_oom_reclaimer_fn callback, void * userdata) {
+    if (device < 0 || size_t(device) >= GGML_VK_MAX_OOM_DEVICES || !callback) {
+        return false;
+    }
+    auto & entry = g_vk_oom_reclaimers[size_t(device)];
+    std::lock_guard<std::mutex> lock(entry.mutex);
+    if (entry.callback != callback || entry.userdata != userdata) {
+        return false;
+    }
+    entry.callback = nullptr;
+    entry.userdata = nullptr;
+    return true;
+}
+
+vk_oom_reclaimer_suppress::vk_oom_reclaimer_suppress() : prev(g_vk_oom_reclaimer_suppressed) {
+    g_vk_oom_reclaimer_suppressed = true;
+}
+
+vk_oom_reclaimer_suppress::~vk_oom_reclaimer_suppress() {
+    g_vk_oom_reclaimer_suppressed = prev;
+}
+}} // namespace ssd::gpu
+
+static int ggml_vk_oom_reclaimer_invoke(size_t device, size_t requested_bytes, size_t * freed_bytes) {
+    if (freed_bytes) {
+        *freed_bytes = 0;
+    }
+    if (g_vk_oom_reclaimer_active || g_vk_oom_reclaimer_suppressed || device >= GGML_VK_MAX_OOM_DEVICES) {
+        return 0;
+    }
+    ssd::gpu::vk_oom_reclaimer_fn cb = nullptr;
+    void * userdata = nullptr;
+    {
+        auto & entry = g_vk_oom_reclaimers[device];
+        std::lock_guard<std::mutex> lock(entry.mutex);
+        cb = entry.callback;
+        userdata = entry.userdata;
+    }
+    if (!cb) {
+        return 0;
+    }
+    struct active_guard {
+        active_guard() { g_vk_oom_reclaimer_active = true; }
+        ~active_guard() { g_vk_oom_reclaimer_active = false; }
+    } guard;
+    size_t freed = 0;
+    const int rc = cb(userdata, requested_bytes, &freed);
+    if (freed_bytes) {
+        *freed_bytes = freed;
+    }
+    return rc;
+}
 
 struct vk_queue {
     uint32_t queue_family_index;
@@ -785,7 +864,7 @@ struct vk_device_struct {
 
     bool pipeline_executable_properties_support {};
 
-    size_t idx;
+    size_t idx = SIZE_MAX;
 
     bool mul_mat_l[GGML_TYPE_COUNT];
     bool mul_mat_m[GGML_TYPE_COUNT];
@@ -2939,36 +3018,48 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         } catch (const vk::SystemError& e) {
         }
     } else {
-        for (auto it = req_flags_list.begin(); it != req_flags_list.end(); it++) {
-            const auto & req_flags = *it;
-
-            const std::vector<uint32_t> memory_type_indices = ggml_vk_find_memory_properties(&mem_props, &mem_req, req_flags);
-
-            if (memory_type_indices.empty()) {
-                continue;
-            }
-            buf->memory_property_flags = req_flags;
-
+        for (;;) {
             bool done = false;
+            std::exception_ptr last_err;
+            for (auto it = req_flags_list.begin(); it != req_flags_list.end(); it++) {
+                const auto & req_flags = *it;
 
-            for (auto mtype_it = memory_type_indices.begin(); mtype_it != memory_type_indices.end(); mtype_it++) {
-                try {
-                    buf->device_memory = device->device.allocateMemory({ mem_req.size, *mtype_it, &mem_flags_info });
-                    done = true;
-                    break;
-                } catch (const vk::SystemError& e) {
-                    // loop and retry
-                    // during last attempt throw the exception
-                    if (it + 1 == req_flags_list.end() && mtype_it + 1 == memory_type_indices.end()) {
-                        device->device.destroyBuffer(buf->buffer);
-                        throw e;
+                const std::vector<uint32_t> memory_type_indices = ggml_vk_find_memory_properties(&mem_props, &mem_req, req_flags);
+
+                if (memory_type_indices.empty()) {
+                    continue;
+                }
+                buf->memory_property_flags = req_flags;
+
+                for (auto mtype_it = memory_type_indices.begin(); mtype_it != memory_type_indices.end(); mtype_it++) {
+                    try {
+                        buf->device_memory = device->device.allocateMemory({ mem_req.size, *mtype_it, &mem_flags_info });
+                        done = true;
+                        break;
+                    } catch (const vk::SystemError& e) {
+                        last_err = std::current_exception();
                     }
+                }
+
+                if (done) {
+                    break;
                 }
             }
 
             if (done) {
                 break;
             }
+            if (last_err) {
+                size_t freed = 0;
+                if (ggml_vk_oom_reclaimer_invoke(device->idx, mem_req.size, &freed) > 0 && freed > 0) {
+                    GGML_LOG_WARN("ggml_vulkan: device %zu allocation of %.2f MiB OOM; reclaimer freed %.2f MiB, retrying\n",
+                                  device->idx, mem_req.size / 1048576.0, freed / 1048576.0);
+                    continue;
+                }
+                device->device.destroyBuffer(buf->buffer);
+                std::rethrow_exception(last_err);
+            }
+            break;
         }
     }
 
@@ -3127,7 +3218,7 @@ static void ggml_vk_bind_sparse(vk_buffer& buf, const std::vector<vk::SparseMemo
 static bool ggml_vk_buffer_set_committed(vk_buffer& buf, size_t bytes) {
     GGML_ASSERT(buf->sparse);
     vk_device& device = buf->device;
-    std::lock_guard<std::recursive_mutex> guard(device->mutex);
+    std::unique_lock<std::recursive_mutex> guard(device->mutex);
 
     const size_t block = buf->sparse_block;
     const size_t target = std::min(buf->size, (bytes + block - 1) / block * block);
@@ -3150,18 +3241,34 @@ static bool ggml_vk_buffer_set_committed(vk_buffer& buf, size_t bytes) {
         return true;
     }
 
-    const size_t more = target - buf->committed;
+    size_t more = target - buf->committed;
     const vk::MemoryPriorityAllocateInfoEXT mem_priority_info { 1.0f };
     vk::MemoryAllocateFlagsInfo mem_flags_info { device->buffer_device_address ? vk::MemoryAllocateFlags(vk::MemoryAllocateFlagBits::eDeviceAddress) : vk::MemoryAllocateFlags() };
     if (device->memory_priority) {
         mem_flags_info.setPNext(&mem_priority_info);
     }
     vk::DeviceMemory memory;
-    try {
-        memory = device->device.allocateMemory({ (more + block - 1) / block * block, buf->sparse_memory_type, &mem_flags_info });
-    } catch (const vk::SystemError& e) {
-        GGML_LOG_ERROR("ggml_vulkan: no memory for %.2f MiB more of a growable buffer: %s\n", more/1048576.0, e.what());
-        return false;
+    for (;;) {
+        try {
+            memory = device->device.allocateMemory({ (more + block - 1) / block * block, buf->sparse_memory_type, &mem_flags_info });
+            break;
+        } catch (const vk::SystemError& e) {
+            size_t freed = 0;
+            guard.unlock();
+            const int reclaimed = ggml_vk_oom_reclaimer_invoke(device->idx, more, &freed);
+            guard.lock();
+            if (reclaimed > 0 && freed > 0) {
+                GGML_LOG_WARN("ggml_vulkan: device %zu growable buffer +%.2f MiB OOM; reclaimer freed %.2f MiB, retrying\n",
+                              device->idx, more / 1048576.0, freed / 1048576.0);
+                if (target <= buf->committed) {
+                    return true;
+                }
+                more = target - buf->committed;
+                continue;
+            }
+            GGML_LOG_ERROR("ggml_vulkan: no memory for %.2f MiB more of a growable buffer: %s\n", more/1048576.0, e.what());
+            return false;
+        }
     }
     ggml_vk_bind_sparse(buf, { { buf->committed, more, memory, 0 } });
     buf->sparse_memory.push_back({ memory, more });
@@ -5478,6 +5585,7 @@ static vk_device ggml_vk_get_device(size_t idx) {
             last_struct = (VkBaseOutStructure *)&external_memory_host_props;
         }
 
+        device->idx = idx;
         device->physical_device.getProperties2(&props2);
         device->properties = props2.properties;
         device->vendor_id = device->properties.vendorID;
@@ -16164,7 +16272,9 @@ void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total
             *total += heap.size;
 
             if (membudget_supported && i < budgetprops.heapUsage.size()) {
-                *free += budgetprops.heapBudget[i] - budgetprops.heapUsage[i];
+                if (budgetprops.heapBudget[i] > budgetprops.heapUsage[i]) {
+                    *free += budgetprops.heapBudget[i] - budgetprops.heapUsage[i];
+                }
             } else {
                 *free += heap.size;
             }
@@ -17202,8 +17312,45 @@ static size_t ggml_backend_vk_buffer_get_committed(ggml_backend_buffer_t buffer)
     return ctx->dev_buffer->sparse ? ctx->dev_buffer->committed : ggml_backend_buffer_get_size(buffer);
 }
 
+static const ssd::gpu::provider_v1 * ggml_backend_vk_ssd_dev_provider_v1(ggml_backend_dev_t dev) {
+    if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        return ssd::gpu::graph_lane_provider();
+    }
+    return ssd::gpu::vulkan_vram_tier_provider();
+}
+
+namespace ssd { namespace gpu {
+int vk_backend_device_index(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_vk(backend)) {
+        return -1;
+    }
+    const auto * ctx = static_cast<const ggml_backend_vk_context *>(backend->context);
+    if (!ctx || !ctx->device || ctx->device->uma) {
+        return -1;
+    }
+    return static_cast<int>(ctx->device->idx);
+}
+
+ggml_backend_dev_t vk_device_from_index(int index) {
+    if (index < 0 || index >= ggml_backend_vk_get_device_count()) {
+        return nullptr;
+    }
+    return ggml_backend_reg_dev_get(ggml_backend_vk_reg(), static_cast<size_t>(index));
+}
+
+bool vk_device_is_rebar(int index) {
+    if (index < 0 || index >= ggml_backend_vk_get_device_count()) {
+        return false;
+    }
+    return ggml_vk_get_device(static_cast<size_t>(index))->rebar;
+}
+}} // namespace ssd::gpu
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_ssd_dev_provider_v1") == 0) {
+        return (void *) ggml_backend_vk_ssd_dev_provider_v1;
+    }
     if (strcmp(name, "ggml_backend_ssd_provider_v1") == 0) {
         return (void *) ssd::gpu::graph_lane_provider;
     }

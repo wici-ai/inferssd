@@ -124,7 +124,7 @@ int main(int argc, char ** argv) {
         assert(scopes.at("vram.budget").object.at("scope").text == "all");
         // The VRAM tier's keys name the backends that carry it; the others have none.
         for (const char * key : { "vram.max_slots", "vram.reserve_mib" }) {
-            assert(scopes.at(key).object.at("backend").text == "CUDA,ROCm");
+            assert(scopes.at(key).object.at("backend").text == "CUDA,ROCm,Vulkan");
         }
         assert(!scopes.at("vram.budget").object.count("backend") && !scopes.at("cpu.io_cpus").object.count("backend"));
     }

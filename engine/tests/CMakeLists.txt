@@ -273,6 +273,12 @@ if (APPLE)
     inferssd_ci_test(test-graph-lane graph_lane)
 endif()
 
+add_executable(test-vulkan-vram-tier ssd/test-vulkan-vram-tier.cpp)
+target_compile_features(test-vulkan-vram-tier PRIVATE cxx_std_17)
+target_include_directories(test-vulkan-vram-tier PRIVATE ../ggml/src ../ggml/src/ggml-ssd)
+target_link_libraries(test-vulkan-vram-tier PRIVATE ggml ggml-ssd)
+add_test(NAME vulkan_vram_tier COMMAND test-vulkan-vram-tier)
+
 add_executable(test-ssd-gpu-contract ssd/test-ssd-gpu-contract.cpp)
 target_compile_features(test-ssd-gpu-contract PRIVATE cxx_std_17)
 target_include_directories(test-ssd-gpu-contract PRIVATE ../ggml/src ../ggml/include)
