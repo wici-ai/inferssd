@@ -31,12 +31,14 @@ llama_hparams indexer_hparams(const llama_hparams & model) {
 
 llama_kv_cache_dsa::llama_kv_cache_dsa(const llama_model & model, ggml_type type_k, ggml_type type_v,
         bool v_trans, bool offload, bool unified, uint32_t kv_size, uint32_t n_seq_max, uint32_t n_pad,
-        const layer_filter_cb & trunk, uint32_t n_grow, const layer_filter_cb & indexer_layers, bool indexer_hadamard) :
+        const layer_filter_cb & mla_layers, uint32_t n_grow,
+        const layer_filter_cb & indexer_layers, bool indexer_hadamard, const layer_reuse_cb & reuse_mla) :
     hparams_indexer(indexer_hparams(model.hparams)),
     mla(model, type_k, type_v, v_trans, offload, unified, kv_size, n_seq_max, n_pad,
-        0, LLAMA_SWA_TYPE_NONE, trunk, nullptr, "", n_grow),
+        0, LLAMA_SWA_TYPE_NONE, mla_layers, reuse_mla, "", n_grow),
     indexer(model, hparams_indexer, type_k, type_k, false, offload, unified, kv_size, n_seq_max, n_pad,
-        0, LLAMA_SWA_TYPE_NONE, indexer_layers ? indexer_layers : trunk, nullptr, "idx_", mla.get_can_grow() ? n_grow : 0) {
+        0, LLAMA_SWA_TYPE_NONE, indexer_layers ? indexer_layers : mla_layers,
+        nullptr, "idx_", mla.get_can_grow() ? n_grow : 0) {
     GGML_ASSERT(mla.get_size() == indexer.get_size());
     if (indexer_hadamard) {
         indexer.enable_indexer_rotation();

@@ -10,8 +10,9 @@ class llama_kv_cache_dsa final : public llama_memory_i {
 public:
     llama_kv_cache_dsa(const llama_model & model, ggml_type type_k, ggml_type type_v,
         bool v_trans, bool offload, bool unified, uint32_t kv_size, uint32_t n_seq_max, uint32_t n_pad,
-        const layer_filter_cb & trunk, uint32_t n_grow = llama_kv_cache::n_grow_default,
-        const layer_filter_cb & indexer_layers = {}, bool indexer_hadamard = true);
+        const layer_filter_cb & mla_layers, uint32_t n_grow = llama_kv_cache::n_grow_default,
+        const layer_filter_cb & indexer_layers = {}, bool indexer_hadamard = true,
+        const layer_reuse_cb & reuse_mla = {});
 
     llama_memory_context_ptr init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) override;
     llama_memory_context_ptr init_full() override;

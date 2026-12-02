@@ -172,6 +172,7 @@ enum llm_arch {
     LLM_ARCH_LAGUNA = 159,
     LLM_ARCH_XING4_0 = 160,
     LLM_ARCH_HY_V4 = 161,
+    LLM_ARCH_MISTRAL_LARGE4 = 163,
 };
 
 enum llm_kv {
@@ -434,6 +435,7 @@ enum llm_kv {
     LLM_KV_MUDD_FEED_FORWARD_LENGTH,
     LLM_KV_MUDD_TAP_COUNT,
     LLM_KV_MUDD_TAP_INDICES,
+    LLM_KV_ATTENTION_KV_SOURCE_MAP,
 };
 
 enum llm_tensor {
@@ -730,6 +732,8 @@ enum llm_tensor {
     LLM_TENSOR_MUDD_DOWN,
     LLM_TENSOR_MUDD_UP,
     LLM_TENSOR_TOKEN_EMBD_PROJ,
+    LLM_TENSOR_INDEXER_SSMAX,
+    LLM_TENSOR_ATTN_SSMAX,
 };
 
 enum llm_tensor_layer {

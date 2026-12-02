@@ -1153,6 +1153,13 @@ struct llm_graph_context {
                         ggml_tensor * pos,
                                 int   il) const;
 
+    ggml_tensor * build_dsa_top_k(
+            llm_graph_input_attn_k_dsa * inp,
+                        ggml_tensor * q,
+                        ggml_tensor * k,
+                        ggml_tensor * weights,
+                                int   il) const;
+
     ggml_tensor * build_attn(
             llm_graph_input_attn_k * inp,
             ggml_tensor * wo,

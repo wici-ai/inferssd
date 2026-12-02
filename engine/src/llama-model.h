@@ -623,6 +623,18 @@ struct llama_meta_device_get_split_state_userdata {
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata);
 
+struct llama_mistral_large4_layer {
+    uint32_t kv_source = 0;
+    bool use_rope = true;
+
+    ggml_tensor * attn_ssmax_s = nullptr;
+    ggml_tensor * attn_ssmax_b = nullptr;
+    ggml_tensor * indexer_q_norm   = nullptr;
+    ggml_tensor * indexer_q_norm_b = nullptr;
+    ggml_tensor * indexer_ssmax_s = nullptr;
+    ggml_tensor * indexer_ssmax_b = nullptr;
+};
+
 struct llama_model {
     ggml_tensor * hc_head_norm = nullptr;
     ggml_tensor * hc_head_down = nullptr;
@@ -746,6 +758,7 @@ struct llama_model {
     void load_stats  (llama_model_loader & ml);
     void load_arch   (llama_model_loader & ml);
     void load_hparams(llama_model_loader & ml);
+    const llama_mistral_large4_layer & get_mistral_large4_layer(uint32_t il) const;
     void drop_nextn_blocks(llama_model_loader & ml); // after load_hparams, to run the model, not to rewrite its file
     void keep_nextn_blocks(llama_model_loader & ml); // in its place, for a model that drafts with its MTP head
     void load_vocab  (llama_model_loader & ml);

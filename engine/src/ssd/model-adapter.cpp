@@ -28,6 +28,7 @@ expert_requirements describe_experts(
         case LLM_ARCH_LAGUNA:
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_DEEPSEEK32:
+        case LLM_ARCH_MISTRAL_LARGE4:
         case LLM_ARCH_MELLUM:
         case LLM_ARCH_MAION_CODER:
         case LLM_ARCH_KOLIBRI1:

@@ -687,6 +687,8 @@ struct llama_model::impl {
 
     std::string desc_str;
 
+    std::vector<llama_mistral_large4_layer> mistral_large4_layers;
+
     // model memory mapped files
     llama_mmaps mappings;
     std::vector<std::vector<llama_file_range>> expert_mmap_ranges;
@@ -732,6 +734,10 @@ llama_model::~llama_model() {
 void llama_model::load_stats(llama_model_loader & ml) {
     pimpl->n_elements = ml.n_elements;
     pimpl->n_bytes = ml.n_bytes;
+}
+
+const llama_mistral_large4_layer & llama_model::get_mistral_large4_layer(uint32_t il) const {
+    return pimpl->mistral_large4_layers.at(il);
 }
 
 void llama_model::load_arch(llama_model_loader & ml) {
@@ -2506,6 +2512,58 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     }
                 }
                 type = LLM_TYPE_UNKNOWN;
+            } break;
+        case LLM_ARCH_MISTRAL_LARGE4:
+            {
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, hparams.n_block());
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,     hparams.f_norm_eps);
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,        hparams.n_expert_shared);
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,  hparams.n_layer_dense_lead, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,       hparams.expert_weights_scale, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,        hparams.expert_weights_norm, false);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,         hparams.expert_gating_func);
+                ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK,     hparams.n_lora_kv);
+                ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,   hparams.n_embd_head_k_mla_impl);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA, hparams.n_embd_head_v_mla_impl);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
+
+                const auto width = hparams.indexer_head_size;
+                if (!hparams.is_mla() || !hparams.n_lora_kv || !hparams.indexer_n_head ||
+                        !hparams.indexer_top_k || width < 64 || (width & (width - 1)) || hparams.n_rot() > width ||
+                        hparams.n_rot() % 2 || hparams.n_embd_head_k_mla_impl <= hparams.n_rot() ||
+                        hparams.n_embd_head_k() != hparams.n_lora_kv + hparams.n_rot()) {
+                    throw std::runtime_error("invalid Mistral Large 4 MLA or indexer geometry");
+                }
+                std::array<bool, LLAMA_MAX_LAYERS> has_rope;
+                std::array<uint32_t, LLAMA_MAX_LAYERS> kv_sources;
+                hparams.indexer_full.fill(true);
+                has_rope.fill(true);
+                std::iota(kv_sources.begin(), kv_sources.end(), 0);
+                ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.indexer_full, hparams.n_layer, false);
+                ml.get_key_or_arr(LLM_KV_ATTENTION_ROPE_PATTERN,  has_rope,     hparams.n_layer, false);
+                ml.get_key_or_arr(LLM_KV_ATTENTION_KV_SOURCE_MAP, kv_sources,   hparams.n_layer, false);
+                if (!hparams.indexer_full[0]) {
+                    throw std::runtime_error("Mistral Large 4 requires a full first-layer indexer");
+                }
+                auto & extra = pimpl->mistral_large4_layers;
+                extra.resize(hparams.n_layer);
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    const auto source = kv_sources[il];
+                    if (source > il || kv_sources[source] != source || has_rope[source] != has_rope[il]) {
+                        throw std::runtime_error(format("invalid Mistral Large 4 KV source %u at layer %u", source, il));
+                    }
+                    extra[il].kv_source = source;
+                    extra[il].use_rope = has_rope[il];
+                }
+                ml.get_key(LLM_KV_ROPE_SCALING_YARN_LOG_MUL, hparams.rope_yarn_log_mul, false);
+                hparams.f_final_logit_softcapping = 0.0f;
+                ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING, hparams.f_final_logit_softcapping, false);
+                hparams.n_attn_temp_floor_scale = 1;
+                hparams.f_attn_temp_scale = 1.0f;
+                hparams.f_attn_temp_offset = 0.0f;
             } break;
         case LLM_ARCH_DEEPSEEK2:
         case LLM_ARCH_DEEPSEEK32:
@@ -7391,6 +7449,68 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         }
                     }
                 } break;
+            case LLM_ARCH_MISTRAL_LARGE4:
+                {
+                    const int64_t latent = hparams.n_lora_kv;
+                    const int64_t head_k = hparams.n_embd_head_k_mla();
+                    const int64_t head_v = hparams.n_embd_head_v_mla();
+                    const int64_t rope = hparams.n_rot();
+                    const int64_t width = hparams.indexer_head_size;
+                    const int64_t heads = hparams.indexer_n_head;
+                    tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, 0);
+
+                    for (int il = 0; il < n_layer; ++il) {
+                        auto & layer = layers[il];
+                        auto & extra = pimpl->mistral_large4_layers[il];
+                        const int64_t n_rope = extra.use_rope ? rope : 0;
+                        layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", il), {rope / 2}, il ? TENSOR_DUPLICATED : 0);
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", il), {n_embd}, 0);
+                        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", il), {n_embd, n_head * head_k}, 0);
+                        if (extra.kv_source == uint32_t(il)) {
+                            layer.wkv_a_mqa = create_tensor(tn(LLM_TENSOR_ATTN_KV_A_MQA, "weight", il), {n_embd, latent + n_rope}, 0);
+                            layer.attn_kv_a_norm = create_tensor(tn(LLM_TENSOR_ATTN_KV_A_NORM, "weight", il), {latent}, 0);
+                        }
+                        layer.wk_b = create_tensor(tn(LLM_TENSOR_ATTN_K_B, "weight", il), {head_k - n_rope, latent, n_head}, 0);
+                        layer.wv_b = create_tensor(tn(LLM_TENSOR_ATTN_V_B, "weight", il), {latent, head_v, n_head}, 0);
+                        layer.wo   = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", il), {n_head * head_v, n_embd}, 0);
+                        extra.attn_ssmax_s = create_tensor(tn(LLM_TENSOR_ATTN_SSMAX, "weight", il), {n_head}, 0);
+                        extra.attn_ssmax_b = create_tensor(tn(LLM_TENSOR_ATTN_SSMAX, "bias", il), {n_head}, 0);
+
+                        if (hparams.indexer_full[il]) {
+                            extra.indexer_q_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM,   "weight", il), {n_embd}, 0);
+                            extra.indexer_q_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM,   "bias", il), {n_embd}, 0);
+                            layer.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", il), {n_embd, heads * width}, 0);
+                            layer.indexer_attn_k   = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K,   "weight", il), {n_embd, width}, 0);
+                            layer.indexer_k_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "weight", il), {width}, 0);
+                            layer.indexer_k_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "bias", il), {width}, 0);
+                            layer.indexer_proj     = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,     "weight", il), {n_embd, heads}, 0);
+                            extra.indexer_ssmax_s  = create_tensor(tn(LLM_TENSOR_INDEXER_SSMAX,    "weight", il), {heads}, 0);
+                            extra.indexer_ssmax_b  = create_tensor(tn(LLM_TENSOR_INDEXER_SSMAX,    "bias", il), {heads}, 0);
+                        }
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", il), {n_embd}, 0);
+                        if (uint32_t(il) < hparams.n_layer_dense_lead) {
+                            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", il), {n_embd, n_ff}, 0);
+                            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", il), {n_ff, n_embd}, 0);
+                            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", il), {n_embd, n_ff}, 0);
+                        } else {
+                            const int64_t expert = hparams.n_ff_exp_by_layer[il];
+                            const int64_t shared = expert * hparams.n_expert_shared;
+                            if (n_expert == 0 || n_expert_used == 0 || expert == 0) {
+                                throw std::runtime_error("invalid Mistral Large 4 expert geometry");
+                            }
+                            layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", il), {n_embd, n_expert}, 0);
+                            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), {expert, n_embd, n_expert}, 0);
+                            create_tensor_gate_up_exps(layer, il, n_embd, expert, n_expert, 0);
+                            if (shared) {
+                                layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", il), {n_embd, shared}, 0);
+                                layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", il), {shared, n_embd}, 0);
+                                layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", il), {n_embd, shared}, 0);
+                            }
+                        }
+                    }
+                } break;
             case LLM_ARCH_DEEPSEEK2:
             case LLM_ARCH_DEEPSEEK32:
             case LLM_ARCH_MISTRAL4:
@@ -11814,6 +11934,21 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     }
 
     switch (arch) {
+        case LLM_ARCH_MISTRAL_LARGE4:
+            {
+                const auto own_kv = [&](int32_t il) {
+                    return il < int32_t(hparams.n_layer) && get_mistral_large4_layer(il).kv_source == uint32_t(il);
+                };
+                const auto own_indexer = [&](int32_t il) {
+                    return il < int32_t(hparams.n_layer) && hparams.indexer_full[il];
+                };
+                const auto reuse_kv = [&](int32_t il) {
+                    return il >= int32_t(hparams.n_layer) || own_kv(il) ? -1 : int32_t(get_mistral_large4_layer(il).kv_source);
+                };
+                res = new llama_kv_cache_dsa(*this, params.type_k, params.type_v, !cparams.flash_attn,
+                    cparams.offload_kqv, cparams.kv_unified, cparams.n_ctx_seq, cparams.n_seq_max, 1,
+                    own_kv, llama_kv_cache::n_grow_default, own_indexer, true, reuse_kv);
+            } break;
         case LLM_ARCH_DEEPSEEK32:
             {
                 res = new llama_kv_cache_dsa(*this, params.type_k, params.type_v, !cparams.flash_attn,
@@ -12329,6 +12464,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_deepseek2>(*this, params);
             } break;
+        case LLM_ARCH_MISTRAL_LARGE4:
+            {
+                llm = std::make_unique<llm_build_mistral_large4>(*this, params);
+            } break;
         case LLM_ARCH_DEEPSEEK41:
             {
                 llm = std::make_unique<llm_build_deepseek41>(*this, params);
@@ -12810,6 +12949,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_DEEPSEEK2OCR:
         case LLM_ARCH_DEEPSEEK32:
         case LLM_ARCH_DEEPSEEK41:
+        case LLM_ARCH_MISTRAL_LARGE4:
         case LLM_ARCH_MUSE_GLIMMER:
         case LLM_ARCH_MUSE_SPARK:
         case LLM_ARCH_PLM:

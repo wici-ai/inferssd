@@ -3125,21 +3125,34 @@ ggml_tensor * llm_graph_context::build_dsa_top_k(
                     freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
             return ggml_concat(ctx0, nope, rope, 0);
         }
-        tensor = ggml_rope_ext(ctx0, tensor, pos, nullptr, n_rot, LLAMA_ROPE_TYPE_NEOX, n_ctx_orig,
+        return ggml_rope_ext(ctx0, tensor, pos, nullptr, n_rot, LLAMA_ROPE_TYPE_NEOX, n_ctx_orig,
             freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
-        return ggml_mul_mat(ctx0, inp->indexer_rotation, tensor);
     };
     auto * q = build_lora_mm(layer.indexer_attn_q_b, qr);
     q = apply_indexer_rope(ggml_reshape_3d(ctx0, q, width, heads, n_tokens));
     auto * k = build_lora_mm(layer.indexer_attn_k, cur);
     k = build_norm(k, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, il);
     k = apply_indexer_rope(ggml_reshape_3d(ctx0, k, width, 1, n_tokens));
+    return build_dsa_top_k(inp, q, k, build_lora_mm(layer.indexer_proj, cur), il);
+}
+
+ggml_tensor * llm_graph_context::build_dsa_top_k(
+        llm_graph_input_attn_k_dsa * inp,
+                    ggml_tensor * q,
+                    ggml_tensor * k,
+                    ggml_tensor * weights,
+                            int   il) const {
+    const auto width = hparams.indexer_head_size;
+    const auto heads = hparams.indexer_n_head;
+    if (inp->indexer_rotation) {
+        q = ggml_mul_mat(ctx0, inp->indexer_rotation, q);
+        k = ggml_mul_mat(ctx0, inp->indexer_rotation, k);
+    }
 
     const auto * cache = inp->indexer->mctx;
     ggml_build_forward_expand(gf, cache->cpy_k(ctx0, k, inp->indexer->get_k_idxs(), il));
     k = cache->get_k(ctx0, il);
 
-    auto * weights = build_lora_mm(layer.indexer_proj, cur);
     const auto streams = k->ne[3];
     const auto tokens_per_stream = n_tokens / streams;
     q = ggml_view_4d(ctx0, q, width, heads, tokens_per_stream, streams,
@@ -3189,16 +3202,11 @@ ggml_tensor * llm_graph_context::build_attn(
     // by doing so, the number of splits in the graph is reduced
     // expand k later to enable rope fusion which directly writes into k-v cache
     ggml_build_forward_expand(gf, q_cur);
-    ggml_build_forward_expand(gf, v_cur);
-    ggml_build_forward_expand(gf, k_cur);
-
     const auto * mctx_cur = inp->mctx;
-
-    // store to KV cache
-    {
-        const auto & k_idxs = inp->get_k_idxs();
-
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+    if (k_cur) {
+        ggml_build_forward_expand(gf, v_cur);
+        ggml_build_forward_expand(gf, k_cur);
+        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, inp->get_k_idxs(), il));
     }
 
     ggml_tensor * kq_mask = inp->get_kq_mask();
@@ -3211,7 +3219,8 @@ ggml_tensor * llm_graph_context::build_attn(
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
+    const int64_t value_width = v_cur ? v_cur->ne[0] : v_mla->ne[0];
+    ggml_tensor * v = ggml_view_4d(ctx0, k, value_width, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, top_k ? top_k->ne[0] : 0, kq_scale, il);
     cb(cur, "kqv_out", il);
