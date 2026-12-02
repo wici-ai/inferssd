@@ -76,6 +76,13 @@ struct llama_hparams {
     struct llama_hparams_convnext convnext;
 
     uint32_t n_shortconv_l_cache  = 0;
+    float    ssm_norm_eps = 0.0f;
+
+    uint32_t metis_n_pass         = 0;
+    uint32_t metis_n_mem          = 0;
+    uint32_t metis_n_route        = 0;
+    uint32_t metis_pass_lora_rank = 0;
+    float    metis_cont_limit     = 0.0f;
 
     // Relative attention for hybrid KV and short convolution layers.
     uint32_t n_relative        = 0;

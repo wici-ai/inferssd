@@ -257,7 +257,7 @@ bool llama_hparams::has_kv(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_block() const {
-    return (n_hrm_layers_per_stack || n_inkling2_phys ? n_layer : n_weight_layers()) + nextn_predict_layers;
+    return (n_hrm_layers_per_stack || n_inkling2_phys || metis_n_pass ? n_layer : n_weight_layers()) + nextn_predict_layers;
 }
 
 uint32_t llama_hparams::inkling2_weight_layer(uint32_t slot) const {

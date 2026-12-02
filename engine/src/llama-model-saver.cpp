@@ -86,7 +86,11 @@ void llama_model_saver::add_kv(const enum llm_kv key, const char value) {
 template <typename Container>
 void llama_model_saver::add_kv(const enum llm_kv key, const Container & value, const bool per_layer) {
     GGML_ASSERT(model != nullptr || !per_layer);
-    const size_t n_values = per_layer ? size_t(model->hparams.n_weight_layers()) : value.size();
+    size_t n_values = value.size();
+    if (per_layer) {
+        const auto & hparams = model->hparams;
+        n_values = model->arch == LLM_ARCH_METIS16 ? hparams.n_block() : hparams.n_weight_layers();
+    }
     GGML_ASSERT(n_values <= value.size());
 
     if (n_values == 0) {
@@ -230,7 +234,8 @@ void llama_model_saver::add_kv_from_model() {
     if (model->arch == LLM_ARCH_GEMMA_EMBEDDING2) {
         add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER,    hparams.n_embd_per_layer);
     }
-    add_kv(LLM_KV_BLOCK_COUNT, model->arch == LLM_ARCH_HRM_TEXT ? hparams.n_layer : hparams.n_weight_layers());
+    add_kv(LLM_KV_BLOCK_COUNT, model->arch == LLM_ARCH_HRM_TEXT || model->arch == LLM_ARCH_METIS16
+            ? hparams.n_layer : hparams.n_weight_layers());
     if (model->arch == LLM_ARCH_HRM_TEXT) {
         add_kv(LLM_KV_HRM_LAYERS_PER_STACK, hparams.n_hrm_layers_per_stack);
         add_kv(LLM_KV_HRM_H_CYCLES, hparams.n_hrm_h_cycles);
@@ -240,6 +245,16 @@ void llama_model_saver::add_kv_from_model() {
     if (model->arch == LLM_ARCH_NANBEIGE) {
         add_kv(LLM_KV_NUM_LOOPS, hparams.num_loops);
         add_kv(LLM_KV_SKIP_LOOP_FINAL_NORM, hparams.skip_loop_final_norm);
+    }
+    if (model->arch == LLM_ARCH_METIS16) {
+        add_kv(LLM_KV_METIS_PASS_COUNT,               hparams.metis_n_pass);
+        add_kv(LLM_KV_HYPER_CONNECTION_COUNT,         hparams.dsv4_hc_mult);
+        add_kv(LLM_KV_METIS_MEMORY_LENGTH,            hparams.metis_n_mem);
+        add_kv(LLM_KV_METIS_ROUTE_LENGTH,             hparams.metis_n_route);
+        add_kv(LLM_KV_ATTENTION_PASS_LORA_RANK,       hparams.metis_pass_lora_rank);
+        add_kv(LLM_KV_METIS_CONTINUATION_LOGIT_LIMIT, hparams.metis_cont_limit);
+        add_kv(LLM_KV_SSM_NORM_EPS,                  hparams.ssm_norm_eps);
+        add_kv(LLM_KV_MOE_LATENT_SIZE,                hparams.moe_latent_size);
     }
     add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead);
     add_kv(LLM_KV_FEED_FORWARD_LENGTH,               hparams.n_ff_arr, true);
@@ -260,7 +275,7 @@ void llama_model_saver::add_kv_from_model() {
             model->arch == LLM_ARCH_HY_V4 || model->arch == LLM_ARCH_MISTRAL_LARGE4 ||
             model->arch == LLM_ARCH_DOTS3NOTE || model->arch == LLM_ARCH_HY_V4_FLASH || model->arch == LLM_ARCH_MINIMAX_M3 ||
             model->arch == LLM_ARCH_KIMI_K3 || model->arch == LLM_ARCH_KIMI_K31 || model->arch == LLM_ARCH_ZAYA1 || model->arch == LLM_ARCH_INKLING2 ||
-            model->arch == LLM_ARCH_BEAM) {
+            model->arch == LLM_ARCH_BEAM || model->arch == LLM_ARCH_METIS16) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, true);
     } else if (model->arch == LLM_ARCH_FLINT) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_flint, true);
@@ -654,6 +669,35 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->res_scale_in);
     add_tensor(model->res_scale_in_b);
     add_tensor(model->hrm_z_l_init);
+    if (model->arch == LLM_ARCH_METIS16) {
+        const auto & w = model->metis16;
+        add_tensor(w.stream_embd);
+        add_tensor(w.depth_mem_state_write);
+        add_tensor(w.depth_mem_meta_write);
+        add_tensor(w.depth_mem_entry_bias);
+        add_tensor(w.depth_mem_query);
+        add_tensor(w.depth_mem_query_b);
+        add_tensor(w.depth_mem_key);
+        add_tensor(w.depth_mem_key_b);
+        add_tensor(w.depth_mem_value);
+        add_tensor(w.depth_mem_value_b);
+        add_tensor(w.depth_mem_out);
+        add_tensor(w.depth_mem_out_b);
+        add_tensor(w.depth_mem_route_state);
+        add_tensor(w.depth_mem_route_retr);
+        add_tensor(w.depth_mem_route_diff);
+        add_tensor(w.depth_mem_route_hist);
+        add_tensor(w.depth_mem_route_b);
+        add_tensor(w.depth_mem_stream_gate);
+        add_tensor(w.depth_mem_stream_gate_b);
+        add_tensor(w.cont_hidden_state);
+        add_tensor(w.cont_hidden_retr);
+        add_tensor(w.cont_hidden_diff);
+        add_tensor(w.cont_hidden_route);
+        add_tensor(w.cont_hidden_b);
+        add_tensor(w.cont_output);
+        add_tensor(w.cont_output_b);
+    }
     if (model->arch == LLM_ARCH_HY_V4_FLASH) {
         add_tensor(model->per_layer_tok_embd);
     }

@@ -854,6 +854,22 @@ struct llm_build_qwen2moe : public llm_graph_context {
     llm_build_qwen2moe(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_metis16 : public llm_build_mamba_base {
+    llm_build_metis16(const llama_model & model, const llm_graph_params & params);
+
+private:
+    ggml_tensor * bank_k  = nullptr;
+    ggml_tensor * bank_vt = nullptr;
+    ggml_tensor * stream_mean(ggml_tensor * x) const;
+    ggml_tensor * hc_read(ggml_tensor * x, ggml_tensor * mix, ggml_tensor * read, ggml_tensor * norm, int p, ggml_tensor ** mixed, int il) const;
+    ggml_tensor * hc_write(ggml_tensor * mixed, ggml_tensor * write, ggml_tensor * update, int p) const;
+    ggml_tensor * mem_read(const llama_metis16_weights & model, ggml_tensor ** x) const;
+    void          mem_write(const llama_metis16_weights & model, ggml_tensor * x, ggml_tensor * summary,
+                            ggml_tensor * entropy, ggml_tensor * confidence, ggml_tensor * cont, int entry);
+    ggml_tensor * route_features(const llama_metis16_weights & model, ggml_tensor * state, ggml_tensor * summary,
+                                 ggml_tensor * diff, ggml_tensor * history) const;
+};
+
 struct llm_build_beam : public llm_graph_context {
     llm_build_beam(const llama_model & model, const llm_graph_params & params);
 };

@@ -3496,6 +3496,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         // Every visit emits recurrent state updates and short-convolution taps.
         res = std::max(res, 1024u + hparams.n_layer * (160u + 20u * hparams.n_shortconv_l_cache));
     }
+    if (model.arch == LLM_ARCH_METIS16) {
+        // Each pass has separate hybrid cache updates, routing, and depth-memory nodes.
+        res = std::max(res, 1024u + 256u * model.hparams.n_layer);
+    }
     if (model.arch == LLM_ARCH_XING4_0) {
         // Each extra normalization round emits nine nodes at each of two hyper-connections.
         const uint64_t sinkhorn_nodes = uint64_t{18} * (model.hparams.dsv4_hc_sinkhorn_iters - 1) * model.hparams.n_layer;

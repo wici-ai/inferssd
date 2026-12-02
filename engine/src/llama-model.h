@@ -155,6 +155,7 @@ enum llm_type {
     LLM_TYPE_744B_A40B, // GLM-5
     LLM_TYPE_E2B,
     LLM_TYPE_E4B,
+    LLM_TYPE_10B,
 };
 
 std::string llama_rope_scaling_type_name(llama_rope_scaling_type rope_scaling_type);
@@ -580,6 +581,17 @@ struct llama_layer {
     struct ggml_tensor * ssm_g_a    = nullptr;
     struct ggml_tensor * ssm_g_b    = nullptr;
     struct ggml_tensor * ssm_g           = nullptr; // full-rank KDA gate (replaces ssm_g_a/ssm_g_b)
+    struct ggml_tensor * hc_attn_mix = nullptr;
+    struct ggml_tensor * hc_attn_read = nullptr;
+    struct ggml_tensor * hc_attn_write = nullptr;
+    struct ggml_tensor * hc_ffn_mix = nullptr;
+    struct ggml_tensor * hc_ffn_read = nullptr;
+    struct ggml_tensor * hc_ffn_write = nullptr;
+    struct ggml_tensor * attn_pass_lora_down = nullptr;
+    struct ggml_tensor * attn_pass_lora_up = nullptr;
+    struct ggml_tensor * attn_pass_gate = nullptr;
+    struct ggml_tensor * ffn_exp_embd = nullptr;
+
     struct ggml_tensor * attn_q_clip      = nullptr;
     struct ggml_tensor * attn_sink_proj   = nullptr;
     struct ggml_tensor * attn_rel         = nullptr;
@@ -701,6 +713,35 @@ struct llama_inkling2_loop_layer {
     ggml_tensor * ctrl_forget[COUNT] = {};
 };
 
+struct llama_metis16_weights {
+    ggml_tensor * stream_embd = nullptr;
+    ggml_tensor * depth_mem_state_write = nullptr;
+    ggml_tensor * depth_mem_meta_write = nullptr;
+    ggml_tensor * depth_mem_entry_bias = nullptr;
+    ggml_tensor * depth_mem_query = nullptr;
+    ggml_tensor * depth_mem_query_b = nullptr;
+    ggml_tensor * depth_mem_key = nullptr;
+    ggml_tensor * depth_mem_key_b = nullptr;
+    ggml_tensor * depth_mem_value = nullptr;
+    ggml_tensor * depth_mem_value_b = nullptr;
+    ggml_tensor * depth_mem_out = nullptr;
+    ggml_tensor * depth_mem_out_b = nullptr;
+    ggml_tensor * depth_mem_route_state = nullptr;
+    ggml_tensor * depth_mem_route_retr = nullptr;
+    ggml_tensor * depth_mem_route_diff = nullptr;
+    ggml_tensor * depth_mem_route_hist = nullptr;
+    ggml_tensor * depth_mem_route_b = nullptr;
+    ggml_tensor * depth_mem_stream_gate = nullptr;
+    ggml_tensor * depth_mem_stream_gate_b = nullptr;
+    ggml_tensor * cont_hidden_state = nullptr;
+    ggml_tensor * cont_hidden_retr = nullptr;
+    ggml_tensor * cont_hidden_diff = nullptr;
+    ggml_tensor * cont_hidden_route = nullptr;
+    ggml_tensor * cont_hidden_b = nullptr;
+    ggml_tensor * cont_output = nullptr;
+    ggml_tensor * cont_output_b = nullptr;
+};
+
 struct llama_model {
     ggml_tensor * hc_head_norm = nullptr;
     ggml_tensor * hc_head_down = nullptr;
@@ -749,6 +790,7 @@ struct llama_model {
     struct ggml_tensor * tok_embd_proj_b = nullptr;
 
     struct ggml_tensor * output_norm     = nullptr;
+    llama_metis16_weights metis16;
     std::vector<llama_inkling2_loop_layer> inkling2_loop_layers;
     struct ggml_tensor * output_res_query = nullptr;
     struct ggml_tensor * output_res_score = nullptr; // kimi-k3: final cross-layer residual mix

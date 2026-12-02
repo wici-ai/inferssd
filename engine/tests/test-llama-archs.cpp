@@ -134,6 +134,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_BEAM) {
         n_head = 4;
         n_layer = 4;
+    } else if (arch == LLM_ARCH_METIS16) {
+        n_layer = 4; // Two passes over one Mamba2 layer and one attention layer.
     } else if (arch == LLM_ARCH_MAION_CODER) {
         n_head = 4;
         n_layer = 4;
@@ -234,6 +236,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         }
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, heads);
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, uint32_t(1));
+    } else if (arch == LLM_ARCH_METIS16) {
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, std::vector<uint32_t>{0, n_head, 0, n_head});
     } else if (arch == LLM_ARCH_KIMI_K3 || arch == LLM_ARCH_KIMI_K31 || arch == LLM_ARCH_BAILINGMOE3) {
         // KDA layers keep their query heads and use a zero KV-head count to select recurrence.
         std::vector<uint32_t> kv_heads(n_block, n_head);
@@ -401,6 +406,18 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_HRM_H_CYCLES, uint32_t(2));
         ms.add_kv(LLM_KV_HRM_L_CYCLES, uint32_t(2));
         ms.add_kv(LLM_KV_HRM_PREFIX_LM, true);
+    }
+
+    if (arch == LLM_ARCH_METIS16) {
+        ms.add_kv(LLM_KV_METIS_PASS_COUNT,               uint32_t(2));
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,         uint32_t(4));
+        ms.add_kv(LLM_KV_METIS_MEMORY_LENGTH,            uint32_t(64));
+        ms.add_kv(LLM_KV_METIS_ROUTE_LENGTH,             uint32_t(32));
+        ms.add_kv(LLM_KV_ATTENTION_PASS_LORA_RANK,       uint32_t(8));
+        ms.add_kv(LLM_KV_METIS_CONTINUATION_LOGIT_LIMIT, 4.0f);
+        ms.add_kv(LLM_KV_SSM_NORM_EPS,                   1e-5f);
+        ms.add_kv(LLM_KV_MOE_LATENT_SIZE,                n_embd/2);
+        ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff/2);
     }
 
     if (arch == LLM_ARCH_ZAYA1) {
@@ -783,6 +800,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_OLMOE:
         case LLM_ARCH_MINICPM5_MOE:
         case LLM_ARCH_BEAM:
+        case LLM_ARCH_METIS16:
         case LLM_ARCH_LAGUNA:
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_HY_V4:
