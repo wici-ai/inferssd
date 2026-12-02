@@ -431,6 +431,11 @@ class Keys:
         MODEL_VARIANT       = "clip.gen.audio.model_variant"
         DEFAULT_VOICE       = "clip.gen.audio.default_voice"
 
+        SAMPLING_TEMP           = "clip.gen.audio.sampling.temp"
+        SAMPLING_TOP_K          = "clip.gen.audio.sampling.top_k"
+        SAMPLING_PENALTY_REPEAT = "clip.gen.audio.sampling.penalty_repeat"
+        SAMPLING_PENALTY_LAST_N = "clip.gen.audio.sampling.penalty_last_n"
+
         class Attention:
             HEAD_COUNT      = "clip.gen.audio.attention.head_count"
             HEAD_COUNT_KV   = "clip.gen.audio.attention.head_count_kv"
@@ -503,6 +508,7 @@ class Keys:
         BLOCK_COUNT         = "clip.audio.block_count"
 
         class Attention:
+            HEAD_COUNT_KV   = "clip.audio.attention.head_count_kv"
             HEAD_COUNT      = "clip.audio.attention.head_count"
             HEAD_DIM        = "clip.audio.attention.head_dim"
             LAYERNORM_EPS   = "clip.audio.attention.layer_norm_epsilon"
@@ -1444,6 +1450,19 @@ class MODEL_TENSOR(IntEnum):
     FFN_NORM_ADA_DOWN = auto()
     FFN_NORM_ADA_UP = auto()
 
+    A_ENC_ATTN_K_NORM = auto()
+    A_ENC_ATTN_Q_NORM = auto()
+    A_GEN_CODE_ATTN_GATE = auto()
+    A_GEN_CODE_HEAD_NORM = auto()
+    A_GEN_CODE_MASK_EMBD = auto()
+    A_GEN_WAV_TFM_ATTN_GATE = auto()
+    A_GEN_WAV_TFM_ATTN_K_NORM = auto()
+    A_GEN_WAV_TFM_ATTN_POST_NORM = auto()
+    A_GEN_WAV_TFM_ATTN_Q_NORM = auto()
+    A_GEN_WAV_TFM_CONV_DW = auto()
+    A_GEN_WAV_TFM_CONV_PW1 = auto()
+    A_GEN_WAV_TFM_CONV_PW2 = auto()
+    A_GEN_WAV_TFM_FFN_POST_NORM = auto()
 
 MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.MMPROJ:           "clip", # dummy arch for clip.cpp
@@ -1662,6 +1681,19 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.A_GEN_CODE_FFN_NORM:       "a.gen.code.blk.{bid}.ln2", # reuses the generic mtmd block loader (TN_LN_2)
     MODEL_TENSOR.A_GEN_CODE_FFN_UP:         "a.gen.code.blk.{bid}.ffn_up",
     MODEL_TENSOR.A_GEN_CODE_HEAD:           "a.gen.code.head",
+    MODEL_TENSOR.A_GEN_CODE_ATTN_GATE:      "a.gen.code.blk.{bid}.attn_gate",
+    MODEL_TENSOR.A_GEN_WAV_TFM_ATTN_GATE:   "a.gen.wav.tfm.blk.{bid}.attn_gate",
+    MODEL_TENSOR.A_GEN_WAV_TFM_ATTN_K_NORM: "a.gen.wav.tfm.blk.{bid}.attn_k_norm",
+    MODEL_TENSOR.A_GEN_WAV_TFM_ATTN_POST_NORM: "a.gen.wav.tfm.blk.{bid}.attn_post_norm",
+    MODEL_TENSOR.A_GEN_WAV_TFM_ATTN_Q_NORM: "a.gen.wav.tfm.blk.{bid}.attn_q_norm",
+    MODEL_TENSOR.A_GEN_WAV_TFM_CONV_DW:     "a.gen.wav.tfm.blk.{bid}.conv_dw",
+    MODEL_TENSOR.A_GEN_WAV_TFM_CONV_PW1:    "a.gen.wav.tfm.blk.{bid}.conv_pw1",
+    MODEL_TENSOR.A_GEN_WAV_TFM_CONV_PW2:    "a.gen.wav.tfm.blk.{bid}.conv_pw2",
+    MODEL_TENSOR.A_GEN_WAV_TFM_FFN_POST_NORM:  "a.gen.wav.tfm.blk.{bid}.ffn_post_norm",
+    MODEL_TENSOR.A_ENC_ATTN_Q_NORM:         "a.blk.{bid}.attn_q_norm",
+    MODEL_TENSOR.A_ENC_ATTN_K_NORM:         "a.blk.{bid}.attn_k_norm",
+    MODEL_TENSOR.A_GEN_CODE_HEAD_NORM:      "a.gen.code.head_norm",
+    MODEL_TENSOR.A_GEN_CODE_MASK_EMBD:      "a.gen.code.mask_embd",
     MODEL_TENSOR.A_GEN_CODE_OUTPUT_NORM:    "a.gen.code.output_norm",
     MODEL_TENSOR.A_GEN_CODE_OUT_EMBD:       "a.gen.code.out_embd",
     MODEL_TENSOR.A_GEN_CODE_PROJ_IN:        "a.gen.code.proj_in",
@@ -2360,6 +2392,19 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.A_GEN_CODE_FFN_NORM,
         MODEL_TENSOR.A_GEN_CODE_FFN_UP,
         MODEL_TENSOR.A_GEN_CODE_HEAD,
+        MODEL_TENSOR.A_GEN_CODE_ATTN_GATE,
+        MODEL_TENSOR.A_GEN_WAV_TFM_ATTN_GATE,
+        MODEL_TENSOR.A_GEN_WAV_TFM_ATTN_K_NORM,
+        MODEL_TENSOR.A_GEN_WAV_TFM_ATTN_POST_NORM,
+        MODEL_TENSOR.A_GEN_WAV_TFM_ATTN_Q_NORM,
+        MODEL_TENSOR.A_GEN_WAV_TFM_CONV_DW,
+        MODEL_TENSOR.A_GEN_WAV_TFM_CONV_PW1,
+        MODEL_TENSOR.A_GEN_WAV_TFM_CONV_PW2,
+        MODEL_TENSOR.A_GEN_WAV_TFM_FFN_POST_NORM,
+        MODEL_TENSOR.A_ENC_ATTN_Q_NORM,
+        MODEL_TENSOR.A_ENC_ATTN_K_NORM,
+        MODEL_TENSOR.A_GEN_CODE_HEAD_NORM,
+        MODEL_TENSOR.A_GEN_CODE_MASK_EMBD,
         MODEL_TENSOR.A_GEN_CODE_OUTPUT_NORM,
         MODEL_TENSOR.A_GEN_CODE_OUT_EMBD,
         MODEL_TENSOR.A_GEN_CODE_PROJ_IN,
@@ -7117,6 +7162,8 @@ class VisionProjectorType:
     PARAKEET = "parakeet"
     HUNYUANOCR     = "hunyuanocr"
     HUNYUANVL      = "hunyuanvl"
+    LFM3A = "lfm3a"
+    LFM3A_GEN = "lfm3a_gen"
 
 
 # Items here are (block size, type size)

@@ -2827,6 +2827,7 @@ class TensorNameMap:
             "audio_tower.layer_norm", # ultravox
             "audio_tower.norm", # voxtral realtime
             "audio_tower.ln_post", # qwen2omni
+            "encoder.lfm.lfm.embedding_norm", # lfm3a
         ),
 
         MODEL_TENSOR.A_MM_LOCAL_ATTN_Q: (
@@ -2865,6 +2866,14 @@ class TensorNameMap:
             "audio_encoder.input_local_transformer.layers.{bid}.post_attention_layernorm", # mimo-v2.5
         ),
 
+        MODEL_TENSOR.A_ENC_ATTN_Q_NORM: (
+            "encoder.lfm.lfm.layers.{bid}.self_attn.q_layernorm", # lfm3a
+        ),
+
+        MODEL_TENSOR.A_ENC_ATTN_K_NORM: (
+            "encoder.lfm.lfm.layers.{bid}.self_attn.k_layernorm", # lfm3a
+        ),
+
         MODEL_TENSOR.A_ENC_ATTN_Q: (
             "encoder.layers.{bid}.self_attn.q_proj", # mimo-audio-tokenizer
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.self_attn.q_proj", # dots3note
@@ -2874,6 +2883,7 @@ class TensorNameMap:
             "conformer.layers.{bid}.self_attn.linear_q", # lfm2
             "conformer.layers.{bid}.attention.attn.q_proj", # gemma3n
             "conformer.layers.{bid}.self_attn.q_proj", # gemma4
+            "encoder.lfm.lfm.layers.{bid}.self_attn.q_proj", # lfm3a
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_K: (
@@ -2885,6 +2895,7 @@ class TensorNameMap:
             "conformer.layers.{bid}.self_attn.linear_k", # lfm2
             "conformer.layers.{bid}.attention.attn.k_proj", # gemma3n
             "conformer.layers.{bid}.self_attn.k_proj", # gemma4
+            "encoder.lfm.lfm.layers.{bid}.self_attn.k_proj", # lfm3a
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_V: (
@@ -2896,6 +2907,7 @@ class TensorNameMap:
             "conformer.layers.{bid}.self_attn.linear_v", # lfm2
             "conformer.layers.{bid}.attention.attn.v_proj", # gemma3n
             "conformer.layers.{bid}.self_attn.v_proj", # gemma4
+            "encoder.lfm.lfm.layers.{bid}.self_attn.v_proj", # lfm3a
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_K_REL: (
@@ -2927,6 +2939,7 @@ class TensorNameMap:
             "audio_tower.layers.{bid}.self_attn_layer_norm", # ultravox
             "conformer.layers.{bid}.norm_self_att", # lfm2
             "conformer.layers.{bid}.attention.pre_attn_norm", # gemma3n
+            "encoder.lfm.lfm.layers.{bid}.operator_norm", # lfm3a
         ),
 
         MODEL_TENSOR.A_ENC_OUTPUT: (
@@ -2939,6 +2952,7 @@ class TensorNameMap:
             "conformer.layers.{bid}.self_attn.linear_out", # lfm2
             "conformer.layers.{bid}.attention.post", # gemma3n
             "conformer.layers.{bid}.self_attn.post", # gemma4
+            "encoder.lfm.lfm.layers.{bid}.self_attn.out_proj", # lfm3a
         ),
 
         MODEL_TENSOR.A_ENC_OUTPUT_NORM: (
@@ -2949,6 +2963,7 @@ class TensorNameMap:
             "audio_tower.layers.{bid}.final_layer_norm", # ultravox
             "conformer.layers.{bid}.norm_out", # lfm2
             "conformer.layers.{bid}.attention.post_norm", # gemma3n
+            "encoder.lfm.lfm.layers.{bid}.ffn_norm", # lfm3a
         ),
 
         MODEL_TENSOR.A_ENC_FFN_NORM: (
@@ -2978,11 +2993,13 @@ class TensorNameMap:
             "conformer.layers.{bid}.feed_forward1.linear1", # lfm2
             "conformer.layers.{bid}.ffw_layer_start.ffw_layer_1", # gemma3n
             "conformer.layers.{bid}.feed_forward1.ffw_layer_1", # gemma4
+            "encoder.lfm.lfm.layers.{bid}.feed_forward.w3", # lfm3a
         ),
 
         MODEL_TENSOR.A_ENC_FFN_GATE: (
             "audio_tower.layers.{bid}.mlp.gate_proj", # voxtral realtime
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.fc1_gate", # dots3note (split from fc1 in conversion code)
+            "encoder.lfm.lfm.layers.{bid}.feed_forward.w1", # lfm3a
         ),
 
         MODEL_TENSOR.A_ENC_FFN_DOWN: (
@@ -2995,6 +3012,7 @@ class TensorNameMap:
             "conformer.layers.{bid}.feed_forward1.linear2", # lfm2
             "conformer.layers.{bid}.ffw_layer_start.ffw_layer_2", # gemma3n
             "conformer.layers.{bid}.feed_forward1.ffw_layer_2", # gemma4
+            "encoder.lfm.lfm.layers.{bid}.feed_forward.w2", # lfm3a
         ),
 
         MODEL_TENSOR.A_ENC_FFN_UP_1: (
@@ -3063,6 +3081,7 @@ class TensorNameMap:
             "audio.multi_modal_projector.linear_{bid}", # ultravox, meralion
             "audio_adapter.model.{bid}", # lfm2
             "audio_tower.proj{bid}", # qwen3omni
+            "mlp.model.{bid}", # lfm3a
         ),
 
         MODEL_TENSOR.A_ENC_DOWNSAMPLE_CONV: (
@@ -3092,6 +3111,7 @@ class TensorNameMap:
             "encoder.layers.{bid}.conv.depth_conv.conv", # Granite Speech
             "conformer.layers.{bid}.conv.depthwise_conv", # lfm2
             "conformer.layers.{bid}.lconv1d.depthwise_conv1d", # gemma3n
+            "encoder.lfm.lfm.layers.{bid}.conv.conv", # lfm3a
         ),
 
         MODEL_TENSOR.A_ENC_CONV_NORM_MEAN: (
@@ -3123,6 +3143,7 @@ class TensorNameMap:
             "speaker_encoder.blocks.{bid}.tdnn1.conv",
             "conformer.layers.{bid}.conv.pointwise_conv1", # lfm2
             "conformer.layers.{bid}.lconv1d.linear_start", # gemma3n
+            "encoder.lfm.lfm.layers.{bid}.conv.in_proj", # lfm3a
         ),
 
         MODEL_TENSOR.A_ENC_CONV_PW2: (
@@ -3131,6 +3152,7 @@ class TensorNameMap:
             "speaker_encoder.blocks.{bid}.tdnn2.conv",
             "conformer.layers.{bid}.conv.pointwise_conv2", # lfm2
             "conformer.layers.{bid}.lconv1d.linear_end", # gemma3n
+            "encoder.lfm.lfm.layers.{bid}.conv.out_proj", # lfm3a
         ),
 
         MODEL_TENSOR.A_ENC_NORM_CONV: (
