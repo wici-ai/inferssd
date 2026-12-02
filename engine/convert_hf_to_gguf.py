@@ -1684,6 +1684,10 @@ class TextModel(ModelBase):
         if chkhsh == "f5c965e4198da6e7525072d87d1ecf4c51d981fd486c7c4ec728ef9cec7e03fc":
             # Meta Muse Spark Open
             res = "gpt-4o"
+        if chkhsh == "62f6fb0a6fd5098caeabb19b07a5c1099cafc8b9c40eab6ea89ece4ec02fbc57":
+            # https://huggingface.co/sarvamai/sarvam-30b
+            res = "sarvam-moe"
+
         if res is None:
             logger.warning("\n")
             logger.warning("**************************************************************************************")
@@ -2028,6 +2032,16 @@ class TextModel(ModelBase):
             else:
                 raise NotImplementedError("Only MEAN, CLS, and LAST pooling types supported")
             self.gguf_writer.add_pooling_type(pooling_type)
+
+        # pooling before a classification head (e.g. ModernBertForSequenceClassification)
+        if (classifier_pooling := self.hparams.get("classifier_pooling")) is not None:
+            if classifier_pooling not in ("cls", "mean"):
+                raise NotImplementedError(f"Unsupported classifier_pooling: {classifier_pooling}")
+            self.gguf_writer.add_classifier_pooling_type(mode_mapping[classifier_pooling])
+        if (classifier_activation := self.hparams.get("classifier_activation")) is not None:
+            if classifier_activation not in ("gelu", "silu", "tanh"):
+                raise NotImplementedError(f"Unsupported classifier_activation: {classifier_activation}")
+            self.gguf_writer.add_classifier_activation(classifier_activation)
 
     def _set_vocab_glmedge(self):
         from transformers import AutoTokenizer
@@ -8063,6 +8077,7 @@ class _QwenTextMtpMixin:
 @ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
 class Qwen4ExpTextModel(_QwenTextMtpMixin, _LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN4EXP
+    preserve_tokenizer_options = True
 
     _MTP_PROJECTIONS = {
         **_QwenTextMtpMixin._MTP_PROJECTIONS,
@@ -8260,6 +8275,7 @@ class Qwen4ExpVisionModel(Qwen3VLVisionModel):
 @ModelBase.register("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM", "Qwen3_5TextModel")
 class Qwen3_5TextModel(_QwenTextMtpMixin, _LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN35
+    preserve_tokenizer_options = True
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
@@ -22720,6 +22736,9 @@ class ModernBertModel(BertModel):
         self.gguf_writer.add_rope_scaling_type(gguf.RopeScalingType.NONE)
         self.gguf_writer.add_vocab_size(self.hparams["vocab_size"])
 
+        if hidden_act := self.hparams.get("hidden_activation"):
+            self.gguf_writer.add_hidden_act(hidden_act)
+
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         if name.startswith("model."):
             name = name[6:]
@@ -26937,6 +26956,12 @@ class Apertus1p5Model(ApertusModel):
     model_arch = gguf.MODEL_ARCH.APERTUS
     preserve_tokenizer_options = True
 
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id)
+        return {name.replace("language_model.", "", 1): read for name, read in tensors.items()
+                if not name.startswith(("model.vision_tower.", "vision_tower.", "model.audio_tower.", "audio_tower.",
+                                        "model.wavtokenizer.", "wavtokenizer."))}
+
     def set_vocab(self):
         super().set_vocab()
 
@@ -27038,8 +27063,12 @@ class SarvamMoEModel(BailingMoeV2Model):
         self.gguf_writer.add_token_list(tokens)
         self.gguf_writer.add_token_types(toktypes)
 
-        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
+        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True, prefer_post_processor=True)
         special_vocab.add_to_gguf(self.gguf_writer)
+        if special_vocab.normalizer_nfc:
+            self.gguf_writer.add_normalizer_nfc(True)
+        if special_vocab.clean_spaces is not None:
+            self.gguf_writer.add_clean_spaces(special_vocab.clean_spaces)
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
@@ -27410,6 +27439,41 @@ class LFM3D1Model(LFM3Model):
             self.gguf_writer.add_decision_temperature(name, calibration["default"])
 
 
+def _is_published_minicpm_ocr_jev(dir_model: Path) -> bool:
+    # The original OpenBMB release kept the generic Qwen3.5 generation config.
+    # A two-row Qwen classifier alone cannot identify its labels or its OCR template.
+    config_path = dir_model / "config.json"
+    if not config_path.is_file():
+        return False
+    with config_path.open(encoding="utf-8") as f:
+        config = json.load(f)
+    if config.get("architectures") != ["Qwen3_5ForConditionalGeneration"] or config.get("text_config", {}).get("hidden_size") != 2048:
+        return False
+    index = dir_model / "model.safetensors.index.json"
+    if index.is_file():
+        with index.open(encoding="utf-8") as f:
+            shard = json.load(f).get("weight_map", {}).get("score.weight")
+        if shard is None or Path(shard).name != shard:
+            return False
+        weights = dir_model / shard
+    else:
+        weights = dir_model / "model.safetensors"
+    if not weights.is_file():
+        return False
+    head = gguf.SafetensorsLocal(weights).tensors.get("score.weight")
+    if head is None or head.dtype != "BF16" or head.shape != (2, 2048):
+        return False
+    # openbmb/MiniCPM-OCR-Jev@a0ed278 uses this 8 KiB head.
+    return sha256(head.mmap_bytes()).hexdigest() == "d77dd3230e0f2d32cd3387b0e4a122759274c033ab447ff1f16a59a9638dacbd"
+
+
+@ModelBase.register_hparams_loader(_is_published_minicpm_ocr_jev)
+def _load_published_minicpm_ocr_jev(dir_model: Path) -> dict[str, Any]:
+    hparams = ModelBase.load_hparams(dir_model, False, guess=False)
+    hparams["architectures"] = ["MiniCPMOCRForSequenceClassification"]
+    return hparams
+
+
 @ModelBase.register("MiniCPMOCRForSequenceClassification")
 class MiniCPMOCRSeqClsModel(Qwen3_5TextModel):
     # OCR consistency judge: Qwen3.5 VL trunk with a value head read at the last token
@@ -27549,6 +27613,7 @@ def _load_decision_hparams(dir_model: Path) -> dict[str, Any]:
 @ModelBase.register("ModernBertDecisionModel")
 class ModernBertDecisionModel(ModernBertModel):
     model_arch = gguf.MODEL_ARCH.MODERN_BERT
+    preserve_tokenizer_options = True
 
     def set_vocab(self):
         # vocab loaders read self.dir_model, point it to the tokenizer sub-directory
@@ -28414,6 +28479,7 @@ def get_model_architecture(hparams: dict[str, Any], model_type: ModelType) -> st
     # For text conversion we route to a dedicated text-only class.
     # TODO: refactor this later to avoid adding exception here
     if model_type == ModelType.TEXT and arch in (
+        "Sarashina2VisionForCausalLM", "Exaone4_5_ForConditionalGeneration",
         "StepVLForConditionalGeneration", "KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration",
         "HiggsAudio3Model", "VoxtralRealtimeForConditionalGeneration",
         "Lfm3AudioForConditionalGeneration", "Lfm3OmniForConditionalGeneration",

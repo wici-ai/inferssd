@@ -122,6 +122,7 @@ class Keys:
         SKIP_LOOP_FINAL_NORM              = "{arch}.skip_loop_final_norm"
         LEADING_DENSE_BLOCK_COUNT         = "{arch}.leading_dense_block_count"
         HASH_LAYER_COUNT                  = "{arch}.hash_layer_count"
+        HIDDEN_ACT = "{arch}.hidden_activation"
         FEED_FORWARD_LENGTH               = "{arch}.feed_forward_length"
         EXPERT_FEED_FORWARD_LENGTH        = "{arch}.expert_feed_forward_length"
         EXPERT_SHARED_FEED_FORWARD_LENGTH = "{arch}.expert_shared_feed_forward_length"
@@ -351,6 +352,8 @@ class Keys:
         BLOCK_COUNT      = "{arch}.convnext.block_count"
 
     class Classifier:
+        POOLING_TYPE = "{arch}.classifier.pooling_type"
+        ACTIVATION = "{arch}.classifier.activation"
         OUTPUT_LABELS = "{arch}.classifier.output_labels"
 
     class ShortConv:
