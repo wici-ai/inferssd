@@ -3089,6 +3089,16 @@ llama_kv_cache_context::llama_kv_cache_context(
     }
 }
 
+llama_kv_cache_context::llama_kv_cache_context(llama_kv_cache * kv, llama_seq_id seq_id) :
+        status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), read_only(true) {
+    n_kv = kv->get_size();
+    sinfos.resize(1);
+    const auto stream = kv->get_stream(seq_id);
+    sinfos[0].s0 = sinfos[0].s1 = stream;
+    sinfos[0].strm = {int32_t(stream)};
+    sinfos[0].idxs.resize(1);
+}
+
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv,
         llama_context * lctx,
@@ -3102,7 +3112,9 @@ llama_kv_cache_context::llama_kv_cache_context(
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv,
         llama_kv_cache::slot_info_vec_t sinfos,
-        std::vector<llama_ubatch> ubatches) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), sinfos(std::move(sinfos)), ubatches(std::move(ubatches)) {
+        std::vector<llama_ubatch> ubatches,
+        bool read_only) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), read_only(read_only),
+                         sinfos(std::move(sinfos)), ubatches(std::move(ubatches)) {
 }
 
 llama_kv_cache_context::~llama_kv_cache_context() = default;
@@ -3119,6 +3131,7 @@ bool llama_kv_cache_context::next() {
 
 bool llama_kv_cache_context::save_precompute() {
     if (ubatches.empty()) { return false; }
+    if (read_only) { return true; }
     precompute_undo = kv->save_ubatch_metadata(sinfos[i_cur]);
     return true;
 }
@@ -3142,7 +3155,9 @@ bool llama_kv_cache_context::apply() {
         return true;
     }
 
-    kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    if (!read_only) {
+        kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    }
     n_kv = kv->get_n_kv(sinfos[i_cur]);
 
     return true;
@@ -3179,10 +3194,12 @@ ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) cons
 }
 
 ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const {
+    GGML_ASSERT(!read_only && "a draft cannot write to the target KV cache");
     return kv->cpy_k(ctx, k_cur, k_idxs, il, sinfos[i_cur]);
 }
 
 ggml_tensor * llama_kv_cache_context::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const {
+    GGML_ASSERT(!read_only && "a draft cannot write to the target KV cache");
     return kv->cpy_v(ctx, v_cur, v_idxs, il, sinfos[i_cur]);
 }
 

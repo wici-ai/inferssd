@@ -463,6 +463,9 @@ public:
     llama_kv_cache_context(
             llama_kv_cache * kv);
 
+    // Reserve a read-only view of one target sequence's stream.
+    llama_kv_cache_context(llama_kv_cache * kv, llama_seq_id seq_id);
+
     // used to create an update context
     llama_kv_cache_context(
             llama_kv_cache * kv,
@@ -474,7 +477,8 @@ public:
     llama_kv_cache_context(
             llama_kv_cache * kv,
             slot_info_vec_t sinfos,
-            std::vector<llama_ubatch> ubatches);
+            std::vector<llama_ubatch> ubatches,
+            bool read_only = false);
 
     virtual ~llama_kv_cache_context();
 
@@ -551,6 +555,7 @@ private:
     //
 
     bool do_shift = false;
+    bool read_only = false;
 
     stream_copy_info sc_info;
 

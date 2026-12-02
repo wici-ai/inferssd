@@ -1232,7 +1232,8 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+                    int   cache_layer = -1) const;
 
     llm_graph_input_attn_cross * build_attn_inp_cross() const;
 
