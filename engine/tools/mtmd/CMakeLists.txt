@@ -10,6 +10,7 @@ add_library(mtmd
             soprano.cpp
             soprano.h
             kokoro.cpp
+            lfm3a.cpp
             moshi.cpp
             pockettts.cpp
             qwen3tts.cpp
@@ -41,6 +42,7 @@ add_library(mtmd
             models/inkling2v.cpp
             models/lfm3vl.cpp
             models/lfm3a.cpp
+            models/lfm3a-gen.cpp
             models/magevl.cpp
             models/mimovl.cpp
             models/mimo-audio.cpp

@@ -15,6 +15,7 @@
 #include "pockettts.h"
 #include "qwen3tts.h"
 #include "soprano.h"
+#include "lfm3a-codec.h"
 #include "mtmd-zonos3-codec.h"
 #include "zonos3.h"
 #include "inferssd/options.h"
@@ -24,6 +25,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <clocale>
 #include <cmath>
 #include <cstdio>
@@ -587,7 +589,7 @@ static std::shared_ptr<common_tts_dicts> load_tts_dicts(const gguf_context * met
 }
 
 static std::string tts_phonemes(const common_params & params, const llama_model * model,
-        const gguf_context * header, const std::string & voice, const common_tts_g2p & g2p = nullptr) {
+        const gguf_context * header, const std::string & voice, const common_tts_g2p & g2p = nullptr, bool include_bos = false) {
     if (params.vocoder.prompt_is_phonemes) {
         return params.prompt;
     }
@@ -600,11 +602,16 @@ static std::string tts_phonemes(const common_params & params, const llama_model 
     auto program = jinja::parse_from_tokens(parsed);
     jinja::context render(parsed.source);
     common_chat_tts_norm_add_builtins(render, load_tts_dicts(header), g2p);
-    const json inputs = {
+    json inputs = {
         {"messages", json::array({{{"role", "user"}, {"content", params.prompt}}})},
         {"language", params.vocoder.language},
         {"voice", voice},
     };
+    if (include_bos) {
+        const auto * vocab = llama_model_get_vocab(model);
+        const auto bos = llama_vocab_bos(vocab);
+        inputs["bos_token"] = bos >= 0 ? common_token_to_piece(vocab, bos) : "";
+    }
     jinja::global_from_json(render, inputs, false);
     jinja::runtime runtime(render);
     return jinja::runtime::gather_string_parts(runtime.execute(program))->as_string().str();
@@ -624,7 +631,8 @@ static std::optional<int> run_audio_generator(common_params params) {
     const auto pre_type = header ? gguf_find_key(header.get(), "tokenizer.ggml.pre") : -1;
     const bool soprano = arch == "qwen3" && pre_type >= 0 && gguf_get_kv_type(header.get(), pre_type) == GGUF_TYPE_STRING &&
             std::string_view(gguf_get_val_str(header.get(), pre_type)) == "soprano";
-    if (arch != "tiny-voca" && arch != "kokoro" && !pockettts && !qwen3tts && !zonos3 && !moshi && !soprano) {
+    const bool lfm3a = arch == "lfm3" && gguf_find_key(header.get(), "tokenizer.chat_template.tts") >= 0;
+    if (arch != "tiny-voca" && arch != "kokoro" && !pockettts && !qwen3tts && !zonos3 && !moshi && !lfm3a && !soprano) {
         return std::nullopt;
     }
     try {
@@ -646,7 +654,7 @@ static std::optional<int> run_audio_generator(common_params params) {
         }
         params.embedding = true;
         params.pooling_type = LLAMA_POOLING_TYPE_NONE;
-        const bool causal = pockettts || qwen3tts || zonos3 || moshi || soprano;
+        const bool causal = pockettts || qwen3tts || zonos3 || moshi || lfm3a || soprano;
         params.attention_type = causal ? LLAMA_ATTENTION_TYPE_CAUSAL : LLAMA_ATTENTION_TYPE_NON_CAUSAL;
         params.warmup = false;
         if (!causal) {
@@ -723,6 +731,23 @@ static std::optional<int> run_audio_generator(common_params params) {
             audio = mtmd_zonos3_speak(params.mmproj.path.c_str(), model, ctx, placement, params.mmproj_use_gpu,
                     params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED, text, voice, params.vocoder.speaker_file,
                     params.n_predict, temperature, params.sampling.seed);
+        } else if (lfm3a) {
+            if (params.vocoder.prompt_is_phonemes) {
+                throw std::runtime_error("LFM3 Audio needs text, use --prompt");
+            }
+            std::transform(voice.begin(), voice.end(), voice.begin(), [](unsigned char c) { return std::tolower(c); });
+            if (!voice.empty() && voice != "female" && voice != "male") {
+                throw std::runtime_error("LFM3 Audio --tts-voice must be female or male");
+            }
+            const auto prompt = tts_phonemes(params, model, header.get(), voice, nullptr, true);
+            const auto supplied = params.sampling.user_sampling_config;
+            audio = mtmd_lfm3a_speak(params.mmproj.path.c_str(), model, ctx, params.mmproj_use_gpu,
+                    params.flash_attn_type, prompt, params.n_predict,
+                    supplied & COMMON_PARAMS_SAMPLING_CONFIG_TEMP ? params.sampling.temp : -1.0f,
+                    supplied & COMMON_PARAMS_SAMPLING_CONFIG_TOP_K ? params.sampling.top_k : -1,
+                    supplied & COMMON_PARAMS_SAMPLING_CONFIG_PENALTY_REPEAT ? params.sampling.penalty_repeat : -1.0f,
+                    supplied & COMMON_PARAMS_SAMPLING_CONFIG_PENALTY_LAST_N ? params.sampling.penalty_last_n : -1,
+                    params.sampling.seed);
         } else if (arch == "kokoro") {
             std::unique_ptr<mtmd_kokoro_context, decltype(&mtmd_kokoro_free)> projector(
                 mtmd_kokoro_init(params.mmproj.path.c_str(), model, ctx, placement, params.mmproj_use_gpu), mtmd_kokoro_free);

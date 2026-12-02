@@ -4478,6 +4478,37 @@ struct clip_model_loader {
         load_audio_generator_tensors(clip, false, has_speaker);
     }
 
+    void load_lfm3a_generator(clip_ctx & clip, int expected_width, clip_lfm3a_generation & sampling) {
+        std::string projector;
+        get_string("clip.gen.audio.projector_type", projector);
+        if (projector != "lfm3a_gen") {
+            throw std::runtime_error("LFM3 Audio speech requires its matching audio generator GGUF");
+        }
+        auto & hp = clip.model.hparams;
+        clip.model.proj_type = PROJECTOR_TYPE_LFM3A_GEN;
+        hp.patch_size = 1;
+        hp.rope_theta = 1000000.0f;
+        get_u32("clip.gen.audio.projection_dim", hp.projection_dim);
+        get_u32("clip.gen.audio.embedding_length", hp.n_embd);
+        get_u32("clip.gen.audio.attention.head_count", hp.n_head);
+        get_u32("clip.gen.audio.attention.head_count_kv", hp.n_head_kv);
+        get_u32("clip.gen.audio.block_count", hp.n_layer);
+        get_f32("clip.gen.audio.attention.layer_norm_epsilon", hp.eps);
+        get_f32("clip.gen.audio.sampling.temp", sampling.temperature, false);
+        get_i32("clip.gen.audio.sampling.top_k", sampling.top_k, false);
+        get_f32("clip.gen.audio.sampling.penalty_repeat", sampling.penalty_repeat, false);
+        get_i32("clip.gen.audio.sampling.penalty_last_n", sampling.penalty_last_n, false);
+        if (hp.projection_dim != expected_width || hp.n_embd <= 0 || hp.n_head <= 0 || hp.n_head_kv <= 0 ||
+                hp.n_embd % hp.n_head || hp.n_head % hp.n_head_kv || hp.n_layer <= 0 ||
+                size_t(hp.n_layer) > tensors.size() || !std::isfinite(hp.eps) || hp.eps <= 0.0f ||
+                !std::isfinite(sampling.temperature) || sampling.temperature < 0.0f ||
+                !std::isfinite(sampling.penalty_repeat) || sampling.penalty_repeat <= 0.0f ||
+                sampling.top_k < 0 || sampling.penalty_last_n < 0) {
+            throw std::runtime_error("invalid LFM3 Audio generator geometry or sampling parameters");
+        }
+        load_audio_generator_tensors(clip, false);
+    }
+
     void load_pockettts(clip_ctx & clip, int expected_width, clip_pockettts_info & info) {
         std::string proj;
         get_string("clip.gen.audio.projector_type", proj, true);
@@ -4979,6 +5010,19 @@ clip_ctx * clip_init_zonos3(const char * fname, clip_context_params params, ggml
     auto ctx = std::make_unique<clip_ctx>(params);
     clip_model_loader loader(fname, weights);
     loader.load_zonos3(*ctx, expected_width, voices);
+    ctx->buf_compute_meta.resize(ctx->max_nodes * ggml_tensor_overhead() +
+            ggml_graph_overhead_custom(ctx->max_nodes, false));
+    return ctx.release();
+}
+
+clip_ctx * clip_init_lfm3a_generator(const char * fname, clip_context_params params, ggml_ssd_weights * weights,
+        int expected_width, clip_lfm3a_generation & sampling) {
+    if (params.flash_attn_type == CLIP_FLASH_ATTN_TYPE_AUTO) {
+        params.flash_attn_type = CLIP_FLASH_ATTN_TYPE_DISABLED; // the depthformer uses 32-wide heads
+    }
+    auto ctx = std::make_unique<clip_ctx>(params);
+    clip_model_loader loader(fname, weights);
+    loader.load_lfm3a_generator(*ctx, expected_width, sampling);
     ctx->buf_compute_meta.resize(ctx->max_nodes * ggml_tensor_overhead() +
             ggml_graph_overhead_custom(ctx->max_nodes, false));
     return ctx.release();
@@ -7180,6 +7224,8 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_D1OMNI_A:
         case PROJECTOR_TYPE_LFM3A:
             return ctx->model.mm_3_w->ne[1];
+        case PROJECTOR_TYPE_LFM3A_GEN:
+            return ctx->model.hparams.projection_dim;
         case PROJECTOR_TYPE_LFM2A:
             return ctx->model.position_embeddings->ne[0];
         case PROJECTOR_TYPE_POCKETTTS_GEN:

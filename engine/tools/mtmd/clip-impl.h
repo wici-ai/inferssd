@@ -459,6 +459,7 @@ enum projector_type {
     PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE,
     PROJECTOR_TYPE_SOPRANO,
     PROJECTOR_TYPE_LFM3A,
+    PROJECTOR_TYPE_LFM3A_GEN,
 };
 
 static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
@@ -523,6 +524,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_INKLING2V,  "inkling2v"},
     { PROJECTOR_TYPE_LFM3VL,    "lfm3vl"},
     { PROJECTOR_TYPE_LFM3A,     "lfm3a"},
+    { PROJECTOR_TYPE_LFM3A_GEN, "lfm3a_gen"},
     { PROJECTOR_TYPE_GRANITE4_VISION, "granite4_vision"},
     { PROJECTOR_TYPE_GRANITE_SPEECH, "granite_speech"},
     { PROJECTOR_TYPE_PARAKEET, "parakeet"},
