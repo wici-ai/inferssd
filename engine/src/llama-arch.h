@@ -518,6 +518,7 @@ enum llm_kv {
     LLM_KV_HRM_L_CYCLES,
     LLM_KV_HRM_PREFIX_LM,
     LLM_KV_ROPE_SECTION_ORDER,
+    LLM_KV_TOKENIZER_DNA_AUTO_TAGS,
 };
 
 enum llm_tensor {

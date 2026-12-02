@@ -1733,6 +1733,67 @@ class TextModel(ModelBase):
         return res
         # Marker: End get_vocab_base_pre
 
+    def _is_hybriddna(self) -> bool:
+        config = self.dir_model / "tokenizer_config.json"
+        if not config.is_file():
+            return False
+        with config.open(encoding="utf-8") as f:
+            return json.load(f).get("tokenizer_class") == "HybridDNATokenizer"
+
+    def _set_vocab_hybriddna(self) -> None:
+        from itertools import product
+        from transformers import PreTrainedTokenizerFast
+
+        with (self.dir_model / "dna_config.json").open(encoding="utf-8") as f:
+            config = json.load(f)
+        k = config["k"]
+        tail = config.get("tail", "pad_a")
+        if k != 6 or tail not in ("pad_a", "pad_n"):
+            raise NotImplementedError(f"HybridDNATokenizer with k={k}, tail={tail!r}")
+
+        # Older Carbon releases distribute only the extension and reuse this exact base BPE.
+        base = self.dir_model
+        if not (base / "tokenizer.json").is_file():
+            from huggingface_hub import hf_hub_download
+            revision = "906bfd4b4dc7f14ee4320094d8b41684abff8539"
+            for file in ("tokenizer.json", "tokenizer_config.json", "config.json"):
+                base = Path(hf_hub_download("Qwen/Qwen3-4B-Base", file, revision=revision)).parent
+        tokenizer = PreTrainedTokenizerFast.from_pretrained(base)
+        tokens, types, pre = self.get_vocab_base(tokenizer)
+        start = config["dna_start_id"]
+        extension_size = config["dna_vocab_size"]
+        if len(tokenizer.get_vocab()) != start or start + extension_size > len(tokens):
+            raise ValueError("HybridDNATokenizer base and extension sizes do not match the model vocabulary")
+        pieces = list(config["dna_special_tokens"])
+        if pieces != ["<dna>", "</dna>", "<oov>"]:
+            raise ValueError("Unknown HybridDNATokenizer boundary tokens")
+        # The marker disambiguates extension IDs from identical spellings in the base BPE.
+        lengths = [k, *range(1, k)] if tail == "pad_n" else [k]
+        for length in lengths:
+            pieces.extend("".join(chars).ljust(k, "N") + "\ue000" for chars in product("ATCG", repeat=length))
+        if len(pieces) > extension_size:
+            raise ValueError("HybridDNATokenizer extension is smaller than its declared alphabet")
+        pieces.extend(f"<unused_{i}>" for i in range(extension_size - len(pieces)))
+        tokens[start:start + extension_size] = pieces
+        types[start:start + extension_size] = [gguf.TokenType.NORMAL] * extension_size
+
+        self.gguf_writer.add_tokenizer_model("hybriddna")
+        self.gguf_writer.add_tokenizer_pre(pre)
+        self.gguf_writer.add_dna_auto_tags(config.get("auto_dna_tags", False))
+        self.gguf_writer.add_token_list(tokens)
+        self.gguf_writer.add_token_types(types)
+
+        special = gguf.SpecialVocab(self.dir_model, load_merges=True, prefer_post_processor=True)
+        if not special.merges:
+            from tempfile import TemporaryDirectory
+            with TemporaryDirectory() as tmp:
+                tokenizer.save_pretrained(tmp)
+                inherited = gguf.SpecialVocab(tmp, load_merges=True, prefer_post_processor=True)
+            inherited.chat_template = special.chat_template
+            special = inherited
+        special.add_to_gguf(self.gguf_writer)
+        special.add_tokenizer_options_to_gguf(self.gguf_writer)
+
     def _set_vocab_none(self) -> None:
         self.gguf_writer.add_tokenizer_model("none")
 
@@ -4077,6 +4138,10 @@ class LlamaModel(TextModel):
                     prefix = json.load(file).get("add_prefix_space")
                 if prefix is not None:
                     self.gguf_writer.add_add_space_prefix(prefix)
+
+        if self._is_hybriddna():
+            add_space_prefix()
+            return self._set_vocab_hybriddna()
 
         if self.origin_hf_arch == "GlmasrModel":
             return self._set_vocab_glmedge()
@@ -6667,6 +6732,9 @@ class Qwen3Model(Qwen2Model):
         return "sequenceclassification" in (self.origin_hf_arch or "").lower()
 
     def set_vocab(self):
+        if self._is_hybriddna():
+            return self._set_vocab_hybriddna()
+
         # deal with intern-s1-mini
         if self.origin_hf_arch == 'InternS1ForConditionalGeneration':
             self._set_vocab_interns1()
@@ -14064,6 +14132,7 @@ class DeepseekV2Model(TextModel):
         hparams = self.hparams if self.is_mistral_format else ModelBase.load_hparams(self.dir_model, False)
         self.origin_hf_arch = hparams.get('architectures', [None])[0]
         self.preserve_serialized_tokenizer = self.origin_hf_arch == "UnlimitedOCRForCausalLM"
+        self.preserve_tokenizer_options = self.preserve_serialized_tokenizer
 
         # special handling for Deepseek OCR
         if self.origin_hf_arch in ("DeepseekOCRForCausalLM", "DeepseekOCR2ForCausalLM", "UnlimitedOCRForCausalLM"):
@@ -14183,6 +14252,11 @@ class DeepseekV2Model(TextModel):
             self.gguf_writer.add_expert_weights_norm(norm_topk_prob)
 
         self.gguf_writer.add_rope_dimension_count(hparams["qk_rope_head_dim"])
+        if is_ocr:
+            window = hparams.get("sliding_window_size") or hparams.get("sliding_window")
+            if window:
+                self.gguf_writer.add_sliding_window(window)
+
 
         if (rope_mscale_all := self.rope_parameters.get("mscale_all_dim")) is not None:
             # [TAG_DEEPSEEK2_YARN_LOG_MUL_FIX]
