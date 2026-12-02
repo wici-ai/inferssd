@@ -204,6 +204,7 @@ struct sink_configuration {
     ssd::host::context_client * host = nullptr;
     ssd::gpu::provider_v1 gpu{};
     bool has_gpu = false;
+    bool gpu_ungated_relu_sqr = false;
     int gpu_device = 0;
     const ssd::store::source_view * source = nullptr;
     void * gpu_transport = nullptr;
@@ -334,6 +335,8 @@ static void sink_copy_services(sink_configuration & value, const ssd::runtime_se
         value.gpu = *gpu;
         value.gpu_device = services->gpu_device;
         value.has_gpu = true;
+        value.gpu_ungated_relu_sqr = services->gpu_ungated_relu_sqr && !gpu->residency &&
+            gpu->device_is_unified(value.gpu_device);
     }
 }
 
@@ -4356,11 +4359,11 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             for (size_t i : ssd_transient_requests) {
                 const auto & request = sink->requests[i];
                 const void * data[3] = {
-                    static_cast<const char *>(request.read_target[0]) + request.role[0].data_offset,
-                    static_cast<const char *>(request.read_target[1]) + request.role[1].data_offset,
-                    static_cast<const char *>(request.read_target[2]) + request.role[2].data_offset,
+                    sink->payload_of(request, SSD_EXPERT_UP),
+                    sink->payload_of(request, SSD_EXPERT_GATE),
+                    sink->payload_of(request, SSD_EXPERT_DOWN),
                 };
-                sink->vram.bind_prefill_ssd_transient(i, data, streaming_stage, sink);
+                sink->vram.bind_prefill_ssd_transient(i, request, data, streaming_stage, sink);
             }
         }
         sink->current.cache_misses = sink->io_requests.size();

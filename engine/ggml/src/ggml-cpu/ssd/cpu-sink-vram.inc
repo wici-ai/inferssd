@@ -66,7 +66,7 @@ struct sink_vram {
     // The routed layers the tier serves: the sink's layout, declared to the tier once it is made.
     int routed_layers = 0, layer_experts = 0;
     void initialize(bool ready_first, const sink_configuration & configuration, const ssd_expert_layout & layout) {
-        if (!sink_layout_supports_gpu(layout)) { return; }
+        if (!sink_layout_supports_gpu(layout) && !configuration.gpu_ungated_relu_sqr) { return; }
         routed_layers = layout.n_layers; layer_experts = layout.experts;
         if (!ssd::platform::process_cpus(process_cpus)) { process_cpus.clear(); }
         uint64_t bytes = configuration.policy.vram_budget;
@@ -618,6 +618,7 @@ struct sink_vram {
             selected.source = item.source;
             if (item.source == SSD_VRAM_PREFILL_TRANSIENT_RAM) {
                 for (int role = 0; role < 3; ++role) {
+                    if (!source[index].role[role].nbytes) { continue; }
                     selected.role[role] = static_cast<const char *>(cache.data(source[index].cache_hit, role)) + source[index].role[role].data_offset;
                 }
                 ++ram_selected;
@@ -653,13 +654,13 @@ struct sink_vram {
             placed.drive,placed.fill,placed.overhead,ring_slots,selected_plan.in_ring?"ring":"streamed",int(ring_locked),
             int(prefill_in_place),selected_plan.time_before,selected_plan.time_after);
     }
-    void bind_prefill_ssd_transient(size_t request_index, const void * const data[3],
+    void bind_prefill_ssd_transient(size_t request_index, const sink_request & request, const void * const data[3],
             int (*stage)(void *, int32_t, int) = nullptr, void * context = nullptr) {
         for (auto & item : prefill_transient) {
             if (item.source != SSD_VRAM_PREFILL_TRANSIENT_SSD ||
                     item.request_index != int32_t(request_index)) { continue; }
             for (int role = 0; role < 3; ++role) {
-                if (!data[role] || item.role[role]) {
+                if (bool(data[role]) != (request.role[role].nbytes != 0) || item.role[role]) {
                     throw std::runtime_error("invalid SSD prefill staging binding");
                 }
                 item.role[role] = data[role];
