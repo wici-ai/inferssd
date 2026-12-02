@@ -65,8 +65,9 @@ An automatic context is `min(262144, model_trained_context)`. In an owned launch
 SSD-backed KV is enabled by default in the engine's run directory. The cache starts
 resident on the model devices and moves to a private temporary file when it reaches
 the resident limit or a resident allocation is refused. Devices without growable
-buffers start with a small cache. If a device cannot stage the spilled cache,
-attention uses the host while the cache is spilled. `--context` selects an explicit
+buffers start with a small cache and replace its buffers as resident allocations
+are admitted. If a device cannot stage the spilled cache, attention runs on the
+CPU until the cache is restored. `--context` selects an explicit
 window and uses the same backing policy for an owned single-slot launch.
 
 `kv.spill_directory` accepts one existing local SSD directory to use instead of the

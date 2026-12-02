@@ -388,10 +388,12 @@ private:
 
     bool spill_cells(uint32_t n_old);
     bool restore_cells(uint32_t n);
+    bool replace_resident_cells(uint32_t n_copy, uint32_t n);
 
     // the tensor of `store`, of every cell, in a buffer of its own; false when there is no memory for it
     bool alloc_tensor(kv_store & store, uint32_t capacity, void * mapped = nullptr, size_t bytes = 0) const;
-    void copy_cells(kv_store & dst, const kv_store & src, uint32_t n, bool transposed, bool to_backing) const;
+    void copy_cells(kv_store & dst, const kv_store & src, uint32_t n, bool transposed) const;
+    void clear_cells(kv_store & store, uint32_t from, uint32_t to, bool transposed) const;
     void rebind_layers();
     // a growing cache's store holds memory for its first n cells, the ones past n_old zeroed; false when the device
     // has no room for them

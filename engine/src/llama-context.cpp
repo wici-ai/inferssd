@@ -3755,17 +3755,25 @@ llm_graph_cb llama_context::graph_get_cb() const {
             ggml_set_name(cur, name);
         }
 
-        // Spilled tensors live in host mappings. Stage their readers back to the
-        // model layer's original device instead of moving attention to the CPU.
-        if (kv_spilled_caches && cparams.offload_kqv && il >= 0 && !cur->view_src) {
+        // Keep a spilled KV reader on its layer's device only when staging fits
+        // there. A Flash Attention read may be indirect through an F32-to-F16 cast.
+        if (kv_spilled_caches && il >= 0 && !cur->view_src) {
             const bool reads_spill = std::any_of(std::begin(cur->src), std::end(cur->src),
-                    ggml_backend_tensor_is_ssd_kv);
+                    [&](const ggml_tensor * src) {
+                        return ggml_backend_tensor_is_ssd_kv(src) ||
+                            (cur->op == GGML_OP_FLASH_ATTN_EXT && src && src->op == GGML_OP_CPY &&
+                             ggml_backend_tensor_is_ssd_kv(src->src[0]));
+                    });
             if (reads_spill) {
-                for (const auto & backend : backends) {
-                    if (ggml_backend_get_device(backend.get()) == model.dev_layer(il) &&
-                            ggml_backend_supports_op(backend.get(), cur)) {
-                        ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
-                        break;
+                if (!cparams.offload_kqv) {
+                    ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend_cpu);
+                } else {
+                    for (const auto & backend : backends) {
+                        if (ggml_backend_get_device(backend.get()) == model.dev_layer(il) &&
+                                ggml_backend_supports_op(backend.get(), cur)) {
+                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                            break;
+                        }
                     }
                 }
             }
