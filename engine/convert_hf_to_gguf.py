@@ -8689,6 +8689,10 @@ class _QwenTextMtpMixin:
         for name, load in tensors.items():
             if name.startswith("model.language_model."):
                 name = "model." + name.removeprefix("model.language_model.")
+            elif name.startswith("language_model."):
+                name = name.removeprefix("language_model.")
+            if name.startswith("layers."):
+                name = "model." + name
             draft_name = name.removeprefix("model.")
             if draft_name.startswith("mtp."):
                 if skip_mtp:
