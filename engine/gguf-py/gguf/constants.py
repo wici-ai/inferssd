@@ -433,6 +433,7 @@ class Keys:
             LAYERNORM_EPS   = "clip.gen.audio.attention.layer_norm_epsilon"
 
     class ClipVision:
+        WA_PATTERN_MODE       = "clip.vision.wa_pattern_mode"  # used by mimovl, per-layer -1/0/1
         EXPERT_COUNT_PER_LAYER = "clip.vision.expert_count_per_layer"
         EXPERT_USED_COUNT = "clip.vision.expert_used_count"
         FEATURE_LAYERS        = "clip.vision.feature_layer"
@@ -480,6 +481,12 @@ class Keys:
             HEAD_COUNT          = "clip.vision.sam.head_count"
 
     class ClipAudio:
+        LOCAL_GROUP_SIZE    = "clip.audio.local_group_size"  # mimo-v2.5: input_local_transformer grouping size
+        LOCAL_BLOCK_COUNT   = "clip.audio.local_block_count" # mimo-v2.5: input_local_transformer layer count
+        WINDOW_SIZE         = "clip.audio.window_size"
+        WA_PATTERN_MODE     = "clip.audio.wa_pattern_mode" # per-layer -1 (full) / 0 (windowed)
+        RVQ_CODEBOOK_SIZE   = "clip.audio.rvq.codebook_size"
+        RVQ_NUM_QUANTIZERS  = "clip.audio.rvq.num_quantizers"
         CONV_KERNEL_SIZE = "clip.audio.conv_kernel_size"
         HIDDEN_SIZES = "clip.audio.hidden_sizes"
         PATCH_SIZES = "clip.audio.patch_sizes"
@@ -1411,6 +1418,20 @@ class MODEL_TENSOR(IntEnum):
     A_ENC_PATCH_PROJ = auto()
     A_ENC_PATCH_NORM = auto()
 
+    V_ENC_ATTN_SINKS = auto()
+    A_ENC_DOWNSAMPLE_NORM = auto()
+    A_ENC_RVQ_CODEBOOK = auto()
+    A_MM_LOCAL_ATTN_Q = auto()
+    A_MM_LOCAL_ATTN_K = auto()
+    A_MM_LOCAL_ATTN_V = auto()
+    A_MM_LOCAL_ATTN_OUT = auto()
+    A_MM_LOCAL_FFN_GATE = auto()
+    A_MM_LOCAL_FFN_UP = auto()
+    A_MM_LOCAL_FFN_DOWN = auto()
+    A_MM_LOCAL_LN1 = auto()
+    A_MM_LOCAL_LN2 = auto()
+    A_MM_LOCAL_NORM = auto()
+
 
 MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.MMPROJ:           "clip", # dummy arch for clip.cpp
@@ -1766,6 +1787,19 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.FFN_PRE_EXP_NORM:          "blk.{bid}.ffn_pre_exp_norm",
     MODEL_TENSOR.A_ENC_PATCH_PROJ:          "a.patch.{bid}",
     MODEL_TENSOR.A_ENC_PATCH_NORM:          "a.patch.{bid}.norm",
+    MODEL_TENSOR.V_ENC_ATTN_SINKS:          "v.blk.{bid}.attn_sinks",
+    MODEL_TENSOR.A_ENC_DOWNSAMPLE_NORM:     "a.downsample.norm",
+    MODEL_TENSOR.A_ENC_RVQ_CODEBOOK:        "a.rvq.codebook",
+    MODEL_TENSOR.A_MM_LOCAL_ATTN_Q:         "mm.a.local_blk.{bid}.attn_q",
+    MODEL_TENSOR.A_MM_LOCAL_ATTN_K:         "mm.a.local_blk.{bid}.attn_k",
+    MODEL_TENSOR.A_MM_LOCAL_ATTN_V:         "mm.a.local_blk.{bid}.attn_v",
+    MODEL_TENSOR.A_MM_LOCAL_ATTN_OUT:       "mm.a.local_blk.{bid}.attn_out",
+    MODEL_TENSOR.A_MM_LOCAL_FFN_GATE:       "mm.a.local_blk.{bid}.ffn_gate",
+    MODEL_TENSOR.A_MM_LOCAL_FFN_UP:         "mm.a.local_blk.{bid}.ffn_up",
+    MODEL_TENSOR.A_MM_LOCAL_FFN_DOWN:       "mm.a.local_blk.{bid}.ffn_down",
+    MODEL_TENSOR.A_MM_LOCAL_LN1:            "mm.a.local_blk.{bid}.ln1",
+    MODEL_TENSOR.A_MM_LOCAL_LN2:            "mm.a.local_blk.{bid}.ln2",
+    MODEL_TENSOR.A_MM_LOCAL_NORM:           "mm.a.local_norm",
     MODEL_TENSOR.TOKEN_EMBD:                "token_embd",
     MODEL_TENSOR.TOKEN_EMBD_NORM:           "token_embd_norm",
     MODEL_TENSOR.TOKEN_EMBD_PROJ:           "token_embd_proj",
@@ -2590,6 +2624,19 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.A_GEN_WAV_UPSAMPLE,
         MODEL_TENSOR.A_ENC_PATCH_PROJ,
         MODEL_TENSOR.A_ENC_PATCH_NORM,
+        MODEL_TENSOR.V_ENC_ATTN_SINKS,
+        MODEL_TENSOR.A_ENC_DOWNSAMPLE_NORM,
+        MODEL_TENSOR.A_ENC_RVQ_CODEBOOK,
+        MODEL_TENSOR.A_MM_LOCAL_ATTN_Q,
+        MODEL_TENSOR.A_MM_LOCAL_ATTN_K,
+        MODEL_TENSOR.A_MM_LOCAL_ATTN_V,
+        MODEL_TENSOR.A_MM_LOCAL_ATTN_OUT,
+        MODEL_TENSOR.A_MM_LOCAL_FFN_GATE,
+        MODEL_TENSOR.A_MM_LOCAL_FFN_UP,
+        MODEL_TENSOR.A_MM_LOCAL_FFN_DOWN,
+        MODEL_TENSOR.A_MM_LOCAL_LN1,
+        MODEL_TENSOR.A_MM_LOCAL_LN2,
+        MODEL_TENSOR.A_MM_LOCAL_NORM,
     ],
     MODEL_ARCH.LLAMA: [
         MODEL_TENSOR.TOKEN_EMBD,
@@ -6264,6 +6311,7 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.OUTPUT_NORM,
         MODEL_TENSOR.OUTPUT,
         MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_QKV,
         MODEL_TENSOR.ATTN_Q,
         MODEL_TENSOR.ATTN_K,
         MODEL_TENSOR.ATTN_V,
@@ -6278,6 +6326,13 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_DOWN_EXP,
         MODEL_TENSOR.FFN_UP_EXP,
         MODEL_TENSOR.FFN_EXP_PROBS_B,
+        MODEL_TENSOR.LAYER_OUT_NORM,
+        MODEL_TENSOR.NEXTN_EH_PROJ,
+        MODEL_TENSOR.NEXTN_EMBED_TOKENS,
+        MODEL_TENSOR.NEXTN_ENORM,
+        MODEL_TENSOR.NEXTN_HNORM,
+        MODEL_TENSOR.NEXTN_SHARED_HEAD_HEAD,
+        MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM,
     ],
     MODEL_ARCH.STEP35: [
         MODEL_TENSOR.TOKEN_EMBD,
@@ -6956,6 +7011,8 @@ class GGUFValueType(IntEnum):
 
 
 class VisionProjectorType:
+    MIMO_AUDIO     = "mimo_audio"
+    MIMOVL         = "mimovl"
     DEEPSEEK4V = "deepseek4v"
     DEEPSEEK41V = "deepseek41v"
     GRANITE4_VISION = "granite4_vision"

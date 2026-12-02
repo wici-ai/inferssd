@@ -2152,6 +2152,10 @@ class TensorNameMap:
             "vision_model.model.layers.{bid}.self_attn.q_norm", # gemma4
         ),
 
+        MODEL_TENSOR.V_ENC_ATTN_SINKS: (
+            "visual.blocks.{bid}.attn.sinks", # mimovl
+        ),
+
         MODEL_TENSOR.V_ENC_ATTN_K: (
             "model.vision_tower.encoder.layers.{bid}.self_attn.k_proj", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.self_attn.k_proj", # DeepSeek-OCR-2 Qwen2 tower
@@ -2697,6 +2701,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_CONV1D: (
+            "encoder.conv{bid}", # mimo-audio-tokenizer
             "sound_encoder.encoder.subsampling.layers.{bid}", # parakeet
             "speaker_encoder.blocks.{bid}.conv",
             "audio_tower.conv{bid}", # ultravox
@@ -2783,13 +2788,61 @@ class TensorNameMap:
 
         MODEL_TENSOR.A_PRE_NORM: (),
 
+        MODEL_TENSOR.A_ENC_DOWNSAMPLE_NORM: (
+            "encoder.down_sample_norm", # mimo-audio-tokenizer
+        ),
+
+        MODEL_TENSOR.A_ENC_RVQ_CODEBOOK: (),
+
+        MODEL_TENSOR.A_MM_LOCAL_NORM: (
+            "audio_encoder.input_local_transformer.norm", # mimo-v2.5
+        ),
+
         MODEL_TENSOR.A_POST_NORM: (
+            "encoder.layer_norm", # mimo-audio-tokenizer
             "audio_encoder.dots_encoder.speech_encoder.layer_norm", # dots3note
             "audio_tower.layer_norm", # ultravox
             "audio_tower.ln_post", # qwen2omni
         ),
 
+        MODEL_TENSOR.A_MM_LOCAL_ATTN_Q: (
+            "audio_encoder.input_local_transformer.layers.{bid}.self_attn.q_proj", # mimo-v2.5
+        ),
+
+        MODEL_TENSOR.A_MM_LOCAL_ATTN_K: (
+            "audio_encoder.input_local_transformer.layers.{bid}.self_attn.k_proj", # mimo-v2.5
+        ),
+
+        MODEL_TENSOR.A_MM_LOCAL_ATTN_V: (
+            "audio_encoder.input_local_transformer.layers.{bid}.self_attn.v_proj", # mimo-v2.5
+        ),
+
+        MODEL_TENSOR.A_MM_LOCAL_ATTN_OUT: (
+            "audio_encoder.input_local_transformer.layers.{bid}.self_attn.o_proj", # mimo-v2.5
+        ),
+
+        MODEL_TENSOR.A_MM_LOCAL_FFN_GATE: (
+            "audio_encoder.input_local_transformer.layers.{bid}.mlp.gate_proj", # mimo-v2.5
+        ),
+
+        MODEL_TENSOR.A_MM_LOCAL_FFN_UP: (
+            "audio_encoder.input_local_transformer.layers.{bid}.mlp.up_proj", # mimo-v2.5
+        ),
+
+        MODEL_TENSOR.A_MM_LOCAL_FFN_DOWN: (
+            "audio_encoder.input_local_transformer.layers.{bid}.mlp.down_proj", # mimo-v2.5
+        ),
+
+        MODEL_TENSOR.A_MM_LOCAL_LN1: (
+            "audio_encoder.input_local_transformer.layers.{bid}.input_layernorm", # mimo-v2.5
+        ),
+
+        MODEL_TENSOR.A_MM_LOCAL_LN2: (
+            "audio_encoder.input_local_transformer.layers.{bid}.post_attention_layernorm", # mimo-v2.5
+        ),
+
         MODEL_TENSOR.A_ENC_ATTN_Q: (
+            "encoder.layers.{bid}.self_attn.q_proj", # mimo-audio-tokenizer
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.self_attn.q_proj", # dots3note
             "sound_encoder.encoder.layers.{bid}.self_attn.q_proj", # parakeet
             "encoder.layers.{bid}.attn.to_q", # Granite Speech
@@ -2800,6 +2853,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_K: (
+            "encoder.layers.{bid}.self_attn.k_proj", # mimo-audio-tokenizer
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.self_attn.k_proj", # dots3note
             "sound_encoder.encoder.layers.{bid}.self_attn.k_proj", # parakeet
             "encoder.layers.{bid}.attn.to_k", # Granite Speech
@@ -2810,6 +2864,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_V: (
+            "encoder.layers.{bid}.self_attn.v_proj", # mimo-audio-tokenizer
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.self_attn.v_proj", # dots3note
             "sound_encoder.encoder.layers.{bid}.self_attn.v_proj", # parakeet
             "encoder.layers.{bid}.attn.to_v", # Granite Speech
@@ -2841,6 +2896,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_INPUT_NORM: (
+            "encoder.layers.{bid}.self_attn_layer_norm", # mimo-audio-tokenizer
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.self_attn_layer_norm", # dots3note
             "sound_encoder.encoder.layers.{bid}.norm_self_att", # parakeet
             "encoder.layers.{bid}.attn.pre_norm", # Granite Speech
@@ -2850,6 +2906,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_OUTPUT: (
+            "encoder.layers.{bid}.self_attn.out_proj", # mimo-audio-tokenizer
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.self_attn.out_proj", # dots3note
             "sound_encoder.encoder.layers.{bid}.self_attn.o_proj", # parakeet
             "encoder.layers.{bid}.attn.to_out", # Granite Speech
@@ -2860,6 +2917,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_OUTPUT_NORM: (
+            "encoder.layers.{bid}.final_layer_norm", # mimo-audio-tokenizer
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.final_layer_norm", # dots3note
             "sound_encoder.encoder.layers.{bid}.norm_out", # parakeet
             "encoder.layers.{bid}.post_norm", # Granite Speech
@@ -2886,6 +2944,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_FFN_UP: (
+            "encoder.layers.{bid}.fc1", # mimo-audio-tokenizer
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.fc1_up", # dots3note (split from fc1 in conversion code)
             "sound_encoder.encoder.layers.{bid}.feed_forward1.linear1", # parakeet
             "encoder.layers.{bid}.ff1.up_proj", # Granite Speech
@@ -2900,6 +2959,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_FFN_DOWN: (
+            "encoder.layers.{bid}.fc2", # mimo-audio-tokenizer
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.fc2", # dots3note
             "sound_encoder.encoder.layers.{bid}.feed_forward1.linear2", # parakeet
             "encoder.layers.{bid}.ff1.down_proj", # Granite Speech
@@ -2978,6 +3038,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.A_ENC_DOWNSAMPLE_CONV: (
+            "encoder.down_sample_layer.0", # mimo-audio-tokenizer
             "audio_encoder_proj.temporal", # Higgs Audio
         ),
 
