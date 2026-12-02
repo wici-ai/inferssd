@@ -223,6 +223,8 @@ extern "C" {
     //
     // - token  : the token ids of the input (used when embd is NULL)
     // - embd   : token embeddings (i.e. float vector of size n_embd) (used when token is NULL)
+    //   Models reporting llama_model_supports_mixed_input() accept both arrays in llama_encode(). A row with
+    //   token[i] == LLAMA_TOKEN_NULL uses embd[i]; all other rows use their token id and ignore the embedding row.
     // - pos    : the positions of the respective token in the sequence
     //            (if set to NULL, the token position will be tracked automatically by llama_encode/llama_decode)
     // - seq_id : the sequence to which the respective token belongs
@@ -626,6 +628,9 @@ extern "C" {
 
     // Returns true if the model contains a decoder that requires llama_decode() call
     LLAMA_API bool llama_model_has_decoder(const struct llama_model * model);
+
+    // Whether the encoder accepts a batch of interleaved token IDs and externally prepared embeddings.
+    LLAMA_API bool llama_model_supports_mixed_input(const struct llama_model * model);
 
     // For encoder-decoder models, this function returns id of the token that must be provided
     // to the decoder to start generating output sequence. For other models, it returns -1.

@@ -17,6 +17,17 @@ struct llama_ubatch {
         return b_equal_seqs != 0;
     }
 
+    uint32_t n_text_tokens() const {
+        if (!token || !embd) {
+            return token ? n_tokens : 0;
+        }
+        uint32_t count = 0;
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            count += token[i] != LLAMA_TOKEN_NULL;
+        }
+        return count;
+    }
+
     // typical for M-RoPE cases:
     //   0 - sequential position of the tokens/embeddings in the sequence
     //   1 - y position in the image

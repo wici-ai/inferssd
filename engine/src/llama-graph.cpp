@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <numeric>
 #include <sstream>
 #include <unordered_set>
@@ -88,12 +89,43 @@ static ggml_tensor * ggml_mul_mat_aux(
 void llm_graph_input_embd::prefetch(const llama_ubatch * ubatch) {
     // the batch's rows of a mapped table come in as one read each, before the lookup faults them in
     if (table && ubatch->token) {
+        if (row_order) {
+            std::vector<llama_token> text;
+            text.reserve(tokens->ne[0]);
+            std::copy_if(ubatch->token, ubatch->token + ubatch->n_tokens, std::back_inserter(text),
+                [](llama_token id) { return id != LLAMA_TOKEN_NULL; });
+            (void) llama_prefetch_rows(table->data, ggml_row_size(table->type, table->ne[0]), table->ne[1],
+                text.data(), text.size());
+            return;
+        }
         (void) llama_prefetch_rows(table->data, ggml_row_size(table->type, table->ne[0]), table->ne[1],
             ubatch->token, size_t(ubatch->n_tokens));
     }
 }
 
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
+    if (row_order) {
+        std::vector<llama_token> text;
+        std::vector<float> media;
+        std::vector<int32_t> order;
+        text.reserve(tokens->ne[0]);
+        media.reserve(ggml_nelements(embd));
+        order.reserve(ubatch->n_tokens);
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            if (ubatch->token[i] != LLAMA_TOKEN_NULL) {
+                order.push_back(int32_t(text.size()));
+                text.push_back(ubatch->token[i]);
+            } else {
+                order.push_back(int32_t(tokens->ne[0] + media.size() / n_embd));
+                const float * row = ubatch->embd + size_t(i) * n_embd;
+                media.insert(media.end(), row, row + n_embd);
+            }
+        }
+        ggml_backend_tensor_set(tokens, text.data(), 0, ggml_nbytes(tokens));
+        ggml_backend_tensor_set(embd, media.data(), 0, ggml_nbytes(embd));
+        ggml_backend_tensor_set(row_order, order.data(), 0, ggml_nbytes(row_order));
+        return;
+    }
     if (ubatch->token) {
         const int64_t n_tokens = ubatch->n_tokens;
 
@@ -110,6 +142,10 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
+    if (row_order) {
+        const auto text = params.ubatch.n_text_tokens();
+        return tokens->ne[0] == text && embd->ne[1] == params.ubatch.n_tokens - text;
+    }
     bool res = true;
 
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
@@ -2406,7 +2442,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 }
 
 // input embeddings with optional lora
-ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd) const {
+ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float text_scale) const {
     const int64_t n_embd_inp = hparams.n_embd_inp();
     const int64_t n_embd     = hparams.n_embd;
 
@@ -2417,12 +2453,15 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd) const {
         inp->table = tok_embd;
     }
 
-    inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+    const bool mixed = ubatch.token && ubatch.embd;
+    const uint32_t n_text = mixed ? ubatch.n_text_tokens() : ubatch.n_tokens;
+    const uint32_t n_media = mixed ? ubatch.n_tokens - n_text : ubatch.n_tokens;
+    inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_text);
     cb(inp->tokens, "inp_tokens", -1);
     ggml_set_input(inp->tokens);
     res->t_inp_tokens = inp->tokens;
 
-    inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, ubatch.n_tokens);
+    inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, n_media);
     cb(inp->embd, "inp_embd", -1);
     ggml_set_input(inp->embd);
 
@@ -2457,6 +2496,9 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd) const {
         if (n_embd_inp != n_embd) {
             cur = ggml_pad(ctx0, cur, hparams.n_embd_inp() - n_embd, 0, 0, 0);
         }
+        if (text_scale != 1.0f) {
+            cur = ggml_scale(ctx0, cur, text_scale);
+        }
     }
 
     // vector embeddings path (ubatch.embd != nullptr)
@@ -2466,10 +2508,16 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd) const {
         cur = inp->embd;
     }
 
-    assert(ggml_are_same_shape (inps[0], inps[1]));
-    assert(ggml_are_same_stride(inps[0], inps[1]));
-
-    ggml_tensor * cur = ggml_build_forward_select(gf, inps.data(), inps.size(), ubatch.token ? 0 : 1);
+    ggml_tensor * cur;
+    if (mixed) {
+        inp->row_order = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+        ggml_set_input(inp->row_order);
+        cur = ggml_get_rows(ctx0, ggml_concat(ctx0, inps[0], inps[1], 1), inp->row_order);
+    } else {
+        assert(ggml_are_same_shape (inps[0], inps[1]));
+        assert(ggml_are_same_stride(inps[0], inps[1]));
+        cur = ggml_build_forward_select(gf, inps.data(), inps.size(), ubatch.token ? 0 : 1);
+    }
 
     if (n_embd_inp != n_embd) {
         cur = ggml_view_2d(ctx0, cur, n_embd, n_tokens, cur->nb[1], 0);

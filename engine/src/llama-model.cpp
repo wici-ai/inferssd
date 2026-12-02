@@ -10248,45 +10248,6 @@ ggml_ssd_weights * llama_model_ssd_weights(const llama_model * model) {
     return model ? model->ssd_weights() : nullptr;
 }
 
-uint32_t llama_model_get_tok_embd_rows(const llama_model * model, const llama_token * tokens, uint32_t n_tokens, float * out) {
-    const ggml_tensor * tensor = model ? model->tok_embd : nullptr;
-    if (!tensor || !tensor->buffer || !tokens || !out || tensor->ne[0] <= 0 || tensor->ne[0] > UINT32_MAX ||
-            n_tokens > UINT32_MAX / tensor->ne[0]) {
-        return 0;
-    }
-    const size_t bytes = ggml_row_size(tensor->type, tensor->ne[0]);
-    const auto * traits = ggml_get_type_traits(tensor->type);
-    const bool f32 = tensor->type == GGML_TYPE_F32;
-    if (!f32 && tensor->type != GGML_TYPE_F16 && tensor->type != GGML_TYPE_BF16 && !traits->to_float) {
-        return 0;
-    }
-    std::vector<uint8_t> buf(f32 ? 0 : bytes);
-    for (uint32_t i = 0; i < n_tokens; ++i) {
-        if (tokens[i] < 0 || tokens[i] >= tensor->ne[1]) {
-            return 0;
-        }
-        const size_t offset = size_t(tokens[i]) * tensor->nb[1];
-        float * row = out + size_t(i) * tensor->ne[0];
-        if (f32) {
-            ggml_backend_tensor_get(tensor, row, offset, bytes);
-        } else {
-            ggml_backend_tensor_get(tensor, buf.data(), offset, bytes);
-            if (tensor->type == GGML_TYPE_F16) {
-                ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(buf.data()), row, tensor->ne[0]);
-            } else if (tensor->type == GGML_TYPE_BF16) {
-                ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(buf.data()), row, tensor->ne[0]);
-            } else {
-                traits->to_float(buf.data(), row, tensor->ne[0]);
-            }
-        }
-    }
-    return n_tokens * uint32_t(tensor->ne[0]);
-}
-
-bool llama_model_lora_has_tok_embd(const llama_model * model, llama_adapter_lora * adapter) {
-    return model && model->tok_embd && adapter && adapter->get_weight(model->tok_embd);
-}
-
 llama_dense_homes * llama_model::dense_homes() const {
     return pimpl->dense_homes.get();
 }
@@ -11825,6 +11786,10 @@ bool llama_model_has_decoder(const llama_model * model) {
         case LLM_ARCH_T5ENCODER: return false;
         default:                 return true;
     }
+}
+
+bool llama_model_supports_mixed_input(const llama_model * model) {
+    return model->arch == LLM_ARCH_GEMMA_EMBEDDING2;
 }
 
 llama_token llama_model_decoder_start_token(const llama_model * model) {

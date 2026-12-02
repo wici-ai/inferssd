@@ -7,11 +7,7 @@ llm_build_gemma_embedding2::llm_build_gemma_embedding2(const llama_model & model
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
-    // important: do not normalize weights for raw embeddings input (i.e. encoded image embeddings)
-    inpL = build_inp_embd(model.tok_embd);
-    if (ubatch.token) {
-        inpL = ggml_scale(ctx0, inpL, std::sqrt(float(n_embd)));
-    }
+    inpL = build_inp_embd(model.tok_embd, std::sqrt(float(n_embd)));
     cb(inpL, "inp_scaled", -1);
 
     // inp_pos - contains the positions

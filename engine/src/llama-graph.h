@@ -142,6 +142,7 @@ public:
 
     ggml_tensor * tokens = nullptr; // I32 [n_batch]
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
+    ggml_tensor * row_order = nullptr; // restores request order after compact text and media gathers
 
     // the token embedding where it is host memory: a batch's rows are prefetched (llama_prefetch_rows)
     const ggml_tensor * table = nullptr;
@@ -714,10 +715,8 @@ struct llm_graph_params {
             ubatch.n_seq_tokens == other.ubatch.n_seq_tokens &&
             ubatch.n_seqs       == other.ubatch.n_seqs &&
             ubatch.n_seqs_unq   == other.ubatch.n_seqs_unq &&
-            (
-                (!ubatch.token && !other.ubatch.token) ||
-                (!ubatch.embd  && !other.ubatch.embd)
-            );
+            bool(ubatch.token) == bool(other.ubatch.token) &&
+            bool(ubatch.embd)  == bool(other.ubatch.embd);
 
         // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
         //   the reason is because the set of attention streams would be different for different sequences
@@ -1060,7 +1059,7 @@ struct llm_graph_context {
     // inputs
     //
 
-    ggml_tensor * build_inp_embd(ggml_tensor * tok_embd) const;
+    ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float text_scale = 1.0f) const;
     ggml_tensor * build_inp_mtp_h() const; // [n_embd_h, n_tokens]: an MTP draft step's hidden states
     ggml_tensor * build_inp_pos() const;
     ggml_tensor * build_inp_attn_scale() const;

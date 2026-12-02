@@ -2313,17 +2313,29 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch & batch_inp) {
-    GGML_ASSERT((!batch_inp.token && batch_inp.embd) || (batch_inp.token && !batch_inp.embd)); // NOLINT
-
     cpu_sink_cache_batch_decode = false;
     if (cpu_sink_runtime) {
         if (sched) { synchronize(); }
         cpu_sink_runtime->begin(nullptr, 0, false);
     }
 
-    if (batch_inp.n_tokens == 0) {
-        LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
+    if (batch_inp.n_tokens <= 0 || (!batch_inp.token && !batch_inp.embd)) {
+        LLAMA_LOG_ERROR("%s: empty encoder input\n", __func__);
         return -1;
+    }
+
+    llama_batch input = batch_inp;
+    if (input.token && input.embd) {
+        if (!llama_model_supports_mixed_input(&model)) {
+            LLAMA_LOG_ERROR("%s: model does not support mixed token and embedding input\n", __func__);
+            return -1;
+        }
+        const auto media = std::count(input.token, input.token + input.n_tokens, LLAMA_TOKEN_NULL);
+        if (media == 0) {
+            input.embd = nullptr;
+        } else if (media == input.n_tokens) {
+            input.token = nullptr;
+        }
     }
 
     const auto & hparams = model.hparams;
@@ -2332,7 +2344,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
     const int64_t n_vocab = model.vocab.n_tokens();
 
     // note: during encode, we always pass the full sequence starting from pos = 0
-    if (!balloc->init(batch_inp, model.vocab, nullptr, n_embd, cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max, true)) {
+    if (!balloc->init(input, model.vocab, nullptr, n_embd, cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max, true)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
@@ -2625,11 +2637,14 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch & batch_inp) {
-    GGML_ASSERT((!batch_inp.token && batch_inp.embd) || (batch_inp.token && !batch_inp.embd)); // NOLINT
-
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
+    }
+
+    if (bool(batch_inp.token) == bool(batch_inp.embd)) {
+        LLAMA_LOG_ERROR("%s: a decoder batch requires either tokens or embeddings\n", __func__);
+        return -1;
     }
 
     if (batch_inp.n_tokens == 0) {

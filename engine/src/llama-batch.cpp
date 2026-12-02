@@ -48,6 +48,9 @@ bool llama_batch_allocr::init(
 
     if (batch.token) {
         for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            if (batch.embd && batch.token[i] == LLAMA_TOKEN_NULL) {
+                continue;
+            }
             if (batch.token[i] < 0 || (uint32_t) batch.token[i] >= vocab.n_tokens()) {
                 LLAMA_LOG_ERROR("%s: invalid token[%d] = %d\n", __func__, i, batch.token[i]);
                 return false;
@@ -706,7 +709,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
             udata->token[i] = batch.token[idxs[i]];
         }
 
-        if (batch.embd) {
+        if (batch.embd && (!batch.token || batch.token[idxs[i]] == LLAMA_TOKEN_NULL)) {
             memcpy(udata->embd.data() + i*n_embd, batch.embd + (int64_t) idxs[i]*n_embd, n_embd*sizeof(float));
         }
 
