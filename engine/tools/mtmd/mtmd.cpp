@@ -705,6 +705,12 @@ struct mtmd_context {
                     aud_end = "<|audio_comp_end|>";
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_dots3note>(ctx_a);
                 } break;
+            case PROJECTOR_TYPE_HIGGS_AUDIO:
+                {
+                    aud_beg = "<|audio_bos|>";
+                    aud_end = "<|audio_eos|>";
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_higgs_audio>(ctx_a);
+                } break;
             case PROJECTOR_TYPE_GEMMA4A:
                 {
                     aud_beg = "<|audio>";

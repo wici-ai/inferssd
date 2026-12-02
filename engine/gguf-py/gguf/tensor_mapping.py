@@ -2962,11 +2962,16 @@ class TensorNameMap:
         # this prefix is added in the conversion code in modify_tensors()
 
         MODEL_TENSOR.A_MMPROJ: (
+            "audio_encoder_proj.linear{bid}", # Higgs Audio
             "audio_encoder.audio_adapter.proj.{bid}", # dots3note (proj.1, proj.3)
             "sound_projection.linear{bid}", # parakeet (linear1, linear2)
             "audio.multi_modal_projector.linear_{bid}", # ultravox, meralion
             "audio_adapter.model.{bid}", # lfm2
             "audio_tower.proj{bid}", # qwen3omni
+        ),
+
+        MODEL_TENSOR.A_ENC_DOWNSAMPLE_CONV: (
+            "audio_encoder_proj.temporal", # Higgs Audio
         ),
 
         MODEL_TENSOR.A_MMPROJ_FC: (

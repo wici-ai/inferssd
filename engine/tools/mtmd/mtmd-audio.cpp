@@ -744,6 +744,19 @@ bool mtmd_audio_preprocessor_dots3note::preprocess(
     return !output.empty();
 }
 
+bool mtmd_audio_preprocessor_higgs_audio::preprocess(
+        const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) {
+    const size_t initial_size = output.size();
+    if (!mtmd_audio_preprocessor_dots3note::preprocess(samples, n_samples, output)) {
+        return false;
+    }
+    // The first 1–2 mel frames alone cannot yield a token after stride-2 convolution and pooling.
+    if (output.size() > initial_size && output.back().n_len < 3) {
+        output.pop_back();
+    }
+    return output.size() > initial_size;
+}
+
 void mtmd_audio_preprocessor_qwen3a::initialize() {
     cache.fill_sin_cos_table(hparams.audio_n_fft);
     cache.fill_hann_window(hparams.audio_window_len, true);

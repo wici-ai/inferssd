@@ -212,6 +212,7 @@
 
 // ultravox
 #define TN_CONV1D       "a.conv1d.%d.%s"
+#define TN_A_DOWNSAMPLE_CONV "a.downsample.conv.%s"
 #define TN_CONV2D       "a.conv2d.%d.%s"
 #define TN_CONV_OUT     "a.conv_out.%s"
 #define TN_MM_AUDIO_MLP "mm.a.mlp.%d.%s"
@@ -419,6 +420,7 @@ enum projector_type {
     PROJECTOR_TYPE_GEMMA4UA,
     PROJECTOR_TYPE_MAGEVL,
     PROJECTOR_TYPE_PARAKEET,
+    PROJECTOR_TYPE_HIGGS_AUDIO,
 };
 
 static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
@@ -488,6 +490,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_GEMMA4UV, "gemma4uv"},
     { PROJECTOR_TYPE_GEMMA4UA, "gemma4ua"},
     { PROJECTOR_TYPE_VIBEVOICE_ASR, "vibevoice_asr"},
+    { PROJECTOR_TYPE_HIGGS_AUDIO, "higgs_audio"},
     { PROJECTOR_TYPE_KIMIK31,   "kimik31"},
     { PROJECTOR_TYPE_NEMOTRON_V2_VL, "nemotron_v2_vl"},
     { PROJECTOR_TYPE_HUNYUANOCR, "hunyuanocr"},

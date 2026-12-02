@@ -6909,6 +6909,7 @@ class VisionProjectorType:
     GRANITE4_VISION = "granite4_vision"
     GRANITE_SPEECH = "granite_speech"
     VIBEVOICE_ASR = "vibevoice_asr"
+    HIGGS_AUDIO = "higgs_audio"
     MINICPMV4_6 = "minicpmv4_6"
     MINICPMV4_7 = "minicpmv4_7"
     MINICPM_OCR_1_0 = "minicpm_ocr_1_0"

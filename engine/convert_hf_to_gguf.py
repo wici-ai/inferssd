@@ -18439,6 +18439,57 @@ class WhisperEncoderModel(MmprojModel):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
+HIGGS_AUDIO_CHAT_TEMPLATE = (
+    "{%- for message in messages -%}"
+    "{{- '<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>\\n' -}}"
+    "{%- endfor -%}"
+    "{%- if add_generation_prompt -%}"
+    "{{- '<|im_start|>assistant\\n' -}}"
+    "{%- if enable_thinking is defined and enable_thinking is false -%}"
+    "{{- '<think>\\n\\n</think>\\n\\n' -}}"
+    "{%- endif -%}"
+    "{%- endif -%}"
+)
+
+
+@ModelBase.register("HiggsAudio3Model")
+class HiggsAudioModel(Qwen3Model):
+    model_arch = gguf.MODEL_ARCH.QWEN3
+
+    def set_vocab(self):
+        super().set_vocab()
+        self.gguf_writer.add_chat_template(HIGGS_AUDIO_CHAT_TEMPLATE)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id)
+        text_head = "audio_decoder_proj.text_lm_head.weight"
+        return {"lm_head.weight" if name == text_head else f"model.{name}": read
+                for name, read in tensors.items() if name == text_head or not name.startswith("audio_")}
+
+
+@ModelBase.register("HiggsAudio3Model")
+class HiggsAudioWhisperEncoderModel(WhisperEncoderModel):
+    def get_audio_config(self) -> dict[str, Any] | None:
+        return self.global_config["audio_encoder_config"]
+
+    def set_gguf_parameters(self):
+        config = self.global_config
+        if (config["projector_type"] != "mlp" or config["projector_temporal_downsample"] != 2
+                or config["audio_adapter_type"] != "stack" or config.get("duplicate_audio_triplet", False)):
+            raise ValueError("unsupported Higgs Audio projector configuration")
+        super().set_gguf_parameters()
+        self.gguf_writer.add_clip_projector_type(gguf.VisionProjectorType.HIGGS_AUDIO)
+
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        if name == "audio_encoder_proj.temporal.weight":
+            return gguf.GGMLQuantizationType.F16
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id)
+        return {name: read for name, read in tensors.items() if name.startswith(("audio_tower.", "audio_encoder_proj."))}
+
+
 @ModelBase.register("UltravoxModel")
 class UltravoxWhisperEncoderModel(WhisperEncoderModel):
     has_vision_encoder = False # no vision encoder
@@ -23979,6 +24030,7 @@ def get_model_architecture(hparams: dict[str, Any], model_type: ModelType) -> st
     # TODO: refactor this later to avoid adding exception here
     if model_type == ModelType.TEXT and arch in (
         "StepVLForConditionalGeneration", "KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration",
+        "HiggsAudio3Model",
     ):
         return arch
 
