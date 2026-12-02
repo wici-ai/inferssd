@@ -10,6 +10,7 @@
 #include "ggml-cpp.h"
 #include "gguf.h"
 #include "tiny-voca.h"
+#include "kokoro.h"
 
 #define JSON_ASSERT GGML_ASSERT
 #include <nlohmann/json.hpp>
@@ -575,24 +576,48 @@ static std::shared_ptr<common_tts_dicts> load_tts_dicts(const gguf_context * met
     return result;
 }
 
-static std::optional<int> run_tiny_voca(common_params params) {
+static std::string tts_phonemes(const common_params & params, const llama_model * model,
+        const gguf_context * header, const std::string & voice, const common_tts_g2p & g2p = nullptr) {
+    if (params.vocoder.prompt_is_phonemes) {
+        return params.prompt;
+    }
+    const char * source = llama_model_chat_template(model, "tts");
+    if (!source || !*source) {
+        throw std::runtime_error("the model has no text-to-phoneme template; pass phonemes with --tts-phonemes");
+    }
+    jinja::lexer lexer;
+    auto parsed = lexer.tokenize(source);
+    auto program = jinja::parse_from_tokens(parsed);
+    jinja::context render(parsed.source);
+    common_chat_tts_norm_add_builtins(render, load_tts_dicts(header), g2p);
+    const json inputs = {
+        {"messages", json::array({{{"role", "user"}, {"content", params.prompt}}})},
+        {"language", params.vocoder.language},
+        {"voice", voice},
+    };
+    jinja::global_from_json(render, inputs, false);
+    jinja::runtime runtime(render);
+    return jinja::runtime::gather_string_parts(runtime.execute(program))->as_string().str();
+}
+
+static std::optional<int> run_audio_generator(common_params params) {
     if (params.model.path.empty()) {
         return std::nullopt;
     }
     gguf_context_ptr header(gguf_init_from_file(params.model.path.c_str(), {true, nullptr}));
-    const auto architecture = header ? gguf_find_key(header.get(), "general.architecture") : -1;
-    if (architecture < 0 || std::string(gguf_get_val_str(header.get(), architecture)) != "tiny-voca") {
+    const auto index = header ? gguf_find_key(header.get(), "general.architecture") : -1;
+    const std::string arch = index >= 0 ? gguf_get_val_str(header.get(), index) : "";
+    if (arch != "tiny-voca" && arch != "kokoro") {
         return std::nullopt;
     }
     try {
         if (params.mmproj.path.empty() || params.prompt.empty()) {
-            throw std::runtime_error("Tiny-Voca requires a projector (--mmproj) and a prompt (--prompt)");
+            throw std::runtime_error("speech generation requires both --mmproj and --prompt");
         }
         if (!params.vocoder.speaker_file.empty()) {
-            throw std::runtime_error("Tiny-Voca uses fixed voices M2 and F2 (--tts-voice)");
+            throw std::runtime_error("select a built-in voice with --tts-voice");
         }
 
-        const std::string voice = params.vocoder.voice.empty() ? "M2" : params.vocoder.voice;
         params.embedding = true;
         params.pooling_type = LLAMA_POOLING_TYPE_NONE;
         params.attention_type = LLAMA_ATTENTION_TYPE_NON_CAUSAL;
@@ -605,43 +630,43 @@ static std::optional<int> run_tiny_voca(common_params params) {
         const auto * model = initialized->model();
         auto * ctx = initialized->context();
         if (!model || !ctx) {
-            throw std::runtime_error("failed to initialize Tiny-Voca encoder");
+            throw std::runtime_error("failed to initialize the phoneme encoder");
         }
-        const int threads = llama_n_threads(ctx);
+
         const auto placement = common_model_params_to_llama(params);
-        std::unique_ptr<mtmd_tiny_voca_context, decltype(&mtmd_tiny_voca_free)> projector(
-            mtmd_tiny_voca_init(params.mmproj.path.c_str(), model, ctx, params.ssd_weight_budget, threads,
-                placement, params.mmproj_use_gpu), mtmd_tiny_voca_free);
-        std::string phonemes = params.prompt;
-        if (!params.vocoder.prompt_is_phonemes) {
-            const char * source = llama_model_chat_template(model, "tts");
-            if (!source || !*source) {
-                throw std::runtime_error("Tiny-Voca model is missing its TTS template");
+        std::string voice = params.vocoder.voice;
+        std::vector<float> audio;
+        if (arch == "kokoro") {
+            std::unique_ptr<mtmd_kokoro_context, decltype(&mtmd_kokoro_free)> projector(
+                mtmd_kokoro_init(params.mmproj.path.c_str(), model, ctx, placement, params.mmproj_use_gpu), mtmd_kokoro_free);
+            if (voice.empty()) {
+                voice = mtmd_kokoro_default_voice(projector.get());
             }
-            jinja::lexer lexer;
-            auto parsed = lexer.tokenize(source);
-            auto program = jinja::parse_from_tokens(parsed);
-            jinja::context render(parsed.source);
-            common_chat_tts_norm_add_builtins(render, load_tts_dicts(header.get()), [&](const std::string & word) {
+            const auto phonemes = tts_phonemes(params, model, header.get(), voice);
+            audio = mtmd_kokoro_speak(projector.get(), phonemes, voice, 1.0f, params.sampling.seed);
+        } else {
+            if (voice.empty()) {
+                voice = "M2";
+            }
+            if (params.vocoder.language.empty()) {
+                params.vocoder.language = "en";
+            }
+            std::unique_ptr<mtmd_tiny_voca_context, decltype(&mtmd_tiny_voca_free)> projector(
+                mtmd_tiny_voca_init(params.mmproj.path.c_str(), model, ctx, params.ssd_weight_budget,
+                    llama_n_threads(ctx), placement, params.mmproj_use_gpu), mtmd_tiny_voca_free);
+            const auto phonemes = tts_phonemes(params, model, header.get(), voice, [&](const std::string & word) {
                 return mtmd_tiny_voca_phonemize_word(projector.get(), word);
             });
-            const json inputs = {
-                {"messages", json::array({{{"role", "user"}, {"content", params.prompt}}})},
-                {"language", "en"},
-                {"voice", voice},
-            };
-            jinja::global_from_json(render, inputs, false);
-            jinja::runtime runtime(render);
-            phonemes = jinja::runtime::gather_string_parts(runtime.execute(program))->as_string().str();
+            audio = mtmd_tiny_voca_speak(projector.get(), phonemes, voice, 1.0f, params.sampling.seed);
         }
-        const auto audio = mtmd_tiny_voca_speak(projector.get(), phonemes, voice, 1.0f, params.sampling.seed);
+
         if (!save_wav16(params.out_file, audio, 24000)) {
-            throw std::runtime_error("failed to write Tiny-Voca WAV");
+            throw std::runtime_error("failed to write speech audio");
         }
-        LOG_INF("Tiny-Voca wrote %zu samples to %s\n", audio.size(), params.out_file.c_str());
+        LOG_INF("%s wrote %zu samples to %s\n", arch.c_str(), audio.size(), params.out_file.c_str());
         return 0;
     } catch (const std::exception & err) {
-        LOG_ERR("Tiny-Voca: %s\n", err.what());
+        LOG_ERR("%s: %s\n", arch.c_str(), err.what());
         return 1;
     }
 }
@@ -675,7 +700,7 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     llama_numa_init(params.numa);
 
-    if (const auto status = run_tiny_voca(params)) {
+    if (const auto status = run_audio_generator(params)) {
         return *status;
     }
 

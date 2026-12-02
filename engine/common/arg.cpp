@@ -3955,14 +3955,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_TTS, LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--tts-voice"}, "NAME",
-        "voice for the audio generator, e.g. M2 or F2 for Tiny-Voca",
+        "voice for the audio generator, e.g. af_heart for Kokoro or M2 for Tiny-Voca",
         [](common_params & params, const std::string & value) {
             params.vocoder.voice = value;
         }
     ).set_examples({LLAMA_EXAMPLE_TTS}));
     add_opt(common_arg(
+        {"--tts-lang"}, "LANG",
+        "language for speech normalization, e.g. en-us or en-gb for Kokoro",
+        [](common_params & params, const std::string & value) {
+            params.vocoder.language = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_TTS}));
+    add_opt(common_arg(
         {"--tts-phonemes"},
-        "pass an IPA phoneme prompt directly to Tiny-Voca",
+        "pass a phoneme prompt directly to the audio generator",
         [](common_params & params) {
             params.vocoder.prompt_is_phonemes = true;
         }

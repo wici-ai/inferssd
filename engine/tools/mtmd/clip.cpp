@@ -2713,28 +2713,17 @@ struct clip_model_loader {
         }
     }
 
-    void load_tiny_voca(clip_ctx & clip) {
-        std::string proj;
-        get_string("clip.gen.audio.projector_type", proj, true);
-        if (proj != "tiny_voca") {
-            throw std::runtime_error("Tiny-Voca requires the matching audio generator GGUF");
-        }
-        get_u32("clip.gen.audio.embedding_length", clip.model.hparams.n_embd, true);
-        get_f32("clip.gen.audio.attention.layer_norm_epsilon", clip.model.hparams.eps, true);
-        if (clip.model.hparams.n_embd != 192 || !(clip.model.hparams.eps > 0.0f)) {
-            throw std::runtime_error("unsupported Tiny-Voca projector dimensions");
-        }
-
+    void load_audio_generator_tensors(clip_ctx & clip, bool skip_tiny_voca_stacks) {
         const size_t n_tensors = gguf_get_n_tensors(ctx_gguf.get());
         clip.ctx_data.reset(ggml_init({n_tensors * ggml_tensor_overhead(), nullptr, true}));
         if (!clip.ctx_data) {
-            throw std::runtime_error("failed to initialize Tiny-Voca tensor metadata");
+            throw std::runtime_error("failed to initialize audio generator tensor metadata");
         }
         std::map<std::string, size_t> offsets;
         std::vector<ggml_tensor *> tensors;
         for (size_t i = 0; i < n_tensors; ++i) {
             const std::string name = gguf_get_tensor_name(ctx_gguf.get(), i);
-            if (name.rfind("a.gen.prosody.", 0) == 0 || name.rfind("a.gen.acoustic.", 0) == 0) {
+            if (skip_tiny_voca_stacks && (name.rfind("a.gen.prosody.", 0) == 0 || name.rfind("a.gen.acoustic.", 0) == 0)) {
                 // The model loader registers both frame stacks against their original extents.
                 continue;
             }
@@ -2751,10 +2740,52 @@ struct clip_model_loader {
         if (!ssd_buffer) {
             fin.open(std::filesystem::u8path(fname), std::ios::binary);
             if (!fin) {
-                throw std::runtime_error("failed to open Tiny-Voca projector weights");
+                throw std::runtime_error("failed to open audio generator projector weights");
             }
         }
         load_tensor_data(clip, tensors, offsets, fin, gguf_get_data_offset(ctx_gguf.get()));
+    }
+
+    void load_kokoro(clip_ctx & clip, int expected_width, std::string & default_voice) {
+        std::string proj;
+        get_string("clip.gen.audio.projector_type", proj, true);
+        if (proj != "kokoro") {
+            throw std::runtime_error("Kokoro requires the matching audio generator GGUF");
+        }
+        get_u32("clip.gen.audio.projection_dim", clip.model.hparams.projection_dim, true);
+        if (clip.model.hparams.projection_dim != expected_width) {
+            throw std::runtime_error("Kokoro projector and phoneme encoder have different embedding widths");
+        }
+        get_string("clip.gen.audio.default_voice", default_voice, false);
+        load_audio_generator_tensors(clip, false);
+        if (default_voice.empty()) {
+            for (auto * tensor = ggml_get_first_tensor(clip.ctx_data.get()); tensor;
+                    tensor = ggml_get_next_tensor(clip.ctx_data.get(), tensor)) {
+                const std::string name(tensor->name);
+                if (name.rfind("voice.", 0) == 0) {
+                    default_voice = name.substr(6);
+                    break;
+                }
+            }
+        }
+        if (default_voice.empty()) {
+            throw std::runtime_error("Kokoro projector is missing a voice table");
+        }
+    }
+
+    void load_tiny_voca(clip_ctx & clip) {
+        std::string proj;
+        get_string("clip.gen.audio.projector_type", proj, true);
+        if (proj != "tiny_voca") {
+            throw std::runtime_error("Tiny-Voca requires the matching audio generator GGUF");
+        }
+        get_u32("clip.gen.audio.embedding_length", clip.model.hparams.n_embd, true);
+        get_f32("clip.gen.audio.attention.layer_norm_epsilon", clip.model.hparams.eps, true);
+        if (clip.model.hparams.n_embd != 192 || !(clip.model.hparams.eps > 0.0f)) {
+            throw std::runtime_error("unsupported Tiny-Voca projector dimensions");
+        }
+
+        load_audio_generator_tensors(clip, true);
 
         auto tensor = [&](const char * name, std::initializer_list<int64_t> dims) {
             auto * t = ggml_get_tensor(clip.ctx_data.get(), name);
@@ -3120,8 +3151,54 @@ clip_ctx * clip_init_tiny_voca(const char * fname, clip_context_params params, g
     return ctx.release();
 }
 
-const ggml_tensor * clip_tiny_voca_tensor(const clip_ctx * ctx, const char * name) {
+ggml_tensor * clip_audio_generator_tensor(const clip_ctx * ctx, const char * name) {
     return ggml_get_tensor(ctx->ctx_data.get(), name);
+}
+
+clip_ctx * clip_init_kokoro(const char * fname, clip_context_params params, ggml_ssd_weights * weights,
+        int expected_width, std::string & default_voice) {
+    auto ctx = std::make_unique<clip_ctx>(params);
+    clip_model_loader loader(fname, weights);
+    loader.load_kokoro(*ctx, expected_width, default_voice);
+    return ctx.release();
+}
+
+void clip_audio_generator_eval(clip_ctx * ctx, int n_threads, ggml_cgraph * graph,
+        std::initializer_list<clip_audio_input> inputs, std::initializer_list<clip_audio_output> outputs) {
+    ggml_backend_sched_reset(ctx->sched.get());
+    try {
+        if (!ggml_backend_sched_alloc_graph(ctx->sched.get(), graph)) {
+            throw std::runtime_error("could not allocate the audio generator graph");
+        }
+        for (const auto & input : inputs) {
+            auto * tensor = ggml_graph_get_tensor(graph, input.name);
+            if (!tensor || ggml_nbytes(tensor) != input.bytes) {
+                throw std::runtime_error(std::string("invalid audio generator input ") + input.name);
+            }
+            ggml_backend_tensor_set(tensor, input.data, 0, input.bytes);
+        }
+        const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(ctx->backend_cpu));
+        const auto set_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads"));
+        if (set_threads) {
+            set_threads(ctx->backend_cpu, n_threads);
+        }
+        if (ggml_backend_sched_graph_compute(ctx->sched.get(), graph) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("could not compute the audio generator graph");
+        }
+        for (const auto & output : outputs) {
+            auto * tensor = ggml_graph_get_tensor(graph, output.name);
+            if (!tensor || tensor->type != GGML_TYPE_F32 || !ggml_is_contiguous(tensor)) {
+                throw std::runtime_error(std::string("invalid audio generator output ") + output.name);
+            }
+            output.rows.resize(ggml_nelements(tensor));
+            ggml_backend_tensor_get(tensor, output.rows.data(), 0, ggml_nbytes(tensor));
+        }
+    } catch (...) {
+        ggml_backend_sched_reset(ctx->sched.get());
+        throw;
+    }
+    ggml_backend_sched_reset(ctx->sched.get());
 }
 
 bool clip_tiny_voca_compute(clip_ctx * ctx, int n_threads, bool duration,

@@ -5,6 +5,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <initializer_list>
+#include <string>
 #include <vector>
 
 // !!! Internal header, to be used by mtmd only !!!
@@ -58,7 +60,23 @@ struct clip_init_result clip_init(const char * fname, struct clip_context_params
 // Tiny-Voca audio generator, indexed in the same projection loader as input models.
 struct clip_ctx * clip_init_tiny_voca(const char * fname, struct clip_context_params params,
                                     struct ggml_ssd_weights * weights);
-const struct ggml_tensor * clip_tiny_voca_tensor(const struct clip_ctx * ctx, const char * name);
+struct clip_ctx * clip_init_kokoro(const char * fname, struct clip_context_params params,
+        struct ggml_ssd_weights * weights, int expected_width, std::string & default_voice);
+struct ggml_tensor * clip_audio_generator_tensor(const struct clip_ctx * ctx, const char * name);
+
+struct clip_audio_input {
+    const char * name;
+    const void * data;
+    size_t bytes;
+};
+
+struct clip_audio_output {
+    const char * name;
+    std::vector<float> & rows;
+};
+
+void clip_audio_generator_eval(struct clip_ctx * ctx, int n_threads, struct ggml_cgraph * graph,
+        std::initializer_list<clip_audio_input> inputs, std::initializer_list<clip_audio_output> outputs);
 bool clip_tiny_voca_compute(struct clip_ctx * ctx, int n_threads, bool duration,
                            const std::vector<float> & rows, std::vector<float> & out);
 

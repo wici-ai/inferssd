@@ -174,7 +174,7 @@ private:
 };
 
 std::vector<float> read_f32(const clip_ctx * ctx, const std::string & name, int64_t cols, int64_t rows = 1) {
-    const auto * tensor = clip_tiny_voca_tensor(ctx, name.c_str());
+    const auto * tensor = clip_audio_generator_tensor(ctx, name.c_str());
     if (!tensor || tensor->type != GGML_TYPE_F32 || tensor->ne[0] != cols || tensor->ne[1] != rows ||
             ggml_n_dims(tensor) > 2) {
         throw std::runtime_error("invalid Tiny-Voca tensor " + name);
@@ -333,8 +333,8 @@ void mtmd_tiny_voca_free(mtmd_tiny_voca_context * ctx) {
 
 std::string mtmd_tiny_voca_phonemize_word(const mtmd_tiny_voca_context * ctx, const std::string & word) {
     const auto * proj = ctx->projector.get();
-    const auto * embd = clip_tiny_voca_tensor(proj, "a.gen.g2p.embed.weight");
-    const auto * hidden = clip_tiny_voca_tensor(proj, "a.gen.g2p.gru.weight_hh_l0");
+    const auto * embd = clip_audio_generator_tensor(proj, "a.gen.g2p.embed.weight");
+    const auto * hidden = clip_audio_generator_tensor(proj, "a.gen.g2p.gru.weight_hh_l0");
     if (!embd || !hidden || embd->ne[0] < 1 || embd->ne[0] > 128 || hidden->ne[0] < 1 || hidden->ne[0] > 256) {
         return {};
     }
