@@ -487,6 +487,12 @@ struct llm_build_jamba : public llm_build_mamba_base {
     llm_build_jamba(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_k2_horizon : public llm_graph_context {
+    llm_build_k2_horizon(const llama_model & model, const llm_graph_params & params);
+
+    ggml_tensor * build_routed_value(const llama_layer & layer, ggml_tensor * cur, int il) const;
+};
+
 struct llm_build_kimi_k3 : public llm_build_delta_net_base {
     llm_build_kimi_k3(const llama_model & model, const llm_graph_params & params);
 

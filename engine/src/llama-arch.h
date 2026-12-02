@@ -147,6 +147,7 @@ enum llm_arch {
     LLM_ARCH_ERGO = 132,
     LLM_ARCH_LFM3 = 133,
     LLM_ARCH_GEMMA_EMBEDDING2 = 134,
+    LLM_ARCH_K2_HORIZON = 135,
 };
 
 enum llm_kv {
@@ -391,6 +392,8 @@ enum llm_kv {
     LLM_KV_DENSE_2_FEAT_OUT,
     LLM_KV_DENSE_3_FEAT_IN,
     LLM_KV_DENSE_3_FEAT_OUT,
+    LLM_KV_ATTENTION_VALUE_EXPERT_COUNT,
+    LLM_KV_ATTENTION_VALUE_EXPERT_USED_COUNT,
 };
 
 enum llm_tensor {
@@ -679,6 +682,8 @@ enum llm_tensor {
     LLM_TENSOR_FFN_ROUTED_DOWN,
     LLM_TENSOR_FFN_ROUTED_UP,
     LLM_TENSOR_FFN_ROUTED_NORM,
+    LLM_TENSOR_ATTN_V_GATE,
+    LLM_TENSOR_ATTN_V_EXPS,
 };
 
 enum llm_tensor_layer {

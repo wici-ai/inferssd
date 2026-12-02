@@ -23,6 +23,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | Amazon Ergo | `ergo` ([conversion and inference](ergo.md)) |
 | Gemma 1–4, Gemma 3n | `gemma`, `gemma2`, `gemma3`, `gemma3n`, `gemma4` |
 | Kimi Linear, Kimi K3 (text), Muse Spark, MiniMax M2, MiMo, Step | `kimi-linear`, `kimi-k3`, `muse-spark`, `minimax-m2`, `mimo2`, `step35` |
+| IFM K2 Horizon | `k2-horizon` ([publisher GGUF](https://huggingface.co/IFM/K2-Horizon-0.9B-GGUF)) |
 | ChatGLM, GLM-4, GLM with DSA, Hunyuan, Baichuan, InternLM2 | `chatglm`, `glm4`, `glm4moe`, `glm-dsa`, `hunyuan-dense`, `hunyuan-moe`, `hunyuan_vl`, `baichuan`, `internlm2` |
 | Bailing (Ling/Ring), ERNIE, EXAONE, MiniCPM, PLaMo | `bailingmoe`, `bailingmoe2`, `ernie4_5`, `ernie4_5-moe`, `exaone`, `exaone4`, `exaone-moe`, `minicpm`, `minicpm3`, `plamo`, `plamo2`, `plamo3` |
 | GPT-2, GPT-NeoX/Pythia, gpt-oss, Falcon, BLOOM (including Poro 34B), MPT, Phi | `gpt2`, `gptneox`, `gpt-oss`, `falcon`, `falcon-h1`, `bloom`, `mpt`, `phi2`, `phi3`, `phimoe` |

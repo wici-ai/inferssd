@@ -3136,6 +3136,57 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 hparams.n_layer_dense_lead = hparams.n_layer;
                 type = hparams.n_ff() == 7680 ? LLM_TYPE_1_7B : LLM_TYPE_UNKNOWN;
             } break;
+        case LLM_ARCH_K2_HORIZON:
+            {
+                ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_FAST, hparams.yarn_beta_fast, false);
+                ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_SLOW, hparams.yarn_beta_slow, false);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_GROUPNORM_GROUPS,  hparams.n_norm_groups, false);
+                if (hparams.n_norm_groups == 0) {
+                    hparams.n_norm_groups = 1;
+                }
+
+                if (hparams.n_expert > 0) {
+                    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_k2_horizon, hparams.n_layer_all());
+                    ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead,   false);
+                    ml.get_key(LLM_KV_MOE_EVERY_N_LAYERS,                hparams.moe_every_n_layers,   false);
+                    ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,               hparams.n_expert_shared,      false);
+                    ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp,           false);
+                    ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale, false);
+                    ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm,  false);
+                    ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func,   false);
+                    if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_NONE) {
+                        hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
+                    }
+                }
+
+                if (hparams.n_embd % hparams.n_norm_groups != 0 || hparams.n_embd_head_k() != hparams.n_embd_head_v()) {
+                    throw std::runtime_error("invalid K2 Horizon attention dimensions");
+                }
+
+                // Mixture of Value Attention
+                ml.get_key(LLM_KV_ATTENTION_VALUE_EXPERT_COUNT,      hparams.n_value_expert,      false);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_EXPERT_USED_COUNT, hparams.n_value_expert_used, false);
+                if (hparams.n_value_expert > LLAMA_MAX_EXPERTS ||
+                        (hparams.n_value_expert > 0) != (hparams.n_value_expert_used > 0) ||
+                        hparams.n_value_expert_used > hparams.n_value_expert ||
+                        (hparams.n_value_expert > 0 && hparams.n_expert == 0)) {
+                    throw std::runtime_error("invalid K2 Horizon value expert counts");
+                }
+
+                switch (hparams.n_layer) {
+                    case 28: type = LLM_TYPE_1B; break;
+                    case 36:
+                        switch (hparams.n_embd) {
+                            case 2560: type = LLM_TYPE_4B; break;
+                            case 4096: type = LLM_TYPE_7B; break;
+                            default:   type = LLM_TYPE_UNKNOWN;
+                        } break;
+                    case 48: type = LLM_TYPE_36B; break;
+                    case 64: type = LLM_TYPE_32B; break;
+                    default: type = LLM_TYPE_UNKNOWN;
+                }
+            } break;
         case LLM_ARCH_SMALLTHINKER:
             {
                 const bool found_swa = ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false);
@@ -8101,6 +8152,84 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         dense_2_out_layers_b = create_tensor(tn(LLM_TENSOR_DENSE_2_OUT, "bias"),   {hparams.n_embd_out()        }, TENSOR_NOT_REQUIRED);
                     }
                 } break;
+            case LLM_ARCH_K2_HORIZON:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+                    // output
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    // if output is NULL, init from the input tok embed
+                    if (output == NULL) {
+                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                    }
+
+                    // Historic GGUFs store head-specific norm weights flattened.
+                    const auto create_head_norm = [&](llm_tensor kind, int i, int64_t heads) {
+                        const auto name = tn(kind, "weight", i);
+                        const ggml_tensor * meta = ml.get_tensor_meta(name.str().c_str());
+                        if (meta && ggml_n_dims(meta) == 1) {
+                            return create_tensor(name, {n_embd_head_k * heads}, TENSOR_NOT_REQUIRED);
+                        }
+                        return create_tensor(name, {n_embd_head_k, heads}, TENSOR_NOT_REQUIRED);
+                    };
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+                        const int64_t n_ff_layer = hparams.n_ff(i);
+                        const int64_t n_k_gqa = hparams.n_embd_k_gqa(i);
+                        const int64_t n_v_gqa = hparams.n_embd_v_gqa(i);
+
+                        const bool is_moe_layer  = n_expert > 0 && (uint32_t) i >= hparams.n_layer_dense_lead;
+                        const bool is_mova_layer = is_moe_layer && hparams.n_value_expert > 0;
+
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+
+                        layer.wq          = create_tensor(tn(LLM_TENSOR_ATTN_Q,      "weight", i), {n_embd, n_embd_head_k * hparams.n_head(i)}, 0);
+                        layer.wk          = create_tensor(tn(LLM_TENSOR_ATTN_K,      "weight", i), {n_embd, n_k_gqa}, 0);
+                        layer.attn_q_norm = create_head_norm(LLM_TENSOR_ATTN_Q_NORM, i, hparams.n_head(i));
+                        layer.attn_k_norm = create_head_norm(LLM_TENSOR_ATTN_K_NORM, i, hparams.n_head_kv(i));
+
+                        if (is_mova_layer) {
+                            layer.attn_v_gate   = create_tensor(tn(LLM_TENSOR_ATTN_V_GATE, "weight", i), {n_embd, hparams.n_value_expert}, 0);
+                            layer.attn_v_gate_b = create_tensor(tn(LLM_TENSOR_ATTN_V_GATE, "bias",   i), {hparams.n_value_expert}, TENSOR_NOT_REQUIRED);
+                            layer.attn_v_exps   = create_tensor(tn(LLM_TENSOR_ATTN_V_EXPS, "weight", i), {n_embd, n_v_gqa, hparams.n_value_expert}, 0);
+                        } else {
+                            layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V, "weight", i), {n_embd, n_v_gqa}, 0);
+                        }
+
+                        layer.wo        = create_tensor(tn(LLM_TENSOR_ATTN_OUT,  "weight", i), {n_embd_head_v * hparams.n_head(i), n_embd}, 0);
+                        layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_embd_head_v * hparams.n_head(i)}, TENSOR_NOT_REQUIRED);
+
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+
+                        if (is_moe_layer) {
+                            const int64_t n_ff_exp = hparams.n_ff_exp_k2_horizon[i];
+                            if (n_ff_exp == 0) {
+                                throw std::runtime_error("K2 Horizon MoE layer requires expert_feed_forward_length");
+                            }
+
+                            layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, 0);
+                            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert}, TENSOR_NOT_REQUIRED);
+
+                            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd,   n_ff_exp, n_expert}, 0);
+                            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd,   n_ff_exp, n_expert}, 0);
+                            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd,   n_expert}, 0);
+
+                            if (hparams.n_expert_shared > 0) {
+                                const int64_t n_ff_shexp = hparams.n_ff_shexp > 0 ? hparams.n_ff_shexp : n_ff_exp * hparams.n_expert_shared;
+
+                                layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd,     n_ff_shexp}, 0);
+                                layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd,     n_ff_shexp}, 0);
+                                layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd},     0);
+                            }
+                        } else {
+                            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff_layer}, 0);
+                            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff_layer}, 0);
+                            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff_layer, n_embd}, 0);
+                        }
+                    }
+                } break;
             case LLM_ARCH_SMALLTHINKER:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
@@ -10611,6 +10740,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
                     llm = std::make_unique<llm_build_lfm2<false>>(*this, params);
                 }
             } break;
+        case LLM_ARCH_K2_HORIZON:
+            {
+                llm = std::make_unique<llm_build_k2_horizon>(*this, params);
+            } break;
         case LLM_ARCH_SMALLTHINKER:
             {
                 if (hparams.swa_type == LLAMA_SWA_TYPE_STANDARD) {
@@ -10942,6 +11075,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_MIMO2:
         case LLM_ARCH_STEP35:
+        case LLM_ARCH_K2_HORIZON:
             return LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_QWEN2VL:
