@@ -187,6 +187,30 @@ struct clip_graph_parakeet : clip_graph {
     ggml_cgraph * build() override;
 };
 
+// Request-local state for one recording, including the preceding speaker cache.
+struct clip_transcribe_state {
+    std::vector<float> mel_norm, spk_prev, spk_chunk, spk_preds;
+};
+
+struct clip_graph_nemotron_transcribe : clip_graph {
+    clip_graph_nemotron_transcribe(clip_ctx * ctx, const clip_image_f32 & img, const clip_transcribe_state * state)
+        : clip_graph(ctx, img), state(state) {}
+    ggml_cgraph * build() override;
+
+    using window_encoder = std::function<bool(const clip_image_f32_batch &, clip_transcribe_state &, float *)>;
+    static bool encode_windows(const clip_model & model, const clip_image_f32 & recording, int n_embd,
+                               float * output, const window_encoder & encode_window);
+
+    // 40 seconds per core window with four seconds of context on each side.
+    static constexpr int window_core  = 500;
+    static constexpr int window_left  = 50;
+    static constexpr int window_right = 50;
+
+private:
+    ggml_tensor * build_spk_encoder(ggml_tensor * cur, ggml_tensor * pos);
+    const clip_transcribe_state * state;
+};
+
 struct clip_graph_conformer : clip_graph {
     clip_graph_conformer(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
     ggml_cgraph * build() override;

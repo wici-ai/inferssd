@@ -139,6 +139,10 @@ struct clip_hparams {
 
     // custom value provided by user, can be undefined if not set
     int32_t audio_subsampling_factor = 0;
+    int32_t audio_rope_dims = 0;
+    int32_t spk_n_layer = 0;
+    int32_t spk_n_head = 0;
+    int32_t spk_n_embd = 0;
     std::vector<float> audio_mel_filters;
     std::vector<float> audio_window;
 
@@ -200,6 +204,8 @@ struct clip_layer {
 
     ggml_tensor * k_norm = nullptr;
     ggml_tensor * q_norm = nullptr;
+    ggml_tensor * k_norm_b = nullptr;
+    ggml_tensor * q_norm_b = nullptr;
 
     ggml_tensor * attn_post_norm_w = nullptr;
 
@@ -392,6 +398,28 @@ struct clip_model {
     ggml_tensor * pre_ln_b = nullptr;
 
     std::vector<clip_layer> layers;
+
+    // Nemotron Transcribe speaker encoder, Sortformer head, and ASR fusion.
+    std::vector<clip_layer> spk_layers;
+    std::vector<float> spk_sil_emb;
+    ggml_tensor * spk_inp_proj_w   = nullptr;
+    ggml_tensor * spk_pre_ln_w     = nullptr;
+    ggml_tensor * spk_pre_ln_b     = nullptr;
+    ggml_tensor * spk_post_ln_w    = nullptr;
+    ggml_tensor * spk_post_ln_b    = nullptr;
+    ggml_tensor * spk_head_proj_w  = nullptr;
+    ggml_tensor * spk_head_proj_b  = nullptr;
+    ggml_tensor * spk_head_up_w    = nullptr;
+    ggml_tensor * spk_head_up_b    = nullptr;
+    ggml_tensor * spk_head_fc1_w   = nullptr;
+    ggml_tensor * spk_head_fc1_b   = nullptr;
+    ggml_tensor * spk_head_fc2_w   = nullptr;
+    ggml_tensor * spk_head_fc2_b   = nullptr;
+    ggml_tensor * fusion_asr_norm_w = nullptr;
+    ggml_tensor * fusion_asr_norm_b = nullptr;
+    ggml_tensor * fusion_spk_norm_w = nullptr;
+    ggml_tensor * fusion_spk_norm_b = nullptr;
+    ggml_tensor * fusion_spk_kernel = nullptr;
 
     int32_t n_deepstack_layers = 0; // used by Qwen3-VL, calculated from clip_layer
 

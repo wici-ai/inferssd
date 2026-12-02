@@ -685,6 +685,9 @@ struct mtmd_context {
             case PROJECTOR_TYPE_PARAKEET:
                 audio_preproc = std::make_unique<mtmd_audio_preprocessor_parakeet>(ctx_a);
                 break;
+            case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
+                audio_preproc = std::make_unique<mtmd_audio_preprocessor_nemotron_transcribe>(ctx_a);
+                break;
             case PROJECTOR_TYPE_D1OMNI_A:
                 {
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_d1omni>(ctx_a);

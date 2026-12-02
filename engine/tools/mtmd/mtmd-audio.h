@@ -103,8 +103,15 @@ struct mtmd_audio_preprocessor_parakeet : mtmd_audio_preprocessor {
     using mtmd_audio_preprocessor::mtmd_audio_preprocessor;
     void initialize() override;
     bool preprocess(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) override;
+protected:
+    bool log_mel(const float * samples, size_t n_samples, mtmd_audio_mel & mel) const;
 private:
     mtmd_audio_cache cache;
+};
+
+struct mtmd_audio_preprocessor_nemotron_transcribe : mtmd_audio_preprocessor_parakeet {
+    using mtmd_audio_preprocessor_parakeet::mtmd_audio_preprocessor_parakeet;
+    bool preprocess(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) override;
 };
 
 struct mtmd_audio_preprocessor_conformer : mtmd_audio_preprocessor {

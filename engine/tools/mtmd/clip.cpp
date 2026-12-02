@@ -33,6 +33,7 @@
 #include <vector>
 #include <cinttypes>
 #include <limits>
+#include <numeric>
 #include <array>
 #include <functional>
 #include <float.h>
@@ -540,13 +541,13 @@ ggml_tensor * clip_graph::build_vit(
 
                 if (layer.q_norm) {
                     GGML_ASSERT(layer.q_norm->ne[0] == Qcur->ne[0]);
-                    Qcur = build_norm(Qcur, layer.q_norm, NULL, norm_t, eps, il);
+                    Qcur = build_norm(Qcur, layer.q_norm, layer.q_norm_b, norm_t, eps, il);
                     cb(Qcur, "Qcur_norm", il);
                 }
 
                 if (layer.k_norm) {
                     GGML_ASSERT(layer.k_norm->ne[0] == Kcur->ne[0]);
-                    Kcur = build_norm(Kcur, layer.k_norm, NULL, norm_t, eps, il);
+                    Kcur = build_norm(Kcur, layer.k_norm, layer.k_norm_b, norm_t, eps, il);
                     cb(Kcur, "Kcur_norm", il);
                 }
 
@@ -572,11 +573,11 @@ ggml_tensor * clip_graph::build_vit(
 
                 if (!norm_per_head) {
                     if (layer.q_norm) {
-                        Qcur = build_norm(Qcur, layer.q_norm, NULL, norm_t, eps, il);
+                        Qcur = build_norm(Qcur, layer.q_norm, layer.q_norm_b, norm_t, eps, il);
                         cb(Qcur, "Qcur_norm", il);
                     }
                     if (layer.k_norm) {
-                        Kcur = build_norm(Kcur, layer.k_norm, NULL, norm_t, eps, il);
+                        Kcur = build_norm(Kcur, layer.k_norm, layer.k_norm_b, norm_t, eps, il);
                         cb(Kcur, "Kcur_norm", il);
                     }
                 }
@@ -588,11 +589,11 @@ ggml_tensor * clip_graph::build_vit(
 
                 if (norm_per_head) {
                     if (layer.q_norm) {
-                        Qcur = build_norm(Qcur, layer.q_norm, NULL, norm_t, eps, il);
+                        Qcur = build_norm(Qcur, layer.q_norm, layer.q_norm_b, norm_t, eps, il);
                         cb(Qcur, "Qcur_norm_per_head", il);
                     }
                     if (layer.k_norm) {
-                        Kcur = build_norm(Kcur, layer.k_norm, NULL, norm_t, eps, il);
+                        Kcur = build_norm(Kcur, layer.k_norm, layer.k_norm_b, norm_t, eps, il);
                         cb(Kcur, "Kcur_norm_per_head", il);
                     }
                 }
@@ -1077,7 +1078,8 @@ ggml_tensor * clip_graph::build_patch_merge_permute(ggml_tensor * cur, int scale
     return cur;
 }
 
-static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32_batch & imgs) {
+static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32_batch & imgs,
+        const clip_transcribe_state * transcribe = nullptr) {
     GGML_ASSERT(imgs.entries.size() == 1 && "n_batch > 1 is not supported");
 
     const clip_image_f32 & img = *imgs.entries[0];
@@ -1234,6 +1236,9 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
             } break;
         case PROJECTOR_TYPE_PARAKEET:
             builder = std::make_unique<clip_graph_parakeet>(ctx, img);
+            break;
+        case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
+            builder = std::make_unique<clip_graph_nemotron_transcribe>(ctx, img, transcribe);
             break;
         case PROJECTOR_TYPE_D1OMNI_A:
         case PROJECTOR_TYPE_LFM2A:
@@ -2315,6 +2320,26 @@ struct clip_model_loader {
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
                         hparams.set_warmup_n_tokens(46 * 46);
                     } break;
+                case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
+                    {
+                        get_u32(KEY_AUDIO_SUBSMPL_FACTOR, hparams.audio_subsampling_factor);
+                        get_u32(KEY_A_ROPE_DIMS, hparams.audio_rope_dims);
+                        get_u32(KEY_A_SPK_N_BLOCK, hparams.spk_n_layer);
+                        get_u32(KEY_A_SPK_N_HEAD, hparams.spk_n_head);
+                        if (hparams.audio_subsampling_factor != 8 || hparams.spk_n_layer <= 0 ||
+                                size_t(hparams.spk_n_layer) > tensors.size() || hparams.n_layer <= 0 ||
+                                size_t(hparams.n_layer) > tensors.size() || hparams.n_mel_bins <= 0 || hparams.n_mel_bins > 512) {
+                            throw std::runtime_error("invalid Nemotron Transcribe encoder geometry");
+                        }
+                        hparams.audio_chunk_len = 0;
+                        hparams.audio_sample_rate = 16000;
+                        hparams.audio_n_fft = 512;
+                        hparams.audio_window_len = 400;
+                        hparams.audio_hop_len = 160;
+                        using transcribe = clip_graph_nemotron_transcribe;
+                        hparams.warmup_audio_size = (transcribe::window_left + transcribe::window_core +
+                            transcribe::window_right) * hparams.audio_subsampling_factor;
+                    } break;
                 case PROJECTOR_TYPE_PARAKEET:
                     {
                         get_u32(KEY_AUDIO_SUBSMPL_FACTOR, hparams.audio_subsampling_factor);
@@ -2627,6 +2652,20 @@ struct clip_model_loader {
             float value;
             read_tensor(*location, &value, sizeof(value));
             return value;
+        };
+
+        const auto load_frontend_vector = [&](const char * name, size_t count) {
+            const auto * location = find_tensor(name);
+            if (!location || location->meta->type != GGML_TYPE_F32 ||
+                    ggml_nelements(location->meta) != int64_t(count)) {
+                throw std::runtime_error(string_format("invalid audio frontend tensor %s", name));
+            }
+            if (metadata_only) {
+                return std::vector<float>{};
+            }
+            std::vector<float> result(count);
+            read_tensor(*location, result.data(), count * sizeof(float));
+            return result;
         };
 
         model.class_embedding = get_tensor(TN_CLASS_EMBD, false);
@@ -3795,22 +3834,92 @@ struct clip_model_loader {
                         }
                     }
                 } break;
+            case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
+                {
+                    hparams.audio_mel_filters = load_frontend_vector(TN_PARAKEET_MEL_FILTERS,
+                        size_t(hparams.n_mel_bins) * (hparams.audio_n_fft / 2 + 1));
+                    hparams.audio_window = load_frontend_vector(TN_PARAKEET_WINDOW, hparams.audio_window_len);
+
+                    // ASR expert: blocks, pre_ln and post_ln come from the generic loader
+                    model.inp_proj_w = get_tensor(string_format(TN_INP_PROJ, "weight"));
+                    for (int il = 0; il < hparams.n_layer; ++il) {
+                        auto & layer = model.layers[il];
+                        layer.q_norm_b = get_tensor(string_format(TN_ATTN_Q_NORM, prefix, il, "bias"));
+                        layer.k_norm_b = get_tensor(string_format(TN_ATTN_K_NORM, prefix, il, "bias"));
+                    }
+
+                    // speaker expert
+                    const char * sp = "a.spk";
+                    model.spk_inp_proj_w   = get_tensor(string_format(TN_A_SPK_INP_PROJ, "weight"));
+                    model.spk_pre_ln_w     = get_tensor(string_format(TN_LN_PRE,  sp, "weight"));
+                    model.spk_pre_ln_b     = get_tensor(string_format(TN_LN_PRE,  sp, "bias"));
+                    model.spk_post_ln_w    = get_tensor(string_format(TN_LN_POST, sp, "weight"));
+                    model.spk_post_ln_b    = get_tensor(string_format(TN_LN_POST, sp, "bias"));
+                    model.spk_layers.resize(hparams.spk_n_layer);
+                    for (int il = 0; il < hparams.spk_n_layer; ++il) {
+                        auto & layer = model.spk_layers[il];
+                        layer.ln_1_w    = get_tensor(string_format(TN_LN_1,        sp, il, "weight"));
+                        layer.ln_1_b    = get_tensor(string_format(TN_LN_1,        sp, il, "bias"));
+                        layer.qkv_w     = get_tensor(string_format(TN_ATTN_QKV,    sp, il, "weight"));
+                        layer.o_w       = get_tensor(string_format(TN_ATTN_OUTPUT, sp, il, "weight"));
+                        layer.o_b       = get_tensor(string_format(TN_ATTN_OUTPUT, sp, il, "bias"));
+                        layer.ln_2_w    = get_tensor(string_format(TN_LN_2,        sp, il, "weight"));
+                        layer.ln_2_b    = get_tensor(string_format(TN_LN_2,        sp, il, "bias"));
+                        layer.ff_up_w   = get_tensor(string_format(TN_FFN_UP,      sp, il, "weight"));
+                        layer.ff_up_b   = get_tensor(string_format(TN_FFN_UP,      sp, il, "bias"));
+                        layer.ff_down_w = get_tensor(string_format(TN_FFN_DOWN,    sp, il, "weight"));
+                        layer.ff_down_b = get_tensor(string_format(TN_FFN_DOWN,    sp, il, "bias"));
+                    }
+
+                    // Sortformer head, fusion
+                    model.spk_head_proj_w   = get_tensor(string_format(TN_A_SPK_HEAD, "proj",     "weight"));
+                    model.spk_head_proj_b   = get_tensor(string_format(TN_A_SPK_HEAD, "proj",     "bias"));
+                    model.spk_head_up_w     = get_tensor(string_format(TN_A_SPK_HEAD, "upsample", "weight"));
+                    model.spk_head_up_b     = get_tensor(string_format(TN_A_SPK_HEAD, "upsample", "bias"));
+                    model.spk_head_fc1_w    = get_tensor(string_format(TN_A_SPK_HEAD, "fc1",      "weight"));
+                    model.spk_head_fc1_b    = get_tensor(string_format(TN_A_SPK_HEAD, "fc1",      "bias"));
+                    model.spk_head_fc2_w    = get_tensor(string_format(TN_A_SPK_HEAD, "fc2",      "weight"));
+                    model.spk_head_fc2_b    = get_tensor(string_format(TN_A_SPK_HEAD, "fc2",      "bias"));
+                    model.fusion_asr_norm_w = get_tensor(string_format(TN_A_FUSION_NORM, "asr_norm", "weight"));
+                    model.fusion_asr_norm_b = get_tensor(string_format(TN_A_FUSION_NORM, "asr_norm", "bias"));
+                    model.fusion_spk_norm_w = get_tensor(string_format(TN_A_FUSION_NORM, "spk_norm", "weight"));
+                    model.fusion_spk_norm_b = get_tensor(string_format(TN_A_FUSION_NORM, "spk_norm", "bias"));
+                    model.fusion_spk_kernel = get_tensor(TN_A_FUSION_KERNEL);
+
+                    // the head layouts and the widths the graph and the speaker state use must match the tensors
+                    if (model.spk_inp_proj_w->ne[1] <= 0 || model.spk_inp_proj_w->ne[1] > INT32_MAX ||
+                            model.spk_inp_proj_w->ne[0] != hparams.n_mel_bins * hparams.audio_subsampling_factor ||
+                            model.inp_proj_w->ne[0] != hparams.n_mel_bins * hparams.audio_subsampling_factor) {
+                        throw std::runtime_error("invalid Nemotron Transcribe input projection shapes");
+                    }
+                    hparams.spk_n_embd = model.spk_inp_proj_w->ne[1];
+                    model.spk_sil_emb = load_frontend_vector(TN_A_SPK_SIL_EMB, hparams.spk_n_embd);
+                    const int64_t d_head     = hparams.n_head     > 0 ? hparams.n_embd     / hparams.n_head     : 0;
+                    const int64_t d_head_spk = hparams.spk_n_head > 0 ? hparams.spk_n_embd / hparams.spk_n_head : 0;
+                    const int64_t n_spk      = model.spk_head_fc2_w->ne[1];
+                    // the graph splits each fused QKV into three views of the layer width
+                    bool qkv_ok = true;
+                    for (const auto & layer : model.layers) {
+                        qkv_ok = qkv_ok && layer.qkv_w && layer.qkv_w->ne[0] == hparams.n_embd && layer.qkv_w->ne[1] == 3 * hparams.n_embd;
+                    }
+                    for (const auto & layer : model.spk_layers) {
+                        qkv_ok = qkv_ok && layer.qkv_w->ne[0] == hparams.spk_n_embd && layer.qkv_w->ne[1] == 3 * hparams.spk_n_embd;
+                    }
+                    if (!qkv_ok || model.inp_proj_w->ne[1] != hparams.n_embd || d_head <= 0 || d_head * hparams.n_head != hparams.n_embd ||
+                            (hparams.n_embd_head > 0 && hparams.n_embd_head != d_head) ||
+                            hparams.audio_rope_dims <= 0 || hparams.audio_rope_dims % 2 != 0 || hparams.audio_rope_dims > d_head ||
+                            d_head_spk <= 0 || d_head_spk % 2 != 0 || d_head_spk * hparams.spk_n_head != hparams.spk_n_embd ||
+                            n_spk <= 0 || model.fusion_spk_kernel->ne[0] != n_spk || model.fusion_spk_kernel->ne[1] != hparams.n_embd) {
+                        throw std::runtime_error(string_format("%s: hparams do not match the tensor shapes\n", __func__));
+                    }
+
+                    // projection to the text model
+                    model.mm_fc_w = get_tensor(string_format(TN_MM_AUDIO_FC, "weight"));
+                    model.mm_fc_b = get_tensor(string_format(TN_MM_AUDIO_FC, "bias"));
+                } break;
             case PROJECTOR_TYPE_PARAKEET:
                 {
 
-                    const auto load_frontend_vector = [&](const char * name, size_t count) {
-                        const auto * location = find_tensor(name);
-                        if (!location || location->meta->type != GGML_TYPE_F32 ||
-                                ggml_nelements(location->meta) != int64_t(count)) {
-                            throw std::runtime_error(string_format("invalid Parakeet frontend tensor %s", name));
-                        }
-                        if (metadata_only) {
-                            return std::vector<float>{};
-                        }
-                        std::vector<float> result(count);
-                        read_tensor(*location, result.data(), count * sizeof(float));
-                        return result;
-                    };
                     hparams.audio_mel_filters = load_frontend_vector(TN_PARAKEET_MEL_FILTERS,
                         size_t(hparams.n_mel_bins) * (hparams.audio_n_fft / 2 + 1));
                     hparams.audio_window = load_frontend_vector(TN_PARAKEET_WINDOW, hparams.audio_window_len);
@@ -5128,6 +5237,7 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
                 const int step = patch_size * params.n_merge;
                 n_patches = (img->nx / step + 1) * (img->ny / step);
             } break;
+        case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
         case PROJECTOR_TYPE_PARAKEET:
             n_patches = (img->nx + params.audio_subsampling_factor - 1) / params.audio_subsampling_factor;
             break;
@@ -5165,8 +5275,8 @@ bool clip_image_encode(struct clip_ctx * ctx, const int n_threads, clip_image_f3
     return clip_image_batch_encode(ctx, n_threads, &imgs, vec);
 }
 
-bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_image_f32_batch * imgs_c_ptr, float * vec) {
-    const clip_image_f32_batch & imgs = *imgs_c_ptr;
+static bool clip_encode_graph(clip_ctx * ctx, int n_threads, const clip_image_f32_batch & imgs, float * vec,
+        clip_transcribe_state * transcribe) {
     int batch_size = imgs.entries.size();
 
     // TODO @ngxson : implement batch size > 1 as a loop
@@ -5177,13 +5287,16 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
 
     // if buffers are not allocated, we need to do a warmup run to allocate them
     if (!ctx->is_allocated) {
-        clip_model_loader::warmup(*ctx, *imgs_c_ptr);
+        clip_model_loader::warmup(*ctx, imgs);
     }
 
     // build the inference graph
     ggml_backend_sched_reset(ctx->sched.get());
-    ggml_cgraph * gf = clip_image_build_graph(ctx, imgs);
-    ggml_backend_sched_alloc_graph(ctx->sched.get(), gf);
+    ggml_cgraph * gf = clip_image_build_graph(ctx, imgs, transcribe);
+    if (!ggml_backend_sched_alloc_graph(ctx->sched.get(), gf)) {
+        LOG_ERR("%s: failed to allocate projector graph\n", __func__);
+        return false;
+    }
 
     // set inputs
     const auto & model   = ctx->model;
@@ -6153,6 +6266,17 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                 }
                 set_input_i32("pos_w", pos_data);
             } break;
+        case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
+            {
+                GGML_ASSERT(transcribe != nullptr);
+                std::vector<int32_t> positions(ggml_nelements(get_inp_tensor("positions")));
+                std::iota(positions.begin(), positions.end(), 0);
+                set_input_i32("positions", positions);
+                set_input_f32("inp_norm", transcribe->mel_norm);
+                if (ggml_graph_get_tensor(gf, "spk_prev")) {
+                    set_input_f32("spk_prev", transcribe->spk_prev);
+                }
+            } break;
         case PROJECTOR_TYPE_PARAKEET:
             {
                 GGML_ASSERT(imgs.entries.size() == 1);
@@ -6336,6 +6460,16 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
             __func__, copies.dense_tensors, copies.dense_bytes, copies.dense_readahead);
     }
 
+    if (transcribe) {
+        auto * chunk = ggml_graph_get_tensor(gf, "spk_chunk");
+        auto * preds = ggml_graph_get_tensor(gf, "spk_preds");
+        GGML_ASSERT(chunk && preds);
+        transcribe->spk_chunk.resize(ggml_nelements(chunk));
+        transcribe->spk_preds.resize(ggml_nelements(preds));
+        ggml_backend_tensor_get(chunk, transcribe->spk_chunk.data(), 0, ggml_nbytes(chunk));
+        ggml_backend_tensor_get(preds, transcribe->spk_preds.data(), 0, ggml_nbytes(preds));
+    }
+
     // the last node is the embedding tensor
     ggml_tensor * embeddings = ggml_graph_node(gf, -1);
 
@@ -6394,6 +6528,19 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
     }
 
     return true;
+}
+
+bool clip_image_batch_encode(clip_ctx * ctx, int n_threads, const clip_image_f32_batch * imgs, float * vec) {
+    if (ctx->proj_type() != PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE) {
+        return clip_encode_graph(ctx, n_threads, *imgs, vec, nullptr);
+    }
+    if (imgs->entries.size() != 1 || !imgs->is_audio) {
+        return false;
+    }
+    return clip_graph_nemotron_transcribe::encode_windows(ctx->model, *imgs->entries.front(), clip_n_mmproj_embd(ctx), vec,
+        [&](const clip_image_f32_batch & window, clip_transcribe_state & state, float * output) {
+            return clip_encode_graph(ctx, n_threads, window, output, &state);
+        });
 }
 
 int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
@@ -6491,6 +6638,8 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
             return ctx->model.mm_2_w->ne[1];
         case PROJECTOR_TYPE_DEEPSEEKOCR:
         case PROJECTOR_TYPE_DEEPSEEKOCR2:
+            return ctx->model.mm_fc_w->ne[1];
+        case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
             return ctx->model.mm_fc_w->ne[1];
         case PROJECTOR_TYPE_PARAKEET:
             return ctx->model.mm_1_w->ne[1];

@@ -822,8 +822,8 @@ void mtmd_audio_preprocessor_parakeet::initialize() {
     cache.hann_window = hparams.audio_window;
 }
 
-bool mtmd_audio_preprocessor_parakeet::preprocess(
-        const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) {
+bool mtmd_audio_preprocessor_parakeet::log_mel(
+        const float * samples, size_t n_samples, mtmd_audio_mel & mel) const {
     const size_t pad = hparams.audio_n_fft / 2;
     if (!samples || n_samples == 0 || n_samples > size_t(INT32_MAX) - 2 * pad) {
         return false;
@@ -846,13 +846,21 @@ bool mtmd_audio_preprocessor_parakeet::preprocess(
     params.use_natural_log = true;
     params.mel_add_floor = true;
 
-    mtmd_audio_mel mel;
     if (!log_mel_spectrogram(padded.data(), int(padded.size()), 2, params, cache, mel)) {
         return false;
     }
     mel.n_len_org = mel.n_len;
 
-    const int frames = std::clamp(int(n_samples / params.hop_length), 1, mel.n_len);
+    return true;
+}
+
+bool mtmd_audio_preprocessor_parakeet::preprocess(
+        const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) {
+    mtmd_audio_mel mel;
+    if (!log_mel(samples, n_samples, mel)) {
+        return false;
+    }
+    const int frames = std::clamp(int(n_samples / hparams.audio_hop_len), 1, mel.n_len);
     for (int bin = 0; bin < mel.n_mel; ++bin) {
         float * features = mel.data.data() + size_t(bin) * mel.n_len;
         double sum = 0.0;
@@ -873,6 +881,25 @@ bool mtmd_audio_preprocessor_parakeet::preprocess(
 
     output.clear();
     output.push_back(std::move(mel));
+    return true;
+}
+
+bool mtmd_audio_preprocessor_nemotron_transcribe::preprocess(
+        const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) {
+    mtmd_audio_mel mel;
+    if (n_samples < size_t(hparams.audio_n_fft) || !log_mel(samples, n_samples, mel)) {
+        return false;
+    }
+    const size_t frames = n_samples / hparams.audio_hop_len;
+    for (int bin = 1; bin < mel.n_mel; ++bin) {
+        const float * src = mel.data.data() + size_t(bin) * mel.n_len;
+        // Compact away the centered-FFT padding before ASR normalization.
+        std::memmove(mel.data.data() + bin * frames, src, frames * sizeof(float));
+    }
+    mel.n_len_org = mel.n_len = frames;
+    mel.data.resize(mel.n_mel * frames);
+    output.clear();
+    output.emplace_back(std::move(mel));
     return true;
 }
 

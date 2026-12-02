@@ -77,6 +77,9 @@
 #define TN_QF_FFN_NORM     "%s.proj_blk.%d.ffn_norm.%s"
 #define KEY_A_CHUNK_SIZE           "clip.audio.chunk_size"
 #define KEY_AUDIO_SUBSMPL_FACTOR  "clip.audio.subsampling_factor"
+#define KEY_A_ROPE_DIMS           "clip.audio.rope_dims"
+#define KEY_A_SPK_N_BLOCK         "clip.audio.spk.block_count"
+#define KEY_A_SPK_N_HEAD          "clip.audio.spk.head_count"
 #define KEY_A_CONV_KERNEL_SIZE     "clip.audio.conv_kernel_size"
 #define KEY_A_MAX_POS_EMB          "clip.audio.max_pos_emb"
 #define KEY_A_PROJ_WINDOW_SIZE     "clip.audio.projector.window_size"
@@ -261,6 +264,11 @@
 #define TN_CONV_NORM_VAR   "%s.blk.%d.conv_norm_var"
 #define TN_PARAKEET_MEL_FILTERS "a.mel_filters"
 #define TN_PARAKEET_WINDOW      "a.window"
+#define TN_A_SPK_INP_PROJ       "a.spk.input_projection.%s"
+#define TN_A_SPK_HEAD           "a.spk.head.%s.%s"
+#define TN_A_SPK_SIL_EMB        "a.spk.head.sil_emb"
+#define TN_A_FUSION_NORM        "a.fusion.%s.%s"
+#define TN_A_FUSION_KERNEL      "a.fusion.spk_kernel"
 #define TN_CONV_NORM       "%s.blk.%d.conv_norm.%s"
 #define TN_CONV_PW1        "%s.blk.%d.conv_pw1.%s"
 #define TN_CONV_PW2        "%s.blk.%d.conv_pw2.%s"
@@ -421,6 +429,7 @@ enum projector_type {
     PROJECTOR_TYPE_MAGEVL,
     PROJECTOR_TYPE_PARAKEET,
     PROJECTOR_TYPE_HIGGS_AUDIO,
+    PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE,
 };
 
 static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
@@ -486,6 +495,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_GRANITE4_VISION, "granite4_vision"},
     { PROJECTOR_TYPE_GRANITE_SPEECH, "granite_speech"},
     { PROJECTOR_TYPE_PARAKEET, "parakeet"},
+    { PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE, "nemotron_transcribe"},
     { PROJECTOR_TYPE_MAGEVL,   "magevl"},
     { PROJECTOR_TYPE_GEMMA4UV, "gemma4uv"},
     { PROJECTOR_TYPE_GEMMA4UA, "gemma4ua"},
