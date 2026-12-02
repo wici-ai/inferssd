@@ -8,8 +8,8 @@
 
 #include <algorithm>
 #include <condition_variable>
-#include <cstring>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -146,8 +146,9 @@ public:
 
     bool release(size_t index, ggml_backend_t backend) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (backend != backend_ || paused_ || index != released_ || index >= used_) { return false; }
+        if (backend != backend_ || paused_ || index >= used_) { return false; }
         auto & entry = entries_[index];
+        if (!entry.occupied || entry.fenced) { return false; }
         ggml_backend_event_record(entry.fence.get(), backend);
         entry.fenced = true;
         ++released_;
