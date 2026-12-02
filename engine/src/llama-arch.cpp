@@ -79,6 +79,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_LAGUNA,          "laguna"         },
     { LLM_ARCH_NANBEIGE,        "nanbeige"       },
     { LLM_ARCH_HRM_TEXT,        "hrm_text"       },
+    { LLM_ARCH_VLLM_DECISION2,  "vllm-decision2" },
     { LLM_ARCH_RICURSIVE,       "ricursive"      },
     { LLM_ARCH_MELLUM,          "mellum"         },
     { LLM_ARCH_MUSE_GLIMMER, "muse-glimmer"   },
@@ -459,6 +460,13 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
 
 static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_HRM_Z_L_INIT,                           "hrm.z_l_init" },
+    { LLM_TENSOR_DECISION_OPTION_NORM,                  "decision.option_norm" },
+    { LLM_TENSOR_DECISION_QUERY_NORM,                   "decision.query_norm" },
+    { LLM_TENSOR_DECISION_KEY,                          "decision.key" },
+    { LLM_TENSOR_DECISION_QUERY,                        "decision.query" },
+    { LLM_TENSOR_DECISION_OPTION_MLP,                   "decision.option_mlp" },
+    { LLM_TENSOR_DECISION_QUERY_MLP,                    "decision.query_mlp" },
+    { LLM_TENSOR_DECISION_SCORER_OUT,                   "decision.scorer_out" },
     { LLM_TENSOR_CCA_CONV_GRP,                           "blk.%d.cca_conv_grp" },
     { LLM_TENSOR_CCA_TEMP,                               "blk.%d.cca_temp" },
     { LLM_TENSOR_RES_SCALE_IN,                           "res_scale_in" },
@@ -785,6 +793,13 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
 //
 static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_HRM_Z_L_INIT,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+    {LLM_TENSOR_DECISION_OPTION_NORM,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DECISION_QUERY_NORM,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DECISION_KEY,              {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DECISION_QUERY,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DECISION_OPTION_MLP,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DECISION_QUERY_MLP,        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DECISION_SCORER_OUT,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
     {LLM_TENSOR_CCA_CONV_GRP,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_CCA_TEMP,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_RES_SCALE_IN,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},

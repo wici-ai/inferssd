@@ -21,6 +21,21 @@ LLAMA_API bool llama_ssd_device_charges_host_commit(ggml_backend_dev_t device);
 LLAMA_API int32_t llama_model_n_weight_layers(const llama_model * model);
 LLAMA_API uint64_t llama_model_ssd_deferred_bytes(const llama_model * model);
 
+// Consecutive tokens sharing a nonzero order make one question or option span.
+enum llama_decision_order {
+    LLAMA_DECISION_ORDER_NONE            = 0,
+    LLAMA_DECISION_ORDER_QUESTION_NOUL   = 1,
+    LLAMA_DECISION_ORDER_QUESTION_CHOICE = 2,
+    LLAMA_DECISION_ORDER_QUESTION_SCORE  = 3,
+    LLAMA_DECISION_ORDER_OPTION          = 4,
+};
+
+// Decode one decision batch. The caller supplies one order per token and marks
+// the final token of at least one option and exactly one question for output.
+// The returned per-token embeddings begin with one scalar per option in span order.
+LLAMA_API int32_t llama_decode_with_decision_order(
+        llama_context * ctx, llama_batch batch, const int32_t * order);
+
 enum class llama_seq_rm_tail {
     unknown,
     partial,

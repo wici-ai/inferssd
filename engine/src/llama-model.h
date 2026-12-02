@@ -691,6 +691,20 @@ struct llama_model {
     struct ggml_tensor * res_scale_in   = nullptr;
     struct ggml_tensor * res_scale_in_b = nullptr;
     struct ggml_tensor * hrm_z_l_init = nullptr;
+
+    struct decision2_head {
+        ggml_tensor * option_norm = nullptr;
+        ggml_tensor * option_norm_b = nullptr;
+        ggml_tensor * query_norm = nullptr;
+        ggml_tensor * query_norm_b = nullptr;
+        ggml_tensor * key = nullptr;
+        ggml_tensor * query = nullptr;
+        ggml_tensor * option_mlp = nullptr;
+        ggml_tensor * option_mlp_b = nullptr;
+        ggml_tensor * query_mlp = nullptr;
+        ggml_tensor * scorer_out = nullptr;
+    } decision2;
+
     struct ggml_tensor * value_embd = nullptr;
     struct ggml_tensor * type_embd  = nullptr;
     struct ggml_tensor * pos_embd   = nullptr;

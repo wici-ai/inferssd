@@ -860,6 +860,18 @@ struct llm_build_qwen2vl : public llm_graph_context {
 
 struct llm_build_qwen3 : public llm_graph_context {
     llm_build_qwen3(const llama_model & model, const llm_graph_params & params);
+
+protected:
+    explicit llm_build_qwen3(const llm_graph_params & params) : llm_graph_context(params) {}
+    ggml_tensor * build_backbone(const llama_model & model);
+};
+
+struct llm_build_vllm_decision2 : public llm_build_qwen3 {
+    llm_build_vllm_decision2(const llama_model & model, const llm_graph_params & params);
+
+private:
+    class input_decision;
+    ggml_tensor * build_head(const llama_model::decision2_head & head, ggml_tensor * hidden, input_decision * inp);
 };
 
 struct llm_build_qwen3moe : public llm_graph_context {

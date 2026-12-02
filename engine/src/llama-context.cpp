@@ -83,7 +83,7 @@ llama_context::llama_context(
     cparams.yarn_attn_factor = params.yarn_attn_factor >= 0.0f ? params.yarn_attn_factor : hparams.yarn_attn_factor;
     cparams.yarn_beta_fast   = params.yarn_beta_fast   >= 0.0f ? params.yarn_beta_fast   : hparams.yarn_beta_fast;
     cparams.yarn_beta_slow   = params.yarn_beta_slow   >= 0.0f ? params.yarn_beta_slow   : hparams.yarn_beta_slow;
-    cparams.embeddings       = params.embeddings;
+    cparams.embeddings       = params.embeddings || model.arch == LLM_ARCH_VLLM_DECISION2;
     cparams.embeddings_nextn = false;
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv      = params.offload_kqv;
@@ -201,7 +201,9 @@ llama_context::llama_context(
 
     cparams.yarn_attn_factor *= hparams.rope_attn_factor;
 
-    if (cparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) {
+    if (model.arch == LLM_ARCH_VLLM_DECISION2) {
+        cparams.pooling_type = LLAMA_POOLING_TYPE_NONE;
+    } else if (cparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) {
         if (hparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) {
             cparams.pooling_type = LLAMA_POOLING_TYPE_NONE;
         } else {
@@ -2029,6 +2031,9 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
 }
 
 void llama_context::set_embeddings(bool value) {
+    if (model.arch == LLM_ARCH_VLLM_DECISION2) {
+        return;
+    }
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
     if (cpu_prefill_output_sizing_enabled && cparams.embeddings != value) {
@@ -2663,7 +2668,13 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch & batch_inp) {
+int llama_context::decode(const llama_batch & batch_inp, const int32_t * decision_order) {
+    if (decision_order && (model.arch != LLM_ARCH_VLLM_DECISION2 ||
+            batch_inp.n_tokens > static_cast<int32_t>(cparams.n_ubatch))) {
+        LLAMA_LOG_ERROR("%s: a decision must fit in one microbatch on a decision model\n", __func__);
+        return -1;
+    }
+
     if (model.arch == LLM_ARCH_LIMITE && batch_inp.embd) {
         LLAMA_LOG_ERROR("%s: Limite requires token IDs for its value embeddings\n", __func__);
         return -1;
@@ -2691,7 +2702,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     const int64_t n_embd  = hparams.n_embd_inp();
 
     // when computing embeddings, all tokens are output
-    const bool output_all   = cparams.embeddings;
+    const bool output_all   = cparams.embeddings && model.arch != LLM_ARCH_VLLM_DECISION2;
     const bool has_samplers = !sampling.samplers.empty();
 
     const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
@@ -2727,7 +2738,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
         return -1;
     }
 
-    if (!balloc->init(batch_inp, vocab, mem_batch, n_embd, n_seq_max, output_all)) {
+    if (!balloc->init(batch_inp, vocab, mem_batch, n_embd, n_seq_max, output_all, decision_order)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
@@ -3218,7 +3229,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto n_embd     = hparams.n_embd;
     const auto n_embd_out = hparams.n_embd_out();
 
-    bool has_logits = true;
+    bool has_logits = model.arch != LLM_ARCH_VLLM_DECISION2;
     bool has_embd   = cparams.embeddings;
 
     // TODO: hacky enc-dec support
@@ -5462,12 +5473,11 @@ int32_t llama_decode_mtp(llama_context * ctx, llama_batch batch, const float * h
     return ret;
 }
 
-int32_t llama_decode(
-        llama_context * ctx,
-          llama_batch   batch) {
+int32_t llama_decode_with_decision_order(
+        llama_context * ctx, llama_batch batch, const int32_t * order) {
     int ret = -3;
     try {
-        ret = ctx->decode(batch);
+        ret = ctx->decode(batch, order);
     } catch (const std::exception & error) {
         LLAMA_LOG_ERROR("%s: graph/runtime error: %s\n", __func__, error.what());
         ctx->discard_failed_graph();
@@ -5480,6 +5490,10 @@ int32_t llama_decode(
     }
 
     return ret;
+}
+
+int32_t llama_decode(llama_context * ctx, llama_batch batch) {
+    return llama_decode_with_decision_order(ctx, batch, nullptr);
 }
 
 //

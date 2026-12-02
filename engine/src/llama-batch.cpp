@@ -28,10 +28,12 @@ bool llama_batch_allocr::init(
         const llama_memory_i * memory,
         uint32_t n_embd,
         uint32_t n_seq_max,
-        bool output_all) {
+        bool output_all,
+        const int32_t * decision_order) {
     clear();
 
     batch = batch_inp;
+    this->decision_order = decision_order;
 
     this->vocab = &vocab;
 
@@ -659,6 +661,7 @@ void llama_batch_allocr::clear() {
     n_outputs = 0;
 
     batch = {};
+    decision_order = nullptr;
 
     pos       .clear();
     n_seq_id  .clear();
@@ -699,6 +702,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->seq_id_unq.resize(0);
     udata->seq_idx   .resize(LLAMA_MAX_SEQ, -1);
     udata->output    .resize(n_tokens);
+    if (decision_order) {
+        udata->decision_order.resize(n_tokens);
+    }
 
     udata->seq_id_data.reserve(n_tokens);
 
@@ -724,6 +730,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
 
         udata->n_seq_id[i] = batch.n_seq_id[idxs[i]];
         udata->output[i]   = batch.logits[idxs[i]];
+        if (decision_order) {
+            udata->decision_order[i] = decision_order[idxs[i]];
+        }
 
         for (int s = 0; s < udata->n_seq_id[i]; ++s) {
             const llama_seq_id seq_id = batch.seq_id[idxs[i]][s];
@@ -750,6 +759,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         }
     }
 
+    const int32_t * order = decision_order ? udata->decision_order.data() : nullptr;
     llama_ubatch res {
         /*.b_equal_seqs =*/ equal_seqs,
         /*.n_tokens     =*/ n_tokens,
@@ -767,6 +777,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.seq_idx      =*/ udata->seq_idx.data(),
         /*.output       =*/ udata->output.data(),
         /*.data         =*/ std::move(udata),
+        /*.decision_order =*/ order,
     };
 
     if (debug > 0) {

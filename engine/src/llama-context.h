@@ -182,7 +182,7 @@ struct llama_context {
                        ggml_status & ret);
 
     int encode(const llama_batch & batch_inp);
-    int decode(const llama_batch & batch_inp);
+    int decode(const llama_batch & batch_inp, const int32_t * decision_order = nullptr);
     int decode_mtp(const llama_batch & batch_inp, const float * h);
 
     //

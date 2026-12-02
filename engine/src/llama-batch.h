@@ -71,12 +71,14 @@ struct llama_ubatch {
         std::vector<llama_seq_id>   seq_id_unq;
         std::vector<int32_t>        seq_idx;
         std::vector<int8_t>         output;
+        std::vector<int32_t>        decision_order;
 
         std::vector<llama_seq_id> seq_id_data;
     };
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+    const int32_t * decision_order = nullptr; // optional per-token decision order
 };
 
 // a helper for sanitizing, fulfilling and splitting a batch
@@ -92,7 +94,8 @@ public:
             const llama_memory_i * memory,
             uint32_t n_embd,
             uint32_t n_seq_max,
-            bool output_all);
+            bool output_all,
+            const int32_t * decision_order = nullptr);
 
     const llama_batch & get_batch() const;
 
@@ -135,6 +138,7 @@ private:
     void ubatch_print(const llama_ubatch & ubatch, int debug);
 
     llama_batch batch;
+    const int32_t * decision_order = nullptr;
 
     // only for debugging purposes
     const llama_vocab * vocab;
