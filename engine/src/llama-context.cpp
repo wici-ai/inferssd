@@ -1216,6 +1216,9 @@ void llama_context::sched_reserve() {
                 cparams.pipeline_parallel = false;
                 sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
     if (ssd_runtime) { ssd_runtime->stream.attach(sched.get()); }
+    if (cpu_sink_runtime && cpu_sink_runtime->uses_gpu_residency_tier()) {
+        ggml_backend_sched_set_cpu_gpu_overlap(sched.get(), false);
+    }
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
             }
             if (!gf) {
@@ -1508,6 +1511,9 @@ void llama_context::make_scheduler(size_t max_nodes) {
 
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
     if (ssd_runtime) { ssd_runtime->stream.attach(sched.get()); }
+    if (cpu_sink_runtime && cpu_sink_runtime->uses_gpu_residency_tier()) {
+        ggml_backend_sched_set_cpu_gpu_overlap(sched.get(), false);
+    }
     sched_max_nodes = max_nodes;
 }
 
