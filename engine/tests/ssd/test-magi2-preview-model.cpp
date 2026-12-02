@@ -2,11 +2,17 @@
 #include "llama-magi2.h"
 
 #if defined(LLAMA_MAGI2_TEST_SCHEMA)
+#include "ggml-cpu.h"
+#include "llama-graph.h"
 #include "models/magi2-preview-denoiser.h"
 #include "models/magi2-preview-model.h"
 #include "models/magi2-preview-pipeline.h"
+#include "models/magi2-transformer.h"
+#include "ggml-ssd/stream/cpu-weights.h"
+#include "ssd/compute-graph.h"
 #include "ssd/options.h"
 #include "ssd/cpu-runtime.h"
+#include "ssd/resident-tensors.h"
 #endif
 
 #include "nlohmann/json.hpp"
@@ -20,6 +26,7 @@ extern "C" {
 #include <limits>
 #include <chrono>
 #include <memory>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <utility>
@@ -55,6 +62,92 @@ static void require(bool condition, const char * message) {
 }
 
 static std::string sha_hex(const void * data, size_t bytes);
+
+#if defined(LLAMA_MAGI2_TEST_SCHEMA)
+static int compare_cpu_ssd_first_block(const char * manifest) {
+    using namespace llama_magi2;
+    constexpr int rows = 12, columns = preview_hidden * preview_streams, phases = 3 * preview_head_dim / 8;
+    std::vector<ggml_bf16_t> input(columns * rows);
+    std::vector<float> sin(phases * rows), cos(sin.size());
+    for (size_t i = 0; i < input.size(); ++i) { input[i] = ggml_fp32_to_bf16(.03f * std::sin(float(i) * .013f)); }
+    for (size_t i = 0; i < sin.size(); ++i) {
+        sin[i] = std::sin(float(i) * .017f);
+        cos[i] = std::cos(float(i) * .017f);
+    }
+    const auto run = [&](bool streamed) {
+        char error[512] = {};
+        const llama_ssd_override overrides[] = {{"host.budget_mib", "3072"}, {"model.hc_fused", "1"}};
+        const std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(
+            llama_ssd_options_create(nullptr, overrides, 2, nullptr, error, sizeof(error)), llama_ssd_options_free);
+        require(bool(options), error);
+        auto model = llama_magi2_preview_model::open(manifest);
+        auto runtime = model->make_runtime(*options);
+        const std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(ggml_backend_init_by_type(
+            GGML_BACKEND_DEVICE_TYPE_CPU, nullptr), ggml_backend_free);
+        require(bool(backend), "CPU backend unavailable");
+        auto * cpu = backend.get();
+        ggml_backend_cpu_set_n_threads(cpu, 2);
+        auto * buft = ggml_backend_get_default_buffer_type(cpu);
+        llama_ssd_executor_group executors;
+        model->bind_experts(*runtime, executors, llama_ssd_next_context_epoch());
+        llama_ssd_admitted_tensor_set resident;
+        const auto & schema = llama_magi2_preview_tensor_schema();
+        if (streamed) {
+            model->materialize(*runtime, cpu, buft, 0, input.size() * sizeof(ggml_bf16_t));
+        } else {
+            const std::vector<ssd::store::safetensor_resident_tensor> specs(schema.resident.begin(),
+                schema.resident.begin() + schema.block_ends.front());
+            resident = llama_ssd_materialize_resident_set(*runtime->source_owner, specs, buft,
+                [&](uint64_t host, uint64_t device) { return executors.primary().take_room(host, device); }, {});
+        }
+        const auto weights = bind_preview_block(0, [&](const std::string & name) {
+            return streamed ? model->resident(name.c_str()) : resident.get(name.c_str());
+        });
+        require(ggml_ssd_tensor_is_weight(weights.attention.qkv) == streamed,
+            "first block does not use the requested weight path");
+        llm_graph_result graph(preview_graph_nodes);
+        const std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> sched(
+            ggml_backend_sched_new(&cpu, &buft, 1, preview_graph_nodes, false, false), ggml_backend_sched_free);
+        require(bool(sched), "CPU scheduler unavailable");
+        auto * ctx = graph.get_ctx();
+        auto * residual = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, columns, rows);
+        auto * s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, phases, rows);
+        auto * c = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, phases, rows);
+        ggml_set_input(residual);
+        ggml_set_input(s);
+        ggml_set_input(c);
+        const llama_magi2_row_order order{{4, 4, 4}};
+        const int64_t offsets[] = {0, rows / 2, rows};
+        auto * output = build_preview_block(ctx, sched.get(), cpu, graph.cpu_sink_nodes, executors.primary(),
+            residual, weights, order, s, c, offsets, 2);
+        ggml_set_output(output);
+        auto * gf = graph.get_gf();
+        ggml_build_forward_expand(gf, output);
+        std::vector<size_t> required;
+        require(llama_ssd_prepare_compute_graph(sched.get(), gf, required, {}), "cannot prepare the first-block graph");
+        require(llama_ssd_reserve_prepared_compute_graph(sched.get(), gf, required, executors.primary(), UINT64_MAX, {}),
+            "cannot reserve the first-block graph");
+        require(ggml_backend_sched_alloc_prepared(sched.get(), gf), "cannot allocate the first-block graph");
+        ggml_backend_tensor_set(residual, input.data(), 0, input.size() * sizeof(input.front()));
+        ggml_backend_tensor_set(s, sin.data(), 0, sin.size() * sizeof(sin.front()));
+        ggml_backend_tensor_set(c, cos.data(), 0, cos.size() * sizeof(cos.front()));
+        require(ggml_backend_sched_graph_compute(sched.get(), gf) == GGML_STATUS_SUCCESS, "first dense block compute failed");
+        require(output->type == GGML_TYPE_BF16 && ggml_nbytes(output) == input.size() * sizeof(input.front()), "first dense output shape/type");
+        std::vector<ggml_bf16_t> result(input.size());
+        ggml_backend_tensor_get(output, result.data(), 0, result.size() * sizeof(result.front()));
+        return result;
+    };
+    const auto resident = run(false);
+    const auto streamed = run(true);
+    require(std::all_of(streamed.begin(), streamed.end(), [](ggml_bf16_t v) { return std::isfinite(ggml_bf16_to_fp32(v)); }),
+        "nonfinite native CPU SSD output");
+    require(!std::memcmp(resident.data(), streamed.data(), streamed.size() * sizeof(streamed.front())),
+        "native CPU SSD and resident first dense block output differs");
+    const auto sha = sha_hex(streamed.data(), streamed.size() * sizeof(streamed.front()));
+    std::printf("MAGI2_CPU_SSD_BLOCK_TWIN_PASS layer=0 rows=%d output_elements=%zu bf16_sha256=%s\n", rows, streamed.size(), sha.c_str());
+    return 0;
+}
+#endif
 
 struct native_smoke_media {
     const char * turbo_manifest = nullptr, * rgb_output = nullptr;
@@ -418,6 +511,11 @@ static native_smoke_conditioning read_native_conditioning(const char * manifest)
 
 int main(int argc, char ** argv) {
     try {
+#if defined(LLAMA_MAGI2_TEST_SCHEMA)
+        if (argc == 3 && std::string(argv[1]) == "--compare-cpu-ssd-first-block") {
+            return compare_cpu_ssd_first_block(argv[2]);
+        }
+#endif
         if (argc == 4 && std::string(argv[1]) == "--denoise-cpu-ssd-probe") {
             // An explicit host cap fits the request and one dense block's working graph, with no room for the full model.
             return run_denoise_smoke(argv[2], "CPU", argv[3], 16, 16, 0, true, {}, nullptr, 1, "2048");

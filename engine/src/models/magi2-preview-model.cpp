@@ -264,7 +264,15 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
         throw std::runtime_error("attach the resident GPU to the native SSD context before MAGI-2 materialization");
     }
     const auto reserve = [&](uint64_t host_bytes, uint64_t device_bytes) {
-        return api->take_room(nullptr, &runtime.settings, &services, host_bytes, device_bytes, UINT64_MAX);
+        auto room = api->take_room(nullptr, &runtime.settings, &services, host_bytes, device_bytes, UINT64_MAX);
+        if (!room) {
+            const auto & observed = room.value.observation();
+            LLAMA_LOG_INFO("MAGI-2 resident admission: %llu host bytes, %llu device bytes, %llu available system bytes, "
+                    "%llu bytes short of the allocation limit\n", (unsigned long long) host_bytes,
+                    (unsigned long long) device_bytes, (unsigned long long) observed.available,
+                    (unsigned long long) observed.limits_shortage);
+        }
+        return room;
     };
     const auto note = [&] { if (services.host) { (void) services.host->note_known_memory_change(); } };
     const auto load = [&](const std::vector<ssd::store::safetensor_resident_tensor> & tensors) {
