@@ -1,5 +1,8 @@
 #include "argsort.cuh"
 
+#include <algorithm>
+#include <cstdint>
+
 #ifdef GGML_CUDA_USE_CUB
 #    include <cub/cub.cuh>
 #    if (CCCL_MAJOR_VERSION >= 3 && CCCL_MINOR_VERSION >= 1)
@@ -221,6 +224,208 @@ static int next_power_of_2(int x) {
     return n;
 }
 
+#ifndef GGML_CUDA_USE_CUB
+struct alignas(8) bitonic_pair {
+    int   idx;
+    float val;
+};
+
+template<ggml_sort_order order>
+static __device__ __forceinline__ bool bitonic_greater(
+        const bitonic_pair & a, const bitonic_pair & b, const int ncols) {
+    const bool a_oob = a.idx >= ncols;
+    const bool b_oob = b.idx >= ncols;
+    if (a_oob || b_oob) {
+        return a_oob && !b_oob;
+    }
+    return order == GGML_SORT_ORDER_ASC ? (a.val > b.val) : (a.val < b.val);
+}
+
+static constexpr int BITONIC_LARGE_BLOCK_THREADS = 512;
+static constexpr int BITONIC_LARGE_BLOCK_ELEMS   = 1024;
+
+template<ggml_sort_order order>
+static __global__ void k_bitonic_init_local(
+        const float * __restrict__ x,
+        bitonic_pair * __restrict__ tmp,
+        const int ncols,
+        const int ncols_pad,
+        const int nrows) {
+    __shared__ bitonic_pair sh[BITONIC_LARGE_BLOCK_ELEMS];
+
+    const int tid  = threadIdx.x;
+    const int base = blockIdx.x * BITONIC_LARGE_BLOCK_ELEMS;
+
+    for (int row = blockIdx.y; row < nrows; row += gridDim.y) {
+        const float * x_row = x + size_t(row) * ncols;
+        bitonic_pair * tmp_row = tmp + size_t(row) * ncols_pad;
+
+        const int g0 = base + tid;
+        const int g1 = base + tid + BITONIC_LARGE_BLOCK_THREADS;
+        sh[tid]                               = { g0, g0 < ncols ? x_row[g0] : 0.0f };
+        sh[tid + BITONIC_LARGE_BLOCK_THREADS] = { g1, g1 < ncols ? x_row[g1] : 0.0f };
+        __syncthreads();
+
+        for (int k = 2; k <= BITONIC_LARGE_BLOCK_ELEMS; k <<= 1) {
+            for (int j = k >> 1; j >= 1; j >>= 1) {
+                const int p0 = ((tid & ~(j - 1)) << 1) | (tid & (j - 1));
+                const int p1 = p0 | j;
+                const bool dir_asc = (((base + p0) & k) == 0);
+                const bitonic_pair a = sh[p0];
+                const bitonic_pair b = sh[p1];
+                if (dir_asc ? bitonic_greater<order>(a, b, ncols) : bitonic_greater<order>(b, a, ncols)) {
+                    sh[p0] = b;
+                    sh[p1] = a;
+                }
+                __syncthreads();
+            }
+        }
+
+        tmp_row[g0] = sh[tid];
+        tmp_row[g1] = sh[tid + BITONIC_LARGE_BLOCK_THREADS];
+        __syncthreads();
+    }
+}
+
+template<ggml_sort_order order>
+static __global__ void k_bitonic_global_step(
+        bitonic_pair * __restrict__ tmp,
+        const int ncols,
+        const int ncols_pad,
+        const int nrows,
+        const int k,
+        const int j) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= (ncols_pad >> 1)) {
+        return;
+    }
+
+    const int p0 = ((tid & ~(j - 1)) << 1) | (tid & (j - 1));
+    const int p1 = p0 | j;
+    const bool dir_asc = ((p0 & k) == 0);
+
+    for (int row = blockIdx.y; row < nrows; row += gridDim.y) {
+        bitonic_pair * tmp_row = tmp + size_t(row) * ncols_pad;
+        const bitonic_pair a = tmp_row[p0];
+        const bitonic_pair b = tmp_row[p1];
+        if (dir_asc ? bitonic_greater<order>(a, b, ncols) : bitonic_greater<order>(b, a, ncols)) {
+            tmp_row[p0] = b;
+            tmp_row[p1] = a;
+        }
+    }
+}
+
+template<ggml_sort_order order>
+static __global__ void k_bitonic_local_merge(
+        bitonic_pair * __restrict__ tmp,
+        int * __restrict__ dst,
+        const int ncols,
+        const int ncols_pad,
+        const int nrows,
+        const int ncols_out,
+        const int k,
+        const bool is_final) {
+    __shared__ bitonic_pair sh[BITONIC_LARGE_BLOCK_ELEMS];
+
+    const int tid  = threadIdx.x;
+    const int base = blockIdx.x * BITONIC_LARGE_BLOCK_ELEMS;
+    const bool dir_asc = ((base & k) == 0);
+
+    for (int row = blockIdx.y; row < nrows; row += gridDim.y) {
+        bitonic_pair * tmp_row = tmp + size_t(row) * ncols_pad;
+        const int g0 = base + tid;
+        const int g1 = base + tid + BITONIC_LARGE_BLOCK_THREADS;
+
+        sh[tid]                               = tmp_row[g0];
+        sh[tid + BITONIC_LARGE_BLOCK_THREADS] = tmp_row[g1];
+        __syncthreads();
+
+        for (int j = BITONIC_LARGE_BLOCK_THREADS; j >= 1; j >>= 1) {
+            const int p0 = ((tid & ~(j - 1)) << 1) | (tid & (j - 1));
+            const int p1 = p0 | j;
+            const bitonic_pair a = sh[p0];
+            const bitonic_pair b = sh[p1];
+            if (dir_asc ? bitonic_greater<order>(a, b, ncols) : bitonic_greater<order>(b, a, ncols)) {
+                sh[p0] = b;
+                sh[p1] = a;
+            }
+            __syncthreads();
+        }
+
+        if (is_final) {
+            int * dst_row = dst + size_t(row) * ncols_out;
+            if (g0 < ncols_out) {
+                dst_row[g0] = sh[tid].idx;
+            }
+            if (g1 < ncols_out) {
+                dst_row[g1] = sh[tid + BITONIC_LARGE_BLOCK_THREADS].idx;
+            }
+        } else {
+            tmp_row[g0] = sh[tid];
+            tmp_row[g1] = sh[tid + BITONIC_LARGE_BLOCK_THREADS];
+        }
+        __syncthreads();
+    }
+}
+
+template<ggml_sort_order order>
+static void argsort_f32_i32_cuda_bitonic_large_impl(
+        ggml_cuda_pool & pool,
+        const float *    x,
+        int *            dst,
+        const int        ncols,
+        const int        nrows,
+        const int        ncols_out,
+        cudaStream_t     stream) {
+    const int ncols_pad = std::max(BITONIC_LARGE_BLOCK_ELEMS * 2, next_power_of_2(ncols));
+    const size_t tmp_elems = size_t(ncols_pad) * size_t(nrows);
+    ggml_cuda_pool_alloc<bitonic_pair> tmp_alloc(pool, tmp_elems);
+    bitonic_pair * tmp = tmp_alloc.get();
+
+    const int blocks_per_row = ncols_pad / BITONIC_LARGE_BLOCK_ELEMS;
+    const int grid_y = std::min(nrows, 65535);
+    const dim3 local_grid(blocks_per_row, grid_y, 1);
+    const dim3 local_block(BITONIC_LARGE_BLOCK_THREADS, 1, 1);
+
+    k_bitonic_init_local<order><<<local_grid, local_block, 0, stream>>>(x, tmp, ncols, ncols_pad, nrows);
+
+    const int global_threads = 256;
+    const dim3 global_grid(((ncols_pad >> 1) + global_threads - 1) / global_threads, grid_y, 1);
+    const dim3 global_block(global_threads, 1, 1);
+
+    for (uint32_t k = BITONIC_LARGE_BLOCK_ELEMS * 2; k <= (uint32_t) ncols_pad; k <<= 1) {
+        for (uint32_t j = k >> 1; j >= BITONIC_LARGE_BLOCK_ELEMS; j >>= 1) {
+            k_bitonic_global_step<order><<<global_grid, global_block, 0, stream>>>(tmp, ncols, ncols_pad, nrows, (int) k, (int) j);
+        }
+        const bool is_final = (k == (uint32_t) ncols_pad);
+        k_bitonic_local_merge<order><<<local_grid, local_block, 0, stream>>>(
+            tmp, dst, ncols, ncols_pad, nrows, ncols_out, (int) k, is_final);
+    }
+}
+
+void argsort_f32_i32_cuda_bitonic_large(ggml_cuda_pool & pool,
+                                        const float *    x,
+                                        int *            dst,
+                                        const int        ncols,
+                                        const int        nrows,
+                                        const int        ncols_out,
+                                        ggml_sort_order  order,
+                                        cudaStream_t     stream) {
+    if (order == GGML_SORT_ORDER_ASC) {
+        argsort_f32_i32_cuda_bitonic_large_impl<GGML_SORT_ORDER_ASC>(pool, x, dst, ncols, nrows, ncols_out, stream);
+    } else if (order == GGML_SORT_ORDER_DESC) {
+        argsort_f32_i32_cuda_bitonic_large_impl<GGML_SORT_ORDER_DESC>(pool, x, dst, ncols, nrows, ncols_out, stream);
+    } else {
+        GGML_ABORT("fatal error");
+    }
+}
+
+size_t argsort_f32_i32_cuda_bitonic_large_pool_size(const int ncols, const int nrows) {
+    const int ncols_pad = std::max(BITONIC_LARGE_BLOCK_ELEMS * 2, next_power_of_2(ncols));
+    return ggml_cuda_pool_alloc_size(size_t(ncols_pad) * size_t(nrows) * sizeof(bitonic_pair));
+}
+#endif  // GGML_CUDA_USE_CUB
+
 void argsort_f32_i32_cuda_bitonic(const float *   x,
                                   int *           dst,
                                   const int       ncols,
@@ -275,22 +480,31 @@ void ggml_cuda_op_argsort(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         argsort_f32_i32_cuda_bitonic(src0_d, (int *) dst_d, ncols, nrows, order, stream);
     }
 #else
-    argsort_f32_i32_cuda_bitonic(src0_d, (int *) dst_d, ncols, nrows, order, stream);
+    const int    ncols_pad      = next_power_of_2(ncols);
+    const size_t shared_mem     = ncols_pad * sizeof(int);
+    const size_t max_shared_mem = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
+
+    if (shared_mem > max_shared_mem || ncols > 1024) {
+        ggml_cuda_pool & pool = ctx.pool();
+        argsort_f32_i32_cuda_bitonic_large(pool, src0_d, (int *) dst_d, ncols, nrows, ncols, order, stream);
+    } else {
+        argsort_f32_i32_cuda_bitonic(src0_d, (int *) dst_d, ncols, nrows, order, stream);
+    }
 #endif
 }
 
 size_t ggml_cuda_op_argsort_pool_size(const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
-#ifdef GGML_CUDA_USE_CUB
     const int64_t ncols = src0->ne[0];
     const int64_t nrows = ggml_nrows(src0);
     const size_t  shared_mem     = next_power_of_2(ncols) * sizeof(int);
     const size_t  max_shared_mem = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
     if (shared_mem > max_shared_mem || ncols > 1024) {
+#ifdef GGML_CUDA_USE_CUB
         return argsort_f32_i32_cuda_cub_pool_size(ncols, nrows, (enum ggml_sort_order) dst->op_params[0]);
-    }
 #else
-    GGML_UNUSED(src0);
+        return argsort_f32_i32_cuda_bitonic_large_pool_size(ncols, nrows);
 #endif
+    }
     return 0;
 }

@@ -1178,6 +1178,41 @@ typedef struct {
 } ggml_metal_kargs_row_mask;
 
 typedef struct {
+     int64_t n_kv;
+     int64_t ne1;
+     int64_t ne2;
+     int64_t m1;
+     int64_t m2;
+     int64_t m3;
+     int64_t n_top;
+     int64_t n_pick;
+     int64_t n_blk;
+     int64_t n_extra;
+    uint64_t nb_m1;
+    uint64_t nb_m2;
+    uint64_t nb_m3;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+    uint64_t nb_d3;
+    uint64_t nb_k0;
+    uint64_t nb_k1;
+    uint64_t nb_k2;
+    uint64_t nb_k3;
+    uint64_t nb_s0;
+    uint64_t nb_s1;
+    uint64_t nb_s2;
+    uint64_t nb_s3;
+    uint64_t nb_b0;
+    uint64_t nb_b1;
+    uint64_t nb_e0;
+    uint64_t nb_e1;
+    uint64_t nb_e2;
+    uint64_t nb_e3;
+    uint32_t has_score;
+    uint32_t has_blocks;
+} ggml_metal_kargs_top_k_mask;
+
+typedef struct {
      int32_t n_tokens;
      int32_t n_iter;
        float eps;
