@@ -142,6 +142,11 @@ void run_windowed() {
     require(rejected && mem.get_mla().seq_pos_max(1) == 4 && swa->seq_pos_max(1) == -1,
             "a corrupt partial checkpoint changed a full sparse history");
     same_slots(mem, 1);
+    require(mem.seq_rm(0, 0, -1) && mem.seq_pos_max(0) == -1 &&
+            mem.get_mla().seq_pos_max(0) == -1 && mem.get_indexer().seq_pos_max(0) == -1,
+            "clearing a server slot must remove all three histories");
+    append(mem, model.vocab, 4, false);
+    require(mem.seq_pos_max(0) == 3, "a new prompt did not start from position zero");
     std::puts("DSA sliding cache: layer assignment, shared indexer, window rollback and full/partial checkpoints passed");
 }
 

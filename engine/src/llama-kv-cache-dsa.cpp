@@ -120,7 +120,8 @@ bool llama_kv_cache_dsa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1)
     const bool removed = mla.seq_rm(seq_id, p0, p1);
     const bool index_removed = indexer.seq_rm(seq_id, p0, p1);
     GGML_ASSERT(removed == index_removed);
-    return removed;
+    const bool swa_removed = !swa || swa->seq_rm(seq_id, p0, p1);
+    return removed && swa_removed;
 }
 
 void llama_kv_cache_dsa::seq_cp(llama_seq_id src, llama_seq_id dst, llama_pos p0, llama_pos p1) {

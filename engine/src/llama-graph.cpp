@@ -3075,19 +3075,15 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
 
     auto inp = std::make_unique<llm_graph_input_attn_k>(hparams, cparams, mctx_cur);
 
-    {
-        GGML_ASSERT(hparams.swa_type == LLAMA_SWA_TYPE_NONE && "Use llama_kv_cache_iswa for SWA");
-
-        inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
-
-        inp->self_kq_mask = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams);
-        inp->self_kq_mask_cnv = inp->self_kq_mask;
-    }
+    inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
+    inp->self_kq_mask = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams);
+    inp->self_kq_mask_cnv = inp->self_kq_mask;
 
     return inp;
 }
 
 llm_graph_input_attn_k * llm_graph_context::build_attn_inp_k() const {
+    GGML_ASSERT(hparams.swa_type == LLAMA_SWA_TYPE_NONE && "Use an interleaved cache for SWA");
     const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
 
     auto inp = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
