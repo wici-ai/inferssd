@@ -14,3 +14,4 @@ keep that model's license. Each is listed below with its source and revision; ad
 | `Qwen-Qwen3.8-Flash-Next.jinja` | `chat_template.jinja` in [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | `812d96e10a0d` | qwen-community-1.0 |
 | `unsloth-Qwen3.8-Flash-Next.jinja` | The chat template in the GGUF files of [unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) | Not recorded | qwen-community-1.0 |
 | `bartowski-Qwen3.8-Flash-Next.jinja` | The chat template in the GGUF files of [bartowski/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF) | Not recorded | qwen-community-1.0 |
+| `Zyphra-ZONOS3-Mini-tts.jinja` | [Zonos3 TTS template in ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/models/templates/Zyphra-ZONOS3-Mini-tts.jinja) | `441d0459869d` | MIT |
