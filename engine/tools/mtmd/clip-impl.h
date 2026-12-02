@@ -466,6 +466,7 @@ enum projector_type {
     PROJECTOR_TYPE_FISH_S2_GEN,
     PROJECTOR_TYPE_DRAMA3_GEN,
     PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN,
+    PROJECTOR_TYPE_YUE2_GEN,
 };
 
 static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
@@ -540,6 +541,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_MIMO_AUDIO, "mimo_audio"},
     { PROJECTOR_TYPE_MIMOVL, "mimovl"},
     { PROJECTOR_TYPE_SOPRANO, "soprano"},
+    { PROJECTOR_TYPE_YUE2_GEN, "yue2_gen"},
     { PROJECTOR_TYPE_CHATTERBOX, "chatterbox"},
     { PROJECTOR_TYPE_CHATTERBOX_SPKENC, "chatterbox_spkenc"},
     { PROJECTOR_TYPE_MAGEVL,   "magevl"},

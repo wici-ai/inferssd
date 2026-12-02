@@ -4387,6 +4387,10 @@ struct clip_model_loader {
                 // The model loader registers both frame stacks against their original extents.
                 continue;
             }
+            if (clip.model.proj_type == PROJECTOR_TYPE_YUE2_GEN &&
+                    (name.rfind("a.gen.nar.blk.", 0) == 0 || name.rfind("a.gen.nar.output_norm.", 0) == 0)) {
+                continue; // The Qwen3 NAR context registers these same physical tensors itself.
+            }
             const bool moshi_table = clip.model.proj_type == PROJECTOR_TYPE_MOSHI_GEN && name == "mm.a.code_embd.weight";
             if (!moshi_table && name.rfind(include_speaker ? "a." : "a.gen.", 0) != 0 && name.rfind("voice.", 0) != 0 &&
                     !(include_speaker && clip.model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN && name.rfind("mm.a.fc.", 0) == 0)) {
@@ -4899,6 +4903,9 @@ struct clip_model_loader {
         get_string("clip.gen.audio.projector_type", type, true);
         if (type != expected_type || (type != "yue2_gen" && type != "minimax_music3_gen")) {
             throw std::runtime_error("the music backbone and audio generator have different types");
+        }
+        if (type == "yue2_gen") {
+            clip.model.proj_type = PROJECTOR_TYPE_YUE2_GEN;
         }
         auto & hp = clip.model.hparams;
         get_u32("clip.gen.audio.projection_dim", hp.projection_dim, true);

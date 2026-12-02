@@ -46,6 +46,9 @@ llama_model * mtmd_llama_weights::load(gguf_context * model, const std::string &
     for (auto it = extents.lower_bound(prefix); it != extents.end() && it->first.rfind(prefix, 0) == 0; ++it) {
         auto copy = *it->second.tensor;
         const std::string name = it->first.substr(prefix.size());
+        if (name.rfind("blk.", 0) != 0 && name.rfind("output_norm.", 0) != 0) {
+            continue;
+        }
         ggml_set_name(&copy, name.c_str());
         gguf_add_tensor(model, &copy);
         selected.emplace(name, it->second);
@@ -103,7 +106,7 @@ void mtmd_llama_weights::read(ggml_tensor * tensor, void * userdata) {
     };
     const bool unit = ends_with(".scale") || ends_with(".input_scale") || name == "rope_freqs.weight";
     const bool bias = ends_with(".bias");
-    if (tensor->type != GGML_TYPE_F32 || (!unit && !bias && name != "token_embd.weight" && name != "output.weight")) {
+    if (tensor->type != GGML_TYPE_F32 || (!unit && !bias && name != "cls.output.weight" && name != "token_embd.weight" && name != "output.weight")) {
         throw std::runtime_error("projector stack is missing tensor " + name);
     }
     if (unit) {
