@@ -33,6 +33,31 @@ struct llama_magi2_preview_session {
     llama_ssd_executor_group experts;
     std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> sched{nullptr, ggml_backend_sched_free};
 
+    ~llama_magi2_preview_session() {
+        release_denoiser();
+        // CUDA borrows runtime services through backend destruction.
+        gpu.reset();
+    }
+
+    void release_denoiser() noexcept {
+        if (sched) {
+            ggml_backend_sched_synchronize(sched.get());
+            sched.reset();
+        }
+        if (!experts.executors.empty()) { experts.primary().release_storage(); }
+        if (runtime) {
+            runtime->stream.release_ring();
+            runtime->gpu_transport.reset();
+            runtime->services.gpu_transport = nullptr;
+        }
+        model.reset();
+        if (runtime) {
+            runtime->sources = {};
+            runtime->source_owner.reset();
+            if (runtime->services.host) { (void) runtime->services.host->note_known_memory_change(); }
+        }
+    }
+
     void create_scheduler() {
         ggml_backend_t backends[] = {target, cpu.get()};
         ggml_backend_buffer_type_t bufts[] = {ggml_backend_get_default_buffer_type(target),
@@ -433,19 +458,7 @@ bool llama_magi2_preview_begin_media(llama_magi2_preview_session * session, char
 #if defined(LLAMA_SSD_STORE)
     try {
         if (!session) { throw std::invalid_argument("missing native MAGI-2 session"); }
-        if (session->model) {
-            ggml_backend_sched_synchronize(session->sched.get());
-            session->sched.reset();
-            session->experts.primary().release_storage();
-            auto & runtime = *session->runtime;
-            runtime.stream.release_ring();
-            runtime.gpu_transport.reset();
-            runtime.services.gpu_transport = nullptr;
-            session->model.reset();
-            runtime.sources = {};
-            runtime.source_owner.reset();
-            if (runtime.services.host) { (void) runtime.services.host->note_known_memory_change(); }
-        }
+        if (session->model) { session->release_denoiser(); }
         if (!session->sched) { session->create_scheduler(); }
         return true;
     } catch (const std::exception & e) {
