@@ -167,8 +167,7 @@ uint32_t llama_hparams::n_embd_r() const {
     }
 
     if (n_shortconv_l_cache != 0) {
-        // for LFM2 models
-        return n_embd * (n_shortconv_l_cache - 1);
+        return (n_sconv_channels ? n_sconv_channels : n_embd) * (n_shortconv_l_cache - 1);
     }
 
     if (n_embd_head_kda != 0) {
@@ -258,7 +257,12 @@ bool llama_hparams::has_kv(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_block() const {
-    return (n_hrm_layers_per_stack ? n_layer : n_weight_layers()) + nextn_predict_layers;
+    return (n_hrm_layers_per_stack || n_inkling2_phys ? n_layer : n_weight_layers()) + nextn_predict_layers;
+}
+
+uint32_t llama_hparams::inkling2_weight_layer(uint32_t slot) const {
+    return slot < n_inkling2_phys ? slot
+        : inkling2_loop_start + (slot - n_inkling2_phys) % (inkling2_loop_end - inkling2_loop_start);
 }
 
 uint32_t llama_hparams::hrm_weight_layer(uint32_t slot) const {

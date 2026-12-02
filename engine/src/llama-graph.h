@@ -71,7 +71,7 @@ enum llm_norm_type {
 // historical zero guard used by other architectures.
 inline ggml_tensor * llm_moe_weights_denominator(
         ggml_context * ctx, ggml_tensor * weights_sum, llm_arch arch) {
-    if (arch == LLM_ARCH_DEEPSEEK41) {
+    if (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         return ggml_scale_bias(ctx, weights_sum, 1.0f, 1e-20f);
     }
     return ggml_clamp(ctx, weights_sum, 6.103515625e-5f, std::numeric_limits<float>::infinity());
@@ -447,6 +447,9 @@ public:
     ggml_tensor * self_kq_mask_cnv     = nullptr; //     [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_swa     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_swa_cnv = nullptr; //     [n_kv, n_batch/n_stream, 1, n_stream]
+
+    ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv, n_tokens]
+    ggml_tensor * self_rel_pos_swa = nullptr;
 
     ggml_tensor * self_k_rot = nullptr;
     ggml_tensor * self_v_rot = nullptr;
@@ -1114,7 +1117,8 @@ struct llm_graph_context {
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                 int64_t   n_kv_max,
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * bias_idxs = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

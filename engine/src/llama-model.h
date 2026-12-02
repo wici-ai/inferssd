@@ -570,6 +570,23 @@ struct llama_layer {
     struct ggml_tensor * ssm_g_a    = nullptr;
     struct ggml_tensor * ssm_g_b    = nullptr;
     struct ggml_tensor * ssm_g           = nullptr; // full-rank KDA gate (replaces ssm_g_a/ssm_g_b)
+    struct ggml_tensor * attn_q_clip      = nullptr;
+    struct ggml_tensor * attn_sink_proj   = nullptr;
+    struct ggml_tensor * attn_rel         = nullptr;
+    struct ggml_tensor * attn_rel_bias    = nullptr;
+    struct ggml_tensor * attn_rel_clip    = nullptr;
+    struct ggml_tensor * attn_q_inp_norm  = nullptr;
+    struct ggml_tensor * attn_k_inp_norm  = nullptr;
+    struct ggml_tensor * attn_v_inp_norm  = nullptr;
+    struct ggml_tensor * attn_k_conv      = nullptr;
+    struct ggml_tensor * attn_v_conv      = nullptr;
+    struct ggml_tensor * attn_k_conv_proj = nullptr;
+    struct ggml_tensor * attn_v_conv_proj = nullptr;
+    struct ggml_tensor * attn_post_conv   = nullptr;
+    struct ggml_tensor * ffn_post_conv    = nullptr;
+    struct ggml_tensor * attn_res_query   = nullptr;
+    struct ggml_tensor * ffn_res_query    = nullptr;
+
     struct ggml_tensor * attn_res_score  = nullptr; // fused res_norm*res_proj, pre-attention
     struct ggml_tensor * ffn_res_score   = nullptr; // fused res_norm*res_proj, pre-FFN
     struct ggml_tensor * ffn_routed_down = nullptr; // latent MoE: n_embd -> n_expert_latent
@@ -666,6 +683,14 @@ struct llama_mistral_large4_layer {
     ggml_tensor * indexer_ssmax_b = nullptr;
 };
 
+struct llama_inkling2_loop_layer {
+    enum { Q, K, V, FFN, COUNT };
+    ggml_tensor * msg_query = nullptr;
+    ggml_tensor * ctrl_down[COUNT] = {};
+    ggml_tensor * ctrl_gain[COUNT] = {};
+    ggml_tensor * ctrl_forget[COUNT] = {};
+};
+
 struct llama_model {
     ggml_tensor * hc_head_norm = nullptr;
     ggml_tensor * hc_head_down = nullptr;
@@ -714,6 +739,8 @@ struct llama_model {
     struct ggml_tensor * tok_embd_proj_b = nullptr;
 
     struct ggml_tensor * output_norm     = nullptr;
+    std::vector<llama_inkling2_loop_layer> inkling2_loop_layers;
+    struct ggml_tensor * output_res_query = nullptr;
     struct ggml_tensor * output_res_score = nullptr; // kimi-k3: final cross-layer residual mix
     struct ggml_tensor * output_norm_b   = nullptr;
     struct ggml_tensor * output          = nullptr;

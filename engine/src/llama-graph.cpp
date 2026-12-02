@@ -1081,6 +1081,13 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
         attn_ctx->get_swa()->set_input_v_rot(inp_attn->self_v_rot_swa);
     }
 
+    if (inp_attn->self_rel_pos && inp_attn->self_rel_pos->buffer) {
+        attn_ctx->get_base()->set_input_relative_pos(inp_attn->self_rel_pos, ubatch, inp_attn->hparams.n_relative_extent);
+    }
+    if (inp_attn->self_rel_pos_swa && inp_attn->self_rel_pos_swa->buffer) {
+        attn_ctx->get_swa()->set_input_relative_pos(inp_attn->self_rel_pos_swa, ubatch, inp_attn->hparams.n_swa);
+    }
+
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
     if (inp_rs->s_copy) {
@@ -2384,9 +2391,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 const float beta = hparams.situ_beta;
                 const float lb   = hparams.situ_linear_beta;
 
+                // A fused gate/up weight produces strided views of the shared projection.
+                if (!ggml_is_contiguous(cur)) {
+                    cur = ggml_cont(ctx0, cur);
+                }
                 ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
                 act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
                 if (lb > 0.0f) {
+                    if (!ggml_is_contiguous(up)) {
+                        up = ggml_cont(ctx0, up);
+                    }
                     up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/lb)), lb);
                 }
                 cur = ggml_mul(ctx0, act, up);
@@ -2797,7 +2811,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * v_mla,
              int64_t   n_kv_max,
                float   kq_scale,
-                 int   il) const {
+                 int   il,
+         ggml_tensor * bias_idxs) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -2808,6 +2823,20 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     q = ggml_permute(ctx0, q, 0, 2, 1, 3);
     k = ggml_permute(ctx0, k, 0, 2, 1, 3);
     v = ggml_permute(ctx0, v, 0, 2, 1, 3);
+
+    if (bias_idxs) {
+        // This bias is in logit units, so it belongs to the mask after QK scaling.
+        GGML_ASSERT(kq_b && kq_mask);
+        ggml_tensor * bias_table = ggml_cont(ctx0, ggml_permute(ctx0, kq_b, 1, 0, 2, 3));
+        ggml_tensor * bias = ggml_get_rows(ctx0, bias_table, bias_idxs);
+        bias = ggml_reshape_4d(ctx0, bias, q->ne[2], bias_idxs->ne[0], q->ne[1], n_stream);
+        bias = ggml_permute(ctx0, bias, 2, 0, 1, 3);
+        bias = ggml_cast(ctx0, bias, kq_mask->type);
+        cb(bias, "kq_bias", il);
+        kq_mask = ggml_add(ctx0, bias, kq_mask);
+        cb(kq_mask, "kq_mask_bias", il);
+        kq_b = nullptr;
+    }
 
     ggml_tensor * cur;
 
@@ -3395,7 +3424,8 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
+    ggml_tensor * bias_idxs = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il, bias_idxs);
     cb(cur, "kqv_out", il);
 
     if (v_rot) {
@@ -3712,6 +3742,16 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
 
         inp_attn->self_kq_mask_swa = build_attn_inp_kq_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams);
         inp_attn->self_kq_mask_swa_cnv = inp_attn->self_kq_mask_swa;
+    }
+
+    if (hparams.n_relative_extent) {
+        inp_attn->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
+        ggml_set_input(inp_attn->self_rel_pos);
+        ggml_set_name(inp_attn->self_rel_pos, "attn_inp_rel_pos");
+
+        inp_attn->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
+        ggml_set_input(inp_attn->self_rel_pos_swa);
+        ggml_set_name(inp_attn->self_rel_pos_swa, "attn_inp_rel_pos_swa");
     }
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);

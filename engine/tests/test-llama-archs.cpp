@@ -869,6 +869,9 @@ static bool arch_supported(const llm_arch arch) {
     if (arch == LLM_ARCH_DEEPSEEK2OCR) {
         return false;
     }
+    if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+        return false; // this synthetic fixture has no hybrid relative/conv weights or loop controllers
+    }
     if (arch == LLM_ARCH_VLLM_DECISION2) {
         return false; // the decision head requires tagged endpoint embeddings instead of generation logits
     }

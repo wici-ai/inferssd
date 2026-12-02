@@ -35,6 +35,7 @@ bool llama_model_saver_supports_arch(llm_arch arch) {
         case LLM_ARCH_MIMO2:
         case LLM_ARCH_STEP35:
         case LLM_ARCH_VLLM_DECISION2:
+        case LLM_ARCH_INKLING2_LOOP:
             return false;
         default:
             return true;
@@ -206,7 +207,21 @@ void llama_model_saver::add_kv_from_model() {
     // add_kv(LLM_KV_GENERAL_SOURCE_URL,                ???);
     // add_kv(LLM_KV_GENERAL_SOURCE_HF_REPO,            ???);
 
-    add_kv(LLM_KV_VOCAB_SIZE,                        vocab.n_tokens());
+    if (model->arch == LLM_ARCH_INKLING2) {
+        add_kv(LLM_KV_VOCAB_SIZE,                     hparams.n_vocab_padded);
+        add_kv(LLM_KV_VOCAB_SIZE_UNPADDED,            hparams.n_vocab_unpadded);
+        add_kv(LLM_KV_ATTENTION_QK_CLIP,              hparams.f_qk_clip);
+        add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH,      hparams.n_relative);
+        add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT,      hparams.n_relative_extent);
+        add_kv(LLM_KV_ATTENTION_RELATIVE_CLIP,        hparams.f_relative_clip);
+        add_kv(LLM_KV_ATTENTION_LOG_SCALE_FLOOR,      hparams.n_log_scale_floor);
+        add_kv(LLM_KV_ATTENTION_LOG_SCALE_ALPHA,      hparams.f_log_scale_alpha);
+        add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,            hparams.attn_res_block_size);
+        add_kv(LLM_KV_ACTIVATION_SITU_BETA,           hparams.situ_beta);
+        add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA,    hparams.situ_linear_beta);
+    } else {
+        add_kv(LLM_KV_VOCAB_SIZE,                     vocab.n_tokens());
+    }
     add_kv(LLM_KV_CONTEXT_LENGTH,                    hparams.n_ctx_train);
     add_kv(LLM_KV_EMBEDDING_LENGTH,                  hparams.n_embd);
     if (hparams.n_embd_out_impl > 0) {
@@ -244,7 +259,7 @@ void llama_model_saver::add_kv_from_model() {
             model->arch == LLM_ARCH_XING4_0 || model->arch == LLM_ARCH_DEEPSEEK32 ||
             model->arch == LLM_ARCH_HY_V4 || model->arch == LLM_ARCH_MISTRAL_LARGE4 ||
             model->arch == LLM_ARCH_DOTS3NOTE || model->arch == LLM_ARCH_HY_V4_FLASH || model->arch == LLM_ARCH_MINIMAX_M3 ||
-            model->arch == LLM_ARCH_KIMI_K3 || model->arch == LLM_ARCH_KIMI_K31 || model->arch == LLM_ARCH_ZAYA1) {
+            model->arch == LLM_ARCH_KIMI_K3 || model->arch == LLM_ARCH_KIMI_K31 || model->arch == LLM_ARCH_ZAYA1 || model->arch == LLM_ARCH_INKLING2) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, true);
     } else if (model->arch == LLM_ARCH_FLINT) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_flint, true);
@@ -273,6 +288,8 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_EXPERT_COUNT,                      hparams.n_expert);
     if (model->arch == LLM_ARCH_GRANITE_SWA) {
         add_kv(LLM_KV_EXPERT_USED_COUNT, model->granite_swa_experts_used, true);
+    } else if (model->arch == LLM_ARCH_INKLING2) {
+        add_kv(LLM_KV_EXPERT_USED_COUNT, hparams.inkling2_experts_used, true);
     } else {
         add_kv(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used);
     }
@@ -331,7 +348,7 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT,  hparams.n_rel_attn_bkts);
     add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,          hparams.n_swa);
     if (model->arch == LLM_ARCH_MAPLE || model->arch == LLM_ARCH_GRANITE_SWA || model->arch == LLM_ARCH_LFM3 ||
-            model->arch == LLM_ARCH_FLINT || model->arch == LLM_ARCH_DOMYN_EDGE || model->arch == LLM_ARCH_SPARK2_5) {
+            model->arch == LLM_ARCH_FLINT || model->arch == LLM_ARCH_DOMYN_EDGE || model->arch == LLM_ARCH_SPARK2_5 || model->arch == LLM_ARCH_INKLING2) {
         add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, true);
     } else if (model->arch == LLM_ARCH_COHERE2MOE || model->arch == LLM_ARCH_MAION_CODER ||
             model->arch == LLM_ARCH_KOLIBRI1 || model->arch == LLM_ARCH_GEMMA_EMBEDDING2 || model->arch == LLM_ARCH_ERGO ||
@@ -619,6 +636,7 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->tok_embd_proj_b);
     add_tensor(model->output_norm);
     add_tensor(model->output_norm_b);
+    add_tensor(model->output_res_query);
     add_tensor(model->output_res_score);
     add_tensor(model->output);
     add_tensor(model->output_b);
