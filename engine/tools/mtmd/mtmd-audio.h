@@ -53,6 +53,7 @@ struct mtmd_audio_cache {
 
 void mtmd_audio_fft(const mtmd_audio_cache & cache, float * in, int n, float * out);
 void mtmd_audio_ifft(const mtmd_audio_cache & cache, float * in, int n, float * out);
+void mtmd_audio_embd_pad_rows(std::vector<float> & embd, size_t n_tokens, size_t n_embd_row, size_t n_embd_out);
 bool mtmd_audio_qwen3tts_log_mel(const std::vector<float> & pcm, int n_threads, mtmd_audio_mel & out);
 bool mtmd_audio_zonos3_fbank(const std::vector<float> & pcm, mtmd_audio_mel & out);
 
@@ -72,6 +73,15 @@ struct mtmd_audio_preprocessor_whisper : mtmd_audio_preprocessor {
     bool preprocess(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) override;
 
   private:
+    mtmd_audio_cache cache;
+};
+
+struct mtmd_audio_preprocessor_qwen3a : mtmd_audio_preprocessor {
+    using mtmd_audio_preprocessor::mtmd_audio_preprocessor;
+    void initialize() override;
+    bool preprocess(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) override;
+
+private:
     mtmd_audio_cache cache;
 };
 

@@ -251,8 +251,12 @@ struct clip_graph_mobilenetv5 : clip_graph {
 };
 
 struct clip_graph_qwen3a : clip_graph {
+    static constexpr int64_t chunk_size = 100; // n_window * 2
+    static constexpr int64_t inference_window = 800; // n_window_infer
+
     clip_graph_qwen3a(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
     ggml_cgraph * build() override;
+    static int64_t qwen3a_tokens_for_frames(int64_t n_frames);
 };
 
 struct clip_graph_kimik25 : clip_graph {

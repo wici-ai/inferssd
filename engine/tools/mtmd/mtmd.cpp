@@ -252,19 +252,18 @@ struct mtmd_context {
             throw std::runtime_error(string_format("Failed to load CLIP model from %s\n", mmproj_fname));
         }
 
-        // if both vision and audio mmproj are present, we need to validate their n_embd
+        // A deepstack vision encoder adds embedding slices that are zero for audio rows.
         if (ctx_v && ctx_a) {
             int n_embd_v = clip_n_mmproj_embd(ctx_v);
             int n_embd_a = clip_n_mmproj_embd(ctx_a);
-            if (n_embd_v != n_embd_a) {
+            if (n_embd_a <= 0 || n_embd_v != int64_t(n_embd_a) * (1 + clip_get_n_deepstack_layers(ctx_v))) {
                 throw std::runtime_error(string_format(
-                    "mismatch between vision and audio mmproj (n_embd_v = %d, n_embd_a = %d)\n",
+                    "vision mmproj width (%d) must equal audio width (%d) times (1 + vision deepstack layers)\n",
                     n_embd_v, n_embd_a));
             }
         }
 
-        // since we already validate n_embd of vision and audio mmproj,
-        // we can safely assume that they are the same
+        // The text model reads full-width rows, including any vision deepstack slices.
         int n_embd_clip = clip_n_mmproj_embd(ctx_v ? ctx_v : ctx_a);
         if (n_embd_text != n_embd_clip) {
             throw std::runtime_error(string_format(
@@ -637,13 +636,18 @@ struct mtmd_context {
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_granite_speech>(ctx_a);
                 } break;
             case PROJECTOR_TYPE_QWEN2A:
-            case PROJECTOR_TYPE_QWEN3A:
             case PROJECTOR_TYPE_QWEN25O:
                 {
                     // <|audio_bos|> ... (embeddings) ... <|audio_eos|>
                     aud_beg = "<|audio_bos|>";
                     aud_end = "<|audio_eos|>";
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_whisper>(ctx_a);
+                } break;
+            case PROJECTOR_TYPE_QWEN3A:
+                {
+                    aud_beg = "<|audio_start|>";
+                    aud_end = "<|audio_end|>";
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_qwen3a>(ctx_a);
                 } break;
             case PROJECTOR_TYPE_VOXTRAL:
                 {
@@ -1238,13 +1242,17 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
             LOG_ERR("%s: model does not support audio input\n", __func__);
             return 1;
         }
-        int n_mmproj_embd = ctx->n_embd_text;
-        ctx->image_embd_v.resize(chunk->tokens_audio->n_tokens * n_mmproj_embd);
+        const size_t n_tokens = chunk->tokens_audio->n_tokens;
+        const size_t n_embd_a = clip_n_mmproj_embd(ctx->ctx_a);
+        ctx->image_embd_v.resize(n_tokens * n_embd_a);
         bool ok = clip_image_batch_encode(
             ctx->ctx_a,
             ctx->n_threads,
             &chunk->tokens_audio->batch_f32,
             ctx->image_embd_v.data());
+        if (ok) {
+            mtmd_audio_embd_pad_rows(ctx->image_embd_v, n_tokens, n_embd_a, ctx->n_embd_text);
+        }
         return ok ? 0 : 1;
     }
 

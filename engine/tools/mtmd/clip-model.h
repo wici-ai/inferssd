@@ -635,3 +635,4 @@ struct clip_model {
 };
 
 const clip_hparams * clip_get_hparams(const struct clip_ctx * ctx);
+int32_t clip_get_n_deepstack_layers(const struct clip_ctx * ctx);

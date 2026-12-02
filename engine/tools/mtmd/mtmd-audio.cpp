@@ -1,4 +1,5 @@
 #include "mtmd-audio.h"
+#include "models/models.h"
 
 #define _USE_MATH_DEFINES // for M_PI
 #include <cmath>
@@ -14,6 +15,23 @@
 // some of the code here is copied from whisper.cpp
 
 constexpr bool DEBUG = false;
+
+void mtmd_audio_embd_pad_rows(std::vector<float> & embd, size_t n_tokens, size_t n_embd_row, size_t n_embd_out) {
+    GGML_ASSERT(n_embd_row > 0 && n_embd_out >= n_embd_row);
+    GGML_ASSERT(embd.size() == n_tokens * n_embd_row);
+    if (n_tokens == 0 || n_embd_out == n_embd_row) {
+        return;
+    }
+
+    embd.resize(n_tokens * n_embd_out);
+    // Move the later rows first so their source data is still available.
+    for (size_t i = n_tokens; i-- > 1;) {
+        auto row = embd.begin() + i * n_embd_out;
+        std::copy_backward(embd.begin() + i * n_embd_row, embd.begin() + (i + 1) * n_embd_row, row + n_embd_row);
+        std::fill(row + n_embd_row, row + n_embd_out, 0.0f);
+    }
+    std::fill(embd.begin() + n_embd_row, embd.begin() + n_embd_out, 0.0f);
+}
 
 void mtmd_audio_cache::fill_sin_cos_table(uint32_t n) {
     sin_vals.resize(n);
@@ -637,6 +655,63 @@ bool mtmd_audio_preprocessor_whisper::preprocess(const float *                 s
 //
 // mtmd_audio_preprocessor_conformer
 //
+
+void mtmd_audio_preprocessor_qwen3a::initialize() {
+    cache.fill_sin_cos_table(hparams.audio_n_fft);
+    cache.fill_hann_window(hparams.audio_window_len, true);
+    cache.fill_mel_filterbank_matrix(hparams.n_mel_bins, hparams.audio_n_fft, hparams.audio_sample_rate);
+}
+
+bool mtmd_audio_preprocessor_qwen3a::preprocess(const float * samples, size_t n_samples,
+                                               std::vector<mtmd_audio_mel> & output) {
+    const int pad = hparams.audio_n_fft / 2;
+    if (n_samples == 0 || n_samples > size_t(std::numeric_limits<int>::max() - 2 * pad)) {
+        return false;
+    }
+
+    // The Qwen extractor centers the STFT with reflection and drops the last frame.
+    std::vector<float> padded(n_samples + 2 * pad, 0.0f);
+    const int count = int(n_samples);
+    for (int i = 0; i < pad; ++i) {
+        const int front = pad - i;
+        const int back = count - 2 - i;
+        padded[i] = front < count ? samples[front] : 0.0f;
+        padded[n_samples + pad + i] = back >= 0 ? samples[back] : 0.0f;
+    }
+    std::copy_n(samples, n_samples, padded.begin() + pad);
+
+    filter_params params = {hparams.n_mel_bins, 1 + hparams.audio_n_fft / 2, hparams.audio_window_len,
+                            hparams.audio_hop_len, hparams.audio_sample_rate};
+    params.no_padding = true;
+    params.mel_floor = 1e-10f;
+
+    mtmd_audio_mel mel;
+    if (!log_mel_spectrogram(padded.data(), int(padded.size()), 4, params, cache, mel)) {
+        return false;
+    }
+    const int n_frames = std::max(1, mel.n_len - 1);
+    float max_value = -std::numeric_limits<float>::infinity();
+    for (int bin = 0; bin < mel.n_mel; ++bin) {
+        const float * row = mel.data.data() + size_t(bin) * mel.n_len;
+        max_value = std::max(max_value, *std::max_element(row, row + n_frames));
+    }
+    const double floor_value = double(max_value) - 8.0;
+
+    for (int off = 0; off < n_frames; off += clip_graph_qwen3a::inference_window) {
+        mtmd_audio_mel chunk;
+        chunk.n_len = std::min<int>(clip_graph_qwen3a::inference_window, n_frames - off);
+        chunk.n_len_org = chunk.n_len;
+        chunk.n_mel = mel.n_mel;
+        chunk.data.resize(size_t(chunk.n_mel) * chunk.n_len);
+        for (int bin = 0; bin < chunk.n_mel; ++bin) {
+            const float * row = mel.data.data() + size_t(bin) * mel.n_len + off;
+            std::transform(row, row + chunk.n_len, chunk.data.begin() + size_t(bin) * chunk.n_len,
+                           [floor_value](float value) { return (std::max(double(value), floor_value) + 4.0) / 4.0; });
+        }
+        output.push_back(std::move(chunk));
+    }
+    return true;
+}
 
 void mtmd_audio_preprocessor_conformer::initialize() {
     cache.fill_sin_cos_table(hparams.audio_n_fft);

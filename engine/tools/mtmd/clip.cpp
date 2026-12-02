@@ -1989,6 +1989,9 @@ struct clip_model_loader {
                         hparams.audio_n_fft        = 400;
                         hparams.audio_window_len   = 400;
                         hparams.audio_hop_len      = 160;
+                        if (model.proj_type == PROJECTOR_TYPE_QWEN3A) {
+                            hparams.warmup_audio_size = clip_graph_qwen3a::inference_window;
+                        }
                     } break;
                 case PROJECTOR_TYPE_PADDLEOCR:
                     {
@@ -4631,14 +4634,8 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
                 n_patches = ((img->nx + window - 1) / window) * (window / downsample);
             } break;
         case PROJECTOR_TYPE_QWEN3A:
-            {
-                // 3x stride-2 conv2d: each step is floor((n-1)/2)+1
-                int n = img->nx;
-                n = (n - 1) / 2 + 1;
-                n = (n - 1) / 2 + 1;
-                n = (n - 1) / 2 + 1;
-                n_patches = n;
-            } break;
+            n_patches = clip_graph_qwen3a::qwen3a_tokens_for_frames(img->nx);
+            break;
         case PROJECTOR_TYPE_GLMA:
             {
                 n_patches = img->nx;
@@ -5953,6 +5950,10 @@ void clip_image_f32_batch_add_mel(struct clip_image_f32_batch * batch, int n_mel
 
 const clip_hparams * clip_get_hparams(const struct clip_ctx * ctx) {
     return &ctx->model.hparams;
+}
+
+int32_t clip_get_n_deepstack_layers(const struct clip_ctx * ctx) {
+    return ctx->model.n_deepstack_layers;
 }
 
 //
