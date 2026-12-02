@@ -5,13 +5,13 @@
 #include "../ggml-ssd/host/ledger-native.h"
 #endif
 #include "ggml-backend-impl.h"
+#include "ggml-cuda/common.cuh"
 #ifdef GGML_SSD_CUDA_EXECUTOR
+#include "ggml-cuda/ssd/backend-functions.h"
 #include "../ggml-ssd/gpu/provider.h"
 extern "C" const ssd::gpu::provider_v1 * ggml_backend_cuda_ssd_api_v1();
-extern "C" bool ggml_cuda_moe_stream_mm_supports_bf16_output_inner(int device);
 #endif
 
-#include "ggml-cuda/common.cuh"
 #include "ggml-cuda/activation-quant-reuse.cuh"
 #include "ggml-cuda/ssd/reserve-budget.h"
 #include "ggml-cuda/ssd/reserve-registry.h"

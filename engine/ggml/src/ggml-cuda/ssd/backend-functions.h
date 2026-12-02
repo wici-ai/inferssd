@@ -12,6 +12,7 @@ bool ggml_cuda_moe_stream_mmvq_quantize_dev(int, const float *, int64_t, int64_t
 bool ggml_cuda_moe_stream_mmvq_q8_dev(int, const void *, int64_t, int64_t, size_t, const void *, float *, cudaStream_t);
 bool ggml_cuda_moe_stream_mmvq_supports(int);
 bool ggml_cuda_moe_stream_mm_supports(int);
+bool ggml_cuda_moe_stream_mm_supports_bf16_output_inner(int device);
 void * ggml_cuda_moe_stream_mm_create(int);
 void ggml_cuda_moe_stream_mm_destroy(void *);
 void ggml_cuda_moe_stream_mm_release(void *);
