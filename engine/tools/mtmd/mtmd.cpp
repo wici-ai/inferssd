@@ -154,6 +154,7 @@ struct mtmd_context {
     // these are not token, but strings used to mark the beginning and end of image/audio embeddings
     std::string img_beg;
     std::string img_end;
+    bool has_prompt_img_size = false;
     std::string aud_beg;
     std::string aud_end;
 
@@ -452,6 +453,13 @@ struct mtmd_context {
                     img_beg = "<|media_begin|>";
                     img_end = "<|media_end|>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
+                } break;
+            case PROJECTOR_TYPE_KIMIK31:
+                {
+                    img_beg = "<|media_begin|>";
+                    img_end = "<|media_end|>";
+                    has_prompt_img_size = true;
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_kimik31>(ctx_v);
                 } break;
             case PROJECTOR_TYPE_LIGHTONOCR:
                 {
@@ -797,6 +805,10 @@ struct mtmd_tokenizer {
 
             if (!ctx->img_beg.empty()) {
                 add_text(ctx->img_beg, true); // add image begin token
+            }
+            if (ctx->has_prompt_img_size) {
+                const std::string size = std::to_string(bitmap->nx) + "x" + std::to_string(bitmap->ny);
+                add_text("image " + size + "<|media_content|>", true);
             }
 
             // sanity check

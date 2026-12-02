@@ -970,6 +970,35 @@ bool mtmd_image_preprocessor_dyn_size::preprocess(const clip_image_u8 & img, cli
     return true;
 }
 
+bool mtmd_image_preprocessor_kimik31::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
+    const int patch_size = hparams.patch_size;
+    const int alignment = patch_size * hparams.n_merge;
+    GGML_ASSERT(patch_size > 0 && alignment > 0 && hparams.image_max_pixels > 0);
+
+    // Moonshot's processor limits both the patch count and the patches on either side.
+    const int side_pixels = 512 * patch_size;
+    const int64_t patch_limit = hparams.image_max_pixels / (patch_size * patch_size);
+    const double n_patches = double(std::max(1, img.nx / patch_size)) * std::max(1, img.ny / patch_size);
+    const double scale = std::min({1.0, std::sqrt(patch_limit / n_patches),
+                                  double(side_pixels) / img.nx, double(side_pixels) / img.ny});
+    const int width  = std::clamp(static_cast<int>(img.nx * scale), 1, side_pixels);
+    const int height = std::clamp(static_cast<int>(img.ny * scale), 1, side_pixels);
+
+    clip_image_u8 content;
+    img_tool::resize(img, content, {width, height}, hparams.image_resize_algo, false);
+
+    clip_image_u8 padded;
+    padded.nx = CLIP_ALIGN(width, alignment);
+    padded.ny = CLIP_ALIGN(height, alignment);
+    padded.buf.resize(3 * size_t(padded.nx) * padded.ny, 0);
+    img_tool::composite(padded, content, 0, 0);
+
+    clip_image_f32_ptr img_f32(clip_image_f32_init());
+    img_u8_to_f32(padded, *img_f32, hparams.image_mean, hparams.image_std);
+    output.entries.push_back(std::move(img_f32));
+    return true;
+}
+
 //
 // mtmd_image_preprocessor_longest_edge
 //
