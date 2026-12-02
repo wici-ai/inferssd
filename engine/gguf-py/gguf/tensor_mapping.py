@@ -763,6 +763,14 @@ class TensorNameMap:
             "layers.{bid}.feed_forward.shared_expert_output_norm",         # ergo
         ),
 
+        MODEL_TENSOR.FFN_NORM_ADA_DOWN: (
+            "model.layers.{bid}.ada_rms_norm.linear1",
+        ),
+
+        MODEL_TENSOR.FFN_NORM_ADA_UP: (
+            "model.layers.{bid}.ada_rms_norm.linear2",
+        ),
+
         MODEL_TENSOR.FFN_POST_NORM: (
             "model.layers.{bid}.mlp.combine_output_norm",  # HY V4 Flash
             "model.layers.{bid}.mlp.post_fc2_norm",       # HY V4 Flash dense FFN
@@ -2719,6 +2727,7 @@ class TensorNameMap:
             "sound_encoder.encoder.subsampling.layers.{bid}", # parakeet
             "speaker_encoder.blocks.{bid}.conv",
             "audio_tower.conv{bid}", # ultravox
+            "audio_tower.embedder.conv{bid}", # voxtral realtime
             "conformer.pre_encode.conv.{bid}", # lfm2
             "model.audio_tower.subsample_conv_projection.conv_{bid}.conv", # gemma3n
             "conformer.subsample_conv_projection.layer{bid}.conv", # gemma4
@@ -2816,6 +2825,7 @@ class TensorNameMap:
             "encoder.layer_norm", # mimo-audio-tokenizer
             "audio_encoder.dots_encoder.speech_encoder.layer_norm", # dots3note
             "audio_tower.layer_norm", # ultravox
+            "audio_tower.norm", # voxtral realtime
             "audio_tower.ln_post", # qwen2omni
         ),
 
@@ -2925,6 +2935,7 @@ class TensorNameMap:
             "sound_encoder.encoder.layers.{bid}.self_attn.o_proj", # parakeet
             "encoder.layers.{bid}.attn.to_out", # Granite Speech
             "audio_tower.layers.{bid}.self_attn.out_proj", # ultravox
+            "audio_tower.layers.{bid}.self_attn.o_proj", # voxtral realtime
             "conformer.layers.{bid}.self_attn.linear_out", # lfm2
             "conformer.layers.{bid}.attention.post", # gemma3n
             "conformer.layers.{bid}.self_attn.post", # gemma4
@@ -2963,12 +2974,14 @@ class TensorNameMap:
             "sound_encoder.encoder.layers.{bid}.feed_forward1.linear1", # parakeet
             "encoder.layers.{bid}.ff1.up_proj", # Granite Speech
             "audio_tower.layers.{bid}.fc1", # ultravox
+            "audio_tower.layers.{bid}.mlp.up_proj", # voxtral realtime
             "conformer.layers.{bid}.feed_forward1.linear1", # lfm2
             "conformer.layers.{bid}.ffw_layer_start.ffw_layer_1", # gemma3n
             "conformer.layers.{bid}.feed_forward1.ffw_layer_1", # gemma4
         ),
 
         MODEL_TENSOR.A_ENC_FFN_GATE: (
+            "audio_tower.layers.{bid}.mlp.gate_proj", # voxtral realtime
             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.fc1_gate", # dots3note (split from fc1 in conversion code)
         ),
 
@@ -2978,6 +2991,7 @@ class TensorNameMap:
             "sound_encoder.encoder.layers.{bid}.feed_forward1.linear2", # parakeet
             "encoder.layers.{bid}.ff1.down_proj", # Granite Speech
             "audio_tower.layers.{bid}.fc2", # ultravox
+            "audio_tower.layers.{bid}.mlp.down_proj", # voxtral realtime
             "conformer.layers.{bid}.feed_forward1.linear2", # lfm2
             "conformer.layers.{bid}.ffw_layer_start.ffw_layer_2", # gemma3n
             "conformer.layers.{bid}.feed_forward1.ffw_layer_2", # gemma4
