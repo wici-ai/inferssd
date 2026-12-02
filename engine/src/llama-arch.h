@@ -163,6 +163,7 @@ enum llm_arch {
     LLM_ARCH_LIMITE = 150,
     LLM_ARCH_HY_V3 = 151,
     LLM_ARCH_KOKORO = 152,
+    LLM_ARCH_POCKETTTS = 153,
 };
 
 enum llm_kv {

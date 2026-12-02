@@ -237,6 +237,10 @@ struct llm_build_bailingmoe : public llm_graph_context {
     llm_build_bailingmoe(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_pockettts : public llm_graph_context {
+    llm_build_pockettts(const llama_model & model, const llm_graph_params & params);
+};
+
 struct llm_build_kokoro : public llm_graph_context {
     llm_build_kokoro(const llama_model & model, const llm_graph_params & params);
 };
