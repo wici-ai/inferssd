@@ -19372,16 +19372,10 @@ class D1OmniModel(LFM2Model):
         return {name: get for name, get in tensors.items() if not name.startswith(("vision.", "audio."))}
 
     def set_vocab(self):
-        super().set_vocab()
-        # the systemone template writes the BOS, after the media
+        self._set_vocab_gpt2(preserve_tokenizer_options=True)
+        # The systemone template writes the BOS, after the media.
         self.gguf_writer.remove_key(gguf.Keys.Tokenizer.ADD_BOS)
         self.gguf_writer.add_add_bos_token(False)
-        config_path = self.dir_model / "tokenizer_config.json"
-        if config_path.is_file():
-            with config_path.open(encoding="utf-8") as file:
-                config = json.load(file)
-            if isinstance(clean_spaces := config.get("clean_up_tokenization_spaces"), bool):
-                self.gguf_writer.add_clean_spaces(clean_spaces)
         self.gguf_writer.add_token_type_count(3)  # choice, score, noul
         self.gguf_writer.add_chat_template([{"name": "systemone", "template": self._systemone_template()}])
 
