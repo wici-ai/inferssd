@@ -775,6 +775,7 @@ struct llm_graph_params {
             cpu_sink_prefill == other.cpu_sink_prefill &&
             cpu_sink_prefill_hint == other.cpu_sink_prefill_hint &&
             cpu_sink_runtime == other.cpu_sink_runtime &&
+            cparams.ssd_measure_experts == other.cparams.ssd_measure_experts &&
             cparams.embeddings  == other.cparams.embeddings  &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&

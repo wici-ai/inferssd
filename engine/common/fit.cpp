@@ -70,11 +70,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data(
         throw std::runtime_error("failed to load model");
     }
 
-    // A sizing probe must not open the live request's exclusive telemetry file or
-    // allocate its expert caches. Those are created once, after placement is chosen.
-    llama_context_params probe_context = *cparams;
-    probe_context.ssd_options = nullptr;
-    llama_context * ctx = llama_init_from_model(model, probe_context);
+    // A no-allocation context measures the routed graph without opening the live SSD runtime.
+    llama_context * ctx = llama_init_from_model(model, *cparams);
     if (ctx == nullptr) {
         llama_model_free(model);
         llama_log_set(ud.original_logger.callback, ud.original_logger.user_data);

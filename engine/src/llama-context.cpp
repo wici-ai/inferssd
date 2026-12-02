@@ -50,7 +50,8 @@ llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
     model(model),
-    ssd_runtime(params.ssd_options ? std::make_unique<llama_ssd_context>(*params.ssd_options) : nullptr),
+    ssd_runtime(params.ssd_options && !model.hparams.no_alloc ?
+        std::make_unique<llama_ssd_context>(*params.ssd_options) : nullptr),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd())) {
@@ -87,11 +88,18 @@ llama_context::llama_context(
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv      = params.offload_kqv;
     cparams.no_perf          = params.no_perf;
-    if (ssd_runtime) {
-        const auto * engram = ssd_runtime->settings.integer("model.engram_prefetch");
-        const auto * hc = ssd_runtime->settings.integer("model.hc_fused");
+    if (params.ssd_options) {
+        const auto & settings = params.ssd_options->settings;
+        const auto * engram = settings.integer("model.engram_prefetch");
+        const auto * hc = settings.integer("model.hc_fused");
         if (engram) { cparams.ssd_engram_prefetch = *engram != 0; }
         if (hc) { cparams.ssd_hc_fused = *hc != 0; }
+        // A dry placement still needs the executor's graph footprint. Its expert source settings are
+        // used for eligibility without opening the live source index, telemetry, or caches.
+        cparams.ssd_measure_experts = hparams.no_alloc && model.ssd_deferred_bytes() > 0 &&
+            !settings.sources()->empty() && cparams.n_seq_max == 1 &&
+            model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
+            (model.split_mode() != LLAMA_SPLIT_MODE_ROW || model.n_devices() <= 1);
     }
     cparams.pooling_type     = params.pooling_type;
     cparams.warmup           = false;

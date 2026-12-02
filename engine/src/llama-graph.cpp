@@ -1758,6 +1758,27 @@ llama_expert_gating_func_type gating_op,
     return hint;
 }
 
+static bool can_measure_grouped_experts(ggml_backend_t backend, const llama_ssd::expert_inputs & inputs) {
+    const auto registry = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    const auto supports = registry ? reinterpret_cast<ssd::cpu::supports_expert_format>(
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_cpu_ssd_supports_expert_format")) : nullptr;
+    if (!supports) { return false; }
+
+    const ggml_tensor * roles[SSD_EXPERT_ROLES] = {inputs.up, inputs.gate, inputs.down};
+    ssd_expert_format format{};
+    for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+        const auto * tensor = roles[r];
+        if (!tensor->buffer || !ggml_backend_buft_is_host(ggml_backend_buffer_get_type(tensor->buffer)) ||
+                tensor->ne[0] <= 0 || tensor->ne[0] > 16384 || tensor->ne[1] <= 0 || tensor->ne[1] > 16384 ||
+                tensor->ne[2] <= 0 || tensor->ne[2] > 65536) {
+            return false;
+        }
+        format.role[r] = {int32_t(tensor->type), int32_t(tensor->ne[0]), int32_t(tensor->ne[1]),
+            tensor->nb[1], tensor->nb[2]};
+    }
+    return supports(&format);
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -2138,28 +2159,36 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 
-    // The context's typed runtime selects CPU decode and grouped prefill.
-    if (cpu_sink_decode || cpu_sink_prefill) {
+    const bool run_grouped = cpu_sink_decode || cpu_sink_prefill;
+    bool measure_grouped = false;
+    llama_ssd::expert_validation adapted;
+    if (run_grouped || cparams.ssd_measure_experts) {
         GGML_ASSERT(n_tokens >= 1);
 
         const auto requirements = llama_ssd::describe_experts(arch, hparams, il);
         const auto expected_gate = requirements.activation == llama_ssd::expert_activation::situ ? LLM_FFN_SITU : LLM_FFN_SILU;
         const llama_ssd::expert_inputs inputs = {
-            backend_cpu != nullptr, cpu_sink_runtime != nullptr, up_exps, gate_exps, down_exps,
+            backend_cpu != nullptr, cpu_sink_runtime != nullptr || cparams.ssd_measure_experts,
+            up_exps, gate_exps, down_exps,
             gate_up_exps, gate_up_exps_b, gate_inp_b, up_exps_b, gate_exps_b, down_exps_b,
             up_exps_s, gate_exps_s, down_exps_s, n_embd, n_tokens, type_op == expected_gate,
             cpu_sink_prefill, weight_before_ffn, loras && !loras->empty(),
             post_exp_norm, post_exp_norm_eps, w_scale};
-        const auto adapted = llama_ssd::validate_experts(requirements, inputs);
-        if (!adapted.accepted()) {
+        adapted = llama_ssd::validate_experts(requirements, inputs);
+        if (run_grouped && !adapted.accepted()) {
             throw std::runtime_error("layer " + std::to_string(il) + ": " +
                 llama_ssd::describe_refusal(adapted.refusal));
         }
+        measure_grouped = cparams.ssd_measure_experts && adapted.accepted() &&
+            can_measure_grouped_experts(backend_cpu, inputs);
+    }
+    if (run_grouped || measure_grouped) {
         const auto & execution = adapted.execution;
 
         auto descriptor = std::make_unique<llama_ssd_cpu_sink_node>();
         descriptor->cpu_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
-        descriptor->runtime = cpu_sink_runtime->by_layer.at(il);
+        // The sizing node has the live CPU placement and tensor shapes. The metadata-only context cannot execute it.
+        descriptor->runtime = run_grouped ? cpu_sink_runtime->by_layer.at(il) : nullptr;
         descriptor->situ_beta = hparams.situ_beta;
         descriptor->situ_linear_beta = hparams.situ_linear_beta;
         switch (execution.activation) {
