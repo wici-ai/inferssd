@@ -13981,7 +13981,7 @@ class DeepseekV2Model(TextModel):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        hparams: dict = ModelBase.load_hparams(self.dir_model, is_mistral_format=False)
+        hparams = self.hparams if self.is_mistral_format else ModelBase.load_hparams(self.dir_model, False)
         self.origin_hf_arch = hparams.get('architectures', [None])[0]
 
         # special handling for Deepseek OCR
@@ -16360,6 +16360,181 @@ class Inkling2Model(TextModel):
             yield from super().modify_tensors(data_torch, name, bid)
 
 
+
+class Inkling2DSparkModel(Inkling2Model):
+    """Inkling2 DSpark draft (mtp.safetensors) as a DFLASH GGUF, export with --dspark"""
+    model_arch = gguf.MODEL_ARCH.DFLASH
+
+    _TARGET = {
+        "model.llm.unembed.weight": "target.unembed",
+        "model.language_model.unembed.weight": "target.unembed",
+        "lm_head.weight": "target.unembed",
+        "model.llm.embed_norm.weight": "target.embed_norm",
+        "model.language_model.embed_norm.weight": "target.embed_norm",
+        "model.language_model.embed_tokens.embed_norm.weight": "target.embed_norm",
+    }
+
+    _LAYER = {
+        "self_attn.k_proj_ctx.weight": gguf.MODEL_TENSOR.DFLASH_ATTN_K_CTX,
+        "self_attn.v_proj_ctx.weight": gguf.MODEL_TENSOR.DFLASH_ATTN_V_CTX,
+        "self_attn.k_norm_ctx.weight": gguf.MODEL_TENSOR.DFLASH_ATTN_K_CTX_NORM,
+        "dflare_norm.weight":          gguf.MODEL_TENSOR.DFLASH_CTX_NORM,
+    }
+
+    _ROOT = {
+        "target.embed_norm":                gguf.MODEL_TENSOR.TOKEN_EMBD_NORM,
+        "mtp.norm.weight":                  gguf.MODEL_TENSOR.OUTPUT_NORM,
+        "mtp.markov_head.markov_w1.weight": gguf.MODEL_TENSOR.DSPARK_MARKOV_W1,
+        "mtp.markov_head.rnn_proj.weight":  gguf.MODEL_TENSOR.DSPARK_JOINT_PROJ,
+        "mtp.markov_head.rnn_proj.bias":    gguf.MODEL_TENSOR.DSPARK_JOINT_PROJ,
+        "mtp.markov_head.dflare_norm.weight": gguf.MODEL_TENSOR.DSPARK_MARKOV_CTX_NORM,
+    }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        hp = self.hparams
+        mtp = hp.get("mtp_config")
+        if not mtp:
+            raise ValueError("Inkling2 DSpark export needs the mtp_config")
+        if mtp.get("markov_head_type") != "rnn_hidden" or mtp.get("q_bias") or mtp.get("o_bias") or mtp["hidden_size"] != hp["hidden_size"]:
+            raise ValueError(f"Inkling2 DSpark: unsupported mtp_config {mtp}")
+        # ids count loop passes, the last id is the final norm output
+        n_visits = self.block_count
+        if (loop := hp.get("loop_config")) is not None:
+            n_visits += (loop["num_passes"] - 1) * (loop["core_end"] - loop["core_start"])
+        targets = mtp["target_layer_ids"]
+        if len(targets) < 2 or targets != sorted(set(targets)) or targets[-1] != n_visits:
+            raise ValueError(f"Inkling2 DSpark: target_layer_ids {targets} must be sorted and end at {n_visits}")
+        self.mtp = mtp
+        self.block_count = mtp["num_hidden_layers"]
+        self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        if remote_hf_model_id is not None:
+            raise NotImplementedError("Inkling2 DSpark export needs a local checkpoint")
+        tensors = self.index_local_tensors("mtp")
+        tensors.update(self.index_local_tensors("model"))
+        draft = {}
+        for name, load in tensors.items():
+            if name in self._TARGET:
+                draft[self._TARGET[name]] = load
+            elif name.startswith("layers."):
+                draft[f"model.{name}"] = load
+            elif not name.startswith(("model.", "lm_head.")):
+                draft[f"mtp.{name}"] = load
+        return draft
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        names = ("target.unembed", "mtp.markov_head.hidden_out.weight", "mtp.markov_head.hidden_out.bias")
+        if any(name not in self.model_tensors for name in names):
+            raise ValueError("Inkling2 DSpark requires the target unembedding and Markov output tensors")
+        source, weight, bias = (self.model_tensors.pop(name)() for name in names)
+        weight = LazyTorchTensor.to_eager(weight).double()
+        bias = LazyTorchTensor.to_eager(bias).double()
+        n_vocab = self.hparams["unpadded_vocab_size"]
+        if source.ndim != 2 or source.shape[0] < n_vocab or weight.ndim != 2 or (
+            weight.shape[0] != source.shape[1] or bias.shape != (source.shape[1],)
+        ):
+            raise ValueError("Inkling2 DSpark Markov output does not match the target vocabulary and embedding size")
+
+        def chunks(value: Tensor, qtype: gguf.GGMLQuantizationType) -> Iterable[np.ndarray]:
+            for start in range(0, n_vocab, 4096):
+                rows = LazyTorchTensor.to_eager(source[start:min(start + 4096, n_vocab)]).double()
+                yield gguf.quants.quantize((rows @ value).float().numpy(), qtype)
+
+        # Fold the target unembedding in FP64. Keep the bias in F32 and use the requested
+        # file type for the matrix, with the same row-width fallback as the regular converter.
+        qtypes = {
+            gguf.LlamaFileType.ALL_F32: gguf.GGMLQuantizationType.F32,
+            gguf.LlamaFileType.MOSTLY_F16: gguf.GGMLQuantizationType.F16,
+            gguf.LlamaFileType.MOSTLY_BF16: gguf.GGMLQuantizationType.BF16,
+            gguf.LlamaFileType.MOSTLY_Q8_0: gguf.GGMLQuantizationType.Q8_0,
+            gguf.LlamaFileType.MOSTLY_TQ1_0: gguf.GGMLQuantizationType.TQ1_0,
+            gguf.LlamaFileType.MOSTLY_TQ2_0: gguf.GGMLQuantizationType.TQ2_0,
+        }
+        for suffix, value, shape, qtype in (
+            (".weight", weight, (n_vocab, weight.shape[1]), qtypes[self.ftype]),
+            (".bias", bias, (n_vocab,), gguf.GGMLQuantizationType.F32),
+        ):
+            sample = np.broadcast_to(np.zeros((), dtype=np.float32), (1, *shape[1:]))
+            try:
+                encoded = gguf.quants.quantize(sample, qtype)
+            except gguf.QuantError as error:
+                logger.warning("%s, %s", error, "falling back to F16")
+                qtype = gguf.GGMLQuantizationType.F16
+                encoded = gguf.quants.quantize(sample, qtype)
+            schema = np.broadcast_to(np.zeros((), dtype=encoded.dtype), (n_vocab, *encoded.shape[1:]))
+            wire = self.format_tensor_name(gguf.MODEL_TENSOR.DSPARK_MARKOV_W2, suffix=suffix)
+            self.gguf_writer.add_tensor(wire, schema, raw_dtype=qtype, chunks=lambda value=value, qtype=qtype: chunks(value, qtype))
+        return ()
+
+    def prepare_metadata(self, vocab_only: bool):
+        from_dir = self.fname_out.is_dir()
+        super().prepare_metadata(vocab_only=vocab_only)
+        if from_dir:
+            self.fname_out = self.fname_out.parent / f"dspark-{self.fname_out.name}"
+
+    def set_vocab(self):
+        super().set_vocab()
+        # block uses mask_embd, mask token id is not used
+        self.gguf_writer.add_mask_token_id(0)
+
+    def set_gguf_parameters(self):
+        hp, mtp = self.hparams, self.mtp
+        n = self.block_count
+        w = self.gguf_writer
+        w.add_block_count(n)
+        w.add_context_length(mtp["max_position_embeddings"])
+        w.add_embedding_length(mtp["hidden_size"])
+        w.add_feed_forward_length(mtp["intermediate_size"])
+        w.add_head_count(mtp["num_attention_heads"])
+        w.add_head_count_kv(mtp["num_key_value_heads"])
+        w.add_key_length(mtp["head_dim"])
+        w.add_value_length(mtp["head_dim"])
+        w.add_rope_dimension_count(mtp["head_dim"])
+        w.add_rope_freq_base(float(mtp["rope_theta"]))
+        w.add_layer_norm_rms_eps(mtp["rms_norm_eps"])
+        # the block sees W positions before the anchor, llama.cpp SWA sees n_swa - 1
+        w.add_sliding_window(mtp["sliding_window_size"] + 1)
+        w.add_sliding_window_pattern([i in mtp["local_layer_ids"] for i in range(n)])
+        w.add_final_logit_softcapping(hp["final_logit_softcapping"])
+        w.add_block_size(mtp["block_size"])
+        w.add_target_layers(mtp["target_layer_ids"])
+        # slot 0 is the anchor, it does not predict a token
+        w.add_sample_from_anchor(False)
+        w.add_has_confidence_head(False)
+        w.add_has_markov_context(mtp["markov_head_type"] == "rnn_hidden")
+        w.add_file_type(self.ftype)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name == "mtp.markov_head.markov_w1.weight":
+            data_torch = data_torch[:self.hparams["unpadded_vocab_size"]]
+        if name in self._ROOT:
+            suffix = ".bias" if name.endswith(".bias") else ".weight"
+            yield self.format_tensor_name(self._ROOT[name], None, suffix), data_torch
+            return
+        if name == "mtp.fuse_weight":
+            if tuple(data_torch.shape) != (self.block_count + 1, len(self.mtp["target_layer_ids"])):
+                raise ValueError(f"Inkling2 DSpark: unexpected fuse_weight shape {tuple(data_torch.shape)}")
+            # one row per draft layer, the last row is for the markov head
+            alpha = torch.softmax(data_torch.float(), dim=-1)
+            for i in range(self.block_count):
+                yield self.format_tensor_name(gguf.MODEL_TENSOR.DFLASH_CTX_MIX, i), alpha[i]
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.DSPARK_MARKOV_CTX_MIX), alpha[-1]
+            return
+        if name == "mtp.mask_embed":
+            # copy the one mask embedding to each mask slot
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.DSPARK_MASK_EMBD), data_torch.unsqueeze(0).expand(self.mtp["block_size"] - 1, -1).contiguous()
+            return
+        if name.startswith("mtp."):
+            raise ValueError(f"Inkling2 DSpark: unexpected tensor {name!r}")
+        assert bid is not None
+        key = name.removeprefix(f"model.layers.{bid}.")
+        if key in self._LAYER:
+            yield self.format_tensor_name(self._LAYER[key], bid), data_torch
+            return
+        yield from TextModel.modify_tensors(self, data_torch, name, bid)
+
 @ModelBase.register("Inkling2LoopForConditionalGeneration", "Inkling2LoopForCausalLM")
 class Inkling2LoopModel(Inkling2Model):
     model_arch = gguf.MODEL_ARCH.INKLING2_LOOP
@@ -16928,6 +17103,25 @@ class DeepseekV4Model(TextModel):
         tensors = super().index_tensors(remote_hf_model_id=remote_hf_model_id)
         return {name: load for name, load in tensors.items() if not name.startswith(("vision.", "aligner.", "image_", "mtp."))}
 
+    def index_mtp_tensors(self, remote_hf_model_id: str | None, rename: Callable[[str], str]) -> dict[str, Callable[[], Tensor]]:
+        if remote_hf_model_id is None:
+            tensors = TextModel.index_tensors(self)
+            return {rename(name): source for name, source in tensors.items() if name.startswith("mtp.")}
+
+        from huggingface_hub import hf_hub_download
+
+        with open(self.dir_model / "model.safetensors.index.json", "r", encoding="utf-8") as f:
+            weight_map = json.load(f)["weight_map"]
+        part_names = sorted({part for name, part in weight_map.items() if name.startswith("mtp.")})
+        tensors = {}
+        for part_name in part_names:
+            path = Path(hf_hub_download(repo_id=remote_hf_model_id, filename=part_name))
+            with gguf.utility.SafetensorsLocal(path) as part:
+                for name in part.keys():
+                    if name.startswith("mtp."):
+                        tensors[rename(name)] = self.lazy_local_tensor(part[name])
+        return tensors
+
     def set_vocab(self):
         self._set_vocab_gpt2(preserve_tokenizer_options=True)
 
@@ -16983,8 +17177,9 @@ class DeepseekV4Model(TextModel):
             self.model_tensors[weight_name] = lambda w=weight, s=scale: self.dequant_fp8(w(), s())
             self.fp8_dequantized.add(weight_name)
 
-    def write_mxfp4_experts(self, bid: int, projection: str, key: gguf.MODEL_TENSOR) -> None:
-        names = [f"layers.{bid}.ffn.experts.{eid}.{projection}" for eid in range(self.hparams["n_routed_experts"])]
+    def write_mxfp4_experts(self, bid: int, projection: str, key: gguf.MODEL_TENSOR, n_experts: int | None = None) -> None:
+        n_experts = self.hparams["n_routed_experts"] if n_experts is None else n_experts
+        names = [f"layers.{bid}.ffn.experts.{eid}.{projection}" for eid in range(n_experts)]
         pairs = [(self.model_tensors.pop(name + ".weight"), self.model_tensors.pop(name + ".scale")) for name in names]
         rows, packed_columns = pairs[0][0]().shape
         shape = (len(pairs), rows, packed_columns * 2 // 32 * 17)
@@ -17140,23 +17335,7 @@ class DeepseekV4DSparkModel(DeepseekV4Model):
         self.hparams["num_hash_layers"] = 0
 
     def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
-        if remote_hf_model_id is None:
-            tensors = TextModel.index_tensors(self)
-            return {self._rekey_mtp_tensor_name(name): source for name, source in tensors.items() if name.startswith("mtp.")}
-
-        from huggingface_hub import hf_hub_download
-
-        with open(self.dir_model / "model.safetensors.index.json", "r", encoding="utf-8") as f:
-            weight_map = json.load(f)["weight_map"]
-        part_names = sorted({part for name, part in weight_map.items() if name.startswith("mtp.")})
-        tensors = {}
-        for part_name in part_names:
-            path = Path(hf_hub_download(repo_id=remote_hf_model_id, filename=part_name))
-            with gguf.utility.SafetensorsLocal(path) as part:
-                for name in part.keys():
-                    if name.startswith("mtp."):
-                        tensors[self._rekey_mtp_tensor_name(name)] = self.lazy_local_tensor(part[name])
-        return tensors
+        return self.index_mtp_tensors(remote_hf_model_id, self._rekey_mtp_tensor_name)
 
     @staticmethod
     def _rekey_mtp_tensor_name(name: str) -> str:
@@ -17383,6 +17562,128 @@ class DeepseekV41Model(DeepseekV4Model):
             return gguf.GGMLQuantizationType.F32 if self._f32 else gguf.GGMLQuantizationType.BF16
         return False
 
+
+
+class DeepseekV41DSparkModel(DeepseekV41Model):
+    """DeepSeek-V4.1 DSpark speculative draft (mtp.0..2 of the checkpoint) as a DFLASH GGUF (`--dspark`).
+
+    Layout = the V4 DSpark draft (conversion/deepseek.py DeepseekV4DSparkModel) with V4.1's differences flagged by
+    `dflash.hyper_connection.single_pass`: stages blk.0..2 (MXFP4 experts bit-exact, dense BF16), mtp.0.main_proj /
+    main_norm -> fc / enc.output_norm, mtp.2.norm -> output_norm, markov_head.embed / head -> markov_w1 / markov_w2,
+    confidence_head.proj -> conf_proj (F32), no hc_head. Token embeddings and the lm head are the target's (shared at
+    runtime through ctx_other). target_layers are the V4.1 ids as-is: the draft reads the attention input of those
+    layers, which is what llama_set_embeddings_layer_inp extracts.
+    """
+    model_arch = gguf.MODEL_ARCH.DFLASH
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        hp = self.hparams
+        self._n_main = hp["num_hidden_layers"]
+        self._n_stage = hp["num_nextn_predict_layers"]
+        if self._n_stage <= 0 or "dspark_block_size" not in hp:
+            raise ValueError("DeepSeek-V4.1 DSpark export needs num_nextn_predict_layers > 0 and the dspark_* config")
+        # stages keep main-model block ids (mtp.M -> layers.n_main+M); format_tensor_name() maps them back
+        self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self._n_stage)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        hp = {**self.hparams, **self.hparams.get("text_config", {})}
+        main = hp["num_hidden_layers"]
+        stages = hp.get("num_nextn_predict_layers", 0)
+
+        def rename(name: str) -> str:
+            match = re.fullmatch(r"mtp\.(\d+)\.(.+)", name)
+            if match is None or int(match[1]) >= stages:
+                raise ValueError(f"Unexpected DSpark stage in {name!r}")
+            stage, rest = int(match[1]), match[2]
+            if rest.startswith(("markov_head.", "confidence_head.")):
+                return f"dspark.{rest}"
+            return f"layers.{main + stage}.{rest}"
+
+        return self.index_mtp_tensors(remote_hf_model_id, rename)
+
+    def format_tensor_name(self, key: gguf.MODEL_TENSOR, bid: int | None = None, suffix: str = ".weight") -> str:
+        if bid is not None and bid >= self._n_main:
+            bid -= self._n_main
+        return super().format_tensor_name(key, bid, suffix)
+
+    def set_vocab(self):
+        super().set_vocab()
+        self.gguf_writer.add_mask_token_id(self.hparams["dspark_noise_token_id"])
+
+    def set_gguf_parameters(self):
+        hp = self.hparams
+        n = self._n_stage
+        w = self.gguf_writer
+        w.add_block_count(n)
+        w.add_context_length(hp["max_position_embeddings"])
+        w.add_embedding_length(hp["hidden_size"])
+        w.add_feed_forward_length(hp["moe_intermediate_size"])
+        w.add_head_count(hp["num_attention_heads"])
+        w.add_head_count_kv(1)
+        w.add_key_length(hp["head_dim"])
+        w.add_value_length(hp["head_dim"])
+        w.add_rope_dimension_count(hp["qk_rope_head_dim"])
+        # compress-ratio-0 layers: plain rope at rope_theta, no YaRN
+        w.add_rope_freq_base(float(hp["rope_theta"]))
+        w.add_layer_norm_rms_eps(hp["rms_norm_eps"])
+        w.add_q_lora_rank(hp["q_lora_rank"])
+        w.add_sliding_window(hp["sliding_window"])
+        w.add_expert_count(hp["dspark_n_routed_experts"])
+        w.add_expert_used_count(hp["dspark_num_experts_per_tok"])
+        w.add_expert_feed_forward_length(hp["moe_intermediate_size"])
+        w.add_expert_shared_count(hp["n_shared_experts"])
+        w.add_expert_weights_scale(hp["routed_scaling_factor"])
+        w.add_expert_weights_norm(hp["norm_topk_prob"])
+        w.add_expert_gating_func(gguf.ExpertGatingFuncType.SQRTSOFTPLUS)
+        w.add_swiglu_clamp_exp([hp["swiglu_limit"]] * n)
+        w.add_swiglu_clamp_shexp([hp["swiglu_limit"]] * n)
+        w.add_attention_output_group_count(hp["o_groups"])
+        w.add_attention_output_lora_rank(hp["o_lora_rank"])
+        w.add_attention_compress_ratios([0] * n)
+        w.add_hyper_connection_count(hp["hc_mult"])
+        w.add_hyper_connection_sinkhorn_iterations(hp["hc_sinkhorn_iters"])
+        w.add_hyper_connection_epsilon(hp["hc_eps"])
+        w.add_hyper_connection_single_pass(True)
+        w.add_block_size(hp["dspark_block_size"])
+        w.add_target_layers(hp["dspark_target_layer_ids"])
+        w.add_sample_from_anchor(True)
+        w.add_has_confidence_head(True)
+        w.add_file_type(self.ftype)
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        n_expert = self.hparams["dspark_n_routed_experts"]
+        for bid in range(self._n_main, self._n_main + self._n_stage):
+            self.write_mxfp4_experts(bid, "w1", gguf.MODEL_TENSOR.FFN_GATE_EXP, n_expert)
+            self.write_mxfp4_experts(bid, "w2", gguf.MODEL_TENSOR.FFN_DOWN_EXP, n_expert)
+            self.write_mxfp4_experts(bid, "w3", gguf.MODEL_TENSOR.FFN_UP_EXP, n_expert)
+        return ()
+
+    _DSPARK_ROOT: dict[str, gguf.MODEL_TENSOR] = {
+        "main_proj.weight": gguf.MODEL_TENSOR.FC,
+        "main_norm.weight": gguf.MODEL_TENSOR.ENC_OUTPUT_NORM,
+        "norm.weight": gguf.MODEL_TENSOR.OUTPUT_NORM,
+        "dspark.markov_head.embed.weight": gguf.MODEL_TENSOR.DSPARK_MARKOV_W1,
+        "dspark.markov_head.head.weight": gguf.MODEL_TENSOR.DSPARK_MARKOV_W2,
+        "dspark.confidence_head.proj.weight": gguf.MODEL_TENSOR.DSPARK_CONF_PROJ,
+    }
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.endswith(".ffn.gate.bias_vl"):
+            return
+        if name in self._DSPARK_ROOT:
+            yield self.format_tensor_name(self._DSPARK_ROOT[name], None), data_torch
+            return
+        m = re.match(r"layers\.\d+\.(main_proj\.weight|main_norm\.weight|norm\.weight)$", name)
+        if m is not None:
+            yield self.format_tensor_name(self._DSPARK_ROOT[m.group(1)], None), data_torch
+            return
+        yield from super().modify_tensors(data_torch, name, bid)
+
+    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
+        if new_name == "conf_proj.weight":
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
 
 @ModelBase.register(
     "Mistral3ForConditionalGeneration",
@@ -23782,6 +24083,98 @@ class PixtralModel(LlavaVisionModel):
         return super().map_tensor_name(name, try_suffixes)
 
 
+
+class MistralLarge4DSparkModel(MistralLarge4Model):
+    """Mistral Large 4 DSpark draft (mtp_dspark.*) as a DFLASH GGUF, export with --dspark"""
+    model_arch = gguf.MODEL_ARCH.DFLASH
+
+    _DSPARK_ROOT: dict[str, gguf.MODEL_TENSOR] = {
+        "backbone.target_projection.weight": gguf.MODEL_TENSOR.FC,
+        "backbone.target_norm.weight":       gguf.MODEL_TENSOR.ENC_OUTPUT_NORM,
+        "backbone.final_norm.weight":        gguf.MODEL_TENSOR.OUTPUT_NORM,
+        "backbone.mask_embedding":           gguf.MODEL_TENSOR.DSPARK_MASK_EMBD,
+        "autoregressive_head.embedding.weight": gguf.MODEL_TENSOR.DSPARK_MARKOV_W1,
+        "autoregressive_head.output.weight":    gguf.MODEL_TENSOR.DSPARK_MARKOV_W2,
+        "autoregressive_head.joint_proj.weight": gguf.MODEL_TENSOR.DSPARK_JOINT_PROJ,
+        "autoregressive_head.joint_proj.bias":   gguf.MODEL_TENSOR.DSPARK_JOINT_PROJ,
+    }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        mtp = self.hparams.get("mtp") or {}
+        dspark = mtp.get("dspark")
+        if dspark is None:
+            raise ValueError("Mistral Large 4 DSpark export needs the mtp.dspark config")
+        assert dspark.get("head_type") == "rnn", f"unsupported DSpark head type: {dspark.get('head_type')}"
+        assert dspark.get("draft_input") == "position_specific", f"unsupported DSpark draft input: {dspark.get('draft_input')}"
+
+        windows = {int(v) for v in (mtp.get("ragged_attention") or "").split(",") if v.strip()}
+        assert len(windows) == 1, f"DSpark draft layers must share one sliding window, got {mtp.get('ragged_attention')}"
+
+        self._n_stage = int(mtp["n_layers"])
+        self._depth = int(mtp["depth"])
+        self._window = windows.pop()
+        self._target_layers = [int(v) for v in mtp["target_activation_layers"].split(",")]
+
+        self.layer_has_rope = [True] * self._n_stage
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        sources = MistralMoeModel.index_tensors(self, remote_hf_model_id=remote_hf_model_id)
+        tensors = {}
+        for name, load in sources.items():
+            if not name.startswith("mtp_dspark."):
+                continue
+            name = name.removeprefix("mtp_dspark.")
+            if name.startswith("backbone.layers."):
+                name = name.removeprefix("backbone.")
+            else:
+                name = f"dspark.{name}"
+            tensors[name] = load
+        return tensors
+
+    def set_vocab(self):
+        super().set_vocab()
+        # block uses mask_embd, mask token id is not used
+        self.gguf_writer.add_mask_token_id(0)
+
+    def set_gguf_parameters(self):
+        hp = self.hparams
+        w = self.gguf_writer
+        w.add_block_count(self._n_stage)
+        w.add_context_length(hp["max_position_embeddings"])
+        w.add_embedding_length(hp["hidden_size"])
+        w.add_feed_forward_length(hp["intermediate_size"])
+        w.add_head_count(hp["num_attention_heads"])
+        w.add_head_count_kv(1)
+        w.add_key_length(hp["kv_lora_rank"] + hp["qk_rope_head_dim"])
+        w.add_value_length(hp["kv_lora_rank"])
+        w.add_key_length_mla(hp["qk_nope_head_dim"] + hp["qk_rope_head_dim"])
+        w.add_value_length_mla(hp["v_head_dim"])
+        w.add_kv_lora_rank(hp["kv_lora_rank"])
+        w.add_rope_dimension_count(hp["qk_rope_head_dim"])
+        w.add_rope_freq_base(float(hp["rope_theta"]))
+        w.add_layer_norm_rms_eps(hp["rms_norm_eps"])
+        MistralModel.set_mistral_config(w, hp)
+        w.add_sliding_window(self._window)
+        w.add_final_logit_softcapping(hp["softmax_tanh_gating"])
+        w.add_block_size(self._depth)
+        # draft reads layer output = input of next layer
+        w.add_target_layers([layer + 1 for layer in self._target_layers])
+        w.add_sample_from_anchor(True)
+        w.add_has_confidence_head(False)
+        w.add_file_type(self.ftype)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.startswith("dspark."):
+            key = name.removeprefix("dspark.")
+            if key not in self._DSPARK_ROOT:
+                raise ValueError(f"Unexpected DSpark tensor {name!r}")
+            suffix = ".bias" if key.endswith(".bias") else ".weight"
+            yield (self.format_tensor_name(self._DSPARK_ROOT[key], None, suffix), data_torch)
+            return
+
+        yield from super().modify_tensors(data_torch, name, bid)
+
 @ModelBase.register("LightOnOCRForConditionalGeneration")
 class LightOnOCRVisionModel(LlavaVisionModel):
     is_mistral_format = False
@@ -28028,7 +28421,13 @@ def main() -> None:
         if args.dspark:
             if args.mmproj:
                 raise ValueError("--dspark exports text draft weights and cannot be combined with --mmproj")
-            draft_exporters = {DeepseekV4Model: DeepseekV4DSparkModel}
+            draft_exporters = {
+                DeepseekV4Model: DeepseekV4DSparkModel,
+                DeepseekV41Model: DeepseekV41DSparkModel,
+                MistralLarge4Model: MistralLarge4DSparkModel,
+                Inkling2Model: Inkling2DSparkModel,
+                Inkling2LoopModel: Inkling2DSparkModel,
+            }
             draft_exporter = draft_exporters.get(model_class)
             if draft_exporter is None:
                 raise ValueError(f"--dspark is not supported for {model_class.__name__}")

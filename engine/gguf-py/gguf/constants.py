@@ -107,6 +107,7 @@ class Keys:
         TARGET_LAYERS                     = "{arch}.target_layers"
         HIDDEN_ACT                        = "{arch}.hidden_activation"
         HAS_CONFIDENCE_HEAD               = "{arch}.has_confidence_head"
+        HAS_MARKOV_CONTEXT                = "{arch}.has_markov_context"
         SAMPLE_FROM_ANCHOR                = "{arch}.sample_from_anchor"
         SELECTOR_SOFTCAP_AFTER_CORRECTION = "{arch}.selector_softcap_after_correction"
         SELECTOR_TOP_K                    = "{arch}.selector_top_k"
@@ -345,6 +346,7 @@ class Keys:
         SINKHORN_ITERATIONS = "{arch}.hyper_connection.sinkhorn_iterations"
         EPSILON             = "{arch}.hyper_connection.epsilon"
         MAGNITUDE           = "{arch}.hyper_connection.magnitude"
+        SINGLE_PASS          = "{arch}.hyper_connection.single_pass"
 
     class WKV:
         HEAD_SIZE = "{arch}.wkv.head_size"
