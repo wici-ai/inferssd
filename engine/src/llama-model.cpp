@@ -5043,8 +5043,12 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     throw std::runtime_error("invalid DFlash target layer or block geometry");
                 }
                 hparams.n_embd_inp_enc_impl = target_layer_ids.size() * hparams.n_embd;
+                uint32_t specialized = 0;
                 if (ml.get_tensor_meta("selector_hidden.weight") || ml.get_tensor_meta("markov_w1.weight") ||
-                        ml.get_tensor_meta("blk.0.ctx_mix.weight") || ml.get_tensor_meta("d2t")) {
+                        ml.get_tensor_meta("blk.0.ctx_mix.weight") || ml.get_tensor_meta("d2t") ||
+                        ml.get_key("lilicorr.hidden_size", specialized, false) ||
+                        ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK, specialized, false) ||
+                        (ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, specialized, false) && specialized > 0)) {
                     throw std::runtime_error("this DFlash draft requires a specialized draft graph");
                 }
                 std::string activation = "silu";
