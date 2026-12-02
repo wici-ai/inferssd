@@ -11848,7 +11848,12 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
                     // output
                     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
-                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), { n_embd, n_vocab }, 0);
+                    uint32_t n_vocab_out = n_vocab;
+                    ml.get_key("apertus.vocab_size_out", n_vocab_out, false);
+                    if (!n_vocab_out || n_vocab_out > uint32_t(n_vocab)) {
+                        throw std::runtime_error("invalid Apertus output vocabulary size");
+                    }
+                    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab_out }, 0);
 
                     for (int i = 0; i < n_layer; ++i) {
                         auto & layer = layers[i];

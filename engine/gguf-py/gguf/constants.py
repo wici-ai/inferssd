@@ -101,6 +101,7 @@ class Keys:
         LANGUAGES                  = "general.languages"
 
     class LLM:
+        VOCAB_SIZE_OUT                    = "{arch}.vocab_size_out"
         CLASSIFIER_FREE_GUIDANCE = "{arch}.classifier_free_guidance"
         POST_NORM_EPS = "{arch}.post_norm_epsilon"
         BLOCK_SIZE                        = "{arch}.block_size"
@@ -397,6 +398,9 @@ class Keys:
         MIDDLE_ID            = "tokenizer.ggml.middle_token_id"
 
     class Decision:
+        MAX_HEAD_TOKENS = "{arch}.decision.max_head_tokens"
+        LABELS = "{arch}.decision.labels"
+        TEMPERATURE = "{arch}.decision.temperature.{name}"
         BLOCK_COUNT = "{arch}.decision.block_count"
         ROUTING_BLOCK_COUNT = "{arch}.decision.routing_block_count"
         HEAD_COUNT = "{arch}.decision.head_count"
@@ -458,6 +462,8 @@ class Keys:
         IMAGE_MAX_PIXELS    = "clip.vision.image_max_pixels"
         PREPROC_MIN_TILES   = "clip.vision.preproc_min_tiles"
         PREPROC_MAX_TILES   = "clip.vision.preproc_max_tiles"
+        PREPROC_TILE_SIZE = "clip.vision.preproc_tile_size"
+        PREPROC_MAX_PIXELS_TOLERANCE = "clip.vision.preproc_max_pixels_tolerance"
         PREPROC_IMAGE_SIZE  = "clip.vision.preproc_image_size"
         PATCH_SIZE          = "clip.vision.patch_size"
         EMBEDDING_LENGTH    = "clip.vision.embedding_length"
@@ -7079,7 +7085,28 @@ class GGUFValueType(IntEnum):
             raise ValueError(f"Unknown type: {type(val)}")
 
 
+class DecisionType:
+    LAYA    = "laya"     # head blocks + scorer on the hidden state of one marker token per option
+    OPENJEV = "openjev"  # logits of one label token per option
+    LEV     = "lev"      # same as openjev, noul is read from a rating scale
+    KEV     = "kev"      # dot product of the hidden states of the last token and of one end token per option
+    NIMBLE  = "nimble"   # same as openjev, the prompt lists all the questions of the request
+    CLEF    = "clef"     # joint head over all questions, one score per option
+    PPLX_DECIDER = "pplx-decider"  # same as openjev, label codes of 1 or 2 letters
+    VLLM_DECISION2 = "vllm-decision2"  # head over the end token of each option and the last token, one score per option
+    VLLM_D3 = "vllm-d3"  # same as pplx-decider, non-causal attention
+    LFM2_D1 = "lfm2-d1"  # same as openjev, the labels depend on the question type
+    LFM2_D1_OMNI = "lfm2-d1-omni"  # same head as laya on a bidirectional LFM2 trunk, other prompt layout
+    LFM3_D1 = "lfm3-d1"  # same as lfm2-d1 on LFM3-VL, full attention layers read the prompt both ways
+    LFM3_D1_OMNI = "lfm3-d1-omni"  # same as lfm3-d1 on LFM3-Omni
+    GRANITE_SWITCH = "granite-switch"  # same as openjev, run by the decision aLoRA of granite switch
+    H2O_LIGHTNING = "h2o-lightning"  # same as openjev, labels read after an answer prefill
+    MINICPM_OCR_JEV = "openbmb-minicpm-ocr-jev"  # class scores of a value head read at the last token, one fixed task
+
+
 class VisionProjectorType:
+    EXAONE4_5 = "exaone4_5"
+    LING3VL = "ling3vl"
     YUE2_GEN = "yue2_gen"
     MINIMAX_MUSIC3_GEN = "minimax_music3_gen"
     MIMO_AUDIO     = "mimo_audio"
