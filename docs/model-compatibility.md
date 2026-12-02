@@ -25,6 +25,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | Recursive Superintelligence Flint | `flint` ([GGUF checkpoint](https://huggingface.co/unsloth/flint-GGUF/tree/20468edfc38ab43d6914cc88b08cbecb05d0fc62)) |
 | Talkie 1930 | `talkie` ([GGUF checkpoint](https://huggingface.co/mradermacher/talkie-1930-13b-it-hf-i1-GGUF/tree/300e21c00da3c792adea0fd38ac5fe4219195b0b)) |
 | Domyn Edge Teacher IF | `domynedge` ([publisher checkpoint](https://huggingface.co/domyn/Domyn-Edge-Teacher-IF)) |
+| Microsoft Maion Coder | `maion-coder` ([publisher GGUF reference](https://github.com/ggml-org/llama.cpp/pull/29778#issuecomment-5408597976)) |
 | XHToken Spark-X2.5 | `spark2_5` ([publisher GGUF](https://huggingface.co/XHToken/Spark-X2.5-1.7B-GGUF/tree/1f7fa33b1245c14730da39e125714ad3a327901b)) |
 | Gemma 1–4, Gemma 3n | `gemma`, `gemma2`, `gemma3`, `gemma3n`, `gemma4` |
 | Kimi Linear, Kimi K3 (text), Muse Spark, MiniMax M2, MiMo, Step | `kimi-linear`, `kimi-k3`, `muse-spark`, `minimax-m2`, `mimo2`, `step35` |
