@@ -8687,6 +8687,8 @@ class _QwenTextMtpMixin:
         mtp_layers = set()
         has_projections = False
         for name, load in tensors.items():
+            if name.removeprefix("model.").startswith(("visual.", "vision_tower.", "multi_modal_projector.")):
+                continue
             if name.startswith("model.language_model."):
                 name = "model." + name.removeprefix("model.language_model.")
             elif name.startswith("language_model."):
@@ -28697,7 +28699,9 @@ def _is_published_minicpm_ocr_jev(dir_model: Path) -> bool:
         return False
     with config_path.open(encoding="utf-8") as f:
         config = json.load(f)
-    if config.get("architectures") != ["Qwen3_5ForConditionalGeneration"] or config.get("text_config", {}).get("hidden_size") != 2048:
+    if (config.get("architectures") != ["Qwen3_5ForConditionalGeneration"]
+            or config.get("problem_type") != "single_label_classification"
+            or config.get("text_config", {}).get("hidden_size") != 2048):
         return False
     index = dir_model / "model.safetensors.index.json"
     if index.is_file():
