@@ -477,6 +477,7 @@ typedef pthread_mutex_t    ggml_mutex_t;
 struct ggml_threadpool {
     struct ggml_ssd_node * ssd_node;
     struct ggml_tensor * ssd_tensor;
+    enum ggml_ssd_node_status ssd_prepare_status;
     const struct ggml_ssd_blas * ssd_blas;
     bool ssd_blas_done;
     ggml_mutex_t mutex;       // mutex for cond.var
@@ -2852,7 +2853,7 @@ void ggml_threadpool_resume(struct ggml_threadpool * threadpool) {
 static int ggml_cpu_ssd_mul_mat_axis(const struct ggml_tensor * node) {
     const bool left = ggml_ssd_tensor_is_weight(node->src[0]);
     const bool right = ggml_ssd_tensor_is_weight(node->src[1]);
-    if ((!left && !right) || ggml_ssd_node_fits(node)) {
+    if (!left && !right) {
         return -1;
     }
     return right && (!left || ggml_nbytes(node->src[1]) > ggml_nbytes(node->src[0])) ? 1 : 0;
@@ -3111,18 +3112,19 @@ struct ggml_cplan ggml_graph_plan(
     return cplan;
 }
 
-static struct ggml_tensor * ggml_cpu_ssd_bind(struct ggml_ssd_node * stage, struct ggml_tensor * node) {
-    const int staged = ggml_ssd_node_prepare(stage, node);
-    if (staged < 0) {
+static struct ggml_tensor * ggml_cpu_ssd_bind(struct ggml_ssd_node * stage, struct ggml_tensor * node,
+        enum ggml_ssd_node_status * status) {
+    *status = ggml_ssd_node_prepare(stage, node);
+    if (*status < 0) {
         return NULL;
     }
-    return staged == 0 ? node : ggml_ssd_node_tensor(stage);
+    return *status == GGML_SSD_NODE_UNCHANGED ? node : ggml_ssd_node_tensor(stage);
 }
 
-static bool ggml_cpu_ssd_compute_node(const struct ggml_compute_params * params, struct ggml_tensor * node) {
+static enum ggml_ssd_node_status ggml_cpu_ssd_compute_node(const struct ggml_compute_params * params, struct ggml_tensor * node) {
     struct ggml_threadpool * tp = params->threadpool;
     if (params->ith == 0) {
-        tp->ssd_tensor = ggml_cpu_ssd_bind(tp->ssd_node, node);
+        tp->ssd_tensor = ggml_cpu_ssd_bind(tp->ssd_node, node, &tp->ssd_prepare_status);
         tp->ssd_blas_done = false;
         if (tp->ssd_blas != NULL && tp->ssd_tensor != NULL && !params->use_ref && node->op == GGML_OP_MUL_MAT &&
                 ggml_ssd_tensor_is_weight(node->src[0]) && !ggml_ssd_tensor_is_weight(node->src[1])) {
@@ -3138,23 +3140,26 @@ static bool ggml_cpu_ssd_compute_node(const struct ggml_compute_params * params,
     }
     ggml_barrier(tp);
     if (tp->ssd_tensor == NULL) {
-        return false;
+        const enum ggml_ssd_node_status status = tp->ssd_prepare_status;
+        // Every worker must see the failed binding before another tile can replace it.
+        ggml_barrier(tp);
+        return status;
     }
     if (tp->ssd_blas_done) {
-        return true;
+        return GGML_SSD_NODE_READY;
     }
 
     struct ggml_compute_params execution = *params;
     ggml_compute_forward(&execution, tp->ssd_tensor);
     if (node->op == GGML_OP_MUL_MAT_ID && ggml_ssd_tensor_is_weight(node->src[0])) {
         ggml_barrier(tp);
-        return !ggml_ssd_node_failed(tp->ssd_node);
+        return ggml_ssd_node_failed(tp->ssd_node) ? GGML_SSD_NODE_FAILED : GGML_SSD_NODE_READY;
     }
-    return true;
+    return GGML_SSD_NODE_READY;
 }
 
-static bool ggml_cpu_ssd_compute_bound(const struct ggml_compute_params * params, struct ggml_tensor * node) {
-    const bool computed = ggml_cpu_ssd_compute_node(params, node);
+static enum ggml_ssd_node_status ggml_cpu_ssd_compute_bound(const struct ggml_compute_params * params, struct ggml_tensor * node) {
+    const enum ggml_ssd_node_status computed = ggml_cpu_ssd_compute_node(params, node);
     // The staging buffer may be overwritten by the next tile as soon as this call returns.
     ggml_barrier(params->threadpool);
     return computed;
@@ -3196,7 +3201,8 @@ static bool ggml_cpu_ssd_get_rows(const struct ggml_compute_params * params, str
                 }
                 row.data = (char *) weights->data + selected*weights->nb[1] + group*weights->nb[2] + plane*weights->nb[3];
                 dst.data = (char *) node->data + column*node->nb[1] + group*node->nb[2] + plane*node->nb[3];
-                struct ggml_tensor * ready = ggml_cpu_ssd_bind(params->threadpool->ssd_node, &dst);
+                enum ggml_ssd_node_status status;
+                struct ggml_tensor * ready = ggml_cpu_ssd_bind(params->threadpool->ssd_node, &dst, &status);
                 if (ready == NULL) {
                     return false;
                 }
@@ -3236,7 +3242,7 @@ static bool ggml_cpu_ssd_mul_mat(const struct ggml_compute_params * params, stru
     reference.use_ref = true;
     const int64_t broadcast2 = right->ne[2] / left->ne[2];
     const int64_t broadcast3 = right->ne[3] / left->ne[3];
-    const size_t max_rows = ggml_cpu_ssd_max_rows(node, node->src[axis]);
+    size_t max_rows = ggml_cpu_ssd_max_rows(node, node->src[axis]);
     for (int64_t i3 = 0; i3 < node->ne[3]; i3++) {
         for (int64_t i2 = 0; i2 < node->ne[2]; i2++) {
             planes[0].data = (char *) left->data + i2/broadcast2*left->nb[2] + i3/broadcast3*left->nb[3];
@@ -3260,13 +3266,23 @@ static bool ggml_cpu_ssd_mul_mat(const struct ggml_compute_params * params, stru
                     if (scale != NULL && scale->ne[axis] > 1) {
                         scale_rows.ne[axis] = rows;
                     }
-                    if (rows == 1 || ggml_ssd_node_fits(&dst)) {
+                    if (rows > 1 && !ggml_ssd_node_fits(&dst)) {
+                        rows /= 2;
+                        continue;
+                    }
+                    const enum ggml_ssd_node_status result = ggml_cpu_ssd_compute_bound(&reference, &dst);
+                    if (result == GGML_SSD_NODE_READY) {
                         break;
                     }
+                    if (result != GGML_SSD_NODE_ADMISSION_DENIED || rows == 1) {
+                        if (result == GGML_SSD_NODE_ADMISSION_DENIED && params->ith == 0) {
+                            GGML_LOG_ERROR("InferSSD could not admit one streamed matrix row for %s\n", node->name);
+                        }
+                        return false;
+                    }
+                    // The host committed less room than the configured budget would allow.
                     rows /= 2;
-                }
-                if (!ggml_cpu_ssd_compute_bound(&reference, &dst)) {
-                    return false;
+                    max_rows = rows;
                 }
                 first += rows;
             }
@@ -3323,7 +3339,7 @@ static bool ggml_cpu_ssd_conv(const struct ggml_compute_params * params, struct 
                 }
                 count /= 2;
             }
-            if (!ggml_cpu_ssd_compute_bound(params, &dst)) {
+            if (ggml_cpu_ssd_compute_bound(params, &dst) != GGML_SSD_NODE_READY) {
                 return false;
             }
             first += count;
@@ -3414,7 +3430,7 @@ static bool ggml_cpu_ssd_cast(const struct ggml_compute_params * params, struct 
         dst.nb[2] = dst.nb[3] = rows * dst.nb[1];
         src.data = (char *) weight->data + first * src_size;
         dst.data = (char *) node->data + first * dst_size;
-        if (!ggml_cpu_ssd_compute_bound(params, &dst)) {
+        if (ggml_cpu_ssd_compute_bound(params, &dst) != GGML_SSD_NODE_READY) {
             return false;
         }
         first += columns * rows;
@@ -3432,7 +3448,17 @@ static bool ggml_cpu_ssd_compute(const struct ggml_compute_params * params, stru
     if (node->op == GGML_OP_MUL_MAT) {
         const int axis = ggml_cpu_ssd_mul_mat_axis(node);
         if (axis >= 0) {
-            return ggml_cpu_ssd_mul_mat(params, node, axis);
+            if (!ggml_ssd_node_fits(node)) {
+                return ggml_cpu_ssd_mul_mat(params, node, axis);
+            }
+            const enum ggml_ssd_node_status result = ggml_cpu_ssd_compute_node(params, node);
+            if (result == GGML_SSD_NODE_ADMISSION_DENIED) {
+                if (params->ith == 0) {
+                    GGML_LOG_INFO("InferSSD staging admission denied for %s; continuing with bounded matrix rows\n", node->name);
+                }
+                return ggml_cpu_ssd_mul_mat(params, node, axis);
+            }
+            return result == GGML_SSD_NODE_READY;
         }
     } else if (node->op == GGML_OP_GET_ROWS && ggml_ssd_tensor_is_weight(node->src[0]) &&
             !ggml_ssd_tensor_is_weight(node->src[1])) {
@@ -3456,7 +3482,11 @@ static bool ggml_cpu_ssd_compute(const struct ggml_compute_params * params, stru
             ggml_cpu_ssd_transpose_tiles(node)) {
         return ggml_cpu_ssd_conv_packed(params, node);
     }
-    return ggml_cpu_ssd_compute_node(params, node);
+    const enum ggml_ssd_node_status result = ggml_cpu_ssd_compute_node(params, node);
+    if (result == GGML_SSD_NODE_ADMISSION_DENIED && params->ith == 0) {
+        GGML_LOG_ERROR("InferSSD could not admit the weight staging buffer for %s\n", node->name);
+    }
+    return result == GGML_SSD_NODE_READY;
 }
 
 static thread_ret_t ggml_graph_compute_thread(void * data) {

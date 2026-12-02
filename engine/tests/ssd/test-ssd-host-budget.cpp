@@ -2,10 +2,19 @@
 // The native host budget sources (macOS, Windows) on the running machine: the ledger reads a finite envelope and
 // a system term of sane magnitude; the arbiter admits a small take, holds the RAM cache to the envelope, and lets an
 // allocation the run needs go up to the limit itself.
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "ggml-ssd/platform/file.h"
+#include "ggml-ssd/stream/cpu-weights.h"
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/host/ledger-native.h"
 
 #include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <vector>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -256,7 +265,90 @@ static void job_limit() {
 }
 #endif
 
+static void matmul_recovers_from_live_admission() {
+    constexpr int width = 256;
+    constexpr int rows = 32 * 1024;
+    constexpr int tokens = 7;
+    constexpr size_t weight_bytes = size_t(width) * rows * sizeof(float);
+
+    const auto path = std::filesystem::temp_directory_path() /
+            ("inferssd-admission-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    {
+        std::ofstream file(path, std::ios::binary);
+        std::vector<float> stripe(width);
+        for (int r = 0; r < rows; ++r) {
+            for (int x = 0; x < width; ++x) {
+                stripe[x] = float((r * 7 + x * 11) % 101 - 50) / 128.0f;
+            }
+            file.write(reinterpret_cast<const char *>(stripe.data()), stripe.size() * sizeof(float));
+        }
+        file.close();
+        require(file.good(), "write file-backed matrix");
+    }
+    const auto name = path.u8string();
+    const int fd = ssd::platform::open_buffered(name.c_str());
+    require(fd >= 0, "open file-backed matrix");
+
+    const auto run = [&](size_t weight_budget, bool pressure) {
+        auto * wctx = ggml_init({ggml_tensor_overhead(), nullptr, true});
+        auto * w = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, width, rows);
+        auto * store = ggml_ssd_weights_create(weight_budget);
+        auto * buffer = ggml_ssd_buffer_open(store, name.c_str(), fd, 0, weight_bytes);
+        require(ggml_backend_tensor_alloc(buffer, w, ggml_backend_buffer_get_base(buffer)) == GGML_STATUS_SUCCESS, "bind SSD matrix");
+
+        auto * gctx = ggml_init({ggml_tensor_overhead() * 4 + ggml_graph_overhead(), nullptr, true});
+        auto * x = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, width, tokens);
+        ggml_set_input(x);
+        auto * y = ggml_mul_mat(gctx, w, x);
+        ggml_set_output(y);
+        ggml_set_name(y, "admission-pressure-test");
+        auto * graph = ggml_new_graph(gctx);
+        ggml_build_forward_expand(graph, y);
+        auto * allocator = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
+        require(ggml_gallocr_alloc_graph(allocator, graph), "allocate matmul graph");
+
+        std::vector<float> input(width * tokens);
+        for (size_t j = 0; j < input.size(); ++j) {
+            input[j] = float(int(j * 13 % 53) - 26) / 32.0f;
+        }
+        ggml_backend_tensor_set(x, input.data(), 0, input.size() * sizeof(float));
+        auto plan = ggml_graph_plan(graph, 2, nullptr);
+        std::vector<uint8_t> work(plan.work_size);
+        plan.work_data = work.data();
+        std::vector<float> result(rows * tokens);
+
+        auto owner = std::make_shared<process_arbiter>();
+        std::unique_ptr<context_client> host;
+        if (pressure) {
+            client_config config;
+            config.budget_bytes = process_use() + 8 * MiB;
+            host = client(owner, config);
+            require(ggml_ssd_node_fits(y), "matrix fits the configured SSD budget before admission");
+            require(!host->take(weight_bytes), "whole matrix exceeds the live host envelope");
+            require(bool(host->take(2 * MiB)), "a bounded tile fits the live host envelope");
+        }
+        require(ggml_graph_compute_with_ssd_host(graph, &plan, host.get()) == GGML_STATUS_SUCCESS,
+                "file-backed matmul completes under live admission pressure");
+        ggml_backend_tensor_get(y, result.data(), 0, result.size() * sizeof(float));
+
+        ggml_gallocr_free(allocator);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(buffer);
+        ggml_ssd_weights_free(store);
+        ggml_free(wctx);
+        return result;
+    };
+
+    const auto budget_tiled = run(4 * MiB, false);
+    const auto live_tiled = run(48 * MiB, true);
+    require(budget_tiled == live_tiled, "live recovery matches the native matrix tiling path exactly");
+    ssd::platform::close_fd(fd);
+    std::error_code error;
+    std::filesystem::remove(path, error);
+}
+
 int main() {
+    matmul_recovers_from_live_admission();
     use_tracks_allocation();
     machine();
     explicit_budget();

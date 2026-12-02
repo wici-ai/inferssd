@@ -1034,20 +1034,20 @@ bool ggml_ssd_node_failed(ggml_ssd_node * stage) {
     return stage->failed;
 }
 
-int ggml_ssd_node_prepare(struct ggml_ssd_node * stage, struct ggml_tensor * original) {
+ggml_ssd_node_status ggml_ssd_node_prepare(struct ggml_ssd_node * stage, struct ggml_tensor * original) {
     switch (original->op) {
         case GGML_OP_NONE:
         case GGML_OP_VIEW:
         case GGML_OP_RESHAPE:
         case GGML_OP_PERMUTE:
         case GGML_OP_TRANSPOSE:
-            return 0;
+            return GGML_SSD_NODE_UNCHANGED;
         default:
             break;
     }
     if (ggml_ssd_buffer_is_weight(source_buffer(original))) {
         GGML_LOG_ERROR("InferSSD graph would write to read-only GGUF tensor %s\n", original->name);
-        return -1;
+        return GGML_SSD_NODE_FAILED;
     }
 
     std::array<operand, GGML_MAX_SRC> operands{};
@@ -1060,14 +1060,18 @@ int ggml_ssd_node_prepare(struct ggml_ssd_node * stage, struct ggml_tensor * ori
         stage->weights.release();
     }
     if (!layout_operands(original, operands, used, true)) {
-        return -1;
+        return GGML_SSD_NODE_FAILED;
     }
     if (!used) {
-        return 0;
+        return GGML_SSD_NODE_UNCHANGED;
     }
-    if (!stage || !stage->weights.ensure(used)) {
-        GGML_LOG_ERROR("InferSSD could not admit %zu bytes for %s under the weight budget (%zu bytes)\n", used, original->name, stage->owner.state.budget);
-        return -1;
+    if (!stage) {
+        return GGML_SSD_NODE_FAILED;
+    }
+    if (!stage->weights.ensure(used, false)) {
+        GGML_LOG_DEBUG("InferSSD could not admit %zu bytes for %s under the weight budget (%zu bytes)\n",
+                used, original->name, stage->owner.state.budget);
+        return GGML_SSD_NODE_ADMISSION_DENIED;
     }
 
     stage->node = *original;
@@ -1078,7 +1082,7 @@ int ggml_ssd_node_prepare(struct ggml_ssd_node * stage, struct ggml_tensor * ori
         }
         char * dest = stage->weights.data + item.position;
         if (!item.file->read(dest, item.offset, item.logical, stage->weights.host)) {
-            return -1;
+            return GGML_SSD_NODE_FAILED;
         }
         auto & src = stage->sources[i];
         src = *original->src[i];
@@ -1087,5 +1091,5 @@ int ggml_ssd_node_prepare(struct ggml_ssd_node * stage, struct ggml_tensor * ori
         src.view_src = nullptr;
         stage->node.src[i] = &src;
     }
-    return 1;
+    return GGML_SSD_NODE_READY;
 }

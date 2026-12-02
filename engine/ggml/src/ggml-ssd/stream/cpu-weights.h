@@ -42,8 +42,15 @@ enum ggml_status ggml_graph_compute_with_ssd_host(struct ggml_cgraph * graph, st
 enum ggml_status ggml_graph_compute_with_ssd_blas(struct ggml_cgraph * graph, struct ggml_cplan * plan,
         void * host, const struct ggml_ssd_blas * blas);
 void ggml_ssd_node_free(struct ggml_ssd_node * node);
-// -1: read or allocation failed, 0: unchanged, 1: use ggml_ssd_node_tensor().
-int ggml_ssd_node_prepare(struct ggml_ssd_node * node, struct ggml_tensor * original);
+enum ggml_ssd_node_status {
+    GGML_SSD_NODE_ADMISSION_DENIED = -2,
+    GGML_SSD_NODE_FAILED          = -1,
+    GGML_SSD_NODE_UNCHANGED       =  0,
+    GGML_SSD_NODE_READY          =  1,
+};
+// A ready binding requires ggml_ssd_node_tensor(). An admission denial is
+// reported separately so callers can reduce the size of an unread operand.
+enum ggml_ssd_node_status ggml_ssd_node_prepare(struct ggml_ssd_node * node, struct ggml_tensor * original);
 struct ggml_tensor * ggml_ssd_node_tensor(struct ggml_ssd_node * node);
 // Operation-local scratch shares the file-backed weight budget and host admission.
 void * ggml_ssd_node_blas_workspace(struct ggml_ssd_node * node, size_t bytes);
