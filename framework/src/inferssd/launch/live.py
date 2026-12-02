@@ -13,10 +13,10 @@ import os
 import platform
 import re
 import shutil
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Optional, Protocol
+from typing import Optional, Protocol, Union
 
 from inferssd.engine import decode_steps
 from inferssd.engine import model as engine_model
@@ -133,11 +133,11 @@ class LiveArtifacts:
         inputs: LaunchInput,
         *,
         host: Host,
-        machine: Optional[str] = None,
+        machine: Optional[Union[str, Callable[[bool], Optional[str]]]] = None,
         strategy_host: Optional[strategy_inputs.Host] = None,
         measurements: Optional[Path] = None,
     ) -> None:
-        """MACHINE: the characteristics text the launch strategy derives from, if any.
+        """MACHINE: characteristics text, or a reader told whether benchmarks are needed.
 
         STRATEGY_HOST reads the strategy's runtime facts; by default this host,
         with the launch's environment. MEASUREMENTS is the file of the decode
@@ -151,6 +151,8 @@ class LiveArtifacts:
 
     def __call__(self, fact: Fact) -> Reply:
         if fact.name == "machine_characteristics":
+            if callable(self.machine):
+                return Reply(self.machine(fact.arguments != ("facts-only",)))
             return Reply(self.machine)
         if fact.name not in HOST_FACTS:
             return self.artifacts(fact)

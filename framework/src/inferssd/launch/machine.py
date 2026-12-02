@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """The machine characteristics an executed launch derives its strategy from.
 
-Before it resolves, an executed launch makes sure the per-user characteristics
-file describes this machine and the drive holding the model. What is missing
-or out of date is measured first and saved, so the first launch on a machine
-takes a few minutes and later launches reuse the file. A file named with
-``--machine`` is used as it is and never measured.
+An executed launch checks that the per-user characteristics describe this
+machine and the model drive. Automatic generic SSD streaming can use the
+live OS facts and current saved measurements. Other launches measure what
+is missing or stale and save it for later. A file named with ``--machine``
+is used as it is and never measured.
 
 Profiling never stops a launch: a probe that is missing or fails is reported
 and its section recorded as failed, and the strategy leaves out what it cannot
@@ -96,11 +96,14 @@ def characteristics(
     home: Optional[Path] = None,
     clock: Clock = time.time,
     progress: Progress = launch_progress,
+    benchmark: bool = True,
 ) -> Optional[str]:
     """The characteristics text for a launch of MODEL on PLATFORM, or None without any.
 
     PROBES are the probe executables by name ("ssd", "cpu", "memory"). An
-    explicit file must be valid; everything else only warns.
+    explicit file must be valid; everything else only warns. If BENCHMARK
+    is false, gather OS facts and reuse current measurements without writing
+    a profile. An explicit reprofile request always runs the benchmarks.
     """
     if source.path is not None:
         return dumps(load(source.path))
@@ -110,6 +113,24 @@ def characteristics(
         return None
     path = default_path(platform, environ, home)
     try:
+        if not benchmark and not source.reprofile:
+            previous = _saved(path, progress)
+            found = survey(live, [model], previous, progress=progress)
+            if previous is not None and found.current:
+                return dumps(previous)
+            progress("reading machine facts for SSD streaming; skipping optional benchmarks")
+            return dumps(
+                profile(
+                    live,
+                    Probes(()),
+                    [model],
+                    previous,
+                    clock=clock,
+                    progress=progress,
+                    surveyed=found,
+                    benchmark=False,
+                )
+            )
         with exclusive(path):
             previous = _saved(path, progress)
             found = survey(live, [model], previous, source.reprofile, progress)

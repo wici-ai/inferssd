@@ -114,6 +114,7 @@ def plan(
     *,
     fit_layers: bool = False,
     draft_head: Optional[DraftHead] = None,
+    benchmark: bool = True,
 ) -> Planned:
     """SETTINGS and the user's THREADS completed by the strategy for this launch.
 
@@ -125,14 +126,19 @@ def plan(
     head published with the model. Unless the user configures speculative
     decoding, the launch drafts with it where that can be faster on this
     machine, the head's memory counted; the server then drafts the length that
-    pays as it runs, down to none.
+    pays as it runs, down to none. With BENCHMARK disabled, the live profile
+    reader uses OS facts and current saved measurements without timing new ones.
     """
 
     def skipped(reason: str) -> Planned:
         s.emit("inferssd launch: no launch strategy: " + reason + "\n", "stderr")
         return Planned(settings, threads, (), {"skipped": reason})
 
-    text = s.value("machine_characteristics")
+    text = (
+        s.value("machine_characteristics")
+        if benchmark
+        else s.value("machine_characteristics", "facts-only")
+    )
     if text is None:
         return skipped("no machine characteristics")
     characteristics = loads(cast(str, text))

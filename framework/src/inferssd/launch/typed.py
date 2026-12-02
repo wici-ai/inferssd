@@ -846,6 +846,9 @@ def _resolve(
             placement,
             fit_layers=fit_layers,
             draft_head=drafter,
+            benchmark=profile is not None
+            or stream_mib is None
+            or spec.weight_budget_mib is not None,
         )
     value, threads, planned = launched(planned)
     # The launch reads the VRAM tier's GPUs through their driver: nvidia-smi for CUDA, amdkfd for

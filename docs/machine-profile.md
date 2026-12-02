@@ -68,9 +68,15 @@ usage error, a `--model` path that does not exist, or when another
 
 Before a launch starts the server, it checks that the
 characteristics file exists and is current for this machine and for the drive
-that holds the model. When it is not, the launch measures what is missing
-first, printing its progress on stderr. On a new machine this takes one to
-three minutes; later launches find the file current and measure nothing.
+that holds the model. When it needs fresh measurements, the launch prints
+its progress on stderr. Measurements on a new machine can take several
+minutes. Later launches reuse current measurements.
+
+On Windows and macOS, a generic model automatically sent to SSD because its
+weights exceed the available weight budget can start with live OS facts and
+any current saved measurements. This launch skips optional benchmarks and
+leaves the saved profile alone. Run `inferssd profile` to measure this machine,
+or use `--reprofile` to measure again before the launch.
 
 The launch finds the probes next to the server executable, then in the
 [engine resource descriptor](engine-resources.md)'s `probes` map, then in the
