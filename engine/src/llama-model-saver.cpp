@@ -488,6 +488,8 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->pos_embd);
     add_tensor(model->tok_norm);
     add_tensor(model->tok_norm_b);
+    add_tensor(model->tok_embd_proj);
+    add_tensor(model->tok_embd_proj_b);
     add_tensor(model->output_norm);
     add_tensor(model->output_norm_b);
     add_tensor(model->output_res_score);

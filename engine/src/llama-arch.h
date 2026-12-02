@@ -162,6 +162,7 @@ enum llm_arch {
     LLM_ARCH_KOLIBRI1 = 149,
     LLM_ARCH_LIMITE = 150,
     LLM_ARCH_HY_V3 = 151,
+    LLM_ARCH_KOKORO = 152,
 };
 
 enum llm_kv {
@@ -716,6 +717,7 @@ enum llm_tensor {
     LLM_TENSOR_ATTN_XSA_ALPHA,
     LLM_TENSOR_MUDD_DOWN,
     LLM_TENSOR_MUDD_UP,
+    LLM_TENSOR_TOKEN_EMBD_PROJ,
 };
 
 enum llm_tensor_layer {
