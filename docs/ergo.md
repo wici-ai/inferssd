@@ -13,7 +13,7 @@ From the InferSSD checkout, install the bundled converter's dependencies in a Py
 python -m pip install -r engine/requirements/requirements-convert_hf_to_gguf.txt
 ```
 
-Use the path to a complete Amazon Ergo snapshot and choose an output path on a local SSD. The streaming converter writes the bundled converter's GGUF layout, with MXFP4 for routed experts, BF16 for eligible matrices, and F32 where required. It reads large tensors in slices and resumes at the last completed shard when you rerun the same command. Keep the hidden `.Ergo.gguf.streaming` directory next to the output shards for the resume records and SHA-256 digests. Add `--plan` to print the shard sizes without writing GGUF files. The converter keeps 16 GiB of free disk space by default.
+Use the path to a complete Amazon Ergo snapshot and choose an output path on a local SSD. The bundled `convert_hf_to_gguf.py` reads large local MXFP4 Ergo tensors in slices. It preserves MXFP4 routed experts, uses BF16 for eligible matrices with `--outtype bf16`, and keeps F32 where required. The resumable command below uses the same model and writer and resumes at the last completed shard. Keep the hidden `.Ergo.gguf.streaming` directory next to the output shards for the resume records and SHA-256 digests. Add `--plan` to print the shard sizes without writing GGUF files. The resumable command keeps 16 GiB of free disk space by default.
 
 ```sh
 python engine/convert_ergo_streaming.py /path/to/Ergo --outfile /ssd/Ergo.gguf

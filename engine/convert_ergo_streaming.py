@@ -5,145 +5,22 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from contextlib import contextmanager
-from dataclasses import dataclass
 from hashlib import sha256
 import io
 import json
 import logging
-from math import prod
 import os
 from pathlib import Path
 import shutil
 import sys
-from typing import Callable, Iterator
 
 import numpy as np
 import torch
 
-from convert_hf_to_gguf import ErgoModel, ModelBase, gguf
+from convert_hf_to_gguf import ErgoModel, ModelBase, ModelType, file_identity, get_model_architecture, gguf
 from gguf.gguf_writer import TensorInfo, WriterState
-from gguf.utility import LocalTensor
 
 LOG = logging.getLogger("ergo-streaming")
-RAW_DTYPES = {"BF16": "<u2", "F32": "<f4", "F16": "<f2", "U8": "u1", "F8_E8M0": "u1"}
-
-
-@dataclass
-class RowWindows:
-    count: int
-    rows_per_window: int
-    load: Callable[[int, int], np.ndarray]
-
-    def __iter__(self) -> Iterator[np.ndarray]:
-        for first in range(0, self.count, self.rows_per_window):
-            yield self.load(first, min(self.rows_per_window, self.count - first))
-
-
-def read_rows(source: LocalTensor, first: int, count: int) -> np.ndarray:
-    width = source.shape[-1]
-    dtype = np.dtype(RAW_DTYPES[source.dtype])
-    offset = source.data_range.offset + first * width * dtype.itemsize
-    values = np.fromfile(source.data_range.filename, dtype, count=count * width, offset=offset)
-    if values.size != count * width:
-        raise OSError(f"short tensor read in {source.data_range.filename} at byte {offset}")
-    return values.reshape(count, width)
-
-
-def as_float(data: np.ndarray, source: LocalTensor) -> np.ndarray:
-    if source.dtype == "BF16":
-        return torch.from_numpy(data).view(torch.bfloat16).float().numpy()
-    return data
-
-
-class StreamingErgo(ErgoModel):
-    model_arch = ErgoModel.model_arch
-
-    def __init__(self, source: Path, output: Path, split_size: int, tile_size: int):
-        hparams = ModelBase.load_hparams(source, False)
-        if ("ErgoForCausalLM" not in hparams.get("architectures", ())
-                or (hparams.get("quantization_config") or {}).get("quant_method") != "mxfp4"
-                or not ModelBase.get_model_part_names(source, "model", ".safetensors")):
-            raise ValueError("expected a local Ergo MXFP4 Safetensors snapshot")
-        self.tile_size = tile_size
-        self.sources: dict[Callable[[], torch.Tensor], LocalTensor] = {}
-        self.input_files: dict[Path, dict[str, int]] = {}
-        self.windows: dict[str, RowWindows] = {}
-        super().__init__(source, gguf.LlamaFileType.MOSTLY_BF16, output,
-                         hparams=hparams, split_max_size=split_size)
-
-    def lazy_local_tensor(self, tensor: LocalTensor) -> Callable[[], torch.Tensor]:
-        path, offset, size = tensor.data_range.filename, tensor.data_range.offset, tensor.data_range.size
-        if path not in self.input_files:
-            self.input_files[path] = identity(path)
-        if tensor.dtype not in RAW_DTYPES:
-            raise ValueError(f"unsupported source tensor dtype {tensor.dtype} in {path} at byte {offset}")
-        itemsize = np.dtype(RAW_DTYPES[tensor.dtype]).itemsize
-        if offset < 0 or size <= 0 or size != prod(tensor.shape) * itemsize or offset + size > self.input_files[path]["size"]:
-            raise ValueError(f"invalid tensor range or incomplete source file: {path} at byte {offset}")
-        loader = super().lazy_local_tensor(tensor)
-        self.sources[loader] = tensor
-        return loader
-
-    def _add_mxfp4_experts(self, name: str, packed: Callable[[], torch.Tensor], scale: Callable[[], torch.Tensor]) -> None:
-        weights, scales = self.sources[packed], self.sources[scale]
-        if (len(weights.shape) != 3 or weights.dtype != "U8" or scales.dtype not in ("U8", "F8_E8M0")
-                or weights.shape[-1] % 16 or scales.shape != (*weights.shape[:-1], weights.shape[-1] // 16)):
-            raise ValueError(f"unsupported MXFP4 tensor layout for {name}")
-
-        def load(first: int, count: int) -> np.ndarray:
-            p = torch.from_numpy(read_rows(weights, first, count))
-            s = torch.from_numpy(read_rows(scales, first, count))
-            return self.repack_mxfp4_blocks(p, s)
-
-        self.windows[name] = RowWindows(prod(weights.shape[:-1]), max(1, self.tile_size // weights.shape[-1]), load)
-        super()._add_mxfp4_experts(name, packed, scale)
-
-    def transposed_rows(self, source: LocalTensor, first: int, count: int) -> np.ndarray:
-        height, width = source.shape
-        dtype = np.dtype(RAW_DTYPES[source.dtype])
-        tile = np.empty((count, height), dtype=dtype)
-        # Map one source stripe at a time to keep the working set bounded even
-        # when an output row draws a column from every page of the source.
-        stride = width * dtype.itemsize
-        stripe_rows = max(1, self.tile_size // stride)
-        for start in range(0, height, stripe_rows):
-            end = min(start + stripe_rows, height)
-            stripe = np.memmap(source.data_range.filename, dtype=dtype, mode="r",
-                               offset=source.data_range.offset + start * stride, shape=(end - start, width))
-            tile[:, start:end] = stripe[:, first:first + count].T
-            del stripe
-        return as_float(tile, source)
-
-    def modify_tensors(self, data_torch: torch.Tensor, name: str, bid: int | None) -> Iterator[tuple[str, torch.Tensor]]:
-        source = self.sources[self.model_tensors[name]]
-        native = super().modify_tensors(data_torch, name, bid)
-        if source.data_range.size <= self.tile_size:
-            yield from native
-            return
-        if len(source.shape) != 2 or source.dtype not in ("BF16", "F32", "F16"):
-            raise ValueError(f"no bounded transform for {name}: {source.dtype} {source.shape}")
-
-        (output_name, planned), = native
-        transpose = name.endswith(self.TRANSPOSED_MATRICES)
-        shape = source.shape[::-1] if transpose else source.shape
-        if output_name != self.map_tensor_name(name) or tuple(planned.shape) != shape:
-            raise ValueError(f"unexpected native Ergo transform for {name}")
-        height, width = shape
-
-        def load(first: int, count: int) -> np.ndarray:
-            if transpose:
-                return self.transposed_rows(source, first, count)
-            return as_float(read_rows(source, first, count), source)
-
-        self.windows[output_name] = RowWindows(height, max(1, self.tile_size // (width * 4)), load)
-        yield output_name, planned
-
-    def payload(self, name: str, info: TensorInfo) -> Iterator[np.ndarray]:
-        if name not in self.windows:
-            yield gguf.LazyNumpyTensor.to_eager(info.tensor)
-            return
-        for data in self.windows[name]:
-            yield data if info.dtype is gguf.GGMLQuantizationType.MXFP4 else gguf.quants.quantize(data, info.dtype)
 
 
 def shard_headers(writer: gguf.GGUFWriter) -> list[bytes]:
@@ -157,11 +34,6 @@ def shard_headers(writer: gguf.GGUFWriter) -> list[bytes]:
     for buffer in buffers:
         writer.write_padding(buffer, buffer.tell())
     return [buffer.getvalue() for buffer in buffers]
-
-
-def identity(path: Path) -> dict[str, int]:
-    stat = path.stat()
-    return {"size": stat.st_size, "device": stat.st_dev, "inode": stat.st_ino, "mtime_ns": stat.st_mtime_ns}
 
 
 def sync_directory(path: Path) -> None:
@@ -202,7 +74,7 @@ def conversion_lock(path: Path):
 def valid_shard(path: Path, record: dict, verify: bool) -> bool:
     if path.is_symlink() or not path.is_file():
         return False
-    current = identity(path)
+    current = file_identity(path)
     if not verify:
         return current == record["file"]
     if current["size"] != record["file"]["size"]:
@@ -228,35 +100,32 @@ def required_space(output: Path, size: int, reserve: int) -> None:
         raise OSError(f"{free:,} bytes free in {output.parent}, {size:,} needed with {reserve:,} bytes reserved")
 
 
-def write_shard(temp: Path, header: bytes, tensors: dict[str, TensorInfo],
-                model: StreamingErgo, expected: int, reserve: int) -> dict:
-    writer = model.gguf_writer
-    digest = sha256()
-    with temp.open("xb") as stream:
-        def emit(data) -> None:
-            if stream.write(data) != len(data):
-                raise OSError(f"short write to {temp}")
-            digest.update(data)
+class ShardDigest:
+    def __init__(self, stream):
+        self.stream = stream
+        self.digest = sha256()
 
-        emit(header)
-        for name, info in tensors.items():
-            padded = writer.ggml_pad(info.nbytes, writer.data_alignment)
-            required_space(temp, padded, reserve)
-            offset = stream.tell()
-            for data in model.payload(name, info):
-                emit(memoryview(np.ascontiguousarray(data)).cast("B"))
-                del data
-            if stream.tell() - offset != info.nbytes:
-                raise ValueError(f"wrong payload size for {name}")
-            emit(bytes(padded - info.nbytes))
-            # Evaluated native lazy tensors cache their arrays. Release the graph
-            # here so small tensors cannot accumulate across the conversion.
-            info.tensor = None
+    def write(self, data) -> int:
+        size = self.stream.write(data)
+        if size != len(data):
+            raise OSError(f"short write to {self.stream.name}")
+        self.digest.update(data)
+        return size
+
+
+def write_shard(temp: Path, header: bytes, tensors: dict[str, TensorInfo],
+                writer: gguf.GGUFWriter, expected: int, reserve: int) -> dict:
+    with temp.open("xb") as stream:
+        output = ShardDigest(stream)
+        output.write(header)
+        for info in tensors.values():
+            required_space(temp, writer.ggml_pad(info.nbytes, writer.data_alignment), reserve)
+            writer.write_tensor_payload(output, info, buffered=True)
         if stream.tell() != expected:
             raise ValueError(f"wrong shard size for {temp}")
         stream.flush()
         os.fsync(stream.fileno())
-    return {"file": identity(temp), "sha256": digest.hexdigest()}
+    return {"file": file_identity(temp), "sha256": output.digest.hexdigest()}
 
 
 def convert(args: argparse.Namespace) -> None:
@@ -265,7 +134,15 @@ def convert(args: argparse.Namespace) -> None:
     if sys.byteorder != "little" or output.suffix.lower() != ".gguf":
         raise ValueError("use a .gguf output on a little-endian system")
     torch.set_num_threads(args.threads)
-    model = StreamingErgo(source, output, args.split_max_size, args.tile_bytes)
+    hparams = ModelBase.load_hparams(source, False)
+    architecture = get_model_architecture(hparams, ModelType.TEXT)
+    model_class = ModelBase.from_model_architecture(architecture, ModelType.TEXT)
+    if (model_class is not ErgoModel
+            or (hparams.get("quantization_config") or {}).get("quant_method") != "mxfp4"
+            or not ModelBase.get_model_part_names(source, "model", ".safetensors")):
+        raise ValueError("expected a local Ergo MXFP4 Safetensors snapshot")
+    model = model_class(source, gguf.LlamaFileType.MOSTLY_BF16, output, hparams=hparams,
+                        split_max_size=args.split_max_size, tensor_tile_bytes=args.tile_bytes)
     model.prepare_tensors()
     model.prepare_metadata(vocab_only=False)
     writer = model.gguf_writer
@@ -320,8 +197,8 @@ def convert(args: argparse.Namespace) -> None:
                 pending.append((index, path, temp))
         required_space(output, sum(sizes[index] for index, _, _ in pending), args.reserve_bytes)
         for index, path, temp in pending:
-            record = write_shard(temp, headers[index], writer.tensors[index], model, sizes[index], args.reserve_bytes)
-            if any(identity(p) != info for p, info in model.input_files.items()):
+            record = write_shard(temp, headers[index], writer.tensors[index], writer, sizes[index], args.reserve_bytes)
+            if any(file_identity(p) != info for p, info in model.input_files.items()):
                 raise ValueError("source files changed during conversion")
             state["shards"][path.name] = record
             save_receipt(receipt, state)
@@ -341,7 +218,7 @@ def main() -> None:
     parser.add_argument("snapshot", type=Path)
     parser.add_argument("--outfile", type=Path, required=True)
     parser.add_argument("--split-max-size", type=size, default=16 * 10**9)
-    parser.add_argument("--tile-bytes", type=size, default=32 * 2**20)
+    parser.add_argument("--tile-bytes", type=size, default=ErgoModel.DEFAULT_TENSOR_TILE_BYTES)
     parser.add_argument("--reserve-bytes", type=size, default=16 * 2**30)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--plan", action="store_true", help="print the conversion layout without writing GGUF files")

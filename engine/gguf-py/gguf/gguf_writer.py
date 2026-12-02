@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from math import prod
 from pathlib import Path
-from typing import IO, Any, Sequence, Mapping
+from typing import IO, Any, Callable, Iterable, Sequence, Mapping
 from string import ascii_letters, digits
 
 import numpy as np
@@ -31,6 +31,7 @@ from .constants import (
 )
 
 from .quants import quant_shape_from_byte_shape
+from .lazy import LazyNumpyTensor
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,7 @@ class TensorInfo:
     dtype: GGMLQuantizationType
     nbytes: int
     tensor: np.ndarray[Any, Any] | None = None
+    chunks: Callable[[], Iterable[np.ndarray[Any, Any]]] | None = None
 
 
 @dataclass
@@ -375,7 +377,8 @@ class GGUFWriter:
 
     def add_tensor(
         self, name: str, tensor: np.ndarray[Any, Any], raw_shape: Sequence[int] | None = None,
-        raw_dtype: GGMLQuantizationType | None = None, tensor_endianess: GGUFEndian | None = None
+        raw_dtype: GGMLQuantizationType | None = None, tensor_endianess: GGUFEndian | None = None,
+        *, chunks: Callable[[], Iterable[np.ndarray[Any, Any]]] | None = None,
     ) -> None:
         # if tensor endianness is not passed, assume it's native to system
         if tensor_endianess is None:
@@ -383,7 +386,11 @@ class GGUFWriter:
 
         if tensor_endianess != self.endianess:
             # Don't byteswap inplace since lazy copies cannot handle it
-            tensor = tensor.byteswap(inplace=False)
+            if chunks is None:
+                tensor = tensor.byteswap(inplace=False)
+            else:
+                native_chunks = chunks
+                chunks = lambda: (part.byteswap(inplace=False) for part in native_chunks())
         if self.use_temp_file and self.temp_file is None:
             temp_dir = (self.path if self.path.is_dir() else self.path.parent) if self.path is not None else None
             fp = tempfile.SpooledTemporaryFile(
@@ -396,13 +403,39 @@ class GGUFWriter:
 
         shape: Sequence[int] = raw_shape if raw_shape is not None else tensor.shape
         self.add_tensor_info(name, shape, tensor.dtype, tensor.nbytes, raw_dtype=raw_dtype)
+        info = self.tensors[-1][name]
+        info.chunks = chunks
+        if chunks is None:
+            info.tensor = tensor
 
-        if self.temp_file is None:
-            self.tensors[-1][name].tensor = tensor
-            return
+        if self.temp_file is not None:
+            self.write_tensor_payload(self.temp_file, info)
 
-        tensor.tofile(self.temp_file)
-        self.write_padding(self.temp_file, tensor.nbytes)
+    def write_tensor_payload(self, fp: IO[bytes], info: TensorInfo, *, buffered: bool = False) -> None:
+        """Emit one stored tensor and its GGUF padding, consuming its payload."""
+        if info.chunks is None:
+            assert info.tensor is not None and info.tensor.nbytes == info.nbytes
+            chunks = (LazyNumpyTensor.to_eager(info.tensor) if buffered else info.tensor,)
+        else:
+            chunks = info.chunks()
+        size = 0
+        for chunk in chunks:
+            if chunk.nbytes > info.nbytes - size:
+                raise ValueError("GGUF tensor payload exceeds its declared size")
+            if buffered:
+                data = memoryview(np.ascontiguousarray(chunk)).cast("B")
+                if fp.write(data) != len(data):
+                    raise OSError("short GGUF tensor write")
+                del data
+            else:
+                chunk.tofile(fp)
+            size += chunk.nbytes
+            del chunk
+        if size != info.nbytes:
+            raise ValueError("GGUF tensor payload is shorter than its declared size")
+        self.write_padding(fp, size)
+        info.tensor = None
+        info.chunks = None
 
     def write_padding(self, fp: IO[bytes], n: int, align: int | None = None) -> None:
         pad = GGUFWriter.ggml_pad(n, align if align is not None else self.data_alignment) - n
@@ -457,11 +490,10 @@ class GGUFWriter:
         # pop the first tensor info
         first_tensor_name = next(iter(self.tensors[file_id]))
         ti = self.tensors[file_id].pop(first_tensor_name)
-        assert ti.nbytes == tensor.nbytes
-
         self.write_padding(fout, fout.tell())
-        tensor.tofile(fout)
-        self.write_padding(fout, tensor.nbytes)
+        ti.tensor = tensor
+        ti.chunks = None
+        self.write_tensor_payload(fout, ti)
 
         self.state = WriterState.WEIGHTS
 
@@ -494,15 +526,11 @@ class GGUFWriter:
 
                 # relying on the fact that Python dicts preserve insertion order (since 3.7)
                 for ti in tensors.values():
-                    assert ti.tensor is not None  # can only iterate once over the tensors
-                    assert ti.tensor.nbytes == ti.nbytes
-                    ti.tensor.tofile(fout)
+                    self.write_tensor_payload(fout, ti)
                     if shard_bar is not None:
                         shard_bar.update(ti.nbytes)
                     if bar is not None:
                         bar.update(ti.nbytes)
-                    self.write_padding(fout, ti.nbytes)
-                    ti.tensor = None
         else:
             self.temp_file.seek(0)
 

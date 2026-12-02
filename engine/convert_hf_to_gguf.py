@@ -899,7 +899,11 @@ class ModelBase:
                 # n_dims is implicit in the shape
                 logger.info(f"{f'%-{max_name_len}s' % f'{new_name},'} {old_dtype} --> {data_qtype.name}, shape = {shape_str}")
 
-                self.gguf_writer.add_tensor(new_name, data, raw_dtype=data_qtype)
+                self.add_prepared_tensor(name, new_name, shape, data, data_qtype)
+
+    def add_prepared_tensor(self, source_name: str, name: str, shape: tuple[int, ...],
+                            data: np.ndarray, qtype: gguf.GGMLQuantizationType) -> None:
+        self.gguf_writer.add_tensor(name, data, raw_dtype=qtype)
 
     def set_type(self):
         self.gguf_writer.add_type(gguf.GGUFType.MODEL)
@@ -2430,16 +2434,28 @@ class MapleModel(TextModel):
                 raise ValueError(f"Unprocessed experts: {experts}")
 
 
+def file_identity(path: Path) -> dict[str, int]:
+    stat = path.stat()
+    return {"size": stat.st_size, "device": stat.st_dev, "inode": stat.st_ino, "mtime_ns": stat.st_mtime_ns}
+
+
 @ModelBase.register("ErgoForCausalLM")
 class ErgoModel(TextModel):
     model_arch = gguf.MODEL_ARCH.ERGO
+    DEFAULT_TENSOR_TILE_BYTES = 32 * 2**20
+    RAW_DTYPES = {"BF16": "<u2", "F32": "<f4", "F16": "<f2", "U8": "u1", "F8_E8M0": "u1"}
     TRANSPOSED_MATRICES = (
         "feed_forward.gate_kernel.weight",
         "feed_forward.shared_up_proj.weight",
         "feed_forward.shared_down_proj.weight",
     )
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, tensor_tile_bytes: int = DEFAULT_TENSOR_TILE_BYTES, **kwargs):
+        if tensor_tile_bytes <= 0:
+            raise ValueError("Ergo tensor tile must be positive")
+        self.tensor_tile_bytes = tensor_tile_bytes
+        self.input_files: dict[Path, dict[str, int]] = {}
+        self._local_tensors: dict[Callable[[], Tensor], gguf.utility.LocalTensor] = {}
         super().__init__(*args, **kwargs)
         if self.hparams.get("global_attention_scale") is not None:
             raise NotImplementedError("Ergo: global_attention_scale is not supported yet")
@@ -2448,6 +2464,75 @@ class ErgoModel(TextModel):
             self.rope_parameters = dict(self.rope_parameters["sliding_attention"])
         # post norm and residual gate of each branch, merged in modify_tensors
         self._gate_parts: dict[str, dict[str, Tensor]] = {}
+
+    def lazy_local_tensor(self, tensor: gguf.utility.LocalTensor) -> Callable[[], Tensor]:
+        loader = super().lazy_local_tensor(tensor)
+        quantization = self.hparams.get("quantization_config") or {}
+        if sys.byteorder != "little" or quantization.get("quant_method") != "mxfp4":
+            return loader
+        path, offset, size = tensor.data_range.filename, tensor.data_range.offset, tensor.data_range.size
+        if path not in self.input_files:
+            self.input_files[path] = file_identity(path)
+        dtype = self.RAW_DTYPES.get(tensor.dtype)
+        if (offset < 0 or size <= 0 or offset + size > self.input_files[path]["size"]
+                or (dtype is not None and size != math.prod(tensor.shape) * np.dtype(dtype).itemsize)):
+            raise ValueError(f"invalid tensor range or incomplete source file: {path} at byte {offset}")
+        self._local_tensors[loader] = tensor
+        return loader
+
+    def _read_rows(self, source: gguf.utility.LocalTensor, first: int, count: int) -> np.ndarray:
+        width = source.shape[-1]
+        dtype = np.dtype(self.RAW_DTYPES[source.dtype])
+        offset = source.data_range.offset + first * width * dtype.itemsize
+        data = np.fromfile(source.data_range.filename, dtype, count=count * width, offset=offset)
+        if data.size != count * width:
+            raise OSError(f"short tensor read in {source.data_range.filename} at byte {offset}")
+        return data.reshape(count, width)
+
+    def _read_transposed_rows(self, source: gguf.utility.LocalTensor, first: int, count: int) -> np.ndarray:
+        height, width = source.shape
+        dtype = np.dtype(self.RAW_DTYPES[source.dtype])
+        tile = np.empty((count, height), dtype=dtype)
+        # Map one source stripe at a time, even when the output uses every source row.
+        stride = width * dtype.itemsize
+        stripe_rows = max(1, self.tensor_tile_bytes // stride)
+        for start in range(0, height, stripe_rows):
+            end = min(start + stripe_rows, height)
+            stripe = np.memmap(source.data_range.filename, dtype=dtype, mode="r",
+                               offset=source.data_range.offset + start * stride, shape=(end - start, width))
+            tile[:, start:end] = stripe[:, first:first + count].T
+            del stripe
+        return tile
+
+    @staticmethod
+    def _row_windows(rows: int, rows_per_window: int) -> Iterator[tuple[int, int]]:
+        for first in range(0, rows, rows_per_window):
+            yield first, min(rows_per_window, rows - first)
+
+    def add_prepared_tensor(self, source_name: str, name: str, shape: tuple[int, ...],
+                            data: np.ndarray, qtype: gguf.GGMLQuantizationType) -> None:
+        source = self._local_tensors.get(self.model_tensors.get(source_name))
+        if source is None or source.data_range.size <= self.tensor_tile_bytes:
+            super().add_prepared_tensor(source_name, name, shape, data, qtype)
+            return
+        if len(source.shape) != 2 or source.dtype not in ("BF16", "F32", "F16"):
+            raise ValueError(f"no bounded transform for {source_name}: {source.dtype} {source.shape}")
+        transpose = source_name.endswith(self.TRANSPOSED_MATRICES)
+        expected = source.shape[::-1] if transpose else source.shape
+        if name != self.map_tensor_name(source_name) or tuple(shape) != expected:
+            raise ValueError(f"unexpected Ergo tensor transform for {source_name}")
+        read = self._read_transposed_rows if transpose else self._read_rows
+        height, width = expected
+        rows_per_window = max(1, self.tensor_tile_bytes // (width * 4))
+
+        def chunks() -> Iterator[np.ndarray]:
+            for first, count in self._row_windows(height, rows_per_window):
+                tile = read(source, first, count)
+                if source.dtype == "BF16":
+                    tile = torch.from_numpy(tile).view(torch.bfloat16).float().numpy()
+                yield gguf.quants.quantize(tile, qtype)
+
+        self.gguf_writer.add_tensor(name, data, raw_dtype=qtype, chunks=chunks)
 
     def set_vocab(self):
         from sentencepiece import sentencepiece_model_pb2 as model
@@ -2561,7 +2646,23 @@ class ErgoModel(TextModel):
     def _add_mxfp4_experts(self, name: str, packed: Callable[[], Tensor], scale: Callable[[], Tensor]) -> None:
         data = self._mxfp4_experts(packed, scale)
         logger.info(f"{name}: repacked to MXFP4, n_expert = {data.shape[0]}")
-        self.gguf_writer.add_tensor(name, data, raw_dtype=gguf.GGMLQuantizationType.MXFP4)
+        weights, scales = self._local_tensors.get(packed), self._local_tensors.get(scale)
+        if weights is None or scales is None:
+            self.gguf_writer.add_tensor(name, data, raw_dtype=gguf.GGMLQuantizationType.MXFP4)
+            return
+        if (len(weights.shape) != 3 or weights.dtype != "U8" or scales.dtype not in ("U8", "F8_E8M0")
+                or weights.shape[-1] % 16 or scales.shape != (*weights.shape[:-1], weights.shape[-1] // 16)):
+            raise ValueError(f"unsupported MXFP4 tensor layout for {name}")
+        rows = math.prod(weights.shape[:-1])
+        rows_per_window = max(1, self.tensor_tile_bytes // weights.shape[-1])
+
+        def chunks() -> Iterator[np.ndarray]:
+            for first, count in self._row_windows(rows, rows_per_window):
+                p = torch.from_numpy(self._read_rows(weights, first, count))
+                s = torch.from_numpy(self._read_rows(scales, first, count))
+                yield self.repack_mxfp4_blocks(p, s)
+
+        self.gguf_writer.add_tensor(name, data, raw_dtype=gguf.GGMLQuantizationType.MXFP4, chunks=chunks)
 
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         # not a generator: the expert tensors must leave model_tensors before get_tensors() runs
