@@ -223,6 +223,9 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_cohere2moe, true);
     } else if (model->arch == LLM_ARCH_FLINT) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_flint, true);
+    } else if (model->arch == LLM_ARCH_MAION_CODER) {
+        add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_maion, true);
+        add_kv(LLM_KV_MOE_LATENT_SIZE, hparams.moe_latent_size);
     } else {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
     }
@@ -288,7 +291,7 @@ void llama_model_saver::add_kv_from_model() {
     if (model->arch == LLM_ARCH_MAPLE || model->arch == LLM_ARCH_GRANITE_SWA || model->arch == LLM_ARCH_LFM3 ||
             model->arch == LLM_ARCH_FLINT || model->arch == LLM_ARCH_DOMYN_EDGE || model->arch == LLM_ARCH_SPARK2_5) {
         add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, true);
-    } else if (model->arch == LLM_ARCH_COHERE2MOE) {
+    } else if (model->arch == LLM_ARCH_COHERE2MOE || model->arch == LLM_ARCH_MAION_CODER) {
         // A scalar encodes a window period, even when every layer uses the same attention type.
         add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
                 std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));

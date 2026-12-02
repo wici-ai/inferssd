@@ -3313,6 +3313,39 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 }
                 type = hparams.n_layer == 28 ? LLM_TYPE_1_7B : LLM_TYPE_UNKNOWN;
             } break;
+        case LLM_ARCH_MAION_CODER:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_maion, hparams.n_layer);
+                ml.get_key(LLM_KV_INTERLEAVE_MOE_LAYER_STEP, hparams.n_moe_layer_step);
+                ml.get_key(LLM_KV_MOE_LATENT_SIZE, hparams.moe_latent_size);
+                if (!hparams.n_moe_layer_step || !hparams.moe_latent_size || !hparams.n_expert || !hparams.n_expert_used) {
+                    throw std::runtime_error("Maion Coder requires a positive MoE step, latent width and expert count");
+                }
+
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                uint32_t pattern_layers = 0;
+                ml.get_arr_n(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern_layers);
+                if (!hparams.n_swa || pattern_layers != hparams.n_layer) {
+                    throw std::runtime_error("Maion Coder requires a positive sliding window and a sliding-window pattern per layer");
+                }
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer);
+                hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    const auto head_width = hparams.n_embd_head_k(il);
+                    if (!head_width || head_width != hparams.n_embd_head_v(il) ||
+                            (hparams.is_swa(il) && (!hparams.n_rot(il) || hparams.n_rot(il) % 2 || hparams.n_rot(il) > head_width))) {
+                        throw std::runtime_error(format("invalid Maion Coder attention dimensions at layer %u", il));
+                    }
+                    hparams.rope_disabled_layers[il] = !hparams.is_swa(il);
+                    if ((il + 1) % hparams.n_moe_layer_step == 0 && !hparams.n_ff_exp_maion[il]) {
+                        throw std::runtime_error(format("invalid Maion Coder expert width at layer %u", il));
+                    }
+                }
+                hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+                hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+                type = LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_DOMYN_EDGE:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -8572,6 +8605,42 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", il), {ff_width, n_embd}, 0);
                     }
                 } break;
+            case LLM_ARCH_MAION_CODER:
+                {
+                    const int64_t latent_width = hparams.moe_latent_size;
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, 0);
+
+                    for (int il = 0; il < n_layer; ++il) {
+                        auto & layer = layers[il];
+                        const int64_t head_width = hparams.n_embd_head_k(il);
+                        const int64_t q_width = head_width * hparams.n_head(il);
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", il), {n_embd}, 0);
+                        create_tensor_qkv(layer, il, n_embd, q_width, hparams.n_embd_k_gqa(il), hparams.n_embd_v_gqa(il), 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", il), {q_width, n_embd}, 0);
+                        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", il), {head_width}, 0);
+                        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", il), {head_width}, 0);
+                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", il), {n_embd}, 0);
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", il), {n_embd}, 0);
+                        layer.ffn_post_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", il), {n_embd}, 0);
+
+                        if ((il + 1) % hparams.n_moe_layer_step == 0) {
+                            const int64_t expert_width = hparams.n_ff_exp_maion[il];
+                            layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", il), {n_embd, n_expert}, 0);
+                            layer.ffn_latent_down = create_tensor(tn(LLM_TENSOR_FFN_LATENT_DOWN, "weight", il), {n_embd, latent_width}, 0);
+                            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", il), {latent_width, expert_width, n_expert}, 0);
+                            layer.ffn_up_exps = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS, "weight", il), {latent_width, expert_width, n_expert}, 0);
+                            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), {expert_width, latent_width, n_expert}, 0);
+                            layer.ffn_latent_up = create_tensor(tn(LLM_TENSOR_FFN_LATENT_UP, "weight", il), {latent_width, n_embd}, 0);
+                        } else {
+                            const int64_t ff_width = hparams.n_ff(il);
+                            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", il), {n_embd, ff_width}, 0);
+                            layer.ffn_up = create_tensor(tn(LLM_TENSOR_FFN_UP, "weight", il), {n_embd, ff_width}, 0);
+                            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", il), {ff_width, n_embd}, 0);
+                        }
+                    }
+                } break;
             case LLM_ARCH_DOMYN_EDGE:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
@@ -11397,6 +11466,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_maple>(*this, params);
             } break;
+        case LLM_ARCH_MAION_CODER:
+            {
+                llm = std::make_unique<llm_build_maion_coder>(*this, params);
+            } break;
         case LLM_ARCH_DOMYN_EDGE:
             {
                 llm = std::make_unique<llm_build_domyn_edge>(*this, params);
@@ -11769,6 +11842,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_TALKIE:
         case LLM_ARCH_DOMYN_EDGE:
         case LLM_ARCH_SPARK2_5:
+        case LLM_ARCH_MAION_CODER:
             return LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_QWEN2VL:
