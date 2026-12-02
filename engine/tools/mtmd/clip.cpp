@@ -4867,6 +4867,26 @@ struct clip_model_loader {
         load_audio_generator_tensors(clip, false);
     }
 
+    void load_music_generator(clip_ctx & clip, const std::string & expected_type, int expected_width) {
+        std::string type;
+        get_string("clip.gen.audio.projector_type", type, true);
+        if (type != expected_type || (type != "yue2_gen" && type != "minimax_music3_gen")) {
+            throw std::runtime_error("the music backbone and audio generator have different types");
+        }
+        auto & hp = clip.model.hparams;
+        get_u32("clip.gen.audio.projection_dim", hp.projection_dim, true);
+        get_u32("clip.gen.audio.embedding_length", hp.n_embd, true);
+        get_u32("clip.gen.audio.feed_forward_length", hp.n_ff, true);
+        get_u32("clip.gen.audio.attention.head_count", hp.n_head, true);
+        get_u32("clip.gen.audio.attention.head_count_kv", hp.n_head_kv, false);
+        get_u32("clip.gen.audio.block_count", hp.n_layer, true);
+        get_f32("clip.gen.audio.attention.layer_norm_epsilon", hp.eps, true);
+        if (expected_width != hp.projection_dim || hp.n_head <= 0 || hp.n_layer <= 0) {
+            throw std::runtime_error("invalid music generator dimensions for this backbone");
+        }
+        load_audio_generator_tensors(clip, false);
+    }
+
     void load_kokoro(clip_ctx & clip, int expected_width, std::string & default_voice) {
         std::string proj;
         get_string("clip.gen.audio.projector_type", proj, true);
@@ -5323,6 +5343,14 @@ clip_ctx * clip_init_lfm3a_generator(const char * fname, clip_context_params par
     loader.load_lfm3a_generator(*ctx, expected_width, sampling);
     ctx->buf_compute_meta.resize(ctx->max_nodes * ggml_tensor_overhead() +
             ggml_graph_overhead_custom(ctx->max_nodes, false));
+    return ctx.release();
+}
+
+clip_ctx * clip_init_music_generator(const char * path, clip_context_params params, ggml_ssd_weights * weights,
+        const std::string & generator, int expected_width) {
+    auto ctx = std::make_unique<clip_ctx>(params);
+    clip_model_loader loader(path, weights);
+    loader.load_music_generator(*ctx, generator, expected_width);
     return ctx.release();
 }
 

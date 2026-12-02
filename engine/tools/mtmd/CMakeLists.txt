@@ -13,6 +13,7 @@ add_library(mtmd
             chatterbox.h
             kokoro.cpp
             lfm3a.cpp
+            music-vae.cpp
             moshi.cpp
             pockettts.cpp
             qwen3tts.cpp

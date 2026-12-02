@@ -85,6 +85,8 @@ struct clip_lfm3a_generation {
 };
 struct clip_ctx * clip_init_lfm3a_generator(const char * fname, clip_context_params params, ggml_ssd_weights * weights,
         int expected_width, clip_lfm3a_generation & sampling);
+struct clip_ctx * clip_init_music_generator(const char * path, clip_context_params params, ggml_ssd_weights * weights,
+        const std::string & generator, int expected_width);
 struct clip_ctx * clip_init_kokoro(const char * fname, struct clip_context_params params,
         struct ggml_ssd_weights * weights, int expected_width, std::string & default_voice);
 struct clip_ctx * clip_init_chatterbox(const char * fname, struct clip_context_params params,
