@@ -101,6 +101,7 @@ class Keys:
         LANGUAGES                  = "general.languages"
 
     class LLM:
+        POST_NORM_EPS = "{arch}.post_norm_epsilon"
         BLOCK_SIZE                        = "{arch}.block_size"
         TARGET_LAYERS                     = "{arch}.target_layers"
         TARGET_HIDDEN_SIZE                = "{arch}.target_hidden_size"
@@ -479,6 +480,10 @@ class Keys:
             HEAD_COUNT          = "clip.vision.sam.head_count"
 
     class ClipAudio:
+        CONV_KERNEL_SIZE = "clip.audio.conv_kernel_size"
+        HIDDEN_SIZES = "clip.audio.hidden_sizes"
+        PATCH_SIZES = "clip.audio.patch_sizes"
+        DEPTHS = "clip.audio.depths"
         PROJECTOR_TYPE      = "clip.audio.projector_type" # for mixed modality models
         NUM_MEL_BINS        = "clip.audio.num_mel_bins"
         EMBEDDING_LENGTH    = "clip.audio.embedding_length"
@@ -700,6 +705,7 @@ class MODEL_ARCH(IntEnum):
     ZONOS3          = 186
     CLEF            = 187
     CLEF_OMNI       = 188
+    MUSE_SPARK     = 190
 
 
 class VISION_PROJECTOR_TYPE(IntEnum):
@@ -1397,6 +1403,14 @@ class MODEL_TENSOR(IntEnum):
     A_GEN_WAV_UP_PW1 = auto()
     A_GEN_WAV_UP_PW2 = auto()
 
+    ATTN_RESID_ALPHA = auto()
+    ATTN_RESID_BETA = auto()
+    FFN_RESID_ALPHA = auto()
+    FFN_RESID_BETA = auto()
+    FFN_PRE_EXP_NORM = auto()
+    A_ENC_PATCH_PROJ = auto()
+    A_ENC_PATCH_NORM = auto()
+
 
 MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.MMPROJ:           "clip", # dummy arch for clip.cpp
@@ -1579,6 +1593,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.KOKORO:           "kokoro",
     MODEL_ARCH.POCKETTTS:        "pockettts",
     MODEL_ARCH.MUSE_GLIMMER:     "muse-glimmer",
+    MODEL_ARCH.MUSE_SPARK:       "muse-spark",
     MODEL_ARCH.MELLUM:           "mellum",
     MODEL_ARCH.DEEPSEEK32:       "deepseek32",
 }
@@ -1744,6 +1759,13 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.INDEXER_KPOOL_APE:         "blk.{bid}.indexer_compressor_ape",
     MODEL_TENSOR.INDEXER_KPOOL_VALUE:       "blk.{bid}.indexer_compressor_value",
     MODEL_TENSOR.INDEXER_COMPRESSOR_NORM:   "blk.{bid}.indexer_compressor_norm",
+    MODEL_TENSOR.ATTN_RESID_ALPHA:          "blk.{bid}.attn_resid_alpha",
+    MODEL_TENSOR.ATTN_RESID_BETA:           "blk.{bid}.attn_resid_beta",
+    MODEL_TENSOR.FFN_RESID_ALPHA:           "blk.{bid}.ffn_resid_alpha",
+    MODEL_TENSOR.FFN_RESID_BETA:            "blk.{bid}.ffn_resid_beta",
+    MODEL_TENSOR.FFN_PRE_EXP_NORM:          "blk.{bid}.ffn_pre_exp_norm",
+    MODEL_TENSOR.A_ENC_PATCH_PROJ:          "a.patch.{bid}",
+    MODEL_TENSOR.A_ENC_PATCH_NORM:          "a.patch.{bid}.norm",
     MODEL_TENSOR.TOKEN_EMBD:                "token_embd",
     MODEL_TENSOR.TOKEN_EMBD_NORM:           "token_embd_norm",
     MODEL_TENSOR.TOKEN_EMBD_PROJ:           "token_embd_proj",
@@ -2566,6 +2588,8 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.A_GEN_CODE_TOK_EMBD,
         MODEL_TENSOR.A_MM_CODE_EMBD,
         MODEL_TENSOR.A_GEN_WAV_UPSAMPLE,
+        MODEL_TENSOR.A_ENC_PATCH_PROJ,
+        MODEL_TENSOR.A_ENC_PATCH_NORM,
     ],
     MODEL_ARCH.LLAMA: [
         MODEL_TENSOR.TOKEN_EMBD,
@@ -6536,6 +6560,34 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.NEXTN_HNORM,
         MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM,
     ],
+    MODEL_ARCH.MUSE_SPARK: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_Q_NORM,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_K_NORM,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_GATE,
+        MODEL_TENSOR.ATTN_RESID_ALPHA,
+        MODEL_TENSOR.ATTN_RESID_BETA,
+        MODEL_TENSOR.FFN_PRE_NORM,
+        MODEL_TENSOR.FFN_POST_NORM,
+        MODEL_TENSOR.FFN_RESID_ALPHA,
+        MODEL_TENSOR.FFN_RESID_BETA,
+        MODEL_TENSOR.FFN_GATE_INP,
+        MODEL_TENSOR.FFN_EXP_PROBS_B,
+        MODEL_TENSOR.MOE_LATENT_DOWN,
+        MODEL_TENSOR.FFN_PRE_EXP_NORM,
+        MODEL_TENSOR.FFN_GATE_EXP,
+        MODEL_TENSOR.FFN_UP_EXP,
+        MODEL_TENSOR.FFN_DOWN_EXP,
+        MODEL_TENSOR.FFN_POST_EXP_NORM,
+        MODEL_TENSOR.MOE_LATENT_UP,
+    ],
     MODEL_ARCH.MUSE_GLIMMER: [
         MODEL_TENSOR.TOKEN_EMBD,
         MODEL_TENSOR.OUTPUT,
@@ -6918,6 +6970,7 @@ class VisionProjectorType:
     HY_V4_FLASH = "hy_v4_flash"
     TINY_VOCA = "tiny_voca"
     MUSE_GLIMMER = "muse-glimmer"
+    MUSE_SPARK_AUDIO = "muse-spark-audio"
     KOKORO = "kokoro"
     QWEN3TTS_SPKENC = "qwen3tts_spkenc" # audio: ECAPA-TDNN speaker encoder
     QWEN3TTS_GEN = "qwen3tts_gen" # audio generation: code_predictor

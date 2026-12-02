@@ -750,7 +750,12 @@ class TensorNameMap:
         ),
 
         # Post feed-forward norm
+        MODEL_TENSOR.FFN_PRE_EXP_NORM: (
+            "model.layers.{bid}.mlp.pre_expert_norm",  # muse-spark
+        ),
+
         MODEL_TENSOR.FFN_POST_EXP_NORM: (
+            "model.layers.{bid}.mlp.experts.post_expert_norm",  # muse-spark
             "layers.{bid}.feed_forward.expert_output_norm",                # ergo
         ),
 
@@ -967,11 +972,13 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.MOE_LATENT_DOWN: (
+            "model.layers.{bid}.mlp.pre_expert_proj",  # muse-spark
             "layers.{bid}.moe.latent_down",  # metis16
             "backbone.layers.{bid}.mixer.fc1_latent_proj",                 # nemotron 3 super
         ),
 
         MODEL_TENSOR.MOE_LATENT_UP: (
+            "model.layers.{bid}.mlp.post_expert_proj",  # muse-spark
             "layers.{bid}.moe.latent_up",  # metis16
             "backbone.layers.{bid}.mixer.fc2_latent_proj",                 # nemotron 3 super
         ),
