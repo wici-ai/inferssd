@@ -162,12 +162,13 @@ def default_policy(state: Path) -> dict[str, object]:
     }
 
 
-def _resolved_model(args: argparse.Namespace, projector: Optional[Path]) -> Download:
+def _resolved_model(args: argparse.Namespace, projector: Optional[Path], binary: str) -> Download:
     if args.hf_repo:
         fetched = download(
             args.hf_repo,
             args.revision or "main",
             (args.model_dir or data_directory() / "models").expanduser().resolve(),
+            binary=binary,
             filename=args.hf_file or "",
             auto_projector=projector is None and not args.no_mmproj,
         )
@@ -214,7 +215,7 @@ def run(args: argparse.Namespace) -> int:
     state = (data_directory() / "state").resolve()
     state.mkdir(parents=True, exist_ok=True)
     policy_path = state / ("policy-" + uuid.uuid4().hex + ".json")
-    resolved = _resolved_model(args, projector)
+    resolved = _resolved_model(args, projector, deployment.binary)
     model, projector = resolved.model, resolved.projector
     policy = default_policy(state)
     # Keep the policy alongside launch receipts for reproducibility.

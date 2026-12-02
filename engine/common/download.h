@@ -38,6 +38,9 @@ std::pair<long, std::vector<char>> common_remote_get_content(const std::string &
 // tag is optional and can be empty
 std::pair<std::string, std::string> common_download_split_repo_tag(const std::string & hf_repo_with_tag);
 
+// Read a pinned Hub file listing as JSON from stdin and print the selected paths.
+bool common_print_hf_plan();
+
 // Result of common_list_cached_models
 struct common_cached_model_info {
     std::string repo;
@@ -71,7 +74,7 @@ struct common_download_model_result {
 //
 // tag matching (for HF repos without model.hf_file):
 // - if tag is specified, searches for GGUF matching that quantization
-// - if no tag, searches for Q4_K_M, then Q4_0, then first available GGUF
+// - if no tag, searches for Q4_K_M, then Q8_0, then first available GGUF
 //
 // split GGUF: multi-part files like "model-00001-of-00003.gguf" are automatically
 // detected and all parts are downloaded

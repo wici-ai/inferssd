@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import sys
@@ -12,6 +13,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Optional
 
 from inferssd.app import catalog
+from inferssd.platform.captured_command import run_captured
 
 MODELS = {model.repo: model.quantization for model in catalog.MODELS}
 HEADS = {model.repo: model.head for model in catalog.MODELS if model.head}
@@ -66,77 +68,70 @@ def quant_pattern(quant: str) -> re.Pattern[str]:
     return re.compile(r"(?:^|[-._])" + re.escape(quant) + r"(?=[-.]|$)", re.I)
 
 
-def select_files(
-    names: Sequence[str],
-    quant: str = "",
-    *,
-    filename: str = "",
-    default_quant: Optional[str] = None,
-) -> list[str]:
-    """Select one model and return its shards in loader order."""
-    available = set(names)
-    if filename:
-        if not filename.lower().endswith(".gguf") or filename not in available:
-            raise ValueError(f"GGUF file '{filename}' not found in the Hugging Face repository")
-    else:
-        candidates = []
-        for name in sorted(available):
-            if is_model(name):
-                shard = SPLIT.fullmatch(name)
-                if shard is None or shard[2] == "00001":
-                    candidates.append(name)
-        preferences = (quant,) if quant else (default_quant, "Q4_K_M", "Q8_0")
-        for preferred in dict.fromkeys(preferences):
-            if preferred:
-                token = quant_pattern(preferred)
-                filename = next(
-                    (name for name in candidates if token.search(PurePosixPath(name).name)), ""
-                )
-                if filename:
-                    break
-        if not filename:
-            if quant:
-                raise ValueError(f"no {quant} GGUF files found; use -hff to select an exact path")
-            if not candidates:
-                raise ValueError("no model GGUF files found in the Hugging Face repository")
-            filename = candidates[0]
-
-    check_filename(filename)
-    split = SPLIT.fullmatch(filename)
-    if split is None:
-        return [filename]
-    prefix, index, total = split.groups()
+def catalog_files(names: Sequence[str], quant: str) -> list[str]:
+    """Require one complete, unambiguous candidate at the catalog's tested quantization."""
+    token = quant_pattern(quant)
+    files = sorted(
+        name for name in names if is_model(name) and token.search(PurePosixPath(name).name)
+    )
+    if not files:
+        raise ValueError(f"no {quant} GGUF files found in the Hugging Face repository")
+    for name in files:
+        check_filename(name)
+    matches = [SPLIT.fullmatch(name) for name in files]
+    if len(files) == 1 and matches[0] is None:
+        return files
+    if any(match is None for match in matches):
+        raise ValueError("ambiguous GGUF selection: expected one complete shard set")
+    parts = [match.groups() for match in matches if match is not None]
+    prefix, _, total = parts[0]
     count = int(total)
-    suffix = filename[split.end(3) :]
-    files = [f"{prefix}-{part:05d}-of-{total}{suffix}" for part in range(1, count + 1)]
-    if not 1 <= int(index) <= count or count > len(available) or not available.issuperset(files):
-        raise ValueError(f"incomplete GGUF shard set for '{filename}'")
+    if (
+        count < 1
+        or len(files) != count
+        or any(p != prefix or t != total for p, _, t in parts)
+        or [int(number) for _, number, _ in parts] != list(range(1, count + 1))
+    ):
+        raise ValueError("incomplete or ambiguous GGUF shard set; refusing to download")
     return files
 
 
-def quant_bits(name: str) -> int:
-    shard = SPLIT.fullmatch(name)
-    stem = PurePosixPath(shard[1] if shard else name[:-5]).name
-    tag = re.search(r"[-.]([a-z0-9_]+)$", stem, re.I)
-    bits = re.search(r"[0-9]+", tag[1]) if tag else None
-    return int(bits[0]) if bits else 0
-
-
-def select_projector(names: Sequence[str], model: str) -> Optional[str]:
-    """Use the nearest projector at or above the model, then the closest quantization."""
-    parents = set(PurePosixPath(model).parents)
-    candidates = (
-        PurePosixPath(name)
-        for name in names
-        if name.lower().endswith(".gguf") and "mmproj" in PurePosixPath(name).name.lower()
-    )
-    bits = quant_bits(model)
-    ranked = [
-        (-len(path.parent.parts), abs(quant_bits(str(path)) - bits), str(path))
-        for path in candidates
-        if path.parent in parents
-    ]
-    return min(ranked)[2] if ranked else None
+def native_plan(
+    binary: str, names: Sequence[str], quant: str, filename: str, auto_projector: bool
+) -> tuple[list[str], list[str]]:
+    """Ask the installed downloader to select from this revision's already resolved files."""
+    request = {
+        "files": list(names),
+        "quant": quant,
+        "filename": filename,
+        "auto_projector": auto_projector,
+    }
+    result = run_captured([binary, "--ssd-hub-plan"], input_text=json.dumps(request), timeout=30.0)
+    if result.returncode:
+        errors = [
+            line.removeprefix("error: ")
+            for line in result.stderr.splitlines()
+            if line.startswith("error: ")
+        ]
+        raise ValueError(
+            "the engine cannot plan the Hub download: " + (errors[-1] if errors else "query failed")
+        )
+    value = json.loads(result.stdout)
+    if not isinstance(value, dict):
+        raise ValueError("invalid engine Hub download plan")
+    available = set(names)
+    groups: list[list[str]] = []
+    for key in ("model", "projector"):
+        files = value.get(key)
+        if not isinstance(files, list) or any(
+            not isinstance(name, str) or name not in available for name in files
+        ):
+            raise ValueError(f"invalid {key} files in engine Hub download plan")
+        groups.append(files)
+    model, projector = groups
+    if not model or (not auto_projector and projector):
+        raise ValueError("invalid model or projector selection in engine Hub download plan")
+    return model, projector
 
 
 def download(
@@ -144,6 +139,7 @@ def download(
     revision: str,
     root: Path,
     *,
+    binary: str,
     filename: str = "",
     auto_projector: bool = True,
 ) -> Download:
@@ -160,13 +156,16 @@ def download(
         siblings = info.siblings or []
         names = [item.rfilename for item in siblings]
         default_quant = MODELS.get(repo)
-        files = select_files(names, quant, filename=filename, default_quant=default_quant)
+        if filename:
+            check_filename(filename)
+        elif default_quant is not None and (
+            not quant or quant.casefold() == default_quant.casefold()
+        ):
+            filename = catalog_files(names, default_quant)[0]
+        files, projectors = native_plan(binary, names, quant, filename, auto_projector)
         model = files[0]
-        projector = select_projector(names, model) if auto_projector else None
-        if projector is not None:
-            projector_files = select_files(names, filename=projector)
-            projector = projector_files[0]
-            files.extend(projector_files)
+        projector = projectors[0] if projectors else None
+        files.extend(projectors)
         # Keep the tested model's paired draft head available to the launch strategy.
         head = HEADS.get(repo)
         if (

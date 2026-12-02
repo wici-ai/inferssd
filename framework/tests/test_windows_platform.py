@@ -767,7 +767,7 @@ def test_the_hub_takes_qwen_shards_without_its_prediction_head():
         "mmproj-Q8_0.gguf",
         "Q4_K_M/Qwen3.8-Flash-Next-Q4_K_M-00001-of-00004.gguf",
     ]
-    assert hub.select_files(listed, "Q8_0") == QWEN_FILES
+    assert hub.catalog_files(listed, "Q8_0") == QWEN_FILES
 
 
 def test_win32_is_only_called_on_windows():
