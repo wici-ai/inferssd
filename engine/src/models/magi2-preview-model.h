@@ -16,7 +16,8 @@ struct llama_ssd_admitted_tensor_set;
 struct llama_ssd_cpu_sink_runtime;
 class llama_dense_homes;
 namespace ssd { namespace stream { class runtime; } }
-namespace ssd { namespace gpu { struct stream_io; } }
+namespace ssd { namespace gpu { struct stream_totals; } }
+namespace ssd { namespace host { class context_client; } }
 
 // The original Preview transformer, not the Qwen encoder or AV decoders.
 // Header declarations are raw Safetensors row-major shapes. Expert metadata
@@ -73,8 +74,9 @@ public:
     }
     bool streams_block(int32_t layer) const noexcept;
     bool is_streamed_weight(const ggml_tensor * tensor) const noexcept;
+    size_t pin_dense(ssd::host::context_client * host);
     uint64_t stream_ring_bytes() const noexcept;
-    ssd::gpu::stream_io file_reads() const noexcept;
+    ssd::gpu::stream_totals copy_sources() const noexcept;
     ggml_tensor * resident(const char * name) const noexcept;
 
 private:

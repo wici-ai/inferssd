@@ -347,28 +347,37 @@ preview_denoise_stats run_preview_denoiser(
         for (int32_t layer = 0; layer < preview_layers; ++layer) {
             const auto before = ggml_time_us();
             ggml_backend_sched_ssd_copy_stats start{};
-            const bool streamed = model.streams_block(layer);
-            const auto file_start = model.file_reads();
-            if (streamed) { ggml_backend_sched_ssd_copy_stats_get(sched, &start); }
+            const bool report_stream = model.streams_block(layer) && runtime.services.events;
+            ssd::gpu::stream_totals sources_start;
+            if (report_stream) {
+                ggml_backend_sched_ssd_copy_stats_get(sched, &start);
+                sources_start = model.copy_sources();
+            }
             auto * ctx = graph.get_ctx();
             auto * state = build_preview_block(ctx, sched, cpu, graph.cpu_sink_nodes, runtime, t.residual[layer % 2],
                 blocks[layer], t.order, t.sin, t.cos, offsets.data(), 2);
             append_copy(ctx, graph.get_gf(), state, t.residual[(layer + 1) % 2]);
             compute("block " + std::to_string(layer), i, layer);
-            if (streamed && runtime.services.events) {
+            if (report_stream) {
                 ggml_backend_sched_ssd_copy_stats final{};
                 ggml_backend_sched_ssd_copy_stats_get(sched, &final);
-                const auto files = model.file_reads();
-                if (files.reads <= file_start.reads || files.read_bytes <= file_start.read_bytes || !files.backend) {
-                    throw std::runtime_error("MAGI-2 shared dense transport completed without direct file reads");
-                }
+                const auto sources = model.copy_sources();
+                using ssd::gpu::stream_source;
+                const auto from = [&](stream_source source) { return sources.from(source) - sources_start.from(source); };
+                const std::string backend = sources.direct.backend && sources.direct.reads > sources_start.direct.reads ?
+                    ("\"" + std::string(sources.direct.backend) + "\"") : "null";
                 const auto recorded = runtime.services.events->event("ssd.magi2.dense.block", "{\"step\":" +
                     std::to_string(i) + ",\"layer\":" + std::to_string(layer) +
                     ",\"streamed_tensors\":" + std::to_string(final.dense_tensors - start.dense_tensors) +
-                    ",\"logical_read_bytes\":" + std::to_string(final.dense_bytes - start.dense_bytes) +
-                    ",\"direct_read_bytes\":" + std::to_string(files.read_bytes - file_start.read_bytes) +
-                    ",\"direct_reads\":" + std::to_string(files.reads - file_start.reads) +
-                    ",\"backend\":\"" + files.backend + "\"" +
+                    ",\"logical_copy_bytes\":" + std::to_string(final.dense_bytes - start.dense_bytes) +
+                    ",\"logical_read_bytes\":" + std::to_string(from(stream_source::direct) + from(stream_source::mapped)) +
+                    ",\"direct_copy_bytes\":" + std::to_string(from(stream_source::direct)) +
+                    ",\"direct_read_bytes\":" + std::to_string(sources.direct.read_bytes - sources_start.direct.read_bytes) +
+                    ",\"direct_reads\":" + std::to_string(sources.direct.reads - sources_start.direct.reads) +
+                    ",\"mapped_copy_bytes\":" + std::to_string(from(stream_source::mapped)) +
+                    ",\"pinned_copy_bytes\":" + std::to_string(from(stream_source::pinned)) +
+                    ",\"host_copy_bytes\":" + std::to_string(from(stream_source::host)) +
+                    ",\"backend\":" + backend +
                     ",\"read_us\":" + std::to_string(final.dense_read_us - start.dense_read_us) +
                     ",\"ring_bytes\":" + std::to_string(model.stream_ring_bytes()) + "}");
                 if (!recorded) { throw std::runtime_error(recorded.error); }

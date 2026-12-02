@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "../runtime-services.h"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -15,7 +16,7 @@ struct stream_item {
     size_t bytes;
     void * device;
     uint64_t start;
-    bool require_file = false;
+    bool pinned = false;
 };
 
 // A model file the context maps at `base` (its first `bytes`), and a descriptor of it that reads around the page
@@ -26,10 +27,28 @@ struct stream_file {
     int fd;
 };
 
+enum class stream_source : size_t {
+    host, pinned, mapped, direct, count,
+};
+
+constexpr stream_source select_stream_source(bool pinned, bool mapped, bool direct_slots) noexcept {
+    return pinned ? stream_source::pinned :
+        !mapped ? stream_source::host :
+        direct_slots ? stream_source::direct : stream_source::mapped;
+}
+
 struct stream_io {
     uint64_t read_bytes = 0;
     uint64_t reads = 0;
     const char * backend = nullptr;
+    stream_source source = stream_source::host;
+};
+
+struct stream_totals {
+    std::array<uint64_t, size_t(stream_source::count)> copy_bytes{};
+    stream_io direct;
+
+    uint64_t from(stream_source source) const noexcept { return copy_bytes[size_t(source)]; }
 };
 
 // The context's GPU transport. CUDA pointers are opaque here; L1 owns no CUDA resources. stream_plan: the items of the

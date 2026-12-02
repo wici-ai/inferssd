@@ -52,9 +52,9 @@ void runtime::release_ring() noexcept {
     ring_ = nullptr;
 }
 
-gpu::stream_io runtime::file_reads() noexcept {
+gpu::stream_totals runtime::copy_sources() noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
-    return file_reads_;
+    return copy_sources_;
 }
 
 bool runtime::stream_home(const ggml_tensor * tensor) const noexcept {
@@ -83,6 +83,7 @@ bool runtime::stream_place(ggml_backend_t backend, const ggml_tensor * const * w
         }
         const uint64_t ring = std::min(total, ring_weights * largest);
         void * stream = gpu->stream(backend);
+        const auto pinned = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
         if (!ring_ || ggml_backend_buffer_get_size(ring_) < ring) {
             // the work queued before may still read the ring and copy into it
             ggml_backend_synchronize(backend);
@@ -104,9 +105,10 @@ bool runtime::stream_place(ggml_backend_t backend, const ggml_tensor * const * w
             if (at % ring + size > ring) { at = (at / ring + 1) * ring; }
             if (ggml_backend_tensor_alloc(ring_, copies[k], base + at % ring) != GGML_STATUS_SUCCESS) { return false; }
             const auto * weight = weights[k];
-            const auto * host = weight->view_src ? static_cast<const char *>(weight->view_src->data) + weight->view_offs :
-                weight->data;
-            items[size_t(k)] = {weight->name, host, ggml_nbytes(weight), base + at % ring, at, require_file_weights_};
+            const auto * home = weight->view_src ? weight->view_src : weight;
+            const auto * host = static_cast<const char *>(home->data) + weight->view_offs;
+            const bool is_pinned = pinned && ggml_backend_buffer_get_type(home->buffer) == pinned;
+            items[size_t(k)] = {weight->name, host, ggml_nbytes(weight), base + at % ring, at, is_pinned};
             at += size;
         }
         const uint64_t pass = (at + ring - 1) / ring * ring;
@@ -133,13 +135,15 @@ bool runtime::stream_copy(ggml_backend_t backend, int item) noexcept {
     const uint64_t elapsed = uint64_t(ggml_time_us() - start);
     std::lock_guard<std::mutex> lock(mutex_);
     ++stats_.dense_tensors;
-    stats_.dense_bytes += items_[size_t(item)].bytes;
+    const auto bytes = items_[size_t(item)].bytes;
+    stats_.dense_bytes += bytes;
     stats_.dense_read_us += elapsed;
     stats_.dense_readahead += ahead ? 1 : 0;
+    copy_sources_.copy_bytes[size_t(io.source)] += bytes;
     if (io.reads) {
-        file_reads_.read_bytes += io.read_bytes;
-        file_reads_.reads += io.reads;
-        file_reads_.backend = io.backend;
+        copy_sources_.direct.read_bytes += io.read_bytes;
+        copy_sources_.direct.reads += io.reads;
+        copy_sources_.direct.backend = io.backend;
     }
     return true;
 }

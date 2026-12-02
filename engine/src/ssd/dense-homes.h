@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+namespace ssd { namespace host { class context_client; } }
+
 // Whether a GPU's backend streams the weights a context keeps in host memory to it (the SSD provider's transport):
 // a discrete GPU of such a backend can run every layer while its memory holds only some of them.
 bool llama_ssd_device_streams(ggml_backend_dev_t dev);
@@ -69,6 +71,8 @@ public:
     // a pinned copy of the next streamed layer without one, the last in order first (the last to be held again): false
     // when there is none or it cannot be had
     bool pin_next();
+    // Admit copies through the same host cache ledger used for model pages and experts.
+    size_t pin_available(ssd::host::context_client & host);
     // gives back held layers, the last held first, until `bytes` of device memory are free again: the bytes given
     // back. The work queued on the device must be complete.
     size_t give_back(size_t bytes);

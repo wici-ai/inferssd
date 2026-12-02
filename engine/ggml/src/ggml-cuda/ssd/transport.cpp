@@ -141,7 +141,7 @@ bool stage_allocate(transport_owner & owner, size_t align) {
     const size_t slot_bytes = size_t(align_up(drive_chunk + 2 * align, align));
     const size_t bytes = slot_bytes * drive_slots + align;
     auto ticket = owner.host->take(bytes);
-    if (!ticket) { st.failed = true; return false; }
+    if (!ticket) { return false; }
     (void) ggml_cuda_admit_host_alloc(bytes); // unified memory: the reserve first, as for device memory
     if (cudaHostAlloc(&st.block, bytes, cudaHostAllocDefault) != cudaSuccess) {
         st.block = nullptr;
@@ -352,7 +352,7 @@ void drive_worker(transport_owner & owner) {
                 const auto & job = jobs[k];
                 auto & item = now.items[job.index];
                 item.copied = position;
-                item.io = {job.read_bytes, job.done, st.ring->backend_name()};
+                item.io = {job.read_bytes, job.done, st.ring->backend_name(), ssd::gpu::stream_source::direct};
                 jobs.erase(jobs.begin() + long(k));
                 break;
             }
@@ -443,7 +443,8 @@ bool stream_plan_impl(transport_owner & owner, const ssd::gpu::stream_item * ite
     for (size_t i = 0; same && i < n; ++i) {
         const auto & a = s.items[i];
         same = a.name == items[i].name && a.host == items[i].host && a.bytes == items[i].bytes &&
-            a.device == items[i].device && a.start == items[i].start && (!items[i].require_file || a.file >= 0);
+            a.device == items[i].device && a.start == items[i].start &&
+            (a.io.source == ssd::gpu::stream_source::pinned) == items[i].pinned;
     }
     if (same) return true;
     drive_hold(lock, owner);
@@ -465,6 +466,8 @@ bool stream_plan_impl(transport_owner & owner, const ssd::gpu::stream_item * ite
     s.released_at.assign(n, -1);
     size_t alignment = 1;
     for (const auto & file : owner.files) { alignment = std::max(alignment, file.align); }
+    bool checked_slots = false, drive_slots_ready = false;
+    size_t mapped_copies = 0;
     for (size_t i = 0; i < n; ++i) {
         auto & item = s.items[i];
         item.name = items[i].name;
@@ -472,19 +475,24 @@ bool stream_plan_impl(transport_owner & owner, const ssd::gpu::stream_item * ite
         item.bytes = items[i].bytes;
         item.device = items[i].device;
         item.start = items[i].start;
-        // bytes in a registered file's mapping, inside the file: read from the drive where its slots can be had
-        for (size_t f = 0; f < owner.files.size(); ++f) {
-            const auto & file = owner.files[f];
-            if (mapped_extent(file, item.host, item.bytes, item.file_offset) && stage_allocate(owner, alignment)) {
-                item.file = int(f);
-                s.drive = true;
+        bool mapped = false;
+        if (!items[i].pinned) {
+            for (size_t f = 0; f < owner.files.size(); ++f) {
+                if (!mapped_extent(owner.files[f], item.host, item.bytes, item.file_offset)) { continue; }
+                mapped = true;
+                if (!checked_slots) {
+                    drive_slots_ready = stage_allocate(owner, alignment);
+                    checked_slots = true;
+                }
+                if (drive_slots_ready) {
+                    item.file = int(f);
+                    s.drive = true;
+                }
                 break;
             }
         }
-        if (items[i].require_file && item.file < 0) {
-            if (!stream_drop(s)) fatal("stream copies");
-            return false;
-        }
+        item.io.source = ssd::gpu::select_stream_source(items[i].pinned, mapped, drive_slots_ready);
+        mapped_copies += item.io.source == ssd::gpu::stream_source::mapped;
         if (cudaEventCreateWithFlags(&item.ready, cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&item.released, cudaEventDisableTiming) != cudaSuccess) {
             if (!stream_drop(s)) fatal("stream copies");
@@ -494,17 +502,9 @@ bool stream_plan_impl(transport_owner & owner, const ssd::gpu::stream_item * ite
     s.ring_bytes = ring_bytes;
     s.pass_bytes = pass_bytes;
     s.repeat = repeat;
-    size_t mapped = 0, drive = 0;
-    for (const auto & item : s.items) {
-        uint64_t offset = 0;
-        for (const auto & file : owner.files) {
-            if (mapped_extent(file, item.host, item.bytes, offset)) { ++mapped; break; }
-        }
-        drive += item.file >= 0 ? 1 : 0;
-    }
-    if (mapped != drive) {
-        std::fprintf(stderr, "[ssd.transport] %zu of %zu streamed weights in a mapped file read through the mapping: "
-                     "no pinned slots for drive reads\n", mapped - drive, mapped);
+    if (mapped_copies) {
+        std::fprintf(stderr, "[ssd.transport] %zu weights copied from their verified file mapping: "
+                     "no pinned slots for drive reads\n", mapped_copies);
     }
     owner.changed.notify_all();
     return true;
@@ -540,7 +540,6 @@ bool stream_use_impl(transport_owner & owner, size_t index, void * stream_ptr, b
         owner.changed.notify_all();
         owner.changed.wait(lock, [&] { return item.copied == position || owner.failed || owner.closed; });
         if (item.copied != position) return false;
-        if (io) *io = item.io;
     } else {
         if (ahead) *ahead = s.issued > position;
         while (s.issued <= position) {
@@ -548,6 +547,7 @@ bool stream_use_impl(transport_owner & owner, size_t index, void * stream_ptr, b
         }
     }
     if (cudaStreamWaitEvent(stream, item.ready, 0) != cudaSuccess) return false;
+    if (io) { *io = item.io; }
     item.used = position;
     s.used = position + 1;
     stream_ahead(s);
@@ -673,7 +673,7 @@ bool stream_files(void * p, const ssd::gpu::stream_file * files, size_t n) noexc
 }
 } // namespace
 extern "C" const ssd::gpu::transport_v2 * ggml_backend_cuda_ssd_transport_v2() {
-    static const ssd::gpu::transport_v2 api{4, sizeof(ssd::gpu::transport_v2), sizeof(ssd::runtime_services),
+    static const ssd::gpu::transport_v2 api{5, sizeof(ssd::gpu::transport_v2), sizeof(ssd::runtime_services),
         create, quiesce, destroy, stream_plan, stream_use, stream_release, stream_files};
     return &api;
 }

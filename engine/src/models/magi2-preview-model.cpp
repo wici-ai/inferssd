@@ -285,7 +285,6 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
     if (!runtime.stream.stream_files(files.data(), files.size())) {
         throw std::runtime_error("cannot register MAGI-2 file extents with the shared dense transport");
     }
-    runtime.stream.require_file_weights();
     runtime.stream.set_repeat_graphs(false);
     stream_ = &runtime.stream;
     size_t free = 0, total = 0;
@@ -313,18 +312,20 @@ bool llama_magi2_preview_model::streams_block(int32_t layer) const noexcept {
 bool llama_magi2_preview_model::is_streamed_weight(const ggml_tensor * tensor) const noexcept {
     if (!tensor) { return false; }
     const auto * base = tensor->view_src ? tensor->view_src : tensor;
-    return base->buffer && ggml_backend_buffer_is_host(base->buffer) &&
-        std::any_of(mapped_shards_.begin(), mapped_shards_.end(), [&](const auto & shard) {
-            return base->buffer == shard->buffer.get();
-        });
+    return streamed_ctx_ && base->buffer && ggml_backend_buffer_is_host(base->buffer) &&
+        ggml_get_tensor(streamed_ctx_.get(), ggml_get_name(base)) == base;
+}
+
+size_t llama_magi2_preview_model::pin_dense(ssd::host::context_client * host) {
+    return dense_homes_ && host ? dense_homes_->pin_available(*host) : 0;
 }
 
 uint64_t llama_magi2_preview_model::stream_ring_bytes() const noexcept {
     return stream_ ? stream_->ring_bytes() : 0;
 }
 
-ssd::gpu::stream_io llama_magi2_preview_model::file_reads() const noexcept {
-    return stream_ ? stream_->file_reads() : ssd::gpu::stream_io{};
+ssd::gpu::stream_totals llama_magi2_preview_model::copy_sources() const noexcept {
+    return stream_ ? stream_->copy_sources() : ssd::gpu::stream_totals{};
 }
 
 ggml_tensor * llama_magi2_preview_model::resident(const char * name) const noexcept {

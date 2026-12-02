@@ -966,21 +966,9 @@ void llama_context::pin_dense_layers() {
     if (!homes || !ssd_runtime || !ssd_runtime->host || !ssd_runtime->services.gpu_transport) {
         return;
     }
-    size_t pinned = 0;
     // a pinned copy grows as a cache does (a layer without one streams from the drive): within the host budget less
     // its headroom, the expert caches giving room for it
-    for (size_t bytes = homes->next_pin_bytes(); bytes; bytes = homes->next_pin_bytes()) {
-        auto ticket = ssd_runtime->host->take(bytes, 0, ssd::host::requester::ram_cache);
-        if (!ticket) {
-            break;
-        }
-        if (!homes->pin_next()) {
-            ticket.value.cancel();
-            break;
-        }
-        ticket.value.commit();
-        pinned += bytes;
-    }
+    const size_t pinned = homes->pin_available(*ssd_runtime->host);
     // the graphs split before stream the matrices from where they were
     if (pinned && gf_res_prev) {
         gf_res_prev->reset();

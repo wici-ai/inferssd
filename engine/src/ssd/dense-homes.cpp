@@ -2,6 +2,7 @@
 #include "dense-homes.h"
 #include "llama-impl.h"
 #include "ggml-ssd/gpu/provider.h"
+#include "ggml-ssd/host/arbiter.h"
 
 #include <algorithm>
 #include <cstring>
@@ -158,7 +159,8 @@ bool llama_dense_homes::pin_next() {
         return false;
     }
     ggml_backend_buffer_t pinned = ggml_backend_buft_alloc_buffer(buft, bytes);
-    if (!pinned) {
+    if (!pinned || ggml_backend_buffer_get_type(pinned) != buft) {
+        if (pinned) { ggml_backend_buffer_free(pinned); }
         return false;
     }
     ggml_backend_buffer_set_usage(pinned, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -176,6 +178,21 @@ bool llama_dense_homes::pin_next() {
     }
     l->pinned = pinned;
     return true;
+}
+
+size_t llama_dense_homes::pin_available(ssd::host::context_client & host) {
+    size_t pinned = 0;
+    for (size_t bytes = next_pin_bytes(); bytes; bytes = next_pin_bytes()) {
+        auto ticket = host.take(bytes, 0, ssd::host::requester::ram_cache);
+        if (!ticket) { break; }
+        if (!pin_next()) {
+            ticket.value.cancel();
+            break;
+        }
+        ticket.value.commit();
+        pinned += bytes;
+    }
+    return pinned;
 }
 
 size_t llama_dense_homes::next_bytes() const {
