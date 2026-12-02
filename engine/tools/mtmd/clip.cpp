@@ -1042,6 +1042,9 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
             {
                 builder = std::make_unique<clip_graph_granite4_vision>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_GEMMA4UV:
+            builder = std::make_unique<clip_graph_gemma4uv>(ctx, img);
+            break;
         case PROJECTOR_TYPE_GEMMA4V:
             {
                 builder = std::make_unique<clip_graph_gemma4v>(ctx, img);
@@ -1161,6 +1164,9 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
             {
                 builder = std::make_unique<clip_graph_conformer>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_GEMMA4UA:
+            builder = std::make_unique<clip_graph_gemma4ua>(ctx, img);
+            break;
         case PROJECTOR_TYPE_GEMMA4A:
             {
                 builder = std::make_unique<clip_graph_gemma4a>(ctx, img);
@@ -1732,6 +1738,23 @@ struct clip_model_loader {
                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
                     } break;
 
+                case PROJECTOR_TYPE_GEMMA4UV:
+                    {
+                        int scale = 3;
+                        get_u32(KEY_PROJ_SCALE_FACTOR, scale, false);
+                        if (scale < 1 || hparams.patch_size < 1 || hparams.patch_size > INT32_MAX / scale ||
+                                hparams.n_layer != 0 || hparams.n_embd <= 0) {
+                            throw std::runtime_error("invalid Gemma 4 Unified vision projector geometry");
+                        }
+                        hparams.patch_size *= scale;
+                        hparams.n_merge = 1;
+                        hparams.n_embd_head = hparams.n_embd; // no attention heads
+                        hparams.image_resize_algo = RESIZE_ALGO_BICUBIC_PILLOW;
+                        hparams.image_resize_pad = false;
+                        hparams.set_limit_image_tokens(70, 1120);
+                        hparams.set_warmup_n_tokens(256);
+                    } break;
+
                 case PROJECTOR_TYPE_GEMMA4V:
                     {
                         get_u32("clip.vision.attention.head_dim", hparams.n_embd_head, false);
@@ -2166,6 +2189,18 @@ struct clip_model_loader {
                                 std::adjacent_find(features.begin(), features.end()) != features.end()) {
                             throw std::runtime_error("invalid Granite Speech feature layers");
                         }
+                    } break;
+                case PROJECTOR_TYPE_GEMMA4UA:
+                    {
+                        if (hparams.n_layer != 0 || hparams.n_embd != 640) {
+                            throw std::runtime_error("invalid Gemma 4 Unified audio projector geometry");
+                        }
+                        hparams.audio_sample_rate = 16000;
+                        hparams.audio_chunk_len = 0;
+                        hparams.eps = 1e-6f;
+                        // Published GGUFs may declare the mel-bin count of the older Gemma audio tower.
+                        hparams.n_mel_bins = 640;
+                        hparams.n_embd_head = hparams.n_embd; // no attention heads
                     } break;
                 case PROJECTOR_TYPE_GEMMA4A:
                     {
@@ -2805,6 +2840,25 @@ struct clip_model_loader {
                     model.mm_input_proj_w = get_tensor(TN_MM_INP_PROJ);
                     model.mm_soft_emb_norm_w = get_tensor(TN_MM_SOFT_EMB_N);
                 } break;
+            case PROJECTOR_TYPE_GEMMA4UV:
+                {
+                    model.mm_input_proj_w = get_tensor(TN_MM_INP_PROJ);
+                    model.patch_norm_1_w = get_tensor(string_format(TN_PATCH_NORM, 1, "weight"));
+                    model.patch_norm_1_b = get_tensor(string_format(TN_PATCH_NORM, 1, "bias"));
+                    model.patch_norm_2_w = get_tensor(string_format(TN_PATCH_NORM, 2, "weight"));
+                    model.patch_norm_2_b = get_tensor(string_format(TN_PATCH_NORM, 2, "bias"));
+                    model.patch_norm_3_w = get_tensor(string_format(TN_PATCH_NORM, 3, "weight"));
+                    model.patch_norm_3_b = get_tensor(string_format(TN_PATCH_NORM, 3, "bias"));
+                    const int64_t patch = hparams.patch_size;
+                    if (!model.patch_embeddings_0 || !model.patch_bias || !model.position_embeddings ||
+                            model.patch_embeddings_0->ne[1] != hparams.n_embd ||
+                            model.patch_embeddings_0->ne[0] % 3 != 0 ||
+                            model.patch_embeddings_0->ne[0] / 3 != patch * patch ||
+                            model.position_embeddings->ne[0] != hparams.n_embd || model.position_embeddings->ne[2] != 2 ||
+                            model.mm_input_proj_w->ne[0] != hparams.n_embd) {
+                        throw std::runtime_error("invalid Gemma 4 Unified vision projector tensor shapes");
+                    }
+                } break;
             case PROJECTOR_TYPE_GEMMA4V:
                 {
                     model.mm_input_proj_w = get_tensor(TN_MM_INP_PROJ);
@@ -3389,6 +3443,13 @@ struct clip_model_loader {
                         }
                     }
                  } break;
+            case PROJECTOR_TYPE_GEMMA4UA:
+                {
+                    model.mm_input_proj_w = get_tensor(string_format(TN_A_MM_INP_PROJ, "weight"));
+                    if (model.mm_input_proj_w->ne[0] != hparams.n_mel_bins) {
+                        throw std::runtime_error("invalid Gemma 4 Unified audio input projection shape");
+                    }
+                } break;
             case PROJECTOR_TYPE_GEMMA4A:
                 {
                     for (int i = 0; i < 2; i++) {
@@ -4565,6 +4626,7 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
                 n_patches = x_patch * y_patch;
             } break;
         case PROJECTOR_TYPE_GEMMA3:
+        case PROJECTOR_TYPE_GEMMA4UV:
         case PROJECTOR_TYPE_GEMMA4V:
         case PROJECTOR_TYPE_IDEFICS3:
         case PROJECTOR_TYPE_COHERE2V:
@@ -4696,6 +4758,9 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
             {
                 n_patches = ((((img->nx + 1) / 2) + 1) / 2 + 1) / 2;
             } break;
+        case PROJECTOR_TYPE_GEMMA4UA:
+            n_patches = img->nx;
+            break;
         case PROJECTOR_TYPE_GEMMA4A:
             {
                 // Two Conv2D stride-2: O = floor((I + 2p - k) / s) + 1, p=1, k=3, s=2
@@ -5453,10 +5518,17 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                     }
                 }
             } break;
+        case PROJECTOR_TYPE_GEMMA4UV:
         case PROJECTOR_TYPE_GEMMA4V:
             {
                 // set (col, row) patch positions for learned positional embedding
-                const int n_cols = image_size_width  / patch_size;
+                const int n_cols = image_size_width / patch_size;
+                if (ctx->proj_type() == PROJECTOR_TYPE_GEMMA4UV &&
+                        (n_cols > ctx->model.position_embeddings->ne[1] ||
+                         image_size_height / patch_size > ctx->model.position_embeddings->ne[1])) {
+                    LOG_ERR("%s: image patch grid exceeds the Gemma 4 Unified position table\n", __func__);
+                    return false;
+                }
                 std::vector<int> pos_x(num_patches), pos_y(num_patches);
                 for (int i = 0; i < num_patches; i++) {
                     pos_x[i] = i % n_cols;
@@ -5627,6 +5699,8 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                 }
                 set_input_i32("pos_w", pos_data);
             } break;
+        case PROJECTOR_TYPE_GEMMA4UA:
+            break;
         case PROJECTOR_TYPE_GEMMA4A:
             {
                 GGML_ASSERT(imgs.entries.size() == 1);
@@ -5826,6 +5900,8 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_GEMMA3NV:
             return ctx->model.mm_input_proj_w->ne[0];
+        case PROJECTOR_TYPE_GEMMA4UA:
+        case PROJECTOR_TYPE_GEMMA4UV:
         case PROJECTOR_TYPE_GEMMA4V:
             return ctx->model.mm_input_proj_w->ne[1];
         case PROJECTOR_TYPE_IDEFICS3:

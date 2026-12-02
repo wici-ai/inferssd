@@ -755,6 +755,28 @@ bool mtmd_audio_preprocessor_conformer::preprocess(const float *                
     return true;
 }
 
+bool mtmd_audio_preprocessor_gemma4ua::preprocess(
+        const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) {
+    const size_t frame_size = hparams.n_mel_bins;
+    if (!samples || n_samples == 0 || n_samples > size_t(INT32_MAX)) {
+        return false;
+    }
+
+    const size_t n_frames = (n_samples + frame_size - 1) / frame_size;
+    mtmd_audio_mel mel;
+    mel.n_len = n_frames;
+    mel.n_len_org = n_frames;
+    mel.n_mel = frame_size;
+    // The graph transposes from frame index first to sample index first.
+    mel.data.resize(n_frames * frame_size);
+    for (size_t i = 0; i < n_samples; ++i) {
+        mel.data[(i % frame_size) * n_frames + i / frame_size] = samples[i];
+    }
+    output.clear();
+    output.push_back(std::move(mel));
+    return true;
+}
+
 //
 // mtmd_audio_preprocessor_vibevoice_asr
 //

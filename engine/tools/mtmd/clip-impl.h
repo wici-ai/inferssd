@@ -160,6 +160,7 @@
 #define TN_DEEPSEEK_RESAMPLE_QUERY "v.resample_query_%d.weight"
 #define TN_MM_INP_NORM     "mm.input_norm.weight"
 #define TN_MM_INP_NORM_B   "mm.input_norm.bias"
+#define TN_PATCH_NORM      "v.patch_norm.%d.%s"
 #define TN_MM_INP_PROJ     "mm.input_projection.weight" // gemma3
 #define TN_MM_SOFT_EMB_N   "mm.soft_emb_norm.weight"    // gemma3
 #define TN_MM_PROJECTOR    "mm.model.fc.%s"             // idefics3, deepseekocr
@@ -391,6 +392,8 @@ enum projector_type {
     PROJECTOR_TYPE_MINICPMV4_6,
     PROJECTOR_TYPE_MINICPMV4_7,
     PROJECTOR_TYPE_MINICPM_OCR_1_0,
+    PROJECTOR_TYPE_GEMMA4UV,
+    PROJECTOR_TYPE_GEMMA4UA,
 };
 
 static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
@@ -449,6 +452,8 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_LFM3VL,    "lfm3vl"},
     { PROJECTOR_TYPE_GRANITE4_VISION, "granite4_vision"},
     { PROJECTOR_TYPE_GRANITE_SPEECH, "granite_speech"},
+    { PROJECTOR_TYPE_GEMMA4UV, "gemma4uv"},
+    { PROJECTOR_TYPE_GEMMA4UA, "gemma4ua"},
     { PROJECTOR_TYPE_VIBEVOICE_ASR, "vibevoice_asr"},
     { PROJECTOR_TYPE_KIMIK31,   "kimik31"},
     { PROJECTOR_TYPE_NEMOTRON_V2_VL, "nemotron_v2_vl"},

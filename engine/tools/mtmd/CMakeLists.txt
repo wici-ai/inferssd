@@ -37,6 +37,8 @@ add_library(mtmd
             models/lfm3vl.cpp
             models/minimax-m3.cpp
             models/gemma4a.cpp
+            models/gemma4ua.cpp
+            models/gemma4uv.cpp
             models/gemma4v.cpp
             models/glm4v.cpp
             models/sensenova-u1.cpp
