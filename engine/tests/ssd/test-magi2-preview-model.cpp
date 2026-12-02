@@ -79,7 +79,7 @@ static void reject_invalid_cpu_weight_sources(const char * fixture_path) {
     require(!buffer, "CPU SSD reader accepted a range beyond its verified source");
 }
 
-static int compare_cpu_ssd_first_block(const char * manifest) {
+static int compare_cpu_ssd_first_block(const char * manifest, const char * headroom) {
     using namespace llama_magi2;
     constexpr int rows = 12, columns = preview_hidden * preview_streams, phases = 3 * preview_head_dim / 8;
     std::vector<ggml_bf16_t> input(columns * rows);
@@ -91,9 +91,10 @@ static int compare_cpu_ssd_first_block(const char * manifest) {
     }
     const auto run = [&](bool streamed) {
         char error[512] = {};
-        const llama_ssd_override overrides[] = {{"host.budget_mib", "3072"}, {"model.hc_fused", "1"}};
+        const llama_ssd_override overrides[] = {{"host.budget_mib", "3072"}, {"host.headroom_mib", headroom},
+            {"model.hc_fused", "1"}};
         const std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(
-            llama_ssd_options_create(nullptr, overrides, 2, nullptr, error, sizeof(error)), llama_ssd_options_free);
+            llama_ssd_options_create(nullptr, overrides, 3, nullptr, error, sizeof(error)), llama_ssd_options_free);
         require(bool(options), error);
         auto model = llama_magi2_preview_model::open(manifest);
         auto runtime = model->make_runtime(*options);
@@ -527,8 +528,8 @@ static native_smoke_conditioning read_native_conditioning(const char * manifest)
 int main(int argc, char ** argv) {
     try {
 #if defined(LLAMA_MAGI2_TEST_SCHEMA)
-        if (argc == 3 && std::string(argv[1]) == "--compare-cpu-ssd-first-block") {
-            return compare_cpu_ssd_first_block(argv[2]);
+        if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--compare-cpu-ssd-first-block") {
+            return compare_cpu_ssd_first_block(argv[2], argc == 4 ? argv[3] : "512");
         }
 #endif
         if (argc == 4 && std::string(argv[1]) == "--denoise-cpu-ssd-probe") {

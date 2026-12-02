@@ -315,11 +315,11 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
         const uint64_t resident_request = ssd::host::add(llama_magi2_preview_resident_bytes(resident_type, true), request_bytes);
         const uint64_t minimum = ggml_ssd_weights_minimum_budget();
         const auto current = host_room();
-        if (current && *current < ssd::host::add(resident_request, minimum)) {
-            throw std::runtime_error("MAGI-2 CPU cannot hold the mandatory parameters, request tensors and minimum SSD reader");
-        }
+        // The soft floor sizes the optional cache. The resident tensors, graph
+        // and minimum read scratch have their own mandatory admission tickets.
+        const uint64_t optional = current && *current > resident_request ? *current - resident_request : 0;
         const uint64_t full_matrix_budget = 2 * schema.largest_streamed_matrix_bytes + minimum;
-        cpu_budget = size_t(current ? std::min(*current - resident_request, full_matrix_budget) : minimum);
+        cpu_budget = size_t(std::clamp(optional, minimum, full_matrix_budget));
     }
     auto auxiliary = load(always_resident);
     const auto auxiliary_bytes = ggml_backend_buffer_get_size(auxiliary.buffer.get());
