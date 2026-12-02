@@ -58,6 +58,7 @@ struct ssd_cpu_sink_prefill_batch {
     const float * weights;
     int nslots;
     int ntokens;
+    int retry_graph_rows; // at least one whole expert fits in a graph of this size, or zero
     struct ssd_cpu_sink_activation activation;
     float * output;
     uint64_t gpu_experts;

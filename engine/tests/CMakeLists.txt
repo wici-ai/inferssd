@@ -251,6 +251,9 @@ add_test(NAME gallocr_shared_size COMMAND test-gallocr-shared-size)
 set_property(TEST gallocr_shared_size PROPERTY LABELS main)
 inferssd_ci_test(test-gallocr-shared-size gallocr_shared_size)
 
+llama_build_and_test(ssd/test-ssd-weight-budget.cpp)
+inferssd_ci_test(test-ssd-weight-budget test-ssd-weight-budget)
+
 add_executable(test-ssd-runtime-policy ssd/test-ssd-runtime-policy.cpp)
 target_compile_features(test-ssd-runtime-policy PRIVATE cxx_std_17)
 target_compile_options(test-ssd-runtime-policy PRIVATE -ffp-contract=off)
@@ -417,7 +420,7 @@ if (TARGET ggml-cpu)
     add_executable(test-ssd-prepared-graph ssd/test-ssd-prepared-graph.cpp)
     target_compile_features(test-ssd-prepared-graph PRIVATE cxx_std_17)
     target_include_directories(test-ssd-prepared-graph PRIVATE ../ggml/src)
-    target_link_libraries(test-ssd-prepared-graph PRIVATE ggml-base ggml-cpu)
+    target_link_libraries(test-ssd-prepared-graph PRIVATE ggml-base ggml-cpu ggml-ssd-stream)
     add_test(NAME ssd_prepared_graph COMMAND test-ssd-prepared-graph)
     set_tests_properties(ssd_prepared_graph PROPERTIES LABELS main TIMEOUT 30)
     inferssd_ci_test(test-ssd-prepared-graph ssd_prepared_graph)
@@ -1338,6 +1341,19 @@ if(TARGET ggml-ssd-c0-store AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 # Native MAGI-2 Stable Audio decoder graph primitives; GPU runs explicitly select a device.
+if (APPLE AND TARGET ggml-metal AND NOT GGML_BACKEND_DL)
+    add_executable(test-ssd-metal-dense-transport ssd/test-ssd-metal-dense-transport.cpp)
+    target_compile_features(test-ssd-metal-dense-transport PRIVATE cxx_std_17)
+    target_include_directories(test-ssd-metal-dense-transport PRIVATE ../ggml/src)
+    target_link_libraries(test-ssd-metal-dense-transport PRIVATE ggml-metal ggml-base ggml-ssd-platform)
+    add_test(NAME ssd_metal_shared_dense_transport COMMAND test-ssd-metal-dense-transport)
+    add_test(NAME ssd_metal_private_dense_transport COMMAND test-ssd-metal-dense-transport --private)
+    set_tests_properties(ssd_metal_shared_dense_transport ssd_metal_private_dense_transport
+        PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(ssd_metal_private_dense_transport
+        PROPERTIES ENVIRONMENT "GGML_METAL_SHARED_BUFFERS_DISABLE=1")
+endif()
+
 add_executable(test-magi2-audio-output
     ssd/test-magi2-audio-output.cpp ../src/models/magi2-audio-output.cpp)
 target_compile_features(test-magi2-audio-output PRIVATE cxx_std_17)

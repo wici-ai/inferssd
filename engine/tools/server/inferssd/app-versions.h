@@ -48,8 +48,11 @@ void server_unify_claude_desktop_tool(nlohmann::ordered_json & tool);
 // JavaScript API of each tool set the app offers it, and some of its conversations' requests lack the section of the
 // Codex app's tools (mcp__codex_app): in a conversation's request (send_message_to_user_async in the namespace), a
 // description that ends with the section clock and lacks it gets it there, as the app sends it on the system whose
-// requests the server renders; the requests that title a conversation keep their exec as sent. tool is a Responses
-// tool.
+// requests the server renders; the requests that title a conversation keep their exec as sent. The app's handoff_thread
+// (namespace mcp__codex_app) lists the hosts it can move a thread to, the computer itself (local) and every WSL
+// distribution or other remote the app knows there, in the description and the values of its parameter
+// destinationHostId and in the JavaScript API exec lists: they keep local only, which every computer has, so the
+// model no longer hands a thread to the others. tool is a Responses tool.
 void server_unify_codex_tool(nlohmann::ordered_json & tool, bool windows);
 
 // Codex and the ChatGPT desktop app offer the tools of the MCP servers and plugins configured on the computer, which

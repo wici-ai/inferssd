@@ -33,7 +33,7 @@ struct llama_magi2_preview_request {
 struct llama_magi2_preview_stats {
     uint64_t expert_calls, expert_reads, expert_read_bytes; // runtime-accounted read bytes
     uint64_t preparation_us, denoise_us;
-    size_t peak_device_workspace_bytes; // scheduled graph + persistent request buffers, not process peak
+    size_t peak_device_workspace_bytes; // graph, request and active staged block buffers, not process peak
 };
 
 enum llama_magi2_preview_status {
@@ -51,6 +51,21 @@ typedef bool (*llama_magi2_preview_progress)(size_t step, int32_t layer, uint64_
 typedef void (*llama_magi2_preview_facts_sink)(const char * data, size_t length, void * userdata);
 LLAMA_API bool llama_magi2_preview_facts(const char * manifest, int32_t width, int32_t height, int32_t steps,
     llama_magi2_preview_facts_sink sink, void * userdata, char * error, size_t error_size);
+LLAMA_API bool llama_magi2_preview_facts_for_request(const char * manifest, int32_t width, int32_t height, int32_t steps,
+    int32_t cond_rows, int32_t uncond_rows, llama_magi2_preview_facts_sink sink, void * userdata,
+    char * error, size_t error_size);
+
+// Copy host memory limits for the separately fitted GGUF text encoder. Free
+// the returned encoder options with llama_ssd_options_free.
+LLAMA_API struct llama_ssd_options * llama_magi2_preview_encoder_options(
+    const struct llama_ssd_options * denoiser, char * error, size_t error_size);
+
+// The reserve in a native caller's settings file, or -1 when unspecified.
+LLAMA_API int32_t llama_magi2_preview_encoder_explicit_vram_reserve(const struct llama_ssd_options * settings);
+
+// Set the fitted reserve on a GPU text context that supports the SSD VRAM setting.
+LLAMA_API struct llama_ssd_options * llama_magi2_preview_encoder_gpu_options(
+    const struct llama_ssd_options * settings, int32_t reserve_mib, char * error, size_t error_size);
 
 // Use one device identified by its exact GGML name. An unavailable device
 // or incompatible SSD GPU provider is an error, not a silent CPU downgrade.
@@ -58,6 +73,17 @@ LLAMA_API bool llama_magi2_preview_facts(const char * manifest, int32_t width, i
 LLAMA_API struct llama_magi2_preview_session * llama_magi2_preview_open(
     const char * manifest, const char * exact_device, int32_t cpu_threads,
     const struct llama_ssd_options * options, char * error, size_t error_size);
+
+struct llama_magi2_preview_dense_budget {
+    uint64_t bytes;
+    int32_t width, height, steps, cond_rows, uncond_rows;
+};
+// Describe the request before computing native dense placement. A zero byte
+// limit uses the current device room. The limit is separate from the expert cache.
+LLAMA_API struct llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
+    const char * manifest, const char * exact_device, int32_t cpu_threads,
+    const struct llama_ssd_options * options, const struct llama_magi2_preview_dense_budget * budget,
+    char * error, size_t error_size);
 LLAMA_API void llama_magi2_preview_close(struct llama_magi2_preview_session * session);
 // The caller keeps the optional CPU pool alive until the session is closed.
 LLAMA_API bool llama_magi2_preview_set_threadpool(struct llama_magi2_preview_session * session,
@@ -76,6 +102,11 @@ LLAMA_API bool llama_magi2_preview_initialize_noise(
 LLAMA_API enum llama_magi2_preview_status llama_magi2_preview_denoise(
     struct llama_magi2_preview_session * session, const struct llama_magi2_preview_request * request,
     struct llama_magi2_preview_stats * stats, llama_magi2_preview_progress progress, void * userdata,
+    char * error, size_t error_size);
+
+// Release the denoiser's weights, expert cache and graph buffers before
+// admitting the media decoders. Further denoising requires a new session.
+LLAMA_API bool llama_magi2_preview_begin_media(struct llama_magi2_preview_session * session,
     char * error, size_t error_size);
 
 // Decode the Preview video latent with verified Turbo decoder weights on the

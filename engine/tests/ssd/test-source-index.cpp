@@ -178,6 +178,28 @@ static void safetensors_alias_source(const std::filesystem::path & directory) {
         require(resident.resolve(resident.userdata, role, 0, 4096, 1, &safe_fd, &offset, &bytes) &&
                 offset == data_start + (candidate == "ema" ? 4096 : 0),
                 "Safetensors preferred same shape/fallback resolution mismatch");
+        int buffered_fd = -1, direct_fd = -1, compatibility_fd = -1;
+        uint64_t file_offset = 0, compatibility_offset = 0;
+        require(selected.value->resident_file_extent(role, 4096, buffered_fd, direct_fd, file_offset) &&
+                file_offset == offset && direct_fd == safe_fd &&
+                selected.value->resident_direct_extent(role, 4096, compatibility_fd, compatibility_offset) &&
+                compatibility_fd == direct_fd && compatibility_offset == file_offset,
+                "resident file extent lost its selected checkpoint or direct descriptor");
+        ssd::platform::file_identity buffered_id, direct_id;
+        require(ssd::platform::identity(buffered_fd, buffered_id) && ssd::platform::identity(direct_fd, direct_id) &&
+                buffered_id == direct_id && !ssd::platform::is_direct(buffered_fd) && ssd::platform::is_direct(direct_fd),
+                "resident file extent did not preserve the indexed file and read modes");
+        const auto mapped_size = size_t(buffered_id.size);
+        void * mapping = ssd::platform::map_readonly(buffered_fd, mapped_size);
+        require(mapping != nullptr, "resident file extent did not map");
+        const auto * mapped = static_cast<const unsigned char *>(mapping);
+        require(mapped[file_offset + 3] == (candidate == "ema" ? 0 : payload_byte(0, 3)),
+                "mapped extent pointed to a different parameter");
+        require(ssd::platform::unmap_view(mapping, mapped_size), "resident unmap failed");
+        require(!native.value->resident_file_extent(role, expert_bytes, buffered_fd, direct_fd, file_offset) &&
+                !selected.value->resident_file_extent(role, 4095, buffered_fd, direct_fd, file_offset) &&
+                direct_fd == safe_fd && file_offset == offset,
+                "resident file extent accepted the wrong size or changed outputs on failure");
         unsigned char fragment[13] = {};
         require(selected.value->read_resident(role, 4096, 3, fragment, sizeof(fragment)),
                 "resident subrange read failed");

@@ -277,14 +277,16 @@ inline bool server_prompt_save_before_switch(float f_keep, common_context_seq_rm
 // For a memory that is checkpointed only between batches: whether a prompt batch stops after n_done of the prompt's
 // n_prompt tokens, so that a checkpoint can be taken there. It stops at the end of the shared and of the context prefix
 // and 4 tokens before the end of the prompt (the generation prompt may be rendered differently in the next turn). It
-// does not stop at the branch points: each stop reads the model's weights once more, a cost every new prompt pays for
-// a state that serves only some later ones; a memory that can save an earlier state keeps them after the batch, and a
-// recurrent one keeps the last of those in the user's context inside it when it can (llama_state_seq_keep_at,
+// does not stop at the branch points unless asked to (at_branch, --checkpoint-branch-points, for a server that makes
+// prefix caches): each stop reads the model's weights once more, a cost every new prompt pays for a state that serves
+// only some later ones; a memory that can save an earlier state keeps them after the batch, and a recurrent one keeps
+// the last of those in the user's context inside it when it can (llama_state_seq_keep_at,
 // server_prompt_points::context_branch_in).
 inline bool server_prompt_batch_stops(int64_t n_done, int64_t n_prompt, const server_prompt_points & points,
-                                      int64_t n_batch) {
+                                      int64_t n_batch, bool at_branch = false) {
     const int64_t n_end = n_prompt - std::min<int64_t>(n_batch, 4);
-    return n_done == n_end || (n_done >= 64 && n_done < n_end && points.kept(n_done));
+    return n_done == n_end ||
+           (n_done >= 64 && n_done < n_end && (at_branch ? points.has(n_done) : points.kept(n_done)));
 }
 
 // For a memory that saves an earlier state after the batch that went past it (llama_state_seq_at_align): whether the

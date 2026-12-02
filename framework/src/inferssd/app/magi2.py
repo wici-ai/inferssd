@@ -46,6 +46,10 @@ def planned_arguments(
     device: Optional[str],
     threads: Optional[int],
     staging: Path,
+    *,
+    text_encoder: Optional[Path] = None,
+    prompt_file: Optional[Path] = None,
+    negative_prompt_file: Optional[Path] = None,
 ) -> tuple[str, ...]:
     platform = host_platform()
     model = model.expanduser().resolve(strict=True)
@@ -61,6 +65,10 @@ def planned_arguments(
         "--steps",
         str(steps),
     ]
+    if text_encoder is not None and prompt_file is not None:
+        command.extend(("--text-encoder", str(text_encoder), "--prompt-file", str(prompt_file)))
+        if negative_prompt_file is not None:
+            command.extend(("--negative-prompt-file", str(negative_prompt_file)))
     result = run_captured(command, timeout=120)
     if result.returncode:
         detail = result.stderr.strip().splitlines()
@@ -118,7 +126,16 @@ def planned_arguments(
     )
 
     rendered = staging / "preview.ssd"
-    rendered.write_text(materialized_settings(planned.settings), encoding="utf-8")
+    denoiser_settings = planned.settings
+    if planned.device == graph.cpu:
+        denoiser_settings = replace(
+            denoiser_settings,
+            entries=tuple(
+                entry for entry in denoiser_settings.entries if entry.key != "vram.reserve_mib"
+            ),
+        )
+    rendered.write_text(materialized_settings(denoiser_settings), encoding="utf-8")
+    reserve = settings.at("vram.reserve_mib")
     arguments = [
         "--device",
         planned.device,
@@ -128,7 +145,11 @@ def planned_arguments(
         str(batch),
         "--ssd-settings",
         str(rendered),
+        "--encoder-vram-reserve-mib",
+        "auto" if reserve.origin == "default" else str(reserve.value),
     ]
+    if planned.dense_device_budget_bytes is not None:
+        arguments.extend(("--dense-device-budget", str(planned.dense_device_budget_bytes)))
     for flag, ids in (("--cpu-mask", pools.cpus), ("--decode-cpu-mask", pools.decode_cpus)):
         if ids:
             arguments.extend((flag, hex(sum(1 << cpu for cpu in ids))))

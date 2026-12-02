@@ -657,15 +657,36 @@ static void test_chat_request_reports_branch_points() {
             "the app's tools come first, then each MCP server's in the order of their names: " +
                 params.at("prompt").get<std::string>());
     const std::vector<std::string> tools_points = points(params);
-    require(tools_points.size() == 3, "a point where each group of tools ends");
+    require(tools_points.size() == 4, "a point where the tools start and where each group of tools ends");
     require(context_points(params).empty(), "none of them in the user's context");
     // where the renders part, here one byte into the next tag; the server keeps the state of the whole tokens before
-    require(tools_points[0] == system + "<tool>read</tool><tool>write</tool><", "after the app's tools: " + tools_points[0]);
-    require(tools_points[1] == system + "<tool>read</tool><tool>write</tool><tool>mcp__docs__search</tool><",
-            "after the first server's: " + tools_points[1]);
-    require(tools_points[2] == system + "<tool>read</tool><tool>write</tool><tool>mcp__docs__search</tool>"
+    require(tools_points[0] == system + "<", "where the tools start, after the instructions: " + tools_points[0]);
+    require(tools_points[1] == system + "<tool>read</tool><tool>write</tool><", "after the app's tools: " + tools_points[1]);
+    require(tools_points[2] == system + "<tool>read</tool><tool>write</tool><tool>mcp__docs__search</tool><",
+            "after the first server's: " + tools_points[2]);
+    require(tools_points[3] == system + "<tool>read</tool><tool>write</tool><tool>mcp__docs__search</tool>"
                 "<tool>mcp__web::fetch</tool><tool>mcp__web::open</tool><",
-            "after the last tool, where another would go: " + tools_points[2]);
+            "after the last tool, where another would go: " + tools_points[3]);
+
+    // the app's own tools and the custom ones in sets, as the ChatGPT desktop app offers them: namespaces, then tools
+    // of no set; the custom tools the code-mode exec declares, the app's own, then those of its MCP server mcp__app.
+    // A point where each run of one set ends, the order as sent.
+    json with_sets = body;
+    with_sets["tools"] = json::array({tool("functions::wait"), tool("functions::ask"), tool("collaboration::spawn"),
+                                      tool("read"), tool("patch"), tool("clock__now"), tool("mcp__app__open"),
+                                      tool("mcp__app__close")});
+    with_sets[SERVER_CUSTOM_TOOLS] = json::array({"patch", "clock__now", "mcp__app__open", "mcp__app__close"});
+    const json sets_params = parse(with_sets);
+    const std::string own_sets = system + "<tool>functions::wait</tool><tool>functions::ask</tool>";
+    require(points(sets_params) ==
+                std::vector<std::string>({ system + "<", own_sets + "<", own_sets + "<tool>collaboration::spawn</tool><",
+                                           own_sets + "<tool>collaboration::spawn</tool><tool>read</tool><",
+                                           own_sets + "<tool>collaboration::spawn</tool><tool>read</tool>"
+                                                      "<tool>patch</tool><tool>clock__now</tool><",
+                                           own_sets + "<tool>collaboration::spawn</tool><tool>read</tool>"
+                                                      "<tool>patch</tool><tool>clock__now</tool><tool>mcp__app__open</tool>"
+                                                      "<tool>mcp__app__close</tool><" }),
+            "a point where each set's tools end: " + json(points(sets_params)).dump());
 
     // the custom tools that the conversion of a Responses request names (SERVER_CUSTOM_TOOLS) come last, after the
     // MCP servers' tools, so a state is kept before them; the field stays in the request
@@ -676,7 +697,7 @@ static void test_chat_request_reports_branch_points() {
     const std::string own_and_web = system + "<tool>read</tool><tool>write</tool><tool>mcp__web::fetch</tool>";
     require(custom_params.at("prompt").get<std::string>().rfind(own_and_web + "<tool>functions::exec</tool><|im_end|>\n", 0) == 0,
             "the custom tools come after the MCP servers' tools: " + custom_params.at("prompt").get<std::string>());
-    require(points(custom_params) == std::vector<std::string>({ system + "<tool>read</tool><tool>write</tool><",
+    require(points(custom_params) == std::vector<std::string>({ system + "<", system + "<tool>read</tool><tool>write</tool><",
                                                                 own_and_web + "<", own_and_web + "<tool>functions::exec</tool><" }),
             "a point where the MCP servers' tools end, before the custom tools: " + json(points(custom_params)).dump());
     require(custom_params.at(SERVER_CUSTOM_TOOLS) == json::array({"functions::exec"}), "the field is passed on");
@@ -1051,9 +1072,9 @@ static void test_chatgpt_project_shares_the_context() {
             "and they part there: " + prompt_outside.substr(at_outside, 80) + " | " + prompt_project.substr(at_project, 80));
 }
 
-// Codex's skills: the user's own skill roots and their skills go to the end of the user's context, so a user with
-// skills of their own shares the context with one without up to there; Codex's system skills and the OpenAI plugins
-// the apps bundle stay, numbered as for a user without skills of their own.
+// Codex's skills: every skill root but Codex's system skills, the user's own and the plugins', goes with its skills to
+// the end of the user's context, so users with other skills and plugins share the context up to there; the system
+// skills stay, numbered as for a user with nothing else.
 static void test_responses_user_skills_move() {
     const std::string head = "<skills_instructions>\n## Skills\nA skill is a set of local instructions.\n";
     const auto skills = [&](const std::vector<std::pair<std::string, std::string>> & roots,
@@ -1106,20 +1127,43 @@ static void test_responses_user_skills_move() {
                 context_of(chat_with));
     require(data_of(chat_with) == moved.size() + 2, "they are data");
 
-    // Windows with the ChatGPT desktop app: its OpenAI plugins stay with the system skills
+    // Windows with the ChatGPT desktop app: its plugins go too, after the user's own root
     const std::string wsys = "C:/Users/infer/.codex/skills/.system", bundled = "C:/Users/infer/.codex/plugins/cache/openai-bundled";
     const std::string wown = "C:/Users/infer/.codex/skills";
     const json chat_win = convert(skills({ { "r0", wown }, { "r1", wsys }, { "r2", bundled } },
                                          { "- imagegen: Images. (file: r1/imagegen/SKILL.md)",
                                            "- pdf:pdf: PDFs. (file: r2/pdf/1.0.0/skills/pdf/SKILL.md)",
                                            "- notes: Notes. (file: r0/notes/SKILL.md)" }));
-    const std::string win_kept = skills({ { "r0", wsys }, { "r1", bundled } },
-                                        { "- imagegen: Images. (file: r0/imagegen/SKILL.md)",
-                                          "- pdf:pdf: PDFs. (file: r1/pdf/1.0.0/skills/pdf/SKILL.md)" });
+    const std::string win_kept = skills({ { "r0", wsys } }, { "- imagegen: Images. (file: r0/imagegen/SKILL.md)" });
     require(context_of(chat_win).rfind(win_kept + "\n\n" + permissions + "\n\n<skills_instructions>", 0) == 0 &&
-                context_of(chat_win).find("- `r2` = `" + wown + "`\n### Available skills\n- notes: Notes. (file: r2/notes/SKILL.md)\n") !=
-                    std::string::npos,
-            "the plugins stay, the user's root is r2: " + context_of(chat_win));
+                context_of(chat_win).find("- `r1` = `" + wown + "`\n- `r2` = `" + bundled + "`\n### Available skills\n"
+                                          "- pdf:pdf: PDFs. (file: r2/pdf/1.0.0/skills/pdf/SKILL.md)\n"
+                                          "- notes: Notes. (file: r1/notes/SKILL.md)\n") != std::string::npos,
+            "the system skills stay, the user's root and the plugin's follow in the order sent: " + context_of(chat_win));
+
+    // the plugins of two users' apps: one with the app's own, one whose account adds plugins and replaces the app's
+    // visualize with its own; they share the context up to the moved skills, as a Codex CLI user without plugins does
+    const std::string curated = "C:/Users/infer/.codex/plugins/cache/openai-curated-remote";
+    const std::string runtime = "C:/Users/infer/.codex/plugins/cache/openai-primary-runtime";
+    const json chat_app = convert(skills({ { "r0", wsys }, { "r1", bundled }, { "r2", runtime } },
+                                         { "- imagegen: Images. (file: r0/imagegen/SKILL.md)",
+                                           "- computer-use:computer-use: Apps. (file: r1/computer-use/0.0.0/skills/computer-use/SKILL.md)",
+                                           "- pdf:pdf: PDFs. (file: r2/pdf/0.0.0/skills/pdf/SKILL.md)",
+                                           "- visualize:visualize: Charts. (file: r1/visualize/0.0.0/skills/visualize/SKILL.md)" }));
+    const json chat_account = convert(skills({ { "r0", wsys }, { "r1", bundled }, { "r2", curated + "/google-drive/0.0.0/skills" },
+                                               { "r3", curated }, { "r4", runtime } },
+                                             { "- imagegen: Images. (file: r0/imagegen/SKILL.md)",
+                                               "- computer-use:computer-use: Apps. (file: r1/computer-use/0.0.0/skills/computer-use/SKILL.md)",
+                                               "- google-drive:google-docs: Docs. (file: r2/google-docs/SKILL.md)",
+                                               "- pdf:pdf: PDFs. (file: r4/pdf/0.0.0/skills/pdf/SKILL.md)",
+                                               "- visualize:visualize: Charts, newer. (file: r3/visualize/0.0.0/skills/visualize/SKILL.md)" }));
+    const std::string shared = win_kept + "\n\n" + permissions + "\n\n<skills_instructions>\n## More skills\n";
+    require(context_of(chat_app).rfind(shared, 0) == 0 && context_of(chat_account).rfind(shared, 0) == 0,
+            "the app's plugins and the account's go to the end alike: " + context_of(chat_app) + " | " + context_of(chat_account));
+    require(context_of(chat_app).find("- `r1` = `" + bundled + "`\n- `r2` = `" + runtime + "`\n") != std::string::npos &&
+                context_of(chat_app).find("- visualize:visualize: Charts. (file: r1/visualize/") != std::string::npos,
+            "numbered after the system skills' root, in the order sent: " + context_of(chat_app));
+    require(context_of(convert(win_kept)) == win_kept + "\n\n" + permissions, "only the system skills: as sent");
 
     // only the user's own roots, or a table Codex does not write so: as sent
     const std::string only_own = skills({ { "r0", own } }, { "- notes: Notes. (file: r0/notes/SKILL.md)" });

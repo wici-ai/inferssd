@@ -503,7 +503,8 @@ void ggml_backend_tensor_copy(const struct ggml_tensor * src, struct ggml_tensor
         return;
     }
 
-    if (ggml_backend_buffer_is_host(src->buffer)) {
+    if (ggml_backend_buffer_is_host(src->buffer) &&
+            ggml_backend_buffer_get_usage(src->buffer) != GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT) {
         ggml_backend_tensor_set(dst, src->data, 0, ggml_nbytes(src));
     } else if (ggml_backend_buffer_is_host(dst->buffer)) {
         ggml_backend_tensor_get(src, dst->data, 0, ggml_nbytes(src));
@@ -886,9 +887,9 @@ static int ggml_backend_sched_backend_id(ggml_backend_sched_t sched, ggml_backen
 }
 
 static bool ggml_backend_sched_buffer_eligible(ggml_backend_t backend, ggml_backend_buffer_t buffer) {
-    // Even a shared-memory GPU stages these views in its normal device buffers.
-    return buffer->usage != GGML_BACKEND_BUFFER_USAGE_SSD_KV ||
-        ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
+    const bool cpu_only = buffer->usage == GGML_BACKEND_BUFFER_USAGE_SSD_KV ||
+        buffer->usage == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT;
+    return !cpu_only || ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
 }
 
 static int ggml_backend_sched_backend_from_buffer(ggml_backend_sched_t sched, const struct ggml_tensor * tensor, const struct ggml_tensor * op) {
@@ -928,19 +929,47 @@ static int ggml_backend_sched_backend_from_non_weight_src(
 
 // A streamed weight (ggml_backend_sched_ssd_hooks): a matrix in host memory (a mapped, plain or pinned host buffer)
 // that the runtime streams to the GPU, whose matrix products run there at any batch size, its bytes copied in for each
-// graph. t is the weight or a view of all of it (a reshape); the weight when it is streamed, else nullptr.
+// graph. A contiguous view supplies its own byte range within the same storage.
 static const struct ggml_tensor * ggml_backend_sched_stream_home(ggml_backend_sched_t sched, const struct ggml_tensor * t) {
     if (sched->ssd_hooks == NULL) {
         return nullptr;
     }
     const struct ggml_tensor * w = t->view_src ? t->view_src : t;
+    const auto usage = w->buffer ? ggml_backend_buffer_get_usage(w->buffer) : GGML_BACKEND_BUFFER_USAGE_ANY;
     if (w->buffer == NULL || ggml_n_dims(w) > 2 ||
-            ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
-            !ggml_backend_buffer_is_host(w->buffer) ||
-            (t != w && (t->view_offs != 0 || ggml_nbytes(t) != ggml_nbytes(w) || !ggml_is_contiguous(t)))) {
+            (usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS && usage != GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT) ||
+            !ggml_backend_buffer_is_host(w->buffer)) {
         return nullptr;
     }
-    return sched->ssd_hooks->stream_home(sched->ssd_userdata, w) ? w : nullptr;
+    if (t != w && (!ggml_is_contiguous(t) || t->type != w->type || t->view_offs % ggml_type_size(w->type) ||
+            t->view_offs > ggml_nbytes(w) || ggml_nbytes(t) > ggml_nbytes(w) - t->view_offs)) {
+        return nullptr;
+    }
+    return sched->ssd_hooks->stream_home(sched->ssd_userdata, w) ? t : nullptr;
+}
+
+static int ggml_backend_sched_stream_backend(ggml_backend_sched_t sched, ggml_tensor * node) {
+    if (node->op != GGML_OP_MUL_MAT || !ggml_backend_sched_stream_home(sched, node->src[0])) {
+        return -1;
+    }
+    auto * x = node->src[1];
+    int backend = x ? tensor_backend_id(x) : -1;
+    if (backend == -1 && x && x->view_src) {
+        backend = tensor_backend_id(x->view_src);
+    }
+    const int cpu = sched->n_backends - 1;
+    if (backend >= 0 && backend < cpu &&
+            ggml_backend_dev_type(ggml_backend_get_device(sched->backends[backend])) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+            ggml_backend_supports_op(sched->backends[backend], node)) {
+        return backend;
+    }
+    for (backend = 0; backend < cpu; ++backend) {
+        if (ggml_backend_dev_type(ggml_backend_get_device(sched->backends[backend])) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                ggml_backend_supports_op(sched->backends[backend], node)) {
+            return backend;
+        }
+    }
+    return -1;
 }
 
 // the item of a placed copy of a streamed weight, -1 for any other tensor; the splits copy the items in order
@@ -960,6 +989,31 @@ static int ggml_backend_sched_stream_item(ggml_backend_sched_t sched, const stru
 
 // returns the backend that should be used for the node based on the current locations
 static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, struct ggml_tensor * tensor) {
+    // Direct file operands are materialized by the CPU executor. A backend
+    // with the same host buffer type (such as BLAS) cannot dereference them.
+    int streamed = -1;
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        const auto * src = tensor->src[i];
+        if (!src) { continue; }
+        const auto buffer = src->view_src ? src->view_src->buffer : src->buffer;
+        if (buffer && buffer->usage == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT) {
+            if (i == 0 && (streamed = ggml_backend_sched_stream_backend(sched, tensor)) >= 0) {
+                continue;
+            }
+            const int cpu = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
+            if (cpu >= 0) {
+                SET_CAUSE(tensor, "1.ssd");
+                return cpu;
+            }
+            if (!sched->unplaceable) { sched->unplaceable = tensor; }
+            return -1;
+        }
+    }
+    if (streamed >= 0) {
+        SET_CAUSE(tensor, "1.drv");
+        return streamed;
+    }
+
     // assign pre-allocated nodes to their backend
     int cur_backend_id = ggml_backend_sched_backend_from_buffer(sched, tensor, tensor);
     if (cur_backend_id != -1) {
@@ -1001,22 +1055,11 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
         }
         // a streamed weight (or a reshape of one): its matrix product runs on a GPU at any batch size, the one its
         // activations are on (the layer's) when that one supports it, else the first that does
-        if (tensor->op == GGML_OP_MUL_MAT && i == 0 && ggml_backend_sched_stream_home(sched, src) != nullptr) {
-            ggml_tensor * x = tensor->src[1];
-            int b = x ? tensor_backend_id(x) : -1;
-            if (b == -1 && x && x->view_src) {
-                b = tensor_backend_id(x->view_src);
-            }
-            if (b < 0 || b >= sched->n_backends - 1 || !ggml_backend_supports_op(sched->backends[b], tensor)) {
-                for (b = 0; b < sched->n_backends - 1; b++) {
-                    if (ggml_backend_supports_op(sched->backends[b], tensor)) {
-                        break;
-                    }
-                }
-            }
-            if (b < sched->n_backends - 1) {
+        if (i == 0) {
+            const int backend = ggml_backend_sched_stream_backend(sched, tensor);
+            if (backend >= 0) {
                 SET_CAUSE(tensor, "1.drv");
-                return b;
+                return backend;
             }
         }
         // skip ROPE since the rope freqs tensor is too small to choose a backend based on it
@@ -1939,6 +1982,10 @@ void ggml_backend_sched_ssd_copy_stats_get(ggml_backend_sched_t sched,
     if (!stats) { return; }
     *stats = {};
     if (sched && sched->ssd_hooks) { sched->ssd_hooks->stats(sched->ssd_userdata, stats); }
+}
+
+int ggml_backend_sched_ssd_prepared_streams(ggml_backend_sched_t sched) {
+    return sched && sched->stream_placed ? sched->n_stream : 0;
 }
 
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {

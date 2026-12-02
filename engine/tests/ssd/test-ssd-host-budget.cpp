@@ -183,6 +183,14 @@ static void explicit_budget() {
 // within the physical memory available however far the paging files may grow, leaving the commit the process's
 // discrete-GPU allocations may still take.
 static void host_use_and_commit() {
+    static_assert(native::host_placement_room(12 * GiB, 11 * GiB, 0) == 11 * GiB,
+                  "the initial fit sees host commit before any device plan");
+    static_assert(native::host_placement_room(12 * GiB, 11 * GiB, 9 * GiB) == 2 * GiB,
+                  "only the fitted GPU commitment is charged to host staging");
+    static_assert(native::host_placement_room(512 * MiB, 11 * GiB, 9 * GiB) == 512 * MiB,
+                  "physical room bounds the remaining host stage");
+    static_assert(native::host_placement_room(12 * GiB, 4 * GiB, 9 * GiB) == 0,
+                  "an exhausted commitment cannot admit host staging");
     uint64_t commit = 0, device = 0, host = 0, claimable = 0;
     require(native::commit_use(commit) && native::device_commit(device) && native::process_use(host) &&
             native::device_claimable(claimable), "commit, device, host use and claimable video memory read");

@@ -625,6 +625,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     }
 
     // model is required (except for server)
+    if (params.ssd_weight_budget && params.ssd_weight_auto_host_bytes) {
+        throw std::invalid_argument("SSD weight budget cannot be both explicit and automatic");
+    }
+
     // TODO @ngxson : maybe show a list of available models in CLI in this case
     if (params.model.path.empty() && ctx_arg.ex != LLAMA_EXAMPLE_SERVER && !skip_model_download && !params.usage && !params.completion) {
         throw std::invalid_argument("error: --model is required\n");
@@ -1400,6 +1404,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.checkpoint_every_nt = value;
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_EVERY_NT").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--checkpoint-branch-points"},
+        "also stop prompt batches where the prompts of other users or setups are likely to part from this one, such "
+        "as where each group of tools ends, so that a model whose memory is checkpointed only between batches "
+        "(recurrent and hybrid models) keeps a checkpoint there and the cached prompt carries it; each stop reads the "
+        "model's weights once more, so this is for a server that makes prefix caches (default: disabled)",
+        [](common_params & params) {
+            params.checkpoint_branch_points = true;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_BRANCH_POINTS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, -1 - no limit, 0 - disable)"
@@ -2361,6 +2375,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.use_direct_io = value;
         }
     ).set_env("LLAMA_ARG_DIO"));
+    add_opt(common_arg(
+        {"--ssd-weight-budget-mib"}, "N",
+        "place GGUF weights on SSD with a CPU staging budget of at least 2 MiB",
+        [](common_params & params, int value) {
+            if (value < 2) {
+                throw std::invalid_argument("SSD weight budget must be at least 2 MiB");
+            }
+            params.ssd_weight_budget = uint64_t(value) << 20;
+            params.ssd_enabled = true;
+        }));
+    add_opt(common_arg(
+        {"--ssd-weight-auto-host-bytes"}, "N",
+        "size SSD staging after native model placement, with at most N available host bytes",
+        [](common_params & params, const std::string & value) {
+#if defined(__APPLE__) || defined(_WIN32)
+            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
+                throw std::invalid_argument("automatic SSD host limit must be a byte count");
+            }
+            params.ssd_weight_auto_host_bytes = std::stoull(value);
+            params.ssd_enabled = true;
+#else
+            GGML_UNUSED(params);
+            GGML_UNUSED(value);
+            throw std::invalid_argument("automatic SSD weight placement requires Windows or macOS");
+#endif
+        }));
     add_opt(common_arg(
         {"--defer-experts"},
         "defer expert mmap residency to reduce load-time host RSS",

@@ -949,13 +949,14 @@ void run_reserve_reclaim(size_t & checks) {
 // Exactly distinguish merged routes and an accumulator rounded back to BF16, using the production grouped CUDA lane.
 static void run_oai_bf16() {
     constexpr int latent = 256, hidden = 1280, rows = 256;
+    constexpr float gate_scale = 65536.0f;
     auto bf16 = [](float v) { return ggml_bf16_to_fp32(ggml_fp32_to_bf16(v)); };
     const auto * api = engine_api();
     engine_ptr group(api, latent, hidden, GGML_TYPE_BF16, GGML_TYPE_BF16, (1u << SSD_EXPERT_ROLES) - 1);
     std::vector<ggml_bf16_t> up(size_t(latent) * hidden), gate(up.size()), down(up.size());
     // All matrices are output-inner, and the chosen output row is not the first.
     up[size_t(9) * hidden + 5] = ggml_fp32_to_bf16(7.5f);
-    gate[size_t(17) * hidden + 5] = ggml_fp32_to_bf16(4.0f);
+    gate[size_t(17) * hidden + 5] = ggml_fp32_to_bf16(4.0f * gate_scale); // fits BF16, overflows FP16
     down[size_t(5) * latent + 11] = ggml_fp32_to_bf16(0.03125f);
     void * staging = nullptr;
     const size_t bytes = up.size() * sizeof(ggml_bf16_t);
@@ -980,7 +981,7 @@ static void run_oai_bf16() {
     std::fill_n(input, size_t(rows) * latent, 0.0f);
     for (int row = 0; row < rows; ++row) {
         input[size_t(row) * latent + 9] = row == 1 ? -2.0f : 1.0f; // both up clamps
-        input[size_t(row) * latent + 17] = 1.0f + 1.0f / 256.0f; // BF16 tie rounds to 1.
+        input[size_t(row) * latent + 17] = (1.0f + 1.0f / 256.0f) / gate_scale; // BF16 tie rounds to 1 / gate_scale
     }
     const vram_group_activation activation = {{ SSD_VRAM_ACTIVATION_SWIGLU_OAI_BF16, 0.0f, 0.0f, 7.0f }, nullptr, 0.0f};
     group.check(api->begin_layer(group.p, 0, rows, routes.data(), first, 3, &activation, error, sizeof(error)), error);

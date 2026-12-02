@@ -202,7 +202,12 @@ static int64_t server_prompt_prefix_tokens(const llama_vocab * vocab, const json
 // ("branch_points_chars", see oaicompat_chat_params_parse, those in the user's context also in
 // "context_branch_points_chars"), each the tokens the prompt shares with its text up to that place tokenized on its
 // own, once, so that a place inside a token stands for the tokens before it. A point less than 64 tokens in, or at or
-// after the prefix it lies in, is left out.
+// after the prefix it lies in, is left out, and so is one among the tools less than SERVER_TOOL_POINT_GAP tokens after
+// the one before it, or the start, as at the end of a small group of tools: resuming from the point before costs
+// little more, while each state takes room in the prompt cache and, for a memory checkpointed only between batches
+// (--checkpoint-branch-points), one more pass over the model's weights.
+static constexpr int64_t SERVER_TOOL_POINT_GAP = 512;
+
 static server_prompt_points server_prompt_points_of(const llama_vocab * vocab, const json & data,
         const llama_tokens & tokens) {
     server_prompt_points points;
@@ -214,17 +219,22 @@ static server_prompt_points server_prompt_points_of(const llama_vocab * vocab, c
     points.n_context = n_context > points.n_shared ? n_context : 0;
     const int64_t n_kept = std::max(points.n_shared, points.n_context);
     const json context_chars = json_value(data, "context_branch_points_chars", json::array());
+    int64_t n_tool_point = 0; // the last point among the tools
     for (const auto & chars : json_value(data, "branch_points_chars", json::array())) {
         const llama_tokens head = server_prompt_head_tokens(vocab, data, chars.get<size_t>());
         int64_t n = 0;
         while (n < (int64_t) head.size() && n < (int64_t) tokens.size() && head[n] == tokens[n]) {
             ++n;
         }
-        if (n >= 64 && n < n_kept && !points.kept(n)) {
-            points.branch.push_back(n);
-            if (std::find(context_chars.begin(), context_chars.end(), chars) != context_chars.end()) {
-                points.context_branch.push_back(n);
-            }
+        const bool in_context = std::find(context_chars.begin(), context_chars.end(), chars) != context_chars.end();
+        if (n < 64 || n >= n_kept || points.kept(n) || (!in_context && n < n_tool_point + SERVER_TOOL_POINT_GAP)) {
+            continue;
+        }
+        points.branch.push_back(n);
+        if (in_context) {
+            points.context_branch.push_back(n);
+        } else {
+            n_tool_point = n;
         }
     }
     for (auto * branch : { &points.branch, &points.context_branch }) {
@@ -3667,7 +3677,8 @@ private:
                         // --ctx-checkpoints 1; each extra prompt batch streams the experts again.
                         if (slot.prompt.n_tokens() == persist_at ||
                             (do_checkpoint && server_prompt_batch_stops(slot.prompt.n_tokens(), slot.task->n_tokens(),
-                                                                        slot.task->points, n_batch))) {
+                                                                        slot.task->points, n_batch,
+                                                                        params_base.checkpoint_branch_points))) {
                             break;
                         }
                         // A memory checkpointed after the batch keeps a point's state only while the ubatch that went

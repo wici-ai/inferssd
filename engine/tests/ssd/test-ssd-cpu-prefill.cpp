@@ -812,7 +812,7 @@ static void cache_lifecycle_tests(fixture_inputs & inputs, int threads, int dept
             " status=SKIP reason=asan_process_rss\n",
             (unsigned long long) resident.committed_bytes, (unsigned long long) before, (unsigned long long) after);
     } else {
-        require(before >= after && before - after >= resident.committed_bytes - test_resources::anonymous_noise_bytes,
+        require(before >= after && before - after >= resident.committed_bytes - test_resources::anonymous_noise_bytes(),
                 "grouped prefill zeroed cache accounting without releasing Anonymous pages");
         std::printf("case=fused_prefill_physical_release payload=%llu anonymous_before=%llu anonymous_after=%llu status=PASS\n",
             (unsigned long long) resident.committed_bytes, (unsigned long long) before, (unsigned long long) after);

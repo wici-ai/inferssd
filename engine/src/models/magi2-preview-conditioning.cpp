@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "magi2-preview-conditioning.h"
 #include "llama-context.h"
+#include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-vocab.h"
 #include "llama-ext.h"
@@ -78,6 +79,8 @@ bool llama_magi2_preview_text_encode(llama_context * ctx,
         if (!cp.embeddings_layer_inp.at(llama_magi2_preview_text_layer)) {
             llama_set_embeddings_layer_inp(ctx, llama_magi2_preview_text_layer, true);
         }
+        llama_dense_stream_meter stream;
+        stream.begin("magi2-prefill", ctx->dense_copy_stats());
         const auto status = llama_decode(ctx, batch);
         if (status != 0) {
             llama_synchronize(ctx);
@@ -91,6 +94,11 @@ bool llama_magi2_preview_text_encode(llama_context * ctx,
         for (size_t i = 0; i < output_count; ++i) {
             if (!std::isfinite(features[i])) { throw std::runtime_error("non-finite native Qwen3.5 conditioning"); }
             output[i] = ggml_bf16_to_fp32(ggml_fp32_to_bf16(features[i]));
+        }
+        stream.add(static_cast<uint32_t>(count));
+        const std::string line = stream.end(ctx->dense_copy_stats());
+        if (!line.empty()) {
+            LLAMA_LOG_INFO("%s\n", line.c_str());
         }
         return true;
     } catch (const std::exception & e) { error_text(error, error_size, e.what()); }

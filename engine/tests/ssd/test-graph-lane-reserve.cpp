@@ -19,6 +19,7 @@
 namespace {
 constexpr uint64_t MiB = uint64_t(1) << 20;
 constexpr uint64_t pass_budget = 96 * MiB;
+constexpr uint64_t host_reserve = 512 * MiB;
 constexpr int width = 256, hidden = 1280;
 constexpr int large_pass = 81920, small_pass = 16384;
 
@@ -84,10 +85,10 @@ int main() {
 #if defined(__APPLE__) || defined(_WIN32)
     const auto owner = std::make_shared<ssd::host::process_arbiter>();
 #else
-    // Use the hard limit for tracked outside allocations, as on native platforms.
+    // The large pass fits the cgroup hard limit but consumes part of the host reserve.
     const auto owner = std::make_shared<ssd::host::process_arbiter>([](const std::string & path, std::string & out) {
         if (path == "/proc/self/cgroup") { out = "0::/fixture\n"; }
-        else if (path == "/sys/fs/cgroup/fixture/memory.max") { out = std::to_string(pass_budget); }
+        else if (path == "/sys/fs/cgroup/fixture/memory.max") { out = std::to_string(host_reserve + pass_budget); }
         else if (path == "/sys/fs/cgroup/fixture/memory.current") { out = "0"; }
         else if (path == "/sys/fs/cgroup/fixture/memory.stat") { out = "active_file 0\ninactive_file 0\nfile 0\nworkingset_refault_file 0\n"; }
         else if (path == "/proc/meminfo") { out = "MemAvailable: 8388608 kB\n"; }
@@ -117,33 +118,38 @@ int main() {
     require(info.engine == SSD_VRAM_PREFILL_ENGINE_BATCHED && slot == -1, "unsupported test layout");
 
     ssd::host::client_config config;
+    config.reserve_bytes = host_reserve;
 #if defined(__APPLE__) || defined(_WIN32)
     // Both the ~30 MiB scratch and ~80 MiB output fit alone, but not together.
-    config.budget_bytes = process_use() + pass_budget;
+    config.budget_bytes = process_use() + host_reserve + pass_budget;
 #endif
     require(bool(t.client->configure(config)), "configure host budget");
     const auto output_bytes = [](int rows) { return uint64_t(rows) * (width * sizeof(float) + sizeof(uint8_t)); };
     {
-        auto only_output = t.client->take(output_bytes(large_pass));
+        auto only_output = t.client->take(output_bytes(large_pass), 0, ssd::host::requester::gpu_tier, true);
         require(bool(only_output), "large output must fit alone");
         only_output.value.cancel();
     }
-    auto reserve = [&](int rows, bool ready) {
+    auto reserve = [&](int rows, int graph_rows, bool ready) {
         t.output_bytes = output_bytes(rows);
-        require(!provider->elastic->reserve_accumulate(lane.get(), rows, 1, error, sizeof(error)), error);
+        require(!provider->elastic->reserve_accumulate(lane.get(), rows, graph_rows, error, sizeof(error)), error);
         require(bool(provider->prefill->transient_available(lane.get())) == ready, "unexpected lane availability");
         const auto state = t.client->state();
         require(bool(state) && state.value.pending_bytes == 0, "reservation leaked a pending ticket");
     };
-    reserve(large_pass, false);
+    reserve(large_pass, 1, false);
     require(t.imports == 0, "over-budget pass allocated/imported scratch before refusing the whole pass");
+
+    // The input/output pass can stay the same size when fewer expert rows share each graph.
+    reserve(small_pass, 4096, false);
+    require(t.imports == 0, "over-budget graph used the host reserve");
 
     // Import failure must release the partial reservation and leave the optional lane unavailable before any I/O.
 #if defined(__APPLE__)
     const uint64_t before_scratch = process_use();
 #endif
     t.refuse = true;
-    reserve(small_pass, false);
+    reserve(small_pass, 256, false);
     require(t.imports == 1 && t.import_bytes > 16 * MiB && t.import_bytes + output_bytes(small_pass) < pass_budget,
         "import failure was not exercised");
 #if defined(__APPLE__)
@@ -153,13 +159,13 @@ int main() {
 
     // The same smaller reservation now succeeds, including accumulator pages, with no outstanding ticket.
     t.refuse = false;
-    reserve(small_pass, true);
+    reserve(small_pass, 256, true);
     require(t.imports == 2, "import was not retried after failure");
 #if defined(__APPLE__)
     require(process_use() + 4 * MiB >= t.usage_at_import + output_bytes(small_pass),
         "accumulator was not first-touched before the pass became ready");
 #endif
-    reserve(small_pass / 2, true);
+    reserve(small_pass / 2, 256, true);
     require(t.imports == 2, "smaller pass unexpectedly replaced reserved work");
     require(!provider->elastic->phase_complete(lane.get(), true, error, sizeof(error)), error);
     require(!provider->prefill->transient_available(lane.get()), "released pass still available");

@@ -1117,7 +1117,7 @@ static void cache_release_test(fixture_inputs & inputs, int threads, int depth) 
             empty.capacity_bytes == full.capacity_bytes, "prefill retained payload or lost capacity configuration");
     // Dedicated arena slots must actually release pages. Allow small allocator and
     // counter noise, but not an allocator retaining the whole payload.
-    require(before >= after && before - after >= bytes - test_resources::anonymous_noise_bytes,
+    require(before >= after && before - after >= bytes - test_resources::anonymous_noise_bytes(),
             "prefill zeroed accounting without releasing anonymous cache pages");
     std::printf("case=cache_prefill_physical_release payload=%llu anonymous_before=%llu anonymous_after=%llu status=PASS\n",
             (unsigned long long) bytes, (unsigned long long) before, (unsigned long long) after);
