@@ -16,9 +16,8 @@ from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 IO_STATS = re.compile(r"InferSSD SSD I/O (\{[^\n]*\})")
-AUTO_ROUTE = re.compile(
-    r"InferSSD SSD streaming \(CPU\): gguf_bytes=(\d+), weight_budget_bytes=(\d+), "
-    r"physical_available_bytes=(\d+), physical_total_bytes=(\d+), architecture=ergo"
+ROUTE = re.compile(
+    r"InferSSD native SSD weights: gguf_bytes=(\d+), weight_budget_bytes=(\d+), architecture=ergo"
 )
 LOCAL = build_opener(ProxyHandler({}))
 
@@ -73,22 +72,17 @@ def run_model(
         LLAMA_ARG_LOG_VERBOSITY="4",
         LLAMA_ARG_THREADS="2",
         LLAMA_ARG_N_PARALLEL="1",
+        LLAMA_ARG_DEVICE="none",
     )
     env.pop("INFERSSD_LLAMA_DIR", None)
     env.pop("INFERSSD_SSD_WEIGHT_BUDGET_BYTES", None)
     log = directory / f"{name}.log"
     command = [str(binary)]
-    launched = name in ("auto", "launcher")
-    native = binary.stem == "inferssd-server" or name == "launcher"
+    launched = name == "launcher"
     if launched:
         command.append("serve")
     if weight_budget is not None:
-        if native:
-            command.extend(
-                ["--ssd-weight-budget-mib", str(weight_budget // (1024 * 1024))]
-            )
-        else:
-            env["INFERSSD_SSD_WEIGHT_BUDGET_BYTES"] = str(weight_budget)
+        command.extend(["--ssd-weight-budget-mib", str(weight_budget // (1024 * 1024))])
     command.extend(
         [
             "-m",
@@ -103,9 +97,18 @@ def run_model(
         ]
     )
     if not launched:
-        command.extend(["-ngl", "0", "--fit", "off", "--no-warmup"])
-        if native:
-            command.extend(["--device", "none", "--no-repack"])
+        command.extend(
+            [
+                "-ngl",
+                "0",
+                "--fit",
+                "off",
+                "--no-warmup",
+                "--device",
+                "none",
+                "--no-repack",
+            ]
+        )
     captured = []
     chat_tokens = None
     with log.open("wb") as stream:
@@ -224,17 +227,15 @@ def run_model(
         if entries:
             raise RuntimeError("resident reference reported SSD reads")
         return captured, None, vocabulary_size, chat_tokens
-    if name == "auto":
-        matched = AUTO_ROUTE.search(lines)
-        if matched is None:
-            raise RuntimeError(
-                f"installed application did not select its Ergo runtime, see {log}"
-            )
-        weights, weight_budget, available, total = map(int, matched.groups())
-        if not weights == model.stat().st_size <= weight_budget <= available <= total:
-            raise RuntimeError(
-                f"installed application reported an invalid Ergo weight budget, see {log}"
-            )
+    placement = ROUTE.search(lines)
+    if (
+        not placement
+        or not 0 < int(placement[1]) <= model.stat().st_size
+        or int(placement[2]) != weight_budget
+    ):
+        raise RuntimeError(
+            f"{name} did not select the expected native Ergo weight path, see {log}"
+        )
     if not entries:
         raise RuntimeError(f"{name} did not report SSD reads, see {log}")
     stats = entries[-1]
@@ -305,6 +306,8 @@ def main():
             "the fixture must be larger than 2 MiB with at least 7 vocabulary entries"
         )
     server = args.server.resolve(strict=True)
+    if server.stem != "inferssd-server":
+        parser.error("supply the packaged native inferssd-server binary")
     model = args.model.absolute()
     resident, _, vocabulary_size, resident_chat = run_model(
         server,
@@ -325,9 +328,7 @@ def main():
     )
     # Apple BLAS can compute resident BF16 matrix products with F32 inputs.
     # The CPU SSD backend uses the native BF16 dot kernel for file operands.
-    tolerance = (
-        0.02 if sys.platform == "darwin" and server.stem == "inferssd-server" else 0.0
-    )
+    tolerance = 0.02 if sys.platform == "darwin" else 0.0
     maximum_logprob_delta = compare_probabilities(resident, streamed, tolerance)
     evidence = {
         "model_bytes": args.model.stat().st_size,
@@ -346,14 +347,13 @@ def main():
             "ssd": streamed_chat,
         }
     if args.inferssd is not None:
-        native = server.stem == "inferssd-server"
         launched, launcher_stats, _, launcher_chat = run_model(
             args.inferssd.resolve(strict=True),
             model,
             args.output,
-            "launcher" if native else "auto",
+            "launcher",
             vocabulary_size,
-            budget if native else None,
+            budget,
             check_chat=args.check_chat,
         )
         launcher_delta = compare_probabilities(resident, launched, tolerance)

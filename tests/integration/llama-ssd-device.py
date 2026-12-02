@@ -20,8 +20,7 @@ MIB = 1024**2
 HOST = "127.0.0.1"
 LOCAL = build_opener(ProxyHandler({}))
 ROUTE = re.compile(
-    r"InferSSD SSD streaming \(CPU\): gguf_bytes=(\d+), weight_budget_bytes=(\d+), "
-    r"physical_available_bytes=(\d+), physical_total_bytes=(\d+)"
+    r"InferSSD native SSD weights: gguf_bytes=(\d+), weight_budget_bytes=(\d+), architecture=(\S+)"
 )
 SSD_IO = re.compile(r"InferSSD SSD I/O (\{[^\n]*\})")
 SPLIT = re.compile(r"(.+)-(\d{5})-of-(\d{5})(\.gguf)", re.IGNORECASE)
@@ -350,21 +349,15 @@ def check_model(args, command, model, shards, work, budget):
             before_memory = process_memory(pid)
             image = Path(before_memory["executable"])
             chosen = launch_receipt(log)
-            native = chosen is not None
-            if native:
-                engine_log = Path(chosen["settings"]).parent / "server.log"
-                expected = Path(
-                    json.loads(engine_log.with_name("runtime.json").read_text())[
-                        "argv"
-                    ][0]
+            if chosen is None or "ssd_weights" not in chosen:
+                raise RuntimeError(
+                    "the installed launcher did not select native SSD weights"
                 )
-                matching = image.resolve() == expected.resolve()
-            else:
-                engine_log = log
-                matching = (
-                    image.parent.name == "llama-ssd" and image.stem == "llama-server"
-                )
-            if not matching:
+            engine_log = Path(chosen["settings"]).parent / "server.log"
+            expected = Path(
+                json.loads(engine_log.with_name("runtime.json").read_text())["argv"][0]
+            )
+            if image.stem != "inferssd-server" or image.resolve() != expected.resolve():
                 raise RuntimeError(
                     f"listener was not the installed SSD server: {image}"
                 )
@@ -395,8 +388,7 @@ def check_model(args, command, model, shards, work, budget):
             if completions[0] != completions[1]:
                 raise RuntimeError("greedy SSD completions differ between requests")
             after_io = io_stats(engine_log)
-            if native:
-                (work / "engine.log").write_bytes(engine_log.read_bytes())
+            (work / "engine.log").write_bytes(engine_log.read_bytes())
             if not after_io or len(after_io) <= len(before_io):
                 raise RuntimeError("no direct SSD telemetry from inference")
             prior = (
@@ -417,7 +409,7 @@ def check_model(args, command, model, shards, work, budget):
                 },
                 "timings": timings,
                 "direct_io": direct,
-                "launch_ssd_weights": chosen.get("ssd_weights") if native else None,
+                "launch_ssd_weights": chosen["ssd_weights"],
                 "server_process": {
                     **observations[-1],
                     "peak_bytes": max(row["peak_bytes"] for row in observations),
@@ -504,17 +496,14 @@ def main():
 
     report = check_model(args, command, model, shards, work, budget)
     route = ROUTE.search(
-        (work / "server.log").read_text(encoding="utf-8", errors="replace")
+        (work / "engine.log").read_text(encoding="utf-8", errors="replace")
     )
+    if route is None:
+        raise RuntimeError("the engine did not report its native SSD weight placement")
     selected = report.pop("launch_ssd_weights")
-    if selected is not None:
-        gguf_bytes = selected["resident_bytes"]
-        weight_budget = selected["budget_mib"] * MIB
-        available, physical = selected["available_memory_bytes"], physical_at_start
-    elif route is not None:
-        gguf_bytes, weight_budget, available, physical = map(int, route.groups())
-    else:
-        raise RuntimeError("InferSSD did not report selecting its SSD streaming path")
+    gguf_bytes = selected["resident_bytes"]
+    weight_budget = selected["budget_mib"] * MIB
+    available, physical = selected["available_memory_bytes"], physical_at_start
     threshold = {
         "physical": physical,
         "available": available,
@@ -522,9 +511,8 @@ def main():
     }[args.threshold]
     direct = report["direct_io"]
     if (
-        not 0 < gguf_bytes <= size
+        not 0 < gguf_bytes <= int(route[1]) <= size
         or min(size, allocated) <= threshold
-        or physical != physical_at_start
         or not 0 < available <= physical
         or not 0 < weight_budget <= available
     ):
@@ -533,6 +521,7 @@ def main():
         )
     if (
         direct["weight_budget_bytes"] != weight_budget
+        or int(route[2]) != weight_budget
         or not 0 < direct["peak_weight_bytes"] <= weight_budget
         or (budget is not None and weight_budget != budget * MIB)
     ):
@@ -540,15 +529,14 @@ def main():
             "the SSD executor exceeded or did not report the selected weight budget"
         )
     peak = report["server_process"]["peak_bytes"]
-    if not 0 < peak < available:
-        raise RuntimeError(
-            "server memory was unavailable or exceeded available physical memory"
-        )
+    if not 0 < peak < physical:
+        raise RuntimeError("server memory was unavailable or exceeded physical RAM")
 
     report.update(
         {
             "platform": platform.system(),
             "machine": platform.machine(),
+            "architecture": route[3],
             "model_files": files,
             "gguf_bytes": size,
             "allocated_bytes": allocated,

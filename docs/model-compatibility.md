@@ -5,7 +5,7 @@
 
 | InferSSD entry point | Supported models |
 | --- | --- |
-| Download with `inferssd cli -hf` or `inferssd serve -hf` | DeepSeek-V4.1-Flash-1017, Muse-Spark-Open, Qwen3.6-35B-A3B, Qwen3.8 Flash Next and Gemma 4 E4B. The [download catalog](../framework/src/inferssd/app/catalog.py) specifies the repository and the single tested quantization accepted by `-hf` for each. |
+| Download with `inferssd cli -hf` or `inferssd serve -hf` | Accepts repositories publishing a natively supported GGUF. Supply `owner/repo:quantization` or choose an exact repository path with `--hf-file`. The [catalog](../framework/src/inferssd/app/catalog.py) selects tested defaults for DeepSeek-V4.1-Flash-1017, Muse-Spark-Open, Qwen3.6-35B-A3B, Qwen3.8 Flash Next and Gemma 4 E4B. |
 | Stream routed MoE experts from SSD | DeepSeek-V4.1 (`deepseek41`), Muse Spark (`muse-spark`), Qwen3.6-35B-A3B (`qwen35moe`), Qwen3.8 Flash Next (`qwen4exp`) and Kimi K3 text (`kimi-k3`). This path requires separate up, gate and down expert weights in a layout and quantization the executor accepts. [SSD expert adapters](../engine/src/ssd/model-adapter.cpp) |
 | Open any natively supported local GGUF with `inferssd cli -m` or `inferssd serve -m` | For a split GGUF, pass the first shard. A model can run without a model profile. Windows and macOS stream weights if the remaining weights exceed the available budget. GPU-resident weights stay on the GPU. The engine uses its existing device transport where available, and CPU operators read file-backed operands in bounded tiles. Supported routed experts keep their dedicated SSD executor. [Launcher rules](../framework/src/inferssd/launch/typed.py) |
 
