@@ -5871,6 +5871,67 @@ class NemotronNanoV2VLModel(MmprojModel):
             yield from super().modify_tensors(data_torch, name, bid)
 
 
+@ModelBase.register("NemotronH_Omni_Reasoning_V3")
+class NemotronDynamicOmniMmprojModel(NemotronNanoV2VLModel):
+    _modern = ("vision_model.embeddings.", "vision_model.encoder.layer.", "vision_projector.")
+    _mlp = {"norm": "0", "linear1": "1", "linear2": "3"}
+
+    def get_vision_config(self) -> dict[str, Any]:
+        config = dict(self.global_config["vision_config"])
+        config["intermediate_size"] = int(config["hidden_size"] * config["mlp_ratio"])
+        config["image_size"] = 512  # warmup size; the runtime interpolates the full table
+        return config
+
+    def set_gguf_parameters(self):
+        processor = self.preprocessor_config
+        processor["image_mean"] = processor["norm_mean"]
+        processor["image_std"] = processor["norm_std"]
+        MmprojModel.set_gguf_parameters(self)
+        self.gguf_writer.add_clip_projector_type("nemotron_omni")
+        self.gguf_writer.add_vision_attention_layernorm_eps(1e-6)
+        self.gguf_writer.add_vision_use_gelu(True)
+        self.gguf_writer.add_vision_projector_scale_factor(int(1 / self.global_config.get("downsample_ratio", 0.5)))
+        area = self.hparams["patch_size"] ** 2
+        self.gguf_writer.add_vision_min_pixels(processor["min_num_patches"] * area)
+        self.gguf_writer.add_vision_max_pixels(processor["max_num_patches"] * area)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id)
+        allowed = self._modern + ("vision_model.radio_model.model.", "mlp1.")
+        return {name: read for name, read in tensors.items() if name.startswith(allowed)}
+
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        if new_name in ("v.position_embd.weight", "v.class_embd"):
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        patch = self.hparams["patch_size"]
+        hidden = self.hparams["hidden_size"]
+        if "patch_generator.video_embedder" in name or name == "vision_model.embeddings.video_patch_projection.weight":
+            if self.global_config.get("video_temporal_patch_size", 2) != 2:
+                raise ValueError("Nemotron Omni requires a two-frame temporal patch")
+            yield "v.patch_embd.weight.1", data_torch.reshape(hidden, 6, patch, patch)
+            return
+        if "patch_generator.pos_embed" in name:
+            yield from MmprojModel.modify_tensors(self, data_torch, name.removesuffix(".weight") + ".weight", bid)
+            return
+        if name.startswith(self._modern):
+            if name.startswith("vision_projector.mlp1."):
+                leaf, suffix = name.removeprefix("vision_projector.mlp1.").split(".")
+                name = f"mlp1.{self._mlp[leaf]}.{suffix}"
+            elif name == "vision_model.embeddings.patch_projection.weight":
+                data_torch = data_torch.reshape(hidden, 3, patch, patch)
+            elif name == "vision_model.embeddings.position_embedding":
+                data_torch = data_torch.squeeze(0)
+                name += ".weight"
+            elif ".layer_scale" in name and name.endswith(".lambda1"):
+                name = name.removesuffix("lambda1") + "weight"
+            yield from MmprojModel.modify_tensors(self, data_torch, name, bid)
+            return
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
 @ModelBase.register("NemotronH_Nano_Omni_Reasoning_V3")
 class NemotronOmniParakeetModel(NemotronNanoV2VLModel):
     has_audio_encoder = True
@@ -18413,6 +18474,9 @@ class NemotronHModel(GraniteHybridModel):
         if not self.is_moe:
             self.gguf_writer.add_add_bos_token(True)
 
+    def get_expert_count(self, bid: int) -> int:
+        return self.hparams["n_routed_experts"]
+
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         # Skip vision model and projector tensors for VLM models (handled by mmproj) (e.g., Nemotron Nano 12B v2 VL)
         if name.startswith(("vision_model.", "mlp1.")):
@@ -18462,8 +18526,7 @@ class NemotronHModel(GraniteHybridModel):
                 return
 
             if name.find("mixer.experts") != -1:
-                n_experts = self.hparams["n_routed_experts"]
-                assert bid is not None
+                n_experts = self.get_expert_count(bid)
 
                 if self._experts is None:
                     self._experts = [{} for _ in range(self.block_count)]
@@ -18508,6 +18571,64 @@ class NemotronOmniTextModel(NemotronHModel):
     def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
         tensors = super().index_tensors(remote_hf_model_id)
         return {name: load for name, load in tensors.items() if name.startswith("language_model.")}
+
+
+@ModelBase.register("NemotronHPuzzleForCausalLM")
+class NemotronPuzzleTextModel(NemotronHModel):
+    model_arch = gguf.MODEL_ARCH.NEMOTRON_H_MOE
+    is_moe = True
+
+    def __init__(self, dir_model: Path, *args, **kwargs):
+        config = dict(kwargs.pop("hparams", None) or ModelBase.load_hparams(dir_model, self.is_mistral_format))
+        decoder = dict(config.get("text_config", config))
+        blocks = decoder["block_configs"]
+        widths = [layer.get("moe_intermediate_size") or 0 for layer in blocks]
+        selected = [layer.get("num_experts_per_tok") or 0 for layer in blocks]
+        self.expert_count_by_layer = [layer.get("n_routed_experts") or 0 for layer in blocks]
+        self.expert_widths = widths
+        self.experts_selected = selected
+        decoder["num_hidden_layers"] = len(blocks)
+        decoder["layers_block_type"] = [layer["block_type"] for layer in blocks]
+        decoder["num_heads"] = decoder["mamba_num_heads"]
+        # GraniteHybrid reads hidden_act as the Mamba activation. Puzzle keeps the MLP and SSM values separately.
+        if decoder.get("mlp_hidden_act", "relu2") != "relu2":
+            raise ValueError("Nemotron Puzzle requires squared ReLU expert layers")
+        decoder["hidden_act"] = decoder.get("mamba_hidden_act", "silu")
+        decoder["n_routed_experts"] = max(self.expert_count_by_layer)
+        decoder["num_experts_per_tok"] = max(selected)
+        decoder["moe_intermediate_size"] = max(widths)
+        if "text_config" in config:
+            config["text_config"] = decoder
+            if "llm_config" in config:
+                config["llm_config"] = decoder
+        else:
+            config = decoder
+        super().__init__(dir_model, *args, hparams=config, **kwargs)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id)
+        decoder = {}
+        for name, read in tensors.items():
+            if name.startswith(("vision_model.", "vision_projector.", "mlp1.", "sound_")):
+                continue
+            name = name.removeprefix("language_model.")
+            if name.startswith("mtp."):
+                continue
+            if name.startswith("model."):
+                name = "backbone." + name.removeprefix("model.")
+            if name in decoder:
+                raise ValueError(f"Duplicate Nemotron Puzzle tensor: {name}")
+            decoder[name] = read
+        return decoder
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_feed_forward_length(self.expert_widths)
+        self.gguf_writer.add_expert_feed_forward_length(self.expert_widths)
+        self.gguf_writer.add_expert_used_count(self.experts_selected)
+
+    def get_expert_count(self, bid: int) -> int:
+        return self.expert_count_by_layer[bid]
 
 
 @ModelBase.register("Nemotron3_5TranscribeForConditionalGeneration")
@@ -24832,6 +24953,8 @@ def get_model_architecture(hparams: dict[str, Any], model_type: ModelType) -> st
         return arch
 
     if arch in ("NemotronH_Nano_Omni_Reasoning_V3", "Nemotron3_5TranscribeForConditionalGeneration"):
+        return arch
+    if model_type == ModelType.MMPROJ and arch == "NemotronH_Omni_Reasoning_V3":
         return arch
 
     if model_type == ModelType.TEXT and arch == "NEOChatModel" and vision_config.get("model_type") == "neo_vision":

@@ -2015,6 +2015,7 @@ class TensorNameMap:
             "model.vision_tower.embeddings.cls_position_embedding", # inkling2
         ),
         MODEL_TENSOR.V_ENC_EMBD_CLS: (
+            "vision_model.embeddings.cls_register_token", # Nemotron Omni
             "model.visual.backbone.embeddings.class_embedding", # inkling2
             "model.vision_tower.embeddings.class_embedding", # inkling2
             "vision_tower.vision_model.embeddings.class_embedding",
@@ -2050,6 +2051,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_EMBD_PATCH: (
+            "vision_model.embeddings.patch_projection", # Nemotron Omni
             "vision_encoder.patch_embed.proj", # dots3note
             "vision.patch_embed.proj", # deepseek4v
             "visual.embeddings.patch_embedding", # Mage-VL
@@ -2081,6 +2083,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_EMBD_POS: (
+            "vision_model.embeddings.position_embedding", # Nemotron Omni
             "model.vision_tower.embeddings.position_embedding", # minicpmv4_6
             "model.visual.backbone.embeddings.position_embedding", # inkling2
             "vision_tower.vision_model.embeddings.position_embedding",
@@ -2123,6 +2126,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_Q: (
+            "vision_model.encoder.layer.{bid}.attention.attention.query", # Nemotron Omni
             "model.vision_tower.encoder.layers.{bid}.self_attn.q_proj", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.self_attn.q_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.self_attn.q_proj", # inkling2
@@ -2157,6 +2161,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_K: (
+            "vision_model.encoder.layer.{bid}.attention.attention.key", # Nemotron Omni
             "model.vision_tower.encoder.layers.{bid}.self_attn.k_proj", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.self_attn.k_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.self_attn.k_proj", # inkling2
@@ -2187,6 +2192,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_V: (
+            "vision_model.encoder.layer.{bid}.attention.attention.value", # Nemotron Omni
             "model.vision_tower.encoder.layers.{bid}.self_attn.v_proj", # minicpmv4_6
             "model.qwen2_model.model.model.layers.{bid}.self_attn.v_proj", # DeepSeek-OCR-2 Qwen2 tower
             "model.visual.backbone.layers.{bid}.self_attn.v_proj", # inkling2
@@ -2208,6 +2214,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_INPUT_NORM: (
+            "vision_model.encoder.layer.{bid}.norm1", # Nemotron Omni
             "vision_encoder.blocks.{bid}.norm_1", # dots3note
             "vision.blocks.{bid}.norm1", # deepseek4v
             "visual.encoder.layers.{bid}.layer_norm1", # Mage-VL
@@ -2237,6 +2244,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_O: (
+            "vision_model.encoder.layer.{bid}.attention.output.dense", # Nemotron Omni
             "vision_encoder.blocks.{bid}.attn.proj", # dots3note
             "vision.blocks.{bid}.attn.wo", # deepseek4v
             "visual.encoder.layers.{bid}.self_attn.proj", # Mage-VL
@@ -2267,6 +2275,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_POST_ATTN_NORM: (
+            "vision_model.encoder.layer.{bid}.norm2", # Nemotron Omni
             "vision_encoder.blocks.{bid}.norm_2", # dots3note
             "vision.blocks.{bid}.norm2", # deepseek4v
             "visual.encoder.layers.{bid}.layer_norm2", # Mage-VL
@@ -2297,6 +2306,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_FFN_UP: (
+            "vision_model.encoder.layer.{bid}.mlp.fc1", # Nemotron Omni
             "vision_encoder.blocks.{bid}.mlp.fc3", # dots3note
             "vision.blocks.{bid}.mlp.w1_up", # deepseek4v (split from fused w1)
             "visual.encoder.layers.{bid}.mlp.fc1", # Mage-VL
@@ -2357,6 +2367,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_FFN_DOWN: (
+            "vision_model.encoder.layer.{bid}.mlp.fc2", # Nemotron Omni
             "vision_encoder.blocks.{bid}.mlp.fc2", # dots3note
             "vision.blocks.{bid}.mlp.w2", # deepseek4v
             "visual.encoder.layers.{bid}.mlp.fc2", # Mage-VL
@@ -2394,6 +2405,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_LAYER_SCALE_1: (
+            "vision_model.encoder.layer.{bid}.layer_scale1", # Nemotron Omni
             "model.visual.backbone.layers.{bid}.ls_1", # inkling2
             "model.vision_tower.layers.{bid}.lambda_1", # inkling2
             "vision_tower.vision_model.encoder.layers.{bid}.ls1", # InternVL
@@ -2402,6 +2414,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_LAYER_SCALE_2: (
+            "vision_model.encoder.layer.{bid}.layer_scale2", # Nemotron Omni
             "model.visual.backbone.layers.{bid}.ls_2", # inkling2
             "model.vision_tower.layers.{bid}.lambda_2", # inkling2
             "vision_tower.vision_model.encoder.layers.{bid}.ls2", # InternVL
@@ -2429,6 +2442,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_POST_NORM: (
+            "vision_projector.vision_final_layernorm", # Nemotron Omni Reasoning V3
             "vision.norm", # deepseek4v
             "model.vision_tower.post_layernorm", # minicpmv4_6
             "model.qwen2_model.model.model.norm", # DeepSeek-OCR-2 Qwen2 tower
