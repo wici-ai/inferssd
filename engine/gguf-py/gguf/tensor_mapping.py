@@ -353,6 +353,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.ATTN_POST_NORM: (
+            "model.layers.{bid}.self_attn.post_proj_norm",  # HY V4 Flash
             "model.layers.{bid}.post_attention_layernorm",       # gemma2 olmo2    # ge
             "layers.{bid}.post_attention_layernorm",             # embeddinggemma
             "model.layers.{bid}.post_self_attn_layernorm",       # glm-4-0414
@@ -436,6 +437,8 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.FFN_POST_NORM: (
+            "model.layers.{bid}.mlp.combine_output_norm",  # HY V4 Flash
+            "model.layers.{bid}.mlp.post_fc2_norm",       # HY V4 Flash dense FFN
             "model.layers.{bid}.post_feedforward_layernorm",  # gemma2 olmo2
             "layers.{bid}.post_feedforward_layernorm",        # embeddinggemma
             "model.layers.{bid}.post_mlp_layernorm",          # glm-4-0414
@@ -950,6 +953,14 @@ class TensorNameMap:
         MODEL_TENSOR.SSM_F_B: (
             "model.layers.{bid}.self_attn.f_b_proj",
         ),
+        MODEL_TENSOR.FFN_ROUTED_DOWN: (
+            "model.layers.{bid}.mlp.routed_expert_down_proj",
+        ),
+
+        MODEL_TENSOR.FFN_ROUTED_UP: (
+            "model.layers.{bid}.mlp.routed_expert_up_proj",
+        ),
+
         MODEL_TENSOR.SSM_BETA: (
             "model.layers.{bid}.attention.b_proj",       # bailingmoe3
             "model.layers.{bid}.linear_attn.in_proj_b",  # qwen3.5
