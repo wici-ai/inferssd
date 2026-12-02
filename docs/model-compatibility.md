@@ -21,6 +21,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | Qwen, Qwen2/2.5, Qwen3, Qwen3-Next, Qwen3.5 and later Qwen variants using these IDs | `qwen`, `qwen2`, `qwen2moe`, `qwen2vl`, `qwen3`, `qwen3moe`, `qwen3next`, `qwen3vl`, `qwen3vlmoe`, `qwen35`, `qwen35moe`, `qwen4exp` |
 | Diffuspace CloVer 35B-A3B Preview | `clover_moe` for autoregressive text generation ([GGUF prepared for current llama.cpp](https://huggingface.co/maternion/Clover-35B-A3B-Preview-GGUF/tree/e30bdb38a657bd4909b97d4e32453f37bf490414)) |
 | Aleph Alpha Kolibri 1 | `kolibri1` for the original Kolibri 1 checkpoint ([publisher checkpoint](https://huggingface.co/Aleph-Alpha/Kolibri-1)). Kolibri 1.1 uses a newer shared-KV and sparse-attention layout and is rejected during model loading. |
+| Paradigma Limite-1B-Violetto | `limite` for text generation with the original sliding-window attention and depth-dependent mixing ([pinned GGUF](https://huggingface.co/mradermacher/limite-1b-violetto-GGUF/tree/aadad2620806b669ea81ac50f67749aacaed6d04)) |
 | DeepSeek, GigaChat-20B-A3B, DeepSeek-V2/V3 and R1 GGUFs using the V2 graph, DeepSeek-OCR, DeepSeek-V4.1 | `deepseek`, `deepseek2`, `deepseek2-ocr`, `deepseek41` |
 | Amazon Ergo | `ergo` ([conversion and inference](ergo.md)) |
 | Recursive Superintelligence Flint | `flint` ([GGUF checkpoint](https://huggingface.co/unsloth/flint-GGUF/tree/20468edfc38ab43d6914cc88b08cbecb05d0fc62)) |
