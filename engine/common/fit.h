@@ -72,7 +72,8 @@ enum common_params_fit_status common_fit_params(
 
 // Size the file-backed staging cache for the already fitted params. No model data is read.
 uint64_t common_auto_weight_budget(const struct common_params & params,
-    const struct llama_model_params & mparams, const struct llama_context_params & cparams);
+    const struct llama_model_params & mparams, const struct llama_context_params & cparams,
+    uint64_t companion_weight_bytes = 0);
 
 // print estimated memory to stdout
 void common_fit_print(

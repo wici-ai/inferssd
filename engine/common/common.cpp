@@ -1144,7 +1144,7 @@ struct common_init_result::impl {
 };
 
 llama_model * common_fit_and_load_model(common_params & params, llama_context_params & cparams,
-        const llama_model * share_ssd_with) {
+        const llama_model * share_ssd_with, uint64_t companion_weight_bytes) {
     const auto initial_context = cparams;
     const auto split = std::vector<float>(std::begin(params.tensor_split), std::end(params.tensor_split));
     const auto overrides = params.tensor_buft_overrides;
@@ -1164,7 +1164,7 @@ llama_model * common_fit_and_load_model(common_params & params, llama_context_pa
         uint32_t next_ubatch = cparams.n_ubatch;
         try {
             if (params.ssd_weight_auto_host_bytes) {
-                mparams.ssd_weight_budget = common_auto_weight_budget(params, mparams, cparams);
+                mparams.ssd_weight_budget = common_auto_weight_budget(params, mparams, cparams, companion_weight_bytes);
                 params.n_batch = cparams.n_batch;
                 params.n_ubatch = cparams.n_ubatch;
             }
@@ -1199,10 +1199,13 @@ llama_model * common_fit_and_load_model(common_params & params, llama_context_pa
     }
 }
 
-common_init_result::common_init_result(common_params & params) :
+common_init_result::common_init_result(common_params & params) : common_init_result(params, nullptr, 0) {}
+
+common_init_result::common_init_result(common_params & params, const llama_model * share_ssd_with,
+        uint64_t companion_weight_bytes) :
     pimpl(new impl{}) {
     auto cparams = common_context_params_to_llama(params);
-    llama_model * model = common_fit_and_load_model(params, cparams);
+    llama_model * model = common_fit_and_load_model(params, cparams, share_ssd_with, companion_weight_bytes);
     if (!model) {
         return;
     }
@@ -1313,7 +1316,12 @@ std::vector<llama_adapter_lora_ptr> & common_init_result::lora() {
 }
 
 common_init_result_ptr common_init_from_params(common_params & params) {
-    common_init_result_ptr res(new common_init_result(params));
+    return common_init_from_params(params, nullptr);
+}
+
+common_init_result_ptr common_init_from_params(common_params & params, const llama_model * share_ssd_with,
+        uint64_t companion_weight_bytes) {
+    common_init_result_ptr res(new common_init_result(params, share_ssd_with, companion_weight_bytes));
 
     llama_model * model = res->model();
     if (model == NULL) {
