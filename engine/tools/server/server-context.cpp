@@ -893,13 +893,16 @@ struct server_metrics {
         t_start = ggml_time_us();
     }
 
-    void on_prompt_eval(const server_slot & slot) {
-        n_prompt_tokens_processed_total += slot.n_prompt_tokens_processed;
-        n_prompt_tokens_processed       += slot.n_prompt_tokens_processed;
-        t_prompt_processing             += slot.t_prompt_processing;
-        t_prompt_processing_total       += slot.t_prompt_processing;
+    void on_prompt_eval(uint64_t n_processed, uint64_t prompt_tokens, double prompt_ms) {
+        n_prompt_tokens_processed_total += n_processed;
+        n_prompt_tokens_processed       += n_processed;
+        t_prompt_processing             += prompt_ms;
+        t_prompt_processing_total       += prompt_ms;
+        n_tokens_max = std::max(n_tokens_max, prompt_tokens);
+    }
 
-        n_tokens_max = std::max(n_tokens_max, (uint64_t) slot.prompt.n_tokens());
+    void on_prompt_eval(const server_slot & slot) {
+        on_prompt_eval(slot.n_prompt_tokens_processed, slot.prompt.n_tokens(), slot.t_prompt_processing);
     }
 
     void on_prediction(const server_slot & slot) {
@@ -942,6 +945,7 @@ public:
     llama_model * model = nullptr;
     mtmd_context * mctx = nullptr;
     const llama_vocab * vocab = nullptr;
+    server_decision2_context decision2;
 
     server_queue    queue_tasks;
     server_response queue_results;
@@ -1217,6 +1221,13 @@ private:
         }
 
         if (!init_threadpools()) {
+            return false;
+        }
+
+        try {
+            decision2.init(model);
+        } catch (const std::exception & err) {
+            SRV_ERR("invalid decision model metadata: %s\n", err.what());
             return false;
         }
 
@@ -2768,14 +2779,101 @@ private:
         return true;
     }
 
+    void process_decision2_task(server_task & task) {
+        if (!decision2.supported()) {
+            send_error(task, "This endpoint requires a Decision2 model", ERROR_TYPE_NOT_SUPPORTED);
+            return;
+        }
+
+        size_t max_tokens = 0;
+        for (const auto & item : task.decisions) {
+            max_tokens = std::max(max_tokens, item.tokens.size());
+        }
+
+        if (!server_moe_phase_report(ctx, "request_begin", task.id, max_tokens)) {
+            send_error(task, "failed to prepare model memory for decision processing");
+            return;
+        }
+
+        auto memory = llama_get_memory(ctx);
+        try {
+            auto result = std::make_unique<server_task_result_decision2>();
+            result->id = task.id;
+            std::vector<std::vector<float>> scores;
+            scores.reserve(task.decisions.size());
+            const size_t ubatch = llama_n_ubatch(ctx);
+
+            for (auto & item : task.decisions) {
+                const int64_t started = ggml_time_us();
+                llama_memory_clear(memory, false);
+
+                // The state prefix can be split. The selected query and option endpoints
+                // must be evaluated together, as the graph combines their hidden states.
+                const auto first_marked = std::find_if(item.order.begin(), item.order.end(), [](int32_t order) {
+                    return order != LLAMA_DECISION_ORDER_NONE;
+                });
+                const size_t prefix = first_marked - item.order.begin();
+                if (prefix == item.tokens.size() || item.tokens.size() - prefix > ubatch) {
+                    throw std::invalid_argument("the question and its options must fit in one microbatch");
+                }
+
+                for (size_t i = 0; i < prefix; i += ubatch) {
+                    llama_batch batch = llama_batch_get_one(item.tokens.data() + i, std::min(ubatch, prefix - i));
+                    if (llama_decode(ctx, batch) != 0) {
+                        throw std::runtime_error("failed to evaluate the decision state");
+                    }
+                    metrics.on_decoded(slots);
+                }
+
+                llama_batch batch = llama_batch_get_one(item.tokens.data() + prefix, item.tokens.size() - prefix);
+                batch.logits = item.output.data() + prefix;
+                if (llama_decode_with_decision_order(ctx, batch, item.order.data() + prefix) != 0) {
+                    throw std::runtime_error("failed to evaluate the decision question");
+                }
+                metrics.on_decoded(slots);
+
+                const float * values = llama_get_embeddings(ctx);
+                if (!values || !std::all_of(values, values + item.options.size(), [](float score) {
+                        return std::isfinite(score);
+                    })) {
+                    throw std::runtime_error("failed to read a finite decision score");
+                }
+                scores.emplace_back(values, values + item.options.size());
+
+                const double elapsed_ms = (ggml_time_us() - started) / 1000.0;
+                metrics.on_prompt_eval(item.tokens.size(), item.tokens.size(), elapsed_ms);
+                if (task.usage) {
+                    task.usage->add(item.tokens.size(), 0);
+                    task.usage->add_work(0, elapsed_ms, 0);
+                }
+            }
+
+            result->response = decision2.format_response(model_name, task.decisions, scores);
+            queue_results.send(std::move(result));
+        } catch (const std::invalid_argument & err) {
+            send_error(task, err.what(), ERROR_TYPE_INVALID_REQUEST);
+        } catch (const std::exception & err) {
+            send_error(task, err.what());
+        }
+
+        llama_memory_clear(memory, false);
+        server_moe_phase_report(ctx, "request_end", task.id);
+    }
+
     void process_single_task(server_task && task) {
         switch (task.type) {
+            case SERVER_TASK_TYPE_DECISION2:
+                process_decision2_task(task);
+                break;
             case SERVER_TASK_TYPE_COMPLETION:
             case SERVER_TASK_TYPE_INFILL:
             case SERVER_TASK_TYPE_EMBEDDING:
             case SERVER_TASK_TYPE_RERANK:
                 {
-
+                    if (decision2.supported()) {
+                        send_error(task, "This decision model uses /v1/systemone", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
 
                     // special case: if input is provided via CLI, tokenize it first
                     // otherwise, no need to tokenize as it's already done inside the HTTP thread
@@ -5363,6 +5461,53 @@ void server_routes::init_routes() {
 
     this->post_embeddings_oai = [this](const server_http_req & req) {
         return handle_embeddings_impl(req, TASK_RESPONSE_TYPE_OAI_EMBD);
+    };
+
+    this->post_systemone = [this](const server_http_req & req) {
+        auto res = create_response();
+        return counted(req, [&](const server_usage_request_ptr & usage) {
+            res->usage = usage;
+            if (!ctx_server.decision2.supported()) {
+                res->error(format_error_response("This endpoint requires a Decision2 model", ERROR_TYPE_NOT_SUPPORTED));
+                return std::move(res);
+            }
+
+            auto & rd = res->rd;
+            server_task task(SERVER_TASK_TYPE_DECISION2);
+            task.id = rd.get_new_id();
+            task.usage = usage;
+            try {
+                task.decisions = ctx_server.decision2.prepare(json::parse(req.body), meta->slot_n_ctx);
+            } catch (const server_decision2_media_unsupported & err) {
+                if (usage) {
+                    usage->set_error(err.what());
+                }
+                res->error(format_error_response(err.what(), ERROR_TYPE_NOT_SUPPORTED));
+                return std::move(res);
+            } catch (const json::parse_error & err) {
+                throw std::invalid_argument(err.what());
+            }
+
+            rd.post_task(std::move(task));
+            auto result = rd.next(req.should_stop);
+            if (!result) {
+                if (usage) {
+                    usage->set_outcome(SERVER_USAGE_CANCELLED);
+                }
+            } else if (result->is_error()) {
+                const auto error = result->to_json();
+                if (usage) {
+                    usage->set_error(json_value(error, "message", std::string{}));
+                }
+                res->error(error);
+            } else {
+                if (usage) {
+                    usage->set_outcome(SERVER_USAGE_COMPLETED);
+                }
+                res->ok(result->to_json());
+            }
+            return std::move(res);
+        });
     };
 
     this->post_rerank = [this](const server_http_req & req) {
