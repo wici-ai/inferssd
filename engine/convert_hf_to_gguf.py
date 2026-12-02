@@ -7953,9 +7953,276 @@ class _LinearAttentionVReorderBase(Qwen3NextModel):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
-@ModelBase.register("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM")
-class Qwen3_5TextModel(_LinearAttentionVReorderBase):
+class _QwenTextMtpMixin:
+    _MTP_PROJECTIONS = {
+        "fc": "eh_proj",
+        "pre_fc_norm_embedding": "enorm",
+        "pre_fc_norm_hidden": "hnorm",
+        "norm": "shared_head.norm",
+    }
+
+    def __init__(self, *args, **kwargs):
+        self._mtp_count = 0
+        super().__init__(*args, **kwargs)
+        if self._mtp_count:
+            self.block_count += self._mtp_count
+            self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id)
+        hp = {**self.hparams, **self.hparams.get("text_config", {})}
+        trunk_layers = hp["num_hidden_layers"]
+        skip_mtp = getattr(self, "no_mtp", False) or get_model_architecture(self.hparams, ModelType.TEXT) == "Qwen3_5TextModel"
+        result = {}
+        mtp_layers = set()
+        has_projections = False
+        for name, load in tensors.items():
+            if name.startswith("model.language_model."):
+                name = "model." + name.removeprefix("model.language_model.")
+            draft_name = name.removeprefix("model.")
+            if draft_name.startswith("mtp."):
+                if skip_mtp:
+                    continue
+                _, module, tail = draft_name.split(".", 2)
+                if module == "layers":
+                    index, _, suffix = tail.partition(".")
+                    if not index.isdecimal() or not suffix:
+                        raise ValueError(f"Invalid Qwen MTP layer tensor: {name}")
+                    mtp_layers.add(int(index))
+                    name = f"model.layers.{trunk_layers + int(index)}.{suffix}"
+                elif module in self._MTP_PROJECTIONS:
+                    has_projections = True
+                    name = f"model.layers.{trunk_layers}.{self._MTP_PROJECTIONS[module]}.{tail}"
+                else:
+                    raise ValueError(f"Unrecognized Qwen MTP tensor: {name}")
+            if name in result:
+                raise ValueError(f"Multiple Qwen checkpoint tensors map to {name}")
+            result[name] = load
+
+        if mtp_layers or has_projections:
+            self._mtp_count = hp.get("mtp_num_hidden_layers") or (max(mtp_layers, default=-1) + 1)
+            if not has_projections or not self._mtp_count or mtp_layers != set(range(self._mtp_count)):
+                raise ValueError(f"Incomplete Qwen MTP checkpoint: layers {sorted(mtp_layers)}, expected {self._mtp_count}")
+        return result
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        if "mrope_section" not in self.rope_parameters:
+            self.gguf_writer.add_rope_dimension_sections([11, 11, 10, 0])
+        if self._mtp_count:
+            self.gguf_writer.add_nextn_predict_layers(self._mtp_count)
+        if (layer_types := self.hparams.get("layer_types")) is not None:
+            n_layer = self.hparams["num_hidden_layers"]
+            if len(layer_types) != n_layer:
+                raise ValueError(f"layer_types has {len(layer_types)} entries, expected {n_layer}")
+            self.gguf_writer.add_recurrent_layers(
+                [layer_type == "linear_attention" for layer_type in layer_types] + [False] * self._mtp_count)
+
+
+@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
+class Qwen4ExpTextModel(_QwenTextMtpMixin, _LinearAttentionVReorderBase):
+    model_arch = gguf.MODEL_ARCH.QWEN4EXP
+
+    _MTP_PROJECTIONS = {
+        **_QwenTextMtpMixin._MTP_PROJECTIONS,
+        "fc_embedding": "nextn_fc_embedding",
+        "fc_hidden": "nextn_fc_hidden",
+        "hyper_connection_mixer": "nextn_hc_head",
+    }
+
+    _PLE_HASH = {
+        "layer_multipliers": gguf.GGUFWriter.add_ple_layer_multipliers,
+        "ngram_heads_offsets": gguf.GGUFWriter.add_ple_head_offsets,
+        "ngram_heads_vocab_sizes": gguf.GGUFWriter.add_ple_head_vocab_sizes,
+    }
+    _PLE_SHARD = re.compile(r"\.ngram_embedding\.shard_(\d+)\.weight$")
+    _PLE_OUTPUT_TYPES = {
+        gguf.LlamaFileType.ALL_F32: gguf.GGMLQuantizationType.F32,
+        gguf.LlamaFileType.MOSTLY_F16: gguf.GGMLQuantizationType.F16,
+        gguf.LlamaFileType.MOSTLY_BF16: gguf.GGMLQuantizationType.BF16,
+        gguf.LlamaFileType.MOSTLY_Q8_0: gguf.GGMLQuantizationType.Q8_0,
+        gguf.LlamaFileType.MOSTLY_TQ1_0: gguf.GGMLQuantizationType.F16,
+        gguf.LlamaFileType.MOSTLY_TQ2_0: gguf.GGMLQuantizationType.F16,
+    }
+
+    def __init__(self, *args, **kwargs):
+        self._ple_local: dict[str, gguf.utility.LocalTensor] = {}
+        self._ple_shards: dict[int, tuple[str, Callable[[], Tensor]]] = {}
+        self._ple_constants: dict[str, Callable[[], Tensor]] = {}
+        self._ple_scale: Callable[[], Tensor] | None = None
+        self._ple_width: int | None = None
+        self._mtp_fc: dict[str, Tensor] = {}
+        super().__init__(*args, **kwargs)
+
+    def index_safetensors_file(self, path: Path) -> dict[str, Callable[[], Tensor]]:
+        result = super().index_safetensors_file(path)
+        shards = [name for name in result if self._PLE_SHARD.search(name)]
+        if shards:
+            with gguf.utility.SafetensorsLocal(path) as handle:
+                for name in shards:
+                    self._ple_local[name.removeprefix("model.").removeprefix("language_model.")] = handle[name]
+        return result
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        result = {}
+        for name, load in super().index_tensors(remote_hf_model_id).items():
+            if match := self._PLE_SHARD.search(name):
+                index = int(match[1])
+                if index in self._ple_shards:
+                    raise ValueError(f"Duplicate Qwen PLE shard {index}")
+                self._ple_shards[index] = (name.removeprefix("model."), load)
+            elif name.endswith(".ngram_embedding.weight_scale"):
+                if self._ple_scale is not None:
+                    raise ValueError("Multiple Qwen PLE table scales")
+                self._ple_scale = load
+            elif ".ple_embedding." in name and name.rsplit(".", 1)[-1] in self._PLE_HASH:
+                key = name.rsplit(".", 1)[-1]
+                if key in self._ple_constants:
+                    raise ValueError(f"Duplicate Qwen PLE constant {key}")
+                self._ple_constants[key] = load
+            elif not name.startswith(("model.visual.", "visual.")):
+                result[name] = load
+        return result
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        hp = self.hparams
+        self.gguf_writer.add_hyper_connection_count(hp["hc_count"])
+        self.gguf_writer.add_hyper_connection_low_rank(hp["hc_lowrank"])
+        self.gguf_writer.add_indexer_head_count(hp["indexer_n_heads"])
+        self.gguf_writer.add_indexer_key_length(hp["indexer_head_dim"])
+        self.gguf_writer.add_indexer_top_k(hp["indexer_budget"])
+        ratio = hp["indexer_compress_ratio"]
+        self.gguf_writer.add_attention_compress_ratios(
+            [ratio if layer_type == "full_attention" else 0 for layer_type in hp["layer_types"]]
+            + [ratio] * self._mtp_count)
+
+        if hp.get("ple_layer_ids"):
+            self.gguf_writer.add_ple_layers([layer - 1 for layer in hp["ple_layer_ids"]])
+            self.gguf_writer.add_ple_ngram_size(hp["ngram_size"])
+            self.gguf_writer.add_ple_heads_per_ngram(hp["heads_per_ngram"])
+            self.gguf_writer.add_ple_conv_kernel(hp["ple_conv_kernel_size"])
+            eos = hp["eos_token_id"]
+            self.gguf_writer.add_ple_eos_token_id(eos[-1] if isinstance(eos, list) else eos)
+            if (image_token := hp.get("image_token_id")) is not None:
+                self.gguf_writer.add_ple_image_token_id(image_token)
+            if self._ple_width is not None:
+                self.gguf_writer.add_embedding_length_per_layer_input(self._ple_width)
+            for key, write in self._PLE_HASH.items():
+                if key not in self._ple_constants:
+                    if self._ple_width is None:
+                        continue  # vocabulary-only export can have no raw weights
+                    raise ValueError(f"Qwen PLE constant {key} is missing")
+                constant = LazyTorchTensor.to_eager(self._ple_constants[key]())
+                if constant.dtype != torch.int64 or constant.ndim != 1:
+                    raise ValueError(f"Qwen PLE constant {key} must be a 1-D int64 tensor")
+                write(self.gguf_writer, constant.tolist())
+
+    def _write_ple_table(self):
+        n_parts = self.hparams.get("split_ngram_parts", 0)
+        if not self.hparams.get("ple_layer_ids"):
+            if self._ple_shards:
+                raise ValueError("Qwen PLE shards without any declared PLE layer")
+            return
+        if n_parts <= 0 or set(self._ple_shards) != set(range(n_parts)):
+            raise ValueError(f"Found {len(self._ple_shards)} Qwen PLE shards, expected the indices 0 through {n_parts - 1}")
+        shards = [self._ple_shards[index] for index in range(n_parts)]
+        shapes = [tuple(self._ple_local[name].shape) if name in self._ple_local else tuple(load().shape)
+                  for name, load in shards]
+        if any(len(shape) != 2 or min(shape) <= 0 or shape[1] != shapes[0][1] for shape in shapes):
+            raise ValueError("Qwen PLE shards must contain nonempty rows with the same width")
+        width = shapes[0][1]
+        self._ple_width = width
+        out_type = self._PLE_OUTPUT_TYPES[self.ftype]
+        if out_type == gguf.GGMLQuantizationType.Q8_0 and width % gguf.GGML_QUANT_SIZES[out_type][0]:
+            logger.warning("Qwen PLE row width %d is incompatible with Q8_0, falling back to F16", width)
+            out_type = gguf.GGMLQuantizationType.F16
+        prototype = gguf.quantize(np.zeros((1, width), dtype=np.float32), out_type)
+        shape = (sum(shape[0] for shape in shapes), prototype.shape[-1])
+        placeholder = np.broadcast_to(prototype, shape)
+
+        scale = None
+        if self._ple_scale is not None:
+            item = LazyTorchTensor.to_eager(self._ple_scale()).float()
+            if item.numel() != 1:
+                raise ValueError("Qwen PLE weight scale must be a scalar")
+            scale = item.item()
+
+        def chunks() -> Iterator[np.ndarray]:
+            # Convert bounded row windows from local safetensors, even for a multi-GB shard.
+            # Remote sources use their existing lazy fetcher, with at most one shard held.
+            rows_per_chunk = max(1, (16 * 1024 * 1024) // (width * 4))
+            for (name, load), (rows, _) in zip(shards, shapes):
+                source = self._ple_local.get(name)
+                eager = None if source is not None else LazyTorchTensor.to_eager(load())
+                for start in range(0, rows, rows_per_chunk):
+                    end = min(start + rows_per_chunk, rows)
+                    if source is None:
+                        assert eager is not None
+                        values = eager[start:end]
+                    else:
+                        dtype = LazyTorchTensor._dtype_str_map[source.dtype]
+                        count = (end - start) * width
+                        offset = source.data_range.offset + start * width * dtype.itemsize
+                        raw = np.fromfile(source.data_range.filename, np.uint8, count=count * dtype.itemsize, offset=offset)
+                        if raw.nbytes != count * dtype.itemsize:
+                            raise OSError(f"Short read of Qwen PLE shard {name} at byte {offset}")
+                        values = torch.from_numpy(raw).view(dtype).reshape(end - start, width)
+                    padded = values.float().numpy()
+                    if scale is not None:
+                        padded = padded * scale
+                    yield gguf.quantize(padded, out_type)
+                del eager
+
+        name = self.format_tensor_name(gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD)
+        logger.info("%s, writing %d x %d rows in %d PLE shards as %s", name, shape[0], width, n_parts, out_type.name)
+        self.gguf_writer.add_tensor(name, placeholder, raw_dtype=out_type, chunks=chunks)
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+        if self._mtp_fc:
+            raise ValueError(f"Incomplete Qwen MTP projection: {sorted(self._mtp_fc)}")
+        self._write_ple_table()
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.endswith((".nextn_fc_embedding.weight", ".nextn_fc_hidden.weight")):
+            projection = name.rsplit(".", 2)[1]
+            self._mtp_fc[projection] = data_torch
+            if len(self._mtp_fc) == 2:
+                eh = torch.cat([self._mtp_fc.pop("nextn_fc_embedding"), self._mtp_fc.pop("nextn_fc_hidden")], dim=1)
+                yield self.format_tensor_name(gguf.MODEL_TENSOR.NEXTN_EH_PROJ, bid), eh
+            return
+        if name.endswith(".indexer.index_qk_proj.weight"):
+            n_q = self.hparams["indexer_n_heads"] * self.hparams["indexer_head_dim"]
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.INDEXER_Q_PROJ, bid), data_torch[:n_q]
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.INDEXER_K_PROJ, bid), data_torch[n_q:]
+            return
+        if name.endswith((".ple.norm_key.weight", ".ple.norm_query.weight", ".ple.norm_conv.weight",
+                          ".indexer.q_layernorm.weight", ".indexer.k_layernorm.weight")):
+            yield self.map_tensor_name(name), data_torch + 1
+            return
+        if name.endswith(".ple.conv1d.weight"):
+            yield self.map_tensor_name(name), data_torch.squeeze(1)
+            return
+
+        # The native graph consumes split HC and linear-attention matrices.
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("Qwen4ExpForConditionalGeneration")
+class Qwen4ExpVisionModel(Qwen3VLVisionModel):
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        return {name: load for name, load in super().index_tensors(remote_hf_model_id).items()
+                if name.startswith(("model.visual.", "visual."))}
+
+
+@ModelBase.register("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM", "Qwen3_5TextModel")
+class Qwen3_5TextModel(_QwenTextMtpMixin, _LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN35
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self._try_set_pooling_type()
 
 
 @ModelBase.register("Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeForCausalLM")
@@ -26731,6 +26998,7 @@ def get_model_architecture(hparams: dict[str, Any], model_type: ModelType) -> st
         "StepVLForConditionalGeneration", "KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration",
         "HiggsAudio3Model", "VoxtralRealtimeForConditionalGeneration",
         "Lfm3AudioForConditionalGeneration", "Lfm3OmniForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
     ):
         return arch
 
@@ -26739,7 +27007,9 @@ def get_model_architecture(hparams: dict[str, Any], model_type: ModelType) -> st
 
     if arch in ("NemotronH_Nano_Omni_Reasoning_V3", "Nemotron3_5TranscribeForConditionalGeneration", "FishOmniModel"):
         return arch
-    if model_type == ModelType.MMPROJ and arch in ("NemotronH_Omni_Reasoning_V3", "Lfm3OmniForConditionalGeneration"):
+    if model_type == ModelType.MMPROJ and arch in (
+        "NemotronH_Omni_Reasoning_V3", "Lfm3OmniForConditionalGeneration", "Qwen4ExpForConditionalGeneration",
+    ):
         return arch
 
     if model_type == ModelType.TEXT and arch == "NEOChatModel" and vision_config.get("model_type") == "neo_vision":
