@@ -3,6 +3,7 @@
 #include "chat.h"
 #include "chat-auto-parser.h"
 #include "common.h"
+#include "server-common.h"
 #include "../../src/llama-ext.h"
 
 #include <algorithm>
@@ -134,21 +135,89 @@ void require_text_only(const json & body) {
     }
 }
 
-json canonical_json(const json & value, bool escape_markers, int depth = 0) {
+json joint_state_and_media(const json & body, std::vector<raw_buffer> & files) {
+    constexpr size_t max_files = 8;
+    std::vector<std::pair<bool, raw_buffer>> ordered;
+    auto append = [&](const json & input, bool audio) {
+        if (!input.is_string()) {
+            throw std::invalid_argument("media must be a data URL or base64-encoded audio");
+        }
+        const auto & url = input.get_ref<const std::string &>();
+        if (string_starts_with(url, "http") || string_starts_with(url, "file:") ||
+                (!audio && !string_starts_with(url, "data:"))) {
+            throw std::invalid_argument("media must be a data URL or base64-encoded audio");
+        }
+        if (string_starts_with(url, "data:video/")) {
+            throw server_decision2_media_unsupported("video input is not supported by this decision model");
+        }
+        if (ordered.size() == max_files) {
+            throw std::invalid_argument("too many media files, the maximum is 8");
+        }
+        auto decoded = server_decode_inline_media(url);
+        if (decoded.empty()) {
+            throw std::invalid_argument("media must contain base64 data");
+        }
+        ordered.emplace_back(audio || string_starts_with(url, "data:audio/"), std::move(decoded));
+    };
+    if (body.contains("videos") && !body.at("videos").is_null() && !body.at("videos").empty()) {
+        throw server_decision2_media_unsupported("video input is not supported by this decision model");
+    }
+    for (const char * key : {"files", "images", "audio"}) {
+        const auto input = body.value(key, json());
+        if (input.is_null()) {
+            continue;
+        }
+        if (!input.is_array()) {
+            throw std::invalid_argument(std::string(key) + " must be an array");
+        }
+        for (const auto & file : input) {
+            append(file, std::string_view(key) == "audio");
+        }
+    }
+    json state = body.at("state");
+    auto & messages = state.is_object() && state.contains("messages") ? state.at("messages") : state;
+    if (messages.is_array()) {
+        for (auto & message : messages) {
+            if (!message.is_object() || !message.contains("content") || !message.at("content").is_array()) {
+                continue;
+            }
+            auto content = json::array();
+            for (const auto & part : message.at("content")) {
+                if (is_type(part, "image_url") && part.contains("image_url")) {
+                    const auto & image = part.at("image_url");
+                    append(image.is_object() ? image.value("url", json()) : image, false);
+                } else if (is_type(part, "input_audio") && part.contains("input_audio")) {
+                    const auto & audio = part.at("input_audio");
+                    append(audio.is_object() ? audio.value("data", audio.value("url", json())) : json(), true);
+                } else {
+                    content.push_back(part);
+                }
+            }
+            message["content"] = std::move(content);
+        }
+    }
+    std::stable_sort(ordered.begin(), ordered.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+    for (auto & file : ordered) {
+        files.push_back(std::move(file.second));
+    }
+    return state;
+}
+
+json canonical_json(const json & value, bool escape_markers, int depth = 0, bool escape_media = false) {
     if (depth >= json_depth_limit) {
         throw std::invalid_argument("JSON is nested more than " + std::to_string(json_depth_limit) + " levels deep");
     }
     if (value.is_array()) {
         auto result = json::array();
         for (const auto & item : value) {
-            result.push_back(canonical_json(item, escape_markers, depth + 1));
+            result.push_back(canonical_json(item, escape_markers, depth + 1, escape_media));
         }
         return result;
     }
     if (value.is_object()) {
         std::map<std::string, json> sorted;
         for (const auto & [key, item] : value.items()) {
-            sorted.emplace(key, canonical_json(item, escape_markers, depth + 1));
+            sorted.emplace(key, canonical_json(item, escape_markers, depth + 1, escape_media));
         }
         auto result = json::object();
         for (auto & [key, item] : sorted) {
@@ -159,6 +228,9 @@ json canonical_json(const json & value, bool escape_markers, int depth = 0) {
     if (escape_markers && value.is_string()) {
         auto text = value.get<std::string>();
         string_replace_all(text, marker_prefix, "<<clef ");
+        if (escape_media) {
+            string_replace_all(text, get_media_marker(), " ");
+        }
         return text;
     }
     return value;
@@ -230,11 +302,12 @@ void server_decision2_context::init(const llama_model * model) {
     const std::string metadata_prefix = architecture + ".decision.";
     const std::string type = model_meta_string(model, (metadata_prefix + "type").c_str());
     const bool legacy = architecture == "qwen3" && type == "decision2";
-    if (architecture != decision_type && !legacy) {
+    is_joint = architecture == "clef" || architecture == "clef-omni";
+    if (architecture != decision_type && !legacy && !is_joint) {
         return;
     }
-    if (architecture == decision_type && type != decision_type) {
-        throw std::runtime_error("missing or invalid Decision 2.0 type metadata");
+    if ((architecture == decision_type && type != decision_type) || (is_joint && type != "clef" && type != architecture)) {
+        throw std::runtime_error("missing or invalid decision model type metadata");
     }
 
     const char * source = llama_model_chat_template(model, "systemone");
@@ -285,23 +358,33 @@ void server_decision2_context::init(const llama_model * model) {
     tmpl = std::make_shared<const common_chat_template>(source, "", "");
 }
 
-std::vector<server_decision2_item> server_decision2_context::prepare(const json & body, size_t max_input_tokens) const {
+std::vector<server_decision2_item> server_decision2_context::prepare(const json & body, size_t max_input_tokens,
+        mtmd_context * mctx, server_tokens * media_prompt) const {
     if (!supported()) {
         throw std::runtime_error("Decision 2.0 model is unavailable");
     }
     if (!body.is_object() || !body.contains("state") || body.at("state").is_null()) {
         throw std::invalid_argument("\"state\" must be provided");
     }
-    const auto & state = body.at("state");
+    auto state = body.at("state");
     if (!is_payload(state)) {
         throw std::invalid_argument("\"state\" must be text, an object or an array");
     }
     if (!body.contains("questions") || !body.at("questions").is_object() || body.at("questions").empty()) {
         throw std::invalid_argument("\"questions\" must be a non-empty object");
     }
-    require_text_only(body);
+    std::vector<raw_buffer> files;
+    if (is_joint) {
+        state = joint_state_and_media(body, files);
+        if (!files.empty() && (!mctx || !media_prompt)) {
+            throw server_decision2_media_unsupported("decision media requires a matching --mmproj");
+        }
+    } else {
+        require_text_only(body);
+    }
 
     std::vector<server_decision2_item> items;
+    auto joint_questions = json::array();
     for (const auto & [id, question] : body.at("questions").items()) {
         if (!question.is_object()) {
             throw std::invalid_argument("questions." + id + ": must be an object");
@@ -316,10 +399,107 @@ std::vector<server_decision2_item> server_decision2_context::prepare(const json 
         server_decision2_item item;
         item.id = id;
         parse_options(question, item);
-        tokenize(state, max_input_tokens, instructions, item);
+        if (is_joint) {
+            if (item.type == server_decision2_question_type::choice) {
+                std::sort(item.options.begin(), item.options.end(), [](const auto & a, const auto & b) {
+                    return a.key < b.key;
+                });
+            } else if (item.type == server_decision2_question_type::noul && item.options.front().key != "true") {
+                std::swap(item.options[0], item.options[1]);
+            }
+            auto options = json::array();
+            for (const auto & option : item.options) {
+                options.push_back({{"key", option.key}, {"description", option.description}});
+            }
+            joint_questions.push_back({{"id", item.id}, {"type", question_type_name(item.type)},
+                {"instructions", instructions}, {"options", options}});
+        } else {
+            tokenize(state, max_input_tokens, instructions, item);
+        }
         items.push_back(std::move(item));
     }
+    if (is_joint) {
+        tokenize_joint(state, max_input_tokens, joint_questions, items, mctx, media_prompt, std::move(files));
+    }
     return items;
+}
+
+void server_decision2_context::tokenize_joint(const json & state, size_t max_input_tokens,
+        const json & questions, std::vector<server_decision2_item> & items, mtmd_context * mctx,
+        server_tokens * media_prompt, std::vector<raw_buffer> files) const {
+    autoparser::generation_params params;
+    params.mark_input = false;
+    params.extra_context = canonical_json(json{{"state", state}, {"questions", questions}}, true, 0, !files.empty());
+    params.extra_context["images"] = std::vector<std::string>(files.size(), get_media_marker());
+    params.extra_context["sep"] = separator;
+    params.extra_context["mark_question"] = question_marker;
+    params.extra_context["mark_option"] = option_marker;
+    const auto prompt = common_chat_template_direct_apply(*tmpl, params);
+
+    auto & batch = items.front();
+    size_t n_questions = 0;
+    size_t n_options = 0;
+    int32_t span = 0;
+    const std::runtime_error invalid("unexpected layout of the joint decision prompt");
+    auto pieces = string_split(prompt, separator);
+    size_t first_piece = 0;
+    if (!files.empty()) {
+        std::string media_text;
+        while (first_piece < pieces.size() && media_text.find(get_media_marker()) == std::string::npos) {
+            media_text += pieces[first_piece++];
+        }
+        if (media_text.find(get_media_marker()) == std::string::npos || media_text.find(marker_prefix) != std::string::npos) {
+            throw invalid;
+        }
+        *media_prompt = process_mtmd_prompt(mctx, std::move(media_text), std::move(files));
+        if (media_prompt->size() > max_input_tokens) {
+            throw std::invalid_argument("decision media exceeds the context size");
+        }
+        batch.tokens.reserve(media_prompt->size());
+        for (size_t i = 0; i < media_prompt->size(); ++i) {
+            batch.tokens.push_back((*media_prompt)[i]);
+        }
+        batch.order.resize(batch.tokens.size());
+    }
+    for (; first_piece < pieces.size(); ++first_piece) {
+        auto & piece = pieces[first_piece];
+        auto type = LLAMA_DECISION_ORDER_NONE;
+        if (string_starts_with(piece, question_marker)) {
+            if (n_questions == items.size() || (n_questions && n_options != items[n_questions - 1].options.size())) {
+                throw invalid;
+            }
+            type = question_order(items[n_questions++].type);
+            n_options = 0;
+            piece.erase(0, std::string_view(question_marker).size());
+        } else if (string_starts_with(piece, option_marker)) {
+            if (!n_questions || n_options == items[n_questions - 1].options.size()) {
+                throw invalid;
+            }
+            ++n_options;
+            type = LLAMA_DECISION_ORDER_OPTION;
+            piece.erase(0, std::string_view(option_marker).size());
+        }
+        if (piece.size() > size_t(std::numeric_limits<int32_t>::max())) {
+            throw std::invalid_argument("decision input exceeds the tokenizer byte limit");
+        }
+        const auto tokens = common_tokenize(vocab, piece, false, true);
+        if (type != LLAMA_DECISION_ORDER_NONE && tokens.empty()) {
+            throw std::invalid_argument("the instructions and the options of a question must not be empty");
+        }
+        if (tokens.size() > max_input_tokens - batch.tokens.size() ||
+                span >= (INT32_MAX >> LLAMA_DECISION_CLEF_TAG_SHIFT)) {
+            throw std::invalid_argument("the complete decision must fit in one microbatch");
+        }
+        const int32_t order = type == LLAMA_DECISION_ORDER_NONE ? 0 : (++span << LLAMA_DECISION_CLEF_TAG_SHIFT) | type;
+        batch.tokens.insert(batch.tokens.end(), tokens.begin(), tokens.end());
+        if (media_prompt && media_prompt->has_mtmd) {
+            media_prompt->insert(tokens);
+        }
+        batch.order.resize(batch.tokens.size(), order);
+    }
+    if (n_questions != items.size() || n_options != items.back().options.size()) {
+        throw invalid;
+    }
 }
 
 void server_decision2_context::tokenize(
@@ -455,13 +635,28 @@ json server_decision2_context::format_answer(const server_decision2_item & item,
         for (size_t i = 0; i < count; ++i) {
             expected += i * probabilities[i];
             const auto & description = item.options[i].description;
-            legend[item.options[i].key] = description.is_string() ? description : json(canonical_json(description, false).dump());
+            legend[item.options[i].key] = is_joint || description.is_string() ? description
+                    : json(canonical_json(description, false).dump());
         }
         answer["score"] = expected;
         answer["legend"] = legend;
     }
     answer["probabilities"] = distribution;
-    answer["confidence"] = std::clamp(1.0 - entropy / std::log(double(count)), 0.0, 1.0);
+    double confidence = std::clamp(1.0 - entropy / std::log(double(count)), 0.0, 1.0);
+    if (is_joint && item.type == server_decision2_question_type::choice) {
+        const double uniform = 1.0 / count;
+        confidence = std::max(0.0, (*std::max_element(probabilities.begin(), probabilities.end()) - uniform) / (1.0 - uniform));
+    } else if (is_joint) {
+        const double mode = std::max_element(probabilities.begin(), probabilities.end()) - probabilities.begin();
+        double dist = 0.0;
+        double dist_uniform = 0.0;
+        for (size_t i = 0; i < count; ++i) {
+            dist += probabilities[i] * std::fabs(double(i) - mode);
+            dist_uniform += std::fabs(double(i) - (count - 1) / 2.0) / count;
+        }
+        confidence = std::max(0.0, 1.0 - dist / dist_uniform);
+    }
+    answer["confidence"] = confidence;
     return answer;
 }
 

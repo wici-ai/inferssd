@@ -1961,12 +1961,16 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_CLEF_OMNI:
         case LLM_ARCH_QWEN3VLMOE:
             {
                 ml.get_key(LLM_KV_NUM_DEEPSTACK_LAYERS, hparams.n_deepstack_layers, false);
                 ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, true);
                 ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp, false);
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                if (arch == LLM_ARCH_CLEF_OMNI) {
+                    clef.load_hparams(ml, hparams);
+                }
                 switch (hparams.n_layer) {
                     case 48: type = LLM_TYPE_30B_A3B; break;
                     case 94: type = LLM_TYPE_235B_A22B; break;
@@ -5033,6 +5037,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_CLEF:
         case LLM_ARCH_QWEN35:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
@@ -5049,11 +5054,17 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 {
                     uint32_t full_attn_interval = 4;
                     ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
+                    if (full_attn_interval == 0) {
+                        throw std::runtime_error("full attention interval must be positive");
+                    }
                     for (uint32_t i = 0; i < hparams.n_layer; ++i) {
                         hparams.recurrent_layer_arr[i] = ((i + 1) % full_attn_interval != 0);
                     }
                 }
 
+                if (arch == LLM_ARCH_CLEF) {
+                    clef.load_hparams(ml, hparams);
+                }
                 switch (hparams.n_layer) {
                     case 24: type = hparams.n_embd == 1024 ? LLM_TYPE_0_8B : LLM_TYPE_2B; break;
                     case 32: type = hparams.n_embd == 2560 ? LLM_TYPE_4B : LLM_TYPE_9B; break;
@@ -7132,16 +7143,20 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 } break;
             case LLM_ARCH_QWEN3MOE:
             case LLM_ARCH_QWEN3VLMOE:
+            case LLM_ARCH_CLEF_OMNI:
             case LLM_ARCH_RND1:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
 
                     // output
                     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
-                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
-                    // if output is NULL, init from the input tok embed
-                    if (output == NULL) {
-                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                    if (arch == LLM_ARCH_CLEF_OMNI) {
+                        clef.load_tensors(ml, *this, create_tensor);
+                    } else {
+                        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                        if (output == nullptr) {
+                            output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                        }
                     }
 
                     for (int i = 0; i < n_layer; ++i) {
@@ -12985,17 +13000,20 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         }
                     }
                 } break;
+            case LLM_ARCH_CLEF:
             case LLM_ARCH_QWEN35:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
 
                     // output
                     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
-                    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
-
-                    // if output is NULL, init from the input tok embed
-                    if (output == NULL) {
-                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+                    if (arch == LLM_ARCH_CLEF) {
+                        clef.load_tensors(ml, *this, create_tensor);
+                    } else {
+                        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+                        if (output == nullptr) {
+                            output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+                        }
                     }
 
                     // Calculate dimensions from hyperparameters
@@ -14218,6 +14236,10 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     llama_memory_i * res;
 
+    if (llm_arch_uses_clef_head(arch)) {
+        return nullptr;
+    }
+
     if (arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_HY_V4_FLASH) {
         return new llama_kv_cache_dsa(*this, params.type_k, params.type_v, !cparams.flash_attn,
                 cparams.offload_kqv, cparams.kv_unified, cparams.n_ctx_seq, cparams.n_seq_max, 1,
@@ -14606,6 +14628,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_qwen3>(*this, params);
             } break;
+        case LLM_ARCH_CLEF:
+            {
+                llm = std::make_unique<llm_build_clef>(*this, params);
+            } break;
         case LLM_ARCH_VLLM_DECISION2:
             {
                 llm = std::make_unique<llm_build_vllm_decision2>(*this, params);
@@ -14620,6 +14646,7 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
                 llm = std::make_unique<llm_build_qwen3vl>(*this, params);
             } break;
         case LLM_ARCH_QWEN3VLMOE:
+        case LLM_ARCH_CLEF_OMNI:
             {
                 llm = std::make_unique<llm_build_qwen3vlmoe>(*this, params);
             } break;
@@ -15506,6 +15533,8 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_QWEN3TTS:
         case LLM_ARCH_QWEN3VL:
         case LLM_ARCH_QWEN3VLMOE:
+        case LLM_ARCH_CLEF_OMNI:
+        case LLM_ARCH_CLEF:
         case LLM_ARCH_QWEN35:
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_QWEN35MOE:
@@ -15624,6 +15653,8 @@ uint64_t llama_model_n_params(const llama_model * model) {
 
 bool llama_model_has_encoder(const llama_model * model) {
     switch (model->arch) {
+        case LLM_ARCH_CLEF_OMNI:
+        case LLM_ARCH_CLEF: return true;
         case LLM_ARCH_T5:        return true;
         case LLM_ARCH_EAGLE3:   return true;
         case LLM_ARCH_T5ENCODER: return true;
@@ -15645,13 +15676,15 @@ uint32_t llama_model_target_layer_ids_n(const llama_model * model) {
 
 bool llama_model_has_decoder(const llama_model * model) {
     switch (model->arch) {
+        case LLM_ARCH_CLEF_OMNI:
+        case LLM_ARCH_CLEF: return false;
         case LLM_ARCH_T5ENCODER: return false;
         default:                 return true;
     }
 }
 
 bool llama_model_supports_mixed_input(const llama_model * model) {
-    return model->arch == LLM_ARCH_GEMMA_EMBEDDING2;
+    return model->arch == LLM_ARCH_GEMMA_EMBEDDING2 || llm_arch_uses_clef_head(model->arch);
 }
 
 llama_token llama_model_decoder_start_token(const llama_model * model) {

@@ -95,6 +95,7 @@ std::string gen_tool_call_id();
 
 // get a random marker; note: each time the server restarts, the marker will be different
 const char * get_media_marker();
+raw_buffer server_decode_inline_media(const std::string & data);
 
 //
 // lora utils

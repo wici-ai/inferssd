@@ -1074,6 +1074,16 @@ private:
     ggml_tensor * build_layer_ffn(ggml_tensor * hidden, int layer);
 };
 
+struct llm_build_clef : public llm_build_delta_net_base {
+    llm_build_clef(const llama_model & model, const llm_graph_params & params);
+private:
+    const llama_model & model;
+
+    ggml_tensor * build_layer_attn(llm_graph_input_attn_no_cache * inp,
+                                  ggml_tensor * cur, ggml_tensor * inp_pos, int il);
+    ggml_tensor * build_layer_attn_linear(ggml_tensor * cur, int il);
+};
+
 struct llm_build_qwen35 : public llm_build_delta_net_base {
     llm_build_qwen35(const llama_model & model, const llm_graph_params & params);
 private:

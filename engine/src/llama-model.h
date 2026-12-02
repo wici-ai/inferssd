@@ -8,6 +8,7 @@
 #include "llama-vocab.h"
 
 #include <map>
+#include <functional>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -748,6 +749,81 @@ struct llama_metis16_weights {
     ggml_tensor * cont_output_b = nullptr;
 };
 
+// Joint decision head evaluated on the final hidden states of a complete prompt.
+struct llama_clef_head {
+    struct attn {
+        ggml_tensor * wq = nullptr;
+        ggml_tensor * bq = nullptr;
+        ggml_tensor * wk = nullptr;
+        ggml_tensor * bk = nullptr;
+        ggml_tensor * wv = nullptr;
+        ggml_tensor * bv = nullptr;
+        ggml_tensor * wo = nullptr;
+        ggml_tensor * bo = nullptr;
+    };
+
+    struct norm {
+        ggml_tensor * w = nullptr;
+        ggml_tensor * b = nullptr;
+    };
+
+    // the first n_layer_routing blocks have no self attention
+    struct head_layer {
+        norm self_norm;
+        attn self_attn;
+        norm cross_norm;
+        norm cross_norm_kv; // routing blocks only
+        attn cross_attn;
+        norm ffn_norm;
+        ggml_tensor * ffn_up     = nullptr;
+        ggml_tensor * ffn_up_b   = nullptr;
+        ggml_tensor * ffn_down   = nullptr;
+        ggml_tensor * ffn_down_b = nullptr;
+    };
+
+    uint32_t n_layer_routing = 0;
+    uint32_t n_layer_joint   = 0;
+    uint32_t n_head_decision = 0;
+
+    std::vector<head_layer> head_layers; // routing blocks, then joint blocks
+
+    norm hidden_norm;
+    norm option_summary_norm;
+    norm field_norm;
+    norm option_norm;
+
+    ggml_tensor * proj_memory          = nullptr;
+    ggml_tensor * proj_question        = nullptr;
+    ggml_tensor * proj_option_question = nullptr;
+    ggml_tensor * proj_global          = nullptr;
+    ggml_tensor * proj_option_context  = nullptr;
+    ggml_tensor * proj_option_lexical  = nullptr;
+    ggml_tensor * scales               = nullptr; // prior scale, joint scale, residual gate
+    ggml_tensor * type_embd            = nullptr;
+    ggml_tensor * scorer               = nullptr;
+    ggml_tensor * scorer_b             = nullptr;
+    ggml_tensor * scorer_out           = nullptr;
+    ggml_tensor * scorer_out_b         = nullptr;
+    ggml_tensor * output_lexical       = nullptr;
+
+    class input_decision;
+
+    void load_hparams(llama_model_loader & ml, llama_hparams & hparams);
+    void load_tensors(llama_model_loader & ml, llama_model & model,
+        const std::function<ggml_tensor *(const LLM_TN_IMPL &, const std::initializer_list<int64_t> &, int)> & create_tensor);
+
+    // causal mask by batch order, for the attention layers of the backbone
+    static llm_graph_input_attn_no_cache * build_attn_inp_causal(const llm_graph_context & ctx);
+
+    // Scores occupy the first rows of the single-channel output.
+    ggml_tensor * build(const llm_graph_context & ctx, ggml_tensor * hidden) const;
+
+private:
+    ggml_tensor * build_head_norm(const llm_graph_context & ctx, ggml_tensor * cur, const norm & n) const;
+    ggml_tensor * build_head_attn(const llm_graph_context & ctx, ggml_tensor * q, ggml_tensor * kv, const attn & a, ggml_tensor * kq_mask = nullptr) const;
+    ggml_tensor * build_head_ffn (const llm_graph_context & ctx, ggml_tensor * cur, const head_layer & layer) const;
+};
+
 struct llama_model {
     ggml_tensor * hc_head_norm = nullptr;
     ggml_tensor * hc_head_down = nullptr;
@@ -773,6 +849,8 @@ struct llama_model {
     struct ggml_tensor * res_scale_in   = nullptr;
     struct ggml_tensor * res_scale_in_b = nullptr;
     struct ggml_tensor * hrm_z_l_init = nullptr;
+
+    llama_clef_head clef;
 
     struct decision2_head {
         ggml_tensor * option_norm = nullptr;

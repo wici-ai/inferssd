@@ -41,6 +41,10 @@ enum llama_decision_order {
     LLAMA_DECISION_ORDER_OPTION          = 4,
 };
 
+// Joint decision models assign each contiguous span a distinct nonzero ID.
+inline constexpr int32_t LLAMA_DECISION_CLEF_TAG_SHIFT = 3;
+inline constexpr int32_t LLAMA_DECISION_CLEF_TAG_MASK = (1 << LLAMA_DECISION_CLEF_TAG_SHIFT) - 1;
+
 // Decode one decision batch. The caller supplies one order per token and marks
 // the final token of at least one option and exactly one question for output.
 // The returned per-token embeddings begin with one scalar per option in span order.

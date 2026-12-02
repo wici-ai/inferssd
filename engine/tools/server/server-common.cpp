@@ -811,6 +811,19 @@ static std::string fnv_hash(const uint8_t * data, size_t len) {
     return std::to_string(hash);
 }
 
+raw_buffer server_decode_inline_media(const std::string & data) {
+    if (!string_starts_with(data, "data:")) {
+        return base64_decode(data);
+    }
+    const auto comma = data.find(',');
+    constexpr std::string_view encoding = ";base64";
+    if (comma == std::string::npos || comma < encoding.size() ||
+            data.compare(comma - encoding.size(), encoding.size(), encoding) != 0) {
+        throw std::invalid_argument("media data URLs must use base64");
+    }
+    return base64_decode(data.substr(comma + 1));
+}
+
 server_tokens process_mtmd_prompt(mtmd_context * mctx, std::string prompt, std::vector<raw_buffer> files,
         const std::vector<llama_tokenize_input_span> & input_spans) {
     mtmd::bitmaps bitmaps;

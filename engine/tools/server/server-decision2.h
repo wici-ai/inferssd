@@ -13,6 +13,8 @@
 #include <vector>
 
 struct common_chat_template;
+struct mtmd_context;
+struct server_tokens;
 
 enum class server_decision2_question_type {
     choice,
@@ -42,10 +44,12 @@ class server_decision2_context {
 public:
     void init(const llama_model * model);
     bool supported() const { return tmpl != nullptr; }
+    bool joint_head() const { return is_joint; }
 
     // Prepare one complete sequence per question. Every option and question span has one output endpoint.
     // Invalid client input throws std::invalid_argument, with a separate error for unsupported media.
-    std::vector<server_decision2_item> prepare(const nlohmann::ordered_json & body, size_t max_input_tokens) const;
+    std::vector<server_decision2_item> prepare(const nlohmann::ordered_json & body, size_t max_input_tokens,
+            mtmd_context * mctx = nullptr, server_tokens * media_prompt = nullptr) const;
 
     // Scores are in question order and then option order. The request metadata preserves that order.
     nlohmann::ordered_json format_response(
@@ -55,6 +59,7 @@ public:
 
 private:
     bool legacy_prompt = false;
+    bool is_joint = false;
     const llama_vocab * vocab = nullptr;
     std::shared_ptr<const common_chat_template> tmpl;
     std::map<std::string, float> temperatures;
@@ -63,5 +68,8 @@ private:
     void tokenize(
             const nlohmann::ordered_json & state, size_t max_input_tokens,
             const nlohmann::ordered_json & instructions, server_decision2_item & item) const;
+    void tokenize_joint(const nlohmann::ordered_json & state, size_t max_input_tokens,
+            const nlohmann::ordered_json & questions, std::vector<server_decision2_item> & items,
+            mtmd_context * mctx, server_tokens * media_prompt, std::vector<std::vector<uint8_t>> files) const;
     nlohmann::ordered_json format_answer(const server_decision2_item & item, const std::vector<float> & scores) const;
 };

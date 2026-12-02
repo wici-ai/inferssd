@@ -731,7 +731,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
             //     if the current batch is text, we need to broadcast the same position across all RoPE sections
             //     otherwise, the input batch is image embeddings, we copy the positions as-is
             // if we are not using M-RoPE, there is only one position per token (this loop runs only once)
-            size_t src_off = batch.token ? 0 : j*batch.n_tokens;
+            const bool packed_decision_positions = decision_order && batch.embd && batch.pos != pos.data();
+            size_t src_off = batch.token && !packed_decision_positions ? 0 : j * batch.n_tokens;
             udata->pos[j*n_tokens + i] = batch.pos[src_off + idxs[i]];
         }
 

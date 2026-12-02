@@ -83,7 +83,7 @@ llama_context::llama_context(
     cparams.yarn_attn_factor = params.yarn_attn_factor >= 0.0f ? params.yarn_attn_factor : hparams.yarn_attn_factor;
     cparams.yarn_beta_fast   = params.yarn_beta_fast   >= 0.0f ? params.yarn_beta_fast   : hparams.yarn_beta_fast;
     cparams.yarn_beta_slow   = params.yarn_beta_slow   >= 0.0f ? params.yarn_beta_slow   : hparams.yarn_beta_slow;
-    cparams.embeddings       = params.embeddings || model.arch == LLM_ARCH_VLLM_DECISION2;
+    cparams.embeddings       = params.embeddings || model.arch == LLM_ARCH_VLLM_DECISION2 || llm_arch_uses_clef_head(model.arch);
     cparams.embeddings_nextn = false;
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv      = params.offload_kqv;
@@ -250,7 +250,7 @@ llama_context::llama_context(
 
     cparams.yarn_attn_factor *= hparams.rope_attn_factor;
 
-    if (model.arch == LLM_ARCH_VLLM_DECISION2) {
+    if (model.arch == LLM_ARCH_VLLM_DECISION2 || llm_arch_uses_clef_head(model.arch)) {
         cparams.pooling_type = LLAMA_POOLING_TYPE_NONE;
     } else if (cparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) {
         if (hparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) {
@@ -2086,7 +2086,7 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
 }
 
 void llama_context::set_embeddings(bool value) {
-    if (model.arch == LLM_ARCH_VLLM_DECISION2) {
+    if (model.arch == LLM_ARCH_VLLM_DECISION2 || llm_arch_uses_clef_head(model.arch)) {
         return;
     }
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
@@ -2394,7 +2394,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     return res;
 }
 
-int llama_context::encode(const llama_batch & batch_inp) {
+int llama_context::encode(const llama_batch & batch_inp, const int32_t * decision_order) {
     if (model.arch == LLM_ARCH_LIMITE && batch_inp.embd) {
         LLAMA_LOG_ERROR("%s: Limite requires token IDs for its value embeddings\n", __func__);
         return -1;
@@ -2440,7 +2440,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
     const int64_t n_vocab = model.vocab.n_tokens();
 
     // note: during encode, we always pass the full sequence starting from pos = 0
-    if (!balloc->init(input, model.vocab, nullptr, n_embd, cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max, true)) {
+    if (!balloc->init(input, model.vocab, nullptr, n_embd, cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max, true, decision_order)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
@@ -2733,7 +2733,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch & batch_inp, const int32_t * decision_order, bool paired_embeddings) {
-    if (decision_order && (model.arch != LLM_ARCH_VLLM_DECISION2 ||
+    if (decision_order && ((model.arch != LLM_ARCH_VLLM_DECISION2 && !llm_arch_uses_clef_head(model.arch)) ||
             batch_inp.n_tokens > static_cast<int32_t>(cparams.n_ubatch))) {
         LLAMA_LOG_ERROR("%s: a decision must fit in one microbatch on a decision model\n", __func__);
         return -1;
@@ -2746,7 +2746,7 @@ int llama_context::decode(const llama_batch & batch_inp, const int32_t * decisio
 
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
-        return encode(batch_inp);
+        return encode(batch_inp, decision_order);
     }
 
     const bool paired_model = model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
@@ -3305,7 +3305,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto n_embd     = hparams.n_embd;
     const auto n_embd_out = hparams.n_embd_out();
 
-    bool has_logits = model.arch != LLM_ARCH_VLLM_DECISION2;
+    bool has_logits = model.arch != LLM_ARCH_VLLM_DECISION2 && !llm_arch_uses_clef_head(model.arch);
     bool has_embd   = cparams.embeddings;
 
     // TODO: hacky enc-dec support

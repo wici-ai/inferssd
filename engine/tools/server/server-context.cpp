@@ -2819,6 +2819,54 @@ private:
         return true;
     }
 
+    void prepare_joint_decision_media(const server_tokens & input, std::vector<float> & rows,
+            std::vector<llama_pos> & positions) {
+        const size_t dim = llama_model_n_embd_inp(model);
+        const size_t count = input.size();
+        const size_t sections = mtmd_decode_use_mrope(mctx) ? 4 : 1;
+        rows.resize(count * dim);
+        positions.resize(count * sections);
+        llama_pos pos = 0;
+        for (size_t i = 0; i < count;) {
+            if (input[i] != LLAMA_TOKEN_NULL) {
+                for (size_t axis = 0; axis < sections; ++axis) {
+                    positions[i + count * axis] = pos;
+                }
+                ++i;
+                ++pos;
+                continue;
+            }
+            const auto * chunk = input.find_chunk(i).get();
+            if (!chunk) {
+                throw std::invalid_argument("missing decision media chunk");
+            }
+            const size_t n = mtmd_input_chunk_get_n_tokens(chunk);
+            const llama_pos advance = mtmd_input_chunk_get_n_pos(chunk);
+            if (!n || n > count - i || advance <= 0 || mtmd_encode_chunk(mctx, chunk) != 0) {
+                throw std::invalid_argument("failed to encode media for the decision");
+            }
+            std::copy_n(mtmd_get_output_embd(mctx), n * dim, rows.data() + i * dim);
+            const auto * image = sections > 1 && mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_IMAGE
+                    ? mtmd_input_chunk_get_tokens_image(chunk) : nullptr;
+            for (size_t j = 0; j < n; ++j) {
+                const llama_pos linear = pos + llama_pos(j);
+                if (image) {
+                    const auto p = mtmd_image_tokens_get_decoder_pos(image, pos, j);
+                    positions[i + j] = p.t;
+                    positions[i + j + count] = p.y;
+                    positions[i + j + 2 * count] = p.x;
+                    positions[i + j + 3 * count] = p.z;
+                } else {
+                    for (size_t axis = 0; axis < sections; ++axis) {
+                        positions[i + j + count * axis] = linear;
+                    }
+                }
+            }
+            i += n;
+            pos += advance;
+        }
+    }
+
     void process_decision2_task(server_task & task) {
         if (!decision2.supported()) {
             send_error(task, "This endpoint requires a Decision2 model", ERROR_TYPE_NOT_SUPPORTED);
@@ -2843,7 +2891,43 @@ private:
             scores.reserve(task.decisions.size());
             const size_t ubatch = llama_n_ubatch(ctx);
 
-            for (auto & item : task.decisions) {
+            if (decision2.joint_head()) {
+                const int64_t started = ggml_time_us();
+                auto & prompt = task.decisions.front();
+                if (prompt.tokens.size() > ubatch) {
+                    throw std::invalid_argument("the complete decision must fit in one microbatch");
+                }
+                llama_batch batch = llama_batch_get_one(prompt.tokens.data(), prompt.tokens.size());
+                std::vector<float> media_rows;
+                std::vector<llama_pos> media_positions;
+                if (task.tokens.has_mtmd) {
+                    prepare_joint_decision_media(task.tokens, media_rows, media_positions);
+                    batch.embd = media_rows.data();
+                    batch.pos = media_positions.data();
+                }
+                if (llama_decode_with_decision_order(ctx, batch, prompt.order.data()) != 0) {
+                    throw std::runtime_error("failed to evaluate the joint decision");
+                }
+                const float * values = llama_get_embeddings(ctx);
+                if (!values) {
+                    throw std::runtime_error("failed to read the joint decision scores");
+                }
+                for (const auto & item : task.decisions) {
+                    const float * end = values + item.options.size();
+                    if (!std::all_of(values, end, [](float score) { return std::isfinite(score); })) {
+                        throw std::runtime_error("failed to read a finite joint decision score");
+                    }
+                    scores.emplace_back(values, end);
+                    values = end;
+                }
+                const double elapsed_ms = (ggml_time_us() - started) / 1000.0;
+                metrics.on_decoded(slots);
+                metrics.on_prompt_eval(prompt.tokens.size(), prompt.tokens.size(), elapsed_ms);
+                if (task.usage) {
+                    task.usage->add(prompt.tokens.size(), 0);
+                    task.usage->add_work(0, elapsed_ms, 0);
+                }
+            } else for (auto & item : task.decisions) {
                 const int64_t started = ggml_time_us();
                 llama_memory_clear(memory, false);
 
@@ -5527,7 +5611,8 @@ void server_routes::init_routes() {
             task.id = rd.get_new_id();
             task.usage = usage;
             try {
-                task.decisions = ctx_server.decision2.prepare(json::parse(req.body), meta->slot_n_ctx);
+                task.decisions = ctx_server.decision2.prepare(json::parse(req.body), meta->slot_n_ctx,
+                        ctx_server.mctx, &task.tokens);
             } catch (const server_decision2_media_unsupported & err) {
                 if (usage) {
                     usage->set_error(err.what());
