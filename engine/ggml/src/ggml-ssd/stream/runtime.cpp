@@ -2,6 +2,7 @@
 #include "runtime.h"
 #include "../gpu/provider.h"
 #include "../platform/file.h"
+#include "../telemetry/telemetry.h"
 #include <algorithm>
 
 namespace ssd { namespace stream {
@@ -56,6 +57,14 @@ void runtime::refresh_file_room() noexcept {
     // The device can reuse its existing ring, but new allocations also need the provider's workspace reserve.
     const uint64_t room = available + ring_bytes();
     file_room_ = room > services_.gpu_reserve_bytes ? room - services_.gpu_reserve_bytes : 0;
+}
+
+gpu::stream_wait_profile runtime::wait_profile() const noexcept {
+    gpu::stream_wait_profile result;
+    if (services_.debug && services_.debug->profile && services_.gpu && services_.gpu_transport) {
+        services_.gpu->transport->stream_wait_stats(services_.gpu_transport, result);
+    }
+    return result;
 }
 
 void runtime::release_ring() noexcept {

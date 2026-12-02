@@ -26,6 +26,14 @@ struct stream_file {
     int fd;
 };
 
+struct stream_wait_profile {
+    uint64_t items = 0;     // file-backed uses considered for sampling
+    uint64_t samples = 0;   // device wait durations available at the phase boundary
+    uint64_t wait_ns = 0;
+};
+
+inline constexpr uint32_t transport_version = 4;
+
 // The context's GPU transport. CUDA pointers are opaque here; L1 owns no CUDA resources. stream_plan: the items of the
 // graphs to come, in the order their copies are used, in a ring of ring_bytes whose passes are pass_bytes, after the
 // work queued on the stream (no items: the transport finishes its copies and keeps none); a plan equal to the current
@@ -47,5 +55,7 @@ struct transport_v2 {
     bool (*stream_use)(void *, size_t, void * stream, bool * ahead) noexcept;
     bool (*stream_release)(void *, size_t, void * stream) noexcept;
     bool (*stream_files)(void *, const stream_file *, size_t) noexcept;
+    // A cumulative, nonblocking snapshot. Unfinished samples at this boundary are excluded.
+    void (*stream_wait_stats)(void *, stream_wait_profile &) noexcept;
 };
 }} // namespace ssd::gpu

@@ -24,6 +24,7 @@ public:
     static uint64_t ring_bytes_for(uint64_t largest) { return ring_weights * largest; }
     // the device bytes of the ring now
     uint64_t ring_bytes() const;
+    gpu::stream_wait_profile wait_profile() const noexcept;
     // frees the ring (the graphs split before must not run again): a graph with streamed weights takes a new one
     void release_ring() noexcept;
     // the model files the context maps, with descriptors that read around the page cache (the transport owns them):

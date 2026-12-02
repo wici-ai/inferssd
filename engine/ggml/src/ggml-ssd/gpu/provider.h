@@ -48,10 +48,10 @@ inline const transport_v2 * dense_transport(const provider_v1 * provider) {
         return nullptr;
     }
     const auto * transport = provider->transport;
-    return transport && transport->version == 3 && transport->size == sizeof(*transport) &&
+    return transport && transport->version == transport_version && transport->size == sizeof(*transport) &&
         transport->runtime_services_size == sizeof(runtime_services) && transport->create &&
         transport->quiesce && transport->destroy && transport->stream_plan && transport->stream_use &&
-        transport->stream_release && transport->stream_files ? transport : nullptr;
+        transport->stream_release && transport->stream_files && transport->stream_wait_stats ? transport : nullptr;
 }
 
 }} // namespace ssd::gpu

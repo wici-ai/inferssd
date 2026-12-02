@@ -662,7 +662,8 @@ llama_context::~llama_context() {
     {
         ggml_backend_sched_ssd_copy_stats now = {};
         ggml_backend_sched_ssd_copy_stats_get(sched.get(), &now);
-        const std::string line = dense_stream.end(now);
+        const auto waits = ssd_runtime ? ssd_runtime->stream.wait_profile() : ssd::gpu::stream_wait_profile{};
+        const std::string line = dense_stream.end(now, waits);
         if (!line.empty()) {
             LLAMA_LOG_INFO("%s\n", line.c_str());
         }
@@ -1392,17 +1393,18 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
     {
         ggml_backend_sched_ssd_copy_stats now = {};
         ggml_backend_sched_ssd_copy_stats_get(sched.get(), &now);
+        const auto waits = ssd_runtime ? ssd_runtime->stream.wait_profile() : ssd::gpu::stream_wait_profile{};
         const bool decode_begins = !active && dense_stream.phase != nullptr &&
             std::strcmp(dense_stream.phase, "prefill") == 0;
         if (active || dense_stream.phase != nullptr) {
-            const std::string line = dense_stream.end(now);
+            const std::string line = dense_stream.end(now, waits);
             if (!line.empty()) {
                 LLAMA_LOG_INFO("%s\n", line.c_str());
             }
             dense_stream.phase = nullptr;
         }
         if (active || decode_begins) {
-            dense_stream.begin(active ? "prefill" : "decode", now);
+            dense_stream.begin(active ? "prefill" : "decode", now, waits);
         }
     }
     // A prompt's graphs, its later batches' too, hold the memory pools; the decode reserve below gives back the rest.
@@ -3690,7 +3692,8 @@ ggml_cgraph * llama_context::graph_reserve(
     return gf;
 }
 
-std::string llama_dense_stream_meter::end(const ggml_backend_sched_ssd_copy_stats & now) {
+std::string llama_dense_stream_meter::end(const ggml_backend_sched_ssd_copy_stats & now,
+        const ssd::gpu::stream_wait_profile & waits) {
     const uint64_t tensors = now.dense_tensors - start.dense_tensors;
     if (phase == nullptr || tensors == 0) {
         return {};
@@ -3700,7 +3703,15 @@ std::string llama_dense_stream_meter::end(const ggml_backend_sched_ssd_copy_stat
         " issue_us=%" PRIu64 " ahead=%" PRIu64,
         phase, tokens, tensors, now.dense_bytes - start.dense_bytes, now.dense_read_us - start.dense_read_us,
         now.dense_readahead - start.dense_readahead);
-    return line;
+    const uint64_t wait_items = waits.items - wait_start.items;
+    if (wait_items == 0) {
+        return line;
+    }
+    char profile[160];
+    snprintf(profile, sizeof(profile), " gpu_wait_ns=%" PRIu64 " gpu_wait_samples=%" PRIu64 " gpu_wait_items=%" PRIu64,
+        waits.wait_ns - wait_start.wait_ns, waits.samples - wait_start.samples,
+        wait_items);
+    return std::string(line) + profile;
 }
 
 bool llama_context::ssd_preload() {

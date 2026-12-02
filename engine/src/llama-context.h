@@ -36,10 +36,16 @@ struct llama_dense_stream_meter {
     const char * phase = nullptr;       // nullptr: between requests
     uint64_t tokens = 0;
     ggml_backend_sched_ssd_copy_stats start = {};
+    ssd::gpu::stream_wait_profile wait_start;
 
-    void begin(const char * p, const ggml_backend_sched_ssd_copy_stats & now) { phase = p; tokens = 0; start = now; }
+    void begin(const char * p, const ggml_backend_sched_ssd_copy_stats & now, const ssd::gpu::stream_wait_profile & waits) {
+        phase = p;
+        tokens = 0;
+        start = now;
+        wait_start = waits;
+    }
     void add(uint32_t n_tokens) { tokens += n_tokens; }
-    std::string end(const ggml_backend_sched_ssd_copy_stats & now);
+    std::string end(const ggml_backend_sched_ssd_copy_stats & now, const ssd::gpu::stream_wait_profile & waits);
 };
 
 // The ubatch of a request's prefill graph when a graph of the request's own size, target, does not fit (graphs sized
