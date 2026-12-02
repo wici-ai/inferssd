@@ -174,13 +174,29 @@ def gpu_reserve_mib(usable: Optional[Sequence[GPUState]]) -> int:
     return SHARED_GPU_RESERVE_MIB if any(gpu.processes for gpu in usable or ()) else 0
 
 
-def cuda_order(
-    characteristics: Optional[Characteristics], runtime: RuntimeFacts
-) -> tuple[str, ...]:
-    """The identity of each native CUDA ordinal, with a fallback for old recordings."""
-    if runtime.cuda_uuids is not None:
-        return runtime.cuda_uuids
-    return cuda_device_order(characteristics) if characteristics is not None else ()
+def tier_device_order(
+    characteristics: Optional[Characteristics], runtime: RuntimeFacts, backend: str
+) -> tuple[Optional[GPUState], ...]:
+    """Live readings by native ordinal. ROCm's reader already applies its visibility order."""
+    matching = tuple(
+        gpu for gpu in tier_gpus(runtime, characteristics) or () if gpu.backend == backend
+    )
+    if backend != "CUDA":
+        return matching
+    order = runtime.cuda_uuids
+    if order is None and characteristics is not None:
+        order = cuda_device_order(characteristics)
+    states = {gpu.uuid: gpu for gpu in matching}
+    if order:
+        return tuple(states.get(uuid) for uuid in order)
+    return matching if len(matching) == 1 else ()
+
+
+def gpu_room(
+    free_bytes: int, reserve_mib: int, *, live: Optional[int] = None, host: Optional[int] = None
+) -> int:
+    """Use the tightest observed memory limit, after keeping the actual native reserve."""
+    return min(x for x in (free_bytes, live, host) if x is not None) - (reserve_mib << 20)
 
 
 def place_graph(
@@ -192,31 +208,28 @@ def place_graph(
     force_unified: bool,
 ) -> GraphPlacement:
     """Choose the device before pricing its links and setting the expert cache."""
-    states = tier_gpus(runtime, characteristics)
-    cuda = cuda_order(characteristics, runtime)
+    readings = {
+        backend: tier_device_order(characteristics, runtime, backend) for backend in TIER_BACKENDS
+    }
 
     def live(device: Device) -> Optional[GPUState]:
-        same_backend = tuple(gpu for gpu in states or () if gpu.backend == device.backend)
-        if device.backend == "CUDA" and device.index is not None and device.index < len(cuda):
-            uuid = cuda[device.index]
-            return next((gpu for gpu in same_backend if gpu.uuid == uuid), None)
-        return same_backend[0] if len(same_backend) == 1 and device.index in (None, 0) else None
+        devices = readings.get(device.backend, ())
+        index = device.index
+        return devices[index] if index is not None and index < len(devices) else None
 
     def room(device: Device, reading: Optional[GPUState]) -> int:
-        free = device.free_bytes
-        if reading is not None and reading.free_bytes is not None:
-            free = min(free, reading.free_bytes)
-        if device.shared_memory or (force_unified and device.backend == "CUDA"):
-            if runtime.available_bytes is not None:
-                free = min(free, runtime.available_bytes)
-        if device.backend in TIER_BACKENDS:
-            reserve = (
-                reserve_mib
-                if reserve_mib is not None
-                else gpu_reserve_mib([reading] if reading else ())
-            )
-            free -= reserve << 20
-        return free
+        reserve = (
+            reserve_mib
+            if reserve_mib is not None
+            else gpu_reserve_mib([reading] if reading else ())
+        )
+        shared = device.shared_memory or (force_unified and device.backend == "CUDA")
+        return gpu_room(
+            device.free_bytes,
+            reserve if device.backend in TIER_BACKENDS else 0,
+            live=reading.free_bytes if reading else None,
+            host=runtime.available_bytes if shared else None,
+        )
 
     eligible = []
     for device in workload.devices:
@@ -814,21 +827,20 @@ def cuda_placement(
     devices = tier_gpus(runtime, characteristics)
     if model.experts is None or not devices or len(devices) < 2:
         return ()
-    order = cuda_order(characteristics, runtime)
-    readings = {device.uuid: device for device in devices}
-    if len(order) != len(devices) or set(order) != readings.keys():
+    visible = tier_device_order(characteristics, runtime, "CUDA")
+    ordered = tuple(device for device in visible if device is not None)
+    if len(visible) != len(devices) or {d.uuid for d in ordered} != {d.uuid for d in devices}:
         return ()
-    devices = tuple(readings[uuid] for uuid in order)
     measured = {gpu["uuid"]: gpu for gpu in characteristics["gpus"]}
     room = []
     unified = force_unified
-    for device in devices:
+    for device in ordered:
         gpu = measured.get(device.uuid)
         if device.backend != "CUDA" or gpu is None or device.free_bytes is None:
             return ()
         unified = unified or gpu["integrated"]
         # The native context registers the same allocation floor on every attached device.
-        room.append(device.free_bytes - (reserve_mib << 20))
+        room.append(gpu_room(device.free_bytes, reserve_mib))
     best = max(range(len(room)), key=room.__getitem__)
     # A resident model gains no cache capacity from crossing a device boundary.
     # Layer splitting requires discrete GPUs, each with room for its own buffers.
