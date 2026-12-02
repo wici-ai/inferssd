@@ -6,6 +6,8 @@ keep that model's license. Each is listed below with its source and revision; ad
 | File | Source | Revision | License |
 | --- | --- | --- | --- |
 | `deepseek-ai-DeepSeek-V4.jinja` | `models/templates/deepseek-ai-DeepSeek-V4.jinja` in [nisparks/llama.cpp](https://github.com/nisparks/llama.cpp) | `95dba05e650b` | MIT (NOTICE entry 2) |
+| `deepseek-ai-DeepSeek-V4-Flash.jinja` | [DeepSeek V4 template in ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/models/templates/deepseek-ai-DeepSeek-V4.jinja) | `441d0459869d` | MIT |
+| `deepseek-ai-DeepSeek-V4-Flash-0731.jinja` | [DeepSeek V4 Flash 0731 template in ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/models/templates/deepseek-ai-DeepSeek-V4-Flash-0731.jinja) | `441d0459869d` | MIT |
 | `deepseek-ai-DeepSeek-V4.1.jinja` | `chat_template.jinja` in [deepseek-ai/DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | `314113f8a7da` | MIT, Copyright (c) 2023 DeepSeek |
 | `muse-spark.jinja` | `chat_template.jinja` in [meta-models/Muse-Spark-Open-816B-A42B](https://huggingface.co/meta-models/Muse-Spark-Open-816B-A42B) | `0fb02478b025` | Muse model license |
 | `unsloth-Qwen3.6-35B-A3B.jinja` | The chat template in [unsloth/Qwen3.6-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) | `a483e9e6cbd5` | Apache-2.0 |

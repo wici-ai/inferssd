@@ -1246,6 +1246,8 @@ class TextModel(ModelBase):
                 self.gguf_writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SIGMOID)
             elif score_func == "softmax":
                 self.gguf_writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SOFTMAX)
+            elif score_func == "sqrtsoftplus":
+                self.gguf_writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SQRTSOFTPLUS)
             else:
                 raise ValueError(f"Unsupported expert score gating function value: {score_func}")
             logger.info(f"gguf: expert score gating function = {score_func}")
@@ -13998,6 +14000,185 @@ class DeepseekV32Model(DeepseekV2Model):
         self.gguf_writer.add_indexer_head_count(self.hparams["index_n_heads"])
         self.gguf_writer.add_indexer_key_length(self.hparams["index_head_dim"])
         self.gguf_writer.add_indexer_top_k(self.hparams["index_topk"])
+
+
+@ModelBase.register("DeepseekV4ForCausalLM")
+class DeepseekV4Model(TextModel):
+    model_arch = gguf.MODEL_ARCH.DEEPSEEK4
+
+    ROOT_TENSORS = {
+        "embed.weight": gguf.MODEL_TENSOR.TOKEN_EMBD,
+        "norm.weight": gguf.MODEL_TENSOR.OUTPUT_NORM,
+        "head.weight": gguf.MODEL_TENSOR.OUTPUT,
+        "hc_head_fn": gguf.MODEL_TENSOR.HC_HEAD_FN,
+        "hc_head_base": gguf.MODEL_TENSOR.HC_HEAD_BASE,
+        "hc_head_scale": gguf.MODEL_TENSOR.HC_HEAD_SCALE,
+    }
+    LAYER_TENSORS = {
+        "hc_attn_fn": gguf.MODEL_TENSOR.HC_ATTN_FN,
+        "hc_attn_base": gguf.MODEL_TENSOR.HC_ATTN_BASE,
+        "hc_attn_scale": gguf.MODEL_TENSOR.HC_ATTN_SCALE,
+        "hc_ffn_fn": gguf.MODEL_TENSOR.HC_FFN_FN,
+        "hc_ffn_base": gguf.MODEL_TENSOR.HC_FFN_BASE,
+        "hc_ffn_scale": gguf.MODEL_TENSOR.HC_FFN_SCALE,
+        "attn.attn_sink": gguf.MODEL_TENSOR.ATTN_SINKS,
+        "attn.wq_a.weight": gguf.MODEL_TENSOR.ATTN_Q_A,
+        "attn.wq_b.weight": gguf.MODEL_TENSOR.ATTN_Q_B,
+        "attn.q_norm.weight": gguf.MODEL_TENSOR.ATTN_Q_A_NORM,
+        "attn.wkv.weight": gguf.MODEL_TENSOR.ATTN_KV,
+        "attn.kv_norm.weight": gguf.MODEL_TENSOR.ATTN_KV_NORM,
+        "attn.wo_a.weight": gguf.MODEL_TENSOR.ATTN_OUT_A,
+        "attn.wo_b.weight": gguf.MODEL_TENSOR.ATTN_OUT_B,
+        "attn.compressor.ape": gguf.MODEL_TENSOR.ATTN_COMPRESSOR_APE,
+        "attn.compressor.wkv.weight": gguf.MODEL_TENSOR.ATTN_COMPRESSOR_WKV,
+        "attn.compressor.wgate.weight": gguf.MODEL_TENSOR.ATTN_COMPRESSOR_WGATE,
+        "attn.compressor.norm.weight": gguf.MODEL_TENSOR.ATTN_COMPRESSOR_NORM,
+        "attn.indexer.wq_b.weight": gguf.MODEL_TENSOR.INDEXER_ATTN_Q_B,
+        "attn.indexer.weights_proj.weight": gguf.MODEL_TENSOR.INDEXER_PROJ,
+        "attn.indexer.compressor.ape": gguf.MODEL_TENSOR.INDEXER_COMPRESSOR_APE,
+        "attn.indexer.compressor.wkv.weight": gguf.MODEL_TENSOR.INDEXER_COMPRESSOR_WKV,
+        "attn.indexer.compressor.wgate.weight": gguf.MODEL_TENSOR.INDEXER_COMPRESSOR_WGATE,
+        "attn.indexer.compressor.norm.weight": gguf.MODEL_TENSOR.INDEXER_COMPRESSOR_NORM,
+        "attn_norm.weight": gguf.MODEL_TENSOR.ATTN_NORM,
+        "ffn_norm.weight": gguf.MODEL_TENSOR.FFN_NORM,
+        "ffn.gate.weight": gguf.MODEL_TENSOR.FFN_GATE_INP,
+        "ffn.gate.bias": gguf.MODEL_TENSOR.FFN_EXP_PROBS_B,
+        "ffn.gate.bias_vl": gguf.MODEL_TENSOR.FFN_EXP_PROBS_B_VL,
+        "ffn.shared_experts.w1.weight": gguf.MODEL_TENSOR.FFN_GATE_SHEXP,
+        "ffn.shared_experts.w2.weight": gguf.MODEL_TENSOR.FFN_DOWN_SHEXP,
+        "ffn.shared_experts.w3.weight": gguf.MODEL_TENSOR.FFN_UP_SHEXP,
+    }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        with (self.dir_model / "config.json").open(encoding="utf-8") as source:
+            raw_hparams = json.load(source)
+        for key, value in raw_hparams.items():
+            self.hparams.setdefault(key, value)
+        self.hparams.setdefault("num_experts", self.hparams["n_routed_experts"])
+        if self.rope_parameters.get("full_attention", self.rope_parameters).get("rope_type") is None:
+            if (scaling := raw_hparams.get("rope_scaling")) is not None:
+                if "rope_type" not in scaling and "type" in scaling:
+                    scaling["rope_type"] = scaling["type"]
+                self.rope_parameters.update(scaling)
+
+        self.source_dtypes = {name: load().dtype for name, load in self.model_tensors.items()}
+        self.fp8_dequantized: set[str] = set()
+
+        model_id = self.remote_hf_model_id or self.dir_model.name
+        name = "deepseek-ai-DeepSeek-V4-Flash-0731.jinja" if "0731" in model_id else "deepseek-ai-DeepSeek-V4-Flash.jinja"
+        template = Path(__file__).parent / "models" / "templates" / name
+        self.gguf_writer.add_chat_template(template.read_text(encoding="utf-8"))
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id=remote_hf_model_id)
+        return {name: load for name, load in tensors.items() if not name.startswith(("aligner.", "image_", "mtp."))}
+
+    def set_vocab(self):
+        self._set_vocab_gpt2(preserve_tokenizer_options=True)
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        hparams = self.hparams
+        writer = self.gguf_writer
+        writer.add_rope_dimension_count(hparams["qk_rope_head_dim"])
+        writer.add_q_lora_rank(hparams["q_lora_rank"])
+        writer.add_sliding_window(hparams["sliding_window"])
+        writer.add_expert_feed_forward_length(hparams["moe_intermediate_size"])
+        writer.add_expert_shared_count(hparams["n_shared_experts"])
+        writer.add_expert_weights_scale(hparams["routed_scaling_factor"])
+        writer.add_expert_weights_norm(hparams["norm_topk_prob"])
+        writer.add_swiglu_clamp_exp([hparams["swiglu_limit"]] * self.block_count)
+        writer.add_swiglu_clamp_shexp([hparams["swiglu_limit"]] * self.block_count)
+        writer.add_indexer_head_count(hparams["index_n_heads"])
+        writer.add_indexer_key_length(hparams["index_head_dim"])
+        writer.add_indexer_top_k(hparams["index_topk"])
+        writer.add_attention_output_group_count(hparams["o_groups"])
+        writer.add_attention_output_lora_rank(hparams["o_lora_rank"])
+        writer.add_attention_compress_ratios(hparams["compress_ratios"])
+        writer.add_attention_compress_rope_freq_base(hparams["compress_rope_theta"])
+        writer.add_hyper_connection_count(hparams["hc_mult"])
+        writer.add_hyper_connection_sinkhorn_iterations(hparams["hc_sinkhorn_iters"])
+        writer.add_hyper_connection_epsilon(hparams["hc_eps"])
+        writer.add_hash_layer_count(hparams["num_hash_layers"])
+        writer.add_embedding_length_out(hparams["hidden_size"] * hparams["hc_mult"])
+
+    @staticmethod
+    def dequant_fp8(weight: Tensor, scale: Tensor) -> Tensor:
+        rows, columns = weight.shape
+        if scale.dtype == getattr(torch, "float8_e8m0fnu", None):
+            factors = scale.float()
+        else:
+            factors = torch.exp2(scale.view(torch.uint8).float() - 127.0)
+        factors = factors.repeat_interleave(128, 0)[:rows].repeat_interleave(128, 1)[:, :columns]
+        return weight.float() * factors
+
+    def dequant_model(self):
+        fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e5m2)
+        for weight_name, dtype in self.source_dtypes.items():
+            if dtype not in fp8_dtypes:
+                continue
+            scale_name = weight_name.removesuffix(".weight") + ".scale"
+            if scale_name not in self.model_tensors:
+                raise ValueError(f"DeepSeek V4 FP8 tensor {weight_name!r} requires {scale_name!r}")
+            weight, scale = self.model_tensors[weight_name], self.model_tensors.pop(scale_name)
+            expected_shape = tuple((dim + 127) // 128 for dim in weight().shape)
+            if tuple(scale().shape) != expected_shape:
+                raise ValueError(f"DeepSeek V4 FP8 scale {scale_name!r} must have shape {expected_shape}")
+            self.model_tensors[weight_name] = lambda w=weight, s=scale: self.dequant_fp8(w(), s())
+            self.fp8_dequantized.add(weight_name)
+
+    def write_mxfp4_experts(self, bid: int, projection: str, key: gguf.MODEL_TENSOR) -> None:
+        names = [f"layers.{bid}.ffn.experts.{eid}.{projection}" for eid in range(self.hparams["n_routed_experts"])]
+        pairs = [(self.model_tensors.pop(name + ".weight"), self.model_tensors.pop(name + ".scale")) for name in names]
+        rows, packed_columns = pairs[0][0]().shape
+        shape = (len(pairs), rows, packed_columns * 2 // 32 * 17)
+
+        def chunks() -> Iterable[np.ndarray]:
+            for weight, scale in pairs:
+                yield self.repack_mxfp4_blocks(LazyTorchTensor.to_eager(weight()), LazyTorchTensor.to_eager(scale()))
+
+        data = np.broadcast_to(np.zeros((), dtype=np.uint8), shape)
+        self.gguf_writer.add_tensor(self.format_tensor_name(key, bid), data,
+                                    raw_dtype=gguf.GGMLQuantizationType.MXFP4, chunks=chunks)
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        for bid in range(self.hparams["num_hash_layers"]):
+            name = f"layers.{bid}.ffn.gate.tid2eid"
+            table = LazyTorchTensor.to_eager(self.model_tensors.pop(name)()).to(torch.int32).cpu().numpy()
+            self.gguf_writer.add_tensor(self.format_tensor_name(gguf.MODEL_TENSOR.FFN_GATE_TID2EID, bid), table)
+        for bid in range(self.block_count):
+            self.write_mxfp4_experts(bid, "w1", gguf.MODEL_TENSOR.FFN_GATE_EXP)
+            self.write_mxfp4_experts(bid, "w2", gguf.MODEL_TENSOR.FFN_DOWN_EXP)
+            self.write_mxfp4_experts(bid, "w3", gguf.MODEL_TENSOR.FFN_UP_EXP)
+        return ()
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if bid is None:
+            yield self.format_tensor_name(self.ROOT_TENSORS[name]), data_torch
+            return
+        prefix = f"layers.{bid}."
+        if not name.startswith(prefix):
+            raise ValueError(f"Invalid DeepSeek V4 tensor name {name!r}")
+        layer_name = name[len(prefix):]
+        if layer_name == "ffn.gate.bias" and bid < self.hparams["num_hash_layers"]:
+            return
+        suffix = ".bias" if layer_name in ("ffn.gate.bias", "ffn.gate.bias_vl") else ".weight"
+        yield self.format_tensor_name(self.LAYER_TENSORS[layer_name], bid, suffix), data_torch
+
+    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
+        if name in self.fp8_dequantized and n_dims >= 2:
+            return gguf.GGMLQuantizationType.Q8_0
+        if self.source_dtypes.get(name) == torch.float32:
+            return gguf.GGMLQuantizationType.F32
+        if self.source_dtypes.get(name) == torch.bfloat16 and n_dims >= 2:
+            return gguf.GGMLQuantizationType.BF16
+        return False
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+        self._is_mxfp4 = True
+        self.ftype = gguf.LlamaFileType.MOSTLY_MXFP4_MOE
 
 
 @ModelBase.register(
