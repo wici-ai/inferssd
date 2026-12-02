@@ -1205,7 +1205,7 @@ constant short FC_bin_f  [[function_constant(FC_BIN + 1)]];
 constant bool  FC_bin_rb [[function_constant(FC_BIN + 2)]];
 constant bool  FC_bin_cb [[function_constant(FC_BIN + 3)]];
 
-template <typename T0, typename T1, typename T>
+template <typename T0, typename T1, typename T, typename TC>
 kernel void kernel_bin_fuse_impl(
         constant ggml_metal_kargs_bin & args,
         device const char * src0,
@@ -1230,49 +1230,52 @@ kernel void kernel_bin_fuse_impl(
         if (FC_F == 1) {
             device const T1 * src1_row = (device const T1 *) (src1 + args.o1[0]);
 
+            const TC x0 = (TC) src0_row[i0];
+            const TC x1 = (TC) src1_row[i1];
+
             if (FC_OP == 0) {
-                dst_row[i0] = src0_row[i0] + src1_row[i1];
+                dst_row[i0] = (T) (x0 + x1);
             }
 
             if (FC_OP == 1) {
-                dst_row[i0] = src0_row[i0] - src1_row[i1];
+                dst_row[i0] = (T) (x0 - x1);
             }
 
             if (FC_OP == 2) {
-                dst_row[i0] = src0_row[i0] * src1_row[i1];
+                dst_row[i0] = (T) (x0 * x1);
             }
 
             if (FC_OP == 3) {
-                dst_row[i0] = src0_row[i0] / src1_row[i1];
+                dst_row[i0] = (T) (x0 / x1);
             }
         } else {
-            T0 res = src0_row[i0];
+            TC res = (TC) src0_row[i0];
 
             if (FC_OP == 0) {
                 FOR_UNROLL (short j = 0; j < FC_F; ++j) {
-                    res += ((device const T1 *) (src1 + args.o1[j]))[i1];
+                    res = (TC) ((T) (res + (TC) ((device const T1 *) (src1 + args.o1[j]))[i1]));
                 }
             }
 
             if (FC_OP == 1) {
                 FOR_UNROLL (short j = 0; j < FC_F; ++j) {
-                    res -= ((device const T1 *) (src1 + args.o1[j]))[i1];
+                    res = (TC) ((T) (res - (TC) ((device const T1 *) (src1 + args.o1[j]))[i1]));
                 }
             }
 
             if (FC_OP == 2) {
                 FOR_UNROLL (short j = 0; j < FC_F; ++j) {
-                    res *= ((device const T1 *) (src1 + args.o1[j]))[i1];
+                    res = (TC) ((T) (res * (TC) ((device const T1 *) (src1 + args.o1[j]))[i1]));
                 }
             }
 
             if (FC_OP == 3) {
                 FOR_UNROLL (short j = 0; j < FC_F; ++j) {
-                    res /= ((device const T1 *) (src1 + args.o1[j]))[i1];
+                    res = (TC) ((T) (res / (TC) ((device const T1 *) (src1 + args.o1[j]))[i1]));
                 }
             }
 
-            dst_row[i0] = res;
+            dst_row[i0] = (T) res;
         }
     } else {
         const int i03 = tgpig.z;
@@ -1296,20 +1299,23 @@ kernel void kernel_bin_fuse_impl(
             for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
                 const int i10 = FC_CB ? i0%args.ne10 : i0;
 
+                const TC x0 = (TC) src0_ptr[i0];
+                const TC x1 = (TC) src1_ptr[i10];
+
                 if (FC_OP == 0) {
-                    dst_ptr[i0] = src0_ptr[i0] + src1_ptr[i10];
+                    dst_ptr[i0] = (T) (x0 + x1);
                 }
 
                 if (FC_OP == 1) {
-                    dst_ptr[i0] = src0_ptr[i0] - src1_ptr[i10];
+                    dst_ptr[i0] = (T) (x0 - x1);
                 }
 
                 if (FC_OP == 2) {
-                    dst_ptr[i0] = src0_ptr[i0] * src1_ptr[i10];
+                    dst_ptr[i0] = (T) (x0 * x1);
                 }
 
                 if (FC_OP == 3) {
-                    dst_ptr[i0] = src0_ptr[i0] / src1_ptr[i10];
+                    dst_ptr[i0] = (T) (x0 / x1);
                 }
             }
         } else {
@@ -1321,33 +1327,33 @@ kernel void kernel_bin_fuse_impl(
             for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
                 const int i10 = FC_CB ? i0%args.ne10 : i0;
 
-                T res = src0_ptr[i0];
+                TC res = (TC) src0_ptr[i0];
 
                 if (FC_OP == 0) {
                     FOR_UNROLL (short j = 0; j < FC_F; ++j) {
-                        res += src1_ptr[j][i10];
+                        res = (TC) ((T) (res + (TC) src1_ptr[j][i10]));
                     }
                 }
 
                 if (FC_OP == 1) {
                     FOR_UNROLL (short j = 0; j < FC_F; ++j) {
-                        res -= src1_ptr[j][i10];
+                        res = (TC) ((T) (res - (TC) src1_ptr[j][i10]));
                     }
                 }
 
                 if (FC_OP == 2) {
                     FOR_UNROLL (short j = 0; j < FC_F; ++j) {
-                        res *= src1_ptr[j][i10];
+                        res = (TC) ((T) (res * (TC) src1_ptr[j][i10]));
                     }
                 }
 
                 if (FC_OP == 3) {
                     FOR_UNROLL (short j = 0; j < FC_F; ++j) {
-                        res /= src1_ptr[j][i10];
+                        res = (TC) ((T) (res / (TC) src1_ptr[j][i10]));
                     }
                 }
 
-                dst_ptr[i0] = res;
+                dst_ptr[i0] = (T) res;
             }
         }
     }
@@ -1358,10 +1364,12 @@ kernel void kernel_bin_fuse_impl(
 #undef FC_CB
 }
 
-typedef decltype(kernel_bin_fuse_impl<float, float, float>) kernel_bin_fuse_t;
+typedef decltype(kernel_bin_fuse_impl<float, float, float, float>) kernel_bin_fuse_t;
 
-template [[host_name("kernel_bin_fuse_f32_f32_f32")]]   kernel kernel_bin_fuse_t kernel_bin_fuse_impl<float,  float,  float>;
-template [[host_name("kernel_bin_fuse_f32_f32_f32_4")]] kernel kernel_bin_fuse_t kernel_bin_fuse_impl<float4, float4, float4>;
+template [[host_name("kernel_bin_fuse_f32_f32_f32")]]   kernel kernel_bin_fuse_t kernel_bin_fuse_impl<float,  float,  float,  float>;
+template [[host_name("kernel_bin_fuse_f32_f32_f32_4")]] kernel kernel_bin_fuse_t kernel_bin_fuse_impl<float4, float4, float4, float4>;
+template [[host_name("kernel_bin_fuse_f16_f16_f16")]]   kernel kernel_bin_fuse_t kernel_bin_fuse_impl<half,   half,   half,   float>;
+template [[host_name("kernel_bin_fuse_f16_f16_f16_4")]] kernel kernel_bin_fuse_t kernel_bin_fuse_impl<half4,  half4,  half4,  float4>;
 
 kernel void kernel_add_id(
         constant ggml_metal_kargs_add_id & args,
@@ -1508,6 +1516,26 @@ kernel void kernel_swiglu_oai_f32(
         out_glu = out_glu * (1.0f + x1);
 
         dst_row[i0] = out_glu;
+    }
+}
+
+kernel void kernel_swiglu_clamp_f32(
+        constant ggml_metal_kargs_glu & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint tgpig[[threadgroup_position_in_grid]],
+        uint tpitg[[thread_position_in_threadgroup]],
+        uint   ntg[[threads_per_threadgroup]]) {
+    device const float * src0_row = (device const float *) ((device const char *) src0 + tgpig*args.nb01) + args.i00;
+    device const float * src1_row = (device const float *) ((device const char *) src1 + tgpig*args.nb11) + args.i10;
+    device       float * dst_row  = (device       float *) ((device       char *) dst  + tgpig*args.nb1);
+
+    for (int i0 = tpitg; i0 < args.ne0; i0 += ntg) {
+        const float gate = min(src0_row[i0], args.limit);
+        const float up   = clamp(src1_row[i0], -args.limit, args.limit);
+
+        dst_row[i0] = gate / (1.0f + exp(-gate)) * up;
     }
 }
 
@@ -2984,6 +3012,100 @@ kernel void kernel_dsv4_hc_post_f32(
         *((device float *) (dst + i0*args.nbd0 + idst*args.nbd1 + it*args.nbd2)) = sum;
     }
 }
+
+// GGML_OP_ROW_MASK: row i1 of the mask is 0 in its first n_visible[i1] columns and -inf in the rest
+template<typename T>
+kernel void kernel_row_mask(
+        constant ggml_metal_kargs_row_mask & args,
+        device const int32_t * n_visible,
+        device       char    * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_index_in_threadgroup]]) {
+    const int64_t i1 = tgpig.y;
+    const int64_t i0 = (int64_t) tgpig.x*args.nth + tpitg;
+
+    if (i0 >= args.ne0) {
+        return;
+    }
+
+    device T * dst_row = (device T *) (dst + i1*args.nb1);
+
+    dst_row[i0] = i0 < n_visible[i1] ? T(0.0f) : T(-INFINITY);
+}
+
+typedef decltype(kernel_row_mask<float>) kernel_row_mask_t;
+
+template [[host_name("kernel_row_mask_f32")]] kernel kernel_row_mask_t kernel_row_mask<float>;
+template [[host_name("kernel_row_mask_f16")]] kernel kernel_row_mask_t kernel_row_mask<half>;
+
+// GGML_OP_TOP_K_MASK: one threadgroup per row, fill with -inf then scatter kept mask cells
+template<typename T>
+kernel void kernel_top_k_mask(
+        constant ggml_metal_kargs_top_k_mask & args,
+        device const char * mask,
+        device const char * top_k,
+        device const char * score,
+        device const char * blocks,
+        device const char * extra,
+        device       char * dst,
+        uint   tgpig[[threadgroup_position_in_grid]],
+        uint   tpitg[[thread_index_in_threadgroup]],
+        uint   ntg  [[threads_per_threadgroup]]) {
+    const int64_t ir = (int64_t) tgpig;
+    const int64_t i1 = ir % args.ne1;
+    const int64_t i2 = (ir / args.ne1) % args.ne2;
+    const int64_t i3 = ir / (args.ne1*args.ne2);
+
+    device const T    * mask_row  = (device const T *) (mask + (i1 % args.m1)*args.nb_m1 + (i2 % args.m2)*args.nb_m2 + (i3 % args.m3)*args.nb_m3);
+    device       T    * dst_row   = (device       T *) (dst  + i1*args.nb_d1 + i2*args.nb_d2 + i3*args.nb_d3);
+    device const char * top_k_row = top_k + i1*args.nb_k1 + i2*args.nb_k2 + i3*args.nb_k3;
+
+    const T ninf = T(-INFINITY);
+    for (int64_t c = (int64_t) tpitg; c < args.n_kv; c += (int64_t) ntg) {
+        dst_row[c] = ninf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_device);
+
+    const int64_t total = args.n_top + args.n_extra;
+    for (int64_t i = (int64_t) tpitg; i < total; i += (int64_t) ntg) {
+        if (i >= args.n_top) {
+            const int32_t c = *((device const int32_t *) (extra + (i - args.n_top)*args.nb_e0 + i1*args.nb_e1 + i2*args.nb_e2 + i3*args.nb_e3));
+            if (c >= 0 && c < args.n_kv) {
+                dst_row[c] = mask_row[c];
+            }
+            continue;
+        }
+
+        const int32_t p = *((device const int32_t *) (top_k_row + i*args.nb_k0));
+        if (p < 0 || p >= args.n_pick) {
+            continue;
+        }
+        if (args.has_score) {
+            const float s = *((device const float *) (score + p*args.nb_s0 + i1*args.nb_s1 + i2*args.nb_s2 + i3*args.nb_s3));
+            if (!(s > -INFINITY)) {
+                continue;
+            }
+        }
+        if (!args.has_blocks) {
+            if (p < args.n_kv) {
+                dst_row[p] = mask_row[p];
+            }
+            continue;
+        }
+        for (int64_t k = 0; k < args.n_blk; ++k) {
+            const int32_t c = *((device const int32_t *) (blocks + k*args.nb_b0 + p*args.nb_b1));
+            if (c >= 0 && c < args.n_kv) {
+                dst_row[c] = mask_row[c];
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_t;
+
+template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_t kernel_top_k_mask<float>;
+template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_t kernel_top_k_mask<half>;
 
 kernel void kernel_argmax_f32(
         constant ggml_metal_kargs_argmax & args,
@@ -7590,6 +7712,7 @@ template [[host_name("kernel_cpy_q5_0_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<
 template [[host_name("kernel_cpy_q5_1_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_q5_1, 2, dequantize_q5_1>;
 template [[host_name("kernel_cpy_q8_0_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_q8_0, 2, dequantize_q8_0>;
 
+template <typename T>
 kernel void kernel_concat(
     constant ggml_metal_kargs_concat & args,
     device  const char * src0,
@@ -7606,20 +7729,27 @@ kernel void kernel_concat(
     int o[4] = {0, 0, 0, 0};
     o[args.dim] = args.dim == 0 ? args.ne00 : (args.dim == 1 ? args.ne01 : (args.dim == 2 ? args.ne02 : args.ne03));
 
-    device const float * x;
+    device const T * x;
 
     for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
         if (i0 < args.ne00 && i1 < args.ne01 && i2 < args.ne02 && i3 < args.ne03) {
-            x = (device const float *)(src0 + (i3       )*args.nb03 + (i2       )*args.nb02 + (i1       )*args.nb01 + (i0       )*args.nb00);
+            x = (device const T *)(src0 + (i3       )*args.nb03 + (i2       )*args.nb02 + (i1       )*args.nb01 + (i0       )*args.nb00);
         } else {
-            x = (device const float *)(src1 + (i3 - o[3])*args.nb13 + (i2 - o[2])*args.nb12 + (i1 - o[1])*args.nb11 + (i0 - o[0])*args.nb10);
+            x = (device const T *)(src1 + (i3 - o[3])*args.nb13 + (i2 - o[2])*args.nb12 + (i1 - o[1])*args.nb11 + (i0 - o[0])*args.nb10);
         }
 
-        device float * y = (device float *)(dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0);
+        device T * y = (device T *)(dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0);
 
         *y = *x;
     }
 }
+
+typedef decltype(kernel_concat<uint32_t>) kernel_concat_t;
+
+template [[host_name("kernel_concat_u8")]]  kernel kernel_concat_t kernel_concat<uint8_t>;
+template [[host_name("kernel_concat_u16")]] kernel kernel_concat_t kernel_concat<uint16_t>;
+template [[host_name("kernel_concat_u32")]] kernel kernel_concat_t kernel_concat<uint32_t>;
+template [[host_name("kernel_concat_u64")]] kernel kernel_concat_t kernel_concat<uint64_t>;
 
 template<int nr0, typename args_t>
 void kernel_mul_mv_q2_K_f32_impl(

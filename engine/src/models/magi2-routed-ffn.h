@@ -7,6 +7,7 @@
 #include <array>
 
 namespace llama_magi2 {
+constexpr int32_t preview_routes_per_head = 6;
 // Resident weights in normal ggml input-inner layout. The three modality projections share one tensor, in
 // video/audio/text order. Their raw Safetensors leading dimensions are concatenated output blocks.
 struct routed_ffn_weights {
@@ -91,7 +92,7 @@ inline ggml_tensor * build_routed_ffn(
     auto * split = routed_linear_bf16(ctx, w.split, normed);
     auto * heads = ggml_reshape_3d(ctx, split, rg->ne[0], rg->ne[2], rows);
     const auto routes = llama_ssd::build_head_routes(ctx, heads, w.router_gate, w.router_bias,
-        6, llama_ssd::router_score::sigmoid, true, 4.9f);
+        preview_routes_per_head, llama_ssd::router_score::sigmoid, true, 4.9f);
     if (observed_routes) { *observed_routes = routes; }
     const auto activation = ssd_cpu_sink_activation{SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16, 0, 0, 7, nullptr, 0};
     auto * experts = llama_ssd_multihead_expert_graph_node(ctx, scheduler, cpu, owned, runtime, layer,

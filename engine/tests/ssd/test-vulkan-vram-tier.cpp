@@ -1,0 +1,567 @@
+// SPDX-License-Identifier: Apache-2.0
+// End-to-end contract and numerical tests for the discrete Vulkan VRAM tier:
+//   1. Provider discovery via ggml_backend_ssd_dev_provider_v1
+//   2. Decode admission, residency->held(), SWIGLU / SWIGLU_CLAMP / SITU accuracy
+//   3. Deferred uploads (admit, collect, wait)
+//   4. Multi-row speculative decode (prepare_rows, launch_rows)
+//   5. Grouped prefill with mixed resident hits + RAM/SSD transients + post_norm + stage credits
+//   6. Prefill seeding (seed_routes, seed_host, seed_wait, phase_complete -> decode hits)
+//   7. Load-time preload (reserve, preload_slots, preload) and mixed-format size classes
+#include "ggml-backend.h"
+#include "ggml-quants.h"
+#include "gpu/provider.h"
+#include "testing/tier.h"
+#include "declared-layout.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+
+namespace {
+constexpr int latent = 512, hidden = 256, experts = 16, tokens = 48, nslots = 3;
+
+[[noreturn]] void fail(const char * what) {
+    std::fprintf(stderr, "test-vulkan-vram-tier: FAIL: %s\n", what);
+    std::exit(1);
+}
+
+std::vector<float> make_normal(size_t n, unsigned seed) {
+    std::mt19937 engine(seed);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    std::vector<float> out(n);
+    for (auto & v : out) { v = dist(engine); }
+    return out;
+}
+
+void matvec(const float * w, int rows, int cols, const float * x, std::vector<float> & out,
+            bool quantize_x = false) {
+    std::vector<float> qx;
+    if (quantize_x) {
+        std::vector<uint8_t> packed(ggml_row_size(GGML_TYPE_Q8_0, cols));
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, x, packed.data(), 0, 1, cols, nullptr);
+        qx.resize(size_t(cols));
+        dequantize_row_q8_0(reinterpret_cast<const block_q8_0 *>(packed.data()), qx.data(), cols);
+        x = qx.data();
+    }
+    out.assign(size_t(rows), 0.0f);
+    for (int r = 0; r < rows; ++r) {
+        double sum = 0.0;
+        for (int c = 0; c < cols; ++c) { sum += double(w[size_t(r) * cols + c]) * x[c]; }
+        out[size_t(r)] = float(sum);
+    }
+}
+
+void expert_ref(const std::vector<float> & up, const std::vector<float> & gate, const std::vector<float> & down,
+                const float * x, int act_kind, float limit, float beta, float linear_beta,
+                const std::vector<float> * post_norm, float post_norm_eps, std::vector<float> & d,
+                bool quantize_x = false) {
+    std::vector<float> u, g, h(hidden);
+    matvec(up.data(), hidden, latent, x, u, quantize_x);
+    matvec(gate.data(), hidden, latent, x, g, quantize_x);
+    const auto silu = [](float v) { return v / (1.0f + std::exp(-v)); };
+    for (int i = 0; i < hidden; ++i) {
+        if (act_kind == SSD_VRAM_ACTIVATION_SWIGLU) {
+            h[i] = silu(g[i]) * u[i];
+        } else if (act_kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) {
+            h[i] = silu(std::min(g[i], limit)) * std::clamp(u[i], -limit, limit);
+        } else {
+            h[i] = beta * std::tanh(g[i] / beta) / (1.0f + std::exp(-g[i])) *
+                   linear_beta * std::tanh(u[i] / linear_beta);
+        }
+    }
+    matvec(down.data(), latent, hidden, h.data(), d, quantize_x);
+    if (post_norm && !post_norm->empty()) {
+        double sum = 0.0;
+        for (int i = 0; i < latent; ++i) {
+            d[i] *= (*post_norm)[size_t(i)];
+            sum += double(d[i]) * d[i];
+        }
+        const float scale = 1.0f / std::sqrt(float(sum / latent) + post_norm_eps);
+        for (int i = 0; i < latent; ++i) { d[i] *= scale; }
+    }
+}
+
+double rel_l2(const float * got, const float * want, size_t n) {
+    double diff = 0.0, norm = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double d = double(got[i]) - double(want[i]);
+        diff += d * d;
+        norm += double(want[i]) * double(want[i]);
+    }
+    return norm > 0.0 ? std::sqrt(diff / norm) : std::sqrt(diff);
+}
+
+ssd_vram_request make_request(int32_t layer, int32_t expert, float weight,
+                              size_t up_bytes, size_t gate_bytes, size_t down_bytes) {
+    ssd_vram_request r = {};
+    r.layer = layer;
+    r.expert = expert;
+    r.weight = weight;
+    const size_t bytes[3] = { up_bytes, gate_bytes, down_bytes };
+    for (int k = 0; k < 3; ++k) {
+        r.role[k].device = 1;
+        r.role[k].inode = uint64_t(layer + 1);
+        r.role[k].size = 1ull << 30;
+        r.role[k].offset = uint64_t(expert) * 1000000ull + uint64_t(k) * 100000ull;
+        r.role[k].bytes = bytes[k];
+    }
+    return r;
+}
+
+struct stage_tracker {
+    int failing = -1;
+    int released = 0;
+    static int call(void * ctx, int32_t req, int phase) {
+        auto & self = *static_cast<stage_tracker *>(ctx);
+        if (phase == 1) { ++self.released; return 1; }
+        if (phase == 2) { return 1; }
+        return req != self.failing;
+    }
+};
+} // namespace
+
+int main() {
+    ggml_backend_load_all();
+    const ssd::gpu::provider_v1 * provider = nullptr;
+    ggml_backend_dev_t device = nullptr;
+    int ordinal = -1;
+    for (size_t r = 0; r < ggml_backend_reg_count() && !provider; ++r) {
+        ggml_backend_reg_t reg = ggml_backend_reg_get(r);
+        const auto get_dev = reinterpret_cast<ssd::gpu::get_dev_provider_v1>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_provider_v1"));
+        if (!get_dev) { continue; }
+        for (size_t d = 0; d < ggml_backend_reg_dev_count(reg); ++d) {
+            ggml_backend_dev_t cand = ggml_backend_reg_dev_get(reg, d);
+            if (ggml_backend_dev_type(cand) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+            const ssd::gpu::provider_v1 * p = get_dev(cand);
+            if (!p || !p->residency || !p->format || !p->prefill || !p->elastic || !p->deferred || !p->testing) {
+                continue;
+            }
+            ggml_backend_t backend = ggml_backend_dev_init(cand, nullptr);
+            if (!backend) { continue; }
+            const int ord = p->device_ordinal(backend);
+            ggml_backend_free(backend);
+            if (ord >= 0 && !p->device_is_unified(ord)) {
+                provider = p;
+                device = cand;
+                ordinal = ord;
+                break;
+            }
+        }
+    }
+    if (!provider) {
+        std::printf("VULKAN_VRAM_TIER_SKIP no discrete Vulkan GPU available\n");
+        return 0;
+    }
+    std::printf("testing Vulkan VRAM tier on %s (ordinal %d)\n",
+        ggml_backend_dev_description(device), ordinal);
+
+    // Prepare quantized experts for layer 0 (Q8_0) and layer 1 (Q4_K / Q8_0 mixed sizes).
+    const size_t up0_bytes   = ggml_row_size(GGML_TYPE_Q8_0, latent) * hidden;
+    const size_t gate0_bytes = ggml_row_size(GGML_TYPE_Q8_0, latent) * hidden;
+    const size_t down0_bytes = ggml_row_size(GGML_TYPE_Q8_0, hidden) * latent;
+    const size_t exp0_bytes  = up0_bytes + gate0_bytes + down0_bytes;
+
+    const size_t up1_bytes   = ggml_row_size(GGML_TYPE_Q4_K, latent) * hidden;
+    const size_t gate1_bytes = ggml_row_size(GGML_TYPE_Q4_K, latent) * hidden;
+    const size_t down1_bytes = ggml_row_size(GGML_TYPE_Q8_0, hidden) * latent;
+    const size_t exp1_bytes  = up1_bytes + gate1_bytes + down1_bytes;
+
+    std::vector<uint8_t> weights0(size_t(experts) * exp0_bytes);
+    std::vector<uint8_t> weights1(size_t(experts) * exp1_bytes);
+    std::vector<std::vector<float>> up0(experts), gate0(experts), down0(experts);
+    std::vector<std::vector<float>> up1(experts), gate1(experts), down1(experts);
+
+    const auto decode_q8 = [](const uint8_t * q, std::vector<float> & out, int rows, int cols) {
+        for (int r = 0; r < rows; ++r) {
+            dequantize_row_q8_0(
+                reinterpret_cast<const block_q8_0 *>(q + size_t(r) * ggml_row_size(GGML_TYPE_Q8_0, cols)),
+                out.data() + size_t(r) * cols, cols);
+        }
+    };
+    const auto decode_q4k = [](const uint8_t * q, std::vector<float> & out, int rows, int cols) {
+        for (int r = 0; r < rows; ++r) {
+            dequantize_row_q4_K(
+                reinterpret_cast<const block_q4_K *>(q + size_t(r) * ggml_row_size(GGML_TYPE_Q4_K, cols)),
+                out.data() + size_t(r) * cols, cols);
+        }
+    };
+
+    for (int e = 0; e < experts; ++e) {
+        up0[e]   = make_normal(size_t(latent) * hidden, 100 + e);
+        gate0[e] = make_normal(size_t(latent) * hidden, 200 + e);
+        down0[e] = make_normal(size_t(latent) * hidden, 300 + e);
+        uint8_t * b0 = weights0.data() + size_t(e) * exp0_bytes;
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, up0[e].data(),   b0, 0, hidden, latent, nullptr);
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, gate0[e].data(), b0 + up0_bytes, 0, hidden, latent, nullptr);
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, down0[e].data(), b0 + up0_bytes + gate0_bytes, 0, latent, hidden, nullptr);
+        decode_q8(b0, up0[e], hidden, latent);
+        decode_q8(b0 + up0_bytes, gate0[e], hidden, latent);
+        decode_q8(b0 + up0_bytes + gate0_bytes, down0[e], latent, hidden);
+
+        up1[e]   = make_normal(size_t(latent) * hidden, 400 + e);
+        gate1[e] = make_normal(size_t(latent) * hidden, 500 + e);
+        down1[e] = make_normal(size_t(latent) * hidden, 600 + e);
+        uint8_t * b1 = weights1.data() + size_t(e) * exp1_bytes;
+        ggml_quantize_chunk(GGML_TYPE_Q4_K, up1[e].data(),   b1, 0, hidden, latent, nullptr);
+        ggml_quantize_chunk(GGML_TYPE_Q4_K, gate1[e].data(), b1 + up1_bytes, 0, hidden, latent, nullptr);
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, down1[e].data(), b1 + up1_bytes + gate1_bytes, 0, latent, hidden, nullptr);
+        decode_q4k(b1, up1[e], hidden, latent);
+        decode_q4k(b1 + up1_bytes, gate1[e], hidden, latent);
+        decode_q8(b1 + up1_bytes + gate1_bytes, down1[e], latent, hidden);
+    }
+
+    auto role0 = [&](int e, int r) -> const void * {
+        const uint8_t * b = weights0.data() + size_t(e) * exp0_bytes;
+        return r == 0 ? b : (r == 1 ? b + up0_bytes : b + up0_bytes + gate0_bytes);
+    };
+    auto role1 = [&](int e, int r) -> const void * {
+        const uint8_t * b = weights1.data() + size_t(e) * exp1_bytes;
+        return r == 0 ? b : (r == 1 ? b + up1_bytes : b + up1_bytes + gate1_bytes);
+    };
+
+    const declared_layout layout(latent, hidden, experts, {
+        { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
+        { GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 },
+    });
+
+    ssd::gpu::testing::tier_options opts;
+    opts.fixture = true;
+    opts.safety_mib = 32;
+    opts.margin_mib = 32;
+    opts.low_mib = 32;
+    opts.high_mib = 96;
+    opts.async_upload = true;
+    opts.deferred_upload = true;
+    opts.keep_across_requests = true;
+    opts.elastic = true;
+    opts.demand_reclaim = true;
+    opts.global = true;
+    opts.count_policy = true;
+    opts.min_count = 0.0;
+    opts.half_life = 4.0;
+    opts.max_slots = 32;
+
+    char err[512] = {};
+    void * tier = provider->testing->create(64ull << 20, &opts, err, sizeof(err));
+    if (!tier) { fail(err); }
+    if (provider->api->declare(tier, &layout.c, err, sizeof(err))) { fail(err); }
+
+    const auto x_input = make_normal(size_t(tokens) * latent, 77);
+    const auto post_norm = make_normal(latent, 99);
+    const float post_norm_eps = 1e-5f;
+    const float limit = 1.0f, beta = 1.5f, linear_beta = 2.0f;
+
+    // ---- Test 1: Decode cold miss -> deferred admit -> collect -> hit on SWIGLU / SWIGLU_CLAMP / SITU ----
+    if (provider->api->begin(tier, 1, 1, 1, err, sizeof(err))) { fail(err); }
+    ssd_vram_request dec_reqs[4];
+    const float dec_w[4] = { 0.4f, 0.3f, 0.2f, 0.1f };
+    for (int i = 0; i < 4; ++i) {
+        dec_reqs[i] = make_request(0, i, dec_w[i], up0_bytes, gate0_bytes, down0_bytes);
+    }
+    int slots[4] = {};
+    if (provider->format->prepare(tier, dec_reqs, 4, slots, err, sizeof(err))) { fail(err); }
+    for (int i = 0; i < 4; ++i) {
+        if (slots[i] != -1) { fail("expected cold miss on token 1"); }
+    }
+    const ssd_vram_activation act_swiglu = { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f };
+    if (provider->format->launch(tier, x_input.data(), size_t(latent) * sizeof(float), &act_swiglu, err, sizeof(err))) {
+        fail(err);
+    }
+    // Queue deferred uploads for experts 0..3.
+    for (int i = 0; i < 4; ++i) {
+        int queued = 0;
+        if (provider->deferred->admit(tier, &dec_reqs[i], role0(i, 0), role0(i, 1), role0(i, 2), &queued, err, sizeof(err))) {
+            fail(err);
+        }
+        if (!queued) { fail("deferred admit did not queue cold expert"); }
+    }
+    std::vector<float> contrib(4 * size_t(latent), -999.0f);
+    if (provider->api->finish(tier, contrib.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+    // Collect deferred uploads.
+    ssd_vram_request completed[8] = {};
+    int32_t aborted[8] = {};
+    int collected = 0;
+    if (provider->deferred->collect(tier, SSD_VRAM_COLLECT_ALL, completed, aborted, 8, &collected, err, sizeof(err))) {
+        fail(err);
+    }
+    if (collected != 4) { fail("expected 4 collected deferred uploads"); }
+    for (int i = 0; i < 4; ++i) {
+        if (aborted[i]) { fail("unexpected aborted deferred upload"); }
+    }
+
+    // Verify residency->held().
+    const int32_t check_ids[6] = { 0, 1, 2, 3, 4, 5 };
+    uint8_t held_flags[6] = {};
+    provider->residency->held(tier, 0, check_ids, 6, held_flags);
+    for (int i = 0; i < 4; ++i) { if (!held_flags[i]) { fail("expected expert to be held"); } }
+    for (int i = 4; i < 6; ++i) { if (held_flags[i]) { fail("expected expert not to be held"); } }
+
+    // Token 2..4: Verify SWIGLU, SWIGLU_CLAMP, SITU hits match reference!
+    const int kinds[3] = { SSD_VRAM_ACTIVATION_SWIGLU, SSD_VRAM_ACTIVATION_SWIGLU_CLAMP, SSD_VRAM_ACTIVATION_SITU };
+    for (int k = 0; k < 3; ++k) {
+        if (provider->api->begin(tier, 1, uint64_t(2 + k), 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(tier, dec_reqs, 4, slots, err, sizeof(err))) { fail(err); }
+        for (int i = 0; i < 4; ++i) {
+            if (slots[i] < 0) { fail("expected resident hit on decode"); }
+        }
+        const ssd_vram_activation act = { kinds[k], beta, linear_beta, limit };
+        if (provider->format->launch(tier, x_input.data(), size_t(latent) * sizeof(float), &act, err, sizeof(err))) {
+            fail(err);
+        }
+        contrib.assign(4 * size_t(latent), 0.0f);
+        if (provider->api->finish(tier, contrib.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        for (int i = 0; i < 4; ++i) {
+            std::vector<float> ref;
+            expert_ref(up0[i], gate0[i], down0[i], x_input.data(), kinds[k], limit, beta, linear_beta, nullptr, 0.0f, ref);
+            for (auto & v : ref) { v *= dec_w[i]; }
+            const double e = rel_l2(contrib.data() + size_t(i) * latent, ref.data(), size_t(latent));
+            if (e > 5e-3) {
+                std::fprintf(stderr, "decode kind=%d expert=%d rel_l2=%g\n", kinds[k], i, e);
+                fail("decode numerical mismatch");
+            }
+        }
+    }
+
+    // ---- Test 2: Layer 1 mixed format (Q4_K / Q8_0) sync admit + hit ----
+    if (provider->api->begin(tier, 1, 5, 1, err, sizeof(err))) { fail(err); }
+    ssd_vram_request l1_reqs[2] = {
+        make_request(1, 0, 0.6f, up1_bytes, gate1_bytes, down1_bytes),
+        make_request(1, 1, 0.4f, up1_bytes, gate1_bytes, down1_bytes),
+    };
+    int l1_slots[2] = {};
+    if (provider->format->prepare(tier, l1_reqs, 2, l1_slots, err, sizeof(err))) { fail(err); }
+    if (provider->format->launch(tier, x_input.data(), size_t(latent) * sizeof(float), &act_swiglu, err, sizeof(err))) {
+        fail(err);
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (provider->api->admit(tier, &l1_reqs[i], role1(i, 0), role1(i, 1), role1(i, 2), 0, err, sizeof(err))) {
+            fail(err);
+        }
+    }
+    if (provider->api->finish(tier, contrib.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+
+    if (provider->api->begin(tier, 1, 6, 1, err, sizeof(err))) { fail(err); }
+    if (provider->format->prepare(tier, l1_reqs, 2, l1_slots, err, sizeof(err))) { fail(err); }
+    if (l1_slots[0] < 0 || l1_slots[1] < 0) { fail("expected layer 1 Q4_K experts to be hits"); }
+    if (provider->format->launch(tier, x_input.data(), size_t(latent) * sizeof(float), &act_swiglu, err, sizeof(err))) {
+        fail(err);
+    }
+    contrib.assign(2 * size_t(latent), 0.0f);
+    if (provider->api->finish(tier, contrib.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+    for (int i = 0; i < 2; ++i) {
+        std::vector<float> ref;
+        expert_ref(up1[i], gate1[i], down1[i], x_input.data(), SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, nullptr, 0, ref);
+        for (auto & v : ref) { v *= l1_reqs[i].weight; }
+        const double e = rel_l2(contrib.data() + size_t(i) * latent, ref.data(), size_t(latent));
+        if (e > 2e-2) {
+            std::fprintf(stderr, "layer1 Q4_K expert=%d rel_l2=%g\n", i, e);
+            fail("layer 1 Q4_K decode mismatch");
+        }
+    }
+
+    // ---- Test 3: Multi-row speculative decode (prepare_rows + launch_rows) ----
+    if (provider->api->begin(tier, 1, 7, 1, err, sizeof(err))) { fail(err); }
+    int row_slots[4] = {};
+    if (provider->format->prepare_rows(tier, dec_reqs, 4, 2, row_slots, err, sizeof(err))) { fail(err); }
+    const int32_t r_req[6] = { 0, 1, 0, 2, 1, 3 };
+    const int32_t r_row[6] = { 0, 0, 1, 1, 2, 2 };
+    const float   r_w[6]   = { 0.5f, 0.5f, 0.3f, 0.7f, 0.25f, 0.75f };
+    if (provider->format->launch_rows(tier, x_input.data(), size_t(latent) * sizeof(float),
+            r_req, r_row, r_w, 6, &act_swiglu, err, sizeof(err))) { fail(err); }
+    std::vector<float> row_out(6 * size_t(latent), 0.0f);
+    if (provider->api->finish(tier, row_out.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+    for (int k = 0; k < 6; ++k) {
+        std::vector<float> ref_f32, ref_q8;
+        expert_ref(up0[r_req[k]], gate0[r_req[k]], down0[r_req[k]],
+                   x_input.data() + size_t(r_row[k]) * latent,
+                   SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, nullptr, 0, ref_f32, false);
+        expert_ref(up0[r_req[k]], gate0[r_req[k]], down0[r_req[k]],
+                   x_input.data() + size_t(r_row[k]) * latent,
+                   SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, nullptr, 0, ref_q8, true);
+        for (auto & v : ref_f32) { v *= r_w[k]; }
+        for (auto & v : ref_q8) { v *= r_w[k]; }
+        const double e = std::min(
+            rel_l2(row_out.data() + size_t(k) * latent, ref_f32.data(), size_t(latent)),
+            rel_l2(row_out.data() + size_t(k) * latent, ref_q8.data(), size_t(latent)));
+        if (e > 5e-3) {
+            std::fprintf(stderr, "launch_rows route=%d rel_l2=%g\n", k, e);
+            fail("launch_rows numerical mismatch");
+        }
+    }
+
+    // ---- Test 4: Grouped prefill with resident hits (0..3) + 7 RAM transients (4..10) +
+    //              4 SSD transients (11..14, forcing 3 ping-pong bank swaps) + host seed (15) + post_norm ----
+    if (provider->api->begin(tier, 1, 0, 0, err, sizeof(err))) { fail(err); }
+    if (provider->elastic->reserve_pass(tier, tokens, err, sizeof(err))) { fail(err); }
+    if (provider->elastic->reserve_accumulate(tier, tokens, tokens, err, sizeof(err))) { fail(err); }
+    if (!provider->prefill->transient_available(tier)) { fail("prefill transient scratch unavailable"); }
+
+    std::vector<ssd_vram_request> pre_reqs(experts);
+    for (int e = 0; e < experts; ++e) {
+        pre_reqs[size_t(e)] = make_request(0, e, 1.0f, up0_bytes, gate0_bytes, down0_bytes);
+    }
+    // Give experts 14 (SSD transient) and 15 (host-seeded) the highest route counts so they get seeded!
+    int32_t seed_counts[experts] = {};
+    for (int e = 0; e < experts; ++e) { seed_counts[e] = 1 + e; }
+    seed_counts[14] = 40;
+    seed_counts[15] = 50;
+    if (provider->prefill->seed_routes(tier, seed_counts, experts, err, sizeof(err))) { fail(err); }
+    std::vector<int> pre_slots(experts, -1);
+    if (provider->prefill->prepare(tier, pre_reqs.data(), experts, pre_slots.data(), err, sizeof(err))) { fail(err); }
+    for (int e = 0; e < 4; ++e) {
+        if (pre_slots[size_t(e)] < 0) { fail("expected resident hit in prefill"); }
+    }
+    for (int e = 4; e < experts; ++e) {
+        if (pre_slots[size_t(e)] != -1) { fail("expected non-resident miss in prefill"); }
+    }
+    ssd_vram_prefill_lane lane_info = {};
+    provider->prefill->lane(tier, &lane_info);
+    if (lane_info.engine != SSD_VRAM_PREFILL_ENGINE_BATCHED || !lane_info.post_norm) {
+        fail("expected batched prefill lane with post_norm support");
+    }
+
+    // Build routes for tokens: experts 0..14 run on GPU (0..3 resident, 4..10 RAM transient, 11..14 SSD transient);
+    // expert 15 runs on CPU (not in GPU transient list, seeded via seed_host!).
+    std::vector<int32_t> pre_routes(size_t(tokens) * nslots, -1);
+    std::vector<float>   pre_weights(size_t(tokens) * nslots, 0.0f);
+    std::mt19937 rng(123);
+    for (int t = 0; t < tokens; ++t) {
+        for (int s = 0; s < nslots; ++s) {
+            const size_t idx = size_t(t) * nslots + size_t(s);
+            const int pick = int((t * nslots + s) % experts);
+            pre_routes[idx] = pick;
+            pre_weights[idx] = 0.1f + 0.1f * float(rng() % 9);
+        }
+    }
+    stage_tracker tracker;
+    ssd_vram_prefill_transient transients[11] = {};
+    for (int i = 0; i < 7; ++i) {
+        const int e = 4 + i;
+        transients[i] = { e, SSD_VRAM_PREFILL_TRANSIENT_RAM, { role0(e, 0), role0(e, 1), role0(e, 2) }, nullptr, nullptr };
+    }
+    for (int i = 0; i < 4; ++i) {
+        const int e = 11 + i;
+        transients[7 + i] = { e, SSD_VRAM_PREFILL_TRANSIENT_SSD, { role0(e, 0), role0(e, 1), role0(e, 2) }, stage_tracker::call, &tracker };
+    }
+
+    const ssd_vram_prefill_launch pre_opts = {
+        { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f },
+        post_norm.data(), post_norm_eps, 0
+    };
+    if (provider->prefill->launch(tier, x_input.data(), size_t(latent) * sizeof(float),
+            pre_routes.data(), pre_weights.data(), nslots, tokens, transients, 11, &pre_opts, err, sizeof(err))) {
+        fail(err);
+    }
+    // Concurrently seed expert 15 from host (CPU-computed expert) while ping-pong staging runs!
+    if (provider->prefill->seed_host(tier, 15, role0(15, 0), role0(15, 1), role0(15, 2), err, sizeof(err))) { fail(err); }
+    if (provider->prefill->seed_wait(tier, 15, err, sizeof(err))) { fail(err); }
+
+    std::vector<float> pre_out(size_t(tokens) * latent, 0.0f);
+    ssd_vram_prefill_stats pre_stats = {};
+    if (provider->prefill->finish(tier, pre_out.data(), size_t(latent), &pre_stats, err, sizeof(err))) { fail(err); }
+    if (tracker.released != 4) { fail("SSD transient ring credits were not all released"); }
+    if (pre_stats.resident_experts != 4 || pre_stats.ram_transient_experts != 7 || pre_stats.ssd_transient_experts != 4) {
+        fail("unexpected prefill expert breakdown");
+    }
+
+    // Compare GPU prefill output (experts 0..14) against hand reference (allowing Q8_1 MMQ activation quant)!
+    std::vector<float> pre_ref_f32(size_t(tokens) * latent, 0.0f);
+    std::vector<float> pre_ref_q8(size_t(tokens) * latent, 0.0f);
+    for (int t = 0; t < tokens; ++t) {
+        for (int s = 0; s < nslots; ++s) {
+            const size_t idx = size_t(t) * nslots + size_t(s);
+            const int e = pre_routes[idx];
+            if (e < 0 || e == 15) { continue; }
+            std::vector<float> d_f32, d_q8;
+            expert_ref(up0[size_t(e)], gate0[size_t(e)], down0[size_t(e)],
+                       x_input.data() + size_t(t) * latent,
+                       SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, &post_norm, post_norm_eps, d_f32, false);
+            expert_ref(up0[size_t(e)], gate0[size_t(e)], down0[size_t(e)],
+                       x_input.data() + size_t(t) * latent,
+                       SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, &post_norm, post_norm_eps, d_q8, true);
+            for (int c = 0; c < latent; ++c) {
+                pre_ref_f32[size_t(t) * latent + size_t(c)] += d_f32[size_t(c)] * pre_weights[idx];
+                pre_ref_q8[size_t(t) * latent + size_t(c)]  += d_q8[size_t(c)]  * pre_weights[idx];
+            }
+        }
+    }
+    const double pre_err = std::min(
+        rel_l2(pre_out.data(), pre_ref_f32.data(), pre_ref_f32.size()),
+        rel_l2(pre_out.data(), pre_ref_q8.data(), pre_ref_q8.size()));
+    if (pre_err > 5e-3) {
+        std::fprintf(stderr, "prefill rel_l2=%g\n", pre_err);
+        fail("grouped prefill numerical mismatch");
+    }
+
+    // Complete prefill -> decode: seeds (14 & 15) should now be published and resident hits!
+    if (provider->elastic->phase_complete(tier, 1, err, sizeof(err))) { fail(err); }
+    const int32_t seeded_ids[2] = { 14, 15 };
+    uint8_t seeded_held[2] = {};
+    provider->residency->held(tier, 0, seeded_ids, 2, seeded_held);
+    if (!seeded_held[0] || !seeded_held[1]) {
+        fail("expected prefill-seeded experts 14 and 15 to be resident after phase_complete(decode)");
+    }
+
+    // Verify costs2 reports measured copy bandwidth and resident latency.
+    ssd_vram_host_costs costs = {};
+    provider->host->costs2(tier, &costs);
+    if (!(costs.pageable_us_per_mb > 0.0) || !(costs.resident_call_us > 0.0 || costs.resident_expert_us > 0.0)) {
+        fail("costs2 did not report measured Vulkan timings");
+    }
+
+    provider->api->destroy(tier);
+
+    // ---- Test 5: Automatic-budget elastic reserve() + preload_slots() + preload() -> decode hit ----
+    {
+        ssd::gpu::testing::tier_options auto_opts = opts;
+        auto_opts.max_slots = 16;
+        void * ptier = provider->testing->create(UINT64_MAX, &auto_opts, err, sizeof(err));
+        if (!ptier) { fail(err); }
+        if (provider->api->declare(ptier, &layout.c, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->reserve(ptier, err, sizeof(err))) { fail(err); }
+        int avail = 0;
+        if (provider->elastic->preload_slots(ptier, &avail, err, sizeof(err))) { fail(err); }
+        if (avail < 2) { fail("expected preload_slots >= 2 after reserve()"); }
+        ssd_vram_request pre_r[2] = {
+            make_request(0, 0, 0.7f, up0_bytes, gate0_bytes, down0_bytes),
+            make_request(0, 1, 0.3f, up0_bytes, gate0_bytes, down0_bytes),
+        };
+        for (int i = 0; i < 2; ++i) {
+            int accepted = 0;
+            if (provider->elastic->preload(ptier, &pre_r[i], role0(i, 0), role0(i, 1), role0(i, 2), &accepted, err, sizeof(err))) {
+                fail(err);
+            }
+            if (!accepted) { fail("expected preload() to accept expert"); }
+        }
+        if (provider->api->begin(ptier, 1, 1, 1, err, sizeof(err))) { fail(err); }
+        int pslots[2] = {};
+        if (provider->format->prepare(ptier, pre_r, 2, pslots, err, sizeof(err))) { fail(err); }
+        if (pslots[0] < 0 || pslots[1] < 0) { fail("expected preloaded experts to be immediate decode hits"); }
+        if (provider->format->launch(ptier, x_input.data(), size_t(latent) * sizeof(float), &act_swiglu, err, sizeof(err))) {
+            fail(err);
+        }
+        std::vector<float> pout(2 * size_t(latent), 0.0f);
+        if (provider->api->finish(ptier, pout.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        for (int i = 0; i < 2; ++i) {
+            std::vector<float> ref;
+            expert_ref(up0[i], gate0[i], down0[i], x_input.data(), SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, nullptr, 0, ref);
+            for (auto & v : ref) { v *= pre_r[i].weight; }
+            const double e = rel_l2(pout.data() + size_t(i) * latent, ref.data(), size_t(latent));
+            if (e > 5e-3) {
+                std::fprintf(stderr, "preload decode expert=%d rel_l2=%g\n", i, e);
+                fail("preloaded decode numerical mismatch");
+            }
+        }
+        provider->api->destroy(ptier);
+    }
+
+    std::printf("VULKAN_VRAM_TIER_PASS prefill_rel_l2=%.6f copy_gbps=%.2f\n",
+        pre_err, costs.pageable_us_per_mb > 0.0 ? 1e3 / costs.pageable_us_per_mb : 0.0);
+    return 0;
+}

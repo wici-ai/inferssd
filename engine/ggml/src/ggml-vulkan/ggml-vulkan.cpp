@@ -1,5 +1,6 @@
 #include "ggml-vulkan.h"
 #include "gpu/graph-lane.h"
+#include "vulkan-vram-tier.h"
 #include <vulkan/vulkan_core.h>
 #if defined(GGML_VULKAN_RUN_TESTS) || defined(GGML_VULKAN_CHECK_RESULTS)
 #include <chrono>
@@ -245,6 +246,84 @@ struct vk_command_pool {
 // This could be per vk_queue if we stopped having two vk_queue structures
 // sharing the same vk::Queue.
 static std::mutex queue_mutex;
+
+static constexpr size_t GGML_VK_MAX_OOM_DEVICES = 32;
+struct ggml_vk_oom_reclaimer_entry {
+    std::mutex mutex;
+    ssd::gpu::vk_oom_reclaimer_fn callback = nullptr;
+    void * userdata = nullptr;
+};
+static std::array<ggml_vk_oom_reclaimer_entry, GGML_VK_MAX_OOM_DEVICES> g_vk_oom_reclaimers;
+static thread_local bool g_vk_oom_reclaimer_active = false;
+static thread_local bool g_vk_oom_reclaimer_suppressed = false;
+
+namespace ssd { namespace gpu {
+bool vk_oom_reclaimer_register(int device, vk_oom_reclaimer_fn callback, void * userdata) {
+    if (device < 0 || size_t(device) >= GGML_VK_MAX_OOM_DEVICES || !callback) {
+        return false;
+    }
+    auto & entry = g_vk_oom_reclaimers[size_t(device)];
+    std::lock_guard<std::mutex> lock(entry.mutex);
+    if (entry.callback != nullptr) {
+        return false;
+    }
+    entry.callback = callback;
+    entry.userdata = userdata;
+    return true;
+}
+
+bool vk_oom_reclaimer_unregister(int device, vk_oom_reclaimer_fn callback, void * userdata) {
+    if (device < 0 || size_t(device) >= GGML_VK_MAX_OOM_DEVICES || !callback) {
+        return false;
+    }
+    auto & entry = g_vk_oom_reclaimers[size_t(device)];
+    std::lock_guard<std::mutex> lock(entry.mutex);
+    if (entry.callback != callback || entry.userdata != userdata) {
+        return false;
+    }
+    entry.callback = nullptr;
+    entry.userdata = nullptr;
+    return true;
+}
+
+vk_oom_reclaimer_suppress::vk_oom_reclaimer_suppress() : prev(g_vk_oom_reclaimer_suppressed) {
+    g_vk_oom_reclaimer_suppressed = true;
+}
+
+vk_oom_reclaimer_suppress::~vk_oom_reclaimer_suppress() {
+    g_vk_oom_reclaimer_suppressed = prev;
+}
+}} // namespace ssd::gpu
+
+static int ggml_vk_oom_reclaimer_invoke(size_t device, size_t requested_bytes, size_t * freed_bytes) {
+    if (freed_bytes) {
+        *freed_bytes = 0;
+    }
+    if (g_vk_oom_reclaimer_active || g_vk_oom_reclaimer_suppressed || device >= GGML_VK_MAX_OOM_DEVICES) {
+        return 0;
+    }
+    ssd::gpu::vk_oom_reclaimer_fn cb = nullptr;
+    void * userdata = nullptr;
+    {
+        auto & entry = g_vk_oom_reclaimers[device];
+        std::lock_guard<std::mutex> lock(entry.mutex);
+        cb = entry.callback;
+        userdata = entry.userdata;
+    }
+    if (!cb) {
+        return 0;
+    }
+    struct active_guard {
+        active_guard() { g_vk_oom_reclaimer_active = true; }
+        ~active_guard() { g_vk_oom_reclaimer_active = false; }
+    } guard;
+    size_t freed = 0;
+    const int rc = cb(userdata, requested_bytes, &freed);
+    if (freed_bytes) {
+        *freed_bytes = freed;
+    }
+    return rc;
+}
 
 struct vk_queue {
     uint32_t queue_family_index;
@@ -785,7 +864,7 @@ struct vk_device_struct {
 
     bool pipeline_executable_properties_support {};
 
-    size_t idx;
+    size_t idx = SIZE_MAX;
 
     bool mul_mat_l[GGML_TYPE_COUNT];
     bool mul_mat_m[GGML_TYPE_COUNT];
@@ -864,7 +943,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_pad_f32;
     vk_pipeline pipeline_roll_f32;
     vk_pipeline pipeline_dsv4_hc_comb_f32, pipeline_dsv4_hc_pre_f32, pipeline_dsv4_hc_post_f32;
-    vk_pipeline pipeline_repeat_f32, pipeline_repeat_back_f32;
+    vk_pipeline pipeline_repeat_f32, pipeline_repeat_u16, pipeline_repeat_back_f32;
     vk_pipeline pipeline_cpy_f32_f32, pipeline_cpy_f32_f16, pipeline_cpy_f16_f16, pipeline_cpy_f16_f32, pipeline_cpy_f32_bf16, pipeline_cpy_f32_i32, pipeline_cpy_i32_f32;
     vk_pipeline pipeline_contig_cpy_f32_f32, pipeline_contig_cpy_f32_f16, pipeline_contig_cpy_f16_f16, pipeline_contig_cpy_f16_f32, pipeline_contig_cpy_f32_bf16, pipeline_contig_cpy_f32_i32, pipeline_contig_cpy_i32_f32;
     vk_pipeline pipeline_cpy_f32_quant[GGML_TYPE_COUNT];
@@ -923,10 +1002,13 @@ struct vk_device_struct {
     vk_pipeline pipeline_swiglu_oai[2];
     vk_pipeline pipeline_geglu_erf[2];
     vk_pipeline pipeline_geglu_quick[2];
+    vk_pipeline pipeline_swiglu_clamp[2];
 
     vk_pipeline pipeline_leaky_relu_f32;
     vk_pipeline pipeline_silu_back_f32;
     vk_pipeline pipeline_diag_mask_inf_f32;
+    vk_pipeline pipeline_row_mask[2];
+    vk_pipeline pipeline_top_k_mask[2];
     vk_pipeline pipeline_soft_max_f32, pipeline_soft_max_f32_f16;
     vk_pipeline pipeline_soft_max_f32_wg512, pipeline_soft_max_f32_f16_wg512;
     vk_pipeline pipeline_soft_max_back_f32;
@@ -1534,6 +1616,7 @@ struct vk_op_argsort_push_constants {
     uint32_t outer_end;
     uint32_t inner_start;
     uint32_t inner_end;
+    uint32_t ncols_out;
 };
 
 struct vk_op_topk_push_constants {
@@ -1545,6 +1628,41 @@ struct vk_op_topk_push_constants {
     uint32_t first_pass;
     uint32_t last_pass;
 };
+
+struct vk_op_top_k_mask_push_constants {
+    uint32_t n_kv;
+    uint32_t ne1;
+    uint32_t ne2;
+    uint32_t nrows;
+    uint32_t m1;
+    uint32_t m2;
+    uint32_t m3;
+    uint32_t n_top;
+    uint32_t n_pick;
+    uint32_t n_blk;
+    uint32_t n_extra;
+    uint32_t sm1;
+    uint32_t sm2;
+    uint32_t sm3;
+    uint32_t sd1;
+    uint32_t sd2;
+    uint32_t sd3;
+    uint32_t sk1;
+    uint32_t sk2;
+    uint32_t sk3;
+    uint32_t ss1;
+    uint32_t ss2;
+    uint32_t ss3;
+    uint32_t sb1;
+    uint32_t se1;
+    uint32_t se2;
+    uint32_t se3;
+    uint32_t off_mk;
+    uint32_t off_sb;
+    uint32_t off_ed;
+    uint32_t flags;
+};
+static_assert(sizeof(vk_op_top_k_mask_push_constants) <= 128, "top_k_mask push constants must fit in 128 bytes");
 
 struct vk_op_im2col_push_constants {
     uint64_t dst_addr;
@@ -2900,36 +3018,48 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         } catch (const vk::SystemError& e) {
         }
     } else {
-        for (auto it = req_flags_list.begin(); it != req_flags_list.end(); it++) {
-            const auto & req_flags = *it;
-
-            const std::vector<uint32_t> memory_type_indices = ggml_vk_find_memory_properties(&mem_props, &mem_req, req_flags);
-
-            if (memory_type_indices.empty()) {
-                continue;
-            }
-            buf->memory_property_flags = req_flags;
-
+        for (;;) {
             bool done = false;
+            std::exception_ptr last_err;
+            for (auto it = req_flags_list.begin(); it != req_flags_list.end(); it++) {
+                const auto & req_flags = *it;
 
-            for (auto mtype_it = memory_type_indices.begin(); mtype_it != memory_type_indices.end(); mtype_it++) {
-                try {
-                    buf->device_memory = device->device.allocateMemory({ mem_req.size, *mtype_it, &mem_flags_info });
-                    done = true;
-                    break;
-                } catch (const vk::SystemError& e) {
-                    // loop and retry
-                    // during last attempt throw the exception
-                    if (it + 1 == req_flags_list.end() && mtype_it + 1 == memory_type_indices.end()) {
-                        device->device.destroyBuffer(buf->buffer);
-                        throw e;
+                const std::vector<uint32_t> memory_type_indices = ggml_vk_find_memory_properties(&mem_props, &mem_req, req_flags);
+
+                if (memory_type_indices.empty()) {
+                    continue;
+                }
+                buf->memory_property_flags = req_flags;
+
+                for (auto mtype_it = memory_type_indices.begin(); mtype_it != memory_type_indices.end(); mtype_it++) {
+                    try {
+                        buf->device_memory = device->device.allocateMemory({ mem_req.size, *mtype_it, &mem_flags_info });
+                        done = true;
+                        break;
+                    } catch (const vk::SystemError& e) {
+                        last_err = std::current_exception();
                     }
+                }
+
+                if (done) {
+                    break;
                 }
             }
 
             if (done) {
                 break;
             }
+            if (last_err) {
+                size_t freed = 0;
+                if (ggml_vk_oom_reclaimer_invoke(device->idx, mem_req.size, &freed) > 0 && freed > 0) {
+                    GGML_LOG_WARN("ggml_vulkan: device %zu allocation of %.2f MiB OOM; reclaimer freed %.2f MiB, retrying\n",
+                                  device->idx, mem_req.size / 1048576.0, freed / 1048576.0);
+                    continue;
+                }
+                device->device.destroyBuffer(buf->buffer);
+                std::rethrow_exception(last_err);
+            }
+            break;
         }
     }
 
@@ -3088,7 +3218,7 @@ static void ggml_vk_bind_sparse(vk_buffer& buf, const std::vector<vk::SparseMemo
 static bool ggml_vk_buffer_set_committed(vk_buffer& buf, size_t bytes) {
     GGML_ASSERT(buf->sparse);
     vk_device& device = buf->device;
-    std::lock_guard<std::recursive_mutex> guard(device->mutex);
+    std::unique_lock<std::recursive_mutex> guard(device->mutex);
 
     const size_t block = buf->sparse_block;
     const size_t target = std::min(buf->size, (bytes + block - 1) / block * block);
@@ -3111,18 +3241,34 @@ static bool ggml_vk_buffer_set_committed(vk_buffer& buf, size_t bytes) {
         return true;
     }
 
-    const size_t more = target - buf->committed;
+    size_t more = target - buf->committed;
     const vk::MemoryPriorityAllocateInfoEXT mem_priority_info { 1.0f };
     vk::MemoryAllocateFlagsInfo mem_flags_info { device->buffer_device_address ? vk::MemoryAllocateFlags(vk::MemoryAllocateFlagBits::eDeviceAddress) : vk::MemoryAllocateFlags() };
     if (device->memory_priority) {
         mem_flags_info.setPNext(&mem_priority_info);
     }
     vk::DeviceMemory memory;
-    try {
-        memory = device->device.allocateMemory({ (more + block - 1) / block * block, buf->sparse_memory_type, &mem_flags_info });
-    } catch (const vk::SystemError& e) {
-        GGML_LOG_ERROR("ggml_vulkan: no memory for %.2f MiB more of a growable buffer: %s\n", more/1048576.0, e.what());
-        return false;
+    for (;;) {
+        try {
+            memory = device->device.allocateMemory({ (more + block - 1) / block * block, buf->sparse_memory_type, &mem_flags_info });
+            break;
+        } catch (const vk::SystemError& e) {
+            size_t freed = 0;
+            guard.unlock();
+            const int reclaimed = ggml_vk_oom_reclaimer_invoke(device->idx, more, &freed);
+            guard.lock();
+            if (reclaimed > 0 && freed > 0) {
+                GGML_LOG_WARN("ggml_vulkan: device %zu growable buffer +%.2f MiB OOM; reclaimer freed %.2f MiB, retrying\n",
+                              device->idx, more / 1048576.0, freed / 1048576.0);
+                if (target <= buf->committed) {
+                    return true;
+                }
+                more = target - buf->committed;
+                continue;
+            }
+            GGML_LOG_ERROR("ggml_vulkan: no memory for %.2f MiB more of a growable buffer: %s\n", more/1048576.0, e.what());
+            return false;
+        }
     }
     ggml_vk_bind_sparse(buf, { { buf->committed, more, memory, 0 } });
     buf->sparse_memory.push_back({ memory, more });
@@ -4869,6 +5015,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32, "dsv4_hc_post_f32", dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_push_constants), {512, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_repeat_f32, "repeat_f32", repeat_f32_len, repeat_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_repeat_u16, "repeat_u16", repeat_u16_len, repeat_u16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_repeat_back_f32, "repeat_back_f32", repeat_back_f32_len, repeat_back_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
 
 #define CREATE_UNARY(name)  \
@@ -4917,12 +5064,17 @@ static void ggml_vk_load_shaders(vk_device& device) {
     CREATE_GLU(swiglu_oai)
     CREATE_GLU(geglu_erf)
     CREATE_GLU(geglu_quick)
+    CREATE_GLU(swiglu_clamp)
 #undef CREATE_GLU
 
     ggml_vk_create_pipeline(device, device->pipeline_leaky_relu_f32, "leaky_relu_f32", leaky_relu_f32_len, leaky_relu_f32_data, "main", 2, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_silu_back_f32, "silu_back_f32", silu_back_f32_len, silu_back_f32_data, "main", 3, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_diag_mask_inf_f32, "diag_mask_inf_f32", diag_mask_inf_f32_len, diag_mask_inf_f32_data, "main", 2, sizeof(vk_op_diag_mask_push_constants), {1, 512, 1}, {}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_row_mask[0], "row_mask_f32", row_mask_f32_len, row_mask_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_row_mask[1], "row_mask_f16", row_mask_f16_len, row_mask_f16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_top_k_mask[0], "top_k_mask_f32", top_k_mask_f32_len, top_k_mask_f32_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_top_k_mask[1], "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32, "soft_max_f32", soft_max_f32_len, soft_max_f32_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32_wg512, "soft_max_f32_wg512", soft_max_f32_len, soft_max_f32_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 512 }, 1);
@@ -5433,6 +5585,7 @@ static vk_device ggml_vk_get_device(size_t idx) {
             last_struct = (VkBaseOutStructure *)&external_memory_host_props;
         }
 
+        device->idx = idx;
         device->physical_device.getProperties2(&props2);
         device->properties = props2.properties;
         device->vendor_id = device->properties.vendorID;
@@ -9978,6 +10131,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         if (ggml_type_size(src0->type) == sizeof(float) && ggml_type_size(dst->type) == sizeof(float)) {
             return ctx->device->pipeline_repeat_f32;
         }
+        if (ggml_type_size(src0->type) == sizeof(uint16_t) && ggml_type_size(dst->type) == sizeof(uint16_t)) {
+            return ctx->device->pipeline_repeat_u16;
+        }
         return nullptr;
     case GGML_OP_REPEAT_BACK:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
@@ -10107,6 +10263,8 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
                 return ctx->device->pipeline_geglu_erf[dst->type == GGML_TYPE_F16];
             case GGML_GLU_OP_GEGLU_QUICK:
                 return ctx->device->pipeline_geglu_quick[dst->type == GGML_TYPE_F16];
+            case GGML_GLU_OP_SWIGLU_CLAMP:
+                return ctx->device->pipeline_swiglu_clamp[dst->type == GGML_TYPE_F16];
             default:
                 break;
         }
@@ -10114,6 +10272,11 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
     case GGML_OP_DIAG_MASK_INF:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             return ctx->device->pipeline_diag_mask_inf_f32;
+        }
+        return nullptr;
+    case GGML_OP_ROW_MASK:
+        if (src0->type == GGML_TYPE_I32 && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16)) {
+            return ctx->device->pipeline_row_mask[dst->type == GGML_TYPE_F16];
         }
         return nullptr;
     case GGML_OP_SOFT_MAX:
@@ -10727,6 +10890,7 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
     case GGML_OP_UPSCALE:
     case GGML_OP_UNARY:
     case GGML_OP_GLU:
+    case GGML_OP_ROW_MASK:
     case GGML_OP_CONV_2D_DW:
         {
             uint32_t ne = ggml_nelements(dst);
@@ -11888,6 +12052,84 @@ static void ggml_vk_diag_mask_inf(ggml_backend_vk_context * ctx, vk_context& sub
     ggml_vk_op_f32<vk_op_diag_mask_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_DIAG_MASK_INF, { (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], op_params[0] });
 }
 
+static void ggml_vk_row_mask(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+    vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, dst, ggml_nelements(dst));
+    ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_ROW_MASK, std::move(p));
+}
+
+static void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * mask   = dst->src[0];
+    const ggml_tensor * top_k  = dst->src[1];
+    const ggml_tensor * score  = dst->src[2];
+    const ggml_tensor * blocks = dst->src[3];
+    const ggml_tensor * extra  = dst->src[4];
+
+    const uint32_t nrows = (uint32_t)ggml_nrows(dst);
+    if (nrows == 0 || mask->ne[0] == 0) {
+        return;
+    }
+
+    const size_t tm = ggml_type_size(mask->type);
+    const size_t td = ggml_type_size(dst->type);
+    const size_t ti = sizeof(int32_t);
+    const size_t tf = sizeof(float);
+
+    const uint32_t off_m = (uint32_t)(get_misalign_bytes(ctx, mask) / tm);
+    const uint32_t off_k = (uint32_t)(get_misalign_bytes(ctx, top_k) / ti);
+    const uint32_t off_s = score  ? (uint32_t)(get_misalign_bytes(ctx, score)  / tf) : 0u;
+    const uint32_t off_b = blocks ? (uint32_t)(get_misalign_bytes(ctx, blocks) / ti) : 0u;
+    const uint32_t off_e = extra  ? (uint32_t)(get_misalign_bytes(ctx, extra)  / ti) : 0u;
+    const uint32_t off_d = (uint32_t)(get_misalign_bytes(ctx, dst) / td);
+
+    const uint32_t n_pick = (uint32_t)(blocks ? blocks->ne[1] : score ? score->ne[0] : mask->ne[0]);
+
+    vk_op_top_k_mask_push_constants pc {
+        (uint32_t)mask->ne[0],
+        (uint32_t)dst->ne[1],
+        (uint32_t)dst->ne[2],
+        nrows,
+        (uint32_t)mask->ne[1],
+        (uint32_t)mask->ne[2],
+        (uint32_t)mask->ne[3],
+        (uint32_t)top_k->ne[0],
+        n_pick,
+        blocks ? (uint32_t)blocks->ne[0] : 1u,
+        extra  ? (uint32_t)extra->ne[0]  : 0u,
+        (uint32_t)(mask->nb[1] / tm), (uint32_t)(mask->nb[2] / tm), (uint32_t)(mask->nb[3] / tm),
+        (uint32_t)(dst->nb[1]  / td), (uint32_t)(dst->nb[2]  / td), (uint32_t)(dst->nb[3]  / td),
+        (uint32_t)(top_k->nb[1] / ti), (uint32_t)(top_k->nb[2] / ti), (uint32_t)(top_k->nb[3] / ti),
+        score  ? (uint32_t)(score->nb[1] / tf) : 0u,
+        score  ? (uint32_t)(score->nb[2] / tf) : 0u,
+        score  ? (uint32_t)(score->nb[3] / tf) : 0u,
+        blocks ? (uint32_t)(blocks->nb[1] / ti) : 0u,
+        extra  ? (uint32_t)(extra->nb[1] / ti) : 0u,
+        extra  ? (uint32_t)(extra->nb[2] / ti) : 0u,
+        extra  ? (uint32_t)(extra->nb[3] / ti) : 0u,
+        (off_m & 0xFFFFu) | ((off_k & 0xFFFFu) << 16),
+        (off_s & 0xFFFFu) | ((off_b & 0xFFFFu) << 16),
+        (off_e & 0xFFFFu) | ((off_d & 0xFFFFu) << 16),
+        (score ? 1u : 0u) | (blocks ? 2u : 0u),
+    };
+
+    vk_pipeline pipeline = ctx->device->pipeline_top_k_mask[dst->type == GGML_TYPE_F16];
+
+    vk_subbuffer mask_buf   = ggml_vk_tensor_subbuffer(ctx, mask, true);
+    vk_subbuffer top_k_buf  = ggml_vk_tensor_subbuffer(ctx, top_k, true);
+    vk_subbuffer score_buf  = score  ? ggml_vk_tensor_subbuffer(ctx, score, true)  : top_k_buf;
+    vk_subbuffer blocks_buf = blocks ? ggml_vk_tensor_subbuffer(ctx, blocks, true) : top_k_buf;
+    vk_subbuffer extra_buf  = extra  ? ggml_vk_tensor_subbuffer(ctx, extra, true)  : top_k_buf;
+    vk_subbuffer dst_buf    = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    std::array<uint32_t, 3> elements = {
+        std::min(nrows, ctx->device->properties.limits.maxComputeWorkGroupCount[0]),
+        1u,
+        1u,
+    };
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { mask_buf, top_k_buf, score_buf, blocks_buf, extra_buf, dst_buf }, pc, elements);
+}
+
 static void ggml_vk_soft_max(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, ggml_tensor * dst) {
     float * op_params = (float *)dst->op_params;
 
@@ -12085,22 +12327,24 @@ static void ggml_vk_rope(ggml_backend_vk_context * ctx, vk_context& subctx, cons
         ggml_vk_make_rope_constants(cgraph->nodes[node_idx], src0, src2 != nullptr, backprop, set_rows_stride));
 }
 
-static void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
-    const uint32_t * op_params = (const uint32_t *)dst->op_params;
-
+static void ggml_vk_argsort_impl(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst, uint32_t order, uint32_t ncols_out) {
     uint32_t ncols = src0->ne[0];
     uint32_t nrows = ggml_nrows(src0);
 
-    uint32_t ncols_pad_log2 = (uint32_t)ceilf(log2f(float(ncols)));
-    uint32_t ncolsp2 = 1 << ncols_pad_log2;
+    uint32_t ncols_pad_log2 = 0;
+    while ((1ULL << ncols_pad_log2) < ncols) {
+        ++ncols_pad_log2;
+    }
+    uint32_t ncolsp2 = 1u << ncols_pad_log2;
 
-    vk_op_argsort_push_constants pc { ncols, ncolsp2, ncols_pad_log2, nrows, op_params[0], 0, 0, 0, 0, };
+    vk_op_argsort_push_constants pc { ncols, ncolsp2, ncols_pad_log2, nrows, order, 0, 0, 0, 0, ncols_out };
 
     // Pick the largest workgroup size <= ncolsp2
-    uint32_t pipeline_idx = std::min(ncols_pad_log2, num_argsort_pipelines - 1);
+    const uint32_t wg_log2 = std::min(ctx->device->max_workgroup_size_log2, num_argsort_pipelines - 1);
+    uint32_t pipeline_idx = std::min(ncols_pad_log2, wg_log2);
 
     // Use the "small" argsort shader if the whole sort can be done by a single workgroup.
-    bool use_small = ncols_pad_log2 <= ctx->device->max_workgroup_size_log2 &&
+    bool use_small = ncols_pad_log2 <= wg_log2 &&
                      ctx->device->pipeline_argsort_f32[pipeline_idx] != nullptr;
 
     vk_pipeline pipeline = use_small ? ctx->device->pipeline_argsort_f32[pipeline_idx]
@@ -12135,7 +12379,7 @@ static void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, c
     {
         vk_op_argsort_push_constants pc2 = pc;
         pc2.outer_start = 0;
-        pc2.outer_end = std::min(ncols_pad_log2, ctx->device->max_workgroup_size_log2);
+        pc2.outer_end = std::min(ncols_pad_log2, wg_log2);
         pc2.inner_start = 0;
         pc2.inner_end = 100;
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
@@ -12144,7 +12388,7 @@ static void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, c
     if (!use_small) {
         ggml_vk_sync_buffers(ctx, subctx);
         // Loop over outer/inner passes, synchronizing between each pass.
-        for (uint32_t outer = ctx->device->max_workgroup_size_log2; outer < ncols_pad_log2; ++outer) {
+        for (uint32_t outer = wg_log2; outer < ncols_pad_log2; ++outer) {
             for (uint32_t inner = 0; inner < outer + 1; ++inner) {
                 vk_op_argsort_push_constants pc2 = pc;
                 pc2.outer_start = outer;
@@ -12160,7 +12404,7 @@ static void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, c
                     pipeline = ctx->device->pipeline_argsort_large_f32[pipeline_idx];
                 } else {
                     // Smaller workgroup empirically seems to perform better
-                    pipeline = ctx->device->pipeline_argsort_large_f32[pipeline_idx - 2];
+                    pipeline = ctx->device->pipeline_argsort_large_f32[pipeline_idx >= 2 ? pipeline_idx - 2 : 0];
                 }
                 ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
                 ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, subbuf1, dst_buf }, pc2, elements);
@@ -12171,10 +12415,25 @@ static void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, c
     }
 }
 
+static void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+    const uint32_t * op_params = (const uint32_t *)dst->op_params;
+    ggml_vk_argsort_impl(ctx, subctx, src0, dst, op_params[0], (uint32_t)dst->ne[0]);
+}
+
 static void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     uint32_t ncols = src0->ne[0];
     uint32_t nrows = ggml_nrows(src0);
     uint32_t k = dst->ne[0];
+
+    uint32_t min_pipeline_check = 0;
+    while ((1ULL << min_pipeline_check) <= k) {
+        ++min_pipeline_check;
+    }
+    min_pipeline_check = std::max(min_pipeline_check, ctx->device->subgroup_size_log2);
+    if (min_pipeline_check >= num_topk_pipelines || !ctx->device->pipeline_topk_f32[min_pipeline_check]) {
+        ggml_vk_argsort_impl(ctx, subctx, src0, dst, GGML_SORT_ORDER_DESC, k);
+        return;
+    }
 
     vk_op_topk_push_constants pc { ncols, ncols, ncols, k, nrows, 0, 0 };
 
@@ -13891,6 +14150,7 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
         case GGML_GLU_OP_SWIGLU_OAI:
         case GGML_GLU_OP_GEGLU_ERF:
         case GGML_GLU_OP_GEGLU_QUICK:
+        case GGML_GLU_OP_SWIGLU_CLAMP:
             ggml_vk_glu(ctx, compute_ctx, src0, src1, node);
             break;
         default:
@@ -13899,6 +14159,14 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
         break;
     case GGML_OP_DIAG_MASK_INF:
         ggml_vk_diag_mask_inf(ctx, compute_ctx, src0, node);
+
+        break;
+    case GGML_OP_ROW_MASK:
+        ggml_vk_row_mask(ctx, compute_ctx, src0, node);
+
+        break;
+    case GGML_OP_TOP_K_MASK:
+        ggml_vk_top_k_mask(ctx, compute_ctx, node);
 
         break;
     case GGML_OP_SOFT_MAX:
@@ -16004,7 +16272,9 @@ void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total
             *total += heap.size;
 
             if (membudget_supported && i < budgetprops.heapUsage.size()) {
-                *free += budgetprops.heapBudget[i] - budgetprops.heapUsage[i];
+                if (budgetprops.heapBudget[i] > budgetprops.heapUsage[i]) {
+                    *free += budgetprops.heapBudget[i] - budgetprops.heapUsage[i];
+                }
             } else {
                 *free += heap.size;
             }
@@ -16217,6 +16487,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 case GGML_GLU_OP_SWIGLU_OAI:
                 case GGML_GLU_OP_GEGLU_ERF:
                 case GGML_GLU_OP_GEGLU_QUICK:
+                case GGML_GLU_OP_SWIGLU_CLAMP:
                     return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
                            (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
                            (op->src[0]->type == op->type);
@@ -16468,7 +16739,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 return false;
             }
         case GGML_OP_REPEAT:
-            return ggml_type_size(op->type) == sizeof(float) && ggml_type_size(op->src[0]->type) == sizeof(float);
+            return op->src[0]->type == op->type && !ggml_is_quantized(op->type) &&
+                   (ggml_type_size(op->type) == sizeof(float) || ggml_type_size(op->type) == sizeof(uint16_t));
         case GGML_OP_REPEAT_BACK:
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_ROPE:
@@ -16532,15 +16804,49 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (!ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[0])) {
                     return false;
                 }
-                // We could potentially support larger, using argsort to sort the
-                // whole thing. Not clear if this is needed.
-                uint32_t min_pipeline = (uint32_t)log2f(float(op->ne[0])) + 1;
-                if (min_pipeline >= num_topk_pipelines ||
-                    !device->pipeline_topk_f32[min_pipeline]) {
+                if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_I32) {
                     return false;
                 }
+                if (op->ne[0] <= 0 || op->src[0]->ne[0] <= 0 || op->ne[0] > op->src[0]->ne[0]) {
+                    return false;
+                }
+                const uint64_t k = (uint64_t)op->ne[0];
+                uint32_t min_pipeline = 0;
+                while ((1ULL << min_pipeline) <= k) {
+                    ++min_pipeline;
+                }
+                min_pipeline = std::max(min_pipeline, device->subgroup_size_log2);
+                if (min_pipeline < num_topk_pipelines &&
+                    device->pipeline_topk_f32[min_pipeline]) {
+                    return true;
+                }
+                // Larger k falls back to descending argsort writing the top k indices per row.
+                const uint64_t ncols = (uint64_t)op->src[0]->ne[0];
+                const uint64_t nrows = (uint64_t)ggml_nrows(op->src[0]);
+                uint32_t ncols_pad_log2 = 0;
+                while ((1ULL << ncols_pad_log2) < ncols) {
+                    ++ncols_pad_log2;
+                }
+                if (ncols_pad_log2 > 30) {
+                    return false;
+                }
+                const uint64_t ncolsp2 = 1ULL << ncols_pad_log2;
+                const uint32_t wg_log2 = std::min(device->max_workgroup_size_log2, num_argsort_pipelines - 1);
+                const bool use_small = ncols_pad_log2 <= wg_log2 &&
+                                       device->pipeline_argsort_f32[ncols_pad_log2] != nullptr;
+                if (use_small) {
+                    return nrows <= (uint64_t)std::numeric_limits<uint32_t>::max() / ncols;
+                }
+                if (!device->vulkan_memory_model) {
+                    return false;
+                }
+                if (nrows > (uint64_t)std::numeric_limits<uint32_t>::max() / ncolsp2) {
+                    return false;
+                }
+                const uint64_t tmp_bytes = ncolsp2 * nrows * 2ULL * sizeof(int);
+                return tmp_bytes <= device->properties.limits.maxStorageBufferRange &&
+                       tmp_bytes <= device->max_memory_allocation_size;
             }
-            return true;
         case GGML_OP_UPSCALE:
             if (op->op_params[0] & GGML_SCALE_FLAG_ANTIALIAS) {
                 if ((op->op_params[0] & 0xFF) != GGML_SCALE_MODE_BILINEAR) {
@@ -16554,7 +16860,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             return op->src[0]->type == op->src[1]->type && op->src[0]->type == op->type &&
                    (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_I32);
         case GGML_OP_CONCAT:
-            return ggml_type_size(op->src[0]->type) == ggml_type_size(GGML_TYPE_F32);
+            return op->src[0]->type == op->src[1]->type && op->src[0]->type == op->type &&
+                   (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_I32);
         case GGML_OP_ADD1:
             return (op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32)
                 || (op->src[0]->type == GGML_TYPE_F16 && op->src[1]->type == GGML_TYPE_F32)
@@ -16581,6 +16888,66 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_DIAG_MASK_INF:
             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
+        case GGML_OP_ROW_MASK:
+            {
+                const int64_t ne = ggml_nelements(op);
+                return op->src[0]->type == GGML_TYPE_I32 &&
+                       ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op) &&
+                       (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
+                       ne <= (int64_t)std::numeric_limits<uint32_t>::max() &&
+                       CEIL_DIV((uint64_t)ne, 262144ULL) <= device->properties.limits.maxComputeWorkGroupCount[2];
+            }
+        case GGML_OP_TOP_K_MASK:
+            {
+                if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16) {
+                    return false;
+                }
+                const ggml_tensor * mask   = op->src[0];
+                const ggml_tensor * top_k  = op->src[1];
+                const ggml_tensor * score  = op->src[2];
+                const ggml_tensor * blocks = op->src[3];
+                const ggml_tensor * extra  = op->src[4];
+                if (!mask || !top_k || mask->type != op->type || top_k->type != GGML_TYPE_I32) {
+                    return false;
+                }
+                if ((score && score->type != GGML_TYPE_F32) ||
+                    (blocks && blocks->type != GGML_TYPE_I32) ||
+                    (extra && extra->type != GGML_TYPE_I32)) {
+                    return false;
+                }
+                const uint64_t max_misalign = device->properties.limits.minStorageBufferOffsetAlignment;
+                if (max_misalign / 2 > (uint64_t)std::numeric_limits<uint16_t>::max()) {
+                    return false;
+                }
+                auto tensor_ok = [&](const ggml_tensor * t) {
+                    if (!t) {
+                        return true;
+                    }
+                    const size_t ts = ggml_type_size(t->type);
+                    if (t->nb[0] != ts || (t->nb[1] % ts) != 0 || (t->nb[2] % ts) != 0 || (t->nb[3] % ts) != 0) {
+                        return false;
+                    }
+                    uint64_t span = 0;
+                    for (int d = 0; d < 4; ++d) {
+                        if (t->ne[d] > 1) {
+                            const uint64_t step = (uint64_t)(t->nb[d] / ts);
+                            const uint64_t cnt  = (uint64_t)(t->ne[d] - 1);
+                            if (step > 0 && cnt > (uint64_t)std::numeric_limits<uint32_t>::max() / step) {
+                                return false;
+                            }
+                            const uint64_t prod = cnt * step;
+                            if (span > (uint64_t)std::numeric_limits<uint32_t>::max() - prod) {
+                                return false;
+                            }
+                            span += prod;
+                        }
+                    }
+                    return span + max_misalign / ts <= (uint64_t)std::numeric_limits<uint32_t>::max();
+                };
+                return ggml_nrows(op) <= (int64_t)std::numeric_limits<uint32_t>::max() &&
+                       tensor_ok(op) && tensor_ok(mask) && tensor_ok(top_k) &&
+                       tensor_ok(score) && tensor_ok(blocks) && tensor_ok(extra);
+            }
         case GGML_OP_SOFT_MAX:
             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32
                 && (!op->src[1] || (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16));
@@ -16945,8 +17312,45 @@ static size_t ggml_backend_vk_buffer_get_committed(ggml_backend_buffer_t buffer)
     return ctx->dev_buffer->sparse ? ctx->dev_buffer->committed : ggml_backend_buffer_get_size(buffer);
 }
 
+static const ssd::gpu::provider_v1 * ggml_backend_vk_ssd_dev_provider_v1(ggml_backend_dev_t dev) {
+    if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        return ssd::gpu::graph_lane_provider();
+    }
+    return ssd::gpu::vulkan_vram_tier_provider();
+}
+
+namespace ssd { namespace gpu {
+int vk_backend_device_index(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_vk(backend)) {
+        return -1;
+    }
+    const auto * ctx = static_cast<const ggml_backend_vk_context *>(backend->context);
+    if (!ctx || !ctx->device || ctx->device->uma) {
+        return -1;
+    }
+    return static_cast<int>(ctx->device->idx);
+}
+
+ggml_backend_dev_t vk_device_from_index(int index) {
+    if (index < 0 || index >= ggml_backend_vk_get_device_count()) {
+        return nullptr;
+    }
+    return ggml_backend_reg_dev_get(ggml_backend_vk_reg(), static_cast<size_t>(index));
+}
+
+bool vk_device_is_rebar(int index) {
+    if (index < 0 || index >= ggml_backend_vk_get_device_count()) {
+        return false;
+    }
+    return ggml_vk_get_device(static_cast<size_t>(index))->rebar;
+}
+}} // namespace ssd::gpu
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_ssd_dev_provider_v1") == 0) {
+        return (void *) ggml_backend_vk_ssd_dev_provider_v1;
+    }
     if (strcmp(name, "ggml_backend_ssd_provider_v1") == 0) {
         return (void *) ssd::gpu::graph_lane_provider;
     }
@@ -17382,6 +17786,10 @@ static void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph *
             tensor_clone = ggml_soft_max_ext_back(ggml_ctx, src_clone[0], src_clone[1], ((float *)tensor->op_params)[0], ((float *)tensor->op_params)[1]);
         } else if (tensor->op == GGML_OP_DIAG_MASK_INF) {
             tensor_clone = ggml_diag_mask_inf(ggml_ctx, src_clone[0], tensor->op_params[0]);
+        } else if (tensor->op == GGML_OP_ROW_MASK) {
+            tensor_clone = ggml_row_mask(ggml_ctx, src_clone[0], tensor->type, tensor->ne[0], tensor->ne[3]);
+        } else if (tensor->op == GGML_OP_TOP_K_MASK) {
+            tensor_clone = ggml_top_k_mask(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], src_clone[3], src_clone[4]);
         } else if (tensor->op == GGML_OP_ROPE || tensor->op == GGML_OP_ROPE_BACK) {
             const int n_dims      = ((int32_t *) tensor->op_params)[1];
             const int mode        = ((int32_t *) tensor->op_params)[2];
