@@ -28,6 +28,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from convert_fish_audio_codec import _fish_tensor_name, _neox_rows, fish_codec_tensors
+
 if TYPE_CHECKING:
     from torch import Tensor
 
@@ -26427,6 +26429,289 @@ class MoshiMmprojModel(MmprojModel):
             yield (self.format_tensor_name(T.A_GEN_CODE_FFN_NORM, il), get(p + "norm2.alpha").reshape(-1))
 
 
+# Fish Audio S2 / Drama 3 conversion contracts follow llama.cpp b12900 (441d04598).
+_TOWER_SHARED = "audio_decoder_mtp_shared.layers."
+_TOWER_RESIDUAL = "audio_decoder_mtp.layers."
+
+
+@ModelBase.register("FishOmniModel")
+class Drama3TextModel(Qwen3_5MoeTextModel):
+    model_arch = gguf.MODEL_ARCH.QWEN35MOE
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        return {name: read for name, read in super().index_tensors(remote_hf_model_id).items()
+                if not name.startswith("audio_decoder")}
+
+
+@ModelBase.register("FishOmniModel")
+class Drama3MmprojModel(MmprojModel):
+    has_vision_encoder = False
+    has_audio_encoder = False
+    gen_projector_type = "drama3_gen"
+
+    _LAYER_MAP = {
+        "enorm.weight":                                 ('a.gen.code.blk.{bid}.enorm', True),
+        "hnorm.weight":                                 ('a.gen.code.blk.{bid}.hnorm', True),
+        "eh_proj.weight":                               ('a.gen.code.blk.{bid}.eh_proj', False),
+        "semantic_embedding.weight":                    ('a.gen.code.blk.{bid}.embd', False),
+        "codebook_embedding.weight":                    ('a.gen.code.blk.{bid}.embd', False),
+        "final_layernorm.weight":                       ('a.gen.code.blk.{bid}.out_norm', True),
+        "transformer_layer.attention_norm.weight":      ('a.gen.code.blk.{bid}.ln1', True),
+        "transformer_layer.ffn_norm.weight":            ('a.gen.code.blk.{bid}.ln2', True),
+        "transformer_layer.attention.q_norm.weight":    ('a.gen.code.blk.{bid}.attn_q_norm', True),
+        "transformer_layer.attention.k_norm.weight":    ('a.gen.code.blk.{bid}.attn_k_norm', True),
+        "transformer_layer.attention.wo.weight":        ('a.gen.code.blk.{bid}.attn_out', False),
+        "transformer_layer.feed_forward.w1.weight":     ('a.gen.code.blk.{bid}.ffn_gate', False),
+        "transformer_layer.feed_forward.w3.weight":     ('a.gen.code.blk.{bid}.ffn_up', False),
+        "transformer_layer.feed_forward.w2.weight":     ('a.gen.code.blk.{bid}.ffn_down', False),
+    }
+
+    _heads: dict[int, Tensor]
+    semantic_embedding = "model.language_model.embed_tokens.weight"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._heads = {}
+
+    def get_audio_config(self) -> dict[str, Any] | None:
+        cfg = dict(self.global_config["audio_decoder_config"])
+        cfg["num_hidden_layers"] = cfg["shared_enrichment_layers"] + cfg["num_codebooks"] - 1
+        return cfg
+
+    def set_gguf_parameters(self):
+        cfg = self.hparams
+        self.gguf_writer.add_file_type(self.ftype)
+        self.gguf_writer.add_clip_has_gen_audio_encoder(True)
+        self.gguf_writer.add_clip_gen_audio_projector_type(self.gen_projector_type)
+        self.gguf_writer.add_gen_audio_projection_dim(self.n_embd_text)
+        self.gguf_writer.add_gen_audio_embedding_length(cfg["dim"])
+        self.gguf_writer.add_gen_audio_feed_forward_length(cfg["intermediate_size"])
+        self.gguf_writer.add_gen_audio_block_count(cfg["num_hidden_layers"])
+        self.gguf_writer.add_gen_audio_head_count(cfg["n_head"])
+        self.gguf_writer.add_gen_audio_head_count_kv(cfg["n_local_heads"])
+        self.gguf_writer.add_gen_audio_attention_layernorm_eps(cfg["norm_eps"])
+        # The reference codec consumes raw 44.1 kHz waveform samples.
+        if self.has_audio_encoder:
+            self.gguf_writer.add_clip_has_audio_encoder(True)
+            self.gguf_writer.add_clip_audio_projector_type("fish_s2_spkenc")
+            self.gguf_writer.add_audio_projection_dim(self.n_embd_text)
+            self.gguf_writer.add_audio_num_mel_bins(1)
+            self.gguf_writer.add_audio_block_count(12)
+            self.gguf_writer.add_audio_embedding_length(1024)
+            self.gguf_writer.add_audio_feed_forward_length(3072)
+            self.gguf_writer.add_audio_head_count(16)
+            self.gguf_writer.add_audio_attention_layernorm_eps(1e-5)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        return {name: read for name, read in super().index_tensors(remote_hf_model_id).items()
+                if name.startswith("audio_decoder") or name == self.semantic_embedding}
+
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        # the VQ picks the nearest codebook entry, small errors in the encoder change the codes
+        if new_name.startswith("a.codec."):
+            return gguf.GGMLQuantizationType.F32
+        # codec transformers: F16 gives codes closer to the reference than BF16
+        if new_name.startswith("a.blk.") and n_dims == 2:
+            return gguf.GGMLQuantizationType.F16
+        # conv1d/conv1d_dw kernels must be F16, ggml_conv_1d(_dw) has no BF16 path
+        if new_name.endswith(".weight") and (
+            new_name in ("a.gen.wav.dac.entry.weight", "a.gen.wav.dac.post_conv.weight")
+            or (".up.blk." in new_name and new_name.endswith(".dwconv.weight"))
+            or (".dac.blk." in new_name and (new_name.endswith(".conv1.weight") or new_name.endswith(".conv2.weight")))
+        ):
+            return gguf.GGMLQuantizationType.F16
+        # keep ConvTranspose1d kernels and folded codebook tables in F32
+        if new_name.endswith(".conv.weight") and (".up.blk." in new_name or ".dac.blk." in new_name):
+            return gguf.GGMLQuantizationType.F32
+        if new_name.startswith("a.gen.wav.quant."):
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        cfg = self.hparams
+
+        if name.startswith("a."):
+            yield (name, data_torch)
+            return
+
+        if name == "model.language_model.embed_tokens.weight":
+            # semantic band of the backbone embeddings
+            begin = self.global_config["semantic_start_token_id"]
+            yield (_fish_tensor_name('a.gen.code.out_embd'), data_torch[begin:begin + cfg["vocab_size"]])
+            return
+
+        if name == "audio_decoder.codebook_embeddings.weight":
+            n_cb = cfg["num_codebooks"]
+            yield (_fish_tensor_name('a.gen.code.embd'), data_torch.reshape(n_cb, -1, data_torch.shape[-1]))
+            return
+
+        if name.startswith("audio_decoder_mtp.heads."):
+            n_heads = cfg["num_codebooks"] - 1
+            self._heads[int(name.split(".")[2])] = data_torch
+            if len(self._heads) < n_heads:
+                return
+            yield (_fish_tensor_name('a.gen.code.head'), torch.stack([self._heads.pop(i) for i in range(n_heads)]))
+            return
+
+        for prefix, offset in ((_TOWER_SHARED, 0), (_TOWER_RESIDUAL, cfg["shared_enrichment_layers"])):
+            if not name.startswith(prefix):
+                continue
+            idx, key = name[len(prefix):].split(".", 1)
+            il = int(idx) + offset
+            if key == "transformer_layer.attention.wqkv.weight":
+                # rows are [query | gate | key | value]
+                n_q = cfg["n_head"] * cfg["head_dim"]
+                n_kv = cfg["n_local_heads"] * cfg["head_dim"]
+                q, gate, k, v = data_torch.split([n_q, n_q, n_kv, n_kv], dim=0)
+                yield (_fish_tensor_name('a.gen.code.blk.{bid}.attn_q', il), q)
+                yield (_fish_tensor_name('a.gen.code.blk.{bid}.attn_gate', il), gate)
+                yield (_fish_tensor_name('a.gen.code.blk.{bid}.attn_k', il), k)
+                yield (_fish_tensor_name('a.gen.code.blk.{bid}.attn_v', il), v)
+                return
+            tensor, zero_centered = self._LAYER_MAP[key]
+            if zero_centered:
+                data_torch = data_torch.float() + 1
+            yield (_fish_tensor_name(tensor, il), data_torch)
+            return
+
+        raise ValueError(f"unexpected tensor {name}")
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        yield from fish_codec_tensors(self.dir_model, self.hparams["num_codebooks"], self.has_audio_encoder)
+
+
+def _fish_s2_hparams(dir_model: Path) -> dict[str, Any]:
+    hparams = ModelBase.load_hparams(dir_model, is_mistral_format=False)
+    cfg = hparams["text_config"]
+    hparams["text_config"] = {
+        "hidden_size":             cfg["dim"],
+        "num_hidden_layers":       cfg["n_layer"],
+        "num_attention_heads":     cfg["n_head"],
+        "num_key_value_heads":     cfg["n_local_heads"],
+        "head_dim":                cfg["head_dim"],
+        "intermediate_size":       cfg["intermediate_size"],
+        "rms_norm_eps":            cfg["norm_eps"],
+        "rope_theta":              cfg["rope_base"],
+        "max_position_embeddings": cfg["max_seq_len"],
+        "vocab_size":              cfg["vocab_size"],
+        "tie_word_embeddings":     cfg["tie_word_embeddings"],
+    }
+    return hparams
+
+
+@ModelBase.register("fish_qwen3_omni")
+class FishS2TextModel(Qwen3Model):
+    model_arch = gguf.MODEL_ARCH.QWEN3
+
+    def __init__(self, dir_model: Path, *args, **kwargs):
+        kwargs.pop("hparams", None)
+        super().__init__(dir_model, *args, hparams=_fish_s2_hparams(dir_model), **kwargs)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        return {name: read for name, read in super().index_tensors(remote_hf_model_id).items()
+                if name.startswith("text_model.")}
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # the rest is mapped by tensor_mapping.py
+        name = name.removeprefix("text_model.")
+        T = gguf.MODEL_TENSOR
+        head_dim = self.hparams["head_dim"]
+        if name.endswith(".attention.wqkv.weight"):
+            n_q  = self.hparams["num_attention_heads"] * head_dim
+            n_kv = self.hparams["num_key_value_heads"] * head_dim
+            q, k, v = data_torch.split([n_q, n_kv, n_kv], dim=0)
+            yield (self.format_tensor_name(T.ATTN_Q, bid), _neox_rows(q, head_dim))
+            yield (self.format_tensor_name(T.ATTN_K, bid), _neox_rows(k, head_dim))
+            yield (self.format_tensor_name(T.ATTN_V, bid), v)
+            return
+        if name.endswith(".attention.q_norm.weight"):
+            yield (self.format_tensor_name(T.ATTN_Q_NORM, bid), _neox_rows(data_torch, head_dim))
+            return
+        if name.endswith(".attention.k_norm.weight"):
+            yield (self.format_tensor_name(T.ATTN_K_NORM, bid), _neox_rows(data_torch, head_dim))
+            return
+        for source, standard in (
+            ("model.embeddings.", "model.embed_tokens."),
+            (".attention.wo.", ".self_attn.o_proj."),
+            (".attention_norm.", ".input_layernorm."),
+            (".feed_forward.w1.", ".mlp.gate_proj."),
+            (".feed_forward.w2.", ".mlp.down_proj."),
+            (".feed_forward.w3.", ".mlp.up_proj."),
+            (".ffn_norm.", ".post_attention_layernorm."),
+        ):
+            name = name.replace(source, standard)
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("fish_qwen3_omni")
+class FishS2MmprojModel(Drama3MmprojModel):
+    gen_projector_type = "fish_s2_gen"
+    has_audio_encoder = True
+    semantic_embedding = "text_model.model.embeddings.weight"
+
+    _FAST_AR_MAP = {
+        "attention_norm.weight":     'a.gen.code.blk.{bid}.ln1',
+        "attention.wo.weight":       'a.gen.code.blk.{bid}.attn_out',
+        "ffn_norm.weight":           'a.gen.code.blk.{bid}.ln2',
+        "feed_forward.w1.weight":    'a.gen.code.blk.{bid}.ffn_gate',
+        "feed_forward.w3.weight":    'a.gen.code.blk.{bid}.ffn_up',
+        "feed_forward.w2.weight":    'a.gen.code.blk.{bid}.ffn_down',
+    }
+
+    def __init__(self, dir_model: Path, *args, **kwargs):
+        kwargs.pop("hparams", None)
+        super().__init__(dir_model, *args, hparams=_fish_s2_hparams(dir_model), **kwargs)
+
+    def get_audio_config(self) -> dict[str, Any] | None:
+        cfg = dict(self.global_config["audio_decoder_config"])
+        cfg["num_hidden_layers"] = cfg["n_layer"]
+        return cfg
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        cfg = self.hparams
+
+        # already named by generate_extra_tensors()
+        if name.startswith("a."):
+            yield (name, data_torch)
+            return
+
+        if name == "text_model.model.embeddings.weight":
+            # semantic band of the backbone embeddings
+            begin = self.global_config["semantic_start_token_id"]
+            yield (_fish_tensor_name('a.gen.code.out_embd'), data_torch[begin:begin + cfg["vocab_size"]])
+            return
+
+        if name == "audio_decoder.codebook_embeddings.weight":
+            # backbone input of a speech row, one table per codebook
+            yield (_fish_tensor_name('a.gen.code.embd'), data_torch.reshape(cfg["num_codebooks"], -1, data_torch.shape[-1]))
+            return
+
+        if name == "audio_decoder.embeddings.weight":
+            yield (_fish_tensor_name('a.gen.code.tok_embd'), data_torch)
+            return
+
+        if name == "audio_decoder.output.weight":
+            yield (_fish_tensor_name('a.gen.code.head'), data_torch[:1024])
+            return
+
+        if name == "audio_decoder.norm.weight":
+            yield (_fish_tensor_name('a.gen.code.output_norm'), data_torch)
+            return
+
+        assert bid is not None and name.startswith(f"audio_decoder.layers.{bid}.")
+        key = name.removeprefix(f"audio_decoder.layers.{bid}.")
+        if key == "attention.wqkv.weight":
+            head_dim = cfg["head_dim"]
+            n_q  = cfg["n_head"] * head_dim
+            n_kv = cfg["n_local_heads"] * head_dim
+            q, k, v = data_torch.split([n_q, n_kv, n_kv], dim=0)
+            yield (_fish_tensor_name('a.gen.code.blk.{bid}.attn_q', bid), _neox_rows(q, head_dim))
+            yield (_fish_tensor_name('a.gen.code.blk.{bid}.attn_k', bid), _neox_rows(k, head_dim))
+            yield (_fish_tensor_name('a.gen.code.blk.{bid}.attn_v', bid), v)
+            return
+        yield (_fish_tensor_name(self._FAST_AR_MAP[key], bid), data_torch)
+
+
 def get_model_architecture(hparams: dict[str, Any], model_type: ModelType) -> str:
     # TODO @ngxson : this won't work correctly if the model has both audio & vision encoders
     # maybe we should fallback to text model's arch in that case, since not many models have both
@@ -26449,7 +26734,10 @@ def get_model_architecture(hparams: dict[str, Any], model_type: ModelType) -> st
     ):
         return arch
 
-    if arch in ("NemotronH_Nano_Omni_Reasoning_V3", "Nemotron3_5TranscribeForConditionalGeneration"):
+    if hparams.get("model_type") == "fish_qwen3_omni":
+        return "fish_qwen3_omni"
+
+    if arch in ("NemotronH_Nano_Omni_Reasoning_V3", "Nemotron3_5TranscribeForConditionalGeneration", "FishOmniModel"):
         return arch
     if model_type == ModelType.MMPROJ and arch in ("NemotronH_Omni_Reasoning_V3", "Lfm3OmniForConditionalGeneration"):
         return arch
