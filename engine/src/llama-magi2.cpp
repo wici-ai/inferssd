@@ -300,6 +300,10 @@ llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
             uint64_t room = 0;
             const auto * backend = ggml_backend_reg_name(ggml_backend_dev_backend_reg(target_device));
             if (preview_wddm_room(props, backend, room)) {
+                // The framework limit is already net of this reserve. Take it
+                // out of the fresh observation before intersecting the two.
+                const auto reserve = result->runtime->services.gpu_reserve_bytes;
+                room = room > reserve ? room - reserve : 0;
                 if (!room) { throw std::runtime_error("no Windows CUDA placement room remains"); }
                 if (dense_budget || room < llama_magi2_preview_tensor_schema().resident_bytes) {
                     dense_budget = dense_budget ? std::min(dense_budget, room) : room;
