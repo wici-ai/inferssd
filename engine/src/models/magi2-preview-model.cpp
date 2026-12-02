@@ -2,19 +2,28 @@
 #include "magi2-preview-model.h"
 
 #if defined(LLAMA_SSD_STORE)
+#include "llama-impl.h"
 #include "ssd/options.h"
 #include "ssd/resident-tensors.h"
 #include "magi2-transformer.h"
+#include "ssd/cpu-runtime.h"
 #include "ggml-cpu/ssd/api.h"
 #include "ggml-alloc.h"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 
 namespace {
 constexpr uint32_t width = llama_magi2::preview_hidden;
 constexpr int layer_count = llama_magi2::preview_layers, routed_first = 2, routed_end = layer_count - 2;
+
+uint64_t payload_bytes(const char * dtype, const std::vector<uint32_t> & shape) {
+    uint64_t bytes = std::strcmp(dtype, "F32") == 0 ? 4 : 2;
+    for (uint32_t n : shape) { bytes *= n; }
+    return bytes;
+}
 
 llama_magi2_preview_schema make_schema() {
     llama_magi2_preview_schema result;
@@ -28,12 +37,14 @@ llama_magi2_preview_schema make_schema() {
         // Use the block builder's exact source declarations; the resident
         // loader must never maintain a second schema for these operators.
         auto block = llama_magi2::preview_block_parameter_specs(layer);
+        uint64_t block_bytes = 0;
         for (auto & spec : block) {
-            uint64_t bytes = spec.dtype == "F32" ? 4 : 2;
-            for (auto n : spec.shape) { bytes *= n; }
-            result.resident_bytes += bytes;
+            block_bytes += payload_bytes(spec.dtype.c_str(), spec.shape);
             result.resident.push_back(std::move(spec));
         }
+        result.resident_bytes += block_bytes;
+        result.largest_block_bytes = std::max(result.largest_block_bytes, block_bytes);
+        result.block_ends.push_back(result.resident.size());
         auto experts = llama_magi2::preview_block_expert_specs(layer);
         if (experts.empty()) { continue; }
         // Runtime ABI is UP, GATE, DOWN, independent of checkpoint order.
@@ -65,6 +76,12 @@ ggml_context * metadata_context(size_t n) {
     return ctx;
 }
 
+std::vector<ssd::store::safetensor_resident_tensor> block_tensors(
+        const llama_magi2_preview_schema & schema, int32_t layer) {
+    const size_t first = layer == 0 ? 0 : schema.block_ends.at(size_t(layer - 1));
+    const size_t end = schema.block_ends.at(size_t(layer));
+    return {schema.resident.begin() + first, schema.resident.begin() + end};
+}
 
 } // namespace
 
@@ -74,8 +91,7 @@ const llama_magi2_preview_schema & llama_magi2_preview_tensor_schema() {
 }
 
 llama_magi2_preview_model::llama_magi2_preview_model()
-    : expert_ctx_(nullptr, ggml_free), resident_ctx_(nullptr, ggml_free),
-      resident_buffer_(nullptr, ggml_backend_buffer_free) {}
+    : expert_ctx_(nullptr, ggml_free) {}
 llama_magi2_preview_model::~llama_magi2_preview_model() = default;
 
 std::unique_ptr<llama_magi2_preview_model> llama_magi2_preview_model::open(const std::string & manifest) {
@@ -119,7 +135,7 @@ void llama_magi2_preview_model::bind_experts(llama_ssd_context & runtime, llama_
 
 void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_backend_t cpu,
         ggml_backend_buffer_type_t resident_type) {
-    if (resident_buffer_ || runtime.source_owner.get() != source_.get() || !cpu || !resident_type) {
+    if (materialized() || runtime.source_owner.get() != source_.get() || !cpu || !resident_type) {
         throw std::runtime_error("MAGI-2 materialization needs its model's native SSD context and one resident buffer type");
     }
     const auto registry = ggml_backend_dev_backend_reg(ggml_backend_get_device(cpu));
@@ -135,16 +151,77 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
     if (!host && (!dev || !services.gpu)) {
         throw std::runtime_error("attach the resident GPU to the native SSD context before MAGI-2 materialization");
     }
-    auto loaded = llama_ssd_materialize_resident_set(*source_, schema.resident, resident_type,
-            [&](uint64_t host_bytes, uint64_t device_bytes) {
-                return api->take_room(nullptr, &runtime.settings, &services, host_bytes, device_bytes, UINT64_MAX);
-            },
-            [&] { if (services.host) { (void) services.host->note_known_memory_change(); } });
-    resident_ctx_ = std::move(loaded.ctx);
-    resident_buffer_ = std::move(loaded.buffer);
+    const auto reserve = [&](uint64_t host_bytes, uint64_t device_bytes) {
+        return api->take_room(nullptr, &runtime.settings, &services, host_bytes, device_bytes, UINT64_MAX);
+    };
+    const auto note = [&] { if (services.host) { (void) services.host->note_known_memory_change(); } };
+    const auto load = [&](const std::vector<ssd::store::safetensor_resident_tensor> & tensors,
+            ggml_backend_buffer_type_t type) {
+        return llama_ssd_materialize_resident_set(*source_, tensors, type, reserve, note);
+    };
+    try {
+        resident_.push_back(load(schema.resident, resident_type));
+        return;
+    } catch (const llama_ssd_resident_allocation_error &) {
+#ifdef _WIN32
+        if (host || std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) { throw; }
+#else
+        throw;
+#endif
+    }
+#ifdef _WIN32
+    // Keep space for the directly staged block and its graph
+    // scratch under the driver's real allocation cap. A logical VRAM reserve
+    // relies on the same advertised free count that overstated it here.
+    const auto workspace_bytes = 2 * schema.largest_block_bytes;
+    auto room = reserve(0, workspace_bytes);
+    if (!room) { throw std::runtime_error("MAGI-2 Windows CUDA graph workspace admission: " + room.error); }
+    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> workspace(
+        ggml_backend_buft_alloc_buffer(resident_type, workspace_bytes), ggml_backend_buffer_free);
+    if (!workspace) { throw std::runtime_error("MAGI-2 Windows CUDA graph workspace allocation failed"); }
+    room.value.commit();
+    note();
+    std::vector<llama_ssd_admitted_tensor_set> groups;
+    const auto retain = [&](const std::vector<ssd::store::safetensor_resident_tensor> & tensors) {
+        groups.push_back(load(tensors, resident_type));
+    };
+    retain({schema.resident.begin() + schema.block_ends.back(), schema.resident.end()});
+    int32_t first_streamed = -1;
+    for (int32_t layer = 0; layer < layer_count; ++layer) {
+        try {
+            retain(block_tensors(schema, layer));
+        } catch (const llama_ssd_resident_allocation_error &) {
+            // The driver's rejection arrives before this block's first SSD read.
+            first_streamed = layer;
+            break;
+        }
+    }
+    workspace.reset();
+    note();
+    resident_ = std::move(groups);
+    resident_type_ = resident_type;
+    first_streamed_ = first_streamed;
+    const auto streamed = first_streamed < 0 ? 0 : layer_count - first_streamed;
+    LLAMA_LOG_INFO("MAGI-2 Windows CUDA resident placement: %d retained blocks, %d SSD-staged blocks, %.2f MiB reserved for staging and graphs\n",
+        layer_count - streamed, streamed, workspace_bytes / 1048576.0);
+#endif
+}
+
+bool llama_magi2_preview_model::materialized() const noexcept { return !resident_.empty(); }
+
+llama_ssd_admitted_tensor_set llama_magi2_preview_model::stage_block(
+        int32_t layer, llama_ssd_cpu_sink_runtime & runtime) const {
+    if (!streams_block(layer)) { return {}; }
+    const auto & schema = llama_magi2_preview_tensor_schema();
+    return llama_ssd_materialize_resident_set(*source_, block_tensors(schema, layer), resident_type_,
+        [&](uint64_t host_bytes, uint64_t device_bytes) { return runtime.take_room(host_bytes, device_bytes); },
+        [&] { if (runtime.services.host) { (void) runtime.services.host->note_known_memory_change(); } });
 }
 
 ggml_tensor * llama_magi2_preview_model::resident(const char * name) const noexcept {
-    return resident_ctx_ && name ? ggml_get_tensor(resident_ctx_.get(), name) : nullptr;
+    for (const auto & group : resident_) {
+        if (auto * tensor = group.get(name)) { return tensor; }
+    }
+    return nullptr;
 }
 #endif // LLAMA_SSD_STORE

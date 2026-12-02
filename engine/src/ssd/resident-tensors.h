@@ -17,6 +17,12 @@
 
 using llama_ssd_reserve_bytes = std::function<ssd::result<ssd::host::allocation_ticket>(uint64_t, uint64_t)>;
 
+// A requested placement can be retried before it has read any model payload.
+class llama_ssd_resident_allocation_error : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 struct llama_ssd_admitted_tensor_set {
     std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{nullptr, ggml_free};
     std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer{nullptr, ggml_backend_buffer_free};
@@ -58,16 +64,16 @@ inline llama_ssd_admitted_tensor_set llama_ssd_materialize_resident_set(
     // Hold one ticket through first touch. A second admission after the backend
     // allocates can count those bytes both in live memory and in the first ticket.
     auto room = reserve(staging_bytes + (host ? bytes : 0), host ? 0 : bytes);
-    if (!room) { throw std::runtime_error("resident weight admission: " + room.error); }
+    if (!room) { throw llama_ssd_resident_allocation_error("resident weight admission: " + room.error); }
     if (!host) {
         auto * dev = ggml_backend_buft_get_device(buft);
         size_t free = 0, total = 0;
         if (!dev) { throw std::runtime_error("resident device unavailable"); }
         ggml_backend_dev_memory(dev, &free, &total);
-        if (total > 0 && bytes > free) { throw std::runtime_error("resident weight working set exceeds device memory"); }
+        if (total > 0 && bytes > free) { throw llama_ssd_resident_allocation_error("resident weight working set exceeds device memory"); }
     }
     out.buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(out.ctx.get(), buft));
-    if (!out.buffer) { throw std::runtime_error("resident tensor buffer allocation"); }
+    if (!out.buffer) { throw llama_ssd_resident_allocation_error("resident tensor buffer allocation"); }
     ggml_backend_buffer_set_usage(out.buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     {
         std::vector<uint8_t> staging(staging_bytes);

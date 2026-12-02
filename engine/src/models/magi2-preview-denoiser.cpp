@@ -9,6 +9,7 @@
 #include "ggml-alloc.h"
 #include "llama-graph.h"
 #include "ssd/compute-graph.h"
+#include "ssd/resident-tensors.h"
 
 #include <algorithm>
 #include <array>
@@ -161,7 +162,9 @@ preview_denoise_stats run_preview_denoiser(
         parameter("post_adapter.final_norm_video.weight"), parameter("post_adapter.final_norm_audio.weight"),
         parameter("post_adapter.final_linear_video.weight"), parameter("post_adapter.final_linear_audio.weight")};
     std::array<preview_block_weights, preview_layers> blocks;
-    for (int32_t i = 0; i < preview_layers; ++i) { blocks[i] = bind_preview_block(i, parameter); }
+    for (int32_t i = 0; i < preview_layers; ++i) {
+        if (!model.streams_block(i)) { blocks[i] = bind_preview_block(i, parameter); }
+    }
 
     // Only the request's latents, current/next residual, conditioning and
     // solver history span graphs. Everything else is ordinary GGML scratch.
@@ -315,9 +318,25 @@ preview_denoise_stats run_preview_denoiser(
         compute("pre-adapter");
         for (int32_t layer = 0; layer < preview_layers; ++layer) {
             const auto before = ggml_time_us();
+            const auto staged = model.stage_block(layer, runtime);
+            preview_block_weights staged_weights;
+            if (staged.buffer) {
+                staged_weights = bind_preview_block(layer, [&](const std::string & name) {
+                    auto * tensor = staged.get(name.c_str());
+                    if (!tensor) { throw std::runtime_error("missing staged MAGI-2 Preview parameter: " + name); }
+                    return tensor;
+                });
+                if (runtime.services.events) {
+                    const auto recorded = runtime.services.events->event("ssd.magi2.dense.block", "{\"step\":" +
+                        std::to_string(i) + ",\"layer\":" + std::to_string(layer) + ",\"staged_bytes\":" +
+                        std::to_string(ggml_backend_buffer_get_size(staged.buffer.get())) + ",\"wall_us\":" +
+                        std::to_string(ggml_time_us() - before) + "}");
+                    if (!recorded) { throw std::runtime_error(recorded.error); }
+                }
+            }
             auto * ctx = graph.get_ctx();
             auto * state = build_preview_block(ctx, sched, cpu, graph.cpu_sink_nodes, runtime, t.residual[layer % 2],
-                blocks[layer], t.order, t.sin, t.cos, offsets.data(), 2);
+                staged.buffer ? staged_weights : blocks[layer], t.order, t.sin, t.cos, offsets.data(), 2);
             append_copy(ctx, graph.get_gf(), state, t.residual[(layer + 1) % 2]);
             compute("block " + std::to_string(layer), i, layer);
             if (progress) { progress(i, layer, uint64_t(ggml_time_us() - before)); }

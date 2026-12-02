@@ -12,6 +12,8 @@
 struct llama_ssd_context;
 struct llama_ssd_options;
 struct llama_ssd_executor_group;
+struct llama_ssd_admitted_tensor_set;
+struct llama_ssd_cpu_sink_runtime;
 
 // The original Preview transformer, not the Qwen encoder or AV decoders.
 // Header declarations are raw Safetensors row-major shapes. Expert metadata
@@ -19,7 +21,9 @@ struct llama_ssd_executor_group;
 struct llama_magi2_preview_schema {
     std::vector<ssd::store::safetensor_expert_tensor> experts;
     std::vector<ssd::store::safetensor_resident_tensor> resident;
+    std::vector<size_t> block_ends;
     uint64_t resident_bytes = 0;
+    uint64_t largest_block_bytes = 0;
 };
 
 const llama_magi2_preview_schema & llama_magi2_preview_tensor_schema();
@@ -52,10 +56,13 @@ public:
     // Allocate and first-touch real resident weights under the existing context
     // host ledger. Call after attaching the context's target backend, before
     // graph allocation or requests. No payload is loaded for the expert roles.
-    // The caller selects an existing ggml buffer type; there is no new policy.
+    // On Windows CUDA, dense blocks that cannot remain resident are read from
+    // the validated source and materialized on the requested GPU per graph.
     void materialize(llama_ssd_context & runtime, ggml_backend_t cpu,
             ggml_backend_buffer_type_t resident_type);
-    bool materialized() const noexcept { return bool(resident_buffer_); }
+    bool materialized() const noexcept;
+    bool streams_block(int32_t layer) const noexcept { return first_streamed_ >= 0 && layer >= first_streamed_; }
+    llama_ssd_admitted_tensor_set stage_block(int32_t layer, llama_ssd_cpu_sink_runtime & runtime) const;
     ggml_tensor * resident(const char * name) const noexcept;
 
 private:
@@ -64,6 +71,7 @@ private:
     std::shared_ptr<ssd::store::source_index> source_;
     std::unique_ptr<ggml_context, decltype(&ggml_free)> expert_ctx_;
     std::vector<ssd::store::expert_layout::routed_layer> routed_;
-    std::unique_ptr<ggml_context, decltype(&ggml_free)> resident_ctx_;
-    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> resident_buffer_;
+    std::vector<llama_ssd_admitted_tensor_set> resident_;
+    ggml_backend_buffer_type_t resident_type_ = nullptr;
+    int32_t first_streamed_ = -1;
 };
