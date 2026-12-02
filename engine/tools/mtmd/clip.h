@@ -78,6 +78,8 @@ struct clip_ctx * clip_init_zonos3(const char * fname, struct clip_context_param
         struct ggml_ssd_weights * weights, int expected_width, std::vector<std::string> & voices);
 struct clip_ctx * clip_init_kokoro(const char * fname, struct clip_context_params params,
         struct ggml_ssd_weights * weights, int expected_width, std::string & default_voice);
+struct clip_ctx * clip_init_soprano(const char * fname, struct clip_context_params params,
+        struct ggml_ssd_weights * weights, int expected_width, int & layers, float & eps);
 struct ggml_tensor * clip_audio_generator_tensor(const struct clip_ctx * ctx, const char * name);
 
 struct clip_audio_input {

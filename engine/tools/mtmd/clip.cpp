@@ -4479,6 +4479,23 @@ struct clip_model_loader {
         }
     }
 
+    void load_soprano(clip_ctx & clip, int expected_width) {
+        auto & model = clip.model;
+        auto & hp = model.hparams;
+        std::string projector;
+        get_string("clip.gen.audio.projector_type", projector);
+        get_u32("clip.gen.audio.projection_dim", hp.projection_dim);
+        get_u32("clip.gen.audio.embedding_length", hp.n_embd);
+        get_u32("clip.gen.audio.block_count", hp.n_layer);
+        get_f32("clip.gen.audio.attention.layer_norm_epsilon", hp.eps);
+        if (projector != "soprano" || hp.projection_dim != expected_width || hp.n_embd <= 0 ||
+                hp.n_layer <= 0 || hp.n_layer > 64 || !std::isfinite(hp.eps) || hp.eps <= 0) {
+            throw std::runtime_error("invalid Soprano Vocos projector");
+        }
+        model.proj_type = PROJECTOR_TYPE_SOPRANO;
+        load_audio_generator_tensors(clip, false);
+    }
+
     void load_kokoro(clip_ctx & clip, int expected_width, std::string & default_voice) {
         std::string proj;
         get_string("clip.gen.audio.projector_type", proj, true);
@@ -4930,6 +4947,16 @@ clip_ctx * clip_init_kokoro(const char * fname, clip_context_params params, ggml
     auto ctx = std::make_unique<clip_ctx>(params);
     clip_model_loader loader(fname, weights);
     loader.load_kokoro(*ctx, expected_width, default_voice);
+    return ctx.release();
+}
+
+clip_ctx * clip_init_soprano(const char * fname, clip_context_params params, ggml_ssd_weights * weights,
+        int expected_width, int & layers, float & eps) {
+    auto ctx = std::make_unique<clip_ctx>(params);
+    clip_model_loader loader(fname, weights);
+    loader.load_soprano(*ctx, expected_width);
+    layers = ctx->model.hparams.n_layer;
+    eps = ctx->model.hparams.eps;
     return ctx.release();
 }
 

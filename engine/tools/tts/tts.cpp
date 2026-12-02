@@ -14,6 +14,7 @@
 #include "moshi.h"
 #include "pockettts.h"
 #include "qwen3tts.h"
+#include "soprano.h"
 #include "mtmd-zonos3-codec.h"
 #include "zonos3.h"
 #include "inferssd/options.h"
@@ -620,7 +621,10 @@ static std::optional<int> run_audio_generator(common_params params) {
     const bool qwen3tts = arch == "qwen3tts";
     const bool moshi = arch == "moshi";
     const bool zonos3 = arch == "zonos3";
-    if (arch != "tiny-voca" && arch != "kokoro" && !pockettts && !qwen3tts && !zonos3 && !moshi) {
+    const auto pre_type = header ? gguf_find_key(header.get(), "tokenizer.ggml.pre") : -1;
+    const bool soprano = arch == "qwen3" && pre_type >= 0 && gguf_get_kv_type(header.get(), pre_type) == GGUF_TYPE_STRING &&
+            std::string_view(gguf_get_val_str(header.get(), pre_type)) == "soprano";
+    if (arch != "tiny-voca" && arch != "kokoro" && !pockettts && !qwen3tts && !zonos3 && !moshi && !soprano) {
         return std::nullopt;
     }
     try {
@@ -642,7 +646,7 @@ static std::optional<int> run_audio_generator(common_params params) {
         }
         params.embedding = true;
         params.pooling_type = LLAMA_POOLING_TYPE_NONE;
-        const bool causal = pockettts || qwen3tts || zonos3 || moshi;
+        const bool causal = pockettts || qwen3tts || zonos3 || moshi || soprano;
         params.attention_type = causal ? LLAMA_ATTENTION_TYPE_CAUSAL : LLAMA_ATTENTION_TYPE_NON_CAUSAL;
         params.warmup = false;
         if (!causal) {
@@ -700,6 +704,17 @@ static std::optional<int> run_audio_generator(common_params params) {
                         common_sampler_accept(sampler, sampled, true);
                         return sampled;
                     });
+        } else if (soprano) {
+            auto * sampler = initialized->sampler(0);
+            if (!sampler) {
+                throw std::runtime_error("failed to initialize the Soprano sampler");
+            }
+            audio = mtmd_soprano_speak(params.mmproj.path.c_str(), model, ctx, placement, params.mmproj_use_gpu,
+                    params.prompt, params.n_predict, [&] {
+                        const auto token = common_sampler_sample(sampler, ctx, -1);
+                        common_sampler_accept(sampler, token, true);
+                        return token;
+                    });
         } else if (zonos3) {
             const auto text = llama_model_chat_template(model, "tts")
                     ? tts_phonemes(params, model, header.get(), voice) : params.prompt;
@@ -732,10 +747,11 @@ static std::optional<int> run_audio_generator(common_params params) {
             audio = mtmd_tiny_voca_speak(projector.get(), phonemes, voice, 1.0f, params.sampling.seed);
         }
 
-        if (!save_wav16(params.out_file, audio, zonos3 ? zonos3_sample_rate : 24000, causal)) {
+        const int sample_rate = soprano ? soprano_sample_rate : zonos3 ? zonos3_sample_rate : 24000;
+        if (!save_wav16(params.out_file, audio, sample_rate, causal)) {
             throw std::runtime_error("failed to write speech audio");
         }
-        LOG_INF("%s wrote %zu samples to %s\n", arch.c_str(), audio.size(), params.out_file.c_str());
+        LOG_INF("%s wrote %zu samples to %s\n", soprano ? "soprano" : arch.c_str(), audio.size(), params.out_file.c_str());
         return 0;
     } catch (const std::exception & err) {
         LOG_ERR("%s: %s\n", arch.c_str(), err.what());

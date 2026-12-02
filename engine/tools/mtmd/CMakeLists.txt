@@ -7,6 +7,8 @@ add_library(mtmd
             mtmd-audio.cpp
             mtmd-audio-file.h
             tiny-voca.cpp
+            soprano.cpp
+            soprano.h
             kokoro.cpp
             moshi.cpp
             pockettts.cpp
