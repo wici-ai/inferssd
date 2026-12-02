@@ -35,6 +35,11 @@ static inline ssd_vram_source ssd_vram_source_identity(const ssd::platform::file
         mtime_s, file.mtime_ns - mtime_s * 1000000000, ctime_s, file.ctime_ns - ctime_s * 1000000000, file.id_hi };
     return s;
 }
+// The discrete grouped accumulator holds an input, result, and 16 index/weight pairs per row on the
+// device and in pinned host staging. Fixed kernel and operand scratch is separate.
+static inline constexpr uint64_t ssd_vram_grouped_pass_bytes(uint64_t rows, uint64_t latent) {
+    return rows * (4 * latent * sizeof(float) + 32 * (sizeof(int32_t) + sizeof(float)));
+}
 #endif
 struct ssd_vram_tier_api {
     uint32_t version; // 3

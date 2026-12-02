@@ -203,6 +203,7 @@ struct tier {
     // or in place from host memory), the accumulated rows come back once and are added at finish.
     const vram_group_compute_api * group_api=nullptr;void * group=nullptr;
     int group_rows=0,group_wanted_rows=0;
+    bool group_reserve_refused=false;
     // The grouped engine's fixed device bytes as its last reservation measured them (vram_group_geometry): a release
     // frees them with the pass's buffers, and the same format reserves the same again. 0 before the first.
     size_t group_fixed_bytes=0;
@@ -1124,11 +1125,12 @@ struct tier {
     // A prefill pass of ntokens tokens, announced before each layer's reads start: the batched engine's buffers for
     // this pass, elastic tier blocks given back for them first. A pass of the vector engine (one token) needs none.
     // They are released before decode grows the tier, so a short pass after a long one reserves for itself.
-    void reserve_prefill_engine(int ntokens){
+    void reserve_prefill_engine(int ntokens,bool required=false){
         if(ntokens<1)throw std::runtime_error("invalid grouped prefill engine reserve");
         // a cold prefill's first layer announces its pass before prepare creates the engine, which reserves then
+        group_reserve_refused=false;
         group_wanted_rows=(ntokens>vector_tokens || any_group_only)?ntokens:0;
-        if(group_wanted_rows && group)reserve_group(group_wanted_rows);
+        group_reserve_refused=group_wanted_rows && group && !reserve_group(group_wanted_rows,required);
     }
     // The engine for a pass of ntokens as the prompt's graph is reserved (ssd_vram_elastic_api reserve_pass): its
     // buffers then come from the room the graph's ubatch is sized in, while the tier can still give blocks back;
@@ -1138,7 +1140,7 @@ struct tier {
         if(ntokens<1)throw std::runtime_error("invalid grouped prefill pass reserve");
         const int rows=(ntokens>vector_tokens || any_group_only)?ntokens:0;
         if(group && group_rows>rows){drain();release_group();}
-        reserve_prefill_engine(ntokens);
+        reserve_prefill_engine(ntokens,true);
     }
     // rows input rows a layer (and up to 16 routes a row); grows only (release frees it). Made room for like the
     // transient scratch: the pass's buffers, against what is free and the pass buffers the engine frees to grow (it
@@ -1148,14 +1150,15 @@ struct tier {
     // use), so the reclaimer is armed for the reserve, as for the prefill graph's: the engine's allocations retry
     // through it, and one a price leaves short gets a block back. The graph's reserve has disarmed it by then, and the
     // tier is quiescent until the pass's reads.
-    void reserve_group(int rows){
-        if(!group || rows<=group_rows)return;
+    bool reserve_group(int rows,bool required=false){
+        if(!group || rows<=group_rows)return true;
         cuda_check(cudaSetDevice(device));
         const size_t held=group_api->device_bytes(group);
         vram_group_geometry g={};group_api->geometry(group,&g);
         const size_t fixed=held?size_t(g.fixed_bytes):group_fixed_bytes;
         const size_t freed=held>fixed?held-fixed:0;
-        const size_t need=size_t(rows)*(2*size_t(latent)*sizeof(float)+16*(sizeof(int32_t)+sizeof(float)))+(held?0:fixed);
+        const size_t pass_known=size_t(ssd_vram_grouped_pass_bytes(rows,latent));
+        const size_t need=pass_known/2+(held?0:fixed);
         if(elastic_active){
             std::lock_guard<std::mutex> lock(lifecycle_mutex);
             if(!quiescent())throw std::runtime_error("grouped prefill engine reserve requires a quiescent VRAM tier");
@@ -1164,16 +1167,24 @@ struct tier {
             const size_t safety=watermark_low_mib*size_t(1024*1024);
             while(free_bytes+freed<need+safety && free_last_block("prefill_engine",false))mem_info(&free_bytes,&total);
         }
-        const size_t pass_known=size_t(rows)*(4*size_t(latent)*sizeof(float)+32*(sizeof(int32_t)+sizeof(float)));
         // The pass buffers have an exact host+device price, the fixed scratch its last measured one; device memory
         // beyond them (kernels loaded on first use) remains covered by the process margin. On unified memory they are
         // a prompt pass's memory, as the CPU executor's workspace is (ssd::host::requester::pass).
-        auto ticket=take_unified(pass_known+(held?0:fixed),ssd::host::requester::pass);
+        const auto declined = [&](const char * reason) {
+            release_group(true);
+            if (required) { throw std::runtime_error(reason); }
+            std::fprintf(stderr,"[ssd_vram_prefill_engine] status=unavailable rows=%d reason=%s fallback=cpu\n",rows,reason);
+            return false;
+        };
+        ssd::host::allocation_ticket ticket;
+        try { ticket=take_unified(pass_known+(held?0:fixed),ssd::host::requester::pass); }
+        catch (const host_budget_refused & e) { return declined(e.what()); }
         char error[512]={};
         bool armed=false;
         if(elastic_active){std::lock_guard<std::mutex> lock(lifecycle_mutex);armed=reclaimer_armed;reclaimer_armed=true;}
         const int rc=group_api->reserve(group,rows,rows*16,error,sizeof(error));
         if(elastic_active){std::lock_guard<std::mutex> lock(lifecycle_mutex);reclaimer_armed=armed;}
+        if(rc==VRAM_GROUP_RESERVE_NO_MEMORY)return declined(error[0]?error:"grouped prefill engine out of memory");
         if(rc)throw std::runtime_error(error[0]?error:"grouped prefill engine reserve failed");
         publish_engine_held();
         ticket.commit();
@@ -1186,9 +1197,10 @@ struct tier {
             (unsigned long long)l.route_bytes,(unsigned long long)l.token_bytes,(unsigned long long)l.output_bytes,
             (unsigned long long)l.fixed_bytes,(unsigned long long)l.bytes_per_token,rows,group_api->device_bytes(group),
             group_api->host_bytes(group));
+        return true;
     }
-    void release_group(){
-        if(!group || !group_rows)return;
+    void release_group(bool force=false){
+        if(!group || (!group_rows && !force))return;
         char error[512]={};
         if(group_api->release(group,error,sizeof(error)))throw std::runtime_error(error[0]?error:"grouped prefill engine release failed");
         publish_engine_held();
@@ -2344,7 +2356,9 @@ struct tier {
         // no prefill lane (the CUDA backend's products do not serve the formats): the CPU's
         if(!group)return;
         // the batched engine for the pass sizes announced (reserve_accumulate), before any read starts
-        if(group && group_wanted_rows>group_rows)reserve_group(group_wanted_rows);
+        if(!group_reserve_refused && group_wanted_rows>group_rows)group_reserve_refused=!reserve_group(group_wanted_rows);
+        // Give every expert to the CPU before acquiring a residency lease or exposing a transient lane.
+        if(group_reserve_refused){cpu_requests+=size_t(count);return;}
         prefill_slots.resize(size_t(count));
         if(!table){
             std::fill(prefill_slots.begin(),prefill_slots.end(),-1);
@@ -2362,12 +2376,13 @@ struct tier {
         prefill_live=true;
     }
     int transient_prefill_available() const{
-        return format_mode && group && prefill_transient_arena && prefill_transient_bytes==stride*prefill_transient_slots;
+        return format_mode && group && !group_reserve_refused && prefill_transient_arena &&
+            prefill_transient_bytes==stride*prefill_transient_slots;
     }
     // The prepared layer's grouped-prefill lane (ssd_vram_prefill_api v9): one engine serves every declared format.
     void lane(ssd_vram_prefill_lane & l) const{
         l={};
-        if(!format_mode || !group)return;
+        if(!format_mode || !group || group_reserve_refused)return;
         l.engine=SSD_VRAM_PREFILL_ENGINE_BATCHED;
         const bool group_only=now().is_bf16_group_only();
         // A single row of output-inner BF16 still takes the grouped matrix engine, never the legacy vector operator.
