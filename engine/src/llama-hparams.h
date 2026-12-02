@@ -153,6 +153,9 @@ struct llama_hparams {
     // note: using uint32_t type for compatibility reason
     std::array<uint32_t, LLAMA_MAX_LAYERS> swa_layers;
 
+    // During KV shift, skip K tensors that the model graph leaves unrotated.
+    std::array<uint32_t, LLAMA_MAX_LAYERS> rope_disabled_layers{};
+
     // for State Space Models
     uint32_t ssm_d_conv  = 0;
     uint32_t ssm_d_inner = 0;

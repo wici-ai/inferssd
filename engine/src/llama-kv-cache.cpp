@@ -2349,8 +2349,8 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
-        // Router K/V records adapter selections and has no rotary positions.
-        if ((int32_t) il == hparams.router_layer) {
+        // Some layers store keys without rotary positions, including the adapter router.
+        if ((int32_t) il == hparams.router_layer || hparams.rope_disabled_layers[il]) {
             continue;
         }
 

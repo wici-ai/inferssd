@@ -479,6 +479,7 @@ private:
               ggml_tensor             * cur,
               ggml_tensor             * inp_pos,
               llm_graph_input_attn_kv * inp_attn,
+         llm_graph_input_attn_kv_iswa * inp_attn_swa,
         const llama_model             & model,
         const int64_t                 n_embd_head,
         const int                     il);

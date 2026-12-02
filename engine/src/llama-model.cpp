@@ -280,7 +280,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return {n_embd, n_embd_gqa, n_embd_gqa};
         }
         if (std::regex_match(tensor_name, pattern_ffn_gate_up_weight)) {
-            const int64_t n_ff_exp = hparams.n_ff_exp;
+            const int64_t n_ff_exp = ud->model->arch == LLM_ARCH_GRANITE_SWA ? hparams.n_ff(il) : hparams.n_ff_exp;
             GGML_ASSERT(tensor->ne[axis] == 2*n_ff_exp);
             return {n_ff_exp, n_ff_exp};
         }
@@ -815,7 +815,12 @@ void llama_model::load_hparams(llama_model_loader & ml) {
         ml.get_key(LLM_KV_EMBEDDING_LENGTH, hparams.n_embd);
         ml.get_key(LLM_KV_BLOCK_COUNT,      hparams.n_layer);
         ml.get_key(LLM_KV_EXPERT_COUNT,      hparams.n_expert,      false);
-        ml.get_key(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used, false);
+        if (arch == LLM_ARCH_GRANITE_SWA) {
+            ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, granite_swa_experts_used, hparams.n_layer, false);
+            hparams.n_expert_used = *std::max_element(granite_swa_experts_used.begin(), granite_swa_experts_used.end());
+        } else {
+            ml.get_key(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used, false);
+        }
 
         // block_count includes the NextN (multi-token prediction) blocks, the last nextn_predict_layers
         // of them. They are not part of the model: this engine runs none.
@@ -2869,6 +2874,66 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 // For Granite MoE Shared
                 ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, /* required */ false);
             } break;
+        case LLM_ARCH_GRANITE_SWA:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_LOGIT_SCALE,                 hparams.f_logit_scale);
+                ml.get_key(LLM_KV_RESIDUAL_SCALE,              hparams.f_residual_scale, false);
+                ml.get_key(LLM_KV_EMBEDDING_SCALE,             hparams.f_embedding_scale, false);
+                ml.get_key(LLM_KV_ATTENTION_SCALE,             hparams.f_attention_scale, false);
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE, hparams.expert_weights_scale, false);
+
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                hparams.set_swa_pattern(4, true);
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_block(), false);
+                if (hparams.is_swa_any()) {
+                    if (hparams.n_swa == 0) {
+                        throw std::runtime_error("granite_swa: sliding-window layers require a positive window");
+                    }
+                    hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                }
+
+                // The same RoPE settings apply to full and sliding-window attention.
+                hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+                hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+                hparams.rope_finetuned = true;
+                auto rope_enabled = hparams.swa_layers;
+                rope_enabled.fill(1);
+                ml.get_key_or_arr(LLM_KV_ATTENTION_ROPE_PATTERN, rope_enabled, hparams.n_block(), false);
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    hparams.rope_disabled_layers[il] = !rope_enabled[il];
+                    if (hparams.n_expert > 0 && granite_swa_experts_used[il] == 0) {
+                        throw std::runtime_error("granite_swa: each routed layer must use at least one expert");
+                    }
+                }
+
+                if (ml.get_arr(LLM_KV_DEEPSTACK_MAPPING, granite_swa_deepstack_mapping, false)) {
+                    if (granite_swa_deepstack_mapping.size() != hparams.n_layer) {
+                        throw std::runtime_error("granite_swa: invalid deepstack mapping length");
+                    }
+                    std::set<int32_t> projector_ids;
+                    for (const int32_t index : granite_swa_deepstack_mapping) {
+                        if (index >= 0) {
+                            projector_ids.insert(index);
+                        } else if (index != -1) {
+                            throw std::runtime_error("granite_swa: invalid negative deepstack mapping index");
+                        }
+                    }
+                    hparams.n_deepstack_layers = projector_ids.size();
+                    if (!projector_ids.empty() && *projector_ids.rbegin() > (int32_t) hparams.n_deepstack_layers) {
+                        throw std::runtime_error("granite_swa: deepstack projector index is out of range");
+                    }
+                }
+
+                switch (hparams.n_layer) {
+                    case 24: type = LLM_TYPE_2B; break;
+                    case 28:
+                    case 32:
+                    case 40: type = LLM_TYPE_3B; break;
+                    default: type = LLM_TYPE_UNKNOWN; break;
+                }
+            } break;
         case LLM_ARCH_GRANITE_SWITCH:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -4007,6 +4072,70 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         };
 
         switch (arch) {
+            case LLM_ARCH_GRANITE_SWA:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+                    // output
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+
+                    // if output is NULL, init from the input tok embed
+                    if (output == NULL) {
+                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                    }
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+                        const int64_t n_head = hparams.n_head(i);
+                        const int64_t n_embd_head_k = hparams.n_embd_head_k(i);
+                        const int64_t n_embd_k_gqa = hparams.n_embd_k_gqa(i);
+                        const int64_t n_embd_v_gqa = hparams.n_embd_v_gqa(i);
+                        const int64_t n_ff = hparams.n_ff(i);
+
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+
+                        create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
+
+                        // optional bias tensors
+                        layer.wo_b = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "bias", i), {n_embd}, TENSOR_NOT_REQUIRED);
+
+                        // Per-layer attention sinks for iSWA
+                        layer.attn_sinks = create_tensor(tn(LLM_TENSOR_ATTN_SINKS, "weight", i), {n_head}, 0);
+
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+
+                        if (hparams.rope_scaling_type_train == LLAMA_ROPE_SCALING_TYPE_LONGROPE) {
+                            layer.rope_long  = create_tensor(tn(LLM_TENSOR_ROPE_FACTORS_LONG,  "weight", i), {n_rot/2}, TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
+                            layer.rope_short = create_tensor(tn(LLM_TENSOR_ROPE_FACTORS_SHORT, "weight", i), {n_rot/2}, TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
+                        }
+                        else {
+                            layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), {n_rot/2}, TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
+                        }
+
+                        if (n_expert == 0) {
+                            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, 0);
+                            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
+                            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
+
+                            // optional MLP bias
+                            layer.ffn_gate_b = create_tensor(tn(LLM_TENSOR_FFN_GATE, "bias", i), {n_ff}, TENSOR_NOT_REQUIRED);
+                            layer.ffn_down_b = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "bias", i), {n_embd}, TENSOR_NOT_REQUIRED);
+                            layer.ffn_up_b   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "bias", i), {n_ff}, TENSOR_NOT_REQUIRED);
+                        } else {
+                            layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", i), {n_embd, n_expert}, 0);
+                            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {  n_ff, n_embd, n_expert}, 0);
+                            create_tensor_gate_up_exps(layer, i, n_embd, n_ff, n_expert, 0);
+
+                            // For Granite MoE Shared - gate+up kept fused in ffn_up_shexp (see LLM_FFN_SWIGLU below)
+                            if (hparams.n_ff_shexp > 0) {
+                                layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, 2*hparams.n_ff_shexp}, 0);
+                                layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {hparams.n_ff_shexp, n_embd}, 0);
+                            }
+                        }
+                    }
+                } break;
             case LLM_ARCH_GRANITE_SWITCH:
                 {
                     const int64_t n_slots     = (int64_t) granite_switch.n_adapters + 1; // slot 0 = base/zero delta
@@ -10180,6 +10309,7 @@ void llama_model::print_info() const {
         if (arch == LLM_ARCH_MINICPM ||
                 arch == LLM_ARCH_GRANITE ||
                 arch == LLM_ARCH_GRANITE_MOE ||
+                arch == LLM_ARCH_GRANITE_SWA ||
                 arch == LLM_ARCH_GRANITE_SWITCH ||
                 arch == LLM_ARCH_GRANITE_HYBRID ||
                 arch == LLM_ARCH_NEMOTRON_H_MOE) {
@@ -10299,11 +10429,11 @@ const ggml_tensor * llama_model::get_tensor(const char * name) const {
 }
 
 float llama_model::get_rope_freq_base (const llama_cparams & cparams, int il) const {
-    return hparams.is_swa(il) ? hparams.rope_freq_base_train_swa : cparams.rope_freq_base;
+    return hparams.is_swa(il) && arch != LLM_ARCH_GRANITE_SWA ? hparams.rope_freq_base_train_swa : cparams.rope_freq_base;
 }
 
 float llama_model::get_rope_freq_scale(const llama_cparams & cparams, int il) const {
-    return hparams.is_swa(il) ? hparams.rope_freq_scale_train_swa : cparams.rope_freq_scale;
+    return hparams.is_swa(il) && arch != LLM_ARCH_GRANITE_SWA ? hparams.rope_freq_scale_train_swa : cparams.rope_freq_scale;
 }
 
 ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int il) const {
@@ -10876,6 +11006,7 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
                 llm = std::make_unique<llm_build_arwkv7>(*this, params);
             } break;
         case LLM_ARCH_GRANITE:
+        case LLM_ARCH_GRANITE_SWA:
         case LLM_ARCH_GRANITE_MOE:
         case LLM_ARCH_MINICPM:
             {
@@ -11230,6 +11361,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_PLM:
         case LLM_ARCH_CHATGLM:
         case LLM_ARCH_GRANITE:
+        case LLM_ARCH_GRANITE_SWA:
         case LLM_ARCH_GRANITE_MOE:
         case LLM_ARCH_GRANITE_HYBRID:
         case LLM_ARCH_CHAMELEON:

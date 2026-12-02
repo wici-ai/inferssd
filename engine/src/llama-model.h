@@ -632,6 +632,9 @@ struct llama_model {
     llama_vocab   vocab;
     llama_granite_switch granite_switch;
 
+    std::array<uint32_t, LLAMA_MAX_LAYERS> granite_swa_experts_used{};
+    std::vector<int32_t> granite_swa_deepstack_mapping;
+
     // for classifier models
     std::vector<std::string> classifier_labels;
 

@@ -30,6 +30,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | GPT-2, GPT-NeoX/Pythia, gpt-oss, Falcon, BLOOM (including Poro 34B), MPT, Phi | `gpt2`, `gptneox`, `gpt-oss`, `falcon`, `falcon-h1`, `bloom`, `mpt`, `phi2`, `phi3`, `phimoe` |
 | Command R, Cohere, Granite, Nemotron, OLMo | `command-r`, `cohere2`, `granite`, `granitemoe`, `granitehybrid`, `nemotron`, `nemotron_h`, `nemotron_h_moe`, `olmo`, `olmo2`, `olmoe` |
 | IBM Granite Switch 4.1 | `graniteswitch` (text generation with embedded adapters) |
+| IBM Granite Swash | `granite_swa` (dense and mixture-of-experts text generation) |
 | Mamba, Jamba, LFM2, RWKV | `mamba`, `mamba2`, `jamba`, `lfm2`, `lfm2moe`, `rwkv6`, `rwkv6qwen2`, `rwkv7`, `arwkv7` |
 | LiquidAI LFM3 causal text | `lfm3` ([publisher GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF)) |
 | StarCoder, CodeShell, MainCoder, Refact, StableLM, SmolLM3, OpenELM | `starcoder`, `starcoder2`, `codeshell`, `maincoder`, `refact`, `stablelm`, `smollm3`, `openelm` |
@@ -51,6 +52,12 @@ the projector and the two frame stacks with a shared SSD weight budget. [Publish
 Granite Switch GGUFs use the native text graph. The graph keeps adapter selections in the sequence KV cache and reads the selected LoRA weight slots through the CPU SSD path when weight streaming is enabled. The native text endpoints can process adapter control tokens. The converter preserves the Decision adapter metadata and System One template.
 
 The port uses llama.cpp [Granite Switch support](https://github.com/ggml-org/llama.cpp/commit/157b81fe6dbfec7d7ce91ef7cd9c6bc0c218d6fe), the [MultiSwitch converter fix](https://github.com/ggml-org/llama.cpp/commit/59d5fad7c111d30a547d690b69235ed9e05c035d), and the [b12900 graph and converter](https://github.com/ggml-org/llama.cpp/tree/441d0459869d534e94919e61c2193b4b7e8ef4a4). IBM publishes the [Granite Switch 4.1 8B GGUF](https://huggingface.co/ibm-granite/granite-switch-4.1-8b-GGUF).
+
+## IBM Granite Swash
+
+The native `granite_swa` graph runs GraniteSWA and GraniteMoeSWA GGUFs. It uses the shared cache for full and sliding-window attention, reads attention sinks from the checkpoint, and streams dense and routed expert weights with the native SSD budget. The converter accepts both `GraniteSWAForCausalLM` and `GraniteMoeSWAForCausalLM`.
+
+The implementation follows [Granite SWA support](https://github.com/ggml-org/llama.cpp/commit/7221e24f579efbb5fd2a2ced1fffaef1aff2fe0d) and the [b12900 graph and converter](https://github.com/ggml-org/llama.cpp/tree/441d0459869d534e94919e61c2193b4b7e8ef4a4). IBM publishes [Granite Swash 2B](https://huggingface.co/ibm-granite/granite-swash-2b) and [Granite Swash 3B A600M](https://huggingface.co/ibm-granite/granite-swash-3b-a600m) source checkpoints.
 
 ## Multimodal models
 
