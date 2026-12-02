@@ -4911,6 +4911,14 @@ struct clip_model_loader {
         if (expected_width != hp.projection_dim || hp.n_head <= 0 || hp.n_layer <= 0) {
             throw std::runtime_error("invalid music generator dimensions for this backbone");
         }
+        if (type == "minimax_music3_gen") {
+            if (hp.n_embd != hp.projection_dim || hp.n_embd % hp.n_head != 0) {
+                throw std::runtime_error("invalid MiniMax Music3 depth decoder geometry");
+            }
+            clip.model.proj_type = PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN;
+            hp.patch_size = 1;
+            hp.audio_sample_rate = 44100;
+        }
         load_audio_generator_tensors(clip, false);
     }
 
@@ -5388,6 +5396,10 @@ clip_ctx * clip_init_music_generator(const char * path, clip_context_params para
     auto ctx = std::make_unique<clip_ctx>(params);
     clip_model_loader loader(path, weights);
     loader.load_music_generator(*ctx, generator, expected_width);
+    if (generator == "minimax_music3_gen") {
+        ctx->buf_compute_meta.resize(ctx->max_nodes * ggml_tensor_overhead() +
+                ggml_graph_overhead_custom(ctx->max_nodes, false));
+    }
     return ctx.release();
 }
 
@@ -7633,6 +7645,7 @@ bool clip_image_batch_encode(clip_ctx * ctx, int n_threads, const clip_image_f32
 int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
     switch (ctx->model.proj_type) {
         case PROJECTOR_TYPE_CHATTERBOX:
+        case PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN:
             return ctx->model.hparams.projection_dim;
         case PROJECTOR_TYPE_LDP:
             return ctx->model.mm_model_block_1_block_2_1_b->ne[0];

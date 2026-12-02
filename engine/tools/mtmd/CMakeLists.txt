@@ -16,6 +16,7 @@ add_library(mtmd
             kokoro.cpp
             lfm3a.cpp
             music-vae.cpp
+            music3.cpp
             moshi.cpp
             pockettts.cpp
             qwen3tts.cpp
