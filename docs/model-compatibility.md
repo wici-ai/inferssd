@@ -123,6 +123,17 @@ The native text graph uses full and sliding-window attention. RoPE applies to th
 
 The converter supports the raw [Muse Glimmer checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-30B/tree/1297fd7dfeac4598948a5d15886968435c81c2b7) with separate text and `--mmproj` outputs. The port follows [llama.cpp Muse Glimmer support](https://github.com/ggml-org/llama.cpp/commit/62bf73d25c53b8161f8a22894d4f90c4aebbd7d0).
 
+## DeepSeek V3.2
+
+The native `deepseek32` target graph selects attention candidates with a sparse
+indexer. The indexer and compressed attention use matching KV histories. The
+native SSD loader places and streams the weights, including routed experts.
+The Safetensors converter preserves the F32 indexer projection and bundled
+NextN tensors. This entry covers target generation. The bundled NextN graph
+requires a separate speculative-decoding implementation.
+
+The port follows the [llama.cpp b12900 DeepSeek V3.2 target graph](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/src/models/deepseek32.cpp).
+
 ## Multimodal models
 
 The native server accepts a matching projector GGUF with `--mmproj`. Supported image-input families include LLaVA 1.5/1.6, MiniCPM-V, Pixtral, InternVL 2.5/3, Qwen2-VL, Qwen2.5-VL, Qwen3-VL, LFM2-VL and the vision-capable Gemma 3/4 variants. Supported audio-input families include Ultravox 0.5, Voxtral Mini, Qwen2-Audio, Qwen3-ASR and Gemma 4 E2B/E4B. Qwen2.5-Omni supports image and audio input. [InferSSD projector dispatch](../engine/tools/mtmd/clip.cpp) · [llama.cpp multimodal model list](https://github.com/ggml-org/llama.cpp/blob/08dc1cea9e96f2f6fab5ba0dcb29d5f2b802090d/docs/multimodal.md#pre-quantized-models)
