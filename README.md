@@ -186,6 +186,7 @@ See the [quick start](docs/quickstart.md#one-command-installation) for upgrades 
 - [Benchmark methodology](docs/benchmark.md)
 - [Quick start](docs/quickstart.md)
 - [MAGI-2 Preview text-to-video](docs/magi2-preview.md)
+- [Supported models](docs/model-compatibility.md)
 - [Versions and engine resources](docs/engine-resources.md)
 
 ## Contributing
