@@ -405,7 +405,7 @@ def placement(
 
 def _io_reason(io: Sequence[int], reads: bool = True) -> str:
     if not reads:
-        return "no I/O CPU: the model has no routed experts to read"
+        return "no dedicated I/O CPU: the native model graph manages weight reads"
     return f"I/O on CPU {span(io)}" if io else "no I/O CPU: no CPU to spare"
 
 
@@ -752,10 +752,10 @@ def derive(
     if conflicts or threads.batch is None:
         raise AssertionError("derived thread pools the launcher refuses: " + "; ".join(conflicts))
 
-    # The cost priors price where each routed expert computes; a model without them has none.
+    # The cost priors price where the grouped SSD executor runs each routed expert.
     experts = model.experts
     if experts is None:
-        notes.append("place.costs: omitted, the model has no routed experts to place")
+        notes.append("place.costs: the native model graph manages weight placement")
     else:
         terms: dict[str, float] = {}
         reasons: list[str] = []
@@ -839,18 +839,15 @@ def derive(
             )
     # A prompt in one pass, on every platform: a pass reads every expert it routes to once, whatever
     # computes it. The engine reserves each prompt's own graph, a smaller one where that does not
-    # fit, and the expert caches give back what it needs. A model without routed experts reads
-    # none of its weights a pass, and keeps the launch's batch sizes.
+    # fit, and the expert caches give back what it needs. The remaining native graphs keep the
+    # launch's batch sizes and handle any file-backed weights through their own operators.
     if experts is not None:
         notes.append(
             "prefill: one pass a prompt, -b and -ub as large as the context; a pass reads every "
             "expert it routes to once"
         )
     else:
-        notes.append(
-            "prefill: the launch's batch sizes; a pass reads none of the model's weights, which "
-            "has no routed experts"
-        )
+        notes.append("prefill: the native model graph uses the launch's batch sizes")
     if offered("host.budget_mib", platform) and runtime.memory_budget_bytes:
         mib = runtime.memory_budget_bytes >> 20
         if mib:
