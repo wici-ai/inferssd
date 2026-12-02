@@ -929,6 +929,9 @@ static bool arch_supported(const llm_arch arch) {
     if (arch == LLM_ARCH_VLLM_DECISION2) {
         return false; // the decision head requires tagged endpoint embeddings instead of generation logits
     }
+    if (arch == LLM_ARCH_DFLASH) {
+        return false; // requires a target graph, target features, and the draft cache
+    }
 
     // FIXME some models are segfaulting with WebGPU:
 #ifdef GGML_USE_WEBGPU

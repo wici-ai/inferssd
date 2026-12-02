@@ -5027,6 +5027,55 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_DFLASH:
+            {
+                hparams.causal_attn = false;
+                ml.get_key(LLM_KV_ATTENTION_CAUSAL, hparams.causal_attn, false);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_EMBEDDING_SCALE, hparams.f_embedding_scale, false);
+                ml.get_key(LLM_KV_ATTENTION_SCALE, hparams.f_attention_scale, false);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_SCALE, hparams.f_attn_out_scale, false);
+                ml.get_key(LLM_KV_DFLASH_BLOCK_SIZE, hparams.dflash_block_size, false);
+                if (!hparams.n_embd || !ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false) || target_layer_ids.empty() ||
+                        target_layer_ids.size() > LLAMA_MAX_LAYERS ||
+                        target_layer_ids.size() > UINT32_MAX / hparams.n_embd ||
+                        hparams.dflash_block_size < 2 || hparams.dflash_block_size > hparams.n_ctx_train) {
+                    throw std::runtime_error("invalid DFlash target layer or block geometry");
+                }
+                hparams.n_embd_inp_enc_impl = target_layer_ids.size() * hparams.n_embd;
+                if (ml.get_tensor_meta("selector_hidden.weight") || ml.get_tensor_meta("markov_w1.weight") ||
+                        ml.get_tensor_meta("blk.0.ctx_mix.weight") || ml.get_tensor_meta("d2t")) {
+                    throw std::runtime_error("this DFlash draft requires a specialized draft graph");
+                }
+                std::string activation = "silu";
+                ml.get_key(LLM_KV_HIDDEN_ACT, activation, false);
+                if (activation == "silu") {
+                    hparams.dflash_ffn_op = LLM_FFN_SILU;
+                } else if (activation == "gelu" || activation == "gelu_pytorch_tanh") {
+                    hparams.dflash_ffn_op = LLM_FFN_GELU;
+                } else if (activation == "swigluoai") {
+                    hparams.dflash_ffn_op = LLM_FFN_SWIGLU_OAI_MOE;
+                } else {
+                    throw std::runtime_error("unsupported DFlash hidden activation: " + activation);
+                }
+                if (hparams.n_embd_head_k() != hparams.n_embd_head_v() || !hparams.n_head_kv()) {
+                    throw std::runtime_error("DFlash requires matching key and value head dimensions");
+                }
+                std::array<bool, LLAMA_MAX_LAYERS> use_rope;
+                use_rope.fill(true);
+                if (ml.get_key_or_arr(LLM_KV_ATTENTION_ROPE_PATTERN, use_rope, hparams.n_block(), false)) {
+                    for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                        hparams.rope_disabled_layers[il] = !use_rope[il];
+                    }
+                }
+                if (ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false) && hparams.n_swa > 0) {
+                    hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                    ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_block());
+                    hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+                    hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+                }
+                type = LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_RAON1_MINI:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -11541,6 +11590,42 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, i), {n_expert}, 0);
                     }
                 } break;
+            case LLM_ARCH_DFLASH:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    fc = create_tensor(tn(LLM_TENSOR_FC, "weight"), {hparams.n_embd_inp_enc(), n_embd}, 0);
+                    output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    tok_norm = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), {n_embd}, TENSOR_NOT_REQUIRED);
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), { n_embd }, 0);
+
+                        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), { n_embd, n_embd_head_k * hparams.n_head(i) }, 0);
+                        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), { n_embd, hparams.n_embd_k_gqa(i) }, 0);
+                        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), { n_embd, hparams.n_embd_v_gqa(i) }, TENSOR_NOT_REQUIRED);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), { n_embd_head_k * hparams.n_head(i), n_embd }, 0);
+
+                        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head_k }, 0);
+                        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, 0);
+
+                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
+                        layer.ffn_post_norm  = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM,  "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
+                        layer.out_scale      = create_tensor(tn(LLM_TENSOR_LAYER_OUT_SCALE, "weight", i), { 1 }, TENSOR_NOT_REQUIRED);
+                        layer.rope_freqs     = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), { n_embd_head_k/2 }, TENSOR_NOT_REQUIRED | (i > 0 ? TENSOR_DUPLICATED : 0));
+
+                        // optional per-head attention sinks (e.g. Nemotron DSpark)
+                        layer.attn_sinks = create_tensor(tn(LLM_TENSOR_ATTN_SINKS, "weight", i), { hparams.n_head(i) }, TENSOR_NOT_REQUIRED);
+
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), { n_embd }, 0);
+                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), { n_embd, hparams.n_ff(i) }, 0);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), { hparams.n_ff(i), n_embd }, 0);
+                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), { n_embd, hparams.n_ff(i) }, 0);
+                    }
+                } break;
             case LLM_ARCH_RAON1_MINI:
                 {
                     const int64_t hc = hparams.dsv4_hc_mult;
@@ -14397,6 +14482,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_mimo2_iswa>(*this, params);
             } break;
+        case LLM_ARCH_DFLASH:
+            {
+                llm = std::make_unique<llm_build_dflash>(*this, params);
+            } break;
         case LLM_ARCH_RAON1_MINI:
             {
                 llm = std::make_unique<llm_build_raon1>(*this, params);
@@ -14588,6 +14677,12 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KOKORO:
+        case LLM_ARCH_DFLASH:
+            if (const auto & s = model->hparams.rope_sections; s[0] || s[1] || s[2] || s[3]) {
+                return LLAMA_ROPE_TYPE_MROPE;
+            }
+            return LLAMA_ROPE_TYPE_NEOX;
+
         case LLM_ARCH_RAON1_MINI:
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_KIMI_K31:

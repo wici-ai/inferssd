@@ -34,6 +34,8 @@ class llama_memory_hybrid_iswa_context;
 class llama_kv_cache_dsv4_raw_context;
 class llama_kv_cache_dsv4_context;
 
+ggml_tensor * ggml_mul_mat_aux(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * rot);
+
 // certain models (typically multi-modal) can produce different types of graphs
 enum llm_graph_type {
     LLM_GRAPH_TYPE_DEFAULT,

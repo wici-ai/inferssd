@@ -106,7 +106,17 @@ llama_context::llama_context(
 
     cparams.embeddings_layer_inp.resize(hparams.n_layer + 1, false);
     embd_layer_inp.resize(hparams.n_layer + 1);
-    cparams.ctx_other = nullptr;
+    cparams.ctx_other = model.arch == LLM_ARCH_DFLASH ? params.ctx_other : nullptr;
+    if (model.arch == LLM_ARCH_DFLASH) {
+        const auto * target = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
+        auto validate_shared = [&](const ggml_tensor * own, const ggml_tensor * other) {
+            if (!own && (!other || other->ne[0] != hparams.n_embd || other->ne[1] < model.vocab.n_tokens())) {
+                throw std::runtime_error("DFlash requires the matching target model's embedding or output weights");
+            }
+        };
+        validate_shared(model.tok_embd, target ? target->tok_embd : nullptr);
+        validate_shared(model.output, target ? target->output : nullptr);
+    }
 
     cparams.n_ctx            = params.n_ctx           == 0    ? hparams.n_ctx_train           : params.n_ctx;
     // A sequence's context past the trained one holds positions the model has not seen, and its cache memory is
@@ -2699,7 +2709,8 @@ int llama_context::decode(const llama_batch & batch_inp, const int32_t * decisio
     const auto & hparams = model.hparams;
 
     const int64_t n_vocab = vocab.n_tokens();
-    const int64_t n_embd  = hparams.n_embd_inp();
+    const int64_t n_embd  = model.arch == LLM_ARCH_DFLASH && batch_inp.embd
+            ? hparams.n_embd_inp_enc() : hparams.n_embd_inp();
 
     // when computing embeddings, all tokens are output
     const bool output_all   = cparams.embeddings && model.arch != LLM_ARCH_VLLM_DECISION2;

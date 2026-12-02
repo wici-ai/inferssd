@@ -1294,6 +1294,11 @@ private:
 
             params_base.speculative.draft.model = model_dft.get();
             params_base.speculative.draft.cparams = common_context_params_to_llama(params_dft);
+            char draft_arch[32] = {};
+            llama_model_meta_val_str(model_dft.get(), "general.architecture", draft_arch, sizeof(draft_arch));
+            if (std::string(draft_arch) == "dflash") {
+                params_base.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+            }
         }
 
         std::string & mmproj_path = params_base.mmproj.path;
@@ -1408,6 +1413,10 @@ private:
                 if (slot.spec) {
                     SLT_INF(slot, "%s", "speculative decoding context initialized\n");
                 }
+            }
+            if (!slot.spec && params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) {
+                SRV_ERR("%s", "failed to initialize the requested DFlash draft context\n");
+                return false;
             }
 
             SLT_INF(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
