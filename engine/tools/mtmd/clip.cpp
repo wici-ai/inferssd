@@ -1230,6 +1230,9 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
             {
                 builder = std::make_unique<clip_graph_deepseekocr2>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_PARAKEET:
+            builder = std::make_unique<clip_graph_parakeet>(ctx, img);
+            break;
         case PROJECTOR_TYPE_LFM2A:
             {
                 builder = std::make_unique<clip_graph_conformer>(ctx, img);
@@ -2268,6 +2271,23 @@ struct clip_model_loader {
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels, false);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
                         hparams.set_warmup_n_tokens(46 * 46);
+                    } break;
+                case PROJECTOR_TYPE_PARAKEET:
+                    {
+                        get_u32(KEY_AUDIO_SUBSMPL_FACTOR, hparams.audio_subsampling_factor);
+                        get_u32(KEY_A_CONV_KERNEL_SIZE, hparams.audio_conv_kernel_size);
+                        if (hparams.audio_subsampling_factor != 8 || hparams.audio_conv_kernel_size <= 0 ||
+                                hparams.audio_conv_kernel_size % 2 != 1 || hparams.n_layer < 1 ||
+                                hparams.n_layer > gguf_get_n_tensors(ctx_gguf.get()) || hparams.n_head < 1 ||
+                                hparams.n_embd < 2 || hparams.n_embd % 2 || hparams.n_embd % hparams.n_head ||
+                                hparams.n_mel_bins <= 0 || hparams.n_mel_bins > 512) {
+                            throw std::runtime_error("invalid Parakeet encoder geometry");
+                        }
+                        hparams.audio_chunk_len = 0;
+                        hparams.audio_sample_rate = 16000;
+                        hparams.audio_n_fft = 512;
+                        hparams.audio_window_len = 400;
+                        hparams.audio_hop_len = 160;
                     } break;
                 case PROJECTOR_TYPE_LFM2A:
                     {
@@ -3724,6 +3744,96 @@ struct clip_model_loader {
                         }
                     }
                 } break;
+            case PROJECTOR_TYPE_PARAKEET:
+                {
+
+                    const auto load_frontend_vector = [&](const char * name, size_t count) {
+                        auto * tensor = ggml_get_tensor(ctx_meta.get(), name);
+                        if (!tensor || tensor->type != GGML_TYPE_F32 || ggml_nelements(tensor) != int64_t(count)) {
+                            throw std::runtime_error(string_format("invalid Parakeet frontend tensor %s", name));
+                        }
+                        if (metadata_only) {
+                            return std::vector<float>{};
+                        }
+                        std::vector<float> result(count);
+                        const size_t offset = data_offset + tensor_offset.at(name);
+                        const size_t bytes = result.size() * sizeof(float);
+                        if (ssd_buffer) {
+                            ggml_tensor source = *tensor;
+                            source.buffer = ssd_buffer.get();
+                            source.data = static_cast<char *>(ggml_backend_buffer_get_base(ssd_buffer.get())) + offset;
+                            ggml_backend_tensor_get(&source, result.data(), 0, bytes);
+                        } else {
+                            fin.seekg(offset, std::ios::beg);
+                            if (!fin.read(reinterpret_cast<char *>(result.data()), bytes)) {
+                                throw std::runtime_error(string_format("failed to read Parakeet frontend tensor %s", name));
+                            }
+                        }
+                        return result;
+                    };
+                    hparams.audio_mel_filters = load_frontend_vector(TN_PARAKEET_MEL_FILTERS,
+                        size_t(hparams.n_mel_bins) * (hparams.audio_n_fft / 2 + 1));
+                    hparams.audio_window = load_frontend_vector(TN_PARAKEET_WINDOW, hparams.audio_window_len);
+
+                    // Subsampling convolutions.
+                    for (int i : {0, 2, 3, 5, 6}) {
+                        model.pre_encode_conv_X_w[i] = get_tensor(string_format(TN_CONV1D, i, "weight"));
+                        model.pre_encode_conv_X_b[i] = get_tensor(string_format(TN_CONV1D, i, "bias"));
+                    }
+                    model.pre_encode_out_w = get_tensor(string_format(TN_PRE_ENCODE_OUT, "weight"));
+                    model.pre_encode_out_b = get_tensor(string_format(TN_PRE_ENCODE_OUT, "bias"));
+
+                    // Projection layers
+                    model.mm_norm_pre_w = get_tensor(string_format(TN_MM_NORM_PRE, "weight"));
+                    model.mm_0_w        = get_tensor(string_format(TN_MM_AUDIO_MLP, 1, "weight"));
+                    model.mm_1_w        = get_tensor(string_format(TN_MM_AUDIO_MLP, 2, "weight"));
+
+                    // Encoder layers
+                    for (int il = 0; il < hparams.n_layer; ++il) {
+                        auto & layer = model.layers[il];
+
+                        if (!layer.q_w || !layer.k_w || !layer.v_w || !layer.o_w || !layer.ln_1_w || !layer.ln_1_b ||
+                                !layer.ln_2_w || !layer.ln_2_b || !layer.ff_up_w || !layer.ff_down_w) {
+                            throw std::runtime_error("missing Parakeet attention or FFN weights in layer " + std::to_string(il));
+                        }
+
+                        // Relative position encoding
+                        layer.linear_pos_w = get_tensor(string_format(TN_LINEAR_POS, prefix, il, "weight"));
+                        layer.pos_bias_u   = get_tensor(string_format(TN_POS_BIAS_U, prefix, il));
+                        layer.pos_bias_v   = get_tensor(string_format(TN_POS_BIAS_V, prefix, il));
+
+                        // Convolution module
+                        layer.conv_pw1_w     = get_tensor(string_format(TN_CONV_PW1,       prefix, il, "weight"));
+                        layer.conv_pw1_b     = get_tensor(string_format(TN_CONV_PW1,       prefix, il, "bias"), false);
+                        layer.conv_dw_w      = get_tensor(string_format(TN_CONV_DW,        prefix, il, "weight"));
+                        layer.conv_dw_b      = get_tensor(string_format(TN_CONV_DW,        prefix, il, "bias"), false);
+                        layer.conv_norm_w    = get_tensor(string_format(TN_CONV_NORM,      prefix, il, "weight"));
+                        layer.conv_norm_b    = get_tensor(string_format(TN_CONV_NORM,      prefix, il, "bias"));
+                        layer.conv_norm_mean = get_tensor(string_format(TN_CONV_NORM_MEAN, prefix, il));
+                        layer.conv_norm_var  = get_tensor(string_format(TN_CONV_NORM_VAR,  prefix, il));
+                        if (layer.conv_dw_w->type != GGML_TYPE_F32 || layer.conv_dw_w->ne[0] != hparams.audio_conv_kernel_size) {
+                            throw std::runtime_error("invalid Parakeet depthwise convolution in layer " + std::to_string(il));
+                        }
+                        layer.conv_pw2_w     = get_tensor(string_format(TN_CONV_PW2,       prefix, il, "weight"));
+                        layer.conv_pw2_b     = get_tensor(string_format(TN_CONV_PW2,       prefix, il, "bias"), false);
+
+                        // Feed-forward networks
+                        layer.ff_norm_w   = get_tensor(string_format(TN_FFN_NORM,   prefix, il, "weight"));
+                        layer.ff_norm_b   = get_tensor(string_format(TN_FFN_NORM,   prefix, il, "bias"));
+
+                        layer.ff_norm_1_w = get_tensor(string_format(TN_FFN_NORM_1, prefix, il, "weight"));
+                        layer.ff_norm_1_b = get_tensor(string_format(TN_FFN_NORM_1, prefix, il, "bias"));
+                        layer.ff_up_1_w   = get_tensor(string_format(TN_FFN_UP_1,   prefix, il, "weight"));
+                        layer.ff_up_1_b   = get_tensor(string_format(TN_FFN_UP_1,   prefix, il, "bias"), false);
+                        layer.ff_down_1_w = get_tensor(string_format(TN_FFN_DOWN_1, prefix, il, "weight"));
+                        layer.ff_down_1_b = get_tensor(string_format(TN_FFN_DOWN_1, prefix, il, "bias"), false);
+
+                        // Layer norms
+                        layer.norm_conv_w = get_tensor(string_format(TN_NORM_CONV, prefix, il, "weight"));
+                        layer.norm_conv_b = get_tensor(string_format(TN_NORM_CONV, prefix, il, "bias"));
+                    }
+
+                } break;
             case PROJECTOR_TYPE_LFM2A:
                 {
                     for (int i : {0, 2, 3, 5, 6}) {
@@ -4960,6 +5070,9 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
                 const int step = patch_size * params.n_merge;
                 n_patches = (img->nx / step + 1) * (img->ny / step);
             } break;
+        case PROJECTOR_TYPE_PARAKEET:
+            n_patches = (img->nx + params.audio_subsampling_factor - 1) / params.audio_subsampling_factor;
+            break;
         case PROJECTOR_TYPE_LFM2A:
             {
                 n_patches = ((((img->nx + 1) / 2) + 1) / 2 + 1) / 2;
@@ -5979,6 +6092,88 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                 }
                 set_input_i32("pos_w", pos_data);
             } break;
+        case PROJECTOR_TYPE_PARAKEET:
+            {
+                GGML_ASSERT(imgs.entries.size() == 1);
+                struct ggml_tensor * attn_mask = ggml_graph_get_tensor(gf, "attn_mask");
+                const int n_q = attn_mask->ne[1];
+                const int n_k = attn_mask->ne[0];
+                const int n_frames = imgs.entries.front()->nx;
+                const int n_tokens_real = (n_frames + hparams.audio_subsampling_factor-1) / hparams.audio_subsampling_factor;
+                const float mask_value  = -1e30f;
+
+                std::vector<float> mask_data(n_q * n_k);
+                if (n_k == n_q) {
+                    // full attention: mask keys that are padding
+                    for (int q = 0; q < n_q; ++q) {
+                        for (int k = 0; k < n_k; ++k) {
+                            mask_data[q * n_k + k] = (k >= n_tokens_real) ? mask_value : 0.0f;
+                        }
+                    }
+                } else {
+                    // local attention: mask keys outside the valid window
+                    const int att_left = n_k / 2;
+                    for (int q = 0; q < n_q; ++q) {
+                        for (int k = 0; k < n_k; ++k) {
+                            const int key = q - att_left + k;
+                            mask_data[q * n_k + k] = (key >= 0 && key < n_tokens_real) ? 0.0f : mask_value;
+                        }
+                    }
+                }
+                set_input_f32(attn_mask->name, mask_data);
+
+                // local attention skew mask: zeroes out the probs that were
+                // computed for keys outside the valid sliding window.
+                if (struct ggml_tensor * local_mask = ggml_graph_get_tensor(gf, "local_mask")) {
+                    const int lm_k = local_mask->ne[0];
+                    const int lm_q = local_mask->ne[1];
+                    const int window_size = lm_k - lm_q + 1;
+                    std::vector<float> lm_data(lm_q * lm_k);
+                    for (int q = 0; q < lm_q; ++q) {
+                        for (int k = 0; k < lm_k; ++k) {
+                            const int rel = k - q;
+                            lm_data[q * lm_k + k] = (rel >= 0 && rel < window_size) ? 1.0f : 0.0f;
+                        }
+                    }
+                    set_input_f32(local_mask->name, lm_data);
+                }
+
+                // Generate rotation frequencies for relative positional encoding.
+                {
+                    const int n_state     = hparams.n_embd;
+                    const int d_half      = n_state / 2;
+                    const float log_10000 = logf(10000.0f);
+                    std::vector<float> freqs(d_half);
+                    for (int k = 0; k < d_half; ++k) {
+                        freqs[k] = expf(-(float(k * 2) * log_10000 / float(n_state)));
+                    }
+                    set_input_f32("pos_freqs", freqs);
+                }
+
+                // Generate relative positional distance values which scaled by
+                // the frequency to produce the angles for sin/cos.
+                {
+                    // window_size is only known after graph construction since it depends on
+                    // n_time from the conv output, so we read it back from the graph tensor.
+                    struct ggml_tensor * rel_pos = ggml_graph_get_tensor(gf, "rel_positions");
+                    const int window_size = rel_pos->ne[1];
+                    std::vector<float> pos(window_size);
+                    // local attention: window is fixed at [att_left, att_right]
+                    // full attention: window covers the full sequence, centered
+                    if (ggml_graph_get_tensor(gf, "local_mask")) {
+                        const int att_left = window_size / 2;
+                        for (int t = 0; t < window_size; ++t) {
+                            pos[t] = float(att_left - t);
+                        }
+                    } else {
+                        const int n_time = (window_size + 1) / 2;
+                        for (int t = 0; t < window_size; ++t) {
+                            pos[t] = float(n_time - 1 - t);
+                        }
+                    }
+                    set_input_f32(rel_pos->name, pos);
+                }
+            } break;
         case PROJECTOR_TYPE_GEMMA4UA:
             break;
         case PROJECTOR_TYPE_GEMMA4A:
@@ -6233,6 +6428,8 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_DEEPSEEKOCR:
         case PROJECTOR_TYPE_DEEPSEEKOCR2:
             return ctx->model.mm_fc_w->ne[1];
+        case PROJECTOR_TYPE_PARAKEET:
+            return ctx->model.mm_1_w->ne[1];
         case PROJECTOR_TYPE_LFM2A:
             return ctx->model.position_embeddings->ne[0];
         case PROJECTOR_TYPE_POCKETTTS_GEN:

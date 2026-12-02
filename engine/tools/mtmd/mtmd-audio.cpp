@@ -296,6 +296,7 @@ struct filter_params {
     bool    use_natural_log = false;
     bool    norm_per_feature = false;
     bool    use_magnitude   = false;  // |X| instead of |X|^2
+    bool    mel_add_floor   = false;
     float   mel_floor       = 5.960464477539063e-08f;
 };
 
@@ -360,7 +361,7 @@ static void log_mel_spectrogram_worker_thread(int                        ith,
             for (; k < n_fft_bins; k++) {
                 sum += fft_out[k] * filters.data[j * n_fft_bins + k];
             }
-            sum = std::max(sum, (double)params.mel_floor);
+            sum = params.mel_add_floor ? sum + params.mel_floor : std::max(sum, (double)params.mel_floor);
             sum = params.use_natural_log
                 ? log(sum)
                 : log10(sum);
@@ -460,7 +461,7 @@ static bool log_mel_spectrogram(
         LOG_ERR("%s: not enough samples after padding\n", __func__);
         return false;
     }
-    out.data.resize(out.n_mel * out.n_len);
+    out.data.resize(size_t(out.n_mel) * out.n_len);
 
     {
         std::vector<std::thread> workers(n_threads - 1);
@@ -797,6 +798,68 @@ bool mtmd_audio_preprocessor_qwen3a::preprocess(const float * samples, size_t n_
         }
         output.push_back(std::move(chunk));
     }
+    return true;
+}
+
+void mtmd_audio_preprocessor_parakeet::initialize() {
+    cache.fill_sin_cos_table(hparams.audio_n_fft);
+    cache.filters.n_mel = hparams.n_mel_bins;
+    cache.filters.n_fft = hparams.audio_n_fft / 2 + 1;
+    cache.filters.data = hparams.audio_mel_filters;
+    cache.hann_window = hparams.audio_window;
+}
+
+bool mtmd_audio_preprocessor_parakeet::preprocess(
+        const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) {
+    const size_t pad = hparams.audio_n_fft / 2;
+    if (!samples || n_samples == 0 || n_samples > size_t(INT32_MAX) - 2 * pad) {
+        return false;
+    }
+
+    // Preemphasize the recording before padding both ends with silence.
+    std::vector<float> padded(n_samples + 2 * pad, 0.0f);
+    padded[pad] = samples[0];
+    for (size_t i = 1; i < n_samples; ++i) {
+        padded[pad + i] = samples[i] - 0.97f * samples[i - 1];
+    }
+
+    filter_params params {};
+    params.n_mel = hparams.n_mel_bins;
+    params.n_fft_bins = cache.filters.n_fft;
+    params.hann_window_size = hparams.audio_window_len;
+    params.hop_length = hparams.audio_hop_len;
+    params.sample_rate = hparams.audio_sample_rate;
+    params.no_padding = true;
+    params.use_natural_log = true;
+    params.mel_add_floor = true;
+
+    mtmd_audio_mel mel;
+    if (!log_mel_spectrogram(padded.data(), int(padded.size()), 2, params, cache, mel)) {
+        return false;
+    }
+    mel.n_len_org = mel.n_len;
+
+    const int frames = std::clamp(int(n_samples / params.hop_length), 1, mel.n_len);
+    for (int bin = 0; bin < mel.n_mel; ++bin) {
+        float * features = mel.data.data() + size_t(bin) * mel.n_len;
+        double sum = 0.0;
+        for (int i = 0; i < frames; ++i) {
+            sum += features[i];
+        }
+        const double mean = sum / frames;
+        double variance = 0.0;
+        for (int i = 0; i < frames; ++i) {
+            const double delta = features[i] - mean;
+            variance += delta * delta;
+        }
+        const double denominator = std::sqrt(variance / std::max(1, frames - 1)) + 1e-5;
+        for (int i = 0; i < mel.n_len; ++i) {
+            features[i] = float((features[i] - mean) / denominator);
+        }
+    }
+
+    output.clear();
+    output.push_back(std::move(mel));
     return true;
 }
 

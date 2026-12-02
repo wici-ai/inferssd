@@ -30,6 +30,7 @@ add_library(mtmd
             clip-graph.h
             models/models.h
             models/cogvlm.cpp
+            models/parakeet.cpp
             models/conformer.cpp
             models/dots3note.cpp
             models/dotsocr.cpp

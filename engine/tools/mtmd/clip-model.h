@@ -136,6 +136,10 @@ struct clip_hparams {
     int32_t minicpmv_query_num = 0;         // MiniCPM-V query number
 
     // custom value provided by user, can be undefined if not set
+    int32_t audio_subsampling_factor = 0;
+    std::vector<float> audio_mel_filters;
+    std::vector<float> audio_window;
+
     int32_t custom_image_min_tokens = -1;
     int32_t custom_image_max_tokens = -1;
 
@@ -262,6 +266,9 @@ struct clip_layer {
     ggml_tensor * per_dim_scale_w   = nullptr;
     ggml_tensor * per_dim_k_scale_w = nullptr;
     ggml_tensor * ff_post_norm_1_w  = nullptr;
+
+    ggml_tensor * conv_norm_mean = nullptr;
+    ggml_tensor * conv_norm_var  = nullptr;
 
     bool has_deepstack() const {
         return deepstack_fc1_w != nullptr;
