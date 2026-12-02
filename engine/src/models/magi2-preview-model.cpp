@@ -128,10 +128,13 @@ uint64_t llama_magi2_preview_stream_workspace(uint64_t request_bytes) {
 }
 
 struct llama_magi2_preview_model::mapped_shard {
-    mapped_shard(int buffered, int direct, size_t bytes)
+    mapped_shard(int buffered, int direct, size_t bytes, bool require_direct)
         : direct(direct), bytes(bytes), base(ssd::platform::map_readonly(buffered, bytes)),
           buffer(base ? ggml_backend_cpu_buffer_from_ptr(base, bytes) : nullptr, ggml_backend_buffer_free) {
-        if (buffer) { ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS); }
+        if (buffer) {
+            ggml_backend_buffer_set_usage(buffer.get(), require_direct ?
+                GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT : GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        }
     }
     ~mapped_shard() {
         buffer.reset();
@@ -239,7 +242,8 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
     using shared_dense = bool (*)(ggml_backend_dev_t);
     const auto shared = reinterpret_cast<shared_dense>(ggml_backend_reg_get_proc_address(
         ggml_backend_dev_backend_reg(dev), "ggml_backend_ssd_dev_shared_dense"));
-    if (shared && shared(dev)) {
+    const bool require_direct = shared && shared(dev);
+    if (require_direct) {
         dense_homes_->set_resident_loader([source = source_](ggml_tensor * tensor) {
             const size_t bytes = ggml_nbytes(tensor);
             int buffered = -1, direct = -1;
@@ -266,7 +270,7 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
                 if (!ssd::platform::file_size(buffered, length) || !length || length > SIZE_MAX) {
                     throw std::runtime_error("invalid size of a verified MAGI-2 shard");
                 }
-                auto shard = std::make_unique<mapped_shard>(buffered, direct, length);
+                auto shard = std::make_unique<mapped_shard>(buffered, direct, length, require_direct);
                 if (!shard->buffer) { throw std::runtime_error("cannot map verified MAGI-2 shard"); }
                 found = opened.emplace(direct, shard.get()).first;
                 mapped_shards_.push_back(std::move(shard));
@@ -297,6 +301,7 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
         throw std::runtime_error("cannot register MAGI-2 file extents with the shared dense transport");
     }
     runtime.stream.set_repeat_graphs(false);
+    if (require_direct) { runtime.stream.use_file_weights(); }
     stream_ = &runtime.stream;
     if (services.gpu->device_is_unified(services.gpu_device)) { shared_dense_room_ = services.host; }
     resident_.push_back(std::move(auxiliary));
