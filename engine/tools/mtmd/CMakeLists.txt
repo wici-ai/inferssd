@@ -7,6 +7,7 @@ add_library(mtmd
             mtmd-audio.cpp
             mtmd-llama-weights.cpp
             voxcpm2-residual.cpp
+            voxcpm2.cpp
             mtmd-audio-file.h
             tiny-voca.cpp
             soprano.cpp
@@ -94,6 +95,8 @@ add_library(mtmd
             models/tiny-voca.cpp
             models/kokoro.cpp
             models/moshi.cpp
+            models/mtmd-audio-causal-graph.cpp
+            models/voxcpm2.cpp
             models/pockettts.cpp
             models/pockettts-codec.cpp
             models/zonos3-codec.cpp

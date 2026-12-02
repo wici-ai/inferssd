@@ -4391,6 +4391,9 @@ struct clip_model_loader {
                     (name.rfind("a.gen.nar.blk.", 0) == 0 || name.rfind("a.gen.nar.output_norm.", 0) == 0)) {
                 continue; // The Qwen3 NAR context registers these same physical tensors itself.
             }
+            if (clip.model.proj_type == PROJECTOR_TYPE_VOXCPM2_GEN && name.rfind("a.gen.res.", 0) == 0) {
+                continue; // the separate llama context indexes these tensors
+            }
             const bool moshi_table = clip.model.proj_type == PROJECTOR_TYPE_MOSHI_GEN && name == "mm.a.code_embd.weight";
             if (!moshi_table && name.rfind(include_speaker ? "a." : "a.gen.", 0) != 0 && name.rfind("voice.", 0) != 0 &&
                     !(include_speaker && clip.model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN && name.rfind("mm.a.fc.", 0) == 0)) {
@@ -4482,6 +4485,35 @@ struct clip_model_loader {
             get_string("clip.audio.projector_type", encoder, true);
             if (drama || encoder != "fish_s2_spkenc") {
                 throw std::runtime_error("the Fish Audio sidecar has no matching reference speaker encoder");
+            }
+        }
+        load_audio_generator_tensors(clip, false, speaker);
+    }
+
+    void load_voxcpm2(clip_ctx & clip, int expected_width, bool speaker) {
+        std::string projector;
+        get_string("clip.gen.audio.projector_type", projector, true);
+        if (projector != "voxcpm2_gen") {
+            throw std::runtime_error("VoxCPM2 speech requires its matching audio generator GGUF");
+        }
+        auto & hp = clip.model.hparams;
+        clip.model.proj_type = PROJECTOR_TYPE_VOXCPM2_GEN;
+        hp.patch_size = 1;
+        get_u32("clip.gen.audio.projection_dim", hp.projection_dim, true);
+        get_u32("clip.gen.audio.embedding_length", hp.n_embd, true);
+        get_u32("clip.gen.audio.attention.head_count", hp.n_head, true);
+        get_u32("clip.gen.audio.attention.head_count_kv", hp.n_head_kv, true);
+        get_u32("clip.gen.audio.block_count", hp.n_layer, true);
+        get_f32("clip.gen.audio.attention.layer_norm_epsilon", hp.eps, true);
+        if (hp.projection_dim != expected_width || hp.n_embd < 4 || hp.n_embd % 2 ||
+                hp.n_head <= 0 || hp.n_head_kv <= 0 || hp.n_head % hp.n_head_kv ||
+                hp.n_layer <= 0 || hp.n_layer > 64 || !std::isfinite(hp.eps) || hp.eps <= 0.0f) {
+            throw std::runtime_error("invalid VoxCPM2 generator geometry");
+        }
+        if (speaker) {
+            get_string("clip.audio.projector_type", projector, true);
+            if (projector != "voxcpm2_spkenc") {
+                throw std::runtime_error("VoxCPM2 voice cloning requires the AudioVAE encoder");
             }
         }
         load_audio_generator_tensors(clip, false, speaker);
@@ -5382,6 +5414,17 @@ clip_ctx * clip_init_zonos3(const char * fname, clip_context_params params, ggml
     loader.load_zonos3(*ctx, expected_width, voices);
     ctx->buf_compute_meta.resize(ctx->max_nodes * ggml_tensor_overhead() +
             ggml_graph_overhead_custom(ctx->max_nodes, false));
+    return ctx.release();
+}
+
+clip_ctx * clip_init_voxcpm2(const char * fname, clip_context_params params, ggml_ssd_weights * weights,
+        int expected_width, bool speaker, int & layers) {
+    auto ctx = std::make_unique<clip_ctx>(params, false, 65536);
+    clip_model_loader loader(fname, weights);
+    loader.load_voxcpm2(*ctx, expected_width, speaker);
+    ctx->buf_compute_meta.resize(ctx->max_nodes * ggml_tensor_overhead() +
+            ggml_graph_overhead_custom(ctx->max_nodes, false));
+    layers = ctx->model.hparams.n_layer;
     return ctx.release();
 }
 
@@ -7763,6 +7806,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_LFM3A:
             return ctx->model.mm_3_w->ne[1];
         case PROJECTOR_TYPE_LFM3A_GEN:
+        case PROJECTOR_TYPE_VOXCPM2_GEN:
             return ctx->model.hparams.projection_dim;
         case PROJECTOR_TYPE_LFM2A:
             return ctx->model.position_embeddings->ne[0];
