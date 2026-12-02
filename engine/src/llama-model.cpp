@@ -8239,8 +8239,6 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.ffn_up_exps_b   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "bias", i), {n_ff_exp, n_expert}, 0);
                     }
                 } break;
-            case LLM_ARCH_LFM2:
-            case LLM_ARCH_LFM2MOE:
             case LLM_ARCH_MAPLE:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
@@ -8261,6 +8259,8 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
                     }
                 } break;
+            case LLM_ARCH_LFM2:
+            case LLM_ARCH_LFM2MOE:
             case LLM_ARCH_LFM3:
                 {
                     const bool lfm3 = arch == LLM_ARCH_LFM3;
