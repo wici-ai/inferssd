@@ -9,6 +9,8 @@ add_library(mtmd
             tiny-voca.cpp
             soprano.cpp
             soprano.h
+            chatterbox.cpp
+            chatterbox.h
             kokoro.cpp
             lfm3a.cpp
             moshi.cpp
@@ -32,6 +34,9 @@ add_library(mtmd
             clip-model.h
             clip-graph.h
             models/models.h
+            models/chatterbox-gen.cpp
+            models/chatterbox-spkenc.cpp
+            models/chatterbox.h
             models/cogvlm.cpp
             models/parakeet.cpp
             models/nemotron-transcribe.cpp

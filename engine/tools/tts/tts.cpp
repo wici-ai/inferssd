@@ -16,6 +16,7 @@
 #include "qwen3tts.h"
 #include "soprano.h"
 #include "lfm3a-codec.h"
+#include "chatterbox.h"
 #include "mtmd-zonos3-codec.h"
 #include "zonos3.h"
 #include "inferssd/options.h"
@@ -632,7 +633,23 @@ static std::optional<int> run_audio_generator(common_params params) {
     const bool soprano = arch == "qwen3" && pre_type >= 0 && gguf_get_kv_type(header.get(), pre_type) == GGUF_TYPE_STRING &&
             std::string_view(gguf_get_val_str(header.get(), pre_type)) == "soprano";
     const bool lfm3a = arch == "lfm3" && gguf_find_key(header.get(), "tokenizer.chat_template.tts") >= 0;
-    if (arch != "tiny-voca" && arch != "kokoro" && !pockettts && !qwen3tts && !zonos3 && !moshi && !lfm3a && !soprano) {
+    const auto is_chatterbox = [&] {
+        if (!header || (arch != "gpt2" && arch != "llama")) {
+            return false;
+        }
+        const auto bos_key = gguf_find_key(header.get(), "tokenizer.ggml.bos_token_id");
+        const auto tokens_key = gguf_find_key(header.get(), "tokenizer.ggml.tokens");
+        if (bos_key < 0 || tokens_key < 0 || gguf_get_kv_type(header.get(), bos_key) != GGUF_TYPE_UINT32 ||
+                gguf_get_kv_type(header.get(), tokens_key) != GGUF_TYPE_ARRAY ||
+                gguf_get_arr_type(header.get(), tokens_key) != GGUF_TYPE_STRING) {
+            return false;
+        }
+        const auto bos = gguf_get_val_u32(header.get(), bos_key);
+        return bos < gguf_get_arr_n(header.get(), tokens_key) &&
+                std::string_view(gguf_get_arr_str(header.get(), tokens_key, bos)) == "<|speech_6561|>";
+    };
+    const bool chatterbox = is_chatterbox();
+    if (arch != "tiny-voca" && arch != "kokoro" && !pockettts && !qwen3tts && !zonos3 && !moshi && !lfm3a && !soprano && !chatterbox) {
         return std::nullopt;
     }
     try {
@@ -642,7 +659,7 @@ static std::optional<int> run_audio_generator(common_params params) {
         if (!moshi && params.prompt.empty()) {
             throw std::runtime_error("speech generation requires both --mmproj and --prompt");
         }
-        if (!pockettts && !qwen3tts && !zonos3 && !moshi && !params.vocoder.speaker_file.empty()) {
+        if (!pockettts && !qwen3tts && !zonos3 && !moshi && !chatterbox && !params.vocoder.speaker_file.empty()) {
             throw std::runtime_error("select a built-in voice with --tts-voice");
         }
         if (!params.vocoder.speaker_text.empty() && (!qwen3tts || params.vocoder.speaker_file.empty())) {
@@ -654,7 +671,7 @@ static std::optional<int> run_audio_generator(common_params params) {
         }
         params.embedding = true;
         params.pooling_type = LLAMA_POOLING_TYPE_NONE;
-        const bool causal = pockettts || qwen3tts || zonos3 || moshi || lfm3a || soprano;
+        const bool causal = pockettts || qwen3tts || zonos3 || moshi || lfm3a || soprano || chatterbox;
         params.attention_type = causal ? LLAMA_ATTENTION_TYPE_CAUSAL : LLAMA_ATTENTION_TYPE_NON_CAUSAL;
         params.warmup = false;
         if (!causal) {
@@ -662,7 +679,7 @@ static std::optional<int> run_audio_generator(common_params params) {
             params.n_batch = std::min(params.n_batch, params.n_ctx);
             params.n_ubatch = std::min(params.n_ubatch, params.n_batch);
         }
-        params.n_parallel = 1;
+        params.n_parallel = chatterbox && arch == "llama" ? 2 : 1;
         common_ssd_enable_auto_host_limit(params);
         auto initialized = common_init_from_params(params);
         const auto * model = initialized->model();
@@ -711,6 +728,21 @@ static std::optional<int> run_audio_generator(common_params params) {
                         const auto sampled = common_sampler_sample(sampler, ctx, -1);
                         common_sampler_accept(sampler, sampled, true);
                         return sampled;
+                    });
+        } else if (chatterbox) {
+            if (!voice.empty() && !params.vocoder.speaker_file.empty()) {
+                throw std::runtime_error("select either a built-in Chatterbox voice or a speaker file");
+            }
+            auto * sampler = initialized->sampler(0);
+            if (!sampler) {
+                throw std::runtime_error("failed to initialize the Chatterbox sampler");
+            }
+            audio = mtmd_chatterbox_speak(params.mmproj.path.c_str(), model, ctx, placement, params.mmproj_use_gpu,
+                    params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED, params.prompt, voice,
+                    params.vocoder.language, params.vocoder.speaker_file, params.n_predict, params.sampling.seed, [&] {
+                        const auto token = common_sampler_sample(sampler, ctx, -1);
+                        common_sampler_accept(sampler, token, true);
+                        return token;
                     });
         } else if (soprano) {
             auto * sampler = initialized->sampler(0);
@@ -772,11 +804,11 @@ static std::optional<int> run_audio_generator(common_params params) {
             audio = mtmd_tiny_voca_speak(projector.get(), phonemes, voice, 1.0f, params.sampling.seed);
         }
 
-        const int sample_rate = soprano ? soprano_sample_rate : zonos3 ? zonos3_sample_rate : 24000;
+        const int sample_rate = soprano ? soprano_sample_rate : zonos3 ? zonos3_sample_rate : chatterbox ? chatterbox_sample_rate : 24000;
         if (!save_wav16(params.out_file, audio, sample_rate, causal)) {
             throw std::runtime_error("failed to write speech audio");
         }
-        LOG_INF("%s wrote %zu samples to %s\n", soprano ? "soprano" : arch.c_str(), audio.size(), params.out_file.c_str());
+        LOG_INF("%s wrote %zu samples to %s\n", soprano ? "soprano" : chatterbox ? "chatterbox" : arch.c_str(), audio.size(), params.out_file.c_str());
         return 0;
     } catch (const std::exception & err) {
         LOG_ERR("%s: %s\n", arch.c_str(), err.what());

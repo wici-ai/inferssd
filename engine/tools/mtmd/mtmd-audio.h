@@ -58,6 +58,7 @@ void mtmd_audio_fft(const mtmd_audio_cache & cache, float * in, int n, float * o
 void mtmd_audio_ifft(const mtmd_audio_cache & cache, float * in, int n, float * out);
 void mtmd_audio_embd_pad_rows(std::vector<float> & embd, size_t n_tokens, size_t n_embd_row, size_t n_embd_out);
 bool mtmd_audio_qwen3tts_log_mel(const std::vector<float> & pcm, int n_threads, mtmd_audio_mel & out);
+bool mtmd_audio_chatterbox_reference(const std::vector<float> & pcm, bool multilingual, std::vector<mtmd_audio_mel> & output);
 bool mtmd_audio_zonos3_fbank(const std::vector<float> & pcm, mtmd_audio_mel & out);
 
 struct mtmd_audio_preprocessor {

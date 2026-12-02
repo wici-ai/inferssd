@@ -461,6 +461,9 @@ enum projector_type {
     PROJECTOR_TYPE_LFM3A,
     PROJECTOR_TYPE_LFM3A_GEN,
     PROJECTOR_TYPE_VOXTRAL_RT,
+
+    PROJECTOR_TYPE_CHATTERBOX,
+    PROJECTOR_TYPE_CHATTERBOX_SPKENC,
 };
 
 static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
@@ -534,6 +537,8 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_MIMO_AUDIO, "mimo_audio"},
     { PROJECTOR_TYPE_MIMOVL, "mimovl"},
     { PROJECTOR_TYPE_SOPRANO, "soprano"},
+    { PROJECTOR_TYPE_CHATTERBOX, "chatterbox"},
+    { PROJECTOR_TYPE_CHATTERBOX_SPKENC, "chatterbox_spkenc"},
     { PROJECTOR_TYPE_MAGEVL,   "magevl"},
     { PROJECTOR_TYPE_GEMMA4UV, "gemma4uv"},
     { PROJECTOR_TYPE_GEMMA4UA, "gemma4ua"},
