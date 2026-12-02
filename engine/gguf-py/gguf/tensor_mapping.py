@@ -90,6 +90,7 @@ class TensorNameMap:
 
         # Output
         MODEL_TENSOR.OUTPUT: (
+            "model.lm_head", # dflash
             "embed_out",                 # gptneox
             "lm_head",                   # gpt2 mpt falcon llama-hf baichuan qwen mamba dbrx jais nemotron exaone olmoe olmo2 phimoe plamo2
             "output",                    # llama-pth bloom internlm2
@@ -1733,6 +1734,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.FC: (
             "model.fc", # dflash
+            "encoder.fc", # dflash (transformers MuseGlimmerAssistant)
         ),
 
         MODEL_TENSOR.DSPARK_MARKOV_W1: (
@@ -1751,6 +1753,8 @@ class TensorNameMap:
         # TODO: these do not belong to block_mappings_cfg - move them to mappings_cfg
         MODEL_TENSOR.ENC_OUTPUT_NORM: (
             "encoder.final_layer_norm", # t5
+            "model.hidden_norm", # dflash
+            "encoder.output_norm_enc", # dflash (transformers MuseGlimmerAssistant)
             "layer_norm",               # neobert
         ),
 
