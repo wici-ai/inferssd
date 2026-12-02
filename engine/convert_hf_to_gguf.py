@@ -1541,6 +1541,9 @@ class TextModel(ModelBase):
         if chkhsh == "a1e163ecab2e718a4c829d1148b6e86824ec36163bb71941c3dca9cd5ac25756":
             # ref: https://huggingface.co/JetBrains/Mellum-4b-base
             res = "mellum"
+        if chkhsh == "9dcf830ee9990cdbf78cc523a5f7bd9ad8f3f9890c2d3581d2785ad10f07049d":
+            # ref: https://huggingface.co/JetBrains/Mellum2-12B-A2.5B-Base
+            res = "mellum2"
         if chkhsh == "a0b64b4385f123663873756336c085744376d015ff328bb1d901598f63c44152":
             # ref: https://huggingface.co/answerdotai/ModernBERT-base
             res = "modern-bert"
@@ -2326,6 +2329,85 @@ class MmprojModel(ModelBase):
         if ".patch_embd.weight" in new_name or ".patch_merger.weight" in new_name:
             return gguf.GGMLQuantizationType.F16 if self.ftype == gguf.LlamaFileType.MOSTLY_F16 else gguf.GGMLQuantizationType.F32
         return False
+
+
+@ModelBase.register("MellumForCausalLM")
+class MellumModel(TextModel):
+    model_arch = gguf.MODEL_ARCH.MELLUM
+    _expert_tensor = re.compile(r"model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(down_proj|gate_proj|up_proj)\.weight")
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.n_nextn = self.find_hparam(["num_nextn_predict_layers", "num_mtp_layers"], optional=True) or 0
+        self._experts: dict[tuple[int, str], dict[int, Tensor]] = {}
+        if self.n_nextn > 0:
+            if any(t != "sparse" for t in self.hparams.get("mtp_mlp_layer_types") or []):
+                raise ValueError("Mellum MTP layers with dense MLP are not supported")
+            self.block_count += self.n_nextn
+            self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        n_main = self.hparams["num_hidden_layers"]
+        remapper = {
+            "fc":                    "eh_proj",
+            "pre_fc_norm_embedding": "enorm",
+            "pre_fc_norm_hidden":    "hnorm",
+            "norm":                  "shared_head.norm",
+        }
+        tensors = {}
+        for name, load in super().index_tensors(remote_hf_model_id).items():
+            if name.startswith("mtp."):
+                parts = name.split(".", 3)
+                if len(parts) == 4 and parts[1] == "layers" and parts[2].isdecimal():
+                    name = f"model.layers.{n_main + int(parts[2])}.{parts[3]}"
+                elif len(parts) == 3 and parts[1] in remapper:
+                    name = f"model.layers.{n_main}.{remapper[parts[1]]}.{parts[2]}"
+            tensors[name] = load
+        return tensors
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        if (n_ff := self.hparams.get("moe_intermediate_size")) is not None:
+            self.gguf_writer.add_expert_feed_forward_length(n_ff)
+            logger.info(f"gguf: expert feed forward length = {n_ff}")
+
+        use_sliding_window = self.hparams.get("use_sliding_window")
+        swa = self.hparams.get("sliding_window")
+        if (use_sliding_window is True or use_sliding_window is None) and swa is not None:
+            self.gguf_writer.add_sliding_window(swa)
+            logger.info(f"gguf: sliding window = {swa}")
+            layer_types = list(self.hparams["layer_types"])
+            if self.n_nextn > 0:
+                layer_types += self.hparams.get("mtp_layer_types") or ["sliding_attention"] * self.n_nextn
+            self.gguf_writer.add_sliding_window_pattern([t == "sliding_attention" for t in layer_types])
+            logger.info(f"gguf: sliding window pattern length = {len(layer_types)}")
+
+        if (norm_topk_prob := self.hparams.get("norm_topk_prob")) is not None:
+            self.gguf_writer.add_expert_weights_norm(norm_topk_prob)
+        if self.n_nextn > 0:
+            self.gguf_writer.add_nextn_predict_layers(self.n_nextn)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        match = self._expert_tensor.fullmatch(name)
+        if match is None:
+            yield from super().modify_tensors(data_torch, name, bid)
+            return
+
+        layer, expert, weight_name = int(match[1]), int(match[2]), match[3]
+        key = (layer, weight_name)
+        experts = self._experts.setdefault(key, {})
+        experts[expert] = data_torch
+        n_experts = self.find_hparam(["num_local_experts", "num_experts"])
+        if len(experts) == n_experts:
+            data_torch = torch.stack([experts[i] for i in range(n_experts)], dim=0)
+            del self._experts[key]
+            merged_name = f"model.layers.{layer}.mlp.experts.{weight_name}.weight"
+            yield from super().modify_tensors(data_torch, merged_name, layer)
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+        if self._experts:
+            raise ValueError(f"Incomplete Mellum expert groups: {list(self._experts)}")
 
 
 def _muse_glimmer_unpermute_rope(tensor: "Tensor", n_heads: int) -> "Tensor":
