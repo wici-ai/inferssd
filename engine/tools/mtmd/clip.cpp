@@ -3279,6 +3279,44 @@ struct clip_model_loader {
         load_audio_generator_tensors(clip, false, has_speaker || has_reference);
     }
 
+    void load_zonos3(clip_ctx & clip, int expected_width, std::vector<std::string> & voices) {
+        std::string projector;
+        get_string("clip.gen.audio.projector_type", projector);
+        if (projector != "zonos3_gen") {
+            throw std::runtime_error("Zonos3 requires the matching audio generator GGUF");
+        }
+        auto & hp = clip.model.hparams;
+        clip.model.proj_type = PROJECTOR_TYPE_ZONOS3_GEN;
+        hp.patch_size = 1;
+        hp.n_head = 1;
+        get_u32("clip.gen.audio.projection_dim", hp.projection_dim);
+        get_u32("clip.gen.audio.embedding_length", hp.n_embd);
+        if (expected_width <= 0 || hp.projection_dim != expected_width || hp.n_embd != expected_width) {
+            throw std::runtime_error("Zonos3 projector and talker have different embedding widths");
+        }
+
+        for (int64_t i = 0; i < gguf_get_n_tensors(ctx_gguf.get()); ++i) {
+            const std::string name = gguf_get_tensor_name(ctx_gguf.get(), i);
+            if (name.rfind("voice.", 0) != 0) {
+                continue;
+            }
+            const auto * voice = ggml_get_tensor(ctx_meta.get(), name.c_str());
+            if (name.size() == 6 || !voice || voice->type != GGML_TYPE_F32 ||
+                    !ggml_is_matrix(voice) || voice->ne[0] != expected_width) {
+                throw std::runtime_error("invalid Zonos3 voice tensor " + name);
+            }
+            voices.push_back(name.substr(6));
+        }
+        std::sort(voices.begin(), voices.end());
+        std::string preferred;
+        get_string("clip.gen.audio.default_voice", preferred, false);
+        const auto it = std::find(voices.begin(), voices.end(), preferred);
+        if (it != voices.end()) {
+            std::rotate(voices.begin(), it, it + 1);
+        }
+        load_audio_generator_tensors(clip, false);
+    }
+
     void load_pockettts(clip_ctx & clip, int expected_width, clip_pockettts_info & info) {
         std::string proj;
         get_string("clip.gen.audio.projector_type", proj, true);
@@ -3746,6 +3784,16 @@ clip_ctx * clip_init_qwen3tts(const char * fname, clip_context_params params, gg
     auto ctx = std::make_unique<clip_ctx>(params);
     clip_model_loader loader(fname, weights);
     loader.load_qwen3tts(*ctx, expected_width, has_speaker);
+    ctx->buf_compute_meta.resize(ctx->max_nodes * ggml_tensor_overhead() +
+            ggml_graph_overhead_custom(ctx->max_nodes, false));
+    return ctx.release();
+}
+
+clip_ctx * clip_init_zonos3(const char * fname, clip_context_params params, ggml_ssd_weights * weights,
+        int expected_width, std::vector<std::string> & voices) {
+    auto ctx = std::make_unique<clip_ctx>(params);
+    clip_model_loader loader(fname, weights);
+    loader.load_zonos3(*ctx, expected_width, voices);
     ctx->buf_compute_meta.resize(ctx->max_nodes * ggml_tensor_overhead() +
             ggml_graph_overhead_custom(ctx->max_nodes, false));
     return ctx.release();
@@ -5437,6 +5485,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
             return ctx->model.position_embeddings->ne[0];
         case PROJECTOR_TYPE_POCKETTTS_GEN:
         case PROJECTOR_TYPE_QWEN3TTS_GEN:
+        case PROJECTOR_TYPE_ZONOS3_GEN:
         case PROJECTOR_TYPE_GEMMA4A:
             return ctx->model.hparams.projection_dim;
         case PROJECTOR_TYPE_SENSENOVA_U1:
