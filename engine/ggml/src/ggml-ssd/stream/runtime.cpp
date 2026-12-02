@@ -44,12 +44,17 @@ bool runtime::stream_files(const gpu::stream_file * files, size_t n) noexcept {
 void runtime::release_ring() noexcept {
     if (!ring_) { return; }
     if (services_.gpu && services_.gpu_transport) {
-        (void) services_.gpu->transport->stream_plan(services_.gpu_transport, nullptr, 0, 0, 0, nullptr);
+        (void) services_.gpu->transport->stream_plan(services_.gpu_transport, nullptr, 0, 0, 0, false, nullptr);
     }
     std::lock_guard<std::mutex> lock(mutex_);
     items_.clear();
     ggml_backend_buffer_free(ring_); // freeing device memory waits for the work that reads it
     ring_ = nullptr;
+}
+
+gpu::stream_io runtime::file_reads() noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return file_reads_;
 }
 
 bool runtime::stream_home(const ggml_tensor * tensor) const noexcept {
@@ -81,7 +86,7 @@ bool runtime::stream_place(ggml_backend_t backend, const ggml_tensor * const * w
         if (!ring_ || ggml_backend_buffer_get_size(ring_) < ring) {
             // the work queued before may still read the ring and copy into it
             ggml_backend_synchronize(backend);
-            if (!gpu->transport->stream_plan(services_.gpu_transport, nullptr, 0, 0, 0, stream)) { return false; }
+            if (!gpu->transport->stream_plan(services_.gpu_transport, nullptr, 0, 0, 0, false, stream)) { return false; }
             items_.clear();
             if (ring_) { ggml_backend_buffer_free(ring_); }
             ring_ = ggml_backend_buft_alloc_buffer(buft, size_t(ring));
@@ -98,11 +103,14 @@ bool runtime::stream_place(ggml_backend_t backend, const ggml_tensor * const * w
             const uint64_t size = bytes[size_t(k)];
             if (at % ring + size > ring) { at = (at / ring + 1) * ring; }
             if (ggml_backend_tensor_alloc(ring_, copies[k], base + at % ring) != GGML_STATUS_SUCCESS) { return false; }
-            items[size_t(k)] = {weights[k]->name, weights[k]->data, ggml_nbytes(weights[k]), base + at % ring, at};
+            const auto * weight = weights[k];
+            const auto * host = weight->view_src ? static_cast<const char *>(weight->view_src->data) + weight->view_offs :
+                weight->data;
+            items[size_t(k)] = {weight->name, host, ggml_nbytes(weight), base + at % ring, at, require_file_weights_};
             at += size;
         }
         const uint64_t pass = (at + ring - 1) / ring * ring;
-        if (!gpu->transport->stream_plan(services_.gpu_transport, items.data(), items.size(), ring, pass, stream)) {
+        if (!gpu->transport->stream_plan(services_.gpu_transport, items.data(), items.size(), ring, pass, repeat_graphs_, stream)) {
             return false;
         }
         std::lock_guard<std::mutex> lock(mutex_);
@@ -117,8 +125,9 @@ bool runtime::stream_copy(ggml_backend_t backend, int item) noexcept {
     const auto * gpu = services_.gpu;
     if (!gpu || !services_.gpu_transport || item < 0 || size_t(item) >= items_.size()) { return false; }
     bool ahead = false;
+    gpu::stream_io io;
     const int64_t start = ggml_time_us();
-    if (!gpu->transport->stream_use(services_.gpu_transport, size_t(item), gpu->stream(backend), &ahead)) {
+    if (!gpu->transport->stream_use(services_.gpu_transport, size_t(item), gpu->stream(backend), &ahead, &io)) {
         return false;
     }
     const uint64_t elapsed = uint64_t(ggml_time_us() - start);
@@ -127,6 +136,11 @@ bool runtime::stream_copy(ggml_backend_t backend, int item) noexcept {
     stats_.dense_bytes += items_[size_t(item)].bytes;
     stats_.dense_read_us += elapsed;
     stats_.dense_readahead += ahead ? 1 : 0;
+    if (io.reads) {
+        file_reads_.read_bytes += io.read_bytes;
+        file_reads_.reads += io.reads;
+        file_reads_.backend = io.backend;
+    }
     return true;
 }
 

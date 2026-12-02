@@ -15,6 +15,7 @@ struct stream_item {
     size_t bytes;
     void * device;
     uint64_t start;
+    bool require_file = false;
 };
 
 // A model file the context maps at `base` (its first `bytes`), and a descriptor of it that reads around the page
@@ -25,10 +26,16 @@ struct stream_file {
     int fd;
 };
 
+struct stream_io {
+    uint64_t read_bytes = 0;
+    uint64_t reads = 0;
+    const char * backend = nullptr;
+};
+
 // The context's GPU transport. CUDA pointers are opaque here; L1 owns no CUDA resources. stream_plan: the items of the
 // graphs to come, in the order their copies are used, in a ring of ring_bytes whose passes are pass_bytes, after the
 // work queued on the stream (no items: the transport finishes its copies and keeps none); a plan equal to the current
-// one keeps the copies already made.
+// one keeps the copies already made. With repeat disabled, copies stop at the end of the current graph.
 // stream_use: the item's bytes are in place before the work queued on the stream next (ahead: whether its copy was
 // issued before); its copies follow the plan's order, wrapping into the next graph's. stream_release: the work that
 // reads the item's place is queued on the stream. stream_files: the files the context maps; the transport owns their
@@ -41,9 +48,9 @@ struct transport_v2 {
     void * (*create)(const runtime_services *, int device, char *, size_t) noexcept;
     void (*quiesce)(void *) noexcept;
     void (*destroy)(void *) noexcept;
-    bool (*stream_plan)(void *, const stream_item *, size_t, uint64_t ring_bytes, uint64_t pass_bytes,
+    bool (*stream_plan)(void *, const stream_item *, size_t, uint64_t ring_bytes, uint64_t pass_bytes, bool repeat,
                         void * stream) noexcept;
-    bool (*stream_use)(void *, size_t, void * stream, bool * ahead) noexcept;
+    bool (*stream_use)(void *, size_t, void * stream, bool * ahead, stream_io *) noexcept;
     bool (*stream_release)(void *, size_t, void * stream) noexcept;
     bool (*stream_files)(void *, const stream_file *, size_t) noexcept;
 };

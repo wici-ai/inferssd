@@ -7,6 +7,7 @@
 #include "magi2-preview-model.h"
 #include "magi2-transformer.h"
 #include "ggml-alloc.h"
+#include "ggml-ssd/gpu/transport.h"
 #include "llama-graph.h"
 #include "ssd/compute-graph.h"
 #include "ssd/resident-tensors.h"
@@ -163,7 +164,7 @@ preview_denoise_stats run_preview_denoiser(
         parameter("post_adapter.final_linear_video.weight"), parameter("post_adapter.final_linear_audio.weight")};
     std::array<preview_block_weights, preview_layers> blocks;
     for (int32_t i = 0; i < preview_layers; ++i) {
-        if (!model.streams_block(i)) { blocks[i] = bind_preview_block(i, parameter); }
+        blocks[i] = bind_preview_block(i, parameter);
     }
 
     // Only the request's latents, current/next residual, conditioning and
@@ -195,7 +196,7 @@ preview_denoise_stats run_preview_denoiser(
     states(t.audio, preview_audio_channels, na);
     const auto persist_bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(s, buft);
     const bool is_host = ggml_backend_buft_is_host(buft);
-    if (!is_host && !model.device_workspace_fits(persist_bytes + ggml_backend_sched_get_buffer_size(sched, target))) {
+    if (!is_host && !model.device_workspace_fits(persist_bytes + model.stream_ring_bytes() + ggml_backend_sched_get_buffer_size(sched, target))) {
         throw std::runtime_error("MAGI-2 request buffers exceed the configured CUDA device budget");
     }
     auto room = runtime.take_room(is_host ? persist_bytes : 0, is_host ? 0 : persist_bytes);
@@ -247,16 +248,33 @@ preview_denoise_stats run_preview_denoiser(
     llm_graph_result graph(preview_graph_nodes);
     scheduler_scope guard{sched};
     std::vector<size_t> required;
-    size_t peak_device_workspace = is_host ? 0 : persist_bytes;
-    const auto compute = [&](const std::string & label, size_t step = 0, int32_t layer = -1, size_t staged_bytes = 0) {
+    uint64_t peak_device_workspace = is_host ? 0 : persist_bytes;
+    const auto compute = [&](const std::string & label, size_t step = 0, int32_t layer = -1) {
         auto * gf = graph.get_gf();
+        std::vector<const ggml_tensor *> streamed_weights;
+        if (model.streams_block(layer)) {
+            for (int32_t n = 0; n < ggml_graph_n_nodes(gf); ++n) {
+                const auto * node = ggml_graph_node(gf, n);
+                const auto * weight = node->src[0];
+                if (node->op == GGML_OP_MUL_MAT && model.is_streamed_weight(weight) &&
+                        std::find(streamed_weights.begin(), streamed_weights.end(), weight) == streamed_weights.end()) {
+                    streamed_weights.push_back(weight);
+                }
+            }
+            if (streamed_weights.empty()) {
+                throw std::runtime_error("MAGI-2 had no file-backed matrix operands to prepare: " + label);
+            }
+        }
         if (!llama_ssd_prepare_compute_graph(sched, gf, required, note_memory_change)) {
             throw std::runtime_error("cannot prepare native MAGI-2 graph: " + label);
+        }
+        if (!streamed_weights.empty() && size_t(ggml_backend_sched_ssd_prepared_streams(sched)) != streamed_weights.size()) {
+            throw std::runtime_error("native SSD transport did not place the MAGI-2 file operands: " + label);
         }
         if (!is_host) {
             // The native Preview session always lists its target backend first.
             const auto graph_bytes = std::max(required.front(), ggml_backend_sched_get_buffer_size(sched, target));
-            if (!model.device_workspace_fits(persist_bytes + staged_bytes + graph_bytes)) {
+            if (!model.device_workspace_fits(persist_bytes + model.stream_ring_bytes() + graph_bytes)) {
                 throw std::runtime_error("MAGI-2 prepared graph exceeds the configured CUDA device budget: " + label);
             }
         }
@@ -286,7 +304,7 @@ preview_denoise_stats run_preview_denoiser(
         }
         if (!is_host) {
             peak_device_workspace = std::max(peak_device_workspace,
-                persist_bytes + staged_bytes + ggml_backend_sched_get_buffer_size(sched, target));
+                persist_bytes + model.stream_ring_bytes() + ggml_backend_sched_get_buffer_size(sched, target));
         }
         if (profile) {
             const auto recorded = runtime.services.events->event("ssd.magi2.graph.placement", "{\"step\":" + std::to_string(step) +
@@ -328,45 +346,33 @@ preview_denoise_stats run_preview_denoiser(
         compute("pre-adapter");
         for (int32_t layer = 0; layer < preview_layers; ++layer) {
             const auto before = ggml_time_us();
-            auto staged = model.stage_block(layer, runtime, persist_bytes + ggml_backend_sched_get_buffer_size(sched, target));
-            const auto staged_bytes = staged.buffer ? ggml_backend_buffer_get_size(staged.buffer.get()) : 0;
-            preview_block_weights staged_weights;
-            if (staged.buffer) {
-                staged_weights = bind_preview_block(layer, [&](const std::string & name) {
-                    auto * tensor = staged.get(name.c_str());
-                    if (!tensor) { throw std::runtime_error("missing staged MAGI-2 Preview parameter: " + name); }
-                    return tensor;
-                });
-                if (runtime.services.events) {
-                    const auto recorded = runtime.services.events->event("ssd.magi2.dense.block", "{\"step\":" +
-                        std::to_string(i) + ",\"layer\":" + std::to_string(layer) + ",\"staged_bytes\":" +
-                        std::to_string(staged_bytes) + ",\"logical_read_bytes\":" + std::to_string(staged.logical_read_bytes) +
-                        ",\"direct_read_bytes\":" + std::to_string(staged.direct_read_bytes) + ",\"direct_reads\":" +
-                        std::to_string(staged.direct_reads) + ",\"read_backend\":\"" + staged.read_backend + "\",\"wall_us\":" +
-                        std::to_string(ggml_time_us() - before) + "}");
-                    if (!recorded) { throw std::runtime_error(recorded.error); }
-                }
-            }
+            ggml_backend_sched_ssd_copy_stats start{};
+            const bool streamed = model.streams_block(layer);
+            const auto file_start = model.file_reads();
+            if (streamed) { ggml_backend_sched_ssd_copy_stats_get(sched, &start); }
             auto * ctx = graph.get_ctx();
             auto * state = build_preview_block(ctx, sched, cpu, graph.cpu_sink_nodes, runtime, t.residual[layer % 2],
-                staged.buffer ? staged_weights : blocks[layer], t.order, t.sin, t.cos, offsets.data(), 2);
+                blocks[layer], t.order, t.sin, t.cos, offsets.data(), 2);
             append_copy(ctx, graph.get_gf(), state, t.residual[(layer + 1) % 2]);
-            const auto release_stage = [&] {
-                staged.buffer.reset();
-                staged.ctx.reset();
-                note_memory_change();
-            };
-            try {
-                compute("block " + std::to_string(layer), i, layer, staged_bytes);
-            } catch (...) {
-                if (staged.buffer) {
-                    { scheduler_scope cleanup{sched}; }
-                    graph.reset();
-                    release_stage();
+            compute("block " + std::to_string(layer), i, layer);
+            if (streamed && runtime.services.events) {
+                ggml_backend_sched_ssd_copy_stats final{};
+                ggml_backend_sched_ssd_copy_stats_get(sched, &final);
+                const auto files = model.file_reads();
+                if (files.reads <= file_start.reads || files.read_bytes <= file_start.read_bytes || !files.backend) {
+                    throw std::runtime_error("MAGI-2 shared dense transport completed without direct file reads");
                 }
-                throw;
+                const auto recorded = runtime.services.events->event("ssd.magi2.dense.block", "{\"step\":" +
+                    std::to_string(i) + ",\"layer\":" + std::to_string(layer) +
+                    ",\"streamed_tensors\":" + std::to_string(final.dense_tensors - start.dense_tensors) +
+                    ",\"logical_read_bytes\":" + std::to_string(final.dense_bytes - start.dense_bytes) +
+                    ",\"direct_read_bytes\":" + std::to_string(files.read_bytes - file_start.read_bytes) +
+                    ",\"direct_reads\":" + std::to_string(files.reads - file_start.reads) +
+                    ",\"backend\":\"" + files.backend + "\"" +
+                    ",\"read_us\":" + std::to_string(final.dense_read_us - start.dense_read_us) +
+                    ",\"ring_bytes\":" + std::to_string(model.stream_ring_bytes()) + "}");
+                if (!recorded) { throw std::runtime_error(recorded.error); }
             }
-            if (staged.buffer) { release_stage(); }
             if (progress) { progress(i, layer, uint64_t(ggml_time_us() - before)); }
         }
         auto * ctx = graph.get_ctx();

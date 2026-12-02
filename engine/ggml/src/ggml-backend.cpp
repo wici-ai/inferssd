@@ -928,7 +928,7 @@ static int ggml_backend_sched_backend_from_non_weight_src(
 
 // A streamed weight (ggml_backend_sched_ssd_hooks): a matrix in host memory (a mapped, plain or pinned host buffer)
 // that the runtime streams to the GPU, whose matrix products run there at any batch size, its bytes copied in for each
-// graph. t is the weight or a view of all of it (a reshape); the weight when it is streamed, else nullptr.
+// graph. A contiguous view supplies its own byte range within the same storage.
 static const struct ggml_tensor * ggml_backend_sched_stream_home(ggml_backend_sched_t sched, const struct ggml_tensor * t) {
     if (sched->ssd_hooks == NULL) {
         return nullptr;
@@ -936,11 +936,14 @@ static const struct ggml_tensor * ggml_backend_sched_stream_home(ggml_backend_sc
     const struct ggml_tensor * w = t->view_src ? t->view_src : t;
     if (w->buffer == NULL || ggml_n_dims(w) > 2 ||
             ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
-            !ggml_backend_buffer_is_host(w->buffer) ||
-            (t != w && (t->view_offs != 0 || ggml_nbytes(t) != ggml_nbytes(w) || !ggml_is_contiguous(t)))) {
+            !ggml_backend_buffer_is_host(w->buffer)) {
         return nullptr;
     }
-    return sched->ssd_hooks->stream_home(sched->ssd_userdata, w) ? w : nullptr;
+    if (t != w && (!ggml_is_contiguous(t) || t->type != w->type || t->view_offs % ggml_type_size(w->type) ||
+            t->view_offs > ggml_nbytes(w) || ggml_nbytes(t) > ggml_nbytes(w) - t->view_offs)) {
+        return nullptr;
+    }
+    return sched->ssd_hooks->stream_home(sched->ssd_userdata, w) ? t : nullptr;
 }
 
 // the item of a placed copy of a streamed weight, -1 for any other tensor; the splits copy the items in order
@@ -1939,6 +1942,10 @@ void ggml_backend_sched_ssd_copy_stats_get(ggml_backend_sched_t sched,
     if (!stats) { return; }
     *stats = {};
     if (sched && sched->ssd_hooks) { sched->ssd_hooks->stats(sched->ssd_userdata, stats); }
+}
+
+int ggml_backend_sched_ssd_prepared_streams(ggml_backend_sched_t sched) {
+    return sched && sched->stream_placed ? sched->n_stream : 0;
 }
 
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {

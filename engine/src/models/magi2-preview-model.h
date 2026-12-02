@@ -14,6 +14,9 @@ struct llama_ssd_options;
 struct llama_ssd_executor_group;
 struct llama_ssd_admitted_tensor_set;
 struct llama_ssd_cpu_sink_runtime;
+class llama_dense_homes;
+namespace ssd { namespace stream { class runtime; } }
+namespace ssd { namespace gpu { struct stream_io; } }
 
 // The original Preview transformer, not the Qwen encoder or AV decoders.
 // Header declarations are raw Safetensors row-major shapes. Expert metadata
@@ -25,9 +28,12 @@ struct llama_magi2_preview_schema {
     uint64_t resident_bytes = 0;
     uint64_t largest_block_bytes = 0;
     uint64_t adapter_bytes = 0;
+    uint64_t always_resident_bytes = 0;
+    uint64_t largest_streamed_matrix_bytes = 0;
 };
 
 const llama_magi2_preview_schema & llama_magi2_preview_tensor_schema();
+uint64_t llama_magi2_preview_stream_workspace(uint64_t request_bytes);
 
 // Model-load phase for the native engine. This is intentionally not an alternate
 // inference/session executor: graph construction and request dispatch must use
@@ -57,17 +63,18 @@ public:
     // Allocate and first-touch real resident weights under the existing context
     // host ledger. Call after attaching the context's target backend, before
     // graph allocation or requests. No payload is loaded for the expert roles.
-    // On Windows CUDA, dense blocks that cannot remain resident are read from
-    // the validated source and materialized on the requested GPU per graph.
+    // A device with dense transport can keep a subset of the matrices and serve
+    // the rest directly from the verified file through the shared scheduler.
     void materialize(llama_ssd_context & runtime, ggml_backend_t cpu,
             ggml_backend_buffer_type_t resident_type, uint64_t device_budget = 0, uint64_t request_bytes = 0);
     bool materialized() const noexcept;
     bool device_workspace_fits(uint64_t bytes) const noexcept {
         return !device_budget_ || bytes <= device_budget_ - retained_device_bytes_;
     }
-    bool streams_block(int32_t layer) const noexcept { return first_streamed_ >= 0 && layer >= first_streamed_; }
-    llama_ssd_admitted_tensor_set stage_block(int32_t layer, llama_ssd_cpu_sink_runtime & runtime,
-            uint64_t active_workspace) const;
+    bool streams_block(int32_t layer) const noexcept;
+    bool is_streamed_weight(const ggml_tensor * tensor) const noexcept;
+    uint64_t stream_ring_bytes() const noexcept;
+    ssd::gpu::stream_io file_reads() const noexcept;
     ggml_tensor * resident(const char * name) const noexcept;
 
 private:
@@ -77,8 +84,12 @@ private:
     std::unique_ptr<ggml_context, decltype(&ggml_free)> expert_ctx_;
     std::vector<ssd::store::expert_layout::routed_layer> routed_;
     std::vector<llama_ssd_admitted_tensor_set> resident_;
-    ggml_backend_buffer_type_t resident_type_ = nullptr;
-    int32_t first_streamed_ = -1;
+    struct mapped_shard;
+    std::vector<std::unique_ptr<mapped_shard>> mapped_shards_;
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> streamed_ctx_{nullptr, ggml_free};
+    std::unique_ptr<llama_dense_homes> dense_homes_;
+    std::vector<ggml_tensor *> layer_matrices_;
+    ssd::stream::runtime * stream_ = nullptr;
     uint64_t retained_device_bytes_ = 0;
     uint64_t device_budget_ = 0;
 };

@@ -14,14 +14,12 @@
 #if defined(LLAMA_SSD_STORE)
 #include "../vendor/nlohmann/json.hpp"
 #include "ggml-ssd/gpu/provider.h"
-#ifdef _WIN32
-#include "ggml-ssd/host/ledger-native.h"
-#endif
 #include "models/magi2-preview-model.h"
 #include "models/magi2-turbo-runtime.h"
 #include "models/magi2-audio-runtime.h"
 #include "models/magi2-transformer.h"
 #include "ssd/options.h"
+#include "ssd/dense-homes.h"
 #include "ssd/cpu-runtime.h"
 
 struct llama_magi2_preview_session {
@@ -70,16 +68,6 @@ uint64_t preview_request_workspace(const llama_magi2::preview_t2v_layout & reque
             + (steps > 1 ? 9 : 4) * sizeof(float) * latent_elements;
 }
 
-#ifdef _WIN32
-bool preview_wddm_room(const ggml_backend_dev_props & props, const char * backend, uint64_t & room) {
-    if (std::strcmp(backend, "CUDA") != 0 || !props.device_id ||
-            !ssd::host::native::device_placement_room(room, props.device_id)) {
-        return false;
-    }
-    room = std::min<uint64_t>(props.memory_free, room);
-    return true;
-}
-#endif
 #endif
 } // namespace
 
@@ -209,13 +197,9 @@ bool llama_magi2_preview_facts_for_request(const char * manifest, int32_t width,
                 {"free_bytes", props.memory_free}, {"gpu_experts", !bf16 || bf16(dev)},
                 {"pci_bus_id", props.device_id ? json(props.device_id) : json(nullptr)},
                 {"shared_memory", shared ? shared(dev) : type == GGML_BACKEND_DEVICE_TYPE_IGPU}};
-#ifdef _WIN32
-            if (std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0) {
-                candidate["staged_working_bytes"] = schema.adapter_bytes + 2 * schema.largest_block_bytes + workspace;
+            if (llama_ssd_device_streams(dev)) {
+                candidate["staged_working_bytes"] = schema.always_resident_bytes + llama_magi2_preview_stream_workspace(workspace);
             }
-            uint64_t room = 0;
-            if (preview_wddm_room(props, ggml_backend_reg_name(reg), room)) { candidate["free_bytes"] = room; }
-#endif
             devices.push_back(std::move(candidate));
         }
         const auto payload = json{{"model", facts}, {"cpu", ggml_backend_dev_name(cpu)}, {"cond_rows", cond_rows},
@@ -333,23 +317,19 @@ llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
         ggml_backend_buffer_type_t bufts[] = {ggml_backend_get_default_buffer_type(result->target),
             ggml_backend_get_default_buffer_type(result->cpu.get())};
         uint64_t dense_budget = budget ? budget->bytes : 0;
-#ifdef _WIN32
-        if (result->gpu) {
-            ggml_backend_dev_props props{};
-            ggml_backend_dev_get_props(target_device, &props);
-            uint64_t room = 0;
-            const auto * backend = ggml_backend_reg_name(ggml_backend_dev_backend_reg(target_device));
-            if (preview_wddm_room(props, backend, room)) {
-                // The framework limit is already net of this reserve. Take it
-                // out of the fresh observation before intersecting the two.
+        if (result->gpu && result->runtime->services.gpu_transport) {
+            size_t available = 0, total = 0;
+            ggml_backend_dev_memory(target_device, &available, &total);
+            if (total) {
+                // The planner's budget is already net of reserve. Refresh it from the same backend
+                // that fits GGUF models and intersect only once with its new net device room.
                 const auto reserve = result->runtime->services.gpu_reserve_bytes;
-                room = room > reserve ? room - reserve : 0;
-                if (!room) { throw std::runtime_error("no Windows CUDA placement room remains"); }
+                const uint64_t room = available > reserve ? available - reserve : 0;
+                if (!room) { throw std::runtime_error("no MAGI-2 GPU placement room remains"); }
                 dense_budget = llama_magi2::preview_dense_budget(dense_budget, room,
                     llama_magi2_preview_tensor_schema().resident_bytes, workspace);
             }
         }
-#endif
         if (dense_budget && !workspace) {
             throw std::invalid_argument("MAGI-2 SSD staging requires the request dimensions and token counts");
         }
@@ -358,6 +338,7 @@ llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
         result->sched.reset(ggml_backend_sched_new(backends, bufts, result->gpu ? 2 : 1,
             llama_magi2::preview_graph_nodes, false, false));
         if (!result->sched) { throw std::runtime_error("cannot create native MAGI-2 graph scheduler"); }
+        result->runtime->stream.attach(result->sched.get());
         return result.release();
     } catch (const std::exception & e) {
         error_to(error, error_size, e.what());
