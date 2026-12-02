@@ -1137,7 +1137,21 @@ std::string LLM_TN_IMPL::str() const {
         GGML_ABORT("unknown tensor name for tensor id %d", static_cast<int>(tensor));
     }
 
-    std::string name = ::format(LLM_TENSOR_NAMES.at(tensor), bid, xid);
+    // The publisher's pre-upstream Decision2 GGUF uses Qwen3 metadata and older head names.
+    const char * legacy = nullptr;
+    if (arch == LLM_ARCH_QWEN3) {
+        switch (tensor) {
+            case LLM_TENSOR_DECISION_OPTION_NORM: legacy = "decision2.candidate_norm"; break;
+            case LLM_TENSOR_DECISION_QUERY_NORM:  legacy = "decision2.query_norm"; break;
+            case LLM_TENSOR_DECISION_KEY:         legacy = "decision2.key"; break;
+            case LLM_TENSOR_DECISION_QUERY:       legacy = "decision2.query"; break;
+            case LLM_TENSOR_DECISION_OPTION_MLP:  legacy = "decision2.candidate_mlp"; break;
+            case LLM_TENSOR_DECISION_QUERY_MLP:   legacy = "decision2.query_mlp"; break;
+            case LLM_TENSOR_DECISION_SCORER_OUT:  legacy = "decision2.scalar"; break;
+            default: break;
+        }
+    }
+    std::string name = legacy ? legacy : ::format(LLM_TENSOR_NAMES.at(tensor), bid, xid);
     if (suffix != nullptr) {
         name += ".";
         name += suffix;

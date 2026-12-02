@@ -23,6 +23,16 @@ constexpr const char * separator = "<<clef:sep>>";
 constexpr const char * question_marker = "<<clef:question>>";
 constexpr const char * option_marker = "<<clef:option>>";
 
+// The publisher's c9f59748 runtime tokenizes the whole <option> segment together.
+constexpr const char * legacy_systemone_template =
+    R"jinja({% for q in questions %}{{ "Context:\n" }}{{ state if state is string else state | tojson(separators=[',', ':']) }})jinja"
+    R"jinja({{ "\n\nTask type: " }}{{ q.type }}{{ "\nQuestion:\n" }})jinja"
+    R"jinja({{ q.instructions if q.instructions is string else q.instructions | tojson(separators=[',', ':']) }}{{ "\nOptions:" }})jinja"
+    R"jinja({% for o in q.options %}{{ sep }}{{ mark_option }}{{ "\n<option>\n" }}{% set d = o.description %})jinja"
+    R"jinja({% if q.type == 'noul' and d is none %}{% set d = 'Yes' if o.key == 'true' else 'No' %}{% endif %})jinja"
+    R"jinja({{ {'description': d, 'key': o.key} | tojson(separators=[',', ':']) }}{{ "\n</option>" }}{% endfor %})jinja"
+    R"jinja({{ sep }}{{ mark_question }}{{ "\n\nSelect the single option best supported by the context and instructions.\nDecision:" }}{% endfor %})jinja";
+
 const char * question_type_name(server_decision2_question_type type) {
     switch (type) {
         case server_decision2_question_type::choice: return "choice";
@@ -212,14 +222,26 @@ void parse_options(const json & question, server_decision2_item & item) {
 
 void server_decision2_context::init(const llama_model * model) {
     *this = server_decision2_context();
-    if (!model || model_meta_string(model, "general.architecture") != decision_type) {
+    if (!model) {
         return;
     }
-    const std::string metadata_prefix = std::string(decision_type) + ".decision.";
-    if (model_meta_string(model, (metadata_prefix + "type").c_str()) != decision_type) {
+
+    const std::string architecture = model_meta_string(model, "general.architecture");
+    const std::string metadata_prefix = architecture + ".decision.";
+    const std::string type = model_meta_string(model, (metadata_prefix + "type").c_str());
+    const bool legacy = architecture == "qwen3" && type == "decision2";
+    if (architecture != decision_type && !legacy) {
+        return;
+    }
+    if (architecture == decision_type && type != decision_type) {
         throw std::runtime_error("missing or invalid Decision 2.0 type metadata");
     }
+
     const char * source = llama_model_chat_template(model, "systemone");
+    if (!source && legacy) {
+        source = legacy_systemone_template;
+        legacy_prompt = true;
+    }
     if (!source) {
         throw std::runtime_error("decision model has no \"systemone\" template");
     }
@@ -337,7 +359,7 @@ void server_decision2_context::tokenize(
             piece.erase(0, std::string_view(question_marker).size());
         } else if (string_starts_with(piece, option_marker)) {
             if (has_question || n_options == item.options.size() ||
-                    (!item.order.empty() && item.order.back() == LLAMA_DECISION_ORDER_OPTION)) {
+                    (!legacy_prompt && !item.order.empty() && item.order.back() == LLAMA_DECISION_ORDER_OPTION)) {
                 throw invalid;
             }
             ++n_options;
@@ -355,9 +377,10 @@ void server_decision2_context::tokenize(
             throw std::invalid_argument("questions." + item.id + ": prompt exceeds the context or batch size");
         }
         item.tokens.insert(item.tokens.end(), tokens.begin(), tokens.end());
-        item.order.resize(item.tokens.size(), order);
+        item.order.resize(item.tokens.size(), legacy_prompt ? LLAMA_DECISION_ORDER_NONE : order);
         item.output.resize(item.tokens.size(), 0);
         if (order != LLAMA_DECISION_ORDER_NONE) {
+            item.order.back() = order;
             item.output.back() = 1;
         }
     }

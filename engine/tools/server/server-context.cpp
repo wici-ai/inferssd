@@ -4473,6 +4473,7 @@ server_context_meta server_context::get_meta() const {
         /* has_mtmd               */ impl->mctx != nullptr,
         /* has_inp_image          */ impl->chat_params.allow_image,
         /* has_inp_audio          */ impl->chat_params.allow_audio,
+        /* has_decision2          */ impl->decision2.supported(),
         /* json_webui_settings    */ impl->json_webui_settings,
         /* slot_n_ctx             */ impl->get_slot_n_ctx(),
         /* pooling_type           */ llama_pooling_type(impl->ctx),
@@ -5363,7 +5364,8 @@ void server_routes::init_routes() {
                     {"type", "model"},
                     {"description", ""},
                     {"tags", {""}},
-                    {"capabilities", meta->has_mtmd ? json({"completion","multimodal"}) : json({"completion"})},
+                    {"capabilities", meta->has_decision2 ? json({"decisions"}) :
+                        (meta->has_mtmd ? json({"completion", "multimodal"}) : json({"completion"}))},
                     {"parameters", ""},
                     {"details", {
                         {"parent_model", ""},
@@ -5395,6 +5397,13 @@ void server_routes::init_routes() {
                 },
             }}
         };
+
+        if (meta->has_decision2) {
+            models["data"][0]["architecture"] = {
+                {"input_modalities", json::array({"text"})},
+                {"output_modalities", json::array({"decisions"})},
+            };
+        }
 
         res->ok(models);
         return res;

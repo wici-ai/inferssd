@@ -748,6 +748,13 @@ const llama_mistral_large4_layer & llama_model::get_mistral_large4_layer(uint32_
 
 void llama_model::load_arch(llama_model_loader & ml) {
     arch = ml.get_arch();
+    if (arch == LLM_ARCH_QWEN3) {
+        const int64_t type = gguf_find_key(ml.metadata, "qwen3.decision.type");
+        if (type >= 0 && gguf_get_kv_type(ml.metadata, type) == GGUF_TYPE_STRING &&
+                std::strcmp(gguf_get_val_str(ml.metadata, type), "decision2") == 0) {
+            arch = LLM_ARCH_VLLM_DECISION2;
+        }
+    }
     if (arch == LLM_ARCH_UNKNOWN) {
         throw std::runtime_error("unknown model architecture: '" + ml.get_arch_name() + "'");
     }
@@ -6208,22 +6215,39 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
                     output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
                     if (arch == LLM_ARCH_VLLM_DECISION2) {
-                        const auto * key = ml.get_weight(tn(LLM_TENSOR_DECISION_KEY, "weight").str().c_str());
-                        if (key == nullptr || key->tensor->ne[1] <= 0) {
+                        const bool legacy = ml.get_arch() == LLM_ARCH_QWEN3;
+                        const auto head_tn = LLM_TN(ml.get_arch());
+                        const auto * key = ml.get_tensor_meta(head_tn(LLM_TENSOR_DECISION_KEY, "weight").str().c_str());
+                        if (key == nullptr || key->ne[1] <= 0) {
                             throw std::runtime_error("the decision head is missing or invalid");
                         }
-                        const int64_t n_embd_h = key->tensor->ne[1];
+                        const int64_t n_embd_h = key->ne[1];
+                        if (legacy) {
+                            uint32_t head_dim = 0;
+                            ml.get_key("qwen3.decision.head_dim", head_dim);
+                            if (head_dim != n_embd_h) {
+                                throw std::runtime_error("the publisher Decision2 head width does not match the GGUF metadata");
+                            }
+                        }
+
+                        const auto create_head = [&](llm_tensor kind, const char * suffix, std::initializer_list<int64_t> ne) {
+                            auto * tensor = create_tensor(head_tn(kind, suffix), ne, 0);
+                            if (legacy && tensor->type != GGML_TYPE_F32) {
+                                throw std::runtime_error("the publisher Decision2 head must use F32 tensors");
+                            }
+                            return tensor;
+                        };
                         auto & head = decision2;
-                        head.option_norm = create_tensor(tn(LLM_TENSOR_DECISION_OPTION_NORM, "weight"), {n_embd}, 0);
-                        head.option_norm_b = create_tensor(tn(LLM_TENSOR_DECISION_OPTION_NORM, "bias"), {n_embd}, 0);
-                        head.query_norm = create_tensor(tn(LLM_TENSOR_DECISION_QUERY_NORM, "weight"), {n_embd}, 0);
-                        head.query_norm_b = create_tensor(tn(LLM_TENSOR_DECISION_QUERY_NORM, "bias"), {n_embd}, 0);
-                        head.key = create_tensor(tn(LLM_TENSOR_DECISION_KEY, "weight"), {n_embd, n_embd_h}, 0);
-                        head.query = create_tensor(tn(LLM_TENSOR_DECISION_QUERY, "weight"), {n_embd, n_embd_h}, 0);
-                        head.option_mlp = create_tensor(tn(LLM_TENSOR_DECISION_OPTION_MLP, "weight"), {n_embd, n_embd_h}, 0);
-                        head.option_mlp_b = create_tensor(tn(LLM_TENSOR_DECISION_OPTION_MLP, "bias"), {n_embd_h}, 0);
-                        head.query_mlp = create_tensor(tn(LLM_TENSOR_DECISION_QUERY_MLP, "weight"), {n_embd, n_embd_h}, 0);
-                        head.scorer_out = create_tensor(tn(LLM_TENSOR_DECISION_SCORER_OUT, "weight"), {n_embd_h, 1}, 0);
+                        head.option_norm = create_head(LLM_TENSOR_DECISION_OPTION_NORM, "weight", {n_embd});
+                        head.option_norm_b = create_head(LLM_TENSOR_DECISION_OPTION_NORM, "bias", {n_embd});
+                        head.query_norm = create_head(LLM_TENSOR_DECISION_QUERY_NORM, "weight", {n_embd});
+                        head.query_norm_b = create_head(LLM_TENSOR_DECISION_QUERY_NORM, "bias", {n_embd});
+                        head.key = create_head(LLM_TENSOR_DECISION_KEY, "weight", {n_embd, n_embd_h});
+                        head.query = create_head(LLM_TENSOR_DECISION_QUERY, "weight", {n_embd, n_embd_h});
+                        head.option_mlp = create_head(LLM_TENSOR_DECISION_OPTION_MLP, "weight", {n_embd, n_embd_h});
+                        head.option_mlp_b = create_head(LLM_TENSOR_DECISION_OPTION_MLP, "bias", {n_embd_h});
+                        head.query_mlp = create_head(LLM_TENSOR_DECISION_QUERY_MLP, "weight", {n_embd, n_embd_h});
+                        head.scorer_out = create_head(LLM_TENSOR_DECISION_SCORER_OUT, "weight", {n_embd_h, 1});
                     } else {
                         if (output == nullptr) {
                             output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);

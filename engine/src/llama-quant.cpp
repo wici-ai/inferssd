@@ -331,7 +331,7 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     quantize &= name.find("shortconv.conv.weight") == std::string::npos;
 
     if (arch == LLM_ARCH_VLLM_DECISION2) {
-        quantize &= name.compare(0, 9, "decision.") != 0;
+        quantize &= name.compare(0, 9, "decision.") != 0 && name.compare(0, 10, "decision2.") != 0;
     }
 
     // do not quantize RWKV's small yet 2D weights

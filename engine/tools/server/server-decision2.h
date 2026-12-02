@@ -54,6 +54,7 @@ public:
             const std::vector<std::vector<float>> & scores) const;
 
 private:
+    bool legacy_prompt = false;
     const llama_vocab * vocab = nullptr;
     std::shared_ptr<const common_chat_template> tmpl;
     std::map<std::string, float> temperatures;
