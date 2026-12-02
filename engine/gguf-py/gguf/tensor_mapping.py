@@ -118,6 +118,7 @@ class TensorNameMap:
 
         # Token type embeddings
         MODEL_TENSOR.TOKEN_TYPES: (
+            "type_emb",  # LFM2 D1 Omni
             "joint_head.type_embedding",  # clef
             "embeddings.token_type_embeddings",  # bert nomic-bert
         ),
@@ -468,6 +469,7 @@ class TensorNameMap:
 
         # Attention norm
         MODEL_TENSOR.ATTN_NORM: (
+            "head.layers.{bid}.norm1",  # LFM2 D1 Omni
             "layers.{bid}.mixer_connection.norm",  # metis16
             "gpt_neox.layers.{bid}.input_layernorm",                # gptneox
             "transformer.h.{bid}.ln_1",                             # gpt2 gpt-j refact qwen jais exaone
@@ -518,6 +520,7 @@ class TensorNameMap:
 
         # Attention query-key-value
         MODEL_TENSOR.ATTN_QKV: (
+            "head.layers.{bid}.self_attn.in_proj",  # LFM2 D1 Omni
             "layers.{bid}.mixer.qkv",  # metis16
             "layers.{bid}.attention.wqkv",  # ergo
             "gpt_neox.layers.{bid}.attention.query_key_value",                     # gptneox
@@ -612,6 +615,7 @@ class TensorNameMap:
 
         # Attention output
         MODEL_TENSOR.ATTN_OUT: (
+            "head.layers.{bid}.self_attn.out_proj",  # LFM2 D1 Omni
             "layers.{bid}.mixer.out",  # metis16
             "model.layers.{bid}.attention.o_proj",                          # bailingmoe3
             "model.blocks.{bid}.attn.attn_resid",                           # talkie
@@ -703,6 +707,7 @@ class TensorNameMap:
 
         # Feed-forward norm
         MODEL_TENSOR.FFN_NORM: (
+            "head.layers.{bid}.norm2",  # LFM2 D1 Omni
             "layers.{bid}.moe_connection.norm",  # metis16
             "gpt_neox.layers.{bid}.post_attention_layernorm",                # gptneox
             "transformer.h.{bid}.ln_2",                                      # gpt2 refact qwen jais exaone
@@ -822,6 +827,7 @@ class TensorNameMap:
 
         # Feed-forward up
         MODEL_TENSOR.FFN_UP: (
+            "head.layers.{bid}.linear1",  # LFM2 D1 Omni
             "model.blocks.{bid}.mlp.mlp_linear",                      # talkie
             "layers.{bid}.feed_forward.up",  # ergo
             "gpt_neox.layers.{bid}.mlp.dense_h_to_4h",                # gptneox
@@ -972,6 +978,7 @@ class TensorNameMap:
 
         # Feed-forward down
         MODEL_TENSOR.FFN_DOWN: (
+            "head.layers.{bid}.linear2",  # LFM2 D1 Omni
             "model.blocks.{bid}.mlp.mlp_resid",                       # talkie
             "layers.{bid}.feed_forward.down",  # ergo
             "gpt_neox.layers.{bid}.mlp.dense_4h_to_h",                # gptneox
@@ -1864,6 +1871,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.CLS: (
+            "scorer.1",  # LFM2 D1 Omni
             "classifier",       # jina
             "classifier.dense", # roberta
             "pre_classifier",   # distillbert
@@ -1872,10 +1880,12 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.CLS_OUT: (
+            "scorer.3",  # LFM2 D1 Omni
             "classifier.out_proj", # roberta
         ),
 
         MODEL_TENSOR.CLS_NORM: (
+            "scorer.0",  # LFM2 D1 Omni
             "head.norm", # modern-bert
         ),
         #############################################################################
