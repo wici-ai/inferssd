@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <functional>
 #include <array>
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -84,7 +85,9 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--kv-grow] [--nextn] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--kv-grow] [--nextn] "
+           "[--engram-layouts] [--dense-ssd] [--seq-rm-startup] [--keep-at] [--keep-random] "
+           "[--gpu-splits] [--dump-ops]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -1144,6 +1147,79 @@ static std::vector<uint8_t> seq_state(llama_context * lctx) {
     return ret;
 }
 
+// One CPU thread avoids spinning contention on small hosted CI runners.
+static constexpr int32_t KEEP_TEST_THREADS = 1;
+
+static int test_seq_rm_startup(size_t seed) {
+    struct test_case {
+        llm_arch arch;
+        uint32_t rollback;
+        common_context_seq_rm_type expected;
+        bool probe;
+    };
+    const test_case cases[] = {
+        { LLM_ARCH_LLAMA,      0, COMMON_CONTEXT_SEQ_RM_TYPE_PART, false },
+        { LLM_ARCH_QWEN3NEXT,  0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, false },
+        { LLM_ARCH_MAMBA,      0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, false },
+        { LLM_ARCH_LFM3,       0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, false },
+        { LLM_ARCH_QWEN4EXP,   0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, false },
+        { LLM_ARCH_QWEN4EXP,   2, COMMON_CONTEXT_SEQ_RM_TYPE_RS,   true  },
+        { LLM_ARCH_DEEPSEEK41, 0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, true  },
+    };
+    for (const auto & test : cases) {
+        auto gguf = get_gguf_ctx(test.arch, moe_mandatory(test.arch));
+        auto model_params = llama_model_default_params();
+        model_params.progress_callback = silent_model_load_progress;
+        ggml_backend_dev_t devices[] = { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr };
+        model_params.devices = devices;
+        llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data, &seed, model_params));
+        if (!model) {
+            throw std::runtime_error("could not create the sequence removal fixture");
+        }
+
+        std::atomic<int> evaluations{0};
+        auto params = llama_context_default_params();
+        params.n_ctx = 128;
+        params.n_batch = params.n_ubatch = 64;
+        params.n_threads = params.n_threads_batch = KEEP_TEST_THREADS;
+        params.n_rs_seq = test.rollback;
+        params.offload_kqv = false;
+        params.op_offload = false;
+        params.cb_eval_user_data = &evaluations;
+        params.cb_eval = [](ggml_tensor *, bool ask, void * data) {
+            if (ask) {
+                ++*static_cast<std::atomic<int> *>(data);
+            }
+            return false;
+        };
+        llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+        if (!ctx || llama_n_rs_seq(ctx.get()) != test.rollback) {
+            throw std::runtime_error("wrong sequence removal fixture context");
+        }
+        evaluations = 0;
+        const auto actual = common_context_can_seq_rm(ctx.get());
+        const int startup_evaluations = evaluations.load();
+        printf("%s, rollback planes: %u, startup graph evaluations: %d\n",
+               llm_arch_name(test.arch), test.rollback, startup_evaluations);
+        auto * mem = llama_get_memory(ctx.get());
+        if (actual != test.expected || (startup_evaluations > 0) != test.probe ||
+                llama_memory_seq_pos_max(mem, 0) != -1) {
+            throw std::runtime_error("wrong startup sequence removal classification or graph execution");
+        }
+        llama_token tokens[] = { 0, 0 };
+        if (llama_decode(ctx.get(), llama_batch_get_one(tokens, 2)) != 0) {
+            throw std::runtime_error("could not decode the sequence removal fixture");
+        }
+        llama_synchronize(ctx.get());
+        if (evaluations.load() <= startup_evaluations || llama_memory_seq_pos_max(mem, 0) != 1 ||
+                llama_memory_seq_rm(mem, 0, 1, -1) != (test.expected != COMMON_CONTEXT_SEQ_RM_TYPE_FULL) ||
+                !llama_memory_seq_rm(mem, 0, 0, -1)) {
+            throw std::runtime_error("wrong partial tail or whole sequence removal");
+        }
+    }
+    return 0;
+}
+
 // A recurrent state kept inside a ubatch (llama_state_seq_keep_at): a context asked to keep the state after k of a
 // prompt's tokens decodes the prompt in one batch, its ubatches split there only for the gated delta net, and saves
 // that state afterwards. On the CPU the state is byte for byte the one of a context that stopped its batch at k, and
@@ -1154,11 +1230,6 @@ static std::vector<uint8_t> seq_state(llama_context * lctx) {
 // kept. Without a request the graph is the one without kept states. Where the sequence's positions are not its token
 // indices up to k (M-RoPE positions can jump) the state is not kept; positions that jump after k do not matter. A
 // model whose graphs do not keep states refuses the request.
-// The kept-state tests run their tiny models on one CPU thread. More gain nothing at this size, and on a machine with
-// fewer cores than threads the spinning threads slow everything down: four of them made these tests 35 and 90 times
-// slower on 3 cores (the hosted macOS runner's).
-static constexpr int32_t KEEP_TEST_THREADS = 1;
-
 static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
     struct user_data_t {
         ggml_log_callback callback;
@@ -3342,6 +3413,7 @@ int main(int argc, char ** argv) {
     bool nextn = false;
     bool engram_layouts = false;
     bool dense_ssd = false;
+    bool seq_rm_startup = false;
     bool keep_at = false;
     bool keep_random = false;
     bool gpu_splits = false;
@@ -3362,6 +3434,10 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--dense-ssd") == 0) {
             dense_ssd = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--seq-rm-startup") == 0) {
+            seq_rm_startup = true;
             continue;
         }
         if (strcmp(argv[i], "--keep-at") == 0) {
@@ -3431,6 +3507,9 @@ int main(int argc, char ** argv) {
         }
         if (dense_ssd) {
             return test_dense_ssd(seed, log_level);
+        }
+        if (seq_rm_startup) {
+            return test_seq_rm_startup(seed);
         }
         if (keep_at) {
             return test_keep_at(seed, log_level);

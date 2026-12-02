@@ -1035,6 +1035,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     endif()
     llama_test(test-llama-archs NAME test-llama-archs-nextn ARGS --nextn -s 42)
     inferssd_ci_test(test-llama-archs test-llama-archs-nextn)
+    llama_test(test-llama-archs NAME test-llama-archs-seq-rm-startup ARGS --seq-rm-startup -s 42)
+    inferssd_ci_test(test-llama-archs test-llama-archs-seq-rm-startup)
     # a recurrent state kept inside a ubatch, on the CPU alone
     llama_test(test-llama-archs NAME test-llama-archs-keep-at ARGS --keep-at -s 42)
     inferssd_ci_test(test-llama-archs test-llama-archs-keep-at)

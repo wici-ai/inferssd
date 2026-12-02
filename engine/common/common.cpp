@@ -9,6 +9,8 @@
 #include "sampling.h"
 #include "unicode.h"
 
+#include "../src/llama-ext.h"
+
 #include <algorithm>
 #include <cinttypes>
 #include <climits>
@@ -1421,9 +1423,16 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     common_context_seq_rm_type res = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
 
     llama_memory_clear(mem, true);
-    if (llama_n_rs_seq(ctx) == 0 && llama_memory_guarantees_partial_seq_rm(mem)) {
-        llama_synchronize(ctx);
-        return res;
+    switch (llama_context_seq_rm_tail(ctx)) {
+        case llama_seq_rm_tail::partial:
+            llama_synchronize(ctx);
+            return COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+        case llama_seq_rm_tail::full_only:
+            LOG_WRN("%s: the target context does not support partial sequence removal\n", __func__);
+            llama_synchronize(ctx);
+            return COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+        case llama_seq_rm_tail::unknown:
+            break;
     }
 
     // eval 2 tokens to check if the context is compatible

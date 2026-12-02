@@ -15,6 +15,10 @@
 #include "llama-io.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-recurrent.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -5039,9 +5043,29 @@ bool llama_memory_seq_rm(
 }
 
 bool llama_memory_guarantees_partial_seq_rm(llama_memory_t mem) {
-    // These concrete implementations use position-tagged KV cells. Their
-    // restricted or recurrent counterparts still need the runtime probe.
+    // These concrete implementations use position-tagged KV cells.
     return mem && (typeid(*mem) == typeid(llama_kv_cache) || typeid(*mem) == typeid(llama_kv_cache_iswa));
+}
+
+llama_seq_rm_tail llama_context_seq_rm_tail(const llama_context * ctx) {
+    auto * mem = llama_get_memory(ctx);
+    if (!mem || llama_n_rs_seq(ctx) != 0) {
+        return llama_seq_rm_tail::unknown;
+    }
+    if (llama_memory_guarantees_partial_seq_rm(mem)) {
+        return llama_seq_rm_tail::partial;
+    }
+
+    // These hybrids ask the recurrent memory first. Without rollback planes,
+    // it refuses a partial tail while still allowing a whole sequence removal.
+    const auto & provider = typeid(*mem);
+    if (provider == typeid(llama_memory_recurrent) ||
+            provider == typeid(llama_memory_hybrid) ||
+            provider == typeid(llama_memory_hybrid_iswa) ||
+            provider == typeid(llama_memory_hybrid_idx)) {
+        return llama_seq_rm_tail::full_only;
+    }
+    return llama_seq_rm_tail::unknown;
 }
 
 void llama_memory_seq_cp(

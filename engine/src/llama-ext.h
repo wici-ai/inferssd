@@ -16,6 +16,15 @@ LLAMA_API const ssd::runtime_services * llama_ssd_context_services(const llama_c
 // The live host allocation room for a device that shares DRAM on a native SSD platform.
 LLAMA_API bool llama_ssd_shared_device_room(ggml_backend_dev_t device, uint64_t & available);
 
+enum class llama_seq_rm_tail {
+    unknown,
+    partial,
+    full_only,
+};
+
+// Classify removal of a populated sequence's proper tail. Unknown requires a runtime probe.
+LLAMA_API llama_seq_rm_tail llama_context_seq_rm_tail(const llama_context * ctx);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,
