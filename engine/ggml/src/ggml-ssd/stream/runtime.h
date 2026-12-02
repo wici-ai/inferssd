@@ -28,6 +28,7 @@ public:
     // the model files the context maps, with descriptors that read around the page cache (the transport owns them):
     // a streamed weight in a mapping is read from the drive; false when there is no GPU transport (closed then)
     bool stream_files(const gpu::stream_file * files, size_t n) noexcept;
+    void use_file_weights() noexcept { file_weights_ = true; }
 private:
     // The ring holds this many of the largest streamed weights: copies run ahead of their use by about as many
     // weights while the device works on the layers it keeps.
@@ -38,6 +39,7 @@ private:
     ggml_backend_sched_ssd_copy_stats stats_{};
     int phase_ = 0;
     bool streaming_ = true;
+    bool file_weights_ = false;
     ggml_backend_buffer_t ring_ = nullptr;
     std::vector<gpu::stream_item> items_;
     bool stream_home(const ggml_tensor *) const noexcept;

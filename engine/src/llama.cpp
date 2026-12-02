@@ -127,12 +127,9 @@ static int llama_model_load(struct gguf_context * metadata, llama_model_set_tens
 
         if (params.ssd_weight_budget && !params.no_alloc && !params.vocab_only) {
             if (fname.empty() || params.ssd_weight_budget > SIZE_MAX || params.ssd_weight_budget < 2 * 1024 * 1024) {
-                throw std::runtime_error("SSD CPU weight placement requires GGUF files and a budget of at least 2 MiB");
+                throw std::runtime_error("SSD weight placement requires GGUF files and a budget of at least 2 MiB");
             }
             ml.ssd_weight_budget = size_t(params.ssd_weight_budget);
-            ml.use_mmap = false;
-            ml.defer_experts = false;
-            model.devices.clear();
         }
 
         ml.print_info();
@@ -158,7 +155,7 @@ static int llama_model_load(struct gguf_context * metadata, llama_model_set_tens
         // A model without routed experts homes its layers' matrices for the SSD context; one with them loads its layers
         // into the GPU as before, its experts placed by the SSD expert executor.
         ml.home_layer_matrices = params.ssd_homes && model.hparams.n_expert == 0;
-        if (params.defer_experts && params.use_mmap) {
+        if (params.defer_experts && (ml.use_mmap || ml.ssd_weight_budget)) {
             ml.build_expert_tensor_index(model.hparams);
         }
         if (model.arch == LLM_ARCH_CLIP) {

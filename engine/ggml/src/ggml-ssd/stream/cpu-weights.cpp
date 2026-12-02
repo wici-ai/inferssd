@@ -3,6 +3,9 @@
 
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
+#include "ggml-ssd/host/arbiter.h"
+#include "ggml-ssd/io/read-ring.h"
+#include "ggml-ssd/io/pool-ring.h"
 #include "ggml-ssd/platform/file.h"
 #include "ggml-ssd/platform/memory.h"
 
@@ -39,6 +42,111 @@ struct weight_state {
     std::atomic<uint64_t> read_calls{0};
     std::atomic<uint64_t> cache_hit_calls{0};
     std::atomic<uint64_t> cache_hit_bytes{0};
+};
+
+// The shared rings allow a single producer. Hold the lock only while a batch
+// owns the ring; every batch has relinquished its destination before return.
+class weight_reader {
+public:
+    bool read(weight_state & state, int fd, char * data, uint64_t start, size_t logical, size_t physical) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!ring && !fallback) {
+            auto native = std::make_unique<ssd::io::read_ring>();
+            const auto initialized = native->init(depth, false);
+            if (initialized) {
+                ring = std::move(native);
+            } else {
+#if defined(__linux__)
+                auto pool = std::make_unique<ssd::io::pool_ring>();
+                const auto ready = pool->init(depth, false);
+                if (ready) {
+                    fallback = std::move(pool);
+                } else {
+                    GGML_LOG_ERROR("InferSSD could not initialize its SSD read rings: %s; %s\n",
+                        initialized.error.c_str(), ready.error.c_str());
+                    return false;
+                }
+#else
+                GGML_LOG_ERROR("InferSSD could not initialize its SSD read ring: %s\n", initialized.error.c_str());
+                return false;
+#endif
+            }
+        }
+        if (ring && !read_batches(*ring, state, fd, data, start, logical, physical)) {
+            ring.reset();
+            return false;
+        }
+        if (fallback && !read_batches(*fallback, state, fd, data, start, logical, physical)) {
+            fallback.reset();
+            return false;
+        }
+        return true;
+    }
+
+private:
+    static constexpr unsigned depth = 4;
+    static constexpr size_t chunk = 4 * io_block;
+
+    template<class Ring>
+    static bool read_batches(Ring & ring, weight_state & state, int fd, char * data,
+            uint64_t start, size_t logical, size_t physical) {
+        for (size_t base = 0; base < logical;) {
+            const size_t length = std::min(physical - base, chunk * depth);
+            const unsigned count = static_cast<unsigned>((length + chunk - 1) / chunk);
+            for (unsigned i = 0; i < count; ++i) {
+                const size_t at = base + i*chunk;
+                const size_t request = std::min(chunk, physical - at);
+                const auto queued = ring.queue({fd, start + at, request}, data + at, at, false);
+                if (!queued) {
+                    return fail(ring, queued.error);
+                }
+            }
+            const auto submitted = ring.submit(count);
+            if (!submitted) {
+                return fail(ring, submitted.error);
+            }
+            for (unsigned completed = 0; completed < count;) {
+                ssd::io::completion completion{};
+                const auto popped = ring.pop(completion);
+                if (!popped) {
+                    return fail(ring, popped.error);
+                }
+                if (!popped.value) {
+                    const auto waited = ring.wait();
+                    if (!waited) {
+                        return fail(ring, waited.error);
+                    }
+                    continue;
+                }
+                const size_t at = size_t(completion.user_data);
+                const size_t expected = at < logical ? std::min(chunk, logical - at) : 0;
+                if (completion.res < 0 || size_t(completion.res) < expected) {
+                    GGML_LOG_ERROR("InferSSD direct read at %" PRIu64 " returned %d bytes, expected at least %zu\n",
+                        start + at, completion.res, expected);
+                    return fail(ring, "incomplete GGUF read");
+                }
+                state.read_bytes.fetch_add(uint64_t(completion.res), std::memory_order_relaxed);
+                state.read_calls.fetch_add(1, std::memory_order_relaxed);
+                ++completed;
+            }
+            base += length;
+        }
+        return true;
+    }
+
+    template<class Ring>
+    static bool fail(Ring & ring, const std::string & error) {
+        GGML_LOG_ERROR("InferSSD SSD read ring: %s\n", error.c_str());
+        const auto drained = ring.drain(nullptr, [](void *, const ssd::io::completion &) {});
+        if (!drained) {
+            GGML_LOG_ERROR("InferSSD SSD read ring drain: %s\n", drained.error.c_str());
+        }
+        return false;
+    }
+
+    std::mutex mutex;
+    std::unique_ptr<ssd::io::read_ring> ring;
+    std::unique_ptr<ssd::io::pool_ring> fallback;
 };
 
 void record_peak(std::atomic<size_t> & peak, size_t value) {
@@ -125,7 +233,7 @@ public:
         return true;
     }
 
-    void store(const cache_key & key, const char * data) {
+    void store(const cache_key & key, const char * data, ssd::host::context_client * host) {
         std::lock_guard<std::mutex> lock(mutex);
         if (index.find(key) != index.end()) {
             return;
@@ -140,12 +248,19 @@ public:
         if (!reserve_weights(state, capacity, total)) {
             return;
         }
+        auto admitted = host ? host->take(capacity, 0, ssd::host::requester::ram_cache) :
+            ssd::result<ssd::host::allocation_ticket>{};
+        if (!admitted) {
+            state.resident_weights.fetch_sub(capacity, std::memory_order_relaxed);
+            return;
+        }
         auto payload = map_cache_payload(capacity);
         if (!payload) {
             state.resident_weights.fetch_sub(capacity, std::memory_order_relaxed);
             return;
         }
         std::memcpy(payload.get(), data, key.length);
+        admitted.value.commit();
         try {
             entries.push_front({key, std::move(payload)});
             try {
@@ -178,6 +293,15 @@ public:
             erase(std::prev(entries.end()));
         }
         return true;
+    }
+
+    bool trim() {
+        std::lock_guard<std::mutex> lock(mutex);
+        const bool evicted = !entries.empty();
+        while (!entries.empty()) {
+            erase(std::prev(entries.end()));
+        }
+        return evicted;
     }
 
     void close_file(const void * file) {
@@ -216,11 +340,12 @@ struct owned_weights {
     explicit owned_weights(size_t budget) : state(budget), cache(state) {}
     weight_state state;
     weight_read_cache cache;
+    weight_reader reader;
 };
 
 class arena {
 public:
-    explicit arena(owned_weights & weights) : weights(weights) {}
+    explicit arena(owned_weights & weights, ssd::host::context_client * host = nullptr) : host(host), weights(weights) {}
     arena(const arena &) = delete;
     arena & operator=(const arena &) = delete;
     ~arena() { release(); }
@@ -234,12 +359,24 @@ public:
         if (!weights.cache.reserve_staging(bytes, total)) {
             return false;
         }
-
+        auto admitted = host ? host->take(bytes) : ssd::result<ssd::host::allocation_ticket>{};
+        if (!admitted && weights.cache.trim()) {
+            admitted = host->take(bytes);
+        }
+        if (!admitted) {
+            weights.state.resident_weights.fetch_sub(bytes, std::memory_order_relaxed);
+            GGML_LOG_ERROR("InferSSD CPU staging admission (%zu bytes): %s\n", bytes, admitted.error.c_str());
+            return false;
+        }
         data = static_cast<char *>(ssd::platform::aligned_alloc_bytes(arena_alignment, bytes));
         if (!data) {
             weights.state.resident_weights.fetch_sub(bytes, std::memory_order_relaxed);
             return false;
         }
+        if (host) {
+            ssd::platform::arena_populate(data, bytes);
+        }
+        admitted.value.commit();
         capacity = bytes;
         record_peak(weights.state.peak_weights, total);
         const size_t staging = weights.state.resident_staging_weights.fetch_add(bytes, std::memory_order_relaxed) + bytes;
@@ -252,6 +389,7 @@ public:
             return;
         }
         ssd::platform::aligned_free(data);
+        if (host) { (void) host->note_known_memory_change(); }
         weights.state.resident_staging_weights.fetch_sub(capacity, std::memory_order_relaxed);
         weights.state.resident_weights.fetch_sub(capacity, std::memory_order_relaxed);
         data = nullptr;
@@ -265,6 +403,7 @@ public:
     }
 
     char * data = nullptr;
+    ssd::host::context_client * const host;
 private:
     owned_weights & weights;
     size_t capacity = 0;
@@ -299,7 +438,7 @@ struct weight_file {
         return offset + (address - start) + skip;
     }
 
-    bool read(char * data, const uint64_t start, size_t logical) const {
+    bool read(char * data, const uint64_t start, size_t logical, ssd::host::context_client * host) const {
         const cache_key key{this, start, logical};
         const bool cacheable = weights->cache.eligible(logical);
         if (cacheable && weights->cache.fetch(key, data)) {
@@ -308,24 +447,11 @@ struct weight_file {
         // start and data are aligned, and the allocation contains padding for
         // the last sector. A short read in the last sector can cover logical.
         const size_t physical = (logical + alignment - 1) & ~(alignment - 1);
-        size_t done = 0;
-        while (done < logical) {
-            const size_t request = std::min(physical - done, size_t(16) << 20);
-            const int64_t count = ssd::platform::pread_some(fd, data + done, request, start + done);
-            if (count <= 0) {
-                GGML_LOG_ERROR("InferSSD direct read at %" PRIu64 " failed (%" PRId64 ")\n", start + done, count);
-                return false;
-            }
-            done += size_t(count);
-            weights->state.read_bytes.fetch_add(uint64_t(count), std::memory_order_relaxed);
-            weights->state.read_calls.fetch_add(1, std::memory_order_relaxed);
-            if (done < logical && done % alignment != 0) {
-                GGML_LOG_ERROR("InferSSD direct read ended inside a GGUF tensor\n");
-                return false;
-            }
+        if (!weights->reader.read(weights->state, fd, data, start, logical, physical)) {
+            return false;
         }
         if (cacheable) {
-            weights->cache.store(key, data);
+            weights->cache.store(key, data, host);
         }
         return true;
     }
@@ -337,7 +463,7 @@ struct weight_file {
         while (size) {
             const size_t prefix = size_t(start % alignment);
             const size_t count = std::min(size, io_block - prefix);
-            if (!read(bounce.data, start - prefix, prefix + count)) {
+            if (!read(bounce.data, start - prefix, prefix + count, bounce.host)) {
                 return false;
             }
             std::memcpy(out, bounce.data + prefix, count);
@@ -412,6 +538,35 @@ bool ggml_ssd_tensor_is_weight(const ggml_tensor * tensor) {
     return ggml_ssd_buffer_is_weight(source_buffer(tensor));
 }
 
+int ggml_ssd_weight_fd(ggml_backend_buffer_t buffer) {
+    return ggml_ssd_buffer_is_weight(buffer) ? static_cast<weight_file *>(buffer->context)->fd : -1;
+}
+
+bool ggml_ssd_tensor_upload(const ggml_tensor * src, ggml_tensor * dst, void * host) {
+    const auto buffer = source_buffer(src);
+    if (!ggml_ssd_buffer_is_weight(buffer) || !ggml_are_same_layout(src, dst)) {
+        return false;
+    }
+    const auto & file = *static_cast<weight_file *>(buffer->context);
+    const size_t bytes = ggml_nbytes(src);
+    const uint64_t offset = file.file_offset(src, 0, bytes);
+    arena bounce(*file.weights, static_cast<ssd::host::context_client *>(host));
+    if (!bounce.ensure(io_block)) {
+        return false;
+    }
+    for (size_t at = 0; at < bytes;) {
+        const uint64_t start = offset + at;
+        const size_t prefix = start % file.alignment;
+        const size_t count = std::min(bytes - at, io_block - prefix);
+        if (!file.read(bounce.data, start - prefix, prefix + count, bounce.host)) {
+            return false;
+        }
+        ggml_backend_tensor_set(dst, bounce.data + prefix, at, count);
+        at += count;
+    }
+    return true;
+}
+
 static owned_weights * weights_for(const ggml_tensor * operation) {
     for (auto * src : operation->src) {
         const auto buffer = source_buffer(src);
@@ -439,12 +594,13 @@ size_t ggml_ssd_payload_budget(const ggml_tensor * operation) {
     return (weights->state.budget & ~(arena_alignment - 1)) - arena_alignment;
 }
 
-ggml_backend_buffer_t ggml_ssd_buffer_open(ggml_ssd_weights * weights, const char * path, uint64_t offset, size_t bytes) {
+ggml_backend_buffer_t ggml_ssd_buffer_open(ggml_ssd_weights * weights, const char * path,
+        int indexed_fd, uint64_t offset, size_t bytes) {
     std::unique_ptr<weight_file> file(new (std::nothrow) weight_file);
     if (!weights || !file || !bytes) { return nullptr; }
     file->weights = weights->value;
     std::string error;
-    file->fd = ssd::platform::open_direct(path, &error);
+    file->fd = ssd::platform::open_direct_matching(path, indexed_fd, &error);
     uint64_t size = 0;
     if (file->fd < 0 || !ssd::platform::file_size(file->fd, size) || offset > size || bytes > size - offset) {
         GGML_LOG_ERROR("InferSSD could not open a direct GGUF range in %s: %s\n", path, error.c_str());
@@ -477,7 +633,7 @@ ggml_backend_buffer_t ggml_ssd_buffer_open(ggml_ssd_weights * weights, const cha
 }
 
 struct ggml_ssd_node {
-    explicit ggml_ssd_node(owned_weights & owner) : owner(owner), weights(owner), expert(owner) {}
+    ggml_ssd_node(owned_weights & owner, ssd::host::context_client * host) : owner(owner), weights(owner, host), expert(owner, host) {}
     owned_weights & owner;
     arena weights;
     ggml_tensor node{};
@@ -489,9 +645,9 @@ struct ggml_ssd_node {
     uint64_t initial_hits = owner.state.cache_hit_calls.load(std::memory_order_relaxed);
 };
 
-struct ggml_ssd_node * ggml_ssd_node_create(const ggml_cgraph * graph) {
+struct ggml_ssd_node * ggml_ssd_node_create(const ggml_cgraph * graph, void * host) {
     auto * weights = graph_weights(graph);
-    return weights ? new (std::nothrow) ggml_ssd_node(*weights) : nullptr;
+    return weights ? new (std::nothrow) ggml_ssd_node(*weights, static_cast<ssd::host::context_client *>(host)) : nullptr;
 }
 
 void ggml_ssd_node_free(struct ggml_ssd_node * node) {
@@ -695,7 +851,7 @@ void ggml_ssd_expert_read(ggml_ssd_node * stage, const ggml_tensor * tensor, int
     const auto offset = file->file_offset(tensor, begin, bytes);
     const auto prefix = size_t(offset % file->alignment);
     const auto padded = (bytes + prefix + arena_alignment - 1) & ~(arena_alignment - 1);
-    if (!stage->expert.ensure(padded) || !file->read(stage->expert.data, offset - prefix, bytes + prefix)) {
+    if (!stage->expert.ensure(padded) || !file->read(stage->expert.data, offset - prefix, bytes + prefix, stage->expert.host)) {
         GGML_LOG_ERROR("InferSSD could not stage rows %" PRId64 "+%" PRId64 " of expert %" PRId64 " in %s\n",
                 first_row, rows, expert, tensor->name);
         stage->failed = true;
@@ -755,7 +911,7 @@ int ggml_ssd_node_prepare(struct ggml_ssd_node * stage, struct ggml_tensor * ori
             continue;
         }
         char * dest = stage->weights.data + item.position;
-        if (!item.file->read(dest, item.offset, item.logical)) {
+        if (!item.file->read(dest, item.offset, item.logical, stage->weights.host)) {
             return -1;
         }
         auto & src = stage->sources[i];

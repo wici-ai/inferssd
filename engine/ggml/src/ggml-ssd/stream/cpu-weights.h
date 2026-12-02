@@ -17,11 +17,16 @@ bool ggml_ssd_node_fits(const struct ggml_tensor * node);
 
 // Register a read-only byte range in a GGUF file. The returned host buffer's
 // addresses identify file offsets. The addresses do not map weight data.
-ggml_backend_buffer_t ggml_ssd_buffer_open(struct ggml_ssd_weights * weights, const char * utf8_path, uint64_t offset, size_t bytes);
+ggml_backend_buffer_t ggml_ssd_buffer_open(struct ggml_ssd_weights * weights, const char * utf8_path,
+        int indexed_fd, uint64_t offset, size_t bytes);
 bool ggml_ssd_buffer_is_weight(ggml_backend_buffer_t buffer);
+int ggml_ssd_weight_fd(ggml_backend_buffer_t buffer);
+bool ggml_ssd_tensor_upload(const struct ggml_tensor * src, struct ggml_tensor * dst, void * host);
 
 struct ggml_ssd_node;
-struct ggml_ssd_node * ggml_ssd_node_create(const struct ggml_cgraph * graph);
+struct ggml_cplan;
+struct ggml_ssd_node * ggml_ssd_node_create(const struct ggml_cgraph * graph, void * host);
+enum ggml_status ggml_graph_compute_with_ssd_host(struct ggml_cgraph * graph, struct ggml_cplan * plan, void * host);
 void ggml_ssd_node_free(struct ggml_ssd_node * node);
 // -1: read or allocation failed, 0: unchanged, 1: use ggml_ssd_node_tensor().
 int ggml_ssd_node_prepare(struct ggml_ssd_node * node, struct ggml_tensor * original);

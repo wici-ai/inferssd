@@ -503,8 +503,6 @@ def _resolve(
                 }
     elif spec.weight_budget_mib is not None:
         raise ValueError(f"{SSD_WEIGHT_BUDGET_OPTION} requires the Windows or macOS SSD runtime")
-    if stream_mib is not None:
-        experts = False
     if routed is not None and not experts:
         formats = Counter(dict(facts.layer_format_bytes))
         formats.update(dict(routed.format_bytes))
@@ -524,8 +522,7 @@ def _resolve(
     # Fit ordinary weights to the available devices. K3 fits its non-expert weights before
     # the SSD tier takes the remaining memory.
     fit_layers = (
-        stream_mib is None
-        and bool(gpu_backends)
+        bool(gpu_backends)
         and (profile == "kimi-k3" or not experts and profile != "gemma4")
     )
     bundled = PROFILES[profile] if profile else None

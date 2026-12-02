@@ -8,12 +8,14 @@
 #include "ggml-cpp.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml/src/ggml-ssd/platform/file.h"
 #include "ggml/src/ggml-ssd/stream/cpu-weights.h"
 #include "gguf.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -985,7 +987,8 @@ struct clip_model_loader {
             /*.ctx      = */ &meta,
         };
 
-        ctx_gguf = gguf_context_ptr(gguf_init_from_file(fname, params));
+        std::unique_ptr<FILE, decltype(&std::fclose)> indexed(ggml_fopen(fname, "rb"), std::fclose);
+        ctx_gguf.reset(indexed ? gguf_init_from_file_ptr(indexed.get(), params) : nullptr);
         if (!ctx_gguf.get()) {
             throw std::runtime_error(string_format("%s: failed to load CLIP model from %s. Does this file exist?\n", __func__, fname));
         }
@@ -1045,7 +1048,8 @@ struct clip_model_loader {
             throw std::runtime_error("projector data exceeds the supported file range");
         }
         if (ssd_weights) {
-            auto * buffer = ggml_ssd_buffer_open(ssd_weights, fname, data_offset, data_size);
+            auto * buffer = ggml_ssd_buffer_open(ssd_weights, fname, ssd::platform::stream_fd(indexed.get()),
+                data_offset, data_size);
             if (!buffer) {
                 throw std::runtime_error("failed to open SSD projector weights");
             }

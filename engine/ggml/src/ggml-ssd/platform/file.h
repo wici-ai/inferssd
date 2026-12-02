@@ -21,6 +21,8 @@ namespace ssd { namespace platform {
 // then need offsets, lengths and buffer addresses that are multiples of
 // direct_alignment(); macOS has no such contract.
 int open_direct(const char * utf8_path, std::string * error = nullptr);
+// Opens the same file version as the existing handle used to index its extents.
+int open_direct_matching(const char * utf8_path, int indexed_fd, std::string * error = nullptr);
 // Ordinary cached reads, for metadata. The Windows handle is synchronous, so
 // the descriptor also works with the CRT and stdio.
 int open_buffered(const char * utf8_path, std::string * error = nullptr);

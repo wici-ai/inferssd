@@ -2,6 +2,7 @@
 #include "dense-homes.h"
 #include "llama-impl.h"
 #include "ggml-ssd/gpu/provider.h"
+#include "ggml-ssd/stream/cpu-weights.h"
 
 #include <algorithm>
 #include <cstring>
@@ -166,7 +167,11 @@ bool llama_dense_homes::pin_next() {
     char * base = static_cast<char *>(ggml_backend_buffer_get_base(pinned));
     size_t offset = 0;
     for (auto & m : l->matrices) {
-        std::memcpy(base + offset, m.tensor->data, ggml_nbytes(m.tensor));
+        if (ggml_ssd_tensor_is_weight(m.tensor)) {
+            ggml_backend_tensor_get(m.tensor, base + offset, 0, ggml_nbytes(m.tensor));
+        } else {
+            std::memcpy(base + offset, m.tensor->data, ggml_nbytes(m.tensor));
+        }
         m.tensor->buffer = pinned;
         m.tensor->data = base + offset;
         offset += GGML_PAD(ggml_nbytes(m.tensor), align);
@@ -192,7 +197,7 @@ size_t llama_dense_homes::device_bytes(const layer & l) const {
     return bytes;
 }
 
-size_t llama_dense_homes::hold(size_t budget) {
+size_t llama_dense_homes::hold(size_t budget, void * host) {
     if (!dev) {
         return 0;
     }
@@ -216,14 +221,21 @@ size_t llama_dense_homes::hold(size_t budget) {
         bool placed = true;
         for (auto & m : l.matrices) {
             ggml_tensor * t = m.tensor;
-            const void * from = t->data; // the pinned copy where there is one: it crosses the bus faster
+            const ggml_tensor from = *t; // the pinned copy where there is one
             t->buffer = copy;
             t->data = base + offset;
             if (ggml_backend_buffer_init_tensor(copy, t) != GGML_STATUS_SUCCESS) {
                 placed = false;
                 break;
             }
-            ggml_backend_tensor_set(t, from, 0, ggml_nbytes(t));
+            if (ggml_ssd_tensor_is_weight(&from)) {
+                if (!ggml_ssd_tensor_upload(&from, t, host)) {
+                    placed = false;
+                    break;
+                }
+            } else {
+                ggml_backend_tensor_set(t, from.data, 0, ggml_nbytes(t));
+            }
             offset += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), align);
         }
         if (!placed) {

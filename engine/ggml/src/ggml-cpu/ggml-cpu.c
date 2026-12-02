@@ -3666,7 +3666,7 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
     return ggml_threadpool_new_impl(tpp, NULL, NULL);
 }
 
-enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
+enum ggml_status ggml_graph_compute_with_ssd_host(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan, void * host) {
     ggml_cpu_init();
 
     GGML_ASSERT(cplan);
@@ -3676,7 +3676,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     int n_threads                               = cplan->n_threads;
     struct ggml_threadpool * threadpool = cplan->threadpool;
 
-    struct ggml_ssd_node * ssd_node = ggml_ssd_node_create(cgraph);
+    struct ggml_ssd_node * ssd_node = ggml_ssd_node_create(cgraph, host);
     if (!ssd_node && ggml_ssd_graph_has_weights(cgraph)) {
         return GGML_STATUS_ALLOC_FAILED;
     }
@@ -3750,6 +3750,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     }
 
     return ret;
+}
+
+enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
+    return ggml_graph_compute_with_ssd_host(cgraph, cplan, NULL);
 }
 
 enum ggml_status ggml_graph_compute_with_ctx(struct ggml_context * ctx, struct ggml_cgraph * cgraph, int n_threads) {

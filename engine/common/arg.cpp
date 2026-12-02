@@ -2369,6 +2369,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("SSD weight budget must be at least 2 MiB");
             }
             params.ssd_weight_budget = uint64_t(value) << 20;
+            params.ssd_enabled = true;
         }));
     add_opt(common_arg(
         {"--defer-experts"},

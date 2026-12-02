@@ -1,6 +1,7 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
+#include "ggml-ssd/stream/cpu-weights.h"
 #include "ssd/cpu-sink.h"
 #include "ssd/cpu-prefill.h"
 #include "ssd/api.h"
@@ -206,10 +207,9 @@ static void ggml_backend_cpu_graph_plan_free(ggml_backend_t backend, ggml_backen
 
 static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backend, ggml_backend_graph_plan_t plan) {
     struct ggml_backend_plan_cpu * cpu_plan = (struct ggml_backend_plan_cpu *)plan;
-
-    return ggml_graph_compute(&cpu_plan->cgraph, &cpu_plan->cplan);
-
-    GGML_UNUSED(backend);
+    const auto * cpu_ctx = static_cast<const ggml_backend_cpu_context *>(backend->context);
+    return ggml_graph_compute_with_ssd_host(&cpu_plan->cgraph, &cpu_plan->cplan,
+        cpu_ctx->ssd_services ? cpu_ctx->ssd_services->host : nullptr);
 }
 
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
@@ -237,7 +237,8 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
     cplan.abort_callback_data = cpu_ctx->abort_callback_data;
     cplan.use_ref             = cpu_ctx->use_ref;
 
-    return ggml_graph_compute(cgraph, &cplan);
+    return ggml_graph_compute_with_ssd_host(cgraph, &cplan,
+        cpu_ctx->ssd_services ? cpu_ctx->ssd_services->host : nullptr);
 }
 
 static const struct ggml_backend_i ggml_backend_cpu_i = {

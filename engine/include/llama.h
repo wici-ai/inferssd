@@ -311,7 +311,7 @@ extern "C" {
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
 
-        // Positive limit selects direct file-backed CPU weight placement.
+        // Positive limit selects direct file-backed host weights with this CPU staging budget.
         uint64_t ssd_weight_budget;
 
         // Keep the booleans together to avoid misalignment during copy-by-value.

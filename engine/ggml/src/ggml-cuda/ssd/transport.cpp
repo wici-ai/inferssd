@@ -124,8 +124,8 @@ int64_t overwritten(const stream_state & s, int64_t position) {
 // the slots and their ring, admitted by the host budget and touched inside its reservation
 bool stage_allocate(transport_owner & owner, size_t align) {
     drive_stage & st = owner.stage;
-    if (st.block) return true;
     if (st.failed || !owner.host) return false;
+    if (st.block) return true;
     const size_t slot_bytes = size_t(align_up(drive_chunk + 2 * align, align));
     const size_t bytes = slot_bytes * drive_slots + align;
     auto ticket = owner.host->take(bytes);
@@ -444,6 +444,11 @@ bool stream_plan_impl(transport_owner & owner, const ssd::gpu::stream_item * ite
                 s.drive = true;
                 break;
             }
+        }
+        if (items[i].require_file && item.file < 0) {
+            std::fprintf(stderr, "[ssd.transport] no direct source for %s\n", items[i].name);
+            if (!stream_drop(s)) fatal("stream copies");
+            return false;
         }
         if (cudaEventCreateWithFlags(&item.ready, cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&item.released, cudaEventDisableTiming) != cudaSuccess) {

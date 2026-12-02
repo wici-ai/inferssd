@@ -53,7 +53,8 @@ void runtime::release_ring() noexcept {
 }
 
 bool runtime::stream_home(const ggml_tensor * tensor) const noexcept {
-    return streaming_ && tensor && services_.gpu && services_.gpu_transport;
+    return streaming_ && tensor && services_.gpu && services_.gpu_transport &&
+        (ggml_backend_buffer_get_usage(tensor->buffer) != GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT || file_weights_);
 }
 
 // The copies in a ring of a few of the largest weights, each at the same place in every graph: a graph's copies follow
@@ -98,7 +99,8 @@ bool runtime::stream_place(ggml_backend_t backend, const ggml_tensor * const * w
             const uint64_t size = bytes[size_t(k)];
             if (at % ring + size > ring) { at = (at / ring + 1) * ring; }
             if (ggml_backend_tensor_alloc(ring_, copies[k], base + at % ring) != GGML_STATUS_SUCCESS) { return false; }
-            items[size_t(k)] = {weights[k]->name, weights[k]->data, ggml_nbytes(weights[k]), base + at % ring, at};
+            const bool require_file = ggml_backend_buffer_get_usage(weights[k]->buffer) == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT;
+            items[size_t(k)] = {weights[k]->name, weights[k]->data, ggml_nbytes(weights[k]), base + at % ring, at, require_file};
             at += size;
         }
         const uint64_t pass = (at + ring - 1) / ring * ring;

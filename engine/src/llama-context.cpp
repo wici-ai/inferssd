@@ -215,7 +215,7 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
-    cpu_sink_enabled = !model.ssd_weights() && ssd_runtime && !ssd_runtime->settings.sources()->empty();
+    cpu_sink_enabled = ssd_runtime && !ssd_runtime->settings.sources()->empty();
     dense_gpu_phase_gate_enabled = cpu_sink_enabled;
     if (cpu_sink_enabled) {
         if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
@@ -247,7 +247,7 @@ llama_context::llama_context(
     cpu_prefill_output_sizing_enabled = ssd_runtime != nullptr;
     if (cpu_prefill_output_sizing_enabled) { sched_reserve_n_outputs = cparams.n_seq_max; }
 
-    cparams.op_offload = !model.ssd_weights() && params.op_offload;
+    cparams.op_offload = params.op_offload;
     cparams.kv_unified = params.kv_unified;
 
     // initialized later
@@ -341,16 +341,28 @@ llama_context::llama_context(
             const llama_dense_homes * homes = model.dense_homes();
             if (homes && ssd_runtime->services.gpu_transport && !homes->files().empty()) {
                 std::vector<ssd::gpu::stream_file> files;
+                files.reserve(homes->files().size());
                 for (const auto & file : homes->files()) {
                     std::string error;
-                    const int fd = ssd::platform::open_direct(file.path.c_str(), &error);
+                    const int fd = file.indexed_fd >= 0 ?
+                        ssd::platform::open_direct_matching(file.path.c_str(), file.indexed_fd, &error) :
+                        ssd::platform::open_direct(file.path.c_str(), &error);
                     if (fd < 0) {
+                        if (file.indexed_fd >= 0) {
+                            for (const auto & opened : files) { ssd::platform::close_fd(opened.fd); }
+                            throw std::runtime_error(format("cannot open GPU transport source %s: %s",
+                                file.path.c_str(), error.c_str()));
+                        }
                         LLAMA_LOG_WARN("%s: %s reads through its mapping: %s\n", __func__, file.path.c_str(), error.c_str());
                         continue;
                     }
                     files.push_back({file.base, uint64_t(file.bytes), fd});
                 }
-                (void) ssd_runtime->stream.stream_files(files.data(), files.size());
+                const bool bound = ssd_runtime->stream.stream_files(files.data(), files.size());
+                if (model.ssd_weights()) {
+                    if (!bound) { throw std::runtime_error("cannot register GGUF extents for GPU transport"); }
+                    ssd_runtime->stream.use_file_weights();
+                }
             }
             // After the backends: the sink has a GPU tier only when one of them injected its provider.
             if (cpu_sink_enabled) {
@@ -928,7 +940,7 @@ void llama_context::hold_dense_layers() {
     ssd_runtime->stream.release_ring();
     ggml_backend_dev_memory(homes->device(), &free, &total);
     const size_t pinned_before = homes->pinned_bytes();
-    const size_t held = homes->hold(free > keep ? free - keep : 0);
+    homes->hold(free > keep ? free - keep : 0, ssd_runtime->host.get());
     if (homes->pinned_bytes() != pinned_before && ssd_runtime->host) {
         (void) ssd_runtime->host->note_known_memory_change(); // the held layers' pinned copies went
     }

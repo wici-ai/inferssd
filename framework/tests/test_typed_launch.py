@@ -140,7 +140,7 @@ def test_large_engine_tensor_facts_request_native_ssd_budget(tmp_path, platform,
     assert result.argv[0] == spec.binary
     budget = result.argv.index("--ssd-weight-budget-mib")
     assert result.argv[budget + 1] == "384"
-    assert result.argv[result.argv.index("--fit") + 1] == "off"
+    assert result.argv[result.argv.index("--fit") + 1] == "on"
     receipt = json.loads(result.outputs[-1].text)["ssd_weights"]
     assert receipt["budget_mib"] == 384 and receipt["available_memory_bytes"] == 640 << 20
 
@@ -160,6 +160,28 @@ def test_tuned_route_keeps_the_native_deferred_expert_budget(tmp_path):
 
     assert "--defer-experts" in result.argv
     assert "--ssd-weight-budget-mib" not in result.argv
+
+
+@pytest.mark.parametrize("platform", ["darwin", "windows"])
+def test_tuned_model_streams_oversized_dense_weights_with_native_experts(tmp_path, platform):
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
+    spec = replace(spec, template=str(tmp_path / "repo/engine/models/templates/muse-spark.jinja"))
+    model_file(
+        Path(spec.model),
+        host,
+        [("blk.0.attn_q.weight", (4096, 4096, 7), F32)]
+        + [(f"blk.0.ffn_{r}_exps.weight", (4096, 4096, 32), Q8_0) for r in ("up", "gate", "down")],
+        {"general.architecture": "muse-spark"},
+    )
+    host["available_memory"] = 640 << 20
+
+    result = resolve(inputs, spec, adapter, out, platform)
+
+    assert result.argv[result.argv.index("--ssd-weight-budget-mib") + 1] == "384"
+    assert "--defer-experts" in result.argv
+    receipt = json.loads(result.outputs[-1].text)
+    assert receipt["ssd_weights"]["resident_bytes"] == 448 << 20
+    assert receipt["effective"]["values"]["expert.source"] == [spec.model]
 
 
 def test_explicit_cap_selects_the_native_reader_and_respects_available_memory(tmp_path):
