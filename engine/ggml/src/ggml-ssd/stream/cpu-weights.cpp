@@ -799,6 +799,14 @@ struct ggml_tensor * ggml_ssd_node_tensor(struct ggml_ssd_node * stage) {
     return &stage->node;
 }
 
+void * ggml_ssd_node_blas_workspace(struct ggml_ssd_node * stage, size_t bytes) {
+    const size_t mask = arena_alignment - 1;
+    if (bytes > SIZE_MAX - mask || !stage->expert.ensure((bytes + mask) & ~mask, false)) {
+        return nullptr;
+    }
+    return stage->expert.data;
+}
+
 static bool prepare_channel_tile(ggml_ssd_node * stage, size_t bytes) {
     const size_t limit = ((stage->owner.state.budget & ~(arena_alignment - 1)) - arena_alignment) / 2;
     const size_t mask = arena_alignment - 1;

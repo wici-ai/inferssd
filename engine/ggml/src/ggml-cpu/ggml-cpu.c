@@ -477,6 +477,8 @@ typedef pthread_mutex_t    ggml_mutex_t;
 struct ggml_threadpool {
     struct ggml_ssd_node * ssd_node;
     struct ggml_tensor * ssd_tensor;
+    const struct ggml_ssd_blas * ssd_blas;
+    bool ssd_blas_done;
     ggml_mutex_t mutex;       // mutex for cond.var
     ggml_cond_t  cond;        // cond.var for waiting for new work
 
@@ -3121,10 +3123,25 @@ static bool ggml_cpu_ssd_compute_node(const struct ggml_compute_params * params,
     struct ggml_threadpool * tp = params->threadpool;
     if (params->ith == 0) {
         tp->ssd_tensor = ggml_cpu_ssd_bind(tp->ssd_node, node);
+        tp->ssd_blas_done = false;
+        if (tp->ssd_blas != NULL && tp->ssd_tensor != NULL && !params->use_ref && node->op == GGML_OP_MUL_MAT &&
+                ggml_ssd_tensor_is_weight(node->src[0]) && !ggml_ssd_tensor_is_weight(node->src[1])) {
+            const size_t bytes = tp->ssd_blas->workspace(tp->ssd_tensor);
+            if (bytes != SIZE_MAX) {
+                void * work = bytes == 0 ? NULL : ggml_ssd_node_blas_workspace(tp->ssd_node, bytes);
+                if (bytes == 0 || work != NULL) {
+                    tp->ssd_blas->compute(tp->ssd_blas->backend, tp->ssd_tensor, work);
+                    tp->ssd_blas_done = true;
+                }
+            }
+        }
     }
     ggml_barrier(tp);
     if (tp->ssd_tensor == NULL) {
         return false;
+    }
+    if (tp->ssd_blas_done) {
+        return true;
     }
 
     struct ggml_compute_params execution = *params;
@@ -3736,7 +3753,8 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
     return ggml_threadpool_new_impl(tpp, NULL, NULL);
 }
 
-enum ggml_status ggml_graph_compute_with_ssd_host(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan, void * host) {
+enum ggml_status ggml_graph_compute_with_ssd_blas(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan,
+        void * host, const struct ggml_ssd_blas * blas) {
     ggml_cpu_init();
 
     GGML_ASSERT(cplan);
@@ -3770,6 +3788,8 @@ enum ggml_status ggml_graph_compute_with_ssd_host(struct ggml_cgraph * cgraph, s
 
     threadpool->ssd_node = ssd_node;
     threadpool->ssd_tensor = NULL;
+    threadpool->ssd_blas = blas;
+    threadpool->ssd_blas_done = false;
 
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
@@ -3813,6 +3833,7 @@ enum ggml_status ggml_graph_compute_with_ssd_host(struct ggml_cgraph * cgraph, s
 
     enum ggml_status ret = threadpool->ec;
     threadpool->ssd_node = NULL;
+    threadpool->ssd_blas = NULL;
     ggml_ssd_node_free(ssd_node);
 
     if (disposable_threadpool) {
@@ -3820,6 +3841,10 @@ enum ggml_status ggml_graph_compute_with_ssd_host(struct ggml_cgraph * cgraph, s
     }
 
     return ret;
+}
+
+enum ggml_status ggml_graph_compute_with_ssd_host(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan, void * host) {
+    return ggml_graph_compute_with_ssd_blas(cgraph, cplan, host, NULL);
 }
 
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {

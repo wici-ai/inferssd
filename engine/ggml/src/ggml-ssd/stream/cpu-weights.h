@@ -28,12 +28,25 @@ bool ggml_ssd_tensor_upload(const struct ggml_tensor * src, struct ggml_tensor *
 
 struct ggml_ssd_node;
 struct ggml_cplan;
+struct ggml_ssd_blas {
+    ggml_backend_t backend;
+    // SIZE_MAX means the resident BLAS provider does not accept these dimensions/types.
+    size_t (*workspace)(const struct ggml_tensor * op);
+    void (*compute)(ggml_backend_t backend, struct ggml_tensor * op, void * workspace);
+};
+typedef const struct ggml_ssd_blas * (*ggml_ssd_get_blas_fn)(ggml_backend_t backend);
+typedef void (*ggml_ssd_set_blas_fn)(ggml_backend_t cpu, const struct ggml_ssd_blas * blas);
+
 struct ggml_ssd_node * ggml_ssd_node_create(const struct ggml_cgraph * graph, void * host);
 enum ggml_status ggml_graph_compute_with_ssd_host(struct ggml_cgraph * graph, struct ggml_cplan * plan, void * host);
+enum ggml_status ggml_graph_compute_with_ssd_blas(struct ggml_cgraph * graph, struct ggml_cplan * plan,
+        void * host, const struct ggml_ssd_blas * blas);
 void ggml_ssd_node_free(struct ggml_ssd_node * node);
 // -1: read or allocation failed, 0: unchanged, 1: use ggml_ssd_node_tensor().
 int ggml_ssd_node_prepare(struct ggml_ssd_node * node, struct ggml_tensor * original);
 struct ggml_tensor * ggml_ssd_node_tensor(struct ggml_ssd_node * node);
+// Operation-local scratch shares the file-backed weight budget and host admission.
+void * ggml_ssd_node_blas_workspace(struct ggml_ssd_node * node, size_t bytes);
 bool ggml_ssd_node_pack_channels(struct ggml_ssd_node * node, const struct ggml_tensor * source,
         struct ggml_tensor * packed, int axis, int64_t first, int64_t count);
 enum { GGML_SSD_EXPERT_BATCH_SIZE = 4 };

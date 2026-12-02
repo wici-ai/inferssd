@@ -408,6 +408,25 @@ llama_context::llama_context(
         }
         backends.emplace_back(backend_cpu);
 
+        if (model.ssd_weights()) {
+            auto * cpu_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+            auto set_blas = reinterpret_cast<ggml_ssd_set_blas_fn>(
+                    ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_set_ssd_blas"));
+            if (set_blas) {
+                for (const auto & backend : backends) {
+                    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend.get()));
+                    auto get_blas = reinterpret_cast<ggml_ssd_get_blas_fn>(
+                            ggml_backend_reg_get_proc_address(reg, "ggml_backend_blas_ssd_provider"));
+                    if (get_blas) {
+                        if (const auto * provider = get_blas(backend.get())) {
+                            set_blas(backend_cpu, provider);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         if (ssd_runtime) {
             for (const auto & backend : backends) { ssd_runtime->attach_backend(backend.get(), model.split_mode()); }
             // Dense-only models can stream mapped and pinned host weights. In MoE models, stream just the eligible
