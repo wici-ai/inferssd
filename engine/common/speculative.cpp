@@ -33,6 +33,7 @@ const std::vector<enum common_speculative_type> common_speculative_types = {
     COMMON_SPECULATIVE_TYPE_DRAFT_MTP,
     COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT,
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,
+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,
 };
 
 const std::map<std::string, enum common_speculative_type> common_speculative_type_from_name_map = {
@@ -48,6 +49,7 @@ const std::map<std::string, enum common_speculative_type> common_speculative_typ
     {"draft_mtp",     COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
     {"draft-gemma4-assistant", COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT},
     {"draft-dflash",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
+    {"draft-dflash2", COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
 };
 
 struct common_speculative_config {
@@ -591,7 +593,7 @@ struct common_speculative_state_draft : public common_speculative_state {
     }
 };
 
-// The Qwen3 target owns its KV; each server slot has a separate DFlash context.
+// Each server slot has a separate DFlash context; the target keeps its own cache.
 struct common_speculative_state_dflash : public common_speculative_state {
     llama_context * target;
     std::unique_ptr<llama_context, decltype(&llama_free)> draft_context;
@@ -600,14 +602,15 @@ struct common_speculative_state_dflash : public common_speculative_state {
     int32_t capacity;
     int32_t block_limit;
     llama_token mask;
+    int32_t selector_top_k;
     llama_batch inject = {};
     llama_batch noise = {};
     common_sampler_ptr sampler;
 
     common_speculative_state_dflash(llama_context * target,
-            std::unique_ptr<llama_context, decltype(&llama_free)> draft_context) :
-            common_speculative_state(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH), target(target),
-            draft_context(std::move(draft_context)) {
+            std::unique_ptr<llama_context, decltype(&llama_free)> draft_context, int32_t selector_top_k) :
+            common_speculative_state(selector_top_k ? COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 : COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH), target(target),
+            draft_context(std::move(draft_context)), selector_top_k(selector_top_k) {
         auto * draft = this->draft_context.get();
         const auto * target_model = llama_get_model(target);
         const auto * draft_model = llama_get_model(draft);
@@ -622,9 +625,14 @@ struct common_speculative_state_dflash : public common_speculative_state {
             throw std::runtime_error("DFlash draft geometry or vocabulary does not match the target");
         }
         taps.assign(ids, ids + count);
+        char target_arch[32] = {};
+        llama_model_meta_val_str(target_model, "general.architecture", target_arch, sizeof(target_arch));
+        const bool has_final_tap = std::strcmp(target_arch, "qwen3") == 0 ||
+                std::strcmp(target_arch, "inkling2") == 0 || std::strcmp(target_arch, "inkling2_loop") == 0;
+        const int32_t last_tap = llama_model_n_layer(target_model) - (has_final_tap ? 0 : 1);
         for (int32_t layer : taps) {
-            if (layer < 0 || layer > llama_model_n_layer(target_model)) {
-                throw std::runtime_error("DFlash target layer is outside the Qwen3 model");
+            if (layer < 0 || layer > last_tap) {
+                throw std::runtime_error("DFlash target layer is outside the target model's captured inputs");
             }
         }
         mask = llama_vocab_mask(draft_vocab);
@@ -643,7 +651,11 @@ struct common_speculative_state_dflash : public common_speculative_state {
         common_params_sampling sample_params;
         sample_params.top_k = 10;
         sample_params.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
-        sampler.reset(common_sampler_init(draft_model, sample_params));
+        if (selector_top_k) {
+            llama_set_embeddings_nextn(draft, true, false);
+        } else {
+            sampler.reset(common_sampler_init(draft_model, sample_params));
+        }
         inject = llama_batch_init(capacity, hidden * (int32_t) taps.size(), 1);
         noise = llama_batch_init(block_limit + 1, 0, 1);
         for (int32_t layer : taps) {
@@ -724,10 +736,33 @@ struct common_speculative_state_dflash : public common_speculative_state {
         }
         common_batch_clear(noise);
         for (int32_t i = 0; i <= count; ++i) {
-            common_batch_add(noise, i == 0 ? last : mask, start + i, {0}, i != 0);
+            common_batch_add(noise, i == 0 ? last : mask, start + i, {0}, !selector_top_k && i != 0);
         }
         const int rc = llama_decode(ctx, noise);
-        if (rc == 0) {
+        if (rc == 0 && selector_top_k) {
+            const float * lattice = llama_get_embeddings_nextn(ctx);
+            if (lattice) {
+                int32_t predecessor = 0;
+                for (int32_t i = 1; i <= count; ++i) {
+                    const float * row = lattice + (size_t) i * hidden;
+                    const float * scores = row + selector_top_k + (size_t) predecessor * selector_top_k;
+                    predecessor = (int32_t) (std::max_element(scores, scores + selector_top_k) - scores);
+                    if (params.draft.p_min > 0.0f) {
+                        float sum = 0.0f;
+                        for (int32_t k = 0; k < selector_top_k; ++k) {
+                            sum += std::exp(scores[k] - scores[predecessor]);
+                        }
+                        if (1.0f / sum < params.draft.p_min) {
+                            break;
+                        }
+                    }
+                    result.push_back((llama_token) row[predecessor]);
+                }
+                if (result.size() < (size_t) n_min(params)) {
+                    result.clear();
+                }
+            }
+        } else if (rc == 0) {
             common_sampler_reset(sampler.get());
             for (int32_t i = 1; i <= count; ++i) {
                 common_sampler_sample(sampler.get(), ctx, i, true);
@@ -1574,6 +1609,7 @@ std::string common_speculative_type_to_str(enum common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:     return "draft_mtp";
         case COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT: return "draft-gemma4-assistant";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:  return "draft-dflash";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2: return "draft-dflash2";
         default:                                    return "unknown";
     }
 }
@@ -1608,9 +1644,11 @@ common_speculative * common_speculative_init(
         llama_model_meta_val_str(params.draft.model, "general.architecture", draft_arch, sizeof(draft_arch));
     }
     const bool dflash = std::strcmp(draft_arch, "dflash") == 0;
+    const int32_t selector_top_k = dflash ? (int32_t) llama_model_dflash_selector_top_k(params.draft.model) : 0;
     const bool eagle3 = std::strcmp(draft_arch, "eagle3") == 0;
     const bool gemma_assistant = std::strcmp(draft_arch, "gemma4-assistant") == 0;
     if (dflash || eagle3 || gemma_assistant || params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+            params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
             params.type == COMMON_SPECULATIVE_TYPE_EAGLE3 || params.type == COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT) {
         char target_arch[32] = {};
         llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", target_arch, sizeof(target_arch));
@@ -1627,9 +1665,17 @@ common_speculative * common_speculative_init(
                 LOG_ERR("%s: draft-eagle3 requires a compatible Qwen3, Llama or GPT-OSS target and an EAGLE3 draft GGUF\n", __func__);
                 return nullptr;
             }
-        } else if (!dflash || !qwen3) {
-            LOG_ERR("%s: draft-dflash requires a Qwen3 target and a DFlash draft GGUF\n", __func__);
-            return nullptr;
+        } else {
+            const bool supported_target = qwen3 || (selector_top_k &&
+                    (std::strcmp(target_arch, "qwen35") == 0 || std::strcmp(target_arch, "qwen35moe") == 0 ||
+                        std::strcmp(target_arch, "qwen4exp") == 0 || std::strcmp(target_arch, "inkling2") == 0 ||
+                        std::strcmp(target_arch, "inkling2_loop") == 0));
+            if (!dflash || !supported_target ||
+                    (params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 && !selector_top_k)) {
+                LOG_ERR("%s: %s requires a compatible target and matching DFlash draft GGUF\n",
+                        __func__, common_speculative_type_to_str(params.type).c_str());
+                return nullptr;
+            }
         }
         const auto cparams = common_speculative_paired_context(params.draft.cparams, ctx_tgt, gemma_assistant);
         std::unique_ptr<llama_context, decltype(&llama_free)> draft(llama_init_from_model(params.draft.model, cparams), llama_free);
@@ -1643,7 +1689,7 @@ common_speculative * common_speculative_init(
             } else if (eagle3) {
                 spec->impls.push_back(std::make_unique<common_speculative_state_eagle3>(ctx_tgt, std::move(draft)));
             } else {
-                spec->impls.push_back(std::make_unique<common_speculative_state_dflash>(ctx_tgt, std::move(draft)));
+                spec->impls.push_back(std::make_unique<common_speculative_state_dflash>(ctx_tgt, std::move(draft), selector_top_k));
             }
             LOG_INF("%s: initialized native %s\n", __func__, common_speculative_type_to_str(spec->impls.front()->type).c_str());
             return spec.release();

@@ -3767,7 +3767,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
-        {"--spec-type"}, "[none|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|draft-mtp|draft-dflash|draft-eagle3|draft-gemma4-assistant]",
+        {"--spec-type"}, "[none|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|draft-mtp|draft-dflash|draft-dflash2|draft-eagle3|draft-gemma4-assistant]",
         string_format("type of speculative decoding (default: %s)\n",
             common_speculative_type_to_str(params.speculative.type).c_str()),
         [](common_params & params, const std::string & value) {
@@ -3788,6 +3788,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
             } else if (value == "draft-dflash") {
                 params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+            } else if (value == "draft-dflash2") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
             } else if (value == "draft-gemma4-assistant") {
                 params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT;
             } else if (value == "draft-eagle3" || value == "eagle3") {

@@ -5263,8 +5263,25 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     throw std::runtime_error("invalid DFlash target layer or block geometry");
                 }
                 hparams.n_embd_inp_enc_impl = target_layer_ids.size() * hparams.n_embd;
+                if (ml.get_tensor_meta("selector_hidden.weight")) {
+                    ml.get_key(LLM_KV_DFLASH_CONV_KERNEL_SIZE, hparams.dflash_conv_kernel_size);
+                    ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE, hparams.dflash_conv_group_size);
+                    ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK, hparams.dflash_selector_rank);
+                    ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K, hparams.dflash_selector_top_k);
+                    ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, hparams.dflash_softcap_post, false);
+                    ml.get_key(LLM_KV_LOGIT_SCALE, hparams.f_logit_scale, false);
+                    ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING, hparams.f_final_logit_softcapping, false);
+                    const uint64_t k = hparams.dflash_selector_top_k;
+                    const auto group_size = hparams.dflash_conv_group_size;
+                    const auto kernel = hparams.dflash_conv_kernel_size;
+                    if (!k || k > hparams.n_embd / (k + 1) || !hparams.dflash_selector_rank ||
+                            !group_size || hparams.n_embd % group_size ||
+                            !kernel || kernel > INT64_MAX / 2 / (hparams.n_embd / group_size)) {
+                        throw std::runtime_error("invalid DFlash2 convolution or selector geometry");
+                    }
+                }
                 uint32_t specialized = 0;
-                if (ml.get_tensor_meta("selector_hidden.weight") || ml.get_tensor_meta("markov_w1.weight") ||
+                if (ml.get_tensor_meta("markov_w1.weight") ||
                         ml.get_tensor_meta("blk.0.ctx_mix.weight") || ml.get_tensor_meta("d2t") ||
                         ml.get_key("lilicorr.hidden_size", specialized, false) ||
                         ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK, specialized, false) ||
@@ -12186,8 +12203,31 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
                     tok_norm = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), {n_embd}, TENSOR_NOT_REQUIRED);
 
+                    if (hparams.dflash_selector_top_k) {
+                        const int64_t rank = hparams.dflash_selector_rank;
+                        if (hparams.dflash_selector_top_k > n_vocab) {
+                            throw std::runtime_error("DFlash2 selector top-k exceeds the vocabulary");
+                        }
+                        dflash_selector_prev = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV, "weight"), { rank, n_vocab }, 0);
+                        dflash_selector_next = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT, "weight"), { rank, n_vocab }, 0);
+                        dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, rank }, 0);
+                    }
+
                     for (int i = 0; i < n_layer; ++i) {
                         auto & layer = layers[i];
+
+                        if (dflash_selector_hidden) {
+                            const int64_t kernel = hparams.dflash_conv_kernel_size;
+                            const int64_t groups = n_embd / hparams.dflash_conv_group_size;
+                            const int64_t projected = 2 * kernel * groups;
+                            layer.dflash_attn_conv_base = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_CONV_BASE, i), { n_embd, kernel, 2 }, 0);
+                            layer.dflash_attn_conv_proj = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_CONV_PROJ, "weight", i), { n_embd, projected }, 0);
+                            layer.dflash_ffn_conv_base  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_BASE, i), { n_embd, kernel, 2 }, 0);
+                            layer.dflash_ffn_conv_proj  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_PROJ, "weight", i), { n_embd, projected }, 0);
+                            if (layer.dflash_attn_conv_base->type != GGML_TYPE_F32 || layer.dflash_ffn_conv_base->type != GGML_TYPE_F32) {
+                                throw std::runtime_error("DFlash2 convolution base must be F32");
+                            }
+                        }
 
                         layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), { n_embd }, 0);
 
@@ -15880,6 +15920,10 @@ const int32_t * llama_model_target_layer_ids(const llama_model * model) {
 
 uint32_t llama_model_target_layer_ids_n(const llama_model * model) {
     return (uint32_t) model->target_layer_ids.size();
+}
+
+uint32_t llama_model_dflash_selector_top_k(const llama_model * model) {
+    return model->hparams.dflash_selector_top_k;
 }
 
 bool llama_model_has_decoder(const llama_model * model) {
