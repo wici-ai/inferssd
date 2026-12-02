@@ -306,7 +306,7 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, true);
     } else if (model->arch == LLM_ARCH_COHERE2MOE || model->arch == LLM_ARCH_MAION_CODER ||
             model->arch == LLM_ARCH_KOLIBRI1 || model->arch == LLM_ARCH_GEMMA_EMBEDDING2 || model->arch == LLM_ARCH_ERGO ||
-            model->arch == LLM_ARCH_LIMITE) {
+            model->arch == LLM_ARCH_LIMITE || model->arch == LLM_ARCH_MUSE_GLIMMER) {
         // A scalar encodes a window period, even when every layer uses the same attention type.
         add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
                 std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));
