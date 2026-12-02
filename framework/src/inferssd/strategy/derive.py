@@ -92,6 +92,8 @@ class Device:
     shared_memory: bool = False
     gpu_experts: bool = True
     pci_bus_id: Optional[str] = None
+    # The request's minimum device working set when dense blocks can stream from SSD.
+    staged_working_bytes: Optional[int] = None
 
     @property
     def index(self) -> Optional[int]:
@@ -102,7 +104,7 @@ class Device:
 
 @dataclass(frozen=True)
 class WholeGraph:
-    """A workload whose resident weights and graph stay on one device."""
+    """A graph that runs on one device, with an optional SSD lane for dense weights."""
 
     cpu: str
     devices: tuple[Device, ...]
@@ -118,6 +120,7 @@ class GraphPlacement:
     runtime: RuntimeFacts
     cpu_experts: bool = False
     reserve_mib: int = 0
+    dense_device_budget_bytes: Optional[int] = None
 
 
 def span(cpus: Sequence[int]) -> str:
@@ -257,9 +260,20 @@ def place_graph(
             live=reading.free_bytes if reading else None,
             host=runtime.available_bytes if shared else None,
         )
-        if free >= workload.working_bytes and (device.gpu_experts or budget in (0, "auto")):
-            eligible.append((device, reading, free, reserve))
-    best = max(eligible, key=lambda row: (row[0].gpu_experts and budget != 0, row[2]), default=None)
+        if not device.gpu_experts and budget not in (0, "auto"):
+            continue
+        staged_budget = None
+        if free < workload.working_bytes:
+            floor = device.staged_working_bytes
+            if floor is None or not 0 < floor <= free:
+                continue
+            staged_budget = free
+        eligible.append((device, reading, free, reserve, staged_budget))
+    best = max(
+        eligible,
+        key=lambda row: (row[4] is None, row[0].gpu_experts and budget != 0, row[2]),
+        default=None,
+    )
     if best is None:
         if workload.requested not in (None, workload.cpu):
             raise ValueError(
@@ -272,8 +286,10 @@ def place_graph(
         return GraphPlacement(
             workload.cpu, None, reason, replace(runtime, gpu_backends=(), gpus=(), cuda_uuids=())
         )
-    device, reading, free, reserve = best
+    device, reading, free, reserve, staged_budget = best
     reason = f"{device.backend} has {free} free bytes for the graph's working set"
+    if staged_budget is not None:
+        reason += ", with dense blocks staged from SSD"
     if not device.gpu_experts:
         reason += ", with SSD experts computed on the CPU"
     uuid = reading.uuid if reading is not None else None
@@ -284,7 +300,13 @@ def place_graph(
         cuda_uuids=(uuid,) if device.backend == "CUDA" and uuid else (),
     )
     return GraphPlacement(
-        device.name, uuid, reason, target, cpu_experts=not device.gpu_experts, reserve_mib=reserve
+        device.name,
+        uuid,
+        reason,
+        target,
+        cpu_experts=not device.gpu_experts,
+        reserve_mib=reserve,
+        dense_device_budget_bytes=staged_budget,
     )
 
 

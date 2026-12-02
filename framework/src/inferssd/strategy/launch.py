@@ -60,6 +60,7 @@ class Planned:
     # the MTP head the server drafts with, which the expert sources list too
     draft_head: Optional[str] = None
     device: Optional[str] = None
+    dense_device_budget_bytes: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -121,7 +122,14 @@ def plan(
     force_unified = "GGML_CUDA_ENABLE_UNIFIED_MEMORY" in s.env
 
     def graph_receipt(graph: GraphPlacement) -> dict[str, object]:
-        return {"device": graph.device, "device_uuid": graph.uuid, "device_reason": graph.reason}
+        receipt: dict[str, object] = {
+            "device": graph.device,
+            "device_uuid": graph.uuid,
+            "device_reason": graph.reason,
+        }
+        if graph.dense_device_budget_bytes is not None:
+            receipt["dense_device_budget_bytes"] = graph.dense_device_budget_bytes
+        return receipt
 
     def read_runtime(characteristics: Optional[Characteristics], routed: bool) -> RuntimeFacts:
         backends = tier_backends(gpu_backends, characteristics) if routed else []
@@ -184,7 +192,14 @@ def plan(
             settings,
             entries=tuple(updates.get(entry.key, entry) for entry in settings.entries),
         )
-        return Planned(configured, threads, (), receipt, device=graph.device)
+        return Planned(
+            configured,
+            threads,
+            (),
+            receipt,
+            device=graph.device,
+            dense_device_budget_bytes=graph.dense_device_budget_bytes,
+        )
 
     text = s.value("machine_characteristics")
     if text is None:
@@ -275,6 +290,9 @@ def plan(
             one_pass=model.experts is not None and graph is None,
             draft_head=head,
             device=graph.device if graph is not None else None,
+            dense_device_budget_bytes=graph.dense_device_budget_bytes
+            if graph is not None
+            else None,
         )
 
     head = draft_head.find() if draft_head is not None else None

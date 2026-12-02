@@ -239,3 +239,54 @@ def test_preview_keeps_dense_gpu_graph_when_experts_need_cpu(preview, tmp_path):
     native = dict(zip(args[::2], args[1::2]))
     assert native["--device"] == f"{backend}1"
     assert parse((tmp_path / "preview.ssd").read_text()).at("vram.budget").value == 0
+
+
+@pytest.mark.parametrize("preview", ("CUDA",), indirect=True)
+@pytest.mark.parametrize("profile", (True, False))
+def test_preview_uses_effective_cuda_room_for_staged_dense_blocks(
+    preview, tmp_path, monkeypatch, profile
+):
+    _, model, found, receipts, second, _ = preview
+    if not profile:
+        monkeypatch.setattr(magi2, "characteristics", lambda *args: None)
+    found["minimum_workspace_bytes"] = (18 << 30) - found["model"]["dense_bytes"]
+    busy = found["devices"][1]
+    # Management reports 16 GiB free; native WDDM allocation has a lower ceiling.
+    busy.update(free_bytes=11 << 30, staged_working_bytes=10 << 30, gpu_experts=False)
+    args = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+    native = dict(zip(args[::2], args[1::2]))
+    assert native["--device"] == "CUDA1"
+    assert int(native["--dense-device-budget"]) == 10 << 30
+    assert receipts[-1]["device_uuid"] == second
+    assert receipts[-1]["dense_device_budget_bytes"] == 10 << 30
+    settings = parse((tmp_path / "preview.ssd").read_text())
+    assert settings.at("vram.reserve_mib").value == 1024
+    assert settings.at("vram.budget").value == 0
+
+    busy["staged_working_bytes"] += 1
+    rejected = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+    assert dict(zip(rejected[::2], rejected[1::2]))["--device"] == "CPU"
+    assert "--dense-device-budget" not in rejected
+    with pytest.raises(ValueError, match="device CUDA1 cannot run this graph"):
+        magi2.planned_arguments("native", model, 16, 16, 1, None, "CUDA1", None, tmp_path)
+
+    reserve = tmp_path / "reserve.ssd"
+    reserve.write_text("inferssd-settings 1\nvram.reserve_mib = 512\n")
+    staged = magi2.planned_arguments("native", model, 16, 16, 1, reserve, "CUDA1", None, tmp_path)
+    native = dict(zip(staged[::2], staged[1::2]))
+    assert native["--device"] == "CUDA1"
+    assert int(native["--dense-device-budget"]) == (21 << 29)
+    assert parse((tmp_path / "preview.ssd").read_text()).at("vram.reserve_mib").value == 512
+
+
+@pytest.mark.parametrize("preview", ("CUDA",), indirect=True)
+def test_preview_prefers_full_gpu_residency_when_available(preview, tmp_path):
+    _, model, found, receipts, _, _ = preview
+    found["minimum_workspace_bytes"] = (7 << 30) - found["model"]["dense_bytes"]
+    resident, staged = found["devices"]
+    resident["gpu_experts"] = False
+    staged.update(free_bytes=6 << 30, staged_working_bytes=4 << 30)
+    args = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+    assert dict(zip(args[::2], args[1::2]))["--device"] == "CUDA0"
+    assert "--dense-device-budget" not in args
+    assert "dense_device_budget_bytes" not in receipts[-1]

@@ -129,6 +129,8 @@ def planned_arguments(
         "--ssd-settings",
         str(rendered),
     ]
+    if planned.dense_device_budget_bytes is not None:
+        arguments.extend(("--dense-device-budget", str(planned.dense_device_budget_bytes)))
     for flag, ids in (("--cpu-mask", pools.cpus), ("--decode-cpu-mask", pools.decode_cpus)):
         if ids:
             arguments.extend((flag, hex(sum(1 << cpu for cpu in ids))))
