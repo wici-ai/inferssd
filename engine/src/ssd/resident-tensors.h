@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -50,7 +51,13 @@ inline llama_ssd_admitted_tensor_set llama_ssd_materialize_resident_set(
     }
     const size_t bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(out.ctx.get(), buft);
     const bool host = ggml_backend_buft_is_host(buft);
-    auto room = reserve(host ? bytes : 0, host ? 0 : bytes);
+    constexpr uint64_t staging_bytes = 4u << 20;
+    if (host && bytes > std::numeric_limits<uint64_t>::max() - staging_bytes) {
+        throw std::runtime_error("resident weights and staging exceed the host byte range");
+    }
+    // Hold one ticket through first touch. A second admission after the backend
+    // allocates can count those bytes both in live memory and in the first ticket.
+    auto room = reserve(staging_bytes + (host ? bytes : 0), host ? 0 : bytes);
     if (!room) { throw std::runtime_error("resident weight admission: " + room.error); }
     if (!host) {
         auto * dev = ggml_backend_buft_get_device(buft);
@@ -63,11 +70,7 @@ inline llama_ssd_admitted_tensor_set llama_ssd_materialize_resident_set(
     if (!out.buffer) { throw std::runtime_error("resident tensor buffer allocation"); }
     ggml_backend_buffer_set_usage(out.buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     {
-        constexpr size_t staging_bytes = 4u << 20;
-        auto stage = reserve(staging_bytes, 0);
-        if (!stage) { throw std::runtime_error("resident staging admission: " + stage.error); }
         std::vector<uint8_t> staging(staging_bytes);
-        stage.value.commit();
         for (auto * t = ggml_get_first_tensor(out.ctx.get()); t; t = ggml_get_next_tensor(out.ctx.get(), t)) {
             const size_t n = ggml_nbytes(t);
             for (size_t off = 0; off < n; ) {

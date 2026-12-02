@@ -1,15 +1,137 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Locate the installed Preview driver and run the native engine frontend."""
+"""Adapt MAGI-2 Preview's native facts to the shared launch planner."""
 
 from __future__ import annotations
 
+import json
+import os
 import subprocess
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
+from typing import Optional
 
-from inferssd.configuration.settings import host_platform
-from inferssd.launch.resources import executable, installed_resources, read_resources
+from inferssd.app.command import physical_memory
+from inferssd.configuration.settings import host_platform, parse
+from inferssd.launch.live import LiveArtifacts, NativeHost
+from inferssd.launch.machine import MachineSource, characteristics
+from inferssd.launch.resources import executable, installed_resources, probe_paths, read_resources
+from inferssd.launch.typed import materialized_settings, threadpools
+from inferssd.launch.types import Fact, LaunchInput, Reply, State, Threads
+from inferssd.platform.captured_command import run_captured
+from inferssd.strategy.inputs import memory_limit_bytes, model_facts_from, read_runtime
+from inferssd.strategy.launch import Device, WholeGraph, plan
+
+
+class _LiveStrategy(State):
+    """Serve the same observations as a typed launch, directly for the media command."""
+
+    def __init__(self, inputs: LaunchInput, artifacts: LiveArtifacts) -> None:
+        super().__init__(inputs, {})
+        self.artifacts = artifacts
+
+    def ask(self, name: str, *arguments: str) -> Reply:
+        return self.artifacts(Fact(name, arguments))
+
+
+def planned_arguments(
+    native: str,
+    model: Path,
+    width: int,
+    height: int,
+    steps: int,
+    settings_file: Optional[Path],
+    device: Optional[str],
+    threads: Optional[int],
+    staging: Path,
+) -> tuple[str, ...]:
+    platform = host_platform()
+    model = model.expanduser().resolve(strict=True)
+    command = [
+        native,
+        "--model-facts",
+        "--model",
+        str(model),
+        "--width",
+        str(width),
+        "--height",
+        str(height),
+        "--steps",
+        str(steps),
+    ]
+    result = run_captured(command, timeout=120)
+    if result.returncode:
+        detail = result.stderr.strip().splitlines()
+        raise ValueError(detail[-1] if detail else "native Preview checkpoint inspection failed")
+    found = json.loads(result.stdout)
+    facts = model_facts_from(found["model"])
+    # The native reader validated the shards. Resolve their paths for the shared drive profile,
+    # including models whose index and shard symlinks live on different storage.
+    weights = json.loads(model.read_text(encoding="utf-8"))["weight_map"]
+    paths = (
+        str(model),
+        *dict.fromkeys(str((model.parent / shard).resolve()) for shard in weights.values()),
+    )
+    facts = replace(facts, paths=paths)
+    candidates = tuple(Device(**candidate) for candidate in found["devices"])
+    graph = WholeGraph(
+        found["cpu"], candidates, facts.dense_bytes + found["minimum_workspace_bytes"], device
+    )
+    gpu_backends = tuple(dict.fromkeys(candidate.backend for candidate in candidates))
+    probes = probe_paths(platform, native, None, "", os.path.isfile)
+    machine = characteristics(MachineSource(), platform, paths, probes)
+    inputs = LaunchInput("", tuple(os.environ.items()), profile="magi2-preview", mode="video")
+    artifacts = LiveArtifacts(inputs, host=NativeHost(), machine=machine)
+    memory = memory_limit_bytes(artifacts.strategy_host) or physical_memory()
+    settings = parse(
+        settings_file.read_text(encoding="utf-8") if settings_file is not None else None,
+        str(settings_file) if settings_file is not None else "",
+        platform=platform,
+    )
+    state = _LiveStrategy(inputs, artifacts)
+    planned = plan(
+        state,
+        platform,
+        memory,
+        paths,
+        lambda: facts,
+        settings,
+        Threads(threads, threads),
+        gpu_backends,
+        whole_graph=graph,
+    )
+    for message in state.outputs:
+        print(message.text, end="", file=sys.stderr)
+    pools = threadpools(planned.threads, platform)
+    decode, batch = pools.decode, pools.batch
+    if decode is None or batch is None:
+        default = min(256, max(1, len(read_runtime(host=artifacts.strategy_host).cpus)))
+        decode, batch = decode or default, batch or default
+    assert planned.device is not None
+    print(
+        f"inferssd launch: MAGI-2 {found['checkpoint_format']} on {planned.device}, "
+        f"decode threads {decode}, batch threads {batch} ({planned.receipt['device_reason']})",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    rendered = staging / "preview.ssd"
+    rendered.write_text(materialized_settings(planned.settings), encoding="utf-8")
+    arguments = [
+        "--device",
+        planned.device,
+        "--threads",
+        str(decode),
+        "--batch-threads",
+        str(batch),
+        "--ssd-settings",
+        str(rendered),
+    ]
+    for flag, ids in (("--cpu-mask", pools.cpus), ("--decode-cpu-mask", pools.decode_cpus)):
+        if ids:
+            arguments.extend((flag, hex(sum(1 << cpu for cpu in ids))))
+    return tuple(arguments)
 
 
 def launch(arguments: Sequence[str]) -> int:

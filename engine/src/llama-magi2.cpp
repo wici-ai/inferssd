@@ -2,6 +2,7 @@
 #include "llama-magi2.h"
 
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "models/magi2-preview-denoiser.h"
 
 #include <cstdio>
@@ -9,9 +10,12 @@
 #include <stdexcept>
 
 #if defined(LLAMA_SSD_STORE)
+#include "../vendor/nlohmann/json.hpp"
+#include "ggml-ssd/gpu/provider.h"
 #include "models/magi2-preview-model.h"
 #include "models/magi2-turbo-runtime.h"
 #include "models/magi2-audio-runtime.h"
+#include "models/magi2-transformer.h"
 #include "ssd/options.h"
 #include "ssd/cpu-runtime.h"
 
@@ -33,7 +37,136 @@ void error_to(char * error, size_t n, const char * msg) noexcept {
     if (error && n) { std::snprintf(error, n, "%s", msg); }
 }
 struct request_cancelled {};
+
+#if defined(LLAMA_SSD_STORE)
+bool supports_preview_graph(ggml_backend_dev_t device) {
+    using namespace llama_magi2;
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> context(
+            ggml_init({16 * ggml_tensor_overhead(), nullptr, true}), ggml_free);
+    if (!context) { throw std::runtime_error("cannot create MAGI-2 device probe"); }
+    auto * ctx = context.get();
+    constexpr int64_t rows = 256;
+    auto * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, preview_hidden, preview_hidden);
+    auto * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, preview_hidden, rows);
+    auto * query = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, preview_head_dim, rows, preview_attention_heads);
+    auto * key = ggml_new_tensor_3d(ctx, GGML_TYPE_BF16, preview_head_dim, rows, preview_attention_heads);
+    auto * value = ggml_new_tensor_3d(ctx, GGML_TYPE_BF16, preview_head_dim, rows, preview_attention_heads);
+    auto * attention = ggml_flash_attn_ext(ctx, query, key, value, nullptr, 1.0f, 0.0f, 0.0f);
+    ggml_flash_attn_ext_add_sinks(attention, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, preview_attention_heads));
+    return ggml_backend_dev_supports_op(device, ggml_mul_mat(ctx, weights, input)) &&
+           ggml_backend_dev_supports_op(device, attention);
+}
+#endif
 } // namespace
+
+bool llama_magi2_preview_facts(const char * manifest, int32_t width, int32_t height, int32_t steps,
+        llama_magi2_preview_facts_sink sink, void * userdata, char * error, size_t error_size) {
+    error_to(error, error_size, "");
+#if defined(LLAMA_SSD_STORE)
+    try {
+        if (!manifest || !manifest[0] || !sink || steps < 1 || steps > llama_magi2::preview_inference_steps) {
+            throw std::invalid_argument("invalid MAGI-2 Preview planning request");
+        }
+        using nlohmann::json;
+        using namespace llama_magi2;
+        const preview_t2v_layout request(width, height, 1, 0);
+        const auto model = llama_magi2_preview_model::open(manifest);
+        const auto layout = ssd::store::expert_layout::build(model->routed_layers(), model->source());
+        const auto & experts = *layout.abi(); // This checkpoint has one logical BF16 expert layout.
+        json roles = json::object();
+        uint64_t cache_bytes = 0, read_bytes = 0;
+        constexpr const char * names[] = {"up", "gate", "down"};
+        for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+            const auto & role = experts.formats[0].role[r];
+            roles[names[r]] = {{"rows", role.rows}, {"cols", role.columns},
+                {"formats", {{"BF16", experts.n_layers, role.bytes}}}};
+            cache_bytes += role.bytes;
+            uint64_t max_read = 0;
+            for (int layer = 0; layer < experts.n_layers; ++layer) {
+                for (int expert = 0; expert < experts.experts; ++expert) {
+                    const auto & extent = experts.layers[layer].extents[expert * SSD_EXPERT_ROLES + r];
+                    uint64_t bytes = ssd_expert_read_of(extent.offset, experts.nvfp4 ? role.bytes / 4 : role.bytes).bytes;
+                    if (experts.nvfp4) {
+                        bytes += ssd_expert_read_of(extent.scales.block_scales, role.bytes / 32).bytes;
+                        bytes += ssd_expert_read_of(extent.scales.expert_scale, sizeof(float)).bytes;
+                    }
+                    max_read = std::max(max_read, bytes);
+                }
+            }
+            read_bytes += max_read;
+        }
+        const auto & schema = llama_magi2_preview_tensor_schema();
+        uint64_t f32_bytes = 0;
+        for (const auto & spec : schema.resident) {
+            if (spec.dtype != "F32") { continue; }
+            uint64_t bytes = sizeof(float);
+            for (uint32_t dim : spec.shape) { bytes *= dim; }
+            f32_bytes += bytes;
+        }
+        const json facts = {
+            {"paths", {manifest}}, {"architecture", "magi2-preview"},
+            {"dense_bytes", schema.resident_bytes},
+            {"layer_format_bytes", json::array({{"BF16", schema.resident_bytes - f32_bytes}, {"F32", f32_bytes}})},
+            {"experts", {{"layers", experts.n_layers}, {"count", experts.experts},
+                {"used", preview_routed_heads * preview_routes_per_head}, {"roles", roles},
+                {"expert_bytes", cache_bytes}, {"expert_read_bytes", read_bytes},
+                {"format_bytes", json::array({{"BF16", cache_bytes * experts.experts * experts.n_layers}})}}},
+        };
+        // A lower bound from the two persistent residuals and the latents that
+        // span denoising steps. The runtime still admits the actual graphs and decoders.
+        const uint64_t latent_elements = request.video_rows() * preview_video_channels +
+                request.audio_rows() * preview_audio_channels;
+        const uint64_t workspace = 2 * sizeof(uint16_t) * preview_hidden * preview_streams * request.packed_rows()
+                + (steps > 1 ? 9 : 4) * sizeof(float) * latent_elements;
+
+        ggml_backend_load_all();
+        auto * cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (!cpu) { throw std::runtime_error("MAGI-2 Preview requires a CPU backend"); }
+        json devices = json::array();
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            auto * dev = ggml_backend_dev_get(i);
+            const auto type = ggml_backend_dev_type(dev);
+            if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) { continue; }
+            auto * reg = ggml_backend_dev_backend_reg(dev);
+            const auto get_dev = reinterpret_cast<ssd::gpu::get_dev_provider_v1>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_provider_v1"));
+            const auto get = reinterpret_cast<ssd::gpu::get_provider_v1>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_provider_v1"));
+            const auto * provider = get_dev ? get_dev(dev) : get ? get() : nullptr;
+            if (!provider || provider->version != 2 || provider->size != sizeof(*provider)) { continue; }
+            using device_support = bool (*)(ggml_backend_dev_t);
+            const auto bf16 = reinterpret_cast<device_support>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_bf16_output_inner"));
+            // The graph lane transposes these weights. CUDA can keep the dense
+            // graph on the GPU while the CPU computes the unsupported expert layout.
+            // The discrete Vulkan tier has not been qualified for this graph.
+            if (!bf16 && provider->format) { continue; }
+            const auto shared = reinterpret_cast<device_support>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_shares_host_memory"));
+            ggml_backend_dev_props props{};
+            ggml_backend_dev_get_props(dev, &props);
+            if (!bf16 && type != GGML_BACKEND_DEVICE_TYPE_IGPU && !props.caps.buffer_from_host_ptr) { continue; }
+            if (!supports_preview_graph(dev)) { continue; }
+            devices.push_back({{"name", props.name}, {"backend", ggml_backend_reg_name(reg)},
+                {"free_bytes", props.memory_free}, {"gpu_experts", !bf16 || bf16(dev)},
+                {"shared_memory", shared ? shared(dev) : type == GGML_BACKEND_DEVICE_TYPE_IGPU}});
+        }
+        const auto payload = json{{"model", facts}, {"cpu", ggml_backend_dev_name(cpu)},
+            {"devices", devices}, {"minimum_workspace_bytes", workspace},
+            {"checkpoint_format", experts.nvfp4 ? "NVFP4" : "BF16"}}.dump();
+        sink(payload.data(), payload.size(), userdata);
+        return true;
+    } catch (const std::exception & e) {
+        error_to(error, error_size, e.what());
+    } catch (...) {
+        error_to(error, error_size, "unknown native MAGI-2 planning error");
+    }
+#else
+    (void) manifest; (void) width; (void) height; (void) steps; (void) sink; (void) userdata;
+    error_to(error, error_size, "this build lacks the native InferSSD source store");
+#endif
+    return false;
+}
 
 bool llama_magi2_preview_latent_sizes(int32_t width, int32_t height, size_t * video, size_t * audio,
         char * error, size_t error_size) {
@@ -100,8 +233,7 @@ llama_magi2_preview_session * llama_magi2_preview_open(
         std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> defaults(nullptr, llama_ssd_options_free);
         if (!options) {
             char msg[512]{};
-            const llama_ssd_override automatic[] = {{"vram.budget", "auto"}};
-            defaults.reset(llama_ssd_options_create(nullptr, automatic, 1, nullptr, msg, sizeof(msg)));
+            defaults.reset(llama_ssd_options_create(nullptr, nullptr, 0, nullptr, msg, sizeof(msg)));
             if (!defaults) { throw std::runtime_error(msg); }
             options = defaults.get();
         }
@@ -140,6 +272,26 @@ void llama_magi2_preview_close(llama_magi2_preview_session * session) {
 #else
     (void) session;
 #endif
+}
+
+bool llama_magi2_preview_set_threadpool(llama_magi2_preview_session * session, ggml_threadpool_t threadpool,
+        char * error, size_t error_size) {
+    error_to(error, error_size, "");
+#if defined(LLAMA_SSD_STORE)
+    if (session && threadpool) {
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(session->cpu.get()));
+        const auto attach = reinterpret_cast<decltype(ggml_backend_cpu_set_threadpool) *>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool"));
+        if (attach) {
+            attach(session->cpu.get(), threadpool);
+            return true;
+        }
+    }
+#else
+    (void) session; (void) threadpool;
+#endif
+    error_to(error, error_size, "MAGI-2 Preview cannot attach the CPU threadpool");
+    return false;
 }
 
 enum llama_magi2_preview_status llama_magi2_preview_denoise(

@@ -17,10 +17,10 @@ from __future__ import annotations
 import os
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 from inferssd.contracts import ContractError
 from inferssd.machine.characteristics import Characteristics, dumps, load
@@ -87,7 +87,7 @@ def futile(found: Survey, probes: Mapping[str, str]) -> bool:
 def characteristics(
     source: MachineSource,
     platform: str,
-    model: str,
+    model: Union[str, Sequence[str]],
     probes: Mapping[str, str],
     *,
     host: Optional[Host] = None,
@@ -99,11 +99,13 @@ def characteristics(
 ) -> Optional[str]:
     """The characteristics text for a launch of MODEL on PLATFORM, or None without any.
 
-    PROBES are the probe executables by name ("ssd", "cpu", "memory"). An
-    explicit file must be valid; everything else only warns.
+    MODEL is a model path or its individual shard paths. PROBES are the probe
+    executables by name ("ssd", "cpu", "memory"). An explicit machine file must
+    be valid; everything else only warns.
     """
     if source.path is not None:
         return dumps(load(source.path))
+    paths = [model] if isinstance(model, str) else model
     live = host or NativeHost()
     if platform not in PROFILED or live.platform() != platform:
         progress(f"machine profiling is not supported on {platform} here; launching without it")
@@ -112,7 +114,7 @@ def characteristics(
     try:
         with exclusive(path):
             previous = _saved(path, progress)
-            found = survey(live, [model], previous, source.reprofile, progress)
+            found = survey(live, paths, previous, source.reprofile, progress)
             if previous is not None and found.current:
                 return dumps(previous)
             if previous is not None and futile(found, probes):
@@ -139,7 +141,7 @@ def characteristics(
             value = profile(
                 live,
                 Probes(tuple(probes.items()), runner or run_process, environ),
-                [model],
+                paths,
                 previous,
                 source.reprofile,
                 clock=clock,

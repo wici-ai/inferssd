@@ -21,7 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Optional, Union, cast
 
-from inferssd.configuration.settings import Snapshot
+from inferssd.configuration.settings import Setting, Snapshot
 from inferssd.launch.types import State, Threads
 from inferssd.machine.characteristics import loads
 from inferssd.strategy.derive import Strategy, derive, tier_backends
@@ -44,6 +44,73 @@ class Planned:
     one_pass: bool = False
     # the MTP head the server drafts with, which the expert sources list too
     draft_head: Optional[str] = None
+    device: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class Device:
+    """An eligible whole-graph device and its free memory at the native probe."""
+
+    name: str
+    backend: str
+    free_bytes: int
+    shared_memory: bool = False
+    gpu_experts: bool = True
+
+
+@dataclass(frozen=True)
+class WholeGraph:
+    """A workload that places its resident weights and graph on one device."""
+
+    cpu: str
+    devices: tuple[Device, ...]
+    working_bytes: int
+    requested: Optional[str] = None
+
+    def choose(self, settings: Snapshot, available: Optional[int]) -> tuple[str, str, Snapshot]:
+        reserve = cast(int, settings.at("vram.reserve_mib").value) << 20
+        budget = settings.at("vram.budget").value
+
+        def room(device: Device) -> int:
+            free = device.free_bytes
+            if device.shared_memory and available is not None:
+                free = min(free, available)
+            return free - (reserve if device.backend in ("CUDA", "ROCm") else 0)
+
+        eligible = [
+            device
+            for device in self.devices
+            if room(device) >= self.working_bytes and (device.gpu_experts or budget in (0, "auto"))
+        ]
+        if self.requested == self.cpu:
+            return self.cpu, "requested device", settings
+        if self.requested is not None:
+            eligible = [device for device in eligible if device.name == self.requested]
+            if not eligible:
+                raise ValueError(
+                    f"device {self.requested} cannot run this graph with the current capabilities, "
+                    "memory and SSD settings"
+                )
+        best = max(eligible, key=lambda d: (d.gpu_experts and budget != 0, room(d)), default=None)
+        if best is None:
+            return self.cpu, "no compatible GPU has room for the graph's working set", settings
+        reason = f"{best.backend} has {room(best)} free bytes for the graph's working set"
+        if not best.gpu_experts and budget == "auto":
+            reason += ", and its unsupported expert layout runs on the CPU"
+            fallback = Setting(
+                "vram.budget",
+                0,
+                "strategy",
+                "device capabilities",
+                " source=strategy; input=" + reason,
+            )
+            settings = replace(
+                settings,
+                entries=tuple(
+                    fallback if item.key == fallback.key else item for item in settings.entries
+                ),
+            )
+        return best.name, reason, settings
 
 
 @dataclass(frozen=True)
@@ -84,6 +151,7 @@ def plan(
     *,
     fit_layers: bool = False,
     draft_head: Optional[DraftHead] = None,
+    whole_graph: Optional[WholeGraph] = None,
 ) -> Planned:
     """SETTINGS and the user's THREADS completed by the strategy for this launch.
 
@@ -100,7 +168,14 @@ def plan(
 
     def skipped(reason: str) -> Planned:
         s.emit("inferssd launch: no launch strategy: " + reason + "\n", "stderr")
-        return Planned(settings, threads, (), {"skipped": reason})
+        receipt: dict[str, object] = {"skipped": reason}
+        device = None
+        if whole_graph is not None:
+            device, why, configured = whole_graph.choose(settings, memory)
+            receipt.update(device=device, device_reason=why)
+        else:
+            configured = settings
+        return Planned(configured, threads, (), receipt, device=device)
 
     text = s.value("machine_characteristics")
     if text is None:
@@ -148,8 +223,12 @@ def plan(
         if note is not None:
             strategy = replace(strategy, notes=strategy.notes + (note,))
         applied = apply(strategy, settings, threads)
-        arguments = server_arguments(strategy, (*placement, *s.inputs.extra), s.env)
-        pairs = strategy.server_args
+        arguments = (
+            server_arguments(strategy, (*placement, *s.inputs.extra), s.env)
+            if whole_graph is None
+            else ()
+        )
+        pairs = strategy.server_args if whole_graph is None else ()
         yielded = [option for option in pairs[::2] if option not in arguments[::2]]
         kept = list(applied.kept) + ["server " + option for option in yielded]
         left = set(kept) | set(applied.dropped)
@@ -181,15 +260,21 @@ def plan(
             "dropped": list(applied.dropped),
             "notes": list(strategy.notes),
         }
+        device = None
+        configured = applied.settings
+        if whole_graph is not None:
+            device, why, configured = whole_graph.choose(applied.settings, runtime.available_bytes)
+            receipt.update(device=device, device_reason=why)
         # One pass a prompt saves the weight reads a pass makes: a model with routed experts reads
         # the experts each pass routes to; one without them reads none of its weights a pass.
         return Planned(
-            applied.settings,
+            configured,
             applied.threads,
             arguments,
             receipt,
             one_pass=model.experts is not None,
             draft_head=head,
+            device=device,
         )
 
     head = draft_head.find() if draft_head is not None else None

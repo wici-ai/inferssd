@@ -47,10 +47,14 @@ container metadata cross-check.
 ## Generate a clip
 
 Run this after installing an InferSSD build that includes this command.
-Use the exact GGML device name. For example, `CUDA0` selects the first
-NVIDIA CUDA device, `MTL0` selects Metal, and `CPU` runs on the CPU.
-A requested GPU must provide the grouped expert operations used by this
-model. GPU selection and the SSD settings apply to the native runtime.
+InferSSD inspects the checkpoint headers and live devices, then uses its
+machine profile to choose a device, CPU thread pools, and SSD settings.
+Compatible CUDA devices can run the dense graph with SSD experts on the CPU
+when their grouped expert kernels lack the checkpoint's BF16 layout. InferSSD
+selects the CPU for the whole model if no GPU can hold and compute the graph.
+Use `--device` with an
+exact GGML name to override selection, or `--threads` and `--ssd-settings`
+to override the CPU thread counts and SSD settings.
 The Qwen encoder uses CPU and mapped GGUF weights, and is released before
 the denoiser starts.
 
@@ -60,7 +64,6 @@ inferssd magi2-preview \
   --text-encoder qwen-preview.bf16.gguf \
   --turbo turbo-decoder/turbo-ema-decoder.safetensors.index.json \
   --audio audio-decoder/stable-audio-decoder.safetensors.index.json \
-  --device CUDA0 \
   --prompt "A brass bell swings and rings in a quiet workshop." \
   --telemetry preview.jsonl --output preview.mp4
 ```
@@ -74,8 +77,8 @@ A numeric comparison with the reference requires matching initial latents,
 because the RNG streams differ. For same-placement comparisons see the
 [replay fixture][replay].
 
-For a source build, build the native tool with
-`cmake --build <build-dir> --target inferssd-magi2-preview`, then invoke
+For a source build, install the framework with `python -m pip install -e framework`
+and build the native tool with `cmake --build <build-dir> --target inferssd-magi2-preview`, then invoke
 `python scripts/run-magi2-preview.py --native <build-dir>/bin/inferssd-magi2-preview`
 with the same arguments. On Windows append `.exe` to the native tool path.
 

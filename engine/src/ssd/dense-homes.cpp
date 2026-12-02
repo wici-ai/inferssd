@@ -11,9 +11,12 @@ bool llama_ssd_device_streams(ggml_backend_dev_t dev) {
     if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
         return false;
     }
+    const auto registry = ggml_backend_dev_backend_reg(dev);
+    const auto get_dev = reinterpret_cast<ssd::gpu::get_dev_provider_v1>(
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_provider_v1"));
     const auto get = reinterpret_cast<ssd::gpu::get_provider_v1>(
-        ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_ssd_provider_v1"));
-    const auto * provider = get ? get() : nullptr;
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_provider_v1"));
+    const auto * provider = get_dev ? get_dev(dev) : (get ? get() : nullptr);
     return provider && provider->version == 2 && provider->size == sizeof(*provider) && provider->transport;
 }
 

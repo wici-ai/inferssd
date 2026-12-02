@@ -3038,6 +3038,75 @@ typedef decltype(kernel_row_mask<float>) kernel_row_mask_t;
 template [[host_name("kernel_row_mask_f32")]] kernel kernel_row_mask_t kernel_row_mask<float>;
 template [[host_name("kernel_row_mask_f16")]] kernel kernel_row_mask_t kernel_row_mask<half>;
 
+// GGML_OP_TOP_K_MASK: one threadgroup per row, fill with -inf then scatter kept mask cells
+template<typename T>
+kernel void kernel_top_k_mask(
+        constant ggml_metal_kargs_top_k_mask & args,
+        device const char * mask,
+        device const char * top_k,
+        device const char * score,
+        device const char * blocks,
+        device const char * extra,
+        device       char * dst,
+        uint   tgpig[[threadgroup_position_in_grid]],
+        uint   tpitg[[thread_index_in_threadgroup]],
+        uint   ntg  [[threads_per_threadgroup]]) {
+    const int64_t ir = (int64_t) tgpig;
+    const int64_t i1 = ir % args.ne1;
+    const int64_t i2 = (ir / args.ne1) % args.ne2;
+    const int64_t i3 = ir / (args.ne1*args.ne2);
+
+    device const T    * mask_row  = (device const T *) (mask + (i1 % args.m1)*args.nb_m1 + (i2 % args.m2)*args.nb_m2 + (i3 % args.m3)*args.nb_m3);
+    device       T    * dst_row   = (device       T *) (dst  + i1*args.nb_d1 + i2*args.nb_d2 + i3*args.nb_d3);
+    device const char * top_k_row = top_k + i1*args.nb_k1 + i2*args.nb_k2 + i3*args.nb_k3;
+
+    const T ninf = T(-INFINITY);
+    for (int64_t c = (int64_t) tpitg; c < args.n_kv; c += (int64_t) ntg) {
+        dst_row[c] = ninf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_device);
+
+    const int64_t total = args.n_top + args.n_extra;
+    for (int64_t i = (int64_t) tpitg; i < total; i += (int64_t) ntg) {
+        if (i >= args.n_top) {
+            const int32_t c = *((device const int32_t *) (extra + (i - args.n_top)*args.nb_e0 + i1*args.nb_e1 + i2*args.nb_e2 + i3*args.nb_e3));
+            if (c >= 0 && c < args.n_kv) {
+                dst_row[c] = mask_row[c];
+            }
+            continue;
+        }
+
+        const int32_t p = *((device const int32_t *) (top_k_row + i*args.nb_k0));
+        if (p < 0 || p >= args.n_pick) {
+            continue;
+        }
+        if (args.has_score) {
+            const float s = *((device const float *) (score + p*args.nb_s0 + i1*args.nb_s1 + i2*args.nb_s2 + i3*args.nb_s3));
+            if (!(s > -INFINITY)) {
+                continue;
+            }
+        }
+        if (!args.has_blocks) {
+            if (p < args.n_kv) {
+                dst_row[p] = mask_row[p];
+            }
+            continue;
+        }
+        for (int64_t k = 0; k < args.n_blk; ++k) {
+            const int32_t c = *((device const int32_t *) (blocks + k*args.nb_b0 + p*args.nb_b1));
+            if (c >= 0 && c < args.n_kv) {
+                dst_row[c] = mask_row[c];
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_t;
+
+template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_t kernel_top_k_mask<float>;
+template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_t kernel_top_k_mask<half>;
+
 kernel void kernel_argmax_f32(
         constant ggml_metal_kargs_argmax & args,
         device   const char * src0,
