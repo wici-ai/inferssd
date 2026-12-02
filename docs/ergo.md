@@ -22,12 +22,13 @@ inferssd serve -m /ssd/Ergo-00001-of-NNNNN.gguf --context 2048 --no-mmproj
 
 Replace `NNNNN` with the shard count reported by the converter. A metadata-only plan for revision `5700ec7df58ec686f71aff5705e640c03aa530f9` produces 45 shards totaling about 622 GB. Full-size Ergo throughput depends on CPU throughput and the effective SSD read rate. The attention, shared and eight routed experts per token, and output projections together require tens of gigabytes of weights if absent from cache. Context, activation and weight memory have separate allocations. [Planned Ergo revision](https://huggingface.co/Amazon-FMR/Ergo/tree/5700ec7df58ec686f71aff5705e640c03aa530f9)
 
-For a short command-line check, set `INFERSSD_SSD_STATS=1` in the shell and run plain
-completion. Look for `InferSSD SSD streaming (CPU)` and output from the four-token request.
+For a short command-line check, use the managed CLI so the model facts drive
+placement. The underlying server logs `InferSSD native SSD weights` when it
+uses the direct weight path.
 
 ```sh
-inferssd llama completion -m /ssd/Ergo-00001-of-NNNNN.gguf -c 256 \
-  -p "Once upon a time" -n 4 --temp 0 --ignore-eos --no-conversation
+inferssd cli -m /ssd/Ergo-00001-of-NNNNN.gguf --context 256 --no-mmproj \
+  -p "What is the capital of France?" -n 4
 ```
 
 ## Validate on Windows or macOS

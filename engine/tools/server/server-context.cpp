@@ -1031,6 +1031,9 @@ private:
     bool sleeping = false;
 
     void destroy() {
+        mtmd_free(mctx);
+        mctx = nullptr;
+
         llama_init.reset();
 
         threadpool.reset();
@@ -1038,9 +1041,6 @@ private:
 
         ctx = nullptr;
         model = nullptr;
-
-        mtmd_free(mctx);
-        mctx = nullptr;
 
         for (server_slot & slot : slots) {
             if (slot.can_speculate()) {
@@ -1273,6 +1273,7 @@ private:
             mparams.image_min_tokens = params_base.image_min_tokens;
             mparams.image_max_tokens = params_base.image_max_tokens;
             mparams.media_marker     = get_media_marker();
+            mparams.ssd_context      = ctx;
 
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model, mparams);
             if (mctx == nullptr) {

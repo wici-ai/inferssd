@@ -12,6 +12,7 @@
 
 struct clip_ctx;
 struct ggml_ssd_weights;
+namespace ssd { struct runtime_services; }
 
 struct clip_image_size {
     int width;
@@ -41,6 +42,7 @@ struct clip_context_params {
     bool warmup;
     ggml_backend_sched_eval_callback cb_eval;
     void * cb_eval_user_data;
+    const ssd::runtime_services * ssd_services = nullptr;
 };
 
 struct clip_init_result {

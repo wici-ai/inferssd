@@ -4828,6 +4828,17 @@ static bool sink_activation_valid(const ssd_cpu_sink_activation * activation) {
 
 namespace ssd {
 namespace cpu {
+bool expert_format_supported(const ssd_expert_format * format) noexcept {
+    if (!format) { return false; }
+    try {
+        std::string why;
+        (void) sink_expert_kernels(*format, why);
+        return why.empty();
+    } catch (...) {
+        return false;
+    }
+}
+
 result<host::allocation_ticket> take_room_configured(ssd_cpu_sink * sink, const settings::snapshot * input,
         const runtime_services * services, uint64_t host_bytes, uint64_t device_bytes, uint64_t pages) noexcept {
     if (!input || !services || !services->host) { return sink_host_failure(status::invalid, "missing host client or settings"); }

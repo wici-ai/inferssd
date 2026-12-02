@@ -902,6 +902,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     if (strcmp(name, "ggml_backend_cpu_ssd_api_v2") == 0) {
         return (void *) ggml_backend_cpu_ssd_api_v2;
     }
+    if (strcmp(name, "ggml_backend_cpu_ssd_supports_expert_format") == 0) {
+        return (void *) ssd::cpu::expert_format_supported;
+    }
     if (strcmp(name, "ssd_cpu_prefill_create") == 0) {
         return (void *) ssd_cpu_prefill_create;
     }

@@ -8,6 +8,11 @@
 #include <cstdint>
 #include <map>
 
+namespace ssd { struct runtime_services; }
+
+// Borrowed by the native projector. Its context must be freed before this one.
+LLAMA_API const ssd::runtime_services * llama_ssd_context_services(const llama_context * ctx);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,

@@ -11,6 +11,7 @@
 #include "ssd/dense-homes.h"
 #include "ggml-ssd/gpu/shared-memory.h"
 #include "ggml-ssd/platform/file.h"
+#include "ggml-ssd/stream/cpu-weights.h"
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
@@ -408,6 +409,15 @@ llama_context::llama_context(
             }
             if (!api->attach_services(backend_cpu, &ssd_runtime->services)) {
                 throw std::runtime_error("cannot attach context-owned CPU runtime services");
+            }
+            if (auto * weights = model.ssd_weights()) {
+                const auto reclaim = [weights](uint64_t bytes) { ggml_ssd_weights_reclaim(weights, bytes); };
+                auto active = ssd_runtime->host->set_file_weight_reclaimer(reclaim);
+                if (!active) { throw std::runtime_error(active.error); }
+                for (auto & entry : ssd_runtime->additional_devices) {
+                    active = entry.second.host->set_file_weight_reclaimer(reclaim);
+                    if (!active) { throw std::runtime_error(active.error); }
+                }
             }
         }
 
@@ -5216,6 +5226,10 @@ llama_pos llama_state_seq_pos_min_at(llama_context * ctx, llama_seq_id seq_id, i
 
 bool llama_host_reserve(llama_context * ctx, size_t bytes) {
     return ctx->host_reserve(bytes);
+}
+
+const ssd::runtime_services * llama_ssd_context_services(const llama_context * ctx) {
+    return ctx ? ctx->ssd_services() : nullptr;
 }
 
 llama_ssd_host_reservation * llama_ssd_host_reserve(

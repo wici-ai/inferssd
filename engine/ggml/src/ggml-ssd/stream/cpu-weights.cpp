@@ -85,7 +85,7 @@ public:
 
 private:
     static constexpr unsigned depth = 4;
-    static constexpr size_t chunk = 4 * io_block;
+    static constexpr size_t chunk = 16 * io_block;
 
     template<class Ring>
     static bool read_batches(Ring & ring, weight_state & state, int fd, char * data,
@@ -234,24 +234,25 @@ public:
     }
 
     void store(const cache_key & key, const char * data, ssd::host::context_client * host) {
+        // Host admission can reclaim this cache, so take the ticket before
+        // holding its mutex.
+        const size_t capacity = (key.length + arena_alignment - 1) & ~(arena_alignment - 1);
+        auto admitted = host ? host->take(capacity, 0, ssd::host::requester::ram_cache) :
+            ssd::result<ssd::host::allocation_ticket>{};
+        if (!admitted) {
+            return;
+        }
         std::lock_guard<std::mutex> lock(mutex);
         if (index.find(key) != index.end()) {
             return;
         }
         // Charge full aligned backing allocations. Unmapping on eviction
         // releases pages instead of relying on the process heap's trim policy.
-        const size_t capacity = (key.length + arena_alignment - 1) & ~(arena_alignment - 1);
         while (used > limit() - capacity) {
             erase(std::prev(entries.end()));
         }
         size_t total;
         if (!reserve_weights(state, capacity, total)) {
-            return;
-        }
-        auto admitted = host ? host->take(capacity, 0, ssd::host::requester::ram_cache) :
-            ssd::result<ssd::host::allocation_ticket>{};
-        if (!admitted) {
-            state.resident_weights.fetch_sub(capacity, std::memory_order_relaxed);
             return;
         }
         auto payload = map_cache_payload(capacity);
@@ -295,13 +296,12 @@ public:
         return true;
     }
 
-    bool trim() {
+    void reclaim(uint64_t bytes) {
         std::lock_guard<std::mutex> lock(mutex);
-        const bool evicted = !entries.empty();
-        while (!entries.empty()) {
+        const uint64_t target = bytes < used ? used - bytes : 0;
+        while (used > target) {
             erase(std::prev(entries.end()));
         }
-        return evicted;
     }
 
     void close_file(const void * file) {
@@ -360,9 +360,6 @@ public:
             return false;
         }
         auto admitted = host ? host->take(bytes) : ssd::result<ssd::host::allocation_ticket>{};
-        if (!admitted && weights.cache.trim()) {
-            admitted = host->take(bytes);
-        }
         if (!admitted) {
             weights.state.resident_weights.fetch_sub(bytes, std::memory_order_relaxed);
             GGML_LOG_ERROR("InferSSD CPU staging admission (%zu bytes): %s\n", bytes, admitted.error.c_str());
@@ -529,6 +526,9 @@ ggml_ssd_weights * ggml_ssd_weights_create(size_t budget) {
 }
 
 void ggml_ssd_weights_free(ggml_ssd_weights * weights) { delete weights; }
+void ggml_ssd_weights_reclaim(ggml_ssd_weights * weights, uint64_t bytes) {
+    if (weights) { weights->value->cache.reclaim(bytes); }
+}
 
 bool ggml_ssd_buffer_is_weight(ggml_backend_buffer_t buffer) {
     return buffer && ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT;

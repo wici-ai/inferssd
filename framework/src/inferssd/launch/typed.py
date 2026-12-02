@@ -489,18 +489,13 @@ def _resolve(
         if mmproj is not None:
             resident += cast(int, s.value("file_size", mmproj))
         available = cast(Optional[int], s.value("available_memory"))
-        if available is not None or spec.weight_budget_mib is not None:
-            stream_mib = weight_streaming_budget(
-                resident, memory, available, spec.weight_budget_mib
-            )
-            if stream_mib is not None:
-                stream_inputs = {
-                    "resident_bytes": resident,
-                    "available_memory_bytes": memory
-                    if available is None
-                    else min(memory, available),
-                    "budget_mib": stream_mib,
-                }
+        stream_mib = weight_streaming_budget(resident, memory, available, spec.weight_budget_mib)
+        if stream_mib is not None:
+            stream_inputs = {
+                "resident_bytes": resident,
+                "available_memory_bytes": memory if available is None else min(memory, available),
+                "budget_mib": stream_mib,
+            }
     elif spec.weight_budget_mib is not None:
         raise ValueError(f"{SSD_WEIGHT_BUDGET_OPTION} requires the Windows or macOS SSD runtime")
     if routed is not None and not experts:
@@ -519,11 +514,10 @@ def _resolve(
     if gpu_backends is None:
         built = s.value("engine_gpu_backends", binary)
         gpu_backends = None if built is None else tuple(cast(list[str], built))
-    # Fit ordinary weights to the available devices. K3 fits its non-expert weights before
-    # the SSD tier takes the remaining memory.
-    fit_layers = (
-        bool(gpu_backends)
-        and (profile == "kimi-k3" or not experts and profile != "gemma4")
+    # Fit oversized and ordinary weights. K3 also fits its dense weights
+    # before the SSD tier takes the remaining device memory.
+    fit_layers = bool(gpu_backends) and (
+        stream_mib is not None or profile == "kimi-k3" or not experts and profile != "gemma4"
     )
     bundled = PROFILES[profile] if profile else None
     template_path = spec.template

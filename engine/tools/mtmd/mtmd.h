@@ -96,6 +96,10 @@ struct mtmd_context_params {
     // callback function passed over to mtmd proper
     ggml_backend_sched_eval_callback cb_eval;
     void * cb_eval_user_data;
+
+    // Reuse the text inference context's SSD admission. Keep it alive during
+    // projector use and free the projector context first.
+    const struct llama_context * ssd_context;
 };
 
 MTMD_API const char * mtmd_default_marker(void);

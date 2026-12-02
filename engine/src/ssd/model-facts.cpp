@@ -8,8 +8,10 @@
 #include "llama-arch.h"
 #include "llama-model-loader.h"
 #include "llama-model.h"
+#include "model-adapter.h"
 #include "ggml-ssd/store/expert-layout.h"
 #if defined(LLAMA_SSD_STORE)
+#include "ggml-cpu/ssd/runtime.h"
 #include "ggml-ssd/store/index.h"
 #endif
 
@@ -136,7 +138,7 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
     if (routed.empty()) { out += "null"; return; }
 #if defined(LLAMA_SSD_STORE)
     auto opened = ssd::store::source_index::open(ml.paths);
-    if (!opened) { throw std::runtime_error(opened.error); }
+    if (!opened) { out += "null"; return; }
     ssd::store::expert_layout built;
     try {
         built = ssd::store::expert_layout::build(routed, opened.value->view());
@@ -147,6 +149,18 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
         return;
     }
     const ssd_expert_layout & layout = *built.abi();
+    const auto cpu = ggml_backend_reg_by_name("CPU");
+    const auto supports_format = cpu ? reinterpret_cast<ssd::cpu::supports_expert_format>(
+        ggml_backend_reg_get_proc_address(cpu, "ggml_backend_cpu_ssd_supports_expert_format")) : nullptr;
+    const bool tuned = llama_ssd::describe_experts(ml.get_arch(), hparams, -1).activation !=
+        llama_ssd::expert_activation::unsupported;
+    if (tuned && (!supports_format || !std::all_of(layout.formats, layout.formats + layout.n_formats,
+            [&](const ssd_expert_format & format) { return supports_format(&format); }))) {
+        // The generic loader can stream tensor layouts that do not fit the
+        // tuned executor's quantized activation contract.
+        out += "null";
+        return;
+    }
     // The largest expert's bytes (its three roles) and the most one expert's three role reads come to.
     uint64_t expert_bytes = 0, expert_read_bytes = 0;
     for (int i = 0; i < layout.n_layers; ++i) {

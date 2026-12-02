@@ -10,6 +10,7 @@ extern "C" {
 struct ggml_ssd_weights;
 struct ggml_ssd_weights * ggml_ssd_weights_create(size_t budget);
 void ggml_ssd_weights_free(struct ggml_ssd_weights * weights);
+void ggml_ssd_weights_reclaim(struct ggml_ssd_weights * weights, uint64_t bytes);
 size_t ggml_ssd_payload_budget(const struct ggml_tensor * operation);
 bool ggml_ssd_graph_has_weights(const struct ggml_cgraph * graph);
 bool ggml_ssd_tensor_is_weight(const struct ggml_tensor * tensor);

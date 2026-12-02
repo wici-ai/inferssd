@@ -179,6 +179,7 @@ def test_tuned_model_streams_oversized_dense_weights_with_native_experts(tmp_pat
 
     assert result.argv[result.argv.index("--ssd-weight-budget-mib") + 1] == "384"
     assert "--defer-experts" in result.argv
+    assert result.argv[result.argv.index("--fit") + 1] == "on"
     receipt = json.loads(result.outputs[-1].text)
     assert receipt["ssd_weights"]["resident_bytes"] == 448 << 20
     assert receipt["effective"]["values"]["expert.source"] == [spec.model]
