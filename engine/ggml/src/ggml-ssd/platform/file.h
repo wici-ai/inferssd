@@ -21,10 +21,15 @@ namespace ssd { namespace platform {
 // then need offsets, lengths and buffer addresses that are multiples of
 // direct_alignment(); macOS has no such contract.
 int open_direct(const char * utf8_path, std::string * error = nullptr);
+// Opens the same file version as the existing handle used to index its extents.
+int open_direct_matching(const char * utf8_path, int indexed_fd, std::string * error = nullptr);
 // Ordinary cached reads, for metadata. The Windows handle is synchronous, so
 // the descriptor also works with the CRT and stdio.
 int open_buffered(const char * utf8_path, std::string * error = nullptr);
-// Closes a descriptor from either open.
+// Duplicates a read-only descriptor without reopening its path. The result
+// keeps the source's I/O mode, belongs to the caller and is not inherited.
+int duplicate_fd(int fd, std::string * error = nullptr);
+// Closes a descriptor from either open or duplicate_fd.
 void close_fd(int fd);
 // Opens the file, creating it if needed, and locks it exclusively for as long as
 // the descriptor is open (close_fd releases it, as does the process's exit):
@@ -35,6 +40,9 @@ int lock_exclusive(const char * utf8_path, std::string * error = nullptr);
 std::FILE * open_stream(const char * utf8_path, std::string * error = nullptr);
 // The descriptor behind a stream, or -1.
 int stream_fd(std::FILE * stream);
+// Maps the first bytes of an existing file read-only, or nullptr on failure.
+// The view owns its lifetime independently of the descriptor.
+void * map_readonly(int fd, size_t bytes);
 // Unmaps a whole file view that starts at base and spans bytes.
 bool unmap_view(void * base, size_t bytes);
 

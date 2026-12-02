@@ -24,7 +24,7 @@ def main():
                         help="native InferSSD executable, default inferssd-magi2-preview on PATH")
     for flag in ("model", "text-encoder", "turbo", "audio"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
-    parser.add_argument("--device", help="override automatic selection with an exact GGML device name")
+    parser.add_argument("--device", help="override denoiser placement with an exact GGML device name")
     positive = parser.add_mutually_exclusive_group(required=True)
     positive.add_argument("--prompt")
     positive.add_argument("--prompt-file", type=Path)
@@ -75,14 +75,17 @@ def main():
                 value = getattr(args, flag)
                 if value is not None:
                     command.extend(("--" + flag.replace("_", "-"), str(value)))
-            from inferssd.app.magi2 import planned_arguments
-
-            command.extend(planned_arguments(native, args.model, args.width, args.height, args.steps,
-                                             args.ssd_settings, args.device, args.threads, staging))
+            negative_file = None
             if args.negative_prompt is not None or args.negative_prompt_file is not None:
                 negative_file = staging / "negative.txt"
                 negative_file.write_bytes(normalize_prompt(args.negative_prompt, args.negative_prompt_file))
                 command.extend(("--negative-prompt-file", str(negative_file)))
+            from inferssd.app.magi2 import planned_arguments
+
+            command.extend(planned_arguments(native, args.model, args.width, args.height, args.steps,
+                                             args.ssd_settings, args.device, args.threads, staging,
+                                             text_encoder=args.text_encoder, prompt_file=prompt_file,
+                                             negative_prompt_file=negative_file))
             subprocess.run(command, stdin=subprocess.DEVNULL, check=True)
 
             media = Path(__file__).with_name("encode-magi2-preview-media.py")

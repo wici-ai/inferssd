@@ -1267,6 +1267,20 @@ static std::string server_tool_mcp_server(const json & tool) {
     return name.substr(0, sep == std::string::npos ? name.size() : sep);
 }
 
+// The set a tool belongs to: its MCP server (server_tool_mcp_server), or the namespace of a tool named
+// "<namespace>::<tool>" (a Responses namespace, such as functions or collaboration in the ChatGPT desktop app); empty
+// for any other tool.
+static std::string server_tool_set(const json & tool) {
+    const std::string server = server_tool_mcp_server(tool);
+    if (!server.empty()) {
+        return server;
+    }
+    const json function = json_value(tool, "function", json::object());
+    const std::string name = function.is_object() ? json_value(function, "name", std::string()) : std::string();
+    const size_t ns = name.find("::");
+    return ns == std::string::npos ? "" : name.substr(0, ns);
+}
+
 // The tools in the order every user of an app shares the most of: the client's own tools as sent, then the tools of MCP
 // servers, plugins and apps (named mcp__...), which differ from one user or computer to the next, grouped by server in
 // the order of the servers' names, each server's tools as sent, then the request's custom tools and the tools its
@@ -1275,7 +1289,8 @@ static std::string server_tool_mcp_server(const json & tool) {
 // free-form text, and the ChatGPT desktop app's exec, which runs the JavaScript the model writes, lists the JavaScript
 // API of the app's own tools after a fixed preamble, so its description changes with the tools the app has, as do the
 // tools it declares. A tool is called by its name, so the order says nothing to the model. Returns the end of each
-// group in the new order: the client's own tools, each server's, the custom tools.
+// group in the new order: each server's, and among the client's own tools and among the custom tools the end of each
+// run of tools of one set (server_tool_set), where another version or setup of the app may offer other tools.
 static std::vector<size_t> server_order_tools(json & tools, const std::vector<std::string> & custom_tools) {
     std::vector<json> own;
     std::vector<std::pair<std::string, json>> servers; // (server, tool)
@@ -1296,24 +1311,24 @@ static std::vector<size_t> server_order_tools(json & tools, const std::vector<st
 
     std::vector<size_t> ends;
     json ordered = json::array();
-    for (auto & tool : own) {
-        ordered.push_back(std::move(tool));
-    }
-    if (!ordered.empty()) {
-        ends.push_back(ordered.size());
-    }
+    // tools as sent, with the end of each run of one set
+    const auto add_runs = [&](std::vector<json> & group) {
+        for (size_t i = 0; i < group.size(); ++i) {
+            const bool last = i + 1 == group.size() || server_tool_set(group[i + 1]) != server_tool_set(group[i]);
+            ordered.push_back(std::move(group[i]));
+            if (last) {
+                ends.push_back(ordered.size());
+            }
+        }
+    };
+    add_runs(own);
     for (size_t i = 0; i < servers.size(); ++i) {
         ordered.push_back(std::move(servers[i].second));
         if (i + 1 == servers.size() || servers[i + 1].first != servers[i].first) {
             ends.push_back(ordered.size());
         }
     }
-    for (auto & tool : custom) {
-        ordered.push_back(std::move(tool));
-    }
-    if (!custom.empty()) {
-        ends.push_back(ordered.size());
-    }
+    add_runs(custom);
     tools = std::move(ordered);
     return ends;
 }
@@ -1780,9 +1795,10 @@ json oaicompat_chat_params_parse(
                 }
 
                 // Places inside these prefixes where the prompt of another user or setup is likely to part from
-                // this one, where the server keeps a state as well (server_prompt_points): where each group of
-                // tools ends (server_order_tools; a user with more or fewer MCP servers or plugins goes on differently
-                // there)
+                // this one, where the server keeps a state as well (server_prompt_points): where the tools start
+                // (a template that puts the instructions first renders them the same whatever the tools), where each
+                // group of tools ends (server_order_tools; a user with more or fewer MCP servers or plugins, or
+                // another version of the app, goes on differently there)
                 // and, in the user's context, where the data the user adds to over time starts
                 // (SERVER_USER_CONTEXT_DATA_CHARS), or would start, and where the user's own data starts after the
                 // sections of a detail mode (SERVER_USER_CONTEXT_MODE_DATA_CHARS). Each is where the leading
@@ -1821,7 +1837,11 @@ json oaicompat_chat_params_parse(
                 std::vector<size_t> branch;
                 std::vector<size_t> context_branch;
                 const common_chat_tool another = {"x", "x", R"({"type": "object", "properties": {}})"};
-                for (const size_t end : tool_groups) {
+                std::vector<size_t> tool_ends = tool_groups;
+                if (!tool_ends.empty()) {
+                    tool_ends.insert(tool_ends.begin(), 0);
+                }
+                for (const size_t end : tool_ends) {
                     if (end > inputs.tools.size()) {
                         break;
                     }

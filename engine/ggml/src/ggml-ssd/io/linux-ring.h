@@ -29,6 +29,7 @@ public:
     uint64_t completed() const noexcept;
     bool read_fixed() const noexcept;
     bool buffers_registered() const noexcept;
+    const char * backend_name() const noexcept { return "io_uring"; }
 private:
     struct impl;
     std::unique_ptr<impl> state_;

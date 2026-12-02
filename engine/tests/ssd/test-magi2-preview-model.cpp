@@ -2,6 +2,7 @@
 #include "llama-magi2.h"
 
 #if defined(LLAMA_MAGI2_TEST_SCHEMA)
+#include "models/magi2-preview-denoiser.h"
 #include "models/magi2-preview-model.h"
 #include "models/magi2-preview-pipeline.h"
 #include "ssd/options.h"
@@ -172,6 +173,13 @@ static int run_denoise_smoke(const char * source, const char * device, const cha
             static_cast<unsigned long long>(final_counters.disk_read_bytes - denoise_counters.disk_read_bytes),
             static_cast<unsigned long long>(final_counters.lifetime_peak_footprint));
     }
+    require(llama_magi2_preview_begin_media(session.get(), error, sizeof(error)), error);
+    require(llama_magi2_preview_begin_media(session.get(), error, sizeof(error)), error);
+    llama_magi2_preview_stats released_stats{};
+    require(llama_magi2_preview_denoise(session.get(), &request, &released_stats, nullptr, nullptr,
+                error, sizeof(error)) == LLAMA_MAGI2_PREVIEW_ERROR && error[0] && released_stats.expert_calls == 0,
+            "denoising after media transition must fail before running experts");
+    std::puts("MAGI2_PREVIEW_MEDIA_PHASE_PASS");
     if (media.turbo_manifest && media.rgb_output) {
         // Keep the validated full-shape denoised latents independently
         // recoverable. A later codec/device refusal must not turn into an
@@ -438,7 +446,36 @@ int main(int argc, char ** argv) {
             "public Preview geometry for official workload changed");
         require(!llama_magi2_preview_latent_sizes(0, 0, &v, &a, msg, sizeof(msg)) && msg[0],
             "public geometry did not reject an invalid shape");
+        require(!llama_magi2_preview_begin_media(nullptr, msg, sizeof(msg)) && msg[0],
+            "media transition did not reject a null session");
 #if defined(LLAMA_MAGI2_TEST_SCHEMA)
+        const llama_ssd_override settings[] = {{"host.budget_mib", "1536"}, {"host.headroom_mib", "128"},
+            {"vram.budget", "536870912"}, {"vram.reserve_mib", "128"}};
+        std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> denoiser(
+            llama_ssd_options_create(nullptr, settings, 4, "denoiser.jsonl", msg, sizeof(msg)), llama_ssd_options_free);
+        require(bool(denoiser), msg);
+        std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> encoder(
+            llama_magi2_preview_encoder_options(denoiser.get(), msg, sizeof(msg)), llama_ssd_options_free);
+        require(bool(encoder), msg);
+        require(encoder->telemetry_file.empty() && *encoder->settings.integer("host.budget_mib") == 1536 &&
+                *encoder->settings.integer("host.headroom_mib") == 128 &&
+                encoder->settings.find("vram.budget")->origin == "default" &&
+                encoder->settings.find("vram.reserve_mib")->origin == "default" &&
+                *denoiser->settings.integer("vram.reserve_mib") == 128,
+                "MAGI-2 CPU encoder has incorrect host limits or denoiser settings");
+        require(llama_magi2_preview_encoder_explicit_vram_reserve(denoiser.get()) == 128 &&
+                llama_magi2_preview_encoder_explicit_vram_reserve(encoder.get()) == -1,
+                "MAGI-2 encoder lost the provenance of the user's VRAM reserve");
+        for (int32_t reserve : {0, 1024, 4096}) {
+            std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> gpu_encoder(
+                llama_magi2_preview_encoder_gpu_options(encoder.get(), reserve, msg, sizeof(msg)), llama_ssd_options_free);
+            require(bool(gpu_encoder), msg);
+            llama_ssd_context gpu_context(*gpu_encoder);
+            require(gpu_context.services.gpu_reserve_bytes == (uint64_t(reserve) << 20) &&
+                    gpu_context.settings.find("vram.budget")->origin == "default" &&
+                    *gpu_context.settings.integer("host.budget_mib") == 1536,
+                    "MAGI-2 GPU encoder did not apply the fitted VRAM allocation floor");
+        }
         const llama_magi2::preview_t2v_layout direct_layout(16, 16, 2, 1);
         std::vector<float> direct_v(size_t(direct_layout.video_rows()*48)), direct_a(size_t(direct_layout.audio_rows()*64));
         std::vector<float> api_v(direct_v.size()), api_a(direct_a.size());
@@ -449,6 +486,18 @@ int main(int argc, char ** argv) {
         const auto & schema = llama_magi2_preview_tensor_schema();
         require(schema.experts.size() == 108 && schema.resident.size() == 1227, "Preview geometry changed");
         require(schema.resident_bytes == 10674696448ull, "Preview resident byte total changed");
+        const auto buft = ggml_backend_cpu_buffer_type();
+        const llama_magi2::preview_t2v_layout short_request(16, 16, 1, 0), long_request(16, 16, 1025, 0);
+        const auto short_workspace = llama_magi2::preview_request_bytes(short_request, 1, buft);
+        const auto long_workspace = llama_magi2::preview_request_bytes(long_request, 1, buft);
+        const auto multi_step = llama_magi2::preview_request_bytes(long_request, 2, buft);
+        const auto aligned_weights = llama_magi2_preview_resident_bytes(buft);
+        const uint64_t room = 10263ull << 20;
+        require(long_workspace >= 99998504 && multi_step > long_workspace &&
+                aligned_weights + short_workspace <= room && aligned_weights + long_workspace > room,
+                "native MAGI-2 residency omits aligned conditioning, rotary tables, indices, times or solver history");
+        std::printf("MAGI2_PREVIEW_REQUEST_BYTES positive=1025 negative=0 aligned=%zu full=%zu multi_step=%zu\n",
+                long_workspace, aligned_weights + long_workspace, multi_step);
         size_t f32 = 0, bf16 = 0, ema = 0;
         std::set<std::string> names;
         for (const auto & tensor : schema.experts) {

@@ -17,11 +17,34 @@
 
 using llama_ssd_reserve_bytes = std::function<ssd::result<ssd::host::allocation_ticket>(uint64_t, uint64_t)>;
 
+// A requested placement can be retried before it has read any model payload.
+class llama_ssd_resident_allocation_error : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 struct llama_ssd_admitted_tensor_set {
     std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{nullptr, ggml_free};
     std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer{nullptr, ggml_backend_buffer_free};
     ggml_tensor * get(const char * name) const { return ctx && name ? ggml_get_tensor(ctx.get(), name) : nullptr; }
 };
+
+inline ggml_tensor * llama_ssd_resident_tensor_metadata(ggml_context * ctx,
+        const ssd::store::safetensor_resident_tensor & spec) {
+    if (spec.shape.empty() || spec.shape.size() > GGML_MAX_DIMS || spec.name.empty() ||
+            spec.name.size() >= GGML_MAX_NAME ||
+            std::any_of(spec.shape.begin(), spec.shape.end(), [](uint32_t d) { return d == 0; })) {
+        throw std::invalid_argument("resident tensor shape/name");
+    }
+    int64_t ne[GGML_MAX_DIMS] = {1, 1, 1, 1};
+    std::reverse_copy(spec.shape.begin(), spec.shape.end(), ne);
+    ggml_type type;
+    if (spec.dtype == "F32") { type = GGML_TYPE_F32; }
+    else if (spec.dtype == "BF16") { type = GGML_TYPE_BF16; }
+    else if (spec.dtype == "F16") { type = GGML_TYPE_F16; }
+    else { throw std::invalid_argument("unsupported resident tensor dtype"); }
+    return ggml_set_name(ggml_new_tensor(ctx, type, int(spec.shape.size()), ne), spec.name.c_str());
+}
 
 // Shared resident intake: a verified source_index, existing context's room
 // callback and one existing buffer type. No new source reader, ledger or
@@ -37,50 +60,38 @@ inline llama_ssd_admitted_tensor_set llama_ssd_materialize_resident_set(
     out.ctx.reset(ggml_init({ggml_tensor_overhead()*(specs.size()+1), nullptr, true}));
     if (!out.ctx) { throw std::runtime_error("resident tensor metadata allocation"); }
     for (const auto & spec : specs) {
-        if (spec.shape.empty() || spec.shape.size() > GGML_MAX_DIMS || spec.name.empty() ||
-                spec.name.size() >= GGML_MAX_NAME ||
-                std::any_of(spec.shape.begin(), spec.shape.end(), [](uint32_t d) { return d == 0; })) { throw std::invalid_argument("resident tensor shape/name"); }
-        int64_t ne[GGML_MAX_DIMS] = {1,1,1,1};
-        std::reverse_copy(spec.shape.begin(), spec.shape.end(), ne);
-        ggml_type type;
-        if (spec.dtype == "F32") { type = GGML_TYPE_F32; }
-        else if (spec.dtype == "BF16") { type = GGML_TYPE_BF16; }
-        else if (spec.dtype == "F16") { type = GGML_TYPE_F16; }
-        else { throw std::invalid_argument("unsupported resident tensor dtype"); }
-        ggml_set_name(ggml_new_tensor(out.ctx.get(), type, int(spec.shape.size()), ne), spec.name.c_str());
+        llama_ssd_resident_tensor_metadata(out.ctx.get(), spec);
     }
     const size_t bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(out.ctx.get(), buft);
     const bool host = ggml_backend_buft_is_host(buft);
-    constexpr uint64_t staging_bytes = 4u << 20;
+    constexpr size_t staging_bytes = 4u << 20;
     if (host && bytes > std::numeric_limits<uint64_t>::max() - staging_bytes) {
         throw std::runtime_error("resident weights and staging exceed the host byte range");
     }
     // Hold one ticket through first touch. A second admission after the backend
     // allocates can count those bytes both in live memory and in the first ticket.
     auto room = reserve(staging_bytes + (host ? bytes : 0), host ? 0 : bytes);
-    if (!room) { throw std::runtime_error("resident weight admission: " + room.error); }
+    if (!room) { throw llama_ssd_resident_allocation_error("resident weight admission: " + room.error); }
     if (!host) {
         auto * dev = ggml_backend_buft_get_device(buft);
         size_t free = 0, total = 0;
         if (!dev) { throw std::runtime_error("resident device unavailable"); }
         ggml_backend_dev_memory(dev, &free, &total);
-        if (total > 0 && bytes > free) { throw std::runtime_error("resident weight working set exceeds device memory"); }
+        if (total > 0 && bytes > free) { throw llama_ssd_resident_allocation_error("resident weight working set exceeds device memory"); }
     }
     out.buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(out.ctx.get(), buft));
-    if (!out.buffer) { throw std::runtime_error("resident tensor buffer allocation"); }
+    if (!out.buffer) { throw llama_ssd_resident_allocation_error("resident tensor buffer allocation"); }
     ggml_backend_buffer_set_usage(out.buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-    {
-        std::vector<uint8_t> staging(staging_bytes);
-        for (auto * t = ggml_get_first_tensor(out.ctx.get()); t; t = ggml_get_next_tensor(out.ctx.get(), t)) {
-            const size_t n = ggml_nbytes(t);
-            for (size_t off = 0; off < n; ) {
-                const size_t take = std::min(staging.size(), n-off);
-                if (!source.read_resident(ggml_get_name(t), n, off, staging.data(), take)) {
-                    throw std::runtime_error(std::string("verified resident read failed: ") + ggml_get_name(t));
-                }
-                ggml_backend_tensor_set(t, staging.data(), off, take);
-                off += take;
+    std::vector<uint8_t> staging(staging_bytes);
+    for (auto * t = ggml_get_first_tensor(out.ctx.get()); t; t = ggml_get_next_tensor(out.ctx.get(), t)) {
+        const size_t n = ggml_nbytes(t);
+        for (size_t off = 0; off < n; ) {
+            const size_t take = std::min(staging.size(), n-off);
+            if (!source.read_resident(ggml_get_name(t), n, off, staging.data(), take)) {
+                throw std::runtime_error(std::string("verified resident read failed: ") + ggml_get_name(t));
             }
+            ggml_backend_tensor_set(t, staging.data(), off, take);
+            off += take;
         }
     }
     room.value.commit();

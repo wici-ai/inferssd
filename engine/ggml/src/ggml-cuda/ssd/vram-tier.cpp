@@ -1839,10 +1839,8 @@ struct tier {
         if(!format_mode){
             if(device<0)cuda_check(cudaGetDevice(&device));else cuda_check(cudaSetDevice(device));
             detect_unified();
-            if(any_group_only){
-                cudaDeviceProp properties{};
-                cuda_check(cudaGetDeviceProperties(&properties,device));
-                if(properties.major<8)throw std::runtime_error("CUDA group-only BF16 layout needs Ampere or newer");
+            if (any_group_only && !ggml_cuda_moe_stream_mm_supports_bf16_output_inner(device)) {
+                throw std::runtime_error("this CUDA device/build cannot execute the group-only output-inner BF16 layout");
             }
             // the generic engine serves every format the CUDA backend has a matrix-vector kernel for, and refuses the
             // others when it is created

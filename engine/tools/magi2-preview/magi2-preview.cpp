@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "llama-magi2.h"
 #include "common.h"
+#include "fit.h"
 #include "ggml-cpu.h"
+#include "llama-ext.h"
 #include "models/magi2-preview-conditioning.h"
 
 #include <algorithm>
@@ -42,10 +44,12 @@ void usage() {
         "    --negative-prompt-file FILE  Override the official negative prompt (empty file disables it)\n"
         "    --width N --height N         Multiples of 16, default 448 by 256\n"
         "    --steps N --seed N           Denoising steps (1-100), default 100, seed 42\n"
+        "    --device GGML_NAME           Denoiser device; text placement uses its own GGUF fit\n"
         "    --threads N                  CPU decode threads\n"
         "    --batch-threads N            CPU prefill and media graph threads\n"
         "    --cpu-mask MASK              Strict hexadecimal CPU mask for both pools\n"
         "    --decode-cpu-mask MASK       Strict hexadecimal CPU mask for decode only\n"
+        "    --dense-device-budget BYTES  Bound native GPU dense staging\n"
         "    --ssd-settings FILE          InferSSD settings\n"
         "    --telemetry FILE             InferSSD JSONL telemetry\n"
         "Inputs are NFC UTF-8. The tool writes video.rgb and audio.f32le.");
@@ -76,10 +80,10 @@ std::vector<std::string> arguments(int argc, char ** argv) {
 }
 
 options parse(const std::vector<std::string> & args) {
-    const std::array<std::string, 18> allowed = { "--model", "--text-encoder", "--turbo", "--audio",
+    const std::array<std::string, 20> allowed = { "--model", "--text-encoder", "--turbo", "--audio",
         "--prompt-file", "--negative-prompt-file", "--output-dir", "--device", "--width", "--height",
         "--steps", "--seed", "--threads", "--batch-threads", "--cpu-mask", "--decode-cpu-mask",
-        "--ssd-settings", "--telemetry" };
+        "--ssd-settings", "--dense-device-budget", "--telemetry", "--encoder-vram-reserve-mib" };
     options result;
     for (size_t i = 0; i < args.size(); i += 2) {
         const auto & key = args[i];
@@ -163,56 +167,106 @@ ggml_threadpool_params pool_parameters(int32_t count, const char * mask) {
     return params;
 }
 
+common_params text_encoder_params(const char * path) {
+    common_params params;
+    params.model.path = path;
+    params.kv_overrides.resize(2);
+    auto & pretokenizer = params.kv_overrides.front();
+    pretokenizer.tag = LLAMA_KV_OVERRIDE_TYPE_STR;
+    std::snprintf(pretokenizer.key, sizeof(pretokenizer.key), "tokenizer.ggml.pre");
+    std::snprintf(pretokenizer.val_str, sizeof(pretokenizer.val_str), "magi2-qwen35");
+    return params;
+}
+
+llama_model_ptr open_text_encoder_vocab(common_params & params) {
+    auto vocab_params = common_model_params_to_llama(params);
+    ggml_backend_dev_t no_devices[] = { nullptr };
+    vocab_params.devices = no_devices;
+    vocab_params.vocab_only = true;
+    llama_model_ptr vocab(common_model_load(params.model.get_paths(), vocab_params));
+    if (!vocab) { throw std::runtime_error("cannot read Qwen3.5 text encoder vocabulary"); }
+    return vocab;
+}
+
 conditioning encode_text(const char * path, const std::string & prompt, const std::string & negative,
         int32_t threads, int32_t batch_threads, ggml_threadpool_t decode, ggml_threadpool_t batch,
-        const llama_ssd_options * ssd) {
-    auto mp = llama_model_default_params();
-    ggml_backend_dev_t no_devices[] = { nullptr };
-    mp.devices = no_devices;
-    mp.n_gpu_layers = 0;
-    mp.use_mmap = true;
-    std::array<llama_model_kv_override, 2> overrides{};
-    overrides[0].tag = LLAMA_KV_OVERRIDE_TYPE_STR;
-    std::snprintf(overrides[0].key, sizeof(overrides[0].key), "tokenizer.ggml.pre");
-    std::snprintf(overrides[0].val_str, sizeof(overrides[0].val_str), "magi2-qwen35");
-    mp.kv_overrides = overrides.data();
-    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(llama_model_load_from_file(path, mp), llama_model_free);
-    if (!model) { throw std::runtime_error("cannot load Qwen3.5 text encoder"); }
-    const auto positive_ids = tokenize(model.get(), prompt);
-    const auto negative_ids = tokenize(model.get(), negative);
+        std::shared_ptr<llama_ssd_options> ssd, int32_t reserve_mib) {
+    auto params = text_encoder_params(path);
+    // Tokenize before fitting so context and batch sizes reflect this request.
+    auto vocab = open_text_encoder_vocab(params);
+    const auto positive_ids = tokenize(vocab.get(), prompt);
+    const auto negative_ids = tokenize(vocab.get(), negative);
     if (positive_ids.empty()) { throw std::runtime_error("positive prompt has no tokens"); }
+    vocab.reset();
 
-    auto cp = llama_context_default_params();
-    cp.n_batch = uint32_t(std::max(positive_ids.size(), negative_ids.size()));
-    cp.n_ctx = cp.n_batch;
-    cp.n_ubatch = std::min(cp.n_batch, uint32_t(256));
-    cp.n_seq_max = 1;
-    cp.n_threads = threads;
-    cp.n_threads_batch = batch_threads;
-    cp.offload_kqv = false;
-    cp.op_offload = false;
-    cp.ssd_options = ssd;
-    std::unique_ptr<llama_context, decltype(&llama_free)> context(llama_init_from_model(model.get(), cp), llama_free);
+    params.n_batch = int32_t(std::max(positive_ids.size(), negative_ids.size()));
+    params.n_ctx = params.n_batch;
+    params.n_ubatch = std::min(params.n_batch, 256);
+    params.cpuparams.n_threads = threads;
+    params.cpuparams_batch.n_threads = batch_threads;
+    params.ssd_enabled = true;
+    params.ssd_options = std::move(ssd);
+    uint64_t host_room = 0;
+    // The native fitter charges the actual device commitment after placement.
+    if (llama_ssd_host_room_after_device_fit(host_room, 0)) {
+        // A long text request leaves room for pressure changes across physical batches on a shared Metal GPU.
+        auto * metal = ggml_backend_dev_by_name("MTL0");
+        uint64_t shared_room = 0;
+        if (params.n_batch > params.n_ubatch && metal && llama_ssd_shared_device_room(metal, shared_room)) {
+            host_room = common_ssd_weight_room(std::min(host_room, shared_room));
+        }
+        params.ssd_weight_auto_host_bytes = host_room;
+    }
+    if (reserve_mib >= 0 && llama_supports_gpu_offload()) {
+        std::fill(params.fit_params_target.begin(), params.fit_params_target.end(), size_t(reserve_mib) << 20);
+    }
+    params.ssd_context_options = [&params](const llama_model * model) -> std::shared_ptr<llama_ssd_options> {
+        for (int32_t i = 0; i < llama_model_n_devices(model); ++i) {
+            const auto device = llama_model_get_device(model, i);
+            const auto registry = ggml_backend_dev_backend_reg(device);
+            const std::string_view backend = registry ? ggml_backend_reg_name(registry) : "";
+            if (backend != "CUDA" && backend != "ROCm" && backend != "Vulkan") { continue; }
+            if (!ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_provider_v1") &&
+                    !ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_provider_v1")) { continue; }
+            const int32_t fitted_reserve = int32_t(params.fit_params_target.at(size_t(i)) >> 20);
+            char error[512]{};
+            std::shared_ptr<llama_ssd_options> options(
+                llama_magi2_preview_encoder_gpu_options(params.ssd_options.get(), fitted_reserve, error, sizeof(error)),
+                llama_ssd_options_free);
+            if (!options) { throw std::runtime_error(error); }
+            std::fprintf(stderr, "MAGI-2 text VRAM reserve on %s: %d MiB\n", ggml_backend_dev_name(device), fitted_reserve);
+            return options;
+        }
+        return nullptr;
+    };
+    params.tensor_buft_overrides.resize(llama_max_tensor_buft_overrides());
+    params.warmup = false;
+    const auto encoder = common_init_from_params(params);
+    auto * context = encoder->context();
     if (!context) { throw std::runtime_error("cannot initialize Qwen3.5 text encoder"); }
-    llama_attach_threadpool(context.get(), decode, batch);
+    llama_attach_threadpool(context, decode, batch);
 
     char error[512]{};
-    const auto branch = [&](const std::vector<llama_token> & ids, std::vector<float> & values) {
+    const auto branch = [&](const char * name, const std::vector<llama_token> & ids, std::vector<float> & values) {
         if (ids.empty()) { return; }
         const size_t elements = ids.size() * LLAMA_MAGI2_PREVIEW_TEXT_CHANNELS;
-        auto * grant = llama_ssd_host_reserve(context.get(), elements * sizeof(float), error, sizeof(error));
+        auto * grant = llama_ssd_host_reserve(context, elements * sizeof(float), error, sizeof(error));
         if (!grant) { throw std::runtime_error(error); }
         try { values.resize(elements); }
         catch (...) { llama_ssd_host_reservation_finish(grant, false); throw; }
         llama_ssd_host_reservation_finish(grant, true);
-        if (!llama_magi2_preview_text_encode(context.get(), ids.data(), ids.size(), values.data(),
+        const auto started = ggml_time_us();
+        if (!llama_magi2_preview_text_encode(context, ids.data(), ids.size(), values.data(),
                 values.size(), error, sizeof(error))) {
             throw std::runtime_error(error);
         }
+        const double seconds = std::max<int64_t>(1, ggml_time_us() - started) / 1e6;
+        std::fprintf(stderr, "MAGI-2 text prefill %s: %zu tokens, %.3f s, %.3f tokens/s\n",
+            name, ids.size(), seconds, ids.size() / seconds);
     };
     conditioning result;
-    branch(positive_ids, result.positive);
-    branch(negative_ids, result.negative);
+    branch("positive", positive_ids, result.positive);
+    branch("negative", negative_ids, result.negative);
     result.positive_rows = int32_t(positive_ids.size());
     result.negative_rows = int32_t(negative_ids.size());
     return result;
@@ -243,10 +297,26 @@ int inspect(const options & args) {
         std::fwrite(data, 1, length, stdout);
         std::fputc('\n', stdout);
     };
-    if (!llama_magi2_preview_facts(model.c_str(),
+    const char * text_encoder = optional(args, "--text-encoder");
+    const char * prompt_path = optional(args, "--prompt-file");
+    const char * negative_path = optional(args, "--negative-prompt-file");
+    if ((text_encoder == nullptr) != (prompt_path == nullptr) || (negative_path && !prompt_path)) {
+        throw std::invalid_argument("prompt-specific MAGI-2 facts require both --text-encoder and --prompt-file");
+    }
+    int32_t cond_rows = 1, uncond_rows = 0;
+    if (text_encoder) {
+        ggml_backend_load_all();
+        auto params = text_encoder_params(text_encoder);
+        const auto vocab = open_text_encoder_vocab(params);
+        cond_rows = int32_t(tokenize(vocab.get(), prompt_file(prompt_path)).size());
+        const auto negative = negative_path ? prompt_file(negative_path) : llama_magi2_preview_default_negative_prompt();
+        uncond_rows = int32_t(tokenize(vocab.get(), negative).size());
+        if (!cond_rows) { throw std::runtime_error("positive prompt has no tokens"); }
+    }
+    if (!llama_magi2_preview_facts_for_request(model.c_str(),
             number<int32_t>(args, "--width", 448, 16, INT32_MAX),
             number<int32_t>(args, "--height", 256, 16, INT32_MAX),
-            number<int32_t>(args, "--steps", 100, 1, 100), write, nullptr, error, sizeof(error))) {
+            number<int32_t>(args, "--steps", 100, 1, 100), cond_rows, uncond_rows, write, nullptr, error, sizeof(error))) {
         throw std::runtime_error(error);
     }
     return 0;
@@ -273,6 +343,7 @@ int run(const options & args) {
     const int32_t height = number<int32_t>(args, "--height", 256, 16, INT32_MAX);
     const int32_t steps = number<int32_t>(args, "--steps", 100, 1, 100);
     const uint64_t seed = number<uint64_t>(args, "--seed", 42, 0, UINT64_MAX);
+    const uint64_t dense_budget = number<uint64_t>(args, "--dense-device-budget", 0, 1, UINT64_MAX);
     const auto default_threads = std::clamp(common_cpu_get_num_math(), 1, GGML_MAX_N_THREADS);
     const int32_t threads = number<int32_t>(args, "--threads", default_threads, 1, GGML_MAX_N_THREADS);
     const int32_t batch_threads = number<int32_t>(args, "--batch-threads", threads, 1, GGML_MAX_N_THREADS);
@@ -316,15 +387,22 @@ int run(const options & args) {
     if (!ssd) { throw std::runtime_error(error); }
 
     std::fprintf(stderr, "MAGI-2 encoding text\n");
-    // Do not attach the denoiser trace or CUDA model placement to the CPU-only Qwen context.
-    std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> text_ssd(
-        llama_ssd_options_create(settings, nullptr, 0, nullptr, error, sizeof(error)), llama_ssd_options_free);
+    // The wrapper distinguishes explicit settings from its denoiser's derived reserve.
+    int32_t encoder_reserve = llama_magi2_preview_encoder_explicit_vram_reserve(ssd.get());
+    if (const char * setting = optional(args, "--encoder-vram-reserve-mib")) {
+        encoder_reserve = std::string_view(setting) == "auto" ? -1 :
+            number<int32_t>(args, "--encoder-vram-reserve-mib", -1, 0, 8192);
+    }
+    std::shared_ptr<llama_ssd_options> text_ssd(
+        llama_magi2_preview_encoder_options(ssd.get(), error, sizeof(error)), llama_ssd_options_free);
     if (!text_ssd) { throw std::runtime_error(error); }
     const auto text = encode_text(text_encoder.c_str(), prompt, negative, threads, batch_threads,
-        decode.get(), batch.get(), text_ssd.get());
+        decode.get(), batch.get(), std::move(text_ssd), encoder_reserve);
     if (interrupted) { return 130; }
+    const llama_magi2_preview_dense_budget budget{dense_budget, width, height, steps, text.positive_rows, text.negative_rows};
     std::unique_ptr<llama_magi2_preview_session, decltype(&llama_magi2_preview_close)> session(
-        llama_magi2_preview_open(model.c_str(), device.c_str(), batch_threads, ssd.get(), error, sizeof(error)),
+        llama_magi2_preview_open_budgeted(model.c_str(), device.c_str(), batch_threads, ssd.get(),
+            &budget, error, sizeof(error)),
         llama_magi2_preview_close);
     if (!session) { throw std::runtime_error(error); }
     if (!llama_magi2_preview_set_threadpool(session.get(), shared_pool ? decode.get() : batch.get(), error, sizeof(error))) {
@@ -344,6 +422,9 @@ int run(const options & args) {
     if (status != LLAMA_MAGI2_PREVIEW_OK) { throw std::runtime_error(error); }
     std::fprintf(stderr, "MAGI-2 denoise %.3f s, %llu expert reads, %llu read bytes\n",
         stats.denoise_us / 1e6, (unsigned long long) stats.expert_reads, (unsigned long long) stats.expert_read_bytes);
+    if (!llama_magi2_preview_begin_media(session.get(), error, sizeof(error))) {
+        throw std::runtime_error(error);
+    }
 
     std::fprintf(stderr, "MAGI-2 decoding video\n");
     std::vector<uint8_t> rgb(size_t(width) * size_t(height) * rgb_stride);
@@ -375,6 +456,7 @@ int main(int argc, char ** argv) {
         if (args.front() == "--model-facts") {
             return inspect(parse({args.begin() + 1, args.end()}));
         }
+        common_init();
         std::signal(SIGINT, on_interrupt);
         return run(parse(args));
     } catch (const std::exception & e) {

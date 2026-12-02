@@ -93,6 +93,7 @@ struct llama_context {
     bool host_reserve(size_t bytes);
     ssd::result<ssd::host::allocation_ticket> host_take(size_t bytes);
     void host_note_memory_change() noexcept;
+    ggml_backend_sched_ssd_copy_stats dense_copy_stats() const;
 
 
     const llama_model   & get_model()   const;
@@ -281,6 +282,7 @@ private:
 
 public:
     uint32_t graph_max_nodes(uint32_t n_tokens) const;
+    const ssd::runtime_services * ssd_services() const { return ssd_runtime ? &ssd_runtime->services : nullptr; }
 
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;

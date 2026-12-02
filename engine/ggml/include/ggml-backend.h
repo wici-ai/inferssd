@@ -51,6 +51,7 @@ extern "C" {
         GGML_BACKEND_BUFFER_USAGE_WEIGHTS = 1,
         GGML_BACKEND_BUFFER_USAGE_COMPUTE = 2,
         GGML_BACKEND_BUFFER_USAGE_SSD_KV = 3, // CPU-mapped KV that accelerators must stage
+        GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT = 4, // file extents materialized by the CPU executor
     };
 
     GGML_API const char *                   ggml_backend_buffer_name          (ggml_backend_buffer_t buffer);
@@ -373,6 +374,7 @@ extern "C" {
         uint64_t dense_readahead;
     };
     GGML_API void                 ggml_backend_sched_ssd_copy_stats_get(ggml_backend_sched_t sched, struct ggml_backend_sched_ssd_copy_stats * stats);
+    GGML_API int                  ggml_backend_sched_ssd_prepared_streams(ggml_backend_sched_t sched);
 
     // Same-build extension: borrowed from the owning context until the scheduler
     // is destroyed. ggml-base has no dependency on any SSD implementation/backend.

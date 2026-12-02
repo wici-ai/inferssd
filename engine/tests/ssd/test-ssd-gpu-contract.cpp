@@ -4,6 +4,13 @@
 #include <cassert>
 
 int main() {
+    using ssd::gpu::select_stream_source;
+    using ssd::gpu::stream_source;
+    assert(select_stream_source(false, true, false) == stream_source::mapped);
+    assert(select_stream_source(false, true, true) == stream_source::direct);
+    assert(select_stream_source(true, true, false) == stream_source::pinned);
+    assert(select_stream_source(false, false, true) == stream_source::host);
+
     ssd::platform::file_identity file;
     file.device = 7; file.id_lo = 11; file.id_hi = 29; file.size = 4096;
     file.mtime_ns = 13000000017; file.ctime_ns = -1000000000 + 23; // before the epoch: -1 s + 23 ns

@@ -33,13 +33,16 @@ struct preview_denoise_stats {
 };
 using preview_block_progress = std::function<void(size_t step, int32_t layer, uint64_t wall_us)>;
 
+// Uses the same persistent tensor declarations as the actual request.
+size_t preview_request_bytes(const preview_t2v_layout & layout, int32_t steps, ggml_backend_buffer_type_t buft);
+
 // One denoiser request on the caller's existing native graph scheduler,
 // SSD context, and device. The materialized model and the same sink survive
 // all steps (and may survive this request). Does not encode text or media.
 // Output buffers are distinct and caller-owned; no synthetic condition is
 // quietly substituted when replaying a reference request.
 preview_denoise_stats run_preview_denoiser(
-        const llama_magi2_preview_model & model, llama_ssd_cpu_sink_runtime & runtime,
+        llama_magi2_preview_model & model, llama_ssd_cpu_sink_runtime & runtime,
         ggml_backend_sched_t sched, ggml_backend_t cpu, ggml_backend_t target,
         const preview_t2v_layout & layout, int32_t steps,
         const preview_replay_inputs & input, const preview_denoise_outputs & output,

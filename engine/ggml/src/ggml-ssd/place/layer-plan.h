@@ -335,8 +335,9 @@ inline size_t ssd_place_ring_best_prefix(const ssd_place_lanes & l, const ssd_pl
 //          experts) and a longer one on its batched engine (one chain an expert over its tokens). Each engine has the
 //          line of experts in device memory and the line of moved ones (computed in place from host memory where
 //          the GPU reads it so, else from device memory after their copies; unmeasured: the device line).
-//   CPU    one token: the measured time of a one-token expert; longer: the grouped path's fixed + per route. At one
-//          token the CPU may start an expert's up and gate once those two roles are in (cpu_early of its time).
+//   CPU    one token: the measured time of a one-token expert per route (shared experts in multi-row decode scale
+//          linearly by routes); longer: the grouped path's fixed + per route. At one token the CPU may start an
+//          expert's up and gate once those two roles are in (cpu_early of its time).
 //   link   a copy from page-locked host memory is DMA on its own stream at the measured rate; one from pageable memory
 //          is staged by the GPU's worker at the measured pageable rate (the worker waits, the chains it launched run
 //          on). Either is the pipeline's first stage: the GPU computes another expert meanwhile. At one token the
@@ -379,7 +380,7 @@ struct ssd_place_table {
     bool in_place_only = false;                // and it has no device memory to copy to: nothing to compare with
     bool one(int ntokens) const { return ntokens <= vector_tokens; }
     const ssd_place_engine & engine(int ntokens) const { return one(ntokens) ? vector : batched; }
-    double cpu(int ntokens, double routes) const { return one(ntokens) ? cpu_one_us : cpu_fixed_us + cpu_route_us * routes; }
+    double cpu(int ntokens, double routes) const { return one(ntokens) ? cpu_one_us * routes : cpu_fixed_us + cpu_route_us * routes; }
 };
 // One expert of the layer as its caller has it.
 struct ssd_place_item {

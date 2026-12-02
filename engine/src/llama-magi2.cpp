@@ -5,7 +5,10 @@
 #include "ggml-cpu.h"
 #include "models/magi2-preview-denoiser.h"
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 
@@ -17,6 +20,7 @@
 #include "models/magi2-audio-runtime.h"
 #include "models/magi2-transformer.h"
 #include "ssd/options.h"
+#include "ssd/dense-homes.h"
 #include "ssd/cpu-runtime.h"
 
 struct llama_magi2_preview_session {
@@ -29,6 +33,40 @@ struct llama_magi2_preview_session {
     std::unique_ptr<llama_ssd_context> runtime;
     llama_ssd_executor_group experts;
     std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> sched{nullptr, ggml_backend_sched_free};
+
+    ~llama_magi2_preview_session() {
+        release_denoiser();
+        // CUDA borrows runtime services through backend destruction.
+        gpu.reset();
+    }
+
+    void release_denoiser() noexcept {
+        if (sched) {
+            ggml_backend_sched_synchronize(sched.get());
+            sched.reset();
+        }
+        if (!experts.executors.empty()) { experts.primary().release_storage(); }
+        if (runtime) {
+            runtime->stream.release_ring();
+            runtime->gpu_transport.reset();
+            runtime->services.gpu_transport = nullptr;
+        }
+        model.reset();
+        if (runtime) {
+            runtime->sources = {};
+            runtime->source_owner.reset();
+            if (runtime->services.host) { (void) runtime->services.host->note_known_memory_change(); }
+        }
+    }
+
+    void create_scheduler() {
+        ggml_backend_t backends[] = {target, cpu.get()};
+        ggml_backend_buffer_type_t bufts[] = {ggml_backend_get_default_buffer_type(target),
+            ggml_backend_get_default_buffer_type(cpu.get())};
+        sched.reset(ggml_backend_sched_new(backends, bufts, gpu ? 2 : 1,
+            llama_magi2::preview_graph_nodes, false, false));
+        if (!sched) { throw std::runtime_error("cannot create native MAGI-2 graph scheduler"); }
+    }
 };
 #endif
 
@@ -56,11 +94,78 @@ bool supports_preview_graph(ggml_backend_dev_t device) {
     return ggml_backend_dev_supports_op(device, ggml_mul_mat(ctx, weights, input)) &&
            ggml_backend_dev_supports_op(device, attention);
 }
+
 #endif
 } // namespace
 
+static llama_ssd_options * preview_encoder_options(const llama_ssd_options * settings, int32_t reserve_mib,
+        char * error, size_t error_size) {
+    error_to(error, error_size, "");
+#if defined(LLAMA_SSD_STORE)
+    try {
+        constexpr std::array<const char *, 2> host_keys = {"host.budget_mib", "host.headroom_mib"};
+        std::array<std::string, host_keys.size() + 1> literals;
+        std::array<llama_ssd_override, host_keys.size() + 1> overrides{};
+        size_t count = 0;
+        if (settings) {
+            for (const auto * key : host_keys) {
+                const auto * setting = settings->settings.find(key);
+                if (!setting || setting->origin == "default") { continue; }
+                literals[count] = std::to_string(*settings->settings.integer(key));
+                overrides[count] = {key, literals[count].c_str()};
+                ++count;
+            }
+        }
+        if (reserve_mib >= 0) {
+            literals[count] = std::to_string(reserve_mib);
+            overrides[count] = {"vram.reserve_mib", literals[count].c_str()};
+            ++count;
+        }
+        return llama_ssd_options_create(nullptr, overrides.data(), count, nullptr, error, error_size);
+    } catch (const std::exception & e) {
+        error_to(error, error_size, e.what());
+    } catch (...) {
+        error_to(error, error_size, "cannot prepare MAGI-2 text encoder settings");
+    }
+#else
+    (void) settings; (void) reserve_mib;
+    error_to(error, error_size, "this build lacks the native InferSSD source store");
+#endif
+    return nullptr;
+}
+
+llama_ssd_options * llama_magi2_preview_encoder_options(const llama_ssd_options * denoiser,
+        char * error, size_t error_size) {
+    return preview_encoder_options(denoiser, -1, error, error_size);
+}
+
+int32_t llama_magi2_preview_encoder_explicit_vram_reserve(const llama_ssd_options * settings) {
+#if defined(LLAMA_SSD_STORE)
+    if (settings) {
+        const auto * value = settings->settings.find("vram.reserve_mib");
+        if (value && value->origin != "default") {
+            return int32_t(*settings->settings.integer("vram.reserve_mib"));
+        }
+    }
+#else
+    (void) settings;
+#endif
+    return -1;
+}
+
+llama_ssd_options * llama_magi2_preview_encoder_gpu_options(const llama_ssd_options * settings, int32_t reserve_mib,
+        char * error, size_t error_size) {
+    return preview_encoder_options(settings, reserve_mib, error, error_size);
+}
+
 bool llama_magi2_preview_facts(const char * manifest, int32_t width, int32_t height, int32_t steps,
         llama_magi2_preview_facts_sink sink, void * userdata, char * error, size_t error_size) {
+    return llama_magi2_preview_facts_for_request(manifest, width, height, steps, 1, 0, sink, userdata, error, error_size);
+}
+
+bool llama_magi2_preview_facts_for_request(const char * manifest, int32_t width, int32_t height, int32_t steps,
+        int32_t cond_rows, int32_t uncond_rows, llama_magi2_preview_facts_sink sink, void * userdata,
+        char * error, size_t error_size) {
     error_to(error, error_size, "");
 #if defined(LLAMA_SSD_STORE)
     try {
@@ -69,7 +174,7 @@ bool llama_magi2_preview_facts(const char * manifest, int32_t width, int32_t hei
         }
         using nlohmann::json;
         using namespace llama_magi2;
-        const preview_t2v_layout request(width, height, 1, 0);
+        const preview_t2v_layout request(width, height, cond_rows, uncond_rows);
         const auto model = llama_magi2_preview_model::open(manifest);
         const auto layout = ssd::store::expert_layout::build(model->routed_layers(), model->source());
         const auto & experts = *layout.abi(); // This checkpoint has one logical BF16 expert layout.
@@ -112,16 +217,10 @@ bool llama_magi2_preview_facts(const char * manifest, int32_t width, int32_t hei
                 {"expert_bytes", cache_bytes}, {"expert_read_bytes", read_bytes},
                 {"format_bytes", json::array({{"BF16", cache_bytes * experts.experts * experts.n_layers}})}}},
         };
-        // A lower bound from the two persistent residuals and the latents that
-        // span denoising steps. The runtime still admits the actual graphs and decoders.
-        const uint64_t latent_elements = request.video_rows() * preview_video_channels +
-                request.audio_rows() * preview_audio_channels;
-        const uint64_t workspace = 2 * sizeof(uint16_t) * preview_hidden * preview_streams * request.packed_rows()
-                + (steps > 1 ? 9 : 4) * sizeof(float) * latent_elements;
-
         ggml_backend_load_all();
         auto * cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         if (!cpu) { throw std::runtime_error("MAGI-2 Preview requires a CPU backend"); }
+        const auto workspace = preview_request_bytes(request, steps, ggml_backend_dev_buffer_type(cpu));
         json devices = json::array();
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             auto * dev = ggml_backend_dev_get(i);
@@ -137,22 +236,31 @@ bool llama_magi2_preview_facts(const char * manifest, int32_t width, int32_t hei
             using device_support = bool (*)(ggml_backend_dev_t);
             const auto bf16 = reinterpret_cast<device_support>(
                     ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_bf16_output_inner"));
-            // The graph lane transposes these weights. CUDA can keep the dense
-            // graph on the GPU while the CPU computes the unsupported expert layout.
-            // The discrete Vulkan tier has not been qualified for this graph.
-            if (!bf16 && provider->format) { continue; }
+            // The shared graph lane transposes these weights even if it also exposes a decode format.
+            // A device-resident tier must report its output-inner support explicitly.
+            if (!bf16 && provider->residency) { continue; }
             const auto shared = reinterpret_cast<device_support>(
                     ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_shares_host_memory"));
             ggml_backend_dev_props props{};
             ggml_backend_dev_get_props(dev, &props);
             if (!bf16 && type != GGML_BACKEND_DEVICE_TYPE_IGPU && !props.caps.buffer_from_host_ptr) { continue; }
             if (!supports_preview_graph(dev)) { continue; }
-            devices.push_back({{"name", props.name}, {"backend", ggml_backend_reg_name(reg)},
+            const auto buft = ggml_backend_dev_buffer_type(dev);
+            if (!buft) { continue; }
+            const uint64_t request_bytes = preview_request_bytes(request, steps, buft);
+            json candidate = {{"name", props.name}, {"backend", ggml_backend_reg_name(reg)},
                 {"free_bytes", props.memory_free}, {"gpu_experts", !bf16 || bf16(dev)},
                 {"pci_bus_id", props.device_id ? json(props.device_id) : json(nullptr)},
-                {"shared_memory", shared ? shared(dev) : type == GGML_BACKEND_DEVICE_TYPE_IGPU}});
+                {"shared_memory", shared ? shared(dev) : type == GGML_BACKEND_DEVICE_TYPE_IGPU},
+                {"resident_working_bytes", llama_magi2_preview_resident_bytes(buft) + request_bytes}};
+            if (llama_ssd_device_streams(dev)) {
+                candidate["staged_working_bytes"] = llama_magi2_preview_resident_bytes(buft, true) +
+                    llama_magi2_preview_stream_workspace(request_bytes);
+            }
+            devices.push_back(std::move(candidate));
         }
-        const auto payload = json{{"model", facts}, {"cpu", ggml_backend_dev_name(cpu)},
+        const auto payload = json{{"model", facts}, {"cpu", ggml_backend_dev_name(cpu)}, {"cond_rows", cond_rows},
+            {"uncond_rows", uncond_rows},
             {"devices", devices}, {"minimum_workspace_bytes", workspace},
             {"checkpoint_format", experts.nvfp4 ? "NVFP4" : "BF16"}}.dump();
         sink(payload.data(), payload.size(), userdata);
@@ -163,7 +271,8 @@ bool llama_magi2_preview_facts(const char * manifest, int32_t width, int32_t hei
         error_to(error, error_size, "unknown native MAGI-2 planning error");
     }
 #else
-    (void) manifest; (void) width; (void) height; (void) steps; (void) sink; (void) userdata;
+    (void) manifest; (void) width; (void) height; (void) steps; (void) cond_rows; (void) uncond_rows;
+    (void) sink; (void) userdata;
     error_to(error, error_size, "this build lacks the native InferSSD source store");
 #endif
     return false;
@@ -200,11 +309,21 @@ bool llama_magi2_preview_initialize_noise(int32_t width, int32_t height, uint64_
 llama_magi2_preview_session * llama_magi2_preview_open(
         const char * manifest, const char * device, int32_t cpu_threads,
         const llama_ssd_options * options, char * error, size_t error_size) {
+    return llama_magi2_preview_open_budgeted(manifest, device, cpu_threads, options, nullptr, error, error_size);
+}
+
+llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
+        const char * manifest, const char * device, int32_t cpu_threads,
+        const llama_ssd_options * options, const llama_magi2_preview_dense_budget * budget,
+        char * error, size_t error_size) {
     error_to(error, error_size, "");
 #if defined(LLAMA_SSD_STORE)
     try {
         if (!manifest || !manifest[0] || !device || !device[0] || cpu_threads < 1) {
             throw std::invalid_argument("missing MAGI-2 Preview manifest, exact device name or CPU thread count");
+        }
+        if (budget && (budget->steps < 1 || budget->steps > llama_magi2::preview_inference_steps)) {
+            throw std::invalid_argument("invalid MAGI-2 placement request");
         }
         ggml_backend_load_all();
         auto * cpu_device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -246,14 +365,46 @@ llama_magi2_preview_session * llama_magi2_preview_open(
                 throw std::runtime_error("requested GPU lacks a native InferSSD expert provider");
             }
         }
-        ggml_backend_t backends[] = {result->target, result->cpu.get()};
-        ggml_backend_buffer_type_t bufts[] = {ggml_backend_get_default_buffer_type(result->target),
-            ggml_backend_get_default_buffer_type(result->cpu.get())};
-        result->model->materialize(*result->runtime, result->cpu.get(), bufts[0]);
+        const auto resident_type = ggml_backend_get_default_buffer_type(result->target);
+        const uint64_t workspace = budget ? llama_magi2::preview_request_bytes(
+                llama_magi2::preview_t2v_layout(budget->width, budget->height, budget->cond_rows, budget->uncond_rows),
+                budget->steps, resident_type) : 0;
+        uint64_t dense_budget = budget ? budget->bytes : 0;
+        if (result->gpu && result->runtime->services.gpu_transport && llama_ssd_device_streams(target_device)) {
+            size_t available = 0, total = 0;
+            ggml_backend_dev_memory(target_device, &available, &total);
+            if (total) {
+                // The planner's budget is already net of reserve. Refresh it from the same backend
+                // that fits GGUF models and intersect only once with its new net device room.
+                const auto reserve = result->runtime->services.gpu_reserve_bytes;
+                uint64_t room = available > reserve ? available - reserve : 0;
+                const auto & services = result->runtime->services;
+                const bool shared = services.gpu->device_is_unified(services.gpu_device);
+                if (shared && services.host) {
+                    const auto host_room = services.host->measure(0);
+                    if (host_room) { room = std::min(room, host_room.value.surplus()); }
+                }
+                if (!room) { throw std::runtime_error("no MAGI-2 GPU placement room remains"); }
+                const auto resident = llama_magi2_preview_resident_bytes(resident_type);
+                if (workspace) {
+                    // Shared devices can keep the complete model without creating a second host home.
+                    // A staged request reserves its graph before keeping optional blocks.
+                    if (dense_budget || !shared || workspace > room || resident > room - workspace) {
+                        dense_budget = dense_budget ? std::min(dense_budget, room) : room;
+                    }
+                } else if (resident > room) {
+                    throw std::invalid_argument("MAGI-2 SSD staging requires the request dimensions and token counts");
+                }
+            }
+        }
+        if (dense_budget && !workspace) {
+            throw std::invalid_argument("MAGI-2 SSD staging requires the request dimensions and token counts");
+        }
+        result->model->materialize(*result->runtime, result->cpu.get(),
+            resident_type, dense_budget, workspace);
         result->model->bind_experts(*result->runtime, result->experts, llama_ssd_next_context_epoch());
-        result->sched.reset(ggml_backend_sched_new(backends, bufts, result->gpu ? 2 : 1,
-            llama_magi2::preview_graph_nodes, false, false));
-        if (!result->sched) { throw std::runtime_error("cannot create native MAGI-2 graph scheduler"); }
+        result->create_scheduler();
+        result->runtime->stream.attach(result->sched.get());
         return result.release();
     } catch (const std::exception & e) {
         error_to(error, error_size, e.what());
@@ -261,7 +412,7 @@ llama_magi2_preview_session * llama_magi2_preview_open(
         error_to(error, error_size, "unknown native MAGI-2 open error");
     }
 #else
-    (void) manifest; (void) device; (void) cpu_threads; (void) options;
+    (void) manifest; (void) device; (void) cpu_threads; (void) options; (void) budget;
     error_to(error, error_size, "this build lacks the native InferSSD source store");
 #endif
     return nullptr;
@@ -303,7 +454,9 @@ enum llama_magi2_preview_status llama_magi2_preview_denoise(
     if (stats) { *stats = {}; }
 #if defined(LLAMA_SSD_STORE)
     try {
-        if (!session || !request) { throw std::invalid_argument("missing native MAGI-2 session or request"); }
+        if (!session || !session->model || !request) {
+            throw std::invalid_argument("MAGI-2 denoising requires an open denoiser and request");
+        }
         const auto & r = *request;
         const llama_magi2::preview_t2v_layout layout(r.width, r.height, r.cond_rows, r.uncond_rows);
         const llama_magi2::preview_replay_inputs input{r.initial_video.data, r.initial_audio.data,
@@ -336,6 +489,26 @@ enum llama_magi2_preview_status llama_magi2_preview_denoise(
     return LLAMA_MAGI2_PREVIEW_ERROR;
 }
 
+bool llama_magi2_preview_begin_media(llama_magi2_preview_session * session, char * error, size_t error_size) {
+    error_to(error, error_size, "");
+#if defined(LLAMA_SSD_STORE)
+    try {
+        if (!session) { throw std::invalid_argument("missing native MAGI-2 session"); }
+        if (session->model) { session->release_denoiser(); }
+        if (!session->sched) { session->create_scheduler(); }
+        return true;
+    } catch (const std::exception & e) {
+        error_to(error, error_size, e.what());
+    } catch (...) {
+        error_to(error, error_size, "cannot release the native MAGI-2 denoiser");
+    }
+#else
+    (void) session;
+    error_to(error, error_size, "this build lacks the native InferSSD source store");
+#endif
+    return false;
+}
+
 bool llama_magi2_preview_decode_video_rgb8(llama_magi2_preview_session * session, const char * turbo_manifest,
         int32_t width, int32_t height, llama_magi2_const_f32 denoised_video, uint8_t * rgb, size_t rgb_bytes,
         llama_magi2_preview_video_stats * stats, char * error, size_t error_size) {
@@ -343,7 +516,7 @@ bool llama_magi2_preview_decode_video_rgb8(llama_magi2_preview_session * session
     if (stats) { *stats = {}; }
 #if defined(LLAMA_SSD_STORE)
     try {
-        if (!session || !turbo_manifest || !turbo_manifest[0]) {
+        if (!session || !session->sched || !turbo_manifest || !turbo_manifest[0]) {
             throw std::invalid_argument("missing MAGI-2 session or Turbo Video VAE manifest");
         }
         const llama_magi2::preview_t2v_layout layout(width, height, 1, 0);
@@ -374,7 +547,7 @@ bool llama_magi2_preview_decode_audio_pcm(llama_magi2_preview_session * session,
     if (stats) { *stats = {}; }
 #if defined(LLAMA_SSD_STORE)
     try {
-        if (!session || !audio_manifest || !audio_manifest[0]) {
+        if (!session || !session->sched || !audio_manifest || !audio_manifest[0]) {
             throw std::invalid_argument("missing MAGI-2 session or Stable Audio manifest");
         }
         auto result = llama_magi2::run_magi2_audio_native_pcm(session->experts.primary(), session->sched.get(),

@@ -1108,7 +1108,7 @@ struct ssd_cpu_sink {
             throw std::runtime_error("DYNAMIC_ROWS and ROW_WEIGHTS are mutually exclusive row schedulers");
         }
         vram.initialize(ready_first, configuration, layout);
-        if (vram.context && !vram.prefill_only) {
+        if (vram.holds_experts()) {
             cache.tier_held = [](void * p, int32_t layer, const int32_t * experts, int count, uint8_t * out) {
                 static_cast<const sink_vram *>(p)->held(layer, experts, count, out); };
             cache.tier_held_arg = &vram;
@@ -2291,21 +2291,24 @@ struct ssd_cpu_sink {
     // (run_nonblocking_down_schedule). On a discrete GPU only from page-locked memory (the RAM slot, or the ring once
     // registered) at a measured copy rate, and with a device target (the expert's admission reservation, else one of
     // the tier's free scratch slots). A RAM hit the plan would have moved had its slot been page-locked goes to the
-    // front of the registrar's queue. A run of several rows computes every expert the tier does not hold on the CPU:
-    // the tier's host jobs take a one-row layer's input.
+    // front of the registrar's queue. A run of several rows moves host experts only on an in-place-only graph lane
+    // (which serves multi-row launch_rows); residency tiers keep non-resident multi-row experts on the CPU.
     void plan_decode_layer() {
         plan.valid = false;
         plan.gpu.assign(requests.size(), 0);
-        if (!host_gpu_enabled || !nonblocking_down_sched || !vram.host_ready() || !(learning.cpu_expert_us > 0) ||
-                io_requests.size() > slots.size() || run_rows > 1) { return; }
+        if (!host_gpu_enabled || !nonblocking_down_sched || !vram.host_ready() || !(learning.cpu_expert_us > 0)) { return; }
         ssd_vram_host_costs c = {};
         vram.host_api->costs2(vram.context, &c);
         const bool in_place = c.in_place != 0;
+        const bool multi_row_host = c.in_place_only != 0;
+        const bool ring_wraps = io_requests.size() > slots.size();
+        if ((run_rows > 1 || ring_wraps) && !multi_row_host) { return; }
         if (!in_place) { host_lock_decide(); }
         if (!in_place && !host_lock.enabled) { return; }
         auto reserved = [&](size_t i) { return i < 64 && ((c.reserved_rows >> i) & 1u); };
-        auto items = vram.place_items(requests, [](size_t) { return 1; },
-            [](size_t) { return true; }, [&](size_t i) { return !reserved(i); });
+        auto items = vram.place_items(requests, [&](size_t i) { return int(route_begin[i + 1] - route_begin[i]); },
+            [&](size_t i) { return !ring_wraps || requests[i].cache_hit >= 0; },
+            [&](size_t i) { return !reserved(i); });
         const auto pending = prefetch_pending_mb();
         ssd::place::describe_decode(plan, items, pending);
         ssd_place_limits limits;
@@ -2386,8 +2389,11 @@ struct ssd_cpu_sink {
     // the driver), and unregistered before the ring reallocates or frees it (reserve_ring, the destructor). A refused
     // registration leaves the ring pageable and is not retried before the next allocation.
     void ring_lock() {
-        if (ring_pages.tried || !vram.context || !vram.prefill_enabled || !vram.host_api || !vram.prefill_api ||
-                !vram.prefill_api->transient_available(vram.context) || slots.empty()) { return; }
+        if (ring_pages.tried || !vram.context || !vram.host_api || slots.empty()) { return; }
+        const bool prefill_ready = vram.prefill_enabled && vram.prefill_api &&
+            vram.prefill_api->transient_available(vram.context);
+        const bool decode_host = vram.host_ready();
+        if (!prefill_ready && !decode_host) { return; }
         ssd_vram_host_costs c = {};
         vram.host_api->costs2(vram.context, &c);
         if (c.in_place && !c.in_place_only) { return; }  // the GPU reads the ring in place: nothing to page-lock
@@ -2469,6 +2475,25 @@ struct ssd_cpu_sink {
             cache.page_slots() && uintptr_t(cache.arena) % cache.page_size == 0;
         GGML_LOG_INFO("[ssd_host_import] reason=decided enabled=%d in_place=%d in_place_only=%d stride=%zu\n",
             int(slot_imports.enabled), int(c.in_place), int(c.in_place_only), cache.stride);
+    }
+    // Ensures a RAM cache slot is persistently registered for zero-copy in-place GPU reads (decode).
+    // Unregistered on slot discard (host_unlock / sink_cache::before_discard) and sink teardown (host_lock_stop).
+    void slot_import_ensure(int entry) {
+        if (entry < 0) { return; }
+        slot_import_decide();
+        if (!slot_imports.enabled) { return; }
+        auto & imported = slot_imports.imported;
+        if (imported.size() != cache.entries.size()) { imported.resize(cache.entries.size(), 0); }
+        if (size_t(entry) >= imported.size() || imported[size_t(entry)]) { return; }
+        const auto start = sink_clock::now();
+        if (vram.register_host(cache.arena + cache.offsets[size_t(entry)], size_t(cache.slot_bytes(size_t(entry))))) {
+            imported[size_t(entry)] = 1;
+            ++slot_imports.registered;
+        } else {
+            ++slot_imports.failures;
+        }
+        slot_imports.register_us += elapsed_us(start);
+        slot_imports.report = true;
     }
     // Before a prefill pass launches on the GPU: each slot it moves an expert from, registered for in-place reads. A
     // refusal leaves that expert to be copied, as before. What an earlier pass left registered (it failed before its
@@ -4050,13 +4075,22 @@ struct ssd_cpu_sink {
                 }
                 std::vector<ssd_vram_host_job> jobs;
                 std::vector<std::array<const void *, 3>> payloads;
+                bool needs_ring_import = false;
                 for (size_t i : gpu_batch) {
                     const auto & r = requests[i];
+                    const int entry = r.cache_hit >= 0 ? r.cache_hit : r.cache_admit;
+                    if (entry >= 0) { slot_import_ensure(entry); }
+                    else if (!ring_pages.tried) { needs_ring_import = true; }
                     const std::array<const void *, 3> roles = { payload(i, 0), payload(i, 1), payload(i, 2) };
                     payloads.push_back(roles);
                     // A post-norm model weights each expert after its norm (the reduction below), as the
                     // resident tier requests do: the GPU returns the unweighted output.
                     jobs.push_back({ int32_t(i), post_exp_norm ? 1.0f : r.weight, { roles[0], roles[1], roles[2] } });
+                }
+                if (needs_ring_import && vram.context && vram.host_api) {
+                    ssd_vram_host_costs c = {};
+                    vram.host_api->costs2(vram.context, &c);
+                    if (c.in_place && c.in_place_only) { ring_lock(); }
                 }
                 if (vram.launch_host(jobs)) {
                     place.gpu_experts += jobs.size();
@@ -4251,6 +4285,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
     sink->reset_nvfp4_read_timing();
     sink->requests.clear();
     sink->begin_observation(layer, false);
+    const char * phase = "prefill admission";
     try {
         if (index < 0) { throw std::runtime_error("CPU sink prefill of a layer that is not a routed layer"); }
         sink->begin_participants(false);
@@ -4285,13 +4320,16 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         batch->gpu_ssd_transient_upload_us = 0.0;
         batch->ram_experts = batch->ram_routes = batch->ram_bytes = 0;
         batch->ssd_experts = batch->ssd_routes = batch->ssd_bytes = 0;
+        phase = "expert request weights";
         std::vector<float> weights(static_cast<size_t>(nexperts), 1.0f);
+        phase = "expert request descriptors";
         sink->prepare(index, ids, weights.data(), nexperts, false);
         if (sink->requests.size() != static_cast<size_t>(nexperts)) {
             throw std::runtime_error("CPU expert stream requires nonnegative expert IDs");
         }
         // The next layer's read-ahead plan and its RAM cache slots, taken here: the read-ahead is stopped, and neither
         // this layer's reads nor its GPU work has started.
+        phase = "expert read-ahead plan";
         sink->lookahead_measure(layer, *batch);
         sink->lookahead_plan_next(layer, batch->ntokens, batch->nslots);
         std::vector<size_t> ssd_transient_requests;
@@ -4327,6 +4365,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         };
         {
             // each request's routes in this pass: the tier seeds the layer's empty slots with the experts routed most
+            phase = "GPU route seed vector";
             std::vector<int32_t> routes(sink->requests.size(), 0);
             const size_t route_count = size_t(batch->nslots) * size_t(batch->ntokens);
             for (size_t route = 0; route < route_count; ++route) {
@@ -4335,11 +4374,14 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             }
             sink->vram.prefill_seed_routes.swap(routes);
         }
+        phase = "GPU tier layer metadata";
         batch->gpu_experts = sink->vram.prepare_prefill(sink->requests, layer, batch->activation);
+        sink->vram.retry_prefill_accumulate(batch->ntokens, batch->retry_graph_rows);
         // the batched lane streams its SSD transients through the ring
         streaming_ssd = sink->vram.prefill_batched;
         route_bytes = double(sink->vram.prefill_lane.route_bytes);
         // no read of this layer has started and the tier is idle: a quiescent point to page-lock the ring
+        phase = "expert ring registration";
         if (streaming_ssd) { sink->ring_lock(); }
         if (batch->gpu_experts) {
             const size_t route_count = size_t(batch->nslots) * size_t(batch->ntokens);
@@ -4354,6 +4396,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         // Source order is strict: retained VRAM, then a read-only leased
         // RAM entry, then a direct read. This lookup does not train or admit the
         // decode cache and an SSD miss never receives a duplicate RAM slot.
+        phase = "RAM expert lookup";
         sink->cache.prepare_prefill_read(sink->requests, layer, sink->current);
         // among the hits, the experts the previous layer's call read ahead
         sink->lookahead_count_used();
@@ -4365,6 +4408,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
                 "[ssd_prefill_staging] selected_cap=%zu ring_buffers=%zu streaming=1\n",
                 staging_limit, sink->slots.size());
         }
+        phase = "expert streaming and compute";
         sink->vram.select_prefill_transient(
             sink->requests, *batch, sink->cache, staging_limit, sink->slots.size(),
             sink->place_table(batch->ntokens, route_bytes));
@@ -4631,6 +4675,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         if (!published) { sink_error(error, error_size, published.error.c_str()); return false; }
         return true;
     } catch (const std::exception & e) {
+        GGML_LOG_ERROR("[ssd_prefill_failure] layer=%d phase=%s: %s\n", layer, phase, e.what());
         // Stop new submissions and drain before returning, including an
         // unexpected exception in a consumer. No user buffer may outlive I/O.
         sink->cancel_and_wait();
@@ -4991,6 +5036,17 @@ static bool sink_activation_valid(const ssd_cpu_sink_activation * activation) {
 
 namespace ssd {
 namespace cpu {
+bool expert_format_supported(const ssd_expert_format * format) noexcept {
+    if (!format) { return false; }
+    try {
+        std::string why;
+        (void) sink_expert_kernels(*format, why);
+        return why.empty();
+    } catch (...) {
+        return false;
+    }
+}
+
 result<host::allocation_ticket> take_room_configured(ssd_cpu_sink * sink, const settings::snapshot * input,
         const runtime_services * services, uint64_t host_bytes, uint64_t device_bytes, uint64_t pages) noexcept {
     if (!input || !services || !services->host) { return sink_host_failure(status::invalid, "missing host client or settings"); }

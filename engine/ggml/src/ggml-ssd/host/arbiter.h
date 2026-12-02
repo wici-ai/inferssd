@@ -149,6 +149,9 @@ class context_client {
     // executor must not hold anything they wait for.
     [[nodiscard]] result<void> set_reclaimer(const actions &) noexcept;
     void clear_reclaimer() noexcept;
+    // File-backed operands retain optional copies. Reclaim those cold ranges
+    // before asking the tuned expert RAM cache to give back its slots.
+    [[nodiscard]] result<void> set_file_weight_reclaimer(const std::function<void(uint64_t)> &) noexcept;
     // Observation/reclaim compatibility seam for an allocation outside the
     // caches: the reclaimer runs as take() runs it, and the room's limits
     // (room::within_limits) answer. It does not reserve a future allocation.

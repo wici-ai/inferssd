@@ -188,16 +188,16 @@ static server_prompt_points shared_at(int64_t n_shared, int64_t n_context = 0, s
 }
 
 // The batches update_slots fills for a prompt of n_prompt tokens from n_start, for a memory that is checkpointed only
-// between batches.
+// between batches; with at_branch (--checkpoint-branch-points), at the branch points too.
 static std::vector<int64_t> prompt_batches(int64_t n_start, int64_t n_prompt, const server_prompt_points & points,
-                                           int64_t n_batch) {
+                                           int64_t n_batch, bool at_branch = false) {
     std::vector<int64_t> batches;
     for (int64_t n_done = n_start; n_done < n_prompt;) {
         int64_t n = 0;
         while (n_done < n_prompt && n < n_batch) {
             ++n_done;
             ++n;
-            if (server_prompt_batch_stops(n_done, n_prompt, points, n_batch)) {
+            if (server_prompt_batch_stops(n_done, n_prompt, points, n_batch, at_branch)) {
                 break;
             }
         }
@@ -237,6 +237,11 @@ static void test_prompt_batches_stop_at_kept_prefixes_only() {
             "a new prompt stops at its shared and context prefixes and before its end");
     require(prompt_batches(11000, 12700, points, 65536) == std::vector<int64_t>({ 1500, 196, 4 }),
             "a prompt resumed at the shared prefix stops only at the points after it");
+    // a server that makes prefix caches stops at every point, for a checkpoint at each in the cached prompt
+    require(prompt_batches(0, 12700, points, 65536, true) == std::vector<int64_t>({ 6000, 1000, 4000, 1400, 100, 196, 4 }),
+            "with --checkpoint-branch-points a new prompt stops at its branch points too");
+    require(prompt_batches(6500, 12700, points, 65536, true) == std::vector<int64_t>({ 500, 4000, 1400, 100, 196, 4 }),
+            "and a resumed one at those after where it resumes");
 }
 
 // A sliding-window model's prompt resumed at 8192 tokens, with batches of 2048 and ubatches of 512: a batch that holds

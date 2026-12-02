@@ -435,6 +435,40 @@ int64_t pread_some(int fd, void * data, size_t bytes, uint64_t offset) {
 }
 #endif
 
+int duplicate_fd(int fd, std::string * error) {
+#if defined(_WIN32)
+    const HANDLE source = handle_of(fd);
+    if (source == INVALID_HANDLE_VALUE) {
+        describe(error, "file descriptor", "invalid handle", EBADF);
+        errno = EBADF;
+        return -1;
+    }
+    HANDLE copy = nullptr;
+    const HANDLE process = GetCurrentProcess();
+    if (!DuplicateHandle(process, source, process, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        const int code = errno_from_win32(GetLastError());
+        describe(error, "file descriptor", "DuplicateHandle", code);
+        errno = code;
+        return -1;
+    }
+    const int result = _open_osfhandle(reinterpret_cast<intptr_t>(copy), _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+    if (result < 0) {
+        const int code = errno;
+        CloseHandle(copy);
+        describe(error, "file descriptor", "_open_osfhandle", code);
+        errno = code;
+    }
+#else
+    const int result = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (result < 0) {
+        const int code = errno;
+        describe(error, "file descriptor", "F_DUPFD_CLOEXEC", code);
+        errno = code;
+    }
+#endif
+    return result;
+}
+
 std::FILE * open_stream(const char * utf8_path, std::string * error) {
     const int fd = open_buffered(utf8_path, error);
     if (fd < 0) { return nullptr; }
@@ -458,6 +492,33 @@ int stream_fd(std::FILE * stream) {
     return _fileno(stream);
 #else
     return fileno(stream);
+#endif
+}
+
+void * map_readonly(int fd, size_t bytes) {
+    uint64_t length = 0;
+    if (!file_size(fd, length)) {
+        errno = EBADF;
+        return nullptr;
+    }
+    if (!bytes || bytes > length) {
+        errno = EINVAL;
+        return nullptr;
+    }
+#if defined(_WIN32)
+    const HANDLE mapping = CreateFileMappingW(handle_of(fd), nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mapping) {
+        errno = errno_from_win32(GetLastError());
+        return nullptr;
+    }
+    void * view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, bytes);
+    const int code = view ? 0 : errno_from_win32(GetLastError());
+    CloseHandle(mapping);
+    if (!view) { errno = code; }
+    return view;
+#else
+    void * view = mmap(nullptr, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+    return view == MAP_FAILED ? nullptr : view;
 #endif
 }
 
@@ -485,6 +546,25 @@ bool pread_exact(int fd, void * data, size_t bytes, uint64_t offset, int * error
     }
     if (error) { *error = 0; }
     return true;
+}
+
+int open_direct_matching(const char * path, int indexed_fd, std::string * error) {
+    file_identity indexed;
+    if (!identity(indexed_fd, indexed)) {
+        if (error) { *error = "cannot identify the indexed file"; }
+        return -1;
+    }
+    const int fd = open_direct(path, error);
+    if (fd < 0) {
+        return -1;
+    }
+    file_identity opened;
+    if (!identity(fd, opened) || opened != indexed) {
+        close_fd(fd);
+        if (error) { *error = "direct handle differs from the indexed file"; }
+        return -1;
+    }
+    return fd;
 }
 
 } } // namespace ssd::platform
