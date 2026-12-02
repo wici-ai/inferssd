@@ -1570,14 +1570,16 @@ struct tier {
         for(int row=0;row<latent;++row)values[row]*=scale;
     }
     void run_prefill_worker(){
-        if(!format_mode || !format_api || !now().engine || !prefill_live)throw std::runtime_error("grouped prefill without an explicit-format engine");
-        const expert_format & F=now();
+        if(!format_mode || !prefill_live)throw std::runtime_error("GPU prefill without a prepared format");
         const auto worker_start=clock_type::now();
         if(group_pass){
+            if(!group_api || !group)throw std::runtime_error("GPU prefill without the batched engine");
             run_group_prefill_worker();
             prefill_job_stats.total_worker_us=micros(worker_start);
             return;
         }
+        const expert_format & F=now();
+        if(!format_api || !F.engine)throw std::runtime_error("GPU prefill without the vector engine");
         std::fill(prefill_output.begin(),prefill_output.end(),0.0f);
         // The vector engine, a call of the layer's residents a token: a pass of one token (the decode shape, whatever
         // the format). Its calls are samples of the vector engine's line, as decode's are.
