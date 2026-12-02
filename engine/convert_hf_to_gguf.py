@@ -1045,6 +1045,13 @@ class ModelBase:
         if "lfm" in config:
             # rename for LFM2-Audio
             config["text_config"] = config["lfm"]
+        if not is_mistral_format and (dir_model / "joint_head_config.json").is_file():
+            if "thinker_config" in config:
+                config["architectures"] = ["ClefOmniModel"]
+            else:
+                config["architectures"] = ["ClefModel"]
+            with (dir_model / "joint_head_config.json").open(encoding="utf-8") as f:
+                config["decision"] = json.load(f)
         return config
 
     @classmethod
@@ -20078,6 +20085,168 @@ def _index_zonos3_lm_tensors(model: Zonos3TextModel | Zonos3MmprojModel) -> dict
         if titem:
             tensors[titem[0]] = titem[1]
     return tensors
+
+
+class _ClefHeadMixin:
+    # the joint schema head, on top of the text model of the class that uses this mixin
+
+    # prompt follows joint_schema_model.py of the model repo
+    _SYSTEM_PROMPT = (
+        "Read the complete state and schema. Decide every field jointly. Each answer "
+        "must be exactly one of that field's allowed options."
+    )
+    # torch.nn.LayerNorm default, used by the head
+    _HEAD_NORM_EPS = 1e-5
+    # clef-omni puts a newline after each image, clef after all of them
+    _NEWLINE_PER_IMAGE = False
+    _DECISION_TYPE = "clef"
+
+    model_arch: gguf.MODEL_ARCH
+    hparams: dict[str, Any]
+    block_count: int
+    gguf_writer: gguf.GGUFWriter
+    dir_model: Path
+    format_tensor_name: Callable[..., str]
+    map_tensor_name: Callable[..., str]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        head = self.hparams["decision"]
+        self._n_routing = head["routing_layers"]
+        # the head blocks are named dec.blk.N, routing blocks first
+        self.tensor_map = gguf.get_tensor_name_map(self.model_arch, max(self.block_count, self._n_routing + head["layers"]))
+        self._scales: dict[str, float] = {}
+
+    def set_vocab(self):
+        super().set_vocab()
+        self.gguf_writer.add_chat_template([{"name": "systemone", "template": self._systemone_template()}])
+
+    @classmethod
+    def _systemone_template(cls) -> str:
+        def text(value: str) -> str:
+            return "{{ " + json.dumps(value) + " }}"
+
+        def render(name: str) -> str:
+            # strings are used as is, other values are compact JSON
+            return "{{ " + name + " if " + name + " is string else " + name + " | tojson(separators=[',', ':']) }}"
+
+        # the pieces of the prompt are tokenized one by one, the server gives the text that separates them (sep)
+        # and the text that starts the span of a question or of an option (mark_question, mark_option)
+        # images is one media marker per image, the vision start and end tokens are added by the server
+        # the keys of JSON objects are given in sorted order
+        option = (
+            "{% set d = o.description %}"
+            "{% if q.type == 'noul' and d is none %}"
+            "{% set d = 'The proposition is true or the answer is yes.' if o.key == 'true' else 'The proposition is false or the answer is no.' %}"
+            "{% endif %}"
+            "{{ ({'option_id': o.key} if d is none else {'description': d, 'option_id': o.key}) | tojson(separators=[',', ':']) }}"
+        )
+        if cls._NEWLINE_PER_IMAGE:
+            images = "{% for image in images %}{{ image }}" + text("\n") + "{% endfor %}"
+        else:
+            images = "{% for image in images %}{{ image }}{% endfor %}" + text("\n")
+        return (
+            text(f"<|im_start|>system\n{cls._SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\nSTATE:\n")
+            + "{% if images %}{{ sep }}" + images + "{% endif %}"
+            + "{{ sep }}" + render("state")
+            + "{{ sep }}" + text("\n\nSCHEMA FIELDS:\n")
+            + "{% for q in questions %}"
+            + "{{ sep }}" + text("\nFIELD ") + "{{ loop.index }}" + text("\nID: ") + "{{ q.id }}"
+            + text("\nTYPE: ") + "{{ q.type }}" + text("\nINSTRUCTION: ")
+            + "{{ sep }}{{ mark_question }}" + render("q.instructions")
+            + "{{ sep }}" + text("\nALLOWED OPTIONS:\n")
+            + "{% for o in q.options %}"
+            + "{{ sep }}" + text("OPTION ") + "{{ loop.index }}" + text(": ")
+            + "{{ sep }}{{ mark_option }}" + option
+            + "{{ sep }}" + text("\n")
+            + "{% endfor %}"
+            + "{{ sep }}" + text("END FIELD\n")
+            + "{% endfor %}"
+            + "{{ sep }}" + text("\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nJOINT SCHEMA DECISIONS:")
+        )
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        head = self.hparams["decision"]
+        self.gguf_writer.add_decision_type(self._DECISION_TYPE)
+        self.gguf_writer.add_decision_routing_block_count(head["routing_layers"])
+        self.gguf_writer.add_decision_block_count(head["layers"])
+        self.gguf_writer.add_decision_head_count(head["heads"])
+        self.gguf_writer.add_layer_norm_eps(self._HEAD_NORM_EPS)
+
+    def get_tensors(self) -> Iterator[tuple[str, Tensor]]:
+        yield from super().get_tensors()
+        from safetensors.torch import load_file
+        for name, data in load_file(self.dir_model / "joint_head.safetensors").items():
+            yield "joint_head." + name, data
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if not name.startswith("joint_head."):
+            yield from super().modify_tensors(data_torch, name, bid)
+            return
+
+        parts = name.split(".")
+
+        # learned scalars, stored as the values used at inference
+        if len(parts) == 2 and data_torch.ndim == 0:
+            value = float(data_torch)
+            if parts[1] == "residual_gate":
+                self._scales[parts[1]] = 1.0 / (1.0 + math.exp(-value))
+            else:
+                self._scales[parts[1]] = math.exp(min(value, math.log(100.0)))
+            if len(self._scales) == 3:
+                scales = [self._scales[k] for k in ("prior_logit_scale", "joint_logit_scale", "residual_gate")]
+                yield self.format_tensor_name(gguf.MODEL_TENSOR.DECISION_SCALES, suffix=""), torch.tensor(scales, dtype=torch.float32)
+            return
+
+        # routing blocks come first
+        if parts[1] == "layers":
+            parts[2] = str(int(parts[2]) + self._n_routing)
+        name = ".".join(parts)
+
+        # nn.MultiheadAttention keeps q, k, v in one tensor
+        for suffix in ("weight", "bias"):
+            if name.endswith(".in_proj_" + suffix):
+                prefix = name[:-len("in_proj_" + suffix)]
+                for x, data in zip("qkv", data_torch.chunk(3, dim=0)):
+                    yield self.map_tensor_name(prefix + x + "." + suffix), data
+                return
+
+        yield self.map_tensor_name(name), data_torch
+
+
+@ModelBase.register("ClefModel")
+class ClefModel(_ClefHeadMixin, Qwen3_5TextModel):
+    model_arch = gguf.MODEL_ARCH.CLEF
+
+
+@ModelBase.register("ClefModel")
+class ClefVisionModel(Qwen3VLVisionModel):
+    pass
+
+
+@ModelBase.register("ClefOmniModel")
+class ClefOmniModel(_ClefHeadMixin, Qwen3OmniMoeTextModel):
+    model_arch = gguf.MODEL_ARCH.CLEF_OMNI
+    _NEWLINE_PER_IMAGE = True
+    _DECISION_TYPE = "clef-omni"
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        vision = self.hparams["thinker_config"]["vision_config"]
+        self.gguf_writer.add_num_deepstack_layers(len(vision.get("deepstack_visual_indexes", [])))
+
+
+@ModelBase.register("ClefOmniModel")
+class ClefOmniMmprojModel(Qwen3OmniMmprojModel):
+    # IMAGE_SIZE of joint_schema_model.py, the image budget is set there and not in the processor config
+    _IMAGE_MIN_PIXELS = 65_536
+    _IMAGE_MAX_PIXELS = 1_048_576
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_vision_min_pixels(self._IMAGE_MIN_PIXELS)
+        self.gguf_writer.add_vision_max_pixels(self._IMAGE_MAX_PIXELS)
 
 
 @ModelBase.register("Zonos3Model")

@@ -7,6 +7,36 @@ from .constants import MODEL_ARCH, MODEL_TENSOR, MODEL_TENSORS, TENSOR_NAMES
 
 class TensorNameMap:
     mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
+        MODEL_TENSOR.DECISION_SCORER: (
+            "joint_head.residual_scorer.0",  # clef
+        ),
+        MODEL_TENSOR.DECISION_PROJ_QUESTION: (
+            "joint_head.question_projection",  # clef
+        ),
+        MODEL_TENSOR.DECISION_PROJ_OPTION_QUESTION: (
+            "joint_head.option_question_projection",  # clef
+        ),
+        MODEL_TENSOR.DECISION_PROJ_OPTION_LEXICAL: (
+            "joint_head.option_lexical_projection",  # clef
+        ),
+        MODEL_TENSOR.DECISION_PROJ_OPTION_CONTEXT: (
+            "joint_head.option_context_projection",  # clef
+        ),
+        MODEL_TENSOR.DECISION_PROJ_MEMORY: (
+            "joint_head.memory_projection",  # clef
+        ),
+        MODEL_TENSOR.DECISION_PROJ_GLOBAL: (
+            "joint_head.global_projection",  # clef
+        ),
+        MODEL_TENSOR.DECISION_OPTION_SUMMARY_NORM: (
+            "joint_head.option_summary_norm",  # clef
+        ),
+        MODEL_TENSOR.DECISION_HIDDEN_NORM: (
+            "joint_head.hidden_norm",  # clef
+        ),
+        MODEL_TENSOR.DECISION_FIELD_NORM: (
+            "joint_head.field_norm",  # clef
+        ),
         MODEL_TENSOR.A_ENC_ASP_TDNN: (
             "speaker_encoder.asp.tdnn.conv",
         ),
@@ -20,13 +50,17 @@ class TensorNameMap:
             "model.attn_res.output_query",  # inkling2
         ),
 
-        MODEL_TENSOR.DECISION_OPTION_NORM: ("decision_head.candidate_norm",),
+        MODEL_TENSOR.DECISION_OPTION_NORM: (
+            "joint_head.option_norm",        # clef
+"decision_head.candidate_norm",),
         MODEL_TENSOR.DECISION_QUERY_NORM: ("decision_head.query_norm",),
         MODEL_TENSOR.DECISION_KEY: ("decision_head.key",),
         MODEL_TENSOR.DECISION_QUERY: ("decision_head.query",),
         MODEL_TENSOR.DECISION_OPTION_MLP: ("decision_head.candidate_mlp",),
         MODEL_TENSOR.DECISION_QUERY_MLP: ("decision_head.query_mlp",),
-        MODEL_TENSOR.DECISION_SCORER_OUT: ("decision_head.scalar",),
+        MODEL_TENSOR.DECISION_SCORER_OUT: (
+            "joint_head.residual_scorer.3",  # clef
+"decision_head.scalar",),
 
         MODEL_TENSOR.RES_SCALE_IN: (
             "model.input_hidden_states",  # zaya1
@@ -84,6 +118,7 @@ class TensorNameMap:
 
         # Token type embeddings
         MODEL_TENSOR.TOKEN_TYPES: (
+            "joint_head.type_embedding",  # clef
             "embeddings.token_type_embeddings",  # bert nomic-bert
         ),
 
@@ -210,6 +245,9 @@ class TensorNameMap:
     }
 
     block_mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
+        MODEL_TENSOR.DEC_CROSS_ATTN_NORM_KV: (
+            "joint_head.evidence_layers.{bid}.memory_norm",  # clef
+        ),
         MODEL_TENSOR.A_ENC_SE_CONV2: (
             "speaker_encoder.blocks.{bid}.se_block.conv2",
         ),
@@ -1610,22 +1648,27 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.DEC_ATTN_NORM: (
+            "joint_head.layers.{bid}.norm1",  # clef
             "decoder.block.{bid}.layer.0.layer_norm", # t5
         ),
 
         MODEL_TENSOR.DEC_ATTN_Q: (
+            "joint_head.layers.{bid}.self_attn.q",  # clef
             "decoder.block.{bid}.layer.0.SelfAttention.q", # t5
         ),
 
         MODEL_TENSOR.DEC_ATTN_K: (
+            "joint_head.layers.{bid}.self_attn.k",  # clef
             "decoder.block.{bid}.layer.0.SelfAttention.k", # t5
         ),
 
         MODEL_TENSOR.DEC_ATTN_V: (
+            "joint_head.layers.{bid}.self_attn.v",  # clef
             "decoder.block.{bid}.layer.0.SelfAttention.v", # t5
         ),
 
         MODEL_TENSOR.DEC_ATTN_OUT: (
+            "joint_head.layers.{bid}.self_attn.out_proj",  # clef
             "decoder.block.{bid}.layer.0.SelfAttention.o", # t5
         ),
 
@@ -1634,22 +1677,32 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_NORM: (
+            "joint_head.layers.{bid}.norm2",  # clef
+            "joint_head.evidence_layers.{bid}.query_norm",  # clef
             "decoder.block.{bid}.layer.1.layer_norm", # t5
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_Q: (
+            "joint_head.layers.{bid}.multihead_attn.q",  # clef
+            "joint_head.evidence_layers.{bid}.attention.q",  # clef
             "decoder.block.{bid}.layer.1.EncDecAttention.q", # t5
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_K: (
+            "joint_head.layers.{bid}.multihead_attn.k",  # clef
+            "joint_head.evidence_layers.{bid}.attention.k",  # clef
             "decoder.block.{bid}.layer.1.EncDecAttention.k", # t5
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_V: (
+            "joint_head.layers.{bid}.multihead_attn.v",  # clef
+            "joint_head.evidence_layers.{bid}.attention.v",  # clef
             "decoder.block.{bid}.layer.1.EncDecAttention.v", # t5
         ),
 
         MODEL_TENSOR.DEC_CROSS_ATTN_OUT: (
+            "joint_head.layers.{bid}.multihead_attn.out_proj",  # clef
+            "joint_head.evidence_layers.{bid}.attention.out_proj",  # clef
             "decoder.block.{bid}.layer.1.EncDecAttention.o", # t5
         ),
 
@@ -1658,6 +1711,8 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.DEC_FFN_NORM: (
+            "joint_head.layers.{bid}.norm3",  # clef
+            "joint_head.evidence_layers.{bid}.feedforward_norm",  # clef
             "decoder.block.{bid}.layer.2.layer_norm", # t5
         ),
 
@@ -1666,11 +1721,15 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.DEC_FFN_UP: (
+            "joint_head.layers.{bid}.linear1",  # clef
+            "joint_head.evidence_layers.{bid}.feedforward.0",  # clef
             "decoder.block.{bid}.layer.2.DenseReluDense.wi",   # t5
             "decoder.block.{bid}.layer.2.DenseReluDense.wi_1", # flan-t5
         ),
 
         MODEL_TENSOR.DEC_FFN_DOWN: (
+            "joint_head.layers.{bid}.linear2",  # clef
+            "joint_head.evidence_layers.{bid}.feedforward.3",  # clef
             "decoder.block.{bid}.layer.2.DenseReluDense.wo", # t5
         ),
 
