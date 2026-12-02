@@ -51,11 +51,14 @@ struct common_cached_model_info {
 };
 
 // Options for common_download_model and common_download_file_single
+enum class common_hf_file_role { model, projector, draft, vocoder, attachment };
+
 struct common_download_opts {
     std::string bearer_token;
     common_header_list headers;
     bool offline = false;
     common_download_callback * callback = nullptr;
+    common_hf_file_role hf_role = common_hf_file_role::model;
 };
 
 // Result of common_download_model
@@ -84,8 +87,8 @@ struct common_download_model_result {
 // - URLs: uses ETag-based caching
 //
 // when opts.offline=true, no network requests are made
-// when download_mmproj=true, searches for mmproj in same directory as model or any parent directory
-// then with the closest quantization bits
+// when download_mmproj=true, prefers a matching model name in the model directory or its ancestors,
+// then the closest directory and quantization
 //
 // returns result with model_path and mmproj_path (empty on failure)
 common_download_model_result common_download_model(

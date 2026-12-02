@@ -581,20 +581,55 @@ static hf_cache::hf_files get_split_files(const hf_cache::hf_files & files,
     return result;
 }
 
+static std::string gguf_basename_lower(const std::string & path) {
+    const auto slash = path.rfind('/');
+    std::string basename = path.substr(slash == std::string::npos ? 0 : slash + 1);
+    for (auto & c : basename) {
+        c = char(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return basename;
+}
+
+static std::string gguf_family_name(const std::string & path, bool projector) {
+    const auto split = get_gguf_split_info(path);
+    std::string name = gguf_basename_lower(split.prefix);
+    const std::string quantization = gguf_basename_lower(split.tag);
+    static const std::regex quantization_suffix("^(i?q[0-9][a-z0-9_]*|b?f[0-9][a-z0-9_]*|(mx|nv)?fp[0-9][a-z0-9_]*)$");
+    if (std::regex_match(quantization, quantization_suffix) && string_ends_with(name, quantization)) {
+        name.resize(name.size() - quantization.size());
+    }
+    while (!name.empty() && (name.back() == '-' || name.back() == '_' || name.back() == '.')) {
+        name.pop_back();
+    }
+    if (projector) {
+        if (string_starts_with(name, "mmproj")) {
+            name.erase(0, sizeof("mmproj") - 1);
+        } else if (string_ends_with(name, "mmproj")) {
+            name.resize(name.size() - sizeof("mmproj") + 1);
+        }
+    }
+    name.erase(std::remove_if(name.begin(), name.end(), [](char c) {
+        return c == '-' || c == '_' || c == '.';
+    }), name.end());
+    return name;
+}
+
 static hf_cache::hf_file find_best_mmproj(const hf_cache::hf_files & files,
                                           const std::string        & model) {
     hf_cache::hf_file best;
+    bool best_same_family = false;
     size_t best_depth = 0;
     int best_diff = 0;
     bool found = false;
 
     auto model_bits = extract_quant_bits(model);
+    const auto model_family = gguf_family_name(model, false);
     auto model_parts = string_split<std::string>(model, '/');
     auto model_dir = model_parts.end() - 1;
 
     for (const auto & f : files) {
         if (!string_ends_with(f.path, ".gguf") ||
-            f.path.find("mmproj") == std::string::npos) {
+            (f.path.find("mmproj") == std::string::npos && gguf_basename_lower(f.path).find("mmproj") == std::string::npos)) {
             continue;
         }
 
@@ -610,9 +645,12 @@ static hf_cache::hf_file find_best_mmproj(const hf_cache::hf_files & files,
         size_t depth = dir - mmproj_parts.begin();
         auto bits = extract_quant_bits(f.path);
         auto diff = std::abs(bits - model_bits);
+        const bool same_family = !model_family.empty() && gguf_family_name(f.path, true) == model_family;
 
-        if (!found || depth > best_depth || (depth == best_depth && diff < best_diff)) {
+        if (!found || same_family > best_same_family ||
+                (same_family == best_same_family && (depth > best_depth || (depth == best_depth && diff < best_diff)))) {
             best = f;
+            best_same_family = same_family;
             best_depth = depth;
             best_diff = diff;
             found = true;
@@ -626,17 +664,52 @@ static bool gguf_filename_is_model(const std::string & filepath) {
         return false;
     }
 
-    std::string filename = filepath;
-    if (auto pos = filename.rfind('/'); pos != std::string::npos) {
-        filename = filename.substr(pos + 1);
-    }
-
+    const auto filename = gguf_basename_lower(filepath);
     return filename.find("mmproj")  == std::string::npos &&
            filename.find("imatrix") == std::string::npos;
 }
 
+static common_hf_file_role gguf_filename_role(const std::string & path) {
+    const auto filename = gguf_basename_lower(path);
+    if (filename.find("mmproj") != std::string::npos) {
+        return common_hf_file_role::projector;
+    }
+    if (string_starts_with(filename, "vocoder-") || string_starts_with(filename, "wavtokenizer-")) {
+        return common_hf_file_role::vocoder;
+    }
+    if (string_starts_with(filename, "engram-") || string_starts_with(filename, "ple-")) {
+        return common_hf_file_role::attachment;
+    }
+    if (string_starts_with(filename, "mtp-") || string_starts_with(filename, "draft-") ||
+            (string_starts_with(filename, "gemma-4-") && filename.find("-assistant-") != std::string::npos)) {
+        return common_hf_file_role::draft;
+    }
+    for (const char * role : {"dspark", "dflash", "dflash2", "lilicorr", "eagle3"}) {
+        const std::string prefix = std::string(role) + "-";
+        if (string_starts_with(filename, prefix) || filename.find("-" + prefix) != std::string::npos) {
+            return common_hf_file_role::draft;
+        }
+    }
+    return common_hf_file_role::model;
+}
+
 static hf_cache::hf_file find_best_model(const hf_cache::hf_files & files,
-                                         const std::string        & tag) {
+                                         const std::string        & tag,
+                                         common_hf_file_role        role) {
+    const bool named_role = std::any_of(files.begin(), files.end(), [&](const auto & f) {
+        return string_ends_with(f.path, ".gguf") &&
+                (role == common_hf_file_role::projector || gguf_filename_is_model(f.path)) &&
+                gguf_filename_role(f.path) == role;
+    });
+    const auto eligible = [&](const hf_cache::hf_file & f) {
+        if (named_role) {
+            return string_ends_with(f.path, ".gguf") &&
+                    (role == common_hf_file_role::projector || gguf_filename_is_model(f.path)) &&
+                    gguf_filename_role(f.path) == role;
+        }
+        // Standalone artifacts may use a generic filename.
+        return gguf_filename_is_model(f.path);
+    };
     std::vector<std::string> tags;
 
     if (!tag.empty()) {
@@ -648,8 +721,7 @@ static hf_cache::hf_file find_best_model(const hf_cache::hf_files & files,
     for (const auto & t : tags) {
         std::regex pattern(regex_escape(t) + "[.-]", std::regex::icase);
         for (const auto & f : files) {
-            if (gguf_filename_is_model(f.path) &&
-                std::regex_search(f.path, pattern)) {
+            if (eligible(f) && std::regex_search(f.path, pattern)) {
                 auto split = get_gguf_split_info(f.path);
                 if (split.count > 1 && split.index != 1) {
                     continue;
@@ -662,7 +734,7 @@ static hf_cache::hf_file find_best_model(const hf_cache::hf_files & files,
     // fallback to first available model only if tag is empty
     if (tag.empty()) {
         for (const auto & f : files) {
-            if (gguf_filename_is_model(f.path)) {
+            if (eligible(f)) {
                 auto split = get_gguf_split_info(f.path);
                 if (split.count > 1 && split.index != 1) {
                     continue;
@@ -693,12 +765,13 @@ struct hf_plan {
 static hf_plan plan_hf_files(const hf_cache::hf_files & all,
                              const std::string & tag,
                              const std::string & requested,
-                             bool download_mmproj) {
+                             bool download_mmproj,
+                             common_hf_file_role role) {
     hf_plan plan;
 
     hf_cache::hf_file primary;
     if (requested.empty()) {
-        primary = find_best_model(all, tag);
+        primary = find_best_model(all, tag, role);
     } else {
         auto exact = std::find_if(all.begin(), all.end(), [&](const auto & file) {
             return file.path == requested && string_ends_with(file.path, ".gguf");
@@ -717,7 +790,7 @@ static hf_plan plan_hf_files(const hf_cache::hf_files & all,
         throw std::invalid_argument("incomplete GGUF shard set for '" + primary.path + "'");
     }
 
-    if (download_mmproj) {
+    if (download_mmproj && role == common_hf_file_role::model) {
         auto projector = find_best_mmproj(all, primary.path);
         if (!projector.path.empty()) {
             plan.projector_files = get_split_files(all, projector);
@@ -741,7 +814,7 @@ static hf_plan get_hf_plan(const common_params_model & model,
         all = hf_cache::get_cached_files(repo);
     }
     try {
-        return plan_hf_files(all, tag, model.hf_file, download_mmproj);
+        return plan_hf_files(all, tag, model.hf_file, download_mmproj, opts.hf_role);
     } catch (const std::invalid_argument & error) {
         LOG_ERR("%s: %s (%s)\n", __func__, error.what(), repo.c_str());
         list_available_gguf_files(all);
@@ -756,8 +829,16 @@ bool common_print_hf_plan() {
         for (auto & name : input.at("files").get<std::vector<std::string>>()) {
             files.emplace_back().path = std::move(name);
         }
+        const auto role = input.value("role", std::string("model"));
+        const std::map<std::string, common_hf_file_role> roles{
+            {"model", common_hf_file_role::model}, {"projector", common_hf_file_role::projector},
+            {"draft", common_hf_file_role::draft}, {"vocoder", common_hf_file_role::vocoder},
+        };
+        if (!roles.count(role)) {
+            throw std::invalid_argument("invalid GGUF artifact role");
+        }
         const auto plan = plan_hf_files(files, input.at("quant").get<std::string>(),
-            input.at("filename").get<std::string>(), input.at("auto_projector").get<bool>());
+            input.at("filename").get<std::string>(), input.at("auto_projector").get<bool>(), roles.at(role));
         const auto paths = [](const hf_cache::hf_files & entries) {
             std::vector<std::string> result;
             for (const auto & entry : entries) {

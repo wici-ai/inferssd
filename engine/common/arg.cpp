@@ -344,7 +344,9 @@ struct handle_model_result {
 
 static handle_model_result common_params_handle_model(struct common_params_model & model,
                                                       const std::string          & bearer_token,
-                                                      bool                         offline) {
+                                                      bool                         offline,
+                                                      common_hf_file_role          role,
+                                                      bool                         auto_projector = false) {
     handle_model_result result;
 
     if (!model.docker_repo.empty()) {
@@ -359,7 +361,8 @@ static handle_model_result common_params_handle_model(struct common_params_model
         common_download_opts opts;
         opts.bearer_token = bearer_token;
         opts.offline = offline;
-        auto download_result = common_download_model(model, opts, true);
+        opts.hf_role = role;
+        auto download_result = common_download_model(model, opts, auto_projector);
 
         if (download_result.model_path.empty()) {
             LOG_ERR("error: failed to download model from Hugging Face\n");
@@ -601,22 +604,25 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // handle model and download
     if (!skip_model_download) {
-        auto res = common_params_handle_model(params.model, params.hf_token, params.offline);
+        const bool auto_projector = !params.no_mmproj && params.mmproj.path.empty() &&
+                params.mmproj.url.empty() && params.mmproj.hf_repo.empty();
+        auto res = common_params_handle_model(params.model, params.hf_token, params.offline,
+                common_hf_file_role::model, auto_projector);
         if (params.no_mmproj) {
             params.mmproj = {};
-        } else if (res.found_mmproj && params.mmproj.path.empty() && params.mmproj.url.empty()) {
+        } else if (res.found_mmproj && auto_projector) {
             // optionally, handle mmproj model when -hf is specified
             params.mmproj = res.mmproj;
         }
         // only download mmproj if the current example is using it
         for (const auto & ex : mmproj_examples) {
             if (ctx_arg.ex == ex) {
-                common_params_handle_model(params.mmproj,    params.hf_token, params.offline);
+                common_params_handle_model(params.mmproj, params.hf_token, params.offline, common_hf_file_role::projector);
                 break;
             }
         }
-        common_params_handle_model(params.speculative.draft.mparams, params.hf_token, params.offline);
-        common_params_handle_model(params.vocoder.model,             params.hf_token, params.offline);
+        common_params_handle_model(params.speculative.draft.mparams, params.hf_token, params.offline, common_hf_file_role::draft);
+        common_params_handle_model(params.vocoder.model, params.hf_token, params.offline, common_hf_file_role::vocoder);
     }
 
     // An MTP head is part of the model: a head file is one of the model's files (an extra shard), not a draft model.
