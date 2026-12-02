@@ -416,7 +416,7 @@ struct weight_file {
     size_t alignment = 0;
 
     ~weight_file() {
-        weights->cache.close_file(this);
+        if (weights) { weights->cache.close_file(this); }
         if (base) {
             ssd::platform::arena_release(base, reserved);
         }

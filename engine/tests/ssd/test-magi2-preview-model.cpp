@@ -8,6 +8,7 @@
 #include "models/magi2-preview-model.h"
 #include "models/magi2-preview-pipeline.h"
 #include "models/magi2-transformer.h"
+#include "ggml-ssd/platform/file.h"
 #include "ggml-ssd/stream/cpu-weights.h"
 #include "ssd/compute-graph.h"
 #include "ssd/options.h"
@@ -64,6 +65,20 @@ static void require(bool condition, const char * message) {
 static std::string sha_hex(const void * data, size_t bytes);
 
 #if defined(LLAMA_MAGI2_TEST_SCHEMA)
+static void reject_invalid_cpu_weight_sources(const char * fixture_path) {
+    const std::unique_ptr<ggml_ssd_weights, decltype(&ggml_ssd_weights_free)> weights(
+        ggml_ssd_weights_create(ggml_ssd_weights_minimum_budget()), ggml_ssd_weights_free);
+    require(bool(weights), "cannot create the CPU SSD reader for invalid source fixture");
+    require(!ggml_ssd_buffer_open(weights.get(), "", -1, 0, 1), "CPU SSD reader accepted a missing path");
+    require(!ggml_ssd_buffer_from_direct(weights.get(), -1, 0, 1), "CPU SSD reader accepted an invalid descriptor");
+
+    const int source = ssd::platform::open_direct(fixture_path);
+    require(source >= 0, "cannot open the CPU SSD invalid-range fixture");
+    const auto buffer = ggml_ssd_buffer_from_direct(weights.get(), source, UINT64_MAX, 1);
+    ssd::platform::close_fd(source);
+    require(!buffer, "CPU SSD reader accepted a range beyond its verified source");
+}
+
 static int compare_cpu_ssd_first_block(const char * manifest) {
     using namespace llama_magi2;
     constexpr int rows = 12, columns = preview_hidden * preview_streams, phases = 3 * preview_head_dim / 8;
@@ -555,6 +570,7 @@ int main(int argc, char ** argv) {
         require(!llama_magi2_preview_begin_media(nullptr, msg, sizeof(msg)) && msg[0],
             "media transition did not reject a null session");
 #if defined(LLAMA_MAGI2_TEST_SCHEMA)
+        reject_invalid_cpu_weight_sources(argv[0]);
         const llama_ssd_override settings[] = {{"host.budget_mib", "1536"}, {"host.headroom_mib", "128"},
             {"vram.budget", "536870912"}, {"vram.reserve_mib", "128"}};
         std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> denoiser(
