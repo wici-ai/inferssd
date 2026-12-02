@@ -52,11 +52,14 @@ class SpecialVocab:
     add_special_token: dict[str, bool]
     special_token_ids: dict[str, int]
     chat_template: str | Sequence[Mapping[str, str]] | None
+    clean_spaces: bool | None
 
     def __init__(
         self, path: str | os.PathLike[str], load_merges: bool = False,
         special_token_types: Iterable[str] | None = None,
         n_vocab: int | None = None,
+        *,
+        prefer_post_processor: bool = False,
     ):
         self.special_token_ids = {}
         self.add_special_token = {}
@@ -64,6 +67,8 @@ class SpecialVocab:
         self.load_merges = load_merges
         self.merges = []
         self.chat_template = None
+        self.clean_spaces = None
+        self.prefer_post_processor = prefer_post_processor
         if special_token_types is not None:
             self.special_token_types = special_token_types
         else:
@@ -291,10 +296,16 @@ class SpecialVocab:
             self.chat_template = chat_template
         else:
             logger.warning(f'Bad type for chat_template field in {tokenizer_config_file!r} - ignoring')
+        clean_spaces = tokenizer_config.get('clean_up_tokenization_spaces')
+        if isinstance(clean_spaces, bool):
+            self.clean_spaces = clean_spaces
         for typ in self.special_token_types:
             add_entry = tokenizer_config.get(f'add_{typ}_token')
             if isinstance(add_entry, bool):
-                self.add_special_token[typ] = add_entry
+                if self.prefer_post_processor:
+                    self.add_special_token.setdefault(typ, add_entry)
+                else:
+                    self.add_special_token[typ] = add_entry
             entry = tokenizer_config.get(f'{typ}_token')
             if isinstance(entry, str):
                 tc_content = entry
