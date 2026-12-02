@@ -13,7 +13,7 @@ import os
 import re
 import sys
 import unicodedata
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from concurrent.futures import ProcessPoolExecutor
 from enum import IntEnum
 from functools import partial
@@ -12246,6 +12246,169 @@ class Dots3NoteModel(DeepseekV2Model):
             return
 
         yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("BeamForCausalLM")
+class BeamModel(TextModel):
+    model_arch = gguf.MODEL_ARCH.BEAM
+
+    # reference NoPE query-scale constants; not in config.json
+    NOPE_SCALE_POWER = 0.1
+    NOPE_SCALE_LENGTH = 2048
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.fuse_gate_up_exps:
+            raise ValueError("Beam requires separate expert gate and up tensors")
+        hp = self.hparams
+        rope = hp.get("rope_parameters") or {}
+        if rope.get("full_attention") is not None:
+            raise ValueError("Beam: expected NoPE full-attention layers (rope_parameters.full_attention = null)")
+        if "sliding_attention" in rope:
+            swa_rope = rope["sliding_attention"] or {}
+        else:
+            # flat rope_theta / rope_scaling, already normalized by TextModel
+            swa_rope = {k: v for k, v in self.rope_parameters.items() if k not in ("sliding_attention", "full_attention", "type")}
+            swa_rope.update(self.rope_parameters.get("sliding_attention") or {})
+        if swa_rope.get("rope_type", "default") != "default":
+            raise ValueError(f"Beam: unsupported sliding-attention rope type {swa_rope.get('rope_type')!r}")
+        # full layers are NoPE, so mirror the sliding rope params for the base class
+        swa_rope = {k: v for k, v in swa_rope.items() if not (k == "rope_type" and v == "default")}
+        self.rope_parameters = {"sliding_attention": dict(swa_rope), "full_attention": dict(swa_rope)}
+
+        layer_types = hp["layer_types"]
+        mlp_types = hp["mlp_layer_types"]
+        n_layer = hp["num_hidden_layers"]
+        if len(layer_types) != n_layer or len(mlp_types) != n_layer:
+            raise ValueError("Beam: layer_types / mlp_layer_types must have num_hidden_layers entries")
+        if any(t not in ("sliding_attention", "full_attention") for t in layer_types):
+            raise ValueError(f"Beam: unknown layer type in {layer_types}")
+        if "sliding_attention" not in layer_types:
+            raise ValueError("Beam: expected at least one sliding_attention layer")
+        n_dense = 0
+        while n_dense < n_layer and mlp_types[n_dense] == "dense":
+            n_dense += 1
+        if any(t != "sparse" for t in mlp_types[n_dense:]):
+            raise ValueError("Beam: llama.cpp supports dense MLP layers only as a leading block")
+        self._n_dense_lead = n_dense
+        if hp.get("attention_bias", False):
+            raise ValueError("Beam: attention_bias=True is not supported")
+        self._experts: dict[tuple[int, str], dict[int, Tensor]] = {}
+        self._stream_experts: dict[str, deque[Tensor]] = {}
+
+    def set_vocab(self):
+        self._set_vocab_gpt2(preserve_tokenizer_options=True)
+        # otherwise EOT is guessed from a hash-ordered scan
+        from transformers import AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(self.dir_model)
+        assert tok is not None
+        ret_id = tok.convert_tokens_to_ids("<|return|>")
+        if isinstance(ret_id, int) and ret_id >= 0:
+            self.gguf_writer.add_eot_token_id(ret_id)
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        hp = self.hparams
+
+        head_dim = hp["head_dim"]
+        self.gguf_writer.add_rope_dimension_count(head_dim)
+
+        self.gguf_writer.add_sliding_window(hp["sliding_window"])
+        self.gguf_writer.add_sliding_window_pattern([t == "sliding_attention" for t in hp["layer_types"]])
+
+        self.gguf_writer.add_attn_temperature_scale(self.NOPE_SCALE_POWER)
+        self.gguf_writer.add_attn_temperature_length(self.NOPE_SCALE_LENGTH)
+
+        self.gguf_writer.add_leading_dense_block_count(self._n_dense_lead)
+        self.gguf_writer.add_expert_feed_forward_length(hp["moe_intermediate_size"])
+        self.gguf_writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SIGMOID)
+        self.gguf_writer.add_expert_weights_norm(bool(hp.get("norm_topk_prob", True)))
+        # equivalent to the reference's post-aggregation scaling
+        self.gguf_writer.add_expert_weights_scale(float(hp["routed_scaling_factor"]))
+
+        if (softcap := hp.get("final_logit_softcapping")) is not None:
+            self.gguf_writer.add_final_logit_softcapping(float(softcap))
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.endswith(".self_attn.gate_bias"):
+            name = name.removesuffix(".gate_bias") + ".gate_proj.bias"
+        elif name.endswith(".mlp.gate.e_score_correction_bias"):
+            name = name.removesuffix("_bias") + ".bias"
+        hp = self.hparams
+        expected_shape = None
+        if name.endswith(".self_attn.gate_proj.bias"):
+            expected_shape = (hp["num_attention_heads"],)
+        elif name.endswith(".self_attn.gate_proj.weight"):
+            expected_shape = (hp["num_attention_heads"] * hp["head_dim"], hp["hidden_size"])
+        elif name.endswith(".mlp.gate.e_score_correction.bias"):
+            expected_shape = (hp["num_experts"],)
+        elif name.endswith((".self_attn.q_norm.weight", ".self_attn.k_norm.weight")):
+            expected_shape = (hp["head_dim"],)
+        if expected_shape is not None and tuple(data_torch.shape) != expected_shape:
+            raise ValueError(f"Beam: {name} has shape {tuple(data_torch.shape)}, expected {expected_shape}")
+
+        if ".mlp.experts." in name:
+            if bid is None or bid < self._n_dense_lead or bid >= self.block_count:
+                raise ValueError(f"Beam: expert tensor {name} is outside a sparse layer")
+            n_experts = hp["num_experts"]
+            parts = name.split(".")
+            expert_index = parts.index("experts")
+            xid = int(parts[expert_index + 1])
+            proj = parts[expert_index + 2]
+            if proj not in ("gate_proj", "up_proj", "down_proj"):
+                raise ValueError(f"Beam: unexpected expert tensor {name}")
+            bucket = self._experts.setdefault((bid, proj), {})
+            if not 0 <= xid < n_experts:
+                raise ValueError(f"Beam: invalid expert index in {name}")
+            if xid in bucket:
+                raise ValueError(f"Beam: duplicate expert tensor {name}")
+            bucket[xid] = data_torch
+            if len(bucket) < n_experts:
+                return
+            del self._experts[(bid, proj)]
+            experts = deque(bucket[e] for e in range(n_experts))
+            merged_name = f"model.layers.{bid}.mlp.experts.{proj}.weight"
+
+            expert_shape = experts[0].shape
+            dtype = experts[0].dtype
+            for expert in experts:
+                if expert.shape != expert_shape:
+                    raise ValueError(f"Beam: inconsistent expert shapes in {merged_name}")
+                dtype = torch.promote_types(dtype, expert.dtype)
+
+            # Keep the merged tensor in the GGUF schema while emitting one expert
+            # at a time. The published model has 256 experts per sparse layer.
+            def materialize() -> Tensor:
+                raise RuntimeError("Beam expert weights must be streamed")
+
+            meta = torch.empty((n_experts, *expert_shape), dtype=dtype, device="meta")
+            mapped_name = self.map_tensor_name(merged_name)
+            self._stream_experts[mapped_name] = experts
+            yield mapped_name, cast("Tensor", LazyTorchTensor(meta=meta, func=materialize))
+            return
+
+        yield from super().modify_tensors(data_torch, name, bid)
+
+    def add_prepared_tensor(self, source_name: str, name: str, shape: tuple[int, ...],
+                            data: np.ndarray, qtype: gguf.GGMLQuantizationType) -> None:
+        experts = self._stream_experts.pop(name, None)
+        if experts is None:
+            super().add_prepared_tensor(source_name, name, shape, data, qtype)
+            return
+
+        def chunks() -> Iterator[np.ndarray]:
+            while experts:
+                expert = experts.popleft()
+                yield gguf.quants.quantize(LazyTorchTensor.to_eager(expert).numpy(), qtype)
+
+        self.gguf_writer.add_tensor(name, data, raw_dtype=qtype, chunks=chunks)
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+        if self._experts:
+            missing = sorted(f"layer {b} {p} ({len(v)} experts)" for (b, p), v in self._experts.items())
+            raise ValueError(f"Beam: unprocessed experts: {missing}")
+        logger.info("Beam: all routed experts prepared")
 
 
 def _inkling2_e4m3_table() -> np.ndarray:
