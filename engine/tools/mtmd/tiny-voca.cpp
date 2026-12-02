@@ -1,13 +1,12 @@
 #include "tiny-voca.h"
 #include "clip.h"
+#include "mtmd-llama-weights.h"
 
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
-#include "ggml/src/ggml-ssd/platform/file.h"
 #include "gguf.h"
 #include "llama-cpp.h"
 #include "src/llama-ext.h"
-#include "src/llama-gguf-shards.h"
 
 #include <algorithm>
 #include <cmath>
@@ -32,147 +31,37 @@ namespace {
 
 constexpr int n_embd = 192;
 
-class projector_source {
-public:
-    explicit projector_source(const char * path)
-        : shards(llama_gguf_open_shards(path, true)), metadata(shards.front().header.get()) {
-        files.reserve(shards.size());
-        for (const auto & shard : shards) {
-            const int fd = ssd::platform::stream_fd(shard.file.get());
-            uint64_t size;
-            if (!ssd::platform::file_size(fd, size) || size > SIZE_MAX) {
-                throw std::runtime_error("unable to determine Tiny-Voca projector length: " + shard.path);
-            }
-            files.push_back({shard.path.c_str(), size_t(size), fd});
-        }
-    }
-
-    llama_model_ptr stack(const std::string & prefix, uint32_t layers, const llama_model * main, size_t budget,
-            const llama_model_params & placement) {
-        gguf_context_ptr out(gguf_init_empty());
-        gguf_set_val_str(out.get(), "general.architecture", "tiny-voca");
-        gguf_set_val_str(out.get(), "tokenizer.ggml.model", "none");
-        gguf_set_val_u32(out.get(), "tiny-voca.vocab_size", 1);
-        gguf_set_val_u32(out.get(), "tiny-voca.context_length", tiny_voca::n_max_frames);
-        gguf_set_val_u32(out.get(), "tiny-voca.embedding_length", n_embd);
-        gguf_set_val_u32(out.get(), "tiny-voca.feed_forward_length", u32("clip.gen.audio.feed_forward_length"));
-        gguf_set_val_u32(out.get(), "tiny-voca.block_count", layers);
-        const uint32_t heads = u32("clip.gen.audio.attention.head_count");
-        gguf_set_val_u32(out.get(), "tiny-voca.attention.head_count", heads);
-        gguf_set_val_u32(out.get(), "tiny-voca.attention.head_count_kv", heads);
-        const int64_t eps_key = gguf_find_key(metadata, "clip.gen.audio.attention.layer_norm_epsilon");
-        if (eps_key < 0) {
-            throw std::runtime_error("Tiny-Voca projector is missing the attention epsilon");
-        }
-        gguf_set_val_f32(out.get(), "tiny-voca.attention.layer_norm_epsilon", gguf_get_val_f32(metadata, eps_key));
-        gguf_set_val_f32(out.get(), "tiny-voca.rope.freq_base", tiny_voca::rope_theta);
-        gguf_set_val_bool(out.get(), "tiny-voca.attention.causal", false);
-
-        ranges.clear();
-        for (size_t shard_idx = 0; shard_idx < shards.size(); ++shard_idx) {
-            const auto & shard = shards[shard_idx];
-            const size_t size = files[shard_idx].bytes;
-            const size_t base = gguf_get_data_offset(shard.header.get());
-            for (int64_t i = 0; i < gguf_get_n_tensors(shard.header.get()); ++i) {
-                const std::string name = gguf_get_tensor_name(shard.header.get(), i);
-                if (name.rfind(prefix, 0) != 0) {
-                    continue;
-                }
-                ggml_tensor tensor = *ggml_get_tensor(shard.tensors.get(), name.c_str());
-                ggml_set_name(&tensor, name.substr(prefix.size()).c_str());
-                const size_t off = gguf_get_tensor_offset(shard.header.get(), i);
-                const size_t bytes = ggml_nbytes(&tensor);
-                if (base > size || off > size - base || bytes > size - base - off) {
-                    throw std::runtime_error("invalid Tiny-Voca frame stack tensor extent: " + shard.path + ": " + name);
-                }
-                if (!ranges.emplace(tensor.name, extent{shard_idx, base + off, bytes}).second) {
-                    throw std::runtime_error("duplicate Tiny-Voca frame stack tensor: " + name);
-                }
-                gguf_add_tensor(out.get(), &tensor);
-            }
-        }
-        if (ranges.size() != layers * 18 + 2) {
-            throw std::runtime_error("unexpected Tiny-Voca frame stack tensor count");
-        }
-
-        auto params = llama_model_default_params();
-        params.devices = placement.devices;
-        params.n_gpu_layers = placement.n_gpu_layers;
-        params.split_mode = placement.split_mode;
-        params.main_gpu = placement.main_gpu;
-        params.tensor_split = placement.tensor_split;
-        params.tensor_buft_overrides = placement.tensor_buft_overrides;
-        params.use_mmap = false;
-        params.ssd_weight_budget = budget;
-        auto * shared_weights = llama_model_ssd_weights(main);
-        llama_model_ptr model;
-        if (shared_weights) {
-            const llama_model_ssd_index indexed{files.data(), files.size(), get_extent, this, shared_weights};
-            model.reset(llama_model_init_from_user_ssd_index(out.get(), read_tensor, this, params, indexed));
-        } else {
-            model.reset(llama_model_init_from_user(out.get(), read_tensor, this, params));
-        }
-        if (!model) {
-            throw std::runtime_error("unable to initialize Tiny-Voca frame stack");
-        }
-        return model;
-    }
-
-private:
-    struct extent {
-        size_t file;
-        size_t offset;
-        size_t bytes;
-    };
-    std::vector<llama_gguf_shard> shards;
-    const gguf_context * metadata;
-    std::vector<llama_model_ssd_index::file> files;
-    std::map<std::string, extent> ranges;
-
-    uint32_t u32(const char * key) const {
+llama_model_ptr load_frame_stack(mtmd_llama_weights & source, const std::string & prefix, uint32_t layers,
+        llama_model_params placement, ggml_ssd_weights * weights) {
+    const auto * metadata = source.metadata();
+    auto u32 = [&](const char * key) {
         const auto id = gguf_find_key(metadata, key);
         if (id < 0) {
             throw std::runtime_error(std::string("Tiny-Voca projector is missing ") + key);
         }
         return gguf_get_val_u32(metadata, id);
+    };
+    gguf_context_ptr out(gguf_init_empty());
+    gguf_set_val_str(out.get(), "general.architecture", "tiny-voca");
+    gguf_set_val_str(out.get(), "tokenizer.ggml.model", "none");
+    gguf_set_val_u32(out.get(), "tiny-voca.vocab_size", 1);
+    gguf_set_val_u32(out.get(), "tiny-voca.context_length", tiny_voca::n_max_frames);
+    gguf_set_val_u32(out.get(), "tiny-voca.embedding_length", n_embd);
+    gguf_set_val_u32(out.get(), "tiny-voca.feed_forward_length", u32("clip.gen.audio.feed_forward_length"));
+    gguf_set_val_u32(out.get(), "tiny-voca.block_count", layers);
+    const uint32_t heads = u32("clip.gen.audio.attention.head_count");
+    gguf_set_val_u32(out.get(), "tiny-voca.attention.head_count", heads);
+    gguf_set_val_u32(out.get(), "tiny-voca.attention.head_count_kv", heads);
+    const int64_t eps_key = gguf_find_key(metadata, "clip.gen.audio.attention.layer_norm_epsilon");
+    if (eps_key < 0) {
+        throw std::runtime_error("Tiny-Voca projector is missing the attention epsilon");
     }
+    gguf_set_val_f32(out.get(), "tiny-voca.attention.layer_norm_epsilon", gguf_get_val_f32(metadata, eps_key));
+    gguf_set_val_f32(out.get(), "tiny-voca.rope.freq_base", tiny_voca::rope_theta);
+    gguf_set_val_bool(out.get(), "tiny-voca.attention.causal", false);
 
-    static bool get_extent(const ggml_tensor * tensor, void * userdata, size_t * file, size_t * offset) {
-        const auto & self = *static_cast<projector_source *>(userdata);
-        const auto it = self.ranges.find(tensor->name);
-        if (it == self.ranges.end()) {
-            return false;
-        }
-        if (it->second.bytes != ggml_nbytes(tensor)) {
-            throw std::runtime_error(std::string("incorrect Tiny-Voca tensor size: ") + tensor->name);
-        }
-        *file = it->second.file;
-        *offset = it->second.offset;
-        return true;
-    }
-
-    static void read_tensor(ggml_tensor * tensor, void * userdata) {
-        auto & self = *static_cast<projector_source *>(userdata);
-        const size_t bytes = ggml_nbytes(tensor);
-        size_t file = 0;
-        size_t offset = 0;
-        if (!get_extent(tensor, userdata, &file, &offset)) {
-            // Frame stacks take input embeddings. The generated token table is unused.
-            if (tensor->type == GGML_TYPE_F32 && std::string(tensor->name).find(".scale") != std::string::npos) {
-                std::vector<float> ones(ggml_nelements(tensor), 1.0f);
-                ggml_backend_tensor_set(tensor, ones.data(), 0, bytes);
-            } else {
-                ggml_backend_tensor_memset(tensor, 0, 0, bytes);
-            }
-            return;
-        }
-        std::vector<uint8_t> data(bytes);
-        if (!ssd::platform::pread_exact(self.files[file].indexed_fd, data.data(), bytes, offset)) {
-            throw std::runtime_error(std::string("unable to read Tiny-Voca tensor ") + tensor->name);
-        }
-        ggml_backend_tensor_set(tensor, data.data(), 0, bytes);
-    }
-};
+    return llama_model_ptr(source.load(out.get(), prefix, layers * 18 + 2, placement, weights));
+}
 
 std::vector<float> read_f32(const clip_ctx * ctx, const std::string & name, int64_t cols, int64_t rows = 1) {
     const auto * tensor = clip_audio_generator_tensor(ctx, name.c_str());
@@ -304,7 +193,7 @@ void synthesize(const mtmd_tiny_voca_context & ctx, const std::vector<llama_toke
 } // namespace
 
 mtmd_tiny_voca_context * mtmd_tiny_voca_init(const char * path, const llama_model * model, llama_context * ctx,
-        size_t budget, int threads, const llama_model_params & placement, bool projector_use_gpu) {
+        size_t /* budget */, int threads, const llama_model_params & placement, bool projector_use_gpu) {
     if (llama_model_n_embd(model) != n_embd) {
         throw std::runtime_error("unexpected Tiny-Voca encoder dimensions");
     }
@@ -321,10 +210,11 @@ mtmd_tiny_voca_context * mtmd_tiny_voca_init(const char * path, const llama_mode
             clip.preferred_device = placement.devices ? placement.devices[0] : nullptr;
         }
     }
-    result->projector.reset(clip_init_tiny_voca(path, clip, llama_model_ssd_weights(model)));
-    projector_source indexed(path);
-    result->prosody = indexed.stack("a.gen.prosody.", tiny_voca::n_prosody_layer, model, budget, placement);
-    result->acoustic = indexed.stack("a.gen.acoustic.", tiny_voca::n_acoustic_layer, model, budget, placement);
+    auto * weights = llama_model_ssd_weights(model);
+    result->projector.reset(clip_init_tiny_voca(path, clip, weights));
+    mtmd_llama_weights indexed(path);
+    result->prosody = load_frame_stack(indexed, "a.gen.prosody.", tiny_voca::n_prosody_layer, placement, weights);
+    result->acoustic = load_frame_stack(indexed, "a.gen.acoustic.", tiny_voca::n_acoustic_layer, placement, weights);
     return result.release();
 }
 

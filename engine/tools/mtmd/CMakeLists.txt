@@ -5,6 +5,8 @@ find_package(Threads REQUIRED)
 add_library(mtmd
             mtmd.cpp
             mtmd-audio.cpp
+            mtmd-llama-weights.cpp
+            voxcpm2-residual.cpp
             mtmd-audio-file.h
             tiny-voca.cpp
             soprano.cpp
