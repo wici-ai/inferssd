@@ -281,6 +281,7 @@ ggml_cgraph * zonos3_codec_graph::build() {
         ggml_set_input(codes);
         auto * rows = ggml_get_rows(ctx0, z.code_embd, codes);
         result = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, rows)));
+        result = ggml_reshape_2d(ctx0, result, n_mmproj_embd, 1);
     }
     ggml_set_name(result, codec_output);
     ggml_set_output(result);
