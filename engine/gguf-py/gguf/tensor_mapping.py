@@ -732,6 +732,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.FFN_EXP_PROBS_B: (
             "layers.{bid}.moe.selection_bias",  # metis16
+            "model.layers.{bid}.moe.gate.e_score_correction",  # raon1_mini
             "layers.{bid}.feed_forward.router_bias",  # ergo
             "model.layers.{bid}.mlp.gate.e_score_correction",               # deepseek-v3 dots1
             "model.layers.{bid}.mlp.gate.e_score_correction_bias",          # HY V3
@@ -809,6 +810,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.FFN_UP_SHEXP: (
             "layers.{bid}.moe.shared_expert.up",  # metis16
+            "model.layers.{bid}.moe.shared_experts.up_proj",  # raon1_mini
             "layers.{bid}.feed_forward.shared_up_proj",  # ergo
             "model.layers.{bid}.mlp.shared_expert.up_proj",          # qwen2moe
             "model.layers.{bid}.mlp.shared_experts.up_proj",         # deepseek deepseek2
@@ -866,6 +868,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.FFN_GATE_SHEXP: (
             "layers.{bid}.moe.shared_expert.gate",  # metis16
+            "model.layers.{bid}.moe.shared_experts.gate_proj",  # raon1_mini
             "model.layers.{bid}.mlp.shared_expert.gate_proj",          # qwen2moe
             "model.layers.{bid}.mlp.shared_experts.gate_proj",         # deepseek deepseek2
             "model.layers.{bid}.feed_forward.shared_expert.gate_proj", # llama4
@@ -955,6 +958,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.FFN_DOWN_SHEXP: (
             "layers.{bid}.moe.shared_expert.down",  # metis16
+            "model.layers.{bid}.moe.shared_experts.down_proj",  # raon1_mini
             "layers.{bid}.feed_forward.shared_down_proj",  # ergo
             "model.layers.{bid}.mlp.shared_expert.down_proj",          # qwen2moe
             "model.layers.{bid}.mlp.shared_experts.down_proj",         # deepseek deepseek2
@@ -1223,6 +1227,10 @@ class TensorNameMap:
         MODEL_TENSOR.FFN_ROUTED_UP: (
             "model.layers.{bid}.mlp.routed_expert_up_proj",
             "model.layers.{bid}.block_sparse_moe.routed_expert_up_proj",  # kimi-k3
+        ),
+
+        MODEL_TENSOR.SSM_RDA: (
+            "model.layers.{bid}.self_attn.rda_w_proj",
         ),
 
         MODEL_TENSOR.SSM_BETA: (
