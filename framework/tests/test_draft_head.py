@@ -156,9 +156,35 @@ def test_the_strategy_drafts_with_the_head_and_reads_its_experts(tmp_path):
     assert [own.get(item, item) for item in request.argv] == argv + ["--ssd-decode-probe"]
     probed = (out / "decode-probe.ssd").read_text()
     assert probed == (out / "settings.ssd").read_text()
-    assert request.settings_sha256 == hashlib.sha256(probed.encode()).hexdigest()
+    assert native(out, spec).at("kv.spill_directory").value == (str(out),)
+    assert request.settings_sha256 != hashlib.sha256(probed.encode()).hexdigest()
     assert (request.model, request.head) == ((spec.model,), head)
     assert request.characteristics_sha256 == line["strategy"]["inputs"]["characteristics_sha256"]
+
+
+@linux_launch
+def test_probe_key_normalizes_only_the_derived_spill_directory(tmp_path):
+    inputs, spec, adapter, out, _ = flash_launch(tmp_path)
+
+    def prepare_probe(run, selected):
+        run.mkdir(exist_ok=True)
+        result, line, _ = resolved(inputs, selected, adapter, run)
+        assert result.code == 0
+        (fact,) = asked(result, "decode_probe")
+        assert (run / "decode-probe.ssd").read_text() == (run / "settings.ssd").read_text()
+        directory = line["effective"]["values"]["kv.spill_directory"]
+        return decode_steps.identity(decode_steps.Request.parse(fact.arguments))["key"], directory
+
+    first, directory = prepare_probe(out, spec)
+    assert directory == [str(out)]
+    later = tmp_path / "another-run"
+    second, directory = prepare_probe(later, spec)
+    assert second == first and directory == [str(later)]
+    for name, value in (("disabled", []), ("explicit", [str(tmp_path / "my-kv")])):
+        settings = tmp_path / (name + ".ssd")
+        settings.write_text("inferssd-settings 1\nkv.spill_directory=" + json.dumps(value) + "\n")
+        key, directory = prepare_probe(tmp_path / name, replace(spec, settings_file=str(settings)))
+        assert key != first and directory == value
 
 
 @linux_launch

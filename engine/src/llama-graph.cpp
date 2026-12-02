@@ -2699,6 +2699,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
         ggml_flash_attn_ext_set_prec (cur, GGML_PREC_F32);
 
+        if (!cparams.offload_kqv) {
+            // KV may reach attention through casts or through the concatenated
+            // raw and compressed streams. Honor the host staging decision even
+            // when no immediate Flash Attention input is SSD-backed.
+            ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
+        }
+
         if (v_mla) {
 #if 0
             // v_mla can be applied as a matrix-vector multiplication with broadcasting across dimension 3 == n_tokens.

@@ -2947,6 +2947,17 @@ static size_t kv_resident_bytes(llama_memory_i * memory) {
     return sum;
 }
 
+static std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> spill_options(
+        const std::filesystem::path & directory, const std::string & telemetry) {
+    const auto literal = nlohmann::json::array({directory.u8string()}).dump();
+    const llama_ssd_override spill = {"kv.spill_directory", literal.c_str()};
+    char error[512] = {};
+    std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(
+        llama_ssd_options_create(nullptr, &spill, 1, telemetry.c_str(), error, sizeof(error)), llama_ssd_options_free);
+    if (!options) { throw std::runtime_error(error); }
+    return options;
+}
+
 static void test_flash_spill_backend(const std::filesystem::path & directory, size_t seed) {
     auto * gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
     if (!gpu) {
@@ -2957,29 +2968,30 @@ static void test_flash_spill_backend(const std::filesystem::path & directory, si
         return;
     }
 
-    const uint32_t trained = 16384;
-    auto fixture = get_gguf_ctx(LLM_ARCH_LLAMA, false, trained);
-    ggml_backend_dev_t devices[] = {gpu, nullptr};
-    auto model_params = llama_model_default_params();
-    model_params.devices = devices;
-    model_params.n_gpu_layers = 999;
-    model_params.progress_callback = silent_model_load_progress;
-    llama_model_ptr model(llama_model_init_from_user(fixture.get(), set_tensor_data, &seed, model_params));
-    if (!model) { throw std::runtime_error("failed to create the Flash Attention placement test model"); }
-    const auto tokens = get_tokens(3, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
-
-    // F16 gives Flash Attention direct KV inputs, while F32 inserts KV casts.
-    for (const auto type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
-        char error[512] = {};
-        const auto telemetry = (directory / (std::string("flash-") + ggml_type_name(type) + ".jsonl")).u8string();
-        std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(
-            llama_ssd_options_create(nullptr, nullptr, 0, telemetry.c_str(), error, sizeof(error)),
-            llama_ssd_options_free);
-        if (!options) { throw std::runtime_error(error); }
+    // F16 gives Llama direct KV inputs, while F32 inserts casts. DeepSeek joins
+    // raw and compressed KV, so attention has no direct SSD-backed tensor input.
+    for (auto [arch, type, trained, reserve, available] : {
+            std::tuple{LLM_ARCH_LLAMA, GGML_TYPE_F16, 16384u, 8193u, size_t(1024)},
+            std::tuple{LLM_ARCH_LLAMA, GGML_TYPE_F32, 16384u, 8193u, size_t(1024)},
+            std::tuple{LLM_ARCH_DEEPSEEK41, GGML_TYPE_F16, 131072u, 32769u, size_t(42) << 20},
+            std::tuple{LLM_ARCH_DEEPSEEK41, GGML_TYPE_F32, 131072u, 32769u, size_t(84) << 20}}) {
+        const bool compressed = arch == LLM_ARCH_DEEPSEEK41;
+        auto fixture = get_gguf_ctx(arch, moe_mandatory(arch), trained);
+        ggml_backend_dev_t devices[] = {gpu, nullptr};
+        auto model_params = llama_model_default_params();
+        model_params.devices = devices;
+        model_params.n_gpu_layers = 999;
+        model_params.progress_callback = silent_model_load_progress;
+        llama_model_ptr model(llama_model_init_from_user(fixture.get(), set_tensor_data, &seed, model_params));
+        if (!model) { throw std::runtime_error("failed to create the Flash Attention placement test model"); }
+        const auto tokens = get_tokens(3, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
+        const std::string name = std::string(llm_arch_name(arch)) + "-" + ggml_type_name(type);
+        auto options = spill_options(directory, (directory / ("flash-" + name + ".jsonl")).u8string());
 
         struct placement_probe {
             llama_context * context = nullptr;
             std::vector<ggml_backend_buffer_type_t> buffers;
+            size_t concatenations = 0;
         } observed;
         auto params = llama_context_default_params();
         params.n_ctx = trained;
@@ -2990,9 +3002,15 @@ static void test_flash_spill_backend(const std::filesystem::path & directory, si
         params.ssd_options = options.get();
         params.cb_eval_user_data = &observed;
         params.cb_eval = [](ggml_tensor * tensor, bool ask, void * data) {
+            auto & probe = *static_cast<placement_probe *>(data);
+            if (tensor->op == GGML_OP_CONCAT && std::strncmp(tensor->name, "k_all-", 6) == 0) {
+                if (!ask) {
+                    ++probe.concatenations;
+                }
+                return true;
+            }
             if (tensor->op != GGML_OP_FLASH_ATTN_EXT) { return false; }
             if (!ask) {
-                auto & probe = *static_cast<placement_probe *>(data);
 #ifndef _WIN32
                 const auto backend = ggml_backend_sched_get_tensor_backend(probe.context->get_sched(), tensor);
                 probe.buffers.push_back(backend ? ggml_backend_get_default_buffer_type(backend) : nullptr);
@@ -3014,8 +3032,10 @@ static void test_flash_spill_backend(const std::filesystem::path & directory, si
                 decltype(ggml_backend_device_i::get_memory) get_memory;
                 ~restore_report() { device->iface.get_memory = get_memory; }
             } restore{gpu, gpu->iface.get_memory};
+            static size_t reported_free;
+            reported_free = available;
             gpu->iface.get_memory = [](ggml_backend_dev_t, size_t * free, size_t * total) {
-                *free = 1024;
+                *free = reported_free;
                 *total = size_t(1) << 30;
             };
             context.reset(llama_init_from_model(model.get(), params));
@@ -3025,19 +3045,30 @@ static void test_flash_spill_backend(const std::filesystem::path & directory, si
         auto * cache = llama_get_memory(context.get());
         const auto expect_backend = [&](uint32_t position, ggml_backend_dev_t expected) {
             observed.buffers.clear();
+            observed.concatenations = 0;
             decode_range(context.get(), tokens, position, position + 1);
+#ifndef _WIN32
+            if (context->get_cparams().offload_kqv != (expected == gpu)) {
+                throw std::runtime_error(name + " cache staging did not select the expected device at token " +
+                        std::to_string(position));
+            }
+#endif
             const auto buft = ggml_backend_dev_buffer_type(expected);
             if (observed.buffers.size() != model->hparams.n_layer ||
                     !std::all_of(observed.buffers.begin(), observed.buffers.end(), [buft](auto got) { return got == buft; })) {
                 for (auto * got : observed.buffers) {
                     fprintf(stderr, "Flash Attention output at %u: %s\n", position, got ? ggml_backend_buft_name(got) : "unassigned");
                 }
-                throw std::runtime_error("Flash Attention did not run on the expected KV backend " +
-                        std::string(ggml_backend_dev_name(expected)));
+                throw std::runtime_error(name + " Flash Attention did not run on the expected KV backend " +
+                        ggml_backend_dev_name(expected));
+            }
+            if (compressed && observed.concatenations == 0) {
+                throw std::runtime_error("DeepSeek fixture did not exercise compressed attention across the spill");
             }
         };
         expect_backend(0, gpu);
-        if (!cache->reserve_cells(8193) || kv_resident_bytes(cache) != 0) {
+        const size_t resident = kv_resident_bytes(cache);
+        if (!cache->reserve_cells(reserve) || kv_resident_bytes(cache) >= resident) {
             throw std::runtime_error("the staging fixture did not spill its KV");
         }
         auto * cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -3046,7 +3077,7 @@ static void test_flash_spill_backend(const std::filesystem::path & directory, si
             throw std::runtime_error("the staging fixture did not restore its KV");
         }
         expect_backend(2, gpu);
-        printf("KV Flash Attention placement (%s): %s -> %s -> %s\n", ggml_type_name(type),
+        printf("KV Flash Attention placement (%s): %s -> %s -> %s\n", name.c_str(),
                 ggml_backend_dev_name(gpu), ggml_backend_dev_name(cpu), ggml_backend_dev_name(gpu));
     }
 }
@@ -3081,10 +3112,7 @@ static void test_default_ssd_context(size_t seed) {
 
         char error[512] = {};
         const auto telemetry = (run.path / (std::string(llm_arch_name(arch)) + "-" + std::to_string(trained) + ".jsonl")).u8string();
-        std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(
-            llama_ssd_options_create(nullptr, nullptr, 0, telemetry.c_str(), error, sizeof(error)),
-            llama_ssd_options_free);
-        if (!options) { throw std::runtime_error(error); }
+        auto options = spill_options(run.path, telemetry);
         auto params = llama_context_default_params();
         params.n_ctx = 0;
         params.n_batch = 256;
@@ -3110,6 +3138,15 @@ static void test_default_ssd_context(size_t seed) {
             const size_t startup_bytes = kv_resident_bytes(cache);
             if (!reference || startup_bytes == 0 || startup_bytes * 4 > kv_resident_bytes(llama_get_memory(reference.get()))) {
                 throw std::runtime_error("transposed KV allocated too much resident memory at startup");
+            }
+            std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> telemetry_only(
+                llama_ssd_options_create(nullptr, nullptr, 0, (run.path / "telemetry-only.jsonl").u8string().c_str(),
+                        error, sizeof(error)), llama_ssd_options_free);
+            resident.ssd_options = telemetry_only.get();
+            llama_context_ptr unarmed(llama_init_from_model(model.get(), resident));
+            if (!telemetry_only || !unarmed ||
+                    kv_resident_bytes(llama_get_memory(unarmed.get())) != kv_resident_bytes(llama_get_memory(reference.get()))) {
+                throw std::runtime_error("standalone telemetry unexpectedly enabled KV spill");
             }
             tokens = get_tokens(35, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
             const auto first = decode_range(context.get(), tokens, 0, 32);

@@ -290,6 +290,23 @@ def materialized_settings(value: Snapshot) -> str:
     )
 
 
+def owned_kv_settings(value: Snapshot, directory: str) -> Snapshot:
+    setting = value.at("kv.spill_directory")
+    if setting.origin != "default":
+        return value
+    selected = replace(
+        setting,
+        value=(directory,),
+        origin="file",
+        location="the owned run directory",
+        receipt=" source=launch; input=run directory",
+    )
+    return replace(
+        value,
+        entries=tuple(selected if item.key == setting.key else item for item in value.entries),
+    )
+
+
 def cpu_defaults(raw: object, allowed: Sequence[int], given: Threads) -> Threads:
     """Default CPU work to the available fast cluster; preserve explicit counts."""
     if not isinstance(raw, Mapping) or type(raw.get("affinity_supported")) is not bool:
@@ -712,15 +729,25 @@ def _resolve(
         """The engine's decode probe of the launch DRAFTED, which drafts with its head: the
         measurement this machine keeps for the same server, model and launch, else a new one."""
         value, threads, probed = launched(drafted)
-        text = materialized_settings(value)
+        effective = owned_kv_settings(value, directory)
+        text = materialized_settings(effective)
+        # Keep the derived policy in the identity without including its run-local
+        # path. User paths and explicit disabling stay part of the identity.
+        stable = text
+        if effective is not value:
+            stable = "owned KV spill directory\n" + materialized_settings(value)
         settings = os_path.join(directory, "decode-probe.ssd")
         argv = server(
-            value, threads, probed, settings, os_path.join(directory, "decode-probe-events.jsonl")
+            effective,
+            threads,
+            probed,
+            settings,
+            os_path.join(directory, "decode-probe-events.jsonl"),
         )
         inputs = cast(Mapping[str, object], drafted.receipt["inputs"])
         request = decode_steps.Request(
             cast(str, inputs["characteristics_sha256"]),
-            hashlib.sha256(text.encode()).hexdigest(),
+            hashlib.sha256(stable.encode()).hexdigest(),
             tuple(paths),
             cast(str, drafted.draft_head),
             (*argv, decode_steps.FLAG),
@@ -826,6 +853,7 @@ def _resolve(
         raise ValueError("cpu.decode_participants exceeds the decode thread count")
     settings = os_path.join(directory, "settings.ssd")
     telemetry = os_path.join(directory, "native-events.jsonl")
+    value = owned_kv_settings(value, directory)
     s.ask("write_exclusive", settings, materialized_settings(value))
     if planned is not None:
         receipt = json.dumps(planned.receipt, ensure_ascii=False, indent=2) + "\n"

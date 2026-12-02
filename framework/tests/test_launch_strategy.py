@@ -360,7 +360,9 @@ def test_without_characteristics_the_strategy_is_skipped(tmp_path):
     assert [arg.replace(str(out), "RUN") for arg in result.argv] == [
         arg.replace(str(plain_out), "RUN") for arg in plain.argv
     ]
-    assert (out / "settings.ssd").read_text() == (plain_out / "settings.ssd").read_text()
+    assert (out / "settings.ssd").read_text().replace(str(out), "RUN") == (
+        plain_out / "settings.ssd"
+    ).read_text().replace(str(plain_out), "RUN")
     assert "strategy" not in plain_line and not (plain_out / "strategy.json").exists()
     assert not STRATEGY_FACTS & {fact.name for fact in plain.observations}
 

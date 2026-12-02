@@ -115,11 +115,6 @@ llama_context::llama_context(
             if (!std::filesystem::is_directory(std::filesystem::u8path(spill_directory), error) || error) {
                 throw std::invalid_argument("kv.spill_directory must be an existing local SSD directory");
             }
-        } else if (cparams.n_seq_max == 1 && !params.ssd_options->telemetry_file.empty() &&
-                ssd_runtime->settings.find("kv.spill_directory")->origin == "default") {
-            // Owned launches put telemetry in the run directory. A probe and its live server can
-            // use the same settings, because neither needs to embed this per-run path in them.
-            spill_directory = std::filesystem::u8path(params.ssd_options->telemetry_file).parent_path().u8string();
         }
     }
     // A sequence's context past the trained one holds positions the model has not seen, and its cache memory is
