@@ -3788,7 +3788,15 @@ class LlamaModel(TextModel):
         hparams = ModelBase.load_hparams(self.dir_model, is_mistral_format=False)
         self.origin_hf_arch = hparams.get('architectures', [None])[0]
 
-    def set_vocab(self):
+    def set_vocab(self, *, prefix_first: bool = False):
+        def add_space_prefix():
+            tokenizer_config = self.dir_model / "tokenizer_config.json"
+            if tokenizer_config.is_file():
+                with tokenizer_config.open(encoding="utf-8") as file:
+                    prefix = json.load(file).get("add_prefix_space")
+                if prefix is not None:
+                    self.gguf_writer.add_add_space_prefix(prefix)
+
         if self.origin_hf_arch == "GlmasrModel":
             return self._set_vocab_glmedge()
 
@@ -3799,6 +3807,9 @@ class LlamaModel(TextModel):
         path_tokenizer_json = self.dir_model / "tokenizer.json"
         if path_tekken_json.is_file() and not path_tokenizer_json.is_file():
             self._set_vocab_mistral()
+
+        if prefix_first:
+            add_space_prefix()
 
         try:
             self._set_vocab_sentencepiece()
@@ -3821,12 +3832,8 @@ class LlamaModel(TextModel):
             special_vocab._set_special_token("eot",    32010)
             special_vocab.add_to_gguf(self.gguf_writer)
 
-        tokenizer_config_file = self.dir_model / 'tokenizer_config.json'
-        if tokenizer_config_file.is_file():
-            with open(tokenizer_config_file, "r", encoding="utf-8") as f:
-                tokenizer_config_json = json.load(f)
-                if "add_prefix_space" in tokenizer_config_json:
-                    self.gguf_writer.add_add_space_prefix(tokenizer_config_json["add_prefix_space"])
+        if not prefix_first:
+            add_space_prefix()
 
         # Apply to granite small models only
         if self.hparams.get("vocab_size", 32000) == 49152:
@@ -3960,6 +3967,91 @@ class LlamaModel(TextModel):
             experts = [k for d in self._experts for k in d.keys()]
             if len(experts) > 0:
                 raise ValueError(f"Unprocessed experts: {experts}")
+
+
+@ModelBase.register(
+    "LlamaForCausalLMEagle3", "Eagle3LlamaForCausalLM", "Eagle3Speculator", "Eagle3DraftModel",
+)
+class Eagle3Model(LlamaModel):
+    model_arch = gguf.MODEL_ARCH.EAGLE3
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.target_model_dir is None:
+            raise ValueError("EAGLE-3 requires --target-model-dir with the target configuration and tokenizer")
+        if self.block_count != 1:
+            raise ValueError("EAGLE-3 requires one draft layer")
+
+        with (self.target_model_dir / "config.json").open(encoding="utf-8") as file:
+            target = json.load(file)
+        target = {**target, **target.get("text_config", {})}
+        self.target_vocab_size = target["vocab_size"]
+
+        with (self.dir_model / "config.json").open(encoding="utf-8") as file:
+            config = json.load(file)
+        depth = target["num_hidden_layers"]
+        taps = config.get("eagle_aux_hidden_state_layer_ids") or [2, depth // 2, depth - 3]
+        if len(taps) != 3 or any(type(layer) is not int or not 0 <= layer <= depth for layer in taps):
+            raise ValueError(f"EAGLE-3 target layers {taps} do not fit a {depth}-layer target")
+        width = config.get("target_hidden_size")
+        if width is None:
+            width = target["hidden_size"]
+        self.gguf_writer.add_target_layers(taps)
+        self.gguf_writer.add_target_hidden_size(width)
+        self.gguf_writer.add_norm_before_residual(config.get("norm_before_residual", False))
+        self.gguf_writer.add_norm_before_fc(config.get("norm_before_fc", False))
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id=remote_hf_model_id)
+        if layer_config := self.hparams.get("transformer_layer_config"):
+            self.hparams = {**self.hparams, **layer_config}
+        renamed = {}
+        for name, load in tensors.items():
+            if name.startswith("midlayer."):
+                name = "model.layers.0." + name.removeprefix("midlayer.")
+            elif name.startswith("layers.0."):
+                name = "model." + name
+            if name in renamed:
+                raise ValueError(f"EAGLE-3: duplicate tensor {name}")
+            renamed[name] = load
+        return renamed
+
+    def _set_vocab_gpt2(self, *, preserve_tokenizer_options: bool = True) -> None:
+        super()._set_vocab_gpt2(preserve_tokenizer_options=preserve_tokenizer_options)
+
+    def set_vocab(self):
+        assert self.target_model_dir is not None
+        original = self.dir_model
+        self.dir_model = self.target_model_dir
+        try:
+            if (self.dir_model / "tekken.json").is_file() and not (self.dir_model / "tokenizer.json").is_file():
+                return self._set_vocab_mistral()
+            return super().set_vocab(prefix_first=True)
+        finally:
+            self.dir_model = original
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name in ("d2t", "t2d"):
+            return
+        if name == "fc.weight":
+            yield name, data_torch
+        elif name == "input_norm.weight":
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.ENC_OUTPUT_NORM), data_torch
+        elif name.endswith(".hidden_norm.weight"):
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_NORM_2, bid), data_torch
+        else:
+            yield from super().modify_tensors(data_torch, name, bid)
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+        if (load := self.model_tensors.get("d2t")) is not None:
+            offsets = LazyTorchTensor.to_eager(load()).to(torch.int64).cpu().numpy().reshape(-1)
+            target_ids = offsets + np.arange(offsets.size, dtype=np.int64)
+            if np.any((target_ids < 0) | (target_ids >= self.target_vocab_size)):
+                raise ValueError("EAGLE-3 d2t contains out-of-range target token ids")
+            if np.unique(target_ids).size != target_ids.size:
+                raise ValueError("EAGLE-3 d2t contains duplicate target token ids")
+            self.gguf_writer.add_tensor("d2t", target_ids, raw_dtype=gguf.GGMLQuantizationType.I64)
 
 
 @ModelBase.register("NanbeigeForCausalLM")
@@ -20472,6 +20564,10 @@ def get_model_architecture(hparams: dict[str, Any], model_type: ModelType) -> st
         arch = vision_config["architectures"][0]
     if arch is None:
         raise ValueError("Failed to detect model architecture")
+    if model_type == ModelType.TEXT and arch in ("LLaMAForCausalLM", "LlamaForCausalLM", "LlamaModel"):
+        draft = {**hparams, **(hparams.get("transformer_layer_config") or {})}
+        if "draft_vocab_size" in draft and draft.get("num_hidden_layers") == 1:
+            return "Eagle3DraftModel"
     return arch
 
 
