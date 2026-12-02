@@ -2175,6 +2175,51 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_MELLUM:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_mellum, hparams.n_block());
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false);
+                hparams.expert_weights_norm = true;
+                hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX;
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM, hparams.expert_weights_norm, false);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC, hparams.expert_gating_func, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE, hparams.expert_weights_scale, false);
+
+                if (!hparams.n_expert || !hparams.n_expert_used || hparams.n_expert_used > hparams.n_expert) {
+                    throw std::runtime_error("invalid Mellum expert counts");
+                }
+                if (hparams.n_swa > 0) {
+                    if (ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, false)) {
+                        uint32_t count = 0;
+                        ml.get_arr_n(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, count);
+                        if (count != hparams.n_block()) {
+                            throw std::runtime_error("Mellum requires a sliding-window flag for every block");
+                        }
+                    } else {
+                        uint32_t period = 4;
+                        ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, period, false);
+                        hparams.set_swa_pattern(period);
+                    }
+                    hparams.swa_type = hparams.is_swa_any() ? LLAMA_SWA_TYPE_STANDARD : LLAMA_SWA_TYPE_NONE;
+                    hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+                    hparams.rope_freq_scale_train_swa = 1.0f;
+                    ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+                }
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    const auto head = hparams.n_embd_head_k(il);
+                    if (!head || head % 2 || head != hparams.n_embd_head_v(il) || head != hparams.n_rot(il)) {
+                        throw std::runtime_error(format("invalid Mellum attention dimensions at layer %u", il));
+                    }
+                    if (hparams.n_ff_exp_mellum[il] == 0) {
+                        hparams.n_ff_exp_mellum[il] = hparams.n_ff(il) / hparams.n_expert_used;
+                    }
+                    if (hparams.n_ff_exp_mellum[il] == 0) {
+                        throw std::runtime_error(format("invalid Mellum expert width at layer %u", il));
+                    }
+                }
+                type = hparams.n_layer == 28 ? LLM_TYPE_12B : LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_MUSE_GLIMMER:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -6708,6 +6753,29 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff,   n_expert}, 0);
                         layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff,   n_embd, n_expert}, 0);
                         layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff,   n_expert}, 0);
+                    }
+                } break;
+            case LLM_ARCH_MELLUM:
+                {
+                    tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, 0);
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+                        const int64_t head_dim = hparams.n_embd_head_k(i);
+                        const int64_t q_dim = head_dim * hparams.n_head(i);
+                        const int64_t n_ff_exp = hparams.n_ff_exp_mellum[i];
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+                        create_tensor_qkv(layer, i, n_embd, q_dim, hparams.n_embd_k_gqa(i), hparams.n_embd_v_gqa(i), 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {q_dim, n_embd}, 0);
+                        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {head_dim}, 0);
+                        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {head_dim}, 0);
+                        layer.ffn_norm     = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+                        layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, 0);
+                        layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+                        layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+                        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
                     }
                 } break;
             case LLM_ARCH_MUSE_GLIMMER:
@@ -11697,6 +11765,14 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
                     llm = std::make_unique<llm_build_olmo2<false>>(*this, params);
                 }
             } break;
+        case LLM_ARCH_MELLUM:
+            {
+                if (hparams.swa_type == LLAMA_SWA_TYPE_STANDARD) {
+                    llm = std::make_unique<llm_build_mellum<true>>(*this, params);
+                } else {
+                    llm = std::make_unique<llm_build_mellum<false>>(*this, params);
+                }
+            } break;
         case LLM_ARCH_MUSE_GLIMMER:
             {
                 llm = std::make_unique<llm_build_muse_glimmer>(*this, params);
@@ -12290,6 +12366,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_COGVLM:
         case LLM_ARCH_PANGU_EMBED:
         case LLM_ARCH_ERGO:
+        case LLM_ARCH_MELLUM:
         case LLM_ARCH_AFMOE:
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_MIMO2:

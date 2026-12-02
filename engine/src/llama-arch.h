@@ -165,6 +165,7 @@ enum llm_arch {
     LLM_ARCH_KOKORO = 152,
     LLM_ARCH_POCKETTTS = 153,
     LLM_ARCH_MUSE_GLIMMER = 154,
+    LLM_ARCH_MELLUM = 155,
 };
 
 enum llm_kv {

@@ -89,6 +89,7 @@ struct llama_hparams {
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_maple{};
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_flint{};
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_maion{};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_mellum{};
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_clover{};
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_kolibri{};
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_hy_v3{};

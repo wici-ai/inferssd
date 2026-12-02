@@ -17,6 +17,7 @@ expert_requirements describe_experts(
                 layer >= 0 ? hparams.swiglu_clamp_exp[layer] : 0.0f, true, false};
         case LLM_ARCH_MUSE_SPARK:
             return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, true};
+        case LLM_ARCH_MELLUM:
         case LLM_ARCH_MAION_CODER:
         case LLM_ARCH_KOLIBRI1:
         case LLM_ARCH_HY_V3:
