@@ -26,37 +26,52 @@ void require(bool condition, const char * message) {
     if (!condition) { throw std::runtime_error(message); }
 }
 
-void write_model(const std::filesystem::path & file) {
+void write_model(const std::filesystem::path & file, bool mistral) {
     gguf_context_ptr gguf(gguf_init_empty());
     ggml_context_ptr ggml(ggml_init({4 * 1024 * 1024, nullptr, false}));
     require(gguf && ggml, "fixture allocation failed");
-    gguf_set_val_str(gguf.get(), "general.architecture", "deepseek32");
+    const std::string architecture = mistral ? "mistral-large4" : "deepseek32";
+    const uint32_t layer_count = mistral ? 4 : 2;
+    const auto kv = [&](const char * name) { return architecture + "." + name; };
+    gguf_set_val_str(gguf.get(), "general.architecture", architecture.c_str());
     gguf_set_val_str(gguf.get(), "general.name", "DSA two-history fixture");
     for (const auto & [key, value] : std::initializer_list<std::pair<const char *, uint32_t>>{
-            {"context_length", 256}, {"embedding_length", 64}, {"block_count", 2},
+            {"context_length", 256}, {"embedding_length", 64}, {"block_count", layer_count},
             {"feed_forward_length", 64}, {"leading_dense_block_count", 1}, {"expert_count", 4},
-            {"expert_used_count", 2}, {"expert_shared_count", 1}, {"expert_gating_func", 2},
+            {"expert_used_count", 2}, {"expert_shared_count", 1}, {"expert_gating_func", mistral ? 1u : 2u},
             {"attention.head_count", 2}, {"attention.head_count_kv", 1},
             {"attention.key_length", 96}, {"attention.value_length", 64},
             {"attention.key_length_mla", 64}, {"attention.value_length_mla", 32},
-            {"attention.q_lora_rank", 32}, {"attention.kv_lora_rank", 64}, {"rope.dimension_count", 32},
+            {"attention.kv_lora_rank", 64}, {"rope.dimension_count", 32},
             {"attention.indexer.head_count", 2}, {"attention.indexer.key_length", 64},
             {"attention.indexer.top_k", top_k}}) {
-        gguf_set_val_u32(gguf.get(), ("deepseek32." + std::string(key)).c_str(), value);
+        gguf_set_val_u32(gguf.get(), kv(key).c_str(), value);
     }
-    const std::array<uint32_t, 2> expert_widths{64, 64};
-    gguf_set_arr_data(gguf.get(), "deepseek32.expert_feed_forward_length",
-        GGUF_TYPE_UINT32, expert_widths.data(), expert_widths.size());
-    gguf_set_val_f32(gguf.get(), "deepseek32.attention.layer_norm_rms_epsilon", 1e-6f);
-    gguf_set_val_f32(gguf.get(), "deepseek32.expert_weights_scale", 1.33f);
-    gguf_set_val_bool(gguf.get(), "deepseek32.expert_weights_norm", true);
-    gguf_set_val_str(gguf.get(), "deepseek32.rope.scaling.type", "yarn");
-    gguf_set_val_f32(gguf.get(), "deepseek32.rope.scaling.factor", 4.0f);
-    gguf_set_val_f32(gguf.get(), "deepseek32.rope.scaling.yarn_log_multiplier", 0.1f);
-    gguf_set_val_u32(gguf.get(), "deepseek32.rope.scaling.original_context_length", 64);
+    const std::array<uint32_t, 4> expert_widths{64, 64, 64, 64};
+    gguf_set_arr_data(gguf.get(), kv("expert_feed_forward_length").c_str(),
+        GGUF_TYPE_UINT32, expert_widths.data(), layer_count);
+    gguf_set_val_f32(gguf.get(), kv("attention.layer_norm_rms_epsilon").c_str(), 1e-6f);
+    gguf_set_val_f32(gguf.get(), kv("expert_weights_scale").c_str(), 1.33f);
+    gguf_set_val_bool(gguf.get(), kv("expert_weights_norm").c_str(), true);
+    gguf_set_val_str(gguf.get(), kv("rope.scaling.type").c_str(), "yarn");
+    gguf_set_val_f32(gguf.get(), kv("rope.scaling.factor").c_str(), 4.0f);
+    gguf_set_val_u32(gguf.get(), kv("rope.scaling.original_context_length").c_str(), 64);
+    if (mistral) {
+        const std::array<bool, 4> alternating{true, false, true, false};
+        const std::array<uint32_t, 4> sources{0, 1, 0, 1};
+        gguf_set_arr_data(gguf.get(), kv("attention.indexer.types").c_str(), GGUF_TYPE_BOOL, alternating.data(), layer_count);
+        gguf_set_arr_data(gguf.get(), kv("attention.rope_pattern").c_str(), GGUF_TYPE_BOOL, alternating.data(), layer_count);
+        gguf_set_arr_data(gguf.get(), kv("attention.kv_source_map").c_str(), GGUF_TYPE_UINT32, sources.data(), layer_count);
+        gguf_set_val_f32(gguf.get(), kv("attention.layer_norm_epsilon").c_str(), 1e-6f);
+        gguf_set_val_f32(gguf.get(), kv("final_logit_softcapping").c_str(), 1.25f);
+        gguf_set_val_f32(gguf.get(), kv("rope.scaling.yarn_log_multiplier").c_str(), 1.0f);
+    } else {
+        gguf_set_val_u32(gguf.get(), kv("attention.q_lora_rank").c_str(), 32);
+        gguf_set_val_f32(gguf.get(), kv("rope.scaling.yarn_log_multiplier").c_str(), 0.1f);
+    }
 
     gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "none");
-    gguf_set_val_u32(gguf.get(), "deepseek32.vocab_size", vocab_size);
+    gguf_set_val_u32(gguf.get(), kv("vocab_size").c_str(), vocab_size);
 
     std::mt19937 prng(377u);
     const auto tensor = [&](const std::string & name, std::initializer_list<int64_t> shape,
@@ -76,25 +91,55 @@ void write_model(const std::filesystem::path & file) {
     tensor("token_embd.weight", {64, vocab_size}, GGML_TYPE_F32, 0.2f);
     tensor("output_norm.weight", {64}, GGML_TYPE_F32, 1);
     tensor("output.weight", {64, vocab_size});
-    for (int il = 0; il < 2; ++il) {
+    if (mistral) {
+        tensor("rope_freqs.weight", {16}, GGML_TYPE_F32, 0.7f);
+    }
+    for (uint32_t il = 0; il < layer_count; ++il) {
         const auto prefix = "blk." + std::to_string(il) + ".";
-        for (const auto * name : {"attn_norm", "attn_kv_a_norm", "ffn_norm", "indexer.k_norm"}) {
-            tensor(prefix + name + ".weight", {64}, GGML_TYPE_F32, 1);
+        if (mistral) {
+            const bool has_rope = il % 2 == 0;
+            tensor(prefix + "attn_norm.weight", {64}, GGML_TYPE_F32, 1);
+            tensor(prefix + "ffn_norm.weight", {64}, GGML_TYPE_F32, 1);
+            tensor(prefix + "attn_q.weight", {64, 128});
+            if (il < 2) {
+                tensor(prefix + "attn_kv_a_norm.weight", {64}, GGML_TYPE_F32, 1);
+                tensor(prefix + "attn_kv_a_mqa.weight", {64, has_rope ? 96 : 64});
+            }
+            tensor(prefix + "attn_k_b.weight", {has_rope ? 32 : 64, 64, 2});
+            tensor(prefix + "attn_v_b.weight", {64, 32, 2});
+            tensor(prefix + "attn_output.weight", {64, 64});
+            tensor(prefix + "attn_ssmax.weight", {2}, GGML_TYPE_F32, 0.1f);
+            tensor(prefix + "attn_ssmax.bias", {2}, GGML_TYPE_F32, 0.8f);
+            if (has_rope) {
+                tensor(prefix + "indexer.k_norm.weight", {64}, GGML_TYPE_F32, 1);
+                tensor(prefix + "indexer.k_norm.bias", {64}, GGML_TYPE_F32, 0.5f);
+                tensor(prefix + "indexer.q_norm.weight", {64}, GGML_TYPE_F32, 1);
+                tensor(prefix + "indexer.q_norm.bias", {64}, GGML_TYPE_F32, 0.6f);
+                tensor(prefix + "indexer.ssmax.weight", {2}, GGML_TYPE_F32, 0.1f);
+                tensor(prefix + "indexer.ssmax.bias", {2}, GGML_TYPE_F32, 0.8f);
+                tensor(prefix + "indexer.proj.weight", {64, 2}, GGML_TYPE_F32, 0.06f);
+                tensor(prefix + "indexer.attn_k.weight", {64, 64});
+                tensor(prefix + "indexer.attn_q_b.weight", {64, 128}, GGML_TYPE_F32, 0.08f);
+            }
+        } else {
+            for (const auto * name : {"attn_norm", "attn_kv_a_norm", "ffn_norm", "indexer.k_norm"}) {
+                tensor(prefix + name + ".weight", {64}, GGML_TYPE_F32, 1);
+            }
+            tensor(prefix + "attn_q_a_norm.weight", {32}, GGML_TYPE_F32, 1);
+            tensor(prefix + "attn_q_a.weight", {64, 32}, GGML_TYPE_F32, 0.03f);
+            tensor(prefix + "attn_q_b.weight", {32, 128});
+            tensor(prefix + "attn_kv_a_mqa.weight", {64, 96});
+            tensor(prefix + "attn_k_b.weight", {32, 64, 2});
+            tensor(prefix + "attn_v_b.weight", {64, 32, 2});
+            tensor(prefix + "attn_output.weight", {64, 64});
+            tensor(prefix + "indexer.k_norm.bias", {64}, GGML_TYPE_F32, 0.5f);
+            tensor(prefix + "indexer.proj.weight", {64, 2}, GGML_TYPE_F32, 0.06f);
+            tensor(prefix + "indexer.attn_k.weight", {64, 64});
+            tensor(prefix + "indexer.attn_q_b.weight", {32, 128}, GGML_TYPE_F32, 0.08f);
         }
-        tensor(prefix + "attn_q_a_norm.weight", {32}, GGML_TYPE_F32, 1);
-        tensor(prefix + "attn_q_a.weight", {64, 32}, GGML_TYPE_F32, 0.03f);
-        tensor(prefix + "attn_q_b.weight", {32, 128});
-        tensor(prefix + "attn_kv_a_mqa.weight", {64, 96});
-        tensor(prefix + "attn_k_b.weight", {32, 64, 2});
-        tensor(prefix + "attn_v_b.weight", {64, 32, 2});
-        tensor(prefix + "attn_output.weight", {64, 64});
-        tensor(prefix + "indexer.k_norm.bias", {64}, GGML_TYPE_F32, 0.5f);
-        tensor(prefix + "indexer.proj.weight", {64, 2}, GGML_TYPE_F32, 0.06f);
-        tensor(prefix + "indexer.attn_k.weight", {64, 64});
-        tensor(prefix + "indexer.attn_q_b.weight", {32, 128}, GGML_TYPE_F32, 0.08f);
-        if (il == 1) {
+        if (il > 0) {
             tensor(prefix + "ffn_gate_inp.weight", {64, 4});
-            tensor(prefix + "exp_probs_b.bias", {4});
+            if (!mistral) { tensor(prefix + "exp_probs_b.bias", {4}); }
         }
         for (const auto * name : {"gate", "up", "down"}) {
             if (il == 0) {
@@ -109,15 +154,16 @@ void write_model(const std::filesystem::path & file) {
 }
 
 struct evaluation {
+    std::string indexer_name = "top_k-0";
     int indexer_rows = 0;
     std::vector<int> visible;
 
     static bool eval(ggml_tensor * tensor, bool ask, void * user) {
+        auto & ev = *static_cast<evaluation *>(user);
         const std::string name = ggml_get_name(tensor);
-        const bool indexer = name == "top_k-0";
+        const bool indexer = name == ev.indexer_name;
         const bool mask = name == "dsa_attn_mask-0";
         if (ask) { return indexer || mask; }
-        auto & ev = *static_cast<evaluation *>(user);
         if (indexer) {
             require(tensor->ne[0] == top_k, "DSA selected the wrong number of keys");
             ev.indexer_rows += ggml_nrows(tensor);
@@ -153,11 +199,14 @@ std::vector<float> run(const std::filesystem::path & file, bool unified, bool si
     cp.kv_unified = unified;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     evaluation ev;
+#ifdef DEEPSEEK32_ORACLE
+    if (file.stem() == "mistral-large4") { ev.indexer_name = "top_k-1"; }
+#endif
     cp.cb_eval = evaluation::eval;
     cp.cb_eval_user_data = &ev;
 #ifndef DEEPSEEK32_ORACLE
     std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(nullptr, llama_ssd_options_free);
-    const auto telemetry = file.parent_path() / "ssd.jsonl";
+    const auto telemetry = file.parent_path() / (file.stem().string() + "-ssd.jsonl");
     if (ssd) {
         const std::string source = "[\"" + file.generic_string() + "\"]";
         const llama_ssd_override overrides[] = {
@@ -271,8 +320,26 @@ int main(int argc, char ** argv) {
     std::filesystem::create_directory(dir);
     try {
         ggml_backend_load_all();
+        const auto mistral_path = dir / "mistral-large4.gguf";
+        write_model(mistral_path, true);
+        const auto mistral = run(mistral_path, true, false);
+        equivalent(mistral, run(mistral_path, false, false), 1e-5f);
+#ifndef DEEPSEEK32_ORACLE
+        // b12900 CPU logits from shared MLA, alternating RoPE and shared indexers.
+        constexpr std::pair<size_t, float> mistral_upstream[] = {
+            {0, 0.1244682f}, {62, 0.186867282f}, {103, -0.0343829356f}, {186, 0.160177201f},
+            {268, -0.430463016f}, {303, 0.116723441f}, {351, -0.11404667f}, {372, 0.250863701f},
+        };
+        for (const auto & [index, value] : mistral_upstream) {
+            require(std::abs(mistral[index] - value) < 3e-4f, "Mistral Large 4 logits differ from the upstream reference");
+        }
+        equivalent(run(mistral_path, true, true), run(mistral_path, true, true, true), 3e-4f);
+#endif
+        if (argc > 1 && std::string(argv[1]) == "--dump-mistral") {
+            for (const auto value : mistral) { std::printf("%.9g\n", value); }
+        }
         const auto path = dir / "deepseek32.gguf";
-        write_model(path);
+        write_model(path, false);
         const auto reference = run(path, true, false);
         equivalent(reference, run(path, false, false), 1e-5f);
 #ifndef DEEPSEEK32_ORACLE
@@ -294,7 +361,7 @@ int main(int argc, char ** argv) {
         std::filesystem::remove_all(dir);
         return 0;
     } catch (const std::exception & error) {
-        std::fprintf(stderr, "DeepSeek32 DSA fixture: %s\n", error.what());
+        std::fprintf(stderr, "DSA model fixture: %s\n", error.what());
         std::filesystem::remove_all(dir);
         return 1;
     }
