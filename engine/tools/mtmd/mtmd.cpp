@@ -739,7 +739,7 @@ struct mtmd_context {
             case PROJECTOR_TYPE_MIMO_AUDIO:
                 aud_beg = "<|mimo_audio_start|>";
                 aud_end = "<|mimo_audio_end|>";
-                audio_preproc = std::make_unique<mtmd_audio_preprocessor_mimo>(ctx_a);
+                audio_preproc = std::make_unique<mtmd_audio_preprocessor_mimo>(ctx_a, n_threads);
                 break;
             case PROJECTOR_TYPE_HIGGS_AUDIO:
                 {

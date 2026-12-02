@@ -1,4 +1,6 @@
 #include "mtmd-audio.h"
+#include "ggml-cpp.h"
+#include "ggml-alloc.h"
 #include "models/models.h"
 
 #define _USE_MATH_DEFINES // for M_PI
@@ -1044,8 +1046,16 @@ void mtmd_audio_preprocessor_mimo::initialize() {
         /*scale=*/ 1.0f,
         /*use_htk=*/ true
     );
-
-
+    const int width = hparams.audio_n_fft;
+    const int bins = 1 + width / 2;
+    windowed_dft.resize(size_t(2) * bins * width);
+    for (int k = 0; k < bins; ++k) {
+        for (int j = 0; j < width; ++j) {
+            const size_t angle = (size_t(k) * j) % width;
+            windowed_dft[size_t(k) * width + j] = cache.hann_window[j] * cache.cos_vals[angle];
+            windowed_dft[size_t(k + bins) * width + j] = cache.hann_window[j] * cache.sin_vals[angle];
+        }
+    }
 }
 
 bool mtmd_audio_preprocessor_mimo::preprocess(
@@ -1070,15 +1080,62 @@ bool mtmd_audio_preprocessor_mimo::preprocess(
         padded[n_samples + pad + i] = (src >= 0) ? samples[src] : 0.0f;
     }
 
-    filter_params params = {hparams.n_mel_bins, hparams.audio_n_fft / 2 + 1,
-                            hparams.audio_window_len, hparams.audio_hop_len, hparams.audio_sample_rate};
-    params.no_padding = true;
-    params.use_natural_log = true;
-    params.use_magnitude = true;
-    params.mel_floor = 1e-7f;
-    mtmd_audio_mel mel;
-    if (!log_mel_spectrogram(padded.data(), int(padded.size()), 4, params, cache, mel) || mel.n_len < 3) {
+    const int width = hparams.audio_n_fft;
+    const int bins = 1 + width / 2;
+    const int hop = hparams.audio_hop_len;
+    mtmd_audio_mel mel{};
+    mel.n_len_org = int(padded.size());
+    mel.n_len = 1 + int(n_samples) / hop;
+    mel.n_mel = hparams.n_mel_bins;
+    if (mel.n_len < 3) {
         return false;
+    }
+    mel.data.resize(size_t(mel.n_mel) * mel.n_len);
+
+    // Tokenization permits concurrent calls on one projector. Each request owns
+    // its CPU execution state while sharing the read-only filter and DFT weights.
+    ggml_backend_ptr backend(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    if (!backend) {
+        return false;
+    }
+    const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend.get()));
+    const auto set_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads"));
+    if (set_threads) {
+        set_threads(backend.get(), std::max(1, n_threads));
+    }
+    constexpr int block_rows = 256;
+    for (int off = 0; off < mel.n_len; off += block_rows) {
+        const int rows = std::min(block_rows, mel.n_len - off);
+        ggml_context_ptr meta(ggml_init({32 * ggml_tensor_overhead() + ggml_graph_overhead_custom(32, false), nullptr, true}));
+        auto * ctx = meta.get();
+        std::vector<float> frames(size_t(rows) * width);
+        for (int i = 0; i < rows; ++i) {
+            std::copy_n(padded.data() + size_t(off + i) * hop, width, frames.data() + size_t(i) * width);
+        }
+        auto * windows = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows);
+        auto * dft = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, 2 * bins);
+        auto * filters = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, bins, mel.n_mel);
+        auto * spectrum = ggml_sqr(ctx, ggml_mul_mat(ctx, dft, windows));
+        auto * real = ggml_view_2d(ctx, spectrum, bins, rows, spectrum->nb[1], 0);
+        auto * imag = ggml_view_2d(ctx, spectrum, bins, rows, spectrum->nb[1], size_t(bins) * sizeof(float));
+        auto * magnitude = ggml_sqrt(ctx, ggml_add(ctx, real, imag));
+        auto * values = ggml_log(ctx, ggml_clamp(ctx, ggml_mul_mat(ctx, magnitude, filters), 1e-7f, std::numeric_limits<float>::max()));
+        auto * graph = ggml_new_graph_custom(ctx, 32, false);
+        ggml_build_forward_expand(graph, values);
+        ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx, backend.get()));
+        if (!buffer) {
+            return false;
+        }
+        ggml_backend_tensor_set(windows, frames.data(), 0, ggml_nbytes(windows));
+        ggml_backend_tensor_set(dft, windowed_dft.data(), 0, ggml_nbytes(dft));
+        ggml_backend_tensor_set(filters, cache.filters.data.data(), 0, ggml_nbytes(filters));
+        if (ggml_backend_graph_compute(backend.get(), graph) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        for (int m = 0; m < mel.n_mel; ++m) {
+            ggml_backend_tensor_get(values, mel.data.data() + size_t(m) * mel.n_len + off, m * values->nb[1], size_t(rows) * sizeof(float));
+        }
     }
     output.clear();
     output.push_back(std::move(mel));

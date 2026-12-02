@@ -11,11 +11,17 @@ ggml_tensor * clip_graph_mimo_audio::build_mm(ggml_tensor * w, ggml_tensor * x) 
 ggml_cgraph * clip_graph_mimo_audio::build() {
     ggml_tensor * inp = build_inp_raw(1); // [n_frames, n_mel, 1]
 
-    ggml_tensor * cur = ggml_conv_1d_ph(ctx0, model.conv1d_1_w, inp, 1, 1);
+    auto convolve = [&](ggml_tensor * kernel, ggml_tensor * input, int stride, int padding) {
+        auto * patches = ggml_im2col(ctx0, kernel, input, stride, 0, padding, 0, 1, 0, false, GGML_TYPE_F16);
+        auto * rows = ggml_reshape_2d(ctx0, patches, patches->ne[0], patches->ne[1] * patches->ne[2]);
+        auto * channels = ggml_reshape_2d(ctx0, kernel, kernel->ne[0] * kernel->ne[1], kernel->ne[2]);
+        return ggml_reshape_3d(ctx0, build_mm(rows, channels), patches->ne[1], kernel->ne[2], patches->ne[2]);
+    };
+    ggml_tensor * cur = convolve(model.conv1d_1_w, inp, 1, 1);
     cur = ggml_add(ctx0, cur, model.conv1d_1_b);
     cur = ggml_gelu_erf(ctx0, cur);
 
-    cur = ggml_conv_1d_ph(ctx0, model.conv1d_2_w, cur, 2, 1);
+    cur = convolve(model.conv1d_2_w, cur, 2, 1);
     cur = ggml_add(ctx0, cur, model.conv1d_2_b);
     cur = ggml_gelu_erf(ctx0, cur);
 
@@ -56,7 +62,7 @@ ggml_cgraph * clip_graph_mimo_audio::build() {
     // downsample: strided conv (no bias) + gelu + layernorm
     {
         ggml_tensor * ds = ggml_cont(ctx0, ggml_transpose(ctx0, inpL)); // [n_pos, n_embd]
-        ds = ggml_conv_1d(ctx0, model.downsample_conv_w, ds, 2, 0, 1);
+        ds = convolve(model.downsample_conv_w, ds, 2, 0);
         ds = ggml_gelu_erf(ctx0, ds);
         ds = ggml_cont(ctx0, ggml_transpose(ctx0, ds)); // [n_embd, n_pos/2]
         ds = build_norm(ds, model.downsample_norm_w, model.downsample_norm_b, NORM_TYPE_NORMAL, eps, -1);
