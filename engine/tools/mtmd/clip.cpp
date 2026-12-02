@@ -1782,6 +1782,20 @@ struct clip_model_loader {
                         // ref: https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct/blob/main/preprocessor_config.json
                         hparams.set_limit_image_tokens(8, 4096);
                         hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
+                        if (model.proj_type == PROJECTOR_TYPE_QWEN3VL) {
+                            if (hparams.n_merge != 2) {
+                                throw std::runtime_error("Qwen3-VL requires a 2x2 spatial patch merger");
+                            }
+                            hparams.image_resize_algo = RESIZE_ALGO_BICUBIC_PILLOW;
+                            hparams.image_resize_pad = false;
+                            hparams.image_round_half_even = true;
+                            if (hparams.custom_image_min_tokens <= 0) {
+                                get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels, false);
+                            }
+                            if (hparams.custom_image_max_tokens <= 0) {
+                                get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
+                            }
+                        }
                         const int warn_min_pixels = 1024 * hparams.n_merge * hparams.n_merge * hparams.patch_size * hparams.patch_size;
                         if (hparams.image_min_pixels < warn_min_pixels) {
                             LOG_WRN("%s: Qwen-VL models require at minimum 1024 image tokens to function correctly on grounding tasks\n", __func__);
