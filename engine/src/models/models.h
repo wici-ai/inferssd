@@ -1061,6 +1061,19 @@ private:
     const llama_model & model;
 };
 
+struct llm_build_zonos3 : public llm_build_delta_net_base {
+    llm_build_zonos3(const llama_model & model, const llm_graph_params & params);
+
+private:
+    const llama_model & model;
+    ggml_tensor * bank = nullptr;
+
+    void attn_res_push(ggml_tensor * hidden);
+    ggml_tensor * attn_res_route(ggml_tensor * query, int layer);
+    ggml_tensor * build_layer_attn(llm_graph_input_attn_kv * input, ggml_tensor * hidden, ggml_tensor * position, int layer);
+    ggml_tensor * build_layer_ffn(ggml_tensor * hidden, int layer);
+};
+
 struct llm_build_qwen35 : public llm_build_delta_net_base {
     llm_build_qwen35(const llama_model & model, const llm_graph_params & params);
 private:

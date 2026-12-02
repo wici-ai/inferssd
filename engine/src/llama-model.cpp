@@ -4988,6 +4988,51 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_ZONOS3:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL,    hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
+                ml.get_key(LLM_KV_SSM_STATE_SIZE,     hparams.ssm_d_state);
+                ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
+                ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
+
+                if (!ml.get_key_or_arr(LLM_KV_ATTENTION_RECURRENT_LAYERS, hparams.recurrent_layer_arr, hparams.n_layer, false)) {
+                    uint32_t full_attn_interval = 0;
+                    ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval);
+                    if (full_attn_interval == 0) {
+                        throw std::runtime_error("zonos3: full_attention_interval must be > 0");
+                    }
+                    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                        hparams.recurrent_layer_arr[i] = (i + 1) % full_attn_interval != 0;
+                    }
+                }
+
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT, hparams.n_layer_dense_lead);
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, hparams.n_layer);
+                ml.get_key(LLM_KV_MOE_LATENT_SIZE, hparams.moe_latent_size);
+
+                if (hparams.ssm_d_conv < 2 || !hparams.ssm_n_group || hparams.ssm_n_group != hparams.ssm_dt_rank ||
+                        !hparams.ssm_d_state || uint64_t(hparams.ssm_n_group) * hparams.ssm_d_state != hparams.ssm_d_inner ||
+                        hparams.n_layer_dense_lead > hparams.n_layer || !hparams.moe_latent_size) {
+                    throw std::runtime_error("zonos3: invalid recurrent, dense-layer or expert geometry");
+                }
+                for (uint32_t i = hparams.n_layer_dense_lead; i < hparams.n_layer; ++i) {
+                    if (!hparams.n_ff_exp_by_layer[i]) {
+                        throw std::runtime_error("zonos3: routed layer without an expert feed-forward width");
+                    }
+                }
+
+                // the router picks the top-k of logits + bias, then takes a softmax over the picked logits
+                hparams.expert_gating_func  = LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT;
+                hparams.expert_weights_norm = false;
+
+                switch (hparams.n_layer) {
+                    case 11: type = LLM_TYPE_0_8B; break;
+                    default: type = LLM_TYPE_UNKNOWN;
+                }
+            } break;
         case LLM_ARCH_QWEN35:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
@@ -12844,6 +12889,64 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         }
                     }
                 } break;
+            case LLM_ARCH_ZONOS3:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+                    output_norm      = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,      "weight"), {n_embd}, 0);
+                    output_res_score = create_tensor(tn(LLM_TENSOR_OUTPUT_RES_SCORE, "weight"), {n_embd}, 0);
+                    // no output head, the logits are unused; reuse the embedding table so a sampler can still run
+                    output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+
+                    const int64_t d_inner    = hparams.ssm_d_inner;
+                    const int64_t head_dim   = hparams.ssm_d_state;
+                    const int64_t n_gdn_head = hparams.ssm_dt_rank;
+                    const int64_t n_latent   = hparams.moe_latent_size;
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+
+                        layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", i), {n_embd}, 0);
+                        layer.ffn_norm       = create_tensor(tn(LLM_TENSOR_FFN_NORM,       "weight", i), {n_embd}, 0);
+                        layer.attn_res_score = create_tensor(tn(LLM_TENSOR_ATTN_RES_SCORE, "weight", i), {n_embd}, 0);
+                        layer.ffn_res_score  = create_tensor(tn(LLM_TENSOR_FFN_RES_SCORE,  "weight", i), {n_embd}, 0);
+
+                        if (hparams.is_recurrent(i)) {
+                            // split from the fused GDN in_proj at conversion, same layout as qwen35
+                            layer.wqkv       = create_tensor(tn(LLM_TENSOR_ATTN_QKV,   "weight", i), {n_embd, 3 * d_inner}, 0);
+                            layer.wqkv_gate  = create_tensor(tn(LLM_TENSOR_ATTN_GATE,  "weight", i), {n_embd, d_inner}, 0); // z gate
+                            layer.ssm_conv1d = create_tensor(tn(LLM_TENSOR_SSM_CONV1D, "weight", i), {hparams.ssm_d_conv, 3 * d_inner}, 0);
+                            layer.ssm_dt     = create_tensor(tn(LLM_TENSOR_SSM_DT,     "bias",   i), {n_gdn_head}, 0);
+                            layer.ssm_a      = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN,         i), {n_gdn_head}, 0);
+                            layer.ssm_alpha  = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,  "weight", i), {n_embd, n_gdn_head}, 0);
+                            layer.ssm_beta   = create_tensor(tn(LLM_TENSOR_SSM_BETA,   "weight", i), {n_embd, n_gdn_head}, 0);
+                            layer.ssm_norm   = create_tensor(tn(LLM_TENSOR_SSM_NORM,   "weight", i), {head_dim}, 0);
+                            layer.ssm_out    = create_tensor(tn(LLM_TENSOR_SSM_OUT,    "weight", i), {d_inner, n_embd}, 0);
+                        } else {
+                            create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, 0);
+                            layer.wo          = create_tensor(tn(LLM_TENSOR_ATTN_OUT,    "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
+                            // per-head scale of the normalized Q, the QK norm itself has no weight
+                            layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k, n_head}, 0);
+                            // per-head output gate, same name as the GDN z gate
+                            layer.wqkv_gate   = create_tensor(tn(LLM_TENSOR_ATTN_GATE,   "weight", i), {n_embd, n_head}, 0);
+                        }
+
+                        if (i < (int) hparams.n_layer_dense_lead) {
+                            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
+                            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+                            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
+                        } else {
+                            const int64_t n_ff_exp = hparams.n_ff_exp_by_layer[i];
+                            layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, 0);
+                            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert}, 0);
+                            layer.ffn_latent_down = create_tensor(tn(LLM_TENSOR_FFN_LATENT_DOWN, "weight", i), {n_embd, n_latent}, 0);
+                            layer.ffn_latent_up   = create_tensor(tn(LLM_TENSOR_FFN_LATENT_UP,   "weight", i), {n_latent, n_embd}, 0);
+                            layer.ffn_gate_exps   = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS,   "weight", i), {n_latent, n_ff_exp, n_expert}, 0);
+                            layer.ffn_up_exps     = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,     "weight", i), {n_latent, n_ff_exp, n_expert}, 0);
+                            layer.ffn_down_exps   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,   "weight", i), {n_ff_exp, n_latent, n_expert}, 0);
+                        }
+                    }
+                } break;
             case LLM_ARCH_QWEN35:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
@@ -14966,6 +15069,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_qwen3next>(*this, params);
             } break;
+        case LLM_ARCH_ZONOS3:
+            {
+                llm = std::make_unique<llm_build_zonos3>(*this, params);
+            } break;
         case LLM_ARCH_QWEN35:
             {
                 llm = std::make_unique<llm_build_qwen35>(*this, params);
@@ -15253,6 +15360,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_GLM_DSA:
         case LLM_ARCH_POCKETTTS:
         case LLM_ARCH_TINY_VOCA:
+        case LLM_ARCH_ZONOS3:
             return LLAMA_ROPE_TYPE_NORM;
 
         // the pairs of head values are offset by n_rot/2

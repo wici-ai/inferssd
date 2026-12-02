@@ -282,6 +282,11 @@ void llama_model_saver::add_kv_from_model() {
     } else if (model->arch == LLM_ARCH_MAION_CODER) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_maion, true);
         add_kv(LLM_KV_MOE_LATENT_SIZE, hparams.moe_latent_size);
+    } else if (model->arch == LLM_ARCH_ZONOS3) {
+        add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, true);
+        add_kv(LLM_KV_MOE_LATENT_SIZE, hparams.moe_latent_size);
+        const auto key = llm_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS);
+        gguf_set_arr_data(gguf_ctx, key.c_str(), GGUF_TYPE_BOOL, hparams.recurrent_layer_arr.data(), hparams.n_block());
     } else if (model->arch == LLM_ARCH_CLOVER_MOE) {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_clover, true);
         const auto key = llm_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS);

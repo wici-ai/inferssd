@@ -150,7 +150,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_RICURSIVE) {
         n_head = 4;
         n_layer = 4;
-    } else if (arch == LLM_ARCH_LIMITE) {
+    } else if (arch == LLM_ARCH_LIMITE || arch == LLM_ARCH_ZONOS3) {
         n_layer = 4;
     } else if (arch == LLM_ARCH_GEMMA4) {
         n_embd = 128;
@@ -706,7 +706,12 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_XIELU_ALPHA_P,             1.0f);
     ms.add_kv(LLM_KV_XIELU_BETA,                1.0f);
     ms.add_kv(LLM_KV_XIELU_EPS,                 1.0e-7f);
-    ms.add_kv(LLM_KV_SSM_INNER_SIZE,            arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP ? 256 : 2*n_embd);
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE,            arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE ||
+                arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_ZONOS3 ? 256 : 2*n_embd);
+    if (arch == LLM_ARCH_ZONOS3) {
+        ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, uint32_t(4));
+        ms.add_kv(LLM_KV_MOE_LATENT_SIZE, n_embd / 2);
+    }
     ms.add_kv(LLM_KV_SSM_CONV_KERNEL,           arch == LLM_ARCH_ZAYA1 ? uint32_t(2) : uint32_t(4));
     ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(128));
     ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        n_head);
@@ -827,6 +832,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_QWEN3MOE:
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_QWEN3VLMOE:
+        case LLM_ARCH_ZONOS3:
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_CLOVER_MOE:
         case LLM_ARCH_QWEN4EXP:

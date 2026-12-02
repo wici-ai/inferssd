@@ -42,6 +42,7 @@ expert_requirements describe_experts(
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_QWEN4EXP:
+        case LLM_ARCH_ZONOS3:
             return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, false};
         default:
             return {};

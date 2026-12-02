@@ -66,6 +66,7 @@ enum llama_vocab_pre_type {
     LLAMA_VOCAB_PRE_TYPE_K2_HORIZON      = 61,
     LLAMA_VOCAB_PRE_TYPE_FLINT           = 62,
     LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3     = 66,
+    LLAMA_VOCAB_PRE_TYPE_ZONOS3          = 67,
     LLAMA_VOCAB_PRE_TYPE_RAON           = 68,
     LLAMA_VOCAB_PRE_TYPE_SPARK2_5        = 58,
 };
