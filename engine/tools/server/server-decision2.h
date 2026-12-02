@@ -1,0 +1,66 @@
+#pragma once
+
+#include "llama.h"
+
+#include <nlohmann/json.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+struct common_chat_template;
+
+enum class server_decision2_question_type {
+    choice,
+    score,
+    noul,
+};
+
+struct server_decision2_option {
+    std::string key;
+    nlohmann::ordered_json description;
+};
+
+struct server_decision2_item {
+    std::vector<llama_token> tokens;
+    std::vector<int32_t> order;
+    std::vector<int8_t> output;
+    std::string id;
+    server_decision2_question_type type;
+    std::vector<server_decision2_option> options;
+};
+
+struct server_decision2_media_unsupported : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+class server_decision2_context {
+public:
+    void init(const llama_model * model);
+    bool supported() const { return tmpl != nullptr; }
+
+    // Prepare one complete sequence per question. Every option and question span has one output endpoint.
+    // Invalid client input throws std::invalid_argument, with a separate error for unsupported media.
+    std::vector<server_decision2_item> prepare(const nlohmann::ordered_json & body, size_t max_input_tokens) const;
+
+    // Scores are in question order and then option order. The request metadata preserves that order.
+    nlohmann::ordered_json format_response(
+            const std::string & model_name,
+            const std::vector<server_decision2_item> & items,
+            const std::vector<std::vector<float>> & scores) const;
+
+private:
+    const llama_vocab * vocab = nullptr;
+    std::shared_ptr<const common_chat_template> tmpl;
+    std::map<std::string, float> temperatures;
+    std::map<size_t, std::vector<float>> score_bias;
+
+    void tokenize(
+            const nlohmann::ordered_json & state, size_t max_input_tokens,
+            const nlohmann::ordered_json & instructions, server_decision2_item & item) const;
+    nlohmann::ordered_json format_answer(const server_decision2_item & item, const std::vector<float> & scores) const;
+};
