@@ -52,6 +52,7 @@ struct mtmd_audio_cache {
 
 void mtmd_audio_fft(const mtmd_audio_cache & cache, float * in, int n, float * out);
 void mtmd_audio_ifft(const mtmd_audio_cache & cache, float * in, int n, float * out);
+bool mtmd_audio_qwen3tts_log_mel(const std::vector<float> & pcm, int n_threads, mtmd_audio_mel & out);
 
 struct mtmd_audio_preprocessor {
     const clip_hparams & hparams;

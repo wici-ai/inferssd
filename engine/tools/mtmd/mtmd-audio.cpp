@@ -9,6 +9,7 @@
 #include <fstream>
 #include <algorithm>
 #include <functional>
+#include <limits>
 
 // some of the code here is copied from whisper.cpp
 
@@ -523,6 +524,35 @@ static bool log_mel_spectrogram(
 //
 // mtmd_audio_preprocessor_whisper
 //
+
+bool mtmd_audio_qwen3tts_log_mel(const std::vector<float> & pcm, int n_threads, mtmd_audio_mel & out) {
+    constexpr int sample_rate = 24000;
+    constexpr int n_fft = 1024;
+    constexpr int n_mel = 128;
+    constexpr int hop = 256;
+    constexpr int pad = (n_fft - hop) / 2;
+    if (pcm.size() < n_fft || pcm.size() > std::numeric_limits<int>::max() - 2 * pad ||
+            !std::all_of(pcm.begin(), pcm.end(), [](float value) { return std::isfinite(value); })) {
+        return false;
+    }
+
+    // Center-free STFT, with reflection padding outside the FFT.
+    std::vector<float> padded(pcm.size() + 2 * pad);
+    std::reverse_copy(pcm.begin() + 1, pcm.begin() + 1 + pad, padded.begin());
+    std::copy(pcm.begin(), pcm.end(), padded.begin() + pad);
+    std::reverse_copy(pcm.end() - 1 - pad, pcm.end() - 1, padded.begin() + pad + pcm.size());
+
+    mtmd_audio_cache cache;
+    cache.fill_sin_cos_table(n_fft);
+    cache.fill_hann_window(n_fft, true);
+    cache.fill_mel_filterbank_matrix(n_mel, n_fft, sample_rate);
+    filter_params filter = {n_mel, n_fft / 2 + 1, n_fft, hop, sample_rate};
+    filter.no_padding = true;
+    filter.use_natural_log = true;
+    filter.use_magnitude = true;
+    filter.mel_floor = 1e-5f;
+    return log_mel_spectrogram(padded.data(), int(padded.size()), std::clamp(n_threads, 1, 4), filter, cache, out);
+}
 
 void mtmd_audio_preprocessor_whisper::initialize() {
     cache.fill_sin_cos_table(hparams.audio_n_fft);
