@@ -51,6 +51,9 @@ struct llm_build_delta_net_base : public llm_graph_context {
 
     virtual ~llm_build_delta_net_base() = default;
 
+    ggml_tensor * build_gdn_layer(const llama_layer & weights, llm_graph_input_rs * input,
+            ggml_tensor * hidden, int layer, float l2_epsilon);
+
     ggml_tensor * build_kda_conv1d(ggml_tensor * states, ggml_tensor * sequence_states,
             int64_t qkv, ggml_tensor * projected, ggml_tensor * weight, int64_t kernel,
             int64_t head_dim, int64_t heads, int64_t sequence_tokens, int64_t sequences, int64_t cache_head) const;
@@ -1068,24 +1071,8 @@ private:
                         int * sections,
                         int   il);
 
-    ggml_tensor * build_layer_attn_linear(
-         llm_graph_input_rs * inp,
-                ggml_tensor * cur,
-                        int   il);
-
     ggml_tensor * build_layer_ffn(
                 ggml_tensor * cur,
-                        int   il);
-
-    ggml_tensor * build_norm_gated(
-                ggml_tensor * input,
-                ggml_tensor * weights,
-                ggml_tensor * gate,
-                        int   layer);
-
-    // returns pair of qkv, z
-    std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(
-                ggml_tensor * input,
                         int   il);
 
     const llama_model & model;
