@@ -9,6 +9,7 @@
 #include "chat.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "mtmd-ssd-fit.h"
 
 #include <vector>
 #include <limits.h>
@@ -92,7 +93,9 @@ struct mtmd_cli_context {
 
     common_debug_cb_user_data cb_data;
 
-    mtmd_cli_context(common_params & params) : llama_init(common_init_from_params(params)) {
+    mtmd_cli_context(common_params & params) {
+        mtmd_configure_ssd_projector_fit(params);
+        llama_init = common_init_from_params(params);
         model = llama_init->model();
         lctx = llama_init->context();
         vocab = llama_model_get_vocab(model);

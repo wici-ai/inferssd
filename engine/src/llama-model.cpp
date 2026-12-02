@@ -1,6 +1,7 @@
 #include "llama-model.h"
 #include "ssd/model-adapter.h"
 #include "ssd/model-pages.h"
+#include "ssd/model-source.h"
 #include "ssd/dense-homes.h"
 #include "ggml-ssd/stream/cpu-weights.h"
 #include "llama-ext.h"
@@ -680,6 +681,7 @@ struct llama_model::impl {
     // model memory mapped files
     llama_mmaps mappings;
     std::vector<std::vector<llama_file_range>> expert_mmap_ranges;
+    uint64_t ssd_deferred_bytes = 0;
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
@@ -9841,6 +9843,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     for (auto & [_, ctx_ptr] : ml.ctx_map) {
         for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
             tensors_by_name.emplace_back(ggml_get_name(cur), cur);
+            uint32_t expert_layer;
+            if (ml.map_deferred_experts && llama_is_expert_tensor_name(ggml_get_name(cur), expert_layer)) {
+                pimpl->ssd_deferred_bytes += ggml_nbytes(cur);
+            }
         }
     }
 
@@ -10328,6 +10334,14 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
         }
     }
     return ret;
+}
+
+uint64_t llama_model::ssd_deferred_bytes() const {
+    return pimpl->ssd_deferred_bytes;
+}
+
+uint64_t llama_model_ssd_deferred_bytes(const llama_model * model) {
+    return model->ssd_deferred_bytes();
 }
 
 uint64_t llama_model::n_elements() const {

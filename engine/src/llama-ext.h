@@ -15,6 +15,8 @@ LLAMA_API const ssd::runtime_services * llama_ssd_context_services(const llama_c
 
 // The live host allocation room for a device that shares DRAM on a native SSD platform.
 LLAMA_API bool llama_ssd_shared_device_room(ggml_backend_dev_t device, uint64_t & available);
+LLAMA_API bool llama_ssd_host_room(uint64_t & available);
+LLAMA_API uint64_t llama_model_ssd_deferred_bytes(const llama_model * model);
 
 enum class llama_seq_rm_tail {
     unknown,

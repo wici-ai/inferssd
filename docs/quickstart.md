@@ -91,16 +91,18 @@ including paths in subdirectories. Model access supports `HF_TOKEN`. Use `-m` fo
 local model, or `--model-dir` to choose storage. Keep all shards together.
 
 On Windows x64 and Apple Silicon, InferSSD uses facts from its bundled engine to size the
-GGUF's resident weights across all shards. The shared launch strategy accounts for a
-projector and reserves RAM for the context and the rest of the process. When the weights
-exceed that budget, the bundled engine reads them directly from SSD. Tuned checkpoints
+GGUF's resident weights across all shards. The engine fits the model to the
+selected devices, then budgets residual host weights alongside the projector,
+any selected MTP head, and the context and compute buffers. Weights beyond
+that budget can be read directly from SSD. Tuned checkpoints
 continue to use the native expert tiers for the weights they already stream. Both
 checkpoint types can be launched with `inferssd serve` or `inferssd cli`.
 
 `--ssd-weight-budget-mib N` selects bounded direct reads and sets the most RAM the
 engine may use for staging weights. Context, batch and activation buffers use additional
-memory. Automatic bounded launches default to a 2,048-token context unless you specify
-`--context`. Use `inferssd llama help` to list the bundled tools and use each tool's
+memory. When the host-only preflight finds a potential spill, the launch
+defaults to a 2,048-token context unless you specify `--context`. Use
+`inferssd llama help` to list the bundled tools and use each tool's
 `--help` for its native arguments.
 
 ```sh

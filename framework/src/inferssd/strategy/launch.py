@@ -65,34 +65,27 @@ DRAFT_MAX = 3
 # for the process, KV cache and compute buffers beside the staged weight pages.
 WEIGHT_STREAMING_PLATFORMS = ("darwin", "windows")
 SSD_WEIGHT_BUDGET_OPTION = "--ssd-weight-budget-mib"
+SSD_WEIGHT_AUTO_OPTION = "--ssd-weight-auto-host-bytes"
 MIN_WEIGHT_BUDGET_MIB = 2
 MIB = 1024**2
 # The server's speculative decoding options: a user who sets one decides it all.
 SPEC_OPTIONS = ("--spec-", "-md", "--model-draft", "--draft")
 
 
-def weight_streaming_budget(
-    resident_bytes: int,
-    memory: int,
-    available: Optional[int],
-    requested: Optional[int],
-) -> Optional[int]:
-    """Select the native SSD budget when the remaining resident GGUF weights exceed RAM."""
-    available = memory if available is None else min(memory, available)
+def host_weight_room(available: int) -> int:
+    """Conservative host-only room for selecting launch defaults before native placement."""
     reserve = max(256 * MIB, available // 4)
-    limit_mib = max(0, available - reserve) // MIB
-    if requested is not None:
-        if not MIN_WEIGHT_BUDGET_MIB <= requested <= limit_mib:
-            raise ValueError(
-                f"{SSD_WEIGHT_BUDGET_OPTION} must be at least {MIN_WEIGHT_BUDGET_MIB} and at most "
-                f"{limit_mib} with the available memory and runtime reserve"
-            )
-        return requested
-    if resident_bytes <= limit_mib * MIB:
-        return None
-    if limit_mib < MIN_WEIGHT_BUDGET_MIB:
-        raise ValueError("insufficient available memory for the native SSD weight buffers")
-    return limit_mib
+    return max(0, available - reserve)
+
+
+def explicit_weight_budget(available: int, requested: int) -> int:
+    limit_mib = host_weight_room(available) // MIB
+    if not MIN_WEIGHT_BUDGET_MIB <= requested <= limit_mib:
+        raise ValueError(
+            f"{SSD_WEIGHT_BUDGET_OPTION} must be at least {MIN_WEIGHT_BUDGET_MIB} and at most "
+            f"{limit_mib} with the available memory and runtime reserve"
+        )
+    return requested
 
 
 def user_speculates(extra: Sequence[str], environment: Mapping[str, str]) -> bool:

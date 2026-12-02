@@ -1155,7 +1155,16 @@ common_init_result::common_init_result(common_params & params) :
             params.tensor_buft_overrides.data(),
             params.fit_params_target.data(),
             params.fit_params_min_ctx,
-            params.verbosity >= 4 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+            params.verbosity >= 4 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+            params.ssd_weight_auto_host_bytes.value_or(UINT64_MAX));
+    }
+    if (params.ssd_weight_auto_host_bytes) {
+        try {
+            mparams.ssd_weight_budget = common_auto_weight_budget(params, mparams, cparams);
+        } catch (const std::runtime_error & error) {
+            LOG_ERR("%s: %s\n", __func__, error.what());
+            return;
+        }
     }
 
     llama_model * model = common_model_load(params.model.get_paths(), mparams);

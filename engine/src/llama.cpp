@@ -40,11 +40,20 @@
 // interface implementation
 //
 
+bool llama_ssd_host_room(uint64_t & available) {
+    available = 0;
+#if defined(__APPLE__) || defined(_WIN32)
+    return ssd::host::native::available(available);
+#else
+    return false;
+#endif
+}
+
 bool llama_ssd_shared_device_room(ggml_backend_dev_t device, uint64_t & available) {
     available = 0;
 #if defined(__APPLE__) || defined(_WIN32)
     if (ssd::gpu::shares_host_memory(device)) {
-        if (!ssd::host::native::available(available)) {
+        if (!llama_ssd_host_room(available)) {
             LLAMA_LOG_WARN("%s: could not read live host memory for SSD device placement\n", __func__);
         }
         return true;

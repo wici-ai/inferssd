@@ -17,6 +17,7 @@
 #include "speculative.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "mtmd-ssd-fit.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1192,6 +1193,7 @@ private:
                 adapter_identities.push_back(server_adapter_file_identity(adapter.path));
             }
         }
+        mtmd_configure_ssd_projector_fit(params_base);
         llama_init = common_init_from_params(params_base);
         // Do not label loaded weights with a file that changed while they were loading.
         for (size_t i = 0; i < adapter_identities.size(); ++i) {

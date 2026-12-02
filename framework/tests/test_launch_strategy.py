@@ -839,7 +839,8 @@ def test_runtime_profiles_after_auto_desktop_streaming_is_decided(
         machine=source,
     )
     result = value.resolve(dict(inputs.environment), (), directory=str(out))
-    assert ("--ssd-weight-budget-mib" in result.argv) == (copies == 7)
+    assert ("--ssd-weight-budget-mib" in result.argv) == (budget is not None)
+    assert ("--ssd-weight-auto-host-bytes" in result.argv) == (budget is None)
     assert calls == [(source, platform, spec.model, benchmark)]
     assert "runtime_facts" in asked
 

@@ -116,7 +116,7 @@ def test_settings_file_and_cli_provenance_reach_native_argv(tmp_path, platform):
 
 @pytest.mark.parametrize("platform", ["darwin", "windows"])
 @pytest.mark.parametrize("projector", [False, True])
-def test_large_engine_tensor_facts_request_native_ssd_budget(tmp_path, platform, projector):
+def test_large_engine_tensor_facts_request_native_ssd_planning(tmp_path, platform, projector):
     inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
     inputs = replace(inputs, profile="")
     model = Path(spec.model)
@@ -138,11 +138,12 @@ def test_large_engine_tensor_facts_request_native_ssd_budget(tmp_path, platform,
     result = resolve(inputs, spec, adapter, out, platform)
 
     assert result.argv[0] == spec.binary
-    budget = result.argv.index("--ssd-weight-budget-mib")
-    assert result.argv[budget + 1] == "384"
+    budget = result.argv.index("--ssd-weight-auto-host-bytes")
+    assert result.argv[budget + 1] == str(640 << 20)
+    assert "--ssd-weight-budget-mib" not in result.argv
     assert result.argv[result.argv.index("--fit") + 1] == "on"
     receipt = json.loads(result.outputs[-1].text)["ssd_weights"]
-    assert receipt["budget_mib"] == 384 and receipt["available_memory_bytes"] == 640 << 20
+    assert receipt["mode"] == "auto" and receipt["available_memory_bytes"] == 640 << 20
 
 
 def test_tuned_route_keeps_the_native_deferred_expert_budget(tmp_path):
@@ -177,7 +178,8 @@ def test_tuned_model_streams_oversized_dense_weights_with_native_experts(tmp_pat
 
     result = resolve(inputs, spec, adapter, out, platform)
 
-    assert result.argv[result.argv.index("--ssd-weight-budget-mib") + 1] == "384"
+    assert result.argv[result.argv.index("--ssd-weight-auto-host-bytes") + 1] == str(640 << 20)
+    assert "--ssd-weight-budget-mib" not in result.argv
     assert "--defer-experts" in result.argv
     assert result.argv[result.argv.index("--fit") + 1] == "on"
     receipt = json.loads(result.outputs[-1].text)
@@ -194,6 +196,7 @@ def test_explicit_cap_selects_the_native_reader_and_respects_available_memory(tm
     result = resolve(inputs, replace(spec, weight_budget_mib=16), adapter, out, "darwin")
 
     assert result.argv[result.argv.index("--ssd-weight-budget-mib") + 1] == "16"
+    assert "--ssd-weight-auto-host-bytes" not in result.argv
 
 
 def test_numbered_hub_shard_alias_reaches_native_loader(tmp_path):

@@ -39,12 +39,14 @@ from inferssd.launch.types import (
 from inferssd.machine.identity import TIER_BACKENDS
 from inferssd.strategy.inputs import ModelFacts, model_facts_from, runtime_facts_from
 from inferssd.strategy.launch import (
+    SSD_WEIGHT_AUTO_OPTION,
     SSD_WEIGHT_BUDGET_OPTION,
     WEIGHT_STREAMING_PLATFORMS,
     DraftHead,
     Planned,
+    explicit_weight_budget,
+    host_weight_room,
     plan,
-    weight_streaming_budget,
 )
 
 # The architectures whose NextN block the engine drafts with (MTP), from a head file published
@@ -480,22 +482,29 @@ def _resolve(
     mmproj = s.text("absolute_path", spec.mmproj) if spec.mmproj else None
     if mmproj is not None and not s.value("is_file", mmproj):
         raise ValueError("missing multimodal projector: " + mmproj)
-    stream_mib = None
-    stream_inputs: dict[str, int] = {}
+    automatic_host_limit = None
+    explicit_stream_mib = None
+    may_stream = False
+    stream_inputs: dict[str, object] = {}
     if platform in WEIGHT_STREAMING_PLATFORMS:
-        # The tuned executor already streams the expert weights it owns. Budget the
-        # bytes this launch would otherwise leave resident, including ordinary MoEs.
+        # Host-only size selects preflight defaults. Only the native fitter decides
+        # whether the final text, draft and projector placement needs staging.
         resident = facts.dense_bytes if experts else facts.total_tensor_bytes
         if mmproj is not None:
             resident += cast(int, s.value("file_size", mmproj))
         available = cast(Optional[int], s.value("available_memory"))
-        stream_mib = weight_streaming_budget(resident, memory, available, spec.weight_budget_mib)
-        if stream_mib is not None:
-            stream_inputs = {
-                "resident_bytes": resident,
-                "available_memory_bytes": memory if available is None else min(memory, available),
-                "budget_mib": stream_mib,
-            }
+        host_limit = memory if available is None else min(memory, available)
+        may_stream = resident > host_weight_room(host_limit)
+        stream_inputs = {
+            "resident_bytes": resident,
+            "available_memory_bytes": host_limit,
+        }
+        if spec.weight_budget_mib is None:
+            automatic_host_limit = host_limit
+            stream_inputs["mode"] = "auto"
+        else:
+            explicit_stream_mib = explicit_weight_budget(host_limit, spec.weight_budget_mib)
+            stream_inputs["budget_mib"] = explicit_stream_mib
     elif spec.weight_budget_mib is not None:
         raise ValueError(f"{SSD_WEIGHT_BUDGET_OPTION} requires the Windows or macOS SSD runtime")
     if routed is not None and not experts:
@@ -516,8 +525,15 @@ def _resolve(
         gpu_backends = None if built is None else tuple(cast(list[str], built))
     # Fit oversized and ordinary weights. K3 also fits its dense weights
     # before the SSD tier takes the remaining device memory.
+    draft_eligible = experts and facts.architecture in DRAFT_ARCHITECTURES
     fit_layers = bool(gpu_backends) and (
-        stream_mib is not None or profile == "kimi-k3" or not experts and profile != "gemma4"
+        may_stream
+        or mmproj is not None
+        and automatic_host_limit is not None
+        or explicit_stream_mib is not None
+        or profile == "kimi-k3"
+        or not experts
+        and profile != "gemma4"
     )
     bundled = PROFILES[profile] if profile else None
     template_path = spec.template
@@ -649,7 +665,7 @@ def _resolve(
 
     def pass_sizes(planned: Optional[Planned]) -> tuple[int, int, int]:
         """The context, batch and micro-batch sizes of a launch with PLANNED."""
-        context = spec.context or (2048 if stream_mib is not None else AUTO_CONTEXT)
+        context = spec.context or (2048 if may_stream or explicit_stream_mib else AUTO_CONTEXT)
         one_pass = planned is not None and planned.one_pass
         batch = spec.batch or ((context or ONE_PASS_BATCH) if one_pass else BATCH)
         ubatch = spec.ubatch or (batch if one_pass else BATCH)
@@ -661,13 +677,23 @@ def _resolve(
         """The server command of a launch with VALUE, THREADS and PLANNED that reads its settings
         from the file SETTINGS and writes its events to TELEMETRY."""
         context, batch, ubatch = pass_sizes(planned)
+        draft_uses_auto = (
+            automatic_host_limit is not None
+            and planned is not None
+            and planned.draft_head is not None
+        )
+        fit = fit_layers or bool(gpu_backends) and draft_uses_auto
         command = [binary, "-m", model, *placement]
         for shard in spec.shards:
             command += ["--shard", shard]
         if mmproj is not None:
             command += ["--mmproj", mmproj]
-        if stream_mib is not None:
-            command += [SSD_WEIGHT_BUDGET_OPTION, str(stream_mib)]
+        if explicit_stream_mib is not None:
+            command += [SSD_WEIGHT_BUDGET_OPTION, str(explicit_stream_mib)]
+        elif automatic_host_limit is not None and (
+            fit or may_stream or mmproj is not None or draft_uses_auto
+        ):
+            command += [SSD_WEIGHT_AUTO_OPTION, str(automatic_host_limit)]
         command += ["--ssd-settings", settings, "--ssd-telemetry", telemetry]
         if not spec.layer_events:
             command.append("--ssd-no-layer-events")
@@ -681,14 +707,14 @@ def _resolve(
             "--mmap",
             "--no-repack",
             "--fit",
-            "on" if fit_layers else "off",
+            "on" if fit else "off",
             "--no-warmup",
             # Each line starts with the local time and its level, so a log read later lines up
             # with the logs of the programs beside it (docs/server-log.md).
             "--log-prefix",
             "--log-timestamps",
             "-ngl",
-            "auto" if fit_layers else str(GPU_LAYERS),
+            "auto" if fit else str(GPU_LAYERS),
             "-c",
             str(context),
             "-b",
@@ -830,7 +856,7 @@ def _resolve(
         # the MTP head published with the model, looked for once the strategy runs
         drafter = (
             DraftHead(lambda: draft_head(s, model, os_path), head_facts, measure)
-            if experts and stream_mib is None and facts.architecture in DRAFT_ARCHITECTURES
+            if draft_eligible and explicit_stream_mib is None
             else None
         )
         # The strategy fills what the user left unset; the checks below see the result.
@@ -844,11 +870,9 @@ def _resolve(
             spec.threads,
             gpu_backends,
             placement,
-            fit_layers=fit_layers,
+            fit_layers=fit_layers or automatic_host_limit is not None and draft_eligible,
             draft_head=drafter,
-            benchmark=profile is not None
-            or stream_mib is None
-            or spec.weight_budget_mib is not None,
+            benchmark=profile is not None or not may_stream or explicit_stream_mib is not None,
         )
     value, threads, planned = launched(planned)
     # The launch reads the VRAM tier's GPUs through their driver: nvidia-smi for CUDA, amdkfd for
@@ -925,7 +949,7 @@ def _resolve(
     }
     if planned is not None:
         output["strategy"] = planned.receipt
-    if stream_inputs:
+    if SSD_WEIGHT_AUTO_OPTION in command or SSD_WEIGHT_BUDGET_OPTION in command:
         output["ssd_weights"] = stream_inputs
     s.emit(json.dumps(output, ensure_ascii=False) + "\n")
 
