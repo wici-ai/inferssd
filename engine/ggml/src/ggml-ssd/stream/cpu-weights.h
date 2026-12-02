@@ -8,6 +8,7 @@ extern "C" {
 #endif
 
 struct ggml_ssd_weights;
+size_t ggml_ssd_weights_minimum_budget(void);
 struct ggml_ssd_weights * ggml_ssd_weights_create(size_t budget);
 struct ggml_ssd_weights * ggml_ssd_weights_share(const struct ggml_ssd_weights * weights);
 size_t ggml_ssd_weights_budget(const struct ggml_ssd_weights * weights);
@@ -22,6 +23,9 @@ bool ggml_ssd_node_fits(const struct ggml_tensor * node);
 // addresses identify file offsets. The addresses do not map weight data.
 ggml_backend_buffer_t ggml_ssd_buffer_open(struct ggml_ssd_weights * weights, const char * utf8_path,
         int indexed_fd, uint64_t offset, size_t bytes);
+// Same file-backed weight representation, sharing the identity and direct mode of an already verified file.
+ggml_backend_buffer_t ggml_ssd_buffer_from_direct(struct ggml_ssd_weights * weights, int direct_fd,
+        uint64_t offset, size_t bytes);
 bool ggml_ssd_buffer_is_weight(ggml_backend_buffer_t buffer);
 int ggml_ssd_weight_fd(ggml_backend_buffer_t buffer);
 bool ggml_ssd_tensor_upload(const struct ggml_tensor * src, struct ggml_tensor * dst, void * host);

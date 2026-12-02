@@ -14,6 +14,7 @@ struct llama_ssd_options;
 struct llama_ssd_executor_group;
 struct llama_ssd_admitted_tensor_set;
 struct llama_ssd_cpu_sink_runtime;
+struct ggml_ssd_weights;
 class llama_dense_homes;
 namespace ssd { namespace stream { class runtime; } }
 namespace ssd { namespace gpu { struct stream_totals; } }
@@ -66,6 +67,7 @@ public:
     // Allocate and first-touch real resident weights under the existing context
     // host ledger. Call after attaching the context's target backend, before
     // graph allocation or requests. No payload is loaded for the expert roles.
+    // CPU matrix operands use the shared direct reader when full residency is too large.
     // A device with dense transport can keep a subset of the matrices and serve
     // the rest directly from the verified file through the shared scheduler.
     void materialize(llama_ssd_context & runtime, ggml_backend_t cpu,
@@ -90,6 +92,7 @@ public:
 
 private:
     llama_magi2_preview_model();
+    void bind_cpu_matrix_extents(size_t budget, ssd::host::context_client & host);
     std::string manifest_;
     std::shared_ptr<ssd::store::source_index> source_;
     std::unique_ptr<ggml_context, decltype(&ggml_free)> expert_ctx_;
@@ -97,6 +100,8 @@ private:
     std::vector<llama_ssd_admitted_tensor_set> resident_;
     struct mapped_shard;
     std::vector<std::unique_ptr<mapped_shard>> mapped_shards_;
+    std::shared_ptr<ggml_ssd_weights> cpu_weights_;
+    std::vector<std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>> cpu_weight_buffers_;
     std::unique_ptr<ggml_context, decltype(&ggml_free)> streamed_ctx_{nullptr, ggml_free};
     std::unique_ptr<llama_dense_homes> dense_homes_;
     std::vector<ggml_tensor *> layer_matrices_;

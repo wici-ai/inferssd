@@ -69,7 +69,8 @@ struct native_smoke_conditioning {
 
 static int run_denoise_smoke(const char * source, const char * device, const char * trace,
         int width, int height, int stop_after, bool fused_hc,
-        const native_smoke_media & media = {}, const native_smoke_conditioning * real = nullptr, int32_t steps = 1) {
+        const native_smoke_media & media = {}, const native_smoke_conditioning * real = nullptr, int32_t steps = 1,
+        const char * host_budget = nullptr) {
     require(steps >= 1 && steps <= 100, "invalid Preview smoke step count");
     require(bool(media.turbo_manifest) == bool(media.rgb_output) &&
             bool(media.audio_manifest) == bool(media.pcm_output) &&
@@ -84,15 +85,18 @@ static int run_denoise_smoke(const char * source, const char * device, const cha
             "PCM proof file exists or aliases RGB");
     }
     char error[512] = {};
-    const llama_ssd_override config[] = {{"vram.budget", "auto"}, {"model.hc_fused", fused_hc ? "1" : "0"}};
+    const llama_ssd_override config[] = {{"vram.budget", "auto"}, {"model.hc_fused", fused_hc ? "1" : "0"},
+        {"host.budget_mib", host_budget}};
     std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(
-        llama_ssd_options_create(nullptr, config, 2, trace, error, sizeof(error)), llama_ssd_options_free);
+        llama_ssd_options_create(nullptr, config, host_budget ? 3 : 2, trace, error, sizeof(error)), llama_ssd_options_free);
     require(bool(options), error);
 
     const auto before_load = std::chrono::steady_clock::now();
     const auto load_counters = process_usage_now();
+    const llama_magi2_preview_dense_budget layout = {0, width, height, steps, real ? 14 : 2, real ? 429 : 1};
     std::unique_ptr<llama_magi2_preview_session, decltype(&llama_magi2_preview_close)> session(
-        llama_magi2_preview_open(source, device, 6, options.get(), error, sizeof(error)), llama_magi2_preview_close);
+        llama_magi2_preview_open_budgeted(source, device, host_budget ? 3 : 6, options.get(),
+            host_budget ? &layout : nullptr, error, sizeof(error)), llama_magi2_preview_close);
     require(bool(session), error);
     const auto load_us = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - before_load).count();
@@ -414,6 +418,10 @@ static native_smoke_conditioning read_native_conditioning(const char * manifest)
 
 int main(int argc, char ** argv) {
     try {
+        if (argc == 4 && std::string(argv[1]) == "--denoise-cpu-ssd-probe") {
+            // An explicit host cap fits the request and one dense block's working graph, with no room for the full model.
+            return run_denoise_smoke(argv[2], "CPU", argv[3], 16, 16, 0, true, {}, nullptr, 1, "2048");
+        }
         if (argc == 13 && std::string(argv[1]) == "--denoise-native-conditioned-av") {
             const auto condition = read_native_conditioning(argv[9]);
             const auto raw_model = read_metadata(fs::u8path(argv[2]), 16u << 20);

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "magi2-preview-model.h"
+// The CPU file buffer and GPU transport share the source index but own distinct read lifetimes.
+#include "ggml-ssd/stream/cpu-weights.h"
 
 #if defined(LLAMA_SSD_STORE)
 #include "llama-impl.h"
@@ -16,6 +18,7 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -201,6 +204,47 @@ void llama_magi2_preview_model::bind_experts(llama_ssd_context & runtime, llama_
     group.add(epoch, routed_, runtime.settings, runtime.services, runtime.sources);
 }
 
+void llama_magi2_preview_model::bind_cpu_matrix_extents(size_t budget, ssd::host::context_client & host) {
+    const auto & schema = llama_magi2_preview_tensor_schema();
+    auto weights = std::shared_ptr<ggml_ssd_weights>(ggml_ssd_weights_create(budget), ggml_ssd_weights_free);
+    if (!weights) { throw std::runtime_error("cannot create the MAGI-2 CPU SSD weight reader"); }
+    std::map<int, ggml_backend_buffer_t> opened;
+    uint64_t streamed_bytes = 0;
+    for (const auto & spec : schema.resident) {
+        if (!streams_matrix(spec)) { continue; }
+        auto * tensor = llama_ssd_resident_tensor_metadata(streamed_ctx_.get(), spec);
+        const size_t bytes = ggml_nbytes(tensor);
+        int buffered = -1, direct = -1;
+        uint64_t offset = 0;
+        if (!source_->resident_file_extent(spec.name.c_str(), bytes, buffered, direct, offset)) {
+            throw std::runtime_error("missing verified MAGI-2 CPU matrix extent: " + spec.name);
+        }
+        auto & buffer = opened[direct];
+        if (!buffer) {
+            uint64_t extent = 0;
+            if (!ssd::platform::file_size(buffered, extent) || !extent || extent > SIZE_MAX) {
+                throw std::runtime_error("invalid size of a verified MAGI-2 CPU shard");
+            }
+            buffer = ggml_ssd_buffer_from_direct(weights.get(), direct, 0, size_t(extent));
+            if (!buffer) { throw std::runtime_error("cannot open the verified MAGI-2 CPU SSD weight buffer"); }
+            cpu_weight_buffers_.emplace_back(buffer, ggml_backend_buffer_free);
+        }
+        const size_t extent = ggml_backend_buffer_get_size(buffer);
+        if (offset > extent || bytes > extent - offset || ggml_backend_tensor_alloc(buffer, tensor,
+                static_cast<char *>(ggml_backend_buffer_get_base(buffer)) + offset) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("invalid direct MAGI-2 CPU SSD matrix extent: " + spec.name);
+        }
+        streamed_bytes += bytes;
+    }
+    const auto reclaim = host.set_file_weight_reclaimer([file = std::weak_ptr<ggml_ssd_weights>(weights)](uint64_t bytes) {
+        if (auto active = file.lock()) { ggml_ssd_weights_reclaim(active.get(), bytes); }
+    });
+    if (!reclaim) { throw std::runtime_error(reclaim.error); }
+    cpu_weights_ = std::move(weights);
+    LLAMA_LOG_INFO("MAGI-2 native CPU dense SSD placement: %llu matrix bytes, %zu-byte reader budget\n",
+        (unsigned long long) streamed_bytes, budget);
+}
+
 void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_backend_t cpu,
         ggml_backend_buffer_type_t resident_type, uint64_t device_budget, uint64_t request_bytes) {
     if (materialized() || runtime.source_owner.get() != source_.get() || !cpu || !resident_type) {
@@ -230,18 +274,44 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
     if (device_budget && !can_stream) {
         throw std::invalid_argument("MAGI-2 device streaming requires a native dense weight transport");
     }
-    if (!device_budget) {
+    const auto host_room = [&]() -> std::optional<uint64_t> {
+        if (!host || !services.host) { return {}; }
+        if (!api->cache_make_room(nullptr, &runtime.settings, &services, 0, 0)) {
+            throw std::runtime_error("cannot configure MAGI-2 CPU host admission");
+        }
+        const auto room = services.host->measure(0, true);
+        return room && room.value.cgroup != ssd::host::room_unreadable
+            ? std::optional<uint64_t>(room.value.surplus()) : std::nullopt;
+    };
+    const auto available = host_room();
+    const bool full_host_fit = !available ||
+        ssd::host::add(llama_magi2_preview_resident_bytes(resident_type), request_bytes) <= *available;
+    if (!device_budget && full_host_fit) {
         try {
             resident_.push_back(load(schema.resident));
             return;
         } catch (const llama_ssd_resident_allocation_error &) {
-            if (!can_stream || !request_bytes) { throw; }
+            if (!host && (!can_stream || !request_bytes)) { throw; }
         }
     }
 
     std::vector<ssd::store::safetensor_resident_tensor> always_resident;
     for (const auto & spec : schema.resident) {
         if (!streams_matrix(spec)) { always_resident.push_back(spec); }
+    }
+    size_t cpu_budget = 0;
+    if (host) {
+        if (!services.host || !api->attach_services(cpu, &services)) {
+            throw std::runtime_error("cannot attach MAGI-2 CPU SSD host admission");
+        }
+        const uint64_t resident_request = ssd::host::add(llama_magi2_preview_resident_bytes(resident_type, true), request_bytes);
+        const uint64_t minimum = ggml_ssd_weights_minimum_budget();
+        const auto current = host_room();
+        if (current && *current < ssd::host::add(resident_request, minimum)) {
+            throw std::runtime_error("MAGI-2 CPU cannot hold the mandatory parameters, request tensors and minimum SSD reader");
+        }
+        const uint64_t full_matrix_budget = 2 * schema.largest_streamed_matrix_bytes + minimum;
+        cpu_budget = size_t(current ? std::min(*current - resident_request, full_matrix_budget) : minimum);
     }
     auto auxiliary = load(always_resident);
     const auto auxiliary_bytes = ggml_backend_buffer_get_size(auxiliary.buffer.get());
@@ -254,6 +324,11 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
         llama_magi2_preview_ring_weights(device_budget, auxiliary_bytes, request_bytes));
 
     streamed_ctx_.reset(metadata_context(schema.resident.size() - always_resident.size()));
+    if (host) {
+        bind_cpu_matrix_extents(cpu_budget, *services.host);
+        resident_.push_back(std::move(auxiliary));
+        return;
+    }
     dense_homes_ = std::make_unique<llama_dense_homes>();
     using shared_dense = bool (*)(ggml_backend_dev_t);
     const auto shared = reinterpret_cast<shared_dense>(ggml_backend_reg_get_proc_address(

@@ -518,8 +518,12 @@ struct operand {
 
 struct ggml_ssd_weights { std::shared_ptr<owned_weights> value; };
 
+size_t ggml_ssd_weights_minimum_budget(void) {
+    return 2 * io_block;
+}
+
 ggml_ssd_weights * ggml_ssd_weights_create(size_t budget) {
-    if (budget < 2 * io_block) { return nullptr; }
+    if (budget < ggml_ssd_weights_minimum_budget()) { return nullptr; }
     try {
         return new ggml_ssd_weights{std::make_shared<owned_weights>(budget)};
     } catch (const std::bad_alloc &) { return nullptr; }
@@ -602,23 +606,19 @@ size_t ggml_ssd_payload_budget(const ggml_tensor * operation) {
     return (weights->state.budget & ~(arena_alignment - 1)) - arena_alignment;
 }
 
-ggml_backend_buffer_t ggml_ssd_buffer_open(ggml_ssd_weights * weights, const char * path,
-        int indexed_fd, uint64_t offset, size_t bytes) {
-    std::unique_ptr<weight_file> file(new (std::nothrow) weight_file);
-    if (!weights || !file || !bytes) { return nullptr; }
-    file->weights = weights->value;
-    std::string error;
-    file->fd = ssd::platform::open_direct_matching(path, indexed_fd, &error);
+static ggml_backend_buffer_t reserve_weight_range(ggml_ssd_weights * weights, std::unique_ptr<weight_file> file,
+        const char * description, uint64_t offset, size_t bytes) {
     uint64_t size = 0;
     if (file->fd < 0 || !ssd::platform::file_size(file->fd, size) || offset > size || bytes > size - offset) {
-        GGML_LOG_ERROR("InferSSD could not open a direct GGUF range in %s: %s\n", path, error.c_str());
+        GGML_LOG_ERROR("InferSSD invalid direct weight range in %s\n", description);
         return nullptr;
     }
+    file->weights = weights->value;
     file->offset = offset;
     file->bytes = bytes;
     file->alignment = ssd::platform::direct_alignment(file->fd);
     if (!file->alignment || (file->alignment & (file->alignment - 1)) != 0 || file->alignment > arena_alignment) {
-        GGML_LOG_ERROR("InferSSD direct read alignment is unsupported for %s\n", path);
+        GGML_LOG_ERROR("InferSSD direct read alignment is unsupported for %s\n", description);
         return nullptr;
     }
     const auto page = ssd::platform::page_size();
@@ -626,7 +626,7 @@ ggml_backend_buffer_t ggml_ssd_buffer_open(ggml_ssd_weights * weights, const cha
     file->reserved = GGML_PAD(bytes, page);
     file->base = ssd::platform::arena_reserve(file->reserved, nullptr, 0);
     if (!file->base) {
-        GGML_LOG_ERROR("InferSSD could not reserve the GGUF address range for %s\n", path);
+        GGML_LOG_ERROR("InferSSD could not reserve the weight address range for %s\n", description);
         return nullptr;
     }
     ggml_backend_buffer_i ops{};
@@ -638,6 +638,27 @@ ggml_backend_buffer_t ggml_ssd_buffer_open(ggml_ssd_weights * weights, const cha
     auto * buffer = ggml_backend_buffer_init(ggml_backend_cpu_buffer_type(), ops, file.release(), bytes);
     ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT);
     return buffer;
+}
+
+ggml_backend_buffer_t ggml_ssd_buffer_open(ggml_ssd_weights * weights, const char * path,
+        int indexed_fd, uint64_t offset, size_t bytes) {
+    std::unique_ptr<weight_file> file(new (std::nothrow) weight_file);
+    if (!weights || !file || !bytes) { return nullptr; }
+    std::string error;
+    file->fd = ssd::platform::open_direct_matching(path, indexed_fd, &error);
+    if (file->fd < 0) {
+        GGML_LOG_ERROR("InferSSD could not open a direct weight range in %s: %s\n", path, error.c_str());
+        return nullptr;
+    }
+    return reserve_weight_range(weights, std::move(file), path, offset, bytes);
+}
+
+ggml_backend_buffer_t ggml_ssd_buffer_from_direct(ggml_ssd_weights * weights, int direct_fd,
+        uint64_t offset, size_t bytes) {
+    std::unique_ptr<weight_file> file(new (std::nothrow) weight_file);
+    if (!weights || !file || direct_fd < 0 || !bytes) { return nullptr; }
+    file->fd = ssd::platform::duplicate_fd(direct_fd);
+    return reserve_weight_range(weights, std::move(file), "verified source file", offset, bytes);
 }
 
 struct ggml_ssd_node {
