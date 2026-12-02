@@ -239,6 +239,7 @@ class TensorNameMap:
 
         # Attention query
         MODEL_TENSOR.ATTN_Q: (
+            "model.layers.{bid}.attention.q_proj",                       # bailingmoe3
             "model.blocks.{bid}.attn.attn_query",                        # talkie
             "model.layers.{bid}.self_attn.q_proj",                       # llama-hf nemotron olmoe olmo2 phimoe
             "layers.{bid}.self_attn.q_proj",                             # embeddinggemma
@@ -259,6 +260,7 @@ class TensorNameMap:
 
         # Attention key
         MODEL_TENSOR.ATTN_K: (
+            "model.layers.{bid}.attention.k_proj",                     # bailingmoe3
             "model.blocks.{bid}.attn.attn_key",                        # talkie
             "model.layers.{bid}.self_attn.k_proj",                     # llama-hf nemotron olmoe olmo2 phimoe
             "layers.{bid}.self_attn.k_proj",                           # embeddinggemma
@@ -280,6 +282,7 @@ class TensorNameMap:
 
         # Attention value
         MODEL_TENSOR.ATTN_V: (
+            "model.layers.{bid}.attention.v_proj",                       # bailingmoe3
             "model.blocks.{bid}.attn.attn_value",                        # talkie
             "model.layers.{bid}.self_attn.v_proj",                       # llama-hf nemotron olmoe olmo2 phimoe
             "layers.{bid}.self_attn.v_proj",                             # embeddinggemma
@@ -300,6 +303,7 @@ class TensorNameMap:
 
         # Attention output
         MODEL_TENSOR.ATTN_OUT: (
+            "model.layers.{bid}.attention.o_proj",                          # bailingmoe3
             "model.blocks.{bid}.attn.attn_resid",                           # talkie
             "gpt_neox.layers.{bid}.attention.dense",                        # gptneox
             "transformer.h.{bid}.attn.c_proj",                              # gpt2 refact qwen jais
@@ -855,6 +859,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.SSM_DT: (
+            "model.layers.{bid}.attention.dt_proj",     # bailingmoe3
             "model.layers.{bid}.dt_proj",               # mamba-hf
             "backbone.layers.{bid}.mixer.dt_proj",      # mamba
             "model.layers.{bid}.mamba.dt_proj",         # jamba falcon-h1 granite-hybrid
@@ -870,6 +875,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.SSM_A: (
+            "model.layers.{bid}.attention.A_log",     # bailingmoe3
             "model.layers.{bid}.A_log",               # mamba-hf
             "backbone.layers.{bid}.mixer.A_log",      # mamba
             "model.layers.{bid}.mamba.A_log",         # jamba falcon-h1 granite-hybrid
@@ -898,6 +904,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.SSM_NORM: (
+            "model.layers.{bid}.attention.o_norm",  # bailingmoe3
             "model.layers.{bid}.mamba.norm",        # falcon-h1 granite-hybrid
             "model.layers.{bid}.linear_attn.norm",  # qwen3next
             "backbone.layers.{bid}.mixer.norm",     # mamba2
@@ -922,12 +929,15 @@ class TensorNameMap:
 
         # Kimi Linear KDA (using SSM_ prefix for consistency)
         MODEL_TENSOR.SSM_CONV1D_Q: (
+            "model.layers.{bid}.attention.q_conv1d",
             "model.layers.{bid}.self_attn.q_conv1d",
         ),
         MODEL_TENSOR.SSM_CONV1D_K: (
+            "model.layers.{bid}.attention.k_conv1d",
             "model.layers.{bid}.self_attn.k_conv1d",
         ),
         MODEL_TENSOR.SSM_CONV1D_V: (
+            "model.layers.{bid}.attention.v_conv1d",
             "model.layers.{bid}.self_attn.v_conv1d",
         ),
         MODEL_TENSOR.SSM_F_A: (
@@ -937,6 +947,7 @@ class TensorNameMap:
             "model.layers.{bid}.self_attn.f_b_proj",
         ),
         MODEL_TENSOR.SSM_BETA: (
+            "model.layers.{bid}.attention.b_proj",       # bailingmoe3
             "model.layers.{bid}.linear_attn.in_proj_b",  # qwen3.5
             "model.layers.{bid}.self_attn.b_proj",       # Kimi Linear
         ),
@@ -1117,43 +1128,51 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.ATTN_Q_A: (
+            "model.layers.{bid}.attention.q_a_proj",  # bailingmoe3 (Ling-3.0-tiny)
             "model.layers.{bid}.self_attn.q_a_proj", # deepseek2
             "layers.{bid}.attention.wq_a",           # mistral-large
             "layers.{bid}.attn.wq_a",                # deepseek-v4
         ),
 
         MODEL_TENSOR.ATTN_Q_B: (
+            "model.layers.{bid}.attention.q_b_proj",  # bailingmoe3 (Ling-3.0-tiny)
             "model.layers.{bid}.self_attn.q_b_proj", # deepseek2
             "layers.{bid}.attention.wq_b",           # mistral-large
             "layers.{bid}.attn.wq_b",                # deepseek-v4
         ),
 
         MODEL_TENSOR.ATTN_KV_A_MQA: (
+            "model.layers.{bid}.attention.kv_a_proj_with_mqa", # bailingmoe3
             "model.layers.{bid}.self_attn.kv_a_proj_with_mqa", # deepseek2
             "layers.{bid}.attention.wkv_a_with_mqa",           # mistral-large
         ),
 
         MODEL_TENSOR.ATTN_KV_B: (
+            "model.layers.{bid}.attention.kv_b_proj", # bailingmoe3
             "model.layers.{bid}.self_attn.kv_b_proj", # deepseek2
         ),
 
         MODEL_TENSOR.ATTN_K_B: (
+            "model.layers.{bid}.attention.k_b_proj",  # bailingmoe3
             "model.layers.{bid}.self_attn.k_b_proj",  # deepseek2
             "layers.{bid}.attention.k_b_proj",        # mistral-large
         ),
 
         MODEL_TENSOR.ATTN_V_B: (
+            "model.layers.{bid}.attention.v_b_proj",  # bailingmoe3
             "model.layers.{bid}.self_attn.v_b_proj",  # deepseek2
             "layers.{bid}.attention.v_b_proj",        # mistral-large
         ),
 
         MODEL_TENSOR.ATTN_Q_A_NORM: (
+            "model.layers.{bid}.attention.q_a_layernorm", # bailingmoe3 (Ling-3.0-tiny)
             "model.layers.{bid}.self_attn.q_a_layernorm", # deepseek2
             "layers.{bid}.attention.q_a_norm",            # mistral-large
             "layers.{bid}.attn.q_norm",                   # deepseek-v4
         ),
 
         MODEL_TENSOR.ATTN_KV_A_NORM: (
+            "model.layers.{bid}.attention.kv_a_layernorm", # bailingmoe3
             "model.layers.{bid}.self_attn.kv_a_layernorm", # deepseek2
             "layers.{bid}.attention.kv_a_norm",            # mistral-large
             "layers.{bid}.attn.kv_norm",                   # deepseek-v4
@@ -2362,10 +2381,9 @@ class TensorNameMap:
             self.mapping[tensor_name] = (tensor, tensor_name)
             for key in keys:
                 self.mapping[key] = (tensor, tensor_name)
-        if arch in self.arch_block_mappings_cfg:
-            self.block_mappings_cfg.update(self.arch_block_mappings_cfg[arch])
+        block_mappings = {**self.block_mappings_cfg, **self.arch_block_mappings_cfg.get(arch, {})}
         for bid in range(n_blocks):
-            for tensor, keys in self.block_mappings_cfg.items():
+            for tensor, keys in block_mappings.items():
                 if tensor not in MODEL_TENSORS[arch]:
                     continue
 
