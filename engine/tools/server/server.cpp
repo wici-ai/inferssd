@@ -9,6 +9,7 @@
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
+#include "inferssd/options.h"
 #include "llama.h"
 #include "log.h"
 
@@ -82,6 +83,9 @@ int main(int argc, char ** argv) {
 
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
+    }
+    if (!params.model.path.empty()) {
+        common_ssd_enable_auto_host_limit(params);
     }
 
     // validate batch size for embeddings
