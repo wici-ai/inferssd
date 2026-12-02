@@ -161,6 +161,7 @@ enum llm_arch {
     LLM_ARCH_SPARK2_5 = 148,
     LLM_ARCH_KOLIBRI1 = 149,
     LLM_ARCH_LIMITE = 150,
+    LLM_ARCH_HY_V3 = 151,
 };
 
 enum llm_kv {

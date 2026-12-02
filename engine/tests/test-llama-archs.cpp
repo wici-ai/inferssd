@@ -432,6 +432,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff / 2);
     }
 
+    if (arch == LLM_ARCH_HY_V3) {
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, n_ff);
+        ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff);
+    }
+
     if (arch == LLM_ARCH_GRANITE_SWA) {
         std::vector<uint32_t> pattern(n_block, 0);
         pattern[1] = 1;
@@ -635,6 +640,7 @@ static bool moe_implemented(const llm_arch arch) {
         case LLM_ARCH_MINICPM:
         case LLM_ARCH_GRANITE:
         case LLM_ARCH_GRANITE_SWA:
+        case LLM_ARCH_HY_V3:
         case LLM_ARCH_GRANITE_MOE:
         case LLM_ARCH_MISTRAL3:
         case LLM_ARCH_LLAMA_EMBED:

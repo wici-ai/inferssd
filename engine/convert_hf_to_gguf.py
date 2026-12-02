@@ -12929,6 +12929,52 @@ class FalconH1Model(Mamba2Model):
         self.gguf_writer.add_rope_freq_base(self.rope_parameters["rope_theta"])
 
 
+@ModelBase.register("HYV3ForCausalLM")
+class HYV3Model(TextModel):
+    model_arch = gguf.MODEL_ARCH.HY_V3
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.main_layers = self.block_count
+        self.nextn_layers = int(self.hparams.get("num_nextn_predict_layers") or 0)
+        self.block_count += self.nextn_layers
+        self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+        self.experts: list[dict[str, Tensor]] = [{} for _ in range(self.block_count)]
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        expert_width = self.hparams["moe_intermediate_size"]
+        self.gguf_writer.add_expert_feed_forward_length(expert_width)
+        self.gguf_writer.add_expert_shared_feed_forward_length(expert_width * self.hparams.get("num_shared_experts", 1))
+        self.gguf_writer.add_expert_weights_norm(self.hparams.get("route_norm", True))
+        self.gguf_writer.add_expert_weights_scale(float(self.hparams.get("router_scaling_factor", 1.0)))
+        self.gguf_writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SIGMOID)
+        if self.nextn_layers:
+            self.gguf_writer.add_nextn_predict_layers(self.nextn_layers)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if bid is not None and bid >= self.main_layers:
+            name = name.replace(".final_layernorm.", ".shared_head.norm.")
+
+        if bid is not None and re.fullmatch(r"model\.layers\.\d+\.mlp\.experts\.\d+\.(down|gate|up)_proj\.weight", name):
+            count = self.find_hparam(["num_local_experts", "num_experts"])
+            weights = self.experts[bid]
+            weights[name] = data_torch
+            if len(weights) == count * 3:
+                prefix = f"model.layers.{bid}.mlp.experts."
+                for role in ("down_proj", "gate_proj", "up_proj"):
+                    stacked = torch.stack([weights.pop(f"{prefix}{expert}.{role}.weight") for expert in range(count)])
+                    yield from super().modify_tensors(stacked, f"{prefix}{role}.weight", bid)
+            return
+        yield from super().modify_tensors(data_torch, name, bid)
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+        missing = next((name for weights in self.experts for name in weights), None)
+        if missing is not None:
+            raise ValueError(f"Incomplete HY V3 expert tensor set for {missing}")
+
+
 @ModelBase.register("HunYuanMoEV1ForCausalLM")
 class HunYuanMoEModel(TextModel):
     model_arch = gguf.MODEL_ARCH.HUNYUAN_MOE
