@@ -20421,7 +20421,7 @@ class ClefVisionModel(Qwen3VLVisionModel):
 class ClefOmniModel(_ClefHeadMixin, Qwen3OmniMoeTextModel):
     model_arch = gguf.MODEL_ARCH.CLEF_OMNI
     _NEWLINE_PER_IMAGE = True
-    _DECISION_TYPE = "clef-omni"
+    _DECISION_TYPE = "cloudflare-clef-omni"
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()

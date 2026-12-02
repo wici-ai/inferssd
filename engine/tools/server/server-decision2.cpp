@@ -302,11 +302,13 @@ void server_decision2_context::init(const llama_model * model) {
     const std::string metadata_prefix = architecture + ".decision.";
     const std::string type = model_meta_string(model, (metadata_prefix + "type").c_str());
     const bool legacy = architecture == "qwen3" && type == "decision2";
-    is_joint = architecture == "clef" || architecture == "clef-omni";
+    const bool omni = architecture == "clef-omni";
+    is_joint = architecture == "clef" || omni;
     if (architecture != decision_type && !legacy && !is_joint) {
         return;
     }
-    if ((architecture == decision_type && type != decision_type) || (is_joint && type != "clef" && type != architecture)) {
+    const bool clef_type = type == "clef" || (omni && (type == "clef-omni" || type == "cloudflare-clef-omni"));
+    if ((architecture == decision_type && type != decision_type) || (is_joint && !clef_type)) {
         throw std::runtime_error("missing or invalid decision model type metadata");
     }
 
