@@ -28,6 +28,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | GPT-2, GPT-NeoX/Pythia, gpt-oss, Falcon, BLOOM (including Poro 34B), MPT, Phi | `gpt2`, `gptneox`, `gpt-oss`, `falcon`, `falcon-h1`, `bloom`, `mpt`, `phi2`, `phi3`, `phimoe` |
 | Command R, Cohere, Granite, Nemotron, OLMo | `command-r`, `cohere2`, `granite`, `granitemoe`, `granitehybrid`, `nemotron`, `nemotron_h`, `nemotron_h_moe`, `olmo`, `olmo2`, `olmoe` |
 | Mamba, Jamba, LFM2, RWKV | `mamba`, `mamba2`, `jamba`, `lfm2`, `lfm2moe`, `rwkv6`, `rwkv6qwen2`, `rwkv7`, `arwkv7` |
+| LiquidAI LFM3 causal text | `lfm3` ([publisher GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF)) |
 | StarCoder, CodeShell, MainCoder, Refact, StableLM, SmolLM3, OpenELM | `starcoder`, `starcoder2`, `codeshell`, `maincoder`, `refact`, `stablelm`, `smollm3`, `openelm` |
 | DBRX, Grok, Arctic, AFMoE, GroveMoE, dots, SmallThinker | `dbrx`, `grok`, `arctic`, `afmoe`, `grovemoe`, `dots1`, `smallthinker` |
 | Apertus, Arcee, BitNet, Deci, Jais, Orion, Pangu Embedded, PLM, Seed-OSS, Xverse | `apertus`, `arcee`, `bitnet`, `deci`, `jais`, `jais2`, `orion`, `pangu-embedded`, `plm`, `seed_oss`, `xverse` |

@@ -39,31 +39,47 @@ llm_build_lfm2<iswa>::llm_build_lfm2(const llama_model & model, const llm_graph_
                                            inp_attn_type * inp_attn,
                                            int             il) -> ggml_tensor * {
         GGML_ASSERT(hparams.n_embd_v_gqa(il) == hparams.n_embd_k_gqa(il));
-        const auto n_embd_head = hparams.n_embd_head_v();
+        const auto & layer = model.layers[il];
+        const bool lfm3 = model.arch == LLM_ARCH_LFM3;
+        const auto n_embd_head = lfm3 ? hparams.n_embd_head_k(il) : hparams.n_embd_head_v();
+        const auto n_head_q    = lfm3 ? hparams.n_head(il) : n_head;
         const auto n_head_kv   = hparams.n_head_kv(il);
 
-        auto [q, k, v] = build_qkv(model.layers[il], cur,
-                n_embd_head, n_head, n_head_kv, il);
+        auto [q, k, v] = build_qkv(layer, cur, n_embd_head, n_head_q, n_head_kv, il);
 
         // qk norm
-        q = build_norm(q, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
+        q = build_norm(q, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
         cb(q, "model.layers.{}.self_attn.q_layernorm", il);
-        k = build_norm(k, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);
+        k = build_norm(k, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
         cb(k, "model.layers.{}.self_attn.k_layernorm", il);
 
         // RoPE
-        q = ggml_rope_ext(ctx0, q, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale, ext_factor,
+        ggml_tensor * rope_factors = lfm3 && !hparams.is_swa(il) ? layer.rope_freqs : nullptr;
+        const auto rotations = lfm3 ? hparams.n_rot(il) : n_rot;
+        const auto base = lfm3 ? model.get_rope_freq_base(cparams, il) : freq_base;
+        const auto scale = lfm3 ? model.get_rope_freq_scale(cparams, il) : freq_scale;
+        q = ggml_rope_ext(ctx0, q, inp_pos, rope_factors, rotations, rope_type, n_ctx_orig, base, scale, ext_factor,
                           attn_factor, beta_fast, beta_slow);
-        k = ggml_rope_ext(ctx0, k, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale, ext_factor,
+        k = ggml_rope_ext(ctx0, k, inp_pos, rope_factors, rotations, rope_type, n_ctx_orig, base, scale, ext_factor,
                           attn_factor, beta_fast, beta_slow);
 
-        cur = build_attn(inp_attn,
-                model.layers[il].wo, NULL, model.layers[il].wo_s,
+        ggml_tensor * out = build_attn(inp_attn,
+                lfm3 ? nullptr : layer.wo, nullptr, lfm3 ? nullptr : layer.wo_s,
                 q, k, v, nullptr, nullptr, nullptr, 1.0f / sqrtf(float(n_embd_head)), il);
+        if (lfm3) {
+            cb(out, "attn_out", il);
+            ggml_tensor * gate = ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, cur, layer.wqkv_gate_s));
+            cb(gate, "model.layers.{}.self_attn.gate", il);
+            out = ggml_reshape_3d(ctx0, out, n_embd_head, n_head_q, n_tokens);
+            gate = ggml_reshape_3d(ctx0, gate, 1, n_head_q, n_tokens);
+            out = ggml_mul(ctx0, out, gate);
+            out = ggml_reshape_2d(ctx0, out, n_embd_head * n_head_q, n_tokens);
+            out = build_lora_mm(layer.wo, out, layer.wo_s);
+        }
 
-        cb(cur, "model.layers.{}.self_attn.out_proj", il);
+        cb(out, "model.layers.{}.self_attn.out_proj", il);
 
-        return cur;
+        return out;
     };
     auto build_shortconv_block = [&model, this](ggml_tensor *        cur,
                                                 llm_graph_input_rs * inp_recr,
@@ -153,6 +169,10 @@ llm_build_lfm2<iswa>::llm_build_lfm2(const llama_model & model, const llm_graph_
 
         cur = hparams.is_recurrent(il) ? build_shortconv_block(cur, inp_hybrid->get_recr(), il) :
                                          build_attn_block(cur, inp_pos, inp_hybrid->get_attn(), il);
+        if (model.layers[il].attn_post_norm) {
+            cur = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
+            cb(cur, "model.layers.{}.post_operator_norm", il);
+        }
 
         if (il == n_layer - 1 && inp_out_ids) {
             cur      = ggml_get_rows(ctx0, cur, inp_out_ids);
@@ -166,6 +186,10 @@ llm_build_lfm2<iswa>::llm_build_lfm2(const llama_model & model, const llm_graph_
 
         ggml_tensor * ffn_out =
             is_moe_layer ? build_moe_feed_forward(ffn_norm_out, il) : build_dense_feed_forward(ffn_norm_out, il);
+        if (model.layers[il].ffn_post_norm) {
+            ffn_out = build_norm(ffn_out, model.layers[il].ffn_post_norm, nullptr, LLM_NORM_RMS, il);
+            cb(ffn_out, "model.layers.{}.post_ffn_norm", il);
+        }
         cb(ffn_norm_out, "model.layers.{}.ffn_out", il);
 
         cur = ggml_add(ctx0, cur, ffn_out);

@@ -12476,6 +12476,46 @@ class LFM2Model(TextModel):
         return "vision_tower" in name or "multi_modal_projector" in name
 
 
+@ModelBase.register("Lfm3ForCausalLM")
+class LFM3Model(TextModel):
+    model_arch = gguf.MODEL_ARCH.LFM3
+
+    def set_gguf_parameters(self):
+        layer_types = self.hparams["layer_types"]
+        n_kv_heads = self.hparams["num_key_value_heads"]
+        self.hparams["num_key_value_heads"] = [
+            n_kv_heads if layer_type != "conv" else 0 for layer_type in layer_types
+        ]
+
+        super().set_gguf_parameters()
+
+        self.gguf_writer.add_rope_dimension_count(self.hparams["head_dim"])
+        self.gguf_writer.add_sliding_window_pattern([layer_type == "sliding_attention" for layer_type in layer_types])
+        self.gguf_writer.add_sliding_window(self.hparams["sliding_window"])
+        self.gguf_writer.add_shortconv_l_cache(self.hparams["conv_L_cache"])
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        # Mask trailing frequency pairs in full-attention layers. Sliding
+        # attention rotates the whole head at its separate frequency base.
+        rope_parameters = self.hparams["rope_parameters"]["full_attention"]
+        partial = rope_parameters.get("partial_rotary_factor", 1.0)
+        head_dim = self.hparams["head_dim"]
+        rope_pairs = int(partial * head_dim) // 2
+        total_pairs = head_dim // 2
+        if not 0 < rope_pairs <= total_pairs:
+            raise ValueError("invalid LFM3 partial rotary factor")
+        factors = torch.tensor([1.0] * rope_pairs + [1e30] * (total_pairs - rope_pairs), dtype=torch.float32)
+        yield self.format_tensor_name(gguf.MODEL_TENSOR.ROPE_FREQS), factors
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name == "model.embedding_norm.weight":
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.OUTPUT_NORM), data_torch
+            return
+        if "conv.conv" in name:
+            data_torch = data_torch.squeeze(1)
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
 @ModelBase.register("Lfm2Model")
 class LFM2ColBertModel(LFM2Model):
     model_arch = gguf.MODEL_ARCH.LFM2

@@ -3100,6 +3100,26 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_LFM3:
+            {
+                if (!hparams.causal_attn) {
+                    throw std::runtime_error("LFM3 decision checkpoints require non-causal short-convolution support");
+                }
+                ml.get_key(LLM_KV_SHORTCONV_L_CACHE,           hparams.n_shortconv_l_cache);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    hparams.recurrent_layer_arr[il] = hparams.n_head_kv(il) == 0;
+                }
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                if (!hparams.is_swa_any() || hparams.n_swa == 0) {
+                    throw std::runtime_error("LFM3 requires sliding window attention layers");
+                }
+                hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa);
+                hparams.n_layer_dense_lead = hparams.n_layer;
+                type = hparams.n_ff() == 7680 ? LLM_TYPE_1_7B : LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_SMALLTHINKER:
             {
                 const bool found_swa = ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false);
@@ -7944,16 +7964,19 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 } break;
             case LLM_ARCH_LFM2:
             case LLM_ARCH_LFM2MOE:
+            case LLM_ARCH_LFM3:
                 {
+                    const bool lfm3 = arch == LLM_ARCH_LFM3;
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
 
-                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM_LFM2, "weight"), {n_embd}, 0);
+                    output_norm = create_tensor(tn(lfm3 ? LLM_TENSOR_OUTPUT_NORM : LLM_TENSOR_OUTPUT_NORM_LFM2, "weight"), {n_embd}, 0);
                     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,           "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
 
                     if (output == NULL) {
                         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
                     }
 
+                    int rope_freqs_flag = 0;
                     for (int i = 0; i < n_layer; ++i) {
                         auto & layer = layers[i];
 
@@ -7976,15 +7999,36 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
                         // for operator_norm
                         layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+                        if (lfm3) {
+                            layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), {n_embd}, TENSOR_NOT_REQUIRED);
+                            layer.ffn_post_norm  = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM,  "weight", i), {n_embd}, TENSOR_NOT_REQUIRED);
+                            if ((layer.attn_post_norm == nullptr) != (layer.ffn_post_norm == nullptr)) {
+                                throw std::runtime_error("LFM3 requires both post norms or neither");
+                            }
+                        }
 
                         if (!hparams.is_recurrent(i)) {
-                            layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, 0);
-                            layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, 0);
-                            GGML_ASSERT(n_embd_v_gqa == n_embd_k_gqa);
+                            const int64_t head_dim = lfm3 ? hparams.n_embd_head_k(i) : n_embd_head_k;
+                            const int64_t query_dim = lfm3 ? head_dim * hparams.n_head(i) : n_embd;
+                            const int64_t key_dim = hparams.n_embd_k_gqa(i);
+                            const int64_t value_dim = hparams.n_embd_v_gqa(i);
+                            if (lfm3 && key_dim != value_dim) {
+                                throw std::runtime_error("LFM3 requires equal key and value sizes");
+                            }
+                            GGML_ASSERT(lfm3 || n_embd_v_gqa == n_embd_k_gqa);
+                            layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {head_dim}, 0);
+                            layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {head_dim}, 0);
 
-                            create_tensor_qkv(layer, i, n_embd, n_embd, hparams.n_embd_k_gqa(i), hparams.n_embd_v_gqa(i), 0);
+                            create_tensor_qkv(layer, i, n_embd, query_dim, key_dim, value_dim, 0);
 
-                            layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd, n_embd}, 0);
+                            layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {query_dim, n_embd}, 0);
+                            if (lfm3) {
+                                layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, hparams.n_head(i)}, 0);
+                                if (!hparams.is_swa(i)) {
+                                    layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), {head_dim / 2}, rope_freqs_flag);
+                                    rope_freqs_flag = TENSOR_DUPLICATED;
+                                }
+                            }
                         } else {
                             layer.shortconv.conv     = create_tensor(tn(LLM_TENSOR_SHORTCONV_CONV,    "weight", i), {hparams.n_shortconv_l_cache, n_embd}, 0);
                             layer.shortconv.in_proj  = create_tensor(tn(LLM_TENSOR_SHORTCONV_INPROJ,  "weight", i), {n_embd, 3 * n_embd}, 0);
@@ -7993,8 +8037,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     }
 
                     // for LFM2-ColBert-350M
-                    dense_2_out_layers   = create_tensor(tn(LLM_TENSOR_DENSE_2_OUT, "weight"), {n_embd, hparams.n_embd_out()}, TENSOR_NOT_REQUIRED);
-                    dense_2_out_layers_b = create_tensor(tn(LLM_TENSOR_DENSE_2_OUT, "bias"),   {hparams.n_embd_out()        }, TENSOR_NOT_REQUIRED);
+                    if (!lfm3) {
+                        dense_2_out_layers   = create_tensor(tn(LLM_TENSOR_DENSE_2_OUT, "weight"), {n_embd, hparams.n_embd_out()}, TENSOR_NOT_REQUIRED);
+                        dense_2_out_layers_b = create_tensor(tn(LLM_TENSOR_DENSE_2_OUT, "bias"),   {hparams.n_embd_out()        }, TENSOR_NOT_REQUIRED);
+                    }
                 } break;
             case LLM_ARCH_SMALLTHINKER:
                 {
@@ -10493,6 +10539,7 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             } break;
         case LLM_ARCH_LFM2:
         case LLM_ARCH_LFM2MOE:
+        case LLM_ARCH_LFM3:
             {
                 if (hparams.swa_type == LLAMA_SWA_TYPE_STANDARD) {
                     llm = std::make_unique<llm_build_lfm2<true>>(*this, params);
@@ -10817,6 +10864,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_HUNYUAN_DENSE:
         case LLM_ARCH_LFM2:
         case LLM_ARCH_LFM2MOE:
+        case LLM_ARCH_LFM3:
         case LLM_ARCH_SMALLTHINKER:
         case LLM_ARCH_SEED_OSS:
         case LLM_ARCH_GROVEMOE:

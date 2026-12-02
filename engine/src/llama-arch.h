@@ -145,6 +145,7 @@ enum llm_arch {
     // 130 is reserved for the retired draft architecture.
     LLM_ARCH_UNKNOWN = 131,
     LLM_ARCH_ERGO = 132,
+    LLM_ARCH_LFM3 = 133,
 };
 
 enum llm_kv {
