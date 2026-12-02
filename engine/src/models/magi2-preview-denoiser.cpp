@@ -34,7 +34,7 @@ struct modality_state {
 };
 
 struct request_tensors {
-    std::array<ggml_tensor *, 2> residual{};
+    ggml_tensor * residual = nullptr;
     ggml_tensor * cond = nullptr, * uncond = nullptr;
     ggml_tensor * time = nullptr, * clean_time = nullptr;
     ggml_tensor * sin = nullptr, * cos = nullptr;
@@ -65,7 +65,7 @@ request_tensors declare_request_tensors(ggml_context * ctx, const preview_t2v_la
     t.cos = f32(phase_count, rows);
     t.order.grouped_to_original = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows);
     t.order.original_to_grouped = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows);
-    for (auto & dst : t.residual) { dst = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, residual_width, rows); }
+    t.residual = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, residual_width, rows);
     t.prediction = {f32(preview_video_channels, nv * 2), f32(preview_audio_channels, na * 2)};
     const auto states = [&](modality_state & m, int64_t cols, int64_t count) {
         for (auto & x : m.sample) { x = f32(cols, count); }
@@ -225,8 +225,8 @@ preview_denoise_stats run_preview_denoiser(
         blocks[i] = bind_preview_block(i, parameter);
     }
 
-    // Only the request's latents, current/next residual, conditioning and
-    // solver history span graphs. Everything else is ordinary GGML scratch.
+    // Only the request's latents, residual, conditioning and solver history
+    // span graphs. Everything else is ordinary GGML scratch.
     auto store = request_context();
     auto * s = store.get();
     auto t = declare_request_tensors(s, layout, steps);
@@ -451,32 +451,33 @@ preview_denoise_stats run_preview_denoiser(
         auto * v = t.video.sample[i % t.video.sample.size()];
         auto * a = t.audio.sample[i % t.audio.sample.size()];
         const preview_pre_inputs in{v, a, t.cond, t.uncond, t.time, t.clean_time};
-        build_preview_pre_adapter(graph.get_ctx(), graph.get_gf(), layout, pre, in, t.residual[0]);
+        build_preview_pre_adapter(graph.get_ctx(), graph.get_gf(), layout, pre, in, t.residual);
     };
     const auto build_block = [&](int32_t layer) {
         auto * ctx = graph.get_ctx();
-        auto * state = build_preview_block(ctx, sched, cpu, graph.cpu_sink_nodes, runtime, t.residual[layer % 2],
+        auto * state = build_preview_block(ctx, sched, cpu, graph.cpu_sink_nodes, runtime, t.residual,
             blocks[layer], t.order, t.sin, t.cos, offsets.data(), 2);
-        append_copy(ctx, graph.get_gf(), state, t.residual[(layer + 1) % 2]);
+        // The new residual is separate scratch, and the final copy depends on
+        // every read of the previous residual. Compute synchronizes before reuse.
+        append_copy(ctx, graph.get_gf(), state, t.residual);
     };
     const auto build_attention = [&](int32_t layer) {
         auto * ctx = graph.get_ctx();
         const auto * fused = runtime.settings.integer("model.hc_fused");
-        auto * state = build_preview_attention(ctx, t.residual[layer % 2], blocks[layer],
+        auto * state = build_preview_attention(ctx, t.residual, blocks[layer],
             t.order, t.sin, t.cos, offsets.data(), 2, fused && *fused != 0);
-        append_copy(ctx, graph.get_gf(), state, t.residual[(layer + 1) % 2]);
+        append_copy(ctx, graph.get_gf(), state, t.residual);
     };
     const auto build_mlp = [&](int32_t layer, int64_t first, int64_t count) {
         auto * ctx = graph.get_ctx();
-        auto * state = t.residual[(layer + 1) % 2];
-        auto * updated = build_preview_mlp_update(ctx, sched, cpu, graph.cpu_sink_nodes, runtime, state,
+        auto * updated = build_preview_mlp_update(ctx, sched, cpu, graph.cpu_sink_nodes, runtime, t.residual,
             blocks[layer], t.order, first, count);
         ggml_build_forward_expand(graph.get_gf(), updated);
     };
     const auto build_post = [&](size_t i) {
         auto * ctx = graph.get_ctx();
         auto * gf = graph.get_gf();
-        const auto prediction = build_preview_post_adapter(ctx, gf, layout, post, t.residual[preview_layers % 2], t.prediction);
+        const auto prediction = build_preview_post_adapter(ctx, gf, layout, post, t.residual, t.prediction);
         const int order = schedule.corrector_order(i);
         const auto update = build_preview_grouped_cfg_step(ctx, layout, schedule, i, prediction,
             t.video.sample[i % t.video.sample.size()], t.audio.sample[i % t.audio.sample.size()],

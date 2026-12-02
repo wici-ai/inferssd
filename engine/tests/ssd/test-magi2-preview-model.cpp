@@ -197,7 +197,7 @@ static int compare_cpu_ssd_first_block(const char * manifest, const char * headr
         sin[i] = std::sin(float(i) * .017f);
         cos[i] = std::cos(float(i) * .017f);
     }
-    enum class weight_path { resident, streamed, split, tiled };
+    enum class weight_path { resident, streamed, inplace, split, tiled };
     const auto run = [&](weight_path path) {
         const bool streamed = path != weight_path::resident;
         char error[512] = {};
@@ -239,7 +239,8 @@ static int compare_cpu_ssd_first_block(const char * manifest, const char * headr
             ggml_init({4 * ggml_tensor_overhead(), nullptr, true}), ggml_free);
         require(bool(persistent), "cannot create persistent first-block tensors");
         auto * residual = ggml_new_tensor_2d(persistent.get(), GGML_TYPE_BF16, columns, rows);
-        auto * output = ggml_new_tensor_2d(persistent.get(), GGML_TYPE_BF16, columns, rows);
+        const bool reuse_state = path == weight_path::inplace || path == weight_path::tiled;
+        auto * output = reuse_state ? residual : ggml_new_tensor_2d(persistent.get(), GGML_TYPE_BF16, columns, rows);
         auto * s = ggml_new_tensor_2d(persistent.get(), GGML_TYPE_F32, phases, rows);
         auto * c = ggml_new_tensor_2d(persistent.get(), GGML_TYPE_F32, phases, rows);
         const std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> state(
@@ -283,12 +284,15 @@ static int compare_cpu_ssd_first_block(const char * manifest, const char * headr
     };
     const auto resident = run(weight_path::resident);
     const auto streamed = run(weight_path::streamed);
+    const auto inplace = run(weight_path::inplace);
     const auto split = run(weight_path::split);
     const auto tiled = run(weight_path::tiled);
     require(std::all_of(streamed.begin(), streamed.end(), [](ggml_bf16_t v) { return std::isfinite(ggml_bf16_to_fp32(v)); }),
         "nonfinite native CPU SSD output");
     require(!std::memcmp(resident.data(), streamed.data(), streamed.size() * sizeof(streamed.front())),
         "native CPU SSD and resident first dense block output differs");
+    require(!std::memcmp(inplace.data(), streamed.data(), streamed.size() * sizeof(streamed.front())),
+        "reusing the first dense block residual changed output");
     require(!std::memcmp(split.data(), streamed.data(), streamed.size() * sizeof(streamed.front())),
         "separate attention and MLP changed the first dense block output");
     require(!std::memcmp(tiled.data(), streamed.data(), streamed.size() * sizeof(streamed.front())),
@@ -752,22 +756,23 @@ int main(int argc, char ** argv) {
         const auto long_workspace = llama_magi2::preview_request_bytes(long_request, 1, buft);
         const auto multi_step = llama_magi2::preview_request_bytes(long_request, 2, buft);
         const auto aligned_weights = llama_magi2_preview_resident_bytes(buft);
-        const uint64_t room = 10263ull << 20;
-        require(long_workspace >= 99998504 && multi_step > long_workspace &&
+        const uint64_t room = 10220ull << 20;
+        require(long_workspace >= 60947240 && multi_step > long_workspace &&
                 aligned_weights + short_workspace <= room && aligned_weights + long_workspace > room,
                 "native MAGI-2 residency omits aligned conditioning, rotary tables, indices, times or solver history");
         std::printf("MAGI2_PREVIEW_REQUEST_BYTES positive=1025 negative=0 aligned=%zu full=%zu multi_step=%zu\n",
                 long_workspace, aligned_weights + long_workspace, multi_step);
-        constexpr uint64_t windows_mandatory = 475513984, windows_request = 1457754880;
+        // 448×256 now keeps one 29,189 × 12,288 BF16 residual across graphs.
+        constexpr uint64_t windows_mandatory = 475513984, windows_request = 740406016;
         const auto floor = [&](unsigned weights) {
             return windows_mandatory + llama_magi2_preview_stream_workspace(windows_request, weights);
         };
         const auto slots = [&](uint64_t budget) {
             return llama_magi2_preview_ring_weights(budget, windows_mandatory, windows_request);
         };
-        require(floor(4) == 4125721784 && floor(2) == 3521742008 && floor(1) == 3219752120 &&
+        require(floor(4) == 3408372920 && floor(2) == 2804393144 && floor(1) == 2502403256 &&
                 slots(0) == 4 && slots(floor(4)) == 4 && slots(floor(4) - 1) == 2 &&
-                slots(3538010112) == 2 && slots(floor(2) - 1) == 1 &&
+                slots(3000000000) == 2 && slots(floor(2) - 1) == 1 &&
                 slots(floor(1)) == 1 && slots(floor(1) - 1) == 0,
                 "MAGI-2 staged workspace must match the allocated ring width at each budget boundary");
         size_t f32 = 0, bf16 = 0, ema = 0;
