@@ -177,6 +177,10 @@ struct llm_build_ergo : public llm_graph_context {
     llm_build_ergo(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_maple : public llm_graph_context {
+    llm_build_maple(const llama_model & model, const llm_graph_params & params);
+};
+
 struct llm_build_afmoe : public llm_graph_context {
     llm_build_afmoe(const llama_model & model, const llm_graph_params & params);
 };
