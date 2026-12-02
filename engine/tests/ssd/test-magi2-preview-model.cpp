@@ -83,9 +83,13 @@ static int compare_routed_heads(const char * manifest) {
     using namespace llama_magi2;
     constexpr int rows = 3, heads = preview_routed_heads, slots = 3, latent = preview_hidden / heads;
     std::vector<float> input(latent * heads * rows);
+    std::vector<ggml_bf16_t> compact_input(input.size());
     std::vector<int32_t> ids(slots * heads * rows);
     std::vector<float> weights(ids.size());
-    for (size_t i = 0; i < input.size(); ++i) { input[i] = .03f * std::sin(float(i) * .013f); }
+    for (size_t i = 0; i < input.size(); ++i) {
+        compact_input[i] = ggml_fp32_to_bf16(.03f * std::sin(float(i) * .013f));
+        input[i] = ggml_bf16_to_fp32(compact_input[i]);
+    }
     for (size_t i = 0; i < ids.size(); i += slots) {
         ids[i] = 13;
         ids[i + 1] = 89;
@@ -98,7 +102,7 @@ static int compare_routed_heads(const char * manifest) {
         std::vector<float> output;
         uint64_t reads, bytes;
     };
-    const auto run = [&](bool segmented) {
+    const auto run = [&](bool segmented, bool compact) {
         char error[512] = {};
         const llama_ssd_override edits[] = {{"host.budget_mib", "3072"}, {"vram.budget", "0"},
             {"host.headroom_mib", segmented ? "65536" : "512"}};
@@ -124,7 +128,7 @@ static int compare_routed_heads(const char * manifest) {
             ggml_backend_sched_new(&cpu, &buft, 1, preview_graph_nodes, false, false), ggml_backend_sched_free);
         require(bool(sched), "CPU scheduler unavailable");
         auto * ctx = graph.get_ctx();
-        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, latent, heads, rows);
+        auto * x = ggml_new_tensor_3d(ctx, compact ? GGML_TYPE_BF16 : GGML_TYPE_F32, latent, heads, rows);
         auto * i = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, slots, heads, rows);
         auto * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, slots, heads, rows);
         ggml_set_input(x);
@@ -132,7 +136,8 @@ static int compare_routed_heads(const char * manifest) {
         ggml_set_input(w);
         const ssd_cpu_sink_activation activation{SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16, 0, 0, 7, nullptr, 0};
         auto * out = llama_ssd_multihead_expert_graph_node(ctx, sched.get(), cpu, graph.cpu_sink_nodes, executor, 2,
-            activation, executor.layout.abi()->experts / heads, x, i, w);
+            activation, executor.layout.abi()->experts / heads, x, i, w, compact);
+        require(out->type == x->type, "routed data was widened across the backend boundary");
         ggml_set_output(out);
         auto * g = graph.get_gf();
         ggml_build_forward_expand(g, out);
@@ -140,7 +145,8 @@ static int compare_routed_heads(const char * manifest) {
         require(llama_ssd_prepare_compute_graph(sched.get(), g, sizes, {}), "cannot prepare the routed head fixture");
         require(llama_ssd_reserve_prepared_compute_graph(sched.get(), g, sizes, executor, UINT64_MAX, {}) &&
             ggml_backend_sched_alloc_prepared(sched.get(), g), "cannot allocate the routed head fixture");
-        ggml_backend_tensor_set(x, input.data(), 0, input.size() * sizeof(input.front()));
+        ggml_backend_tensor_set(x, compact ? static_cast<const void *>(compact_input.data()) : input.data(), 0,
+            ggml_nbytes(x));
         ggml_backend_tensor_set(i, ids.data(), 0, ids.size() * sizeof(ids.front()));
         ggml_backend_tensor_set(w, weights.data(), 0, weights.size() * sizeof(weights.front()));
         require(ggml_backend_sched_graph_compute(sched.get(), g) == GGML_STATUS_SUCCESS, "routed head compute failed");
@@ -148,17 +154,33 @@ static int compare_routed_heads(const char * manifest) {
         require(executor.calls == 1 && executor.read_requests && !executor.read_errors && !executor.fallback_count,
             "not a single successful native routed layer with direct SSD reads");
         result evidence{std::vector<float>(input.size()), executor.read_requests, executor.read_bytes};
-        ggml_backend_tensor_get(out, evidence.output.data(), 0, evidence.output.size() * sizeof(float));
+        if (compact) {
+            std::vector<ggml_bf16_t> compact_output(input.size());
+            ggml_backend_tensor_get(out, compact_output.data(), 0, ggml_nbytes(out));
+            ggml_bf16_to_fp32_row(compact_output.data(), evidence.output.data(), compact_output.size());
+        } else {
+            ggml_backend_tensor_get(out, evidence.output.data(), 0, ggml_nbytes(out));
+        }
         return evidence;
     };
-    const auto grouped = run(false);
-    const auto segmented = run(true);
+    const auto grouped = run(false, false);
+    const auto segmented = run(true, false);
     require(grouped.reads == segmented.reads && grouped.bytes == segmented.bytes,
         "separate head passes changed direct expert reads");
     require(std::all_of(segmented.output.begin(), segmented.output.end(), [](float value) { return std::isfinite(value); }),
         "nonfinite head-pass output");
     require(!std::memcmp(grouped.output.data(), segmented.output.data(), grouped.output.size() * sizeof(float)),
         "separate head passes changed expert output or duplicate-slot reduction");
+    const auto compact_grouped = run(false, true);
+    const auto compact_heads = run(true, true);
+    require(grouped.reads == compact_grouped.reads && grouped.bytes == compact_grouped.bytes &&
+        grouped.reads == compact_heads.reads && grouped.bytes == compact_heads.bytes,
+        "packed routed inputs changed direct expert reads");
+    for (size_t i = 0; i < grouped.output.size(); ++i) {
+        const float expected = ggml_bf16_to_fp32(ggml_fp32_to_bf16(grouped.output[i]));
+        require(compact_grouped.output[i] == expected && compact_heads.output[i] == expected,
+            "packed BF16 output differs from the original cast of the F32 sink result");
+    }
     const auto sha = sha_hex(segmented.output.data(), segmented.output.size() * sizeof(float));
     std::printf("MAGI2_SSD_HEAD_PASSES_PASS heads=%d rows=%d direct_reads=%llu direct_bytes=%llu fp32_sha256=%s\n",
         heads, rows, (unsigned long long) segmented.reads, (unsigned long long) segmented.bytes, sha.c_str());

@@ -575,12 +575,14 @@ inline void llama_ssd_add_prefill_stats(ssd_cpu_prefill_stats & sum, const ssd_c
 // Independent head namespaces never use the same expert. Gather a head's
 // rows and leave slots in order. All heads borrow the same runtime and read ring.
 inline bool llama_ssd_prefill_by_head(llama_ssd_cpu_sink_runtime & runtime, int32_t layer,
-        const float * input, const int32_t * ids, const float * weights, int nslots, int rows, int heads,
-        const ssd_cpu_sink_activation & activation, float * output, ssd_cpu_prefill_stats & stats,
+        const void * input, const int32_t * ids, const float * weights, int nslots, int rows, int heads,
+        const ssd_cpu_sink_activation & activation, void * output, bool bf16, ssd_cpu_prefill_stats & stats,
         char * error, size_t error_size) noexcept {
     try {
         const size_t latent = runtime.layout.abi()->latent;
-        const size_t value_count = size_t(rows) * latent, slot_count = size_t(rows) * size_t(nslots);
+        const bool reorder = heads > 1;
+        const size_t value_count = size_t(rows) * latent;
+        const size_t slot_count = reorder ? size_t(rows) * size_t(nslots) : 0;
         const uint64_t gather_bytes = 2 * uint64_t(value_count) * sizeof(float) +
             uint64_t(slot_count) * (sizeof(int32_t) + sizeof(float));
         auto room = runtime.services.host->take(gather_bytes);
@@ -591,19 +593,32 @@ inline bool llama_ssd_prefill_by_head(llama_ssd_cpu_sink_runtime & runtime, int3
         for (int head = 0; head < heads; ++head) {
             for (int row = 0; row < rows; ++row) {
                 const size_t token = size_t(row) * heads + head;
-                std::copy_n(input + token * latent, latent, gathered_input.data() + size_t(row) * latent);
-                std::copy_n(ids + token * nslots, nslots, gathered_ids.data() + size_t(row) * nslots);
-                std::copy_n(weights + token * nslots, nslots, gathered_weights.data() + size_t(row) * nslots);
+                auto * incoming = gathered_input.data() + size_t(row) * latent;
+                if (bf16) {
+                    ggml_bf16_to_fp32_row(static_cast<const ggml_bf16_t *>(input) + token * latent, incoming, latent);
+                } else {
+                    std::copy_n(static_cast<const float *>(input) + token * latent, latent, incoming);
+                }
+                if (reorder) {
+                    std::copy_n(ids + token * nslots, nslots, gathered_ids.data() + size_t(row) * nslots);
+                    std::copy_n(weights + token * nslots, nslots, gathered_weights.data() + size_t(row) * nslots);
+                }
             }
             ssd_cpu_prefill_stats local = {};
             const bool ok = runtime.prefill.run_activation(runtime.prefill.context, layer,
-                gathered_input.data(), gathered_ids.data(), gathered_weights.data(), nslots, rows,
+                gathered_input.data(), reorder ? gathered_ids.data() : ids, reorder ? gathered_weights.data() : weights,
+                nslots, rows,
                 &activation, gathered_output.data(), &local, error, error_size);
             llama_ssd_add_prefill_stats(stats, local);
             if (!ok) { return false; }
             for (int row = 0; row < rows; ++row) {
                 const size_t token = size_t(row) * heads + head;
-                std::copy_n(gathered_output.data() + size_t(row) * latent, latent, output + token * latent);
+                const auto * outgoing = gathered_output.data() + size_t(row) * latent;
+                if (bf16) {
+                    ggml_fp32_to_bf16_row(outgoing, static_cast<ggml_bf16_t *>(output) + token * latent, latent);
+                } else {
+                    std::copy_n(outgoing, latent, static_cast<float *>(output) + token * latent);
+                }
             }
         }
         stats.workspace_bytes += gather_bytes;
@@ -634,7 +649,9 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
     const ggml_tensor * input = dst->src[0];
     const ggml_tensor * ids = dst->src[1];
     const ggml_tensor * weights = dst->src[2];
-    GGML_ASSERT(input->type == GGML_TYPE_F32 && ggml_is_contiguous(input));
+    const bool bf16 = input->type == GGML_TYPE_BF16;
+    GGML_ASSERT(ggml_is_contiguous(input) && dst->type == input->type &&
+        (input->type == GGML_TYPE_F32 || (bf16 && node.prefill && node.heads > 1)));
     GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids));
     GGML_ASSERT(weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights));
     GGML_ASSERT(ggml_nelements(ids) == ggml_nelements(weights));
@@ -676,7 +693,8 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
 #endif
             const uint64_t routed_bytes = uint64_t(ntokens) * nslots * latent * sizeof(float);
             const uint64_t input_bytes = uint64_t(ntokens) * latent * sizeof(ggml_bf16_t);
-            if (ssd::host::add(routed_bytes, input_bytes) > available) {
+            const uint64_t transfer_scratch = bf16 ? 2 * uint64_t(ntokens) * latent * sizeof(float) : 0;
+            if (ssd::host::add(routed_bytes, ssd::host::add(input_bytes, transfer_scratch)) > available) {
                 runtime.prefill.reset();
                 runtime.prefill_workspace = 0;
                 runtime.prefill_headwise = true;
@@ -691,10 +709,11 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
         const auto * w = static_cast<const float *>(weights->data);
         auto * out = static_cast<float *>(dst->data);
         runtime.prefill.initialize(node.cpu_reg, runtime.sink);
-        if (node.heads > 1 && runtime.prefill_headwise) {
-            GGML_ASSERT(ntokens % node.heads == 0);
-            ok = llama_ssd_prefill_by_head(runtime, node.layer, x, expert_ids, w, nslots, ntokens / node.heads,
-                node.heads, activation, out, grouped_stats, error, sizeof(error));
+        if (bf16 || (node.heads > 1 && runtime.prefill_headwise)) {
+            const int passes = runtime.prefill_headwise ? node.heads : 1;
+            GGML_ASSERT(ntokens % passes == 0 && runtime.services.host);
+            ok = llama_ssd_prefill_by_head(runtime, node.layer, input->data, expert_ids, w, nslots, ntokens / passes,
+                passes, activation, dst->data, bf16, grouped_stats, error, sizeof(error));
             (void) runtime.services.host->note_known_memory_change();
         } else {
             ok = runtime.prefill.run_activation(runtime.prefill.context, node.layer, x, expert_ids, w, nslots, ntokens,
@@ -826,9 +845,10 @@ inline ggml_tensor * llama_ssd_expert_graph_node(
         std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & owned, llama_ssd_cpu_sink_runtime & runtime,
         int32_t layer, bool grouped, const ssd_cpu_sink_activation & activation,
         ggml_tensor * input, ggml_tensor * ids, ggml_tensor * weights, ggml_tensor * norm = nullptr,
-        ggml_tensor * hint = nullptr) {
+        ggml_tensor * hint = nullptr, int heads = 1) {
     const int64_t latent = runtime.layout.abi()->latent;
-    if (!input || !ids || !weights || input->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+    const bool bf16 = input && input->type == GGML_TYPE_BF16 && grouped && heads > 1;
+    if (!input || !ids || !weights || (!bf16 && input->type != GGML_TYPE_F32) || ids->type != GGML_TYPE_I32 ||
             weights->type != GGML_TYPE_F32 || input->ne[0] != latent || ggml_nelements(input) % latent) {
         throw std::runtime_error("invalid SSD expert graph input layout");
     }
@@ -843,6 +863,7 @@ inline ggml_tensor * llama_ssd_expert_graph_node(
     node->layer = layer;
     node->prefill = grouped;
     node->slots = int(ggml_nelements(ids) / rows);
+    node->heads = heads;
     node->situ_beta = activation.situ_beta;
     node->situ_linear_beta = activation.situ_linear_beta;
     node->activation = activation;
@@ -851,7 +872,7 @@ inline ggml_tensor * llama_ssd_expert_graph_node(
     node->post_exp_norm_eps = activation.post_exp_norm_eps;
     ggml_tensor * args[] = {ggml_cont(ctx, input), ggml_cont(ctx, ids), ggml_cont(ctx, weights),
         norm ? ggml_cont(ctx, norm) : nullptr, hint ? ggml_cont(ctx, hint) : nullptr};
-    ggml_tensor * result = ggml_custom_4d(ctx, GGML_TYPE_F32, latent, rows, 1, 1,
+    ggml_tensor * result = ggml_custom_4d(ctx, input->type, latent, rows, 1, 1,
         args, hint ? 5 : norm ? 4 : 3, llama_ssd_cpu_sink_compute, GGML_N_TASKS_MAX, node.get());
     owned.emplace_back(std::move(node));
     ggml_backend_sched_set_tensor_backend(scheduler, result, cpu);
@@ -885,7 +906,7 @@ inline ggml_tensor * llama_ssd_multihead_expert_graph_node(
         ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
         std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & owned, llama_ssd_cpu_sink_runtime & runtime,
         int32_t layer, const ssd_cpu_sink_activation & activation, int32_t per_head,
-        ggml_tensor * input, ggml_tensor * local, ggml_tensor * weights) {
+        ggml_tensor * input, ggml_tensor * local, ggml_tensor * weights, bool pack_transfer = false) {
     const auto & layout = *runtime.layout.abi();
     if (!input || !local || !weights || (input->type != GGML_TYPE_F32 && input->type != GGML_TYPE_BF16) ||
             weights->type != GGML_TYPE_F32 || input->ne[0] != layout.latent || !ggml_are_same_shape(local, weights) ||
@@ -895,9 +916,11 @@ inline ggml_tensor * llama_ssd_multihead_expert_graph_node(
         throw std::runtime_error("invalid SSD multihead expert tensor or layout");
     }
     auto * ids = llama_ssd_flatten_head_expert_ids(ctx, local, per_head);
-    auto * x = input->type == GGML_TYPE_F32 ? input : ggml_cast(ctx, input, GGML_TYPE_F32);
+    // The model feeds and consumes BF16. Keep the compact form in the graph's
+    // host/device copies and convert only the rows the CPU sink actually runs.
+    const bool packed = pack_transfer && input->type == GGML_TYPE_BF16 && input->ne[1] > 1 && runtime.services.host;
+    auto * rows = packed || input->type == GGML_TYPE_F32 ? input : ggml_cast(ctx, input, GGML_TYPE_F32);
     auto * output = llama_ssd_expert_graph_node(ctx, scheduler, cpu, owned, runtime, layer, true, activation,
-        x, ids, weights);
-    owned.back()->heads = int(input->ne[1]);
+        rows, ids, weights, nullptr, nullptr, int(input->ne[1]));
     return ggml_reshape_3d(ctx, output, input->ne[0], input->ne[1], input->ne[2]);
 }
