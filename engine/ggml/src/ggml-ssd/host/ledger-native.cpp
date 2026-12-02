@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 #elif defined(__APPLE__)
+#include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <mach/vm_page_size.h>
 #include <sys/sysctl.h>
@@ -347,6 +348,13 @@ struct page_counter {
         return true;
     }
 };
+
+bool retention_pressure() {
+    // XNU exposes the dispatch pressure level, including early warnings before swap exhaustion.
+    static const page_counter pressure("kern.memorystatus_vm_pressure_level");
+    uint64_t level = 0;
+    return !pressure.read(level) || level != DISPATCH_MEMORYPRESSURE_NORMAL;
+}
 
 bool available(uint64_t & bytes, const gpu_set &) {
     // What a new allocation takes before the kernel compresses anyone's memory, by the kernel's own live

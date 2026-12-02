@@ -94,6 +94,11 @@ constexpr uint64_t host_placement_room(uint64_t physical_room, uint64_t commit_r
 }
 
 #endif
+#if defined(__APPLE__)
+// True while the kernel asks processes to relieve memory pressure, or the pressure level is unavailable.
+// Only optional retained weights consult this signal. Required streaming uses the measured byte limits.
+bool retention_pressure();
+#endif
 // Memory available to a new allocation (the system term before the floor).
 bool available(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 // The machine's physical memory.
