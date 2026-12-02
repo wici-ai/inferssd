@@ -1316,14 +1316,22 @@ class TextModel(ModelBase):
 
         return seems_special
 
+    preserve_serialized_tokenizer = False
+
     # used for GPT-2 BPE and WordPiece vocabs
     def get_vocab_base(self, tokenizer=None) -> tuple[list[str], list[int], str]:
         tokens: list[str] = []
         toktypes: list[int] = []
 
         if tokenizer is None:
-            from transformers import AutoTokenizer
-            tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+            if self.preserve_serialized_tokenizer:
+                # Transformers 5 resolves LlamaTokenizerFast to LlamaTokenizer,
+                # which can replace the published BPE pre-tokenizer with Metaspace.
+                from transformers import PreTrainedTokenizerFast
+                tokenizer = PreTrainedTokenizerFast.from_pretrained(self.dir_model)
+            else:
+                from transformers import AutoTokenizer
+                tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
         vocab_size = self.hparams.get("vocab_size", len(tokenizer.vocab))  # ty: ignore[unresolved-attribute]
         assert max(tokenizer.vocab.values()) < vocab_size  # ty: ignore[unresolved-attribute]
 
@@ -14055,6 +14063,7 @@ class DeepseekV2Model(TextModel):
         super().__init__(*args, **kwargs)
         hparams = self.hparams if self.is_mistral_format else ModelBase.load_hparams(self.dir_model, False)
         self.origin_hf_arch = hparams.get('architectures', [None])[0]
+        self.preserve_serialized_tokenizer = self.origin_hf_arch == "UnlimitedOCRForCausalLM"
 
         # special handling for Deepseek OCR
         if self.origin_hf_arch in ("DeepseekOCRForCausalLM", "DeepseekOCR2ForCausalLM", "UnlimitedOCRForCausalLM"):
@@ -18574,6 +18583,7 @@ class Step35Model(TextModel):
     model_arch = gguf.MODEL_ARCH.STEP35
 
     preserve_tokenizer_options = True
+    preserve_serialized_tokenizer = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
