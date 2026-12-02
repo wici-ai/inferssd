@@ -1336,6 +1336,19 @@ if(TARGET ggml-ssd-c0-store AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 # Native MAGI-2 Stable Audio decoder graph primitives; GPU runs explicitly select a device.
+if (APPLE AND TARGET ggml-metal AND NOT GGML_BACKEND_DL)
+    add_executable(test-ssd-metal-dense-transport ssd/test-ssd-metal-dense-transport.cpp)
+    target_compile_features(test-ssd-metal-dense-transport PRIVATE cxx_std_17)
+    target_include_directories(test-ssd-metal-dense-transport PRIVATE ../ggml/src)
+    target_link_libraries(test-ssd-metal-dense-transport PRIVATE ggml-metal ggml-base ggml-ssd-platform)
+    add_test(NAME ssd_metal_shared_dense_transport COMMAND test-ssd-metal-dense-transport)
+    add_test(NAME ssd_metal_private_dense_transport COMMAND test-ssd-metal-dense-transport --private)
+    set_tests_properties(ssd_metal_shared_dense_transport ssd_metal_private_dense_transport
+        PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(ssd_metal_private_dense_transport
+        PROPERTIES ENVIRONMENT "GGML_METAL_SHARED_BUFFERS_DISABLE=1")
+endif()
+
 add_executable(test-magi2-audio-output
     ssd/test-magi2-audio-output.cpp ../src/models/magi2-audio-output.cpp)
 target_compile_features(test-magi2-audio-output PRIVATE cxx_std_17)

@@ -1,4 +1,6 @@
 #include "ggml-metal.h"
+#include "ssd-transport.h"
+#include "ggml-ssd/gpu/provider.h"
 #include "gpu/graph-lane.h"
 
 #include "ggml-impl.h"
@@ -983,9 +985,30 @@ static size_t ggml_backend_metal_ssd_transformed_weight_alignment(ggml_backend_t
     return type == GGML_TYPE_BF16 && ggml_backend_metal_device_shares_host_memory(ggml_backend_get_device(backend)) ? 8 : 0;
 }
 
+static bool ggml_backend_metal_device_shared_dense(ggml_backend_dev_t dev) {
+    const auto * props = ggml_metal_device_get_props((ggml_metal_device_t) dev->context);
+    return props->has_unified_memory && props->use_shared_buffers;
+}
+
+static const ssd::gpu::provider_v1 * ggml_backend_metal_ssd_provider(ggml_backend_dev_t dev) {
+    if (!ggml_backend_metal_device_shared_dense(dev)) {
+        return ssd::gpu::graph_lane_provider();
+    }
+    static const auto provider = [] {
+        auto result = *ssd::gpu::graph_lane_provider();
+        result.transport = &ssd::gpu::metal_shared_transport();
+        result.stream = [](ggml_backend_t backend) -> void * { return backend; };
+        return result;
+    }();
+    return &provider;
+}
+
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
+    }
+    if (strcmp(name, "ggml_backend_ssd_dev_provider_v1") == 0) {
+        return (void *)ggml_backend_metal_ssd_provider;
     }
     if (strcmp(name, "ggml_backend_ssd_provider_v1") == 0) {
         return (void *)ssd::gpu::graph_lane_provider;
@@ -1007,6 +1030,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_buffer_get_committed") == 0) {
         return (void *)ggml_backend_metal_buffer_get_committed;
+    }
+    if (strcmp(name, "ggml_backend_ssd_dev_shared_dense") == 0) {
+        return (void *)ggml_backend_metal_device_shared_dense;
     }
     if (strcmp(name, "ggml_backend_ssd_dev_buffer_from_host_ptr") == 0) {
         return (void *)ggml_backend_metal_device_buffer_mapped_transient;

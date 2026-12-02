@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "runtime.h"
 #include "../gpu/provider.h"
+#include "../host/arbiter.h"
+#include <optional>
 #include "../platform/file.h"
 #include <algorithm>
 
@@ -120,9 +122,20 @@ bool runtime::stream_place(ggml_backend_t backend, const ggml_tensor * const * w
             ggml_backend_synchronize(backend);
             if (!gpu->transport->stream_plan(services_.gpu_transport, nullptr, 0, 0, 0, false, stream)) { return false; }
             items_.clear();
-            if (ring_) { ggml_backend_buffer_free(ring_); }
+            if (ring_) { ggml_backend_buffer_free(ring_); ring_ = nullptr; }
+            std::optional<host::allocation_ticket> shared_room;
+            if (services_.host && gpu->device_is_unified(services_.gpu_device)) {
+                auto room = services_.host->take(ring, 0, host::requester::pass);
+                if (!room) { return false; }
+                shared_room.emplace(std::move(room.value));
+            }
             ring_ = ggml_backend_buft_alloc_buffer(buft, size_t(ring));
             if (!ring_) { return false; }
+            if (shared_room) {
+                ggml_backend_buffer_clear(ring_, 0);
+                shared_room->commit();
+                (void) services_.host->note_known_memory_change();
+            }
             // a place is shared by the weights copied there in turn: placing a copy must not write it (a weights
             // buffer zeroes a quantized tensor's pad when it is placed); the backend clears the pad of a quantized
             // matrix in compute memory where its products read it, as for any weight copied in for a split
