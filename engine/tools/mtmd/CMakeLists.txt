@@ -13,6 +13,8 @@ add_library(mtmd
             qwen3tts.h
             qwen3tts-graph.h
             qwen3tts-speaker.h
+            zonos3.cpp
+            zonos3.h
             qwen3tts-reference.h
             pockettts.h
             pockettts-graph.h

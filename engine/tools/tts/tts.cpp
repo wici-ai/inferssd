@@ -13,6 +13,8 @@
 #include "kokoro.h"
 #include "pockettts.h"
 #include "qwen3tts.h"
+#include "mtmd-zonos3-codec.h"
+#include "zonos3.h"
 #include "../../src/llama-ext.h"
 
 #define JSON_ASSERT GGML_ASSERT
@@ -614,14 +616,15 @@ static std::optional<int> run_audio_generator(common_params params) {
     const std::string arch = index >= 0 ? gguf_get_val_str(header.get(), index) : "";
     const bool pockettts = arch == "pockettts";
     const bool qwen3tts = arch == "qwen3tts";
-    if (arch != "tiny-voca" && arch != "kokoro" && !pockettts && !qwen3tts) {
+    const bool zonos3 = arch == "zonos3";
+    if (arch != "tiny-voca" && arch != "kokoro" && !pockettts && !qwen3tts && !zonos3) {
         return std::nullopt;
     }
     try {
         if (params.mmproj.path.empty() || params.prompt.empty()) {
             throw std::runtime_error("speech generation requires both --mmproj and --prompt");
         }
-        if (!pockettts && !qwen3tts && !params.vocoder.speaker_file.empty()) {
+        if (!pockettts && !qwen3tts && !zonos3 && !params.vocoder.speaker_file.empty()) {
             throw std::runtime_error("select a built-in voice with --tts-voice");
         }
         if (!params.vocoder.speaker_text.empty() && (!qwen3tts || params.vocoder.speaker_file.empty())) {
@@ -630,9 +633,10 @@ static std::optional<int> run_audio_generator(common_params params) {
 
         params.embedding = true;
         params.pooling_type = LLAMA_POOLING_TYPE_NONE;
-        params.attention_type = pockettts || qwen3tts ? LLAMA_ATTENTION_TYPE_CAUSAL : LLAMA_ATTENTION_TYPE_NON_CAUSAL;
+        const bool causal = pockettts || qwen3tts || zonos3;
+        params.attention_type = causal ? LLAMA_ATTENTION_TYPE_CAUSAL : LLAMA_ATTENTION_TYPE_NON_CAUSAL;
         params.warmup = false;
-        if (!pockettts && !qwen3tts) {
+        if (!causal) {
             params.n_ctx = params.n_ctx ? std::min(params.n_ctx, 512) : 512;
             params.n_batch = std::min(params.n_batch, params.n_ctx);
             params.n_ubatch = std::min(params.n_ubatch, params.n_batch);
@@ -675,6 +679,14 @@ static std::optional<int> run_audio_generator(common_params params) {
                         common_sampler_accept(sampler, sampled, true);
                         return sampled;
                     });
+        } else if (zonos3) {
+            const auto text = llama_model_chat_template(model, "tts")
+                    ? tts_phonemes(params, model, header.get(), voice) : params.prompt;
+            const float temperature = params.sampling.user_sampling_config & COMMON_PARAMS_SAMPLING_CONFIG_TEMP
+                    ? params.sampling.temp : -1.0f;
+            audio = mtmd_zonos3_speak(params.mmproj.path.c_str(), model, ctx, placement, params.mmproj_use_gpu,
+                    params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED, text, voice, params.vocoder.speaker_file,
+                    params.n_predict, temperature, params.sampling.seed);
         } else if (arch == "kokoro") {
             std::unique_ptr<mtmd_kokoro_context, decltype(&mtmd_kokoro_free)> projector(
                 mtmd_kokoro_init(params.mmproj.path.c_str(), model, ctx, placement, params.mmproj_use_gpu), mtmd_kokoro_free);
@@ -699,7 +711,7 @@ static std::optional<int> run_audio_generator(common_params params) {
             audio = mtmd_tiny_voca_speak(projector.get(), phonemes, voice, 1.0f, params.sampling.seed);
         }
 
-        if (!save_wav16(params.out_file, audio, 24000, pockettts || qwen3tts)) {
+        if (!save_wav16(params.out_file, audio, zonos3 ? zonos3_sample_rate : 24000, pockettts || qwen3tts || zonos3)) {
             throw std::runtime_error("failed to write speech audio");
         }
         LOG_INF("%s wrote %zu samples to %s\n", arch.c_str(), audio.size(), params.out_file.c_str());
