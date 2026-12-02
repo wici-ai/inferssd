@@ -870,8 +870,13 @@ inline ggml_tensor * llama_ssd_expert_graph_node(
     node->activation.post_exp_norm = nullptr;  // borrowed from the graph tensor only when its node executes
     node->post_exp_norm = norm != nullptr;
     node->post_exp_norm_eps = activation.post_exp_norm_eps;
-    ggml_tensor * args[] = {ggml_cont(ctx, input), ggml_cont(ctx, ids), ggml_cont(ctx, weights),
-        norm ? ggml_cont(ctx, norm) : nullptr, hint ? ggml_cont(ctx, hint) : nullptr};
+    const auto sink_arg = [&](ggml_tensor * t) {
+        if (!t || (ggml_is_contiguous(t) && (t->view_src == nullptr || (t->op != GGML_OP_NONE && t->view_offs == 0)))) {
+            return t;
+        }
+        return ggml_cont(ctx, t);
+    };
+    ggml_tensor * args[] = {sink_arg(input), sink_arg(ids), sink_arg(weights), sink_arg(norm), sink_arg(hint)};
     ggml_tensor * result = ggml_custom_4d(ctx, input->type, latent, rows, 1, 1,
         args, hint ? 5 : norm ? 4 : 3, llama_ssd_cpu_sink_compute, GGML_N_TASKS_MAX, node.get());
     owned.emplace_back(std::move(node));

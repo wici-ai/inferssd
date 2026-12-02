@@ -3667,6 +3667,86 @@ struct test_relu_sqr : public test_case {
     }
 };
 
+// GGML_OP_SSM_CONV + GGML_OP_UNARY(SILU)
+struct test_ssm_conv_silu : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne_a;
+    const std::array<int64_t, 4> ne_b;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SSM_CONV_SILU";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(type, ne_a, ne_b);
+    }
+
+    test_ssm_conv_silu(ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne_a = {4, 256, 1, 1},
+            std::array<int64_t, 4> ne_b = {4, 256, 1, 1})
+        : type(type), ne_a(ne_a), ne_b(ne_b) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a   = ggml_new_tensor(ctx, type, 4, ne_a.data());
+        ggml_tensor * b   = ggml_new_tensor(ctx, type, 4, ne_b.data());
+        ggml_tensor * c   = ggml_ssm_conv(ctx, a, b);
+        ggml_tensor * out = ggml_silu(ctx, c);
+        return out;
+    }
+};
+
+// GGML_OP_UNARY + GGML_OP_MUL
+struct test_unary_mul : public test_case {
+    const ggml_unary_op op;
+    const ggml_type type;
+    const std::array<int64_t, 4> ne_a;
+    const std::array<int64_t, 4> ne_b;
+    const bool unary_rhs;
+    const bool inplace;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "UNARY_MUL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return type == GGML_TYPE_F16 ? 1e-5 : 1e-7;
+    }
+
+    std::string vars() override {
+        return std::string("op=") + ggml_unary_op_name(op) + "," + VARS_TO_STR5(type, ne_a, ne_b, unary_rhs, inplace);
+    }
+
+    test_unary_mul(ggml_unary_op op = GGML_UNARY_OP_SILU,
+            ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne_a = {64, 8, 4, 1},
+            std::array<int64_t, 4> ne_b = {64, 8, 4, 1},
+            bool unary_rhs = false,
+            bool inplace = false)
+        : op(op), type(type), ne_a(ne_a), ne_b(ne_b), unary_rhs(unary_rhs), inplace(inplace) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne_a.data());
+        ggml_tensor * b = ggml_new_tensor(ctx, type, 4, ne_b.data());
+        ggml_tensor * u = ggml_unary(ctx, a, op);
+        if (inplace) {
+            return unary_rhs ? ggml_mul_inplace(ctx, b, u) : ggml_mul_inplace(ctx, u, b);
+        }
+        return unary_rhs ? ggml_mul(ctx, b, u) : ggml_mul(ctx, u, b);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -5.f, 5.f);
+        }
+    }
+};
+
 // GGML_OP_SSM_CONV
 struct test_ssm_conv : public test_case {
     const ggml_type type;
@@ -8802,6 +8882,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv - 1 + 64, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}));
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv - 1 + 64, d_inner, 4, 1}, {d_conv, d_inner, 1, 1}));
         }
+    }
+    for (int64_t d_conv : {3, 4}) {
+        test_cases.emplace_back(new test_ssm_conv_silu(GGML_TYPE_F32, {d_conv, 256, 1, 1}, {d_conv, 256, 1, 1}));
+        test_cases.emplace_back(new test_ssm_conv_silu(GGML_TYPE_F32, {d_conv - 1 + 64, 256, 2, 1}, {d_conv, 256, 1, 1}));
+    }
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        for (ggml_unary_op uop : {GGML_UNARY_OP_SILU, GGML_UNARY_OP_SIGMOID, GGML_UNARY_OP_SOFTPLUS, GGML_UNARY_OP_RELU}) {
+            test_cases.emplace_back(new test_unary_mul(uop, type, {64, 8, 2, 1}, {64, 8, 2, 1}, false, false));
+            test_cases.emplace_back(new test_unary_mul(uop, type, {64, 8, 2, 1}, {64, 8, 2, 1}, true,  false));
+            test_cases.emplace_back(new test_unary_mul(uop, type, {64, 8, 2, 1}, {64, 8, 2, 1}, true,  true));
+            test_cases.emplace_back(new test_unary_mul(uop, type, {64, 8, 2, 1}, {64, 1, 1, 1}, false, false));
+            test_cases.emplace_back(new test_unary_mul(uop, type, {64, 8, 2, 1}, {1,  8, 2, 1}, false, false));
+            test_cases.emplace_back(new test_unary_mul(uop, type, {63, 8, 2, 1}, {63, 8, 2, 1}, false, false));
+        }
+        // large (> 32768 elements) exercises non-cnt 4D strided path
+        test_cases.emplace_back(new test_unary_mul(GGML_UNARY_OP_SILU, type, {256, 128, 2, 1}, {256, 128, 2, 1}, true, false));
     }
 
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1

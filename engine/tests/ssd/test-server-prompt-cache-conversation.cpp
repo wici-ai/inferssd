@@ -538,10 +538,10 @@ static void test_claude_desktop_code_user_part() {
             {{"role", "system"}, {"content", env(folder, own)}},
         })}});
     };
-    const std::string shared = open + "# Environment\n" + lead + " - Platform: win32\n - Shell: bash" + close + "\n\n" +
+    const std::string shared = open + "# Environment\n" + lead + " - Platform: win32" + close + "\n\n" +
                                open + "You are powered by the model named Sonnet 5." + close + "\n\n" + open + skills +
                                app_skills + close + "\n\n";
-    const std::string user_part = open + lead + " - Primary working directory: C:\\work\\webapp\n - Is a git repository: true\n\n" +
+    const std::string user_part = open + lead + " - Primary working directory: C:\\work\\webapp\n - Is a git repository: true\n - Shell: bash\n\n" +
                                   skills + "- release-notes: Write release notes.\nGroup them by area." + close + "\n\n" +
                                   git_status.substr(0, git_status.size() - 1) + "\n\n";
     const json own = convert("C:\\work\\webapp", true);
@@ -556,7 +556,7 @@ static void test_claude_desktop_code_user_part() {
     const json other = convert("C:\\work\\other", false);
     require(json_value(other, SERVER_FIRST_USER_CONTEXT_CHARS, (size_t) 0) == attribution.size() + shared.size() &&
                 other.at("messages").at(1).at("content").at(1).at("text").get<std::string>().rfind(
-                    shared + open + lead + " - Primary working directory: C:\\work\\other\n - Is a git repository: false" +
+                    shared + open + lead + " - Primary working directory: C:\\work\\other\n - Is a git repository: false\n - Shell: bash" +
                     close + "\n\n" + open + "Today's date", 0) == 0,
             "a user in another folder without parts of their own shares the block up to there: " +
                 other.at("messages").at(1).dump());
@@ -705,6 +705,24 @@ static void test_chat_request_reports_branch_points() {
     require(parse(with_custom).at("prompt").get<std::string>().rfind(
                 system + "<tool>functions::exec</tool><tool>read</tool><tool>write</tool><tool>mcp__web::fetch</tool>", 0) == 0,
             "without the field the tool is one of the app's own");
+
+    // Large contiguous runs of one tool set (e.g. mcp__codex_app or Claude built-in tools) get intermediate branch
+    // points so a change late in the run does not drop the entire group.
+    {
+        json large_tools = json::array();
+        const std::string filler(3500, 'x');
+        for (int i = 0; i < 12; ++i) {
+            large_tools.push_back({{"type", "function"}, {"function", {{"name", "mcp__big__t" + std::to_string(i)},
+                                                                       {"description", filler},
+                                                                       {"parameters", {{"type", "object"}}}}}});
+        }
+        const json large = parse({
+            {"messages", json::array({{{"role", "system"}, {"content", "App."}}, {{"role", "user"}, {"content", "Hi."}}})},
+            {"tools", large_tools},
+        });
+        const auto pts = points(large);
+        require(pts.size() >= 3, "large contiguous tool group gets intermediate branch points: " + std::to_string(pts.size()));
+    }
 
     // a Responses request's user context with the approved commands at its end
     const std::string data = "\n\n## Approved command prefixes\n- [\"git\", \"status\"]";
@@ -944,17 +962,27 @@ static void test_responses_environment_date_at_end() {
 
     const std::string folder = "/work/project";
     const json chat = convert(parts({ env(folder, "2026-12-01", "Asia/Shanghai") }));
-    const std::string moved = "<environment_context>\n  <cwd>" + folder + "</cwd>\n  <shell>zsh</shell>\n  <filesystem>"
+    const std::string moved = "<environment_context>\n  <cwd>" + folder + "</cwd>\n  <filesystem>"
                               "<permission_profile type=\"managed\"><entry access=\"write\"><path>" + folder +
                               "</path></entry></permission_profile></filesystem>\n";
-    const std::string date_lines = "  <current_date>2026-12-01</current_date>\n  <timezone>Asia/Shanghai</timezone>\n</environment_context>";
+    const std::string date_lines = "  <shell>zsh</shell>\n  <current_date>2026-12-01</current_date>\n  <timezone>Asia/Shanghai</timezone>\n</environment_context>";
     require(text_of(chat.at("messages").at(2)) == moved + date_lines,
-            "the date and the time zone go to the end of the environment: " + text_of(chat.at("messages").at(2)));
+            "the shell, date and time zone go to the end of the environment: " + text_of(chat.at("messages").at(2)));
     require(json_value(chat, SERVER_FIRST_USER_CONTEXT_CHARS, (size_t) 0) == moved.size(),
             "the request says where they start");
     const json & words = chat.at("messages").at(3).at("content");
     require((words.is_string() ? words.get<std::string>() : text_of(chat.at("messages").at(3))) == "hi",
             "the user's words stay as sent: " + words.dump());
+
+    // A different shell (<shell>fish</shell> vs <shell>zsh</shell>) shares the exact same prefix before <shell>.
+    {
+        std::string fish_env = env(folder, "2026-12-02", "America/New_York");
+        fish_env.replace(fish_env.find("<shell>zsh</shell>"), 18, "<shell>fish</shell>");
+        const json fish_chat = convert(parts({ fish_env }));
+        require(json_value(fish_chat, SERVER_FIRST_USER_CONTEXT_CHARS, (size_t) 0) == moved.size() &&
+                    text_of(fish_chat.at("messages").at(2)).compare(0, moved.size(), moved) == 0,
+                "different shell shares the environment prefix up to <shell>: " + text_of(fish_chat.at("messages").at(2)));
+    }
 
     // after the user's instructions in the same message, the point counts them
     const std::string agents = "# AGENTS.md instructions for /work/project\n\n<INSTRUCTIONS>\nBe brief.\n</INSTRUCTIONS>";
