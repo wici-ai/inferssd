@@ -784,11 +784,14 @@ llama_context::context_residency llama_context::fit_context_residency(
     struct restore_probe {
         llama_context & context;
         llama_cparams params;
+        bool decode;
         ~restore_probe() {
             context.drop_scheduler();
             context.cparams = std::move(params);
+            context.cpu_sink_decode_active = decode;
         }
-    } probe{*this, cparams};
+    } probe{*this, cparams, cpu_sink_decode_active};
+    cpu_sink_decode_active = cpu_sink_enabled;
     make_scheduler(graph_max_nodes(1));
     const auto host_room = measured.value.surplus();
     std::map<ggml_backend_dev_t, uint64_t> device_rooms;
@@ -826,12 +829,17 @@ llama_context::context_residency llama_context::fit_context_residency(
         }
         cparams.n_ubatch = 1;
         std::vector<size_t> compute(backend_buft.size());
-        if (!graph_reserve(1, 1, 1, full.get(), true, compute.data())) {
-            throw std::runtime_error("failed to measure context residency graph");
+        std::vector<size_t> scratch(backend_buft.size());
+        if (!graph_reserve(1, 1, 1, full.get(), true, compute.data(), scratch.data())) {
+            return false;
         }
         ggml_backend_sched_reset(sched.get());
         for (size_t i = 0; i < compute.size(); ++i) {
-            sizes[backend_buft[i]] += compute[i];
+            auto & bytes = sizes[backend_buft[i]];
+            if (compute[i] > SIZE_MAX - bytes || scratch[i] > SIZE_MAX - bytes - compute[i]) {
+                return false;
+            }
+            bytes += compute[i] + scratch[i];
         }
         uint64_t host_bytes = 0;
         std::map<ggml_backend_dev_t, uint64_t> device_bytes;
@@ -3532,7 +3540,8 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx,
+        bool split_only, size_t * sizes, size_t * scratch) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
 
@@ -3586,7 +3595,13 @@ ggml_cgraph * llama_context::graph_reserve(
 
     // initialize scheduler with the specified graph
     if (split_only) {
-        if (sizes) {
+        if (scratch) {
+            if (!ggml_backend_sched_prepare_graph(sched.get(), gf, sizes) ||
+                    !ggml_backend_sched_prepared_scratch_size(sched.get(), gf, scratch)) {
+                ggml_backend_sched_reset(sched.get());
+                return nullptr;
+            }
+        } else if (sizes) {
             if (cpu_sink_runtime) { host_note_memory_change(); }
             ggml_backend_sched_reserve_size(sched.get(), gf, sizes);
         } else {

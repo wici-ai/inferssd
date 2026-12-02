@@ -2986,6 +2986,45 @@ struct fixed_device_kv {
     ~fixed_device_kv() { registry->iface.get_proc_address = original; }
 };
 
+static bool is_moe_prefetch_hint(const ggml_tensor * tensor) {
+    constexpr char name[] = "ffn_moe_prefetch_hint";
+    return std::strncmp(tensor->name, name, sizeof(name) - 1) == 0;
+}
+
+// Add a controlled workspace charge while observing the graph submitted to the backend's size query.
+struct reported_graph_scratch {
+    using query_fn = bool (*)(ggml_backend_t, ggml_cgraph * const *, int, size_t *);
+    static inline decltype(ggml_backend_reg_i::get_proc_address) original = nullptr;
+    static inline query_fn native_query = nullptr;
+    static inline size_t extra = 0;
+    static inline bool saw_hint = false;
+    ggml_backend_reg_t registry;
+
+    reported_graph_scratch(ggml_backend_dev_t device, size_t bytes) : registry(ggml_backend_dev_backend_reg(device)) {
+        original = registry->iface.get_proc_address;
+        native_query = reinterpret_cast<query_fn>(ggml_backend_reg_get_proc_address(registry, "ggml_backend_graph_scratch_size"));
+        extra = bytes;
+        saw_hint = false;
+        registry->iface.get_proc_address = [](ggml_backend_reg_t reg, const char * name) -> void * {
+            if (std::strcmp(name, "ggml_backend_graph_scratch_size") != 0) {
+                return original ? original(reg, name) : nullptr;
+            }
+            static const query_fn query = [](ggml_backend_t backend, ggml_cgraph * const * graphs, int count, size_t * size) {
+                if (native_query && !native_query(backend, graphs, count, size)) { return false; }
+                for (int g = 0; g < count; ++g) {
+                    for (int n = 0; n < ggml_graph_n_nodes(graphs[g]); ++n) {
+                        saw_hint |= is_moe_prefetch_hint(ggml_graph_node(graphs[g], n));
+                    }
+                }
+                *size += count ? extra : 0;
+                return true;
+            };
+            return reinterpret_cast<void *>(query);
+        };
+    }
+    ~reported_graph_scratch() { registry->iface.get_proc_address = original; }
+};
+
 static ggml_backend_dev_t physical_kv_device() {
     auto * gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
     if (!gpu) {
@@ -3129,11 +3168,12 @@ static void test_resident_dsv4_backend(const std::filesystem::path & directory, 
     params.n_batch = params.n_ubatch = prompt;
     params.n_threads = params.n_threads_batch = 1;
     params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-    const auto request = [&](llama_context * context) {
+    const auto request = [&](llama_context * context, bool * decode = nullptr) {
         if (!llama_ssd_prefill_phase(context, true, prompt, prompt)) {
             throw std::runtime_error("failed to reserve the resident DeepSeek prefill");
         }
         auto logits = decode_range(context, tokens, 0, prompt);
+        if (decode) { *decode = true; }
         if (!llama_ssd_prefill_phase(context, false, 0, 0)) {
             throw std::runtime_error("failed to restore the resident DeepSeek decode graph");
         }
@@ -3164,8 +3204,7 @@ static void test_resident_dsv4_backend(const std::filesystem::path & directory, 
         }
     }
 
-    // Model metadata gives the complete KV allocation with no compute allowance at the maximum context.
-    // Report exactly that budget, so automatic context selection must leave room for the decode graph.
+    // Model metadata gives the complete KV allocation at the maximum context.
     model_params.no_alloc = true;
     llama_model_ptr metadata(llama_model_init_from_user(fixture.get(), set_tensor_data, &seed, model_params));
     if (!metadata) { throw std::runtime_error("failed to size the resident DeepSeek fixture"); }
@@ -3177,26 +3216,80 @@ static void test_resident_dsv4_backend(const std::filesystem::path & directory, 
     maximum.reset();
     metadata.reset();
 
-    const llama_ssd_override disabled = {"kv.spill_directory", "[]"};
+    const LLM_KV keys(LLM_ARCH_DEEPSEEK41);
+    const auto layers = gguf_get_val_u32(fixture.get(), gguf_find_key(fixture.get(), keys(LLM_KV_BLOCK_COUNT).c_str()));
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+        for (const char * role : {"up", "gate", "down"}) {
+            ggml_tensor tensor = {};
+            tensor.type = GGML_TYPE_F16;
+            ggml_format_name(&tensor, "blk.%" PRIu32 ".ffn_%s_exps.weight", layer, role);
+            gguf_add_tensor(fixture.get(), &tensor);
+        }
+    }
+    const auto file = (directory / "resident-routed-deepseek.gguf").u8string();
+    {
+        auto cpu_params = model_params;
+        ggml_backend_dev_t cpu_devices[] = {nullptr};
+        cpu_params.devices = cpu_devices;
+        cpu_params.n_gpu_layers = 0;
+        cpu_params.no_alloc = false;
+        llama_model_ptr cpu_model(llama_model_init_from_user(fixture.get(), set_tensor_data, &seed, cpu_params));
+        if (!cpu_model) { throw std::runtime_error("failed to construct CPU weights for the routed DeepSeek fixture"); }
+        save_model_file(cpu_model.get(), fixture.get(), file, false);
+    }
+    model_params.no_alloc = false;
+    model_params.defer_experts = true;
+    llama_model_ptr routed(llama_model_load_from_file(file.c_str(), model_params));
+    if (!routed) { throw std::runtime_error("failed to open the routed DeepSeek fixture"); }
+
+    const auto sources = nlohmann::json::array({file}).dump();
+    const llama_ssd_override settings[] = {
+        {"kv.spill_directory", "[]"}, {"expert.source", sources.c_str()},
+        {"prefill.lookahead", "0"}, {"vram.budget", "0"},
+    };
     char error[512] = {};
     std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> no_backing(
-            llama_ssd_options_create(nullptr, &disabled, 1, nullptr, error, sizeof(error)), llama_ssd_options_free);
+            llama_ssd_options_create(nullptr, settings, std::size(settings), nullptr, error, sizeof(error)), llama_ssd_options_free);
     if (!no_backing) { throw std::runtime_error(error); }
     params.n_ctx = 0;
     params.ssd_options = no_backing.get();
+    constexpr size_t margin = size_t(128) << 20;
+    {
+        reported_device_room measured(gpu, kv_only + margin);
+        llama_context_ptr control(llama_init_from_model(routed.get(), params));
+        if (!control || llama_n_ctx_seq(control.get()) != trained) {
+            throw std::runtime_error("the DeepSeek calibration does not hold resident KV and decode buffers");
+        }
+    }
+
+    struct phase_probe { bool decode = false, prompt_hint = false, decode_hint = false; } observed;
+    params.cb_eval_user_data = &observed;
+    params.cb_eval = [](ggml_tensor * tensor, bool ask, void * data) {
+        if (!is_moe_prefetch_hint(tensor)) { return false; }
+        auto & state = *static_cast<phase_probe *>(data);
+        if (!ask) { (state.decode ? state.decode_hint : state.prompt_hint) = true; }
+        return true;
+    };
     llama_context_ptr bounded;
     {
-        reported_device_room measured(gpu, kv_only);
-        bounded.reset(llama_init_from_model(model.get(), params));
+        reported_device_room measured(gpu, kv_only + margin);
+        reported_graph_scratch workspace(gpu, margin + 1);
+        bounded.reset(llama_init_from_model(routed.get(), params));
+        if (!workspace.saw_hint) {
+            throw std::runtime_error("DeepSeek residency measured prefill instead of the routed decode graph");
+        }
     }
     if (!bounded || llama_n_ctx_seq(bounded.get()) <= prompt || llama_n_ctx_seq(bounded.get()) >= trained) {
         throw std::runtime_error("automatic DeepSeek context ignored decode memory with KV backing disabled");
     }
-    const auto logits = request(bounded.get());
+    const auto logits = request(bounded.get(), &observed.decode);
+    if (observed.prompt_hint || !observed.decode_hint) {
+        throw std::runtime_error("the DeepSeek request did not transition to the measured routed decode graph");
+    }
     if (std::any_of(logits.begin(), logits.end(), [](float value) { return !std::isfinite(value); })) {
         throw std::runtime_error("bounded DeepSeek context produced non-finite logits in prefill or decode");
     }
-    printf("KV resident DeepSeek prefill and decode: %u -> %u cells within the KV-only budget\n",
+    printf("KV resident DeepSeek prefill and decode: %u -> %u cells with measured decode scratch\n",
             trained, llama_n_ctx_seq(bounded.get()));
 }
 

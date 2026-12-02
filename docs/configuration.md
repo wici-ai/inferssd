@@ -72,8 +72,8 @@ same backing policy for an owned single-slot launch.
 
 `kv.spill_directory` accepts one existing local SSD directory to use instead of the
 run directory. An explicit `kv.spill_directory=[]` disables SSD backing. With
-backing disabled, the automatic window also fits the resident KV and decode graph
-within the available memory.
+backing disabled, the automatic window fits the resident KV, decode graph and
+its backend scratch space within the available memory.
 
 ```sh
 inferssd serve -m /path/to/model.gguf --set 'kv.spill_directory=["/path/to/kv-ssd"]'
