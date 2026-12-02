@@ -44,11 +44,18 @@ struct weight_state {
     std::atomic<uint64_t> cache_hit_bytes{0};
 };
 
+struct weight_read {
+    char * dest;
+    uint64_t offset;
+    size_t logical;
+    size_t physical;
+};
+
 // The shared rings allow a single producer. Hold the lock only while a batch
 // owns the ring; every batch has relinquished its destination before return.
 class weight_reader {
 public:
-    bool read(weight_state & state, int fd, char * data, uint64_t start, size_t logical, size_t physical) {
+    bool read(weight_state & state, int fd, const weight_read * ranges, size_t count) {
         std::lock_guard<std::mutex> lock(mutex);
         if (!ring && !fallback) {
             auto native = std::make_unique<ssd::io::read_ring>();
@@ -72,11 +79,11 @@ public:
 #endif
             }
         }
-        if (ring && !read_batches(*ring, state, fd, data, start, logical, physical)) {
+        if (ring && !read_batches(*ring, state, fd, ranges, count)) {
             ring.reset();
             return false;
         }
-        if (fallback && !read_batches(*fallback, state, fd, data, start, logical, physical)) {
+        if (fallback && !read_batches(*fallback, state, fd, ranges, count)) {
             fallback.reset();
             return false;
         }
@@ -88,24 +95,33 @@ private:
     static constexpr size_t chunk = 16 * io_block;
 
     template<class Ring>
-    static bool read_batches(Ring & ring, weight_state & state, int fd, char * data,
-            uint64_t start, size_t logical, size_t physical) {
-        for (size_t base = 0; base < logical;) {
-            const size_t length = std::min(physical - base, chunk * depth);
-            const unsigned count = static_cast<unsigned>((length + chunk - 1) / chunk);
-            for (unsigned i = 0; i < count; ++i) {
-                const size_t at = base + i*chunk;
-                const size_t request = std::min(chunk, physical - at);
-                const auto queued = ring.queue({fd, start + at, request}, data + at, at, false);
+    static bool read_batches(Ring & ring, weight_state & state, int fd, const weight_read * ranges, size_t count) {
+        size_t range = 0, at = 0;
+        while (range < count) {
+            std::array<size_t, depth> expected{};
+            std::array<uint64_t, depth> offsets{};
+            unsigned requests = 0;
+            while (requests < depth && range < count) {
+                const auto & current = ranges[range];
+                const size_t bytes = std::min(chunk, current.physical - at);
+                expected[requests] = std::min(bytes, current.logical - at);
+                offsets[requests] = current.offset + at;
+                const auto queued = ring.queue({fd, offsets[requests], bytes}, current.dest + at, requests, false);
                 if (!queued) {
                     return fail(ring, queued.error);
                 }
+                ++requests;
+                at += bytes;
+                if (at >= current.logical) {
+                    ++range;
+                    at = 0;
+                }
             }
-            const auto submitted = ring.submit(count);
+            const auto submitted = ring.submit(requests);
             if (!submitted) {
                 return fail(ring, submitted.error);
             }
-            for (unsigned completed = 0; completed < count;) {
+            for (unsigned completed = 0; completed < requests;) {
                 ssd::io::completion completion{};
                 const auto popped = ring.pop(completion);
                 if (!popped) {
@@ -118,18 +134,19 @@ private:
                     }
                     continue;
                 }
-                const size_t at = size_t(completion.user_data);
-                const size_t expected = at < logical ? std::min(chunk, logical - at) : 0;
-                if (completion.res < 0 || size_t(completion.res) < expected) {
+                const auto request = completion.user_data;
+                if (request >= requests) {
+                    return fail(ring, "invalid read completion tag");
+                }
+                if (completion.res < 0 || size_t(completion.res) < expected[request]) {
                     GGML_LOG_ERROR("InferSSD direct read at %" PRIu64 " returned %d bytes, expected at least %zu\n",
-                        start + at, completion.res, expected);
+                        offsets[request], completion.res, expected[request]);
                     return fail(ring, "incomplete GGUF read");
                 }
                 state.read_bytes.fetch_add(uint64_t(completion.res), std::memory_order_relaxed);
                 state.read_calls.fetch_add(1, std::memory_order_relaxed);
                 ++completed;
             }
-            base += length;
         }
         return true;
     }
@@ -435,22 +452,34 @@ struct weight_file {
         return offset + (address - start) + skip;
     }
 
-    bool read(char * data, const uint64_t start, size_t logical, ssd::host::context_client * host) const {
-        const cache_key key{this, start, logical};
-        const bool cacheable = weights->cache.eligible(logical);
-        if (cacheable && weights->cache.fetch(key, data)) {
-            return true;
+    bool read_ranges(const weight_read * ranges, size_t count, ssd::host::context_client * host) const {
+        GGML_ASSERT(count <= GGML_SSD_EXPERT_BATCH_SIZE);
+        std::array<weight_read, GGML_SSD_EXPERT_BATCH_SIZE> misses{};
+        size_t n_misses = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const auto & range = ranges[i];
+            if (!weights->cache.eligible(range.logical) ||
+                    !weights->cache.fetch({this, range.offset, range.logical}, range.dest)) {
+                misses[n_misses++] = range;
+            }
         }
-        // start and data are aligned, and the allocation contains padding for
-        // the last sector. A short read in the last sector can cover logical.
-        const size_t physical = (logical + alignment - 1) & ~(alignment - 1);
-        if (!weights->reader.read(weights->state, fd, data, start, logical, physical)) {
+        if (n_misses && !weights->reader.read(weights->state, fd, misses.data(), n_misses)) {
             return false;
         }
-        if (cacheable) {
-            weights->cache.store(key, data, host);
+        for (size_t i = 0; i < n_misses; ++i) {
+            const auto & miss = misses[i];
+            if (weights->cache.eligible(miss.logical)) {
+                weights->cache.store({this, miss.offset, miss.logical}, miss.dest, host);
+            }
         }
         return true;
+    }
+
+    bool read(char * data, uint64_t start, size_t logical, ssd::host::context_client * host) const {
+        if (logical == 0) { return true; }
+        // The allocation includes sector padding. A short read can still cover the logical range.
+        const weight_read range{data, start, logical, GGML_PAD(logical, alignment)};
+        return read_ranges(&range, 1, host);
     }
 
     bool copy(char * out, uint64_t start, size_t size, arena & bounce) const {
@@ -647,7 +676,7 @@ struct ggml_ssd_node {
     ggml_tensor node{};
     std::array<ggml_tensor, GGML_MAX_SRC> sources{};
     arena expert;
-    const void * expert_data = nullptr;
+    std::array<const void *, GGML_SSD_EXPERT_BATCH_SIZE> expert_data{};
     bool failed = false;
     uint64_t initial_reads = owner.state.read_calls.load(std::memory_order_relaxed);
     uint64_t initial_hits = owner.state.cache_hit_calls.load(std::memory_order_relaxed);
@@ -850,26 +879,58 @@ bool ggml_ssd_node_fits(const ggml_tensor * original) {
     return layout_operands(original, operands, used, false);
 }
 
-void ggml_ssd_expert_read(ggml_ssd_node * stage, const ggml_tensor * tensor, int64_t expert,
-        int64_t first_row, int64_t rows) {
-    stage->expert_data = nullptr;
+int ggml_ssd_expert_batch_limit(const ggml_tensor * operation) {
+    const auto * tensor = operation->src[0];
+    const size_t bytes = ggml_row_size(tensor->type, tensor->ne[0]) + size_t(tensor->ne[1] - 1) * tensor->nb[1];
+    if (bytes > SIZE_MAX - 2 * arena_alignment) {
+        return 1;
+    }
+    const size_t room = ggml_ssd_payload_budget(operation) / 2;
+    return int(std::clamp(room / (bytes + 2 * arena_alignment), size_t(1), size_t(GGML_SSD_EXPERT_BATCH_SIZE)));
+}
+
+void ggml_ssd_experts_read(ggml_ssd_node * stage, const ggml_tensor * tensor,
+        const int * experts, int count, int64_t first_row, int64_t rows) {
+    GGML_ASSERT(count > 0 && count <= GGML_SSD_EXPERT_BATCH_SIZE);
+    stage->expert_data.fill(nullptr);
     const auto * file = static_cast<weight_file *>(source_buffer(tensor)->context);
-    const auto begin = size_t(expert) * tensor->nb[2] + size_t(first_row) * tensor->nb[1];
-    const auto bytes = size_t(rows - 1) * tensor->nb[1] + ggml_row_size(tensor->type, tensor->ne[0]);
-    const auto offset = file->file_offset(tensor, begin, bytes);
-    const auto prefix = size_t(offset % file->alignment);
-    const auto padded = (bytes + prefix + arena_alignment - 1) & ~(arena_alignment - 1);
-    if (!stage->expert.ensure(padded) || !file->read(stage->expert.data, offset - prefix, bytes + prefix, stage->expert.host)) {
-        GGML_LOG_ERROR("InferSSD could not stage rows %" PRId64 "+%" PRId64 " of expert %" PRId64 " in %s\n",
-                first_row, rows, expert, tensor->name);
+    const size_t bytes = size_t(rows - 1) * tensor->nb[1] + ggml_row_size(tensor->type, tensor->ne[0]);
+    std::array<weight_read, GGML_SSD_EXPERT_BATCH_SIZE> ranges{};
+    std::array<size_t, GGML_SSD_EXPERT_BATCH_SIZE> prefixes{}, positions{}, ends{};
+    size_t total = 0;
+    for (int i = 0; i < count; ++i) {
+        const size_t begin = size_t(experts[i]) * tensor->nb[2] + size_t(first_row) * tensor->nb[1];
+        const uint64_t offset = file->file_offset(tensor, begin, bytes);
+        prefixes[i] = size_t(offset % file->alignment);
+        positions[i] = total;
+        const size_t logical = bytes + prefixes[i];
+        ranges[i] = {nullptr, offset - prefixes[i], logical, GGML_PAD(logical, file->alignment)};
+        total += GGML_PAD(logical, arena_alignment);
+        ends[i] = total;
+    }
+    while (count > 0 && !stage->expert.ensure(ends[count - 1])) {
+        --count;
+    }
+    if (count == 0) {
+        GGML_LOG_ERROR("InferSSD could not stage rows %" PRId64 "+%" PRId64 " of expert %d in %s\n",
+                first_row, rows, experts[0], tensor->name);
         stage->failed = true;
         return;
     }
-    stage->expert_data = stage->expert.data + prefix;
+    for (int i = 0; i < count; ++i) {
+        ranges[i].dest = stage->expert.data + positions[i];
+    }
+    if (!file->read_ranges(ranges.data(), count, stage->expert.host)) {
+        stage->failed = true;
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
+        stage->expert_data[i] = ranges[i].dest + prefixes[i];
+    }
 }
 
-const void * ggml_ssd_expert_data(ggml_ssd_node * stage) {
-    return stage->expert_data;
+const void * ggml_ssd_expert_data(const ggml_ssd_node * stage, int index) {
+    return stage->expert_data[index];
 }
 
 bool ggml_ssd_node_failed(ggml_ssd_node * stage) {

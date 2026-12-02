@@ -1650,26 +1650,44 @@ static void ggml_compute_forward_mul_mat_id(
         const int64_t tile_rows = MAX(1, (int64_t) (payload / nb01));
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
-        for (int cur_a = 0; cur_a < n_as; ++cur_a) {
-            const int64_t cne1 = matrix_row_counts[cur_a];
-            if (!cne1) {
-                continue;
+        const int batch_limit = ggml_ssd_expert_batch_limit(dst);
+        int cursor = 0;
+        while (cursor < n_as) {
+            int experts[GGML_SSD_EXPERT_BATCH_SIZE];
+            int count = 0;
+            while (cursor < n_as && count < batch_limit) {
+                if (matrix_row_counts[cursor]) {
+                    experts[count++] = cursor;
+                }
+                ++cursor;
+            }
+            if (count == 0) {
+                break;
             }
             for (int64_t first = 0; first < ne01; first += tile_rows) {
                 const int64_t rows = MIN(tile_rows, ne01 - first);
-                if (ith == 0) {
-                    ggml_ssd_expert_read(ssd, src0, cur_a, first, rows);
-                }
-                ggml_barrier(params->threadpool);
-                const char * data = ggml_ssd_expert_data(ssd);
-                if (!data) {
-                    return;
-                }
                 const int64_t begin = first + rows * ith / nth;
                 const int64_t end = first + rows * (ith + 1) / nth;
-                ggml_compute_forward_mul_mat_id_one_chunk(dst, src0, src1, ids, cur_a,
-                        begin, end, 0, cne1, data, first, matrix_rows, row_size, src1_cont, wdata);
-                ggml_barrier(params->threadpool);
+                int done = 0;
+                while (done < count) {
+                    if (ith == 0) {
+                        ggml_ssd_experts_read(ssd, src0, experts + done, count - done, first, rows);
+                    }
+                    ggml_barrier(params->threadpool);
+                    if (!ggml_ssd_expert_data(ssd, 0)) {
+                        return;
+                    }
+                    for (int i = 0; done < count; ++i) {
+                        const char * data = ggml_ssd_expert_data(ssd, i);
+                        if (!data) {
+                            break;
+                        }
+                        const int expert = experts[done++];
+                        ggml_compute_forward_mul_mat_id_one_chunk(dst, src0, src1, ids, expert,
+                                begin, end, 0, matrix_row_counts[expert], data, first, matrix_rows, row_size, src1_cont, wdata);
+                    }
+                    ggml_barrier(params->threadpool);
+                }
             }
         }
         return;
