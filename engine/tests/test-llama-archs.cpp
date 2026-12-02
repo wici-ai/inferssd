@@ -131,6 +131,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head = 4;
     } else if (arch == LLM_ARCH_LLAMA4) {
         n_layer = 4; // hparams.n_no_rope_layer_step is hard-coded to 4
+    } else if (arch == LLM_ARCH_BEAM) {
+        n_head = 4;
+        n_layer = 4;
     } else if (arch == LLM_ARCH_MAION_CODER) {
         n_head = 4;
         n_layer = 4;
@@ -240,7 +243,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else {
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head);
         const uint32_t n_head_kv = arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MINIMAX_M3
-            ? 1 : (arch == LLM_ARCH_MAION_CODER || arch == LLM_ARCH_ZAYA1) ? 2 : n_head;
+            ? 1 : (arch == LLM_ARCH_MAION_CODER || arch == LLM_ARCH_ZAYA1 || arch == LLM_ARCH_BEAM) ? 2 : n_head;
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head_kv);
     }
 
@@ -349,6 +352,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             ms.add_kv(LLM_KV_EXPERT_GATING_FUNC, uint32_t(2));
             ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
         }
+    } else if (arch == LLM_ARCH_BEAM) {
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{1, 0, 1, 0});
+        ms.add_kv(LLM_KV_ATTENTION_TEMPERATURE_LENGTH, uint32_t(8));
     } else if (arch == LLM_ARCH_RICURSIVE) {
         const std::array<bool, 4> pattern{true, false, true, false};
         const std::array<float, 4> clamps{2.0f, 0.0f, 2.0f, 0.0f};
@@ -588,6 +594,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERTS_PER_GROUP,          uint32_t(1));
     }
 
+    if (arch == LLM_ARCH_BEAM) {
+        ms.add_kv(LLM_KV_EXPERT_COUNT, uint32_t(8));
+        ms.add_kv(LLM_KV_EXPERT_USED_COUNT, uint32_t(2));
+        ms.add_kv(LLM_KV_EXPERT_GROUP_COUNT, uint32_t(4));
+        ms.add_kv(LLM_KV_EXPERT_GROUP_USED_COUNT, uint32_t(2));
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE, 2.5f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
+    }
+
     if (arch == LLM_ARCH_GRANITE_SWITCH) {
         ms.add_kv(LLM_KV_ADAPTER_COUNT, uint32_t(2));
         ms.add_kv(LLM_KV_ADAPTER_LORA_RANK, uint32_t(8));
@@ -767,6 +782,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_DBRX:
         case LLM_ARCH_OLMOE:
         case LLM_ARCH_MINICPM5_MOE:
+        case LLM_ARCH_BEAM:
         case LLM_ARCH_LAGUNA:
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_HY_V4:

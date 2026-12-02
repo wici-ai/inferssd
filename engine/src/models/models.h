@@ -854,6 +854,10 @@ struct llm_build_qwen2moe : public llm_graph_context {
     llm_build_qwen2moe(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_beam : public llm_graph_context {
+    llm_build_beam(const llama_model & model, const llm_graph_params & params);
+};
+
 struct llm_build_inkling2 : public llm_graph_context {
     llm_build_inkling2(const llama_model & model, const llm_graph_params & params);
     ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);

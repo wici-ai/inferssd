@@ -1053,6 +1053,66 @@ void llama_model::load_hparams(llama_model_loader & ml) {
 
     // arch-specific KVs
     switch (arch) {
+        case LLM_ARCH_BEAM:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead);
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_by_layer, hparams.n_layer);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm);
+                hparams.f_final_logit_softcapping = 0.0f; // absent key = no softcap (default is 30)
+                ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING,           hparams.f_final_logit_softcapping, false);
+
+                if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_NONE) {
+                    hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
+                }
+                if (hparams.n_layer_dense_lead > hparams.n_layer) {
+                    throw std::runtime_error("beam: leading_dense_block_count exceeds the layer count");
+                }
+
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                hparams.swa_type = LLAMA_SWA_TYPE_STANDARD; // masked iff p1 - p0 >= n_swa
+                uint32_t n_pattern = 0;
+                ml.get_arr_n(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, n_pattern);
+                if (hparams.n_swa == 0 || n_pattern != hparams.n_layer) {
+                    throw std::runtime_error("beam: requires a positive sliding window and a sliding window pattern for each layer");
+                }
+                ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers);
+                if (std::none_of(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer, [](bool swa) { return swa; })) {
+                    throw std::runtime_error("beam: sliding window pattern has no sliding window layer");
+                }
+
+                // full layers are NoPE
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    hparams.rope_disabled_layers[il] = !hparams.is_swa(il);
+                }
+                hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
+                hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+                ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+
+                // NoPE query scale uses pos + 1
+                hparams.f_attn_temp_scale = 0.1f;
+                hparams.attn_temp_length  = 2048;
+                ml.get_key(LLM_KV_ATTENTION_TEMPERATURE_SCALE,  hparams.f_attn_temp_scale, false);
+                ml.get_key(LLM_KV_ATTENTION_TEMPERATURE_LENGTH, hparams.attn_temp_length,  false);
+                if (!std::isfinite(hparams.f_attn_temp_scale) || hparams.f_attn_temp_scale == 0.0f) {
+                    throw std::runtime_error("beam: attention.temperature_scale must be nonzero");
+                }
+                if (hparams.attn_temp_length == 0) {
+                    throw std::runtime_error("beam: attention.temperature_length must be positive");
+                }
+                hparams.n_attn_temp_floor_scale = hparams.attn_temp_length;
+                hparams.f_attn_temp_offset      = 1.0f;
+                hparams.attn_temp_pow           = true;
+
+                for (uint32_t il = hparams.n_layer_dense_lead; il < hparams.n_layer; ++il) {
+                    if (!hparams.n_ff_exp_by_layer[il] || !hparams.n_expert_used) {
+                        throw std::runtime_error("beam: a routed layer requires experts and a positive expert width");
+                    }
+                }
+                type = LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
             {
@@ -5444,6 +5504,50 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         sl.b_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "lora_b", i), {n_rank,  n_ff,  n_slots}, 0);
                         sl.a_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "lora_a", i), {  n_ff, n_rank, n_slots}, 0);
                         sl.b_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "lora_b", i), {n_rank, n_embd, n_slots}, 0);
+                    }
+                } break;
+            case LLM_ARCH_BEAM:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    if (output == NULL) {
+                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                    }
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+
+                        layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", i), {n_embd}, 0);
+                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), {n_embd}, 0);
+
+                        create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
+
+                        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, 0);
+                        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, 0);
+
+                        layer.wqkv_gate   = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_embd_head_k * n_head}, 0);
+                        layer.wqkv_gate_b = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "bias",   i), {n_head}, 0);
+
+                        layer.ffn_norm      = create_tensor(tn(LLM_TENSOR_FFN_NORM,      "weight", i), {n_embd}, 0);
+                        layer.ffn_post_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", i), {n_embd}, 0);
+
+                        if ((uint32_t) i < hparams.n_layer_dense_lead) {
+                            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
+                            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
+                            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+                        } else {
+                            const int64_t n_ff_exp = hparams.n_ff_exp_by_layer[i];
+
+                            layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, 0);
+                            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert}, 0);
+
+                            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+                            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+                            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+                        }
                     }
                 } break;
             case LLM_ARCH_INKLING2:
@@ -13306,6 +13410,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_hrm_text>(*this, params);
             } break;
+        case LLM_ARCH_BEAM:
+            {
+                llm = std::make_unique<llm_build_beam>(*this, params);
+            } break;
         case LLM_ARCH_INKLING2:
             {
                 llm = std::make_unique<llm_build_inkling2>(*this, params);
@@ -14275,6 +14383,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_CLOVER_MOE:
         case LLM_ARCH_KOLIBRI1:
         case LLM_ARCH_HY_V3:
+        case LLM_ARCH_BEAM:
             return LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_QWEN2VL:

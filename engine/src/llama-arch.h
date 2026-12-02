@@ -185,6 +185,7 @@ enum llm_arch {
     LLM_ARCH_VLLM_DECISION2 = 172,
     LLM_ARCH_INKLING2 = 173,
     LLM_ARCH_INKLING2_LOOP = 174,
+    LLM_ARCH_BEAM = 175,
 };
 
 enum llm_kv {
