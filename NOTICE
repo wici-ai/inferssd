@@ -24,11 +24,7 @@ source tree.
    models and tensor formats, is ported into the engine under the same notice;
    the commit that ports a change names its upstream commit. Copyright (c)
    2023-2026 The ggml authors. MIT (engine/LICENSE).
-   The macOS and Windows packages also ship the official llama.cpp tools at
-   b12900 (441d0459869d534e94919e61c2193b4b7e8ef4a4) for model compatibility.
-   The tools retain the notices from their upstream release archives.
-
-   The separate b12900 SSD build includes Amazon Ergo support by Xuan Son Nguyen,
+   Amazon Ergo support in the bundled engine and converter is by Xuan Son Nguyen,
    backported from llama.cpp pull request 33485 at revision
    c2f3eee984da93dd421d02f392d3fe8f987e48c7. The same MIT license applies.
 
@@ -137,11 +133,6 @@ note acknowledges its origin and does not relicense it.
 
 External runtime dependencies
 -----------------------------
-
-Windows x64 and Apple Silicon builds include a separately built llama.cpp
-b12900 SSD runtime, patched against the upstream MIT-licensed sources. It
-links LibreSSL 4.4.1 to support upstream HTTPS model downloads. The reprinted
-LibreSSL notices are provided in the package licenses directory.
 
 Binary distributions built with CUDA must comply with the NVIDIA CUDA runtime
 terms.

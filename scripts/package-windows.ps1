@@ -59,7 +59,10 @@ function Remove-StagedDirectory([string]$Path) {
 try {
   $configure = @('-S', $root, '-B', $build, '-DGGML_NATIVE=OFF', '-DGGML_BACKEND_DL=OFF',
     '-DGGML_CPU_ALL_VARIANTS=OFF', '-DGGML_OPENMP=OFF', '-DLLAMA_OPENSSL=OFF', '-DLLAMA_BUILD_TESTS=OFF')
-  $targets = @('inferssd-server', 'inferssd-cpuprobe', 'inferssd-ssdprobe')
+  $targets = @('inferssd-server', 'inferssd-cpuprobe', 'inferssd-ssdprobe',
+    'llama-batched-bench', 'llama-bench', 'llama-cli', 'llama-completion', 'llama-cvector-generator',
+    'llama-export-lora', 'llama-fit-params', 'llama-gguf-split', 'llama-imatrix', 'llama-mtmd-cli',
+    'llama-mtmd-debug', 'llama-perplexity', 'llama-quantize', 'llama-tokenize', 'llama-tts')
   if ($Backend -eq 'cuda') {
     $cuda = $env:CUDA_PATH.Replace('\', '/')
     # The package runs on every GPU its toolkit compiles for: its first architecture is the toolkit's
@@ -93,33 +96,20 @@ try {
     $runtimeFiles | Copy-Item -Destination (Join-Path $package 'bin')
     $runtimeFiles | Copy-Item -Destination (Join-Path $build 'bin') -Force
     Copy-Item -LiteralPath (Join-Path $env:CUDA_PATH 'LICENSE') -Destination (Join-Path $package 'licenses\LICENSE-CUDA.txt')
-  }
-  # The upstream compatibility runtime uses Vulkan in both Windows packages.
-  $runtime = Join-Path $stage 'vulkan-runtime.zip'
-  Download 'https://sdk.lunarg.com/sdk/download/1.4.363.0/windows/VulkanRT-X64-1.4.363.0-Components.zip' $runtime 'a25a927aa8b9f0371048f1861cf88ac3b9bc9b1fb332c42d897c8ab32695769a'
-  Expand-Archive -LiteralPath $runtime -DestinationPath (Join-Path $stage 'vulkan-runtime')
-  $runtimeRoot = Join-Path $stage 'vulkan-runtime\VulkanRT-X64-1.4.363.0-Components'
-  Copy-Item -LiteralPath (Join-Path $runtimeRoot 'VulkanRT-License.txt') -Destination (Join-Path $package 'licenses')
-  if ($Backend -eq 'vulkan') {
+  } else {
+    $runtime = Join-Path $stage 'vulkan-runtime.zip'
+    Download 'https://sdk.lunarg.com/sdk/download/1.4.363.0/windows/VulkanRT-X64-1.4.363.0-Components.zip' $runtime 'a25a927aa8b9f0371048f1861cf88ac3b9bc9b1fb332c42d897c8ab32695769a'
+    Expand-Archive -LiteralPath $runtime -DestinationPath (Join-Path $stage 'vulkan-runtime')
+    $runtimeRoot = Join-Path $stage 'vulkan-runtime\VulkanRT-X64-1.4.363.0-Components'
     Copy-Item -LiteralPath (Join-Path $runtimeRoot 'x64\vulkan-1.dll') -Destination (Join-Path $package 'bin')
     Copy-Item -LiteralPath (Join-Path $runtimeRoot 'x64\vulkan-1.dll') -Destination (Join-Path $build 'bin')
+    Copy-Item -LiteralPath (Join-Path $runtimeRoot 'VulkanRT-License.txt') -Destination (Join-Path $package 'licenses')
   }
 
   $pythonArchive = Join-Path $stage 'python.tar.gz'
   Download 'https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.12.16%2B20261026-x86_64-pc-windows-msvc-install_only_stripped.tar.gz' $pythonArchive '1f2ab53880fc67ea323398c6388e05af28addc99a8e389209f08a51fdff4b149'
   Native tar @('-xzf', $pythonArchive, '-C', $package)
   $python = Join-Path $package 'python\python.exe'
-  $compatArgs = @('-I', (Join-Path $PSScriptRoot 'package-llama-compat.py'), 'windows-x64', $package)
-  $compatArchive = CachedArchive 'llama-compat-windows.zip'
-  if ($compatArchive) { $compatArgs += @('--archive', $compatArchive) }
-  Native $python $compatArgs
-  $ssdArgs = @('-I', (Join-Path $PSScriptRoot 'package-llama-ssd.py'), $package, '--jobs', [string]$Jobs)
-  $sourceArchive = CachedArchive 'llama.cpp.tar.gz'
-  if ($sourceArchive) { $ssdArgs += @('--archive', $sourceArchive) }
-  $tlsArchive = CachedArchive 'libressl-4.4.1.tar.gz'
-  if ($tlsArchive) { $ssdArgs += @('--tls-archive', $tlsArchive) }
-  Native $python $ssdArgs
-  Copy-Item -LiteralPath (Join-Path $runtimeRoot 'x64\vulkan-1.dll') -Destination (Join-Path $package 'llama.cpp')
   Native $python @('-I', '-X', 'utf8', '-m', 'pip', '--disable-pip-version-check', '--no-cache-dir', 'install', '--no-warn-script-location', '--only-binary=:all:', '--require-hashes', '-r', (Join-Path $PSScriptRoot 'package-windows-requirements.txt'))
   Native $python @('-I', '-X', 'utf8', '-m', 'pip', '--disable-pip-version-check', '--no-cache-dir', 'install', '--no-warn-script-location', '--no-deps', '--no-build-isolation', '--no-index', (Join-Path $root 'framework'))
   Native $python @('-I', '-m', 'pip', 'uninstall', '-y', '-q', 'pip', 'setuptools')
@@ -131,7 +121,7 @@ try {
   $crt = if ($env:VCToolsRedistDir) { Join-Path $env:VCToolsRedistDir 'x64' } else { '' }
   $crtFiles = if ($crt -and (Test-Path -LiteralPath $crt)) { @(Get-ChildItem -LiteralPath $crt -Recurse -Filter '*.dll' | Where-Object {$_.Directory.Name -match '^Microsoft\.VC[0-9]+\.CRT$'}) } else { @() }
   if (!$crtFiles.Count) { throw 'The Visual C++ redistributable CRT files were not found; run from vcvars64.bat.' }
-  foreach ($folder in 'bin', 'python', 'llama.cpp', 'llama-ssd') { $crtFiles | Copy-Item -Destination (Join-Path $package $folder) -Force }
+  foreach ($folder in 'bin', 'python') { $crtFiles | Copy-Item -Destination (Join-Path $package $folder) -Force }
   $crtFiles | Copy-Item -Destination (Join-Path $build 'bin') -Force
   Native clang++ @('--target=x86_64-pc-windows-msvc', '-std=c++17', '-O2', '-DUNICODE', '-D_UNICODE', (Join-Path $PSScriptRoot 'windows-launcher.cpp'), '-o', (Join-Path $package 'bin\inferssd.exe'))
   Native $python @('-I', (Join-Path $PSScriptRoot 'engine-resources.py'), '--build', $build, '--output', (Join-Path $stage 'resources.json'))

@@ -125,6 +125,16 @@ static int llama_model_load(struct gguf_context * metadata, llama_model_set_tens
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.use_mmap, params.use_direct_io,
             params.check_tensors, params.defer_experts, params.no_alloc, params.kv_overrides, params.tensor_buft_overrides);
 
+        if (params.ssd_weight_budget && !params.no_alloc && !params.vocab_only) {
+            if (fname.empty() || params.ssd_weight_budget > SIZE_MAX || params.ssd_weight_budget < 2 * 1024 * 1024) {
+                throw std::runtime_error("SSD CPU weight placement requires GGUF files and a budget of at least 2 MiB");
+            }
+            ml.ssd_weight_budget = size_t(params.ssd_weight_budget);
+            ml.use_mmap = false;
+            ml.defer_experts = false;
+            model.devices.clear();
+        }
+
         ml.print_info();
 
         model.hparams.vocab_only = params.vocab_only;

@@ -35,8 +35,6 @@ elif name == "git":
     root = pathlib.Path(args[-1])
     (root / "framework").mkdir(parents=True)
     (root / "scripts").mkdir()
-    (root / "scripts" / "package-llama-compat.py").touch()
-    (root / "scripts" / "package-llama-ssd.py").touch()
 elif name == "plutil":
     # plutil -extract KEY raw -o - FILE, for the package list
     value = json.loads(pathlib.Path(args[-1]).read_text())
@@ -76,14 +74,6 @@ elif name in ("python3", "python"):
         print(os.environ.get("TEST_GPU_BACKEND", "CUDA"))
     elif args and args[0] == "scripts/engine-resources.py":
         pathlib.Path(args[args.index("--output") + 1]).write_text("{}")
-    elif args[:3] == ["-I", "scripts/package-llama-compat.py", "macos-arm64"]:
-        runtime = pathlib.Path(args[3]) / "llama.cpp"
-        runtime.mkdir()
-        (runtime / "llama").touch()
-    elif args[:2] == ["-I", "scripts/package-llama-ssd.py"]:
-        runtime = pathlib.Path(args[2]) / "llama-ssd"
-        runtime.mkdir()
-        (runtime / "llama-server").touch()
     else:
         sys.exit(subprocess.call([sys.executable, *args]))
 """
@@ -121,10 +111,10 @@ def test_piped_install_and_upgrade(installation, system):
     descriptor = subprocess.check_output([str(app), "serve", "--help"], env=env, text=True).strip()
     assert Path(descriptor).is_file()
     assert home.joinpath("current/engine-resources.json").is_file()
-    assert home.joinpath("current/llama.cpp/llama").is_file() == (system == "Darwin")
     assert "export PATH=" in result.stdout
     log = Path(env["CMAKE_LOG"]).read_text()
     assert ("inferssd-memprobe" in log) == (system == "Linux")
+    assert "llama-completion" in log and "llama-tts" in log
     result = subprocess.run(
         ["sh"],
         input=INSTALLER.read_text(),
@@ -226,6 +216,7 @@ def test_windows_installer_builds_the_preset_the_framework_looks_in():
     assert '"cmake --build build-$preset --parallel $jobs --target $targets || exit /b 1"' in text
     # The same targets as the POSIX installer, the GPU memory probe only with CUDA.
     assert "$targets = 'inferssd-server inferssd-cpuprobe inferssd-ssdprobe'" in text
+    assert "llama-completion" in text and "llama-tts" in text
     assert "$targets += ' inferssd-memprobe'" in text
     for name in ("INFERSSD_HOME", "INFERSSD_BIN_DIR", "INFERSSD_REF", "INFERSSD_JOBS"):
         assert name in text and name in INSTALLER.read_text()

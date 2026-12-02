@@ -1,0 +1,769 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "cpu-weights.h"
+
+#include "ggml-backend-impl.h"
+#include "ggml-impl.h"
+#include "ggml-ssd/platform/file.h"
+#include "ggml-ssd/platform/memory.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <cinttypes>
+#include <cstdlib>
+#include <cstring>
+#include <iterator>
+#include <list>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <unordered_map>
+
+namespace {
+
+constexpr size_t io_block = 1 << 20;
+constexpr size_t arena_alignment = 65536;
+static_assert(io_block % arena_alignment == 0, "direct read chunks must be aligned");
+
+struct weight_state {
+    explicit weight_state(size_t max_bytes) : budget(max_bytes) {}
+    const size_t budget;
+    std::atomic<size_t> resident_weights{0};
+    std::atomic<size_t> peak_weights{0};
+    std::atomic<size_t> resident_staging_weights{0};
+    std::atomic<size_t> peak_staging_weights{0};
+    std::atomic<size_t> peak_cached_weights{0};
+    std::atomic<uint64_t> read_bytes{0};
+    std::atomic<uint64_t> read_calls{0};
+    std::atomic<uint64_t> cache_hit_calls{0};
+    std::atomic<uint64_t> cache_hit_bytes{0};
+};
+
+void record_peak(std::atomic<size_t> & peak, size_t value) {
+    size_t previous = peak.load(std::memory_order_relaxed);
+    while (previous < value && !peak.compare_exchange_weak(previous, value, std::memory_order_relaxed)) {}
+}
+
+bool reserve_weights(weight_state & state, size_t bytes, size_t & total) {
+    size_t used = state.resident_weights.load(std::memory_order_relaxed);
+    do {
+        if (bytes > state.budget || used > state.budget - bytes) {
+            return false;
+        }
+    } while (!state.resident_weights.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed));
+    total = used + bytes;
+    return true;
+}
+
+struct cache_key {
+    const void * file;
+    uint64_t offset;
+    size_t length;
+    bool operator==(const cache_key & other) const {
+        return file == other.file && offset == other.offset && length == other.length;
+    }
+};
+
+struct cache_key_hash {
+    size_t operator()(const cache_key & key) const {
+        const size_t first = std::hash<const void *>{}(key.file);
+        const size_t second = std::hash<uint64_t>{}(key.offset);
+        const size_t third = std::hash<size_t>{}(key.length);
+        return first ^ (second + (first << 6) + (first >> 2)) ^ (third + (second << 6) + (second >> 2));
+    }
+};
+
+struct cache_payload_release {
+    size_t capacity;
+    void operator()(char * data) const {
+        ssd::platform::arena_release(data, capacity);
+    }
+};
+
+using cache_payload = std::unique_ptr<char, cache_payload_release>;
+
+cache_payload map_cache_payload(size_t capacity) {
+    void * data = ssd::platform::arena_reserve(capacity, nullptr, 0);
+    if (data && !ssd::platform::arena_commit(data, capacity)) {
+        ssd::platform::arena_release(data, capacity);
+        data = nullptr;
+    }
+    return cache_payload(static_cast<char *>(data), {capacity});
+}
+
+// Each GGUF handle belongs to the model and is immutable while it is loaded.
+// Consumers always copy into their own arena, so the cache may evict a range
+// as soon as the mutex is released without affecting an executing graph.
+class weight_read_cache {
+    struct entry {
+        cache_key key;
+        cache_payload data;
+    };
+    using entry_list = std::list<entry>;
+
+public:
+    explicit weight_read_cache(weight_state & state) : state(state) {}
+    size_t limit() const { return state.budget >= size_t(64) * io_block ? state.budget / 2 : 0; }
+    bool eligible(size_t length) const {
+        // Very small ranges are cheaper to read directly than to retain as
+        // individual entries. A single range must not dominate the cache.
+        return length >= 16 * 1024 && length <= limit() / 4;
+    }
+
+    bool fetch(const cache_key & key, char * out) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto found = index.find(key);
+        if (found == index.end()) {
+            return false;
+        }
+        std::memcpy(out, found->second->data.get(), key.length);
+        entries.splice(entries.begin(), entries, found->second);
+        state.cache_hit_calls.fetch_add(1, std::memory_order_relaxed);
+        state.cache_hit_bytes.fetch_add(key.length, std::memory_order_relaxed);
+        return true;
+    }
+
+    void store(const cache_key & key, const char * data) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (index.find(key) != index.end()) {
+            return;
+        }
+        // Charge full aligned backing allocations. Unmapping on eviction
+        // releases pages instead of relying on the process heap's trim policy.
+        const size_t capacity = (key.length + arena_alignment - 1) & ~(arena_alignment - 1);
+        while (used > limit() - capacity) {
+            erase(std::prev(entries.end()));
+        }
+        size_t total;
+        if (!reserve_weights(state, capacity, total)) {
+            return;
+        }
+        auto payload = map_cache_payload(capacity);
+        if (!payload) {
+            state.resident_weights.fetch_sub(capacity, std::memory_order_relaxed);
+            return;
+        }
+        std::memcpy(payload.get(), data, key.length);
+        try {
+            entries.push_front({key, std::move(payload)});
+            try {
+                index.emplace(key, entries.begin());
+            } catch (const std::bad_alloc &) {
+                entries.pop_front();
+                throw;
+            }
+        } catch (const std::bad_alloc &) {
+            state.resident_weights.fetch_sub(capacity, std::memory_order_relaxed);
+            return;
+        }
+        used += capacity;
+        record_peak(state.peak_weights, total);
+        record_peak(state.peak_cached_weights, used);
+    }
+
+    bool reserve_staging(size_t bytes, size_t & total) {
+        if (bytes > state.budget) {
+            return false;
+        }
+        if (!limit()) {
+            return reserve_weights(state, bytes, total);
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        while (!reserve_weights(state, bytes, total)) {
+            if (entries.empty()) {
+                return false;
+            }
+            erase(std::prev(entries.end()));
+        }
+        return true;
+    }
+
+    void close_file(const void * file) {
+        if (!limit()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = entries.begin();
+        while (it != entries.end()) {
+            if (it->key.file == file) {
+                it = erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+private:
+    entry_list::iterator erase(entry_list::iterator it) {
+        const size_t capacity = it->data.get_deleter().capacity;
+        index.erase(it->key);
+        const auto next = entries.erase(it);
+        used -= capacity;
+        state.resident_weights.fetch_sub(capacity, std::memory_order_relaxed);
+        return next;
+    }
+
+    weight_state & state;
+    std::mutex mutex;
+    entry_list entries;
+    std::unordered_map<cache_key, entry_list::iterator, cache_key_hash> index;
+    size_t used = 0;
+};
+
+struct owned_weights {
+    explicit owned_weights(size_t budget) : state(budget), cache(state) {}
+    weight_state state;
+    weight_read_cache cache;
+};
+
+class arena {
+public:
+    explicit arena(owned_weights & weights) : weights(weights) {}
+    arena(const arena &) = delete;
+    arena & operator=(const arena &) = delete;
+    ~arena() { release(); }
+
+    bool ensure(size_t bytes) {
+        if (capacity >= bytes) {
+            return true;
+        }
+        release();
+        size_t total;
+        if (!weights.cache.reserve_staging(bytes, total)) {
+            return false;
+        }
+
+        data = static_cast<char *>(ssd::platform::aligned_alloc_bytes(arena_alignment, bytes));
+        if (!data) {
+            weights.state.resident_weights.fetch_sub(bytes, std::memory_order_relaxed);
+            return false;
+        }
+        capacity = bytes;
+        record_peak(weights.state.peak_weights, total);
+        const size_t staging = weights.state.resident_staging_weights.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+        record_peak(weights.state.peak_staging_weights, staging);
+        return true;
+    }
+
+    void release() {
+        if (!data) {
+            return;
+        }
+        ssd::platform::aligned_free(data);
+        weights.state.resident_staging_weights.fetch_sub(capacity, std::memory_order_relaxed);
+        weights.state.resident_weights.fetch_sub(capacity, std::memory_order_relaxed);
+        data = nullptr;
+        capacity = 0;
+    }
+
+    void limit_size(size_t bytes) {
+        if (capacity > bytes) {
+            release();
+        }
+    }
+
+    char * data = nullptr;
+private:
+    owned_weights & weights;
+    size_t capacity = 0;
+};
+
+struct weight_file {
+    std::shared_ptr<owned_weights> weights;
+    int fd = -1;
+    void * base = nullptr;
+    uint64_t offset = 0;
+    size_t bytes = 0;
+    size_t reserved = 0;
+    size_t alignment = 0;
+
+    ~weight_file() {
+        weights->cache.close_file(this);
+        if (base) {
+            ssd::platform::arena_release(base, reserved);
+        }
+        if (fd >= 0) {
+            ssd::platform::close_fd(fd);
+        }
+    }
+
+    uint64_t file_offset(const ggml_tensor * tensor, size_t skip, size_t size) const {
+        const auto address = reinterpret_cast<uintptr_t>(tensor->data);
+        const auto start = reinterpret_cast<uintptr_t>(base);
+        if (address < start || address - start > bytes || skip > bytes - (address - start) ||
+                size > bytes - (address - start) - skip) {
+            GGML_ABORT("InferSSD tensor %s is outside its GGUF shard", tensor->name);
+        }
+        return offset + (address - start) + skip;
+    }
+
+    bool read(char * data, const uint64_t start, size_t logical) const {
+        const cache_key key{this, start, logical};
+        const bool cacheable = weights->cache.eligible(logical);
+        if (cacheable && weights->cache.fetch(key, data)) {
+            return true;
+        }
+        // start and data are aligned, and the allocation contains padding for
+        // the last sector. A short read in the last sector can cover logical.
+        const size_t physical = (logical + alignment - 1) & ~(alignment - 1);
+        size_t done = 0;
+        while (done < logical) {
+            const size_t request = std::min(physical - done, size_t(16) << 20);
+            const int64_t count = ssd::platform::pread_some(fd, data + done, request, start + done);
+            if (count <= 0) {
+                GGML_LOG_ERROR("InferSSD direct read at %" PRIu64 " failed (%" PRId64 ")\n", start + done, count);
+                return false;
+            }
+            done += size_t(count);
+            weights->state.read_bytes.fetch_add(uint64_t(count), std::memory_order_relaxed);
+            weights->state.read_calls.fetch_add(1, std::memory_order_relaxed);
+            if (done < logical && done % alignment != 0) {
+                GGML_LOG_ERROR("InferSSD direct read ended inside a GGUF tensor\n");
+                return false;
+            }
+        }
+        if (cacheable) {
+            weights->cache.store(key, data);
+        }
+        return true;
+    }
+
+    bool copy(char * out, uint64_t start, size_t size, arena & bounce) const {
+        if (!bounce.ensure(io_block)) {
+            return false;
+        }
+        while (size) {
+            const size_t prefix = size_t(start % alignment);
+            const size_t count = std::min(size, io_block - prefix);
+            if (!read(bounce.data, start - prefix, prefix + count)) {
+                return false;
+            }
+            std::memcpy(out, bounce.data + prefix, count);
+            out += count;
+            start += count;
+            size -= count;
+        }
+        return true;
+    }
+};
+
+void free_file(ggml_backend_buffer_t buffer) {
+    delete static_cast<weight_file *>(buffer->context);
+}
+
+void * file_base(ggml_backend_buffer_t buffer) {
+    return static_cast<weight_file *>(buffer->context)->base;
+}
+
+void get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * dest, size_t skip, size_t size) {
+    const auto & file = *static_cast<weight_file *>(buffer->context);
+    const uint64_t offset = file.file_offset(tensor, skip, size);
+    // Small scalar and metadata reads outside the graph also go through the
+    // direct reader. This path never allocates a whole operand for a copy.
+    arena bounce(*file.weights);
+    if (!file.copy(static_cast<char *>(dest), offset, size, bounce)) {
+        GGML_ABORT("InferSSD could not read tensor %s", tensor->name);
+    }
+}
+
+void readonly_set(ggml_backend_buffer_t, ggml_tensor *, const void *, size_t, size_t) {
+    GGML_ABORT("cannot write into InferSSD GGUF weights");
+}
+
+void readonly_clear(ggml_backend_buffer_t, uint8_t) {
+    GGML_ABORT("cannot clear InferSSD GGUF weights");
+}
+
+ggml_backend_buffer_t source_buffer(const ggml_tensor * tensor) {
+    while (tensor && tensor->view_src) {
+        tensor = tensor->view_src;
+    }
+    return tensor ? tensor->buffer : nullptr;
+}
+
+struct operand {
+    weight_file * file = nullptr;
+    size_t position = 0;
+    size_t prefix = 0;
+    uint64_t offset = 0;
+    size_t logical = 0;
+};
+
+} // namespace
+
+struct ggml_ssd_weights { std::shared_ptr<owned_weights> value; };
+
+ggml_ssd_weights * ggml_ssd_weights_create(size_t budget) {
+    if (budget < 2 * io_block) { return nullptr; }
+    try {
+        return new ggml_ssd_weights{std::make_shared<owned_weights>(budget)};
+    } catch (const std::bad_alloc &) { return nullptr; }
+}
+
+void ggml_ssd_weights_free(ggml_ssd_weights * weights) { delete weights; }
+
+bool ggml_ssd_buffer_is_weight(ggml_backend_buffer_t buffer) {
+    return buffer && ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT;
+}
+
+bool ggml_ssd_tensor_is_weight(const ggml_tensor * tensor) {
+    return ggml_ssd_buffer_is_weight(source_buffer(tensor));
+}
+
+static owned_weights * weights_for(const ggml_tensor * operation) {
+    for (auto * src : operation->src) {
+        const auto buffer = source_buffer(src);
+        if (ggml_ssd_buffer_is_weight(buffer)) {
+            return static_cast<weight_file *>(buffer->context)->weights.get();
+        }
+    }
+    return nullptr;
+}
+
+static owned_weights * graph_weights(const ggml_cgraph * graph) {
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        if (auto * weights = weights_for(graph->nodes[i])) { return weights; }
+    }
+    return nullptr;
+}
+
+bool ggml_ssd_graph_has_weights(const ggml_cgraph * graph) {
+    return graph_weights(graph) != nullptr;
+}
+
+size_t ggml_ssd_payload_budget(const ggml_tensor * operation) {
+    const auto * weights = weights_for(operation);
+    if (!weights) { return 0; }
+    return (weights->state.budget & ~(arena_alignment - 1)) - arena_alignment;
+}
+
+ggml_backend_buffer_t ggml_ssd_buffer_open(ggml_ssd_weights * weights, const char * path, uint64_t offset, size_t bytes) {
+    std::unique_ptr<weight_file> file(new (std::nothrow) weight_file);
+    if (!weights || !file || !bytes) { return nullptr; }
+    file->weights = weights->value;
+    std::string error;
+    file->fd = ssd::platform::open_direct(path, &error);
+    uint64_t size = 0;
+    if (file->fd < 0 || !ssd::platform::file_size(file->fd, size) || offset > size || bytes > size - offset) {
+        GGML_LOG_ERROR("InferSSD could not open a direct GGUF range in %s: %s\n", path, error.c_str());
+        return nullptr;
+    }
+    file->offset = offset;
+    file->bytes = bytes;
+    file->alignment = ssd::platform::direct_alignment(file->fd);
+    if (!file->alignment || (file->alignment & (file->alignment - 1)) != 0 || file->alignment > arena_alignment) {
+        GGML_LOG_ERROR("InferSSD direct read alignment is unsupported for %s\n", path);
+        return nullptr;
+    }
+    const auto page = ssd::platform::page_size();
+    if (bytes > SIZE_MAX - page) { return nullptr; }
+    file->reserved = GGML_PAD(bytes, page);
+    file->base = ssd::platform::arena_reserve(file->reserved, nullptr, 0);
+    if (!file->base) {
+        GGML_LOG_ERROR("InferSSD could not reserve the GGUF address range for %s\n", path);
+        return nullptr;
+    }
+    ggml_backend_buffer_i ops{};
+    ops.free_buffer = free_file;
+    ops.get_base = file_base;
+    ops.set_tensor = readonly_set;
+    ops.get_tensor = get_tensor;
+    ops.clear = readonly_clear;
+    auto * buffer = ggml_backend_buffer_init(ggml_backend_cpu_buffer_type(), ops, file.release(), bytes);
+    ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT);
+    return buffer;
+}
+
+struct ggml_ssd_node {
+    explicit ggml_ssd_node(owned_weights & owner) : owner(owner), weights(owner), expert(owner) {}
+    owned_weights & owner;
+    arena weights;
+    ggml_tensor node{};
+    std::array<ggml_tensor, GGML_MAX_SRC> sources{};
+    arena expert;
+    const void * expert_data = nullptr;
+    bool failed = false;
+    uint64_t initial_reads = owner.state.read_calls.load(std::memory_order_relaxed);
+    uint64_t initial_hits = owner.state.cache_hit_calls.load(std::memory_order_relaxed);
+};
+
+struct ggml_ssd_node * ggml_ssd_node_create(const ggml_cgraph * graph) {
+    auto * weights = graph_weights(graph);
+    return weights ? new (std::nothrow) ggml_ssd_node(*weights) : nullptr;
+}
+
+void ggml_ssd_node_free(struct ggml_ssd_node * node) {
+    if (node) {
+        const auto & state = node->owner.state;
+        const uint64_t calls = state.read_calls.load(std::memory_order_relaxed);
+        const uint64_t hits = state.cache_hit_calls.load(std::memory_order_relaxed);
+        if (calls != node->initial_reads || hits != node->initial_hits) {
+            GGML_LOG_INFO("InferSSD SSD I/O {\"direct_read_calls\":%" PRIu64 ",\"direct_read_bytes\":%" PRIu64
+                ",\"cache_hit_calls\":%" PRIu64 ",\"cache_hit_bytes\":%" PRIu64
+                ",\"peak_weight_bytes\":%zu,\"peak_staging_weight_bytes\":%zu,\"peak_cached_weight_bytes\":%zu"
+                ",\"weight_budget_bytes\":%zu}\n", calls,
+                state.read_bytes.load(std::memory_order_relaxed), hits, state.cache_hit_bytes.load(std::memory_order_relaxed),
+                state.peak_weights.load(std::memory_order_relaxed), state.peak_staging_weights.load(std::memory_order_relaxed),
+                state.peak_cached_weights.load(std::memory_order_relaxed),
+                state.budget);
+        }
+    }
+    delete node;
+}
+
+struct ggml_tensor * ggml_ssd_node_tensor(struct ggml_ssd_node * stage) {
+    return &stage->node;
+}
+
+static bool prepare_channel_tile(ggml_ssd_node * stage, size_t bytes) {
+    const size_t limit = ((stage->owner.state.budget & ~(arena_alignment - 1)) - arena_alignment) / 2;
+    const size_t mask = arena_alignment - 1;
+    stage->weights.limit_size((limit + mask) & ~mask);
+    stage->expert.limit_size(io_block);
+    return stage->weights.ensure((bytes + mask) & ~mask);
+}
+
+static bool pack_depthwise_channels(ggml_ssd_node * stage, const weight_file & file, const ggml_tensor * source,
+        ggml_tensor * packed, int64_t first, int64_t count) {
+    const size_t scalar = ggml_type_size(source->type);
+    const size_t limit = ((stage->owner.state.budget & ~(arena_alignment - 1)) - arena_alignment) / 2;
+    if (source->ne[2] != 1 || source->nb[3] != scalar || source->ne[0] <= 0 || source->ne[1] <= 0 ||
+            size_t(count) > limit / scalar / source->ne[0] / source->ne[1]) {
+        GGML_LOG_ERROR("InferSSD could not pack depthwise channels from %s\n", source->name);
+        return false;
+    }
+    const size_t channel_bytes = count * scalar;
+    if (!prepare_channel_tile(stage, channel_bytes * source->ne[0] * source->ne[1])) {
+        return false;
+    }
+    auto * out = stage->weights.data;
+    for (int64_t y = 0; y < source->ne[1]; y++) {
+        for (int64_t x = 0; x < source->ne[0]; x++) {
+            const size_t at = x*source->nb[0] + y*source->nb[1] + first*source->nb[3];
+            if (!file.copy(out, file.file_offset(source, at, channel_bytes), channel_bytes, stage->expert)) {
+                return false;
+            }
+            out += channel_bytes;
+        }
+    }
+    *packed = *source;
+    packed->ne[3] = count;
+    packed->nb[0] = channel_bytes;
+    packed->nb[1] = channel_bytes * source->ne[0];
+    packed->nb[2] = scalar;
+    packed->data = stage->weights.data;
+    packed->buffer = nullptr;
+    packed->view_src = nullptr;
+    return true;
+}
+
+bool ggml_ssd_node_pack_channels(ggml_ssd_node * stage, const ggml_tensor * source,
+        ggml_tensor * packed, int axis, int64_t first, int64_t count) {
+    const auto buffer = source_buffer(source);
+    if (!ggml_ssd_buffer_is_weight(buffer) || axis < 1 || axis > 3 ||
+            first < 0 || count <= 0 || first > source->ne[axis] || count > source->ne[axis] - first) {
+        return false;
+    }
+    const auto & file = *static_cast<weight_file *>(buffer->context);
+    if (axis == 3) {
+        return pack_depthwise_channels(stage, file, source, packed, first, count);
+    }
+    // Native transposed convolution supports channel strides but reads each
+    // spatial row or plane contiguously.
+    const size_t row = ggml_row_size(source->type, source->ne[0]);
+    if (axis == 2 && source->nb[1] != row) {
+        return false;
+    }
+    const size_t limit = ((stage->owner.state.budget & ~(arena_alignment - 1)) - arena_alignment) / 2;
+    const size_t spatial_rows = axis == 1 ? 1 : source->ne[1];
+    const int64_t groups = axis == 1 ? source->ne[2] : 1;
+    if (!row || !spatial_rows || spatial_rows > limit / row || groups <= 0 || source->ne[3] <= 0) {
+        return false;
+    }
+    const size_t channel = row * spatial_rows;
+    if (size_t(groups) > limit / channel / source->ne[3] ||
+            size_t(count) > limit / channel / groups / source->ne[3]) {
+        GGML_LOG_ERROR("InferSSD transposed convolution tile for %s exceeds its staging budget\n", source->name);
+        return false;
+    }
+    const size_t bytes = channel * count * groups * source->ne[3];
+    if (!prepare_channel_tile(stage, bytes)) {
+        return false;
+    }
+
+    auto * out = stage->weights.data;
+    for (int64_t i3 = 0; i3 < source->ne[3]; i3++) {
+        for (int64_t i2 = 0; i2 < groups; i2++) {
+            const size_t begin = i3*source->nb[3] + i2*source->nb[2] + first*source->nb[axis];
+            if (source->nb[axis] == channel) {
+                const size_t size = channel * count;
+                if (!file.copy(out, file.file_offset(source, begin, size), size, stage->expert)) {
+                    return false;
+                }
+                out += size;
+            } else {
+                for (int64_t i = 0; i < count; i++) {
+                    const size_t offset = begin + i*source->nb[axis];
+                    if (!file.copy(out, file.file_offset(source, offset, channel), channel, stage->expert)) {
+                        return false;
+                    }
+                    out += channel;
+                }
+            }
+        }
+    }
+
+    *packed = *source;
+    packed->ne[axis] = count;
+    packed->nb[1] = row;
+    packed->nb[2] = row * packed->ne[1];
+    packed->nb[3] = packed->nb[2] * packed->ne[2];
+    packed->data = stage->weights.data;
+    packed->buffer = nullptr;
+    packed->view_src = nullptr;
+    return true;
+}
+
+namespace {
+
+bool layout_operands(const ggml_tensor * original, std::array<operand, GGML_MAX_SRC> & operands,
+        size_t & used, bool diagnose) {
+    const auto * weights = weights_for(original);
+    if (!weights) { return true; }
+    const auto budget = weights->state.budget;
+    for (size_t i = 0; i < operands.size(); ++i) {
+        if (i == 0 && (original->op == GGML_OP_MUL_MAT_ID ||
+                       original->op == GGML_OP_IM2COL || original->op == GGML_OP_IM2COL_3D)) {
+            // The CPU MoE kernel reads only routed expert rows. IM2COL only
+            // uses the kernel dimensions; the following matmul reads its bytes.
+            continue;
+        }
+        if (i == 1 && original->op == GGML_OP_IM2COL_BACK) {
+            continue;
+        }
+        const auto * src = original->src[i];
+        const auto buffer = source_buffer(src);
+        if (!ggml_ssd_buffer_is_weight(buffer)) {
+            continue;
+        }
+        auto & item = operands[i];
+        item.file = static_cast<weight_file *>(buffer->context);
+        const auto bytes = ggml_nbytes(src);
+        const auto offset = item.file->file_offset(src, 0, bytes);
+        item.prefix = size_t(offset % item.file->alignment);
+        item.offset = offset - item.prefix;
+        if (bytes > budget || item.prefix > budget - bytes) {
+            if (diagnose) {
+                GGML_LOG_ERROR("InferSSD operand %s (%zu bytes) exceeds the weight budget (%zu bytes)\n", src->name, bytes, budget);
+            }
+            return false;
+        }
+        item.logical = bytes + item.prefix;
+        const auto mask = arena_alignment - 1;
+        if (item.logical > SIZE_MAX - mask) {
+            return false;
+        }
+        const size_t rounded = (item.logical + mask) & ~mask;
+        if (rounded > budget - used) {
+            if (diagnose) {
+                GGML_LOG_ERROR("InferSSD operands for %s exceed the weight budget (%zu bytes)\n", original->name, budget);
+            }
+            return false;
+        }
+        item.position = used;
+        used += rounded;
+    }
+    return true;
+}
+
+} // namespace
+
+bool ggml_ssd_node_fits(const ggml_tensor * original) {
+    std::array<operand, GGML_MAX_SRC> operands{};
+    size_t used = 0;
+    return layout_operands(original, operands, used, false);
+}
+
+void ggml_ssd_expert_read(ggml_ssd_node * stage, const ggml_tensor * tensor, int64_t expert,
+        int64_t first_row, int64_t rows) {
+    stage->expert_data = nullptr;
+    const auto * file = static_cast<weight_file *>(source_buffer(tensor)->context);
+    const auto begin = size_t(expert) * tensor->nb[2] + size_t(first_row) * tensor->nb[1];
+    const auto bytes = size_t(rows - 1) * tensor->nb[1] + ggml_row_size(tensor->type, tensor->ne[0]);
+    const auto offset = file->file_offset(tensor, begin, bytes);
+    const auto prefix = size_t(offset % file->alignment);
+    const auto padded = (bytes + prefix + arena_alignment - 1) & ~(arena_alignment - 1);
+    if (!stage->expert.ensure(padded) || !file->read(stage->expert.data, offset - prefix, bytes + prefix)) {
+        GGML_LOG_ERROR("InferSSD could not stage rows %" PRId64 "+%" PRId64 " of expert %" PRId64 " in %s\n",
+                first_row, rows, expert, tensor->name);
+        stage->failed = true;
+        return;
+    }
+    stage->expert_data = stage->expert.data + prefix;
+}
+
+const void * ggml_ssd_expert_data(ggml_ssd_node * stage) {
+    return stage->expert_data;
+}
+
+bool ggml_ssd_node_failed(ggml_ssd_node * stage) {
+    return stage->failed;
+}
+
+int ggml_ssd_node_prepare(struct ggml_ssd_node * stage, struct ggml_tensor * original) {
+    switch (original->op) {
+        case GGML_OP_NONE:
+        case GGML_OP_VIEW:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+            return 0;
+        default:
+            break;
+    }
+    if (ggml_ssd_buffer_is_weight(source_buffer(original))) {
+        GGML_LOG_ERROR("InferSSD graph would write to read-only GGUF tensor %s\n", original->name);
+        return -1;
+    }
+
+    std::array<operand, GGML_MAX_SRC> operands{};
+    size_t used = 0;
+    stage->expert.release();
+    const bool stream_moe = original->op == GGML_OP_MUL_MAT_ID && ggml_ssd_tensor_is_weight(original->src[0]);
+    if (stream_moe) {
+        // Do not retain the previous node's arena while a separate read arena
+        // is active. This node may still have small staged scales.
+        stage->weights.release();
+    }
+    if (!layout_operands(original, operands, used, true)) {
+        return -1;
+    }
+    if (!used) {
+        return 0;
+    }
+    if (!stage || !stage->weights.ensure(used)) {
+        GGML_LOG_ERROR("InferSSD could not admit %zu bytes for %s under the weight budget (%zu bytes)\n", used, original->name, stage->owner.state.budget);
+        return -1;
+    }
+
+    stage->node = *original;
+    for (size_t i = 0; i < operands.size(); ++i) {
+        const auto & item = operands[i];
+        if (!item.file) {
+            continue;
+        }
+        char * dest = stage->weights.data + item.position;
+        if (!item.file->read(dest, item.offset, item.logical)) {
+            return -1;
+        }
+        auto & src = stage->sources[i];
+        src = *original->src[i];
+        src.data = dest + item.prefix;
+        src.buffer = nullptr;
+        src.view_src = nullptr;
+        stage->node.src[i] = &src;
+    }
+    return 1;
+}

@@ -22,26 +22,17 @@ flowchart LR
 
 ## GGUF weights larger than available RAM
 
-The packaged Windows x64 and Apple Silicon launcher resolves the model and auxiliary files
-before choosing a runtime. It uses the total bytes of the GGUF files and a budget computed
-from available physical RAM. A matching tuned checkpoint can use the expert path when its
-resident portion fits. The generic runtime attaches InferSSD's reader to a pinned llama.cpp
-GGML CPU graph independently of model profiles.
+The shared launch strategy asks the bundled engine for tensor sizes and shard paths. On
+Windows x64 and Apple Silicon it compares resident weight bytes with available host memory
+after reserving room for the runtime. The tuned expert path counts the weights it already
+defers to SSD. When the remaining resident weights exceed the budget, the same engine opens
+them through its bounded SSD reader. The decision works for local models and complete
+Hugging Face snapshots through the same launch entry point.
 
-The generic runtime registers the file and offset of each backed weight. Its virtual address
-range represents file offsets only. One graph worker stages the
-read-only inputs before compute, and all workers finish the operation before that storage is
-reused. Matrix products can load row tiles, embeddings can read only requested rows, and MoE
-products read the selected experts. Auxiliary projectors and their GGUF-backed submodels use
-the same reader. Active stages and the read cache share one process-wide weight budget. The
-cache can use up to half that budget and evicts the least recently used ranges when a stage
-needs space. A page-backed cache allocation is released on eviction. The direct file
-primitives are `F_NOCACHE` and Windows unbuffered I/O. KV and graph scratch occupy the rest
-of the process working set. `INFERSSD_SSD_STATS=1` reports direct read bytes, cache hits and
-peak weight memory. Set `INFERSSD_SSD_READ_CACHE=0` when benchmarking without the cache.
-The integration test
-`tests/integration/llama-ssd-device.py` verifies launcher routing, inference, actual peak
-resident memory and direct weight-read telemetry on target hardware.
+The native inference tools also use the bundled engine and its GGUF loader. KV cache,
+activation buffers and the engine's other working memory share the host with the weight
+budget. The integration test `tests/integration/llama-ssd-device.py` verifies launcher
+routing, inference, peak resident memory and direct weight reads on target hardware.
 
 ## Expert sources and caching
 

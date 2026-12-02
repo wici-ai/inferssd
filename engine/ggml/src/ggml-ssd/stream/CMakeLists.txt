@@ -1,5 +1,5 @@
-add_library(ggml-ssd-stream STATIC runtime.cpp runtime.h)
+add_library(ggml-ssd-stream STATIC runtime.cpp runtime.h cpu-weights.cpp cpu-weights.h)
 target_compile_features(ggml-ssd-stream PUBLIC cxx_std_17)
-target_include_directories(ggml-ssd-stream PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/..")
-target_link_libraries(ggml-ssd-stream PUBLIC ggml-base ggml-ssd-settings)
+target_include_directories(ggml-ssd-stream PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/.." PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+target_link_libraries(ggml-ssd-stream PUBLIC ggml-base ggml-ssd-settings ggml-ssd-platform)
 set_target_properties(ggml-ssd-stream PROPERTIES POSITION_INDEPENDENT_CODE ON)

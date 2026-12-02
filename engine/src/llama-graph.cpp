@@ -2336,8 +2336,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     if (post_exp_norm) {
-        experts = ggml_mul(ctx0, experts, post_exp_norm);
-        experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
+        if (arch == LLM_ARCH_ERGO) {
+            GGML_ASSERT(post_exp_norm->ne[1] == n_expert);
+            ggml_tensor * ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+            ids = ggml_reshape_1d(ctx0, ids, n_expert_used * n_tokens);
+            ggml_tensor * weights = ggml_get_rows(ctx0, post_exp_norm, ids);
+            weights = ggml_reshape_3d(ctx0, weights, experts->ne[0], n_expert_used, n_tokens);
+            experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
+            experts = ggml_mul(ctx0, experts, weights);
+        } else {
+            experts = ggml_mul(ctx0, experts, post_exp_norm);
+            experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
+        }
         cb(experts, "ffn_moe_post_exp_norm", il);
     }
 

@@ -292,6 +292,13 @@ def io_stats(log):
     ]
 
 
+def launch_receipt(log):
+    for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith('{"settings":'):
+            return json.loads(line)
+    return None
+
+
 def check_model(args, command, model, shards, work, budget):
     with socket.socket() as reservation:
         reservation.bind((HOST, 0))
@@ -316,7 +323,12 @@ def check_model(args, command, model, shards, work, budget):
         argv.extend(["--shard", str(shard)])
     if args.resources is not None:
         argv.extend(["--resources", str(args.resources.resolve(strict=True))])
-    env = dict(os.environ, INFERSSD_SSD_STATS="1", LLAMA_ARG_LOG_VERBOSITY="4")
+    env = dict(
+        os.environ,
+        INFERSSD_SSD_STATS="1",
+        INFERSSD_HOME=str(work / "home"),
+        LLAMA_ARG_LOG_VERBOSITY="4",
+    )
     env.pop("INFERSSD_LLAMA_DIR", None)
     env.pop("INFERSSD_SSD_WEIGHT_BUDGET_BYTES", None)
     # Only on macOS is a new POSIX process group created via start_new_session.
@@ -337,11 +349,26 @@ def check_model(args, command, model, shards, work, budget):
             pid = listener_pid(port)
             before_memory = process_memory(pid)
             image = Path(before_memory["executable"])
-            if image.parent.name != "llama-ssd" or image.stem != "llama-server":
+            chosen = launch_receipt(log)
+            native = chosen is not None
+            if native:
+                engine_log = Path(chosen["settings"]).parent / "server.log"
+                expected = Path(
+                    json.loads(engine_log.with_name("runtime.json").read_text())[
+                        "argv"
+                    ][0]
+                )
+                matching = image.resolve() == expected.resolve()
+            else:
+                engine_log = log
+                matching = (
+                    image.parent.name == "llama-ssd" and image.stem == "llama-server"
+                )
+            if not matching:
                 raise RuntimeError(
                     f"listener was not the installed SSD server: {image}"
                 )
-            before_io = io_stats(log)
+            before_io = io_stats(engine_log)
             observations = [before_memory]
             payload = {
                 "prompt": args.prompt,
@@ -352,6 +379,7 @@ def check_model(args, command, model, shards, work, budget):
                 "ignore_eos": True,
             }
             completions = []
+            timings = []
             for _ in range(2):
                 result = request(port, "completion", payload, timeout=args.timeout)
                 if (
@@ -362,10 +390,13 @@ def check_model(args, command, model, shards, work, budget):
                         "SSD server did not generate the requested nonempty completion"
                     )
                 completions.append(result["content"])
+                timings.append(result.get("timings"))
                 observations.append(process_memory(pid))
             if completions[0] != completions[1]:
                 raise RuntimeError("greedy SSD completions differ between requests")
-            after_io = io_stats(log)
+            after_io = io_stats(engine_log)
+            if native:
+                (work / "engine.log").write_bytes(engine_log.read_bytes())
             if not after_io or len(after_io) <= len(before_io):
                 raise RuntimeError("no direct SSD telemetry from inference")
             prior = (
@@ -384,7 +415,9 @@ def check_model(args, command, model, shards, work, budget):
                     "text": completions[0],
                     "deterministic": True,
                 },
+                "timings": timings,
                 "direct_io": direct,
+                "launch_ssd_weights": chosen.get("ssd_weights") if native else None,
                 "server_process": {
                     **observations[-1],
                     "peak_bytes": max(row["peak_bytes"] for row in observations),
@@ -473,9 +506,15 @@ def main():
     route = ROUTE.search(
         (work / "server.log").read_text(encoding="utf-8", errors="replace")
     )
-    if route is None:
+    selected = report.pop("launch_ssd_weights")
+    if selected is not None:
+        gguf_bytes = selected["resident_bytes"]
+        weight_budget = selected["budget_mib"] * MIB
+        available, physical = selected["available_memory_bytes"], physical_at_start
+    elif route is not None:
+        gguf_bytes, weight_budget, available, physical = map(int, route.groups())
+    else:
         raise RuntimeError("InferSSD did not report selecting its SSD streaming path")
-    gguf_bytes, weight_budget, available, physical = map(int, route.groups())
     threshold = {
         "physical": physical,
         "available": available,
@@ -483,7 +522,7 @@ def main():
     }[args.threshold]
     direct = report["direct_io"]
     if (
-        gguf_bytes != size
+        not 0 < gguf_bytes <= size
         or min(size, allocated) <= threshold
         or physical != physical_at_start
         or not 0 < available <= physical

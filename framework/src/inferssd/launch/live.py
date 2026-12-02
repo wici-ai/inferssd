@@ -121,7 +121,7 @@ class NativeHost:
 HOST_FACTS = frozenset(
     "gpu_available ss_available systemd cgroup_v2 scope_memory user_manager memory_controller "
     "euid memory_kib filesystem gpu_memory gpu_processes port_busy scope_suffix "
-    "platform_system platform_machine default_threads physical_memory disk_free "
+    "platform_system platform_machine default_threads physical_memory available_memory disk_free "
     "runtime_facts model_drive_key engine_gpu_backends cpu_topology model_facts "
     "draft_model_facts decode_steps decode_probe".split()
 )
@@ -235,6 +235,8 @@ class LiveArtifacts:
             return host.machine()
         if name == "physical_memory":
             return self.output(["sysctl", "-n", "hw.memsize"])
+        if name == "available_memory":
+            return strategy_inputs.available_memory(self.strategy_host)
         if name == "disk_free":
             return host.disk_free(args[0])
         if name == "runtime_facts":

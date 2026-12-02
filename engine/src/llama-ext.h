@@ -115,3 +115,6 @@ LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
 LLAMA_API const int32_t * llama_model_target_layer_ids(const struct llama_model * model);
 LLAMA_API uint32_t llama_model_target_layer_ids_n(const struct llama_model * model);
+
+// The CPU weight pool shared by the text model and its associated projector.
+LLAMA_API struct ggml_ssd_weights * llama_model_ssd_weights(const struct llama_model * model);

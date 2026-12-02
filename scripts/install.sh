@@ -130,20 +130,16 @@ build_source() {
     export PATH
     cd "$release/source"
     cmake --preset "$preset" $vulkan
+    set -- inferssd-server inferssd-cpuprobe inferssd-ssdprobe \
+        llama-batched-bench llama-bench llama-cli llama-completion llama-cvector-generator \
+        llama-export-lora llama-fit-params llama-gguf-split llama-imatrix llama-mtmd-cli \
+        llama-mtmd-debug llama-perplexity llama-quantize llama-tokenize llama-tts
     if [ "$preset" = linux-cuda ] || [ "$preset" = linux-rocm ]; then
-        cmake --build "build-$preset" --parallel "$jobs" \
-            --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-memprobe
-    else
-        cmake --build "build-$preset" --parallel "$jobs" \
-            --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe
+        set -- "$@" inferssd-memprobe
     fi
+    cmake --build "build-$preset" --parallel "$jobs" --target "$@"
     "$py" scripts/engine-resources.py --build "build-$preset" \
         --output "$release/engine-resources.json"
-    if [ "$system" = darwin ] && [ -f scripts/package-llama-compat.py ]; then
-        "$py" -I scripts/package-llama-compat.py macos-arm64 "$release"
-        "$py" -I scripts/package-llama-ssd.py "$release" --jobs "$jobs" --macos-minimum 15.0
-        INFERSSD_RESOURCES="$release/engine-resources.json" "$release/venv/bin/inferssd" llama version
-    fi
     "$release/venv/bin/inferssd" cli --help >/dev/null
     "$release/venv/bin/inferssd" serve --help >/dev/null
     # Everything below may publish a pointer to this fully verified release.

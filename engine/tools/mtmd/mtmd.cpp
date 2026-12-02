@@ -6,6 +6,7 @@
 #include "debug/mtmd-debug.h"
 
 #include "llama.h"
+#include "src/llama-ext.h"
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -220,7 +221,7 @@ struct mtmd_context {
             /* cb_eval_user_data */ ctx_params.cb_eval_user_data,
         };
 
-        auto res = clip_init(mmproj_fname, ctx_clip_params);
+        auto res = clip_init(mmproj_fname, ctx_clip_params, llama_model_ssd_weights(text_model));
         ctx_v = res.ctx_v;
         ctx_a = res.ctx_a;
         if (!ctx_v && !ctx_a) {

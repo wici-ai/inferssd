@@ -11,6 +11,7 @@
 #define MTMD_INTERNAL_HEADER
 
 struct clip_ctx;
+struct ggml_ssd_weights;
 
 struct clip_image_size {
     int width;
@@ -47,7 +48,8 @@ struct clip_init_result {
     struct clip_ctx * ctx_a; // audio context
 };
 
-struct clip_init_result clip_init(const char * fname, struct clip_context_params ctx_params);
+struct clip_init_result clip_init(const char * fname, struct clip_context_params ctx_params,
+                                  struct ggml_ssd_weights * ssd_weights);
 
 void clip_free(struct clip_ctx * ctx);
 

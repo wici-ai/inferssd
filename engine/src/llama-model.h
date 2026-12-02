@@ -334,6 +334,9 @@ struct llama_layer {
     struct ggml_tensor * ffn_latent_up   = nullptr;
     struct ggml_tensor * ffn_pre_exp_norm  = nullptr;
     struct ggml_tensor * ffn_post_exp_norm = nullptr;
+    struct ggml_tensor * attn_resid_scale = nullptr;
+    struct ggml_tensor * ffn_resid_scale = nullptr;
+    struct ggml_tensor * ffn_post_norm_shexp = nullptr;
     struct ggml_tensor * attn_resid_alpha = nullptr;
     struct ggml_tensor * attn_resid_beta  = nullptr;
     struct ggml_tensor * ffn_resid_alpha  = nullptr;
@@ -712,6 +715,7 @@ struct llama_model {
 
     // the layers' matrices an SSD context homes (llama_model_params::ssd_homes), nullptr when there are none
     llama_dense_homes * dense_homes() const;
+    struct ggml_ssd_weights * ssd_weights() const;
 
     std::string arch_name() const;
     std::string type_name() const;

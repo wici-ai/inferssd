@@ -114,6 +114,82 @@ def test_settings_file_and_cli_provenance_reach_native_argv(tmp_path, platform):
         resolve(inputs, spec, adapter, out, platform)
 
 
+@pytest.mark.parametrize("platform", ["darwin", "windows"])
+@pytest.mark.parametrize("projector", [False, True])
+def test_large_engine_tensor_facts_request_native_ssd_budget(tmp_path, platform, projector):
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
+    inputs = replace(inputs, profile="")
+    model = Path(spec.model)
+    # The placeholder file is deliberately tiny. The planner must budget from
+    # the engine's own fact for the model and all of its resolved tensors.
+    model_file(
+        model,
+        host,
+        [("blk.0.attn_q.weight", (4096, 4096, 5 if projector else 7), F32)],
+        {"general.architecture": "ergo"},
+    )
+    host["available_memory"] = 640 << 20
+    if projector:
+        mmproj = model.with_name("mmproj.gguf")
+        with mmproj.open("wb") as stream:
+            stream.truncate(80 << 20)
+        spec = replace(spec, mmproj=str(mmproj))
+
+    result = resolve(inputs, spec, adapter, out, platform)
+
+    assert result.argv[0] == spec.binary
+    budget = result.argv.index("--ssd-weight-budget-mib")
+    assert result.argv[budget + 1] == "384"
+    assert result.argv[result.argv.index("--fit") + 1] == "off"
+    receipt = json.loads(result.outputs[-1].text)["ssd_weights"]
+    assert receipt["budget_mib"] == 384 and receipt["available_memory_bytes"] == 640 << 20
+
+
+def test_tuned_route_keeps_the_native_deferred_expert_budget(tmp_path):
+    inputs, spec, host, adapter, out = setup(tmp_path, "darwin", automatic=True)
+    model_file(
+        Path(spec.model),
+        host,
+        [("blk.0.attn_norm.weight", (4096,), F32)]
+        + [(f"blk.0.ffn_{r}_exps.weight", (4096, 4096, 32), Q8_0) for r in ("up", "gate", "down")],
+        {"general.architecture": "muse-spark"},
+    )
+    host["available_memory"] = 640 << 20
+
+    result = resolve(inputs, spec, adapter, out, "darwin")
+
+    assert "--defer-experts" in result.argv
+    assert "--ssd-weight-budget-mib" not in result.argv
+
+
+def test_explicit_cap_selects_the_native_reader_and_respects_available_memory(tmp_path):
+    inputs, spec, host, adapter, out = setup(tmp_path, "darwin", automatic=True)
+    host["available_memory"] = 640 << 20
+    with pytest.raises(ValueError, match="at most 384"):
+        resolve(inputs, replace(spec, weight_budget_mib=385), adapter, out, "darwin")
+
+    result = resolve(inputs, replace(spec, weight_budget_mib=16), adapter, out, "darwin")
+
+    assert result.argv[result.argv.index("--ssd-weight-budget-mib") + 1] == "16"
+
+
+def test_numbered_hub_shard_alias_reaches_native_loader(tmp_path):
+    inputs, spec, host, adapter, out = setup(tmp_path, "darwin", automatic=True)
+    original = Path(spec.model)
+    alias = original.with_name("model-00001-of-00002.gguf")
+    try:
+        alias.symlink_to(original)
+    except OSError as error:
+        if getattr(error, "winerror", None) != 1314:
+            raise
+        pytest.skip("this Windows user cannot create symbolic links")
+    host["model_facts"]["paths"] = [str(alias)]
+
+    result = resolve(inputs, replace(spec, model=str(alias)), adapter, out, "darwin")
+
+    assert result.argv[result.argv.index("-m") + 1] == str(alias)
+
+
 @pytest.mark.parametrize(
     "platform,present,chosen",
     [

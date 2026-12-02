@@ -57,14 +57,14 @@ done
 export PATH="$work/tools:/usr/bin:/bin:/usr/sbin:/sbin"
 export HOME="$work/home" CFFIXED_USER_HOME="$work/home"
 export INFERSSD_HOME="$HOME/.local/share/inferssd" INFERSSD_BIN_DIR="$HOME/.local/bin"
-unset PYTHONPATH PYTHONHOME VIRTUAL_ENV INFERSSD_RESOURCES INFERSSD_LLAMA_DIR INFERSSD_REF INFERSSD_FROM_SOURCE
+unset PYTHONPATH PYTHONHOME VIRTUAL_ENV INFERSSD_RESOURCES INFERSSD_REF INFERSSD_FROM_SOURCE
 mkdir -p "$HOME"
 
 echo "== Unpacked"
 "$package/bin/inferssd" --version
 "$package/bin/inferssd" serve --help >/dev/null
 "$package/bin/inferssd" llama version
-"$package/llama-ssd/llama-server" --version
+"$package/bin/inferssd" llama completion --help >/dev/null
 "$package/bin/inferssd-server" --list-devices 2>&1 | grep -A3 '^Available devices'
 
 echo "== Installed by scripts/install.sh from a package list"

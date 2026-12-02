@@ -8,6 +8,7 @@
 #include "ggml-cpp.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml/src/ggml-ssd/stream/cpu-weights.h"
 #include "gguf.h"
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <stdexcept>
@@ -152,8 +154,7 @@ struct clip_ctx {
 
     ggml_backend_t backend = nullptr;
     ggml_backend_t backend_cpu = nullptr;
-    ggml_backend_buffer_ptr buf;
-
+    std::shared_ptr<ggml_backend_buffer> buf;
 
     int max_nodes = 8192;
     ggml_backend_sched_ptr sched;
@@ -966,6 +967,7 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
 struct clip_model_loader {
     ggml_context_ptr ctx_meta;
     gguf_context_ptr ctx_gguf;
+    std::shared_ptr<ggml_backend_buffer> ssd_buffer;
 
     std::string fname;
 
@@ -975,7 +977,7 @@ struct clip_model_loader {
     bool has_audio  = false;
 
     // TODO @ngxson : we should not pass clip_ctx here, it should be clip_model
-    clip_model_loader(const char * fname) : fname(fname) {
+    clip_model_loader(const char * fname, ggml_ssd_weights * ssd_weights) : fname(fname) {
         struct ggml_context * meta = nullptr;
 
         struct gguf_init_params params = {
@@ -1020,7 +1022,7 @@ struct clip_model_loader {
             }
         }
 
-        // tensors
+        size_t data_size = 0;
         {
             for (int i = 0; i < n_tensors; ++i) {
                 const char * name = gguf_get_tensor_name(ctx_gguf.get(), i);
@@ -1028,10 +1030,27 @@ struct clip_model_loader {
                 enum ggml_type type = gguf_get_tensor_type(ctx_gguf.get(), i);
                 ggml_tensor * cur = ggml_get_tensor(meta, name);
                 size_t tensor_size = ggml_nbytes(cur);
+                if (tensor_size > SIZE_MAX - offset || tensor_size > SIZE_MAX - model_size) {
+                    throw std::runtime_error("projector tensor extents exceed the supported range");
+                }
+                data_size = std::max(data_size, offset + tensor_size);
                 model_size += tensor_size;
                 LOG_DBG("%s: tensor[%d]: n_dims = %d, name = %s, tensor_size=%zu, offset=%zu, shape:[%" PRIu64 ", %" PRIu64 ", %" PRIu64 ", %" PRIu64 "], type = %s\n",
                     __func__, i, ggml_n_dims(cur), cur->name, tensor_size, offset, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3], ggml_type_name(type));
             }
+        }
+
+        const size_t data_offset = gguf_get_data_offset(ctx_gguf.get());
+        if (data_size > SIZE_MAX - data_offset) {
+            throw std::runtime_error("projector data exceeds the supported file range");
+        }
+        if (ssd_weights) {
+            auto * buffer = ggml_ssd_buffer_open(ssd_weights, fname, data_offset, data_size);
+            if (!buffer) {
+                throw std::runtime_error("failed to open SSD projector weights");
+            }
+            ssd_buffer.reset(buffer, ggml_backend_buffer_free);
+            LOG_INF("%s: InferSSD direct projector weights, %zu bytes\n", __func__, model_size);
         }
     }
 
@@ -1579,7 +1598,7 @@ struct clip_model_loader {
         std::map<std::string, size_t> tensor_offset;
         std::vector<ggml_tensor *> tensors_to_load;
 
-        auto fin = std::ifstream(fname, std::ios::binary);
+        auto fin = std::ifstream(std::filesystem::u8path(fname), std::ios::binary);
         if (!fin) {
             throw std::runtime_error(string_format("%s: failed to open %s\n", __func__, fname.c_str()));
         }
@@ -1587,10 +1606,10 @@ struct clip_model_loader {
         // TODO @ngxson : support both audio and video in the future
         const char * prefix = model.modality == CLIP_MODALITY_AUDIO ? "a" : "v";
 
-        // get offsets
+        const size_t data_offset = gguf_get_data_offset(ctx_gguf.get());
         for (int64_t i = 0; i < gguf_get_n_tensors(ctx_gguf.get()); ++i) {
             const char * name = gguf_get_tensor_name(ctx_gguf.get(), i);
-            tensor_offset[name] = gguf_get_data_offset(ctx_gguf.get()) + gguf_get_tensor_offset(ctx_gguf.get(), i);
+            tensor_offset[name] = gguf_get_tensor_offset(ctx_gguf.get(), i);
         }
 
         // create data context
@@ -1630,10 +1649,12 @@ struct clip_model_loader {
             if (it == tensor_offset.end()) {
                 return default_val;
             }
-            size_t offset = it->second;
+            size_t offset = data_offset + it->second;
             fin.seekg(offset, std::ios::beg);
             float value;
-            fin.read(reinterpret_cast<char*>(&value), sizeof(float));
+            if (!fin.read(reinterpret_cast<char *>(&value), sizeof(value))) {
+                throw std::runtime_error(string_format("%s: failed to read scalar %s\n", __func__, name.c_str()));
+            }
             return value;
         };
 
@@ -2419,40 +2440,45 @@ struct clip_model_loader {
                 GGML_ASSERT(false && "unknown projector type");
         }
 
-        // load data
-        {
-            std::vector<uint8_t> read_buf;
-
-            // alloc memory and offload data
-            ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
-            ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
-            ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            for (auto & t : tensors_to_load) {
-                ggml_tensor * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), t->name);
-                GGML_ASSERT(cur && "tensor not found in ctx_data");
-                auto it_off = tensor_offset.find(t->name);
-                GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");
-                const size_t offset = it_off->second;
-                fin.seekg(offset, std::ios::beg);
-                if (!fin) {
-                    throw std::runtime_error(string_format("%s: failed to seek for tensor %s\n", __func__, t->name));
-                }
-                size_t num_bytes = ggml_nbytes(cur);
-                if (ggml_backend_buft_is_host(buft)) {
-                    // for the CPU and Metal backend, we can read directly into the tensor
-                    fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
-                } else {
-                    // read into a temporary buffer first, then copy to device memory
-                    read_buf.resize(num_bytes);
-                    fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
-                    ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
-                }
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
+        if (ssd_buffer) {
+            ctx_clip.buf = ssd_buffer;
+        } else {
+            auto * buffer = ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft);
+            if (!buffer) {
+                throw std::runtime_error("failed to allocate resident projector weights");
             }
-            fin.close();
-
-            LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
+            ctx_clip.buf.reset(buffer, ggml_backend_buffer_free);
+            ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         }
 
+        auto * ssd_base = ssd_buffer ? static_cast<char *>(ggml_backend_buffer_get_base(ssd_buffer.get())) : nullptr;
+        const bool host_buffer = ggml_backend_buft_is_host(buft);
+        std::vector<uint8_t> read_buf;
+        for (const auto * t : tensors_to_load) {
+            ggml_tensor * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), t->name);
+            GGML_ASSERT(cur && "tensor not found in ctx_data");
+            const size_t offset = tensor_offset.at(t->name);
+            if (ssd_buffer) {
+                if (ggml_backend_tensor_alloc(ssd_buffer.get(), cur, ssd_base + offset) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error(string_format("failed to bind SSD projector tensor %s", t->name));
+                }
+                continue;
+            }
+
+            const size_t num_bytes = ggml_nbytes(cur);
+            if (!host_buffer) {
+                read_buf.resize(num_bytes);
+            }
+            auto * dst = host_buffer ? static_cast<char *>(cur->data) : reinterpret_cast<char *>(read_buf.data());
+            if (!fin.seekg(data_offset + offset, std::ios::beg).read(dst, num_bytes)) {
+                throw std::runtime_error(string_format("%s: failed to read tensor %s\n", __func__, t->name));
+            }
+            if (!host_buffer) {
+                ggml_backend_tensor_set(cur, dst, 0, num_bytes);
+            }
+        }
+        LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
     }
 
     struct support_info_op {
@@ -2707,12 +2733,15 @@ struct clip_model_loader {
     }
 };
 
-struct clip_init_result clip_init(const char * fname, struct clip_context_params ctx_params) {
+struct clip_init_result clip_init(const char * fname, struct clip_context_params ctx_params, ggml_ssd_weights * ssd_weights) {
     clip_ctx * ctx_vision = nullptr;
     clip_ctx * ctx_audio = nullptr;
 
     try {
-        clip_model_loader loader(fname);
+        clip_model_loader loader(fname, ssd_weights);
+        if (ssd_weights) {
+            ctx_params.use_gpu = false;
+        }
         bool skip_audio = false;
 
         if (loader.has_vision) {

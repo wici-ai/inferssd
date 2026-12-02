@@ -137,6 +137,11 @@ class ModelFacts:
         type, or the layers' for a model without routed experts."""
         return self.experts.dominant_format if self.experts else self.layer_format_bytes[0][0]
 
+    @property
+    def total_tensor_bytes(self) -> int:
+        """The bytes of the tensors the engine uses, including any priced routed experts."""
+        return self.dense_bytes + (self.experts.routed_bytes if self.experts is not None else 0)
+
 
 def _ranked(counts: Mapping[str, int]) -> tuple[tuple[str, int], ...]:
     return tuple(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
@@ -793,6 +798,11 @@ def _available(host: Host, system: str) -> Optional[int]:
         except OSError:
             return None
     return None
+
+
+def available_memory(host: Host) -> Optional[int]:
+    """Read the current host budget using the same counters as the launch strategy."""
+    return _available(host, host.platform())
 
 
 def read_runtime(

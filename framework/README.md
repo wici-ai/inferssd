@@ -6,9 +6,9 @@ Python standard library.
 
 For download-and-run usage, `inferssd cli -hf REPO` opens terminal chat and
 `inferssd serve -hf REPO` starts the API. On Windows and Apple Silicon, the
-launcher chooses the weight-loading path after measuring the GGUF inputs and
-available RAM. Untuned models over the budget use InferSSD's generic SSD runtime.
-Tuned models can use the owned runtime and its native resource policy. Install the optional
+shared launch strategy uses native engine facts and available RAM to budget
+resident weights. The engine streams over-budget weights from SSD and retains
+its expert placement strategy for tuned models. Install the optional
 Hub client with `python3 -m pip install './framework[hf]'`, or use the
 [one-command installer](../docs/quickstart.md#one-command-installation), which also
 builds the native engine. `-m FILE` uses local weights without the Hub dependency.

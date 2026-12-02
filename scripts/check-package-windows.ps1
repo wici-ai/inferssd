@@ -11,7 +11,7 @@ $temporary = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
 $work = Join-Path $temporary ('iw-check-' + [Guid]::NewGuid().ToString('N').Substring(0,12))
 [IO.Directory]::CreateDirectory($work) | Out-Null
 $previousPath = $env:PATH
-$names = 'INFERSSD_HOME', 'INFERSSD_BIN_DIR', 'INFERSSD_PACKAGES', 'INFERSSD_RESOURCES', 'INFERSSD_LLAMA_DIR', 'INFERSSD_REF', 'INFERSSD_FROM_SOURCE', 'PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV'
+$names = 'INFERSSD_HOME', 'INFERSSD_BIN_DIR', 'INFERSSD_PACKAGES', 'INFERSSD_RESOURCES', 'INFERSSD_REF', 'INFERSSD_FROM_SOURCE', 'PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV'
 $previous = @{}
 foreach ($key in $names) { $previous[$key] = [Environment]::GetEnvironmentVariable($key, 'Process') }
 try {
@@ -32,8 +32,8 @@ try {
   $python = Join-Path $package 'python\python.exe'
   & $python -I -X utf8 (Join-Path $PSScriptRoot 'check-package-windows.py') $package $work
   if ($LASTEXITCODE -ne 0) { throw 'Relocated package checks failed.' }
-  & (Join-Path $package 'llama-ssd\llama-server.exe') --version
-  if ($LASTEXITCODE -ne 0) { throw 'Relocated SSD runtime failed.' }
+  & (Join-Path $package 'bin\inferssd.exe') llama completion --help | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Relocated completion tool failed.' }
   $listing = $manifest | Select-Object *
   $listing | Add-Member -Force -NotePropertyName url -NotePropertyValue ([Uri]$archivePath).AbsoluteUri
   $listPath = Join-Path $work 'latest.json'

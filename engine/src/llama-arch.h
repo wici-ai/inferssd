@@ -144,6 +144,7 @@ enum llm_arch {
     LLM_ARCH_KIMI_K3 = 129,
     // 130 is reserved for the retired draft architecture.
     LLM_ARCH_UNKNOWN = 131,
+    LLM_ARCH_ERGO = 132,
 };
 
 enum llm_kv {
@@ -466,6 +467,9 @@ enum llm_tensor {
     LLM_TENSOR_FFN_RESID_BETA,
     LLM_TENSOR_FFN_RESID_ALPHA,
     LLM_TENSOR_FFN_POST_EXP_NORM,
+    LLM_TENSOR_ATTN_RESID_SCALE,
+    LLM_TENSOR_FFN_RESID_SCALE,
+    LLM_TENSOR_FFN_POST_NORM_SHEXP,
     LLM_TENSOR_FFN_PRE_EXP_NORM,
     LLM_TENSOR_ATTN_RESID_BETA,
     LLM_TENSOR_ATTN_RESID_ALPHA,

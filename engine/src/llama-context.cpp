@@ -215,7 +215,7 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
-    cpu_sink_enabled = ssd_runtime && !ssd_runtime->settings.sources()->empty();
+    cpu_sink_enabled = !model.ssd_weights() && ssd_runtime && !ssd_runtime->settings.sources()->empty();
     dense_gpu_phase_gate_enabled = cpu_sink_enabled;
     if (cpu_sink_enabled) {
         if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
@@ -247,7 +247,7 @@ llama_context::llama_context(
     cpu_prefill_output_sizing_enabled = ssd_runtime != nullptr;
     if (cpu_prefill_output_sizing_enabled) { sched_reserve_n_outputs = cparams.n_seq_max; }
 
-    cparams.op_offload = params.op_offload;
+    cparams.op_offload = !model.ssd_weights() && params.op_offload;
     cparams.kv_unified = params.kv_unified;
 
     // initialized later

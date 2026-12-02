@@ -503,7 +503,8 @@ void ggml_backend_tensor_copy(const struct ggml_tensor * src, struct ggml_tensor
         return;
     }
 
-    if (ggml_backend_buffer_is_host(src->buffer)) {
+    if (ggml_backend_buffer_is_host(src->buffer) &&
+            ggml_backend_buffer_get_usage(src->buffer) != GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT) {
         ggml_backend_tensor_set(dst, src->data, 0, ggml_nbytes(src));
     } else if (ggml_backend_buffer_is_host(dst->buffer)) {
         ggml_backend_tensor_get(src, dst->data, 0, ggml_nbytes(src));
@@ -886,9 +887,9 @@ static int ggml_backend_sched_backend_id(ggml_backend_sched_t sched, ggml_backen
 }
 
 static bool ggml_backend_sched_buffer_eligible(ggml_backend_t backend, ggml_backend_buffer_t buffer) {
-    // Even a shared-memory GPU stages these views in its normal device buffers.
-    return buffer->usage != GGML_BACKEND_BUFFER_USAGE_SSD_KV ||
-        ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
+    const bool cpu_only = buffer->usage == GGML_BACKEND_BUFFER_USAGE_SSD_KV ||
+        buffer->usage == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT;
+    return !cpu_only || ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
 }
 
 static int ggml_backend_sched_backend_from_buffer(ggml_backend_sched_t sched, const struct ggml_tensor * tensor, const struct ggml_tensor * op) {
@@ -960,6 +961,22 @@ static int ggml_backend_sched_stream_item(ggml_backend_sched_t sched, const stru
 
 // returns the backend that should be used for the node based on the current locations
 static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, struct ggml_tensor * tensor) {
+    // Direct file operands are materialized by the CPU executor. A backend
+    // with the same host buffer type (such as BLAS) cannot dereference them.
+    for (const auto * src : tensor->src) {
+        if (!src) { continue; }
+        const auto buffer = src->view_src ? src->view_src->buffer : src->buffer;
+        if (buffer && buffer->usage == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT) {
+            const int cpu = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
+            if (cpu >= 0) {
+                SET_CAUSE(tensor, "1.ssd");
+                return cpu;
+            }
+            if (!sched->unplaceable) { sched->unplaceable = tensor; }
+            return -1;
+        }
+    }
+
     // assign pre-allocated nodes to their backend
     int cur_backend_id = ggml_backend_sched_backend_from_buffer(sched, tensor, tensor);
     if (cur_backend_id != -1) {

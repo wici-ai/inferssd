@@ -90,31 +90,22 @@ case-insensitive. `-hff` takes precedence over the suffix and selects one exact 
 including paths in subdirectories. Model access supports `HF_TOKEN`. Use `-m` for a
 local model, or `--model-dir` to choose storage. Keep all shards together.
 
-On Windows x64 and Apple Silicon, InferSSD compares the total size of the local GGUF
-inputs, including split shards and the projector, with available physical RAM. The
-launcher keeps room for the context and the rest of the process. When the weights
-exceed the resulting budget, InferSSD streams them directly from SSD through a CPU
-runtime built on llama.cpp `b12900`. This works without a model profile. The runtime
-reads weight ranges as graph operations need them, tiles large matrix operations and
-fetches the routed experts of a MoE. Swap and GPU memory are excluded from the weight
-budget. Large context, batch, and activation buffers still need available RAM.
+On Windows x64 and Apple Silicon, InferSSD uses facts from its bundled engine to size the
+GGUF's resident weights across all shards. The shared launch strategy accounts for a
+projector and reserves RAM for the context and the rest of the process. When the weights
+exceed that budget, the bundled engine reads them directly from SSD. Tuned checkpoints
+continue to use the native expert tiers for the weights they already stream. Both
+checkpoint types can be launched with `inferssd serve` or `inferssd cli`.
 
-Compatible tuned checkpoints can use the existing expert and GPU runtime when their
-resident weights fit. Other models that fit can use the bundled ordinary llama.cpp
-runtime. The oversized check applies to `--runtime auto`, `--runtime llama.cpp`, and
-`--runtime ssd`. `--ssd-weight-budget-mib N` sets a lower weight limit and selects the
-generic SSD runtime. GPU placement and engine-specific tuning settings require the
-optimized engine. The generic SSD path uses the CPU and reports an error if a requested
-operation cannot fit its working set in the budget.
-
-`inferssd llama` accepts upstream arguments. Its inference tools use the same
-budgeted SSD runtime on Windows x64 and Apple Silicon, including `llama serve`,
-`llama mtmd-cli`, and `llama tts`. For example, set a 512 MiB weight budget or serve an
-embedding model:
+`--ssd-weight-budget-mib N` selects bounded direct reads and sets the most RAM the
+engine may use for staging weights. Context, batch and activation buffers use additional
+memory. Automatic bounded launches default to a 2,048-token context unless you specify
+`--context`. Use `inferssd llama help` to list the bundled tools and use each tool's
+`--help` for its native arguments.
 
 ```sh
 inferssd serve -m /path/on/ssd/model.gguf --ssd-weight-budget-mib 512 --context 2048
-inferssd llama serve -hf ggml-org/embeddinggemma-2-GGUF:Q8_0 --embeddings --no-mmproj
+inferssd serve -hf ggml-org/embeddinggemma-2-GGUF:Q8_0 --embedding --no-mmproj
 ```
 
 The typed `serve` and `cli` commands keep the tested quantization defaults, then try

@@ -2362,6 +2362,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_DIO"));
     add_opt(common_arg(
+        {"--ssd-weight-budget-mib"}, "N",
+        "place GGUF weights on SSD with a CPU staging budget of at least 2 MiB",
+        [](common_params & params, int value) {
+            if (value < 2) {
+                throw std::invalid_argument("SSD weight budget must be at least 2 MiB");
+            }
+            params.ssd_weight_budget = uint64_t(value) << 20;
+        }));
+    add_opt(common_arg(
         {"--defer-experts"},
         "defer expert mmap residency to reduce load-time host RSS",
         [](common_params & params) {

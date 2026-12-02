@@ -389,7 +389,7 @@ def render_golden(case, strategy):
         if name == "write_exclusive":
             written[arguments[0]] = arguments[1]
             return Reply()
-        if name in ("engine_gpu_backends", "machine_characteristics"):
+        if name in ("engine_gpu_backends", "machine_characteristics", "available_memory"):
             return Reply(case["host"].get(name))
         return Reply(case["host"][name])
 

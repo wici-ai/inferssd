@@ -451,6 +451,9 @@ No administrator rights are used. Models, settings and previous releases are pre
         $preset = 'windows-llvm'
         $vulkan = ''
         $targets = 'inferssd-server inferssd-cpuprobe inferssd-ssdprobe'
+        $targets += ' llama-batched-bench llama-bench llama-cli llama-completion llama-cvector-generator ' +
+            'llama-export-lora llama-fit-params llama-gguf-split llama-imatrix llama-mtmd-cli ' +
+            'llama-mtmd-debug llama-perplexity llama-quantize llama-tokenize llama-tts'
         if ($backend -eq 'CUDA') {
             if (-not $env:CUDA_PATH -or -not (Test-Path -LiteralPath (Join-Path $env:CUDA_PATH 'bin\nvcc.exe'))) {
                 throw 'inferssd: an NVIDIA GPU was found: install the CUDA toolkit (it sets CUDA_PATH).'

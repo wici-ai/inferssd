@@ -23,9 +23,8 @@ inferssd-<version>-macos-arm64/
   bin/inferssd               the command, on the package's own Python
   bin/inferssd-server        the engine, its libraries beside it
   bin/inferssd-cpuprobe, bin/inferssd-ssdprobe
+  bin/llama-*                inference and utilities from the same engine
   python/                    CPython 3.12 with the framework and Hugging Face support
-  llama.cpp/                 upstream compatibility tools
-  llama-ssd/                 direct SSD inference tools for over-budget GGUF weights
   templates/                 the models' chat templates
   engine-resources.json      the engine descriptor, with paths relative to it
   activate                   makes this directory the installed engine

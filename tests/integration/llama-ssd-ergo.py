@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare resident, forced SSD and installed automatic Ergo inference."""
+"""Compare resident and bounded SSD Ergo inference through the engine and launcher."""
 
 import argparse
 import hashlib
@@ -69,18 +69,26 @@ def run_model(
     env = dict(
         os.environ,
         INFERSSD_SSD_STATS="1",
+        INFERSSD_HOME=str(directory / "home"),
         LLAMA_ARG_LOG_VERBOSITY="4",
         LLAMA_ARG_THREADS="2",
         LLAMA_ARG_N_PARALLEL="1",
     )
     env.pop("INFERSSD_LLAMA_DIR", None)
     env.pop("INFERSSD_SSD_WEIGHT_BUDGET_BYTES", None)
-    if weight_budget is not None:
-        env["INFERSSD_SSD_WEIGHT_BUDGET_BYTES"] = str(weight_budget)
     log = directory / f"{name}.log"
     command = [str(binary)]
-    if name == "auto":
+    launched = name in ("auto", "launcher")
+    native = binary.stem == "inferssd-server" or name == "launcher"
+    if launched:
         command.append("serve")
+    if weight_budget is not None:
+        if native:
+            command.extend(
+                ["--ssd-weight-budget-mib", str(weight_budget // (1024 * 1024))]
+            )
+        else:
+            env["INFERSSD_SSD_WEIGHT_BUDGET_BYTES"] = str(weight_budget)
     command.extend(
         [
             "-m",
@@ -89,13 +97,15 @@ def run_model(
             "127.0.0.1",
             "--port",
             str(port),
-            "--context" if name == "auto" else "-c",
+            "--context" if launched else "-c",
             "256",
             "--no-mmproj",
         ]
     )
-    if name != "auto":
+    if not launched:
         command.extend(["-ngl", "0", "--fit", "off", "--no-warmup"])
+        if native:
+            command.extend(["--device", "none", "--no-repack"])
     captured = []
     chat_tokens = None
     with log.open("wb") as stream:
@@ -111,7 +121,7 @@ def run_model(
             start_new_session=sys.platform != "win32",
         )
         try:
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + (900 if launched else 30)
             while True:
                 if time.monotonic() >= deadline or process.poll() is not None:
                     raise RuntimeError(f"{name} server failed to start, see {log}")
@@ -187,9 +197,28 @@ def run_model(
                     raise RuntimeError(
                         f"{name} did not complete the multiline chat request"
                     )
+            if name == "launcher":
+                lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+                receipt = next(
+                    (
+                        json.loads(line)
+                        for line in lines
+                        if line.startswith('{"settings":')
+                    ),
+                    None,
+                )
+                if receipt is None or receipt.get("ssd_weights", {}).get(
+                    "budget_mib"
+                ) != (weight_budget // (1024 * 1024)):
+                    raise RuntimeError(
+                        f"installed launcher did not request the expected SSD budget, see {log}"
+                    )
+                engine_log = Path(receipt["settings"]).parent / "server.log"
+                (directory / "launcher-engine.log").write_bytes(engine_log.read_bytes())
         finally:
             stop(process)
-    lines = log.read_text(encoding="utf-8", errors="replace")
+    evidence_log = directory / "launcher-engine.log" if name == "launcher" else log
+    lines = evidence_log.read_text(encoding="utf-8", errors="replace")
     entries = [json.loads(line) for line in IO_STATS.findall(lines)]
     if name == "resident":
         if entries:
@@ -220,9 +249,37 @@ def run_model(
     return captured, stats, vocabulary_size, chat_tokens
 
 
+def compare_probabilities(reference, actual, logprob_tolerance):
+    if len(reference) != len(actual):
+        raise RuntimeError("inference returned a different number of sampled positions")
+    largest = 0.0
+    for left, right in zip(reference, actual, strict=True):
+        if left["tokens"] != right["tokens"]:
+            raise RuntimeError("resident and streamed token IDs differ")
+        left_probs, right_probs = (
+            left["completion_probabilities"],
+            right["completion_probabilities"],
+        )
+        for a, b in zip(left_probs, right_probs, strict=True):
+            a_by_id = {p["id"]: p["logprob"] for p in a["top_logprobs"]}
+            b_by_id = {p["id"]: p["logprob"] for p in b["top_logprobs"]}
+            if a_by_id.keys() != b_by_id.keys():
+                raise RuntimeError(
+                    "resident and streamed probability token sets differ"
+                )
+            largest = max(largest, abs(a["logprob"] - b["logprob"]))
+            for token, score in a_by_id.items():
+                largest = max(largest, abs(score - b_by_id[token]))
+    if not largest <= logprob_tolerance:
+        raise RuntimeError(
+            f"resident and streamed log probabilities differ by {largest}"
+        )
+    return largest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("server", type=Path, help="patched llama-server binary")
+    parser.add_argument("server", type=Path, help="bundled inferssd-server binary")
     parser.add_argument(
         "model", type=Path, help="synthetic 4-layer Ergo GGUF from make-ergo-fixture.py"
     )
@@ -266,16 +323,21 @@ def main():
         budget,
         check_chat=args.check_chat,
     )
-    if resident != streamed:
-        raise RuntimeError(
-            "resident and forced SSD tokens or reported probabilities differ"
-        )
+    # Apple BLAS can compute resident BF16 matrix products with F32 inputs.
+    # The CPU SSD backend uses the native BF16 dot kernel for file operands.
+    tolerance = (
+        0.02 if sys.platform == "darwin" and server.stem == "inferssd-server" else 0.0
+    )
+    maximum_logprob_delta = compare_probabilities(resident, streamed, tolerance)
     evidence = {
         "model_bytes": args.model.stat().st_size,
         "model_sha256": hashlib.sha256(args.model.read_bytes()).hexdigest(),
         "positions_compared": len(resident),
         "vocab_size": vocabulary_size,
-        "identical_tokens_and_probabilities": True,
+        "identical_tokens_and_probabilities": maximum_logprob_delta == 0,
+        "identical_tokens": True,
+        "maximum_logprob_delta": maximum_logprob_delta,
+        "logprob_tolerance": tolerance,
         "ssd_io": direct,
     }
     if args.check_chat:
@@ -284,22 +346,22 @@ def main():
             "ssd": streamed_chat,
         }
     if args.inferssd is not None:
-        automatic, auto_stats, _, automatic_chat = run_model(
+        native = server.stem == "inferssd-server"
+        launched, launcher_stats, _, launcher_chat = run_model(
             args.inferssd.resolve(strict=True),
             model,
             args.output,
-            "auto",
+            "launcher" if native else "auto",
             vocabulary_size,
+            budget if native else None,
             check_chat=args.check_chat,
         )
-        if resident != automatic:
-            raise RuntimeError(
-                "resident and automatic SSD tokens or reported probabilities differ"
-            )
-        evidence["auto_identical_tokens_and_probabilities"] = True
-        evidence["auto_ssd_io"] = auto_stats
+        launcher_delta = compare_probabilities(resident, launched, tolerance)
+        evidence["launcher_identical_tokens_and_probabilities"] = launcher_delta == 0
+        evidence["launcher_maximum_logprob_delta"] = launcher_delta
+        evidence["launcher_ssd_io"] = launcher_stats
         if args.check_chat:
-            evidence["chat_completion_tokens"]["auto"] = automatic_chat
+            evidence["chat_completion_tokens"]["launcher"] = launcher_chat
     (args.output / "result.json").write_text(json.dumps(evidence, indent=2) + "\n")
     print(json.dumps(evidence, indent=2))
 

@@ -6,17 +6,15 @@ from __future__ import annotations
 import errno
 import io
 import json
-import struct
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from inferssd.app import chat, command, compat, hub
+from inferssd.app import chat, command, hub
 from inferssd.cli import main
 from inferssd.engine import command as engine_command
-from inferssd.launch import weight_budget
 from inferssd.platform.policy import Policy
 
 
@@ -161,9 +159,6 @@ def ready_app(tmp_path, monkeypatch):
         ),
     )
     monkeypatch.setattr(command, "physical_memory", lambda: 48 << 30)
-    monkeypatch.setattr(
-        weight_budget, "physical_memory", lambda: weight_budget.PhysicalMemory(48 << 30, 24 << 30)
-    )
     monkeypatch.setattr(sys, "platform", "darwin")
     model = tmp_path / "model.gguf"
     model.write_bytes(b"GGUF")
@@ -253,20 +248,10 @@ def test_serve_forwards_the_requested_api_mode(ready_app, monkeypatch, flag):
     assert command.typed_command.inputs(launch.call_args.args[0]).extra == (flag,)
 
 
-@pytest.fixture
-def packaged_llama(ready_app, monkeypatch):
-    monkeypatch.delenv("INFERSSD_LLAMA_DIR", raising=False)
-    root = ready_app.parent / "llama.cpp"
-    root.mkdir()
-    (root / "llama").touch()
-    return root
-
-
-def test_generic_hf_model_is_resolved_once_before_resident_serve(packaged_llama, monkeypatch):
-    run = Mock(return_value=0)
-    model = packaged_llama.parent / "model.gguf"
-    download = Mock(return_value=hub.Download(model))
-    monkeypatch.setattr(compat, "run_tool", run)
+def test_generic_hf_model_reuses_the_native_owned_launch(ready_app, monkeypatch):
+    launch = Mock(return_value=0)
+    download = Mock(return_value=hub.Download(ready_app))
+    monkeypatch.setattr(command.typed_command, "run", launch)
     monkeypatch.setattr(command, "download", download)
     assert (
         main(
@@ -280,250 +265,27 @@ def test_generic_hf_model_is_resolved_once_before_resident_serve(packaged_llama,
                 "--no-mmproj",
                 "--context",
                 "512",
-            ]
+            ],
         )
         == 0
     )
     download.assert_called_once()
     assert download.call_args.args[:2] == ("owner/model:q8_0", "main")
     assert download.call_args.kwargs == {"filename": "sub dir/model.gguf", "auto_projector": False}
-    assert run.call_args.args == (
-        packaged_llama,
-        [
-            "serve",
-            "-m",
-            str(model),
-            "--no-mmproj",
-            "-c",
-            "512",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "8080",
-            "--embedding",
-        ],
-        None,
-    )
-
-
-@pytest.mark.parametrize(("source", "runtime"), [("local", "auto"), ("hub", "llama.cpp")])
-def test_ergo_gguf_uses_the_backported_engine_below_the_ram_budget(
-    packaged_llama, monkeypatch, capsys, source, runtime
-):
-    root = packaged_llama.parent
-    streaming = root / "llama-ssd"
-    streaming.mkdir()
-    (streaming / "llama-server").touch()
-    model = root / "test.gguf"
-    key, architecture = b"general.architecture", b"ergo"
-    model.write_bytes(
-        struct.pack("<4sIQQQ", b"GGUF", 3, 0, 1, len(key))
-        + key
-        + struct.pack("<IQ", 8, len(architecture))
-        + architecture
-    )
-    run = Mock(return_value=0)
-    download = Mock(return_value=hub.Download(model))
-    monkeypatch.setattr(compat, "run_tool", run)
-    monkeypatch.setattr(command, "download", download)
-    selector = ["-m", str(model)] if source == "local" else ["-hf", "owner/ergo-gguf"]
-
-    assert main(["serve", *selector, "--runtime", runtime]) == 0
-
-    assert download.call_count == (source == "hub")
-    assert run.call_args.args[0] == streaming
-    assert run.call_args.args[1][:3] == ["serve", "-m", str(model)]
-    assert run.call_args.kwargs["weight_budget_bytes"] > model.stat().st_size
-    assert "architecture=ergo" in capsys.readouterr().err
-
-
-def test_packaged_llama_routes_known_checkpoints_to_ssd_by_default(packaged_llama, monkeypatch):
-    run = Mock(return_value=0)
-    launch = Mock(return_value=0)
-    download = Mock(return_value=hub.Download(packaged_llama.parent / "model.gguf"))
-    monkeypatch.setattr(compat, "run_tool", run)
-    monkeypatch.setattr(command, "download", download)
-    monkeypatch.setattr(command.typed_command, "run", launch)
-    repo = next(iter(hub.MODELS))
-    assert main(["serve", "-hf", repo]) == 0
-    launch.assert_called_once()
-    run.assert_not_called()
-    assert main(["serve", "-hf", repo, "--runtime", "llama.cpp"]) == 0
-    assert run.call_args.args[0] == packaged_llama
-
-
-@pytest.mark.parametrize(
-    ("platform", "runtime"),
-    [("darwin", "auto"), ("windows", "ssd"), ("windows", "llama.cpp")],
-)
-def test_oversized_split_launches_only_the_streaming_server(
-    packaged_llama, monkeypatch, capsys, platform, runtime
-):
-    root = packaged_llama.parent
-    suffix = ".exe" if platform == "windows" else ""
-    (packaged_llama / ("llama" + suffix)).touch()
-    streaming = root / "llama-ssd"
-    streaming.mkdir()
-    server = streaming / ("llama-server" + suffix)
-    server.touch()
-    monkeypatch.setattr(command, "host_platform", lambda: platform)
-    monkeypatch.setattr(compat, "host_platform", lambda: platform)
-    mib = command.MIB
-    model = root / "novel-00001-of-00002.gguf"
-    second = root / "novel-00002-of-00002.gguf"
-    projector = root / "mmproj.gguf"
-    for path, size in ((model, 200 * mib), (second, 350 * mib), (projector, 50 * mib)):
-        with path.open("wb") as stream:
-            stream.truncate(size)
-    monkeypatch.setattr(
-        weight_budget, "physical_memory", lambda: weight_budget.PhysicalMemory(1 << 30, 512 * mib)
-    )
-    download = Mock(return_value=hub.Download(model, projector))
-    monkeypatch.setattr(command, "download", download)
-    launch = Mock()
-    monkeypatch.setattr(command.typed_command, "run", launch)
-    capture = Mock(return_value=SimpleNamespace(returncode=0))
-    arguments = ["serve", "-hf", "example/model", "--runtime", runtime, "--embedding"]
-    if platform == "windows":
-        monkeypatch.setattr(compat.subprocess, "run", capture)
-        assert main(arguments) == 0
-    else:
-        capture.side_effect = SystemExit(0)
-        monkeypatch.setattr(compat.os, "execve", capture)
-        with pytest.raises(SystemExit) as exc:
-            main(arguments)
-        assert exc.value.code == 0
-
-    download.assert_called_once()
-    launch.assert_not_called()
-    capture.assert_called_once()
-    if platform == "windows":
-        argv = capture.call_args.args[0]
-        env = capture.call_args.kwargs["env"]
-    else:
-        executable, argv, env = capture.call_args.args
-        assert executable == server
-    assert argv[:5] == [str(server), "-m", str(model), "--mmproj", str(projector)]
-    assert argv[5:14] == [
-        "--fit",
-        "off",
-        "-ngl",
-        "0",
-        "--no-warmup",
-        "-c",
-        "2048",
-        "--host",
-        "127.0.0.1",
-    ]
-    assert argv[-1] == "--embedding"
-    assert env[compat.SSD_WEIGHT_BUDGET_ENV] == str(256 * mib)
-    message = capsys.readouterr().err
-    assert f"gguf_bytes={600 * mib}" in message
-    assert f"physical_available_bytes={512 * mib}" in message
-
-
-def test_explicit_weight_cap_uses_streaming_for_a_small_local_model(packaged_llama, monkeypatch):
-    root = packaged_llama.parent
-    streaming = root / "llama-ssd"
-    streaming.mkdir()
-    (streaming / "llama-cli").touch()
-    execute = Mock(side_effect=SystemExit(0))
-    monkeypatch.setattr(compat.os, "execve", execute)
-    model = root / "model.gguf"
-
-    with pytest.raises(SystemExit) as exc:
-        main(["cli", "-m", str(model), "--ssd-weight-budget-mib", "64", "-p", "hello"])
-    assert exc.value.code == 0
-
-    _, argv, env = execute.call_args.args
-    assert argv[:3] == [str(streaming / "llama-cli"), "-m", str(model)]
-    assert argv[-3:] == ["-p", "hello", "--single-turn"]
-    assert env[compat.SSD_WEIGHT_BUDGET_ENV] == str(64 * command.MIB)
-
-
-def test_auto_counts_local_snapshot_symlink_siblings(packaged_llama, monkeypatch, capsys):
-    root = packaged_llama.parent
-    streaming = root / "llama-ssd"
-    streaming.mkdir()
-    (streaming / "llama-server").touch()
-    snapshot = root / "snapshots" / "revision"
-    snapshot.mkdir(parents=True)
-    blobs = root / "blobs"
-    blobs.mkdir()
-    for index, size in ((1, 1 * command.MIB), (2, 5 * command.MIB)):
-        blob = blobs / str(index)
-        with blob.open("wb") as stream:
-            stream.truncate(size)
-        try:
-            (snapshot / f"model-{index:05d}-of-00002.gguf").symlink_to(blob)
-        except OSError as exc:
-            if getattr(exc, "winerror", None) == 1314:
-                pytest.skip("this Windows user cannot create symbolic links")
-            raise
-    model = snapshot / "model-00001-of-00002.gguf"
-    monkeypatch.setattr(
-        weight_budget,
-        "physical_memory",
-        lambda: weight_budget.PhysicalMemory(1 << 30, 260 * command.MIB),
-    )
-    run = Mock(return_value=0)
-    monkeypatch.setattr(compat, "run_tool", run)
-
-    assert main(["serve", "-m", str(model)]) == 0
-
-    assert run.call_args.args[0] == streaming
-    assert run.call_args.args[1][:3] == ["serve", "-m", str(model)]
-    assert run.call_args.kwargs["weight_budget_bytes"] == 4 * command.MIB
-    assert f"gguf_bytes={6 * command.MIB}" in capsys.readouterr().err
-
-
-def test_explicit_weight_cap_cannot_exceed_available_ram(packaged_llama, capsys):
-    model = packaged_llama.parent / "model.gguf"
-    with pytest.raises(SystemExit):
-        main(["serve", "-m", str(model), "--ssd-weight-budget-mib", str(20 * 1024)])
-    assert "at most 18432" in capsys.readouterr().err
-
-
-def test_oversized_model_fails_closed_if_streaming_runtime_is_missing(
-    packaged_llama, monkeypatch, capsys
-):
-    model = packaged_llama.parent / "model.gguf"
-    with model.open("wb") as stream:
-        stream.truncate(512 * command.MIB)
-    # The manually configured stock package must not replace the SSD runtime.
-    monkeypatch.setenv("INFERSSD_LLAMA_DIR", str(packaged_llama))
-    monkeypatch.setattr(
-        weight_budget,
-        "physical_memory",
-        lambda: weight_budget.PhysicalMemory(1 << 30, 512 * command.MIB),
-    )
-    run = Mock()
-    monkeypatch.setattr(compat, "run_tool", run)
-    with pytest.raises(SystemExit):
-        main(["serve", "-m", str(model), "--runtime", "llama.cpp"])
-    run.assert_not_called()
-    assert "install a package with llama-ssd" in capsys.readouterr().err
-
-
-def test_optimized_catalog_keeps_native_experts_when_the_dense_weights_fit(
-    packaged_llama, monkeypatch
-):
-    known = compat.catalog.MODELS[2]
-    model = packaged_llama.parent / known.facts.paths[0]
-    with model.open("wb") as stream:
-        stream.truncate(20 << 30)
-    download = Mock(return_value=hub.Download(model))
-    launch = Mock(return_value=0)
-    monkeypatch.setattr(command, "download", download)
-    monkeypatch.setattr(command.typed_command, "run", launch)
-    monkeypatch.setattr(
-        weight_budget, "physical_memory", lambda: weight_budget.PhysicalMemory(48 << 30, 8 << 30)
-    )
-    result = main(["serve", "-hf", known.repo, "--revision", known.revision])
-    assert result == 0
     args = launch.call_args.args[0]
-    assert args.model == model
-    assert json.loads(args.runtime_policy.read_text())["memory_budget_bytes"] == 8 << 30
+    assert args.model == ready_app and args.context == 512
+    assert args.mmproj is None
+    assert command.typed_command.inputs(args).extra == ("--embedding",)
+
+
+def test_explicit_weight_cap_reaches_the_owned_launch(ready_app, monkeypatch):
+    launch = Mock(return_value=0)
+    monkeypatch.setattr(command.typed_command, "run", launch)
+
+    assert main(["serve", "-m", str(ready_app), "--ssd-weight-budget-mib", "64"]) == 0
+
+    args = launch.call_args.args[0]
+    assert args.ssd_weight_budget_mib == 64
 
 
 def test_missing_engine_fails_before_download(tmp_path, monkeypatch):

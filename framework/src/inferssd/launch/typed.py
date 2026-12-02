@@ -38,7 +38,14 @@ from inferssd.launch.types import (
 )
 from inferssd.machine.identity import TIER_BACKENDS
 from inferssd.strategy.inputs import ModelFacts, model_facts_from, runtime_facts_from
-from inferssd.strategy.launch import DraftHead, Planned, plan
+from inferssd.strategy.launch import (
+    SSD_WEIGHT_BUDGET_OPTION,
+    WEIGHT_STREAMING_PLATFORMS,
+    DraftHead,
+    Planned,
+    plan,
+    weight_streaming_budget,
+)
 
 # The architectures whose NextN block the engine drafts with (MTP), from a head file published
 # with the model.
@@ -154,6 +161,7 @@ class LaunchSpec:
     tensor_split: Optional[str] = None
     mmproj: Optional[str] = None
     no_ssd_experts: bool = False
+    weight_budget_mib: Optional[int] = None
 
 
 def gpu_arguments(spec: LaunchSpec) -> list[str]:
@@ -443,7 +451,8 @@ def _resolve(
         raise ValueError("launch platform differs from the observed host")
     # Host paths follow the launch platform's conventions, wherever this resolver runs.
     os_path = ntpath if platform == "windows" else posixpath
-    model = s.text("resolved_path", spec.model)
+    # Numbered shard names can be symlinks to content-addressed Hub blobs.
+    model = spec.model if os_path.isabs(spec.model) else s.text("absolute_path", spec.model)
     resources = spec.resources
     if resources is not None and resources.platform not in (None, platform):
         raise ValueError("engine resource platform differs from the selected platform")
@@ -468,6 +477,34 @@ def _resolve(
     experts = (
         routed is not None and facts.architecture in SSD_ARCHITECTURES and not spec.no_ssd_experts
     )
+    mmproj = s.text("absolute_path", spec.mmproj) if spec.mmproj else None
+    if mmproj is not None and not s.value("is_file", mmproj):
+        raise ValueError("missing multimodal projector: " + mmproj)
+    stream_mib = None
+    stream_inputs: dict[str, int] = {}
+    if platform in WEIGHT_STREAMING_PLATFORMS:
+        # The tuned executor already streams the expert weights it owns. Budget the
+        # bytes this launch would otherwise leave resident, including ordinary MoEs.
+        resident = facts.dense_bytes if experts else facts.total_tensor_bytes
+        if mmproj is not None:
+            resident += cast(int, s.value("file_size", mmproj))
+        available = cast(Optional[int], s.value("available_memory"))
+        if available is not None or spec.weight_budget_mib is not None:
+            stream_mib = weight_streaming_budget(
+                resident, memory, available, spec.weight_budget_mib
+            )
+            if stream_mib is not None:
+                stream_inputs = {
+                    "resident_bytes": resident,
+                    "available_memory_bytes": memory
+                    if available is None
+                    else min(memory, available),
+                    "budget_mib": stream_mib,
+                }
+    elif spec.weight_budget_mib is not None:
+        raise ValueError(f"{SSD_WEIGHT_BUDGET_OPTION} requires the Windows or macOS SSD runtime")
+    if stream_mib is not None:
+        experts = False
     if routed is not None and not experts:
         formats = Counter(dict(facts.layer_format_bytes))
         formats.update(dict(routed.format_bytes))
@@ -479,9 +516,6 @@ def _resolve(
             layer_format_bytes=tuple(formats.most_common()),
             cuda_layer_bytes=(),
         )
-    mmproj = s.text("resolved_path", spec.mmproj) if spec.mmproj else None
-    if mmproj is not None and not s.value("is_file", mmproj):
-        raise ValueError("missing multimodal projector: " + mmproj)
     # The engine's GPU backends: the descriptor's, else its build's; None when neither says.
     gpu_backends = resources.gpu_backends if resources is not None else None
     if gpu_backends is None:
@@ -489,8 +523,10 @@ def _resolve(
         gpu_backends = None if built is None else tuple(cast(list[str], built))
     # Fit ordinary weights to the available devices. K3 fits its non-expert weights before
     # the SSD tier takes the remaining memory.
-    fit_layers = bool(gpu_backends) and (
-        profile == "kimi-k3" or not experts and profile != "gemma4"
+    fit_layers = (
+        stream_mib is None
+        and bool(gpu_backends)
+        and (profile == "kimi-k3" or not experts and profile != "gemma4")
     )
     bundled = PROFILES[profile] if profile else None
     template_path = spec.template
@@ -622,7 +658,7 @@ def _resolve(
 
     def pass_sizes(planned: Optional[Planned]) -> tuple[int, int, int]:
         """The context, batch and micro-batch sizes of a launch with PLANNED."""
-        context = spec.context or AUTO_CONTEXT
+        context = spec.context or (2048 if stream_mib is not None else AUTO_CONTEXT)
         one_pass = planned is not None and planned.one_pass
         batch = spec.batch or ((context or ONE_PASS_BATCH) if one_pass else BATCH)
         ubatch = spec.ubatch or (batch if one_pass else BATCH)
@@ -639,6 +675,8 @@ def _resolve(
             command += ["--shard", shard]
         if mmproj is not None:
             command += ["--mmproj", mmproj]
+        if stream_mib is not None:
+            command += [SSD_WEIGHT_BUDGET_OPTION, str(stream_mib)]
         command += ["--ssd-settings", settings, "--ssd-telemetry", telemetry]
         if not spec.layer_events:
             command.append("--ssd-no-layer-events")
@@ -801,7 +839,7 @@ def _resolve(
         # the MTP head published with the model, looked for once the strategy runs
         drafter = (
             DraftHead(lambda: draft_head(s, model, os_path), head_facts, measure)
-            if experts and facts.architecture in DRAFT_ARCHITECTURES
+            if experts and stream_mib is None and facts.architecture in DRAFT_ARCHITECTURES
             else None
         )
         # The strategy fills what the user left unset; the checks below see the result.
@@ -893,6 +931,8 @@ def _resolve(
     }
     if planned is not None:
         output["strategy"] = planned.receipt
+    if stream_inputs:
+        output["ssd_weights"] = stream_inputs
     s.emit(json.dumps(output, ensure_ascii=False) + "\n")
 
 

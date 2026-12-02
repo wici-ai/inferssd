@@ -1146,7 +1146,7 @@ common_init_result::common_init_result(common_params & params) :
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
-    if (params.fit_params) {
+    if (params.fit_params && !params.ssd_weight_budget) {
         LOG_INF("%s: fitting params to device memory, for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on\n", __func__);
         common_fit_params(params.model.get_paths(), &mparams, &cparams,
             params.tensor_split,
@@ -1503,7 +1503,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
     mparams.defer_experts   = params.defer_experts;
-    mparams.ssd_homes       = params.ssd_enabled;
+    mparams.ssd_weight_budget = params.ssd_weight_budget;
+    mparams.ssd_homes       = params.ssd_enabled && !params.ssd_weight_budget;
     mparams.mtp             = params.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
 
     if (params.kv_overrides.empty()) {

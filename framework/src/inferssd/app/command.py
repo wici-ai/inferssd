@@ -11,20 +11,14 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-from inferssd.app import compat
 from inferssd.app.hub import Download, download
 from inferssd.configuration.settings import host_platform, schema
-from inferssd.launch import typed_command, weight_budget
+from inferssd.launch import typed_command
 from inferssd.launch.resources import data_directory, installed_resources, read_resources
 from inferssd.launch.typed import LOOPBACK, connect_host, listen_host
 from inferssd.platform.captured_command import run_captured
 from inferssd.platform.resources import scope_memory
 from inferssd.platform.windows import win32
-
-MIB = 1024**2
-MIN_SSD_WEIGHT_BUDGET_MIB = 2
-SSD_PLATFORMS = ("darwin", "windows")
-SSD_BACKPORT_ARCHITECTURES = frozenset({"ergo"})
 
 
 def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -41,18 +35,7 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
             "-hf", "-hfr", "--hf-repo", help="Hugging Face repository[:quantization]"
         )
         source.add_argument("-m", "--model", type=Path, help="local first GGUF shard (no download)")
-        parser.add_argument(
-            "--runtime",
-            choices=("auto", "ssd", "llama.cpp"),
-            default="auto",
-            help="select the runtime for models that fit in RAM; over-budget models use SSD",
-        )
-        parser.add_argument(
-            "--ssd-weight-budget-mib",
-            type=int,
-            metavar="N",
-            help="force generic SSD streaming with at most N MiB of staged weights",
-        )
+        typed_command.weight_budget_option(parser)
         parser.add_argument(
             "-hff", "--hf-file", help="exact GGUF path inside the Hugging Face repo"
         )
@@ -179,20 +162,6 @@ def default_policy(state: Path) -> dict[str, object]:
     }
 
 
-def ssd_weight_budget(available_bytes: int, requested_mib: Optional[int] = None) -> int:
-    reserve = max(256 * MIB, available_bytes // 4)
-    automatic = max(0, available_bytes - reserve)
-    if requested_mib is None:
-        return automatic
-    requested = requested_mib * MIB
-    if requested_mib < MIN_SSD_WEIGHT_BUDGET_MIB or requested > automatic:
-        raise ValueError(
-            f"--ssd-weight-budget-mib must be at least {MIN_SSD_WEIGHT_BUDGET_MIB} and at most "
-            f"{automatic // MIB} with the available RAM and runtime reserve"
-        )
-    return requested
-
-
 def _resolved_model(args: argparse.Namespace, projector: Optional[Path]) -> Download:
     if args.hf_repo:
         fetched = download(
@@ -211,60 +180,6 @@ def _resolved_model(args: argparse.Namespace, projector: Optional[Path]) -> Down
     return Download(model, projector)
 
 
-def _optimized_checkpoint(args: argparse.Namespace, resolved: Download, budget: int) -> bool:
-    known = compat.catalog_checkpoint(args)
-    if known is None or args.runtime == "llama.cpp":
-        return False
-    if args.revision not in (None, "main", known.revision):
-        return False
-    if resolved.model.name != Path(known.facts.paths[0]).name:
-        return False
-    auxiliary = resolved.projector.stat().st_size if resolved.projector is not None else 0
-    return known.dense_read_bytes + auxiliary <= budget
-
-
-def _stream_model(
-    args: argparse.Namespace,
-    resources: Path,
-    host: str,
-    resolved: Download,
-    weights: int,
-    memory: weight_budget.PhysicalMemory,
-    budget: int,
-    *,
-    architecture: Optional[str] = None,
-) -> int:
-    streaming = compat.ssd_directory(resources, args.command)
-    if streaming is None:
-        if architecture is not None:
-            raise ValueError(f"GGUF architecture {architecture} requires a package with llama-ssd")
-        raise ValueError(
-            f"{weights} bytes of GGUF inputs require the InferSSD SSD streaming runtime "
-            f"({budget} bytes of weight RAM available); install a package with llama-ssd"
-        )
-    if budget < MIN_SSD_WEIGHT_BUDGET_MIB * MIB:
-        raise ValueError("insufficient available RAM for the minimum InferSSD SSD weight buffer")
-    if compat.ssd_settings_requested(args):
-        raise ValueError("generic SSD streaming cannot apply settings for the optimized runtime")
-    if args.no_ssd_experts:
-        raise ValueError("--no-ssd-experts cannot be used when SSD weight streaming is required")
-    if any(getattr(args, flag) is not None for flag in ("main_gpu", "split_mode", "tensor_split")):
-        raise ValueError(
-            "the portable SSD streaming runtime uses CPU; remove GPU placement options"
-        )
-    print(
-        "InferSSD SSD streaming (CPU): "
-        f"gguf_bytes={weights}, weight_budget_bytes={budget}, "
-        f"physical_available_bytes={memory.available_bytes}, "
-        f"physical_total_bytes={memory.total_bytes}"
-        + (f", architecture={architecture}" if architecture is not None else ""),
-        file=sys.stderr,
-    )
-    return compat.run_app(
-        streaming, args, host, resolved.projector, model=resolved.model, weight_budget_bytes=budget
-    )
-
-
 def run(args: argparse.Namespace) -> int:
     from inferssd.app.chat import chat
     from inferssd.engine.command import run_native
@@ -279,55 +194,10 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError("choose --machine or --reprofile")
     if args.hf_file is not None and not args.hf_repo:
         raise ValueError("--hf-file requires --hf-repo")
-    projector = args.mmproj.expanduser().resolve(strict=True) if args.mmproj else None
+    projector = args.mmproj.expanduser().absolute() if args.mmproj else None
+    if projector is not None and not projector.is_file():
+        raise ValueError(f"projector file does not exist: {projector}")
     resources = args.resources or installed_resources()
-    requested = args.ssd_weight_budget_mib
-    supported = host_platform() in SSD_PLATFORMS
-    if requested is not None and not supported:
-        raise ValueError("--ssd-weight-budget-mib requires the Windows or macOS SSD runtime")
-    if requested is not None and requested < MIN_SSD_WEIGHT_BUDGET_MIB:
-        raise ValueError(f"--ssd-weight-budget-mib must be at least {MIN_SSD_WEIGHT_BUDGET_MIB}")
-    if (
-        not resources.is_file()
-        and not (supported and compat.ssd_directory(resources, args.command) is not None)
-        and compat.select(args, resources) is None
-    ):
-        raise ValueError(
-            "engine not installed; run the installer (see docs/quickstart.md) "
-            "or pass --resources FILE"
-        )
-    resolved = None
-    native_memory_limit = None
-    if supported:
-        resolved = _resolved_model(args, projector)
-        memory = weight_budget.physical_memory()
-        budget = ssd_weight_budget(memory.available_bytes, requested)
-        weights = weight_budget.gguf_weight_bytes(
-            resolved.model, args.shards, projector=resolved.projector
-        )
-        if requested is None and weights <= budget:
-            architecture = weight_budget.gguf_architecture(resolved.model)
-            if architecture in SSD_BACKPORT_ARCHITECTURES:
-                return _stream_model(
-                    args,
-                    resources,
-                    host,
-                    resolved,
-                    weights,
-                    memory,
-                    budget,
-                    architecture=architecture,
-                )
-        if requested is not None or weights > budget:
-            if requested is None and _optimized_checkpoint(args, resolved, budget):
-                native_memory_limit = memory.available_bytes
-            else:
-                return _stream_model(args, resources, host, resolved, weights, memory, budget)
-    upstream = None if native_memory_limit is not None else compat.select(args, resources)
-    if upstream is not None:
-        if resolved is None:
-            return compat.run_app(upstream, args, host, projector)
-        return compat.run_app(upstream, args, host, resolved.projector, model=resolved.model)
     if not resources.is_file():
         raise ValueError(
             "engine not installed; run the installer (see docs/quickstart.md) "
@@ -344,12 +214,9 @@ def run(args: argparse.Namespace) -> int:
     state = (data_directory() / "state").resolve()
     state.mkdir(parents=True, exist_ok=True)
     policy_path = state / ("policy-" + uuid.uuid4().hex + ".json")
-    if resolved is None:
-        resolved = _resolved_model(args, projector)
+    resolved = _resolved_model(args, projector)
     model, projector = resolved.model, resolved.projector
     policy = default_policy(state)
-    if native_memory_limit is not None:
-        policy["memory_budget_bytes"] = native_memory_limit
     # Keep the policy alongside launch receipts for reproducibility.
     policy_path.write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")
     parser = argparse.ArgumentParser()
@@ -380,6 +247,8 @@ def run(args: argparse.Namespace) -> int:
         command.extend(["--mmproj", str(projector)])
     if args.no_ssd_experts:
         command.append("--no-ssd-experts")
+    if args.ssd_weight_budget_mib is not None:
+        command.extend(["--ssd-weight-budget-mib", str(args.ssd_weight_budget_mib)])
     if args.context is not None:
         command.extend(["--context", str(args.context)])
     for name in ("settings", "machine"):

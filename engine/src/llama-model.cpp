@@ -2,6 +2,7 @@
 #include "ssd/model-adapter.h"
 #include "ssd/model-pages.h"
 #include "ssd/dense-homes.h"
+#include "ggml-ssd/stream/cpu-weights.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -701,6 +702,7 @@ struct llama_model::impl {
 
     // after ctxs_bufs: its device copies go before the host buffers its matrices return to
     std::unique_ptr<llama_dense_homes> dense_homes;
+    std::unique_ptr<ggml_ssd_weights, decltype(&ggml_ssd_weights_free)> ssd_weights{nullptr, ggml_ssd_weights_free};
 };
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
@@ -1090,6 +1092,28 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     case 36: type = LLM_TYPE_4B; break;
                     default: type = LLM_TYPE_UNKNOWN;
                 }
+            } break;
+        case LLM_ARCH_ERGO:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead);
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_ergo, hparams.n_block());
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm);
+                if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_NONE) {
+                    hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
+                }
+                if (hparams.n_layer_dense_lead > hparams.n_layer) {
+                    throw std::runtime_error("ergo: leading_dense_block_count exceeds the layer count");
+                }
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                hparams.set_swa_pattern(4);
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_block(), false);
+                hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+                hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
             } break;
         case LLM_ARCH_AFMOE:
             {
@@ -3617,11 +3641,11 @@ void llama_model::load_vocab(llama_model_loader & ml) {
 
 bool llama_model::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
-    const auto & use_mlock    = params.use_mlock;
+    const bool use_mlock      = !ml.ssd_weight_budget && params.use_mlock;
     const auto & tensor_split = params.tensor_split;
 
     const int n_layer      = hparams.n_layer;
-    const int n_gpu_layers = this->n_gpu_layers();
+    const int n_gpu_layers = ml.ssd_weight_budget ? 0 : this->n_gpu_layers();
     const llama_model_tensor_buft_override * original_tensor_buft_overrides = ml.tensor_buft_overrides;
 
     const bool use_mmap_buffer = true;
@@ -3630,7 +3654,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         __func__, ml.use_mmap ? "true" : "false", ml.use_direct_io ? "true" : "false");
 
     // build a list of buffer types for the CPU and GPU devices
-    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
+    pimpl->cpu_buft_list = make_cpu_buft_list(devices, !ml.ssd_weight_budget && params.use_extra_bufts, params.no_host);
     for (const auto & dev : devices) {
         buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
         // add CPU buffer types as a fallback
@@ -7560,6 +7584,51 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
                     }
                 } break;
+            case LLM_ARCH_ERGO:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+
+                    const int64_t n_ff_shexp = hparams.n_ff_shexp;
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+
+                        layer.attn_norm        = create_tensor(tn(LLM_TENSOR_ATTN_NORM,        "weight", i), {n_embd}, 0);
+                        layer.attn_post_norm   = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM,   "weight", i), {n_embd}, 0);
+                        layer.attn_resid_scale = create_tensor(tn(LLM_TENSOR_ATTN_RESID_SCALE, "weight", i), {n_embd}, 0);
+
+                        create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
+
+                        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, 0);
+                        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, 0);
+
+                        layer.ffn_norm        = create_tensor(tn(LLM_TENSOR_FFN_NORM,        "weight", i), {n_embd}, 0);
+                        layer.ffn_post_norm   = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM,   "weight", i), {n_embd}, 0);
+                        layer.ffn_resid_scale = create_tensor(tn(LLM_TENSOR_FFN_RESID_SCALE, "weight", i), {n_embd}, 0);
+
+                        if ((uint32_t) i < hparams.n_layer_dense_lead) {
+                            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+                            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
+                        } else {
+                            const int64_t n_ff_exp = hparams.n_ff_exp_ergo[i];
+
+                            layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, 0);
+                            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert}, 0);
+
+                            layer.ffn_up_exps       = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,       "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+                            layer.ffn_down_exps     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,     "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+                            layer.ffn_post_exp_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_EXP_NORM, "weight", i), {n_embd, n_expert}, 0);
+
+                            layer.ffn_up_shexp        = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,        "weight", i), {n_embd, n_ff_shexp}, 0);
+                            layer.ffn_down_shexp      = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,      "weight", i), {n_ff_shexp, n_embd}, 0);
+                            layer.ffn_post_norm_shexp = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM_SHEXP, "weight", i), {n_embd}, 0);
+                        }
+                    }
+                } break;
             case LLM_ARCH_AFMOE:
                 {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
@@ -9047,6 +9116,58 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     }
 
     // homed layers are read where they go (into the GPU, a pinned copy, or from the drive): no file read ahead
+    if (ml.ssd_weight_budget) {
+        pimpl->ssd_weights.reset(ggml_ssd_weights_create(ml.ssd_weight_budget));
+        if (!pimpl->ssd_weights) {
+            throw std::runtime_error("unable to allocate SSD CPU weight placement");
+        }
+        std::vector<ggml_backend_buffer_t> shard_buffers(ml.files.size());
+        std::vector<uint8_t> validation;
+        for (auto & [_, ctx_ptr] : ml.ctx_map) {
+            std::vector<ggml_backend_buffer_ptr> bufs;
+            for (ggml_tensor * tensor = ggml_get_first_tensor(ctx_ptr.get()); tensor;
+                    tensor = ggml_get_next_tensor(ctx_ptr.get(), tensor)) {
+                const auto * weight = ml.get_weight(ggml_get_name(tensor));
+                if (!weight) {
+                    throw std::runtime_error(format("missing SSD extent for %s", tensor->name));
+                }
+                auto & buffer = shard_buffers.at(weight->idx);
+                if (!buffer) {
+                    ggml_backend_buffer_ptr opened(ggml_ssd_buffer_open(pimpl->ssd_weights.get(), ml.paths.at(weight->idx).c_str(),
+                        0, ml.files.at(weight->idx)->size()));
+                    if (!opened) {
+                        throw std::runtime_error(format("cannot open SSD extent in %s", ml.paths.at(weight->idx).c_str()));
+                    }
+                    buffer = opened.get();
+                    bufs.push_back(std::move(opened));
+                }
+                auto * base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(buffer));
+                const size_t size = ggml_backend_buffer_get_size(buffer), bytes = ggml_nbytes(tensor);
+                if (weight->offs > size || bytes > size - weight->offs ||
+                        ggml_backend_tensor_alloc(buffer, tensor, base + weight->offs) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error(format("cannot bind SSD extent for %s", tensor->name));
+                }
+                if (ml.check_tensors) {
+                    const size_t element = ggml_type_size(tensor->type);
+                    validation.resize(std::min(bytes, size_t(64 * 1024) / element * element));
+                    for (size_t at = 0; at < bytes;) {
+                        const size_t count = std::min(validation.size(), bytes - at);
+                        ggml_backend_tensor_get(tensor, validation.data(), at, count);
+                        if (!ggml_validate_row_data(tensor->type, validation.data(), count)) {
+                            throw std::runtime_error(format("invalid SSD data in %s", tensor->name));
+                        }
+                        at += count;
+                    }
+                }
+            }
+            pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
+        }
+        LLAMA_LOG_INFO("InferSSD native SSD weights: gguf_bytes=%zu, weight_budget_bytes=%zu, architecture=%s\n",
+            size_t(ml.n_bytes), ml.ssd_weight_budget, llm_arch_name(arch));
+        ml.tensor_buft_overrides = original_tensor_buft_overrides;
+        return !params.progress_callback || params.progress_callback(1.0f, params.progress_callback_user_data);
+    }
+
     ml.init_mappings(!defer_expert_mmap && ml.homed_matrices.empty(), use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
     if (defer_expert_mmap) {
@@ -9338,6 +9459,14 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     }
 
     return true;
+}
+
+ggml_ssd_weights * llama_model::ssd_weights() const {
+    return pimpl->ssd_weights.get();
+}
+
+ggml_ssd_weights * llama_model_ssd_weights(const llama_model * model) {
+    return model ? model->ssd_weights() : nullptr;
 }
 
 llama_dense_homes * llama_model::dense_homes() const {
@@ -10305,6 +10434,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_arcee>(*this, params);
             } break;
+        case LLM_ARCH_ERGO:
+            {
+                llm = std::make_unique<llm_build_ergo>(*this, params);
+            } break;
         case LLM_ARCH_AFMOE:
             {
                 llm = std::make_unique<llm_build_afmoe>(*this, params);
@@ -10451,6 +10584,7 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
+        /*.ssd_weight_budget           =*/ 0,
         /*.vocab_only                  =*/ false,
         /*.use_mmap                    =*/ true,
         /*.use_direct_io               =*/ false,
@@ -10674,6 +10808,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_MINIMAX_M2:
         case LLM_ARCH_COGVLM:
         case LLM_ARCH_PANGU_EMBED:
+        case LLM_ARCH_ERGO:
         case LLM_ARCH_AFMOE:
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_MIMO2:

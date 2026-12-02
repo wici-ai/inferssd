@@ -5,50 +5,39 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
+import subprocess
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Optional
 
-from inferssd.app import compat
-from inferssd.app.command import MIB, MIN_SSD_WEIGHT_BUDGET_MIB, SSD_PLATFORMS, ssd_weight_budget
 from inferssd.app.command import add_commands as add_app_commands
 from inferssd.app.command import run as run_app
 from inferssd.configuration.settings import host_platform
-from inferssd.launch import weight_budget
+from inferssd.launch.resources import executable, installed_resources, read_resources
 from inferssd.machine.command import add_command as add_profile_command
 from inferssd.machine.command import run as run_profile
 from inferssd.version import line, report
 
-RAW_UTILITY_COMMANDS = {
-    "--credits",
-    "--help",
-    "--licenses",
-    "--version",
-    "connect",
-    "credits",
-    "download",
+NATIVE_LLAMA_TOOLS = (
+    "batched-bench",
+    "bench",
+    "cli",
+    "completion",
+    "cvector-generator",
     "export-lora",
     "fit-params",
-    "get",
     "gguf-split",
-    "help",
-    "licenses",
+    "imatrix",
+    "mtmd-cli",
+    "mtmd-debug",
+    "perplexity",
     "quantize",
-    "results",
     "tokenize",
-    "update",
-    "version",
-}
-RAW_INFORMATION_FLAGS = {
-    "--cache-list",
-    "--completion-bash",
-    "--help",
-    "--list-devices",
-    "--usage",
-    "--version",
-    "-cl",
-    "-h",
-}
+    "tts",
+)
+NATIVE_LLAMA_ALIASES = {"client": "cli", "complete": "completion", "serve": "server"}
 
 
 def utf8_output() -> None:
@@ -60,40 +49,32 @@ def utf8_output() -> None:
 
 
 def run_llama(arguments: Sequence[str]) -> int:
-    """Dispatch only known inference commands to the packaged CPU streaming tools."""
-    if arguments and host_platform() in SSD_PLATFORMS:
-        tool, *options = arguments
-        binary = compat.SSD_TOOLS.get(tool)
-        if binary is not None:
-            # A flag as a value, such as a prompt reading "--help", must not send
-            # an inference call to the stock runtime.
-            information_only = len(options) == 1 and options[0] in RAW_INFORMATION_FLAGS
-            if not information_only:
-                root = compat.ssd_directory(tool=tool)
-                if root is None:
-                    raise ValueError(f"install a package with llama-ssd/llama-{binary} for {tool}")
-                memory = weight_budget.physical_memory()
-                budget = ssd_weight_budget(memory.available_bytes)
-                if budget < MIN_SSD_WEIGHT_BUDGET_MIB * MIB:
-                    raise ValueError(
-                        "insufficient available RAM for the minimum InferSSD SSD weight buffer"
-                    )
-                print(
-                    "InferSSD SSD streaming (CPU): "
-                    f"weight_budget_bytes={budget}, "
-                    f"physical_available_bytes={memory.available_bytes}, "
-                    f"physical_total_bytes={memory.total_bytes}",
-                    file=sys.stderr,
-                )
-                return compat.run_tool(root, arguments, weight_budget_bytes=budget)
-        elif tool not in RAW_UTILITY_COMMANDS:
-            # The pinned dispatcher has no implicit inference command. Do not
-            # forward unknown names or top-level model flags to a stock runtime.
-            raise ValueError(f"unknown or unsupported llama.cpp command {tool!r}; use llama help")
-    root = compat.directory()
-    if root is None:
-        raise ValueError("install a package with llama.cpp or set INFERSSD_LLAMA_DIR")
-    return compat.run_tool(root, arguments)
+    """Run the named tool from the same engine build and preserve its arguments."""
+    if not arguments or list(arguments) in (["help"], ["-h"], ["--help"]):
+        print(
+            "usage: inferssd llama {"
+            + ",".join((*NATIVE_LLAMA_TOOLS, "server", "version"))
+            + "} ..."
+        )
+        return 0
+    tool = NATIVE_LLAMA_ALIASES.get(arguments[0], arguments[0])
+    options = list(arguments[1:])
+    if tool in ("version", "--version") and not options:
+        tool, options = "server", ["--version"]
+    if tool != "server" and tool not in NATIVE_LLAMA_TOOLS:
+        raise ValueError(f"unknown or unsupported llama.cpp command {tool!r}; use llama help")
+    descriptor = installed_resources()
+    if not descriptor.is_file():
+        raise ValueError("engine not installed; run the installer (see docs/quickstart.md)")
+    server = Path(read_resources(descriptor).binary)
+    platform = host_platform()
+    binary = server if tool == "server" else server.with_name(executable(platform, "llama-" + tool))
+    if not binary.is_file():
+        raise ValueError(f"installed engine has no {binary.name}; reinstall the InferSSD package")
+    argv = [str(binary), *options]
+    if platform != "windows":
+        os.execv(binary, argv)
+    return subprocess.run(argv, check=False).returncode
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -114,7 +95,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     add_app_commands(commands)
     add_profile_command(commands)
-    commands.add_parser("llama", help="run llama.cpp with its full upstream arguments")
+    commands.add_parser(
+        "llama", help="run a tool from the bundled engine with its native arguments"
+    )
     if arguments[:1] == ["llama"]:
         try:
             return run_llama(arguments[1:])
