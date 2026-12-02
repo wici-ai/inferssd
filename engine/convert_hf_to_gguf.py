@@ -16,6 +16,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from enum import IntEnum
+from functools import partial
 from pathlib import Path
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Callable, ContextManager, Iterable, Iterator, Literal, Sequence, TypeVar, cast
@@ -1009,7 +1010,7 @@ class ModelBase:
     def load_hparams(dir_model: Path, is_mistral_format: bool):
         if not is_mistral_format:
             for load_hparams in (load_tiny_voca_hparams, load_kokoro_hparams, load_pockettts_hparams,
-                                 load_vllm_decision2_hparams):
+                                 load_vllm_decision2_hparams, load_inkling2_hparams):
                 if (hparams := load_hparams(dir_model)) is not None:
                     return hparams
 
@@ -1641,6 +1642,9 @@ class TextModel(ModelBase):
             # ref: https://huggingface.co/IFM/K2-Horizon-36B
             res = "k2-horizon"
 
+        if chkhsh == "5635e1c8d621dff7b4825f41f2f97b6ceb39bcf2d5c541db28577080d6efd5e5":
+            # ref: https://huggingface.co/thinkingmachines/Inkling-2-Small
+            res = "inkling2"
         if res is None:
             logger.warning("\n")
             logger.warning("**************************************************************************************")
@@ -12197,6 +12201,431 @@ class Dots3NoteModel(DeepseekV2Model):
             return
 
         yield from super().modify_tensors(data_torch, name, bid)
+
+
+def _inkling2_e4m3_table() -> np.ndarray:
+    codes = np.arange(256, dtype=np.uint8)
+    exponent = ((codes & 0x7F) >> 3).astype(np.int32)
+    mantissa = (codes & 7).astype(np.float32)
+    values = np.where(exponent == 0, np.ldexp(mantissa, -9), np.ldexp(1 + mantissa / 8, exponent - 7))
+    values = np.where(codes & 0x80, -values, values)
+    values[(codes & 0x7F) == 0x7F] = np.nan
+    return values.astype(np.float32)
+
+
+_INKLING2_E4M3 = _inkling2_e4m3_table()
+_INKLING2_E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6], dtype=np.float32)
+_INKLING2_EXPERT_CHUNK_ROWS = 128
+
+
+def _inkling2_dequant_expert_chunk(weight: Callable[[], Tensor], scale: Callable[[], Tensor], amax: Callable[[], Tensor] | None, denominator: Callable[[], Tensor] | None, name: str, expert: int, rows: slice) -> np.ndarray:
+    # Fresh lazy tensors release their mappings after each chunk instead of caching the layer.
+    packed = LazyTorchTensor.to_eager(weight().view(torch.uint8)[expert, rows]).numpy()
+    scales = LazyTorchTensor.to_eager(scale().view(torch.uint8)[expert, rows]).numpy()
+    if amax is not None:
+        block_scale = _INKLING2_E4M3[scales]
+        if np.isnan(block_scale).any():
+            raise ValueError(f"Inkling2: {name}_scale expert {expert}: E4M3FN NaN")
+        values = np.empty((packed.shape[0], packed.shape[1] * 2), dtype=np.float32)
+        values[:, 0::2] = _INKLING2_E2M1[packed & 15]
+        values[:, 1::2] = _INKLING2_E2M1[packed >> 4]
+        values.reshape(values.shape[0], -1, 16)[:] *= block_scale[:, :, None]
+        assert denominator is not None
+        a = LazyTorchTensor.to_eager(amax()[expert]).item()
+        d = LazyTorchTensor.to_eager(denominator()).item()
+        if not np.isfinite(a) or a < 0:
+            raise ValueError(f"Inkling2: {name}_amax expert {expert}: expected finite nonnegative value")
+        if not np.isfinite(d) or d <= 0:
+            raise ValueError(f"Inkling2: {name}_outer_scale_denominator expert {expert}: expected finite positive value")
+        with np.errstate(over="ignore", invalid="ignore"):
+            values *= np.float32(a) / np.float32(d)
+    else:
+        if np.any(scales == 255):
+            raise ValueError(f"Inkling2: {name}_scale expert {expert}: UE8M0 byte 255 is NaN")
+        values = _INKLING2_E4M3[packed]
+        if np.isnan(values).any():
+            raise ValueError(f"Inkling2: {name} expert {expert}: E4M3FN NaN")
+        block_scale = np.ldexp(np.ones(scales.shape, dtype=np.float32), scales.astype(np.int32) - 127)
+        with np.errstate(over="ignore", invalid="ignore"):
+            values.reshape(values.shape[0], -1, 32)[:] *= block_scale[:, :, None]
+    if not np.isfinite(values).all():
+        raise ValueError(f"Inkling2: {name} expert {expert}: non-finite dequantized weight")
+    return values
+
+
+def _inkling2_repack_nvfp4_rows(packed: np.ndarray, scales: np.ndarray, name: str, expert: int) -> np.ndarray:
+    if np.any(scales & 0x80) or np.any(scales == 0x7F):
+        raise ValueError(f"Inkling2: {name}_scale expert {expert}: NVFP4 block scales must be finite and nonnegative")
+    n_rows = packed.shape[0]
+    n_blocks = scales.shape[1]
+    nibbles = np.stack([packed & 0x0F, packed >> 4], axis=-1).reshape(n_rows, n_blocks, 16)
+    qs = (nibbles[:, :, :8] | (nibbles[:, :, 8:] << 4)).astype(np.uint8)
+    n_super = n_blocks // 4
+    blocks = np.concatenate([scales.reshape(n_rows, n_super, 4), qs.reshape(n_rows, n_super, 32)], axis=-1)
+    return blocks.reshape(n_rows, n_super * 36)
+
+
+def _inkling2_repack_nvfp4_expert(weight: Callable[[], Tensor], scale: Callable[[], Tensor], name: str, expert: int, w13: bool) -> np.ndarray:
+    packed = LazyTorchTensor.to_eager(weight().view(torch.uint8)[expert]).numpy()
+    scales = LazyTorchTensor.to_eager(scale().view(torch.uint8)[expert]).numpy()
+    if not w13:
+        return _inkling2_repack_nvfp4_rows(packed, scales, name, expert)
+    return np.concatenate([_inkling2_repack_nvfp4_rows(packed[half::2], scales[half::2], name, expert) for half in (0, 1)])
+
+
+def load_inkling2_hparams(dir_model: Path) -> dict[str, Any] | None:
+    path = dir_model / "config.json"
+    if not path.is_file():
+        return None
+    # AutoConfig can inject quantization defaults and alter the published layer schedule.
+    with path.open(encoding="utf-8") as f:
+        config = json.load(f)
+    if config.get("model_type") in ("inkling2", "inkling2_text", "inkling2_loop", "inkling2_loop_text"):
+        return config
+    return None
+
+
+@ModelBase.register("Inkling2ForConditionalGeneration", "Inkling2ForCausalLM")
+class Inkling2Model(TextModel):
+    model_arch = gguf.MODEL_ARCH.INKLING2
+
+    def __init__(self, dir_model: Path, ftype: gguf.LlamaFileType, *args, **kwargs):
+        self._expert_quant: dict[str, dict] = {}
+        self._packed_experts: dict[str, list[Callable[[], np.ndarray]]] = {}
+        self._native_experts: dict[str, tuple[list[Callable[[], np.ndarray]], tuple[int, ...], np.ndarray]] = {}
+        self._preserve_nvfp4 = ftype == gguf.LlamaFileType.GUESSED
+        quant_path = dir_model / "hf_quant_config.json"
+        if quant_path.is_file():
+            with open(quant_path, encoding="utf-8") as f:
+                groups = json.load(f).get("model", {}).get("parameter_groups", [])
+            for group in groups:
+                for name in group.get("tensors", []):
+                    name = self._text_tensor_name(name)
+                    if name is not None and name.endswith((".w13_weight", ".w2_weight")):
+                        if name in self._expert_quant:
+                            raise ValueError(f"Inkling2: duplicate hf_quant_config.json scheme for {name}")
+                        self._expert_quant[name] = group
+        super().__init__(dir_model, ftype, *args, **kwargs)
+        logger.warning("Inkling2: converting the text backbone only; vision and MTP tensors are skipped")
+        hp = self.hparams
+        for name, default in (("q_bias", False), ("o_bias", False), ("n_shared_experts", 0), ("use_value_norm_no_gamma", True), ("attn_res_normalize_values", True), ("scoring_func", "sigmoid")):
+            if hp.get(name, default) != default:
+                raise ValueError(f"Inkling2: unsupported {name}={hp[name]!r}")
+        types = hp.get("layer_types")
+        if types is None:
+            local = hp["local_layer_ids"]
+            types = ["hybrid_sliding" if i in local else "hybrid" for i in range(self.block_count)]
+        if len(types) != self.block_count or set(types) - {"hybrid", "hybrid_sliding"}:
+            raise ValueError("Inkling2: invalid layer_types")
+        self.is_swa = [t == "hybrid_sliding" for t in types]
+
+    def _generate_nvfp4_tensors(self):
+        # The published fused experts use Inkling-specific row packing and outer scales.
+        # They are handled below, rather than by the shared ModelOpt converter.
+        pass
+
+    def dequant_model(self):
+        for name in list(self.model_tensors):
+            if not name.endswith((".w13_weight", ".w2_weight")):
+                continue
+            weight = self.model_tensors[name]
+            tensor = weight()
+            companions = [name + suffix for suffix in ("_scale", "_amax", "_outer_scale_denominator")]
+            if tensor.dtype.is_floating_point and tensor.dtype.itemsize > 1:
+                if any(n in self.model_tensors for n in companions):
+                    raise ValueError(f"Inkling2: floating-point {name} has packed quantization companions")
+                continue
+            config = self._expert_quant.get(name, {})
+            scheme = config.get("weight_transform")
+            if scheme not in ("nvfp4_nearest", "mxfp8_nearest"):
+                raise ValueError(f"Inkling2: {name}: missing or unsupported hf_quant_config.json scheme {scheme!r}")
+            nvfp4 = scheme == "nvfp4_nearest"
+            if nvfp4 and config.get("weight_scale_format") != "amax_denominator":
+                raise ValueError(f"Inkling2: {name}: expected NVFP4 amax_denominator scale format")
+            required = companions if nvfp4 else companions[:1]
+            for companion in required:
+                if companion not in self.model_tensors:
+                    raise ValueError(f"Inkling2: {name}: missing companion {companion}")
+            if not nvfp4 and any(n in self.model_tensors for n in companions[1:]):
+                raise ValueError(f"Inkling2: {name}: MXFP8 must not have amax or outer_scale_denominator")
+            scale = self.model_tensors[companions[0]]
+            scale_tensor = scale()
+            weight_dtype, scale_dtype = (torch.uint8, torch.float8_e4m3fn) if nvfp4 else (torch.float8_e4m3fn, torch.uint8)
+            if tensor.dtype != weight_dtype or scale_tensor.dtype != scale_dtype:
+                raise ValueError(f"Inkling2: {name}: expected {weight_dtype} weights and {scale_dtype} scales, got {tensor.dtype} and {scale_tensor.dtype}")
+            experts = self.hparams["n_routed_experts"]
+            hidden = self.hparams["hidden_size"]
+            inter = self.find_hparam(["moe_intermediate_size", "intermediate_size"])
+            w13 = name.endswith(".w13_weight")
+            rows, cols = (2 * inter, hidden) if w13 else (hidden, inter)
+            shape = (experts, rows, cols)
+            if min(shape) <= 0 or cols % (16 if nvfp4 else 32) or tuple(tensor.shape) != (experts, rows, cols // (2 if nvfp4 else 1)):
+                raise ValueError(f"Inkling2: {name}: invalid packed shape {tuple(tensor.shape)} for logical shape {shape}")
+            ss = tuple(scale_tensor.shape)
+            if len(ss) != 3 or ss[0] != experts or min(ss) <= 0 or rows % ss[1] or cols % ss[2]:
+                raise ValueError(f"Inkling2: {name}_scale: shape {ss} does not divide logical shape {shape}")
+            block = (rows // ss[1], cols // ss[2])
+            if block != (1, 16 if nvfp4 else 32):
+                raise ValueError(f"Inkling2: {name}_scale: unsupported stored block shape {block}")
+            if list(block) != config.get("weight_block_shape"):
+                logger.warning("Inkling2: %s: hf_quant_config.json weight_block_shape %s conflicts with stored weight/scale shapes %s/%s; using %s", name, config.get("weight_block_shape"), tuple(tensor.shape), ss, list(block))
+            amax = denominator = None
+            if nvfp4:
+                amax, denominator = (self.model_tensors[n] for n in companions[1:])
+                for companion, gen, expected in ((companions[1], amax, (experts,)), (companions[2], denominator, (1,))):
+                    t = gen()
+                    if t.dtype != torch.float32 or tuple(t.shape) != expected:
+                        raise ValueError(f"Inkling2: {companion}: expected F32 {expected}, got {t.dtype} {tuple(t.shape)}")
+            preserve_nvfp4 = nvfp4 and self._preserve_nvfp4
+            if preserve_nvfp4 and cols % 64 != 0:
+                logger.warning("Inkling2: %s: %d columns are not a multiple of 64; dequantizing NVFP4", name, cols)
+                preserve_nvfp4 = False
+            chunks: list[Callable[[], np.ndarray]]
+            if preserve_nvfp4:
+                assert amax is not None and denominator is not None
+                a = LazyTorchTensor.to_eager(amax()).numpy().astype(np.float32)
+                d = LazyTorchTensor.to_eager(denominator()).numpy().astype(np.float32)
+                if not np.isfinite(a).all() or (a < 0).any():
+                    raise ValueError(f"Inkling2: {name}_amax: expected finite nonnegative values")
+                if not np.isfinite(d).all() or (d <= 0).any():
+                    raise ValueError(f"Inkling2: {name}_outer_scale_denominator: expected finite positive value")
+                with np.errstate(over="ignore", invalid="ignore"):
+                    outer_scale = a / d
+                if not np.isfinite(outer_scale).all():
+                    raise ValueError(f"Inkling2: {name}: non-finite outer scale")
+                chunks = [partial(_inkling2_repack_nvfp4_expert, weight, scale, name, expert, w13) for expert in range(experts)]
+                byte_shape = (experts, rows, cols // 64 * 36)
+                self._native_experts[name] = (chunks, byte_shape, outer_scale)
+            else:
+                chunks = []
+                for expert in range(experts):
+                    for half in range(2 if w13 else 1):
+                        for start in range(0, rows // 2 if w13 else rows, _INKLING2_EXPERT_CHUNK_ROWS):
+                            stop = min(start + _INKLING2_EXPERT_CHUNK_ROWS, rows // 2 if w13 else rows)
+                            # The same packed row slice selects the weight and its scale groups.
+                            row_slice = slice(2 * start + half, 2 * stop + half, 2) if w13 else slice(start, stop)
+                            chunks.append(partial(_inkling2_dequant_expert_chunk, weight, scale, amax, denominator, name, expert, row_slice))
+                self._packed_experts[name] = chunks
+            self.model_tensors[name] = partial(self._expert_metadata, shape)
+            for companion in required:
+                del self.model_tensors[companion]
+        for name, gen in self.model_tensors.items():
+            dtype = gen().dtype
+            if not dtype.is_floating_point or dtype.itemsize == 1 or name.endswith(("_weight_scale", "_weight_amax", "_weight_outer_scale_denominator")):
+                raise ValueError(f"Inkling2: unexpected packed tensor or orphan companion {name}")
+        self._is_nvfp4 = bool(self._native_experts)
+
+    @staticmethod
+    def _expert_metadata(shape: tuple[int, ...]) -> Tensor:
+        # Only dtype/shape are used by the shared conversion pass. Actual expert
+        # weights are decoded or quantized one row chunk at a time by the writer.
+        def materialize() -> Tensor:
+            raise RuntimeError("Inkling2 expert payload must be streamed")
+
+        meta = torch.empty(shape, dtype=torch.float32, device="meta")
+        return cast("Tensor", LazyTorchTensor(meta=meta, func=materialize))
+
+    def add_prepared_tensor(self, source_name: str, name: str, shape: tuple[int, ...],
+                            data: np.ndarray, qtype: gguf.GGMLQuantizationType) -> None:
+        loaders = self._packed_experts.get(source_name)
+        if loaders is None:
+            super().add_prepared_tensor(source_name, name, shape, data, qtype)
+            return
+
+        def chunks() -> Iterator[np.ndarray]:
+            for load in loaders:
+                yield gguf.quants.quantize(load(), qtype)
+
+        self.gguf_writer.add_tensor(name, data, raw_dtype=qtype, chunks=chunks)
+
+    @staticmethod
+    def _text_tensor_name(name: str) -> str | None:
+        if any(p in name for p in ("visual.", "vision_tower.", "mtp.", "markov_head", "nextn_predict")):
+            return None
+        name = name.replace("model.language_model.", "model.").replace("model.llm.", "model.")
+        # the mapping table cannot shift a block index: attn_queries.{i} feeds block i + 1
+        name = re.sub(r"attn_res\.attn_queries\.(\d+)", lambda m: f"layers.{int(m[1]) + 1}.attention_input.query", name)
+        # the table maps a module, not its bias: gate.weight is the router, gate.bias the score correction
+        name = name.replace("mlp.gate.bias", "mlp.gate.e_score_correction_bias")
+        return name
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = {}
+        for name, load in super().index_tensors(remote_hf_model_id=remote_hf_model_id).items():
+            name = self._text_tensor_name(name)
+            if name is not None:
+                if name in tensors:
+                    raise ValueError(f"Inkling2: duplicate weight name {name}")
+                tensors[name] = load
+        return tensors
+
+    def get_vocab_base(self):
+        tokens, types, pre = super().get_vocab_base()
+        n = self.hparams["unpadded_vocab_size"]
+        return tokens[:n], types[:n], pre
+
+    def set_vocab(self):
+        tokens, types, pre = self.get_vocab_base()
+        self.gguf_writer.add_tokenizer_model("gpt2")
+        self.gguf_writer.add_tokenizer_pre(pre)
+        self.gguf_writer.add_token_list(tokens)
+        self.gguf_writer.add_token_types(types)
+        special = gguf.SpecialVocab(self.dir_model, load_merges=True, prefer_post_processor=True)
+        eos = self.hparams["eos_token_id"]
+        special.special_token_ids["eos"] = eos
+        special.special_token_ids["eot"] = eos
+        special.add_special_token["bos"] = False
+        special.add_to_gguf(self.gguf_writer)
+        if special.normalizer_nfc:
+            self.gguf_writer.add_normalizer_nfc(True)
+        if special.clean_spaces is not None:
+            self.gguf_writer.add_clean_spaces(special.clean_spaces)
+
+    def set_gguf_parameters(self):
+        hp = self.hparams
+        hp["num_attention_heads"] = [hp.get("swa_num_attention_heads", hp["num_attention_heads"]) if s else hp["num_attention_heads"] for s in self.is_swa]
+        hp["num_key_value_heads"] = [hp.get("swa_num_key_value_heads", hp["num_key_value_heads"]) if s else hp["num_key_value_heads"] for s in self.is_swa]
+        for name in ("n_routed_experts", "num_experts_per_tok"):
+            if name not in hp:
+                raise KeyError(f"Inkling2: missing {name}")
+        hp.setdefault("num_experts", hp["n_routed_experts"])
+        super().set_gguf_parameters()
+        w = self.gguf_writer
+        w.add_vocab_size(hp["vocab_size"])
+        w.add_vocab_size_unpadded(hp["unpadded_vocab_size"])
+        w.add_expert_feed_forward_length(self.find_hparam(["moe_intermediate_size", "intermediate_size"]))
+        w.add_key_length_swa(hp.get("swa_head_dim", hp["head_dim"]))
+        w.add_value_length_swa(hp.get("swa_head_dim", hp["head_dim"]))
+        w.add_rope_dimension_count(0)
+        w.add_sliding_window(hp["sliding_window_size"])
+        w.add_sliding_window_pattern(self.is_swa)
+        w.add_shortconv_l_cache(self.find_hparam(["conv_kernel_size", "sconv_kernel_size"]))
+        w.add_expert_weights_scale(hp["route_scale"])
+        w.add_activation_situ_beta(hp["mlp_gate_softcap"])
+        w.add_activation_situ_linear_beta(hp["mlp_up_softcap"])
+        w.add_attn_res_block_size(hp["n_layers_per_attn_res_block"])
+        w.add_final_logit_softcapping(hp["final_logit_softcapping"])
+        w.add_relative_length(hp["d_rel"])
+        w.add_relative_extent(hp["rel_extent"])
+        w.add_qk_clip(hp["qk_l2_clip_threshold"])
+        w.add_relative_clip(hp["rel_l2_clip_threshold"])
+        w.add_log_scale_floor(hp["log_scaling_n_floor"])
+        w.add_log_scale_alpha(hp["log_scaling_alpha"])
+
+    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
+        if new_name.endswith(("_conv.weight", "_clip.weight", "_res_query.weight", "attn_rel_bias.weight")):
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # PEFT names the wrapped projections (self_attn.k_proj.linear.weight) and the attention
+        # output gate (self_attn.o_proj.gate_proj.weight); neither is in the tensor map.
+        name = name.replace(".linear.", ".")
+        if name.endswith(".o_proj.gate_proj.weight"):
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_GATE, bid), data_torch
+            return
+        if name in self._native_experts:
+            target = name.replace(".w13_weight", ".gate_up_proj").replace(".w2_weight", ".down_proj")
+            new_name = self.map_tensor_name(target, try_suffixes=()) + ".weight"
+            loaders, byte_shape, scale = self._native_experts[name]
+            packed = np.broadcast_to(np.zeros((), dtype=np.uint8), byte_shape)
+            shape = gguf.quant_shape_from_byte_shape(byte_shape, gguf.GGMLQuantizationType.NVFP4)
+            shape_str = f"{{{', '.join(str(n) for n in reversed(shape))}}}"
+            logger.info(f"{new_name}, NVFP4 --> NVFP4, shape = {shape_str}")
+            def chunks() -> Iterator[np.ndarray]:
+                for load in loaders:
+                    yield load()
+
+            self.gguf_writer.add_tensor(new_name, packed, raw_dtype=gguf.GGMLQuantizationType.NVFP4, chunks=chunks)
+            self._write_scales_tensor(new_name.removesuffix(".weight") + ".scale", scale.tolist())
+            return
+        if name in self._packed_experts:
+            target = name.replace(".w13_weight", ".gate_up_proj").replace(".w2_weight", ".down_proj")
+            yield self.map_tensor_name(target, try_suffixes=()) + ".weight", data_torch
+            return
+        if name.endswith(".w13_weight"):
+            shape = data_torch.shape
+            data_torch = data_torch.reshape(shape[0], shape[1] // 2, 2, shape[2]).transpose(1, 2).reshape(shape)
+            name = name.replace(".w13_weight", ".gate_up_proj")
+        name = name.replace(".w2_weight", ".down_proj")
+        for static, conv in ((".static_weight", ".conv1d.weight"), (".static_w", ".weight")):
+            if name.endswith(static):
+                data_torch = data_torch.flip(0).T.contiguous()
+                name = name.removesuffix(static) + conv
+        if name.endswith((".conv1d.weight", "sconv.weight")):
+            data_torch = data_torch.squeeze(1) if data_torch.ndim == 3 else data_torch
+        elif name.endswith(".rel_logits_proj.proj"):
+            data_torch = data_torch.T.contiguous()
+        # a name the table maps without a suffix is a bare parameter
+        new_name = self.tensor_map.get_name(name)
+        if new_name is not None:
+            suffix = ".bias" if name.endswith(".e_score_correction_bias") else ".weight"
+            yield new_name + suffix, data_torch
+        else:
+            yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("Inkling2LoopForConditionalGeneration", "Inkling2LoopForCausalLM")
+class Inkling2LoopModel(Inkling2Model):
+    model_arch = gguf.MODEL_ARCH.INKLING2_LOOP
+
+    # raw checkpoint and transformers names of the cross-pass message queries
+    _query_kinds = {
+        "model.middle_cycle_cross_pass_queries": "q",
+        "model.middle_cycle_cross_pass_kv_queries": "kv",
+        "model.cross_pass_messages.queries": "q",
+        "model.cross_pass_messages.kv_queries": "kv",
+    }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._queries: dict[str, Tensor] = {}
+        self.loop = self.hparams["loop_config"]
+        if set(self.loop) != {"core_start", "core_end", "num_passes", "gate_rank", "is_varloop"}:
+            raise ValueError(f"Inkling2Loop: unsupported loop_config keys {sorted(self.loop)}")
+        start, end, block = self.loop["core_start"], self.loop["core_end"], self.hparams["n_layers_per_attn_res_block"]
+        # a fixed loop needs at least 2 passes, a variable loop at least 1
+        min_passes = 1 if self.loop["is_varloop"] else 2
+        if not 0 < start < end <= self.block_count or start % block or end % block or self.loop["num_passes"] < min_passes or self.loop["gate_rank"] < 1:
+            raise ValueError(f"Inkling2Loop: invalid loop_config {self.loop}")
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_loop_start(self.loop["core_start"])
+        self.gguf_writer.add_loop_end(self.loop["core_end"])
+        self.gguf_writer.add_loop_count(self.loop["num_passes"])
+        self.gguf_writer.add_loop_gate_rank(self.loop["gate_rank"])
+        self.gguf_writer.add_loop_varying(self.loop["is_varloop"])
+
+    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
+        # the reference does not quantize the loop tensors
+        if new_name.endswith(("loop_msg_query.weight", "_ctrl_down.weight", "_ctrl_gain.weight", "_ctrl_forget.weight")):
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name not in self._query_kinds:
+            yield from super().modify_tensors(data_torch, name, bid)
+            return
+        kind = self._query_kinds[name]
+        if kind in self._queries:
+            raise ValueError(f"Inkling2Loop: duplicate {kind} cross-pass query")
+        self._queries[kind] = data_torch
+        if len(self._queries) < 2:
+            return
+        q, kv = self._queries["q"], self._queries["kv"]
+        start = self.loop["core_start"]
+        if q.shape[0] != 2 * (self.loop["core_end"] - start) or kv.shape != q.shape:
+            raise ValueError(f"Inkling2Loop: cross-pass queries {tuple(q.shape)} and {tuple(kv.shape)} do not match the loop core")
+        # core layer start + i mixes its q, k, v and mlp messages with these four queries
+        for i in range(q.shape[0] // 2):
+            query = torch.stack([q[2 * i], kv[2 * i], kv[2 * i + 1], q[2 * i + 1]])
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.LOOP_MSG_QUERY, start + i, ".weight"), query
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+        if len(self._queries) != 2:
+            raise ValueError("Inkling2Loop: missing cross-pass queries")
 
 
 @ModelBase.register("ZayaForCausalLM")
