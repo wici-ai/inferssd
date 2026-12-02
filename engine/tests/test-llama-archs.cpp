@@ -208,7 +208,12 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     }
 
     ms.add_kv(LLM_KV_ATTENTION_MAX_ALIBI_BIAS, 8.0f);
-    if (arch == LLM_ARCH_DEEPSEEK41) {
+    if (arch == LLM_ARCH_COHERE2MOE) {
+        const uint32_t head_dim = 2 * n_embd_head;
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   head_dim);
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, head_dim);
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   head_dim);
+    } else if (arch == LLM_ARCH_DEEPSEEK41) {
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   n_embd_head/2);
@@ -330,7 +335,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     // ms.add_kv(LLM_KV_DENSE_3_FEAT_IN,      n_embd);
 
     if (moe) {
-        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, n_ff);
+        if (arch == LLM_ARCH_COHERE2MOE) {
+            std::vector<uint32_t> expert_widths(n_block, n_ff);
+            expert_widths[1] = n_ff / 2;
+            ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, expert_widths);
+        } else {
+            ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, n_ff);
+        }
         ms.add_kv(LLM_KV_INTERLEAVE_MOE_LAYER_STEP,  uint32_t(2));
         ms.add_kv(LLM_KV_EXPERT_COUNT,               uint32_t(2));
         ms.add_kv(LLM_KV_EXPERT_USED_COUNT,          uint32_t(1));
