@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import base64
 import importlib.util
 import logging
 import argparse
@@ -223,7 +224,10 @@ class ModelBase:
 
             return tensors
 
-        prefix = "model" if not self.is_mistral_format else "consolidated"
+        return self.index_local_tensors("consolidated" if self.is_mistral_format else "model")
+
+    def index_local_tensors(self, prefix: str) -> dict[str, Callable[[], Tensor]]:
+        tensors: dict[str, Callable[[], Tensor]] = {}
         part_names: list[str] = ModelBase.get_model_part_names(self.dir_model, prefix, ".safetensors")
         is_safetensors: bool = len(part_names) > 0
         if not is_safetensors:
@@ -232,7 +236,7 @@ class ModelBase:
         tensor_names_from_index: set[str] = set()
 
         if not self.is_mistral_format:
-            index_name = "model.safetensors" if is_safetensors else "pytorch_model.bin"
+            index_name = f"{prefix}.safetensors" if is_safetensors else "pytorch_model.bin"
             index_name += ".index.json"
             index_file = self.dir_model / index_name
 
@@ -6376,6 +6380,490 @@ def load_vllm_decision2_hparams(dir_model: Path) -> dict[str, Any] | None:
     with (dir_model / "score_bias.json").open(encoding="utf-8") as f:
         hparams["decision"]["score_bias"] = json.load(f)["offsets"]
     return hparams
+
+
+# token ids of the yue2_infer protocol (protocol.py)
+YUE2_EOD = 151643
+YUE2_ABC_START, YUE2_ABC_END = 151847, 151848
+YUE2_MUSIC_START, YUE2_MUSIC_END = 151851, 151852
+YUE2_CODEC_OFFSET, YUE2_CODEC_SIZE = 151853, 32768
+YUE2_LATENT_START = 184621
+
+# the VAE is a separate repo (m-a-p/YuE2-Vae), downloaded into this subdir of the model dir
+YUE2_VAE_DIR = "vae"
+
+YUE2_INSTRUCTIONS = {
+    "off": "Generate music with codec tokens from the given conditions.",
+    "melody": "Generate a melody-only ABC transcription without chord symbols, then generate music with codec tokens from the given conditions.",
+    "full": "Generate a chord-annotated ABC transcription, then generate music with codec tokens from the given conditions.",
+}
+
+# the text is "[Tags]\n<style>\n[Lyrics]\n<lyrics>", optionally followed by "\n[ABC]\n<score>" (cover mode)
+# voice picks the planning mode: full (default), melody or off
+YUE2_TTS_TEMPLATE = (
+    "{%- set text = messages[0]['content'] -%}"
+    "{%- set mode = (voice | lower) if voice is defined and voice and (voice | lower) in ['full', 'melody', 'off'] else 'full' -%}"
+    "{%- set parts = text.split('\\n[ABC]\\n') -%}"
+    "{%- set instructions = {"
+    + ", ".join(f"'{k}': '{v}'" for k, v in YUE2_INSTRUCTIONS.items())
+    + "} -%}"
+    "{{- '<|endoftext|>' + instructions[mode] + '\\n' + parts[0].rstrip() + '\\n' -}}"
+    "{%- if mode == 'off' -%}"
+    "{{- '<abc></abc><|music_start|>' -}}"
+    "{%- elif parts | length > 1 -%}"
+    "{{- '<abc>' + parts[1] + '</abc><|music_start|>' -}}"
+    "{%- else -%}"
+    "{{- '<abc>' -}}"
+    "{%- endif -%}"
+)
+
+
+def _yue2_nar_tensor(name: str) -> bool:
+    return ".nar_" in name or name.startswith(("llm2vae.", "vae2llm.", "time_embedder.", "latent_pos_embed."))
+
+
+@ModelBase.register("YuE2ForCausalLM")
+class YuE2TextModel(Qwen3Model):
+    model_arch = gguf.MODEL_ARCH.QWEN3
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        return {name: load for name, load in super().index_tensors(remote_hf_model_id).items()
+                if not _yue2_nar_tensor(name)}
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        # the codes are sampled with classifier-free guidance, the uncond prompt runs as a second sequence
+        self.gguf_writer.add_classifier_free_guidance(True)
+
+    def set_vocab(self):
+        # checkpoint-native tiktoken file, see tokenization_yue2.py
+        ranks: dict[bytes, int] = {}
+        with open(self.dir_model / "qwen.tiktoken", "rb") as f:
+            for line in f.read().splitlines():
+                if line:
+                    tok, rank = line.split()
+                    ranks[base64.b64decode(tok)] = int(rank)
+        if len(ranks) != YUE2_EOD:
+            raise ValueError(f"YuE2: expected {YUE2_EOD} BPE tokens, got {len(ranks)}")
+
+        vocab_size = self.hparams["vocab_size"]
+        tokens: list[str] = [""] * vocab_size
+        toktypes: list[int] = [gguf.TokenType.UNUSED] * vocab_size
+        merges: list[str] = []
+        for tok, rank in ranks.items():
+            tokens[rank] = QwenModel.token_bytes_to_string(tok)
+            toktypes[rank] = gguf.TokenType.NORMAL
+            if len(tok) > 1:
+                merged = QwenModel.bpe(ranks, tok, max_rank=rank)
+                assert len(merged) == 2
+                merges.append(" ".join(map(QwenModel.token_bytes_to_string, merged)))
+
+        specials = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<R>", "<S>", "<X>", "<mask>", "<sep>"]
+        specials += [f"<extra_{i}>" for i in range(200)]
+        specials[204:206] = ["<abc>", "</abc>"]
+        named = {YUE2_EOD + i: s for i, s in enumerate(specials)}
+        named[YUE2_MUSIC_START] = "<|music_start|>"
+        named[YUE2_MUSIC_END]   = "<|music_end|>"
+        for i in range(YUE2_CODEC_SIZE):
+            named[YUE2_CODEC_OFFSET + i] = f"<|codec_{i}|>"
+        for i, s in enumerate(["<|latent_start|>", "<|latent_end|>", "<|latent_pad|>"]):
+            named[YUE2_LATENT_START + i] = s
+        for i in range(YUE2_EOD, vocab_size):
+            tokens[i] = named.get(i, f"[PAD{i}]")
+            toktypes[i] = gguf.TokenType.CONTROL if i in named else gguf.TokenType.UNUSED
+
+        self.gguf_writer.add_tokenizer_model("gpt2")
+        self.gguf_writer.add_tokenizer_pre("qwen2")
+        self.gguf_writer.add_token_list(tokens)
+        self.gguf_writer.add_token_types(toktypes)
+        self.gguf_writer.add_token_merges(merges)
+        self.gguf_writer.add_bos_token_id(YUE2_EOD)
+        self.gguf_writer.add_eos_token_id(YUE2_MUSIC_END)
+        self.gguf_writer.add_pad_token_id(YUE2_EOD)
+        self.gguf_writer.add_add_bos_token(False)
+        self.gguf_writer.add_chat_template([{"name": "tts", "template": YUE2_TTS_TEMPLATE}])
+
+
+@ModelBase.register("YuE2ForCausalLM")
+class YuE2MmprojModel(MmprojModel):
+    has_vision_encoder = False
+    has_audio_encoder = False
+
+    def get_audio_config(self) -> dict[str, Any] | None:
+        # the NAR path: same shapes as the backbone layers
+        return {k: self.global_config[k] for k in ("num_hidden_layers", "hidden_size", "intermediate_size",
+                                                   "num_attention_heads", "num_key_value_heads", "rms_norm_eps")}
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        return {name: load for name, load in super().index_tensors(remote_hf_model_id).items()
+                if _yue2_nar_tensor(name) or name == "model.norm.weight"}
+
+    def set_gguf_parameters(self):
+        hp = self.hparams
+        self.gguf_writer.add_file_type(self.ftype)
+        self.gguf_writer.add_clip_has_gen_audio_encoder(True)
+        self.gguf_writer.add_clip_gen_audio_projector_type(gguf.VisionProjectorType.YUE2_GEN)
+        self.gguf_writer.add_gen_audio_projection_dim(self.n_embd_text)
+        self.gguf_writer.add_gen_audio_embedding_length(hp["hidden_size"])
+        self.gguf_writer.add_gen_audio_feed_forward_length(hp["intermediate_size"])
+        self.gguf_writer.add_gen_audio_block_count(hp["num_hidden_layers"])
+        self.gguf_writer.add_gen_audio_head_count(hp["num_attention_heads"])
+        self.gguf_writer.add_gen_audio_head_count_kv(hp["num_key_value_heads"])
+        self.gguf_writer.add_gen_audio_attention_layernorm_eps(hp["rms_norm_eps"])
+        # rope theta, the ODE solver and the VAE hparams are hard-coded in tools/mtmd
+
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        # read on the host, or small convs and projections of the flow / VAE graphs
+        if not new_name.startswith("a.gen.nar.blk.") or n_dims < 2:
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+    @staticmethod
+    def _wn(sd: dict[str, Tensor], prefix: str) -> Tensor:
+        # torch weight norm, over every dim but 0
+        g, v = sd[prefix + ".weight_g"].float(), sd[prefix + ".weight_v"].float()
+        return g * v / v.flatten(1).norm(dim=1).view(-1, *[1] * (v.dim() - 1))
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        from safetensors.torch import load_file
+        path = self.dir_model / YUE2_VAE_DIR / "model.safetensors"
+        if not path.is_file():
+            raise FileNotFoundError(f"YuE2: VAE not found at {path}, download m-a-p/YuE2-Vae into it")
+        logger.info(f"gguf: loading VAE decoder from '{path}'")
+        sd = {k[len("decoder.layers."):]: v for k, v in load_file(str(path)).items() if k.startswith("decoder.layers.")}
+        p = "a.gen.vae"
+
+        # SnakeBeta with log-scale params: x + 1/(exp(beta) + 1e-9) * sin(exp(alpha) * x)^2
+        def snake(dst: str, src: str) -> Iterable[tuple[str, Tensor]]:
+            yield (f"{dst}.alpha", torch.exp(sd[src + ".alpha"].float()))
+            yield (f"{dst}.beta",  1.0 / (torch.exp(sd[src + ".beta"].float()) + 1e-9))
+
+        yield (f"{p}.conv_in.weight", self._wn(sd, "0"))
+        yield (f"{p}.conv_in.bias",   sd["0.bias"])
+        n_blk = sum(1 for k in sd if k.endswith(".layers.1.weight_g") and k.count(".") == 3)
+        for b in range(n_blk):
+            s = f"{b + 1}.layers"
+            yield from snake(f"{p}.blk.{b}.snake", f"{s}.0")
+            yield (f"{p}.blk.{b}.up.weight", self._wn(sd, f"{s}.1"))
+            yield (f"{p}.blk.{b}.up.bias",   sd[f"{s}.1.bias"])
+            for r in range(3):
+                rs = f"{s}.{r + 2}.layers"
+                yield from snake(f"{p}.blk.{b}.res.{r}.snake1", f"{rs}.0")
+                yield (f"{p}.blk.{b}.res.{r}.conv1.weight", self._wn(sd, f"{rs}.1"))
+                yield (f"{p}.blk.{b}.res.{r}.conv1.bias",   sd[f"{rs}.1.bias"])
+                yield from snake(f"{p}.blk.{b}.res.{r}.snake2", f"{rs}.2")
+                yield (f"{p}.blk.{b}.res.{r}.conv2.weight", self._wn(sd, f"{rs}.3"))
+                yield (f"{p}.blk.{b}.res.{r}.conv2.bias",   sd[f"{rs}.3.bias"])
+        yield from snake(f"{p}.post_snake", f"{n_blk + 1}")
+        yield (f"{p}.conv_out.weight", self._wn(sd, f"{n_blk + 2}"))
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.startswith("a.gen.vae."):
+            yield (name, data_torch)
+            return
+
+        p = "a.gen.nar"
+        aux = {
+            "model.norm.weight":         f"{p}.output_norm.weight",
+            "vae2llm.weight":            f"{p}.inp.weight",
+            "vae2llm.bias":              f"{p}.inp.bias",
+            "llm2vae.weight":            f"{p}.out.weight",
+            "llm2vae.bias":              f"{p}.out.bias",
+            "time_embedder.mlp.0.weight": f"{p}.time.0.weight",
+            "time_embedder.mlp.0.bias":   f"{p}.time.0.bias",
+            "time_embedder.mlp.2.weight": f"{p}.time.2.weight",
+            "time_embedder.mlp.2.bias":   f"{p}.time.2.bias",
+        }
+        if name in aux:
+            yield (aux[name], data_torch)
+            return
+
+        # the NAR layers keep the libllama names, mtmd loads them as a text model
+        assert bid is not None, name
+        layer = {
+            "nar_input_layernorm.weight":   "attn_norm.weight",
+            "nar_self_attn.q_proj.weight":  "attn_q.weight",
+            "nar_self_attn.k_proj.weight":  "attn_k.weight",
+            "nar_self_attn.v_proj.weight":  "attn_v.weight",
+            "nar_self_attn.o_proj.weight":  "attn_output.weight",
+            "nar_self_attn.q_norm.weight":  "attn_q_norm.weight",
+            "nar_self_attn.k_norm.weight":  "attn_k_norm.weight",
+            "nar_pre_mlp_layernorm.weight": "ffn_norm.weight",
+            "nar_mlp.gate_proj.weight":     "ffn_gate.weight",
+            "nar_mlp.up_proj.weight":       "ffn_up.weight",
+            "nar_mlp.down_proj.weight":     "ffn_down.weight",
+        }
+        key = name.split(".", 3)[3]  # strip "model.layers.{bid}."
+        yield (f"{p}.blk.{bid}.{layer[key]}", data_torch)
+
+# MiniMax Music 3, diffusers layout: one checkpoint per component
+# text model: the global LLM (language_model/), samples the semantic code of each frame
+# mmproj: RVQ depth decoder, condition encoder, flow-matching DiT and DAC decoder (vocoder)
+
+MUSIC3_LM_DIR = "language_model"
+MUSIC3_TOK_DIR = "tokenizer"
+MUSIC3_MMPROJ_DIRS = ("rvq_depth_decoder", "condition_encoder", "transformer", "vocoder")
+
+# token ids of the checkpoint, see encoders.py of the diffusers pipeline
+MUSIC3_AUDIO_START = 151669
+MUSIC3_AUDIO_END = 151670
+MUSIC3_AUDIO_CODE_OFFSET = 151675
+MUSIC3_N_SEMANTIC = 16384
+
+
+def _music3_load_hparams(dir_model: Path) -> dict[str, Any]:
+    return ModelBase.load_hparams(dir_model / MUSIC3_LM_DIR, is_mistral_format=False)
+
+
+def _music3_index_dirs(model: ModelBase, dirs: Iterable[str], keep: Callable[[str], bool]) -> dict[str, Callable[[], Tensor]]:
+    # the names get the component dir as prefix
+    root = model.dir_model
+    tensors: dict[str, Callable[[], Tensor]] = {}
+    try:
+        for d in dirs:
+            model.dir_model = root / d
+            prefix = "model" if d == MUSIC3_LM_DIR else "diffusion_pytorch_model"
+            for name, gen in model.index_local_tensors(prefix).items():
+                if keep(f"{d}.{name}"):
+                    tensors[f"{d}.{name}"] = gen
+    finally:
+        model.dir_model = root
+    return tensors
+
+
+def _music3_fold_wn(g: Tensor, v: Tensor) -> Tensor:
+    # torch weight norm, over every dim but 0
+    g, v = g.float(), v.float()
+    return g * v / v.flatten(1).norm(dim=1).view(-1, *[1] * (v.dim() - 1))
+
+
+@ModelBase.register("MiniMaxMusic3ForConditionalGeneration")
+class MiniMaxMusic3TextModel(Qwen3Model):
+    model_arch = gguf.MODEL_ARCH.QWEN3
+
+    def __init__(self, dir_model: Path, *args, **kwargs):
+        kwargs.pop("hparams", None)
+        super().__init__(dir_model, *args, hparams=_music3_load_hparams(dir_model), **kwargs)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = _music3_index_dirs(self, [MUSIC3_LM_DIR], lambda _: True)
+        return {name.removeprefix(MUSIC3_LM_DIR + "."): gen for name, gen in tensors.items()}
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        # the codes are sampled with classifier-free guidance, the uncond prompt runs as a second sequence
+        self.gguf_writer.add_classifier_free_guidance(True)
+
+    def set_vocab(self):
+        root = self.dir_model
+        self.dir_model = root / MUSIC3_TOK_DIR
+        try:
+            tokens, toktypes, tokpre = self.get_vocab_base()
+            special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
+        finally:
+            self.dir_model = root
+
+        # the semantic codes are not in the tokenizer, name them for debugging
+        for i in range(MUSIC3_N_SEMANTIC):
+            tokens[MUSIC3_AUDIO_CODE_OFFSET + i] = f"<|audio_code_{i}|>"
+            toktypes[MUSIC3_AUDIO_CODE_OFFSET + i] = gguf.TokenType.CONTROL
+
+        # the generation ends with <|audio_end|>, the chat template of the tokenizer is not used
+        template_path = Path(__file__).parent / "models" / "templates" / "MiniMaxAI-MiniMax-Music3-tts.jinja"
+        with open(template_path, encoding="utf-8") as f:
+            special_vocab.chat_template = [{"name": "tts", "template": f.read()}]
+        special_vocab.special_token_ids["eos"] = MUSIC3_AUDIO_END
+
+        self.gguf_writer.add_tokenizer_model("gpt2")
+        self.gguf_writer.add_tokenizer_pre(tokpre)
+        self.gguf_writer.add_token_list(tokens)
+        self.gguf_writer.add_token_types(toktypes)
+        special_vocab.add_to_gguf(self.gguf_writer)
+
+
+@ModelBase.register("MiniMaxMusic3ForConditionalGeneration")
+class MiniMaxMusic3MmprojModel(MmprojModel):
+    has_vision_encoder = False
+    has_audio_encoder = False
+
+    def __init__(self, dir_model: Path, *args, **kwargs):
+        kwargs.pop("hparams", None)
+        hparams = ModelBase.load_hparams(dir_model, is_mistral_format=False)
+        hparams["text_config"] = _music3_load_hparams(dir_model)
+        for d in MUSIC3_MMPROJ_DIRS:
+            hparams[d] = ModelBase.load_hparams(dir_model / d, is_mistral_format=False)
+        super().__init__(dir_model, *args, hparams=hparams, **kwargs)
+
+    def get_audio_config(self) -> dict[str, Any] | None:
+        # the generic gen layers are the depth decoder
+        return self.global_config["rvq_depth_decoder"]
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        # from the backbone, only the embeddings of the semantic codes
+        return _music3_index_dirs(self, (MUSIC3_LM_DIR, *MUSIC3_MMPROJ_DIRS),
+                           lambda name: not name.startswith(MUSIC3_LM_DIR + ".") or name == f"{MUSIC3_LM_DIR}.model.embed_tokens.weight")
+
+    def set_gguf_parameters(self):
+        hp = self.hparams
+        self.gguf_writer.add_file_type(self.ftype)
+        self.gguf_writer.add_clip_has_gen_audio_encoder(True)
+        self.gguf_writer.add_clip_gen_audio_projector_type(gguf.VisionProjectorType.MINIMAX_MUSIC3_GEN)
+        self.gguf_writer.add_gen_audio_projection_dim(self.n_embd_text)
+        self.gguf_writer.add_gen_audio_embedding_length(hp["hidden_size"])
+        self.gguf_writer.add_gen_audio_feed_forward_length(hp["intermediate_size"])
+        self.gguf_writer.add_gen_audio_block_count(hp["num_layers"])
+        self.gguf_writer.add_gen_audio_head_count(hp["num_attention_heads"])
+        self.gguf_writer.add_gen_audio_attention_layernorm_eps(1e-6)
+        # the DiT, the condition encoder and the vocoder hparams come from the tensor shapes or are hard-coded in tools/mtmd
+
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        # only the transformer layers follow --outtype, the convs and the small projections stay F32
+        if n_dims >= 2 and new_name.startswith(("a.gen.code.blk.", "a.gen.flow.blk.")):
+            return super().tensor_force_quant(name, new_name, bid, n_dims)
+        if new_name.startswith(("a.gen.code.head", "a.gen.code.embd", "a.gen.code.out_embd", "a.gen.code.proj_in")):
+            return super().tensor_force_quant(name, new_name, bid, n_dims)
+        return gguf.GGMLQuantizationType.F32
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.startswith("a."):
+            yield (name, data_torch)
+            return
+
+        comp, key = name.split(".", 1)
+        if comp == MUSIC3_LM_DIR:
+            yield ("a.gen.code.out_embd.weight", data_torch[MUSIC3_AUDIO_CODE_OFFSET:MUSIC3_AUDIO_CODE_OFFSET + MUSIC3_N_SEMANTIC])
+        elif comp == "rvq_depth_decoder":
+            yield from self._depth(data_torch, key)
+        elif comp == "condition_encoder":
+            yield from self._cond(data_torch, key)
+        elif comp == "transformer":
+            yield from self._dit(data_torch, key)
+        # the vocoder is folded in generate_extra_tensors()
+
+    def _depth(self, t: Tensor, key: str) -> Iterable[tuple[str, Tensor]]:
+        p = "a.gen.code"
+        n_cb = self.hparams["num_codebooks"] - 1
+        if key == "audio_embeddings.weight":
+            # one table per residual codebook
+            yield (f"{p}.embd.weight", t.reshape(n_cb, -1, t.shape[-1]))
+        elif key.startswith("audio_heads."):
+            if key == "audio_heads.0.weight":
+                heads = [self._tensor(f"rvq_depth_decoder.audio_heads.{i}.weight") for i in range(n_cb)]
+                yield (f"{p}.head.weight", torch.stack(heads))
+        elif key == "projection.weight":
+            yield (f"{p}.proj_in.weight", t)
+        elif key == "pos_embedding.weight":
+            yield (f"{p}.position_embd.weight", t)
+        elif key == "norm.weight":
+            yield (f"{p}.post_ln.weight", t)
+        else:
+            _, il, rest = key.split(".", 2)
+            layer = {
+                "input_layernorm.weight":          "ln1.weight",
+                "attn.to_q.weight":                "attn_q.weight",
+                "attn.to_k.weight":                "attn_k.weight",
+                "attn.to_v.weight":                "attn_v.weight",
+                "attn.to_out.weight":              "attn_out.weight",
+                "post_attention_layernorm.weight": "ln2.weight",
+                "gate_proj.weight":                "ffn_gate.weight",
+                "up_proj.weight":                  "ffn_up.weight",
+                "down_proj.weight":                "ffn_down.weight",
+            }
+            yield (f"{p}.blk.{il}.{layer[rest]}", t)
+
+    def _cond(self, t: Tensor, key: str) -> Iterable[tuple[str, Tensor]]:
+        p = "a.gen.cond"
+        if key == "layer_weight_logits":
+            # softmax mix of the 8 hidden states of a frame, with the scale folded in
+            scale = self._tensor("condition_encoder.layer_scale").float()
+            yield (f"{p}.layer_w", torch.softmax(t.float(), dim=0) * scale)
+        elif key == "proj.weight":
+            yield (f"{p}.proj.weight", t)
+        elif key == "proj.bias":
+            yield (f"{p}.proj.bias", t)
+
+    def _dit(self, t: Tensor, key: str) -> Iterable[tuple[str, Tensor]]:
+        p = "a.gen.flow"
+        if key.startswith("transformer_blocks."):
+            _, il, rest = key.split(".", 2)
+            q = f"{p}.blk.{il}"
+            if rest.startswith("ff_in."):
+                # value half first, then the silu gate half
+                suffix = rest.removeprefix("ff_in.")
+                up, gate = t.chunk(2, dim=0)
+                yield (f"{q}.ffn_up.{suffix}", up)
+                yield (f"{q}.ffn_gate.{suffix}", gate)
+                return
+            layer = {
+                "norm1.weight":          "ln1.weight",
+                "norm1.bias":            "ln1.bias",
+                "attn.to_q.weight":      "attn_q.weight",
+                "attn.to_k.weight":      "attn_k.weight",
+                "attn.to_v.weight":      "attn_v.weight",
+                "attn.to_out.0.weight":  "attn_out.weight",
+                "norm2.weight":          "ln2.weight",
+                "norm2.bias":            "ln2.bias",
+                "ff_out.weight":         "ffn_down.weight",
+                "ff_out.bias":           "ffn_down.bias",
+            }
+            yield (f"{q}.{layer[rest]}", t)
+            return
+        if key == "time_proj.weight":
+            # random Fourier features, 2 * pi folded in
+            yield (f"{p}.time_freq", t.float().flatten() * 2.0 * torch.pi)
+            return
+        out = {
+            "time_embed.linear_1.weight": "time_in.weight",
+            "time_embed.linear_1.bias":   "time_in.bias",
+            "time_embed.linear_2.weight": "time_out.weight",
+            "time_embed.linear_2.bias":   "time_out.bias",
+            "preprocess_conv.weight":     "pre.weight",
+            "proj_in.weight":             "proj_in.weight",
+            "proj_out.weight":            "proj_out.weight",
+            "postprocess_conv.weight":    "post.weight",
+        }[key]
+        yield (f"{p}.{out}", t.squeeze(-1) if key.endswith("conv.weight") else t)
+
+    def _tensor(self, name: str) -> Tensor:
+        # read directly, without the dtype handling of prepare_tensors()
+        return self.model_tensors[name]().float()
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        # DAC decoder, same layout as the yue2 VAE (a.gen.vae.*), with the snake and the weight norm folded
+        def get(key: str) -> Tensor:
+            return self._tensor(f"vocoder.{key}")
+
+        def wn(key: str) -> Tensor:
+            return _music3_fold_wn(get(key + ".weight_g"), get(key + ".weight_v"))
+
+        def snake(dst: str, key: str) -> Iterable[tuple[str, Tensor]]:
+            a = get(key + ".alpha").float().flatten()
+            b = 1.0 / (a + 1e-9)
+            yield (f"{dst}.alpha", a)
+            yield (f"{dst}.beta", b)
+
+        p = "a.gen.vae"
+        yield (f"{p}.in_proj.weight", get("dec_in_proj.weight"))
+        yield (f"{p}.in_proj.bias",   get("dec_in_proj.bias"))
+        yield (f"{p}.conv_in.weight", wn("conv_in"))
+        yield (f"{p}.conv_in.bias",   get("conv_in.bias"))
+        n_blk = len(self.global_config["vocoder"]["upsampling_ratios"])
+        for b in range(n_blk):
+            s = f"blocks.{b}"
+            yield from snake(f"{p}.blk.{b}.snake", f"{s}.snake1")
+            yield (f"{p}.blk.{b}.up.weight", wn(f"{s}.conv_t1"))
+            yield (f"{p}.blk.{b}.up.bias",   get(f"{s}.conv_t1.bias"))
+            for r in range(3):
+                rs = f"{s}.res_unit{r + 1}"
+                yield from snake(f"{p}.blk.{b}.res.{r}.snake1", f"{rs}.snake1")
+                yield (f"{p}.blk.{b}.res.{r}.conv1.weight", wn(f"{rs}.conv1"))
+                yield (f"{p}.blk.{b}.res.{r}.conv1.bias",   get(f"{rs}.conv1.bias"))
+                yield from snake(f"{p}.blk.{b}.res.{r}.snake2", f"{rs}.snake2")
+                yield (f"{p}.blk.{b}.res.{r}.conv2.weight", wn(f"{rs}.conv2"))
+                yield (f"{p}.blk.{b}.res.{r}.conv2.bias",   get(f"{rs}.conv2.bias"))
+        yield from snake(f"{p}.post_snake", "snake_out")
+        yield (f"{p}.conv_out.weight", wn("conv_out"))
+        yield (f"{p}.conv_out.bias",   get("conv_out.bias"))
 
 
 @ModelBase.register("DFlashDraftModel")

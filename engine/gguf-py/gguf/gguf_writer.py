@@ -779,6 +779,9 @@ class GGUFWriter:
     def add_loop_varying(self, value: bool) -> None:
         self.add_bool(Keys.Loop.VARYING.format(arch=self.arch), value)
 
+    def add_classifier_free_guidance(self, value: bool) -> None:
+        self.add_bool(Keys.LLM.CLASSIFIER_FREE_GUIDANCE.format(arch=self.arch), value)
+
     def add_vocab_size(self, size: int) -> None:
         self.add_uint32(Keys.LLM.VOCAB_SIZE.format(arch=self.arch), size)
 

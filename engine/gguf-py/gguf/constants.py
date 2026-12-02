@@ -108,6 +108,7 @@ class Keys:
         NORM_BEFORE_RESIDUAL              = "{arch}.norm_before_residual"
         NORM_BEFORE_FC                    = "{arch}.norm_before_fc"
         VOCAB_SIZE                        = "{arch}.vocab_size"
+        CLASSIFIER_FREE_GUIDANCE          = "{arch}.classifier_free_guidance"
         VOCAB_SIZE_UNPADDED               = "{arch}.vocab_size_unpadded"
         CONTEXT_LENGTH                    = "{arch}.context_length"
         EMBEDDING_LENGTH                  = "{arch}.embedding_length"
@@ -7024,6 +7025,8 @@ class GGUFValueType(IntEnum):
 
 
 class VisionProjectorType:
+    YUE2_GEN = "yue2_gen"
+    MINIMAX_MUSIC3_GEN = "minimax_music3_gen"
     MIMO_AUDIO     = "mimo_audio"
     MIMOVL         = "mimovl"
     DEEPSEEK4V = "deepseek4v"
