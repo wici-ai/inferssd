@@ -411,6 +411,13 @@ if (TARGET ggml-cpu)
         add_test(NAME ssd_precompute_memory COMMAND test-ssd-precompute-memory)
         inferssd_ci_test(test-ssd-precompute-memory ssd_precompute_memory)
 
+        add_executable(test-ssd-dsa-cache ssd/test-dsa-cache.cpp)
+        target_compile_features(test-ssd-dsa-cache PRIVATE cxx_std_17)
+        target_include_directories(test-ssd-dsa-cache PRIVATE ../src ../ggml/src)
+        target_link_libraries(test-ssd-dsa-cache PRIVATE llama)
+        add_test(NAME ssd_dsa_cache COMMAND test-ssd-dsa-cache)
+        inferssd_ci_test(test-ssd-dsa-cache ssd_dsa_cache)
+
         add_executable(test-ssd-kv-spill ssd/test-kv-spill.cpp)
         target_compile_features(test-ssd-kv-spill PRIVATE cxx_std_17)
         target_include_directories(test-ssd-kv-spill PRIVATE ../src ../ggml/src)
