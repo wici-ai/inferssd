@@ -19886,10 +19886,17 @@ def _granite4_projectors(config: dict[str, Any]) -> list[tuple[int, int, str, in
     return sorted(normalized, key=lambda projector: projector[1])
 
 
-@ModelBase.register("GraniteForCausalLM", "Granite4VisionForConditionalGeneration")
+@ModelBase.register("GraniteForCausalLM", "Granite4VisionForConditionalGeneration",
+                    "GraniteSpeechForConditionalGeneration", "GraniteSpeechPlusForConditionalGeneration")
 class GraniteModel(LlamaModel):
     """Conversion for IBM's GraniteForCausalLM"""
     model_arch = gguf.MODEL_ARCH.GRANITE
+
+    def set_vocab(self):
+        if (self.hparams.get("encoder_config") or {}).get("model_type") in ("granite_speech_encoder", "granite_speech_plus_encoder"):
+            self._set_vocab_gpt2(preserve_tokenizer_options=True)
+        else:
+            super().set_vocab()
 
     def get_tensors(self) -> Iterator[tuple[str, Tensor]]:
         if (self.hparams.get("encoder_config") or {}).get("model_type") in (
