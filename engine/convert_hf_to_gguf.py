@@ -28,6 +28,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from convert_fish_audio_codec import _fish_tensor_name, _neox_rows, fish_codec_tensors
+
 if TYPE_CHECKING:
     from torch import Tensor
 
@@ -325,8 +327,8 @@ class ModelBase:
                 return data / scale.float()
 
             def dequant_simple(weight: Tensor, scale: Tensor, block_size: Sequence[int] | None = None) -> Tensor:
-                if quant_method == "mxfp8" and scale.dtype == torch.uint8:
-                    # E8M0 exponents stored as raw bytes in MXFP8 checkpoints.
+                if scale.dtype == torch.uint8:
+                    # E8M0 block exponents stored as raw bytes.
                     scale = (scale.float() - 127.0).exp2()
                 scale = scale.float()
 
@@ -2133,7 +2135,11 @@ class TextModel(ModelBase):
         )
 
         if vocab.tokenizer_type == MistralTokenizerType.tekken:
-            self.gguf_writer.add_tokenizer_pre("tekken")
+            with open(vocab.fname_tokenizer, encoding="utf-8") as f:
+                pattern = json.load(f)["config"]["pattern"]
+            # Newer Tekken files group digits from the right in threes.
+            groups_of_three = r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))" in pattern
+            self.gguf_writer.add_tokenizer_pre("tekken-num3" if groups_of_three else "tekken")
             self.gguf_writer.add_token_merges(
                 vocab.extract_vocab_merges_from_model()
             )
@@ -2293,7 +2299,8 @@ class MmprojModel(ModelBase):
             text_config = {
                 k: v for k, v in self.hparams.items() if k not in ["vision_encoder", "audio_encoder"]
             }
-            self.n_embd_text = text_config.get("hidden_dim", 0)
+            # Mistral's native dim is the embedding width. hidden_dim is the FFN width.
+            self.n_embd_text = text_config.get("dim", text_config.get("hidden_dim", 0))
 
         assert self.n_embd_text > 0, "n_embd not found in hparams"
 
@@ -4477,6 +4484,26 @@ class LlavaVisionModel(MmprojModel):
             yield from super().modify_tensors(img_break_embd, name, bid)
 
         return # skip other tensors
+
+
+@ModelBase.register("Mistral3Model")
+class Mistral3EmbeddingVisionModel(LlavaVisionModel):
+    def __init__(self, dir_model, *args, **kwargs):
+        hparams = kwargs.get("hparams") or ModelBase.load_hparams(dir_model, is_mistral_format=False)
+        if hparams.get("text_config", hparams).get("is_causal") is not False:
+            raise NotImplementedError("Expected a Nemotron Embed model for Mistral3Model, but is_causal is not False")
+        super().__init__(dir_model, *args, **kwargs)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id)
+        projector = ("multi_modal_projector.", "vision_tower.", "vision_encoder.",
+                     "vision_language_adapter.", "patch_merger.", "pre_mm_projector_norm")
+        return {name.removeprefix("model."): load for name, load in tensors.items()
+                if name.removeprefix("model.").startswith(projector) or name.endswith("embed_tokens.weight")}
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_vision_preproc_image_size(self.preprocessor_config["size"]["longest_edge"])
 
 
 @ModelBase.register("Idefics3ForConditionalGeneration", "SmolVLMForConditionalGeneration")
@@ -7967,9 +7994,276 @@ class _LinearAttentionVReorderBase(Qwen3NextModel):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
-@ModelBase.register("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM")
-class Qwen3_5TextModel(_LinearAttentionVReorderBase):
+class _QwenTextMtpMixin:
+    _MTP_PROJECTIONS = {
+        "fc": "eh_proj",
+        "pre_fc_norm_embedding": "enorm",
+        "pre_fc_norm_hidden": "hnorm",
+        "norm": "shared_head.norm",
+    }
+
+    def __init__(self, *args, **kwargs):
+        self._mtp_count = 0
+        super().__init__(*args, **kwargs)
+        if self._mtp_count:
+            self.block_count += self._mtp_count
+            self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id)
+        hp = {**self.hparams, **self.hparams.get("text_config", {})}
+        trunk_layers = hp["num_hidden_layers"]
+        skip_mtp = getattr(self, "no_mtp", False) or get_model_architecture(self.hparams, ModelType.TEXT) == "Qwen3_5TextModel"
+        result = {}
+        mtp_layers = set()
+        has_projections = False
+        for name, load in tensors.items():
+            if name.startswith("model.language_model."):
+                name = "model." + name.removeprefix("model.language_model.")
+            draft_name = name.removeprefix("model.")
+            if draft_name.startswith("mtp."):
+                if skip_mtp:
+                    continue
+                _, module, tail = draft_name.split(".", 2)
+                if module == "layers":
+                    index, _, suffix = tail.partition(".")
+                    if not index.isdecimal() or not suffix:
+                        raise ValueError(f"Invalid Qwen MTP layer tensor: {name}")
+                    mtp_layers.add(int(index))
+                    name = f"model.layers.{trunk_layers + int(index)}.{suffix}"
+                elif module in self._MTP_PROJECTIONS:
+                    has_projections = True
+                    name = f"model.layers.{trunk_layers}.{self._MTP_PROJECTIONS[module]}.{tail}"
+                else:
+                    raise ValueError(f"Unrecognized Qwen MTP tensor: {name}")
+            if name in result:
+                raise ValueError(f"Multiple Qwen checkpoint tensors map to {name}")
+            result[name] = load
+
+        if mtp_layers or has_projections:
+            self._mtp_count = hp.get("mtp_num_hidden_layers") or (max(mtp_layers, default=-1) + 1)
+            if not has_projections or not self._mtp_count or mtp_layers != set(range(self._mtp_count)):
+                raise ValueError(f"Incomplete Qwen MTP checkpoint: layers {sorted(mtp_layers)}, expected {self._mtp_count}")
+        return result
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        if "mrope_section" not in self.rope_parameters:
+            self.gguf_writer.add_rope_dimension_sections([11, 11, 10, 0])
+        if self._mtp_count:
+            self.gguf_writer.add_nextn_predict_layers(self._mtp_count)
+        if (layer_types := self.hparams.get("layer_types")) is not None:
+            n_layer = self.hparams["num_hidden_layers"]
+            if len(layer_types) != n_layer:
+                raise ValueError(f"layer_types has {len(layer_types)} entries, expected {n_layer}")
+            self.gguf_writer.add_recurrent_layers(
+                [layer_type == "linear_attention" for layer_type in layer_types] + [False] * self._mtp_count)
+
+
+@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
+class Qwen4ExpTextModel(_QwenTextMtpMixin, _LinearAttentionVReorderBase):
+    model_arch = gguf.MODEL_ARCH.QWEN4EXP
+
+    _MTP_PROJECTIONS = {
+        **_QwenTextMtpMixin._MTP_PROJECTIONS,
+        "fc_embedding": "nextn_fc_embedding",
+        "fc_hidden": "nextn_fc_hidden",
+        "hyper_connection_mixer": "nextn_hc_head",
+    }
+
+    _PLE_HASH = {
+        "layer_multipliers": gguf.GGUFWriter.add_ple_layer_multipliers,
+        "ngram_heads_offsets": gguf.GGUFWriter.add_ple_head_offsets,
+        "ngram_heads_vocab_sizes": gguf.GGUFWriter.add_ple_head_vocab_sizes,
+    }
+    _PLE_SHARD = re.compile(r"\.ngram_embedding\.shard_(\d+)\.weight$")
+    _PLE_OUTPUT_TYPES = {
+        gguf.LlamaFileType.ALL_F32: gguf.GGMLQuantizationType.F32,
+        gguf.LlamaFileType.MOSTLY_F16: gguf.GGMLQuantizationType.F16,
+        gguf.LlamaFileType.MOSTLY_BF16: gguf.GGMLQuantizationType.BF16,
+        gguf.LlamaFileType.MOSTLY_Q8_0: gguf.GGMLQuantizationType.Q8_0,
+        gguf.LlamaFileType.MOSTLY_TQ1_0: gguf.GGMLQuantizationType.F16,
+        gguf.LlamaFileType.MOSTLY_TQ2_0: gguf.GGMLQuantizationType.F16,
+    }
+
+    def __init__(self, *args, **kwargs):
+        self._ple_local: dict[str, gguf.utility.LocalTensor] = {}
+        self._ple_shards: dict[int, tuple[str, Callable[[], Tensor]]] = {}
+        self._ple_constants: dict[str, Callable[[], Tensor]] = {}
+        self._ple_scale: Callable[[], Tensor] | None = None
+        self._ple_width: int | None = None
+        self._mtp_fc: dict[str, Tensor] = {}
+        super().__init__(*args, **kwargs)
+
+    def index_safetensors_file(self, path: Path) -> dict[str, Callable[[], Tensor]]:
+        result = super().index_safetensors_file(path)
+        shards = [name for name in result if self._PLE_SHARD.search(name)]
+        if shards:
+            with gguf.utility.SafetensorsLocal(path) as handle:
+                for name in shards:
+                    self._ple_local[name.removeprefix("model.").removeprefix("language_model.")] = handle[name]
+        return result
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        result = {}
+        for name, load in super().index_tensors(remote_hf_model_id).items():
+            if match := self._PLE_SHARD.search(name):
+                index = int(match[1])
+                if index in self._ple_shards:
+                    raise ValueError(f"Duplicate Qwen PLE shard {index}")
+                self._ple_shards[index] = (name.removeprefix("model."), load)
+            elif name.endswith(".ngram_embedding.weight_scale"):
+                if self._ple_scale is not None:
+                    raise ValueError("Multiple Qwen PLE table scales")
+                self._ple_scale = load
+            elif ".ple_embedding." in name and name.rsplit(".", 1)[-1] in self._PLE_HASH:
+                key = name.rsplit(".", 1)[-1]
+                if key in self._ple_constants:
+                    raise ValueError(f"Duplicate Qwen PLE constant {key}")
+                self._ple_constants[key] = load
+            elif not name.startswith(("model.visual.", "visual.")):
+                result[name] = load
+        return result
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        hp = self.hparams
+        self.gguf_writer.add_hyper_connection_count(hp["hc_count"])
+        self.gguf_writer.add_hyper_connection_low_rank(hp["hc_lowrank"])
+        self.gguf_writer.add_indexer_head_count(hp["indexer_n_heads"])
+        self.gguf_writer.add_indexer_key_length(hp["indexer_head_dim"])
+        self.gguf_writer.add_indexer_top_k(hp["indexer_budget"])
+        ratio = hp["indexer_compress_ratio"]
+        self.gguf_writer.add_attention_compress_ratios(
+            [ratio if layer_type == "full_attention" else 0 for layer_type in hp["layer_types"]]
+            + [ratio] * self._mtp_count)
+
+        if hp.get("ple_layer_ids"):
+            self.gguf_writer.add_ple_layers([layer - 1 for layer in hp["ple_layer_ids"]])
+            self.gguf_writer.add_ple_ngram_size(hp["ngram_size"])
+            self.gguf_writer.add_ple_heads_per_ngram(hp["heads_per_ngram"])
+            self.gguf_writer.add_ple_conv_kernel(hp["ple_conv_kernel_size"])
+            eos = hp["eos_token_id"]
+            self.gguf_writer.add_ple_eos_token_id(eos[-1] if isinstance(eos, list) else eos)
+            if (image_token := hp.get("image_token_id")) is not None:
+                self.gguf_writer.add_ple_image_token_id(image_token)
+            if self._ple_width is not None:
+                self.gguf_writer.add_embedding_length_per_layer_input(self._ple_width)
+            for key, write in self._PLE_HASH.items():
+                if key not in self._ple_constants:
+                    if self._ple_width is None:
+                        continue  # vocabulary-only export can have no raw weights
+                    raise ValueError(f"Qwen PLE constant {key} is missing")
+                constant = LazyTorchTensor.to_eager(self._ple_constants[key]())
+                if constant.dtype != torch.int64 or constant.ndim != 1:
+                    raise ValueError(f"Qwen PLE constant {key} must be a 1-D int64 tensor")
+                write(self.gguf_writer, constant.tolist())
+
+    def _write_ple_table(self):
+        n_parts = self.hparams.get("split_ngram_parts", 0)
+        if not self.hparams.get("ple_layer_ids"):
+            if self._ple_shards:
+                raise ValueError("Qwen PLE shards without any declared PLE layer")
+            return
+        if n_parts <= 0 or set(self._ple_shards) != set(range(n_parts)):
+            raise ValueError(f"Found {len(self._ple_shards)} Qwen PLE shards, expected the indices 0 through {n_parts - 1}")
+        shards = [self._ple_shards[index] for index in range(n_parts)]
+        shapes = [tuple(self._ple_local[name].shape) if name in self._ple_local else tuple(load().shape)
+                  for name, load in shards]
+        if any(len(shape) != 2 or min(shape) <= 0 or shape[1] != shapes[0][1] for shape in shapes):
+            raise ValueError("Qwen PLE shards must contain nonempty rows with the same width")
+        width = shapes[0][1]
+        self._ple_width = width
+        out_type = self._PLE_OUTPUT_TYPES[self.ftype]
+        if out_type == gguf.GGMLQuantizationType.Q8_0 and width % gguf.GGML_QUANT_SIZES[out_type][0]:
+            logger.warning("Qwen PLE row width %d is incompatible with Q8_0, falling back to F16", width)
+            out_type = gguf.GGMLQuantizationType.F16
+        prototype = gguf.quantize(np.zeros((1, width), dtype=np.float32), out_type)
+        shape = (sum(shape[0] for shape in shapes), prototype.shape[-1])
+        placeholder = np.broadcast_to(prototype, shape)
+
+        scale = None
+        if self._ple_scale is not None:
+            item = LazyTorchTensor.to_eager(self._ple_scale()).float()
+            if item.numel() != 1:
+                raise ValueError("Qwen PLE weight scale must be a scalar")
+            scale = item.item()
+
+        def chunks() -> Iterator[np.ndarray]:
+            # Convert bounded row windows from local safetensors, even for a multi-GB shard.
+            # Remote sources use their existing lazy fetcher, with at most one shard held.
+            rows_per_chunk = max(1, (16 * 1024 * 1024) // (width * 4))
+            for (name, load), (rows, _) in zip(shards, shapes):
+                source = self._ple_local.get(name)
+                eager = None if source is not None else LazyTorchTensor.to_eager(load())
+                for start in range(0, rows, rows_per_chunk):
+                    end = min(start + rows_per_chunk, rows)
+                    if source is None:
+                        assert eager is not None
+                        values = eager[start:end]
+                    else:
+                        dtype = LazyTorchTensor._dtype_str_map[source.dtype]
+                        count = (end - start) * width
+                        offset = source.data_range.offset + start * width * dtype.itemsize
+                        raw = np.fromfile(source.data_range.filename, np.uint8, count=count * dtype.itemsize, offset=offset)
+                        if raw.nbytes != count * dtype.itemsize:
+                            raise OSError(f"Short read of Qwen PLE shard {name} at byte {offset}")
+                        values = torch.from_numpy(raw).view(dtype).reshape(end - start, width)
+                    padded = values.float().numpy()
+                    if scale is not None:
+                        padded = padded * scale
+                    yield gguf.quantize(padded, out_type)
+                del eager
+
+        name = self.format_tensor_name(gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD)
+        logger.info("%s, writing %d x %d rows in %d PLE shards as %s", name, shape[0], width, n_parts, out_type.name)
+        self.gguf_writer.add_tensor(name, placeholder, raw_dtype=out_type, chunks=chunks)
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+        if self._mtp_fc:
+            raise ValueError(f"Incomplete Qwen MTP projection: {sorted(self._mtp_fc)}")
+        self._write_ple_table()
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.endswith((".nextn_fc_embedding.weight", ".nextn_fc_hidden.weight")):
+            projection = name.rsplit(".", 2)[1]
+            self._mtp_fc[projection] = data_torch
+            if len(self._mtp_fc) == 2:
+                eh = torch.cat([self._mtp_fc.pop("nextn_fc_embedding"), self._mtp_fc.pop("nextn_fc_hidden")], dim=1)
+                yield self.format_tensor_name(gguf.MODEL_TENSOR.NEXTN_EH_PROJ, bid), eh
+            return
+        if name.endswith(".indexer.index_qk_proj.weight"):
+            n_q = self.hparams["indexer_n_heads"] * self.hparams["indexer_head_dim"]
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.INDEXER_Q_PROJ, bid), data_torch[:n_q]
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.INDEXER_K_PROJ, bid), data_torch[n_q:]
+            return
+        if name.endswith((".ple.norm_key.weight", ".ple.norm_query.weight", ".ple.norm_conv.weight",
+                          ".indexer.q_layernorm.weight", ".indexer.k_layernorm.weight")):
+            yield self.map_tensor_name(name), data_torch + 1
+            return
+        if name.endswith(".ple.conv1d.weight"):
+            yield self.map_tensor_name(name), data_torch.squeeze(1)
+            return
+
+        # The native graph consumes split HC and linear-attention matrices.
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("Qwen4ExpForConditionalGeneration")
+class Qwen4ExpVisionModel(Qwen3VLVisionModel):
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        return {name: load for name, load in super().index_tensors(remote_hf_model_id).items()
+                if name.startswith(("model.visual.", "visual."))}
+
+
+@ModelBase.register("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM", "Qwen3_5TextModel")
+class Qwen3_5TextModel(_QwenTextMtpMixin, _LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN35
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self._try_set_pooling_type()
 
 
 @ModelBase.register("Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeForCausalLM")
@@ -11278,7 +11572,7 @@ class Gemma3NModel(Gemma3Model):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
-@ModelBase.register("Gemma4ForConditionalGeneration")
+@ModelBase.register("Gemma4ForConditionalGeneration", "Gemma4ForCausalLM")
 class Gemma4Model(Gemma3Model):
     model_arch = gguf.MODEL_ARCH.GEMMA4
 
@@ -16378,7 +16672,9 @@ class DeepseekV41Model(DeepseekV4Model):
 
 @ModelBase.register(
     "Mistral3ForConditionalGeneration",
+    "Mistral3Model",
     "Ministral3ForCausalLM",
+    "Ministral3Model",
 )
 class Mistral3Model(TextModel):
     class Ministral3Model(LlamaModel):
@@ -16400,6 +16696,23 @@ class Mistral3Model(TextModel):
 
             yield from super().modify_tensors(data_torch, name, bid)
 
+    class Mistral3EmbedNemotronModel(Ministral3Model):
+        model_arch = gguf.MODEL_ARCH.MISTRAL3
+
+        def set_vocab(self):
+            super().set_vocab()
+            self.gguf_writer.add_add_bos_token(False)
+            self.gguf_writer.add_add_eos_token(False)
+
+        def get_vocab_base_pre(self, tokenizer) -> str:
+            if self.origin_hf_arch == "Mistral3Model":
+                return "nemotron-3.5-embed"
+            return super().get_vocab_base_pre(tokenizer)
+
+        def set_gguf_parameters(self):
+            super().set_gguf_parameters()
+            self._try_set_pooling_type()
+
     class Mistral4Model(DeepseekV2Model):
         model_arch = gguf.MODEL_ARCH.MISTRAL4
         skip_mtp = False # model contains no MTP layers, so no need to skip
@@ -16413,12 +16726,19 @@ class Mistral3Model(TextModel):
     model_arch = gguf.MODEL_ARCH.MISTRAL3 # unused
     impl: TextModel
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, dir_model, *args, **kwargs):
+        hparams = kwargs.get("hparams") or ModelBase.load_hparams(dir_model, is_mistral_format=False)
+        hf_arch = get_model_architecture(hparams, self.model_type)
+        embedding = hf_arch in ("Ministral3Model", "Mistral3Model")
+        if embedding and hparams.get("text_config", hparams).get("is_causal") is not False:
+            raise NotImplementedError(f"Expected a Nemotron Embed model for {hf_arch}, but is_causal is not False")
+        super().__init__(dir_model, *args, **kwargs)
         if self.hparams.get("model_type") == "mistral4":
-            self.impl = Mistral3Model.Mistral4Model(*args, **kwargs)
+            self.impl = Mistral3Model.Mistral4Model(dir_model, *args, **kwargs)
+        elif embedding:
+            self.impl = Mistral3Model.Mistral3EmbedNemotronModel(dir_model, *args, **kwargs)
         else:
-            self.impl = Mistral3Model.Ministral3Model(*args, **kwargs)
+            self.impl = Mistral3Model.Ministral3Model(dir_model, *args, **kwargs)
 
     def set_vocab(self):
         self.impl.set_vocab()
@@ -22535,8 +22855,8 @@ class MistralModel(LlamaModel):
             gguf_writer.add_rope_scaling_yarn_log_mul(1.0) # mscale_all_dim
             gguf_writer.add_rope_scaling_orig_ctx_len(yarn_params["original_max_position_embeddings"])
 
-        if "llama_4_scaling" in hparams:
-            gguf_writer.add_attn_temperature_scale(hparams["llama_4_scaling"]["beta"])
+        if (temperature_scale := hparams.get("llama_4_scaling")) is not None:
+            gguf_writer.add_attn_temperature_scale(temperature_scale["beta"])
 
 
 class MistralMoeModel(DeepseekV2Model):
@@ -22629,6 +22949,119 @@ class MistralMoeModel(DeepseekV2Model):
             name = "model." + name
 
         yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("MistralLarge4ForConditionalGeneration")
+class MistralLarge4Model(MistralMoeModel):
+    model_arch = gguf.MODEL_ARCH.MISTRAL_LARGE4
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        n_layer = self.hparams["num_hidden_layers"]
+        dsa = self.hparams["dsa"]
+
+        def expand(pattern: str) -> list[str]:
+            values = pattern.split(",")
+            return [values[i % len(values)] for i in range(n_layer)]
+
+        self.layer_has_rope = [v == "rope" for v in expand(self.hparams.get("nope") or "rope")]
+        self.layer_indexer_full = [v == "full" for v in expand(dsa.get("sharing") or "full")]
+
+        kv_sharing = self.hparams.get("kv_sharing") or {}
+        if "source_layers_str" in kv_sharing:
+            self.layer_kv_source = [int(v) for v in kv_sharing["source_layers_str"].split(",")]
+        else:
+            assert not kv_sharing, f"unsupported kv_sharing config: {kv_sharing}"
+            self.layer_kv_source = list(range(n_layer))
+        assert len(self.layer_kv_source) == n_layer
+
+        # note: the rope dim of the indexer must match the main attention
+        assert dsa.get("rope_head_dim", -1) in (-1, self.hparams["qk_rope_head_dim"])
+        assert dsa.get("match_nope", False), "indexer must follow the NoPE pattern of the main attention"
+        assert dsa.get("ssmax_scaling", False), "indexer without SSMax is not supported"
+        assert self.hparams.get("q_lora_rank") is None
+        assert not self.hparams["yarn"].get("apply_scale", True), "only YaRN without magnitude scaling is supported"
+
+    def dequant_model(self):
+        quant_config = self.hparams.get("quantization")
+        if quant_config is not None:
+            assert quant_config["qformat_weight"] == "fp8_e4m3"
+            assert quant_config.get("qscheme_weight") == "BLOCK"
+            self.hparams["quantization_config"] = {
+                "quant_method": "fp8",
+                "weight_block_size": [quant_config["block_size_out"], quant_config["block_size_in"]],
+            }
+        return super().dequant_model()
+
+    def set_gguf_parameters(self):
+        # skip the MistralMoeModel overrides, they apply the deepseek2 YaRN scaling
+        super(MistralMoeModel, self).set_gguf_parameters()
+        MistralModel.set_mistral_config(self.gguf_writer, self.hparams)
+
+        dsa = self.hparams["dsa"]
+        self.gguf_writer.add_indexer_head_count(dsa["n_heads"])
+        self.gguf_writer.add_indexer_key_length(dsa["head_dim"])
+        self.gguf_writer.add_indexer_top_k(dsa["topk"])
+        self.gguf_writer.add_indexer_types(self.layer_indexer_full)
+        self.gguf_writer.add_layer_norm_eps(dsa.get("norm_eps", 1e-6))
+
+        self.gguf_writer.add_attention_rope_pattern(self.layer_has_rope)
+        self.gguf_writer.add_array(gguf.Keys.Attention.KV_SOURCE_MAP.format(arch=self.gguf_writer.arch), self.layer_kv_source)
+        self.gguf_writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SOFTMAX)
+        self.gguf_writer.add_final_logit_softcapping(self.hparams["softmax_tanh_gating"])
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        tensors = super().index_tensors(remote_hf_model_id)
+        result = {}
+        for name, load in tensors.items():
+            if name.startswith(("mtp_", "vision_", "patch_merger.", "pre_mm_projector_norm")):
+                continue
+            # DeepSeek's converter merges individual experts by their HF names.
+            if ".experts." in name or name.endswith(".experts"):
+                name = "model." + name.replace(".experts", ".mlp.experts")
+                name = name.replace(".w1.", ".gate_proj.").replace(".w2.", ".down_proj.").replace(".w3.", ".up_proj.")
+            result[name] = load
+        return result
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name == "lerope.alpha":
+            # LeRoPE scales inv_freq by exp(alpha), ggml divides theta by the freq factors
+            yield (self.format_tensor_name(gguf.MODEL_TENSOR.ROPE_FREQS), torch.exp(-data_torch.float()))
+            return
+
+        if bid is not None and name.endswith((".ssmax_scaling.s", ".ssmax_scaling.b")):
+            tensor = gguf.MODEL_TENSOR.INDEXER_SSMAX if ".indexer." in name else gguf.MODEL_TENSOR.ATTN_SSMAX
+            suffix = ".weight" if name.endswith(".s") else ".bias"
+            yield (self.format_tensor_name(tensor, bid, suffix), data_torch.float())
+            return
+
+        if bid is not None and ".indexer.q_input_norm." in name:
+            suffix = ".weight" if name.endswith(".weight") else ".bias"
+            yield (self.format_tensor_name(gguf.MODEL_TENSOR.INDEXER_Q_NORM, bid, suffix), data_torch)
+            return
+
+        if bid is not None and ".indexer." in name:
+            name = "model." + name.replace(".attention.", ".self_attn.")
+
+        # NoPE layers have a larger non-rotary head, so wkv_b is split per layer
+        if bid is not None and name.endswith(".wkv_b.weight"):
+            n_head = self.hparams["num_attention_heads"]
+            v_head_dim = self.hparams["v_head_dim"]
+            qk_nope_head_dim = self.hparams["qk_nope_head_dim"]
+            if not self.layer_has_rope[bid]:
+                qk_nope_head_dim += self.hparams["qk_rope_head_dim"]
+
+            assert data_torch.shape[0] == n_head * (qk_nope_head_dim + v_head_dim)
+
+            kv_b = data_torch.view(n_head, qk_nope_head_dim + v_head_dim, data_torch.shape[-1])
+            k_b, v_b = torch.split(kv_b, [qk_nope_head_dim, v_head_dim], dim=1)
+            k_b = k_b.transpose(1, 2)
+
+            yield (self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_K_B, bid), k_b)
+            yield (self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_V_B, bid), v_b)
+            return
+
+        yield from DeepseekV2Model.modify_tensors(self, data_torch, name, bid)
 
 
 class PixtralModel(LlavaVisionModel):
@@ -25969,6 +26402,8 @@ if (torch_float8_e8m0fnu := getattr(torch, "float8_e8m0fnu", None)) is not None:
     LazyTorchTensor._dtype_map[torch_float8_e8m0fnu] = np.uint8
     LazyTorchTensor._dtype_byteswap_map[torch_float8_e8m0fnu] = np.uint8
     LazyTorchTensor._dtype_str_map["F8_E8M0"] = torch_float8_e8m0fnu
+else:
+    LazyTorchTensor._dtype_str_map["F8_E8M0"] = torch.uint8
 
 
 def parse_args() -> argparse.Namespace:
@@ -27680,6 +28115,289 @@ class H2OLightningVisionModel(Qwen3VLVisionModel):
     pass
 
 
+# Fish Audio S2 / Drama 3 conversion contracts follow llama.cpp b12900 (441d04598).
+_TOWER_SHARED = "audio_decoder_mtp_shared.layers."
+_TOWER_RESIDUAL = "audio_decoder_mtp.layers."
+
+
+@ModelBase.register("FishOmniModel")
+class Drama3TextModel(Qwen3_5MoeTextModel):
+    model_arch = gguf.MODEL_ARCH.QWEN35MOE
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        return {name: read for name, read in super().index_tensors(remote_hf_model_id).items()
+                if not name.startswith("audio_decoder")}
+
+
+@ModelBase.register("FishOmniModel")
+class Drama3MmprojModel(MmprojModel):
+    has_vision_encoder = False
+    has_audio_encoder = False
+    gen_projector_type = "drama3_gen"
+
+    _LAYER_MAP = {
+        "enorm.weight":                                 ('a.gen.code.blk.{bid}.enorm', True),
+        "hnorm.weight":                                 ('a.gen.code.blk.{bid}.hnorm', True),
+        "eh_proj.weight":                               ('a.gen.code.blk.{bid}.eh_proj', False),
+        "semantic_embedding.weight":                    ('a.gen.code.blk.{bid}.embd', False),
+        "codebook_embedding.weight":                    ('a.gen.code.blk.{bid}.embd', False),
+        "final_layernorm.weight":                       ('a.gen.code.blk.{bid}.out_norm', True),
+        "transformer_layer.attention_norm.weight":      ('a.gen.code.blk.{bid}.ln1', True),
+        "transformer_layer.ffn_norm.weight":            ('a.gen.code.blk.{bid}.ln2', True),
+        "transformer_layer.attention.q_norm.weight":    ('a.gen.code.blk.{bid}.attn_q_norm', True),
+        "transformer_layer.attention.k_norm.weight":    ('a.gen.code.blk.{bid}.attn_k_norm', True),
+        "transformer_layer.attention.wo.weight":        ('a.gen.code.blk.{bid}.attn_out', False),
+        "transformer_layer.feed_forward.w1.weight":     ('a.gen.code.blk.{bid}.ffn_gate', False),
+        "transformer_layer.feed_forward.w3.weight":     ('a.gen.code.blk.{bid}.ffn_up', False),
+        "transformer_layer.feed_forward.w2.weight":     ('a.gen.code.blk.{bid}.ffn_down', False),
+    }
+
+    _heads: dict[int, Tensor]
+    semantic_embedding = "model.language_model.embed_tokens.weight"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._heads = {}
+
+    def get_audio_config(self) -> dict[str, Any] | None:
+        cfg = dict(self.global_config["audio_decoder_config"])
+        cfg["num_hidden_layers"] = cfg["shared_enrichment_layers"] + cfg["num_codebooks"] - 1
+        return cfg
+
+    def set_gguf_parameters(self):
+        cfg = self.hparams
+        self.gguf_writer.add_file_type(self.ftype)
+        self.gguf_writer.add_clip_has_gen_audio_encoder(True)
+        self.gguf_writer.add_clip_gen_audio_projector_type(self.gen_projector_type)
+        self.gguf_writer.add_gen_audio_projection_dim(self.n_embd_text)
+        self.gguf_writer.add_gen_audio_embedding_length(cfg["dim"])
+        self.gguf_writer.add_gen_audio_feed_forward_length(cfg["intermediate_size"])
+        self.gguf_writer.add_gen_audio_block_count(cfg["num_hidden_layers"])
+        self.gguf_writer.add_gen_audio_head_count(cfg["n_head"])
+        self.gguf_writer.add_gen_audio_head_count_kv(cfg["n_local_heads"])
+        self.gguf_writer.add_gen_audio_attention_layernorm_eps(cfg["norm_eps"])
+        # The reference codec consumes raw 44.1 kHz waveform samples.
+        if self.has_audio_encoder:
+            self.gguf_writer.add_clip_has_audio_encoder(True)
+            self.gguf_writer.add_clip_audio_projector_type("fish_s2_spkenc")
+            self.gguf_writer.add_audio_projection_dim(self.n_embd_text)
+            self.gguf_writer.add_audio_num_mel_bins(1)
+            self.gguf_writer.add_audio_block_count(12)
+            self.gguf_writer.add_audio_embedding_length(1024)
+            self.gguf_writer.add_audio_feed_forward_length(3072)
+            self.gguf_writer.add_audio_head_count(16)
+            self.gguf_writer.add_audio_attention_layernorm_eps(1e-5)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        return {name: read for name, read in super().index_tensors(remote_hf_model_id).items()
+                if name.startswith("audio_decoder") or name == self.semantic_embedding}
+
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        # the VQ picks the nearest codebook entry, small errors in the encoder change the codes
+        if new_name.startswith("a.codec."):
+            return gguf.GGMLQuantizationType.F32
+        # codec transformers: F16 gives codes closer to the reference than BF16
+        if new_name.startswith("a.blk.") and n_dims == 2:
+            return gguf.GGMLQuantizationType.F16
+        # conv1d/conv1d_dw kernels must be F16, ggml_conv_1d(_dw) has no BF16 path
+        if new_name.endswith(".weight") and (
+            new_name in ("a.gen.wav.dac.entry.weight", "a.gen.wav.dac.post_conv.weight")
+            or (".up.blk." in new_name and new_name.endswith(".dwconv.weight"))
+            or (".dac.blk." in new_name and (new_name.endswith(".conv1.weight") or new_name.endswith(".conv2.weight")))
+        ):
+            return gguf.GGMLQuantizationType.F16
+        # keep ConvTranspose1d kernels and folded codebook tables in F32
+        if new_name.endswith(".conv.weight") and (".up.blk." in new_name or ".dac.blk." in new_name):
+            return gguf.GGMLQuantizationType.F32
+        if new_name.startswith("a.gen.wav.quant."):
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        cfg = self.hparams
+
+        if name.startswith("a."):
+            yield (name, data_torch)
+            return
+
+        if name == "model.language_model.embed_tokens.weight":
+            # semantic band of the backbone embeddings
+            begin = self.global_config["semantic_start_token_id"]
+            yield (_fish_tensor_name('a.gen.code.out_embd'), data_torch[begin:begin + cfg["vocab_size"]])
+            return
+
+        if name == "audio_decoder.codebook_embeddings.weight":
+            n_cb = cfg["num_codebooks"]
+            yield (_fish_tensor_name('a.gen.code.embd'), data_torch.reshape(n_cb, -1, data_torch.shape[-1]))
+            return
+
+        if name.startswith("audio_decoder_mtp.heads."):
+            n_heads = cfg["num_codebooks"] - 1
+            self._heads[int(name.split(".")[2])] = data_torch
+            if len(self._heads) < n_heads:
+                return
+            yield (_fish_tensor_name('a.gen.code.head'), torch.stack([self._heads.pop(i) for i in range(n_heads)]))
+            return
+
+        for prefix, offset in ((_TOWER_SHARED, 0), (_TOWER_RESIDUAL, cfg["shared_enrichment_layers"])):
+            if not name.startswith(prefix):
+                continue
+            idx, key = name[len(prefix):].split(".", 1)
+            il = int(idx) + offset
+            if key == "transformer_layer.attention.wqkv.weight":
+                # rows are [query | gate | key | value]
+                n_q = cfg["n_head"] * cfg["head_dim"]
+                n_kv = cfg["n_local_heads"] * cfg["head_dim"]
+                q, gate, k, v = data_torch.split([n_q, n_q, n_kv, n_kv], dim=0)
+                yield (_fish_tensor_name('a.gen.code.blk.{bid}.attn_q', il), q)
+                yield (_fish_tensor_name('a.gen.code.blk.{bid}.attn_gate', il), gate)
+                yield (_fish_tensor_name('a.gen.code.blk.{bid}.attn_k', il), k)
+                yield (_fish_tensor_name('a.gen.code.blk.{bid}.attn_v', il), v)
+                return
+            tensor, zero_centered = self._LAYER_MAP[key]
+            if zero_centered:
+                data_torch = data_torch.float() + 1
+            yield (_fish_tensor_name(tensor, il), data_torch)
+            return
+
+        raise ValueError(f"unexpected tensor {name}")
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        yield from fish_codec_tensors(self.dir_model, self.hparams["num_codebooks"], self.has_audio_encoder)
+
+
+def _fish_s2_hparams(dir_model: Path) -> dict[str, Any]:
+    hparams = ModelBase.load_hparams(dir_model, is_mistral_format=False)
+    cfg = hparams["text_config"]
+    hparams["text_config"] = {
+        "hidden_size":             cfg["dim"],
+        "num_hidden_layers":       cfg["n_layer"],
+        "num_attention_heads":     cfg["n_head"],
+        "num_key_value_heads":     cfg["n_local_heads"],
+        "head_dim":                cfg["head_dim"],
+        "intermediate_size":       cfg["intermediate_size"],
+        "rms_norm_eps":            cfg["norm_eps"],
+        "rope_theta":              cfg["rope_base"],
+        "max_position_embeddings": cfg["max_seq_len"],
+        "vocab_size":              cfg["vocab_size"],
+        "tie_word_embeddings":     cfg["tie_word_embeddings"],
+    }
+    return hparams
+
+
+@ModelBase.register("fish_qwen3_omni")
+class FishS2TextModel(Qwen3Model):
+    model_arch = gguf.MODEL_ARCH.QWEN3
+
+    def __init__(self, dir_model: Path, *args, **kwargs):
+        kwargs.pop("hparams", None)
+        super().__init__(dir_model, *args, hparams=_fish_s2_hparams(dir_model), **kwargs)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        return {name: read for name, read in super().index_tensors(remote_hf_model_id).items()
+                if name.startswith("text_model.")}
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # the rest is mapped by tensor_mapping.py
+        name = name.removeprefix("text_model.")
+        T = gguf.MODEL_TENSOR
+        head_dim = self.hparams["head_dim"]
+        if name.endswith(".attention.wqkv.weight"):
+            n_q  = self.hparams["num_attention_heads"] * head_dim
+            n_kv = self.hparams["num_key_value_heads"] * head_dim
+            q, k, v = data_torch.split([n_q, n_kv, n_kv], dim=0)
+            yield (self.format_tensor_name(T.ATTN_Q, bid), _neox_rows(q, head_dim))
+            yield (self.format_tensor_name(T.ATTN_K, bid), _neox_rows(k, head_dim))
+            yield (self.format_tensor_name(T.ATTN_V, bid), v)
+            return
+        if name.endswith(".attention.q_norm.weight"):
+            yield (self.format_tensor_name(T.ATTN_Q_NORM, bid), _neox_rows(data_torch, head_dim))
+            return
+        if name.endswith(".attention.k_norm.weight"):
+            yield (self.format_tensor_name(T.ATTN_K_NORM, bid), _neox_rows(data_torch, head_dim))
+            return
+        for source, standard in (
+            ("model.embeddings.", "model.embed_tokens."),
+            (".attention.wo.", ".self_attn.o_proj."),
+            (".attention_norm.", ".input_layernorm."),
+            (".feed_forward.w1.", ".mlp.gate_proj."),
+            (".feed_forward.w2.", ".mlp.down_proj."),
+            (".feed_forward.w3.", ".mlp.up_proj."),
+            (".ffn_norm.", ".post_attention_layernorm."),
+        ):
+            name = name.replace(source, standard)
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("fish_qwen3_omni")
+class FishS2MmprojModel(Drama3MmprojModel):
+    gen_projector_type = "fish_s2_gen"
+    has_audio_encoder = True
+    semantic_embedding = "text_model.model.embeddings.weight"
+
+    _FAST_AR_MAP = {
+        "attention_norm.weight":     'a.gen.code.blk.{bid}.ln1',
+        "attention.wo.weight":       'a.gen.code.blk.{bid}.attn_out',
+        "ffn_norm.weight":           'a.gen.code.blk.{bid}.ln2',
+        "feed_forward.w1.weight":    'a.gen.code.blk.{bid}.ffn_gate',
+        "feed_forward.w3.weight":    'a.gen.code.blk.{bid}.ffn_up',
+        "feed_forward.w2.weight":    'a.gen.code.blk.{bid}.ffn_down',
+    }
+
+    def __init__(self, dir_model: Path, *args, **kwargs):
+        kwargs.pop("hparams", None)
+        super().__init__(dir_model, *args, hparams=_fish_s2_hparams(dir_model), **kwargs)
+
+    def get_audio_config(self) -> dict[str, Any] | None:
+        cfg = dict(self.global_config["audio_decoder_config"])
+        cfg["num_hidden_layers"] = cfg["n_layer"]
+        return cfg
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        cfg = self.hparams
+
+        # already named by generate_extra_tensors()
+        if name.startswith("a."):
+            yield (name, data_torch)
+            return
+
+        if name == "text_model.model.embeddings.weight":
+            # semantic band of the backbone embeddings
+            begin = self.global_config["semantic_start_token_id"]
+            yield (_fish_tensor_name('a.gen.code.out_embd'), data_torch[begin:begin + cfg["vocab_size"]])
+            return
+
+        if name == "audio_decoder.codebook_embeddings.weight":
+            # backbone input of a speech row, one table per codebook
+            yield (_fish_tensor_name('a.gen.code.embd'), data_torch.reshape(cfg["num_codebooks"], -1, data_torch.shape[-1]))
+            return
+
+        if name == "audio_decoder.embeddings.weight":
+            yield (_fish_tensor_name('a.gen.code.tok_embd'), data_torch)
+            return
+
+        if name == "audio_decoder.output.weight":
+            yield (_fish_tensor_name('a.gen.code.head'), data_torch[:1024])
+            return
+
+        if name == "audio_decoder.norm.weight":
+            yield (_fish_tensor_name('a.gen.code.output_norm'), data_torch)
+            return
+
+        assert bid is not None and name.startswith(f"audio_decoder.layers.{bid}.")
+        key = name.removeprefix(f"audio_decoder.layers.{bid}.")
+        if key == "attention.wqkv.weight":
+            head_dim = cfg["head_dim"]
+            n_q  = cfg["n_head"] * head_dim
+            n_kv = cfg["n_local_heads"] * head_dim
+            q, k, v = data_torch.split([n_q, n_kv, n_kv], dim=0)
+            yield (_fish_tensor_name('a.gen.code.blk.{bid}.attn_q', bid), _neox_rows(q, head_dim))
+            yield (_fish_tensor_name('a.gen.code.blk.{bid}.attn_k', bid), _neox_rows(k, head_dim))
+            yield (_fish_tensor_name('a.gen.code.blk.{bid}.attn_v', bid), v)
+            return
+        yield (_fish_tensor_name(self._FAST_AR_MAP[key], bid), data_torch)
+
+
 def get_model_architecture(hparams: dict[str, Any], model_type: ModelType) -> str:
     # TODO @ngxson : this won't work correctly if the model has both audio & vision encoders
     # maybe we should fallback to text model's arch in that case, since not many models have both
@@ -27699,12 +28417,18 @@ def get_model_architecture(hparams: dict[str, Any], model_type: ModelType) -> st
         "StepVLForConditionalGeneration", "KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration",
         "HiggsAudio3Model", "VoxtralRealtimeForConditionalGeneration",
         "Lfm3AudioForConditionalGeneration", "Lfm3OmniForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
     ):
         return arch
 
-    if arch in ("NemotronH_Nano_Omni_Reasoning_V3", "Nemotron3_5TranscribeForConditionalGeneration"):
+    if hparams.get("model_type") == "fish_qwen3_omni":
+        return "fish_qwen3_omni"
+
+    if arch in ("NemotronH_Nano_Omni_Reasoning_V3", "Nemotron3_5TranscribeForConditionalGeneration", "FishOmniModel"):
         return arch
-    if model_type == ModelType.MMPROJ and arch in ("NemotronH_Omni_Reasoning_V3", "Lfm3OmniForConditionalGeneration"):
+    if model_type == ModelType.MMPROJ and arch in (
+        "NemotronH_Omni_Reasoning_V3", "Lfm3OmniForConditionalGeneration", "Qwen4ExpForConditionalGeneration",
+    ):
         return arch
 
     if model_type == ModelType.TEXT and arch == "NEOChatModel" and vision_config.get("model_type") == "neo_vision":
@@ -27811,6 +28535,8 @@ def main() -> None:
         elif args.mmproj:
             assert hparams.get("vision_encoder") is not None, "This model does not support multimodal"
             model_class = PixtralModel
+        elif hparams.get("moe") is not None and hparams.get("dsa") is not None:
+            model_class = MistralLarge4Model
         elif "moe" in hparams:
             model_class = MistralMoeModel
         else:

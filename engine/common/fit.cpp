@@ -84,14 +84,15 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data(
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
 
     for (const auto & [buft, mb] : memory_breakdown) {
-        if (ggml_backend_buft_is_host(buft)) {
+        const auto dev = ggml_backend_buft_get_device(buft);
+        // CPU-specific layouts such as CPU_REPACK still consume system memory.
+        if (ggml_backend_buft_is_host(buft) || (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU)) {
             ret.back().mb.model   += mb.model;
             ret.back().mb.context += mb.context;
             ret.back().mb.compute += mb.compute;
             continue;
         }
 
-        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
         if (!dev) {
             continue;
         }

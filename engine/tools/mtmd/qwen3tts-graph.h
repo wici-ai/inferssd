@@ -1,6 +1,6 @@
 #pragma once
 
-#include "clip-graph.h"
+#include "mtmd-audio-causal-graph.h"
 #include "llama.h"
 
 #include <map>
@@ -123,7 +123,7 @@ struct drama_tower_cache {
     int position = 0;
 };
 
-struct qwen3tts_graph : clip_graph {
+struct qwen3tts_graph : mtmd_audio_causal_graph {
     static constexpr int codebooks = 16;
     static constexpr int frame_samples = 1920;
     static constexpr int wav_layers = 8;
@@ -134,7 +134,7 @@ struct qwen3tts_graph : clip_graph {
     enum class stage { predict, waveform, reference, drama_prompt };
     qwen3tts_graph(clip_ctx * clip, const clip_image_f32 & shape, const qwen3tts_weights & weights,
             stage part, int top_k = 0, float top_p = 1.0f, int waveform_frames = 0)
-        : clip_graph(clip, shape), weights(weights), part(part), top_k(top_k), top_p(top_p),
+        : mtmd_audio_causal_graph(clip, shape), weights(weights), part(part), top_k(top_k), top_p(top_p),
           waveform_frames(waveform_frames ? waveform_frames : weights.c2w.attention_window()) {}
     void set_drama_tower(const drama_tower_cache & cache, float temperature) {
         drama_cache = &cache;
@@ -190,17 +190,6 @@ private:
             ggml_tensor * out_code_cache,
             ggml_tensor * inp_rand,
             int step_idx) const;
-
-    // state_in holds the previous waveform window, keyed by state slot name.
-    std::map<std::string, ggml_tensor *> state_in;
-    // state_out: this call's state to persist, added to the graph outputs by build()
-    mutable std::vector<std::pair<std::string, ggml_tensor *>> state_out;
-
-    // stateful conv ops: read/update their state via state_in/state_out[state_name]
-    ggml_tensor * causal_conv1d(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, int dilation, const std::string & state_name) const;
-    ggml_tensor * causal_conv1d_dw(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, const std::string & state_name, int dilation = 1) const;
-    ggml_tensor * causal_conv_transpose1d(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, int stride, const std::string & state_name) const;
-    ggml_tensor * snake(ggml_tensor * x, ggml_tensor * alpha, ggml_tensor * beta) const;
 
     ggml_tensor * quant_decode(ggml_tensor * inp_codes) const;
     ggml_tensor * tfm_layer_forward(ggml_tensor * cur, const clip_layer & layer, int il, int window = 0) const;

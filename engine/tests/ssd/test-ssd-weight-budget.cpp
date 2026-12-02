@@ -25,6 +25,13 @@ int main() {
     // An MTP candidate and a projector are priced as additional resident bytes.
     GGML_ASSERT(common_ssd_weights_spill(room, (32 + 300) * mib, 80 * mib));
     GGML_ASSERT(!common_ssd_weights_spill(room, (32 + 300) * mib, 32 * mib));
+    // A speech sidecar in params.mmproj.path consumes a single projector share.
+    const uint64_t text = 2390 * mib;
+    const uint64_t sidecar = 1951 * mib;
+    const uint64_t speech_room = text + sidecar;
+    GGML_ASSERT(!common_ssd_weights_spill(speech_room, text, sidecar));
+    GGML_ASSERT(common_ssd_weights_spill(speech_room - 1, text, sidecar));
+    GGML_ASSERT(common_ssd_weights_spill(speech_room, text, 2 * sidecar));
     // A GPU allocation in unified memory consumes the same host allowance as CPU weights.
     GGML_ASSERT(common_ssd_weight_room(640 * mib, 96 * mib, 320 * mib) == 64 * mib);
     GGML_ASSERT(common_ssd_weights_spill(64 * mib, 80 * mib, 0));

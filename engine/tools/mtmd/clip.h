@@ -79,6 +79,8 @@ struct clip_ctx * clip_init_fish_tts(const char * fname, struct clip_context_par
         struct ggml_ssd_weights * weights, int expected_width, bool drama, bool speaker);
 struct clip_ctx * clip_init_zonos3(const char * fname, struct clip_context_params params,
         struct ggml_ssd_weights * weights, int expected_width, std::vector<std::string> & voices);
+struct clip_ctx * clip_init_voxcpm2(const char * fname, clip_context_params params, ggml_ssd_weights * weights,
+        int expected_width, bool speaker, int & layers);
 struct clip_lfm3a_generation {
     float temperature = 0.4f;
     int top_k = 0;
