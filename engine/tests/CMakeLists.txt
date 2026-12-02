@@ -133,6 +133,12 @@ add_test(NAME q2_0 COMMAND test-q2_0)
 set_property(TEST q2_0 PROPERTY LABELS unit)
 inferssd_ci_test(test-q2_0 q2_0)
 
+# The standard the engine's sources are written for, whatever the compiler's default (test-cxx-standard.cpp).
+add_executable(test-cxx-standard ssd/test-cxx-standard.cpp)
+add_test(NAME cxx_standard COMMAND test-cxx-standard)
+set_property(TEST cxx_standard PROPERTY LABELS unit)
+inferssd_ci_test(test-cxx-standard cxx_standard)
+
 # The queries answered before the parser loads backends (common_params_answer_query): the real parser, compiled here with
 # its backend loader turned into a tripwire, so the test needs no GPU. The parser's --license reads LICENSES, which
 # llama-common does not export from its DLL on Windows, so the test compiles its own copy.
@@ -266,6 +272,12 @@ add_test(NAME graph_lane COMMAND test-graph-lane)
 if (APPLE)
     inferssd_ci_test(test-graph-lane graph_lane)
 endif()
+
+add_executable(test-vulkan-vram-tier ssd/test-vulkan-vram-tier.cpp)
+target_compile_features(test-vulkan-vram-tier PRIVATE cxx_std_17)
+target_include_directories(test-vulkan-vram-tier PRIVATE ../ggml/src ../ggml/src/ggml-ssd)
+target_link_libraries(test-vulkan-vram-tier PRIVATE ggml ggml-ssd)
+add_test(NAME vulkan_vram_tier COMMAND test-vulkan-vram-tier)
 
 add_executable(test-ssd-gpu-contract ssd/test-ssd-gpu-contract.cpp)
 target_compile_features(test-ssd-gpu-contract PRIVATE cxx_std_17)
@@ -906,7 +918,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-server-identifiers PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-identifiers PRIVATE server-context)
     inferssd_ci_test(test-server-identifiers test-server-identifiers)
-    llama_build_and_test(ssd/test-server-app-versions.cpp)
+    llama_build_and_test(ssd/test-server-app-versions.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-server-app-versions PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-app-versions PRIVATE server-context)
     inferssd_ci_test(test-server-app-versions test-server-app-versions)
@@ -939,6 +951,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-server-responses-custom-tools PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-responses-custom-tools PRIVATE server-context)
     inferssd_ci_test(test-server-responses-custom-tools test-server-responses-custom-tools)
+    llama_build_and_test(ssd/test-server-context-tools.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    target_include_directories(test-server-context-tools PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-context-tools PRIVATE server-context)
+    inferssd_ci_test(test-server-context-tools test-server-context-tools)
     llama_build_and_test(ssd/test-server-code-mode.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
                          ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen2.gguf)
     target_include_directories(test-server-code-mode PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
@@ -1011,6 +1027,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_test(test-llama-archs NAME test-llama-archs-dense-ssd ARGS --dense-ssd -s 42)
     llama_test(test-llama-archs NAME test-default-ssd-context ARGS --default-ssd-context -s 42)
     inferssd_ci_test(test-llama-archs test-default-ssd-context)
+    llama_test(test-llama-archs NAME test-llama-archs-gpu-splits ARGS --gpu-splits -s 42)
     # On the hosted macOS runner's paravirtual GPU it aborts on a MUL_MAT the Metal backend does not encode.
     if (NOT APPLE)
         inferssd_ci_test(test-llama-archs test-kv-cache-grow test-dsv41-engram-layouts test-llama-archs-dense-ssd)
@@ -1050,6 +1067,8 @@ llama_build_and_test(test-chat-auto-parser.cpp WORKING_DIRECTORY ${PROJECT_SOURC
 llama_build_and_test(test-chat-template.cpp)
 llama_build_and_test(test-json-partial.cpp)
 llama_build_and_test(test-log.cpp)
+llama_build_and_test(test-log-timestamps.cpp)
+inferssd_ci_test(test-log-timestamps test-log-timestamps)
 llama_build_and_test(
     test-peg-parser.cpp
     peg-parser/simple-tokenize.cpp

@@ -9,6 +9,7 @@
 #include "ggml-metal-device.h"
 
 #include <cassert>
+#include <cstdint>
 #include <algorithm>
 #include <limits>
 #include <cmath>
@@ -461,6 +462,14 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_argmax(ctx, idx);
             } break;
+        case GGML_OP_ROW_MASK:
+            {
+                n_fuse = ggml_metal_op_row_mask(ctx, idx);
+            } break;
+        case GGML_OP_TOP_K_MASK:
+            {
+                n_fuse = ggml_metal_op_top_k_mask(ctx, idx);
+            } break;
         case GGML_OP_DSV4_HC_COMB:
             {
                 n_fuse = ggml_metal_op_dsv4_hc_comb(ctx, idx);
@@ -569,7 +578,10 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
         /*.dim  =*/ dim,
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_base(lib, GGML_OP_CONCAT);
+    GGML_ASSERT(op->src[0]->type == op->src[1]->type);
+    GGML_ASSERT(op->src[0]->type == op->type);
+
+    auto pipeline = ggml_metal_library_get_pipeline_concat(lib, op->type);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -577,7 +589,7 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
 
-    const int nth = std::min(1024, ne0);
+    const int nth = std::max(1, std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), ne0));
 
     ggml_metal_encoder_dispatch_threadgroups(enc, ne1, ne2, ne3, nth, 1, 1);
 
@@ -881,7 +893,7 @@ int ggml_metal_op_glu(ggml_metal_op_t ctx, int idx) {
 
     const int64_t nrows = ggml_nrows(op->src[0]);
 
-    const int32_t nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), ne00/2);
+    const int32_t nth = std::max(1, std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), ne00/2));
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -3225,8 +3237,9 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
-    GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
-    GGML_ASSERT(op->src[1]->type == GGML_TYPE_F32);
+    GGML_ASSERT(op->src[0]->type == op->src[1]->type);
+    GGML_ASSERT(op->src[0]->type == op->type);
+    GGML_ASSERT(op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
 
     GGML_ASSERT(ggml_is_contiguous_rows(op->src[0]));
     GGML_ASSERT(ggml_is_contiguous_rows(op->src[1]));
@@ -3292,7 +3305,7 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
             ggml_tensor * f0 = ctx->node(idx + n_fuse);
             ggml_tensor * f1 = ctx->node(idx + n_fuse + 1);
 
-            if (f0 != f1->src[0]) {
+            if (f0 != f1->src[0] || f1->type != op->type) {
                 break;
             }
 
@@ -3304,6 +3317,13 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
             // only fuse ops if src1 is in the same Metal buffer
             ggml_metal_buffer_id bid_fuse = ggml_metal_get_buffer_id(f1->src[1]);
             if (bid_fuse.metal != bid_src1.metal) {
+                break;
+            }
+
+            // if the base op can use a 4-element vector pipeline, keep every fused operand aligned to it
+            const size_t align4 = 4 * ggml_type_size(op->type);
+            if ((ne00 % 4 == 0) && (ne10 % 4 == 0) &&
+                    ((bid_fuse.offs % align4 != 0) || (reinterpret_cast<uintptr_t>(f1->data) % align4 != 0))) {
                 break;
             }
 
@@ -4357,6 +4377,108 @@ int ggml_metal_op_argmax(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_row_mask(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    GGML_ASSERT(ggml_nrows(op) == ggml_nelements(op->src[0]));
+
+    auto pipeline = ggml_metal_library_get_pipeline_row_mask(lib, op);
+
+    const int32_t nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), 256);
+
+    ggml_metal_kargs_row_mask args = {
+        /*.ne0 =*/ op->ne[0],
+        /*.nb1 =*/ op->nb[1],
+        /*.nth =*/ nth,
+    };
+
+    const int ntg0  = (int) ((op->ne[0] + nth - 1)/nth);
+    const int nrows = (int) ggml_nrows(op);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, ntg0, nrows, 1, nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * mask   = op->src[0];
+    const ggml_tensor * top_k  = op->src[1];
+    const ggml_tensor * score  = op->src[2];
+    const ggml_tensor * blocks = op->src[3];
+    const ggml_tensor * extra  = op->src[4];
+
+    const int64_t nrows = ggml_nrows(op);
+    if (nrows == 0 || mask->ne[0] == 0) {
+        return 1;
+    }
+
+    auto pipeline = ggml_metal_library_get_pipeline_top_k_mask(lib, op);
+
+    const int32_t nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), 512);
+    const int64_t n_pick = blocks ? blocks->ne[1] : score ? score->ne[0] : mask->ne[0];
+
+    ggml_metal_kargs_top_k_mask args = {
+        /*.n_kv       =*/ mask->ne[0],
+        /*.ne1        =*/ op->ne[1],
+        /*.ne2        =*/ op->ne[2],
+        /*.m1         =*/ mask->ne[1],
+        /*.m2         =*/ mask->ne[2],
+        /*.m3         =*/ mask->ne[3],
+        /*.n_top      =*/ top_k->ne[0],
+        /*.n_pick     =*/ n_pick,
+        /*.n_blk      =*/ blocks ? blocks->ne[0] : 1,
+        /*.n_extra    =*/ extra  ? extra->ne[0]  : 0,
+        /*.nb_m1      =*/ mask->nb[1],
+        /*.nb_m2      =*/ mask->nb[2],
+        /*.nb_m3      =*/ mask->nb[3],
+        /*.nb_d1      =*/ op->nb[1],
+        /*.nb_d2      =*/ op->nb[2],
+        /*.nb_d3      =*/ op->nb[3],
+        /*.nb_k0      =*/ top_k->nb[0],
+        /*.nb_k1      =*/ top_k->nb[1],
+        /*.nb_k2      =*/ top_k->nb[2],
+        /*.nb_k3      =*/ top_k->nb[3],
+        /*.nb_s0      =*/ score  ? score->nb[0]  : 0,
+        /*.nb_s1      =*/ score  ? score->nb[1]  : 0,
+        /*.nb_s2      =*/ score  ? score->nb[2]  : 0,
+        /*.nb_s3      =*/ score  ? score->nb[3]  : 0,
+        /*.nb_b0      =*/ blocks ? blocks->nb[0] : 0,
+        /*.nb_b1      =*/ blocks ? blocks->nb[1] : 0,
+        /*.nb_e0      =*/ extra  ? extra->nb[0]  : 0,
+        /*.nb_e1      =*/ extra  ? extra->nb[1]  : 0,
+        /*.nb_e2      =*/ extra  ? extra->nb[2]  : 0,
+        /*.nb_e3      =*/ extra  ? extra->nb[3]  : 0,
+        /*.has_score  =*/ score  != nullptr ? 1u : 0u,
+        /*.has_blocks =*/ blocks != nullptr ? 1u : 0u,
+    };
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mask),                  1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(top_k),                 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(score  ? score  : top_k), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(blocks ? blocks : top_k), 4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(extra  ? extra  : top_k), 5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),                    6);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (int) nrows, 1, 1, nth, 1, 1);
 
     return 1;
 }

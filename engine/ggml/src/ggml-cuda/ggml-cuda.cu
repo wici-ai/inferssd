@@ -6769,8 +6769,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 return op->type == GGML_TYPE_F32 && (op->src[0]->ne[2]*op->src[0]->ne[3]) <= (1 << 15);
         case GGML_OP_CONCAT:
             {
-                ggml_type src0_type = op->src[0]->type;
-                return src0_type != GGML_TYPE_I32 && src0_type != GGML_TYPE_I16;
+                const ggml_type src0_type = op->src[0]->type;
+                return src0_type == op->src[1]->type && src0_type == op->type &&
+                       (src0_type == GGML_TYPE_F32 || src0_type == GGML_TYPE_F16);
             } break;
         case GGML_OP_CONV_TRANSPOSE_1D:
             {
@@ -6863,7 +6864,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_TOP_K:
         case GGML_OP_ARGSORT:
 #ifndef GGML_CUDA_USE_CUB
-            return op->src[0]->ne[0] <= 1024;
+            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op) &&
+                   op->src[0]->ne[0] > 0 && op->src[0]->ne[0] <= (1LL << 29) &&
+                   (op->op != GGML_OP_TOP_K || (op->ne[0] > 0 && op->ne[0] <= op->src[0]->ne[0]));
 #else
             return true;
 #endif

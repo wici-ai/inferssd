@@ -9,6 +9,7 @@
 #include "host/arbiter.h"
 #include "io/ring-types.h"
 #include "platform/memory.h"
+#include "../../ggml-impl.h"
 
 #include <algorithm>
 #include <chrono>
@@ -121,7 +122,7 @@ struct lane {
 
     ~lane() {
         drain();
-        std::fprintf(stderr, "[graph_lane] experts=%llu routes=%llu copied_bytes=%llu\n", (unsigned long long) total_experts,
+        GGML_LOG_INFO("[graph_lane] experts=%llu routes=%llu copied_bytes=%llu\n", (unsigned long long) total_experts,
             (unsigned long long) total_routes, (unsigned long long) copied_bytes);
         release_work();
         for (const auto & range : imports) { ggml_backend_buffer_free(range.buffer); }
@@ -171,7 +172,7 @@ struct lane {
             pass_ready = true;
             pass_tokens = tokens;
         } catch (const std::exception & e) {
-            std::fprintf(stderr, "[graph_lane] this pass stays on the CPU: %s\n", e.what());
+            GGML_LOG_INFO("[graph_lane] this pass stays on the CPU: %s\n", e.what());
         }
     }
     char * host_of(const ggml_tensor * tensor) const {
@@ -378,7 +379,7 @@ struct lane {
                 stats.host_fit_experts += 1; stats.host_fit_routes += r; stats.host_fit_routes_sq += r * r;
             }
         } else {
-            std::fprintf(stderr, "[graph_lane] event=calibration_cold up=%s gate=%s down=%s latent=%d hidden=%d "
+            GGML_LOG_INFO("[graph_lane] event=calibration_cold up=%s gate=%s down=%s latent=%d hidden=%d "
                 "activation=%d new_shapes=%zu experts=%zu routes=%llu compute_us=%.3f\n", ggml_type_name(up_type),
                 ggml_type_name(gate_type), ggml_type_name(down_type), latent, hidden, activation.kind, new_shapes, count,
                 (unsigned long long) rows, compute_us);

@@ -16,6 +16,7 @@
 #include "ggml-ssd/platform/memory.h"
 #include "ggml-ssd/platform/threads.h"
 #include "vec.h"
+#include "../../ggml-impl.h"
 
 #include <algorithm>
 #include <array>
@@ -552,24 +553,24 @@ struct sink_mrc {
         static const size_t grid[] = { 1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512 };
         uint64_t total = 0;
         for (int l : layers) { total += accesses(l); }
-        std::fprintf(stderr, "[ssd_cpu_sink_mrc] {\"schema\":1,\"why\":\"%s\",\"tokens\":%llu,\"layers\":%zu,"
+        GGML_LOG_INFO("[ssd_cpu_sink_mrc] {\"schema\":1,\"why\":\"%s\",\"tokens\":%llu,\"layers\":%zu,"
                 "\"accesses\":%llu,\"quota\":[", why, (unsigned long long) tokens, layers.size(),
                 (unsigned long long) total);
-        for (size_t i = 0; i < sizeof(grid) / sizeof(grid[0]); ++i) { std::fprintf(stderr, "%s%zu", i ? "," : "", grid[i]); }
-        std::fprintf(stderr, "],\"hit_uniform\":[");
+        for (size_t i = 0; i < sizeof(grid) / sizeof(grid[0]); ++i) { GGML_LOG_CONT("%s%zu", i ? "," : "", grid[i]); }
+        GGML_LOG_CONT("],\"hit_uniform\":[");
         for (size_t i = 0; i < sizeof(grid) / sizeof(grid[0]); ++i) {
             uint64_t hits = 0;
             for (int l : layers) { hits += hits_at(grid[i], l); }
-            std::fprintf(stderr, "%s%.4f", i ? "," : "", total ? double(hits) / double(total) : 0.0);
+            GGML_LOG_CONT("%s%.4f", i ? "," : "", total ? double(hits) / double(total) : 0.0);
         }
-        std::fprintf(stderr, "],\"per_layer_hit_q16\":[");
+        GGML_LOG_CONT("],\"per_layer_hit_q16\":[");
         bool first = true;
         for (int l : layers) {
             const uint64_t a = accesses(l);
-            std::fprintf(stderr, "%s%.3f", first ? "" : ",", a ? double(hits_at(16, l)) / double(a) : 0.0);
+            GGML_LOG_CONT("%s%.3f", first ? "" : ",", a ? double(hits_at(16, l)) / double(a) : 0.0);
             first = false;
         }
-        std::fprintf(stderr, "]}\n");
+        GGML_LOG_CONT("]}\n");
     }
 };
 
@@ -1099,13 +1100,13 @@ struct ssd_cpu_sink {
             stop_threads();
             throw;
         }
-        std::fprintf(stderr, "[ssd_cpu_sink_schedule] ready_first=%d early_up_gate=%d role_major=%d nonblocking_down_sched=%d poll_us=%d dynamic_rows=%d dynamic_chunk_rows=%d row_weights=",
+        GGML_LOG_INFO("[ssd_cpu_sink_schedule] ready_first=%d early_up_gate=%d role_major=%d nonblocking_down_sched=%d poll_us=%d dynamic_rows=%d dynamic_chunk_rows=%d row_weights=",
                      ready_first ? 1 : 0, early_up_gate ? 1 : 0, role_major ? 1 : 0,
                      nonblocking_down_sched ? 1 : 0, poll_us, dynamic_rows ? 1 : 0, dynamic_chunk_rows);
-        for (size_t i = 0; i < row_weights.size(); ++i) { std::fprintf(stderr, "%s%.9g", i ? "," : "", row_weights[i]); }
-        std::fprintf(stderr, " io_cpus=");
-        for (size_t i = 0; i < io_cpus.size(); ++i) { std::fprintf(stderr, "%s%d", i ? "," : "", io_cpus[i]); }
-        std::fprintf(stderr, "\n");
+        for (size_t i = 0; i < row_weights.size(); ++i) { GGML_LOG_CONT("%s%.9g", i ? "," : "", row_weights[i]); }
+        GGML_LOG_CONT(" io_cpus=");
+        for (size_t i = 0; i < io_cpus.size(); ++i) { GGML_LOG_CONT("%s%d", i ? "," : "", io_cpus[i]); }
+        GGML_LOG_CONT("\n");
         try {
             prefetch_start();
             // last: from here on any admission of the context may run it
@@ -1115,8 +1116,8 @@ struct ssd_cpu_sink {
             stop_threads();
             throw;
         }
-        if (prefetch.topk) { std::fprintf(stderr, "[ssd_cpu_sink_prefetch] enabled topk=%d readers=3\n", prefetch.topk); }
-        if (lookahead.enabled) { std::fprintf(stderr, "[ssd_cpu_prefill_lookahead] enabled=1\n"); }
+        if (prefetch.topk) { GGML_LOG_INFO("[ssd_cpu_sink_prefetch] enabled topk=%d readers=3\n", prefetch.topk); }
+        if (lookahead.enabled) { GGML_LOG_INFO("[ssd_cpu_prefill_lookahead] enabled=1\n"); }
     }
 
     // The context's reclaimer (ssd::host::actions), which the host arbiter runs for every admission of the context
@@ -1568,7 +1569,7 @@ struct ssd_cpu_sink {
 
     ~ssd_cpu_sink() {
         if (call_open) {
-            std::fprintf(stderr, "[ssd_cpu_sink] destroyed inside an open call; aborting\n");
+            GGML_LOG_INFO("[ssd_cpu_sink] destroyed inside an open call; aborting\n");
             std::abort();
         }
         cache.ledger.client->clear_reclaimer(); // before anything a reclaim on another thread uses
@@ -1579,7 +1580,7 @@ struct ssd_cpu_sink {
         prefetch_report("destroy");
         {
             const auto l = cache.ledger.state();
-            std::fprintf(stderr, "[ssd_host_ledger] reason=destroy unified=%d reserve=%llu margin=%llu floor=%llu file_reserve=%llu explicit_reserve=%llu granted=%llu refused=%llu cache_cgroup_rejections=%llu cache_system_rejections=%llu margin_updates=%llu\n",
+            GGML_LOG_INFO("[ssd_host_ledger] reason=destroy unified=%d reserve=%llu margin=%llu floor=%llu file_reserve=%llu explicit_reserve=%llu granted=%llu refused=%llu cache_cgroup_rejections=%llu cache_system_rejections=%llu margin_updates=%llu\n",
                     int(l.unified), (unsigned long long) l.reserve, (unsigned long long) l.margin, (unsigned long long) l.floor,
                     (unsigned long long) l.file_reserve, (unsigned long long) l.explicit_reserve, (unsigned long long) l.granted,
                     (unsigned long long) ledger_refusals, (unsigned long long) cache.cgroup_rejections,
@@ -1619,7 +1620,7 @@ struct ssd_cpu_sink {
                             vram.reclaim_host(0);
                         }
                     } catch (const std::exception & e) {
-                        std::fprintf(stderr, "[ssd_host_ledger] event=watch status=fail error=%s\n", e.what());
+                        GGML_LOG_INFO("[ssd_host_ledger] event=watch status=fail error=%s\n", e.what());
                     }
                 }
             }
@@ -1818,7 +1819,7 @@ struct ssd_cpu_sink {
         sink_poll(std::max(poll_us, sink_node_spin_us), opened);
         while (!opened()) { participants.park(opened); }
         if (nth != call_participants || ith < 1 || ith >= nth) {
-            std::fprintf(stderr, "[ssd_cpu_sink] participant %d of %d joined a call of %d; aborting\n", ith, nth,
+            GGML_LOG_INFO("[ssd_cpu_sink] participant %d of %d joined a call of %d; aborting\n", ith, nth,
                 call_participants);
             std::abort();
         }
@@ -1896,7 +1897,7 @@ struct ssd_cpu_sink {
         if (!share.readable || share.cpus.empty()) { return; }
         if (!ssd::platform::cpus_busy_ns(share.cpus, busy, tick, &why)) {
             share.readable = false;
-            std::fprintf(stderr, "[ssd_cpu_sink_threads] other work unmeasured: %s\n", why.c_str());
+            GGML_LOG_INFO("[ssd_cpu_sink_threads] other work unmeasured: %s\n", why.c_str());
             return;
         }
         uint64_t pool = 0;
@@ -1917,7 +1918,7 @@ struct ssd_cpu_sink {
     void end_decode_run() {
         if (share.run > 1) {
             share.error_ns += double(share.cpus.size()) * double(share.tick) + 2.0 * double(threads) * double(share.gap);
-            std::fprintf(stderr, "[ssd_cpu_sink_threads] decode_share tokens=%d other_cpus=%.2f error_cpus=%.2f"
+            GGML_LOG_INFO("[ssd_cpu_sink_threads] decode_share tokens=%d other_cpus=%.2f error_cpus=%.2f"
                 " over_s=%.1f reserve=%d cpus=%zu\n", share.run - 1, share.other_ns / share.wall_ns,
                 share.error_ns / share.wall_ns, share.wall_ns / 1e9, share.reserve, share.cpus.size());
         }
@@ -1930,7 +1931,7 @@ struct ssd_cpu_sink {
         const int n = ssd::place::decode_participants(pool, int(share.cpus.size()), share.reserve);
         if (n != share.reported) {
             share.reported = n;
-            std::fprintf(stderr, "[ssd_cpu_sink_threads] decode_threads=%d pool=%d cpus=%zu reserve=%d other_cpus=%.2f"
+            GGML_LOG_INFO("[ssd_cpu_sink_threads] decode_threads=%d pool=%d cpus=%zu reserve=%d other_cpus=%.2f"
                 " over_s=%.1f\n", n, pool, share.cpus.size(), share.reserve,
                 share.wall_ns > 0 ? share.other_ns / share.wall_ns : 0.0, share.wall_ns / 1e9);
         }
@@ -1950,7 +1951,7 @@ struct ssd_cpu_sink {
         run_participants = fixed ? fixed : threads;
         if (decode_threads_for == threads) { return; }
         decode_threads_for = threads;
-        std::fprintf(stderr, "[ssd_cpu_sink_threads] participants=%d decode_participants=%d\n", threads,
+        GGML_LOG_INFO("[ssd_cpu_sink_threads] participants=%d decode_participants=%d\n", threads,
                 run_participants);
     }
 
@@ -2056,7 +2057,7 @@ struct ssd_cpu_sink {
                 if (r.failed) { ++failed; } else { ++ram_experts; }
             }
         }
-        std::fprintf(stderr, "[ssd_cpu_sink_preload] layers=%zu tier_slots=%zu tier_experts=%llu ram_experts=%llu failed=%llu "
+        GGML_LOG_INFO("[ssd_cpu_sink_preload] layers=%zu tier_slots=%zu tier_experts=%llu ram_experts=%llu failed=%llu "
             "read_bytes=%llu us=%.0f\n", routed.size(), tier_slots, (unsigned long long) tier_experts,
             (unsigned long long) ram_experts, (unsigned long long) failed, (unsigned long long) read_bytes, elapsed_us(start));
     }
@@ -2108,7 +2109,7 @@ struct ssd_cpu_sink {
             // A higher floor is published once the tier has given back what it adds, as far as the tier can now (the
             // watcher repeats it): the file pages that came back keep coming back while the tier holds their memory.
             if (ledger.floor() > before) { vram.reclaim_host(ledger.floor() - before); }
-            std::fprintf(stderr, "[ssd_host_ledger] reason=%s floor=%llu file_reserve=%llu margin=%llu explicit_reserve=%llu refaults=%llu updates=%llu\n",
+            GGML_LOG_INFO("[ssd_host_ledger] reason=%s floor=%llu file_reserve=%llu margin=%llu explicit_reserve=%llu refaults=%llu updates=%llu\n",
                     reason, (unsigned long long) ledger.floor(), (unsigned long long) ledger.state().file_reserve,
                     (unsigned long long) ledger.state().margin, (unsigned long long) ledger.state().explicit_reserve,
                     (unsigned long long) ledger.state().refaults, (unsigned long long) ledger.state().file_updates);
@@ -2139,7 +2140,7 @@ struct ssd_cpu_sink {
         const uint64_t before = ledger.state().margin, held = held_bytes();
         uint64_t untracked = 0;
         if (ledger.end_interval(consecutive, held, untracked)) {
-            std::fprintf(stderr, "[ssd_host_ledger] event=margin_grow token=%llu untracked=%llu margin_before=%llu margin=%llu held=%llu granted=%llu updates=%llu\n",
+            GGML_LOG_INFO("[ssd_host_ledger] event=margin_grow token=%llu untracked=%llu margin_before=%llu margin=%llu held=%llu granted=%llu updates=%llu\n",
                     (unsigned long long) token, (unsigned long long) untracked, (unsigned long long) before,
                     (unsigned long long) ledger.state().margin, (unsigned long long) held, (unsigned long long) ledger.state().granted,
                     (unsigned long long) ledger.state().margin_updates);
@@ -2163,7 +2164,7 @@ struct ssd_cpu_sink {
         const bool fits = room.within_limits(extra);
         if (!fits) {
             ++ledger_refusals;
-            std::fprintf(stderr, "[ssd_host_ledger] event=refused extra=%llu term=limits limits_shortage=%llu limits_readable=%d available=%llu floor=%llu\n",
+            GGML_LOG_INFO("[ssd_host_ledger] event=refused extra=%llu term=limits limits_shortage=%llu limits_readable=%d available=%llu floor=%llu\n",
                     (unsigned long long) extra, (unsigned long long) room.limits_shortage,
                     int(room.limits != ssd::host::room_unreadable), (unsigned long long) room.available,
                     (unsigned long long) room.floor);
@@ -2179,7 +2180,7 @@ struct ssd_cpu_sink {
         const uint64_t committed = cache.stats.committed_bytes;
         const bool fits = make_room(host, device);
         // (a refusal has its own receipt, with the short term)
-        std::fprintf(stderr, "[ssd_host_ledger] event=prefill_room pages=%llu host=%llu device=%llu fits=%d slots_before=%zu slots_after=%zu released_bytes=%llu\n",
+        GGML_LOG_INFO("[ssd_host_ledger] event=prefill_room pages=%llu host=%llu device=%llu fits=%d slots_before=%zu slots_after=%zu released_bytes=%llu\n",
                 (unsigned long long) pages, (unsigned long long) host, (unsigned long long) device, int(fits),
                 before, cache.enabled_slots(), (unsigned long long) (committed - std::min(committed, cache.stats.committed_bytes)));
         return fits;
@@ -2288,7 +2289,7 @@ struct ssd_cpu_sink {
             ++place.error[std::min<size_t>(100, size_t(error * 100.0))];
         }
         if (profile_enabled) {
-            std::fprintf(stderr, "[ssd_decode_place] token=%llu layer=%d resident=%zu ram=%zu miss=%zu locked=%zu candidates=%zu "
+            GGML_LOG_INFO("[ssd_decode_place] token=%llu layer=%d resident=%zu ram=%zu miss=%zu locked=%zu candidates=%zu "
                 "planned=%zu predicted_us=%.1f cpu_only_us=%.1f measured_us=%.1f fixed_us=%.1f total_us=%.1f pending=%zu "
                 "pending_planned=%zu\n",
                 (unsigned long long) vram.token, vram.requests.empty() ? -1 : vram.requests[0].layer,
@@ -2304,7 +2305,7 @@ struct ssd_cpu_sink {
             for (size_t b = 0; b < place.error.size(); ++b) { seen += place.error[b]; if (double(seen) >= q * double(total)) { return double(b); } }
             return 100.0;
         };
-        std::fprintf(stderr, "[ssd_decode_place] reason=%s layers=%llu tokens=%llu gpu_experts=%llu gpu_per_token=%.2f planned=%llu "
+        GGML_LOG_INFO("[ssd_decode_place] reason=%s layers=%llu tokens=%llu gpu_experts=%llu gpu_per_token=%.2f planned=%llu "
             "candidates=%llu refused=%llu wanted=%llu error_p50_pct=%.0f error_p90_pct=%.0f predicted_ms=%.1f measured_ms=%.1f cpu_only_ms=%.1f "
             "cpu_expert_us=%.1f early=%.3f fixed_us=%.1f decode_read_gbs=%.2f cpu_alone_us=%.1f cpu_shared_us=%.1f cpu_moved=%.3f "
             "pending=%llu pending_planned=%llu\n",
@@ -2341,7 +2342,7 @@ struct ssd_cpu_sink {
         const auto start = sink_clock::now();
         std::string why;
         vram.ring_locked = ring_pages.lock(buffers, &why);
-        std::fprintf(stderr, "[ssd_cpu_sink_io] ring_locked=%d ranges=%zu bytes=%zu us=%.0f%s%s\n", int(vram.ring_locked),
+        GGML_LOG_INFO("[ssd_cpu_sink_io] ring_locked=%d ranges=%zu bytes=%zu us=%.0f%s%s\n", int(vram.ring_locked),
             ring_pages.ranges.size(), vram.ring_locked ? bytes : size_t(0), elapsed_us(start), why.empty() ? "" : " reason=",
             why.c_str());
     }
@@ -2358,7 +2359,7 @@ struct ssd_cpu_sink {
         vram.host_api->costs2(vram.context, &c);
         const bool enabled = host_gpu_enabled && !c.in_place && cache.page_slots() &&
             uintptr_t(cache.arena) % cache.page_size == 0;
-        std::fprintf(stderr, "[ssd_host_register] reason=decided enabled=%d in_place=%d host_gpu=%d stride=%zu\n",
+        GGML_LOG_INFO("[ssd_host_register] reason=decided enabled=%d in_place=%d host_gpu=%d stride=%zu\n",
             int(enabled), int(c.in_place), int(host_gpu_enabled), cache.stride);
         if (!enabled) { return; }
         host_lock.lock_pages = [this](const void * p, size_t bytes, std::string * why) { return vram.register_host(p, bytes, why); };
@@ -2405,7 +2406,7 @@ struct ssd_cpu_sink {
         vram.host_api->costs2(vram.context, &c);
         slot_imports.enabled = host_gpu_enabled && c.in_place && c.in_place_only &&
             cache.page_slots() && uintptr_t(cache.arena) % cache.page_size == 0;
-        std::fprintf(stderr, "[ssd_host_import] reason=decided enabled=%d in_place=%d in_place_only=%d stride=%zu\n",
+        GGML_LOG_INFO("[ssd_host_import] reason=decided enabled=%d in_place=%d in_place_only=%d stride=%zu\n",
             int(slot_imports.enabled), int(c.in_place), int(c.in_place_only), cache.stride);
     }
     // Before a prefill pass launches on the GPU: each slot it moves an expert from, registered for in-place reads. A
@@ -2454,7 +2455,7 @@ struct ssd_cpu_sink {
     void slot_import_report(const char * reason) {
         if (!slot_imports.report) { return; }
         slot_imports.report = false;
-        std::fprintf(stderr,
+        GGML_LOG_INFO(
             "[ssd_host_import] reason=%s registered=%llu released=%llu failures=%llu register_us=%.0f "
             "release_us=%.0f\n",
             reason, (unsigned long long) slot_imports.registered, (unsigned long long) slot_imports.released,
@@ -2469,7 +2470,7 @@ struct ssd_cpu_sink {
             host_lock.report(stderr, "destroy");
         }
         if (slot_imports.decided) {
-            std::fprintf(stderr,
+            GGML_LOG_INFO(
                 "[ssd_host_import] reason=destroy enabled=%d registered=%llu released=%llu failures=%llu\n",
                 int(slot_imports.enabled), (unsigned long long) slot_imports.registered,
                 (unsigned long long) slot_imports.released, (unsigned long long) slot_imports.failures);
@@ -2803,7 +2804,7 @@ struct ssd_cpu_sink {
                 static_cast<ssd_cpu_sink *>(userdata)->account_read_bytes(cqe);
             }));
         } catch (const std::exception & drain_error) {
-            std::fprintf(stderr, "[ssd_cpu_sink] cannot drain I/O after %s: %s; aborting\n",
+            GGML_LOG_INFO("[ssd_cpu_sink] cannot drain I/O after %s: %s; aborting\n",
                          e.what(), drain_error.what());
             std::abort();
         }
@@ -3050,7 +3051,7 @@ struct ssd_cpu_sink {
                 read.paged = paged;
                 if (!paged) {
                     // as a read that failed: the slot goes back empty, without pages
-                    std::fprintf(stderr, "[ssd_cpu_prefill_lookahead] event=page_in_failed layer=%d expert=%d\n",
+                    GGML_LOG_INFO("[ssd_cpu_prefill_lookahead] event=page_in_failed layer=%d expert=%d\n",
                         lookahead.layer, read.expert);
                     read.remaining = 0;
                     read.failed = true;
@@ -3102,7 +3103,7 @@ struct ssd_cpu_sink {
         const bool injected = lookahead.fail_every && ++lookahead.completions % lookahead.fail_every == 0;
         if (injected || cqe.res < 0 || size_t(cqe.res) < required || size_t(cqe.res) > expected) {
             if (!read.failed) {
-                std::fprintf(stderr, "[ssd_cpu_prefill_lookahead] event=read_failed layer=%d expert=%d role=%d result=%d"
+                GGML_LOG_INFO("[ssd_cpu_prefill_lookahead] event=read_failed layer=%d expert=%d role=%d result=%d"
                     " expected=%zu injected=%d\n", lookahead.layer, read.expert, role, int(cqe.res), expected, int(injected));
             }
             read.failed = true;
@@ -3137,7 +3138,7 @@ struct ssd_cpu_sink {
         try {
             sink_io_value(ring.drain(this, [](void *, const sink_completion &) {}));
         } catch (const std::exception & drain_error) {
-            std::fprintf(stderr, "[ssd_cpu_sink] cannot drain the read-ahead after %s: %s; aborting\n", e.what(),
+            GGML_LOG_INFO("[ssd_cpu_sink] cannot drain the read-ahead after %s: %s; aborting\n", e.what(),
                 drain_error.what());
             std::abort();
         }
@@ -3149,7 +3150,7 @@ struct ssd_cpu_sink {
         }
         poisoned = true;
         lookahead.active = false;
-        std::fprintf(stderr, "[ssd_cpu_prefill_lookahead] event=ring_failed error=%s\n", e.what());
+        GGML_LOG_INFO("[ssd_cpu_prefill_lookahead] event=ring_failed error=%s\n", e.what());
         io_cv.notify_all();
     }
     // (lock on io_mutex) The read-ahead issues nothing more, and the reads it has in flight landed or failed.
@@ -3480,7 +3481,7 @@ struct ssd_cpu_sink {
         lookahead.failed_total += r.failed; lookahead.used += r.used; lookahead.unused += r.unused;
         lookahead.used_bytes += r.bytes; lookahead.no_slot += r.no_slot; lookahead.borrowed += r.borrowed;
         lookahead.declined += r.declined; lookahead.fresh += r.fresh; lookahead.no_room += r.no_room;
-        std::fprintf(stderr, "[ssd_cpu_prefill_lookahead] layer=%d enabled=%d window_us=%.0f"
+        GGML_LOG_INFO("[ssd_cpu_prefill_lookahead] layer=%d enabled=%d window_us=%.0f"
             " candidates=%llu planned=%llu issued=%llu read=%llu failed=%llu used=%llu unused=%llu"
             " bytes=%llu next_planned=%zu declined=%llu no_slot=%llu borrowed=%llu fresh=%llu no_room=%llu\n", r.layer,
             int(lookahead.enabled), r.window_us, (unsigned long long) r.candidates, (unsigned long long) r.planned,
@@ -3491,7 +3492,7 @@ struct ssd_cpu_sink {
     }
     void lookahead_summary() {
         if (!lookahead.enabled || !lookahead.layers) { return; }
-        std::fprintf(stderr, "[ssd_cpu_prefill_lookahead] reason=destroy layers=%llu planned=%llu issued=%llu read=%llu"
+        GGML_LOG_INFO("[ssd_cpu_prefill_lookahead] reason=destroy layers=%llu planned=%llu issued=%llu read=%llu"
             " failed=%llu used=%llu unused=%llu used_bytes=%llu no_slot=%llu unresolved=%llu no_candidate=%llu"
             " borrowed=%llu declined=%llu fresh=%llu no_room=%llu\n",
             (unsigned long long) lookahead.layers, (unsigned long long) lookahead.planned,
@@ -3509,7 +3510,7 @@ struct ssd_cpu_sink {
                 double(lookahead.rank_selected[rank]) / double(lookahead.rank_predicted[rank]));
             rates += one;
         }
-        std::fprintf(stderr, "[ssd_cpu_prefill_lookahead] reason=destroy_prediction tokens=%llu rank_selected=%s\n",
+        GGML_LOG_INFO("[ssd_cpu_prefill_lookahead] reason=destroy_prediction tokens=%llu rank_selected=%s\n",
             (unsigned long long) lookahead.rank_predicted[0], rates.c_str());
     }
 
@@ -3673,7 +3674,7 @@ struct ssd_cpu_sink {
                     std::any_of(requests.begin(), requests.end(),
                         [](const sink_request & r) { return r.vram_slot < 0; })) {
                 const size_t allocated = reserve_ring(true);
-                std::fprintf(stderr, "[ssd_cpu_sink_io] auto_cache_ring_resident=1 bytes=%zu\n", allocated);
+                GGML_LOG_INFO("[ssd_cpu_sink_io] auto_cache_ring_resident=1 bytes=%zu\n", allocated);
             }
             if (shared) {
                 prepare_rows_cache(layer, ntokens);
@@ -3873,7 +3874,7 @@ struct ssd_cpu_sink {
                 if (work == no_work) {
                     for (size_t i = 0; i < requests.size(); ++i) {
                         const auto & r = requests[i];
-                        std::fprintf(stderr, "[ssd_cpu_sink] stuck expert=%zu id=%d stage=%d cache_hit=%d cache_admit=%d vram_slot=%d"
+                        GGML_LOG_INFO("[ssd_cpu_sink] stuck expert=%zu id=%d stage=%d cache_hit=%d cache_admit=%d vram_slot=%d"
                             " slot_request=%zu ready_roles=%u prefetch_pending=%d\n", i, r.id, int(expert_stage[i]), r.cache_hit,
                             r.cache_admit, r.vram_slot, slots[r.io_slot].request, unsigned(slots[r.io_slot].ready_roles),
                             r.cache_hit >= 0 ? prefetch_hit_state(r.cache_hit) : -1);
@@ -4211,7 +4212,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         // number, so they are not limited.
         const size_t staging_limit = streaming_ssd ? sink->requests.size() : sink->slots.size();
         if (streaming_ssd) {
-            std::fprintf(stderr,
+            GGML_LOG_INFO(
                 "[ssd_prefill_staging] selected_cap=%zu ring_buffers=%zu streaming=1\n",
                 staging_limit, sink->slots.size());
         }
@@ -4436,7 +4437,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         // sources remain leased until finish drained H2D and compute.
         sink->cache.release_prefill_leases(sink->requests);
         batch->ssd_bytes = sink->current.read_bytes;
-        std::fprintf(stderr,
+        GGML_LOG_INFO(
             "[ssd_cpu_prefill_sources] layer=%d vram_experts=%llu vram_routes=%llu "
             "ram_gpu_experts=%llu ram_gpu_routes=%llu ram_gpu_upload_bytes=%llu ram_gpu_upload_us=%.3f "
             "ssd_gpu_candidates=%llu ssd_gpu_experts=%llu ssd_gpu_routes=%llu "
@@ -4711,7 +4712,7 @@ static bool sink_phase_begin(struct ssd_cpu_sink * sink, uint64_t epoch, uint64_
     sink->trace_has_token = decode;
     sink->trace_decode = decode;
     if (sink->trace_enabled && !decode) {
-        std::fprintf(stderr, "[ssd_cpu_sink_trace] {\"schema\":1,\"event\":\"reset\",\"phase\":\"prefill\","
+        GGML_LOG_INFO("[ssd_cpu_sink_trace] {\"schema\":1,\"event\":\"reset\",\"phase\":\"prefill\","
             "\"epoch\":%llu,\"token\":%llu}\n", (unsigned long long) epoch, (unsigned long long) token);
     }
     return true;
@@ -4794,7 +4795,7 @@ extern "C" bool ssd_cpu_sink_cache_make_room(struct ssd_cpu_sink * sink, uint64_
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
     try { return sink->make_room(host_bytes, device_bytes); }
     catch (const std::exception & e) {
-        std::fprintf(stderr, "[ssd_cpu_sink_cache] make_room failed: %s\n", e.what());
+        GGML_LOG_INFO("[ssd_cpu_sink_cache] make_room failed: %s\n", e.what());
         return false;
     }
 }
@@ -4805,7 +4806,7 @@ extern "C" bool ssd_cpu_sink_cache_prefill_room(struct ssd_cpu_sink * sink, uint
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
     try { return sink->prefill_room(pages, host_bytes, device_bytes); }
     catch (const std::exception & e) {
-        std::fprintf(stderr, "[ssd_cpu_sink_cache] prefill_room failed: %s\n", e.what());
+        GGML_LOG_INFO("[ssd_cpu_sink_cache] prefill_room failed: %s\n", e.what());
         return false;
     }
 }
@@ -4864,13 +4865,13 @@ bool cache_make_room_configured(ssd_cpu_sink * sink, const settings::snapshot * 
         const runtime_services * services, uint64_t host_bytes, uint64_t device_bytes) noexcept {
     auto ticket = take_room_configured(sink, input, services, host_bytes, device_bytes, UINT64_MAX);
     // The caller sees only false: name why, a refused setting included.
-    if (!ticket) { std::fprintf(stderr, "[ssd_cpu_sink_cache] make_room failed: %s\n", ticket.error.c_str()); }
+    if (!ticket) { GGML_LOG_INFO("[ssd_cpu_sink_cache] make_room failed: %s\n", ticket.error.c_str()); }
     return bool(ticket); // Compatibility observation only: destructor cancels the unmaterialized ticket.
 }
 bool cache_prefill_room_configured(ssd_cpu_sink * sink, const settings::snapshot * input,
         const runtime_services * services, uint64_t pages, uint64_t host_bytes, uint64_t device_bytes) noexcept {
     auto ticket = take_room_configured(sink, input, services, host_bytes, device_bytes, pages);
-    if (!ticket) { std::fprintf(stderr, "[ssd_cpu_sink_cache] prefill_room failed: %s\n", ticket.error.c_str()); }
+    if (!ticket) { GGML_LOG_INFO("[ssd_cpu_sink_cache] prefill_room failed: %s\n", ticket.error.c_str()); }
     return bool(ticket); // Production allocations use take_room_configured and retain the ticket.
 }
 }  // namespace cpu
