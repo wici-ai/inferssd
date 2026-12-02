@@ -19,7 +19,7 @@ constexpr size_t bytes = values * sizeof(float);
 constexpr size_t ring_bytes = 2 * bytes;
 constexpr size_t offset = 37;
 
-void require(bool value, const char * what) {
+static void require(bool value, const char * what) {
     if (!value) { throw std::runtime_error(what); }
 }
 
@@ -109,7 +109,9 @@ static void verify(bool private_buffers) {
             ahead += ready;
             driver = io.backend;
             require(ggml_backend_graph_compute_async(backend, pass[i]) == GGML_STATUS_SUCCESS, "consumer graph");
+            if (i == 0) { continue; }
             require(transport->stream_release(owner, i, stream), "record Metal slot fence");
+            if (i == 1) { require(transport->stream_release(owner, 0, stream), "record earlier item's later release"); }
         }
     }
     ggml_backend_synchronize(backend);

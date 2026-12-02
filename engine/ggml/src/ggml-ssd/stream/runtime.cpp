@@ -24,7 +24,8 @@ const ggml_backend_sched_ssd_hooks runtime::hooks_{
 };
 
 runtime::~runtime() {
-    if (ring_) { ggml_backend_buffer_free(ring_); } // freeing device memory waits for the copies into it
+    // The shared Metal ring can have a CPU I/O producer as well as GPU consumers.
+    release_ring();
 }
 
 void runtime::attach(ggml_backend_sched_t scheduler) {
