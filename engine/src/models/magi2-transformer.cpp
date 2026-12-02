@@ -108,17 +108,12 @@ preview_block_weights bind_preview_block(int32_t layer, const preview_parameter_
     });
 }
 
-ggml_tensor * build_preview_block(
-        ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
-        std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes, llama_ssd_cpu_sink_runtime & runtime,
-        ggml_tensor * residual, const preview_block_weights & w, const llama_magi2_row_order & order,
-        ggml_tensor * sin, ggml_tensor * cos, const int64_t * offsets, int64_t samples, llama_ssd::head_routes * observed_routes) {
+ggml_tensor * build_preview_attention(ggml_context * ctx, ggml_tensor * residual,
+        const preview_block_weights & w, const llama_magi2_row_order & order,
+        ggml_tensor * sin, ggml_tensor * cos, const int64_t * offsets, int64_t samples, bool fused_pre) {
     if (!residual || residual->type != GGML_TYPE_BF16 || residual->ne[0] != hidden * streams) {
         throw std::invalid_argument("MAGI-2 Preview block needs grouped four-stream BF16 state");
     }
-    const bool dense = preview_layer_is_dense(w.layer);
-    const auto * hc_fused = runtime.settings.integer("model.hc_fused");
-    const bool fused_pre = hc_fused && *hc_fused != 0;
     auto am = llama_magi2_mhc_prepare(ctx, residual, w.mhc_attention, order.counts, streams, fused_pre);
     if (!am.input) {
         throw std::runtime_error("invalid MAGI-2 Preview attention residual mix");
@@ -132,13 +127,22 @@ ggml_tensor * build_preview_block(
         throw std::runtime_error("invalid MAGI-2 Preview attention graph");
     }
     ggml_set_name(state, "magi2.phase.mhc_attention_residual");
-    auto mm = llama_magi2_mhc_prepare(ctx, state, w.mhc_mlp, order.counts, streams, fused_pre);
+    return state;
+}
+
+ggml_tensor * build_preview_mlp(ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
+        std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes, llama_ssd_cpu_sink_runtime & runtime,
+        ggml_tensor * residual, const preview_block_weights & w, const llama_magi2_row_order & order,
+        llama_ssd::head_routes * observed_routes) {
+    const auto * hc_fused = runtime.settings.integer("model.hc_fused");
+    const bool fused_pre = hc_fused && *hc_fused != 0;
+    auto mm = llama_magi2_mhc_prepare(ctx, residual, w.mhc_mlp, order.counts, streams, fused_pre);
     if (!mm.input) {
         throw std::runtime_error("invalid MAGI-2 Preview MLP residual mix");
     }
     ggml_set_name(mm.input, "magi2.phase.mhc_mlp_input");
     ggml_tensor * mlp = nullptr;
-    if (dense) {
+    if (preview_layer_is_dense(w.layer)) {
         mlp = llama_magi2_build_dense_ffn(ctx, mm.input, w.dense, order.counts);
     } else {
         auto rw = w.routed;
@@ -147,11 +151,21 @@ ggml_tensor * build_preview_block(
         mlp = build_routed_ffn(ctx, scheduler, cpu, nodes, runtime, w.layer, mm.input, order.counts, rw, observed_routes);
     }
     if (mlp) { ggml_set_name(mlp, "magi2.phase.mlp_output"); }
-    auto * out = mlp ? llama_magi2_mhc_finish(ctx, state, mlp, mm) : nullptr;
+    auto * out = mlp ? llama_magi2_mhc_finish(ctx, residual, mlp, mm) : nullptr;
     if (!out) {
         throw std::runtime_error("invalid MAGI-2 Preview MLP graph");
     }
     ggml_set_name(out, "magi2.phase.mhc_mlp_residual");
     return out;
+}
+
+ggml_tensor * build_preview_block(
+        ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
+        std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes, llama_ssd_cpu_sink_runtime & runtime,
+        ggml_tensor * residual, const preview_block_weights & w, const llama_magi2_row_order & order,
+        ggml_tensor * sin, ggml_tensor * cos, const int64_t * offsets, int64_t samples, llama_ssd::head_routes * observed_routes) {
+    const auto * hc_fused = runtime.settings.integer("model.hc_fused");
+    auto * state = build_preview_attention(ctx, residual, w, order, sin, cos, offsets, samples, hc_fused && *hc_fused != 0);
+    return build_preview_mlp(ctx, scheduler, cpu, nodes, runtime, state, w, order, observed_routes);
 }
 } // namespace llama_magi2

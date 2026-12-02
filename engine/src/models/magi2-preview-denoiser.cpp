@@ -339,10 +339,13 @@ preview_denoise_stats run_preview_denoiser(
     scheduler_scope guard{sched};
     std::vector<size_t> required;
     uint64_t peak_device_workspace = is_host ? 0 : persist_bytes;
+    bool split_blocks = false;
     const auto target_workspace = [&] {
         return persist_bytes + model.stream_ring_bytes() + ggml_backend_sched_get_buffer_size(sched, target);
     };
-    const auto compute = [&](const std::string & label, size_t step = 0, int32_t layer = -1, bool reserve_only = false) {
+    enum class graph_mode { run, measure, reserve };
+    const auto compute = [&](const std::string & label, size_t step = 0, int32_t layer = -1,
+            graph_mode mode = graph_mode::run) {
         auto * gf = graph.get_gf();
         std::vector<const ggml_tensor *> streamed_weights;
         if (model.streams_block(layer)) {
@@ -367,12 +370,19 @@ preview_denoise_stats run_preview_denoiser(
         if (!is_host) {
             // The native Preview session always lists its target backend first.
             const auto graph_bytes = std::max(required.front(), ggml_backend_sched_get_buffer_size(sched, target));
-            if (!model.device_workspace_fits(persist_bytes + model.stream_ring_bytes() + graph_bytes)) {
-                throw preview_workspace_error("MAGI-2 prepared graph exceeds the configured device budget: " + label);
+            const auto needed = persist_bytes + model.stream_ring_bytes() + graph_bytes;
+            if (!model.device_workspace_fits(needed)) {
+                throw preview_workspace_error("MAGI-2 prepared graph exceeds the configured device budget: " + label +
+                    " needs " + std::to_string(needed) + " bytes (" + std::to_string(graph_bytes) + " graph bytes)");
             }
         }
+        if (mode == graph_mode::measure) {
+            ggml_backend_sched_reset(sched);
+            graph.reset();
+            return;
+        }
         int target_nodes = 0, other_nodes = 0, target_matmul = 0, target_flash = 0;
-        const bool profile = !reserve_only && layer >= 0 && runtime.services.events &&
+        const bool profile = mode == graph_mode::run && layer >= 0 && runtime.services.events &&
             runtime.services.debug && runtime.services.debug->profile;
         for (int32_t n = 0; n < ggml_graph_n_nodes(gf); ++n) {
             auto * node = ggml_graph_node(gf, n);
@@ -398,7 +408,7 @@ preview_denoise_stats run_preview_denoiser(
         if (!is_host) {
             peak_device_workspace = std::max(peak_device_workspace, target_workspace());
         }
-        if (reserve_only) {
+        if (mode == graph_mode::reserve) {
             ggml_backend_sched_reset(sched);
             graph.reset();
             return;
@@ -408,7 +418,9 @@ preview_denoise_stats run_preview_denoiser(
         }
         if (profile) {
             const auto recorded = runtime.services.events->event("ssd.magi2.graph.placement", "{\"step\":" + std::to_string(step) +
-                ",\"layer\":" + std::to_string(layer) + ",\"target_nodes\":" + std::to_string(target_nodes) +
+                ",\"layer\":" + std::to_string(layer) + ",\"graph\":\"" + label + "\",\"split_graph\":" +
+                (split_blocks ? "true" : "false") +
+                ",\"target_nodes\":" + std::to_string(target_nodes) +
                 ",\"other_nodes\":" + std::to_string(other_nodes) + ",\"target_matmul\":" + std::to_string(target_matmul) +
                 ",\"target_flash_attn\":" + std::to_string(target_flash) + "}");
             if (!recorded) { throw std::runtime_error(recorded.error); }
@@ -446,6 +458,20 @@ preview_denoise_stats run_preview_denoiser(
             blocks[layer], t.order, t.sin, t.cos, offsets.data(), 2);
         append_copy(ctx, graph.get_gf(), state, t.residual[(layer + 1) % 2]);
     };
+    const auto build_attention = [&](int32_t layer) {
+        auto * ctx = graph.get_ctx();
+        const auto * fused = runtime.settings.integer("model.hc_fused");
+        auto * state = build_preview_attention(ctx, t.residual[layer % 2], blocks[layer],
+            t.order, t.sin, t.cos, offsets.data(), 2, fused && *fused != 0);
+        append_copy(ctx, graph.get_gf(), state, t.residual[(layer + 1) % 2]);
+    };
+    const auto build_mlp = [&](int32_t layer) {
+        auto * ctx = graph.get_ctx();
+        auto * state = t.residual[(layer + 1) % 2];
+        // The graph reads the intermediate state before its final copy overwrites it.
+        auto * result = build_preview_mlp(ctx, sched, cpu, graph.cpu_sink_nodes, runtime, state, blocks[layer], t.order);
+        append_copy(ctx, graph.get_gf(), result, state);
+    };
     const auto build_post = [&](size_t i) {
         auto * ctx = graph.get_ctx();
         auto * gf = graph.get_gf();
@@ -480,28 +506,45 @@ preview_denoise_stats run_preview_denoiser(
     ggml_backend_sched_reset(sched);
     if (model.needs_dense_placement()) {
         stream_reservation_scope sizing(model);
-        // Reserve the four production graph shapes while only mandatory weights are
-        // resident. All dense blocks share a shape, as do the routed blocks.
+        // Size the graph variants before taking any compute memory. An oversized
+        // combined graph must leave no allocation behind when we select its phases.
         size_t longest_step = 0;
         for (size_t i = 1; i < schedule.size(); ++i) {
             if (schedule.corrector_order(i) > schedule.corrector_order(longest_step)) { longest_step = i; }
         }
+        bool sizing_block = false;
+        const auto templates = [&](graph_mode mode) {
+            sizing_block = false;
+            build_pre(0);
+            compute("pre-adapter reserve", 0, -1, mode);
+            sizing_block = true;
+            for (int32_t layer : {0, model.routed_layers().front().id}) {
+                const auto label = "block " + std::to_string(layer);
+                if (split_blocks) {
+                    build_attention(layer);
+                    compute(label + " attention reserve", 0, layer, mode);
+                    build_mlp(layer);
+                    compute(label + " MLP reserve", 0, layer, mode);
+                } else {
+                    build_block(layer);
+                    compute(label + " reserve", 0, layer, mode);
+                }
+            }
+            sizing_block = false;
+            build_post(longest_step);
+            compute("post-adapter and solver reserve", 0, -1, mode);
+        };
         for (;;) {
-            // A failed probe can have allocated scratch for the part it sized.
-            // Include any retained scratch and start fresh after resizing the ring.
             peak_device_workspace = target_workspace();
             try {
-                build_pre(0);
-                compute("pre-adapter reserve", 0, -1, true);
-                for (int32_t layer : {0, model.routed_layers().front().id}) {
-                    build_block(layer);
-                    compute("block reserve", 0, layer, true);
-                }
-                build_post(longest_step);
-                compute("post-adapter and solver reserve", 0, -1, true);
+                templates(graph_mode::measure);
+                templates(graph_mode::reserve);
                 break;
             } catch (const preview_workspace_error & error) {
-                if (!shrink_after_refusal(error)) { throw; }
+                if (shrink_after_refusal(error)) { continue; }
+                if (!sizing_block || split_blocks) { throw; }
+                split_blocks = true;
+                LLAMA_LOG_INFO("MAGI-2 reserving separate attention and MLP graphs: %s\n", error.what());
             }
         }
         LLAMA_LOG_INFO("MAGI-2 dense SSD ring: %u slots, %llu allocated bytes\n",
@@ -531,7 +574,20 @@ preview_denoise_stats run_preview_denoiser(
                 ggml_backend_sched_ssd_copy_stats_get(sched, &start);
                 sources_start = model.copy_sources();
             }
-            execute([&] { build_block(layer); }, "block " + std::to_string(layer), i, layer);
+            const auto label = "block " + std::to_string(layer);
+            if (!split_blocks) {
+                try {
+                    execute([&] { build_block(layer); }, label, i, layer);
+                } catch (const preview_workspace_error & error) {
+                    // Workspace failure occurs before submission, so both phases can reuse the untouched residual.
+                    split_blocks = true;
+                    LLAMA_LOG_INFO("MAGI-2 using separate attention and MLP graphs: %s\n", error.what());
+                }
+            }
+            if (split_blocks) {
+                execute([&] { build_attention(layer); }, label + " attention", i, layer);
+                execute([&] { build_mlp(layer); }, label + " MLP", i, layer);
+            }
             if (report_stream) {
                 ggml_backend_sched_ssd_copy_stats final{};
                 ggml_backend_sched_ssd_copy_stats_get(sched, &final);
@@ -553,6 +609,7 @@ preview_denoise_stats run_preview_denoiser(
                     ",\"host_copy_bytes\":" + std::to_string(from(stream_source::host)) +
                     ",\"backend\":" + backend +
                     ",\"read_us\":" + std::to_string(final.dense_read_us - start.dense_read_us) +
+                    ",\"split_graph\":" + std::string(split_blocks ? "true" : "false") +
                     ",\"ring_slots\":" + std::to_string(model.stream_ring_weights()) +
                     ",\"ring_bytes\":" + std::to_string(model.stream_ring_bytes()) + "}");
                 if (!recorded) { throw std::runtime_error(recorded.error); }

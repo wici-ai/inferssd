@@ -197,7 +197,9 @@ static int compare_cpu_ssd_first_block(const char * manifest, const char * headr
         sin[i] = std::sin(float(i) * .017f);
         cos[i] = std::cos(float(i) * .017f);
     }
-    const auto run = [&](bool streamed) {
+    enum class weight_path { resident, streamed, split };
+    const auto run = [&](weight_path path) {
+        const bool streamed = path != weight_path::resident;
         char error[512] = {};
         const llama_ssd_override overrides[] = {{"host.budget_mib", "3072"}, {"host.headroom_mib", headroom},
             {"model.hc_fused", "1"}};
@@ -233,40 +235,55 @@ static int compare_cpu_ssd_first_block(const char * manifest, const char * headr
         const std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> sched(
             ggml_backend_sched_new(&cpu, &buft, 1, preview_graph_nodes, false, false), ggml_backend_sched_free);
         require(bool(sched), "CPU scheduler unavailable");
-        auto * ctx = graph.get_ctx();
-        auto * residual = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, columns, rows);
-        auto * s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, phases, rows);
-        auto * c = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, phases, rows);
-        ggml_set_input(residual);
-        ggml_set_input(s);
-        ggml_set_input(c);
+        const std::unique_ptr<ggml_context, decltype(&ggml_free)> persistent(
+            ggml_init({4 * ggml_tensor_overhead(), nullptr, true}), ggml_free);
+        require(bool(persistent), "cannot create persistent first-block tensors");
+        auto * residual = ggml_new_tensor_2d(persistent.get(), GGML_TYPE_BF16, columns, rows);
+        auto * output = ggml_new_tensor_2d(persistent.get(), GGML_TYPE_BF16, columns, rows);
+        auto * s = ggml_new_tensor_2d(persistent.get(), GGML_TYPE_F32, phases, rows);
+        auto * c = ggml_new_tensor_2d(persistent.get(), GGML_TYPE_F32, phases, rows);
+        const std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> state(
+            ggml_backend_alloc_ctx_tensors_from_buft(persistent.get(), buft), ggml_backend_buffer_free);
+        require(bool(state), "cannot allocate persistent first-block tensors");
         const llama_magi2_row_order order{{4, 4, 4}};
         const int64_t offsets[] = {0, rows / 2, rows};
-        auto * output = build_preview_block(ctx, sched.get(), cpu, graph.cpu_sink_nodes, executors.primary(),
-            residual, weights, order, s, c, offsets, 2);
-        ggml_set_output(output);
-        auto * gf = graph.get_gf();
-        ggml_build_forward_expand(gf, output);
-        std::vector<size_t> required;
-        require(llama_ssd_prepare_compute_graph(sched.get(), gf, required, {}), "cannot prepare the first-block graph");
-        require(llama_ssd_reserve_prepared_compute_graph(sched.get(), gf, required, executors.primary(), UINT64_MAX, {}),
-            "cannot reserve the first-block graph");
-        require(ggml_backend_sched_alloc_prepared(sched.get(), gf), "cannot allocate the first-block graph");
         ggml_backend_tensor_set(residual, input.data(), 0, input.size() * sizeof(input.front()));
         ggml_backend_tensor_set(s, sin.data(), 0, sin.size() * sizeof(sin.front()));
         ggml_backend_tensor_set(c, cos.data(), 0, cos.size() * sizeof(cos.front()));
-        require(ggml_backend_sched_graph_compute(sched.get(), gf) == GGML_STATUS_SUCCESS, "first dense block compute failed");
-        require(output->type == GGML_TYPE_BF16 && ggml_nbytes(output) == input.size() * sizeof(input.front()), "first dense output shape/type");
+        const auto compute = [&](ggml_tensor * result) {
+            require(result->type == GGML_TYPE_BF16 && ggml_nbytes(result) == ggml_nbytes(output), "first dense output shape/type");
+            auto * gf = graph.get_gf();
+            ggml_build_forward_expand(gf, ggml_cpy(graph.get_ctx(), result, output));
+            std::vector<size_t> required;
+            require(llama_ssd_prepare_compute_graph(sched.get(), gf, required, {}), "cannot prepare the first-block graph");
+            require(llama_ssd_reserve_prepared_compute_graph(sched.get(), gf, required, executors.primary(), UINT64_MAX, {}),
+                "cannot reserve the first-block graph");
+            require(ggml_backend_sched_alloc_prepared(sched.get(), gf), "cannot allocate the first-block graph");
+            require(ggml_backend_sched_graph_compute(sched.get(), gf) == GGML_STATUS_SUCCESS, "first dense block compute failed");
+            ggml_backend_sched_reset(sched.get());
+            graph.reset();
+        };
+        if (path == weight_path::split) {
+            compute(build_preview_attention(graph.get_ctx(), residual, weights, order, s, c, offsets, 2, true));
+            compute(build_preview_mlp(graph.get_ctx(), sched.get(), cpu, graph.cpu_sink_nodes, executors.primary(),
+                output, weights, order));
+        } else {
+            compute(build_preview_block(graph.get_ctx(), sched.get(), cpu, graph.cpu_sink_nodes, executors.primary(),
+                residual, weights, order, s, c, offsets, 2));
+        }
         std::vector<ggml_bf16_t> result(input.size());
         ggml_backend_tensor_get(output, result.data(), 0, result.size() * sizeof(result.front()));
         return result;
     };
-    const auto resident = run(false);
-    const auto streamed = run(true);
+    const auto resident = run(weight_path::resident);
+    const auto streamed = run(weight_path::streamed);
+    const auto split = run(weight_path::split);
     require(std::all_of(streamed.begin(), streamed.end(), [](ggml_bf16_t v) { return std::isfinite(ggml_bf16_to_fp32(v)); }),
         "nonfinite native CPU SSD output");
     require(!std::memcmp(resident.data(), streamed.data(), streamed.size() * sizeof(streamed.front())),
         "native CPU SSD and resident first dense block output differs");
+    require(!std::memcmp(split.data(), streamed.data(), streamed.size() * sizeof(streamed.front())),
+        "separate attention and MLP changed the first dense block output");
     const auto sha = sha_hex(streamed.data(), streamed.size() * sizeof(streamed.front()));
     std::printf("MAGI2_CPU_SSD_BLOCK_TWIN_PASS layer=0 rows=%d output_elements=%zu bf16_sha256=%s\n", rows, streamed.size(), sha.c_str());
     return 0;
