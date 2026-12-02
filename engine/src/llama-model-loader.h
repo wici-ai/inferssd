@@ -112,6 +112,7 @@ struct llama_model_loader {
     std::vector<std::pair<int, ggml_tensor *>> homed_matrices;
     bool no_alloc;
     size_t ssd_weight_budget = 0;
+    const struct llama_model_ssd_file * user_ssd_file = nullptr;
 
     llama_files files;
     std::vector<std::string> paths; // files[i]'s path: load_all_data opens its own handles under mmap

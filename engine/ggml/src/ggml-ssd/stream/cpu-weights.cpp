@@ -525,6 +525,14 @@ ggml_ssd_weights * ggml_ssd_weights_create(size_t budget) {
     } catch (const std::bad_alloc &) { return nullptr; }
 }
 
+ggml_ssd_weights * ggml_ssd_weights_share(const ggml_ssd_weights * weights) {
+    return weights ? new (std::nothrow) ggml_ssd_weights{weights->value} : nullptr;
+}
+
+size_t ggml_ssd_weights_budget(const ggml_ssd_weights * weights) {
+    return weights ? weights->value->state.budget : 0;
+}
+
 void ggml_ssd_weights_free(ggml_ssd_weights * weights) { delete weights; }
 void ggml_ssd_weights_reclaim(ggml_ssd_weights * weights, uint64_t bytes) {
     if (weights) { weights->value->cache.reclaim(bytes); }

@@ -3,6 +3,7 @@
 #include "ssd/model-pages.h"
 #include "ssd/dense-homes.h"
 #include "ggml-ssd/stream/cpu-weights.h"
+#include "llama-ext.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -9535,36 +9536,60 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    std::vector<ggml_backend_buffer_t> shard_buffers(ml.ssd_weight_budget ? ml.files.size() : 0);
+    const auto * user_source = ml.user_ssd_file;
+    std::unique_ptr<llama_file> user_file;
+    if (user_source) {
+        user_file = std::make_unique<llama_file>(user_source->path, "rb");
+        if (user_file->size() != user_source->bytes) {
+            throw std::runtime_error("SSD source size changed after indexing");
+        }
+    }
+    std::vector<ggml_backend_buffer_t> shard_buffers(ml.ssd_weight_budget ? (user_file ? 1 : ml.files.size()) : 0);
     if (ml.ssd_weight_budget) {
-        pimpl->ssd_weights.reset(ggml_ssd_weights_create(ml.ssd_weight_budget));
+        pimpl->ssd_weights.reset(user_source ? ggml_ssd_weights_share(user_source->weights) : ggml_ssd_weights_create(ml.ssd_weight_budget));
         if (!pimpl->ssd_weights) {
             throw std::runtime_error("unable to allocate SSD CPU weight placement");
         }
     }
-    auto bind_file_weights = [&](ggml_context_ptr & ctx_ptr) {
+    auto bind_file_weights = [&](ggml_context_ptr & ctx_ptr, ggml_backend_buffer_type_t buft) {
         std::vector<uint8_t> validation;
         std::vector<ggml_backend_buffer_ptr> bufs;
+        std::vector<ggml_tensor *> generated;
         for (ggml_tensor * tensor = ggml_get_first_tensor(ctx_ptr.get()); tensor;
                 tensor = ggml_get_next_tensor(ctx_ptr.get(), tensor)) {
-            const auto * weight = ml.get_weight(ggml_get_name(tensor));
-            if (!weight) {
-                throw std::runtime_error(format("missing SSD extent for %s", tensor->name));
+            uint32_t idx = 0;
+            size_t offset;
+            if (user_source) {
+                if (!user_source->offset(tensor, ml.set_tensor_data_ud, &offset)) {
+                    if (gguf_find_tensor(ml.metadata, tensor->name) >= 0) {
+                        throw std::runtime_error(format("missing SSD extent for %s", tensor->name));
+                    }
+                    generated.push_back(tensor);
+                    continue;
+                }
+            } else {
+                const auto * weight = ml.get_weight(ggml_get_name(tensor));
+                if (!weight) {
+                    throw std::runtime_error(format("missing SSD extent for %s", tensor->name));
+                }
+                idx = weight->idx;
+                offset = weight->offs;
             }
-            auto & buffer = shard_buffers.at(weight->idx);
+            auto & buffer = shard_buffers.at(idx);
             if (!buffer) {
-                ggml_backend_buffer_ptr opened(ggml_ssd_buffer_open(pimpl->ssd_weights.get(), ml.paths.at(weight->idx).c_str(),
-                    ml.files.at(weight->idx)->file_id(), 0, ml.files.at(weight->idx)->size()));
+                const char * path = user_source ? user_source->path : ml.paths.at(idx).c_str();
+                const auto & file = user_file ? *user_file : *ml.files.at(idx);
+                ggml_backend_buffer_ptr opened(ggml_ssd_buffer_open(pimpl->ssd_weights.get(), path, file.file_id(), 0, file.size()));
                 if (!opened) {
-                    throw std::runtime_error(format("cannot open SSD extent in %s", ml.paths.at(weight->idx).c_str()));
+                    throw std::runtime_error(format("cannot open SSD extent in %s", path));
                 }
                 buffer = opened.get();
                 bufs.push_back(std::move(opened));
             }
             auto * base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(buffer));
             const size_t size = ggml_backend_buffer_get_size(buffer), bytes = ggml_nbytes(tensor);
-            if (weight->offs > size || bytes > size - weight->offs ||
-                    ggml_backend_tensor_alloc(buffer, tensor, base + weight->offs) != GGML_STATUS_SUCCESS) {
+            if (offset > size || bytes > size - offset ||
+                    ggml_backend_tensor_alloc(buffer, tensor, base + offset) != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error(format("cannot bind SSD extent for %s", tensor->name));
             }
             ml.size_done += bytes;
@@ -9580,6 +9605,17 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     at += count;
                 }
             }
+        }
+        if (!generated.empty()) {
+            ggml_backend_buffer_ptr resident(ggml_backend_alloc_ctx_tensors_from_buft(ctx_ptr.get(), buft));
+            if (!resident || !ml.set_tensor_data) {
+                throw std::runtime_error("cannot initialize generated tensors for the SSD model");
+            }
+            ggml_backend_buffer_set_usage(resident.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            for (ggml_tensor * tensor : generated) {
+                ml.set_tensor_data(tensor, ml.set_tensor_data_ud);
+            }
+            bufs.push_back(std::move(resident));
         }
         pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
     };
@@ -9640,7 +9676,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             continue;
         }
         if (pimpl->ssd_weights && ggml_backend_buft_is_host(buft)) {
-            bind_file_weights(ctx_ptr);
+            bind_file_weights(ctx_ptr, buft);
             continue;
         }
 
@@ -9782,7 +9818,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     }
     if (pimpl->ssd_weights) {
         LLAMA_LOG_INFO("InferSSD native SSD weights: gguf_bytes=%zu, weight_budget_bytes=%zu, architecture=%s\n",
-            size_t(ml.n_bytes), ml.ssd_weight_budget, llm_arch_name(arch));
+            user_source ? ml.size_done : size_t(ml.n_bytes), ml.ssd_weight_budget, llm_arch_name(arch));
         if (ctx_buf_maps.empty() && params.progress_callback &&
                 !params.progress_callback(1.0f, params.progress_callback_user_data)) {
             return false;

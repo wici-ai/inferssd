@@ -123,3 +123,21 @@ LLAMA_API uint32_t llama_model_target_layer_ids_n(const struct llama_model * mod
 
 // The CPU weight pool shared by the text model and its associated projector.
 LLAMA_API struct ggml_ssd_weights * llama_model_ssd_weights(const struct llama_model * model);
+
+struct llama_model_ssd_file {
+    const char * path;
+    size_t bytes;
+    // Resolve the byte offset for a named tensor, or return false for generated data.
+    bool (*offset)(const struct ggml_tensor * tensor, void * data, size_t * offset);
+    const struct ggml_ssd_weights * weights;
+};
+
+// Load a graph with caller-supplied metadata and file offsets into an existing
+// SSD budget. Only synthetic tensors call set_tensor_data. The callbacks and
+// their userdata are needed during loading only.
+LLAMA_API struct llama_model * llama_model_init_from_user_ssd(
+        struct gguf_context * metadata,
+        llama_model_set_tensor_data_t set_tensor_data,
+        void * set_tensor_data_ud,
+        struct llama_model_params params,
+        const struct llama_model_ssd_file & source);
