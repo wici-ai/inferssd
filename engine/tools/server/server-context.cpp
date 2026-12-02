@@ -9,7 +9,10 @@
 
 #include "build-info.h"
 #include "common.h"
+#include "ggml-cpp.h"
 #include "ggml-cpu.h"
+#include "gguf.h"
+#include "inferssd/options.h"
 #include "llama.h"
 #include "src/llama-ext.h"
 #include "log.h"
@@ -1021,6 +1024,7 @@ private:
     llama_batch batch {};
 
     llama_model_ptr model_dft;
+    std::shared_ptr<llama_ssd_options> draft_ssd_options;
 
     bool add_bos_token = true;
 
@@ -1206,6 +1210,96 @@ private:
         sleeping = new_state;
     }
 
+    bool load_separate_draft(std::optional<uint64_t> host_before_target) {
+        auto & draft = params_base.speculative.draft;
+        SRV_INF("loading draft model '%s'\n", draft.mparams.path.c_str());
+
+        const gguf_context_ptr header(gguf_init_from_file(draft.mparams.path.c_str(), {true, nullptr}));
+        if (!header) {
+            SRV_ERR("failed to read draft GGUF '%s'\n", draft.mparams.path.c_str());
+            return false;
+        }
+        const int64_t arch_key = gguf_find_key(header.get(), "general.architecture");
+        if (arch_key < 0 || gguf_get_kv_type(header.get(), arch_key) != GGUF_TYPE_STRING) {
+            SRV_ERR("missing architecture in draft model '%s'\n", draft.mparams.path.c_str());
+            return false;
+        }
+        const std::string_view arch = gguf_get_val_str(header.get(), arch_key);
+
+        auto params_dft = params_base;
+        params_dft.n_parallel   = 1;
+        params_dft.n_ctx        = draft.n_ctx == 0 ? llama_n_ctx_seq(ctx) : draft.n_ctx;
+        params_dft.n_batch      = llama_n_ctx_seq(ctx);
+        params_dft.devices      = draft.devices;
+        params_dft.model        = draft.mparams;
+        params_dft.n_gpu_layers = draft.n_gpu_layers;
+        params_dft.cache_type_k = draft.cache_type_k;
+        params_dft.cache_type_v = draft.cache_type_v;
+
+        if (draft.cpuparams.n_threads > 0) {
+            params_dft.cpuparams.n_threads       = draft.cpuparams.n_threads;
+            params_dft.cpuparams_batch.n_threads = draft.cpuparams_batch.n_threads;
+        }
+
+        params_dft.tensor_buft_overrides = draft.tensor_buft_overrides;
+        if (params_dft.tensor_buft_overrides.size() < llama_max_tensor_buft_overrides()) {
+            params_dft.tensor_buft_overrides.resize(llama_max_tensor_buft_overrides(), {nullptr, nullptr});
+        }
+
+        // The target and its projector are already loaded. Drafts use the same live
+        // host policy and never inherit the target's expert files or telemetry sink.
+        params_dft.mmproj = {};
+        params_dft.ssd_projector_gpu_bytes = {};
+        params_dft.defer_experts = false;
+        params_dft.ssd_settings_file.clear();
+        params_dft.ssd_telemetry_file.clear();
+        params_dft.ssd_overrides.clear();
+        params_dft.ssd_layer_events = false;
+        params_dft.ssd_options.reset();
+        params_dft.ssd_enabled = params_dft.ssd_weight_budget || params_dft.ssd_weight_auto_host_bytes;
+        common_ssd_enable_auto_host_limit(params_dft);
+        if (params_dft.ssd_enabled && !params_dft.ssd_options) {
+            common_ssd_prepare(params_dft);
+        }
+        if (host_before_target && params_dft.ssd_weight_auto_host_bytes && !llama_model_ssd_weights(model)) {
+            // Even a cold mmap can later make the target's resident model pages live.
+            // Limit against the pre-load observation as well as the live room at fit time.
+            uint64_t resident = 0;
+            for (const auto & [buft, bytes] : llama_get_memory_breakdown(ctx)) {
+                const auto device = ggml_backend_buft_get_device(buft);
+                uint64_t available;
+                if (ggml_backend_buft_is_host(buft) || (device && llama_ssd_shared_device_room(device, available))) {
+                    resident += bytes.model;
+                }
+            }
+            resident -= std::min(resident, llama_model_ssd_deferred_bytes(model));
+            const uint64_t remaining = *host_before_target - std::min(*host_before_target, resident);
+            params_dft.ssd_weight_auto_host_bytes = std::min(*params_dft.ssd_weight_auto_host_bytes, remaining);
+            SRV_INF("draft host room after reserving target weights: %" PRIu64 " bytes\n",
+                    *params_dft.ssd_weight_auto_host_bytes);
+        }
+
+        auto placement = common_speculative_paired_context(common_context_params_to_llama(params_dft),
+            ctx, arch == "gemma4-assistant");
+        model_dft.reset(common_fit_and_load_model(params_dft, placement, model));
+        if (!model_dft) {
+            SRV_ERR("failed to load draft model, '%s'\n", draft.mparams.path.c_str());
+            return false;
+        }
+
+        draft_ssd_options = std::move(params_dft.ssd_options);
+        draft.model = model_dft.get();
+        draft.cparams = placement;
+        if (arch == "dflash") {
+            params_base.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+        } else if (arch == "eagle3") {
+            params_base.speculative.type = COMMON_SPECULATIVE_TYPE_EAGLE3;
+        } else if (arch == "gemma4-assistant") {
+            params_base.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT;
+        }
+        return true;
+    }
+
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
@@ -1214,6 +1308,12 @@ private:
         SRV_INF("loading model '%s'\n", params.model.path.c_str());
 
         params_base = params;
+
+        std::optional<uint64_t> host_before_target;
+        uint64_t available;
+        if (params_base.speculative.has_dft() && !params_base.ssd_weight_budget && llama_ssd_host_room(available)) {
+            host_before_target = std::min(available, params_base.ssd_weight_auto_host_bytes.value_or(available));
+        }
 
         adapter_identities.clear();
         if (!params_base.cache_disk.empty() || params_base.cache_ram_mib != 0 || !params_base.slot_save_path.empty()) {
@@ -1260,51 +1360,6 @@ private:
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
-        if (params_base.speculative.has_dft()) {
-            // TODO speculative: move to common/speculative.cpp?
-            const auto & params_spec = params_base.speculative.draft;
-
-            SRV_INF("loading draft model '%s'\n", params_spec.mparams.path.c_str());
-
-            auto params_dft = params_base;
-
-            params_dft.n_parallel   = 1;
-            params_dft.n_ctx        = params_spec.n_ctx == 0 ? llama_n_ctx_seq(ctx) : params_spec.n_ctx;
-            params_dft.n_batch      = llama_n_ctx_seq(ctx);
-            params_dft.devices      = params_spec.devices;
-            params_dft.model        = params_spec.mparams;
-            params_dft.n_gpu_layers = params_spec.n_gpu_layers;
-            params_dft.cache_type_k = params_spec.cache_type_k;
-            params_dft.cache_type_v = params_spec.cache_type_v;
-
-            if (params_spec.cpuparams.n_threads > 0) {
-                params_dft.cpuparams.n_threads       = params_spec.cpuparams.n_threads;
-                params_dft.cpuparams_batch.n_threads = params_spec.cpuparams_batch.n_threads;
-            }
-
-            params_dft.tensor_buft_overrides = params_spec.tensor_buft_overrides;
-
-            auto mparams_dft = common_model_params_to_llama(params_dft);
-
-            model_dft.reset(llama_model_load_from_file(params_dft.model.path.c_str(), mparams_dft));
-            if (model_dft == nullptr) {
-                SRV_ERR("failed to load draft model, '%s'\n", params_dft.model.path.c_str());
-                return false;
-            }
-
-            params_base.speculative.draft.model = model_dft.get();
-            params_base.speculative.draft.cparams = common_context_params_to_llama(params_dft);
-            char draft_arch[32] = {};
-            llama_model_meta_val_str(model_dft.get(), "general.architecture", draft_arch, sizeof(draft_arch));
-            if (std::string(draft_arch) == "dflash") {
-                params_base.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
-            } else if (std::string(draft_arch) == "eagle3") {
-                params_base.speculative.type = COMMON_SPECULATIVE_TYPE_EAGLE3;
-            } else if (std::string(draft_arch) == "gemma4-assistant") {
-                params_base.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT;
-            }
-        }
-
         std::string & mmproj_path = params_base.mmproj.path;
         if (!mmproj_path.empty()) {
             if (!is_resume) {
@@ -1339,6 +1394,10 @@ private:
                 params_base.n_cache_reuse = 0;
                 SRV_WRN("%s\n", "cache_reuse is not supported by multimodal, it will be disabled");
             }
+        }
+
+        if (params_base.speculative.has_dft() && !load_separate_draft(host_before_target)) {
+            return false;
         }
 
         if (!llama_memory_can_shift(llama_get_memory(ctx))) {

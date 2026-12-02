@@ -1143,11 +1143,13 @@ struct common_init_result::impl {
     std::vector<llama_sampler_seq_config> samplers_seq_config;
 };
 
-static llama_model * fit_and_load_model(common_params & params, llama_context_params & cparams) {
+llama_model * common_fit_and_load_model(common_params & params, llama_context_params & cparams,
+        const llama_model * share_ssd_with) {
     const auto initial_context = cparams;
     const auto split = std::vector<float>(std::begin(params.tensor_split), std::end(params.tensor_split));
     const auto overrides = params.tensor_buft_overrides;
     const auto paths = params.model.get_paths();
+    const auto * shared_weights = llama_model_ssd_weights(share_ssd_with);
     std::map<ggml_backend_dev_t, uint64_t> load_limits;
     for (;;) {
         auto mparams = common_model_params_to_llama(params);
@@ -1167,7 +1169,7 @@ static llama_model * fit_and_load_model(common_params & params, llama_context_pa
                 params.n_ubatch = cparams.n_ubatch;
             }
             llama_ssd_device_shortfall shortfall;
-            llama_model * model = llama_model_load_paths(paths, mparams, &shortfall);
+            llama_model * model = llama_model_load_paths_shared_weights(paths, mparams, &shortfall, shared_weights);
             auto dev = shortfall.device;
             if (model || !dev || !fitted || !params.ssd_weight_auto_host_bytes ||
                     params.n_gpu_layers != llama_model_default_params().n_gpu_layers) {
@@ -1200,7 +1202,7 @@ static llama_model * fit_and_load_model(common_params & params, llama_context_pa
 common_init_result::common_init_result(common_params & params) :
     pimpl(new impl{}) {
     auto cparams = common_context_params_to_llama(params);
-    llama_model * model = fit_and_load_model(params, cparams);
+    llama_model * model = common_fit_and_load_model(params, cparams);
     if (!model) {
         return;
     }

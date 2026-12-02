@@ -168,7 +168,8 @@ int64_t llama_time_us(void) {
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static int llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model & model, llama_model_params & params,
-        const llama_model_ssd_file * user_ssd_file, llama_ssd_device_shortfall * shortfall) {
+        const llama_model_ssd_file * user_ssd_file, llama_ssd_device_shortfall * shortfall,
+        const ggml_ssd_weights * shared_weights) {
     // loading time will be recalculated after the first eval, so
     // we take page faults deferred by mmap() into consideration
     model.t_load_us = 0;
@@ -186,6 +187,7 @@ static int llama_model_load(struct gguf_context * metadata, llama_model_set_tens
             }
             ml.ssd_weight_budget = size_t(params.ssd_weight_budget);
             ml.user_ssd_file = user_ssd_file;
+            ml.shared_ssd_weights = shared_weights;
         }
 
         ml.print_info();
@@ -257,7 +259,8 @@ static struct llama_model * llama_model_load_from_file_impl(
         FILE * file,
         struct llama_model_params params,
         const llama_model_ssd_file * user_ssd_file = nullptr,
-        llama_ssd_device_shortfall * shortfall = nullptr) {
+        llama_ssd_device_shortfall * shortfall = nullptr,
+        const ggml_ssd_weights * shared_weights = nullptr) {
     {
         int n_sources_defined = 0;
         if (metadata != nullptr) {
@@ -472,7 +475,8 @@ static struct llama_model * llama_model_load_from_file_impl(
                 props.memory_free/1024/1024);
     }
 
-    const int status = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, file, *model, params, user_ssd_file, shortfall);
+    const int status = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, file, *model, params,
+            user_ssd_file, shortfall, shared_weights);
     GGML_ASSERT(status <= 0);
     if (status < 0) {
         if (status == -1) {
@@ -549,6 +553,11 @@ struct llama_model * llama_model_load_from_splits(
 
 llama_model * llama_model_load_paths(const std::vector<std::string> & paths, llama_model_params params,
         llama_ssd_device_shortfall * shortfall) {
+    return llama_model_load_paths_shared_weights(paths, params, shortfall, nullptr);
+}
+
+llama_model * llama_model_load_paths_shared_weights(const std::vector<std::string> & paths, llama_model_params params,
+        llama_ssd_device_shortfall * shortfall, const ggml_ssd_weights * shared_weights) {
     if (shortfall) {
         *shortfall = {};
     }
@@ -561,8 +570,13 @@ llama_model * llama_model_load_paths(const std::vector<std::string> & paths, lla
     if (paths.size() > 1) {
         splits = paths;
     }
+    if (shared_weights && params.ssd_weight_budget) {
+        params.ssd_weight_budget = ggml_ssd_weights_budget(shared_weights);
+        LLAMA_LOG_INFO("%s: sharing the target's native SSD weight budget of %" PRIu64 " bytes\n",
+                __func__, params.ssd_weight_budget);
+    }
     return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, paths.front(), splits, nullptr,
-            params, nullptr, shortfall);
+            params, nullptr, shortfall, shared_weights);
 }
 
 struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_model_params params) {

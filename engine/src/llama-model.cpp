@@ -13414,7 +13414,9 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     }
     std::vector<ggml_backend_buffer_t> shard_buffers(ml.ssd_weight_budget ? (user_file ? 1 : ml.files.size()) : 0);
     if (ml.ssd_weight_budget) {
-        pimpl->ssd_weights.reset(user_source ? ggml_ssd_weights_share(user_source->weights) : ggml_ssd_weights_create(ml.ssd_weight_budget));
+        const auto * shared_weights = user_source ? user_source->weights : ml.shared_ssd_weights;
+        pimpl->ssd_weights.reset(shared_weights ?
+                ggml_ssd_weights_share(shared_weights) : ggml_ssd_weights_create(ml.ssd_weight_budget));
         if (!pimpl->ssd_weights) {
             throw std::runtime_error("unable to allocate SSD CPU weight placement");
         }

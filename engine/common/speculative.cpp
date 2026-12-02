@@ -1588,6 +1588,18 @@ enum common_speculative_type common_speculative_type_from_name(const std::string
 
 // initialization of the speculative decoding system
 //
+llama_context_params common_speculative_paired_context(
+        llama_context_params cparams, llama_context * target, bool gemma_assistant) {
+    cparams.ctx_other = target;
+    cparams.n_seq_max = 1;
+    if (gemma_assistant) {
+        // One query per step borrows the server slot's original sequence.
+        cparams.n_batch = cparams.n_ubatch = 1;
+        cparams.kv_unified = true;
+    }
+    return cparams;
+}
+
 common_speculative * common_speculative_init(
         common_params_speculative & params,
         llama_context             * ctx_tgt) {
@@ -1619,14 +1631,7 @@ common_speculative * common_speculative_init(
             LOG_ERR("%s: draft-dflash requires a Qwen3 target and a DFlash draft GGUF\n", __func__);
             return nullptr;
         }
-        auto cparams = params.draft.cparams;
-        cparams.ctx_other = ctx_tgt;
-        cparams.n_seq_max = 1;
-        if (gemma_assistant) {
-            // One query per step borrows the server slot's original sequence.
-            cparams.n_batch = cparams.n_ubatch = 1;
-            cparams.kv_unified = true;
-        }
+        const auto cparams = common_speculative_paired_context(params.draft.cparams, ctx_tgt, gemma_assistant);
         std::unique_ptr<llama_context, decltype(&llama_free)> draft(llama_init_from_model(params.draft.model, cparams), llama_free);
         if (!draft) {
             return nullptr;

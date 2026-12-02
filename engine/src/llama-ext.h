@@ -20,6 +20,8 @@ struct llama_ssd_device_shortfall {
 // Return a typed device admission failure from this load, after tokenizer and mappings are live.
 LLAMA_API llama_model * llama_model_load_paths(const std::vector<std::string> & paths,
         llama_model_params params, llama_ssd_device_shortfall * shortfall = nullptr);
+LLAMA_API llama_model * llama_model_load_paths_shared_weights(const std::vector<std::string> & paths,
+        llama_model_params params, llama_ssd_device_shortfall * shortfall, const struct ggml_ssd_weights * shared_weights);
 
 // Borrowed by the native projector. Its context must be freed before this one.
 LLAMA_API const ssd::runtime_services * llama_ssd_context_services(const llama_context * ctx);
