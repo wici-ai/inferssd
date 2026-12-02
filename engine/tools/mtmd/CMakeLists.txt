@@ -63,6 +63,7 @@ add_library(mtmd
             models/siglip.cpp
             models/whisper-enc.cpp
             models/deepseekocr.cpp
+            models/deepseek4v.cpp
             models/deepseekocr2.cpp
             models/mobilenetv5.cpp
             models/youtuvl.cpp

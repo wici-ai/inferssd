@@ -1156,6 +1156,10 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
             {
                 builder = std::make_unique<clip_graph_deepseekocr>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_DEEPSEEK4V:
+        case PROJECTOR_TYPE_DEEPSEEK41V:
+            builder = std::make_unique<clip_graph_deepseek4v>(ctx, img);
+            break;
         case PROJECTOR_TYPE_DEEPSEEKOCR2:
             {
                 builder = std::make_unique<clip_graph_deepseekocr2>(ctx, img);
@@ -2038,6 +2042,34 @@ struct clip_model_loader {
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
 
                         hparams.set_warmup_n_tokens(28*28); // avoid OOM on warmup
+                    } break;
+                case PROJECTOR_TYPE_DEEPSEEK4V:
+                case PROJECTOR_TYPE_DEEPSEEK41V:
+                    {
+                        const bool v41 = model.proj_type == PROJECTOR_TYPE_DEEPSEEK41V;
+                        hparams.image_resize_algo = RESIZE_ALGO_BICUBIC_PILLOW;
+                        hparams.image_pad_color = {127, 127, 127};
+                        hparams.rope_theta = 10000.0f;
+                        get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge);
+                        get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
+                        if (hparams.patch_size <= 0 || hparams.patch_size > 512 || hparams.n_merge != 3) {
+                            throw std::runtime_error("invalid DeepSeek vision patch geometry");
+                        }
+                        const int cell = hparams.patch_size * hparams.n_merge;
+                        const int area = cell * cell;
+                        const int budget = hparams.custom_image_max_tokens;
+                        hparams.dsv4_max_n_token = budget > 0 ? std::max(budget, 16) : (v41 ? 1024 : 384);
+                        hparams.dsv4_max_wh_ratio = v41 ? 0 : 8;
+                        if (hparams.dsv4_max_n_token > INT32_MAX / area) {
+                            throw std::runtime_error("DeepSeek vision token budget exceeds pixel limit");
+                        }
+                        hparams.image_max_pixels = hparams.dsv4_max_n_token * area;
+                        if (hparams.custom_image_min_tokens > 0) {
+                            hparams.image_min_pixels = std::min(hparams.custom_image_min_tokens, hparams.dsv4_max_n_token) * area;
+                        }
+                        hparams.image_min_pixels = std::min(hparams.image_min_pixels, hparams.image_max_pixels);
+                        const int side = int(std::sqrt(std::min(256, hparams.dsv4_max_n_token)));
+                        hparams.set_warmup_n_tokens(side * side);
                     } break;
                 case PROJECTOR_TYPE_DEEPSEEKOCR:
                 case PROJECTOR_TYPE_DEEPSEEKOCR2:
@@ -3391,6 +3423,20 @@ struct clip_model_loader {
                     }
 
                 } break;
+            case PROJECTOR_TYPE_DEEPSEEK4V:
+            case PROJECTOR_TYPE_DEEPSEEK41V:
+                {
+                    model.mm_1_w = get_tensor(string_format(TN_LLAVA_PROJ, 1, "weight"));
+                    model.mm_1_b = get_tensor(string_format(TN_LLAVA_PROJ, 1, "bias"));
+                    model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, "weight"));
+                    model.mm_2_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, "bias"));
+                    model.image_newline = get_tensor(TN_IMAGE_NEWLINE);
+                    model.token_embd_img_start = get_tensor(TN_DSV_IMG_START);
+                    model.token_embd_img_end = get_tensor(TN_DSV_IMG_END);
+                    if (model.proj_type == PROJECTOR_TYPE_DEEPSEEK4V) {
+                        model.token_embd_img_pad = get_tensor(TN_DSV_IMG_PAD);
+                    }
+                } break;
             case PROJECTOR_TYPE_DEEPSEEKOCR:
             case PROJECTOR_TYPE_DEEPSEEKOCR2:
                 {
@@ -4738,6 +4784,15 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
             int h = static_cast<int>(std::sqrt(static_cast<float>(n_patches)));
             n_patches = h * (h + 1) + 1;
         } break;
+        case PROJECTOR_TYPE_DEEPSEEK4V:
+        case PROJECTOR_TYPE_DEEPSEEK41V:
+            {
+                const int cell = params.patch_size * params.n_merge;
+                const int w = CLIP_ALIGN(img->nx, cell) / cell;
+                const int h = CLIP_ALIGN(img->ny, cell) / cell;
+                n_patches = ctx->model.proj_type == PROJECTOR_TYPE_DEEPSEEK41V
+                    ? dsv41_n_block_tokens(w, h) : dsv4_get_block_layout(w, h, img->lead_pad).n_out;
+            } break;
         case PROJECTOR_TYPE_DEEPSEEKOCR2:
             n_patches = n_patches / 16 + int(img->add_viewsep);
             break;
@@ -5537,6 +5592,51 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                 set_input_i32("pos_x", pos_x);
                 set_input_i32("pos_y", pos_y);
             } break;
+        case PROJECTOR_TYPE_DEEPSEEK4V:
+        case PROJECTOR_TYPE_DEEPSEEK41V:
+            {
+                std::vector<int32_t> positions(4 * n_pos, 0);
+                for (int i = 0; i < n_pos; ++i) {
+                    positions[i] = i / pos_w;
+                    positions[n_pos + i] = i % pos_w;
+                }
+                set_input_i32("positions", positions);
+
+                const int merge = hparams.n_merge;
+                const int w = CLIP_ALIGN(pos_w, merge) / merge;
+                const int h = CLIP_ALIGN(pos_h, merge) / merge;
+                // The graph appends START, END, NEWLINE and (on V4) PAD after the image rows.
+                const int start = w * h, end = start + 1, newline = start + 2, pad = start + 3;
+                std::vector<int32_t> idx;
+                if (model.proj_type == PROJECTOR_TYPE_DEEPSEEK41V) {
+                    idx.reserve(dsv41_n_block_tokens(w, h));
+                    idx.push_back(start);
+                    for (int row = 0; row < h; ++row) {
+                        for (int col = 0; col < w; ++col) {
+                            idx.push_back(row * w + col);
+                        }
+                        idx.push_back(newline);
+                    }
+                } else {
+                    const int lead_pad = imgs.entries.front()->lead_pad;
+                    const auto layout = dsv4_get_block_layout(w, h, lead_pad);
+                    idx.reserve(layout.n_out);
+                    idx.insert(idx.end(), lead_pad, pad);
+                    idx.push_back(start);
+                    // V4 interleaves each pair of rows column by column, including their newline.
+                    for (int row = 0; row < h; row += 2) {
+                        for (int col = 0; col < w; ++col) {
+                            idx.push_back(row * w + col);
+                            idx.push_back(row + 1 < h ? (row + 1) * w + col : pad);
+                        }
+                        idx.push_back(newline);
+                        idx.push_back(row + 1 < h ? newline : pad);
+                    }
+                    idx.insert(idx.end(), layout.pad_last, pad);
+                }
+                idx.push_back(end);
+                set_input_i32("layout_idx", idx);
+            } break;
         case PROJECTOR_TYPE_DEEPSEEKOCR:
         case PROJECTOR_TYPE_DEEPSEEKOCR2:
             {
@@ -5944,6 +6044,9 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
             return ctx->model.mm_4h_to_h_w->ne[1];
         case PROJECTOR_TYPE_GRANITE4_VISION:
             return ctx->model.qf_proj_blocks.size() * ctx->model.hparams.projection_dim;
+        case PROJECTOR_TYPE_DEEPSEEK4V:
+        case PROJECTOR_TYPE_DEEPSEEK41V:
+            return ctx->model.mm_2_w->ne[1];
         case PROJECTOR_TYPE_DEEPSEEKOCR:
         case PROJECTOR_TYPE_DEEPSEEKOCR2:
             return ctx->model.mm_fc_w->ne[1];

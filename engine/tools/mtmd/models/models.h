@@ -167,6 +167,11 @@ protected:
     ggml_tensor * build_sam(ggml_tensor * inp_raw);
 };
 
+struct clip_graph_deepseek4v : clip_graph {
+    using clip_graph::clip_graph;
+    ggml_cgraph * build() override;
+};
+
 struct clip_graph_deepseekocr2 : clip_graph_deepseekocr {
     using clip_graph_deepseekocr::clip_graph_deepseekocr;
     ggml_cgraph * build() override;

@@ -586,6 +586,12 @@ struct mtmd_context {
                     img_end = "\n"; // prevent empty batch on llama-server
                     image_preproc = std::make_unique<mtmd_image_preprocessor_deepseekocr>(ctx_v);
                 } break;
+            case PROJECTOR_TYPE_DEEPSEEK4V:
+                image_preproc = std::make_unique<mtmd_image_preprocessor_deepseek4v>(ctx_v);
+                break;
+            case PROJECTOR_TYPE_DEEPSEEK41V:
+                image_preproc = std::make_unique<mtmd_image_preprocessor_deepseek41v>(ctx_v);
+                break;
             case PROJECTOR_TYPE_DEEPSEEKOCR2:
                 {
                     img_end = "\n"; // prevent empty batch on llama-server
@@ -993,6 +999,13 @@ struct mtmd_tokenizer {
                 }
 
             } else {
+                if (ctx->proj_type_v() == PROJECTOR_TYPE_DEEPSEEK4V && !batch_f32.entries.empty()) {
+                    size_t past = 0;
+                    for (const auto & entry : cur.entries) {
+                        past += mtmd_input_chunk_get_n_tokens(&entry);
+                    }
+                    batch_f32.entries.front()->lead_pad = 3 - int32_t(past % 4);
+                }
                 size_t n_tokens = 0;
                 for (const auto & entry : batch_f32.entries) {
                     n_tokens += clip_n_output_tokens(ctx->ctx_v, entry.get());
@@ -1319,6 +1332,7 @@ bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk
         proj_type = ctx->proj_type_a();
     }
     switch (proj_type) {
+        case PROJECTOR_TYPE_DEEPSEEK4V:
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_GEMMA4UV:
         case PROJECTOR_TYPE_GEMMA4V:

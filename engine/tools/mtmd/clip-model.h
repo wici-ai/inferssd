@@ -52,6 +52,8 @@ struct clip_hparams {
 
     // for preprocessor
     int32_t image_longest_edge = 0;
+    int32_t dsv4_max_n_token = 0;
+    int32_t dsv4_max_wh_ratio = 0;
     int32_t image_min_pixels = -1;
     int32_t image_max_pixels = -1;
     resize_algo image_resize_algo = RESIZE_ALGO_BICUBIC;
@@ -528,6 +530,9 @@ struct clip_model {
     std::vector<yasa2_stage> yasa_stages;
 
     // pixtral, glm4v
+    ggml_tensor * token_embd_img_start = nullptr;
+    ggml_tensor * token_embd_img_end = nullptr;
+    ggml_tensor * token_embd_img_pad = nullptr;
     ggml_tensor * token_embd_img_break = nullptr;
     ggml_tensor * mm_patch_merger_w = nullptr;
     ggml_tensor * mm_patch_merger_b = nullptr;
