@@ -13105,6 +13105,14 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         if (output == nullptr) {
                             output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
                         }
+
+                        std::string decision_type;
+                        const bool ocr_jev = ml.get_key("qwen35.decision.type", decision_type, false)
+                                && decision_type == "openbmb-minicpm-ocr-jev";
+                        cls_out = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"),
+                                {n_embd, hparams.n_embd_out()}, ocr_jev ? 0 : TENSOR_NOT_REQUIRED);
+                        cls_out_b = create_tensor(tn(LLM_TENSOR_CLS_OUT, "bias"),
+                                {hparams.n_embd_out()}, TENSOR_NOT_REQUIRED);
                     }
 
                     // Calculate dimensions from hyperparameters

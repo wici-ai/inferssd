@@ -78,6 +78,16 @@ llm_build_qwen35::llm_build_qwen35(const llama_model & model, const llm_graph_pa
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
+    if (model.cls_out != nullptr) {
+        ggml_tensor * embedding = build_lora_mm(model.cls_out, cur);
+        if (model.cls_out_b != nullptr) {
+            embedding = ggml_add(ctx0, embedding, model.cls_out_b);
+        }
+        cb(embedding, "result_embd_proj", -1);
+        res->t_embd = embedding;
+        ggml_build_forward_expand(gf, embedding);
+    }
+
     // LM head
     cur = build_lora_mm(model.output, cur);
 
