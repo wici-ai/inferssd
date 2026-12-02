@@ -120,8 +120,14 @@ struct clip_graph_internvl : clip_graph {
 };
 
 struct clip_graph_nemotron_v2_vl : clip_graph {
-    clip_graph_nemotron_v2_vl(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    clip_graph_nemotron_v2_vl(clip_ctx * ctx, const clip_image_f32 & img, int video_frames = 0)
+        : clip_graph(ctx, img), video_frames(video_frames) {}
     ggml_cgraph * build() override;
+
+private:
+    ggml_tensor * build_temporal_input();
+    ggml_tensor * build_dynamic_position();
+    int video_frames;
 };
 
 struct clip_graph_llama4 : clip_graph {

@@ -34,6 +34,7 @@
 #include <cinttypes>
 #include <limits>
 #include <numeric>
+#include <tuple>
 #include <array>
 #include <functional>
 #include <float.h>
@@ -1087,7 +1088,8 @@ ggml_tensor * clip_graph::build_patch_merge_permute(ggml_tensor * cur, int scale
 
 static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32_batch & imgs,
         const clip_transcribe_state * transcribe = nullptr) {
-    GGML_ASSERT(imgs.entries.size() == 1 && "n_batch > 1 is not supported");
+    GGML_ASSERT(imgs.entries.size() == 1 ||
+        (imgs.is_video && ctx->proj_type() == PROJECTOR_TYPE_NEMOTRON_OMNI && imgs.entries.size() == 2));
 
     const clip_image_f32 & img = *imgs.entries[0];
     std::unique_ptr<clip_graph> builder;
@@ -1187,6 +1189,9 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
             {
                 builder = std::make_unique<clip_graph_nemotron_v2_vl>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_NEMOTRON_OMNI:
+            builder = std::make_unique<clip_graph_nemotron_v2_vl>(ctx, img, imgs.is_video ? imgs.entries.size() : 0);
+            break;
         case PROJECTOR_TYPE_LLAMA4:
             {
                 builder = std::make_unique<clip_graph_llama4>(ctx, img);
@@ -1755,6 +1760,21 @@ struct clip_model_loader {
                         get_u32(KEY_PREPROC_MAX_TILES, hparams.preproc_max_tiles, false);
                         GGML_ASSERT(hparams.preproc_min_tiles <= hparams.preproc_max_tiles && hparams.preproc_max_tiles < INT32_MAX);
                         set_internvl_dhr_res_candidates(model);
+                    } break;
+                case PROJECTOR_TYPE_NEMOTRON_OMNI:
+                    {
+                        hparams.ffn_op = FFN_GELU_ERF;
+                        log_ffn_op = "gelu_erf";
+                        hparams.image_resize_pad = false;
+                        get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge);
+                        get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
+                        get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
+                        if (hparams.patch_size <= 0 || hparams.n_merge <= 0 ||
+                                int64_t(hparams.patch_size) * hparams.n_merge > hparams.image_size ||
+                                hparams.image_min_pixels <= 0 || hparams.image_max_pixels < hparams.image_min_pixels) {
+                            throw std::runtime_error("invalid Nemotron Omni vision geometry");
+                        }
+                        hparams.warmup_image_size = hparams.image_size;
                     } break;
                 case PROJECTOR_TYPE_NEMOTRON_V2_VL:
                     {
@@ -3512,6 +3532,24 @@ struct clip_model_loader {
                     model.mm_3_w = get_tensor(string_format(TN_MVLM_PROJ_MLP, 3, "weight"));
                     model.mm_3_b = get_tensor(string_format(TN_MVLM_PROJ_MLP, 3, "bias"));
                 } break;
+            case PROJECTOR_TYPE_NEMOTRON_OMNI:
+                {
+                    const auto kernel_matches = [&](const ggml_tensor * kernel, int channels) {
+                        return kernel && kernel->ne[0] == hparams.patch_size && kernel->ne[1] == hparams.patch_size &&
+                               kernel->ne[2] == channels && kernel->ne[3] == hparams.n_embd;
+                    };
+                    const auto * positions = model.position_embeddings;
+                    const int64_t side = positions ? std::sqrt(positions->ne[1]) : 0;
+                    if (!positions || positions->type != GGML_TYPE_F32 || positions->ne[2] != 1 ||
+                            positions->ne[3] != 1 || positions->ne[0] != hparams.n_embd ||
+                            side <= 0 || side * side != positions->ne[1] || positions->ne[1] > INT32_MAX ||
+                            !model.class_embedding || model.class_embedding->ne[0] != hparams.n_embd ||
+                            !kernel_matches(model.patch_embeddings_0, 3) ||
+                            (model.patch_embeddings_1 && !kernel_matches(model.patch_embeddings_1, 6))) {
+                        throw std::runtime_error("invalid Nemotron Omni position or patch tensors");
+                    }
+                }
+                [[fallthrough]];
             case PROJECTOR_TYPE_NEMOTRON_V2_VL:
                 {
                     model.mm_0_w = get_tensor(string_format(TN_MVLM_PROJ_MLP, 0, "weight"));
@@ -5212,6 +5250,7 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
         case PROJECTOR_TYPE_COHERE2V:
         case PROJECTOR_TYPE_INTERNVL:
         case PROJECTOR_TYPE_NEMOTRON_V2_VL:
+        case PROJECTOR_TYPE_NEMOTRON_OMNI:
         case PROJECTOR_TYPE_LLAMA4:
             {
                 // both X and Y are downscaled by the scale factor
@@ -5399,10 +5438,13 @@ static bool clip_encode_graph(clip_ctx * ctx, int n_threads, const clip_image_f3
         clip_transcribe_state * transcribe) {
     int batch_size = imgs.entries.size();
 
-    // TODO @ngxson : implement batch size > 1 as a loop
-    //                we don't need true batching support because the cgraph will gonna be big anyway
-    if (batch_size != 1) {
-        return false; // only support batch size of 1
+    if (imgs.is_video) {
+        if (ctx->proj_type() != PROJECTOR_TYPE_NEMOTRON_OMNI || imgs.is_audio || batch_size < 1 || batch_size > 2 ||
+                !ctx->model.patch_embeddings_1) {
+            return false;
+        }
+    } else if (batch_size != 1) {
+        return false;
     }
 
     // if buffers are not allocated, we need to do a warmup run to allocate them
@@ -5476,22 +5518,17 @@ static bool clip_encode_graph(clip_ctx * ctx, int n_threads, const clip_image_f3
         // └─────┘ │
         //   ──────┘ x B
 
-        for (size_t i = 0; i < imgs.entries.size(); i++) {
-            const int nx = imgs.entries[i]->nx;
-            const int ny = imgs.entries[i]->ny;
-            const int n = nx * ny;
-
-            for (int b = 0; b < batch_size; b++) {
-                float * batch_entry = inp_raw.data() + b * (3*n);
-                for (int y = 0; y < ny; y++) {
-                    for (int x = 0; x < nx; x++) {
-                        size_t base_src = 3*(y * nx + x); // idx of the first channel
-                        size_t base_dst =    y * nx + x;  // idx of the first channel
-                        batch_entry[      base_dst] = imgs.entries[b]->buf[base_src    ];
-                        batch_entry[1*n + base_dst] = imgs.entries[b]->buf[base_src + 1];
-                        batch_entry[2*n + base_dst] = imgs.entries[b]->buf[base_src + 2];
-                    }
-                }
+        const size_t pixels = size_t(image_size_width) * image_size_height;
+        for (int b = 0; b < batch_size; ++b) {
+            const auto & frame = *imgs.entries[b];
+            if (frame.nx != image_size_width || frame.ny != image_size_height || frame.buf.size() != 3 * pixels) {
+                return false;
+            }
+            float * planar = inp_raw.data() + b * (3 * pixels);
+            for (size_t pixel = 0; pixel < pixels; ++pixel) {
+                planar[pixel] = frame.buf[3 * pixel];
+                planar[pixels + pixel] = frame.buf[3 * pixel + 1];
+                planar[2 * pixels + pixel] = frame.buf[3 * pixel + 2];
             }
         }
         set_input_f32("inp_raw", inp_raw);
@@ -6348,6 +6385,43 @@ static bool clip_encode_graph(clip_ctx * ctx, int n_threads, const clip_image_f3
         case PROJECTOR_TYPE_IDEFICS3:
         case PROJECTOR_TYPE_COHERE2V:
         case PROJECTOR_TYPE_INTERNVL:
+        case PROJECTOR_TYPE_NEMOTRON_OMNI:
+            {
+                const int side = std::sqrt(model.position_embeddings->ne[1]);
+                const auto coordinate = [side](int pos, int extent) {
+                    const float scale = float(extent) / side;
+                    const float x = (pos + 0.5f) / scale - 0.5f;
+                    const int floor = std::floor(x);
+                    const int first = std::clamp(floor, 0, side - 1);
+                    const int second = std::clamp(floor + 1, 0, side - 1);
+                    const float frac = std::clamp(x - first, 0.0f, 1.0f);
+                    return std::make_tuple(first, second, frac);
+                };
+                std::vector<int32_t> rows(4 * size_t(num_patches));
+                std::array<std::vector<float>, 4> weights;
+                for (auto & corner : weights) {
+                    corner.resize(num_patches);
+                }
+                for (int y = 0; y < pos_h; ++y) {
+                    const auto [y0, y1, dy] = coordinate(y, pos_h);
+                    for (int x = 0; x < pos_w; ++x) {
+                        const auto [x0, x1, dx] = coordinate(x, pos_w);
+                        const int i = y * pos_w + x;
+                        rows[i] = y0 * side + x0;
+                        rows[num_patches + i] = y0 * side + x1;
+                        rows[2 * num_patches + i] = y1 * side + x0;
+                        rows[3 * num_patches + i] = y1 * side + x1;
+                        weights[0][i] = (1 - dx) * (1 - dy);
+                        weights[1][i] = dx * (1 - dy);
+                        weights[2][i] = (1 - dx) * dy;
+                        weights[3][i] = dx * dy;
+                    }
+                }
+                set_input_i32("nemotron_omni_positions", rows);
+                for (int i = 0; i < 4; ++i) {
+                    set_input_f32(string_format("nemotron_omni_weights_%d", i).c_str(), weights[i]);
+                }
+            } break;
         case PROJECTOR_TYPE_NEMOTRON_V2_VL:
         case PROJECTOR_TYPE_QWEN2A:
         case PROJECTOR_TYPE_HIGGS_AUDIO:
@@ -6809,6 +6883,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
             return ctx->model.mm_3_w->ne[1]; // out_proj output dim
         case PROJECTOR_TYPE_INTERNVL:
         case PROJECTOR_TYPE_NEMOTRON_V2_VL:
+        case PROJECTOR_TYPE_NEMOTRON_OMNI:
             return ctx->model.mm_3_w->ne[1];
         case PROJECTOR_TYPE_LLAMA4:
             return ctx->model.mm_model_proj->ne[1];

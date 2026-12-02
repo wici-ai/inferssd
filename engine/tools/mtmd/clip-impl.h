@@ -404,6 +404,7 @@ enum projector_type {
     PROJECTOR_TYPE_YASA2,
     PROJECTOR_TYPE_KIMIK25,
     PROJECTOR_TYPE_NEMOTRON_V2_VL,
+    PROJECTOR_TYPE_NEMOTRON_OMNI,
     PROJECTOR_TYPE_HUNYUANOCR,
     PROJECTOR_TYPE_HUNYUANVL,
     PROJECTOR_TYPE_HY_V4_FLASH,
@@ -510,6 +511,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_HIGGS_AUDIO, "higgs_audio"},
     { PROJECTOR_TYPE_KIMIK31,   "kimik31"},
     { PROJECTOR_TYPE_NEMOTRON_V2_VL, "nemotron_v2_vl"},
+    { PROJECTOR_TYPE_NEMOTRON_OMNI, "nemotron_omni"},
     { PROJECTOR_TYPE_HUNYUANOCR, "hunyuanocr"},
     { PROJECTOR_TYPE_HUNYUANVL,  "hunyuanvl"},
     { PROJECTOR_TYPE_HY_V4_FLASH, "hy_v4_flash"},
@@ -713,6 +715,7 @@ struct clip_image_f32_batch {
     // note: entries.size() == grid_x * grid_y + 1 (one overview image)
     int grid_x = 0;
     int grid_y = 0;
+    bool is_video = false;
 
     clip_image_f32_batch clone() const {
         clip_image_f32_batch new_batch{
@@ -720,6 +723,7 @@ struct clip_image_f32_batch {
             /* is_audio */ is_audio,
             /* grid_x   */ grid_x,
             /* grid_y   */ grid_y,
+            /* is_video */ is_video,
         };
         new_batch.entries.reserve(entries.size());
         for (const auto & entry : entries) {
