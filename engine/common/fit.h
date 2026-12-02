@@ -1,8 +1,9 @@
 #pragma once
 
-#include "ggml.h"
+#include "ggml-backend.h"
 
 #include <algorithm>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -18,6 +19,21 @@ constexpr uint64_t COMMON_SSD_MIN_STAGING_BYTES = 2 << 20;
 struct common_ssd_staging_unavailable : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+
+// Learn room separately for each device. If the measured ceiling was still
+// too high, refit once with that device excluded from weight placement.
+inline bool common_ssd_refit_device(std::map<ggml_backend_dev_t, uint64_t> & limits,
+        ggml_backend_dev_t device, uint64_t available) {
+    auto inserted = limits.emplace(device, available);
+    if (inserted.second) {
+        return true;
+    }
+    if (inserted.first->second == 0) {
+        return false;
+    }
+    inserted.first->second = 0;
+    return true;
+}
 
 inline uint32_t common_ssd_refit_ubatch(uint32_t batch, uint32_t ubatch) {
     const auto effective = std::min(batch, ubatch);
@@ -51,7 +67,8 @@ enum common_params_fit_status common_fit_params(
                                      size_t * margins,               // margins of memory to leave per device in bytes
                                    uint32_t   n_ctx_min,             // minimum context size to set when trying to reduce memory use
                         enum ggml_log_level   log_level,             // minimum log level to print during fitting, lower levels go to debug log
-                                  uint64_t   auto_host_limit = UINT64_MAX);
+                                  uint64_t   auto_host_limit = UINT64_MAX,
+        const std::map<ggml_backend_dev_t, uint64_t> & load_limits = {});
 
 // Size the file-backed staging cache for the already fitted params. No model data is read.
 uint64_t common_auto_weight_budget(const struct common_params & params,

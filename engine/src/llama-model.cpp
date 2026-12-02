@@ -12363,7 +12363,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             size_t total = 0;
             ggml_backend_dev_memory(dev, &free, &total);
             if (bytes > free) {
-                throw std::runtime_error(format(
+                throw llama_device_weight_shortfall(dev, free, format(
                         "the model weights for %s (%s) need %zu MiB, more than the %zu MiB free of its %zu MiB: "
                         "they do not fit the GPU's memory%s",
                         ggml_backend_dev_name(dev), ggml_backend_dev_description(dev),

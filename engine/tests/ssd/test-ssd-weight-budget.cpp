@@ -3,6 +3,19 @@
 
 int main() {
     constexpr uint64_t mib = 1 << 20;
+    // Metadata-only fitting saw 3448 MiB on the T4. Once the complete Ergo
+    // tokenizer and mappings were live, only 2091 MiB remained for weights.
+    std::map<ggml_backend_dev_t, uint64_t> limits;
+    ggml_backend_dev_t first = reinterpret_cast<ggml_backend_dev_t>(1);
+    ggml_backend_dev_t second = reinterpret_cast<ggml_backend_dev_t>(2);
+    GGML_ASSERT(common_ssd_refit_device(limits, first, 2091 * mib));
+    GGML_ASSERT(limits.at(first) == 2091 * mib);
+    GGML_ASSERT(common_ssd_refit_device(limits, second, 0));
+    GGML_ASSERT(common_ssd_refit_device(limits, first, 1950 * mib));
+    GGML_ASSERT(limits.at(first) == 0 && limits.at(second) == 0);
+    GGML_ASSERT(!common_ssd_refit_device(limits, first, 4096 * mib));
+    GGML_ASSERT(!common_ssd_refit_device(limits, second, 512 * mib));
+
     const uint64_t room = common_ssd_weight_room(640 * mib, 96 * mib);
     GGML_ASSERT(room == 384 * mib);
     // 448 MiB of model weights, no discrete GPU room.

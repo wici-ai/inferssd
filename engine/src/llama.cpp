@@ -168,7 +168,7 @@ int64_t llama_time_us(void) {
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static int llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model & model, llama_model_params & params,
-        const llama_model_ssd_file * user_ssd_file) {
+        const llama_model_ssd_file * user_ssd_file, llama_ssd_device_shortfall * shortfall) {
     // loading time will be recalculated after the first eval, so
     // we take page faults deferred by mmap() into consideration
     model.t_load_us = 0;
@@ -234,6 +234,12 @@ static int llama_model_load(struct gguf_context * metadata, llama_model_set_tens
         if (!model.load_tensors(ml)) {
             return -2;
         }
+    } catch (const llama_device_weight_shortfall & err) {
+        if (shortfall) {
+            *shortfall = {err.device, err.free_bytes};
+        }
+        LLAMA_LOG_ERROR("%s: error loading model: %s\n", __func__, err.what());
+        return -1;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading model: %s\n", __func__, err.what());
         return -1;
@@ -250,7 +256,8 @@ static struct llama_model * llama_model_load_from_file_impl(
         std::vector<std::string> & splits,
         FILE * file,
         struct llama_model_params params,
-        const llama_model_ssd_file * user_ssd_file = nullptr) {
+        const llama_model_ssd_file * user_ssd_file = nullptr,
+        llama_ssd_device_shortfall * shortfall = nullptr) {
     {
         int n_sources_defined = 0;
         if (metadata != nullptr) {
@@ -465,7 +472,7 @@ static struct llama_model * llama_model_load_from_file_impl(
                 props.memory_free/1024/1024);
     }
 
-    const int status = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, file, *model, params, user_ssd_file);
+    const int status = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, file, *model, params, user_ssd_file, shortfall);
     GGML_ASSERT(status <= 0);
     if (status < 0) {
         if (status == -1) {
@@ -538,6 +545,24 @@ struct llama_model * llama_model_load_from_splits(
         splits.push_back(paths[i]);
     }
     return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, splits.front(), splits, /*file*/ nullptr, params);
+}
+
+llama_model * llama_model_load_paths(const std::vector<std::string> & paths, llama_model_params params,
+        llama_ssd_device_shortfall * shortfall) {
+    if (shortfall) {
+        *shortfall = {};
+    }
+    if (paths.empty()) {
+        LLAMA_LOG_ERROR("%s: list of model paths is empty\n", __func__);
+        return nullptr;
+    }
+    // A single filename uses the normal GGUF shard discovery. Explicit lists retain their order.
+    std::vector<std::string> splits;
+    if (paths.size() > 1) {
+        splits = paths;
+    }
+    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, paths.front(), splits, nullptr,
+            params, nullptr, shortfall);
 }
 
 struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_model_params params) {

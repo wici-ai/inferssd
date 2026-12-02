@@ -10,10 +10,19 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+struct llama_device_weight_shortfall : std::runtime_error {
+    ggml_backend_dev_t device;
+    size_t free_bytes;
+
+    llama_device_weight_shortfall(ggml_backend_dev_t device, size_t free_bytes, const std::string & message)
+        : std::runtime_error(message), device(device), free_bytes(free_bytes) {}
+};
 
 struct llama_cparams;
 struct llama_ubatch;

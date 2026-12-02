@@ -7,8 +7,19 @@
 
 #include <cstdint>
 #include <map>
+#include <string>
+#include <vector>
 
 namespace ssd { struct runtime_services; }
+
+struct llama_ssd_device_shortfall {
+    ggml_backend_dev_t device = nullptr;
+    uint64_t free_bytes = 0;
+};
+
+// Return a typed device admission failure from this load, after tokenizer and mappings are live.
+LLAMA_API llama_model * llama_model_load_paths(const std::vector<std::string> & paths,
+        llama_model_params params, llama_ssd_device_shortfall * shortfall = nullptr);
 
 // Borrowed by the native projector. Its context must be freed before this one.
 LLAMA_API const ssd::runtime_services * llama_ssd_context_services(const llama_context * ctx);

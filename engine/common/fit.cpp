@@ -157,7 +157,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data(
 static void common_params_fit_impl(
         const std::vector<std::string> & paths_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
-        size_t * margins_s, uint32_t n_ctx_min, enum ggml_log_level log_level, uint64_t auto_host_limit) {
+        size_t * margins_s, uint32_t n_ctx_min, enum ggml_log_level log_level, uint64_t auto_host_limit,
+        const std::map<ggml_backend_dev_t, uint64_t> & load_limits) {
     if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
     }
@@ -197,6 +198,15 @@ static void common_params_fit_impl(
             LOG_INF("%s: SSD unified memory fit: %" PRIu64 " MiB host room, %" PRIu64
                     " MiB reserved, %" PRIu64 " MiB per shared device before its margin\n",
                     __func__, host_free/MiB, (host_free-shared_room)/MiB, per_device/MiB);
+        }
+    }
+
+    // The model loader observes live device room with its tokenizer and mappings
+    // already allocated. A metadata-only probe can see substantially more room.
+    for (size_t id = 0; id < nd; ++id) {
+        const auto limit = load_limits.find(devs[id]);
+        if (limit != load_limits.end()) {
+            dmds_full[id].free = std::min(dmds_full[id].free, int64_t(limit->second));
         }
     }
 
@@ -800,12 +810,13 @@ enum common_params_fit_status common_fit_params(
         size_t * margins,
         uint32_t n_ctx_min,
         ggml_log_level log_level,
-        uint64_t auto_host_limit) {
+        uint64_t auto_host_limit,
+        const std::map<ggml_backend_dev_t, uint64_t> & load_limits) {
     const int64_t t0_us = llama_time_us();
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {
         common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides,
-                               margins, n_ctx_min, log_level, auto_host_limit);
+                               margins, n_ctx_min, log_level, auto_host_limit, load_limits);
         LOG_INF("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_exception & e) {
         LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());
