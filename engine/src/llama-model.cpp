@@ -4389,6 +4389,23 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     case 10752: type = LLM_TYPE_2_6B; break;
                     default:    type = LLM_TYPE_UNKNOWN;
                 }
+                std::string decision_type;
+                const bool d1_omni = ml.get_key("lfm2.decision.type", decision_type, false) && decision_type == "lfm2-d1-omni";
+                if (d1_omni) {
+                    ml.get_key(LLM_KV_DECISION_BLOCK_COUNT, hparams.n_layer_decision);
+                    if (hparams.n_layer_decision == 0 || hparams.n_layer_decision >= hparams.n_layer ||
+                            hparams.causal_attn || hparams.n_shortconv_l_cache != 3) {
+                        throw std::runtime_error("invalid LFM2 D1 Omni decision head");
+                    }
+                    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_eps);
+                    hparams.n_embd_out_impl = 3;
+                    for (uint32_t il = hparams.n_layer - hparams.n_layer_decision; il < hparams.n_layer; ++il) {
+                        if (hparams.n_head(il) != hparams.n_head_kv(il) ||
+                                uint64_t(hparams.n_head(il)) * hparams.n_embd_head_v() != hparams.n_embd) {
+                            throw std::runtime_error("invalid LFM2 D1 Omni decision attention geometry");
+                        }
+                    }
+                }
                 if (const auto is_swa = ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false); is_swa && hparams.n_swa > 0) {
                     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
                     for (uint32_t il = 0; il < hparams.n_layer; ++il) {
@@ -11536,14 +11553,49 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
 
                     output_norm = create_tensor(tn(lfm3 ? LLM_TENSOR_OUTPUT_NORM : LLM_TENSOR_OUTPUT_NORM_LFM2, "weight"), {n_embd}, 0);
-                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,           "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+                    if (hparams.n_layer_decision > 0) {
+                        // decision head: plain pre-norm blocks with biases
+                        for (int i = n_layer - (int) hparams.n_layer_decision; i < n_layer; ++i) {
+                            auto & layer = layers[i];
+                            const int64_t n_ff_head = hparams.n_ff(i);
 
-                    if (output == NULL) {
-                        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                            layer.attn_norm   = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+                            layer.attn_norm_b = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "bias",   i), {n_embd}, 0);
+
+                            layer.wqkv   = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "weight", i), {n_embd, 3 * n_embd}, 0);
+                            layer.wqkv_b = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "bias",   i), {3 * n_embd}, 0);
+                            layer.wo     = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd, n_embd}, 0);
+                            layer.wo_b   = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "bias",   i), {n_embd}, 0);
+
+                            layer.ffn_norm   = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+                            layer.ffn_norm_b = create_tensor(tn(LLM_TENSOR_FFN_NORM, "bias",   i), {n_embd}, 0);
+                            layer.ffn_up     = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff_head}, 0);
+                            layer.ffn_up_b   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "bias",   i), {n_ff_head}, 0);
+                            layer.ffn_down   = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff_head, n_embd}, 0);
+                            layer.ffn_down_b = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "bias",   i), {n_embd}, 0);
+                        }
+
+                        if (n_token_types != 3) {
+                            throw std::runtime_error("decision model must have one token type per question type");
+                        }
+                        type_embd = create_tensor(tn(LLM_TENSOR_TOKEN_TYPES, "weight"), {n_embd, n_token_types}, 0);
+
+                        cls_norm   = create_tensor(tn(LLM_TENSOR_CLS_NORM, "weight"), {n_embd},    0);
+                        cls_norm_b = create_tensor(tn(LLM_TENSOR_CLS_NORM, "bias"),   {n_embd},    0);
+                        cls        = create_tensor(tn(LLM_TENSOR_CLS,      "weight"), {n_embd, n_embd}, 0);
+                        cls_b      = create_tensor(tn(LLM_TENSOR_CLS,      "bias"),   {n_embd},    0);
+                        cls_out    = create_tensor(tn(LLM_TENSOR_CLS_OUT,  "weight"), {n_embd, 1}, 0);
+                        cls_out_b  = create_tensor(tn(LLM_TENSOR_CLS_OUT,  "bias"),   {1},         0);
+                    } else {
+                        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+
+                        if (output == NULL) {
+                            output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+                        }
                     }
 
                     int rope_freqs_flag = 0;
-                    for (int i = 0; i < n_layer; ++i) {
+                    for (int i = 0; i < n_layer - (int) hparams.n_layer_decision; ++i) {
                         auto & layer = layers[i];
 
                         const bool is_moe_layer = i >= static_cast<int>(hparams.n_layer_dense_lead);
@@ -14242,7 +14294,7 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     llama_memory_i * res;
 
-    if (llm_arch_uses_clef_head(arch)) {
+    if (llm_arch_uses_clef_head(arch) || is_lfm2_d1_omni()) {
         return nullptr;
     }
 
@@ -15090,7 +15142,9 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
         case LLM_ARCH_LFM2MOE:
         case LLM_ARCH_LFM3:
             {
-                if (hparams.swa_type == LLAMA_SWA_TYPE_STANDARD) {
+                if (is_lfm2_d1_omni()) {
+                    llm = std::make_unique<llm_build_lfm2_d1_omni>(*this, params);
+                } else if (hparams.swa_type == LLAMA_SWA_TYPE_STANDARD) {
                     llm = std::make_unique<llm_build_lfm2<true>>(*this, params);
                 } else {
                     llm = std::make_unique<llm_build_lfm2<false>>(*this, params);
@@ -15658,6 +15712,9 @@ uint64_t llama_model_n_params(const llama_model * model) {
 }
 
 bool llama_model_has_encoder(const llama_model * model) {
+    if (model->is_lfm2_d1_omni()) {
+        return true;
+    }
     switch (model->arch) {
         case LLM_ARCH_CLEF_OMNI:
         case LLM_ARCH_CLEF: return true;
@@ -15681,6 +15738,9 @@ uint32_t llama_model_target_layer_ids_n(const llama_model * model) {
 }
 
 bool llama_model_has_decoder(const llama_model * model) {
+    if (model->is_lfm2_d1_omni()) {
+        return false;
+    }
     switch (model->arch) {
         case LLM_ARCH_CLEF_OMNI:
         case LLM_ARCH_CLEF: return false;
@@ -15690,7 +15750,7 @@ bool llama_model_has_decoder(const llama_model * model) {
 }
 
 bool llama_model_supports_mixed_input(const llama_model * model) {
-    return model->arch == LLM_ARCH_GEMMA_EMBEDDING2 || llm_arch_uses_clef_head(model->arch);
+    return model->arch == LLM_ARCH_GEMMA_EMBEDDING2 || llm_arch_uses_clef_head(model->arch) || model->is_lfm2_d1_omni();
 }
 
 llama_token llama_model_decoder_start_token(const llama_model * model) {

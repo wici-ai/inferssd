@@ -732,6 +732,12 @@ struct llm_build_kimi_linear : public llm_build_delta_net_base {
     const llama_model & model;
 };
 
+struct llm_build_lfm2_d1_omni : public llm_graph_context {
+    llm_build_lfm2_d1_omni(const llama_model & model, const llm_graph_params & params);
+    ggml_tensor * build_decision_head(const llama_model & model, ggml_tensor * inp,
+            llm_graph_input_attn_no_cache * inp_attn, ggml_tensor * inp_out_ids);
+};
+
 template <bool iswa>
 struct llm_build_lfm2 : public llm_graph_context {
     llm_build_lfm2(const llama_model & model, const llm_graph_params & params);

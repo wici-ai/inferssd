@@ -83,7 +83,7 @@ llama_context::llama_context(
     cparams.yarn_attn_factor = params.yarn_attn_factor >= 0.0f ? params.yarn_attn_factor : hparams.yarn_attn_factor;
     cparams.yarn_beta_fast   = params.yarn_beta_fast   >= 0.0f ? params.yarn_beta_fast   : hparams.yarn_beta_fast;
     cparams.yarn_beta_slow   = params.yarn_beta_slow   >= 0.0f ? params.yarn_beta_slow   : hparams.yarn_beta_slow;
-    cparams.embeddings       = params.embeddings || model.arch == LLM_ARCH_VLLM_DECISION2 || llm_arch_uses_clef_head(model.arch);
+    cparams.embeddings       = params.embeddings || model.arch == LLM_ARCH_VLLM_DECISION2 || llm_arch_uses_clef_head(model.arch) || model.is_lfm2_d1_omni();
     cparams.embeddings_nextn = false;
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv      = params.offload_kqv;
@@ -250,7 +250,7 @@ llama_context::llama_context(
 
     cparams.yarn_attn_factor *= hparams.rope_attn_factor;
 
-    if (model.arch == LLM_ARCH_VLLM_DECISION2 || llm_arch_uses_clef_head(model.arch)) {
+    if (model.arch == LLM_ARCH_VLLM_DECISION2 || llm_arch_uses_clef_head(model.arch) || model.is_lfm2_d1_omni()) {
         cparams.pooling_type = LLAMA_POOLING_TYPE_NONE;
     } else if (cparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) {
         if (hparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) {
@@ -2086,7 +2086,7 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
 }
 
 void llama_context::set_embeddings(bool value) {
-    if (model.arch == LLM_ARCH_VLLM_DECISION2 || llm_arch_uses_clef_head(model.arch)) {
+    if (model.arch == LLM_ARCH_VLLM_DECISION2 || llm_arch_uses_clef_head(model.arch) || model.is_lfm2_d1_omni()) {
         return;
     }
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
@@ -3305,7 +3305,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto n_embd     = hparams.n_embd;
     const auto n_embd_out = hparams.n_embd_out();
 
-    bool has_logits = model.arch != LLM_ARCH_VLLM_DECISION2 && !llm_arch_uses_clef_head(model.arch);
+    bool has_logits = model.arch != LLM_ARCH_VLLM_DECISION2 && !llm_arch_uses_clef_head(model.arch) && !model.is_lfm2_d1_omni();
     bool has_embd   = cparams.embeddings;
 
     // TODO: hacky enc-dec support
