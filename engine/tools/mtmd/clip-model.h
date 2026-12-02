@@ -115,6 +115,10 @@ struct clip_hparams {
     // Granite Speech local Conformer blocks and Q-Former window.
     int32_t audio_chunk_size           = 0;
     int32_t audio_conv_kernel_size     = 0;
+    int32_t audio_n_ctx = 0;
+    int32_t audio_samples_per_token = 0;
+    std::vector<int> audio_patch_sizes;
+    std::vector<int> audio_depths;
     int32_t audio_max_pos_emb          = 0;
     int32_t audio_proj_window_size     = 0;
     int32_t audio_proj_downsample_rate = 0;
@@ -341,6 +345,17 @@ struct granite4_projector {
     granite4_qformer qformer;
 };
 
+struct vibevoice_convnext_block : clip_layer {
+    ggml_tensor * conv_w = nullptr;
+    ggml_tensor * conv_b = nullptr;
+};
+
+struct vibevoice_convnext {
+    std::vector<ggml_tensor *> conv_w;
+    std::vector<ggml_tensor *> conv_b;
+    std::vector<vibevoice_convnext_block> blocks;
+};
+
 struct clip_model {
     clip_modality modality = CLIP_MODALITY_VISION;
     projector_type proj_type = PROJECTOR_TYPE_MLP;
@@ -389,6 +404,7 @@ struct clip_model {
     ggml_tensor * image_newline = nullptr;
     std::vector<granite4_projector> qf_proj_blocks;
     std::array<granite4_qformer, 2> granite_speech_qformer;
+    std::array<vibevoice_convnext, 2> cnx_enc;
     ggml_tensor * view_seperator = nullptr;
     ggml_tensor * resample_query_768 = nullptr;
     ggml_tensor * resample_query_1024 = nullptr;

@@ -172,6 +172,16 @@ struct clip_graph_conformer : clip_graph {
     ggml_cgraph * build() override;
 };
 
+struct clip_graph_vibevoice_asr : clip_graph {
+    using clip_graph::clip_graph;
+    ggml_cgraph * build() override;
+    ggml_tensor * build_mm(ggml_tensor * w, ggml_tensor * x) const override;
+
+private:
+    ggml_tensor * encode(int encoder, ggml_tensor * pcm) const;
+    ggml_tensor * causal_conv(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, int stride) const;
+};
+
 struct clip_graph_granite_speech : clip_graph {
     using clip_graph::clip_graph;
     ggml_cgraph * build() override;

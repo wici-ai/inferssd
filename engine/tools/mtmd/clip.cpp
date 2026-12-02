@@ -1173,6 +1173,10 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
             {
                 builder = std::make_unique<clip_graph_glm4v>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_VIBEVOICE_ASR:
+            {
+                builder = std::make_unique<clip_graph_vibevoice_asr>(ctx, img);
+            } break;
         case PROJECTOR_TYPE_GRANITE_SPEECH:
             {
                 builder = std::make_unique<clip_graph_granite_speech>(ctx, img);
@@ -2071,6 +2075,49 @@ struct clip_model_loader {
                         hparams.audio_window_len       = 400;
                         hparams.audio_hop_len          = 160;
                     } break;
+                case PROJECTOR_TYPE_VIBEVOICE_ASR:
+                    {
+                        hparams.audio_sample_rate = 24000; // mono waveform, no frontend
+                        hparams.audio_chunk_len   = 30;    // in seconds, any length works as the convs are causal
+                        get_u32(KEY_A_CONV_KERNEL_SIZE, hparams.audio_conv_kernel_size, true);
+                        get_arr_int(KEY_A_PATCH_SIZES,  hparams.audio_patch_sizes,  true);
+                        get_arr_int(KEY_A_DEPTHS,       hparams.audio_depths,       true);
+
+                        // bounds keep the receptive field below from overflowing
+                        const size_t n_stage = hparams.audio_patch_sizes.size();
+                        if (n_stage == 0 || n_stage > 16 || hparams.audio_depths.size() != n_stage || hparams.n_mel_bins != 1 ||
+                                hparams.audio_patch_sizes.front() != 1 ||
+                                hparams.audio_conv_kernel_size < 1 || hparams.audio_conv_kernel_size > 64) {
+                            throw std::runtime_error(string_format("%s: invalid vibevoice audio hparams\n", __func__));
+                        }
+
+                        // receptive field: stem conv (kernel), downsample convs (2 * stride), blocks (kernel), head conv (kernel)
+                        const int64_t k   = hparams.audio_conv_kernel_size;
+                        int64_t       hop = 1;
+                        int64_t       rf  = 0;
+                        int64_t n_blocks  = 0;
+                        for (size_t i = 0; i < n_stage; ++i) {
+                            const int64_t stride = hparams.audio_patch_sizes[i];
+                            if (stride < 1 || stride > 64 || hop * stride > hparams.audio_chunk_len * hparams.audio_sample_rate ||
+                                    hparams.audio_depths[i] < 0 || hparams.audio_depths[i] > 64) {
+                                throw std::runtime_error(string_format("%s: invalid vibevoice audio hparams\n", __func__));
+                            }
+                            rf  += ((i == 0 ? k : 2 * stride) - 1) * hop;
+                            hop *= stride;
+                            rf  += hparams.audio_depths[i] * (k - 1) * hop;
+                            n_blocks += hparams.audio_depths[i];
+                        }
+                        rf += (k - 1) * hop;
+                        if (rf > 60 * hparams.audio_sample_rate) {
+                            throw std::runtime_error(string_format("%s: vibevoice receptive field of %" PRId64 " samples is too long\n", __func__, rf));
+                        }
+                        if (n_blocks != hparams.n_layer) {
+                            throw std::runtime_error(string_format("%s: sum of audio depths (%" PRId64 ") does not match n_layer (%d)\n", __func__, n_blocks, hparams.n_layer));
+                        }
+                        hparams.audio_n_ctx             = (int32_t) ((rf + hop - 1) / hop * hop);
+                        hparams.audio_samples_per_token = (int32_t) hop;
+                        hparams.warmup_audio_size       = (int32_t) hop;
+                    } break;
                 case PROJECTOR_TYPE_GRANITE_SPEECH:
                     {
                         hparams.audio_chunk_len   = 0;
@@ -2345,9 +2392,10 @@ struct clip_model_loader {
             hparams.n_layer = 0; // gemma3n does not use normal layer structure
         }
 
-        // layers
-        model.layers.resize(hparams.n_layer);
-        for (int il = 0; il < hparams.n_layer; ++il) {
+        // VibeVoice loads its two ConvNeXt towers separately.
+        const int n_standard_layers = model.proj_type == PROJECTOR_TYPE_VIBEVOICE_ASR ? 0 : hparams.n_layer;
+        model.layers.resize(n_standard_layers);
+        for (int il = 0; il < n_standard_layers; ++il) {
             auto & layer = model.layers[il];
             layer.k_w    = get_tensor(string_format(TN_ATTN_K,      prefix, il, "weight"), false);
             layer.q_w    = get_tensor(string_format(TN_ATTN_Q,      prefix, il, "weight"), false);
@@ -3093,6 +3141,52 @@ struct clip_model_loader {
                     model.mm_0_b = get_tensor(string_format(TN_LLAVA_PROJ, 0, "bias"));
                     model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, "weight"));
                     model.mm_2_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, "bias"));
+                } break;
+            case PROJECTOR_TYPE_VIBEVOICE_ASR:
+                {
+                    const int n_stage = (int) hparams.audio_patch_sizes.size();
+                    for (int e = 0; e < 2; ++e) {
+                        auto & enc = model.cnx_enc[e];
+                        enc.conv_w.resize(n_stage + 1);
+                        enc.conv_b.resize(n_stage + 1);
+                        for (int i = 0; i <= n_stage; ++i) {
+                            enc.conv_w[i] = get_tensor(string_format(TN_A_CNX_CONV, e, i, "weight"));
+                            enc.conv_b[i] = get_tensor(string_format(TN_A_CNX_CONV, e, i, "bias"));
+                            // the receptive field in load_hparams assumes these kernel sizes
+                            const int64_t k_expected = (i == 0 || i == n_stage) ? hparams.audio_conv_kernel_size : 2 * hparams.audio_patch_sizes[i];
+                            if (enc.conv_w[i]->ne[0] != k_expected) {
+                                throw std::runtime_error(string_format("%s: %s has kernel %" PRId64 ", expected %" PRId64 "\n", __func__, ggml_get_name(enc.conv_w[i]), enc.conv_w[i]->ne[0], k_expected));
+                            }
+                        }
+                        enc.blocks.resize(hparams.n_layer);
+                        for (int il = 0; il < hparams.n_layer; ++il) {
+                            auto & layer = enc.blocks[il];
+                            layer.ln_1_w    = get_tensor(string_format(TN_A_CNX_NORM,     e, il, "weight"));
+                            layer.conv_w    = get_tensor(string_format(TN_A_CNX_DW,       e, il, "weight"));
+                            layer.conv_b    = get_tensor(string_format(TN_A_CNX_DW,       e, il, "bias"));
+                            layer.ls_1_w    = get_tensor(string_format(TN_A_CNX_LS1,      e, il, "weight"));
+                            layer.ln_2_w    = get_tensor(string_format(TN_A_CNX_FFN_NORM, e, il, "weight"));
+                            layer.ff_up_w   = get_tensor(string_format(TN_A_CNX_FFN_UP,   e, il, "weight"));
+                            layer.ff_up_b   = get_tensor(string_format(TN_A_CNX_FFN_UP,   e, il, "bias"));
+                            layer.ff_down_w = get_tensor(string_format(TN_A_CNX_FFN_DOWN, e, il, "weight"));
+                            layer.ff_down_b = get_tensor(string_format(TN_A_CNX_FFN_DOWN, e, il, "bias"));
+                            layer.ls_2_w    = get_tensor(string_format(TN_A_CNX_LS2,      e, il, "weight"));
+                            if (layer.conv_w->ne[0] != hparams.audio_conv_kernel_size || layer.conv_w->type != GGML_TYPE_F32) {
+                                throw std::runtime_error(string_format("%s: %s must be F32 with kernel %d\n", __func__, ggml_get_name(layer.conv_w), hparams.audio_conv_kernel_size));
+                            }
+                        }
+                    }
+                    // acoustic connector: mlp 0 -> norm -> mlp 1, semantic connector: mlp 2 -> norm -> mlp 3
+                    model.mm_0_w        = get_tensor(string_format(TN_MM_AUDIO_MLP,      0, "weight"));
+                    model.mm_0_b        = get_tensor(string_format(TN_MM_AUDIO_MLP,      0, "bias"));
+                    model.mm_norm_pre_w = get_tensor(string_format(TN_MM_AUDIO_MLP_NORM, 0, "weight"));
+                    model.mm_1_w        = get_tensor(string_format(TN_MM_AUDIO_MLP,      1, "weight"));
+                    model.mm_1_b        = get_tensor(string_format(TN_MM_AUDIO_MLP,      1, "bias"));
+                    model.mm_2_w        = get_tensor(string_format(TN_MM_AUDIO_MLP,      2, "weight"));
+                    model.mm_2_b        = get_tensor(string_format(TN_MM_AUDIO_MLP,      2, "bias"));
+                    model.mm_norm_mid_w = get_tensor(string_format(TN_MM_AUDIO_MLP_NORM, 2, "weight"));
+                    model.mm_3_w        = get_tensor(string_format(TN_MM_AUDIO_MLP,      3, "weight"));
+                    model.mm_3_b        = get_tensor(string_format(TN_MM_AUDIO_MLP,      3, "bias"));
                 } break;
             case PROJECTOR_TYPE_GRANITE_SPEECH:
                 {
@@ -4526,6 +4620,10 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
                     n_patches /= 2;
                 }
             } break;
+        case PROJECTOR_TYPE_VIBEVOICE_ASR:
+            {
+                n_patches = (img->nx - img->audio_n_ctx) / params.audio_samples_per_token;
+            } break;
         case PROJECTOR_TYPE_GRANITE_SPEECH:
             {
                 const int window = params.audio_proj_window_size;
@@ -5403,6 +5501,7 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
         case PROJECTOR_TYPE_QWEN2A:
         case PROJECTOR_TYPE_QWEN3A:
         case PROJECTOR_TYPE_GLMA:
+        case PROJECTOR_TYPE_VIBEVOICE_ASR:
         case PROJECTOR_TYPE_ULTRAVOX:
         case PROJECTOR_TYPE_LFM2:
         case PROJECTOR_TYPE_VOXTRAL:
@@ -5735,6 +5834,8 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
             return ctx->model.mm_fc_w->ne[1];
         case PROJECTOR_TYPE_QWEN3A:
             return ctx->model.mm_2_w->ne[1];
+        case PROJECTOR_TYPE_VIBEVOICE_ASR:
+            return ctx->model.mm_1_w->ne[1];
         case PROJECTOR_TYPE_GRANITE_SPEECH:
             return ctx->model.qf_proj_blocks[0].qf_proj_linear_w->ne[1];
         case PROJECTOR_TYPE_GLMA:

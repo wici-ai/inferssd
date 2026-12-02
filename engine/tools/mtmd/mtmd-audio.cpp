@@ -681,6 +681,52 @@ bool mtmd_audio_preprocessor_conformer::preprocess(const float *                
 }
 
 //
+// mtmd_audio_preprocessor_vibevoice_asr
+//
+// VibeVoice operates on a normalized waveform with overlapped context for each independent encoder pass.
+bool mtmd_audio_preprocessor_vibevoice_asr::preprocess(
+        const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) {
+    if (!samples || n_samples == 0 || n_samples > size_t(INT32_MAX)) {
+        return false;
+    }
+    const int64_t hop = hparams.audio_samples_per_token;
+    const int64_t n_ctx = hparams.audio_n_ctx;
+    const int64_t chunk = int64_t(hparams.audio_chunk_len) * hparams.audio_sample_rate / hop * hop;
+    const int64_t padded = (int64_t(n_samples) + hop - 1) / hop * hop;
+    GGML_ASSERT(chunk > 0 && n_ctx % hop == 0);
+
+    double sum_sq = 0.0;
+    double peak = 0.0;
+    for (size_t i = 0; i < n_samples; ++i) {
+        const double sample = samples[i];
+        sum_sq += sample * sample;
+        peak = std::max(peak, std::abs(sample));
+    }
+    const double rms = std::max(std::sqrt(sum_sq / n_samples), std::pow(10.0, -50.0 / 20.0));
+    double gain = std::pow(10.0, -25.0 / 20.0) / (rms + 1e-6);
+    if (peak * gain > 1.0) {
+        gain /= peak * gain + 1e-6;
+    }
+
+    output.clear();
+    for (int64_t start = 0; start < padded; start += chunk) {
+        const int64_t begin = std::max<int64_t>(0, start - n_ctx);
+        const int64_t end = std::min(padded, start + chunk);
+        mtmd_audio_mel mel;
+        mel.n_len = end - begin;
+        mel.n_len_org = mel.n_len;
+        mel.n_mel = 1;
+        mel.n_ctx = start - begin;
+        mel.data.resize(mel.n_len);
+        for (int64_t i = begin; i < std::min<int64_t>(n_samples, end); ++i) {
+            mel.data[i - begin] = samples[i] * gain;
+        }
+        output.push_back(std::move(mel));
+    }
+    return true;
+}
+
+//
 // mtmd_audio_preprocessor_granite_speech
 //
 

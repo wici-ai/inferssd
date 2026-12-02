@@ -626,6 +626,12 @@ struct mtmd_context {
 
         // set preprocessor
         switch (proj) {
+            case PROJECTOR_TYPE_VIBEVOICE_ASR:
+                {
+                    aud_beg = "<|object_ref_start|>";
+                    aud_end = "<|object_ref_end|>";
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_vibevoice_asr>(ctx_a);
+                } break;
             case PROJECTOR_TYPE_GRANITE_SPEECH:
                 {
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_granite_speech>(ctx_a);
@@ -1064,6 +1070,7 @@ struct mtmd_tokenizer {
                 clip_image_f32_ptr mel_f32(clip_image_f32_init());
                 mel_f32->nx  = mel_spec.n_len;
                 mel_f32->ny  = mel_spec.n_mel;
+                mel_f32->audio_n_ctx = mel_spec.n_ctx;
                 mel_f32->buf = std::move(mel_spec.data);
                 size_t n_tokens = clip_n_output_tokens(ctx->ctx_a, mel_f32.get());
 

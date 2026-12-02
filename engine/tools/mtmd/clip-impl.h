@@ -78,6 +78,17 @@
 #define KEY_A_PROJ_DOWNSAMPLE_RATE "clip.audio.projector.downsample_rate"
 #define KEY_A_PROJ_HEAD_COUNT      "clip.audio.projector.head_count"
 #define TN_INP_PROJ        "a.input_projection.%s"
+#define TN_A_CNX_CONV        "a.cnx.%d.conv.%d.%s"
+#define TN_A_CNX_NORM        "a.cnx.%d.blk.%d.norm.%s"
+#define TN_A_CNX_DW          "a.cnx.%d.blk.%d.dw.%s"
+#define TN_A_CNX_LS1         "a.cnx.%d.blk.%d.ls1.%s"
+#define TN_A_CNX_FFN_NORM    "a.cnx.%d.blk.%d.ffn_norm.%s"
+#define TN_A_CNX_FFN_UP      "a.cnx.%d.blk.%d.ffn_up.%s"
+#define TN_A_CNX_FFN_DOWN    "a.cnx.%d.blk.%d.ffn_down.%s"
+#define TN_A_CNX_LS2         "a.cnx.%d.blk.%d.ls2.%s"
+#define TN_MM_AUDIO_MLP_NORM "mm.a.mlp_norm.%d.%s"
+#define KEY_A_DEPTHS               "clip.audio.depths"
+#define KEY_A_PATCH_SIZES          "clip.audio.patch_sizes"
 #define TN_CTC_OUT         "a.enc_ctc_out.%s"
 #define TN_CTC_OUT_MID     "a.enc_ctc_out_mid.%s"
 #define TN_ATTN_REL_POS_EMB "%s.blk.%d.attn_rel_pos_emb"
@@ -376,6 +387,7 @@ enum projector_type {
     PROJECTOR_TYPE_GRANITE4_VISION,
     PROJECTOR_TYPE_DEEPSEEKOCR2,
     PROJECTOR_TYPE_GRANITE_SPEECH,
+    PROJECTOR_TYPE_VIBEVOICE_ASR,
     PROJECTOR_TYPE_MINICPMV4_6,
     PROJECTOR_TYPE_MINICPMV4_7,
     PROJECTOR_TYPE_MINICPM_OCR_1_0,
@@ -437,6 +449,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_LFM3VL,    "lfm3vl"},
     { PROJECTOR_TYPE_GRANITE4_VISION, "granite4_vision"},
     { PROJECTOR_TYPE_GRANITE_SPEECH, "granite_speech"},
+    { PROJECTOR_TYPE_VIBEVOICE_ASR, "vibevoice_asr"},
     { PROJECTOR_TYPE_KIMIK31,   "kimik31"},
     { PROJECTOR_TYPE_NEMOTRON_V2_VL, "nemotron_v2_vl"},
     { PROJECTOR_TYPE_HUNYUANOCR, "hunyuanocr"},
@@ -506,6 +519,7 @@ struct clip_image_f32 {
     int ny;
 
     std::vector<float> buf;
+    int audio_n_ctx = 0;
     bool add_viewsep = false;
     struct anyres_info {
         int grid_x = 0, grid_y = 0;

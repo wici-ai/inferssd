@@ -15,6 +15,7 @@ struct mtmd_audio_mel {
     int n_mel;
 
     std::vector<float> data;
+    int n_ctx = 0;
 };
 
 struct mtmd_audio_mel_filters {
@@ -81,6 +82,12 @@ struct mtmd_audio_preprocessor_conformer : mtmd_audio_preprocessor {
 
   private:
     mtmd_audio_cache cache;
+};
+
+struct mtmd_audio_preprocessor_vibevoice_asr : mtmd_audio_preprocessor {
+    using mtmd_audio_preprocessor::mtmd_audio_preprocessor;
+    void initialize() override {}
+    bool preprocess(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) override;
 };
 
 struct mtmd_audio_preprocessor_granite_speech : mtmd_audio_preprocessor {
