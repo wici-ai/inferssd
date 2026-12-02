@@ -81,6 +81,8 @@ bool device_claimable(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 bool device_placement_room(uint64_t & bytes, const char * pci_bus_id);
 // Host room after charging an exact, additional device allocation plan to WDDM commit.
 bool available_after_device_fit(uint64_t & bytes, uint64_t pending_commit);
+// As available(), also returning the input terms from that exact measurement.
+bool available(uint64_t & bytes, const gpu_set & gpus, wddm_commit_sample & sample);
 
 constexpr uint64_t device_placement_room(uint64_t budget, uint64_t usage, uint64_t commit_room) noexcept {
     return std::min(budget > usage ? budget - usage : uint64_t{0}, commit_room);
@@ -152,7 +154,12 @@ struct native_ledger : ledger_terms {
         room r;
         envelope_term(extra, r);
         uint64_t available = 0, headroom = 0;
+#if defined(_WIN32)
+        (void) full_boost; // Windows has no watermark boost.
+        if (native::available(available, gpus, r.wddm)) {
+#else
         if (full_boost ? memory_available_at_full_boost(available, headroom) : memory_available(available)) {
+#endif
             system_term(available, headroom, extra, r);
         }
         return r;

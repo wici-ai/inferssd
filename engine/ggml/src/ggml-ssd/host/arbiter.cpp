@@ -152,7 +152,11 @@ struct process_arbiter::impl {
 #if defined(__linux__)
         view.device_held = held_device(); // the native ledgers' envelopes charge device memory to the process
 #endif
-        return view.measure(add(extra, pending), full_boost);
+        room result = view.measure(add(extra, pending), full_boost);
+#if defined(_WIN32)
+        result.wddm.pending_host = pending;
+#endif
+        return result;
     }
     // An admission of `extra` bytes that `observed` found short: the context's reclaimer gives back what `who` may
     // ask of it, its steps run without the mutex. False when there is nothing to run.

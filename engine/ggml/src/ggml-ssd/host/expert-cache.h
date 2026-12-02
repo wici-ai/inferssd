@@ -847,6 +847,16 @@ struct expert_cache {
                     (unsigned long long) r.available, (unsigned long long) r.floor,
                     state == room_unreadable ? "unreadable" : state == room_pressure ? binding_term(r) :
                     !r.system || r.cgroup_surplus <= r.system_surplus ? "cgroup" : "system");
+#if defined(_WIN32)
+            if (r.system) {
+                const auto & sample = r.wddm;
+                GGML_LOG_INFO("[ssd_cpu_sink_cache] windows_physical_available=%llu windows_commit_available=%llu windows_pagefile_growth=%llu wddm_local_budget=%llu wddm_local_used=%llu wddm_local_claimable=%llu pending_host=%llu\n",
+                        (unsigned long long) sample.physical_available, (unsigned long long) sample.commit_available,
+                        (unsigned long long) sample.pagefile_growth, (unsigned long long) sample.local_budget,
+                        (unsigned long long) sample.local_used, (unsigned long long) sample.local_claimable,
+                        (unsigned long long) sample.pending_host);
+            }
+#endif
         }
         // The slots the cache may ever hold: every expert of every layer up to the per-layer quota. A cache sized
         // from the room (room_sized) keeps that many slots' metadata and address space, holds `fits` of them now and

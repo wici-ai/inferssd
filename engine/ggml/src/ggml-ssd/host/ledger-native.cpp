@@ -130,9 +130,8 @@ const discrete_adapters & discrete() {
 // This process's video memory in the local segments of the discrete adapters among `gpus`: what it holds (`used`) and
 // what it may still allocate on the adapters it uses (`claimable`, the budget less the usage of each adapter it holds
 // memory on). An adapter whose address is unknown counts while any GPU is in use.
-bool discrete_memory(const gpu_set & gpus, uint64_t & used, uint64_t & claimable) {
+bool discrete_memory(const gpu_set & gpus, wddm_commit_sample & sample) {
     const discrete_adapters & adapters = discrete();
-    used = claimable = 0;
     if (gpus.empty()) { return true; }
     for (size_t i = 0; i < adapters.handles.size(); ++i) {
         if (adapters.addresses[i] != discrete_adapters::unknown && !gpus.has(adapters.addresses[i])) { continue; }
@@ -140,8 +139,11 @@ bool discrete_memory(const gpu_set & gpus, uint64_t & used, uint64_t & claimable
         local.adapter = adapters.handles[i];
         local.group = kmt_local;
         if (adapters.query(&local) != 0) { return false; }
-        used += local.current_usage;
-        if (local.current_usage && local.budget > local.current_usage) { claimable += local.budget - local.current_usage; }
+        sample.local_budget = add(sample.local_budget, local.budget);
+        sample.local_used = add(sample.local_used, local.current_usage);
+        if (local.current_usage && local.budget > local.current_usage) {
+            sample.local_claimable = add(sample.local_claimable, local.budget - local.current_usage);
+        }
     }
     return true;
 }
@@ -198,13 +200,17 @@ bool commit_use(uint64_t & bytes) {
 }
 
 bool device_commit(uint64_t & bytes, const gpu_set & gpus) {
-    uint64_t claimable = 0;
-    return discrete_memory(gpus, bytes, claimable);
+    wddm_commit_sample sample;
+    if (!discrete_memory(gpus, sample)) { return false; }
+    bytes = sample.local_used;
+    return true;
 }
 
 bool device_claimable(uint64_t & bytes, const gpu_set & gpus) {
-    uint64_t used = 0;
-    return discrete_memory(gpus, used, bytes);
+    wddm_commit_sample sample;
+    if (!discrete_memory(gpus, sample)) { return false; }
+    bytes = sample.local_claimable;
+    return true;
 }
 
 bool device_placement_room(uint64_t & bytes, const char * pci_bus_id) {
@@ -238,18 +244,34 @@ bool process_use(uint64_t & bytes, const gpu_set & gpus) {
     return true;
 }
 
-bool available_after_device_fit(uint64_t & bytes, uint64_t pending_commit) {
+static bool read_commit(wddm_commit_sample & sample) {
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof(status);
     if (!GlobalMemoryStatusEx(&status)) { return false; }
-    const uint64_t commit = status.ullAvailPageFile + paging_growth();
-    bytes = host_placement_room(status.ullAvailPhys, commit, pending_commit);
+    sample.physical_available = status.ullAvailPhys;
+    sample.commit_available = status.ullAvailPageFile;
+    sample.pagefile_growth = paging_growth();
+    return true;
+}
+
+bool available_after_device_fit(uint64_t & bytes, uint64_t pending_commit) {
+    wddm_commit_sample sample;
+    if (!read_commit(sample)) { return false; }
+    bytes = host_placement_room(sample.physical_available, add(sample.commit_available, sample.pagefile_growth), pending_commit);
+    return true;
+}
+
+bool available(uint64_t & bytes, const gpu_set & gpus, wddm_commit_sample & sample) {
+    wddm_commit_sample observed;
+    if (!discrete_memory(gpus, observed) || !read_commit(observed)) { return false; }
+    bytes = host_placement_room(observed.physical_available, add(observed.commit_available, observed.pagefile_growth), observed.local_claimable);
+    sample = observed;
     return true;
 }
 
 bool available(uint64_t & bytes, const gpu_set & gpus) {
-    uint64_t claimable = 0;
-    return device_claimable(claimable, gpus) && available_after_device_fit(bytes, claimable);
+    wddm_commit_sample sample;
+    return available(bytes, gpus, sample);
 }
 
 bool physical(uint64_t & bytes) {

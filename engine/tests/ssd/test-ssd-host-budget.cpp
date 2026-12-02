@@ -123,6 +123,14 @@ static void machine() {
     require(r.cgroup == room_ok && r.cgroup_surplus > 0 && r.cgroup_surplus < total, "envelope room sane");
     require(r.limits == room_ok && !r.limits_shortage, "the limits hold nothing more");
     require(r.system && r.available <= total, "system term within physical memory");
+#if defined(_WIN32)
+    const auto & wddm = r.wddm;
+    require(r.available == native::host_placement_room(wddm.physical_available,
+                    add(wddm.commit_available, wddm.pagefile_growth), wddm.local_claimable),
+            "WDDM diagnostics reproduce the same system term");
+    require(!wddm.local_budget && !wddm.local_used && !wddm.local_claimable,
+            "a ledger without named devices keeps no GPU commitment");
+#endif
     require(r.floor == 512 * MiB, "floor is the margin");
     const room full = ledger.measure(0, true);
     require(full.system && full.boost_headroom == 0, "no watermark boost");
