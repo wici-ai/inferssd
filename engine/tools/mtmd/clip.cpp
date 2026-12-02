@@ -1459,6 +1459,13 @@ struct clip_model_loader {
     }
 
     void read_tensor(const tensor_location & location, void * dst, size_t bytes) const {
+        if (!ssd_buffers.empty()) {
+            auto source = *location.meta;
+            source.buffer = ssd_buffers[location.shard].get();
+            source.data = static_cast<char *>(ggml_backend_buffer_get_base(source.buffer)) + location.offset;
+            ggml_backend_tensor_get(&source, dst, 0, bytes);
+            return;
+        }
         const auto & shard = shards[location.shard];
 #ifdef _WIN32
         const int seek = _fseeki64(shard.file.get(), location.offset, SEEK_SET);
@@ -2309,7 +2316,7 @@ struct clip_model_loader {
                         get_u32(KEY_A_CONV_KERNEL_SIZE, hparams.audio_conv_kernel_size);
                         if (hparams.audio_subsampling_factor != 8 || hparams.audio_conv_kernel_size <= 0 ||
                                 hparams.audio_conv_kernel_size % 2 != 1 || hparams.n_layer < 1 ||
-                                hparams.n_layer > gguf_get_n_tensors(ctx_gguf.get()) || hparams.n_head < 1 ||
+                                size_t(hparams.n_layer) > tensors.size() || hparams.n_head < 1 ||
                                 hparams.n_embd < 2 || hparams.n_embd % 2 || hparams.n_embd % hparams.n_head ||
                                 hparams.n_mel_bins <= 0 || hparams.n_mel_bins > 512) {
                             throw std::runtime_error("invalid Parakeet encoder geometry");
@@ -2613,14 +2620,7 @@ struct clip_model_loader {
                 throw std::runtime_error("invalid projector scalar: " + name);
             }
             float value;
-            if (!ssd_buffers.empty()) {
-                auto source = *location->meta;
-                source.buffer = ssd_buffers[location->shard].get();
-                source.data = static_cast<char *>(ggml_backend_buffer_get_base(source.buffer)) + location->offset;
-                ggml_backend_tensor_get(&source, &value, 0, sizeof(value));
-            } else {
-                read_tensor(*location, &value, sizeof(value));
-            }
+            read_tensor(*location, &value, sizeof(value));
             return value;
         };
 
@@ -3781,27 +3781,16 @@ struct clip_model_loader {
                 {
 
                     const auto load_frontend_vector = [&](const char * name, size_t count) {
-                        auto * tensor = ggml_get_tensor(ctx_meta.get(), name);
-                        if (!tensor || tensor->type != GGML_TYPE_F32 || ggml_nelements(tensor) != int64_t(count)) {
+                        const auto * location = find_tensor(name);
+                        if (!location || location->meta->type != GGML_TYPE_F32 ||
+                                ggml_nelements(location->meta) != int64_t(count)) {
                             throw std::runtime_error(string_format("invalid Parakeet frontend tensor %s", name));
                         }
                         if (metadata_only) {
                             return std::vector<float>{};
                         }
                         std::vector<float> result(count);
-                        const size_t offset = data_offset + tensor_offset.at(name);
-                        const size_t bytes = result.size() * sizeof(float);
-                        if (ssd_buffer) {
-                            ggml_tensor source = *tensor;
-                            source.buffer = ssd_buffer.get();
-                            source.data = static_cast<char *>(ggml_backend_buffer_get_base(ssd_buffer.get())) + offset;
-                            ggml_backend_tensor_get(&source, result.data(), 0, bytes);
-                        } else {
-                            fin.seekg(offset, std::ios::beg);
-                            if (!fin.read(reinterpret_cast<char *>(result.data()), bytes)) {
-                                throw std::runtime_error(string_format("failed to read Parakeet frontend tensor %s", name));
-                            }
-                        }
+                        read_tensor(*location, result.data(), count * sizeof(float));
                         return result;
                     };
                     hparams.audio_mel_filters = load_frontend_vector(TN_PARAKEET_MEL_FILTERS,
