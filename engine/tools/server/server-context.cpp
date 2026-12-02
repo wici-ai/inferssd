@@ -6,6 +6,7 @@
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-ssd-reservation.h"
+#include "base64.hpp"
 
 #include "build-info.h"
 #include "common.h"
@@ -31,6 +32,7 @@
 #include <deque>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <fstream>
 #include <iterator>
@@ -275,6 +277,7 @@ enum slot_state {
     SLOT_STATE_PROCESSING_PROMPT,
     SLOT_STATE_DONE_PROMPT,
     SLOT_STATE_GENERATING,
+    SLOT_STATE_TRANSCRIBING,
 };
 
 enum server_state {
@@ -289,6 +292,13 @@ struct server_task_lora {
     bool reuse_text = true;
 };
 
+struct server_audio_session {
+    std::unique_ptr<mtmd_audio_stream, decltype(&mtmd_audio_stream_free)> stream {nullptr, mtmd_audio_stream_free};
+    llama_pos pos = 0;
+    llama_token token = LLAMA_TOKEN_NULL;
+    std::string utf8_tail;
+};
+
 struct server_slot {
     int id;
 
@@ -301,6 +311,7 @@ struct server_slot {
 
     // multimodal
     mtmd_context * mctx = nullptr;
+    std::unique_ptr<server_audio_session> audio_session;
 
     // speculative decoding
     llama_tokens spec_draft;
@@ -730,6 +741,10 @@ struct server_slot {
     }
 
     void release() {
+        if (audio_session) {
+            audio_session.reset();
+            prompt_clear(true);
+        }
         end_request();
         prompt_batch.row_end = -1;
         prompt_batch.n_kept  = 0;
@@ -1595,6 +1610,11 @@ private:
         });
         queue_tasks.on_update_slots([this]() {
             update_slots();
+        });
+        queue_tasks.on_can_sleep([this]() {
+            return std::none_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+                return slot.state == SLOT_STATE_TRANSCRIBING;
+            });
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
@@ -3092,8 +3112,164 @@ private:
         server_moe_phase_report(ctx, "request_end", task.id);
     }
 
+    void process_transcribe_rt_task(server_task & task) {
+        auto result = std::make_unique<server_task_result_transcribe_rt>();
+        result->id = task.id;
+        if (task.audio_action == server_audio_action::start) {
+            if (!mctx || !mtmd_support_audio_stream(mctx) || !llama_get_memory(ctx)) {
+                send_error(task, "The current model does not support realtime transcription", ERROR_TYPE_NOT_SUPPORTED);
+                return;
+            }
+            auto free_slots = get_free_slots(1, -1);
+            if (free_slots.empty()) {
+                send_error(task, "No slot is available for realtime transcription", ERROR_TYPE_UNAVAILABLE);
+                return;
+            }
+            auto & slot = *free_slots.front();
+            auto session = std::make_unique<server_audio_session>();
+            session->stream.reset(mtmd_audio_stream_init(mctx, mtmd_audio_stream_params_default()));
+            if (!session->stream) {
+                send_error(task, "Failed to initialize the audio stream", ERROR_TYPE_SERVER);
+                return;
+            }
+            auto sampling = params_base.sampling;
+            sampling.backend_sampling = false;
+            try {
+                slot.smpl.reset(common_sampler_init(model, sampling));
+            } catch (const std::exception & e) {
+                send_error(task, e.what(), ERROR_TYPE_INVALID_REQUEST);
+                return;
+            }
+            if (!server_moe_phase_report(ctx, "request_begin", task.id, llama_n_batch(ctx))) {
+                send_error(task, "Failed to prepare memory for realtime transcription", ERROR_TYPE_SERVER);
+                return;
+            }
+
+            slot.prompt_clear(false);
+            slot.prompt.checkpoints.clear();
+            slot.i_batch = -1;
+            slot.lora = params_base.lora_adapters;
+            slot.request_open = true;
+            slot.request_task_id = task.id;
+            slot.n_decoded = 0;
+            slot.t_start_generation = ggml_time_us();
+            slot.audio_session = std::move(session);
+            slot.task = std::make_unique<const server_task>(std::move(task));
+            slot.state = SLOT_STATE_TRANSCRIBING;
+            queue_results.send(std::move(result));
+            return;
+        }
+
+        auto found = std::find_if(slots.begin(), slots.end(), [&](const server_slot & slot) {
+            return slot.audio_session && slot.task->id == task.id_target;
+        });
+        if (found == slots.end()) {
+            send_error(task, "The realtime transcription session has ended", ERROR_TYPE_INVALID_REQUEST);
+            return;
+        }
+        auto & slot = *found;
+        auto & session = *slot.audio_session;
+        auto fail = [&](const char * message, error_type type) {
+            send_error(task, message, type);
+            slot.release();
+        };
+        const bool finish = task.audio_action == server_audio_action::finish;
+        const int status = task.audio_action == server_audio_action::append
+            ? mtmd_audio_stream_push(session.stream.get(), task.audio_samples.data(), task.audio_samples.size())
+            : mtmd_audio_stream_flush(session.stream.get(), finish);
+        if (status != 0) {
+            fail("Failed to submit audio to the realtime stream", ERROR_TYPE_SERVER);
+            return;
+        }
+
+        struct embedding_batch {
+            llama_batch batch;
+            ~embedding_batch() { llama_batch_free(batch); }
+        };
+        const int32_t batch_size = llama_n_batch(ctx);
+        const int n_embd = llama_model_n_embd_inp(model);
+        std::unique_ptr<embedding_batch> storage;
+        for (;;) {
+            const int32_t n_rows = mtmd_audio_stream_step(session.stream.get(), session.token);
+            if (n_rows == 0) {
+                break;
+            }
+            if (n_rows == -1) {
+                result->ended = true;
+                break;
+            }
+            if (n_rows < -1) {
+                fail("Failed to encode the realtime audio", ERROR_TYPE_SERVER);
+                return;
+            }
+            if (session.pos > slot.n_ctx - n_rows) {
+                fail("The realtime transcription exceeded the available context", ERROR_TYPE_INVALID_REQUEST);
+                return;
+            }
+
+            if (!storage) {
+                storage.reset(new embedding_batch {llama_batch_init(batch_size, n_embd, 1)});
+                common_set_adapter_lora(ctx, slot.lora);
+                llama_set_sampler(ctx, slot.id, nullptr);
+                llama_set_embeddings(ctx, false);
+            }
+            const auto * rows = mtmd_audio_stream_get_output_embd(session.stream.get());
+            auto & input = storage->batch;
+            const bool prefill = session.pos == 0;
+            for (int32_t off = 0; off < n_rows; off += batch_size) {
+                input.n_tokens = std::min(batch_size, n_rows - off);
+                std::memcpy(input.embd, rows + size_t(off) * n_embd, size_t(input.n_tokens) * n_embd * sizeof(float));
+                for (int32_t i = 0; i < input.n_tokens; ++i) {
+                    input.pos[i] = session.pos++;
+                    input.n_seq_id[i] = 1;
+                    input.seq_id[i][0] = slot.id;
+                    input.logits[i] = off + i == n_rows - 1;
+                }
+                if (llama_decode(ctx, input) != 0) {
+                    fail("Failed to decode realtime audio embeddings", ERROR_TYPE_SERVER);
+                    return;
+                }
+            }
+            if (prefill && !server_moe_phase_report(ctx, "prefill_done", slot.task->id)) {
+                fail("Failed to prepare realtime decode memory", ERROR_TYPE_SERVER);
+                return;
+            }
+            session.token = common_sampler_sample(slot.smpl.get(), ctx, -1);
+            common_sampler_accept(slot.smpl.get(), session.token, true);
+            ++slot.n_decoded;
+            if (llama_vocab_is_eog(vocab, session.token)) {
+                result->ended = true;
+                break;
+            }
+            if (!llama_vocab_is_control(vocab, session.token)) {
+                session.utf8_tail += common_token_to_piece(ctx, session.token);
+                const size_t end = validate_utf8(session.utf8_tail);
+                if (end > 0) {
+                    result->deltas.push_back(session.utf8_tail.substr(0, end));
+                    session.utf8_tail.erase(0, end);
+                }
+                if (session.utf8_tail.size() > 4) {
+                    session.utf8_tail.clear();
+                }
+            }
+            if (params_base.n_predict >= 0 && slot.n_decoded >= params_base.n_predict) {
+                result->ended = true;
+                break;
+            }
+        }
+
+        if (finish || result->ended) {
+            result->ended = true;
+            slot.release();
+        }
+        queue_results.send(std::move(result));
+    }
+
     void process_single_task(server_task && task) {
         switch (task.type) {
+            case SERVER_TASK_TYPE_TRANSCRIBE_RT:
+                process_transcribe_rt_task(task);
+                break;
             case SERVER_TASK_TYPE_DECISION2:
                 process_decision2_task(task);
                 break;
@@ -3427,7 +3603,7 @@ private:
             bool all_idle = true;
 
             for (auto & slot : slots) {
-                if (slot.is_processing()) {
+                if (slot.is_processing() && slot.state != SLOT_STATE_TRANSCRIBING) {
                     all_idle = false;
                     break;
                 }
@@ -4706,6 +4882,7 @@ server_context_meta server_context::get_meta() const {
         /* has_mtmd               */ impl->mctx != nullptr,
         /* has_inp_image          */ impl->chat_params.allow_image,
         /* has_inp_audio          */ impl->chat_params.allow_audio,
+        /* has_audio_stream       */ impl->mctx && mtmd_support_audio_stream(impl->mctx),
         /* has_decision2          */ impl->decision2.supported(),
         /* json_webui_settings    */ impl->json_webui_settings,
         /* slot_n_ctx             */ impl->get_slot_n_ctx(),
@@ -5307,6 +5484,7 @@ void server_routes::init_routes() {
             { "modalities",                  json {
                 {"vision", meta->has_inp_image},
                 {"audio",  meta->has_inp_audio},
+                {"audio_stream", meta->has_audio_stream},
             } },
             { "media_marker",                get_media_marker() },
             { "endpoint_slots",              params.endpoint_slots },
@@ -5520,6 +5698,194 @@ void server_routes::init_routes() {
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_ASR);
+    };
+
+    this->ws_realtime = [this](const server_http_req & req, server_http_context::ws_conn & conn) {
+        auto res = create_response();
+
+        auto send = [&](json event) {
+            event["event_id"] = "event_" + random_string();
+            return conn.send(safe_json_to_str(event));
+        };
+        auto error = [&](const std::string & message, const char * type) {
+            return send({{"type", "error"}, {"error", {
+                {"type", type}, {"code", nullptr}, {"message", message}, {"param", nullptr},
+            }}});
+        };
+        if (!meta->has_audio_stream) {
+            error("The current model does not support realtime transcription", "invalid_request_error");
+            return;
+        }
+
+        server_task begin(SERVER_TASK_TYPE_TRANSCRIBE_RT);
+        begin.id = res->rd.get_new_id();
+        struct cancel_session {
+            server_queue & queue;
+            int id;
+            ~cancel_session() {
+                server_task cancel(SERVER_TASK_TYPE_CANCEL);
+                cancel.id = queue.get_new_id();
+                cancel.id_target = id;
+                queue.post(std::move(cancel), true);
+            }
+        } session_guard {queue_tasks, begin.id};
+        res->rd.post_task(std::move(begin));
+        auto started = res->rd.next(req.should_stop);
+        if (!started || started->is_error()) {
+            if (started) {
+                error(json_value(started->to_json(), "message", std::string("Failed to start transcription")), "server_error");
+            }
+            return;
+        }
+
+        const int model_rate = mtmd_get_audio_sample_rate(ctx_server.mctx);
+        int input_rate = model_rate;
+        std::unique_ptr<mtmd_helper_resampler, decltype(&mtmd_helper_resampler_free)> resampler(
+            mtmd_helper_resampler_init(input_rate, model_rate), mtmd_helper_resampler_free);
+        if (!resampler) {
+            error("Could not initialize audio resampling", "server_error");
+            return;
+        }
+        json session = {
+            {"id", "sess_" + random_string()},
+            {"object", "realtime.transcription_session"},
+            {"type", "transcription"},
+            {"audio", {{"input", {
+                {"format", {{"type", "audio/pcm"}, {"rate", input_rate}}},
+                {"transcription", {{"model", meta->model_name}}},
+                {"turn_detection", nullptr},
+                {"noise_reduction", nullptr},
+            }}}},
+        };
+        if (!send({{"type", "session.created"}, {"session", session}})) {
+            return;
+        }
+
+        std::string item = "item_" + random_string();
+        std::string previous;
+        std::string transcript;
+        std::string message;
+        int frame;
+        while ((frame = conn.read(message)) != 0) {
+            if (frame != 1 || message.size() > 1024 * 1024) {
+                error("Expected a JSON text event of up to 1 MiB", "invalid_request_error");
+                continue;
+            }
+            const json body = json::parse(message, nullptr, false);
+            if (!body.is_object()) {
+                error("Invalid JSON event", "invalid_request_error");
+                continue;
+            }
+
+            auto event = json_value(body, "type", std::string());
+            if (event == "session.update" || event == "transcription_session.update") {
+                const json settings = json_value(body, "session", json::object());
+                const json audio = json_value(settings, "audio", json::object());
+                const json input = json_value(audio, "input", json::object());
+                const json format = json_value(input, "format", json::object());
+                const int rate = json_value(format, "rate", input_rate);
+                if (rate < 8000 || rate > 192000 || json_value(format, "type", std::string("audio/pcm")) != "audio/pcm") {
+                    error("Input audio must be mono PCM16 at 8000 to 192000 Hz", "invalid_request_error");
+                    continue;
+                }
+                if (rate != input_rate) {
+                    resampler.reset(mtmd_helper_resampler_init(rate, model_rate));
+                    if (!resampler) {
+                        error("Could not initialize audio resampling", "server_error");
+                        return;
+                    }
+                    input_rate = rate;
+                    session["audio"]["input"]["format"]["rate"] = rate;
+                }
+                if (!send({{"type", "session.updated"}, {"session", session}})) {
+                    return;
+                }
+                continue;
+            }
+
+            if (event == "input_audio_buffer.clear") {
+                if (!send({{"type", "input_audio_buffer.cleared"}})) {
+                    return;
+                }
+                continue;
+            }
+
+            server_task task(SERVER_TASK_TYPE_TRANSCRIBE_RT);
+            task.id_target = session_guard.id;
+            if (event == "input_audio_buffer.append") {
+                std::string pcm;
+                try {
+                    pcm = base64::decode(json_value(body, "audio", std::string()));
+                } catch (const std::exception &) {
+                    error("Invalid base64 audio", "invalid_request_error");
+                    continue;
+                }
+                if (pcm.empty() || pcm.size() % 2 || pcm.size() > size_t(input_rate) * 4) {
+                    error("Append events require between one PCM16 sample and two seconds of audio", "invalid_request_error");
+                    continue;
+                }
+                std::vector<float> samples(pcm.size() / 2);
+                for (size_t i = 0; i < samples.size(); ++i) {
+                    const unsigned value = uint8_t(pcm[2 * i]) | unsigned(uint8_t(pcm[2 * i + 1])) << 8;
+                    const int32_t sample = value < 32768 ? value : int32_t(value) - 65536;
+                    samples[i] = sample / 32768.0f;
+                }
+                const float * audio = nullptr;
+                const auto count = mtmd_helper_resampler_process(resampler.get(), samples.data(), samples.size(), &audio);
+                if (count < 0) {
+                    error("Could not resample input audio", "server_error");
+                    return;
+                }
+                if (count == 0) {
+                    continue;
+                }
+                task.audio_action = server_audio_action::append;
+                task.audio_samples.assign(audio, audio + count);
+            } else if (event == "input_audio_buffer.commit") {
+                task.audio_action = json_value(body, "final", false) ? server_audio_action::finish : server_audio_action::commit;
+            } else {
+                error("Unknown realtime event type: " + event, "invalid_request_error");
+                continue;
+            }
+
+            const bool commit = task.audio_action == server_audio_action::commit;
+            server_response_reader action(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
+            task.id = action.get_new_id();
+            action.post_task(std::move(task));
+            auto result = action.next(req.should_stop);
+            if (!result || result->is_error()) {
+                if (result) {
+                    error(json_value(result->to_json(), "message", std::string("Realtime transcription failed")), "server_error");
+                }
+                return;
+            }
+
+            if (commit && !send({{"type", "input_audio_buffer.committed"},
+                    {"previous_item_id", previous.empty() ? json(nullptr) : json(previous)}, {"item_id", item}})) {
+                return;
+            }
+            auto & output = static_cast<server_task_result_transcribe_rt &>(*result);
+            for (const auto & piece : output.deltas) {
+                transcript += piece;
+                if (!send({{"type", "conversation.item.input_audio_transcription.delta"}, {"item_id", item},
+                            {"content_index", 0}, {"delta", piece}})) {
+                    return;
+                }
+            }
+
+            if (commit || output.ended) {
+                if (!send({{"type", "conversation.item.input_audio_transcription.completed"}, {"item_id", item},
+                            {"content_index", 0}, {"transcript", transcript}})) {
+                    return;
+                }
+                if (output.ended) {
+                    return;
+                }
+                previous = std::move(item);
+                item = "item_" + random_string();
+                transcript.clear();
+            }
+        }
     };
 
     this->post_anthropic_messages = [this](const server_http_req & req) {
