@@ -603,11 +603,11 @@ def cuda_device_order(
 
 
 def _gpus(
-    host: Host, native_cuda: bool, rocm_pci: Sequence[str]
+    host: Host, native_cuda: bool, cuda_pci: Sequence[str], rocm_pci: Sequence[str]
 ) -> tuple[Optional[tuple[GPUState, ...]], Optional[tuple[str, ...]]]:
     """The tier backends' GPUs the launch can use: NVIDIA's (nvidia-smi) and AMD's on ROCm
     (amdkfd); None when NVIDIA's cannot be read."""
-    nvidia, order = _nvidia(host, native_cuda)
+    nvidia, order = _nvidia(host, native_cuda, cuda_pci)
     if nvidia is None and not rocm_pci:
         return None, order
     rocm = _rocm(host, rocm_pci)
@@ -667,7 +667,7 @@ def _rocm(host: Host, native_pci: Sequence[str]) -> tuple[GPUState, ...]:
 
 
 def _nvidia(
-    host: Host, native_cuda: bool
+    host: Host, native_cuda: bool, native_pci: Sequence[str]
 ) -> tuple[Optional[tuple[GPUState, ...]], Optional[tuple[str, ...]]]:
     if not host.which("nvidia-smi"):
         return (), None
@@ -701,8 +701,25 @@ def _nvidia(
     order = None
     if native_cuda and len(rows) > 1:
         order = host.cuda_devices()
-        if order is not None and len(set(order)) == len(order) and set(order) <= states.keys():
+        if (
+            order is not None
+            and (order or not native_pci)
+            and len(set(order)) == len(order)
+            and set(order) <= states.keys()
+        ):
             return tuple(states[uuid] for uuid in order), order
+        if native_pci:
+            # The native graph process applied the visibility mask itself. Match those
+            # devices, while keeping ordinal-based placement disabled.
+            addresses = {identity.normalize_pci_bus_id(address) for address in native_pci}
+            counts = Counter(row.pci_bus_id for row in states.values())
+            return tuple(
+                row
+                for row in states.values()
+                if row.pci_bus_id is not None
+                and row.pci_bus_id in addresses
+                and counts[row.pci_bus_id] == 1
+            ), ()
         # Retain management readings for reserve and budget decisions where the
         # mask still identifies the cards. Numeric masks need the driver's order.
         if mask is not None and any(token.strip().isdigit() for token in mask.split(",")):
@@ -813,6 +830,7 @@ def read_runtime(
     memory_budget_bytes: Optional[int] = None,
     host: Optional[Host] = None,
     native_cuda: bool = False,
+    cuda_pci: Sequence[str] = (),
     rocm_pci: Sequence[str] = (),
 ) -> RuntimeFacts:
     """Read this machine's runtime facts now."""
@@ -822,7 +840,7 @@ def read_runtime(
     if system == "linux":
         allowed = live.affinity()
         cpus = allowed if allowed is not None else identity.online_cpus(live)
-        gpus, cuda_uuids = _gpus(live, native_cuda, rocm_pci)
+        gpus, cuda_uuids = _gpus(live, native_cuda, cuda_pci, rocm_pci)
     elif system == "darwin":
         # macOS has no affinity: every logical CPU is usable.
         cpus = cpu_list(f"0-{identity.sysctl_int(live, 'hw.logicalcpu') - 1}")
@@ -830,7 +848,7 @@ def read_runtime(
     elif system == "windows":
         # Group-qualified logical processor indices, as the Windows topology numbers them.
         cpus = live.windows().process_cpus()
-        gpus, cuda_uuids = _gpus(live, native_cuda, rocm_pci)
+        gpus, cuda_uuids = _gpus(live, native_cuda, cuda_pci, rocm_pci)
     else:
         raise identity.UnsupportedPlatform(f"runtime facts are not read on {system} yet")
     return RuntimeFacts(
