@@ -7,10 +7,9 @@ param(
   # Optional directory with exact pinned archives from an earlier build.
   [string]$ArchiveCache = '',
   [int]$Jobs = 2,
-  # ggml-cuda's default for a CUDA 12.8+ toolkit (engine/ggml/src/ggml-cuda/CMakeLists.txt): PTX for
-  # Maxwell, Pascal, Volta, Turing and Ampere, compiled by the driver on first use, and real code for
-  # Ampere, Ada and Blackwell. Its 121a-real is left out: only the GB10, which runs no x64 Windows, has it.
-  [string]$CudaArchitectures = '50-virtual;61-virtual;70-virtual;75-virtual;80-virtual;86-real;89-real;120a-real',
+  # Ship native Turing code so the first SSD prefill can use its attention kernels without a PTX compile.
+  # Keep ggml-cuda's other architectures except 121a, which is for GB10.
+  [string]$CudaArchitectures = '50-virtual;61-virtual;70-virtual;75-real;75-virtual;80-virtual;86-real;89-real;120a-real',
   # The driver of the CUDA toolkit this package is built with (12.9 Update 1): the oldest that runs its
   # runtime and compiles its PTX.
   [string]$MinimumNvidiaDriver = '576.57',
