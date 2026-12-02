@@ -13,21 +13,28 @@ From the InferSSD checkout, install the bundled converter's dependencies in a Py
 python -m pip install -r engine/requirements/requirements-convert_hf_to_gguf.txt
 ```
 
-Use the path to a downloaded, complete Amazon Ergo snapshot and choose an output path on the target SSD. The converter retains MXFP4 for the routed experts, uses BF16 for eligible matrices, and keeps F32 where required. Conversion and inference have separate memory requirements. The converter can materialize entire tensors, including the 8 GiB source token embedding matrix.
+Use the path to a complete Amazon Ergo snapshot and choose an output path on a local SSD. The streaming converter writes the bundled converter's GGUF layout, with MXFP4 for routed experts, BF16 for eligible matrices, and F32 where required. It reads large tensors in slices and resumes at the last completed shard when you rerun the same command. Keep the hidden `.Ergo.gguf.streaming` directory next to the output shards for the resume records and SHA-256 digests. Add `--plan` to print the shard sizes without writing GGUF files. The converter keeps 16 GiB of free disk space by default.
 
 ```sh
-python engine/convert_hf_to_gguf.py /path/to/Ergo --outtype bf16 --split-max-size 16G --outfile /ssd/Ergo.gguf
-inferssd serve -m /ssd/Ergo-00001-of-NNNNN.gguf --context 2048 --no-mmproj
+python engine/convert_ergo_streaming.py /path/to/Ergo --outfile /ssd/Ergo.gguf
+inferssd serve -m /ssd/Ergo-00001-of-00045.gguf --context 2048 --no-mmproj
 ```
 
-Replace `NNNNN` with the shard count reported by the converter. A metadata-only plan for revision `5700ec7df58ec686f71aff5705e640c03aa530f9` produces 45 shards totaling about 622 GB. Full-size Ergo throughput depends on CPU throughput and the effective SSD read rate. The attention, shared and eight routed experts per token, and output projections together require tens of gigabytes of weights if absent from cache. Context, activation and weight memory have separate allocations. [Planned Ergo revision](https://huggingface.co/Amazon-FMR/Ergo/tree/5700ec7df58ec686f71aff5705e640c03aa530f9)
+On Windows, run the same conversion from the InferSSD checkout in PowerShell. Use the drive and snapshot paths on your machine.
+
+```powershell
+& .\.venv\Scripts\python.exe engine\convert_ergo_streaming.py G:\inferqa\ergo\official-source --outfile G:\inferqa\ergo\official-gguf\Ergo.gguf --threads 2
+inferssd.exe serve -m G:\inferqa\ergo\official-gguf\Ergo-00001-of-00045.gguf --context 2048 --no-mmproj
+```
+
+The plan for revision `5700ec7df58ec686f71aff5705e640c03aa530f9` produces 45 shards totaling about 622 GB. Use the first shard path reported by your own conversion. Full-size Ergo throughput depends on CPU throughput and the effective SSD read rate. The attention, shared and eight routed experts per token, and output projections together require tens of gigabytes of weights if absent from cache. Context, activation and weight memory have separate allocations. [Amazon Ergo revision](https://huggingface.co/Amazon-FMR/Ergo/tree/5700ec7df58ec686f71aff5705e640c03aa530f9)
 
 For a short command-line check, use the managed CLI so the model facts drive
 placement. The underlying server logs `InferSSD native SSD weights` when it
 uses the direct weight path.
 
 ```sh
-inferssd cli -m /ssd/Ergo-00001-of-NNNNN.gguf --context 256 --no-mmproj \
+inferssd cli -m /ssd/Ergo-00001-of-00045.gguf --context 256 --no-mmproj \
   -p "What is the capital of France?" -n 4
 ```
 

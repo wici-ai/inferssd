@@ -189,6 +189,9 @@ class ModelBase:
             return None
         raise KeyError(f"could not find any of: {keys}")
 
+    def lazy_local_tensor(self, tensor: gguf.utility.LocalTensor) -> Callable[[], Tensor]:
+        return lambda: LazyTorchTensor.from_local_tensor(tensor)
+
     def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
         tensors: dict[str, Callable[[], Tensor]] = {}
 
@@ -245,7 +248,7 @@ class ModelBase:
                     if is_safetensors:
                         data: gguf.utility.LocalTensor = model_part[name]
                         if self.lazy:
-                            data_gen = lambda data=data: LazyTorchTensor.from_local_tensor(data)  # noqa: E731
+                            data_gen = self.lazy_local_tensor(data)
                         else:
                             dtype = LazyTorchTensor._dtype_str_map[data.dtype]
                             data_gen = lambda data=data, dtype=dtype: torch.from_numpy(data.mmap_bytes()).view(dtype).reshape(data.shape)  # noqa: E731
@@ -2297,6 +2300,11 @@ class MmprojModel(ModelBase):
 @ModelBase.register("ErgoForCausalLM")
 class ErgoModel(TextModel):
     model_arch = gguf.MODEL_ARCH.ERGO
+    TRANSPOSED_MATRICES = (
+        "feed_forward.gate_kernel.weight",
+        "feed_forward.shared_up_proj.weight",
+        "feed_forward.shared_down_proj.weight",
+    )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -2417,21 +2425,25 @@ class ErgoModel(TextModel):
             func=load,
         )
 
+    def _add_mxfp4_experts(self, name: str, packed: Callable[[], Tensor], scale: Callable[[], Tensor]) -> None:
+        data = self._mxfp4_experts(packed, scale)
+        logger.info(f"{name}: repacked to MXFP4, n_expert = {data.shape[0]}")
+        self.gguf_writer.add_tensor(name, data, raw_dtype=gguf.GGMLQuantizationType.MXFP4)
+
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         # not a generator: the expert tensors must leave model_tensors before get_tensors() runs
         if not self._is_mxfp4:
             return ()
         for name in [n for n in self.model_tensors if n.endswith(("feed_forward.up_proj.scale", "feed_forward.down_proj.scale"))]:
             weight_name = name.removesuffix(".scale") + ".weight"
-            data = self._mxfp4_experts(self.model_tensors.pop(weight_name), self.model_tensors.pop(name))
-            new_name = self.map_tensor_name(weight_name)
-            logger.info(f"{new_name}: repacked to MXFP4, n_expert = {data.shape[0]}")
-            self.gguf_writer.add_tensor(new_name, data, raw_dtype=gguf.GGMLQuantizationType.MXFP4)
+            self._add_mxfp4_experts(
+                self.map_tensor_name(weight_name), self.model_tensors.pop(weight_name), self.model_tensors.pop(name),
+            )
         return ()
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         # stored as [in, out]
-        if name.endswith(("feed_forward.gate_kernel.weight", "feed_forward.shared_up_proj.weight", "feed_forward.shared_down_proj.weight")):
+        if name.endswith(self.TRANSPOSED_MATRICES):
             data_torch = data_torch.transpose(0, 1)
         # BF16 checkpoints store the experts as [n_expert, in, out]
         elif name.endswith(("feed_forward.up_proj.weight", "feed_forward.down_proj.weight")):
