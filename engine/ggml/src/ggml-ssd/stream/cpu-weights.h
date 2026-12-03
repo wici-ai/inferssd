@@ -37,11 +37,23 @@ struct ggml_ssd_blas {
 typedef const struct ggml_ssd_blas * (*ggml_ssd_get_blas_fn)(ggml_backend_t backend);
 typedef void (*ggml_ssd_set_blas_fn)(ggml_backend_t cpu, const struct ggml_ssd_blas * blas);
 
+// An optional accelerator may borrow a CPU staging arena only while this call
+// runs. It must finish reading it before returning. False runs the CPU kernel
+// on the same already-staged inputs and overwrites the complete result.
+typedef bool (*ggml_ssd_batch_fn)(ggml_backend_t, struct ggml_tensor *, const void *, size_t, void *, uint64_t);
+struct ggml_ssd_batch {
+    ggml_backend_t backend;
+    ggml_ssd_batch_fn compute;
+    uint64_t device_reserve;
+};
+typedef void (*ggml_ssd_set_batch_fn)(ggml_backend_t cpu, const struct ggml_ssd_batch * batch);
+typedef void (*ggml_ssd_batch_phase_fn)(ggml_backend_t cpu, bool prefill);
+
 struct ggml_ssd_node * ggml_ssd_node_create(const struct ggml_cgraph * graph, void * host);
 GGML_BACKEND_API enum ggml_status ggml_graph_compute_with_ssd_host(
         struct ggml_cgraph * graph, struct ggml_cplan * plan, void * host);
-enum ggml_status ggml_graph_compute_with_ssd_blas(struct ggml_cgraph * graph, struct ggml_cplan * plan,
-        void * host, const struct ggml_ssd_blas * blas);
+enum ggml_status ggml_graph_compute_with_ssd_accel(struct ggml_cgraph * graph, struct ggml_cplan * plan,
+        void * host, const struct ggml_ssd_blas * blas, const struct ggml_ssd_batch * batch);
 void ggml_ssd_node_free(struct ggml_ssd_node * node);
 enum ggml_ssd_node_status {
     GGML_SSD_NODE_ADMISSION_DENIED = -2,
@@ -53,6 +65,7 @@ enum ggml_ssd_node_status {
 // reported separately so callers can reduce the size of an unread operand.
 enum ggml_ssd_node_status ggml_ssd_node_prepare(struct ggml_ssd_node * node, struct ggml_tensor * original);
 struct ggml_tensor * ggml_ssd_node_tensor(struct ggml_ssd_node * node);
+bool ggml_ssd_node_try_batch(struct ggml_ssd_node * stage, struct ggml_tensor * bound, const struct ggml_ssd_batch * batch);
 // Operation-local scratch shares the file-backed weight budget and host admission.
 void * ggml_ssd_node_blas_workspace(struct ggml_ssd_node * node, size_t bytes);
 bool ggml_ssd_node_pack_channels(struct ggml_ssd_node * node, const struct ggml_tensor * source,

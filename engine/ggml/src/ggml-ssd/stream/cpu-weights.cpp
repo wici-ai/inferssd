@@ -524,6 +524,7 @@ public:
         }
     }
 
+    size_t size() const { return capacity; }
     char * data = nullptr;
     ssd::host::context_client * const host;
 private:
@@ -793,6 +794,8 @@ struct ggml_ssd_node {
     arena expert;
     std::array<const void *, GGML_SSD_EXPERT_BATCH_SIZE> expert_data{};
     bool failed = false;
+    uint64_t batch_matmuls = 0;
+    uint64_t batch_weight_bytes = 0;
     uint64_t initial_reads = owner.state.read_calls.load(std::memory_order_relaxed);
     uint64_t initial_hits = owner.state.cache_hit_calls.load(std::memory_order_relaxed);
 };
@@ -840,11 +843,11 @@ void ggml_ssd_node_free(struct ggml_ssd_node * node) {
             GGML_LOG_INFO("InferSSD SSD I/O {\"direct_read_calls\":%" PRIu64 ",\"direct_read_bytes\":%" PRIu64
                 ",\"cache_hit_calls\":%" PRIu64 ",\"cache_hit_bytes\":%" PRIu64
                 ",\"peak_weight_bytes\":%zu,\"peak_staging_weight_bytes\":%zu,\"peak_cached_weight_bytes\":%zu"
-                ",\"weight_budget_bytes\":%zu%s}\n", calls,
+                ",\"weight_budget_bytes\":%zu,\"staged_gpu_matmuls\":%" PRIu64 ",\"staged_gpu_weight_bytes\":%" PRIu64 "%s}\n", calls,
                 state.read_bytes.load(std::memory_order_relaxed), hits, state.cache_hit_bytes.load(std::memory_order_relaxed),
                 state.peak_weights.load(std::memory_order_relaxed), state.peak_staging_weights.load(std::memory_order_relaxed),
                 state.peak_cached_weights.load(std::memory_order_relaxed),
-                state.budget, profile_json);
+                state.budget, node->batch_matmuls, node->batch_weight_bytes, profile_json);
         }
     }
     delete node;
@@ -852,6 +855,17 @@ void ggml_ssd_node_free(struct ggml_ssd_node * node) {
 
 struct ggml_tensor * ggml_ssd_node_tensor(struct ggml_ssd_node * stage) {
     return &stage->node;
+}
+
+bool ggml_ssd_node_try_batch(ggml_ssd_node * stage, ggml_tensor * bound, const ggml_ssd_batch * batch) {
+    if (!stage->weights.host || bound != &stage->node || bound->src[0] != &stage->sources[0] ||
+            !batch->compute(batch->backend, bound, stage->weights.data, stage->weights.size(),
+                stage->weights.host, batch->device_reserve)) {
+        return false;
+    }
+    ++stage->batch_matmuls;
+    stage->batch_weight_bytes += ggml_nbytes(bound->src[0]);
+    return true;
 }
 
 void * ggml_ssd_node_blas_workspace(struct ggml_ssd_node * stage, size_t bytes) {

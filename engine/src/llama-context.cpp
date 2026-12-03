@@ -413,6 +413,22 @@ llama_context::llama_context(
 
         if (model.ssd_weights()) {
             auto * cpu_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+            auto set_batch = reinterpret_cast<ggml_ssd_set_batch_fn>(
+                    ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_set_ssd_batch"));
+            if (set_batch && ssd_runtime && model.n_devices() == 1 && model.n_gpu_layers() > 0) {
+                for (const auto & backend : backends) {
+                    auto * dev = ggml_backend_get_device(backend.get());
+                    if (dev != model.devices.front().dev) { continue; }
+                    auto * reg = ggml_backend_dev_backend_reg(dev);
+                    auto compute = reinterpret_cast<ggml_ssd_batch_fn>(
+                            ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_staged_batch_matmul"));
+                    if (compute) {
+                        const ggml_ssd_batch batch{backend.get(), compute, ssd_runtime->services.gpu_reserve_bytes};
+                        set_batch(backend_cpu, &batch);
+                    }
+                    break;
+                }
+            }
             auto set_blas = reinterpret_cast<ggml_ssd_set_blas_fn>(
                     ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_set_ssd_blas"));
             if (set_blas) {
@@ -4042,9 +4058,19 @@ ggml_status llama_context::graph_compute(
     }
     const bool graph_profile = ssd_runtime && ssd_runtime->diagnostics.profile_enabled();
     const int64_t t_submit_start_us = graph_profile ? ggml_time_us() : 0;
+    ggml_ssd_batch_phase_fn batch_phase = nullptr;
+    // Multiple decode sequences or draft rows can also fill a batch. Only the
+    // launcher's explicit native prefill phase may select the staged GPU op.
+    if (ssd_runtime && backend_cpu && batched && dense_stream.phase && std::strcmp(dense_stream.phase, "prefill") == 0) {
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+        batch_phase = reinterpret_cast<ggml_ssd_batch_phase_fn>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_ssd_batch_phase"));
+        if (batch_phase) { batch_phase(backend_cpu, true); }
+    }
     ggml_backend_sched_ssd_set_profile_phase(sched.get(), batched ? 1 : 2);
     if (mctx) { mctx->submit_precompute(); }
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    if (batch_phase) { batch_phase(backend_cpu, false); }
     ggml_backend_sched_ssd_set_profile_phase(sched.get(), 0);
     if (graph_profile) {
         const auto published = ssd_runtime->diagnostics.graph(true,

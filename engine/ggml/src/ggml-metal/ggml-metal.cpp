@@ -3,13 +3,18 @@
 
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
+#include "ggml-ssd/host/arbiter.h"
 
 #include "ggml-metal-device.h"
 #include "ggml-metal-context.h"
 #include "ggml-metal-ops.h"
 
+#include <algorithm>
+#include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <unistd.h>
 
 #define GGML_METAL_NAME "MTL"
 #define GGML_METAL_MAX_DEVICES 16
@@ -791,11 +796,126 @@ static ggml_backend_buffer_t ggml_backend_metal_device_buffer_mapped_transient(g
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
 
     ggml_metal_buffer_t res = ggml_metal_buffer_map_ext(ctx_dev, ptr, size, max_tensor_size, false);
+    if (!res) { return nullptr; }
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx_dev);
 
     return ggml_backend_buffer_init(ggml_backend_metal_buffer_type_mapped(props_dev->device),
         ggml_backend_metal_buffer_shared_i, res, size);
+}
+
+// The CPU executor already owns the file read and its admission. Borrow only
+// the staged rows, and keep the output in the original CPU graph's buffer.
+static bool ggml_backend_metal_staged_batch_matmul(ggml_backend_t backend, ggml_tensor * op,
+        const void * arena, size_t arena_bytes, void * host, uint64_t device_reserve) {
+    constexpr size_t min_matrix = 1 << 20;
+    constexpr int64_t min_tokens = 32;
+    constexpr size_t min_tile_rows = 32;
+    constexpr size_t tile_limit = 16 << 20;
+    constexpr size_t scratch_limit = 32 << 20;
+    constexpr size_t graph_nodes = 16;
+
+    auto * device = ggml_backend_get_device(backend);
+    auto * metal = static_cast<ggml_metal_device_t>(device->context);
+    const auto * props = ggml_metal_device_get_props(metal);
+    if (!props->has_unified_memory || !props->use_shared_buffers) { return false; }
+
+    const auto * weight = op->src[0];
+    const auto * activation = op->src[1];
+    if (weight->type != GGML_TYPE_BF16 || ggml_nbytes(weight) < min_matrix ||
+            activation->type != GGML_TYPE_F32 || activation->ne[1] < min_tokens || op->type != GGML_TYPE_F32 ||
+            op->src[2] || ggml_n_dims(weight) != 2 || ggml_n_dims(activation) != 2 || ggml_n_dims(op) != 2 ||
+            !ggml_is_contiguous(weight) || !ggml_is_contiguous(activation) ||
+            op->nb[0] != sizeof(float) || op->nb[1] < size_t(op->ne[0]) * sizeof(float) ||
+            !activation->data || !op->data) {
+        return false;
+    }
+    const size_t row_bytes = weight->nb[1];
+    const size_t tokens = activation->ne[1];
+    const size_t rows = weight->ne[1];
+    const auto base = reinterpret_cast<uintptr_t>(arena);
+    const auto first = reinterpret_cast<uintptr_t>(weight->data);
+    const auto page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) { return false; }
+    const auto page = size_t(page_size);
+    const auto buft = ggml_backend_get_default_buffer_type(backend);
+    const auto alignment = ggml_backend_buft_get_alignment(buft);
+    if (!arena || base % page || arena_bytes % page || first < base || first - base > arena_bytes ||
+            ggml_nbytes(weight) > arena_bytes - (first - base) || first % alignment ||
+            !row_bytes || row_bytes > tile_limit || row_bytes % alignment ||
+            tokens > scratch_limit / sizeof(float)) {
+        return false;
+    }
+    const size_t input_bytes = ggml_nbytes(activation);
+    if (!input_bytes || input_bytes >= scratch_limit) { return false; }
+    const size_t max_rows = std::min({rows, tile_limit / row_bytes,
+        (scratch_limit - input_bytes) / (tokens * sizeof(float))});
+    if (max_rows < min_tile_rows) { return false; }
+    const size_t output_offset = GGML_PAD(input_bytes, alignment);
+    const size_t scratch_bytes = GGML_PAD(output_offset + max_rows * tokens * sizeof(float), page);
+    const size_t max_mapped_bytes = GGML_PAD(max_rows * row_bytes + page - 1, page);
+    size_t free = 0, total = 0;
+    ggml_backend_dev_memory(device, &free, &total);
+    if (scratch_bytes > scratch_limit || max_mapped_bytes > ggml_backend_buft_get_max_size(buft) ||
+            device_reserve > free || scratch_bytes + max_mapped_bytes > free - device_reserve) {
+        return false;
+    }
+
+    auto * budget = static_cast<ssd::host::context_client *>(host);
+    auto ticket = budget->take(scratch_bytes, 0, ssd::host::requester::gpu_tier);
+    if (!ticket) { return false; }
+    struct announce_free {
+        ssd::host::context_client * budget;
+        bool committed = false;
+        ~announce_free() { if (committed) { (void) budget->note_known_memory_change(); } }
+    } release{budget};
+    using buffer_ptr = std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>;
+    buffer_ptr scratch(ggml_backend_buft_alloc_buffer(buft, scratch_bytes), ggml_backend_buffer_free);
+    if (!scratch) { return false; }
+    auto * scratch_data = static_cast<char *>(ggml_backend_buffer_get_base(scratch.get()));
+    if (!scratch_data) { return false; }
+    // Metal shared buffers count against the same physical host budget.
+    std::memset(scratch_data, 0, scratch_bytes);
+    ticket.value.commit();
+    release.committed = true;
+
+    const ggml_init_params metadata{7 * ggml_tensor_overhead() + 2 * ggml_graph_overhead_custom(graph_nodes, false), nullptr, true};
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> context(ggml_init(metadata), ggml_free);
+    if (!context) { return false; }
+    auto * x = ggml_new_tensor_2d(context.get(), GGML_TYPE_F32, activation->ne[0], tokens);
+    if (ggml_backend_tensor_alloc(scratch.get(), x, scratch_data) != GGML_STATUS_SUCCESS) { return false; }
+    ggml_backend_tensor_set(x, activation->data, 0, input_bytes);
+
+    struct tile_graph { ggml_tensor * weight = nullptr; ggml_tensor * output = nullptr; ggml_cgraph * graph = nullptr; };
+    tile_graph full, tail;
+    const auto make_graph = [&](tile_graph & tile, size_t count) {
+        tile.weight = ggml_new_tensor_2d(context.get(), GGML_TYPE_BF16, weight->ne[0], count);
+        tile.output = ggml_mul_mat(context.get(), tile.weight, x);
+        std::memcpy(tile.output->op_params, op->op_params, sizeof(op->op_params));
+        tile.graph = ggml_new_graph_custom(context.get(), graph_nodes, false);
+        ggml_build_forward_expand(tile.graph, tile.output);
+        return ggml_backend_supports_op(backend, tile.output) &&
+            ggml_backend_tensor_alloc(scratch.get(), tile.output, scratch_data + output_offset) == GGML_STATUS_SUCCESS;
+    };
+    if (!make_graph(full, max_rows) || (rows % max_rows && !make_graph(tail, rows % max_rows))) { return false; }
+    for (size_t row = 0; row < rows; row += max_rows) {
+        const size_t count = std::min(max_rows, rows - row);
+        auto & tile = count == max_rows ? full : tail;
+        auto * data = reinterpret_cast<void *>(first + row * row_bytes);
+        buffer_ptr view(ggml_backend_metal_device_buffer_mapped_transient(device, data, count * row_bytes,
+            count * row_bytes), ggml_backend_buffer_free);
+        if (!view || ggml_backend_tensor_alloc(view.get(), tile.weight, data) != GGML_STATUS_SUCCESS) { return false; }
+        const auto computed = ggml_backend_graph_compute(backend, tile.graph);
+        tile.weight->buffer = nullptr;
+        tile.weight->data = nullptr;
+        if (computed != GGML_STATUS_SUCCESS) { return false; }
+        const size_t output_row_bytes = count * sizeof(float);
+        for (size_t token = 0; token < tokens; ++token) {
+            std::memcpy(static_cast<char *>(op->data) + token * op->nb[1] + row * sizeof(float),
+                scratch_data + output_offset + token * output_row_bytes, output_row_bytes);
+        }
+    }
+    return true;
 }
 
 static bool ggml_backend_metal_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
@@ -996,6 +1116,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_ssd_dev_buffer_from_host_ptr") == 0) {
         return (void *)ggml_backend_metal_device_buffer_mapped_transient;
+    }
+    if (strcmp(name, "ggml_backend_ssd_staged_batch_matmul") == 0) {
+        return (void *)ggml_backend_metal_staged_batch_matmul;
     }
 
     return NULL;

@@ -120,6 +120,8 @@ struct ggml_backend_cpu_context {
     bool                use_ref;  // use reference implementation
     const ssd::runtime_services * ssd_services;
     const ggml_ssd_blas * ssd_blas;
+    ggml_ssd_batch       ssd_batch;
+    bool                 ssd_prefill;
     size_t              ssd_plans;
 };
 
@@ -209,8 +211,9 @@ static void ggml_backend_cpu_graph_plan_free(ggml_backend_t backend, ggml_backen
 static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backend, ggml_backend_graph_plan_t plan) {
     struct ggml_backend_plan_cpu * cpu_plan = (struct ggml_backend_plan_cpu *)plan;
     const auto * cpu_ctx = static_cast<const ggml_backend_cpu_context *>(backend->context);
-    return ggml_graph_compute_with_ssd_blas(&cpu_plan->cgraph, &cpu_plan->cplan,
-        cpu_ctx->ssd_services ? cpu_ctx->ssd_services->host : nullptr, cpu_ctx->ssd_blas);
+    return ggml_graph_compute_with_ssd_accel(&cpu_plan->cgraph, &cpu_plan->cplan,
+        cpu_ctx->ssd_services ? cpu_ctx->ssd_services->host : nullptr, cpu_ctx->ssd_blas,
+        cpu_ctx->ssd_prefill && cpu_ctx->ssd_batch.compute ? &cpu_ctx->ssd_batch : nullptr);
 }
 
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
@@ -238,8 +241,9 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
     cplan.abort_callback_data = cpu_ctx->abort_callback_data;
     cplan.use_ref             = cpu_ctx->use_ref;
 
-    return ggml_graph_compute_with_ssd_blas(cgraph, &cplan,
-        cpu_ctx->ssd_services ? cpu_ctx->ssd_services->host : nullptr, cpu_ctx->ssd_blas);
+    return ggml_graph_compute_with_ssd_accel(cgraph, &cplan,
+        cpu_ctx->ssd_services ? cpu_ctx->ssd_services->host : nullptr, cpu_ctx->ssd_blas,
+        cpu_ctx->ssd_prefill && cpu_ctx->ssd_batch.compute ? &cpu_ctx->ssd_batch : nullptr);
 }
 
 static const struct ggml_backend_i ggml_backend_cpu_i = {
@@ -285,6 +289,8 @@ ggml_backend_t ggml_backend_cpu_init(void) {
     ctx->use_ref             = false;
     ctx->ssd_services        = nullptr;
     ctx->ssd_blas            = nullptr;
+    ctx->ssd_batch           = {};
+    ctx->ssd_prefill         = false;
     ctx->ssd_plans           = 0;
 
     ggml_backend_t cpu_backend = new ggml_backend {
@@ -319,6 +325,16 @@ static bool ggml_backend_cpu_set_ssd_runtime_services(
 static void ggml_backend_cpu_set_ssd_blas(ggml_backend_t backend, const ggml_ssd_blas * blas) {
     GGML_ASSERT(ggml_backend_is_cpu(backend));
     static_cast<ggml_backend_cpu_context *>(backend->context)->ssd_blas = blas;
+}
+
+static void ggml_backend_cpu_set_ssd_batch(ggml_backend_t backend, const ggml_ssd_batch * batch) {
+    GGML_ASSERT(ggml_backend_is_cpu(backend));
+    static_cast<ggml_backend_cpu_context *>(backend->context)->ssd_batch = *batch;
+}
+
+static void ggml_backend_cpu_set_ssd_batch_phase(ggml_backend_t backend, bool prefill) {
+    GGML_ASSERT(ggml_backend_is_cpu(backend));
+    static_cast<ggml_backend_cpu_context *>(backend->context)->ssd_prefill = prefill;
 }
 
 void ggml_backend_cpu_set_n_threads(ggml_backend_t backend_cpu, int n_threads) {
@@ -909,6 +925,12 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_cpu_set_ssd_blas") == 0) {
         return (void *) ggml_backend_cpu_set_ssd_blas;
+    }
+    if (strcmp(name, "ggml_backend_cpu_set_ssd_batch") == 0) {
+        return (void *) ggml_backend_cpu_set_ssd_batch;
+    }
+    if (strcmp(name, "ggml_backend_cpu_set_ssd_batch_phase") == 0) {
+        return (void *) ggml_backend_cpu_set_ssd_batch_phase;
     }
     if (strcmp(name, "ggml_backend_cpu_ssd_api_v2") == 0) {
         return (void *) ggml_backend_cpu_ssd_api_v2;
