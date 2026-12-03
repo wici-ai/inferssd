@@ -2755,7 +2755,17 @@ struct clip_model_loader {
                     clip.ssd_homes.add(0, device, plan.slots[i].tensor);
                 }
                 clip.ssd_homes.finish();
-                held = clip.ssd_homes.hold(plan.device_bytes, services->host);
+                uint64_t ring_bytes = 0, work_bytes = 0;
+                for (size_t i = plan.count; i < plan.slots.size(); ++i) {
+                    const auto & slot = plan.slots[i];
+                    if (slot.stream_bytes != UINT64_MAX) {
+                        ring_bytes = std::max<uint64_t>(ring_bytes, ssd::stream::runtime::ring_bytes_for(slot.device_bytes));
+                        work_bytes = std::max<uint64_t>(work_bytes, uint64_t(ggml_nelements(slot.tensor)) * sizeof(uint16_t));
+                    }
+                }
+                const auto commit = clip.ssd_homes.commit_request(services->host,
+                        ssd::host::add(services->gpu_reserve_bytes, work_bytes), ring_bytes, 0);
+                held = clip.ssd_homes.hold(plan.device_bytes, services->host, commit);
                 if (held) {
                     admitted.value.commit();
                 }
@@ -4375,7 +4385,18 @@ struct clip_model_loader {
         }
     }
 
-    void load_audio_generator_tensors(clip_ctx & clip, bool skip_tiny_voca_stacks, bool include_speaker = false) {
+    void load_audio_generator_tensors(clip_ctx & clip, bool speaker_requested = false, bool metadata_only = false) {
+        std::string generator, encoder;
+        get_string("clip.gen.audio.projector_type", generator);
+        get_string("clip.audio.projector_type", encoder, false);
+        bool include_speaker = (speaker_requested && (generator == "fish_s2_gen" || generator == "drama3_gen" || generator == "voxcpm2_gen"))
+            || generator == "moshi_gen" || generator == "chatterbox";
+        if (generator == "pockettts_gen") { include_speaker = encoder == "pockettts_spkenc"; }
+        if (generator == "zonos3_gen") { include_speaker = encoder == "zonos3_spkenc"; }
+        if (generator == "qwen3tts_gen") {
+            include_speaker = (encoder == "qwen3tts_spkenc" && tensor_meta("a.conv1d.0.weight"))
+                || tensor_meta("a.gen.enc.quant.rest.codebook.weight");
+        }
         clip.ctx_data.reset(ggml_init({tensors.size() * ggml_tensor_overhead(), nullptr, true}));
         if (!clip.ctx_data) {
             throw std::runtime_error("failed to initialize audio generator tensor metadata");
@@ -4383,27 +4404,27 @@ struct clip_model_loader {
         std::vector<const tensor_location *> generator_tensors;
         for (const auto & location : tensors) {
             const std::string name = location.meta->name;
-            if (skip_tiny_voca_stacks && (name.rfind("a.gen.prosody.", 0) == 0 || name.rfind("a.gen.acoustic.", 0) == 0)) {
+            if (generator == "tiny_voca" && (name.rfind("a.gen.prosody.", 0) == 0 || name.rfind("a.gen.acoustic.", 0) == 0)) {
                 // The model loader registers both frame stacks against their original extents.
                 continue;
             }
-            if (clip.model.proj_type == PROJECTOR_TYPE_YUE2_GEN &&
+            if (generator == "yue2_gen" &&
                     (name.rfind("a.gen.nar.blk.", 0) == 0 || name.rfind("a.gen.nar.output_norm.", 0) == 0)) {
                 continue; // The Qwen3 NAR context registers these same physical tensors itself.
             }
-            if (clip.model.proj_type == PROJECTOR_TYPE_VOXCPM2_GEN && name.rfind("a.gen.res.", 0) == 0) {
+            if (generator == "voxcpm2_gen" && name.rfind("a.gen.res.", 0) == 0) {
                 continue; // the separate llama context indexes these tensors
             }
-            const bool moshi_table = clip.model.proj_type == PROJECTOR_TYPE_MOSHI_GEN && name == "mm.a.code_embd.weight";
+            const bool moshi_table = generator == "moshi_gen" && name == "mm.a.code_embd.weight";
             if (!moshi_table && name.rfind(include_speaker ? "a." : "a.gen.", 0) != 0 && name.rfind("voice.", 0) != 0 &&
-                    !(include_speaker && clip.model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN && name.rfind("mm.a.fc.", 0) == 0)) {
+                    !(include_speaker && generator == "qwen3tts_gen" && name.rfind("mm.a.fc.", 0) == 0)) {
                 continue;
             }
             auto * tensor = ggml_dup_tensor(clip.ctx_data.get(), location.meta);
             ggml_set_name(tensor, name.c_str());
             generator_tensors.push_back(&location);
         }
-        load_tensor_data(clip, generator_tensors);
+        if (!metadata_only) { load_tensor_data(clip, generator_tensors); }
     }
 
     void load_moshi(clip_ctx & clip, int expected_width) {
@@ -4432,7 +4453,7 @@ struct clip_model_loader {
                 !(hp.eps > 0) || input_heads != 8 || input_layers != 8) {
             throw std::runtime_error("incompatible Hibiki projector geometry");
         }
-        load_audio_generator_tensors(clip, false, true);
+        load_audio_generator_tensors(clip);
     }
 
     void load_code_predictor_geometry(clip_ctx & clip, int expected_width) {
@@ -4463,8 +4484,7 @@ struct clip_model_loader {
         proj.clear();
         get_string("clip.audio.projector_type", proj, false);
         has_speaker = proj == "qwen3tts_spkenc" && tensor_meta("a.conv1d.0.weight");
-        const bool has_reference = tensor_meta("a.gen.enc.quant.rest.codebook.weight") != nullptr;
-        load_audio_generator_tensors(clip, false, has_speaker || has_reference);
+        load_audio_generator_tensors(clip);
     }
 
     void load_fish_tts(clip_ctx & clip, int expected_width, bool drama, bool speaker) {
@@ -4487,7 +4507,7 @@ struct clip_model_loader {
                 throw std::runtime_error("the Fish Audio sidecar has no matching reference speaker encoder");
             }
         }
-        load_audio_generator_tensors(clip, false, speaker);
+        load_audio_generator_tensors(clip, speaker);
     }
 
     void load_voxcpm2(clip_ctx & clip, int expected_width, bool speaker) {
@@ -4516,7 +4536,7 @@ struct clip_model_loader {
                 throw std::runtime_error("VoxCPM2 voice cloning requires the AudioVAE encoder");
             }
         }
-        load_audio_generator_tensors(clip, false, speaker);
+        load_audio_generator_tensors(clip, speaker);
     }
 
     void load_zonos3(clip_ctx & clip, int expected_width, std::vector<std::string> & voices) {
@@ -4565,7 +4585,7 @@ struct clip_model_loader {
                 throw std::runtime_error("invalid Zonos3 speaker projection geometry");
             }
         }
-        load_audio_generator_tensors(clip, false, has_speaker);
+        load_audio_generator_tensors(clip);
     }
 
     void load_lfm3a_generator(clip_ctx & clip, int expected_width, clip_lfm3a_generation & sampling) {
@@ -4596,7 +4616,7 @@ struct clip_model_loader {
                 sampling.top_k < 0 || sampling.penalty_last_n < 0) {
             throw std::runtime_error("invalid LFM3 Audio generator geometry or sampling parameters");
         }
-        load_audio_generator_tensors(clip, false);
+        load_audio_generator_tensors(clip);
     }
 
     void load_pockettts(clip_ctx & clip, int expected_width, clip_pockettts_info & info) {
@@ -4629,7 +4649,7 @@ struct clip_model_loader {
                 throw std::runtime_error("invalid Pocket TTS speaker encoder geometry");
             }
         }
-        load_audio_generator_tensors(clip, false, info.has_speaker_encoder);
+        load_audio_generator_tensors(clip);
         if (info.default_voice.empty()) {
             for (auto * tensor = ggml_get_first_tensor(clip.ctx_data.get()); tensor;
                     tensor = ggml_get_next_tensor(clip.ctx_data.get(), tensor)) {
@@ -4660,7 +4680,7 @@ struct clip_model_loader {
         if (hp.projection_dim != 80 || hp.n_embd != 512 || hp.n_head != 8 || hp.eps <= 0.0f) {
             throw std::runtime_error("invalid Chatterbox projector geometry");
         }
-        load_audio_generator_tensors(clip, false, true);
+        load_audio_generator_tensors(clip);
 
         auto get_tensor = [&](const std::string & name, bool required = true) {
             auto * tensor = ggml_get_tensor(clip.ctx_data.get(), name.c_str());
@@ -4927,7 +4947,7 @@ struct clip_model_loader {
             throw std::runtime_error("invalid Soprano Vocos projector");
         }
         model.proj_type = PROJECTOR_TYPE_SOPRANO;
-        load_audio_generator_tensors(clip, false);
+        load_audio_generator_tensors(clip);
     }
 
     void load_music_generator(clip_ctx & clip, const std::string & expected_type, int expected_width) {
@@ -4958,7 +4978,7 @@ struct clip_model_loader {
             hp.patch_size = 1;
             hp.audio_sample_rate = 44100;
         }
-        load_audio_generator_tensors(clip, false);
+        load_audio_generator_tensors(clip);
     }
 
     void load_kokoro(clip_ctx & clip, int expected_width, std::string & default_voice) {
@@ -4972,7 +4992,7 @@ struct clip_model_loader {
             throw std::runtime_error("Kokoro projector and phoneme encoder have different embedding widths");
         }
         get_string("clip.gen.audio.default_voice", default_voice, false);
-        load_audio_generator_tensors(clip, false);
+        load_audio_generator_tensors(clip);
         if (default_voice.empty()) {
             for (auto * tensor = ggml_get_first_tensor(clip.ctx_data.get()); tensor;
                     tensor = ggml_get_next_tensor(clip.ctx_data.get(), tensor)) {
@@ -5000,7 +5020,7 @@ struct clip_model_loader {
             throw std::runtime_error("unsupported Tiny-Voca projector dimensions");
         }
 
-        load_audio_generator_tensors(clip, true);
+        load_audio_generator_tensors(clip);
 
         auto tensor = [&](const char * name, std::initializer_list<int64_t> dims) {
             auto * t = ggml_get_tensor(clip.ctx_data.get(), name);
@@ -5321,39 +5341,53 @@ struct clip_model_loader {
     }
 };
 
-size_t mtmd_projector_gpu_bytes(const char * fname, ggml_backend_dev_t device, size_t available) {
-    if (!fname || !device || !available || ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+bool mtmd_projector_fit(const char * fname, ggml_backend_dev_t device, size_t available,
+        bool generation, bool speaker_requested, mtmd_projector_placement * result) {
+    if (!fname || !device || !result || ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU ||
             ssd::gpu::shares_host_memory(device)) {
-        return 0;
+        return false;
     }
     try {
         clip_model_loader loader(fname, nullptr);
         const clip_context_params params {};
         const bool can_stream = ssd::gpu::dense_transport(ssd::gpu::provider_for_device(device));
-        size_t resident = 0;
-        bool skip_audio = false;
-        const auto count = [&](clip_modality modality) {
-            clip_ctx clip(params, true);
-            loader.load_hparams(clip.model, modality);
-            loader.load_tensors(clip, true);
+        mtmd_projector_placement placement {};
+        const auto count = [&](clip_ctx & clip) {
             const auto plan = clip_plan_projector(clip.ctx_data.get(), device, available, can_stream);
-            for (size_t i = 0; i < plan.count; ++i) {
-                resident += ggml_nbytes(plan.slots[i].tensor);
+            for (size_t i = 0; i < plan.slots.size(); ++i) {
+                const size_t bytes = ggml_nbytes(plan.slots[i].tensor);
+                placement.tensor_bytes += bytes;
+                if (i < plan.count) { placement.resident_bytes += bytes; }
             }
+            placement.allocation_bytes += plan.device_bytes;
             available -= plan.device_bytes;
-            return clip.proj_type() == PROJECTOR_TYPE_GEMMA3NV;
         };
-        if (loader.has_vision) {
-            skip_audio = count(CLIP_MODALITY_VISION);
+        if (generation) {
+            clip_ctx clip(params, true);
+            loader.load_audio_generator_tensors(clip, speaker_requested, true);
+            count(clip);
+        } else {
+            const auto encoder = [&](clip_modality modality) {
+                clip_ctx clip(params, true);
+                loader.load_hparams(clip.model, modality);
+                loader.load_tensors(clip, true);
+                count(clip);
+                return clip.proj_type();
+            };
+            const bool combined = loader.has_vision && encoder(CLIP_MODALITY_VISION) == PROJECTOR_TYPE_GEMMA3NV;
+            if (loader.has_audio && !combined) { encoder(CLIP_MODALITY_AUDIO); }
         }
-        if (loader.has_audio && !skip_audio) {
-            count(CLIP_MODALITY_AUDIO);
-        }
-        return resident;
+        *result = placement;
+        return true;
     } catch (const std::exception & e) {
         LOG_DBG("%s: could not size projector weights: %s\n", __func__, e.what());
-        return 0;
+        return false;
     }
+}
+
+size_t mtmd_projector_gpu_bytes(const char * fname, ggml_backend_dev_t device, size_t available) {
+    mtmd_projector_placement result {};
+    return mtmd_projector_fit(fname, device, available, false, false, &result) ? result.resident_bytes : 0;
 }
 
 clip_ctx * clip_init_tiny_voca(const char * fname, clip_context_params params, ggml_ssd_weights * weights) {

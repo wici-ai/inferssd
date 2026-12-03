@@ -1290,6 +1290,11 @@ llama_build_and_test(test-mtmd-c-api.c)
 target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
 unset(LLAMA_TEST_NAME)
 
+llama_build_and_test(test-mtmd-generator-placement.cpp)
+target_link_libraries(test-mtmd-generator-placement PRIVATE mtmd)
+target_include_directories(test-mtmd-generator-placement PRIVATE ../ggml/src)
+inferssd_ci_test(test-mtmd-generator-placement test-mtmd-generator-placement)
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)

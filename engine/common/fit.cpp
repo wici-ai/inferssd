@@ -866,11 +866,12 @@ common_ssd_weight_plan common_auto_weight_plan(const common_params & params,
     bool partial_projector = false;
     if (!params.mmproj.path.empty()) {
         projector = llama_gguf_weight_bytes(params.mmproj.path);
-        if (params.mmproj_use_gpu && params.ssd_projector_gpu_bytes) {
-            if (const auto on_gpu = params.ssd_projector_gpu_bytes(room)) {
-                projector -= std::min(projector, *on_gpu);
+        if (params.mmproj_use_gpu && params.ssd_projector_fit) {
+            if (const auto placed = params.ssd_projector_fit(room)) {
+                projector -= std::min(projector, placed->resident_bytes);
+                device_commit += placed->device_commit_bytes;
                 // Incremental GPU/host placement uses the projector's file-backed buffers.
-                partial_projector = projector > 0;
+                partial_projector = placed->resident_bytes < placed->tensor_bytes;
             }
         }
     }

@@ -1073,18 +1073,6 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
     return n;
 }
 
-#if defined(_WIN32)
-static ssd::host::optional_device_commit dense_commit_room(const llama_dense_homes & homes,
-        llama_ssd_context & runtime, uint64_t future_device) {
-    const auto host = runtime.host->state();
-    uint64_t commit = 0;
-    if (!host || !ssd::host::native::commit_available(commit)) { return {0, 0}; }
-    const uint64_t host_keep = ssd::host::add(host.value.floor, host.value.pending_bytes);
-    return ssd::host::dense_device_commit_budget(commit, host_keep, future_device,
-            ssd::stream::runtime::ring_bytes_for(homes.largest()), runtime.stream.ring_bytes());
-}
-#endif
-
 void llama_context::hold_dense_layers() {
     llama_dense_homes * homes = model.dense_homes();
     if (!homes || homes->empty() || !homes->next_bytes() || !ssd_runtime || !ssd_runtime->services.gpu_transport) {
@@ -1101,27 +1089,17 @@ void llama_context::hold_dense_layers() {
     if (free < keep || free - keep < homes->next_bytes()) {
         return;
     }
-    std::function<bool(size_t)> admit_device;
-#if defined(_WIN32)
-    if (ssd_runtime->host && llama_ssd_device_charges_host_commit(homes->device())) {
-        admit_device = [this, homes, future_device](size_t bytes) {
-            // Each successfully placed layer is included in the next OS sample.
-            // A host-side copy ticket already open is still pending.
-            const auto room = dense_commit_room(*homes, *ssd_runtime, future_device);
-            if (bytes <= room.spare) { return true; }
-            LLAMA_LOG_INFO("hold_dense_layers: WDDM shared commit keeps the next %.2f MiB layer on SSD (%.2f MiB available for optional residency)\n",
-                    bytes / 1048576.0, room.spare / 1048576.0);
-            return false;
-        };
-        if (!admit_device(homes->next_bytes())) { return; }
-    }
-#endif
+    const auto required_ring = ssd::stream::runtime::ring_bytes_for(homes->largest());
+    auto commit = homes->commit_request(ssd_runtime->host.get(), future_device,
+            required_ring, ssd_runtime->stream.ring_bytes());
+    if (!homes->commit_fits(commit, homes->next_bytes())) { return; }
     if (sched) { ggml_backend_sched_synchronize(sched.get()); }
     // the ring was cut for every matrix streamed: a new one for those that still stream
     ssd_runtime->stream.release_ring();
     ggml_backend_dev_memory(homes->device(), &free, &total);
     const size_t pinned_before = homes->pinned_bytes();
-    homes->hold(free > keep ? size_t(free - keep) : 0, ssd_runtime->host.get(), admit_device);
+    commit.allocated_ring = ssd_runtime->stream.ring_bytes();
+    homes->hold(free > keep ? size_t(free - keep) : 0, ssd_runtime->host.get(), commit);
     if (homes->pinned_bytes() != pinned_before && ssd_runtime->host) {
         (void) ssd_runtime->host->note_known_memory_change(); // the held layers' pinned copies went
     }
@@ -1143,10 +1121,12 @@ void llama_context::trim_dense_layers_for_host_commit() {
             !llama_ssd_device_charges_host_commit(homes->device())) { return; }
     // The preceding synchronized graph already committed its working buffers.
     // Preserve the configured device reserve for new work and any pending ring.
-    const auto room = dense_commit_room(*homes, *ssd_runtime, ssd_runtime->services.gpu_reserve_bytes);
-    if (room.shortage && give_dense_layers(size_t(std::min<uint64_t>(room.shortage, SIZE_MAX)), true)) {
+    const auto commit = homes->commit_request(ssd_runtime->host.get(), ssd_runtime->services.gpu_reserve_bytes,
+            ssd::stream::runtime::ring_bytes_for(homes->largest()), ssd_runtime->stream.ring_bytes());
+    const auto room = homes->commit_room(commit);
+    if (room && room->shortage && give_dense_layers(size_t(std::min<uint64_t>(room->shortage, SIZE_MAX)), true)) {
         LLAMA_LOG_INFO("%s: reclaimed optional dense residency at a WDDM commit shortage of %.2f MiB\n",
-                __func__, room.shortage / 1048576.0);
+                __func__, room->shortage / 1048576.0);
     }
 #endif
 }

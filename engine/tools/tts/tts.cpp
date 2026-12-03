@@ -713,9 +713,7 @@ static std::optional<int> run_audio_generator(common_params params) {
             params.kv_unified = true;
         }
         common_ssd_enable_auto_host_limit(params);
-        if (music3 || yue2) {
-            mtmd_configure_ssd_projector_fit(params);
-        }
+        mtmd_configure_ssd_projector_fit(params, true);
         auto initialized = common_init_from_params(params);
         const auto * model = initialized->model();
         auto * ctx = initialized->context();

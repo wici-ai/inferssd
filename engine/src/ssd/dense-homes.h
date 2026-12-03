@@ -2,13 +2,24 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include "../../ggml/src/ggml-ssd/host/room.h"
 #include "llama.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
+
+namespace ssd { namespace host { class context_client; } }
+
+struct llama_dense_commit_request {
+    ssd::host::context_client * host = nullptr;
+    uint64_t future_device = 0;
+    uint64_t required_ring = 0;
+    uint64_t allocated_ring = 0;
+};
 
 // Whether a GPU's backend streams the weights a context keeps in host memory to it (the SSD provider's transport):
 // a discrete GPU of such a backend can run every layer while its memory holds only some of them.
@@ -70,7 +81,11 @@ public:
     // holds the next layers in order while their copies fit in `budget` bytes of the device's memory: the bytes held
     // anew; a layer held gives up its pinned copy. The work queued on the device must not read the matrices meanwhile.
     LLAMA_API size_t hold(size_t budget, void * host);
-    size_t hold(size_t budget, void * host, const std::function<bool(size_t)> & admit_device);
+    LLAMA_API llama_dense_commit_request commit_request(ssd::host::context_client * host, uint64_t future_device,
+            uint64_t required_ring, uint64_t allocated_ring) const;
+    static std::optional<ssd::host::optional_device_commit> commit_room(const llama_dense_commit_request & request);
+    static bool commit_fits(const llama_dense_commit_request & request, size_t bytes);
+    LLAMA_API size_t hold(size_t budget, void * host, const llama_dense_commit_request & commit);
     // a pinned copy of the next streamed layer without one, the last in order first (the last to be held again): false
     // when there is none or it cannot be had
     bool pin_next();

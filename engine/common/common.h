@@ -446,6 +446,12 @@ struct lr_opt {
 
 struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
 
+struct common_ssd_projector_placement {
+    uint64_t tensor_bytes;
+    uint64_t resident_bytes;
+    uint64_t device_commit_bytes;
+};
+
 struct common_ssd_device_room {
     ggml_backend_dev_t device;
     uint64_t bytes;
@@ -599,7 +605,7 @@ struct common_params {
     bool ssd_auto_experts = true;
     bool ssd_auto_parallel = false;
     // Projector payload assigned to discrete GPU memory, or no discrete projector device.
-    std::function<std::optional<uint64_t>(const std::vector<common_ssd_device_room> &)> ssd_projector_gpu_bytes;
+    std::function<std::optional<common_ssd_projector_placement>(const std::vector<common_ssd_device_room> &)> ssd_projector_fit;
     bool defer_experts     = false; // defer expert mmap residency
 
     bool single_turn       = false; // single turn chat conversation
