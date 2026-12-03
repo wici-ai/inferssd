@@ -44,6 +44,8 @@ if mode != 'missing':
     result = {'input_tokens': 614, 'output_tokens': 96, 'prompt_sha256': 'a' * 64,
               'metrics': {'ttft_s': 1 if os.environ['INFERSSD_ARM'] == 'A' else 2}}
     if mode == 'wrong': result['input_tokens'] = 613
+    if mode == 'bad-metadata': result['metadata'] = {'uncertainty': float('nan')}
+    if mode == 'unrepresentable-metric': result['metrics']['ttft_s'] = 10 ** 400
     pathlib.Path(os.environ['INFERSSD_RESULT_PATH']).write_text(json.dumps(result))
 ''')
     config = {"protocol": {"input_tokens": 614, "output_tokens": 96, "prompt_sha256": "a" * 64},
@@ -121,7 +123,7 @@ def test_active_stop_terminates_owned_arm_and_records_rest(setup):
             process.wait(timeout=8)
 
 
-@pytest.mark.parametrize("mode", ["fail", "missing", "wrong"])
+@pytest.mark.parametrize("mode", ["fail", "missing", "wrong", "bad-metadata", "unrepresentable-metric"])
 def test_bad_second_arm_stops_without_retry_or_filtering(setup, mode):
     root, config = setup
     config["arms"]["B"]["argv"][-1] = mode
