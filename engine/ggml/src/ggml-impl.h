@@ -2,6 +2,9 @@
 
 // GGML internal header
 
+// MUL_MAT_ID with SSD expert stride and GGUF offsets in op_params[9:11].
+#define GGML_METAL_INKLING_RESIDENT_PROJECTION 0x494e4b4d
+
 #include "ggml.h"
 #include "gguf.h"
 

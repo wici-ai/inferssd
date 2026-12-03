@@ -24,6 +24,9 @@
 #define N_R0_Q1_0 8
 #define N_SG_Q1_0 2
 
+#define N_R0_Q2_0 4
+#define N_SG_Q2_0 2
+
 #define N_R0_Q4_0 4
 #define N_SG_Q4_0 2
 
@@ -565,7 +568,8 @@ typedef struct {
     int32_t  ne0;
     int32_t  ne1;
     uint64_t nb1;
-    int32_t  nr0;
+    int32_t nr0;
+    uint32_t start, step;
 } ggml_metal_kargs_mul_mv_id;
 
 // NORM

@@ -1,25 +1,25 @@
 #include "llama-graph.h"
 
-#include "llama-impl.h"
-#include "llama-kimi-compat.h"
-#include "llama-model.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
+#include "llama-impl.h"
+#include "llama-kimi-compat.h"
+#include "llama-kv-cache-dsa.h"
+#include "llama-kv-cache-dsv4.h"
+#include "llama-kv-cache-iswa.h"
+#include "llama-kv-cache.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-recurrent.h"
+#include "llama-mmap.h"
+#include "llama-model.h"
 #include "ssd/cpu-runtime.h"
+#include "ssd/inkling-resident-window.h"
 #include "ssd/model-adapter.h"
 
-#include "llama-kv-cache.h"
-#include "llama-kv-cache-dsa.h"
-#include "llama-kv-cache-iswa.h"
-#include "llama-mmap.h"
-#include "llama-kv-cache-dsv4.h"
-#include "llama-memory-hybrid.h"
-#include "llama-memory-hybrid-iswa.h"
-#include "llama-memory-recurrent.h"
-
-#include <cassert>
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -2278,6 +2278,37 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         measure_grouped = cparams.ssd_measure_experts && adapted.accepted() &&
             can_measure_grouped_experts(backend_cpu, inputs);
     }
+    if (inkling_resident::active && arch == LLM_ARCH_INKLING2_LOOP && cpu_sink_decode && n_tokens == 1) {
+        // Duplicated expert IDs retain their individual route weights and ordered contribution.
+        const int physical = hparams.inkling2_weight_layer(il);
+        auto &    window   = *inkling_resident::active;
+        auto *    x        = ggml_reshape_3d(ctx0, cur, n_embd, 1, 1);
+        auto *    source   = window.find(physical);
+        GGML_ASSERT(source);
+        auto * packed    = ggml_cast(ctx0, x, GGML_TYPE_Q8_K);
+        x                = source->layer.type[0] == GGML_TYPE_IQ1_S ? packed : ggml_cast(ctx0, packed, GGML_TYPE_F32);
+        auto *      up   = inkling_resident::projection(ctx0, window.weight(ctx0, physical, 0), x, selected_experts);
+        auto *      gate = inkling_resident::projection(ctx0, window.weight(ctx0, physical, 1), x, selected_experts);
+        const float beta = hparams.situ_beta, linear = hparams.situ_linear_beta;
+        auto *      act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, gate, 1.0f / beta)), beta);
+        act             = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, gate));
+        if (linear > 0) {
+            up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f / linear)), linear);
+        }
+        act               = ggml_mul(ctx0, act, up);
+        act               = ggml_cast(ctx0, ggml_cast(ctx0, act, GGML_TYPE_Q8_0), GGML_TYPE_F32);
+        auto * down       = inkling_resident::projection(ctx0, window.weight(ctx0, physical, 2), act, selected_experts);
+        auto * weighted   = ggml_mul(ctx0, down, weights);
+        ggml_tensor * sum = nullptr;
+        for (int r = 0; r < n_expert_used; ++r) {
+            auto * row = ggml_view_2d(ctx0, weighted, n_embd, 1, weighted->nb[2], r * weighted->nb[1]);
+            sum        = sum ? ggml_add(ctx0, sum, row) : row;
+        }
+        cb(sum, "inkling_resident_expert_output", il);
+        ggml_build_forward_expand(gf, sum);
+        return sum;
+    }
+
     if (run_grouped || measure_grouped) {
         const auto & execution = adapted.execution;
 

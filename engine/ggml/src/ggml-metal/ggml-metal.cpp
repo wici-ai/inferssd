@@ -781,6 +781,9 @@ static ggml_backend_buffer_t ggml_backend_metal_device_buffer_mapped(ggml_backen
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
 
     ggml_metal_buffer_t res = ggml_metal_buffer_map(ctx_dev, ptr, size, max_tensor_size);
+    if (!res) {
+        return nullptr;
+    }
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx_dev);
 
@@ -1084,6 +1087,11 @@ static bool ggml_backend_metal_device_shares_host_memory(ggml_backend_dev_t dev)
     return ggml_metal_device_get_props(ctx_dev)->has_unified_memory;
 }
 
+static bool ggml_backend_metal_device_supports_inkling_resident(ggml_backend_dev_t dev) {
+    auto * props = ggml_metal_device_get_props((ggml_metal_device_t) dev->context);
+    return props->has_unified_memory && props->has_simdgroup_reduction;
+}
+
 // ggml_backend_dev_buffer_type_growable: the device's growable buffer type, null without shared buffers
 static ggml_backend_buffer_type_t ggml_backend_metal_device_buffer_type_growable(ggml_backend_dev_t dev) {
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
@@ -1122,6 +1130,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_ssd_dev_ungated_relu_sqr") == 0) {
         return (void *)ggml_backend_metal_device_shares_host_memory;
+    }
+    if (strcmp(name, "ggml_backend_ssd_dev_supports_inkling_resident") == 0) {
+        return (void *)ggml_backend_metal_device_supports_inkling_resident;
     }
     if (strcmp(name, "ggml_backend_dev_buffer_type_growable") == 0) {
         return (void *)ggml_backend_metal_device_buffer_type_growable;
