@@ -4549,6 +4549,7 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
             }
             // the prefill holds a PiB of pages: no growth of the cache fits beside them
             ssd_cpu_sink_cache_prefill_room(h.sink.get(), uint64_t(1) << 50, 0, 0);
+            const auto after_reclaim = cache_snapshot(h.sink.get());
             prefill_ptr prefill(ssd_cpu_prefill_create(h.sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
             require(bool(prefill), error);
             const auto measured = run(h, prefill.get(), ids, uint64_t(f.experts), false);
@@ -4556,9 +4557,13 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
             require(same_bits(measured.y2, y2) && same_bits(ahead.y1, y1) && same_bits(ahead.y2, y2),
                     "fresh slots without room: output differs from the graph");
             const auto s = cache_snapshot(h.sink.get());
-            // with no geometry, the room for its metadata is refused; with one, the room for the fresh slots
-            require(!ahead.layer2.ram_experts && !field(ahead.log, planner, "next_planned") &&
-                    !field(ahead.log, planner, "fresh") && field(ahead.log, planner, "no_room") == uint64_t(decoded) &&
+            // The ledger can refuse a fresh slot directly, or reclaim every enabled slot before planning.
+            const auto no_room = field(ahead.log, planner, "no_room");
+            const bool drained = after_reclaim.shrink_ops && !after_reclaim.enabled_bytes && after_reclaim.released_bytes >= stride;
+            const bool refused = (decoded && no_room == 1) ||
+                (!no_room && field(ahead.log, planner, "no_slot") && (!decoded || drained));
+            require(refused && !ahead.layer2.ram_experts && !field(ahead.log, planner, "next_planned") &&
+                    !field(ahead.log, planner, "fresh") && !field(ahead.log, served, "issued") && !field(ahead.log, served, "read") &&
                     !s.mapped_bytes && !s.committed_bytes && (decoded || !s.capacity_bytes) && !pending(h),
                     std::string("fresh slots without room") + (decoded ? " after decode" : "") +
                     ": the read-ahead read, mapped or committed: " + ahead.log.substr(0, 800));
