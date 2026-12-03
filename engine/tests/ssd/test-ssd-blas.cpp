@@ -22,6 +22,13 @@ struct matmul_shape {
 };
 
 constexpr matmul_shape quantized_shape{GGML_TYPE_Q8_0, 384, 1536, 48};
+const ggml_ssd_blas * native_blas = nullptr;
+size_t blas_executions = 0;
+
+void record_blas_compute(ggml_backend_t backend, ggml_tensor * node, void * workspace) {
+    ++blas_executions;
+    native_blas->compute(backend, node, workspace);
+}
 
 struct temporary_weights {
     std::filesystem::path path = std::filesystem::temp_directory_path() /
@@ -134,18 +141,23 @@ int main() {
     constexpr size_t large = 8 * 1024 * 1024;
     const auto resident = run(blas, input, file, quantized, 0);
     const auto ordinary_cpu = run(cpu, input, file, quantized, small);
-    set_provider(cpu, get_provider(blas));
+    native_blas = get_provider(blas);
+    GGML_ASSERT(native_blas);
+    const ggml_ssd_blas observed{blas, native_blas->workspace, record_blas_compute};
+    set_provider(cpu, &observed);
     const auto admitted = run(cpu, input, file, quantized, large);
     const auto refused = run(cpu, input, file, quantized, small);
 
     GGML_ASSERT(admitted == resident);
     GGML_ASSERT(refused == ordinary_cpu);
     GGML_ASSERT(admitted != refused);
+    GGML_ASSERT(blas_executions == 1);
 
     ggml_backend_t backends[] = {cpu};
     auto * scheduled = ggml_backend_sched_new(backends, nullptr, 1, 16, false, true);
     ggml_backend_sched_set_ssd_staged_backends(scheduled, nullptr, blas, false);
     GGML_ASSERT(run(cpu, input, file, quantized, large, scheduled, GGML_SSD_STAGED_BLAS) == resident);
+    GGML_ASSERT(blas_executions == 2);
     ggml_backend_sched_reset(scheduled);
     GGML_ASSERT(run(cpu, input, file, quantized, small, scheduled, GGML_SSD_STAGED_CPU) == ordinary_cpu);
 
@@ -181,6 +193,7 @@ int main() {
     auto * cpu_only = ggml_backend_sched_new(backends, nullptr, 1, 16, false, false);
     ggml_backend_sched_set_ssd_staged_backends(cpu_only, nullptr, blas, false);
     GGML_ASSERT(run(cpu, input, file, quantized, large, cpu_only, GGML_SSD_STAGED_CPU) == ordinary_cpu);
+    GGML_ASSERT(blas_executions == 2);
     ggml_backend_sched_free(cpu_only);
 
     ggml_backend_free(cpu);
