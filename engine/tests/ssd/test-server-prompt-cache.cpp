@@ -207,6 +207,12 @@ static std::vector<int64_t> prompt_batches(int64_t n_start, int64_t n_prompt, co
 }
 
 static void test_prompt_batches_stop_at_shared_prefix_and_end() {
+    require(prompt_batches(0, 32, shared_at(0), 512) == std::vector<int64_t>({ 32 }),
+            "a short prompt fits in one batch when it cannot save a checkpoint");
+    require(prompt_batches(0, 63, shared_at(40), 32, true) == std::vector<int64_t>({ 32, 31 }),
+            "short prompts still respect batch capacity with branch checkpoints enabled");
+    require(prompt_batches(0, 64, shared_at(0), 512) == std::vector<int64_t>({ 60, 4 }),
+            "the first checkpoint-eligible prompt keeps the end stop");
     // a new conversation behind a system prompt and tools of 8503 tokens: the prefix, the rest, the last 4 tokens
     require(prompt_batches(0, 8673, shared_at(8503), 65536) == std::vector<int64_t>({ 8503, 166, 4 }),
             "a new prompt stops after its shared prefix and 4 tokens before its end");

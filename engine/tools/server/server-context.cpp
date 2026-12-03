@@ -3781,7 +3781,7 @@ private:
                     const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx), slot.id);
 
                     // no need for empty or small checkpoints
-                    do_checkpoint = do_checkpoint && (pos_min >= 0 && slot.prompt.n_tokens() >= 64);
+                    do_checkpoint = do_checkpoint && pos_min >= 0 && slot.prompt.n_tokens() >= server_prompt_min_checkpoint_tokens;
 
                     // do not checkpoint after mtmd chunks
                     do_checkpoint = do_checkpoint && !has_mtmd;
