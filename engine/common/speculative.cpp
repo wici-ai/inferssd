@@ -641,7 +641,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
         taps.assign(ids, ids + count);
         char target_arch[32] = {};
         llama_model_meta_val_str(target_model, "general.architecture", target_arch, sizeof(target_arch));
-        const bool has_final_tap = lilicorr || std::strcmp(target_arch, "qwen3") == 0 ||
+        const bool has_final_tap = lilicorr || std::strcmp(target_arch, "qwen3") == 0 || std::strcmp(target_arch, "ergo") == 0 ||
                 std::strcmp(target_arch, "mistral-large4") == 0 || std::strcmp(target_arch, "deepseek4") == 0 ||
                 std::strcmp(target_arch, "inkling2") == 0 ||
                 std::strcmp(target_arch, "inkling2_loop") == 0 || std::strcmp(target_arch, "minimax-m3") == 0 ||
@@ -1761,7 +1761,7 @@ common_speculative * common_speculative_init(
                             std::strcmp(target_arch, "deepseek4") == 0 || std::strcmp(target_arch, "deepseek41") == 0 ||
                             std::strcmp(target_arch, "gemma4") == 0 || std::strcmp(target_arch, "minimax-m3") == 0 ||
                             std::strcmp(target_arch, "bailingmoe3") == 0 || std::strcmp(target_arch, "nemotron_h") == 0 ||
-                            std::strcmp(target_arch, "nemotron_h_moe") == 0 || lfm2)) ||
+                            std::strcmp(target_arch, "nemotron_h_moe") == 0 || std::strcmp(target_arch, "ergo") == 0 || lfm2)) ||
                         ((selector_top_k || dspark) &&
                         (std::strcmp(target_arch, "qwen35") == 0 || std::strcmp(target_arch, "qwen35moe") == 0 ||
                             std::strcmp(target_arch, "qwen4exp") == 0 || std::strcmp(target_arch, "inkling2") == 0 ||

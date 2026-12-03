@@ -15,10 +15,13 @@ llm_build_ergo::llm_build_ergo(const llama_model & model, const llm_graph_params
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    const bool extract_last = size_t(n_layer) < cparams.embeddings_layer_inp.size() &&
+                              cparams.embeddings_layer_inp[n_layer];
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
+        res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
 
@@ -49,7 +52,7 @@ llm_build_ergo::llm_build_ergo(const llama_model & model, const llm_graph_params
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
         }
 
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (il == n_layer - 1 && inp_out_ids && !extract_last) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -114,6 +117,12 @@ llm_build_ergo::llm_build_ergo(const llama_model & model, const llm_graph_params
         inpL = cur;
     }
 
+    if (extract_last) {
+        res->t_layer_inp[n_layer] = inpL;
+        if (inp_out_ids) {
+            inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
+        }
+    }
     cur = inpL;
 
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
