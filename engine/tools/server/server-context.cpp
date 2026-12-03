@@ -1226,8 +1226,11 @@ private:
             return false;
         }
         const std::string_view arch = gguf_get_val_str(header.get(), arch_key);
-        if (arch == "dflash" || arch == "eagle3" || arch == "gemma4-assistant") {
-            SRV_ERR("draft model '%s' requires a target-conditioned decoding mode\n", draft.mparams.path.c_str());
+        if ((params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
+                params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) && arch != "dflash") {
+            SRV_ERR("%s requires a matching DFlash-family GGUF, got architecture '%s'\n",
+                    common_speculative_type_to_str(params_base.speculative.type).c_str(), arch.data());
             return false;
         }
 
@@ -1286,7 +1289,8 @@ private:
                     *params_dft.ssd_weight_auto_host_bytes);
         }
 
-        auto placement = common_context_params_to_llama(params_dft);
+        auto placement = common_speculative_paired_context(common_context_params_to_llama(params_dft),
+            ctx, arch == "gemma4-assistant");
         model_dft.reset(common_fit_and_load_model(params_dft, placement, model));
         if (!model_dft) {
             SRV_ERR("failed to load draft model, '%s'\n", draft.mparams.path.c_str());
@@ -1296,6 +1300,18 @@ private:
         draft_ssd_options = std::move(params_dft.ssd_options);
         draft.model = model_dft.get();
         draft.cparams = placement;
+        if (arch == "dflash") {
+            if (params_base.speculative.type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 &&
+                    params_base.speculative.type != COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK &&
+                    params_base.speculative.type != COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) {
+                params_base.speculative.type = llama_model_dflash_lilicorr_top_k(model_dft.get())
+                        ? COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR : COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+            }
+        } else if (arch == "eagle3") {
+            params_base.speculative.type = COMMON_SPECULATIVE_TYPE_EAGLE3;
+        } else if (arch == "gemma4-assistant") {
+            params_base.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT;
+        }
         return true;
     }
 
@@ -1469,6 +1485,17 @@ private:
                     SLT_INF(slot, "%s", "speculative decoding context initialized\n");
                 }
             }
+            if (!slot.spec && (params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_EAGLE3 ||
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT)) {
+                SRV_ERR("failed to initialize the requested %s context\n",
+                        common_speculative_type_to_str(params_base.speculative.type).c_str());
+                return false;
+            }
+
             SLT_INF(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
