@@ -247,8 +247,8 @@ if (TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
         target_compile_definitions(test-ssd-staged-batch PRIVATE INFERSSD_TEST_METAL)
         target_link_libraries(test-ssd-staged-batch PRIVATE ggml-metal)
         add_test(NAME ssd_staged_batch_metal_fallback COMMAND test-ssd-staged-batch --metal)
-        set_tests_properties(ssd_staged_batch_metal_fallback PROPERTIES LABELS main SKIP_RETURN_CODE 77 TIMEOUT 60)
-        inferssd_ci_test(test-ssd-staged-batch ssd_staged_batch_metal_fallback)
+        # This case requires a Metal device with shared buffers and BF16 matmul.
+        set_tests_properties(ssd_staged_batch_metal_fallback PROPERTIES LABELS "main;device" SKIP_RETURN_CODE 77 TIMEOUT 60)
     endif()
 endif()
 
