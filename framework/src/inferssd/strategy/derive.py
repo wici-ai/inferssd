@@ -223,6 +223,7 @@ def place_graph(
     """Choose the device before pricing its links and setting the expert cache."""
     readings = tier_gpus(runtime, characteristics) or ()
     cuda_order = tier_device_order(characteristics, runtime, "CUDA")
+    reserve_backends = schema()["properties"]["vram.reserve_mib"]["backend"].split(",")
     candidates = [
         (device.backend, normalize_pci_bus_id(device.pci_bus_id))
         for device in workload.devices
@@ -257,10 +258,11 @@ def place_graph(
         ):
             continue
         reserve = 0
-        if reading is not None:
-            reserve = reserve_mib if reserve_mib is not None else gpu_reserve_mib((reading,))
-        elif missing_tier_reading:
-            reserve = reserve_mib or 0
+        if device.backend in reserve_backends:
+            if reserve_mib is not None:
+                reserve = reserve_mib
+            elif reading is not None:
+                reserve = gpu_reserve_mib((reading,))
         shared = device.shared_memory or (force_unified and device.backend == "CUDA")
         free = gpu_room(
             device.free_bytes,

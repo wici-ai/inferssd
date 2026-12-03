@@ -352,7 +352,14 @@ def test_preview_keeps_dense_gpu_graph_when_experts_need_cpu(preview, tmp_path):
 @pytest.mark.parametrize("preview", ("CUDA",), indirect=True)
 @pytest.mark.parametrize("profile", (True, False))
 @pytest.mark.parametrize(
-    ("platform", "backend"), (("windows", "ROCm"), ("linux", "ROCm"), ("windows", "CUDA"))
+    ("platform", "backend"),
+    (
+        ("windows", "ROCm"),
+        ("linux", "ROCm"),
+        ("windows", "CUDA"),
+        ("windows", "Vulkan"),
+        ("linux", "Vulkan"),
+    ),
 )
 def test_preview_measured_resident_gpu_uses_cpu_experts_without_tier_reading(
     preview, tmp_path, monkeypatch, profile, platform, backend
@@ -426,10 +433,17 @@ def test_preview_measured_resident_gpu_uses_cpu_experts_without_tier_reading(
     device["free_bytes"] = 16 << 30
     assert preview_device(selected, reserve=4096)["--device"] == selected
     assert preview_device(None, budget=0, reserve=4097)["--device"] == "CPU"
-    with pytest.raises(ValueError, match="typed GPU execution requires the GPUs"):
-        preview_device(None, reserve=4097)
     with pytest.raises(ValueError, match=f"device {selected} cannot run this graph"):
         preview_device(selected, reserve=4097)
+
+    # The documented maximum reserve leaves 8 GiB for the 12 GiB native graph.
+    if backend == "Vulkan":
+        assert preview_device(None, reserve=8192)["--device"] == "CPU"
+    else:
+        with pytest.raises(ValueError, match="typed GPU execution requires the GPUs"):
+            preview_device(None, reserve=8192)
+    with pytest.raises(ValueError, match=f"device {selected} cannot run this graph"):
+        preview_device(selected, reserve=8192)
 
 
 def test_preview_missing_tier_reading_requires_a_resident_cpu_expert_route(tmp_path):
