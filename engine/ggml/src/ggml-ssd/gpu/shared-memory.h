@@ -2,6 +2,9 @@
 #pragma once
 
 #include "ggml-backend.h"
+#if defined(_WIN32)
+#include "../host/ledger-native.h"
+#endif
 
 namespace ssd { namespace gpu {
 
@@ -20,6 +23,20 @@ inline bool shares_host_memory(ggml_backend_dev_t device) {
     const auto shares = reg ? reinterpret_cast<bool (*)(ggml_backend_dev_t)>(
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_shares_host_memory")) : nullptr;
     return shares && shares(device);
+}
+
+inline bool charges_host_commit(ggml_backend_dev_t device) {
+#if defined(_WIN32)
+    if (device && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+        ggml_backend_dev_props props{};
+        ggml_backend_dev_get_props(device, &props);
+        uint64_t bytes;
+        return host::native::device_placement_room(bytes, props.device_id);
+    }
+#else
+    (void) device;
+#endif
+    return false;
 }
 
 }} // namespace ssd::gpu

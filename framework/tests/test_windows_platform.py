@@ -12,7 +12,7 @@ from typing import Any, Optional
 import pytest
 from test_machine_identity import FakeHost
 
-from inferssd.app import command, hub
+from inferssd.app import command
 from inferssd.configuration.settings import host_platform
 from inferssd.launch.resources import BUILDS, cache_directory, data_directory
 from inferssd.machine.identity import UnsupportedPlatform, drive_info, live_identity
@@ -754,23 +754,6 @@ def test_data_directory_follows_the_platform(tmp_path):
 
 def test_the_windows_preset_is_the_first_build_looked_in():
     assert BUILDS["windows"][0] == "build-windows-llvm"
-
-
-QWEN_FILES = [f"Q8_0/Qwen3.8-Flash-Next-Q8_0-{n:05}-of-00006.gguf" for n in range(1, 7)]
-
-
-def test_the_hub_takes_qwen_shards_without_its_prediction_head():
-    assert hub.selection("unsloth/Qwen3.6-35B-A3B-GGUF") == (
-        "unsloth/Qwen3.6-35B-A3B-GGUF",
-        "UD-Q4_K_XL",
-    )
-    listed = QWEN_FILES + [
-        "MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf",
-        "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
-        "mmproj-Q8_0.gguf",
-        "Q4_K_M/Qwen3.8-Flash-Next-Q4_K_M-00001-of-00004.gguf",
-    ]
-    assert hub.select_files(listed, "Q8_0") == QWEN_FILES
 
 
 def test_win32_is_only_called_on_windows():

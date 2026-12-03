@@ -11,13 +11,17 @@
 
 #include "build-info.h"
 #include "common.h"
+#include "fit.h"
 #include "ggml-cpu.h"
+#include "inferssd/options.h"
 #include "llama.h"
+#include "src/llama-ext.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "mtmd-ssd-fit.h"
 
 #include <algorithm>
 #include <cctype>
@@ -1015,6 +1019,7 @@ private:
 
     llama_batch batch {};
 
+    std::shared_ptr<llama_ssd_options> draft_ssd_options;
     llama_model_ptr model_dft;
 
     bool add_bos_token = true;
@@ -1057,14 +1062,6 @@ private:
     bool sleeping = false;
 
     void destroy() {
-        llama_init.reset();
-
-        threadpool.reset();
-        threadpool_batch.reset();
-
-        ctx = nullptr;
-        model = nullptr;
-
         mtmd_free(mctx);
         mctx = nullptr;
 
@@ -1073,6 +1070,18 @@ private:
                 slot.spec.reset();
             }
         }
+
+        model_dft.reset();
+        params_base.speculative.draft.model = nullptr;
+        draft_ssd_options.reset();
+
+        llama_init.reset();
+
+        threadpool.reset();
+        threadpool_batch.reset();
+
+        ctx = nullptr;
+        model = nullptr;
 
         llama_batch_free(batch);
     }
@@ -1201,6 +1210,85 @@ private:
         sleeping = new_state;
     }
 
+    bool load_separate_draft(std::optional<uint64_t> host_before_target) {
+        auto & draft = params_base.speculative.draft;
+        SRV_INF("loading draft model '%s'\n", draft.mparams.path.c_str());
+
+        auto params_dft = params_base;
+        params_dft.n_parallel   = 1;
+        params_dft.n_ctx        = draft.n_ctx == 0 ? llama_n_ctx_seq(ctx) : draft.n_ctx;
+        params_dft.n_batch      = llama_n_ctx_seq(ctx);
+        // Speculation batches the whole uncached draft prompt before submitting it.
+        params_dft.batch_explicit = true;
+        params_dft.devices      = draft.devices;
+        params_dft.model        = draft.mparams;
+        params_dft.n_gpu_layers = draft.n_gpu_layers;
+        params_dft.cache_type_k = draft.cache_type_k;
+        params_dft.cache_type_v = draft.cache_type_v;
+
+        if (draft.cpuparams.n_threads > 0) {
+            params_dft.cpuparams.n_threads       = draft.cpuparams.n_threads;
+            params_dft.cpuparams_batch.n_threads = draft.cpuparams_batch.n_threads;
+        }
+
+        params_dft.tensor_buft_overrides = draft.tensor_buft_overrides;
+        if (params_dft.tensor_buft_overrides.size() < llama_max_tensor_buft_overrides()) {
+            params_dft.tensor_buft_overrides.resize(llama_max_tensor_buft_overrides(), {nullptr, nullptr});
+        }
+
+        // The target and its projector are already loaded. Drafts use the same live
+        // host policy and never inherit the target's expert files or telemetry sink.
+        params_dft.mmproj = {};
+        params_dft.ssd_projector_fit = {};
+        params_dft.defer_experts = false;
+        params_dft.ssd_expert_batch_default = params_dft.ssd_expert_ubatch_default = 0;
+        params_dft.ssd_settings_file.clear();
+        params_dft.ssd_telemetry_file.clear();
+        params_dft.ssd_overrides.clear();
+        params_dft.ssd_layer_events = false;
+        params_dft.ssd_options.reset(llama_ssd_options_for_auxiliary_context(params_base.ssd_options.get()),
+            llama_ssd_options_free);
+        if (params_base.ssd_options && !params_dft.ssd_options) {
+            SRV_ERR("%s", "failed to copy SSD settings for the draft model\n");
+            return false;
+        }
+        params_dft.ssd_enabled = params_dft.ssd_options || params_dft.ssd_weight_budget || params_dft.ssd_weight_auto_host_bytes;
+        common_ssd_enable_auto_host_limit(params_dft);
+        if (params_dft.ssd_enabled && !params_dft.ssd_options) {
+            common_ssd_prepare(params_dft);
+        }
+        if (host_before_target && params_dft.ssd_weight_auto_host_bytes && !llama_model_ssd_weights(model)) {
+            // Even a cold mmap can later make the target's resident model pages live.
+            // Limit against the pre-load observation as well as the live room at fit time.
+            uint64_t resident = 0;
+            for (const auto & [buft, bytes] : llama_get_memory_breakdown(ctx)) {
+                const auto device = ggml_backend_buft_get_device(buft);
+                if (ggml_backend_buft_is_host(buft) || (device &&
+                        (ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU ||
+                            llama_ssd_device_shares_host_memory(device)))) {
+                    resident += bytes.model;
+                }
+            }
+            resident = common_ssd_weight_room(resident, llama_model_ssd_deferred_bytes(model));
+            const auto remaining = common_ssd_weight_room(*host_before_target, resident);
+            params_dft.ssd_weight_auto_host_bytes = std::min(*params_dft.ssd_weight_auto_host_bytes, remaining);
+            SRV_INF("draft host room after reserving target weights: %" PRIu64 " bytes\n",
+                    *params_dft.ssd_weight_auto_host_bytes);
+        }
+
+        auto placement = common_context_params_to_llama(params_dft);
+        model_dft.reset(common_fit_and_load_model(params_dft, placement, model));
+        if (!model_dft) {
+            SRV_ERR("failed to load draft model, '%s'\n", draft.mparams.path.c_str());
+            return false;
+        }
+
+        draft_ssd_options = std::move(params_dft.ssd_options);
+        draft.model = model_dft.get();
+        draft.cparams = placement;
+        return true;
+    }
+
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
@@ -1210,12 +1298,23 @@ private:
 
         params_base = params;
 
+        std::optional<uint64_t> host_before_target;
+        if (params_base.speculative.has_dft() && !params_base.ssd_weight_budget) {
+            try {
+                host_before_target = llama_ssd_host_fit(params_base.ssd_options.get(), 0,
+                    params_base.ssd_weight_auto_host_bytes.value_or(UINT64_MAX)).hard;
+            } catch (const std::runtime_error & error) {
+                SRV_DBG("could not measure host room before loading the target: %s\n", error.what());
+            }
+        }
+
         adapter_identities.clear();
         if (!params_base.cache_disk.empty() || params_base.cache_ram_mib != 0 || !params_base.slot_save_path.empty()) {
             for (const auto & adapter : params_base.lora_adapters) {
                 adapter_identities.push_back(server_adapter_file_identity(adapter.path));
             }
         }
+        mtmd_configure_ssd_projector_fit(params_base);
         llama_init = common_init_from_params(params_base);
         // Do not label loaded weights with a file that changed while they were loading.
         for (size_t i = 0; i < adapter_identities.size(); ++i) {
@@ -1247,42 +1346,6 @@ private:
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
-        if (params_base.speculative.has_dft()) {
-            // TODO speculative: move to common/speculative.cpp?
-            const auto & params_spec = params_base.speculative.draft;
-
-            SRV_INF("loading draft model '%s'\n", params_spec.mparams.path.c_str());
-
-            auto params_dft = params_base;
-
-            params_dft.n_parallel   = 1;
-            params_dft.n_ctx        = params_spec.n_ctx == 0 ? llama_n_ctx_seq(ctx) : params_spec.n_ctx;
-            params_dft.n_batch      = llama_n_ctx_seq(ctx);
-            params_dft.devices      = params_spec.devices;
-            params_dft.model        = params_spec.mparams;
-            params_dft.n_gpu_layers = params_spec.n_gpu_layers;
-            params_dft.cache_type_k = params_spec.cache_type_k;
-            params_dft.cache_type_v = params_spec.cache_type_v;
-
-            if (params_spec.cpuparams.n_threads > 0) {
-                params_dft.cpuparams.n_threads       = params_spec.cpuparams.n_threads;
-                params_dft.cpuparams_batch.n_threads = params_spec.cpuparams_batch.n_threads;
-            }
-
-            params_dft.tensor_buft_overrides = params_spec.tensor_buft_overrides;
-
-            auto mparams_dft = common_model_params_to_llama(params_dft);
-
-            model_dft.reset(llama_model_load_from_file(params_dft.model.path.c_str(), mparams_dft));
-            if (model_dft == nullptr) {
-                SRV_ERR("failed to load draft model, '%s'\n", params_dft.model.path.c_str());
-                return false;
-            }
-
-            params_base.speculative.draft.model = model_dft.get();
-            params_base.speculative.draft.cparams = common_context_params_to_llama(params_dft);
-        }
-
         std::string & mmproj_path = params_base.mmproj.path;
         if (!mmproj_path.empty()) {
             if (!is_resume) {
@@ -1299,6 +1362,7 @@ private:
             mparams.image_min_tokens = params_base.image_min_tokens;
             mparams.image_max_tokens = params_base.image_max_tokens;
             mparams.media_marker     = get_media_marker();
+            mparams.ssd_context      = ctx;
 
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model, mparams);
             if (mctx == nullptr) {
@@ -1316,6 +1380,10 @@ private:
                 params_base.n_cache_reuse = 0;
                 SRV_WRN("%s\n", "cache_reuse is not supported by multimodal, it will be disabled");
             }
+        }
+
+        if (params_base.speculative.has_dft() && !load_separate_draft(host_before_target)) {
+            return false;
         }
 
         if (!llama_memory_can_shift(llama_get_memory(ctx))) {
@@ -4322,6 +4390,7 @@ server_context_meta server_context::get_meta() const {
         /* has_inp_audio          */ impl->chat_params.allow_audio,
         /* json_webui_settings    */ impl->json_webui_settings,
         /* slot_n_ctx             */ impl->get_slot_n_ctx(),
+        /* slot_count             */ impl->params_base.n_parallel,
         /* pooling_type           */ llama_pooling_type(impl->ctx),
 
         /* chat_params            */ impl->chat_params,
@@ -4914,7 +4983,7 @@ void server_routes::init_routes() {
         json props = {
             { "default_generation_settings", default_generation_settings_for_props },
             { "reasoning",                   reasoning },
-            { "total_slots",                 params.n_parallel },
+            { "total_slots",                 meta->slot_count },
             { "model_alias",                 meta->model_name },
             { "model_path",                  meta->model_path },
             { "modalities",                  json {

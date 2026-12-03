@@ -93,15 +93,16 @@ bool llama_model_loader::mapping_range_encloses_unpinned(ggml_context * ctx) con
             continue;
         }
         const auto lazy = ple_lazy_ranges.find(idx);
-        if (lazy != ple_lazy_ranges.end() && lazy->second.first < last && first < lazy->second.second) {
-            // Enclosed unless ctx holds the table itself.
-            bool held = false;
-            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t && !held; t = ggml_get_next_tensor(ctx, t)) {
-                const auto * weight = get_weight(ggml_get_name(t));
-                held = weight && weight->idx == idx && weight->offs == lazy->second.first;
-            }
-            if (!held) {
-                return true;
+        if (lazy != ple_lazy_ranges.end()) {
+            for (const auto & range : lazy->second) {
+                if (range.first >= last || first >= range.last) { continue; }
+                // Enclosed unless ctx holds the table itself.
+                bool held = false;
+                for (ggml_tensor * t = ggml_get_first_tensor(ctx); t && !held; t = ggml_get_next_tensor(ctx, t)) {
+                    const auto * weight = get_weight(ggml_get_name(t));
+                    held = weight && weight->idx == idx && weight->offs == range.first;
+                }
+                if (!held) { return true; }
             }
         }
         for (const auto & [name, weight] : weights_map) {

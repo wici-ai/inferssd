@@ -88,6 +88,22 @@ int main() { try {
     require(pool.layers[1].counts[0]==retained_heat,"global shrink reset selection heat");
     rejected([&]{old.resize_global(3);});
 
+    const auto final_lease = pool.acquire_slots(&c, 1, ready);
+    rejected([&]{pool.resize_global(0);});
+    pool.release_ready(final_lease);
+    pool.resize_global(0);
+    require(pool.slots.empty() && pool.layers[1].counts[0] == retained_heat, "final block release lost expert heat");
+    pool.next_token();
+    pool.prepare(pair, 2);
+    require(pool.hits == std::vector<int>({-1, -1}) && pool.admissions == pool.hits,
+            "an empty cache did not delegate all routes");
+    publish(pool);
+    pool.resize_global(2);
+    pool.next_token();
+    pool.prepare(pair, 2);
+    publish(pool);
+    require(pool.holds(a.layer, a.expert) && pool.holds(b.layer, b.expert), "restored slots did not admit payloads");
+
     vram_slot_table decay(1,{1,2},true,0,true,2);
     for(int i=0;i<4;++i){decay.next_token();decay.prepare(&a,1);publish(decay);}
     const double hot=decay.layers[1].counts[0];

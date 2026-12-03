@@ -10,6 +10,8 @@ namespace llama_ssd {
 expert_requirements describe_experts(
         llm_arch architecture, const llama_hparams & hparams, int layer) noexcept {
     switch (architecture) {
+        case LLM_ARCH_ERGO:
+            return {expert_quantization::executor_checked, expert_activation::relu_sqr, 0.0f, false, true};
         case LLM_ARCH_KIMI_K3:
             return {expert_quantization::executor_checked, expert_activation::situ};
         case LLM_ARCH_DEEPSEEK41:
@@ -17,6 +19,7 @@ expert_requirements describe_experts(
                 layer >= 0 ? hparams.swiglu_clamp_exp[layer] : 0.0f, true, false};
         case LLM_ARCH_MUSE_SPARK:
             return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, true};
+        case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_QWEN4EXP:
             return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, false};
@@ -27,11 +30,15 @@ expert_requirements describe_experts(
 
 namespace {
 
-bool separate_contiguous_experts(const expert_inputs & in) noexcept {
-    return in.up && in.gate && in.down && !in.gate_up &&
-        ggml_is_contiguous(in.up) &&
-        ggml_is_contiguous(in.gate) && ggml_is_contiguous(in.down) &&
-        ggml_are_same_shape(in.up, in.gate) && in.up->ne[3] == 1 &&
+bool separate_contiguous_experts(const expert_inputs & in, bool ungated) noexcept {
+    if (!in.up || !in.down || in.gate_up) { return false; }
+    if (ungated) {
+        if (in.gate || !in.post_norm || in.post_norm->ne[0] != in.n_embd ||
+                in.post_norm->ne[1] != in.up->ne[2] || !ggml_is_matrix(in.post_norm)) { return false; }
+    } else if (!in.gate || !ggml_is_contiguous(in.gate) || !ggml_are_same_shape(in.up, in.gate)) {
+        return false;
+    }
+    return ggml_is_contiguous(in.up) && ggml_is_contiguous(in.down) && in.up->ne[3] == 1 &&
         in.down->ne[3] == 1 && in.down->ne[0] == in.up->ne[1] &&
         in.down->ne[1] == in.n_embd && in.up->ne[0] == in.n_embd &&
         in.down->ne[2] == in.up->ne[2];
@@ -50,7 +57,7 @@ expert_refusal first_refusal(const expert_requirements & requirements, const exp
         return expert_refusal::unsupported_model;
     }
     if (!in.backend_available || !in.runtime_available) { return expert_refusal::no_executor; }
-    if (!separate_contiguous_experts(in)) { return expert_refusal::layout; }
+    if (!separate_contiguous_experts(in, requirements.activation == expert_activation::relu_sqr)) { return expert_refusal::layout; }
     if (has_extra_parameters(in)) { return expert_refusal::extra_parameters; }
     if (in.has_lora) { return expert_refusal::lora; }
     if (!in.gate_matches_model) { return expert_refusal::incompatible_gate; }

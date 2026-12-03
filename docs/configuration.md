@@ -22,6 +22,10 @@ Python resource. There are no environment mirrors or legacy-name aliases.
 | `model.engram_prefetch` | integer / boolean | `0` | model | all |  |
 | `model.hc_fused` | integer / boolean | `1` | model | all |  |
 
+On managed launches, `--no-ssd-experts` sets `expert.source` to an explicit empty
+list. Use it before the `--` separator, alongside the other managed options.
+A nonempty effective `expert.source` conflicts with this flag.
+
 These are conservative parser defaults and retained policy priors, not claimed
 per-device performance optima. The framework must provide its measured CPU,
 cache and placement configuration. The platforms are `linux`, `darwin` and

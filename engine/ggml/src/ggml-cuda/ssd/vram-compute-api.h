@@ -38,7 +38,7 @@ typedef const vram_format_compute_api * (*vram_format_compute_get_api_fn)();
 // their device memory for good, and meanwhile a scratch of one matrix and its operands, which it frees.
 struct vram_group_activation {
     struct ssd_vram_activation base;
-    const float * post_norm;    // latent weights of the per-expert post norm, or null; copied by begin_layer
+    const float * post_norm;    // shared latent row, or [group][latent] for ungated experts; copied by begin_layer
     float post_norm_eps;
 };
 // One route of a layer: the input row of its token and its routing weight. A group's routes are one expert's; their
@@ -63,10 +63,10 @@ struct vram_group_layer_stats {
                                 // whatever the stream waited for between them: the copies they were ready after)
 };
 struct vram_group_compute_api {
-    uint32_t version, size;   // 4
+    uint32_t version, size;   // 5
     // An engine for `formats` expert formats of one geometry: format f has up of up_types[f], gate of gate_types[f]
     // and down of down_types[f]. A reserve covers every one of them; each layer names its format at begin_layer.
-    void * (*create)(int device, int latent, int hidden, int formats, const int32_t * up_types,
+    void * (*create)(int device, int latent, int hidden, int max_groups, int formats, const int32_t * up_types,
                      const int32_t * gate_types, const int32_t * down_types, char * error, size_t error_size);
     void (*destroy)(void *);
     // Buffers for passes of up to `rows` input rows and `routes` routes a layer (device and page-locked host memory,

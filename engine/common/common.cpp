@@ -9,6 +9,8 @@
 #include "sampling.h"
 #include "unicode.h"
 
+#include "../src/llama-ext.h"
+
 #include <algorithm>
 #include <cinttypes>
 #include <climits>
@@ -1141,23 +1143,147 @@ struct common_init_result::impl {
     std::vector<llama_sampler_seq_config> samplers_seq_config;
 };
 
-common_init_result::common_init_result(common_params & params) :
-    pimpl(new impl{}) {
-    auto mparams = common_model_params_to_llama(params);
-    auto cparams = common_context_params_to_llama(params);
-
-    if (params.fit_params) {
-        LOG_INF("%s: fitting params to device memory, for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on\n", __func__);
-        common_fit_params(params.model.get_paths(), &mparams, &cparams,
-            params.tensor_split,
-            params.tensor_buft_overrides.data(),
-            params.fit_params_target.data(),
-            params.fit_params_min_ctx,
-            params.verbosity >= 4 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+llama_model * common_fit_and_load_model(common_params & params, llama_context_params & cparams,
+        const llama_model * share_ssd_with, uint64_t companion_weight_bytes) {
+    auto requested_context = cparams;
+    const auto split = std::vector<float>(std::begin(params.tensor_split), std::end(params.tensor_split));
+    const auto overrides = params.tensor_buft_overrides;
+    const auto paths = params.model.get_paths();
+    const auto * shared_weights = llama_model_ssd_weights(share_ssd_with);
+    const bool batch_explicit = params.batch_explicit || params.n_batch != common_params::default_batch ||
+        cparams.n_batch != uint32_t(params.n_batch);
+    const bool ubatch_explicit = params.ubatch_explicit || params.n_ubatch != common_params::default_ubatch ||
+        cparams.n_ubatch != uint32_t(params.n_ubatch);
+    const bool automatic_device = params.n_gpu_layers == llama_model_default_params().n_gpu_layers &&
+        std::all_of(split.begin(), split.end(), [](float value) { return value == 0; }) &&
+        (overrides.empty() || (!overrides[0].pattern && !overrides[0].buft));
+    auto apply_expert_batch_defaults = [&] {
+        if (!batch_explicit && params.ssd_expert_batch_default) {
+            const auto effective_physical = requested_context.n_ubatch ?
+                std::min(requested_context.n_batch, requested_context.n_ubatch) : requested_context.n_batch;
+            requested_context.n_batch = std::max(params.ssd_expert_batch_default, ubatch_explicit ? effective_physical : 0u);
+        }
+        if (!ubatch_explicit && params.ssd_expert_ubatch_default) {
+            requested_context.n_ubatch = std::min(requested_context.n_batch, params.ssd_expert_ubatch_default);
+        }
+    };
+    if (llama_ssd_options_has_experts(requested_context.ssd_options)) {
+        apply_expert_batch_defaults();
     }
+    std::map<ggml_backend_dev_t, uint64_t> load_limits;
+    auto mparams = llama_model_default_params();
+    const bool auto_stage = params.ssd_weight_auto_host_bytes && !params.use_mlock;
+    bool fitted = false;
+    auto measure = [&](const llama_context_params & requested) -> common_ssd_weight_plan {
+        cparams = requested;
+        std::copy(split.begin(), split.end(), params.tensor_split);
+        params.tensor_buft_overrides = overrides;
+        mparams = common_model_params_to_llama(params);
+        fitted = false;
+        if (params.fit_params) {
+            fitted = common_fit_params(paths, &mparams, &cparams,
+                params.tensor_split, params.tensor_buft_overrides.data(), params.fit_params_target.data(),
+                params.fit_params_min_ctx, params.verbosity >= 4 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+                params.ssd_weight_auto_host_bytes, load_limits) == COMMON_PARAMS_FIT_STATUS_SUCCESS;
+        }
+        return auto_stage ? common_auto_weight_plan(params, mparams, cparams, companion_weight_bytes) :
+            common_ssd_weight_plan{};
+    };
+    bool may_infer_experts = llama_ssd_options_can_infer_experts(params.ssd_options.get()) &&
+        params.use_mmap && !params.use_mlock && !params.check_tensors && params.lora_adapters.empty() &&
+        (params.n_parallel == 1 || params.ssd_auto_parallel) &&
+        params.split_mode != LLAMA_SPLIT_MODE_ROW && params.split_mode != LLAMA_SPLIT_MODE_TENSOR;
+    auto can_stage = [&](const common_ssd_weight_plan & plan) {
+        return (load_limits.empty() || fitted) && (!plan.stream || plan.staging_bytes >= COMMON_SSD_MIN_STAGING_BYTES);
+    };
+    constexpr unsigned max_device_refits = 8;
+    unsigned device_refits = 0;
+    try {
+        for (;;) {
+            auto weight_plan = measure(requested_context);
+            if (may_infer_experts && (params.defer_experts || params.ssd_weight_budget || weight_plan.expert_pressure)) {
+                may_infer_experts = false;
+                const auto sources = llama_ssd_grouped_expert_sources(paths, mparams);
+                auto * selected = llama_ssd_options_with_expert_sources(params.ssd_options.get(), sources);
+                if (selected) {
+                    params.ssd_options.reset(selected, llama_ssd_options_free);
+                    params.defer_experts = true;
+                    params.warmup = false;
+                    params.n_parallel = 1;
+                    requested_context.n_seq_max = 1;
+                    requested_context.ssd_options = selected;
+                    apply_expert_batch_defaults();
+                    LOG_INF("%s: using grouped SSD experts from %zu model shard(s) with one sequence\n", __func__, sources.size());
+                    continue;
+                }
+            }
+            if (!can_stage(weight_plan)) {
+                auto fit_batch = [&](common_ssd_batch batch) {
+                    auto candidate = requested_context;
+                    candidate.n_batch = batch.logical;
+                    candidate.n_ubatch = batch.physical;
+                    weight_plan = measure(candidate);
+                    return can_stage(weight_plan);
+                };
+                if (!params.fit_params || !common_ssd_refit_batch({requested_context.n_batch, requested_context.n_ubatch},
+                        batch_explicit, ubatch_explicit, llama_prefill_ubatch_search, fit_batch)) {
+                    LOG_ERR("%s: insufficient available host memory for the native SSD weight buffers after placement\n", __func__);
+                    return nullptr;
+                }
+                requested_context.n_batch = cparams.n_batch;
+                requested_context.n_ubatch = cparams.n_ubatch;
+                LOG_INF("%s: fitted automatic SSD prompt batch to %u logical, %u physical tokens\n",
+                    __func__, cparams.n_batch, cparams.n_ubatch);
+            }
+            if (auto_stage) {
+                mparams.ssd_weight_budget = weight_plan.staging_bytes;
+            }
+            llama_ssd_device_shortfall shortfall;
+            llama_model_ptr model(llama_model_load_paths_shared_weights(paths, mparams, &shortfall, shared_weights));
+            const bool may_refit_device = fitted && auto_stage && automatic_device;
+            const auto & startup = weight_plan.wddm_startup;
+            if (model && may_refit_device && weight_plan.stream && startup.device) {
+                // Resident weights have been charged. Recheck the outstanding context work and minimum staging ring.
+                const auto live = llama_ssd_host_fit(cparams.ssd_options, startup.device_work_bytes,
+                    *params.ssd_weight_auto_host_bytes, startup.host_work_bytes + COMMON_SSD_MIN_STAGING_BYTES);
+                if (live.preferred_shortage) {
+                    LOG_WRN("%s: WDDM commit is short by %" PRIu64 " bytes for outstanding host and device work\n",
+                        __func__, live.preferred_shortage);
+                    shortfall = {startup.device, startup.device_room_after_shortage(live.preferred_shortage)};
+                    model.reset();
+                }
+            }
+            if (model) {
+                params.n_batch = cparams.n_batch;
+                params.n_ubatch = cparams.n_ubatch;
+                return model.release();
+            }
+            const auto dev = shortfall.device;
+            if (!dev || !may_refit_device) {
+                return nullptr;
+            }
+            if (device_refits == max_device_refits || !common_ssd_refit_device(load_limits, dev, shortfall.free_bytes)) {
+                LOG_ERR("%s: automatic SSD device placement could not fit within the measured room\n", __func__);
+                return nullptr;
+            }
+            ++device_refits;
+            LOG_WRN("%s: retrying automatic SSD placement with %s capped at %" PRIu64 " MiB after a live device shortfall\n",
+                    __func__, ggml_backend_dev_name(dev), load_limits.at(dev) >> 20);
+        }
+    } catch (const std::runtime_error & error) {
+        LOG_ERR("%s: %s\n", __func__, error.what());
+        return nullptr;
+    }
+}
 
-    llama_model * model = common_model_load(params.model.get_paths(), mparams);
-    if (model == NULL) {
+common_init_result::common_init_result(common_params & params) : common_init_result(params, nullptr, 0) {}
+
+common_init_result::common_init_result(common_params & params, const llama_model * share_ssd_with,
+        uint64_t companion_weight_bytes) :
+    pimpl(new impl{}) {
+    auto cparams = common_context_params_to_llama(params);
+    llama_model * model = common_fit_and_load_model(params, cparams, share_ssd_with, companion_weight_bytes);
+    if (!model) {
         return;
     }
 
@@ -1267,7 +1393,12 @@ std::vector<llama_adapter_lora_ptr> & common_init_result::lora() {
 }
 
 common_init_result_ptr common_init_from_params(common_params & params) {
-    common_init_result_ptr res(new common_init_result(params));
+    return common_init_from_params(params, nullptr);
+}
+
+common_init_result_ptr common_init_from_params(common_params & params, const llama_model * share_ssd_with,
+        uint64_t companion_weight_bytes) {
+    common_init_result_ptr res(new common_init_result(params, share_ssd_with, companion_weight_bytes));
 
     llama_model * model = res->model();
     if (model == NULL) {
@@ -1421,6 +1552,17 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     common_context_seq_rm_type res = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
 
     llama_memory_clear(mem, true);
+    switch (llama_context_seq_rm_tail(ctx)) {
+        case llama_seq_rm_tail::partial:
+            llama_synchronize(ctx);
+            return COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+        case llama_seq_rm_tail::full_only:
+            LOG_WRN("%s: the target context does not support partial sequence removal\n", __func__);
+            llama_synchronize(ctx);
+            return COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+        case llama_seq_rm_tail::unknown:
+            break;
+    }
 
     // eval 2 tokens to check if the context is compatible
     std::vector<llama_token> tmp;
@@ -1479,12 +1621,15 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.main_gpu        = params.main_gpu;
     mparams.split_mode      = params.split_mode;
     mparams.tensor_split    = params.tensor_split;
-    mparams.check_tensor_split = llama_ssd_options_has_experts(params.ssd_options.get());
-    // A default SSD launch uses one visible GPU of the backend its GPU tier runs on, with routed experts or
-    // without: a model without them homes its layers' matrices for one GPU (llama_dense_homes). That backend
-    // is built from the CUDA sources and registers as CUDA, or as ROCm when HIP builds it (GGML_CUDA_NAME).
-    // Explicit layer placement is opt-in.
-    if (params.ssd_enabled && !params.split_mode_explicit &&
+    const auto * ssd_options = params.ssd_options.get();
+    const bool has_expert_sources = llama_ssd_options_has_experts(ssd_options);
+    const bool source_resolved = ssd_options && !llama_ssd_options_can_infer_experts(ssd_options);
+    mparams.check_tensor_split = has_expert_sources;
+    // Keep eligible devices available when native fitting chooses the SSD
+    // placement. Unfitted SSD launches keep their single-device default.
+    const bool fit_ssd_devices = params.fit_params && (params.ssd_weight_auto_host_bytes || params.ssd_weight_budget) &&
+        !params.main_gpu_explicit && params.main_gpu == llama_model_default_params().main_gpu;
+    if (params.ssd_enabled && !fit_ssd_devices && !params.split_mode_explicit &&
             params.devices.empty() && params.split_mode == LLAMA_SPLIT_MODE_LAYER &&
             std::none_of(std::begin(params.tensor_split), std::end(params.tensor_split), [](float w) { return w != 0; })) {
         for (const char * name : { "CUDA", "ROCm" }) {
@@ -1502,7 +1647,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
-    mparams.defer_experts   = params.defer_experts;
+    mparams.ssd_weight_budget = params.ssd_weight_budget;
+    mparams.ssd_weights_dense_only = source_resolved;
+    mparams.defer_experts = params.defer_experts && (!source_resolved || has_expert_sources);
     mparams.ssd_homes       = params.ssd_enabled;
     mparams.mtp             = params.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
 
@@ -1528,16 +1675,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
 }
 
 struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams) {
-    if (paths.size() == 1) {
-        return llama_model_load_from_file(paths[0].c_str(), mparams);
-    }
-
-    std::vector<const char *> c_paths;
-    c_paths.reserve(paths.size());
-    for (const auto & path : paths) {
-        c_paths.push_back(path.c_str());
-    }
-    return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
+    return llama_model_load_paths(paths, mparams);
 }
 
 struct llama_context_params common_context_params_to_llama(const common_params & params) {

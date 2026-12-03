@@ -11,7 +11,15 @@ from pathlib import Path
 
 import pytest
 from test_engine_runtime import Effects, Owner, policy
-from test_strategy_inputs import F32, Q8_0, deepseek_like, moe, muse_like, recorded_facts
+from test_strategy_inputs import (
+    F32,
+    Q8_0,
+    deepseek_like,
+    engine_facts,
+    moe,
+    muse_like,
+    recorded_facts,
+)
 
 from inferssd.configuration.settings import parse
 from inferssd.engine import runtime
@@ -57,7 +65,7 @@ def setup(tmp_path, platform="linux", automatic=False):
     }
     tensors = [(f"blk.0.ffn_{r}_exps.weight", (32, 32, 256), Q8_0) for r in ("up", "gate", "down")]
     tensors.append(("blk.0.attn_norm.weight", (32,), F32))
-    model = model_file(root / "model.gguf", host, tensors, {})
+    model = model_file(root / "model.gguf", host, tensors, {"general.architecture": "muse-spark"})
     spec = LaunchSpec(model, 8080, str(settings), (("prefetch.depth", "2"),), str(binary))
     inputs = LaunchInput(str(root), (("PATH", "/bin"), ("PRIVATE_TOKEN", "never-persist")))
     out = tmp_path / "run"
@@ -114,6 +122,286 @@ def test_settings_file_and_cli_provenance_reach_native_argv(tmp_path, platform):
         resolve(inputs, spec, adapter, out, platform)
 
 
+@pytest.mark.parametrize("platform", ["linux", "darwin", "windows"])
+@pytest.mark.parametrize("projector", [False, True, "split"])
+def test_large_engine_tensor_facts_request_native_ssd_planning(tmp_path, platform, projector):
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
+    inputs = replace(inputs, profile="")
+    model = Path(spec.model)
+    # The placeholder file is deliberately tiny. The planner must budget from
+    # the engine's own fact for the model and all of its resolved tensors.
+    model_file(
+        model,
+        host,
+        [("blk.0.attn_q.weight", (4096, 4096, 5 if projector else 7), F32)],
+        {"general.architecture": "ergo"},
+    )
+    host["available_memory"] = 640 << 20
+    if projector:
+        mmproj = model.with_name(
+            "mmproj-00002-of-00002.gguf" if projector == "split" else "mmproj.gguf"
+        )
+        mmproj.write_bytes(b"GGUF")
+        files = [str(mmproj)]
+        if projector == "split":
+            files.insert(0, str(model.with_name("mmproj-00001-of-00002.gguf")))
+        host["model_facts"]["projector"] = {"files": files, "tensor_bytes": 80 << 20}
+        spec = replace(spec, mmproj=str(mmproj))
+
+    result = resolve(inputs, spec, adapter, out, platform)
+
+    assert result.argv[0] == spec.binary
+    budget = result.argv.index("--ssd-weight-auto-host-bytes")
+    assert result.argv[budget + 1] == str(4 << 30)
+    assert "--ssd-weight-budget-mib" not in result.argv
+    assert result.argv[result.argv.index("--fit") + 1] == "on"
+    receipt = json.loads(result.outputs[-1].text)["ssd_weights"]
+    assert receipt == {"mode": "auto", "host_cap_bytes": 4 << 30}
+    if projector:
+        assert result.argv[result.argv.index("--mmproj") + 1] == spec.mmproj
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "windows"])
+@pytest.mark.parametrize("host_mib, context", [(640, None), (1024, None), (640, 2736)])
+def test_context_is_fitted_only_when_unset(tmp_path, platform, host_mib, context):
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
+    model_file(
+        Path(spec.model),
+        host,
+        [("blk.0.attn_q.weight", (4096, 4096, 7), F32)],
+        {"general.architecture": "llama"},
+    )
+    host["available_memory"] = host_mib << 20
+
+    argv = resolve(
+        replace(inputs, profile=None), replace(spec, context=context), adapter, out, platform
+    ).argv
+
+    assert argv[argv.index("--fit") + 1] == "on"
+    if context is None:
+        assert "-c" not in argv
+    else:
+        assert argv[argv.index("-c") + 1] == str(context)
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "windows"])
+@pytest.mark.parametrize("architecture", ["muse-spark", "qwen3next", "deepseek32"])
+def test_weight_pressure_and_expert_selection_are_delegated_to_native(
+    tmp_path, platform, architecture
+):
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
+    if architecture == "muse-spark":
+        template = tmp_path / "repo/engine/models/templates/muse-spark.jinja"
+        spec = replace(spec, template=str(template))
+    else:
+        inputs = replace(inputs, profile=None)
+    model_file(
+        Path(spec.model),
+        host,
+        [("blk.0.attn_q.weight", (4096, 4096, 7), F32)]
+        + [(f"blk.0.ffn_{r}_exps.weight", (4096, 4096, 32), Q8_0) for r in ("up", "gate", "down")],
+        {"general.architecture": architecture},
+    )
+    host["available_memory"] = 640 << 20
+
+    result = resolve(inputs, spec, adapter, out, platform)
+
+    assert result.argv[result.argv.index("--ssd-weight-auto-host-bytes") + 1] == str(4 << 30)
+    assert "--ssd-weight-budget-mib" not in result.argv
+    assert "--defer-experts" not in result.argv
+    assert result.argv[result.argv.index("--fit") + 1] == "on"
+    receipt = json.loads(result.outputs[-1].text)
+    assert receipt["effective"]["values"]["expert.source"] == []
+
+
+def test_small_qwen3next_keeps_native_expert_auto_selection(tmp_path):
+    inputs, spec, host, adapter, out = setup(tmp_path, "darwin", automatic=True)
+    model_file(
+        Path(spec.model),
+        host,
+        [("blk.0.attn_norm.weight", (256,), F32)]
+        + [(f"blk.0.ffn_{r}_exps.weight", (256, 256, 4), Q8_0) for r in ("up", "gate", "down")],
+        {"general.architecture": "qwen3next"},
+    )
+    host["available_memory"] = 640 << 20
+
+    result = resolve(replace(inputs, profile=None), spec, adapter, out, "darwin")
+
+    assert "--defer-experts" not in result.argv
+    assert json.loads(result.outputs[-1].text)["effective"]["values"]["expert.source"] == []
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "windows"])
+@pytest.mark.parametrize("grouped_executor", [True, False, None])
+@pytest.mark.parametrize("host_mib", [640, 2048])
+def test_grouped_expert_selection_is_native(tmp_path, platform, grouped_executor, host_mib):
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
+    model_file(
+        Path(spec.model),
+        host,
+        [("blk.0.attn_norm.weight", (4096,), F32)]
+        + [(f"blk.0.ffn_{r}_exps.weight", (4096, 4096, 32), Q8_0) for r in ("up", "gate", "down")],
+        {"general.architecture": "deepseek32"},
+    )
+    if grouped_executor is not None:
+        host["model_facts"]["experts"]["grouped_executor"] = grouped_executor
+    host["available_memory"] = host_mib << 20
+
+    result = resolve(replace(inputs, profile=None), spec, adapter, out, platform)
+
+    assert "--defer-experts" not in result.argv
+    assert result.argv[result.argv.index("--ssd-weight-auto-host-bytes") + 1] == str(4 << 30)
+    receipt = json.loads(result.outputs[-1].text)
+    assert receipt["effective"]["values"]["expert.source"] == []
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "windows"])
+def test_ungated_experts_use_only_two_projections(tmp_path, platform):
+    from inferssd.strategy.inputs import facts_from_engine, model_facts_from, model_facts_json
+
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
+    Path(spec.model).write_bytes(b"GGUF")
+    facts = engine_facts(
+        [
+            ("blk.0.attn_norm.weight", (4096,), F32),
+            ("blk.0.ffn_up_exps.weight", (4096, 4096, 32), Q8_0),
+            ("blk.0.ffn_down_exps.weight", (4096, 4096, 32), Q8_0),
+        ],
+        {"general.architecture": "ergo"},
+        path=spec.model,
+    )
+    size = facts["tensors"][1]["bytes"] // 32
+    role = {"type": "q8_0", "bytes": size}
+    facts["experts"] = {
+        "count": 32,
+        "used": 2,
+        "latent": 4096,
+        "hidden": 4096,
+        "layers": [[0, 0]],
+        "formats": [{"up": role, "gate": {"type": "none", "bytes": 0}, "down": role}],
+        "read_bytes": {"up": size, "gate": 0, "down": size},
+        "expert_bytes": 2 * size,
+        "expert_read_bytes": 2 * size,
+        "grouped_executor": True,
+    }
+    model = facts_from_engine(facts)
+    host["model_facts"] = model_facts_json(model)
+    host["available_memory"] = 640 << 20
+    result = resolve(replace(inputs, profile=None), spec, adapter, out, platform)
+    assert "--defer-experts" not in result.argv
+    assert json.loads(result.outputs[-1].text)["effective"]["values"]["expert.source"] == []
+    assert model_facts_from(model_facts_json(model)) == model
+    assert [role.name for role in model.experts.roles] == ["up", "down"]
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "windows"])
+@pytest.mark.parametrize(
+    "disabled,explicit", [(True, None), (True, []), (False, []), (False, ["model"])]
+)
+def test_native_expert_fit_respects_explicit_sources(tmp_path, platform, disabled, explicit):
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
+    model_file(
+        Path(spec.model),
+        host,
+        [("blk.0.attn_norm.weight", (256,), F32)]
+        + [(f"blk.0.ffn_{r}_exps.weight", (256, 256, 4), Q8_0) for r in ("up", "gate", "down")],
+        {"general.architecture": "qwen3next"},
+    )
+    host["model_facts"]["experts"]["grouped_executor"] = True
+    host["available_memory"] = 2048 << 20
+    if explicit is not None:
+        overrides = (
+            *spec.overrides,
+            ("expert.source", json.dumps([spec.model] if explicit else [])),
+        )
+        spec = replace(spec, overrides=overrides)
+
+    argv = resolve(
+        replace(inputs, profile=None),
+        replace(spec, no_ssd_experts=disabled),
+        adapter,
+        out,
+        platform,
+    ).argv
+
+    assert "--no-ssd-experts" not in argv
+    expected = json.dumps([spec.model] if explicit else [], ensure_ascii=False)
+    assert argv[argv.index("--ssd-expert-source") + 1] == expected
+    assert ("--defer-experts" in argv) is bool(explicit)
+
+
+@pytest.mark.parametrize("declaration", ["cli", "file", "configured"])
+def test_no_ssd_experts_rejects_an_effective_nonempty_source(tmp_path, declaration):
+    inputs, spec, _, adapter, out = setup(tmp_path, automatic=declaration == "cli")
+    spec = replace(spec, no_ssd_experts=True)
+    if declaration == "cli":
+        spec = replace(spec, overrides=(*spec.overrides, ("expert.source", '["experts.gguf"]')))
+    configured = (
+        parse(Path(spec.settings_file).read_text(), spec.settings_file)
+        if declaration == "configured"
+        else None
+    )
+    with pytest.raises(
+        ValueError, match="--no-ssd-experts conflicts with a nonempty expert.source"
+    ):
+        resolve(inputs, spec, adapter, out, configured=configured)
+
+    cleared = (*spec.overrides, ("expert.source", "[]"))
+    if configured is not None:
+        configured = parse(
+            Path(spec.settings_file).read_text(), spec.settings_file, overrides=cleared
+        )
+    argv = resolve(
+        inputs, replace(spec, overrides=cleared), adapter, out, configured=configured
+    ).argv
+    assert argv[argv.index("--ssd-expert-source") + 1] == "[]"
+    assert "--defer-experts" not in argv
+
+
+def test_no_ssd_experts_preserves_an_empty_source_from_settings(tmp_path):
+    inputs, spec, _, adapter, out = setup(tmp_path, automatic=True)
+    Path(spec.settings_file).write_text("inferssd-settings 1\nexpert.source = []\n")
+    argv = resolve(inputs, replace(spec, no_ssd_experts=True), adapter, out).argv
+    assert "--ssd-expert-source" not in argv and "--no-ssd-experts" not in argv
+    effective = parse((out / "settings.ssd").read_text()).at("expert.source")
+    assert effective.origin == "file" and effective.value == ()
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "windows"])
+@pytest.mark.parametrize("cap", [2, 385, 1024])
+def test_explicit_cap_reaches_native_admission_without_a_host_estimate(tmp_path, platform, cap):
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
+    spec = replace(
+        spec, template=str(Path(inputs.repo) / "engine/models/templates/muse-spark.jinja")
+    )
+    host["available_memory"] = 640 << 20
+    result = resolve(inputs, replace(spec, weight_budget_mib=cap), adapter, out, platform)
+    assert result.argv[result.argv.index("--ssd-weight-budget-mib") + 1] == str(cap)
+    assert "--ssd-weight-auto-host-bytes" not in result.argv
+    assert "available_memory" not in {fact.name for fact in result.observations}
+    assert json.loads(result.outputs[-1].text)["ssd_weights"] == {
+        "mode": "explicit",
+        "budget_mib": cap,
+    }
+
+
+def test_numbered_hub_shard_alias_reaches_native_loader(tmp_path):
+    inputs, spec, host, adapter, out = setup(tmp_path, "darwin", automatic=True)
+    original = Path(spec.model)
+    alias = original.with_name("model-00001-of-00002.gguf")
+    try:
+        alias.symlink_to(original)
+    except OSError as error:
+        if getattr(error, "winerror", None) != 1314:
+            raise
+        pytest.skip("this Windows user cannot create symbolic links")
+    host["model_facts"]["paths"] = [str(alias)]
+
+    result = resolve(inputs, replace(spec, model=str(alias)), adapter, out, "darwin")
+
+    assert result.argv[result.argv.index("-m") + 1] == str(alias)
+
+
 @pytest.mark.parametrize(
     "platform,present,chosen",
     [
@@ -149,13 +437,13 @@ def test_repo_adapter_reports_the_preset_build_when_none_exists(tmp_path, platfo
         resolve(inputs, replace(spec, binary=None), adapter, out, platform)
 
 
-def test_the_engine_reads_the_experts_from_the_model_files_by_default(tmp_path):
+def test_default_expert_sources_are_resolved_by_the_native_engine(tmp_path):
     inputs, spec, _, adapter, out = setup(tmp_path, automatic=True)
     result = resolve(inputs, spec, adapter, out)
     assert result.code == 0
     value = parse((out / "settings.ssd").read_text(), str(out / "settings.ssd"))
-    assert value.at("expert.source").value == (str(Path(spec.model).resolve()),)
-    assert "source=model" in value.at("expert.source").receipt
+    assert value.at("expert.source").origin == "default"
+    assert "--defer-experts" not in result.argv
     assert not (out / "artifacts").exists()  # no index is built
 
 
@@ -189,7 +477,7 @@ def test_extra_shards_reach_the_facts_and_the_server(tmp_path):
         values[1],
     ]
     value = parse((out / "settings.ssd").read_text(), str(out / "settings.ssd"))
-    assert value.at("expert.source").value == (spec.model, str(table))
+    assert value.at("expert.source").origin == "default"
 
     table.unlink()
     with pytest.raises(ValueError, match="missing GGUF file: .*engram table.gguf"):
@@ -201,6 +489,19 @@ def test_extra_shards_are_a_typed_launch_option(tmp_path, option):
     inputs, spec, _, adapter, out = setup(tmp_path)
     with pytest.raises(ValueError, match="explicit typed launch options"):
         resolve(replace(inputs, extra=(option, "t.gguf")), spec, adapter, out)
+
+
+@pytest.mark.parametrize("option", ["--no-ssd-experts", "--no_ssd_experts"])
+def test_no_ssd_experts_cannot_bypass_managed_options(tmp_path, option):
+    inputs, spec, _, adapter, out = setup(tmp_path)
+    parser = argparse.ArgumentParser()
+    typed_command.add_arguments(parser)
+    args = parser.parse_args(
+        ["--dry-run", "--model", spec.model, "--runtime-policy", "policy.json", "--", option]
+    )
+    assert not typed_command.specification(args).no_ssd_experts
+    with pytest.raises(ValueError, match="explicit typed launch options"):
+        resolve(replace(inputs, extra=typed_command.inputs(args).extra), spec, adapter, out)
 
 
 def test_the_launch_command_takes_extra_shards_as_given():
@@ -700,7 +1001,7 @@ def test_qwen_profiles_launch_with_the_template_in_their_gguf(tmp_path, profile)
 
 def test_unknown_profile_refused_before_native_file(tmp_path):
     inputs, spec, _, adapter, out = setup(tmp_path)
-    with pytest.raises(ValueError, match="dsv, muse, kimi-k3, qwen4exp, qwen35moe"):
+    with pytest.raises(ValueError, match="dsv, muse, kimi-k3, qwen4exp, qwen3next, qwen35moe"):
         resolve(replace(inputs, profile="qwen"), spec, adapter, out)
     assert not (out / "settings.ssd").exists()
 
@@ -736,8 +1037,8 @@ def test_the_profile_follows_the_gguf_architecture(tmp_path, layout, profile):
     result = resolve(replace(inputs, profile=""), replace(spec, model=model), adapter, out)
     assert json.loads(result.outputs[-1].text)["profile"] == profile
     argv = list(result.argv)
-    assert argv[argv.index("--fit") + 1] == ("on" if profile == "kimi-k3" else "off")
-    assert argv[argv.index("-ngl") + 1] == ("auto" if profile == "kimi-k3" else "99")
+    assert argv[argv.index("--fit") + 1] == "on"
+    assert argv[argv.index("-ngl") + 1] == "auto"
     templates = {"dsv": "deepseek-ai-DeepSeek-V4.1.jinja", "muse": "muse-spark.jinja"}
     if profile in templates:
         assert argv[argv.index("--chat-template-file") + 1].endswith(templates[profile])
@@ -751,13 +1052,19 @@ def test_the_profile_follows_the_gguf_architecture(tmp_path, layout, profile):
         assert "--temp" not in argv
 
 
-def test_an_explicit_profile_overrides_the_architecture_and_an_unknown_one_is_refused(tmp_path):
+def test_an_explicit_profile_overrides_the_architecture(tmp_path):
     inputs, spec, host, adapter, out = setup(tmp_path)
     model = model_file(tmp_path / "model.gguf", host, *deepseek_like())
     result = resolve(replace(inputs, profile="muse"), replace(spec, model=model), adapter, out)
     assert json.loads(result.outputs[-1].text)["profile"] == "muse" and "--temp" not in result.argv
+
+
+@pytest.mark.parametrize("platform", ["darwin", "windows"])
+@pytest.mark.parametrize("architecture,resident", [("qwen3moe", False), ("qwen35moe", True)])
+def test_routed_models_can_use_the_standard_loader(tmp_path, platform, architecture, resident):
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
     tensors, kv = moe(
-        "mystery",
+        architecture,
         layers=1,
         experts=4,
         used=2,
@@ -767,11 +1074,44 @@ def test_an_explicit_profile_overrides_the_architecture_and_an_unknown_one_is_re
         up=Q8_0,
         down=Q8_0,
     )
-    other = model_file(tmp_path / "other.gguf", host, tensors, kv)
-    second = tmp_path / "second"
-    second.mkdir()
-    with pytest.raises(ValueError, match="no model profile for the GGUF architecture mystery"):
-        resolve(replace(inputs, profile=""), replace(spec, model=other), adapter, second)
+    model = model_file(tmp_path / "other.gguf", host, tensors, kv)
+    result = resolve(
+        replace(inputs, profile=""),
+        replace(spec, model=model, no_ssd_experts=resident),
+        adapter,
+        out,
+        platform=platform,
+    )
+    assert result.code == 0
+    assert "--defer-experts" not in result.argv
+    assert json.loads(result.outputs[-1].text)["effective"]["values"]["expert.source"] == []
+
+
+@pytest.mark.parametrize("cache_enabled", [True, False])
+def test_multimodal_launch_preserves_configured_prompt_caches(tmp_path, cache_enabled):
+    platform = "windows" if sys.platform == "win32" else "linux"
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
+    projector = tmp_path / "projector.gguf"
+    projector.write_bytes(b"GGUF")
+    host["model_facts"]["projector"] = {"files": [str(projector)], "tensor_bytes": 123}
+    spec = replace(spec, mmproj=str(projector))
+    if cache_enabled:
+        spec = replace(
+            spec,
+            prompt_cache=str(tmp_path / "cache"),
+            prompt_cache_mib=512,
+            prefix_cache=str(tmp_path / "prefixes"),
+        )
+    argv = resolve(inputs, spec, adapter, out, platform).argv
+    assert argv[argv.index("--mmproj") + 1] == str(projector)
+    if cache_enabled:
+        assert argv[argv.index("--cache-disk") + 1] == str(tmp_path / "cache" / "model")
+        assert argv[argv.index("--cache-disk-mib") + 1] == "512"
+        assert argv[argv.index("--prefix-cache") + 1] == str(tmp_path / "prefixes" / "model")
+        assert "--cache-ram" not in argv
+    else:
+        assert argv[argv.index("--cache-ram") + 1] == "0"
+        assert not {"--cache-disk", "--cache-disk-mib", "--prefix-cache"} & set(argv)
 
 
 def test_the_users_sampling_wins(tmp_path):

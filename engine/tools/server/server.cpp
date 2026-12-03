@@ -9,6 +9,7 @@
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
+#include "inferssd/options.h"
 #include "llama.h"
 #include "log.h"
 
@@ -83,6 +84,9 @@ int main(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
+    if (!params.model.path.empty()) {
+        common_ssd_enable_auto_host_limit(params);
+    }
 
     // validate batch size for embeddings
     // embeddings require all tokens to be processed in a single ubatch
@@ -97,6 +101,7 @@ int main(int argc, char ** argv) {
         LOG_INF("%s: n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n", __func__);
 
         params.n_parallel = 4;
+        params.ssd_auto_parallel = true;
         params.kv_unified = true;
     }
 

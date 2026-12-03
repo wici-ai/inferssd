@@ -90,6 +90,17 @@ static void gguf_sources(const std::filesystem::path & directory) {
     // a routed expert name on a tensor that is not experts after experts refuses the file
     const std::string flat = write_gguf(directory / "flat.gguf", { { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 3, 1 } } });
     require(!ssd::store::source_index::open({flat}), "a two-dimensional expert tensor was indexed");
+
+    const std::unordered_set<std::string> selected = { "blk.0.ffn_gate_up_exps.weight", "blk.1.ffn_up_exps.weight" };
+    auto ordinary = ssd::store::source_index::open({first, second, flat}, &selected);
+    require(bool(ordinary), "could not index GGUF routed operands selected by the model loader");
+    const auto routed = ordinary.value->view();
+    require(routed.resolve(routed.userdata, "blk.0.ffn_gate_up_exps.weight", 3, 6 * 68, 4, &fd, &offset, &bytes) &&
+            bytes == 6 * 68 && ssd::platform::is_direct(fd), "could not resolve a fused expert on the second shard");
+    require(routed.resolve(routed.userdata, "blk.1.ffn_up_exps.weight", 0, 3 * 68, 1, &fd, &offset, &bytes) &&
+            bytes == 3 * 68 && ssd::platform::is_direct(fd), "could not resolve an explicitly routed single expert");
+    require(!routed.resolve(routed.userdata, "blk.0.ffn_gate_exps.weight", 0, 3 * 144, 4, &fd, &offset, &bytes),
+            "an unselected weight was indexed");
 }
 
 int main() {

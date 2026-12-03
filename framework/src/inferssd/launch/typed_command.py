@@ -23,7 +23,6 @@ from inferssd.launch.prepare import prepare
 from inferssd.launch.recorded import RecordedArtifacts
 from inferssd.launch.resources import cache_directory, read_resources
 from inferssd.launch.typed import (
-    BATCH,
     LOOPBACK,
     PROFILES,
     PROMPT_CACHE_MIB,
@@ -35,6 +34,7 @@ from inferssd.launch.types import LaunchInput, Output, Threads
 from inferssd.machine.characteristics import dumps, load
 from inferssd.platform.policy import Policy
 from inferssd.platform.run_directory import reserve
+from inferssd.strategy.launch import SSD_WEIGHT_BUDGET_OPTION
 
 
 def add_command(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -56,6 +56,13 @@ def add_arguments(launch: argparse.ArgumentParser) -> None:
     launch.add_argument("--resources", type=Path, help="inferssd-engine 1 deployment descriptor")
     launch.add_argument("--template", type=Path, help="explicit chat template, overrides resources")
     launch.add_argument("--model", type=Path, required=True)
+    launch.add_argument("-mm", "--mmproj", type=Path, help="local multimodal projector GGUF")
+    launch.add_argument(
+        "--no-ssd-experts",
+        action="store_true",
+        help="load all experts with the standard model loader",
+    )
+    weight_budget_option(launch)
     launch.add_argument(
         "--ple",
         "--shard",
@@ -102,12 +109,12 @@ def add_arguments(launch: argparse.ArgumentParser) -> None:
     launch.add_argument(
         "--batch",
         type=int,
-        help=f"-b (default: the context with the launch strategy, else {BATCH})",
+        help="logical batch size (default: selected by the native engine)",
     )
     launch.add_argument(
         "--ubatch",
         type=int,
-        help=f"-ub (default: --batch with the launch strategy, else {BATCH})",
+        help="physical batch size (default: selected by the native engine)",
     )
     launch.add_argument(
         "--threads", type=int, help="decode ggml threads, -t (1..256; default: the server's)"
@@ -169,6 +176,15 @@ def gpu_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def weight_budget_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        SSD_WEIGHT_BUDGET_OPTION,
+        type=int,
+        metavar="N",
+        help="force the native SSD reader with at most N MiB for staged weights",
+    )
+
+
 def prompt_cache_directory() -> Path:
     """This user's cache directory for inferssd prompt caches."""
     return cache_directory() / "prompts"
@@ -187,7 +203,7 @@ def specification(args: argparse.Namespace, *, strategy: bool = False) -> Launch
             raise ValueError("--set requires key=literal")
         overrides.append((key, value))
     return LaunchSpec(
-        str(args.model.resolve()),
+        str(args.model.expanduser().absolute()),
         args.port,
         str(args.settings.resolve()) if args.settings else None,
         tuple(overrides),
@@ -210,6 +226,9 @@ def specification(args: argparse.Namespace, *, strategy: bool = False) -> Launch
         main_gpu=args.main_gpu,
         split_mode=args.split_mode,
         tensor_split=args.tensor_split,
+        mmproj=str(args.mmproj.expanduser().absolute()) if args.mmproj else None,
+        no_ssd_experts=args.no_ssd_experts,
+        weight_budget_mib=args.ssd_weight_budget_mib,
     )
 
 

@@ -850,6 +850,43 @@ static sample_result cache_case(fixture_inputs & inputs, const char * name, fixt
     return result;
 }
 
+static void cache_retention_streaming_test(fixture_inputs & inputs, int threads, int depth) {
+    bool pressure = false;
+    inputs.cache_retention_pressure = [&] { return pressure; };
+    fixture f;
+    make_synthetic(f);
+    auto sink = make_sink(inputs, f, threads, depth);
+    const uint64_t bytes = 2 * triplet_bytes(f);
+    configure_cache(sink.get(), bytes, { 1 }, 2);
+    const std::vector<int32_t> ids{1, 2};
+    const std::vector<float> weights{0.4f, 0.6f};
+    std::vector<float> input(f.latent);
+    for (size_t i = 0; i < input.size(); ++i) { input[i] = float(int(i % 23) - 11) * 0.023f; }
+    begin_cache(sink.get(), 1, 0);
+    cache_case(inputs, "retention_streaming_cold", f, sink.get(), 1, input, ids, weights, 0, 2);
+    tensors meta(f, 1);
+    const auto expected = reference(f, 1, input, ids, weights, 4, 25);
+    std::vector<float> retained, streamed;
+    run_checked(inputs, "retention_streaming_hit", f, sink.get(), meta, input, ids, weights, expected,
+                1, 25, 2, 0, &retained);
+    pressure = true;
+    // Raise pressure between layers of one phase. Already-resident hits cost zero new bytes here.
+    const auto result = run_checked(inputs, "retention_streaming_pressure", f, sink.get(), meta, input,
+                ids, weights, expected, 1, 25, 0, 0, &streamed);
+    require(result.stats.ring_read_bytes == bytes && !result.stats.cache_fill_read_bytes &&
+            !result.stats.pending_reads && !result.stats.fallback_count, "pressure must route experts to the direct read ring");
+    require(retained.size() == streamed.size() && std::memcmp(retained.data(), streamed.data(), streamed.size() * sizeof(float)) == 0,
+            "cache retention changed the native CPU result");
+    const auto drained = cache_snapshot(sink.get());
+    require(!drained.mapped_bytes && !drained.committed_bytes && drained.released_bytes == bytes,
+            "pressure must release the optional arena before returning");
+    pressure = false;
+    begin_cache(sink.get(), 1, 1);
+    cache_case(inputs, "retention_streaming_recovered", f, sink.get(), 1, input, ids, weights, 0, 2);
+    std::printf("CACHE_RETENTION_STREAMING_PASS direct_bytes=%llu released_bytes=%llu bitwise_equal=1\n",
+            (unsigned long long) result.stats.ring_read_bytes, (unsigned long long) drained.released_bytes);
+}
+
 static void schedule_tests(fixture_inputs & inputs, int threads, int depth, bool schedules = false, bool early_up_gate = false,
                              int poll = 0, bool role_major = false, bool nonblocking_down_sched = false) {
     fixture small, large;
@@ -4512,6 +4549,7 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
             }
             // the prefill holds a PiB of pages: no growth of the cache fits beside them
             ssd_cpu_sink_cache_prefill_room(h.sink.get(), uint64_t(1) << 50, 0, 0);
+            const auto after_reclaim = cache_snapshot(h.sink.get());
             prefill_ptr prefill(ssd_cpu_prefill_create(h.sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
             require(bool(prefill), error);
             const auto measured = run(h, prefill.get(), ids, uint64_t(f.experts), false);
@@ -4519,9 +4557,13 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
             require(same_bits(measured.y2, y2) && same_bits(ahead.y1, y1) && same_bits(ahead.y2, y2),
                     "fresh slots without room: output differs from the graph");
             const auto s = cache_snapshot(h.sink.get());
-            // with no geometry, the room for its metadata is refused; with one, the room for the fresh slots
-            require(!ahead.layer2.ram_experts && !field(ahead.log, planner, "next_planned") &&
-                    !field(ahead.log, planner, "fresh") && field(ahead.log, planner, "no_room") == uint64_t(decoded) &&
+            // The ledger can refuse a fresh slot directly, or reclaim every enabled slot before planning.
+            const auto no_room = field(ahead.log, planner, "no_room");
+            const bool drained = after_reclaim.shrink_ops && !after_reclaim.enabled_bytes && after_reclaim.released_bytes >= stride;
+            const bool refused = (decoded && no_room == 1) ||
+                (!no_room && field(ahead.log, planner, "no_slot") && (!decoded || drained));
+            require(refused && !ahead.layer2.ram_experts && !field(ahead.log, planner, "next_planned") &&
+                    !field(ahead.log, planner, "fresh") && !field(ahead.log, served, "issued") && !field(ahead.log, served, "read") &&
                     !s.mapped_bytes && !s.committed_bytes && (decoded || !s.capacity_bytes) && !pending(h),
                     std::string("fresh slots without room") + (decoded ? " after decode" : "") +
                     ": the read-ahead read, mapped or committed: " + ahead.log.substr(0, 800));
@@ -4860,6 +4902,7 @@ int main(int argc, char ** argv) {
         bool role_major_mode = false, nonblocking_down_mode = false;
         bool poll_mode = false, poll_early_mode = false;
         bool cache_policy_mode = false, cache_large_mode = false, cache_pressure_transition = false, cache_unbounded = false;
+        bool retention_streaming_mode = false;
         bool activation_mode = false, q2_activation_mode = false, dsv41_iq_mode = false, muse_q8_mode = false, muse_bf16_mode = false;
         bool auto_ring_mode = false, prefetch_mode = false, cache_load_mode = false, work_reclaim_mode = false, threadpool_mode = false;
         bool swiglu_mode = false, swiglu_q2_mode = false, lookahead_mode = false, rows_mode = false;
@@ -4897,6 +4940,7 @@ int main(int argc, char ** argv) {
             else if (!std::strcmp(argv[i], "--max-cache-tests")) { max_cache_mode = true; }
             else if (!std::strcmp(argv[i], "--cache-large-tests")) { cache_large_mode = true; }
             else if (!std::strcmp(argv[i], "--cache-pressure-transition")) { cache_pressure_transition = true; }
+            else if (!std::strcmp(argv[i], "--cache-retention-streaming")) { retention_streaming_mode = true; }
             else if (!std::strcmp(argv[i], "--cache-unbounded")) { cache_unbounded = true; }
             else if (!std::strcmp(argv[i], "--auto-cache-ring-test")) { auto_ring_mode = true; }
             else if (!std::strcmp(argv[i], "--muse-q8-test")) { muse_q8_mode = true; }
@@ -4952,6 +4996,7 @@ int main(int argc, char ** argv) {
         if (dsv41_iq_mode) { dsv41_iq_activation_test(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (hitrate_mode) { cache_hitrate_tests(inputs, options.threads, options.ring_experts); return 0; }
         if (elastic_cache_mode) { elastic_cache_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
+        if (retention_streaming_mode) { cache_retention_streaming_test(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (cache_load_mode) { cache_load_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (work_reclaim_mode) { work_buffer_reclaim_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (max_cache_mode) { max_cache_tests(inputs, options.threads, options.ring_experts); return 0; }

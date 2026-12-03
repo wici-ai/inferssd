@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The queries the parser answers before it loads backends (--ssd-schema, --ssd-model-facts, --version): the real
+// The queries the parser answers before it loads backends: the real
 // parser, compiled with its backend loader redirected to a tripwire.
 #include "arg.h"
 #include "common.h"
@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
+#include <sstream>
 
 static bool expect_backend = false;
 static bool loaded_backend = false;
@@ -31,6 +33,13 @@ void inferssd_test_backend_load_all() {
 }
 
 int main(int argc, char ** argv) {
+    std::istringstream hub_request;
+    if (argc == 3 && std::strcmp(argv[1], "--ssd-hub-plan") == 0) {
+        // Feed the test listing to the real stdin query without a shell pipeline.
+        hub_request.str(argv[2]);
+        std::cin.rdbuf(hub_request.rdbuf());
+        --argc;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--expect-backend") == 0) {
         expect_backend = true;
         --argc;

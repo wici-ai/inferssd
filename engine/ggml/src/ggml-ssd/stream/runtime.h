@@ -4,6 +4,7 @@
 #include "../runtime-services.h"
 #include "../gpu/transport.h"
 #include <mutex>
+#include <set>
 #include <vector>
 
 namespace ssd { namespace stream {
@@ -23,11 +24,14 @@ public:
     static uint64_t ring_bytes_for(uint64_t largest) { return ring_weights * largest; }
     // the device bytes of the ring now
     uint64_t ring_bytes() const;
+    gpu::stream_wait_profile wait_profile() const noexcept;
     // frees the ring (the graphs split before must not run again): a graph with streamed weights takes a new one
     void release_ring() noexcept;
     // the model files the context maps, with descriptors that read around the page cache (the transport owns them):
     // a streamed weight in a mapping is read from the drive; false when there is no GPU transport (closed then)
     bool stream_files(const gpu::stream_file * files, size_t n) noexcept;
+    void use_file_weights() noexcept { file_weights_ = true; }
+    void use_spilled_matrices(ggml_backend_dev_t device, const std::set<const ggml_tensor *> & matrices) noexcept;
 private:
     // The ring holds this many of the largest streamed weights: copies run ahead of their use by about as many
     // weights while the device works on the layers it keeps.
@@ -38,8 +42,14 @@ private:
     ggml_backend_sched_ssd_copy_stats stats_{};
     int phase_ = 0;
     bool streaming_ = true;
+    bool file_weights_ = false;
+    bool transport_disabled_ = false;
+    ggml_backend_dev_t file_device_ = nullptr;
+    const std::set<const ggml_tensor *> * file_matrices_ = nullptr;
+    uint64_t file_room_ = 0;
     ggml_backend_buffer_t ring_ = nullptr;
     std::vector<gpu::stream_item> items_;
+    void refresh_file_room() noexcept;
     bool stream_home(const ggml_tensor *) const noexcept;
     bool stream_place(ggml_backend_t, const ggml_tensor * const *, ggml_tensor * const *, int) noexcept;
     bool stream_copy(ggml_backend_t, int) noexcept;

@@ -405,7 +405,7 @@ def placement(
 
 def _io_reason(io: Sequence[int], reads: bool = True) -> str:
     if not reads:
-        return "no I/O CPU: the model has no routed experts to read"
+        return "no dedicated I/O CPU: the native model graph manages weight reads"
     return f"I/O on CPU {span(io)}" if io else "no I/O CPU: no CPU to spare"
 
 
@@ -693,7 +693,6 @@ def cuda_placement(
     runtime: RuntimeFacts,
     reserve_mib: int,
     force_unified: bool,
-    fit_layers: bool,
 ) -> tuple[str, ...]:
     devices = tier_gpus(runtime, characteristics)
     if model.experts is None or not devices or len(devices) < 2:
@@ -719,9 +718,6 @@ def cuda_placement(
     if not unified and room[best] < model.dense_bytes + model.experts.routed_bytes:
         counts = _cuda_layer_counts(model.cuda_layer_bytes, room, reserve_mib << 20)
         if sum(count > 0 for count in counts) > 1:
-            if fit_layers:
-                # A fixed tensor split prevents the native fitter from adjusting the layers.
-                return ("--split-mode", "layer")
             return ("--split-mode", "layer", "--tensor-split", ",".join(map(str, counts)))
     return ("--split-mode", "none", "--main-gpu", str(best))
 
@@ -735,7 +731,7 @@ def derive(
     model_drive_key: Optional[str],
     vram_reserve_mib: Optional[int] = None,
     force_unified: bool = False,
-    fit_layers: bool = False,
+    native_fit: bool = False,
 ) -> Strategy:
     """The strategy for one launch of MODEL on this machine; see the module docstring."""
     if platform not in PLATFORMS:
@@ -752,10 +748,10 @@ def derive(
     if conflicts or threads.batch is None:
         raise AssertionError("derived thread pools the launcher refuses: " + "; ".join(conflicts))
 
-    # The cost priors price where each routed expert computes; a model without them has none.
+    # The cost priors price where the grouped SSD executor runs each routed expert.
     experts = model.experts
     if experts is None:
-        notes.append("place.costs: omitted, the model has no routed experts to place")
+        notes.append("place.costs: the native model graph manages weight placement")
     else:
         terms: dict[str, float] = {}
         reasons: list[str] = []
@@ -829,28 +825,21 @@ def derive(
                 "stress with the automatic VRAM tier",
             )
             notes.append(f"host.headroom_mib: {UNIFIED_HEADROOM_MIB}, the GPU shares host memory")
-        # Every pass takes the SSD sink. It reads each expert a pass routes to once, from the VRAM
-        # tier, the RAM cache or the drive, places it on the CPU or the GPU by place.costs, and
-        # seeds the VRAM tier for decode.
         if experts is not None:
             notes.append(
-                "prefill: the SSD sink for every pass; it reads only what the VRAM tier and the "
-                "RAM cache do not hold"
+                "prefill with grouped SSD experts: read the routed weights absent from the "
+                "VRAM and RAM caches"
             )
     # A prompt in one pass, on every platform: a pass reads every expert it routes to once, whatever
     # computes it. The engine reserves each prompt's own graph, a smaller one where that does not
-    # fit, and the expert caches give back what it needs. A model without routed experts reads
-    # none of its weights a pass, and keeps the launch's batch sizes.
+    # fit, and the expert caches give back what it needs. The remaining native graphs keep the
+    # launch's batch sizes and handle any file-backed weights through their own operators.
     if experts is not None:
         notes.append(
-            "prefill: one pass a prompt, -b and -ub as large as the context; a pass reads every "
-            "expert it routes to once"
+            "prefill with grouped SSD experts: request one pass per prompt, bounded by native fit"
         )
     else:
-        notes.append(
-            "prefill: the launch's batch sizes; a pass reads none of the model's weights, which "
-            "has no routed experts"
-        )
+        notes.append("prefill: the native model graph uses the launch's batch sizes")
     if offered("host.budget_mib", platform) and runtime.memory_budget_bytes:
         mib = runtime.memory_budget_bytes >> 20
         if mib:
@@ -859,8 +848,10 @@ def derive(
                 f"the memory budget of {runtime.memory_budget_bytes} bytes",
             )
             notes.append(f"host.budget_mib: {mib} from the memory budget")
-    arguments = SERVER_ARGS + cuda_placement(
-        characteristics, model, runtime, vram_reserve_mib or 0, force_unified, fit_layers
+    arguments = SERVER_ARGS + (
+        ()
+        if native_fit
+        else cuda_placement(characteristics, model, runtime, vram_reserve_mib or 0, force_unified)
     )
     notes.append("server: " + " ".join(arguments))
     return Strategy(

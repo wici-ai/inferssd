@@ -34,7 +34,7 @@
 
 #ifdef LLAMA_SHARED
 #    if defined(_WIN32) && !defined(__MINGW32__)
-#        ifdef LLAMA_BUILD
+#        ifdef MTMD_BUILD
 #            define MTMD_API __declspec(dllexport)
 #        else
 #            define MTMD_API __declspec(dllimport)
@@ -96,6 +96,10 @@ struct mtmd_context_params {
     // callback function passed over to mtmd proper
     ggml_backend_sched_eval_callback cb_eval;
     void * cb_eval_user_data;
+
+    // Reuse the text inference context's SSD admission. Keep it alive during
+    // projector use and free the projector context first.
+    const struct llama_context * ssd_context;
 };
 
 MTMD_API const char * mtmd_default_marker(void);
@@ -109,6 +113,20 @@ MTMD_API mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
                                             const struct mtmd_context_params ctx_params);
 
 MTMD_API void mtmd_free(mtmd_context * ctx);
+
+// The projector device chosen at load time. MTMD_BACKEND_DEVICE takes priority over the preferred model device.
+MTMD_API ggml_backend_dev_t mtmd_projector_device(ggml_backend_dev_t preferred);
+struct mtmd_projector_placement {
+    size_t tensor_bytes;      // logical weights selected by the requested loader
+    size_t resident_bytes;    // logical weights that fit on the device
+    size_t allocation_bytes;  // backend allocation including alignment and type-specific padding
+    size_t streaming_bytes;   // ring and product workspace for file-backed GPU matrices
+};
+// CPU and shared-memory devices return the selected weight sizes and zero discrete-device allocation.
+MTMD_API bool mtmd_projector_fit(const char * mmproj_fname, ggml_backend_dev_t device, size_t available,
+                                 struct mtmd_projector_placement * result);
+// Logical projector weight bytes that can reside on a discrete device given the remaining allocation budget in bytes.
+MTMD_API size_t mtmd_projector_gpu_bytes(const char * mmproj_fname, ggml_backend_dev_t device, size_t available);
 
 // whether we need to set non-causal mask before llama_decode
 // if chunk is nullptr, we assume the default case where chunk is an image chunk

@@ -16,6 +16,10 @@
 
 static inline uint64_t llama_host_page_size() { return uint64_t(ssd::platform::page_size()); }
 
+static inline uint64_t llama_host_gather_row_bytes(const ggml_tensor * table, uint64_t page) {
+    return page + ggml_row_size(table->type, table->ne[0]) - 1;
+}
+
 static inline uint64_t llama_host_gather_bytes(ggml_cgraph * gf, uint64_t page,
         const std::function<bool(const ggml_tensor *)> & file_mapped) {
     std::map<const ggml_tensor *, uint64_t> tables;
@@ -26,8 +30,7 @@ static inline uint64_t llama_host_gather_bytes(ggml_cgraph * gf, uint64_t page,
         if (!src || !index || index->type != GGML_TYPE_I32) { continue; }
         const ggml_tensor * table = src->view_src ? src->view_src : src;
         if (!file_mapped(table)) { continue; }
-        const uint64_t row = ggml_row_size(src->type, src->ne[0]);
-        tables[table] += uint64_t(ggml_nelements(index)) * (page + row - 1);
+        tables[table] += uint64_t(ggml_nelements(index)) * llama_host_gather_row_bytes(src, page);
     }
     uint64_t bytes = 0;
     for (const auto & t : tables) {

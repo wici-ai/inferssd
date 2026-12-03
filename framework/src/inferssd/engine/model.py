@@ -21,6 +21,7 @@ from inferssd.machine.characteristics import (
     TEXT,
     Check,
     array,
+    flag,
     integer,
     mapping,
     nullable,
@@ -57,18 +58,27 @@ def _pair(value: object, field: str) -> None:
 
 
 ROLE = record({"type": TEXT, "bytes": POSITIVE})
+
+
+def _gate_role(value: object, field: str) -> None:
+    if value == {"type": "none", "bytes": 0}:
+        return
+    ROLE(value, field)
+
+
 EXPERTS = record(
     {
         "count": POSITIVE,
         "used": COUNT,
         "latent": POSITIVE,
         "hidden": POSITIVE,
-        "formats": array(record({role: ROLE for role in ROLES}), minimum=1),
+        "formats": array(record({"up": ROLE, "gate": _gate_role, "down": ROLE}), minimum=1),
         "layers": array(_pair, minimum=1),
-        "read_bytes": record({role: POSITIVE for role in ROLES}),
+        "read_bytes": record({"up": POSITIVE, "gate": COUNT, "down": POSITIVE}),
         "expert_bytes": POSITIVE,
         "expert_read_bytes": POSITIVE,
-    }
+    },
+    optional={"grouped_executor": flag},
 )
 TENSOR = record(
     {
@@ -80,6 +90,7 @@ TENSOR = record(
         "bytes": COUNT,
     }
 )
+PROJECTOR = record({"files": array(TEXT, minimum=1), "tensor_bytes": COUNT})
 MODEL: Check = record(
     {
         "version": integer(VERSION),
@@ -92,7 +103,7 @@ MODEL: Check = record(
     },
     # how many of experts.layers are an MTP head's, loaded only to draft with (0 without; older
     # engines leave it out)
-    {"draft_layers": COUNT},
+    {"draft_layers": COUNT, "projector": PROJECTOR},
 )
 
 
@@ -115,15 +126,23 @@ def validate(value: object) -> dict[str, Any]:
 
 
 def query(
-    binary: str, path: str, run: Run, shards: Sequence[str] = (), head: Optional[str] = None
+    binary: str,
+    path: str,
+    run: Run,
+    shards: Sequence[str] = (),
+    head: Optional[str] = None,
+    projector: Optional[str] = None,
 ) -> dict[str, Any]:
     """The facts of the model PATH (a GGUF file or a split model's first shard) from BINARY.
 
     SHARDS are the model's --shard/--ple values, as the server takes them: the facts name
     the files the engine loads the model from, theirs among them. With HEAD, an MTP head
     the model drafts with, they are the facts of the model with the head loaded: its
-    routed layer among the experts' and its tensors among the model's."""
+    routed layer among the experts' and its tensors among the model's. PROJECTOR adds its
+    resolved shard paths and tensor bytes from the same engine query."""
     argv = [binary, "--ssd-model-facts", path]
+    if projector is not None:
+        argv += ["--mmproj", projector]
     for shard in shards:
         argv += ["--shard", shard]
     if head is not None:
