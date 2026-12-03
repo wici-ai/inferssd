@@ -82,7 +82,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | Microsoft VibeVoice ASR | `vibevoice_asr` maps offline 24 kHz audio to Qwen2 input embeddings. The complete Q8 projector produced identical embeddings with resident weights and 64 MiB SSD staging on macOS. [Microsoft checkpoint](https://huggingface.co/microsoft/VibeVoice-ASR-HF) |
 | Granite Speech 4.0 and Speech Plus 4.1 | `granite_speech` converts PCM to audio tokens and feeds them to the text decoder. The complete models matched upstream on nine- and ten-token transcriptions on macOS. [Speech Plus weights](https://huggingface.co/ibm-granite/granite-speech-4.1-2b-plus-GGUF/tree/a5df5dc8481728304dad77f60f151c0da09e15b1) |
 | MiniCPM-V 4.6, MiniCPM OCR and MiniCPM-V 4.7 | `minicpmv4_6` and `minicpmv4_7` vision projectors share the SSD reader. The 4.7 text GGUF supplies the positional section order for a tiled canvas. |
-| Qwen3-TTS 12Hz speech synthesis | `qwen3tts` with a matching `qwen3tts_gen` audio generator GGUF. [Published 0.6B Base pair](https://huggingface.co/mradermacher/Qwen3-TTS-12Hz-0.6B-Base-GGUF/tree/0762b31e9cd99274d49dca4e895bd81863134f08) |
+| Qwen3-TTS 12Hz speech synthesis | `qwen3tts` with a matching `qwen3tts_gen` audio generator GGUF. The `qwen3tts_spkenc` sidecar tensors add reference voice conditioning. [Published 0.6B Base pair](https://huggingface.co/mradermacher/Qwen3-TTS-12Hz-0.6B-Base-GGUF/tree/0762b31e9cd99274d49dca4e895bd81863134f08) |
 
 Run Tiny-Voca with `inferssd llama tts -m MODEL.gguf -mm MMPROJ.gguf -p "Hello!" --output speech.wav`.
 Use `--tts-voice F2` for the other built-in voice. `--ssd-weight-budget-mib 2` explicitly runs the encoder,
@@ -98,9 +98,9 @@ Add `--tts-voice NAME` for a built-in voice or `--tts-speaker-file reference.wav
 The causal text model, audio generator and reference encoder use the same native SSD weight placement.
 
 Run Qwen3-TTS with `inferssd llama tts -m TALKER.gguf -mm GENERATOR.gguf -p "Hello world." --tts-lang en --output speech.wav`.
-The talker, code predictor and waveform decoder share the native SSD path. On Windows and macOS, the native audio tool selects SSD placement when the combined weights exceed the available host weight budget. An explicit `--ssd-weight-budget-mib` overrides that selection.
+Add `--tts-speaker-file reference.wav` to condition on a recording. If the generator includes the reference tokenizer, `--tts-speaker-text "Transcript of the recording"` also conditions the speech on its codec frames. This mode uses reference clips up to 30 seconds. The talker, code predictor, waveform decoder and optional reference encoders share the native SSD path. On Windows and macOS, the native audio tool selects SSD placement when the combined weights exceed the available host weight budget. An explicit `--ssd-weight-budget-mib` overrides that selection.
 
-The native path follows [Qwen3-TTS support](https://github.com/ggml-org/llama.cpp/commit/07132750825a4f2d27a547cd9cdde1c6f6001885).
+The native path follows [Qwen3-TTS support](https://github.com/ggml-org/llama.cpp/commit/07132750825a4f2d27a547cd9cdde1c6f6001885) and [reference transcript conditioning](https://github.com/ggml-org/llama.cpp/commit/8c16babba5d4c66e28a19d86e572e4b04f522d52).
 
 ## Hibiki speech translation
 
