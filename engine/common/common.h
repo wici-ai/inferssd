@@ -599,7 +599,6 @@ struct common_params {
     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
     uint64_t ssd_weight_budget = 0;
     std::optional<uint64_t> ssd_weight_auto_host_bytes;
-    bool ssd_auto_experts = true;
     bool ssd_auto_parallel = false;
     uint32_t ssd_expert_batch_default = 0;
     uint32_t ssd_expert_ubatch_default = 0;

@@ -35,14 +35,23 @@ void common_ssd_prepare(common_params & params) {
     if (!llama_ssd_check_environment(error, sizeof(error))) { throw std::invalid_argument(error); }
     if (!params.ssd_enabled) { return; }
     std::vector<llama_ssd_override> overrides;
+    bool ordinary_experts = false;
     for (const auto & entry : params.ssd_overrides) {
+        if (entry.first == common_ssd_no_experts_option) {
+            ordinary_experts = true;
+            continue;
+        }
         overrides.push_back({entry.first.c_str(), entry.second.c_str()});
     }
-    auto * options = llama_ssd_options_create(params.ssd_settings_file.c_str(),
-        overrides.data(), overrides.size(), params.ssd_telemetry_file.c_str(), error, sizeof(error));
+    auto options = std::shared_ptr<llama_ssd_options>(llama_ssd_options_create(params.ssd_settings_file.c_str(),
+        overrides.data(), overrides.size(), params.ssd_telemetry_file.c_str(), error, sizeof(error)), llama_ssd_options_free);
     if (!options) { throw std::invalid_argument(error); }
-    llama_ssd_options_set_layer_events(options, params.ssd_layer_events);
-    params.ssd_options = std::shared_ptr<llama_ssd_options>(options, llama_ssd_options_free);
+    // The CLI alias applies after the file and canonical overrides have resolved the source.
+    if (ordinary_experts && !llama_ssd_options_make_empty_expert_source_explicit(*options, common_ssd_no_experts_option)) {
+        throw std::invalid_argument("--no-ssd-experts conflicts with a nonempty expert.source");
+    }
+    llama_ssd_options_set_layer_events(options.get(), params.ssd_layer_events);
+    params.ssd_options = std::move(options);
 }
 
 void common_ssd_print_schema() {

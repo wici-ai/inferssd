@@ -338,6 +338,18 @@ void snapshot::use_model_expert_sources(const std::vector<std::string> & paths) 
     }
 }
 
+bool snapshot::make_empty_expert_source_explicit(const char * option) {
+    if (!sources()->empty()) {
+        return false;
+    }
+    auto & source = values_.at("expert.source");
+    if (source.origin == "default") {
+        source.location = option;
+        source.origin = "cli";
+    }
+    return true;
+}
+
 void snapshot::clear_model_expert_sources() {
     auto & setting = values_.at("expert.source");
     if (!sources()->empty()) {

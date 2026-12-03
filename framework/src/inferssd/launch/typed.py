@@ -388,6 +388,7 @@ def _resolve(
         "--no-mmap",
         "--defer-experts",
         "--no-defer-experts",
+        "--no-ssd-experts",
         "--warmup",
         "--no-warmup",
         "-fa",
@@ -476,10 +477,6 @@ def _resolve(
         if not s.value("is_file", path):
             raise ValueError("missing GGUF file: " + path)
     profile = s.inputs.profile or ARCHITECTURES.get(facts.architecture or "")
-    routed = facts.experts
-    eligible_experts = (
-        routed is not None and not spec.no_ssd_experts and routed.grouped_executor is not False
-    )
     # Automatic placement uses live native ledger readings, bounded by the
     # launch policy. Only an explicit staging cap needs an upfront range check.
     stream_inputs: dict[str, object] = {"mode": "auto", "host_cap_bytes": memory}
@@ -521,6 +518,17 @@ def _resolve(
     if value.platform != platform:
         raise ValueError("typed snapshot platform differs from execution policy")
     source = value.at("expert.source")
+    if spec.no_ssd_experts:
+        if source.value:
+            raise ValueError("--no-ssd-experts conflicts with a nonempty expert.source")
+        if source.origin == "default":
+            source = replace(source, origin="cli", location="--ssd-expert-source")
+            value = replace(
+                value,
+                entries=tuple(source if item.key == source.key else item for item in value.entries),
+            )
+    routed = facts.experts
+    eligible_experts = routed is not None and routed.grouped_executor is not False
     if source.value and not eligible_experts:
         raise ValueError("expert.source names routed experts; the model has none")
     plan_experts = eligible_experts and (source.origin == "default" or bool(source.value))
@@ -734,9 +742,7 @@ def _resolve(
             "-np",
             "1",
         ]
-        if spec.no_ssd_experts:
-            command += ["--no-ssd-experts"]
-        elif value.at("expert.source").value:
+        if value.at("expert.source").value:
             # An explicit expert source already selects the expert executor.
             command += ["--defer-experts"]
         # Flash Attention stays the server's auto choice on every platform: on for each layer

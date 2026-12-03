@@ -31,6 +31,8 @@ LLAMA_API const ssd::runtime_services * llama_ssd_context_services(const llama_c
 // no separate telemetry file. Free the snapshot with llama_ssd_options_free.
 LLAMA_API llama_ssd_options * llama_ssd_options_for_auxiliary_context(const llama_ssd_options * options);
 LLAMA_API bool llama_ssd_options_can_infer_experts(const llama_ssd_options * options);
+// Resolve the CLI alias on the fresh snapshot. Returns false if it already selects expert sources.
+LLAMA_API bool llama_ssd_options_make_empty_expert_source_explicit(llama_ssd_options & options, const char * option);
 LLAMA_API llama_ssd_options * llama_ssd_options_with_expert_sources(const llama_ssd_options * options,
         const std::vector<std::string> & paths);
 LLAMA_API std::vector<std::string> llama_ssd_grouped_expert_sources(const std::vector<std::string> & paths,

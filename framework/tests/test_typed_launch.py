@@ -295,7 +295,9 @@ def test_ungated_experts_use_only_two_projections(tmp_path, platform):
 
 
 @pytest.mark.parametrize("platform", ["linux", "darwin", "windows"])
-@pytest.mark.parametrize("disabled,explicit", [(True, None), (False, []), (False, ["model"])])
+@pytest.mark.parametrize(
+    "disabled,explicit", [(True, None), (True, []), (False, []), (False, ["model"])]
+)
 def test_native_expert_fit_respects_explicit_sources(tmp_path, platform, disabled, explicit):
     inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
     model_file(
@@ -322,8 +324,47 @@ def test_native_expert_fit_respects_explicit_sources(tmp_path, platform, disable
         platform,
     ).argv
 
-    assert ("--no-ssd-experts" in argv) is disabled
+    assert "--no-ssd-experts" not in argv
+    expected = json.dumps([spec.model] if explicit else [], ensure_ascii=False)
+    assert argv[argv.index("--ssd-expert-source") + 1] == expected
     assert ("--defer-experts" in argv) is bool(explicit)
+
+
+@pytest.mark.parametrize("declaration", ["cli", "file", "configured"])
+def test_no_ssd_experts_rejects_an_effective_nonempty_source(tmp_path, declaration):
+    inputs, spec, _, adapter, out = setup(tmp_path, automatic=declaration == "cli")
+    spec = replace(spec, no_ssd_experts=True)
+    if declaration == "cli":
+        spec = replace(spec, overrides=(*spec.overrides, ("expert.source", '["experts.gguf"]')))
+    configured = (
+        parse(Path(spec.settings_file).read_text(), spec.settings_file)
+        if declaration == "configured"
+        else None
+    )
+    with pytest.raises(
+        ValueError, match="--no-ssd-experts conflicts with a nonempty expert.source"
+    ):
+        resolve(inputs, spec, adapter, out, configured=configured)
+
+    cleared = (*spec.overrides, ("expert.source", "[]"))
+    if configured is not None:
+        configured = parse(
+            Path(spec.settings_file).read_text(), spec.settings_file, overrides=cleared
+        )
+    argv = resolve(
+        inputs, replace(spec, overrides=cleared), adapter, out, configured=configured
+    ).argv
+    assert argv[argv.index("--ssd-expert-source") + 1] == "[]"
+    assert "--defer-experts" not in argv
+
+
+def test_no_ssd_experts_preserves_an_empty_source_from_settings(tmp_path):
+    inputs, spec, _, adapter, out = setup(tmp_path, automatic=True)
+    Path(spec.settings_file).write_text("inferssd-settings 1\nexpert.source = []\n")
+    argv = resolve(inputs, replace(spec, no_ssd_experts=True), adapter, out).argv
+    assert "--ssd-expert-source" not in argv and "--no-ssd-experts" not in argv
+    effective = parse((out / "settings.ssd").read_text()).at("expert.source")
+    assert effective.origin == "file" and effective.value == ()
 
 
 @pytest.mark.parametrize("platform", ["linux", "darwin", "windows"])
@@ -448,6 +489,19 @@ def test_extra_shards_are_a_typed_launch_option(tmp_path, option):
     inputs, spec, _, adapter, out = setup(tmp_path)
     with pytest.raises(ValueError, match="explicit typed launch options"):
         resolve(replace(inputs, extra=(option, "t.gguf")), spec, adapter, out)
+
+
+@pytest.mark.parametrize("option", ["--no-ssd-experts", "--no_ssd_experts"])
+def test_no_ssd_experts_cannot_bypass_managed_options(tmp_path, option):
+    inputs, spec, _, adapter, out = setup(tmp_path)
+    parser = argparse.ArgumentParser()
+    typed_command.add_arguments(parser)
+    args = parser.parse_args(
+        ["--dry-run", "--model", spec.model, "--runtime-policy", "policy.json", "--", option]
+    )
+    assert not typed_command.specification(args).no_ssd_experts
+    with pytest.raises(ValueError, match="explicit typed launch options"):
+        resolve(replace(inputs, extra=typed_command.inputs(args).extra), spec, adapter, out)
 
 
 def test_the_launch_command_takes_extra_shards_as_given():

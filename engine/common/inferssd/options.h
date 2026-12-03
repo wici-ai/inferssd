@@ -5,6 +5,8 @@
 #include <vector>
 struct common_params;
 
+inline constexpr char common_ssd_no_experts_option[] = "--no-ssd-experts";
+
 std::string common_ssd_option_name(const char * key);
 void common_ssd_enable_auto_host_limit(common_params & params);
 void common_ssd_prepare(common_params & params);

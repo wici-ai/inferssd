@@ -1188,7 +1188,7 @@ llama_model * common_fit_and_load_model(common_params & params, llama_context_pa
         return params.ssd_weight_auto_host_bytes ? common_auto_weight_plan(params, mparams, cparams, companion_weight_bytes) :
             common_ssd_weight_plan{};
     };
-    bool may_infer_experts = params.ssd_auto_experts && llama_ssd_options_can_infer_experts(params.ssd_options.get()) &&
+    bool may_infer_experts = llama_ssd_options_can_infer_experts(params.ssd_options.get()) &&
         params.use_mmap && !params.use_mlock && !params.check_tensors && params.lora_adapters.empty() &&
         (params.n_parallel == 1 || params.ssd_auto_parallel) &&
         params.split_mode != LLAMA_SPLIT_MODE_ROW && params.split_mode != LLAMA_SPLIT_MODE_TENSOR;
@@ -1620,7 +1620,10 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.main_gpu        = params.main_gpu;
     mparams.split_mode      = params.split_mode;
     mparams.tensor_split    = params.tensor_split;
-    mparams.check_tensor_split = llama_ssd_options_has_experts(params.ssd_options.get());
+    const auto * ssd_options = params.ssd_options.get();
+    const bool has_expert_sources = llama_ssd_options_has_experts(ssd_options);
+    const bool source_resolved = ssd_options && !llama_ssd_options_can_infer_experts(ssd_options);
+    mparams.check_tensor_split = has_expert_sources;
     // Keep eligible devices available when native fitting chooses the SSD
     // placement. Unfitted SSD launches keep their single-device default.
     const bool fit_ssd_devices = params.fit_params && (params.ssd_weight_auto_host_bytes || params.ssd_weight_budget) &&
@@ -1643,10 +1646,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
-    mparams.defer_experts   = params.defer_experts;
     mparams.ssd_weight_budget = params.ssd_weight_budget;
-    mparams.ssd_weights_dense_only = !params.ssd_auto_experts ||
-        (params.ssd_options && !llama_ssd_options_can_infer_experts(params.ssd_options.get()));
+    mparams.ssd_weights_dense_only = source_resolved;
+    mparams.defer_experts = params.defer_experts && (!source_resolved || has_expert_sources);
     mparams.ssd_homes       = params.ssd_enabled;
     mparams.mtp             = params.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
 

@@ -136,6 +136,10 @@ bool llama_ssd_options_can_infer_experts(const llama_ssd_options * options) {
     return source && source->origin == "default";
 }
 
+bool llama_ssd_options_make_empty_expert_source_explicit(llama_ssd_options & options, const char * option) {
+    return options.settings.make_empty_expert_source_explicit(option);
+}
+
 llama_ssd_options * llama_ssd_options_with_expert_sources(const llama_ssd_options * options,
         const std::vector<std::string> & paths) {
     if (!llama_ssd_options_can_infer_experts(options) || paths.empty()) {

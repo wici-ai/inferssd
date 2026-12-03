@@ -1,7 +1,12 @@
 #include "arg.h"
 #include "common.h"
 #include "download.h"
+#include "llama-ssd.h"
+#include "../src/llama-ext.h"
 
+#include <filesystem>
+#include <fstream>
+#include <random>
 #include <string>
 #include <vector>
 #include <sstream>
@@ -93,9 +98,73 @@ static void test_ssd_weight_fit_args() {
 #endif
 }
 
+static void test_ssd_expert_source_args() {
+    printf("test-arg-parser: resolve the SSD expert loader before fitting\n\n");
+    const llama_ssd_override cli_alias[] = {{"--no-ssd-experts", ""}};
+    char error[1024] = {};
+    assert(!llama_ssd_options_create(nullptr, cli_alias, 1, nullptr, error, sizeof(error)));
+    assert(std::string(error).find("unknown key") != std::string::npos);
+
+    auto parse = [](common_params & params, std::vector<std::string> args) {
+        args.insert(args.begin(), {"binary_name", "-m", "model.gguf"});
+        return common_params_parse(args.size(), list_str_to_char(args).data(), params, LLAMA_EXAMPLE_SERVER);
+    };
+    auto ordinary = [&](std::vector<std::string> args, uint64_t budget = 0) {
+        common_params params;
+        assert(parse(params, args));
+        assert(params.ssd_enabled && params.ssd_options && !llama_ssd_options_can_infer_experts(params.ssd_options.get()));
+        assert(!llama_ssd_options_has_experts(params.ssd_options.get()));
+        const auto model = common_model_params_to_llama(params);
+        assert(model.ssd_weights_dense_only && !model.check_tensor_split && !model.defer_experts);
+        assert(model.ssd_weight_budget == budget);
+    };
+    const std::string sources = R"(["experts.gguf"])";
+    ordinary({"--no-ssd-experts", "--ssd-weight-budget-mib", "64"}, 64ULL << 20);
+    ordinary({"--ssd-weight-budget-mib", "64", "--no-ssd-experts"}, 64ULL << 20);
+    ordinary({"--ssd-expert-source", "[ ]", "--defer-experts"});
+    ordinary({"--defer-experts", "--no-ssd-experts"});
+
+    common_params rejected;
+    assert(!parse(rejected, {"--no-ssd-experts", "--ssd-expert-source", sources}));
+    assert(!parse(rejected, {"--ssd-expert-source", sources, "--no-ssd-experts"}));
+
+    common_params defaults;
+    assert(parse(defaults, {"--ssd-weight-budget-mib", "64", "--defer-experts"}));
+    assert(llama_ssd_options_can_infer_experts(defaults.ssd_options.get()));
+    const auto default_model = common_model_params_to_llama(defaults);
+    assert(!default_model.ssd_weights_dense_only && default_model.defer_experts);
+    assert(default_model.ssd_weight_budget == (64ULL << 20));
+
+    common_params grouped;
+    assert(parse(grouped, {"--ssd-expert-source", sources, "--defer-experts"}));
+    assert(llama_ssd_options_has_experts(grouped.ssd_options.get()));
+    assert(!llama_ssd_options_can_infer_experts(grouped.ssd_options.get()));
+    const auto grouped_model = common_model_params_to_llama(grouped);
+    assert(grouped_model.check_tensor_split && grouped_model.defer_experts);
+
+    const auto settings = std::filesystem::temp_directory_path() /
+        ("inferssd-arg-parser-" + std::to_string(std::random_device{}()) + ".ssd");
+    auto write_settings = [&](const std::string & source) {
+        std::ofstream out(settings);
+        out << "inferssd-settings 1\nexpert.source = " << source << '\n';
+        out.close();
+        assert(out);
+    };
+    write_settings(sources);
+    assert(!parse(rejected, {"--no-ssd-experts", "--ssd-settings", settings.string()}));
+    assert(!parse(rejected, {"--ssd-settings", settings.string(), "--no-ssd-experts"}));
+    ordinary({"--no-ssd-experts", "--ssd-settings", settings.string(), "--ssd-expert-source", "[]"});
+    ordinary({"--ssd-settings", settings.string(), "--ssd-expert-source", "[]", "--no-ssd-experts"});
+    write_settings("[]");
+    ordinary({"--ssd-settings", settings.string(), "--defer-experts"});
+    ordinary({"--ssd-settings", settings.string(), "--no-ssd-experts"});
+    assert(std::filesystem::remove(settings));
+}
+
 int main(int argc, char ** args) {
     test_ple_args();
     test_ssd_weight_fit_args();
+    test_ssd_expert_source_args();
     if (argc == 2 && std::string(args[1]) == "--ple-only") {
         return 0;
     }

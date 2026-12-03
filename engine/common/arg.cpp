@@ -2450,10 +2450,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
-        {"--no-ssd-experts"},
-        "disable automatic grouped SSD experts",
+        {common_ssd_no_experts_option},
+        "select the ordinary expert loader (expert.source=[]); conflicts with a nonempty expert.source",
         [](common_params & params) {
-            params.ssd_auto_experts = false;
+            params.ssd_enabled = true;
+            params.ssd_overrides.emplace_back(common_ssd_no_experts_option, "");
         }
     ));
     add_opt(common_arg(

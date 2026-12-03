@@ -207,8 +207,17 @@ def test_the_strategy_prices_ordinary_experts_in_the_measured_wall_time(
     effective = [same_launch.get(item, item) for item in request.argv]
     assert effective == [*result.argv, decode_steps.FLAG]
     assert request.argv[request.argv.index("--spec-draft-model") + 1] == head
-    assert ("--no-ssd-experts" in request.argv) is (loader == "disabled")
+    assert "--no-ssd-experts" not in request.argv
     assert ("--ssd-expert-fit-defaults" in request.argv) is (loader == "auto-resident")
+    if loader != "auto-resident":
+        assert request.argv[request.argv.index("--ssd-expert-source") + 1] == "[]"
+        assert request.argv[request.argv.index("-tb") + 1] == "61"
+        assert native(out, spec).at("cpu.io_cpus").value == ()
+        assert line["effective"]["sources"]["expert.source"]["origin"] == "cli"
+    else:
+        assert "--ssd-expert-source" not in request.argv
+        assert request.argv[request.argv.index("-tb") + 1] == "60"
+        assert native(out, spec).at("cpu.io_cpus").value == (60,)
     assert "--defer-experts" not in request.argv
     if weight_budget_mib is None:
         assert request.argv[request.argv.index("--ssd-weight-auto-host-bytes") + 1] == str(4 << 30)
