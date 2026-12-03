@@ -15,9 +15,13 @@
 #include "ggml-cpp.h"
 #include "ggml-backend.h"
 #include "ggml-ssd/stream/cpu-weights.h"
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
 #include "ggml-ssd/gpu/shared-memory.h"
+#endif
+#if defined(__APPLE__) || defined(_WIN32)
 #include "ggml-ssd/host/ledger-native.h"
+#elif defined(__linux__)
+#include "ggml-ssd/host/ledger.h"
 #endif
 #include "gguf.h"
 
@@ -44,6 +48,8 @@ bool llama_ssd_host_room(uint64_t & available) {
     available = 0;
 #if defined(__APPLE__) || defined(_WIN32)
     return ssd::host::native::available(available);
+#elif defined(__linux__)
+    return ssd_host_ledger::placement_available(available);
 #else
     return false;
 #endif
@@ -75,7 +81,7 @@ bool llama_ssd_device_charges_host_commit(ggml_backend_dev_t device) {
 
 bool llama_ssd_shared_device_room(ggml_backend_dev_t device, uint64_t & available) {
     available = 0;
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
     if (ssd::gpu::shares_host_memory(device)) {
         if (!llama_ssd_host_room(available)) {
             LLAMA_LOG_WARN("%s: could not read live host memory for SSD device placement\n", __func__);

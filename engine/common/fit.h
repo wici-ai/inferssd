@@ -3,6 +3,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -24,7 +25,7 @@ inline bool common_ssd_weights_spill(uint64_t room, uint64_t model, uint64_t pro
     return model > room || projector > room - std::min(room, model);
 }
 
-// fits mparams and cparams to free device memory (assumes system memory is unlimited)
+// fits mparams and cparams to free device memory, also using live host room for an automatic host limit
 //   - returns true if the parameters could be successfully modified to fit device memory
 //   - this function is NOT thread safe because it modifies the global llama logger state
 //   - only parameters that have the same value as in llama_default_model_params are modified
@@ -38,7 +39,7 @@ enum common_params_fit_status common_fit_params(
                                      size_t * margins,               // margins of memory to leave per device in bytes
                                    uint32_t   n_ctx_min,             // minimum context size to set when trying to reduce memory use
                         enum ggml_log_level   log_level,             // minimum log level to print during fitting, lower levels go to debug log
-                                  uint64_t   auto_host_limit = UINT64_MAX);
+                   std::optional<uint64_t>   auto_host_limit = std::nullopt);
 
 // Size the file-backed staging cache for the already fitted params. No model data is read.
 uint64_t common_auto_weight_budget(const struct common_params & params,

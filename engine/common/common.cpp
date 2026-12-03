@@ -1154,7 +1154,7 @@ common_init_result::common_init_result(common_params & params) :
             params.fit_params_target.data(),
             params.fit_params_min_ctx,
             params.verbosity >= 4 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
-            params.ssd_weight_auto_host_bytes.value_or(UINT64_MAX));
+            params.ssd_weight_auto_host_bytes);
     }
     if (params.ssd_weight_auto_host_bytes) {
         try {
