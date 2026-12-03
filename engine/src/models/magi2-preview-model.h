@@ -95,6 +95,7 @@ public:
     size_t pin_dense(ssd::host::context_client * host);
     unsigned stream_ring_weights() const noexcept;
     uint64_t stream_ring_bytes() const noexcept;
+    uint64_t release_stream_ring() noexcept;
     bool shrink_stream_ring() noexcept;
     ssd::gpu::stream_totals copy_sources() const noexcept;
     ggml_tensor * resident(const char * name) const noexcept;

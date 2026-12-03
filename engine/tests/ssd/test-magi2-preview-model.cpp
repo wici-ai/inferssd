@@ -677,6 +677,23 @@ int main(int argc, char ** argv) {
         require(select(1088 * mib) == 1 && select(1088 * mib - 1) == 12 &&
                 select(912 * mib) == 12 && select(912 * mib - 1) == 0,
             "grouped and independent expert passes respect the commit remaining after graph and ring reservation");
+        uint64_t free_workspace = 256 * mib, dense_held = 48 * mib, request = 200 * mib;
+        bool release_started = false;
+        const auto missing = [&] { return request - std::min(request, free_workspace); };
+        const auto release_previous = [&] { release_started = true; };
+        const auto return_optional = [&](uint64_t bytes) {
+            require(release_started && bytes == 44 * mib, "only the new request deficit is reclaimed");
+            if (!dense_held) { return false; }
+            free_workspace += dense_held;
+            dense_held = 0;
+            return true;
+        };
+        require(llama_magi2::preview_reclaim_workspace(missing, release_previous, return_optional) &&
+                !release_started && dense_held == 48 * mib, "the small request retains its optional layers");
+        request = 300 * mib;
+        require(llama_magi2::preview_reclaim_workspace(missing, release_previous, return_optional) &&
+                release_started && !dense_held && free_workspace == 304 * mib,
+                "the larger request succeeds after returning the older request's optional layer");
         ssd::host::room unbounded;
         unbounded.system = true;
         unbounded.available = 5120 * mib;

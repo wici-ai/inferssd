@@ -181,6 +181,17 @@ size_t preview_request_bytes(const preview_t2v_layout & layout, int32_t steps, g
     return ggml_backend_alloc_ctx_tensors_from_buft_size(store.get(), buft);
 }
 
+bool preview_reclaim_workspace(const std::function<uint64_t()> & shortage,
+        const std::function<void()> & release_workspace,
+        const std::function<bool(uint64_t)> & return_dense) {
+    if (!shortage()) { return true; }
+    release_workspace();
+    while (const uint64_t missing = shortage()) {
+        if (!return_dense(missing)) { return false; }
+    }
+    return true;
+}
+
 preview_denoise_stats run_preview_denoiser(
         llama_magi2_preview_model & model, llama_ssd_cpu_sink_runtime & runtime,
         ggml_backend_sched_t sched, ggml_backend_t cpu, ggml_backend_t target,
@@ -276,18 +287,51 @@ preview_denoise_stats run_preview_denoiser(
         (void) layer;
 #endif
     };
-    if (!is_host && !model.device_workspace_fits(persist_bytes + model.stream_ring_bytes() + ggml_backend_sched_get_buffer_size(sched, target))) {
-        throw std::runtime_error("MAGI-2 request buffers exceed the configured device budget");
+    const auto release_previous_workspace = [&] {
+        const auto released = ggml_backend_sched_release_compute_buffers(sched);
+        const auto ring = model.release_stream_ring();
+        if (released || ring) { note_memory_change(); }
+    };
+    const auto return_dense = [&](uint64_t bytes) {
+        ggml_backend_sched_synchronize(sched);
+        const auto released = model.give_back_dense(size_t(std::min<uint64_t>(bytes, SIZE_MAX)));
+        if (released) {
+            note_memory_change();
+            LLAMA_LOG_INFO("MAGI-2 returned %zu optional dense bytes to SSD for request workspace\n", released);
+        }
+        return released != 0;
+    };
+    const auto device_shortfall = [&] {
+        const auto need = ssd::host::add(persist_bytes, ssd::host::add(model.stream_ring_bytes(),
+            ggml_backend_sched_get_buffer_size(sched, target)));
+        const auto room = model.device_workspace_room();
+        uint64_t missing = need - std::min(need, room);
+        auto * dev = ggml_backend_get_device(target);
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        if (total) { missing = std::max(missing, uint64_t(persist_bytes - std::min(persist_bytes, free))); }
+        if (llama_ssd_device_charges_host_commit(dev)) {
+            const llama_dense_commit_request pending{runtime.services.host,
+                ssd::host::add(persist_bytes, runtime.services.gpu_reserve_bytes), 0, 0};
+            if (const auto live = llama_dense_homes::commit_room(pending)) {
+                missing = std::max(missing, live->shortage);
+            }
+        }
+        return missing;
+    };
+    if (!is_host && !preview_reclaim_workspace(device_shortfall, release_previous_workspace, return_dense)) {
+        throw std::runtime_error("MAGI-2 request buffers exceed the available device workspace");
     }
     auto room = runtime.take_room(is_host ? persist_bytes : 0, is_host ? 0 : persist_bytes);
-    if (!room) { throw std::runtime_error("MAGI-2 Preview request buffer admission: " + room.error); }
-    if (!is_host) {
-        size_t free = 0, total = 0;
-        ggml_backend_dev_memory(ggml_backend_get_device(target), &free, &total);
-        if (total > 0 && persist_bytes > free) {
-            throw std::runtime_error("MAGI-2 Preview request buffers exceed the target working set");
-        }
+    if (!is_host && !room && room.code == ssd::status::resource) {
+        const auto shortage = [&] {
+            room = runtime.take_room(0, persist_bytes);
+            return room ? uint64_t(0) : std::max<uint64_t>(1, room.value.observation().limits_shortage);
+        };
+        (void) preview_reclaim_workspace(shortage, release_previous_workspace,
+            [&](uint64_t bytes) { return room.code == ssd::status::resource && return_dense(bytes); });
     }
+    if (!room) { throw std::runtime_error("MAGI-2 Preview request buffer admission: " + room.error); }
     std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer(
         ggml_backend_alloc_ctx_tensors_from_buft(s, buft), ggml_backend_buffer_free);
     if (!buffer) { throw std::runtime_error("MAGI-2 Preview request buffer allocation failed"); }
@@ -492,8 +536,8 @@ preview_denoise_stats run_preview_denoiser(
     const auto discard_compute = [&] {
         // A refused reservation can still grow one backend's arena before
         // another backend refuses. Rebuild the new shape without that memory.
-        note_memory_change();
         const auto released = ggml_backend_sched_release_compute_buffers(sched);
+        note_memory_change();
         if (released) { LLAMA_LOG_INFO("MAGI-2 released %zu bytes of abandoned graph workspace\n", released); }
     };
     const auto shrink_after_refusal = [&](const preview_workspace_error & error) {
@@ -505,12 +549,11 @@ preview_denoise_stats run_preview_denoiser(
                 model.stream_ring_weights(), error.what());
             return true;
         }
-        if (!is_host && !error.expert_overlap) {
+        if (!is_host) {
             const size_t needed = required.empty() ? 1 : std::max<size_t>(1, required.front());
-            if (const auto released = model.give_back_dense(needed)) {
+            if (return_dense(needed)) {
                 discard_compute();
-                LLAMA_LOG_INFO("MAGI-2 retrying graph admission after returning %zu optional dense bytes to SSD: %s\n",
-                    released, error.what());
+                LLAMA_LOG_INFO("MAGI-2 retrying admission after dense giveback: %s\n", error.what());
                 return true;
             }
         }

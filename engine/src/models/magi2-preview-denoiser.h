@@ -36,6 +36,12 @@ using preview_block_progress = std::function<void(size_t step, int32_t layer, ui
 // Uses the same persistent tensor declarations as the actual request.
 size_t preview_request_bytes(const preview_t2v_layout & layout, int32_t steps, ggml_backend_buffer_type_t buft);
 
+// On growth, try the previous request's workspace first, then return only
+// the optional dense layers needed by the newly measured request.
+bool preview_reclaim_workspace(const std::function<uint64_t()> & shortage,
+        const std::function<void()> & release_workspace,
+        const std::function<bool(uint64_t)> & return_dense);
+
 // One denoiser request on the caller's existing native graph scheduler,
 // SSD context, and device. The materialized model and the same sink survive
 // all steps (and may survive this request). Does not encode text or media.

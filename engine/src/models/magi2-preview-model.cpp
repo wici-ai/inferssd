@@ -481,6 +481,12 @@ uint64_t llama_magi2_preview_model::stream_ring_bytes() const noexcept {
     return stream_ ? stream_->ring_bytes() : 0;
 }
 
+uint64_t llama_magi2_preview_model::release_stream_ring() noexcept {
+    const uint64_t released = stream_ring_bytes();
+    if (released) { stream_->release_ring(); }
+    return released;
+}
+
 bool llama_magi2_preview_model::shrink_stream_ring() noexcept {
     const unsigned weights = stream_ring_weights();
     if (weights <= 1) { return false; }
