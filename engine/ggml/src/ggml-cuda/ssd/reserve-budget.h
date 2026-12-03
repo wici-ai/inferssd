@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 
 namespace ssd { namespace gpu {
 
@@ -12,6 +13,40 @@ namespace ssd { namespace gpu {
     constexpr size_t page = size_t{2} << 20;
     return (bytes + page - 1) & ~(page - 1);
 }
+
+// Optional CUDA residency also consumes host commit on Windows. Look for two
+// consecutive completed decode tokens with demand and no resident hit before
+// yielding cache blocks. Regrowth must fit beyond the same host floor.
+class decode_cache_activity {
+  public:
+    void observe(bool consecutive, uint64_t hits, uint64_t misses) noexcept {
+        if (!consecutive || hits != hits_ || misses == misses_) {
+            idle_tokens_ = 0;
+        } else if (idle_tokens_ < 2) {
+            ++idle_tokens_;
+        }
+        hits_ = hits;
+        misses_ = misses;
+    }
+
+    [[nodiscard]] bool idle() const noexcept { return idle_tokens_ == 2; }
+    [[nodiscard]] bool waiting() const noexcept { return released_bytes_ != 0; }
+    void released(size_t bytes) noexcept { released_bytes_ = std::max(released_bytes_, bytes); }
+    void restored() noexcept { released_bytes_ = 0; }
+
+    [[nodiscard]] bool yield(uint64_t commit, uint64_t floor) const noexcept {
+        return idle() && commit < floor;
+    }
+    [[nodiscard]] uint64_t growth_room(uint64_t commit, uint64_t floor) const noexcept {
+        const uint64_t surplus = commit > floor ? commit - floor : 0;
+        return surplus >= released_bytes_ ? surplus : 0;
+    }
+
+  private:
+    uint64_t hits_ = 0, misses_ = 0;
+    unsigned idle_tokens_ = 0;
+    size_t released_bytes_ = 0;
+};
 
 // Keeps a VRAM reserve on a discrete GPU against what this process holds. The card's free memory cannot say whose
 // memory is whose: kept on that, a reserve would make this process give way to every other process's growth.

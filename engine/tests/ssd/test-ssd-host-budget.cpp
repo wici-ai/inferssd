@@ -9,6 +9,7 @@
 #include "ggml-ssd/stream/cpu-weights.h"
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/host/ledger-native.h"
+#include "ggml-cuda/ssd/reserve-budget.h"
 
 #include <algorithm>
 #include <chrono>
@@ -347,7 +348,37 @@ static void matmul_recovers_from_live_admission() {
     std::filesystem::remove(path, error);
 }
 
+static void wddm_optional_decode_cache_respects_commit() {
+    ssd::gpu::decode_cache_activity cache;
+    constexpr uint64_t floor = 512 * MiB;
+    constexpr uint64_t first = 288309248, second = 272199680, third = 450056192;
+    const size_t block = ssd::gpu::device_pages(343932928);
+    cache.observe(false, 0, 2088);
+    require(!cache.yield(first, floor), "prefill misses do not make the decode cache idle");
+    cache.observe(true, 0, 2088 + 504);
+    require(!cache.yield(second, floor), "one cold decode token keeps resident candidates");
+    cache.observe(true, 0, 2088 + 2 * 504);
+    require(cache.yield(third, floor), "two cold decode tokens yield under observed WDDM commit pressure");
+    require(!cache.yield(floor, floor), "a cold cache may stay when commit covers the host floor");
+    require(cache.yield(floor, floor + 2 * MiB), "open host tickets also keep room");
+
+    cache.released(block);
+    require(cache.waiting() && cache.growth_room(third + block, floor) == 0,
+            "releasing the block cannot immediately pay its own restoration");
+    require(cache.growth_room(floor + block - 1, floor) == 0, "one byte short must keep the block free");
+    require(cache.growth_room(floor + block, floor) == block, "a full block may return above the same floor");
+    cache.restored();
+    require(!cache.waiting(), "successful regrowth clears the wait");
+    cache.observe(true, 1, 2088 + 3 * 504);
+    require(!cache.yield(first, floor), "a measured resident hit keeps the cache");
+    cache.observe(true, 1, 2088 + 4 * 504);
+    cache.observe(false, 1, 2088 + 5 * 504);
+    cache.observe(true, 1, 2088 + 6 * 504);
+    require(!cache.yield(second, floor), "a break between decode tokens resets the cold streak");
+}
+
 int main() {
+    wddm_optional_decode_cache_respects_commit();
     matmul_recovers_from_live_admission();
     use_tracks_allocation();
     machine();

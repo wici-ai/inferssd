@@ -152,6 +152,9 @@ struct tier {
     // device allocation failed while the tier could not give way (reclaim_one answered later); the next quiescent
     // token boundary gives a block back, and owed_hold keeps it free until the next decode growth.
     size_t withheld=0;bool owed=false,owed_hold=false;
+#if defined(_WIN32)
+    ssd::gpu::decode_cache_activity windows_decode_cache;
+#endif
     reclaimer_register_fn reclaimer_register=nullptr;
     reclaimer_unregister_fn reclaimer_unregister=nullptr;
     std::unique_ptr<vram_slot_table> table;
@@ -943,6 +946,13 @@ struct tier {
     void grow_decode_locked(clock_type::time_point start=clock_type::now()){
         if(!elastic_active || poisoned || !table)return;
         if(busy() || !deferred_settled())throw std::runtime_error("elastic VRAM decode grow is not quiescent");
+#if defined(_WIN32)
+        // A later decode boundary resamples commit before replacing a yielded block.
+        if (windows_decode_cache.waiting()) {
+            decode_growth_done = true;
+            return;
+        }
+#endif
         // a tier made at load takes the card from here: what it offers now, after the allocations nothing counts, is
         // what the reserve is kept against
         if(growth_deferred){ggml_memory_query::instance().anchor(device);growth_deferred=false;}
@@ -974,6 +984,41 @@ struct tier {
             (long long)slot_locations.size()-(long long)before, // negative when the withheld pass gave blocks back
             blocks.size(),free_bytes,elastic_safety_blocks,elastic_safety_mib,(unsigned long long)safety);
     }
+#if defined(_WIN32)
+    // Called under lifecycle_mutex at a quiescent decode boundary. Arena blocks
+    // hold cached experts only. The prefill and host-copy scratch are separate.
+    size_t windows_cache_growth_room(){
+        if (unified || !host_client || budget != automatic_budget ||
+                (!windows_decode_cache.idle() && !windows_decode_cache.waiting())) {
+            return SIZE_MAX;
+        }
+        const auto measured = host_client->measure(0);
+        if (!measured || !measured.value.system || !measured.value.wddm.local_budget) {
+            return windows_decode_cache.waiting() ? 0 : SIZE_MAX;
+        }
+        const auto & room = measured.value;
+        const uint64_t commit = room.wddm.commit_available;
+        const uint64_t floor = ssd::host::add(room.floor, room.wddm.pending_host);
+        if (windows_decode_cache.yield(commit, floor) && !blocks.empty()) {
+            const size_t bytes = blocks.back().bytes;
+            (void) host_client->note_known_memory_change();
+            if (reclaim_last_block("host_commit_idle", false)) {
+                windows_decode_cache.released(ssd::gpu::device_pages(bytes));
+                ++watermark_shrinks;
+                std::fprintf(stderr, "[ssd_vram_elastic] event=host_commit_idle token=%llu commit_bytes=%llu floor_bytes=%llu freed_bytes=%zu\n",
+                    (unsigned long long) token, (unsigned long long) commit, (unsigned long long) floor, bytes);
+            }
+            return 0;
+        }
+        const size_t growth_room = size_t(std::min<uint64_t>(SIZE_MAX, windows_decode_cache.growth_room(commit, floor)));
+        // A failed block allocation under the old commit limit is a stale
+        // lower bound once commit covers a replacement and the host floor.
+        if (growth_room && windows_decode_cache.waiting()) {
+            withheld = 0;
+        }
+        return growth_room;
+    }
+#endif
     // Decode growth leaves only the elastic safety margin free, and device memory keeps moving after it:
     // CUDA graphs are instantiated per shape (each time the context crosses a 256-position bucket), a
     // longer context grows the reserved graph, kernels load on first use. Instead of predicting all of
@@ -988,6 +1033,10 @@ struct tier {
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
         ++watermark_ticks;
         if(unified?busy():!quiescent()){++watermark_busy;return;}
+        size_t commit_room = SIZE_MAX;
+#if defined(_WIN32)
+        commit_room = windows_cache_growth_room();
+#endif
         size_t free_bytes=0,total=0;cuda_check(cudaSetDevice(device));mem_info(&free_bytes,&total);
         watermark_free_min=std::min(watermark_free_min,free_bytes);
         // an allocation failed since the last boundary (a CUDA graph's, which the driver makes): free memory did not
@@ -1007,14 +1056,23 @@ struct tier {
             }
             return;
         }
-        if(owed_hold || free_bytes<=high || free_bytes<=safety || slot_locations.size()>=max_slots)return;
+        if(owed_hold || !commit_room || free_bytes<=high || free_bytes<=safety || slot_locations.size()>=max_slots)return;
         if(unified && !settle())return;
         const size_t before=slot_locations.size();
-        const size_t target=std::min(max_slots,before+slots_within(before,free_bytes-safety,max_slots-std::min(max_slots,before)));
+        const size_t usable = std::min(free_bytes - safety, commit_room);
+        const size_t target=std::min(max_slots,before+slots_within(before,usable,max_slots-std::min(max_slots,before)));
         while(slot_locations.size()<target){
             const size_t count=std::min(elastic_block_slots,target-slot_locations.size());
-            size_t now=0,t=0;mem_info(&now,&t);if(now<std::max(high,safety)+span_bytes(slot_locations.size(),count))break;
+            const size_t span = span_bytes(slot_locations.size(), count);
+            const size_t commit_bytes = ssd::gpu::device_pages(span);
+            size_t now=0,t=0;mem_info(&now,&t);if(now<std::max(high,safety)+span || commit_bytes>commit_room)break;
             if(!allocate_block(count,"watermark"))break;
+            if (commit_room != SIZE_MAX) {
+                commit_room -= commit_bytes;
+#if defined(_WIN32)
+                windows_decode_cache.restored();
+#endif
+            }
         }
         if(slot_locations.size()>before){
             ++watermark_grows;
@@ -1269,6 +1327,9 @@ struct tier {
             while(!blocks.empty())free_last_block("release",false);
             table.reset();elastic_active=false;decode_growth_done=false;base_slots=max_slots=0;slot_locations.clear();
             growth_deferred=settled=false;settle_free=SIZE_MAX;
+#if defined(_WIN32)
+            windows_decode_cache = {};
+#endif
         }
         if(arena){cuda_check(cudaSetDevice(device));cuda_check(free_dram(arena,capacity_bytes));arena=nullptr;}
         if(prefill_transient_arena){
@@ -1328,7 +1389,13 @@ struct tier {
         if(decode && table && !seeds.empty()){std::lock_guard<std::mutex> lock(lifecycle_mutex);publish_seeds();}
         const bool next_token=decode && (!have_token || epoch!=e || token!=t);
         if(next_token){
+#if defined(_WIN32)
+            std::lock_guard<std::mutex> lock(lifecycle_mutex);
+#endif
             if(table)table->next_token();
+#if defined(_WIN32)
+            windows_decode_cache.observe(have_token && epoch == e && t > token && t - token == 1, gpu_hits, cpu_requests);
+#endif
             have_token=true;
         }
         epoch=e;token=t;active=decode;
