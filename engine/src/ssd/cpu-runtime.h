@@ -374,11 +374,13 @@ struct llama_ssd_cpu_sink_runtime {
     // A prompt graph of `tokens` tokens being reserved: the GPU tier's working memory a pass of that many tokens cannot
     // run without, held at that size before the graph takes its room (ssd_cpu_sink_vram_reserve_pass). False refuses
     // the graph.
-    bool reserve_pass(uint32_t tokens) {
+    bool reserve_pass(uint32_t tokens, ssd_vram_grouped_pass_memory * outstanding = nullptr) {
         std::lock_guard<std::mutex> lock(mutex);
+        if (outstanding) { *outstanding = {}; }
         if (!sink || !vram_budget) { return true; }
         char error[512] = {};
-        if (!cpu_api->vram_reserve_pass(sink, int(std::min<uint32_t>(tokens, uint32_t(std::numeric_limits<int>::max()))), error, sizeof(error))) {
+        if (!cpu_api->vram_reserve_pass(sink, int(std::min<uint32_t>(tokens, uint32_t(std::numeric_limits<int>::max()))),
+                outstanding, error, sizeof(error))) {
             GGML_LOG_INFO("[ssd_vram_elastic] a pass of %u tokens cannot have its GPU working memory: %s\n",
                 tokens, error);
             return false;
@@ -417,9 +419,10 @@ struct llama_ssd_cpu_sink_runtime {
 
     // The scheduler already holds the graph. Keep both the CPU expert arena and the
     // format-conversion buffers live so later dense placement sees their commitments.
-    bool reserve_multihead_workspace(uint32_t rows, int passes, const llama_ssd_prefill_pass & pass) {
+    bool reserve_multihead_workspace(uint32_t rows, int passes, const llama_ssd_prefill_pass & pass,
+            ssd_vram_grouped_pass_memory & outstanding) {
         GGML_ASSERT(!prefill_gather && services.host);
-        if (!reserve_pass(rows)) { return false; }
+        if (!reserve_pass(rows, &outstanding)) { return false; }
         const size_t values = size_t(rows) * layout.abi()->latent;
         const size_t slots = passes > 1 ? size_t(rows) * size_t(pass.slots) : 0;
         auto room = take_room(llama_ssd_prefill_gather::bytes(values, slots));

@@ -278,10 +278,10 @@ struct sink_vram {
     }
     // The working memory a pass of `tokens` tokens cannot run without, held at that size while its prompt graph is
     // reserved (ssd_vram_elastic_api reserve_pass).
-    void reserve_pass(int tokens) {
+    void reserve_pass(int tokens, ssd_vram_grouped_pass_memory * outstanding) {
         if (!context || !elastic || !prefill_enabled) { return; }
         char error[512] = {};
-        check(elastic->reserve_pass(context, tokens, error, sizeof(error)), error);
+        check(elastic->reserve_pass(context, tokens, outstanding, error, sizeof(error)), error);
     }
     // At load (unified memory): the tier's storage before any request, for the declared layout's experts.
     void reserve() {

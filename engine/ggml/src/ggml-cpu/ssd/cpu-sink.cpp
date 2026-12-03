@@ -4960,10 +4960,17 @@ bool ssd_cpu_sink_reserve_routed_accumulator(struct ssd_cpu_sink * sink, int tok
 
 extern "C" bool ssd_cpu_sink_vram_reserve_pass(
         struct ssd_cpu_sink * sink, int tokens, char * error, size_t error_size) {
+    return ssd_cpu_sink_vram_reserve_pass_with_memory(sink, tokens, nullptr, error, error_size);
+}
+
+extern "C" bool ssd_cpu_sink_vram_reserve_pass_with_memory(
+        struct ssd_cpu_sink * sink, int tokens, struct ssd_vram_grouped_pass_memory * outstanding,
+        char * error, size_t error_size) {
     sink_error(error, error_size, "");
+    if (outstanding) { *outstanding = {}; }
     if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
-    try { sink->vram.reserve_pass(tokens); return true; }
+    try { sink->vram.reserve_pass(tokens, outstanding); return true; }
     catch (const std::exception & e) { sink_error(error, error_size, e.what()); return false; }
 }
 

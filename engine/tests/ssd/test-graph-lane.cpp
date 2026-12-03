@@ -367,7 +367,9 @@ int main() {
     }
     if (provider->prefill->transient_available(lane)) { fail("no expert may move before the pass reserved its memory"); }
     // the lane's working memory is optional, so a prompt graph's reserve holds none of it for the pass
-    if (provider->elastic->reserve_pass(lane, tokens, error, sizeof(error))) { fail(error); }
+    ssd_vram_grouped_pass_memory outstanding{123, 456};
+    if (provider->elastic->reserve_pass(lane, tokens, &outstanding, error, sizeof(error))) { fail(error); }
+    if (outstanding.commit()) { fail("the graph lane has no deferred pass reservation"); }
     if (provider->prefill->transient_available(lane)) { fail("a prompt graph's reserve took the lane's optional memory"); }
     if (provider->elastic->reserve_accumulate(lane, tokens, tokens, error, sizeof(error))) { fail(error); }
     if (!provider->prefill->transient_available(lane)) { fail("the pass's memory was not reserved"); }

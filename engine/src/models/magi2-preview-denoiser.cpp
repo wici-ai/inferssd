@@ -192,6 +192,28 @@ bool preview_reclaim_workspace(const std::function<uint64_t()> & shortage,
     return true;
 }
 
+ssd::result<ssd::host::allocation_ticket> preview_admit_workspace(
+        const std::function<ssd::result<ssd::host::allocation_ticket>()> & acquire,
+        const std::function<void()> & release_workspace,
+        const std::function<bool(uint64_t)> & return_dense) {
+    auto room = acquire();
+    const auto shortage = [&] {
+        return room || room.code != ssd::status::resource ? uint64_t(0) :
+            std::max<uint64_t>(1, room.value.observation().limits_shortage);
+    };
+    (void) preview_reclaim_workspace(shortage,
+        [&] {
+            release_workspace();
+            room = acquire();
+        },
+        [&](uint64_t bytes) {
+            if (!return_dense(bytes)) { return false; }
+            room = acquire();
+            return true;
+        });
+    return room;
+}
+
 preview_denoise_stats run_preview_denoiser(
         llama_magi2_preview_model & model, llama_ssd_cpu_sink_runtime & runtime,
         ggml_backend_sched_t sched, ggml_backend_t cpu, ggml_backend_t target,
@@ -251,8 +273,8 @@ preview_denoise_stats run_preview_denoiser(
     auto t = declare_request_tensors(s, layout, steps);
     const auto persist_bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(s, buft);
     const bool is_host = ggml_backend_buft_is_host(buft);
-    bool budget_lazy_gpu = runtime.vram_budget && !runtime.calls &&
-        llama_ssd_device_charges_host_commit(ggml_backend_get_device(target));
+    auto * target_device = ggml_backend_get_device(target);
+    const bool charges_host_commit = llama_ssd_device_charges_host_commit(target_device);
     ssd_vram_grouped_pass_memory pending_experts;
     const auto keep_device_room = [&](int32_t layer) {
 #if defined(_WIN32)
@@ -306,11 +328,10 @@ preview_denoise_stats run_preview_denoiser(
             ggml_backend_sched_get_buffer_size(sched, target)));
         const auto room = model.device_workspace_room();
         uint64_t missing = need - std::min(need, room);
-        auto * dev = ggml_backend_get_device(target);
         size_t free = 0, total = 0;
-        ggml_backend_dev_memory(dev, &free, &total);
+        ggml_backend_dev_memory(target_device, &free, &total);
         if (total) { missing = std::max(missing, uint64_t(persist_bytes - std::min(persist_bytes, free))); }
-        if (llama_ssd_device_charges_host_commit(dev)) {
+        if (charges_host_commit) {
             const llama_dense_commit_request pending{runtime.services.host,
                 ssd::host::add(persist_bytes, runtime.services.gpu_reserve_bytes), 0, 0};
             if (const auto live = llama_dense_homes::commit_room(pending)) {
@@ -322,15 +343,15 @@ preview_denoise_stats run_preview_denoiser(
     if (!is_host && !preview_reclaim_workspace(device_shortfall, release_previous_workspace, return_dense)) {
         throw std::runtime_error("MAGI-2 request buffers exceed the available device workspace");
     }
-    auto room = runtime.take_room(is_host ? persist_bytes : 0, is_host ? 0 : persist_bytes);
-    if (!is_host && !room && room.code == ssd::status::resource) {
-        const auto shortage = [&] {
-            room = runtime.take_room(0, persist_bytes);
-            return room ? uint64_t(0) : std::max<uint64_t>(1, room.value.observation().limits_shortage);
-        };
-        (void) preview_reclaim_workspace(shortage, release_previous_workspace,
-            [&](uint64_t bytes) { return room.code == ssd::status::resource && return_dense(bytes); });
-    }
+    const bool dense_shares_host = target != cpu &&
+        (runtime.services.gpu->device_is_unified(runtime.services.gpu_device) || charges_host_commit);
+    const auto take_required_room = [&](uint64_t host_bytes, uint64_t device_bytes) {
+        const auto acquire = [&] { return runtime.take_room(host_bytes, device_bytes); };
+        return preview_admit_workspace(acquire, release_previous_workspace, [&](uint64_t bytes) {
+            return (device_bytes || dense_shares_host) && return_dense(bytes);
+        });
+    };
+    auto room = take_required_room(is_host ? persist_bytes : 0, is_host ? 0 : persist_bytes);
     if (!room) { throw std::runtime_error("MAGI-2 Preview request buffer admission: " + room.error); }
     std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer(
         ggml_backend_alloc_ctx_tensors_from_buft(s, buft), ggml_backend_buffer_free);
@@ -338,8 +359,11 @@ preview_denoise_stats run_preview_denoiser(
     ggml_backend_buffer_clear(buffer.get(), 0); // materialize all pages before releasing shared admission
     room.value.commit();
 
-    auto init_room = runtime.take_room(uint64_t(rows) *
-        ((preview_coordinate_width + 2 * phase_count) * sizeof(float) + 3 * sizeof(int32_t)));
+    // Host-side positions, rotary phases and permutations are mandatory, even
+    // when the device graph was admitted. On shared memory, older dense copies
+    // can be what prevents staging this request.
+    auto init_room = take_required_room(uint64_t(rows) *
+        ((preview_coordinate_width + 2 * phase_count) * sizeof(float) + 3 * sizeof(int32_t)), 0);
     if (!init_room) { throw std::runtime_error("MAGI-2 Preview request staging admission: " + init_room.error); }
     {
         std::vector<float> coords(size_t(rows * preview_coordinate_width)), sin(size_t(rows * phase_count)), cos(sin.size());
@@ -615,6 +639,8 @@ preview_denoise_stats run_preview_denoiser(
         bool sizing_dense_mlp = false;
         bool sizing_routed = false;
         int32_t sizing_attention = -1;
+        bool require_pending_commit = true;
+        bool pending_commit_refused = false;
         const auto templates = [&](graph_mode mode) {
             sizing_block = false;
             sizing_dense_mlp = false;
@@ -658,26 +684,26 @@ preview_denoise_stats run_preview_denoiser(
         };
         for (;;) {
             peak_device_workspace = is_host ? 0 : target_workspace();
+            pending_commit_refused = false;
             try {
                 templates(graph_mode::measure);
                 templates(graph_mode::reserve);
                 const llama_ssd_prefill_pass pass{true, preview_routes_per_head, true, false};
                 const int selected = llama_ssd_reserve_prefill_heads(uint32_t(rows), preview_routed_heads,
                     [&](uint32_t pass_rows, int passes) {
-                        if (!runtime.reserve_multihead_workspace(pass_rows, passes, pass)) { return false; }
-                        // A cold CUDA provider can defer its variable accumulator until it sees a
-                        // format. Check that commitment alongside the graph and actual CPU scratch.
-                        if (budget_lazy_gpu) {
-                            const auto pending = ssd_vram_grouped_pass_size(pass_rows, layout_abi->latent);
+                        ssd_vram_grouped_pass_memory pending{};
+                        if (!runtime.reserve_multihead_workspace(pass_rows, passes, pass, pending)) { return false; }
+                        if (require_pending_commit && charges_host_commit && pending.commit()) {
                             const llama_dense_commit_request commit{runtime.services.host,
                                 runtime.services.gpu_reserve_bytes, 0, 0};
                             const auto live = llama_dense_homes::commit_room(commit);
-                            if (!live || pending.commit() > live->spare) {
+                            if (live && pending.commit() > live->spare) {
+                                pending_commit_refused = true;
                                 runtime.release_multihead_workspace();
                                 return false;
                             }
-                            pending_experts = pending;
                         }
+                        pending_experts = pending;
                         return true;
                     });
                 if (!selected) {
@@ -702,9 +728,10 @@ preview_denoise_stats run_preview_denoiser(
                 if (error.expert_overlap) {
                     if (split_attention_samples(0, error) ||
                             split_attention_samples(model.routed_layers().front().id, error)) { continue; }
-                    if (budget_lazy_gpu) {
+                    if (pending_commit_refused) {
                         // CUDA's group is optional and may still admit on each layer before starting reads.
-                        budget_lazy_gpu = false;
+                        // Keep its actual outstanding reservation in the optional dense placement price.
+                        require_pending_commit = false;
                         discard_compute();
                         LLAMA_LOG_INFO("MAGI-2 will admit optional CUDA expert scratch per layer: %s\n", error.what());
                         continue;

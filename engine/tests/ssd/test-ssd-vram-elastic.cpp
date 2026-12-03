@@ -240,13 +240,23 @@ int main() {
     // engine runs holds none.
     {
         tier t(20*stride, inputs.tier_policy());int slot=-1;
+        lifecycle_declare(t);
+        ssd_vram_grouped_pass_memory cold{};
+        char reserve_error[512]{};
+        require(elastic_reserve_pass(&t, 128, &cold, reserve_error, sizeof(reserve_error)) == 0,
+                "cold CUDA provider did not announce the first pass");
+        const auto expected = ssd_vram_grouped_pass_size(128, t.latent);
+        require(!t.group && cold.device == expected.device && cold.host == expected.host,
+                "cold CUDA pass did not announce both kinds of deferred memory");
         t.begin(20,1,true);lifecycle_prepare(t,&key,1,&slot);t.finish(output.data(),256);
         if(unified)t.begin(20,2,true);
         if(!t.group){
             std::printf("case=engine_pass_exact status=SKIP reason=no_grouped_engine_for_the_fixture_format\n");
         }else{
             t.prepare_prefill_reclaim();
-            t.reserve_prefill_pass(128);
+            ssd_vram_grouped_pass_memory warm{123, 456};
+            require(elastic_reserve_pass(&t, 128, &warm, reserve_error, sizeof(reserve_error)) == 0 && !warm.commit(),
+                    "the provider reported a materialized CUDA pass as pending");
             const size_t large=t.group_api->device_bytes(t.group);
             require(t.group_rows==128 && large>0,"a pass reserve did not size the engine for the graph's tokens");
             t.reserve_prefill_pass(64);

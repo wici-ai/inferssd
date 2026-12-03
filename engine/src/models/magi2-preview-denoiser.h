@@ -3,6 +3,7 @@
 
 #include "magi2-preview-pipeline.h"
 #include "ggml-backend.h"
+#include "../../ggml/src/ggml-ssd/host/arbiter.h"
 
 #include <functional>
 
@@ -39,6 +40,11 @@ size_t preview_request_bytes(const preview_t2v_layout & layout, int32_t steps, g
 // On growth, try the previous request's workspace first, then return only
 // the optional dense layers needed by the newly measured request.
 bool preview_reclaim_workspace(const std::function<uint64_t()> & shortage,
+        const std::function<void()> & release_workspace,
+        const std::function<bool(uint64_t)> & return_dense);
+
+ssd::result<ssd::host::allocation_ticket> preview_admit_workspace(
+        const std::function<ssd::result<ssd::host::allocation_ticket>()> & acquire,
         const std::function<void()> & release_workspace,
         const std::function<bool(uint64_t)> & return_dense);
 

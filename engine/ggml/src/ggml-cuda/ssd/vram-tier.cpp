@@ -1136,11 +1136,16 @@ struct tier {
     // buffers then come from the room the graph's ubatch is sized in, while the tier can still give blocks back;
     // reserved at the pass's first layer instead, after the graph has taken what was free, they can find none left.
     // Held at exactly this size: a smaller ubatch tried after a larger one was refused gives the larger's rows back.
-    void reserve_prefill_pass(int ntokens){
+    ssd_vram_grouped_pass_memory reserve_prefill_pass(int ntokens){
         if(ntokens<1)throw std::runtime_error("invalid grouped prefill pass reserve");
         const int rows=(ntokens>vector_tokens || any_group_only)?ntokens:0;
         if(group && group_rows>rows){drain();release_group();}
         reserve_prefill_engine(ntokens,true);
+        // Before the tier selects its first routed layer, only the known variable
+        // accumulator is pending. Once format setup has run, either the group
+        // reserved above owns its buffers, or this format has no grouped engine.
+        return !format_mode && group_wanted_rows && !formats.empty()
+            ? ssd_vram_grouped_pass_size(group_wanted_rows,latent) : ssd_vram_grouped_pass_memory{};
     }
     // rows input rows a layer (and up to 16 routes a row); grows only (release frees it). Made room for like the
     // transient scratch: the pass's buffers, against what is free and the pass buffers the engine frees to grow (it
@@ -2640,7 +2645,12 @@ int deferred_collect(void * p,int32_t wait_layer,ssd_vram_request * out,int32_t 
 int deferred_wait(void * p,char * e,size_t n){auto * t=static_cast<tier *>(p);try{t->wait_deferred();return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
 int elastic_phase_complete(void * p,int decode,char * e,size_t n){auto * t=static_cast<tier *>(p);try{t->phase_complete(decode!=0);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
 int elastic_reserve_accumulate(void * p,int tokens,int,char * e,size_t n){auto * t=static_cast<tier *>(p);try{t->reserve_prefill_engine(tokens);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
-int elastic_reserve_pass(void * p,int tokens,char * e,size_t n){auto * t=static_cast<tier *>(p);try{t->reserve_prefill_pass(tokens);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
+int elastic_reserve_pass(void * p,int tokens,ssd_vram_grouped_pass_memory * outstanding,char * e,size_t n){
+    auto * t=static_cast<tier *>(p);
+    if(outstanding)*outstanding={};
+    try{const auto pending=t->reserve_prefill_pass(tokens);if(outstanding)*outstanding=pending;return 0;}
+    catch(const std::exception & x){return fail(t,e,n,x);}
+}
 int elastic_reserve(void * p,char * e,size_t n){
     auto * t=static_cast<tier *>(p);try{t->reserve();return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
 int elastic_preload_slots(void * p,int * slots,char * e,size_t n){

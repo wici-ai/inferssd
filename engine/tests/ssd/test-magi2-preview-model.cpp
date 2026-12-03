@@ -9,6 +9,7 @@
 #include "models/magi2-preview-pipeline.h"
 #include "models/magi2-transformer.h"
 #include "ggml-ssd/platform/file.h"
+#include "ggml-ssd/host/ledger-native.h"
 #include "ggml-ssd/stream/cpu-weights.h"
 #include "ssd/compute-graph.h"
 #include "ssd/options.h"
@@ -694,6 +695,50 @@ int main(int argc, char ** argv) {
         require(llama_magi2::preview_reclaim_workspace(missing, release_previous, return_optional) &&
                 release_started && !dense_held && free_workspace == 304 * mib,
                 "the larger request succeeds after returning the older request's optional layer");
+        {
+            // Two requests reuse one admission context with a retained device
+            // allocation and an old graph arena debited to the same host budget.
+            ssd::host::client_config config;
+            config.unified = true;
+            ssd::host::process_arbiter::reader reader;
+#if defined(__linux__)
+            reader = [mib](const std::string & path, std::string & out) {
+                if (path == "/proc/self/cgroup") { out = "0::/magi2-pressure\n"; }
+                else if (path == "/sys/fs/cgroup/magi2-pressure/memory.max") { out = std::to_string(128 * mib); }
+                else if (path == "/sys/fs/cgroup/magi2-pressure/memory.current") { out = "0"; }
+                else if (path == "/proc/meminfo") { out = "MemAvailable: 4194304 kB\n"; }
+                else { return false; }
+                return true;
+            };
+#else
+            uint64_t process_use = 0;
+            require(ssd::host::native::process_use(process_use), "cannot read process memory for the staging fixture");
+            config.budget_bytes = process_use + 128 * mib;
+#endif
+            const auto owner = std::make_shared<ssd::host::process_arbiter>(reader);
+            auto context = owner->make_client();
+            require(bool(context) && bool(context.value->configure(config)), "cannot configure the shared staging fixture");
+            auto old_dense = context.value->take(0, 80 * mib);
+            auto old_arena = context.value->take(16 * mib);
+            require(bool(old_dense) && bool(old_arena), "cannot reserve the earlier request's optional memory");
+            int releases = 0, returns = 0;
+            const auto release_arena = [&] { ++releases; old_arena.value.cancel(); };
+            const auto give_back = [&](uint64_t bytes) {
+                require(releases == 1 && bytes > 0 && returns == 0, "host staging must reclaim after the old arena");
+                ++returns;
+                old_dense.value.cancel();
+                return true;
+            };
+            auto small = llama_magi2::preview_admit_workspace([&] { return context.value->take(16 * mib); },
+                release_arena, give_back);
+            require(bool(small) && !releases && !returns, "small host staging should retain prior dense placement");
+            small.value.cancel();
+            require(!context.value->take(80 * mib), "the larger host staging must initially be refused");
+            auto large = llama_magi2::preview_admit_workspace([&] { return context.value->take(80 * mib); },
+                release_arena, give_back);
+            require(bool(large) && releases == 1 && returns == 1,
+                "the same denoiser context should admit host staging after synchronized dense giveback");
+        }
         ssd::host::room unbounded;
         unbounded.system = true;
         unbounded.available = 5120 * mib;
