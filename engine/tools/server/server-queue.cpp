@@ -133,7 +133,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             return false;
         }
         int64_t now = ggml_time_ms();
-        return (now - time_last_task) >= idle_sleep_ms && (!callback_can_sleep || callback_can_sleep());
+        return (now - time_last_task) >= idle_sleep_ms;
     };
 
     while (true) {
