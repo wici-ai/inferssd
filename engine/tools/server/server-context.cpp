@@ -11,9 +11,8 @@
 
 #include "build-info.h"
 #include "common.h"
-#include "ggml-cpp.h"
+#include "fit.h"
 #include "ggml-cpu.h"
-#include "gguf.h"
 #include "inferssd/options.h"
 #include "llama.h"
 #include "src/llama-ext.h"
@@ -27,13 +26,11 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <exception>
 #include <fstream>
 #include <iterator>
@@ -1022,8 +1019,8 @@ private:
 
     llama_batch batch {};
 
-    llama_model_ptr model_dft;
     std::shared_ptr<llama_ssd_options> draft_ssd_options;
+    llama_model_ptr model_dft;
 
     bool add_bos_token = true;
 
@@ -1068,6 +1065,16 @@ private:
         mtmd_free(mctx);
         mctx = nullptr;
 
+        for (server_slot & slot : slots) {
+            if (slot.can_speculate()) {
+                slot.spec.reset();
+            }
+        }
+
+        model_dft.reset();
+        params_base.speculative.draft.model = nullptr;
+        draft_ssd_options.reset();
+
         llama_init.reset();
 
         threadpool.reset();
@@ -1075,12 +1082,6 @@ private:
 
         ctx = nullptr;
         model = nullptr;
-
-        for (server_slot & slot : slots) {
-            if (slot.can_speculate()) {
-                slot.spec.reset();
-            }
-        }
 
         llama_batch_free(batch);
     }
@@ -1213,26 +1214,12 @@ private:
         auto & draft = params_base.speculative.draft;
         SRV_INF("loading draft model '%s'\n", draft.mparams.path.c_str());
 
-        const gguf_context_ptr header(gguf_init_from_file(draft.mparams.path.c_str(), {true, nullptr}));
-        if (!header) {
-            SRV_ERR("failed to read draft GGUF '%s'\n", draft.mparams.path.c_str());
-            return false;
-        }
-        const int64_t arch_key = gguf_find_key(header.get(), "general.architecture");
-        if (arch_key < 0 || gguf_get_kv_type(header.get(), arch_key) != GGUF_TYPE_STRING) {
-            SRV_ERR("missing architecture in draft model '%s'\n", draft.mparams.path.c_str());
-            return false;
-        }
-        const std::string_view arch = gguf_get_val_str(header.get(), arch_key);
-        if (arch == "dflash" || arch == "eagle3" || arch == "gemma4-assistant") {
-            SRV_ERR("draft model '%s' requires a target-conditioned decoding mode\n", draft.mparams.path.c_str());
-            return false;
-        }
-
         auto params_dft = params_base;
         params_dft.n_parallel   = 1;
         params_dft.n_ctx        = draft.n_ctx == 0 ? llama_n_ctx_seq(ctx) : draft.n_ctx;
         params_dft.n_batch      = llama_n_ctx_seq(ctx);
+        // Speculation batches the whole uncached draft prompt before submitting it.
+        params_dft.batch_explicit = true;
         params_dft.devices      = draft.devices;
         params_dft.model        = draft.mparams;
         params_dft.n_gpu_layers = draft.n_gpu_layers;
@@ -1260,8 +1247,13 @@ private:
         params_dft.ssd_telemetry_file.clear();
         params_dft.ssd_overrides.clear();
         params_dft.ssd_layer_events = false;
-        params_dft.ssd_options.reset();
-        params_dft.ssd_enabled = params_dft.ssd_weight_budget || params_dft.ssd_weight_auto_host_bytes;
+        params_dft.ssd_options.reset(llama_ssd_options_for_auxiliary_context(params_base.ssd_options.get()),
+            llama_ssd_options_free);
+        if (params_base.ssd_options && !params_dft.ssd_options) {
+            SRV_ERR("%s", "failed to copy SSD settings for the draft model\n");
+            return false;
+        }
+        params_dft.ssd_enabled = params_dft.ssd_options || params_dft.ssd_weight_budget || params_dft.ssd_weight_auto_host_bytes;
         common_ssd_enable_auto_host_limit(params_dft);
         if (params_dft.ssd_enabled && !params_dft.ssd_options) {
             common_ssd_prepare(params_dft);
@@ -1273,12 +1265,14 @@ private:
             for (const auto & [buft, bytes] : llama_get_memory_breakdown(ctx)) {
                 const auto device = ggml_backend_buft_get_device(buft);
                 uint64_t available;
-                if (ggml_backend_buft_is_host(buft) || (device && llama_ssd_shared_device_room(device, available))) {
+                if (ggml_backend_buft_is_host(buft) || (device &&
+                        (ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU ||
+                            llama_ssd_shared_device_room(device, available)))) {
                     resident += bytes.model;
                 }
             }
-            resident -= std::min(resident, llama_model_ssd_deferred_bytes(model));
-            const uint64_t remaining = *host_before_target - std::min(*host_before_target, resident);
+            resident = common_ssd_weight_room(resident, llama_model_ssd_deferred_bytes(model));
+            const auto remaining = common_ssd_weight_room(*host_before_target, resident);
             params_dft.ssd_weight_auto_host_bytes = std::min(*params_dft.ssd_weight_auto_host_bytes, remaining);
             SRV_INF("draft host room after reserving target weights: %" PRIu64 " bytes\n",
                     *params_dft.ssd_weight_auto_host_bytes);
@@ -1307,9 +1301,13 @@ private:
         params_base = params;
 
         std::optional<uint64_t> host_before_target;
-        uint64_t available;
-        if (params_base.speculative.has_dft() && !params_base.ssd_weight_budget && llama_ssd_host_room(available)) {
-            host_before_target = std::min(available, params_base.ssd_weight_auto_host_bytes.value_or(available));
+        if (params_base.speculative.has_dft() && !params_base.ssd_weight_budget) {
+            try {
+                host_before_target = llama_ssd_host_fit(params_base.ssd_options.get(), 0,
+                    params_base.ssd_weight_auto_host_bytes.value_or(UINT64_MAX)).hard;
+            } catch (const std::runtime_error & error) {
+                SRV_DBG("could not measure host room before loading the target: %s\n", error.what());
+            }
         }
 
         adapter_identities.clear();
@@ -2375,8 +2373,7 @@ private:
             }
 
             if (embd == nullptr) {
-                SLT_ERR(slot, "failed to get embeddings, token = %d, seq_id = %d\n",
-                        batch.token ? batch.token[i] : LLAMA_TOKEN_NULL, batch.seq_id[i][0]);
+                SLT_ERR(slot, "failed to get embeddings, token = %d, seq_id = %d\n", batch.token[i], batch.seq_id[i][0]);
 
                 res->embedding.push_back(std::vector<float>(n_embd_out, 0.0f));
                 continue;
@@ -2395,51 +2392,6 @@ private:
         SLT_DBG(slot, "%s", "sending embeddings\n");
 
         queue_results.send(std::move(res));
-    }
-
-    bool is_mixed_media_embedding(const server_slot & slot) const {
-        return mctx && !llama_get_memory(ctx) && llama_model_supports_mixed_input(model) &&
-            slot.task->type == SERVER_TASK_TYPE_EMBEDDING && slot.task->tokens.has_mtmd;
-    }
-
-    bool prepare_mixed_media_embedding(server_slot & slot, std::vector<float> & rows) {
-        const auto & input = slot.task->tokens;
-        const size_t count = input.size();
-        if (count > size_t(slot.n_ctx) || count > llama_n_ctx(ctx)) {
-            send_error(slot, "media embedding exceeds the context size", ERROR_TYPE_EXCEED_CONTEXT_SIZE);
-            return false;
-        }
-        if (count > llama_n_batch(ctx) || count > llama_n_ubatch(ctx)) {
-            send_error(slot, "media embedding must fit in one physical batch", ERROR_TYPE_INVALID_REQUEST);
-            return false;
-        }
-
-        const size_t dim = llama_model_n_embd_inp(model);
-        rows.resize(count * dim);
-
-        for (size_t i = 0; i < count;) {
-            if (input[i] != LLAMA_TOKEN_NULL) {
-                ++i;
-                continue;
-            }
-
-            const auto * chunk = input.find_chunk(i).get();
-            if (!chunk) {
-                send_error(slot, "invalid media chunk", ERROR_TYPE_INVALID_REQUEST);
-                return false;
-            }
-            const size_t n = mtmd_input_chunk_get_n_tokens(chunk);
-            if (n == 0 || n > count - i || n != size_t(mtmd_input_chunk_get_n_pos(chunk)) || mtmd_encode_chunk(mctx, chunk) != 0) {
-                send_error(slot, "failed to encode media for the embedding", ERROR_TYPE_INVALID_REQUEST);
-                return false;
-            }
-            std::copy_n(mtmd_get_output_embd(mctx), n * dim, rows.data() + i * dim);
-            i += n;
-        }
-        for (size_t i = 0; i < count; ++i) {
-            common_batch_add(batch, input[i], llama_pos(i), { slot.id }, true);
-        }
-        return true;
     }
 
     void send_rerank(const server_slot & slot, const llama_batch & batch) {
@@ -3317,8 +3269,6 @@ private:
 
         float  alora_scale       = -1.0f;
         size_t alora_disabled_id = 0;
-        std::vector<float> media_rows;
-        bool rejected_media = false;
 
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.n_tokens == 0) {
@@ -3335,11 +3285,6 @@ private:
                 // check if this is a child slot
                 if (slot.state == SLOT_STATE_WAIT_OTHER) {
                     SLT_DBG(slot, "%s", "waiting for parent slot to complete\n");
-                    continue;
-                }
-
-                const bool mixed_media = is_mixed_media_embedding(slot);
-                if (mixed_media && batch.n_tokens != 0) {
                     continue;
                 }
 
@@ -3384,27 +3329,6 @@ private:
                             send_final_response(slot);
                             slot.release();
 
-                            continue;
-                        }
-
-                        if (mixed_media) {
-                            try {
-                                if (prepare_mixed_media_embedding(slot, media_rows)) {
-                                    slot.prompt_clear(true);
-                                    slot.n_prompt_tokens_processed = batch.n_tokens;
-                                    slot.n_decoded = 0;
-                                    slot.i_batch = batch.n_tokens - 1;
-                                    slot.state = SLOT_STATE_DONE_PROMPT;
-                                    slot_batched = &slot;
-                                    break;
-                                }
-                            } catch (const std::exception & e) {
-                                send_error(slot, e.what(), ERROR_TYPE_SERVER);
-                            }
-                            common_batch_clear(batch);
-                            media_rows.clear();
-                            slot.release();
-                            rejected_media = true;
                             continue;
                         }
 
@@ -3984,10 +3908,6 @@ private:
         }
 
         if (batch.n_tokens == 0) {
-            if (rejected_media) {
-                n_empty_consecutive = 0;
-                return;
-            }
             SRV_WRN("%s", "no tokens to decode\n");
 
             if (++n_empty_consecutive > 3) {
@@ -4006,7 +3926,7 @@ private:
             llama_batch batch_view = {
                 n_tokens,
                 batch.token    + i,
-                media_rows.empty() ? nullptr : media_rows.data() + size_t(i) * llama_model_n_embd_inp(model),
+                nullptr,
                 batch.pos      + i,
                 batch.n_seq_id + i,
                 batch.seq_id   + i,
@@ -5765,7 +5685,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         }
     }
 
-    auto tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, &meta->chat_params);
+    auto tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true);
     for (const auto & tokens : tokenized_prompts) {
         // this check is necessary for models that do not add BOS token to the input
         if (tokens.empty()) {

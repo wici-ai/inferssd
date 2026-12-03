@@ -482,6 +482,48 @@ static void dense_wddm_commit() {
     require(deficit.spare == 0 && deficit.shortage == 455 * MiB, "a warm ring already counts toward observed commit");
     const auto empty = dense_device_commit_budget(1536 * MiB, 512 * MiB, 1024 * MiB, full_ring, full_ring + MiB);
     require(empty.spare == 0 && empty.shortage == 0, "a fully paid larger ring and exact headroom need no reclaim");
+
+    // Text residency and host work are outstanding before load. After load,
+    // both observations already charge them and the ring is still pending.
+    const uint64_t job_available = 8 * GiB;
+    const uint64_t text = 2 * GiB;
+    const uint64_t work = 2 * GiB;
+    const uint64_t ring = 2 * MiB;
+    const uint64_t reserve = 512 * MiB;
+    const auto forecast = dense_device_commit_budget(16 * GiB, reserve, text, 0, 0);
+    const auto after_load = dense_device_commit_budget(16 * GiB - text - work, reserve, 0, ring, 0);
+    envelopes limits;
+    limits.push({"budget", GiB, 0});
+    require(limits.bound_device_commit(forecast, reserve, text, 0, 0).spare == forecast.spare,
+        "a host-only budget cannot consume dedicated device commit");
+    limits.push({"job", job_available, 0, true});
+    const auto fitted = limits.bound_device_commit(forecast, reserve, text, 0, 0);
+    const auto projector_room = fitted.spare - work - ring;
+    require(projector_room == job_available - text - work - reserve - ring && projector_room < 5 * GiB,
+        "a commit-charging Job bounds optional projector residency before text load");
+    limits.item[1].used = text + work;
+    const auto live = limits.bound_device_commit(after_load, reserve, 0, ring, 0);
+    require(live.spare == projector_room && live.shortage == 0,
+        "measured resident text and host work are not charged twice after load");
+    limits.item[1].used += ring;
+    const auto paid_ring = limits.bound_device_commit(after_load, reserve, 0, ring, ring);
+    require(paid_ring.spare == live.spare, "a paid-for ring is already part of measured Job use");
+
+    limits.push({"job process", 7 * GiB, text + work + ring, true});
+    const auto both = limits.bound_device_commit(after_load, reserve, 0, ring, ring);
+    require(both.spare == paid_ring.spare - GiB && both.shortage == 0,
+        "the tighter process limit binds alongside the total Job limit");
+    limits.item[2].used = limits.item[2].limit - 256 * MiB;
+    const auto declined = limits.bound_device_commit(after_load, reserve, 0, ring, ring);
+    require(declined.spare == 0 && declined.shortage == 256 * MiB,
+        "a refreshed process observation can decline optional residency");
+    limits.item[2].used -= 768 * MiB;
+    const auto recovered = limits.bound_device_commit(after_load, reserve, 0, ring, ring);
+    require(recovered.spare == 512 * MiB && recovered.shortage == 0, "a later attempt sees released process commit");
+    limits.item[1].used = limits.item[1].limit - 128 * MiB;
+    const auto job_declined = limits.bound_device_commit(after_load, reserve, 0, ring, ring);
+    require(job_declined.spare == 0 && job_declined.shortage == 384 * MiB,
+        "pressure in the whole Job still binds after process commit is released");
 }
 
 static void placement_envelopes() {

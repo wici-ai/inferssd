@@ -17,31 +17,50 @@ enum common_params_fit_status {
 
 constexpr uint64_t COMMON_SSD_MIN_STAGING_BYTES = 2 << 20;
 
-struct common_ssd_staging_unavailable : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
-// Learn room separately for each device. If the measured ceiling was still
-// too high, refit once with that device excluded from weight placement.
+// Only a stricter live ceiling can change the fit. Never increase a previously measured ceiling.
 inline bool common_ssd_refit_device(std::map<ggml_backend_dev_t, uint64_t> & limits,
         ggml_backend_dev_t device, uint64_t available) {
     auto inserted = limits.emplace(device, available);
     if (inserted.second) {
         return true;
     }
-    if (inserted.first->second == 0) {
+    if (available >= inserted.first->second) {
         return false;
     }
-    inserted.first->second = 0;
+    inserted.first->second = available;
     return true;
 }
 
-inline uint32_t common_ssd_refit_ubatch(uint32_t batch, uint32_t ubatch) {
-    const auto effective = std::min(batch, ubatch);
-    if (effective > 128) {
-        return 128;
+struct common_ssd_batch { uint32_t logical, physical; };
+
+// Reduce the physical batch first to keep the logical batch when there is room.
+template<class Search, class Fits>
+bool common_ssd_refit_batch(common_ssd_batch requested, bool logical_fixed, bool physical_fixed,
+        Search search, const Fits & fits) {
+    if (!requested.logical) {
+        return false;
     }
-    return effective > 32 ? 32 : 0;
+    const auto physical = requested.physical ? std::min(requested.logical, requested.physical) : requested.logical;
+    if (!physical_fixed && physical > 1 && search(physical - 1, 1, [&](uint32_t value) {
+            return fits({requested.logical, value});
+        })) {
+        return true;
+    }
+    const auto min_logical = physical_fixed ? physical : 1;
+    if (logical_fixed || min_logical >= requested.logical) {
+        return false;
+    }
+    const auto logical_offset = min_logical - 1;
+    const auto fitted = search(requested.logical - min_logical, 1, [&](uint32_t value) {
+        return fits({value + logical_offset, physical_fixed ? requested.physical : 1});
+    });
+    if (!fitted || physical_fixed) {
+        return fitted != 0;
+    }
+    const auto logical = fitted + logical_offset;
+    return search(std::min(physical, logical), 1, [&](uint32_t value) {
+        return fits({logical, value});
+    }) != 0;
 }
 
 inline uint64_t common_ssd_weight_room(uint64_t available, uint64_t working = 0, uint64_t shared = 0) {
@@ -79,9 +98,12 @@ struct common_ssd_wddm_startup {
     uint64_t device_fit_bytes = 0;
     uint64_t device_work_bytes = 0;
     uint64_t host_work_bytes = 0;
+    uint64_t device_margin_bytes = 0;
 
-    bool fits(uint64_t preferred_after_device_work) const {
-        return common_ssd_weight_room(preferred_after_device_work, host_work_bytes) >= COMMON_SSD_MIN_STAGING_BYTES;
+    uint64_t device_room_after_shortage(uint64_t missing) const {
+        // The fitter subtracts its VRAM margin from the available-room ceiling.
+        const uint64_t used = common_ssd_weight_room(device_fit_bytes, missing);
+        return used + std::min(device_margin_bytes, UINT64_MAX - used);
     }
 };
 

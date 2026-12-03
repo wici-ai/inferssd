@@ -52,6 +52,7 @@ from inferssd.machine.characteristics import dumps, load, loads
 from inferssd.machine.identity import Command
 from inferssd.machine.store import LockBusy, default_path
 from inferssd.platform.windows.system import Volume
+from inferssd.strategy.inputs import model_facts_from
 from inferssd.strategy.weights import dense_weights
 
 MACHINES = Path(__file__).parent / "fixtures" / "machine"
@@ -59,6 +60,11 @@ X86_FILE = MACHINES / "linux-x86-rtx5090.json"
 X86 = json.loads(X86_FILE.read_text())
 X86_GPU = "GPU-00000000-0000-4000-8000-000000000016"
 X86_DRIVE = X86["storage"][0]["drive_key"]
+PROFILE_FILES = {
+    "linux": "linux-x86-rtx5090.json",
+    "darwin": "macos-m5.json",
+    "windows": "windows-x64-igpu.json",
+}
 # What only a strategy asks; every launch asks the model's facts.
 STRATEGY_FACTS = {"machine_characteristics", "model_drive_key", "runtime_facts"}
 
@@ -130,15 +136,10 @@ def test_recorded_strategy_fills_what_the_user_left_unset(tmp_path):
     # unpinned threads, one left for the I/O thread.
     assert argv[argv.index("-t") : argv.index("-t") + 4] == ["-t", "61", "-tb", "60"]
     assert "-C" not in argv and argv[-2:] == ["--ctx-checkpoints", "1"]
-    # A prompt is prefilled in one pass as large as the context.
-    assert argv[argv.index("-c") : argv.index("-c") + 6] == [
-        "-c",
-        "0",
-        "-b",
-        "1048576",
-        "-ub",
-        "1048576",
-    ]
+    # The grouped executor gets the planned default only after native selection.
+    assert not {"-c", "-b", "-ub"} & set(argv)
+    defaults = json.loads(argv[argv.index("--ssd-expert-fit-defaults") + 1])
+    assert defaults == {"batch": 1048576, "ubatch": 1048576}
     settings = native(out, spec)
     for key in ("cpu.io_cpus", "cpu.decode_participants", "place.costs"):
         item = settings.at(key)
@@ -163,17 +164,12 @@ def test_recorded_strategy_fills_what_the_user_left_unset(tmp_path):
         "cpu.io_cpus",
         "place.costs",
     ]
-    # Every pass takes the engine's SSD sink.
-    assert any(note.startswith("prefill: the SSD sink for every pass") for note in receipt["notes"])
+    assert any("read the routed weights" in note for note in receipt["notes"])
     assert receipt["chosen"]["threads"] == {"decode": 61, "batch": 60}
     assert receipt["chosen"]["server_args"] == ["--ctx-checkpoints", "1"]
-    assert any(note.startswith("prefill: one pass a prompt") for note in receipt["notes"])
-    # The context is the engine's: the largest that fits memory (0); one pass, as large as it.
-    assert (line["launch"]["context"], line["launch"]["batch"], line["launch"]["ubatch"]) == (
-        0,
-        1048576,
-        1048576,
-    )
+    assert any("request one pass per prompt" in note for note in receipt["notes"])
+    assert receipt["native_expert_defaults"] == defaults
+    assert all(line["launch"][name] is None for name in ("context", "batch", "ubatch"))
     assert (receipt["kept"], receipt["dropped"]) == ([], [])
     assert any(note.startswith("threads: all placement") for note in receipt["notes"])
 
@@ -251,18 +247,18 @@ def test_a_gpu_with_other_compute_processes_still_launches(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("processes", "file_reserve", "cli_reserve", "reserve_mib", "split"),
+    ("processes", "file_reserve", "cli_reserve", "reserve_mib"),
     [
-        (0, None, None, 0, "layer"),
-        (1, None, None, 1024, "none"),
-        (0, 512, None, 512, "none"),
-        (1, 0, None, 0, "layer"),
-        (1, 1024, 0, 0, "layer"),
-        (0, 0, 512, 512, "none"),
+        (0, None, None, 0),
+        (1, None, None, 1024),
+        (0, 512, None, 512),
+        (1, 0, None, 0),
+        (1, 1024, 0, 0),
+        (0, 0, 512, 512),
     ],
 )
-def test_cuda_placement_leaves_the_effective_reserve_on_every_card(
-    tmp_path, processes, file_reserve, cli_reserve, reserve_mib, split
+def test_managed_fit_receives_the_effective_gpu_reserve(
+    tmp_path, processes, file_reserve, cli_reserve, reserve_mib
 ):
     second = "GPU-00000000-0000-4000-8000-000000000017"
     inputs, spec, host, adapter, out = strategic(
@@ -279,24 +275,22 @@ def test_cuda_placement_leaves_the_effective_reserve_on_every_card(
         spec = replace(spec, overrides=(*spec.overrides, ("vram.reserve_mib", str(cli_reserve))))
     result, _, _ = resolved(inputs, spec, adapter, out)
     assert native(out, spec).at("vram.reserve_mib").value == reserve_mib
-    assert result.argv[result.argv.index("--split-mode") + 1] == split
-    if split == "none":
-        assert result.argv[result.argv.index("--main-gpu") + 1] == "1"
+    assert not {"--split-mode", "--main-gpu", "--tensor-split"} & set(result.argv)
 
 
 @pytest.mark.parametrize(
-    ("mask", "readings", "winner"),
+    ("mask", "readings"),
     [
-        (None, (2, 1, 0), "0"),
-        ("2,0", (2, 0), "1"),
-        ("uuid", (0, 2), "1"),
-        ("pci", (2, 0, 1), "2"),
-        ("live", (0, 1, 2), "2"),  # current driver order overrides a stale profile
-        ("unreadable", (2, 1, 0), None),
-        ("missing", (2, 1, 0), None),
+        (None, (2, 1, 0)),
+        ("2,0", (2, 0)),
+        ("uuid", (0, 2)),
+        ("pci", (2, 0, 1)),
+        ("live", (0, 1, 2)),
+        ("unreadable", (2, 1, 0)),
+        ("missing", (2, 1, 0)),
     ],
 )
-def test_main_gpu_uses_the_visible_cuda_ordinal(tmp_path, mask, readings, winner):
+def test_cuda_visibility_stays_with_native_placement(tmp_path, mask, readings):
     uuids = [X86_GPU[:-2] + str(n) for n in (16, 17, 18)]
     inputs, spec, host, adapter, out = strategic(
         tmp_path, gpus=[(uuids[i], (8192 if i == 0 else 512) << 20, 0) for i in readings]
@@ -323,20 +317,37 @@ def test_main_gpu_uses_the_visible_cuda_ordinal(tmp_path, mask, readings, winner
             inputs, environment=(*inputs.environment, ("CUDA_VISIBLE_DEVICES", visible))
         )
     result, _, _ = resolved(inputs, spec, adapter, out)
-    if winner is None:
-        assert "--main-gpu" not in result.argv and "--split-mode" not in result.argv
-    else:
-        assert result.argv[result.argv.index("--main-gpu") + 1] == winner
+    assert not {"--split-mode", "--main-gpu", "--tensor-split"} & set(result.argv)
 
 
 @pytest.mark.parametrize(
-    ("peer_free", "explicit", "mode"),
-    [(4 << 30, None, "layer"), (0, None, "none"), (4 << 30, "3,1", "layer")],
+    ("free", "context", "placement", "expected"),
+    [
+        pytest.param((1 << 20, 1 << 20), None, {}, {}, id="weights-exceed-both-devices"),
+        pytest.param((16 << 30, 4 << 30), 262144, {}, {}, id="weights-fit-kv-unknown"),
+        pytest.param((4 << 30, 0), None, {}, {}, id="one-peer-full"),
+        pytest.param(
+            (4 << 30, 4 << 30),
+            None,
+            {"tensor_split": "3,1"},
+            {"--split-mode": "layer", "--tensor-split": "3,1"},
+            id="explicit-split",
+        ),
+        pytest.param(
+            (4 << 30, 4 << 30),
+            None,
+            {"main_gpu": 1},
+            {"--split-mode": "none", "--main-gpu": "1"},
+            id="explicit-device",
+        ),
+    ],
 )
-def test_kimi_native_fit_owns_automatic_layer_counts(tmp_path, peer_free, explicit, mode):
+def test_managed_fit_preserves_the_native_device_choice(
+    tmp_path, free, context, placement, expected
+):
     second = "GPU-00000000-0000-4000-8000-000000000017"
     inputs, spec, host, adapter, out = strategic(
-        tmp_path, gpus=[(X86_GPU, 4 << 30, 0), (second, peer_free, 0)]
+        tmp_path, gpus=[(X86_GPU, free[0], 0), (second, free[1], 0)]
     )
     machine = json.loads(X86_FILE.read_text())
     machine["gpus"].append(dict(machine["gpus"][0], uuid=second, index=1))
@@ -355,20 +366,24 @@ def test_kimi_native_fit_owns_automatic_layer_counts(tmp_path, peer_free, explic
         ),
         path=spec.model,
     )
+    facts = model_facts_from(host["model_facts"])
+    if sum(free) < 8 << 20:
+        assert facts.dense_bytes > sum(free)
+    if context:
+        assert facts.total_tensor_bytes <= free[0]
     result, _, _ = resolved(
-        replace(inputs, profile=""), replace(spec, tensor_split=explicit), adapter, out
+        replace(inputs, profile=""), replace(spec, context=context, **placement), adapter, out
     )
     argv = result.argv
     assert argv[argv.index("--fit") + 1] == "on" and argv[argv.index("-ngl") + 1] == "auto"
-    assert argv[argv.index("--split-mode") + 1] == mode and argv.count("--split-mode") == 1
-    if explicit:
-        assert (
-            argv[argv.index("--tensor-split") + 1] == explicit and argv.count("--tensor-split") == 1
-        )
-    else:
-        assert "--tensor-split" not in argv
-    if mode == "none":
-        assert argv[argv.index("--main-gpu") + 1] == "0"
+    actual = {
+        key: argv[argv.index(key) + 1]
+        for key in ("--split-mode", "--tensor-split", "--main-gpu")
+        if key in argv
+    }
+    assert actual == expected
+    if context:
+        assert argv[argv.index("-c") + 1] == str(context)
 
 
 def test_without_characteristics_the_strategy_is_skipped(tmp_path):
@@ -769,7 +784,7 @@ def test_probe_lookup_order():
     ) == {"ssd": "C:\\engine\\bin\\inferssd-ssdprobe.exe"}
 
 
-def test_runtime_measures_once_before_the_run_directory(tmp_path, monkeypatch):
+def test_owned_runtime_uses_the_shared_profile_reader_once(tmp_path, monkeypatch):
     inputs, spec, _, adapter, out = strategic(tmp_path)
     effects, calls, adapters = Effects(), [], []
     owner = Owner(effects)
@@ -781,7 +796,14 @@ def test_runtime_measures_once_before_the_run_directory(tmp_path, monkeypatch):
 
     def live(*args, **options):
         adapters.append(options)
-        return adapter
+
+        def observe(fact):
+            if fact.name == "machine_characteristics":
+                assert not fact.arguments
+                return Reply(options["machine"](True))
+            return adapter(fact)
+
+        return observe
 
     monkeypatch.setattr(runtime, "machine_characteristics", measured)
     monkeypatch.setattr(runtime, "LiveArtifacts", live)
@@ -800,11 +822,13 @@ def test_runtime_measures_once_before_the_run_directory(tmp_path, monkeypatch):
     )
     engine = value.engine(str(out), 8080, 0, "static", "", [])
     assert engine.ok
-    # Measured once, before the port check, the run directory or the server log.
+    # The profile is measured lazily through the actual owned launch.
     ((given, platform, model, probes, events),) = calls
-    assert (given, platform, model, probes, events) == (source, "linux", spec.model, {}, [])
-    assert adapters and all(options["machine"] == dumps(load(X86_FILE)) for options in adapters)
-    # Every model's launch measures the machine: the runtime asks the engine nothing first.
+    assert (given, platform, model, probes) == (source, "linux", spec.model, {})
+    assert adapters and len(events) == 3
+    assert events[:2] == [("busy", 8080), ("mkdir", str(out))]
+    action, path = events[2]
+    assert action == "open" and Path(path) == out / "server.log"
     assert host.asked == []
     engine.stop()
     plain = runtime.Runtime(
@@ -813,18 +837,18 @@ def test_runtime_measures_once_before_the_run_directory(tmp_path, monkeypatch):
     assert plain.characteristics(replace(spec, strategy=False)) is None and len(calls) == 1
 
 
-@pytest.mark.parametrize("platform", ["darwin", "windows"])
+@pytest.mark.parametrize("platform", ["linux", "darwin", "windows"])
 @pytest.mark.parametrize(
-    "architecture,copies,budget,benchmark",
+    "architecture,copies,budget",
     [
-        ("ergo", 7, None, False),
-        ("ergo", 1, None, True),
-        ("ergo", 7, 300, True),
-        ("gemma4", 7, None, True),
+        ("ergo", 7, None),
+        ("ergo", 1, None),
+        ("ergo", 7, 300),
+        ("gemma4", 7, None),
     ],
 )
-def test_runtime_profiles_after_auto_desktop_streaming_is_decided(
-    tmp_path, monkeypatch, platform, architecture, copies, budget, benchmark
+def test_runtime_refreshes_the_profile_for_each_model_launch(
+    tmp_path, monkeypatch, platform, architecture, copies, budget
 ):
     inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
     inputs = replace(inputs, profile="")
@@ -843,9 +867,10 @@ def test_runtime_profiles_after_auto_desktop_streaming_is_decided(
         return live_call(self, fact) if fact.name == "machine_characteristics" else adapter(fact)
 
     def measured(source, system, model, probes, *, benchmark=True):
-        assert "model_facts" in asked and "available_memory" in asked
+        assert "model_facts" in asked
+        assert ("available_memory" in asked) is (budget is not None)
         calls.append((source, system, model, benchmark))
-        return dumps(load(X86_FILE))
+        return dumps(load(MACHINES / PROFILE_FILES[platform]))
 
     monkeypatch.setattr(LiveArtifacts, "__call__", observe)
     monkeypatch.setattr(runtime, "machine_characteristics", measured)
@@ -859,19 +884,22 @@ def test_runtime_profiles_after_auto_desktop_streaming_is_decided(
         configuration=spec,
         machine=source,
     )
-    result = value.resolve(dict(inputs.environment), (), directory=str(out))
-    assert ("--ssd-weight-budget-mib" in result.argv) == (budget is not None)
-    assert ("--ssd-weight-auto-host-bytes" in result.argv) == (budget is None)
-    assert calls == [(source, platform, spec.model, benchmark)]
-    assert "runtime_facts" in asked
+    second = out.with_name("next-run")
+    second.mkdir()
+    for directory in (out, second):
+        asked.clear()
+        result = value.resolve(dict(inputs.environment), (), directory=str(directory))
+        assert ("--ssd-weight-budget-mib" in result.argv) == (budget is not None)
+        assert ("--ssd-weight-auto-host-bytes" in result.argv) == (budget is None)
+        assert "runtime_facts" in asked
+    assert calls == [(source, platform, spec.model, True)] * 2
 
 
 @pytest.mark.parametrize("platform", ["darwin", "windows"])
-def test_streaming_expert_plan_uses_the_live_host_envelope(tmp_path, platform):
+def test_streaming_expert_plan_preserves_the_launch_host_cap(tmp_path, platform):
     inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
     inputs = replace(inputs, profile=None)
-    machine_file = "macos-m5.json" if platform == "darwin" else "windows-x64-igpu.json"
-    machine = json.loads(X86_FILE.with_name(machine_file).read_text())
+    machine = json.loads((MACHINES / PROFILE_FILES[platform]).read_text())
     host.update(
         machine_characteristics=machine,
         model_drive_key=machine["storage"][0]["drive_key"],
@@ -889,16 +917,15 @@ def test_streaming_expert_plan_uses_the_live_host_envelope(tmp_path, platform):
         {"general.architecture": "qwen3next"},
     )
     _, receipt, _ = resolved(inputs, replace(spec, strategy=True), adapter, out, platform)
-    assert receipt["effective"]["values"]["host.budget_mib"] == 2048
+    assert receipt["effective"]["values"]["host.budget_mib"] == 4096
+    assert receipt["ssd_weights"] == {"mode": "auto", "host_cap_bytes": 4 << 30}
 
 
-@pytest.mark.parametrize("platform", ["linux", "darwin"])
+@pytest.mark.parametrize("platform", ["linux", "darwin", "windows"])
 @pytest.mark.parametrize("explicit_sizes", [False, True])
 def test_qwen3next_profile_spelling_preserves_expert_placement(tmp_path, explicit_sizes, platform):
     inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
-    machine = json.loads(
-        (MACHINES / "macos-m5.json" if platform == "darwin" else X86_FILE).read_text()
-    )
+    machine = json.loads((MACHINES / PROFILE_FILES[platform]).read_text())
     host.update(
         machine_characteristics=machine,
         model_drive_key=machine["storage"][0]["drive_key"],
@@ -928,21 +955,45 @@ def test_qwen3next_profile_spelling_preserves_expert_placement(tmp_path, explici
         )
         assert result.code == 0, stderr
         argv = result.argv
-        assert argv[argv.index("-b") + 1] == ("78" if explicit_sizes else "512")
-        assert argv[argv.index("-ub") + 1] == ("36" if explicit_sizes else "512")
         assert "--defer-experts" not in argv
         assert receipt["effective"]["values"]["expert.source"] == []
         if explicit_sizes:
+            assert argv[argv.index("-b") + 1] == "78"
+            assert argv[argv.index("-ub") + 1] == "36"
             assert "--ssd-expert-fit-defaults" not in argv
             assert receipt["effective"]["values"]["place.costs"] == {"drive_gbps": 3}
-        elif platform == "linux":
-            assert "--ssd-expert-fit-defaults" not in argv
         else:
+            assert not {"-b", "-ub"} & set(argv)
             defaults = json.loads(argv[argv.index("--ssd-expert-fit-defaults") + 1])
-            assert defaults["batch"] == defaults["ubatch"] == 1048576
-            assert "drive_gbps=" in defaults["place.costs"]
-            assert receipt["effective"]["values"]["place.costs"] == {}
-            assert receipt["strategy"]["expert_defaults_apply_after_native_fit"] is True
+            assert defaults == {"batch": 1048576, "ubatch": 1048576}
+            assert "drive_gbps" in receipt["effective"]["values"]["place.costs"]
+            assert receipt["strategy"]["native_expert_defaults"] == defaults
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "windows"])
+def test_explicit_native_fit_environment_and_typed_sizes_are_preserved(tmp_path, platform):
+    inputs, spec, host, adapter, out = setup(tmp_path, platform)
+    spec = replace(
+        spec, template=str(Path(inputs.repo) / "engine/models/templates/muse-spark.jinja")
+    )
+    machine = json.loads((MACHINES / PROFILE_FILES[platform]).read_text())
+    host.update(machine_characteristics=machine, runtime_facts=runtime_record())
+    inputs = replace(
+        inputs,
+        environment=(
+            *inputs.environment,
+            ("LLAMA_ARG_BATCH", "197"),
+            ("LLAMA_ARG_N_GPU_LAYERS", "0"),
+            ("LLAMA_ARG_FIT", "off"),
+        ),
+    )
+    result, _, stderr = resolved(
+        inputs, replace(spec, strategy=True, context=512, ubatch=24), adapter, out, platform
+    )
+    assert result.code == 0, stderr
+    argv = result.argv
+    assert not {"--fit", "-ngl", "-b", "--ssd-expert-fit-defaults"} & set(argv)
+    assert argv[argv.index("-c") + 1] == "512" and argv[argv.index("-ub") + 1] == "24"
 
 
 def launch_arguments(tmp_path, *extra):

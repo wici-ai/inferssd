@@ -1383,6 +1383,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("logical maximum batch size (default: %d)", params.n_batch),
         [](common_params & params, int value) {
             params.n_batch = value;
+            params.batch_explicit = true;
         }
     ).set_env("LLAMA_ARG_BATCH"));
     add_opt(common_arg(
@@ -1390,6 +1391,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("physical maximum batch size (default: %d)", params.n_ubatch),
         [](common_params & params, int value) {
             params.n_ubatch = value;
+            params.ubatch_explicit = true;
         }
     ).set_env("LLAMA_ARG_UBATCH"));
     add_opt(common_arg(
@@ -2408,7 +2410,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--ssd-weight-auto-host-bytes"}, "N",
         "size SSD staging after native model placement, with at most N available host bytes",
         [](common_params & params, const std::string & value) {
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
             if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
                 throw std::invalid_argument("automatic SSD host limit must be a byte count");
             }
@@ -2417,7 +2419,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
 #else
             GGML_UNUSED(params);
             GGML_UNUSED(value);
-            throw std::invalid_argument("automatic SSD weight placement requires Windows or macOS");
+            throw std::invalid_argument("automatic SSD weight placement requires Linux, macOS, or Windows");
 #endif
         }));
     add_opt(common_arg(
@@ -2608,6 +2610,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("the GPU to use for the model (with split-mode = none), or for intermediate results and KV (with split-mode = row) (default: %d)", params.main_gpu),
         [](common_params & params, int value) {
             params.main_gpu = value;
+            params.main_gpu_explicit = true;
             if (!llama_supports_gpu_offload()) {
                 fprintf(stderr, "warning: llama.cpp was compiled without support for GPU offload. Setting the main GPU has no effect.\n");
             }

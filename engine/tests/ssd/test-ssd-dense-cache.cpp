@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "ggml-ssd/store/source.h"
 #include "ggml-ssd/stream/cpu-weights.h"
 #include "test-resources.h"
 
@@ -20,6 +22,7 @@ void require(bool ok, const char * what) {
 
 struct observation {
     uint64_t calls = 0, bytes = 0, hits = 0, fills = UINT64_MAX;
+    uint64_t expert_calls = 0, expert_bytes = 0, routed_cache_calls = UINT64_MAX;
 };
 
 void record(enum ggml_log_level, const char * line, void * payload) {
@@ -27,6 +30,11 @@ void record(enum ggml_log_level, const char * line, void * payload) {
     const int fields = std::sscanf(line, "InferSSD SSD I/O {\"direct_read_calls\":%" SCNu64
         ",\"direct_read_bytes\":%" SCNu64 ",\"cache_hit_calls\":%" SCNu64, &out.calls, &out.bytes, &out.hits);
     if (fields == 3) {
+        if (const char * expert = std::strstr(line, "\"indexed_expert_read_calls\":")) {
+            std::sscanf(expert, "\"indexed_expert_read_calls\":%" SCNu64
+                ",\"indexed_expert_read_bytes\":%" SCNu64 ",\"routed_weight_cache_calls\":%" SCNu64,
+                &out.expert_calls, &out.expert_bytes, &out.routed_cache_calls);
+        }
         if (const char * fills = std::strstr(line, "\"cache_fills\":")) {
             std::sscanf(fills, "\"cache_fills\":%" SCNu64, &out.fills);
         }
@@ -86,6 +94,97 @@ void verify(const std::string & path, int fd) {
     local.insert(local.end(), {64, 64});
     require(read_ranges(path, fd, local).hits == 1, "a range repeated after twenty misses closes bypass before the next read");
 }
+
+// The ordinary ggml graph reads only the selected expert row tiles. The expert
+// exceeds the complete file budget and the last tile covers fewer rows.
+void verify_routed_tiles() {
+    constexpr int width = 512, rows = 1537, experts = 3;
+    constexpr size_t offset = 4112, expert_bytes = size_t(width) * rows * sizeof(float);
+    const auto path = test_resources::temp_file("ssd-routed-tiles");
+    try {
+        std::ofstream file(path, std::ios::binary | std::ios::trunc);
+        file.seekp(offset);
+        std::vector<float> row(width);
+        for (int expert = 0; expert < experts; ++expert) {
+            for (int r = 0; r < rows; ++r) {
+                std::fill(row.begin(), row.end(), float(1 + expert + r % 13) / width);
+                file.write(reinterpret_cast<const char *>(row.data()), width * sizeof(float));
+            }
+        }
+        file.close();
+        require(file.good(), "write routed tile fixture");
+        struct native_file {
+            int fd;
+            ~native_file() { ssd::platform::close_fd(fd); }
+        } source{test_resources::open_direct(path)};
+        const ssd::store::source_view verified{&source, [](void * userdata, const char * name, int expert,
+                size_t bytes, int64_t count, int * fd, uint64_t * start, size_t * logical) noexcept {
+            if (std::strcmp(name, "experts") || expert < 0 || expert >= experts ||
+                    bytes != expert_bytes || count != experts) { return false; }
+            *fd = static_cast<native_file *>(userdata)->fd;
+            *start = offset + size_t(expert) * expert_bytes;
+            *logical = expert_bytes;
+            return true;
+        }, [](void *, const char * name, size_t bytes, size_t * block) noexcept -> size_t {
+            if (std::strcmp(name, "experts") || bytes != experts * expert_bytes) { return 0; }
+            *block = expert_bytes;
+            return experts;
+        }};
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> context(
+            ggml_init({8 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true}), ggml_free);
+        auto * matrix = ggml_new_tensor_3d(context.get(), GGML_TYPE_F32, width, rows, experts);
+        ggml_set_name(matrix, "experts");
+        auto * input = ggml_new_tensor_3d(context.get(), GGML_TYPE_F32, width, 2, 2);
+        auto * ids = ggml_new_tensor_2d(context.get(), GGML_TYPE_I32, 2, 2);
+        auto * output = ggml_mul_mat_id(context.get(), matrix, input, ids);
+        auto * graph = ggml_new_graph_custom(context.get(), 16, false);
+        ggml_build_forward_expand(graph, output);
+
+        std::unique_ptr<ggml_ssd_weights, decltype(&ggml_ssd_weights_free)> weights(
+            ggml_ssd_weights_create(2 * chunk), ggml_ssd_weights_free);
+        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> file_buffer(
+            ggml_ssd_buffer_open(weights.get(), path.c_str(), source.fd, offset, experts * expert_bytes),
+            ggml_backend_buffer_free);
+        require(file_buffer && ggml_backend_tensor_alloc(file_buffer.get(), matrix,
+            ggml_backend_buffer_get_base(file_buffer.get())) == GGML_STATUS_SUCCESS, "bind routed file matrix");
+        ggml_ssd_require_expert_source(file_buffer.get());
+        require(ggml_ssd_bind_expert_source(matrix, verified), "bind verified expert ranges");
+
+        std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> cpu(ggml_backend_cpu_init(), ggml_backend_free);
+        ggml_backend_cpu_set_n_threads(cpu.get(), 2);
+        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> host(
+            ggml_backend_alloc_ctx_tensors(context.get(), cpu.get()), ggml_backend_buffer_free);
+        require(bool(host), "allocate routed graph operands");
+        const std::vector<float> ones(width * 4, 1.0f);
+        const int32_t selected[] = {2, 0, -1, 2};
+        ggml_backend_tensor_set(input, ones.data(), 0, ones.size() * sizeof(float));
+        ggml_backend_tensor_set(ids, selected, 0, sizeof(selected));
+
+        observation reads;
+        ggml_log_set(record, &reads);
+        const auto status = ggml_backend_graph_compute(cpu.get(), graph);
+        ggml_log_set(nullptr, nullptr);
+        require(status == GGML_STATUS_SUCCESS, "run ordinary routed graph");
+        require(reads.expert_calls == reads.calls && reads.expert_bytes == reads.bytes && reads.hits == 0 &&
+                reads.routed_cache_calls == 0 && reads.expert_calls > 2 && reads.expert_bytes < 3 * expert_bytes,
+                "selected expert tiles use expert I/O only");
+        std::vector<float> result(rows * 4);
+        ggml_backend_tensor_get(output, result.data(), 0, result.size() * sizeof(float));
+        for (int slot = 0; slot < 4; ++slot) {
+            for (int r = 0; r < rows; ++r) {
+                const float expected = selected[slot] < 0 ? 0 : float(1 + selected[slot] + r % 13);
+                require(result[slot * rows + r] == expected, "routed tile preserves output and skipped routes");
+            }
+        }
+        std::printf("ordinary routed tiles: %llu indexed expert reads, %llu bytes, no dense cache reads\n",
+            (unsigned long long) reads.expert_calls, (unsigned long long) reads.expert_bytes);
+    } catch (...) {
+        test_resources::remove_file(path);
+        throw;
+    }
+    test_resources::remove_file(path);
+}
+
 }
 
 int main() {
@@ -108,6 +207,7 @@ int main() {
         fd = ssd::platform::open_buffered(path.c_str());
         require(fd >= 0, "open fixture identity");
         verify(path, fd);
+        verify_routed_tiles();
     } catch (const std::exception & error) {
         status = test_resources::report("SSD_DENSE_CACHE", error);
     }

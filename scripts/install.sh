@@ -144,11 +144,13 @@ build_source() {
     export PATH
     cd "$release/source"
     cmake --preset "$preset" $vulkan
-    set -- inferssd-server inferssd-cpuprobe inferssd-ssdprobe llama-diffusion-cli llama-mtmd-cli llama-tts
     if [ "$preset" = linux-cuda ] || [ "$preset" = linux-rocm ]; then
-        set -- "$@" inferssd-memprobe
+        cmake --build "build-$preset" --parallel "$jobs" \
+            --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-memprobe
+    else
+        cmake --build "build-$preset" --parallel "$jobs" \
+            --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe
     fi
-    cmake --build "build-$preset" --parallel "$jobs" --target "$@"
     "$py" scripts/engine-resources.py --build "build-$preset" \
         --output "$release/engine-resources.json"
     "$release/venv/bin/inferssd" cli --help >/dev/null

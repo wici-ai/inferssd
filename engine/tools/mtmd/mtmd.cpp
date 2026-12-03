@@ -22,7 +22,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
 #include <vector>
 
 // represents raw image data, layout is RGBRGBRGB...
@@ -39,8 +38,6 @@ struct mtmd_bitmap {
 enum mtmd_pos_type {
     MTMD_POS_TYPE_NORMAL,    // number of positions equals to number of tokens
     MTMD_POS_TYPE_MROPE,     // qwen-vl mrope style, each image takes max(t,h,w) position indexes
-    MTMD_POS_TYPE_SENSENOVA_U1,
-    MTMD_POS_TYPE_CANVAS,
     MTMD_POS_TYPE_HUNYUANVL, // HunyuanVL mrope + BOI/EOI/newline layout with XD-RoPE dim-3
 };
 
@@ -54,21 +51,7 @@ struct mtmd_image_tokens {
             // [BOI] [row0 tokens + newline] ... [row(ny-1) tokens + newline] [EOI]
             return (nx + 1) * ny + 2;
         }
-        if (pos == MTMD_POS_TYPE_CANVAS) {
-            uint32_t n = 0;
-            for (size_t k = 0; k < batch_f32.entries.size(); ++k) {
-                const auto [width, height] = canvas_tile_grid(k);
-                n += width * height + clip_minicpm_suffix_rows(batch_f32.entries[k]->minicpm_suffix).size();
-            }
-            return n;
-        }
         return nx * ny;
-    }
-
-    std::pair<uint32_t, uint32_t> canvas_tile_grid(size_t k) const {
-        const auto & ref = *batch_f32.entries.back();
-        const auto & tile = *batch_f32.entries[k];
-        return {uint32_t(tile.nx) * nx / ref.nx, uint32_t(tile.ny) * ny / ref.ny};
     }
     clip_image_f32_batch batch_f32; // preprocessed image patches
     std::string id; // optional user-defined ID, useful for KV cache tracking
@@ -122,7 +105,6 @@ enum mtmd_slice_tmpl {
     MTMD_SLICE_TMPL_IDEFICS3,
     MTMD_SLICE_TMPL_LFM2,
     MTMD_SLICE_TMPL_STEP3VL,
-    MTMD_SLICE_TMPL_COHERE2V,
 };
 
 const char * mtmd_default_marker() {
@@ -160,19 +142,17 @@ struct mtmd_context {
     struct clip_ctx * ctx_v; // vision
     struct clip_ctx * ctx_a; // audio
     const struct llama_model * text_model;
-    std::mutex audio_stream_compute;
     std::vector<float> image_embd_v; // image embedding vector
 
     bool print_timings;
     int n_threads;
     std::string media_marker;
-    int n_embd_text;
+    const int n_embd_text;
     mtmd_pos_type pos_type;
 
     // these are not token, but strings used to mark the beginning and end of image/audio embeddings
     std::string img_beg;
     std::string img_end;
-    bool has_prompt_img_size = false;
     std::string aud_beg;
     std::string aud_end;
 
@@ -189,7 +169,6 @@ struct mtmd_context {
     std::vector<llama_token> tok_row_end;       // end of row
     bool tok_row_end_trail = false;
     bool ov_img_first      = false;
-    bool has_prompt_img_id = false;
 
     // string template for slice image delimiters with row/col (idefics3)
     std::string sli_img_start_tmpl;
@@ -254,23 +233,21 @@ struct mtmd_context {
             throw std::runtime_error(string_format("Failed to load CLIP model from %s\n", mmproj_fname));
         }
 
-        // A deepstack vision encoder adds embedding slices that are zero for audio rows.
+        // if both vision and audio mmproj are present, we need to validate their n_embd
         if (ctx_v && ctx_a) {
             int n_embd_v = clip_n_mmproj_embd(ctx_v);
             int n_embd_a = clip_n_mmproj_embd(ctx_a);
-            if (n_embd_a <= 0 || n_embd_v != int64_t(n_embd_a) * (1 + clip_get_n_deepstack_layers(ctx_v))) {
+            if (n_embd_v != n_embd_a) {
                 throw std::runtime_error(string_format(
-                    "vision mmproj width (%d) must equal audio width (%d) times (1 + vision deepstack layers)\n",
+                    "mismatch between vision and audio mmproj (n_embd_v = %d, n_embd_a = %d)\n",
                     n_embd_v, n_embd_a));
             }
         }
 
-        // The text model reads full-width rows, including any vision deepstack slices.
+        // since we already validate n_embd of vision and audio mmproj,
+        // we can safely assume that they are the same
         int n_embd_clip = clip_n_mmproj_embd(ctx_v ? ctx_v : ctx_a);
-        // Vocabulary-only handles can tokenize media without loading decoder geometry.
-        if (n_embd_text == 0) {
-            n_embd_text = n_embd_clip;
-        } else if (n_embd_text != n_embd_clip) {
+        if (n_embd_text != n_embd_clip) {
             throw std::runtime_error(string_format(
                 "mismatch between text model (n_embd = %d) and mmproj (n_embd = %d)\n"
                 "hint: you may be using wrong mmproj\n",
@@ -339,30 +316,9 @@ struct mtmd_context {
                     }
                     image_preproc = std::make_unique<mtmd_image_preprocessor_llava_uhd>(ctx_v);
                 } break;
-            case PROJECTOR_TYPE_MINICPMV4_6:
-            case PROJECTOR_TYPE_MINICPMV4_7:
-            case PROJECTOR_TYPE_MINICPM_OCR_1_0:
-                {
-                    if (proj == PROJECTOR_TYPE_MINICPMV4_7 && pos_type != MTMD_POS_TYPE_MROPE) {
-                        throw std::runtime_error("MiniCPM-V 4.7 requires an M-RoPE text model");
-                    }
-                    slice_tmpl        = MTMD_SLICE_TMPL_MINICPMV_2_6;
-                    tok_ov_img_start  = {lookup_token("<image>")};
-                    tok_ov_img_end    = {lookup_token("</image>")};
-                    tok_sli_img_start = {lookup_token("<slice>")};
-                    tok_sli_img_end   = {lookup_token("</slice>")};
-                    tok_row_end       = {lookup_token("\n")};
-                    ov_img_first      = true;
-                    has_prompt_img_id = true;
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_minicpmv>(
-                        ctx_v, proj == PROJECTOR_TYPE_MINICPM_OCR_1_0);
-                } break;
             case PROJECTOR_TYPE_QWEN2VL:
-            case PROJECTOR_TYPE_MIMOVL:
-            case PROJECTOR_TYPE_MAGEVL:
             case PROJECTOR_TYPE_QWEN25VL:
             case PROJECTOR_TYPE_QWEN3VL:
-            case PROJECTOR_TYPE_LING3VL:
                 {
                     // <|vision_start|> ... (image embeddings) ... <|vision_end|>
                     img_beg = "<|vision_start|>";
@@ -375,34 +331,6 @@ struct mtmd_context {
                     img_beg = "<|vision_start|>";
                     img_end = "<|vision_end|>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_youtuvl>(ctx_v);
-                } break;
-            case PROJECTOR_TYPE_MINIMAX_M3:
-                {
-                    img_beg = "]<]start of image[>[";
-                    img_end = "]<]end of image[>[";
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
-                } break;
-            case PROJECTOR_TYPE_INKLING2V:
-                {
-                    img_beg = "<|content_image|>";
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_inkling2v>(ctx_v);
-                } break;
-            case PROJECTOR_TYPE_LFM3VL:
-                {
-                    img_beg = "<|vision_start|>";
-                    img_end = "<|vision_end|>";
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
-                } break;
-            case PROJECTOR_TYPE_GRANITE4_VISION:
-                {
-                    img_end = "\n";
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_granite4>(ctx_v);
-                } break;
-            case PROJECTOR_TYPE_EXAONE4_5:
-                {
-                    img_beg = "<vision>";
-                    img_end = "</vision>";
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
                 } break;
             case PROJECTOR_TYPE_YASA2:
                 {
@@ -455,12 +383,6 @@ struct mtmd_context {
                             "    https://github.com/ggml-org/llama.cpp/pull/13282\n", __func__);
                     image_preproc = std::make_unique<mtmd_image_preprocessor_llava_uhd>(ctx_v);
                 } break;
-            case PROJECTOR_TYPE_MUSE_GLIMMER:
-                {
-                    img_beg = "<|image_start|>";
-                    img_end = "<|image_end|>";
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_muse_glimmer>(ctx_v);
-                } break;
             case PROJECTOR_TYPE_STEP3VL:
                 {
                     // Step3 format:
@@ -484,20 +406,6 @@ struct mtmd_context {
                     img_end = "</img>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_internvl>(ctx_v);
                 } break;
-            case PROJECTOR_TYPE_COHERE2V:
-                {
-                    slice_tmpl = MTMD_SLICE_TMPL_COHERE2V;
-                    img_beg = "<|START_OF_IMG|>";
-                    img_end = "<|END_OF_IMG|>";
-                    const auto line_break = lookup_token("<|IMG_LINE_BREAK|>");
-                    if (line_break == LLAMA_TOKEN_NULL) {
-                        throw std::runtime_error("Cohere2 vision requires the image line-break token");
-                    }
-                    tok_sli_img_end = { line_break };
-                    tok_ov_img_end = tok_sli_img_end;
-                    ov_img_first = false;
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_cohere2v>(ctx_v);
-                } break;
             case PROJECTOR_TYPE_KIMIVL:
                 {
                     // <|media_start|> ... (image embeddings) ... <|media_end|>
@@ -512,13 +420,6 @@ struct mtmd_context {
                     img_end = "<|media_end|>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
                 } break;
-            case PROJECTOR_TYPE_KIMIK31:
-                {
-                    img_beg = "<|media_begin|>";
-                    img_end = "<|media_end|>";
-                    has_prompt_img_size = true;
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_kimik31>(ctx_v);
-                } break;
             case PROJECTOR_TYPE_LIGHTONOCR:
                 {
                     // <|im_start|> ... (image embeddings) ... <|im_end|>
@@ -526,7 +427,6 @@ struct mtmd_context {
                     img_end = "<|im_end|>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_longest_edge>(ctx_v);
                 } break;
-            case PROJECTOR_TYPE_DOTS3NOTE_V:
             case PROJECTOR_TYPE_DOTS_OCR:
                 {
                     // <|img|> ... (image embeddings) ... <|endofimg|>
@@ -537,18 +437,6 @@ struct mtmd_context {
             case PROJECTOR_TYPE_NEMOTRON_V2_VL:
                 {
                     image_preproc = std::make_unique<mtmd_image_preprocessor_fixed_size>(ctx_v);
-                } break;
-            case PROJECTOR_TYPE_NEMOTRON_OMNI:
-                {
-                    img_beg = "<img>";
-                    img_end = "</img>";
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
-                } break;
-            case PROJECTOR_TYPE_D1OMNI_V:
-                {
-                    // Emit tiles before the overview, without separator tokens.
-                    slice_tmpl = MTMD_SLICE_TMPL_LFM2;
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_lfm2>(ctx_v);
                 } break;
             case PROJECTOR_TYPE_LFM2:
                 {
@@ -567,18 +455,6 @@ struct mtmd_context {
                     ov_img_first       = false;
                     image_preproc = std::make_unique<mtmd_image_preprocessor_lfm2>(ctx_v);
                 } break;
-            case PROJECTOR_TYPE_SENSENOVA_U1:
-                {
-                    img_beg = "<img>";
-                    img_end = "</img>";
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
-                } break;
-            case PROJECTOR_TYPE_GLM5V:
-                {
-                    img_beg = "<|begin_of_image|>";
-                    img_end = "<|end_of_image|>";
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_glm5v>(ctx_v);
-                } break;
             case PROJECTOR_TYPE_GLM4V:
                 {
                     // <|begin_of_image|> ... (image embeddings) ... <|end_of_image|>
@@ -593,7 +469,6 @@ struct mtmd_context {
                     img_end = "<|IMAGE_END|>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
                 } break;
-            case PROJECTOR_TYPE_GEMMA4UV:
             case PROJECTOR_TYPE_GEMMA4V:
                 {
                     // <|image> ... (image embeddings) ... <image|>
@@ -606,32 +481,12 @@ struct mtmd_context {
                     img_end = "\n"; // prevent empty batch on llama-server
                     image_preproc = std::make_unique<mtmd_image_preprocessor_deepseekocr>(ctx_v);
                 } break;
-            case PROJECTOR_TYPE_DEEPSEEK4V:
-                image_preproc = std::make_unique<mtmd_image_preprocessor_deepseek4v>(ctx_v);
-                break;
-            case PROJECTOR_TYPE_DEEPSEEK41V:
-                image_preproc = std::make_unique<mtmd_image_preprocessor_deepseek41v>(ctx_v);
-                break;
-            case PROJECTOR_TYPE_DEEPSEEKOCR2:
-                {
-                    img_end = "\n"; // prevent empty batch on llama-server
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_deepseekocr2>(ctx_v);
-                } break;
             case PROJECTOR_TYPE_HUNYUANOCR:
             case PROJECTOR_TYPE_HUNYUANVL:
                 {
                     // note: these use fullwidth ｜ (U+FF5C) and ▁ (U+2581) to match the tokenizer vocabulary
                     img_beg = "<｜hy_place▁holder▁no▁100｜>";
                     img_end = "<｜hy_place▁holder▁no▁101｜>";
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
-                } break;
-            case PROJECTOR_TYPE_HY_V4_FLASH:
-                {
-                    if (pos_type != MTMD_POS_TYPE_MROPE) {
-                        throw std::runtime_error("HY V4 Flash image input requires a GGUF text model with M-RoPE sections");
-                    }
-                    img_beg = "<｜hy_image▁start:opensource｜>";
-                    img_end = "<｜hy_image▁end:opensource｜>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
                 } break;
             default:
@@ -652,22 +507,8 @@ struct mtmd_context {
 
         // set preprocessor
         switch (proj) {
-            case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
-                aud_beg = "<|soft_audio_start|>";
-                aud_end = "<|soft_audio_end|>";
-                audio_preproc = std::make_unique<mtmd_audio_preprocessor_muse_spark>(ctx_a);
-                break;
-            case PROJECTOR_TYPE_VIBEVOICE_ASR:
-                {
-                    aud_beg = "<|object_ref_start|>";
-                    aud_end = "<|object_ref_end|>";
-                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_vibevoice_asr>(ctx_a);
-                } break;
-            case PROJECTOR_TYPE_GRANITE_SPEECH:
-                {
-                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_granite_speech>(ctx_a);
-                } break;
             case PROJECTOR_TYPE_QWEN2A:
+            case PROJECTOR_TYPE_QWEN3A:
             case PROJECTOR_TYPE_QWEN25O:
                 {
                     // <|audio_bos|> ... (embeddings) ... <|audio_eos|>
@@ -675,14 +516,6 @@ struct mtmd_context {
                     aud_end = "<|audio_eos|>";
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_whisper>(ctx_a);
                 } break;
-            case PROJECTOR_TYPE_QWEN3A:
-                {
-                    aud_beg = "<|audio_start|>";
-                    aud_end = "<|audio_end|>";
-                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_qwen3a>(ctx_a);
-                } break;
-            case PROJECTOR_TYPE_VOXTRAL_RT:
-                return; // Its frontend retains context across audio chunks.
             case PROJECTOR_TYPE_VOXTRAL:
                 {
                     // [BEGIN_AUDIO] ... (embeddings) ...
@@ -701,51 +534,9 @@ struct mtmd_context {
                 {
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_whisper>(ctx_a);
                 } break;
-            case PROJECTOR_TYPE_PARAKEET:
-                audio_preproc = std::make_unique<mtmd_audio_preprocessor_parakeet>(ctx_a);
-                break;
-            case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
-                audio_preproc = std::make_unique<mtmd_audio_preprocessor_nemotron_transcribe>(ctx_a);
-                break;
-            case PROJECTOR_TYPE_D1OMNI_A:
-                {
-                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_d1omni>(ctx_a);
-                } break;
             case PROJECTOR_TYPE_LFM2A:
                 {
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_conformer>(ctx_a);
-                } break;
-            case PROJECTOR_TYPE_LFM3A:
-                {
-                    // Omni wraps audio in the image span. Audio-only models use bare audio rows.
-                    if (ctx_v) {
-                        aud_beg = img_beg;
-                        aud_end = img_end;
-                    }
-                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_lfm3a>(ctx_a);
-                } break;
-            case PROJECTOR_TYPE_GEMMA4UA:
-                {
-                    aud_beg = "<|audio>";
-                    aud_end = "<audio|>";
-                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_gemma4ua>(ctx_a);
-                } break;
-            case PROJECTOR_TYPE_DOTS3NOTE_A:
-                {
-                    aud_beg = "<|audio_comp_start|>";
-                    aud_end = "<|audio_comp_end|>";
-                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_dots3note>(ctx_a);
-                } break;
-            case PROJECTOR_TYPE_MIMO_AUDIO:
-                aud_beg = "<|mimo_audio_start|>";
-                aud_end = "<|mimo_audio_end|>";
-                audio_preproc = std::make_unique<mtmd_audio_preprocessor_mimo>(ctx_a, n_threads);
-                break;
-            case PROJECTOR_TYPE_HIGGS_AUDIO:
-                {
-                    aud_beg = "<|audio_bos|>";
-                    aud_end = "<|audio_eos|>";
-                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_higgs_audio>(ctx_a);
                 } break;
             case PROJECTOR_TYPE_GEMMA4A:
                 {
@@ -965,10 +756,6 @@ struct mtmd_tokenizer {
             if (!ctx->img_beg.empty()) {
                 add_text(ctx->img_beg, true); // add image begin token
             }
-            if (ctx->has_prompt_img_size) {
-                const std::string size = std::to_string(bitmap->nx) + "x" + std::to_string(bitmap->ny);
-                add_text("image " + size + "<|media_content|>", true);
-            }
 
             // sanity check
             GGML_ASSERT(bitmap->nx > 0 && bitmap->ny > 0);
@@ -992,17 +779,12 @@ struct mtmd_tokenizer {
 
             // handle llava-uhd style preprocessing
             const bool has_tiling_grid = batch_f32.grid_x > 0 && batch_f32.grid_y > 0;
-            if (ctx->proj_type_v() == PROJECTOR_TYPE_MINICPMV4_7) {
-                add_text("<image_id>" + std::to_string(n_images_added) + "</image_id>", true);
-                add_text(ctx->tok_ov_img_start);
-                add_minicpm_canvas(std::move(batch_f32), bitmap->id);
-            } else if (
+            if (
                 ctx->slice_tmpl == MTMD_SLICE_TMPL_MINICPMV_2_5
                 || ctx->slice_tmpl == MTMD_SLICE_TMPL_MINICPMV_2_6
                 || ctx->slice_tmpl == MTMD_SLICE_TMPL_LLAMA4
                 || ctx->slice_tmpl == MTMD_SLICE_TMPL_IDEFICS3
                 || ctx->slice_tmpl == MTMD_SLICE_TMPL_STEP3VL
-                || ctx->slice_tmpl == MTMD_SLICE_TMPL_COHERE2V
                 || (ctx->slice_tmpl == MTMD_SLICE_TMPL_LFM2 && has_tiling_grid)
             ) {
                 const int n_col = batch_f32.grid_x;
@@ -1017,9 +799,6 @@ struct mtmd_tokenizer {
 
                 // add overview image (first)
                 if (ctx->ov_img_first) {
-                    if (ctx->has_prompt_img_id) {
-                        add_text("<image_id>" + std::to_string(n_images_added) + "</image_id>", true);
-                    }
                     add_text(ctx->tok_ov_img_start);
                     cur.entries.emplace_back(std::move(ov_chunk));
                     add_text(ctx->tok_ov_img_end);
@@ -1062,13 +841,6 @@ struct mtmd_tokenizer {
                 }
 
             } else {
-                if (ctx->proj_type_v() == PROJECTOR_TYPE_DEEPSEEK4V && !batch_f32.entries.empty()) {
-                    size_t past = 0;
-                    for (const auto & entry : cur.entries) {
-                        past += mtmd_input_chunk_get_n_tokens(&entry);
-                    }
-                    batch_f32.entries.front()->lead_pad = 3 - int32_t(past % 4);
-                }
                 size_t n_tokens = 0;
                 for (const auto & entry : batch_f32.entries) {
                     n_tokens += clip_n_output_tokens(ctx->ctx_v, entry.get());
@@ -1085,9 +857,6 @@ struct mtmd_tokenizer {
                     image_tokens->ny = 1;
                 }
                 image_tokens->pos = ctx->pos_type;
-                if (ctx->proj_type_v() == PROJECTOR_TYPE_SENSENOVA_U1) {
-                    image_tokens->pos = MTMD_POS_TYPE_SENSENOVA_U1;
-                }
                 // HunyuanVL wraps the image grid with BOI/EOI and adds one newline per row,
                 // and uses XD-RoPE (dim-3 = image index). Override the position type so that
                 // n_tokens() and mtmd_image_tokens_get_decoder_pos pick the HunyuanVL layout.
@@ -1137,10 +906,7 @@ struct mtmd_tokenizer {
             }
 
             // sanity check
-            if (!ctx->audio_preproc) {
-                LOG_ERR("%s: this model requires an audio stream\n", __func__);
-                return 1;
-            }
+            GGML_ASSERT(ctx->audio_preproc != nullptr);
             GGML_ASSERT(bitmap->data.size() > sizeof(float));
             GGML_ASSERT(bitmap->data.size() % sizeof(float) == 0);
 
@@ -1160,7 +926,6 @@ struct mtmd_tokenizer {
                 clip_image_f32_ptr mel_f32(clip_image_f32_init());
                 mel_f32->nx  = mel_spec.n_len;
                 mel_f32->ny  = mel_spec.n_mel;
-                mel_f32->audio_n_ctx = mel_spec.n_ctx;
                 mel_f32->buf = std::move(mel_spec.data);
                 size_t n_tokens = clip_n_output_tokens(ctx->ctx_a, mel_f32.get());
 
@@ -1190,36 +955,6 @@ struct mtmd_tokenizer {
         }
 
         return 0;
-    }
-
-    void add_minicpm_canvas(clip_image_f32_batch && batch, const std::string & id) {
-        const int cols = batch.grid_x;
-        const int rows = batch.grid_y;
-        GGML_ASSERT(batch.entries.size() == 1 + size_t(cols) * rows);
-        auto & overview = *batch.entries.front();
-        overview.minicpm_suffix = batch.entries.size() == 1 ? CLIP_SUFFIX_MINICPMV_OV : CLIP_SUFFIX_MINICPMV_OV_SLICE;
-        overview.anyres.grid_x = cols;
-        overview.anyres.grid_y = rows;
-        for (int y = 0; y < rows; ++y) {
-            for (int x = 0; x < cols; ++x) {
-                auto & tile = *batch.entries[1 + size_t(y) * cols + x];
-                if (y == rows - 1 && x == cols - 1) {
-                    tile.minicpm_suffix = CLIP_SUFFIX_MINICPMV_LAST;
-                } else if (x == cols - 1) {
-                    tile.minicpm_suffix = CLIP_SUFFIX_MINICPMV_ROW_END;
-                } else {
-                    tile.minicpm_suffix = CLIP_SUFFIX_MINICPMV_SLICE;
-                }
-            }
-        }
-
-        auto image_tokens = std::make_unique<mtmd_image_tokens>();
-        image_tokens->pos = MTMD_POS_TYPE_CANVAS;
-        image_tokens->id  = id;
-        image_tokens->nx = clip_n_output_tokens_x(ctx->ctx_v, batch.entries.back().get());
-        image_tokens->ny = clip_n_output_tokens_y(ctx->ctx_v, batch.entries.back().get());
-        image_tokens->batch_f32 = std::move(batch);
-        cur.entries.push_back({MTMD_INPUT_CHUNK_TYPE_IMAGE, {}, std::move(image_tokens), nullptr});
     }
 
     std::vector<mtmd_input_chunk> split_batch_to_chunk(clip_image_f32_batch && batch_f32, const std::string & id) {
@@ -1328,17 +1063,13 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
             LOG_ERR("%s: model does not support audio input\n", __func__);
             return 1;
         }
-        const size_t n_tokens = chunk->tokens_audio->n_tokens;
-        const size_t n_embd_a = clip_n_mmproj_embd(ctx->ctx_a);
-        ctx->image_embd_v.resize(n_tokens * n_embd_a);
+        int n_mmproj_embd = ctx->n_embd_text;
+        ctx->image_embd_v.resize(chunk->tokens_audio->n_tokens * n_mmproj_embd);
         bool ok = clip_image_batch_encode(
             ctx->ctx_a,
             ctx->n_threads,
             &chunk->tokens_audio->batch_f32,
             ctx->image_embd_v.data());
-        if (ok) {
-            mtmd_audio_embd_pad_rows(ctx->image_embd_v, n_tokens, n_embd_a, ctx->n_embd_text);
-        }
         return ok ? 0 : 1;
     }
 
@@ -1360,23 +1091,17 @@ int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) 
     if (clip_is_llava(ctx_clip)
         || clip_is_minicpmv(ctx_clip)
         || clip_is_glm(ctx_clip)
-        || proj_type == PROJECTOR_TYPE_INTERNVL
-        || proj_type == PROJECTOR_TYPE_DEEPSEEKOCR2
-        || proj_type == PROJECTOR_TYPE_MINICPMV4_7) {
+        || proj_type == PROJECTOR_TYPE_INTERNVL) {
         // TODO @ngxson : llava does not support batched encoding ; this should be fixed inside clip_image_batch_encode()
         const auto & entries = image_tokens->batch_f32.entries;
-        size_t offset = 0;
-        for (const auto & entry : entries) {
-            if (!clip_image_encode(
+        for (size_t i = 0; i < entries.size(); i++) {
+            int n_tokens_per_image = clip_n_output_tokens(ctx_clip, entries[i].get());
+            ok = clip_image_encode(
                 ctx_clip,
                 ctx->n_threads,
-                entry.get(),
-                ctx->image_embd_v.data() + offset)) {
-                return 1;
-            }
-            offset += size_t(clip_n_output_tokens(ctx_clip, entry.get())) * n_mmproj_embd;
+                entries[i].get(),
+                ctx->image_embd_v.data() + i*n_mmproj_embd*n_tokens_per_image);
         }
-        ok = !entries.empty() && offset == ctx->image_embd_v.size();
     } else {
         ok = clip_image_batch_encode(
             ctx_clip,
@@ -1398,10 +1123,7 @@ bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk
         proj_type = ctx->proj_type_a();
     }
     switch (proj_type) {
-        case PROJECTOR_TYPE_SENSENOVA_U1:
-        case PROJECTOR_TYPE_DEEPSEEK4V:
         case PROJECTOR_TYPE_GEMMA3:
-        case PROJECTOR_TYPE_GEMMA4UV:
         case PROJECTOR_TYPE_GEMMA4V:
             return true;
         default:
@@ -1419,320 +1141,6 @@ bool mtmd_support_vision(const mtmd_context * ctx) {
 
 bool mtmd_support_audio(const mtmd_context * ctx) {
     return ctx->ctx_a != nullptr;
-}
-
-struct mtmd_audio_stream {
-    mtmd_context * ctx;
-    std::unique_ptr<clip_voxtral_rt_state, decltype(&clip_voxtral_rt_state_free)> enc_state {
-        nullptr, clip_voxtral_rt_state_free
-    };
-    mtmd_audio_cache cache;
-    std::vector<float> buf, mel, mel_ctx, embd, tok_embd, out;
-    std::vector<llama_token> prefix;
-    int32_t n_mel = 0;
-    int32_t hop = 0;
-    int32_t n_embd = 0;
-    int32_t n_fft = 0;
-    int32_t frames_per_tok = 0;
-    int32_t samples_per_tok = 0;
-    int32_t n_frames_max = 0;
-    int32_t n_step_mel = 0;
-    int32_t n_right_pad = 0;
-    float log_mel_max = 0.0f;
-    int64_t n_samples = 0;
-    int64_t buf_pos = 0;
-    int64_t n_frames = 0;
-    int64_t n_rows = 0;
-    size_t embd_off = 0;
-    bool ended = false;
-    bool pending_flush = false;
-    bool failed = false;
-
-    void add_silence(int64_t count) {
-        buf.insert(buf.end(), count, 0.0f);
-        n_samples += count;
-    }
-    bool init(const mtmd_audio_stream_params & params);
-    int32_t flush(bool end);
-    int32_t step(llama_token last_token);
-};
-
-bool mtmd_support_audio_stream(const mtmd_context * ctx) {
-    return ctx && ctx->ctx_a && ctx->text_model && clip_get_projector_type(ctx->ctx_a) == PROJECTOR_TYPE_VOXTRAL_RT;
-}
-
-mtmd_audio_stream_params mtmd_audio_stream_params_default(void) {
-    return {320, nullptr, 0};
-}
-
-mtmd_audio_stream * mtmd_audio_stream_init(mtmd_context * ctx, mtmd_audio_stream_params params) {
-    if (!mtmd_support_audio_stream(ctx) || params.step_ms <= 0 || params.step_ms > 8000) {
-        return nullptr;
-    }
-    const auto * hp = clip_get_hparams(ctx->ctx_a);
-    auto stream = std::make_unique<mtmd_audio_stream>();
-    stream->ctx = ctx;
-    stream->n_mel = hp->n_mel_bins;
-    stream->hop = hp->audio_hop_len;
-    stream->n_embd = ctx->n_embd_text;
-    std::lock_guard<std::mutex> lock(ctx->audio_stream_compute);
-    return stream->init(params) ? stream.release() : nullptr;
-}
-
-void mtmd_audio_stream_free(mtmd_audio_stream * stream) {
-    delete stream;
-}
-
-int32_t mtmd_audio_stream_push(mtmd_audio_stream * stream, const float * samples, size_t n_samples) {
-    if (!stream || stream->ended || stream->failed || (n_samples && !samples) ||
-        n_samples > size_t(INT64_MAX - stream->n_samples)) {
-        return 1;
-    }
-    if (n_samples) {
-        stream->buf.insert(stream->buf.end(), samples, samples + n_samples);
-        stream->n_samples += n_samples;
-    }
-    return 0;
-}
-
-int32_t mtmd_audio_stream_flush(mtmd_audio_stream * stream, bool end) {
-    if (!stream || stream->ended || stream->failed) {
-        return 1;
-    }
-    return stream->flush(end);
-}
-
-int32_t mtmd_audio_stream_step(mtmd_audio_stream * stream, llama_token last_token) {
-    if (!stream || stream->failed) {
-        return -2;
-    }
-    std::lock_guard<std::mutex> lock(stream->ctx->audio_stream_compute);
-    const int32_t rows = stream->step(last_token);
-    stream->failed = rows < -1;
-    return rows;
-}
-
-const float * mtmd_audio_stream_get_output_embd(const mtmd_audio_stream * stream) {
-    return stream ? stream->out.data() : nullptr;
-}
-
-bool mtmd_audio_stream::init(const mtmd_audio_stream_params & params) {
-    const auto * hparams = clip_get_hparams(ctx->ctx_a);
-    const llama_vocab * vocab = llama_model_get_vocab(ctx->text_model);
-
-    n_fft = hparams->audio_n_fft;
-
-    // one decoder row per 80 ms of audio: the conv stem has stride 2, then frames are stacked
-    frames_per_tok  = 2 * hparams->proj_stack_factor;
-    samples_per_tok = frames_per_tok * hop;
-    n_frames_max    = (hparams->warmup_audio_size - 2) / 2;
-    log_mel_max     = 1.5f;
-
-    // the encoder works in whole decoder rows
-    int n_step = (int) ((int64_t) params.step_ms * hparams->audio_sample_rate / 1000 / hop);
-    n_step = std::max(n_step, frames_per_tok);
-    n_step = (n_step + frames_per_tok - 1) / frames_per_tok * frames_per_tok;
-    n_step_mel = std::min(n_step, 2 * n_frames_max);
-
-    if (params.n_prompt > 0) {
-        LOG_ERR("%s: Voxtral Realtime takes no prompt\n", __func__);
-        return false;
-    }
-
-    // prefix: BOS then one pad token per silence token and per delay token
-    // the output lags behind the audio by n_delay rows, the text model is conditioned on the same value
-    const uint32_t n_delay = llama_model_n_tokens_delay(ctx->text_model);
-    if (n_delay == 0 || n_delay > 1024) {
-        LOG_ERR("%s: invalid Voxtral Realtime decoder delay\n", __func__);
-        return false;
-    }
-    const int n_left_pad = 32;
-    n_right_pad = n_delay + 1 + 10;
-    {
-        const std::string pad_str = "[STREAMING_PAD]";
-        std::vector<llama_token> pad(8);
-        const int n_pad = llama_tokenize(vocab, pad_str.c_str(), pad_str.size(), pad.data(), pad.size(), false, true);
-        if (n_pad != 1) {
-            LOG_ERR("%s: cannot find the %s token\n", __func__, pad_str.c_str());
-            return false;
-        }
-        const llama_token bos = llama_vocab_bos(vocab);
-        if (bos == LLAMA_TOKEN_NULL) {
-            LOG_ERR("%s: missing beginning-of-stream token\n", __func__);
-            return false;
-        }
-        prefix.push_back(bos);
-        prefix.insert(prefix.end(), n_left_pad + n_delay, pad[0]);
-    }
-
-    cache.fill_sin_cos_table(n_fft);
-    cache.fill_hann_window(hparams->audio_window_len, true);
-    cache.fill_mel_filterbank_matrix(n_mel, n_fft, hparams->audio_sample_rate);
-
-    enc_state.reset(clip_voxtral_rt_state_init(ctx->ctx_a, n_frames_max));
-    if (!enc_state) {
-        return false;
-    }
-
-    // the first mel frame is centered on the first sample, so its window starts before the audio
-    buf.assign(n_fft / 2, 0.0f);
-    buf_pos = -n_fft / 2;
-    mel_ctx.assign(2 * n_mel, 0.0f);
-
-    // silence before the audio
-    add_silence((int64_t) n_left_pad * samples_per_tok);
-
-    return true;
-}
-
-int32_t mtmd_audio_stream::flush(bool end) {
-    // align to a whole row, then add the silence the model expects after the audio
-    const int64_t n_align = (samples_per_tok - n_samples % samples_per_tok) % samples_per_tok;
-    add_silence(n_align + (int64_t) n_right_pad * samples_per_tok);
-    // one row per samples_per_tok, the left padding included
-    pending_flush = true;
-    ended = end;
-    return 0;
-}
-
-// mel frame k is centered on sample k * hop, with force the samples past the end are taken as silence
-static void mtmd_audio_stream_compute_mel(mtmd_audio_stream * s, bool force) {
-    const int half = s->n_fft / 2;
-    std::vector<float> window(s->n_fft);
-    std::vector<float> frame(s->n_mel);
-
-    while (true) {
-        const int64_t start = s->n_frames * s->hop - half;
-        if (start + s->n_fft > s->n_samples && !(force && start + half < s->n_samples)) {
-            break;
-        }
-        for (int j = 0; j < s->n_fft; j++) {
-            const int64_t idx = start + j - s->buf_pos;
-            window[j] = idx >= 0 && idx < (int64_t) s->buf.size() ? s->buf[idx] : 0.0f;
-        }
-        mtmd_audio_log_mel_frame(s->cache, window.data(), s->n_fft, s->n_mel, frame.data());
-        for (int m = 0; m < s->n_mel; m++) {
-            const float v = std::max(frame[m], s->log_mel_max - 8.0f);
-            s->mel.push_back((v + 4.0f) / 4.0f);
-        }
-        s->n_frames++;
-    }
-
-    // drop the samples no frame will need again
-    const int64_t keep_from = s->n_frames * s->hop - half;
-    if (keep_from > s->buf_pos) {
-        const size_t drop = std::min<int64_t>(keep_from - s->buf_pos, s->buf.size());
-        s->buf.erase(s->buf.begin(), s->buf.begin() + drop);
-        s->buf_pos += drop;
-    }
-}
-
-static bool mtmd_audio_stream_encode(mtmd_audio_stream * s, bool force) {
-    while (true) {
-        const int n_avail = (int) (s->mel.size() / s->n_mel);
-        int n = n_avail - n_avail % s->frames_per_tok;
-        if (!force) {
-            if (n_avail < s->n_step_mel) {
-                break;
-            }
-            n = std::min(n, s->n_step_mel);
-        }
-        n = std::min(n, 2 * s->n_frames_max);
-        if (n <= 0) {
-            break;
-        }
-
-        // 2 context frames, then the new frames, stored mel-major
-        const int n_in = 2 + n;
-        std::vector<float> data((size_t) s->n_mel * n_in);
-        for (int m = 0; m < s->n_mel; m++) {
-            data[(size_t) m * n_in + 0] = s->mel_ctx[m];
-            data[(size_t) m * n_in + 1] = s->mel_ctx[s->n_mel + m];
-            for (int t = 0; t < n; t++) {
-                data[(size_t) m * n_in + 2 + t] = s->mel[(size_t) t * s->n_mel + m];
-            }
-        }
-
-        clip_image_f32_ptr img(clip_image_f32_init());
-        img->nx = n_in;
-        img->ny = s->n_mel;
-        img->buf = std::move(data);
-        clip_image_f32_batch batch;
-        batch.is_audio = true;
-        batch.entries.push_back(std::move(img));
-
-        std::vector<float> res((size_t) s->n_embd * (n / s->frames_per_tok));
-        if (!clip_voxtral_rt_encode(s->ctx->ctx_a, s->ctx->n_threads, batch, *s->enc_state, res.data())) {
-            LOG_ERR("%s: failed to encode audio\n", __func__);
-            return false;
-        }
-        s->embd.insert(s->embd.end(), res.begin(), res.end());
-
-        s->mel_ctx.assign(s->mel.begin() + (size_t) (n - 2) * s->n_mel, s->mel.begin() + (size_t) n * s->n_mel);
-        s->mel.erase(s->mel.begin(), s->mel.begin() + (size_t) n * s->n_mel);
-    }
-    return true;
-}
-
-// out rows = audio embeddings + token embeddings
-static bool mtmd_audio_stream_add_rows(mtmd_audio_stream * s, const llama_token * tokens, size_t n) {
-    s->tok_embd.resize(n * s->n_embd);
-    for (size_t i = 0; i < n; ++i) {
-        if (!llama_model_read_token_embedding(s->ctx->text_model, tokens[i], s->tok_embd.data() + i * s->n_embd)) {
-            LOG_ERR("%s: invalid token\n", __func__);
-            return false;
-        }
-    }
-    const float * audio = s->embd.data() + s->embd_off * s->n_embd;
-    for (size_t i = 0; i < n * s->n_embd; i++) {
-        s->out.push_back(audio[i] + s->tok_embd[i]);
-    }
-    s->embd_off += n;
-    s->n_rows   += n;
-    return true;
-}
-
-int32_t mtmd_audio_stream::step(llama_token last_token) {
-    const bool force = pending_flush;
-    pending_flush = false;
-
-    mtmd_audio_stream_compute_mel(this, force);
-    if (!mtmd_audio_stream_encode(this, force)) {
-        return -2;
-    }
-
-    // drop the consumed rows once in a while
-    if (embd_off >= 1024) {
-        embd.erase(embd.begin(), embd.begin() + embd_off * n_embd);
-        embd_off = 0;
-    }
-
-    const int64_t n_avail = (int64_t) (embd.size() / n_embd) - embd_off;
-    out.clear();
-
-    if (n_rows == 0) {
-        // the prefix rows go out together, the caller samples from the last one
-        const int64_t n_prefix = (int64_t) prefix.size();
-        if (n_avail < n_prefix) {
-            return ended ? -1 : 0;
-        }
-        if (!mtmd_audio_stream_add_rows(this, prefix.data(), prefix.size())) {
-            return -2;
-        }
-        return (int32_t) n_prefix;
-    }
-
-    if (n_avail == 0) {
-        return ended ? -1 : 0;
-    }
-    if (last_token == LLAMA_TOKEN_NULL) {
-        LOG_ERR("%s: the token sampled from the previous row is required\n", __func__);
-        return -2;
-    }
-    if (!mtmd_audio_stream_add_rows(this, &last_token, 1)) {
-        return -2;
-    }
-    return 1;
 }
 
 int mtmd_get_audio_sample_rate(const mtmd_context * ctx) {
@@ -1928,67 +1336,6 @@ size_t mtmd_image_tokens_get_ny(const mtmd_image_tokens * image_tokens) {
     return image_tokens->ny;
 }
 
-// map a tile coordinate onto the canvas like the reference: round(linspace(0, canvas - 1, grid)), round() breaks ties to even
-static uint32_t mtmd_canvas_scale(uint32_t coord, uint32_t grid, uint32_t canvas) {
-    if (grid <= 1 || canvas <= 1) {
-        return 0;
-    }
-    const double v = (double) coord * (double) (canvas - 1) / (double) (grid - 1);
-    return std::min((uint32_t) std::nearbyint(v), canvas - 1);
-}
-
-// MTMD_POS_TYPE_CANVAS: every tile shares the <image> token before the chunk as origin
-// the overview is stretched over the whole canvas, each slice fills its own cell; the time component is the origin, in slot z
-// a tile takes one position in slot t (the KV cache position), the separators after it take one position each
-static mtmd_decoder_pos mtmd_canvas_decoder_pos(const mtmd_image_tokens * image_tokens, llama_pos pos_0, size_t i) {
-    const auto & entries = image_tokens->batch_f32.entries;
-    const auto & grid    = entries[0]->anyres;
-    const uint32_t nx = image_tokens->nx;
-    const uint32_t ny = image_tokens->ny;
-    const uint32_t canvas_w = grid.is_tiled() ? grid.grid_x * nx : nx;
-    const uint32_t canvas_h = grid.is_tiled() ? grid.grid_y * ny : ny;
-    const uint32_t base = pos_0 - 1;
-
-    mtmd_decoder_pos pos;
-    uint32_t t = pos_0;
-    for (size_t k = 0; k < entries.size(); ++k) {
-        const auto [gw, gh] = image_tokens->canvas_tile_grid(k);
-        if (i < gw * gh) {
-            const uint32_t row = i / gw;
-            const uint32_t col = i % gw;
-            uint32_t h;
-            uint32_t w;
-            if (k == 0) {
-                h = mtmd_canvas_scale(row, gh, canvas_h);
-                w = mtmd_canvas_scale(col, gw, canvas_w);
-            } else {
-                const uint32_t s = k - 1;
-                h = (s / grid.grid_x) * ny + row;
-                w = (s % grid.grid_x) * nx + col;
-            }
-            pos.t = t;
-            pos.x = base + w;
-            pos.y = base + h;
-            pos.z = base;
-            return pos;
-        }
-        i -= gw * gh;
-
-        const size_t n_sep = clip_minicpm_suffix_rows(entries[k]->minicpm_suffix).size();
-        if (i < n_sep) {
-            const uint32_t p = t + 1 + i;
-            pos.t = p;
-            pos.x = p;
-            pos.y = p;
-            pos.z = p;
-            return pos;
-        }
-        i -= n_sep;
-        t += 1 + n_sep;
-    }
-    GGML_ABORT("token index out of range");
-}
-
 mtmd_decoder_pos mtmd_image_tokens_get_decoder_pos(const mtmd_image_tokens * image_tokens, llama_pos pos_0, size_t i) {
     mtmd_decoder_pos pos;
     switch (image_tokens->pos) {
@@ -2005,13 +1352,6 @@ mtmd_decoder_pos mtmd_image_tokens_get_decoder_pos(const mtmd_image_tokens * ima
                 pos.x = pos_0 + i;
                 pos.y = pos_0 + i;
                 pos.z = pos_0 + i;
-            } break;
-        case MTMD_POS_TYPE_SENSENOVA_U1:
-            {
-                pos.t = pos_0;
-                pos.x = i % image_tokens->nx;
-                pos.y = i / image_tokens->nx;
-                pos.z = 0;
             } break;
         case MTMD_POS_TYPE_HUNYUANVL:
             {
@@ -2045,8 +1385,6 @@ mtmd_decoder_pos mtmd_image_tokens_get_decoder_pos(const mtmd_image_tokens * ima
                     pos.z = image_tokens->image_idx;
                 }
             } break;
-        case MTMD_POS_TYPE_CANVAS:
-            return mtmd_canvas_decoder_pos(image_tokens, pos_0, i);
         default:
             GGML_ABORT("invalid position type");
     }
@@ -2063,20 +1401,10 @@ llama_pos mtmd_image_tokens_get_n_pos(const mtmd_image_tokens * image_tokens) {
             return std::max(image_tokens->nx, image_tokens->ny);
         case MTMD_POS_TYPE_NORMAL:
             return image_tokens->n_tokens();
-        case MTMD_POS_TYPE_SENSENOVA_U1:
-            return 1;
         case MTMD_POS_TYPE_HUNYUANVL:
             // HunyuanVL: the sequential (dim-0) position advances by the full token count
             // (includes BOI/EOI and row newline tokens), not by max(nx, ny)
             return image_tokens->n_tokens();
-        case MTMD_POS_TYPE_CANVAS:
-            {
-                llama_pos n_pos = 0;
-                for (const auto & tile : image_tokens->batch_f32.entries) {
-                    n_pos += 1 + (llama_pos)clip_minicpm_suffix_rows(tile->minicpm_suffix).size();
-                }
-                return n_pos;
-            }
         default:
             GGML_ABORT("invalid position type");
     }

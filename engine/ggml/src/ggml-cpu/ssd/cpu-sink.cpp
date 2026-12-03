@@ -11,7 +11,7 @@
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/host/expert-cache.h"
 #include "ggml-ssd/gpu/vram-tier-api.h"
-#include "ggml-ssd/io/read-ring.h"
+#include "ggml-ssd/io/expert-reads.h"
 #include "ggml-ssd/platform/file.h"
 #include "ggml-ssd/platform/memory.h"
 #include "ggml-ssd/platform/threads.h"
@@ -113,7 +113,11 @@ struct sink_record {
 // Saturating byte sums for the ledger's held-memory view.
 static uint64_t sink_add(uint64_t a, uint64_t b) { return b > UINT64_MAX - a ? UINT64_MAX : a + b; }
 
-using sink_ring = ssd::io::read_ring;
+using sink_ring = ssd::io::expert_ring;
+
+static ssd::io::expert_read expert_read(const ssd_cpu_sink_source & source) {
+    return {{source.fd_direct, source.offset, source.nbytes}, source.data_offset, source.payload_nbytes};
+}
 using sink_completion = ssd::io::completion;
 template<class T> static T sink_io_value(ssd::result<T> value) {
     if (!value) { throw std::runtime_error(value.error.empty() ? "direct I/O operation failed" : value.error); }
@@ -655,9 +659,12 @@ struct ssd_cpu_sink {
         const uint64_t bytes = layout.formats[l.format].role[role].bytes;
         *source = {};
         if (!bytes) { source->fd_direct = -1; return true; }
-        const ssd_expert_read read = ssd_expert_read_of(x.offset, bytes);
-        source->fd_direct = x.fd; source->offset = read.offset; source->nbytes = size_t(read.bytes);
-        source->data_offset = size_t(read.data_offset); source->payload_nbytes = size_t(bytes);
+        ssd::io::expert_read read;
+        if (bytes > SIZE_MAX || !ssd::io::expert_subrange(x.fd, x.offset, bytes, 0, size_t(bytes), read)) {
+            return false;
+        }
+        source->fd_direct = read.range.fd_direct; source->offset = read.range.offset; source->nbytes = read.range.nbytes;
+        source->data_offset = read.data_offset; source->payload_nbytes = read.payload;
         for (const auto & known : file_identities) {
             if (known.first == source->fd_direct) { source->file = known.second; return true; }
         }
@@ -782,7 +789,6 @@ struct ssd_cpu_sink {
     // (io_execute), or a decode run that reads for itself (io_by_run, until they are over: io_poll). The ring has one
     // owner at a time.
     size_t io_next = 0;
-    unsigned io_inflight = 0;
     bool io_failed = false, io_by_run = false;
     sink_clock::time_point io_start;
     ssd_cpu_sink_stats current = {};
@@ -817,7 +823,6 @@ struct ssd_cpu_sink {
         // finished and the slots it paged in are counted.
         ssd::host::allocation_ticket fresh_room;
         size_t next = 0;
-        unsigned inflight = 0;                     // role reads in flight
         std::vector<std::pair<size_t, int>> batch; // (plan index, role) of the reads one step queues
         bool active = false, stop = false;
         int32_t job_layer = -1;                    // the grouped-prefill call of the job the I/O thread runs
@@ -2068,7 +2073,7 @@ struct ssd_cpu_sink {
         // device memory back takes the last blocks first, the same few experts of every layer
         std::vector<preload_read> batch;
         auto upload = [&] {
-            read_bytes += preload_all(reads, depth, batch);
+            read_bytes += preload_all(reads, batch);
             for (auto & r : batch) {
                 if (r.failed) { ++failed; continue; }
                 const void * data[3];
@@ -2108,7 +2113,7 @@ struct ssd_cpu_sink {
                 cache.release_retention();
             } else {
                 // the reserved slots go back empty if the reads cannot finish
-                try { read_bytes += preload_all(reads, depth, batch); }
+                try { read_bytes += preload_all(reads, batch); }
                 catch (...) { for (const auto & r : batch) { cache.prefetch_done(r.entry, cache.generation, false, false); } throw; }
                 for (const auto & r : batch) {
                     cache.prefetch_done(r.entry, cache.generation, !r.failed, false);
@@ -2129,38 +2134,22 @@ struct ssd_cpu_sink {
         for (int role = 0; role < 3; ++role) { if (!source_of(index, expert, role, &r.expert.role[role])) { return false; } }
         return true;
     }
-    // Reads every role of `batch` into its targets, `depth` reads in flight at most; a failed or short read fails its
-    // expert. Returns the bytes read.
-    uint64_t preload_all(sink_ring & ring_, unsigned depth, std::vector<preload_read> & batch) {
-        const size_t total = 3 * batch.size();
-        size_t next = 0, done = 0;
-        unsigned inflight = 0;
+    // Reads each role into its target. A failed or short read fails its expert.
+    uint64_t preload_all(sink_ring & ring_, std::vector<preload_read> & batch) {
         uint64_t bytes = 0;
-        while (done < total) {
-            unsigned queued = 0;
-            for (; next < total && inflight + queued < depth; ++next) {
-                const auto & r = batch[next / 3];
-                const auto & source = r.expert.role[next % 3];
-                if (!source.nbytes) { ++done; continue; }
-                sink_io_value(ring_.queue({ source.fd_direct, source.offset, source.nbytes }, r.target[next % 3], next, false));
-                ++queued;
+        ring_.read_batch(3 * batch.size(), [&](size_t index) {
+            const auto & r = batch[index / 3];
+            return std::make_pair(expert_read(r.expert.role[index % 3]), r.target[index % 3]);
+        }, [&](size_t index, int32_t completed) {
+            auto & r = batch[index / 3];
+            const auto & source = r.expert.role[index % 3];
+            if (!expert_read(source).complete(completed)) {
+                r.failed = true;
+            } else {
+                r.ready |= 1u << (index % 3);
+                bytes += uint64_t(completed);
             }
-            if (queued) { sink_io_value(ring_.submit(queued)); inflight += queued; }
-            if (!inflight) { break; }
-            sink_completion cqe;
-            bool popped = sink_io_value(ring_.pop(cqe));
-            if (!popped) { sink_io_value(ring_.wait()); popped = sink_io_value(ring_.pop(cqe)); }
-            while (popped) {
-                if (cqe.user_data >= total || !inflight) { throw std::runtime_error("invalid CPU sink preload CQE"); }
-                --inflight; ++done;
-                auto & r = batch[size_t(cqe.user_data / 3)];
-                const auto & range = r.expert.role[cqe.user_data % 3];
-                const size_t required = range.payload_nbytes ? range.data_offset + range.payload_nbytes : range.nbytes;
-                if (cqe.res < 0 || size_t(cqe.res) < required || size_t(cqe.res) > range.nbytes) { r.failed = true; }
-                else { r.ready |= 1u << (cqe.user_data % 3); bytes += uint64_t(cqe.res); }
-                popped = sink_io_value(ring_.pop(cqe));
-            }
-        }
+        });
         return bytes;
     }
     // The ledger's floor moves with the file reserve on unified memory; the GPU tier keeps it free.
@@ -2904,7 +2893,6 @@ struct ssd_cpu_sink {
             std::abort();
         }
         ring.close_ring();
-        io_inflight = 0;
         io_failed = true;
         std::lock_guard<std::mutex> error_lock(io_mutex);
         poisoned = true;
@@ -2925,17 +2913,16 @@ struct ssd_cpu_sink {
 
     void io_execute() {
         io_next = 0;
-        io_inflight = 0;
         io_failed = false;
-        while (io_next < io_requests.size() || io_inflight) {
+        while (io_next < io_requests.size() || ring.in_flight()) {
             io_issue();
             const bool consumed = io_reap();
-            if (io_failed && !io_inflight) { return; }
-            if (io_inflight && !consumed) {
+            if (io_failed && !ring.in_flight()) { return; }
+            if (ring.in_flight() && !consumed) {
                 const auto wait_start = profile_enabled ? sink_clock::now() : sink_clock::time_point();
-                sink_io_value(ring.wait());
+                ring.wait_for_completion();
                 if (profile_enabled) { current.io_wait_us += elapsed_us(wait_start); }
-            } else if (!io_inflight && io_next < io_requests.size()) {
+            } else if (!ring.in_flight() && io_next < io_requests.size()) {
                 // Always timed: the drive is idle here, and the prefill cost model takes the drive rate
                 // from the read bytes over the I/O time without these waits.
                 const auto wait_start = sink_clock::now();
@@ -2949,7 +2936,6 @@ struct ssd_cpu_sink {
     // Queues the run's next reads, as many as the free ring slots take, and submits them.
     void io_issue() {
         const size_t batch_begin = io_next;
-        unsigned queued = 0;
         {
             std::lock_guard<std::mutex> lock(io_mutex);
             io_failed = io_failed || io_cancel;
@@ -2965,9 +2951,7 @@ struct ssd_cpu_sink {
                 const bool external_target = cache_fill ||
                     (request.vram_ssd_transient && !request.vram_ssd_streaming);
                 const bool fixed = ring.read_fixed() && !external_target;
-                sink_io_value(ring.queue({request.role[role].fd_direct, request.role[role].offset, request.role[role].nbytes},
-                    request.read_target[role], 3 * index + role, fixed));
-                ++queued;
+                ring.enqueue(expert_read(request.role[role]), request.read_target[role], 3 * index + role, fixed);
                 ++current.read_requests;
                 if (cache_fill) { ++current.cache_fill_read_requests; }
                 else { ++current.ring_read_requests; }
@@ -2996,10 +2980,8 @@ struct ssd_cpu_sink {
                 for (size_t j = batch_begin; j < io_next; ++j) { queue_role(j, 2); }
             }
         }
-        if (!queued) { return; }
         const uint64_t submit_begin = timeline_active ? ggml_time_us() : 0;
-        sink_io_value(ring.submit(queued)); io_inflight += queued;
-        if (timeline_active) {
+        if (ring.submit_queued() && timeline_active) {
             const uint64_t submit_end = ggml_time_us();
             for (size_t j = batch_begin; j < io_next; ++j) {
                 auto & t = timeline[io_requests[j]];
@@ -3010,30 +2992,26 @@ struct ssd_cpu_sink {
 
     // Takes every completion the ring has; false when it had none.
     bool io_reap() {
-        sink_completion cqe;
-        bool consumed = false;
-        while (sink_io_value(ring.pop(cqe))) {
-            consumed = true;
+        return ring.reap([&](const sink_completion & cqe) {
             // A run's reads never share the ring with a read-ahead (each entry stops it first): still, one is the
             // read-ahead's, never this run's.
-            if (cqe.user_data >= sink_lookahead_tag) { lookahead_completion(cqe); continue; }
-            if (!io_inflight || cqe.user_data >= 3 * slots.size()) {
-                throw std::runtime_error("invalid CPU sink CQE");
-            }
-            --io_inflight;
+            if (cqe.user_data >= sink_lookahead_tag) { lookahead_completion(cqe); return; }
+            if (cqe.user_data >= 3 * slots.size()) { throw std::runtime_error("invalid CPU sink CQE"); }
             const size_t index = cqe.user_data / 3;
             const unsigned role = static_cast<unsigned>(cqe.user_data % 3);
             std::lock_guard<std::mutex> lock(io_mutex);
             sink_slot & slot = slots[index];
+            if (slot.state != sink_slot::reading || !slot.remaining || (slot.ready_roles & (1u << role))) {
+                throw std::runtime_error("CPU sink CQE for an idle or completed role");
+            }
             if (timeline_active) { timeline[slot.request].io[3 + role] = ggml_time_us(); }
             const auto & range = requests[slot.request].role[role];
             const size_t expected = range.nbytes;
-            const size_t required = range.payload_nbytes ? range.data_offset + range.payload_nbytes : expected;
             account_read_bytes(cqe);
             // A final GGUF payload may end before the rounded physical
             // read does. Accept only a complete logical payload, never a
             // truncated weight, and preserve the actual CQE byte count.
-            if (cqe.res < 0 || size_t(cqe.res) < required || size_t(cqe.res) > expected) {
+            if (!expert_read(range).complete(cqe.res)) {
                 ++current.read_errors;
                 io_failed = true;
                 if (io_error.empty()) {
@@ -3045,8 +3023,7 @@ struct ssd_cpu_sink {
             }
             if (!--slot.remaining) { slot.state = sink_slot::ready; }
             io_cv.notify_all();
-        }
-        return consumed;
+        });
     }
 
     // A decode run's reads go out as soon as prepare has given them targets, before the input's quantization and
@@ -3066,7 +3043,6 @@ struct ssd_cpu_sink {
         }
         if (!io_by_run) { io_cv.notify_one(); return; }
         io_next = 0;
-        io_inflight = 0;
         io_failed = false;
         io_start = sink_clock::now();
         io_step();
@@ -3082,7 +3058,7 @@ struct ssd_cpu_sink {
         } catch (const std::exception & e) {
             io_break(e);
         }
-        if (!io_inflight && (io_failed || io_next == io_requests.size())) {
+        if (!ring.in_flight() && (io_failed || io_next == io_requests.size())) {
             std::lock_guard<std::mutex> lock(io_mutex);
             io_end();
         }
@@ -3130,9 +3106,8 @@ struct ssd_cpu_sink {
         try {
             {
                 std::lock_guard<std::mutex> lock(io_mutex);
-                const size_t depth = 3 * slots.size(); // the depth the layers' own reads reach
                 while (!lookahead.stop && !io_stop && lookahead.next < lookahead.plan.size() &&
-                        lookahead.inflight + batch.size() + 3 <= depth) {
+                        batch.size() + SSD_EXPERT_ROLES <= ring.available()) {
                     auto & read = lookahead.plan[lookahead.next];
                     if (read.fresh && (!may_page || !batch.empty())) { break; }
                     read.issued = true;
@@ -3167,22 +3142,16 @@ struct ssd_cpu_sink {
             for (const auto & item : batch) {
                 const auto & read = lookahead.plan[item.first];
                 const auto & source = read.role[item.second];
-                sink_io_value(ring.queue({ source.fd_direct, source.offset, source.nbytes }, read.target[item.second],
-                    sink_lookahead_tag + 3 * item.first + unsigned(item.second), false));
+                ring.enqueue(expert_read(source), read.target[item.second],
+                    sink_lookahead_tag + 3 * item.first + unsigned(item.second));
             }
-            if (!batch.empty()) {
-                sink_io_value(ring.submit(unsigned(batch.size())));
-                lookahead.inflight += unsigned(batch.size());
-            }
-            sink_completion cqe;
-            bool consumed = false;
-            while (sink_io_value(ring.pop(cqe))) {
-                consumed = true;
+            const bool submitted = ring.submit_queued();
+            const bool consumed = ring.reap([&](const sink_completion & cqe) {
                 if (cqe.user_data < sink_lookahead_tag) { throw std::runtime_error("a run's CQE beside the read-ahead"); }
                 lookahead_completion(cqe);
-            }
+            });
             // a slot that failed to page in settled its read: progress, which may leave nothing in flight to wait for
-            return consumed || !batch.empty() || paging != SIZE_MAX;
+            return consumed || submitted || paging != SIZE_MAX;
         } catch (const std::exception & e) {
             lookahead_break(e);
             return false;
@@ -3192,10 +3161,9 @@ struct ssd_cpu_sink {
     // slot goes back once the next entry finishes the plan; nothing else fails, and the ring stays usable.
     void lookahead_completion(const sink_completion & cqe) {
         const uint64_t tag = cqe.user_data - sink_lookahead_tag;
-        if (!lookahead.inflight || tag >= 3 * uint64_t(lookahead.plan.size())) {
+        if (tag >= 3 * uint64_t(lookahead.plan.size())) {
             throw std::runtime_error("invalid CPU sink read-ahead CQE");
         }
-        --lookahead.inflight;
         const size_t index = size_t(tag / 3);
         const int role = int(tag % 3);
         std::lock_guard<std::mutex> lock(io_mutex);
@@ -3203,9 +3171,8 @@ struct ssd_cpu_sink {
         if (!read.issued || !read.remaining) { throw std::runtime_error("CPU sink read-ahead CQE for an expert not being read"); }
         const auto & range = read.role[role];
         const size_t expected = range.nbytes;
-        const size_t required = range.payload_nbytes ? range.data_offset + range.payload_nbytes : expected;
         const bool injected = lookahead.fail_every && ++lookahead.completions % lookahead.fail_every == 0;
-        if (injected || cqe.res < 0 || size_t(cqe.res) < required || size_t(cqe.res) > expected) {
+        if (injected || !expert_read(range).complete(cqe.res)) {
             if (!read.failed) {
                 GGML_LOG_INFO("[ssd_cpu_prefill_lookahead] event=read_failed layer=%d expert=%d role=%d result=%d"
                     " expected=%zu injected=%d\n", lookahead.layer, read.expert, role, int(cqe.res), expected, int(injected));
@@ -3226,10 +3193,10 @@ struct ssd_cpu_sink {
             std::unique_lock<std::mutex> lock(io_mutex);
             if (!lookahead.active) { return; } // the ring broke (lookahead_break)
             const bool more = !lookahead.stop && !io_stop && lookahead.next < lookahead.plan.size();
-            if (!lookahead.inflight && !more) { break; }
+            if (!ring.in_flight() && !more) { break; }
             if (progressed && more) { continue; }
             lock.unlock();
-            try { sink_io_value(ring.wait()); }
+            try { ring.wait_for_completion(); }
             catch (const std::exception & e) { lookahead_break(e); return; }
         }
         std::lock_guard<std::mutex> lock(io_mutex);
@@ -3248,7 +3215,6 @@ struct ssd_cpu_sink {
         }
         ring.close_ring();
         std::lock_guard<std::mutex> lock(io_mutex);
-        lookahead.inflight = 0;
         for (auto & read : lookahead.plan) {
             if (read.issued && read.remaining) { read.remaining = 0; read.failed = true; ++lookahead.failed; }
         }

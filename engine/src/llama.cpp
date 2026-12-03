@@ -50,12 +50,14 @@ bool llama_ssd_host_room(uint64_t & available) {
 #endif
 }
 
-bool llama_ssd_host_room_after_device_fit(uint64_t & available, uint64_t planned_device_commit) {
+bool llama_ssd_host_room_after_device_fit(uint64_t & available, uint64_t planned_device_commit,
+        uint64_t * device_shortage) {
     available = 0;
 #if defined(_WIN32)
-    return ssd::host::native::available_after_device_fit(available, planned_device_commit);
+    return ssd::host::native::available_after_device_fit(available, planned_device_commit, device_shortage);
 #else
     GGML_UNUSED(planned_device_commit);
+    GGML_UNUSED(device_shortage);
     return llama_ssd_host_room(available);
 #endif
 }
@@ -169,7 +171,7 @@ int64_t llama_time_us(void) {
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static int llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model & model, llama_model_params & params,
-        const llama_model_ssd_index * user_ssd_index, llama_ssd_device_shortfall * shortfall,
+        llama_ssd_device_shortfall * shortfall,
         const ggml_ssd_weights * shared_weights) {
     // loading time will be recalculated after the first eval, so
     // we take page faults deferred by mmap() into consideration
@@ -183,12 +185,11 @@ static int llama_model_load(struct gguf_context * metadata, llama_model_set_tens
             params.check_tensors, params.defer_experts, params.no_alloc, params.kv_overrides, params.tensor_buft_overrides);
 
         if (params.ssd_weight_budget && !params.no_alloc && !params.vocab_only) {
-            if ((fname.empty() && !user_ssd_index) || params.ssd_weight_budget > SIZE_MAX || params.ssd_weight_budget < 2 * 1024 * 1024) {
+            if (fname.empty() || params.ssd_weight_budget > SIZE_MAX || params.ssd_weight_budget < 2 * 1024 * 1024) {
                 throw std::runtime_error("SSD weight placement requires GGUF files and a budget of at least 2 MiB");
             }
             ml.ssd_weight_budget = size_t(params.ssd_weight_budget);
             ml.ssd_weights_dense_only = params.ssd_weights_dense_only;
-            ml.user_ssd_index = user_ssd_index;
             ml.shared_ssd_weights = shared_weights;
         }
 
@@ -214,7 +215,8 @@ static int llama_model_load(struct gguf_context * metadata, llama_model_set_tens
         }
         // Dense-only models can rebalance initially GPU-assigned matrices between GPU and host. MoE models keep
         // that resident placement; matrices left on SSD are separately eligible for the dense transport.
-        ml.home_layer_matrices = params.ssd_homes && model.hparams.n_expert == 0;
+        // Each dense homes instance owns one device. Layer splits place resident weights directly.
+        ml.home_layer_matrices = params.ssd_homes && model.hparams.n_expert == 0 && model.n_devices() == 1;
         if (params.defer_experts && (ml.use_mmap || ml.ssd_weight_budget)) {
             ml.build_expert_tensor_index(model.hparams);
         }
@@ -260,7 +262,6 @@ static struct llama_model * llama_model_load_from_file_impl(
         std::vector<std::string> & splits,
         FILE * file,
         struct llama_model_params params,
-        const llama_model_ssd_index * user_ssd_index = nullptr,
         llama_ssd_device_shortfall * shortfall = nullptr,
         const ggml_ssd_weights * shared_weights = nullptr) {
     {
@@ -478,7 +479,7 @@ static struct llama_model * llama_model_load_from_file_impl(
     }
 
     const int status = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, file, *model, params,
-            user_ssd_index, shortfall, shared_weights);
+            shortfall, shared_weights);
     GGML_ASSERT(status <= 0);
     if (status < 0) {
         if (status == -1) {
@@ -507,61 +508,6 @@ struct llama_model * llama_model_init_from_user(
     return llama_model_load_from_file_impl(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, /*file*/ nullptr, params);
 }
 
-struct llama_model * llama_model_init_from_user_ssd(
-        struct gguf_context * metadata,
-        llama_model_set_tensor_data_t set_tensor_data,
-        void * set_tensor_data_ud,
-        struct llama_model_params params,
-        const llama_model_ssd_file & source) {
-    if (!source.path || !source.offset) {
-        LLAMA_LOG_ERROR("%s: indexed SSD file and tensor offsets are required\n", __func__);
-        return nullptr;
-    }
-    try {
-        llama_file file(source.path, "rb");
-        const llama_model_ssd_index::file indexed{source.path, source.bytes, file.file_id()};
-        struct single_file_offsets {
-            const llama_model_ssd_file & source;
-            void * data;
-        } offsets{source, set_tensor_data_ud};
-        const auto locate = [](const ggml_tensor * tensor, void * data, size_t * file_index, size_t * offset) {
-            const auto & old = *static_cast<const single_file_offsets *>(data);
-            *file_index = 0;
-            return old.source.offset(tensor, old.data, offset);
-        };
-        const llama_model_ssd_index index{&indexed, 1, locate, &offsets, source.weights};
-        return llama_model_init_from_user_ssd_index(metadata, set_tensor_data, set_tensor_data_ud, params, index);
-    } catch (const std::exception & error) {
-        LLAMA_LOG_ERROR("%s: %s\n", __func__, error.what());
-        return nullptr;
-    }
-}
-
-struct llama_model * llama_model_init_from_user_ssd_index(
-        struct gguf_context * metadata,
-        llama_model_set_tensor_data_t set_tensor_data,
-        void * set_tensor_data_ud,
-        struct llama_model_params params,
-        const llama_model_ssd_index & source) {
-    if (!metadata || !source.files || !source.n_files || !source.locate || !source.weights || params.no_alloc || params.vocab_only) {
-        LLAMA_LOG_ERROR("%s: indexed SSD files, metadata and a shared weight budget are required\n", __func__);
-        return nullptr;
-    }
-    for (size_t i = 0; i < source.n_files; ++i) {
-        const auto & file = source.files[i];
-        uint64_t bytes;
-        if (!file.path || !file.bytes || file.indexed_fd < 0 ||
-                !ssd::platform::file_size(file.indexed_fd, bytes) || bytes != file.bytes) {
-            LLAMA_LOG_ERROR("%s: invalid indexed SSD file or changed size at index %zu\n", __func__, i);
-            return nullptr;
-        }
-    }
-    params.use_mmap = false;
-    params.use_extra_bufts = false;
-    params.ssd_weight_budget = ggml_ssd_weights_budget(source.weights);
-    std::vector<std::string> splits;
-    return llama_model_load_from_file_impl(metadata, set_tensor_data, set_tensor_data_ud, {}, splits, nullptr, params, &source);
-}
 // deprecated
 struct llama_model * llama_load_model_from_file(
         const char * path_model,
@@ -617,7 +563,7 @@ llama_model * llama_model_load_paths_shared_weights(const std::vector<std::strin
                 __func__, params.ssd_weight_budget);
     }
     return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, paths.front(), splits, nullptr,
-            params, nullptr, shortfall, shared_weights);
+            params, shortfall, shared_weights);
 }
 
 struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_model_params params) {

@@ -26,26 +26,15 @@ from inferssd.configuration.settings import (
 )
 from inferssd.engine import decode_steps
 from inferssd.launch.resources import EngineResources, server_binary
-from inferssd.launch.types import (
-    GPU_LAYERS,
-    AwaitFact,
-    Fact,
-    LaunchInput,
-    Reply,
-    Resolution,
-    State,
-    Threads,
-)
+from inferssd.launch.types import AwaitFact, Fact, LaunchInput, Reply, Resolution, State, Threads
 from inferssd.machine.identity import TIER_BACKENDS
 from inferssd.strategy.inputs import ModelFacts, model_facts_from, runtime_facts_from
 from inferssd.strategy.launch import (
     SSD_WEIGHT_AUTO_OPTION,
     SSD_WEIGHT_BUDGET_OPTION,
-    WEIGHT_STREAMING_PLATFORMS,
     DraftHead,
     Planned,
     explicit_weight_budget,
-    host_weight_room,
     plan,
 )
 
@@ -103,7 +92,7 @@ PROFILES: dict[str, Optional[str]] = {
     "qwen35moe": None,  # Qwen3.6-35B-A3B; its GGUF carries the model's sampling
     "gemma4": None,  # Gemma 4
 }
-# Profile mapping and capability fallback for older engine recordings.
+# The estimate command also uses these names for its legacy diagnostics.
 SSD_ARCHITECTURES = {
     "deepseek41": "dsv",
     "muse-spark": "muse",
@@ -112,7 +101,7 @@ SSD_ARCHITECTURES = {
     "qwen3next": "qwen3next",
     "qwen35moe": "qwen35moe",
 }
-# The default launch profile also covers ordinary-graph models.
+# Default chat and sampling profiles are independent of weight placement.
 ARCHITECTURES = {**SSD_ARCHITECTURES, "gemma4": "gemma4"}
 # The server's default sampling for each profile, from the model's own
 # generation config where the GGUF carries none; a request's values win.
@@ -130,8 +119,7 @@ class LaunchSpec:
     settings_file: Optional[str] = None
     overrides: tuple[tuple[str, str], ...] = ()
     binary: Optional[str] = None
-    # Unset sizes take CONTEXT and BATCH; with the strategy, one pass per
-    # prompt: -b and -ub as large as the context.
+    # Unset sizes are fitted by the native engine.
     context: Optional[int] = None
     batch: Optional[int] = None
     ubatch: Optional[int] = None
@@ -211,13 +199,8 @@ def connect_host(host: str) -> str:
     return LOOPBACK if host == "0.0.0.0" else host
 
 
-# A context left unset: 0, which the engine resolves to the largest multiple of 8192 up to the
-# model's trained context whose KV cache fits memory when full (it holds memory only for the
-# cells in use).
-AUTO_CONTEXT = 0
 # One pass a prompt with the context unset: a batch the engine bounds by the context it chose.
 ONE_PASS_BATCH = 1 << 20
-BATCH = 512
 # The disk prompt cache's size limit per model, unless the launch names one. A cache holds the
 # conversations someone may go on with; the least recently used are dropped past the limit.
 PROMPT_CACHE_MIB = 4096
@@ -490,59 +473,20 @@ def _resolve(
         if not s.value("is_file", path):
             raise ValueError("missing GGUF file: " + path)
     profile = s.inputs.profile or ARCHITECTURES.get(facts.architecture or "")
-    streams_weights = platform in WEIGHT_STREAMING_PLATFORMS
-    available = cast(Optional[int], s.value("available_memory")) if streams_weights else None
-    host_limit = memory if available is None else min(memory, available)
     routed = facts.experts
-    legacy_experts = facts.architecture in SSD_ARCHITECTURES
-    grouped = routed.grouped_executor if routed is not None else None
     eligible_experts = (
-        routed is not None
-        and not spec.no_ssd_experts
-        and (legacy_experts if grouped is None else grouped and (legacy_experts or streams_weights))
+        routed is not None and not spec.no_ssd_experts and routed.grouped_executor is not False
     )
-    # Current desktop engines select grouped experts after fitting the real placement.
-    # The estimate here is for strategy sizing and older engine recordings.
-    native_expert_fit = streams_weights and grouped is not None
-    experts = eligible_experts
-    if experts and (not legacy_experts or facts.architecture == "qwen3next"):
-        experts = spec.weight_budget_mib is not None or facts.total_tensor_bytes > host_weight_room(
-            host_limit
+    # Automatic placement uses live native ledger readings, bounded by the
+    # launch policy. Only an explicit staging cap needs an upfront range check.
+    stream_inputs: dict[str, object] = {"mode": "auto", "host_cap_bytes": memory}
+    explicit_stream_mib = spec.weight_budget_mib
+    if explicit_stream_mib is not None:
+        available = cast(Optional[int], s.value("available_memory"))
+        explicit_stream_mib = explicit_weight_budget(
+            memory if available is None else min(memory, available), explicit_stream_mib
         )
-    automatic_host_limit = None
-    explicit_stream_mib = None
-    may_stream = False
-    stream_inputs: dict[str, object] = {}
-    if streams_weights:
-        # Host-only size selects preflight defaults. Only the native fitter decides
-        # whether the final text, draft and projector placement needs staging.
-        resident = facts.dense_bytes if experts else facts.total_tensor_bytes
-        if mmproj is not None and facts.projector is not None:
-            resident += facts.projector.tensor_bytes
-        may_stream = resident > host_weight_room(host_limit)
-        stream_inputs = {
-            "resident_bytes": resident,
-            "available_memory_bytes": host_limit,
-        }
-        if spec.weight_budget_mib is None:
-            automatic_host_limit = host_limit
-            stream_inputs["mode"] = "auto"
-        else:
-            explicit_stream_mib = explicit_weight_budget(host_limit, spec.weight_budget_mib)
-            stream_inputs["budget_mib"] = explicit_stream_mib
-    elif spec.weight_budget_mib is not None:
-        raise ValueError(f"{SSD_WEIGHT_BUDGET_OPTION} requires the Windows or macOS SSD runtime")
-    if routed is not None and not experts and not (native_expert_fit and eligible_experts):
-        formats = Counter(dict(facts.layer_format_bytes))
-        formats.update(dict(routed.format_bytes))
-        facts = replace(
-            facts,
-            experts=None,
-            dense_bytes=facts.dense_bytes + routed.routed_bytes,
-            dense_read_bytes=None,
-            layer_format_bytes=tuple(formats.most_common()),
-            cuda_layer_bytes=(),
-        )
+        stream_inputs = {"mode": "explicit", "budget_mib": explicit_stream_mib}
     # The engine's GPU backends: the descriptor's, else its build's; None when neither says.
     gpu_backends = resources.gpu_backends if resources is not None else None
     if gpu_backends is None:
@@ -552,10 +496,6 @@ def _resolve(
     # context has no GPU tier, even if another process is using a visible GPU.
     if selected_devices == "none":
         gpu_backends = ()
-    # The Windows/macOS fitter sizes context and placement together, including on CPU.
-    # Linux retains its K3 device fit and the existing resident launch for other profiles.
-    draft_eligible = experts and facts.architecture in DRAFT_ARCHITECTURES
-    fit_layers = streams_weights or profile == "kimi-k3" and bool(gpu_backends)
     bundled = PROFILES[profile] if profile else None
     template_path = spec.template
     if not template_path and profile and bundled:
@@ -580,6 +520,21 @@ def _resolve(
         value = configured
     if value.platform != platform:
         raise ValueError("typed snapshot platform differs from execution policy")
+    source = value.at("expert.source")
+    if source.value and not eligible_experts:
+        raise ValueError("expert.source names routed experts; the model has none")
+    plan_experts = eligible_experts and (source.origin == "default" or bool(source.value))
+    if routed is not None and not plan_experts:
+        formats = Counter(dict(facts.layer_format_bytes))
+        formats.update(dict(routed.format_bytes))
+        facts = replace(
+            facts,
+            experts=None,
+            dense_bytes=facts.dense_bytes + routed.routed_bytes,
+            dense_read_bytes=None,
+            layer_format_bytes=tuple(formats.most_common()),
+            cuda_layer_bytes=(),
+        )
     if profile == "dsv":
         value = replace(
             value,
@@ -649,24 +604,6 @@ def _resolve(
                 chosen["threads"] = actual
                 strategy_receipt["chosen"] = chosen
                 planned = replace(planned, threads=threads, receipt=strategy_receipt)
-        source = value.at("expert.source")
-        if not eligible_experts and source.value:
-            raise ValueError("expert.source names routed experts; the model has none")
-        if experts and not native_expert_fit and not source.value:
-            if value.at("expert.source").origin != "default":
-                raise ValueError("typed launch requires a nonempty explicit expert.source")
-            # The engine indexes the routed experts from the model's own GGUF headers.
-            selected = Setting(
-                "expert.source",
-                tuple(paths),
-                "file",
-                "the model's GGUF files",
-                " source=model; input=its GGUF shards",
-            )
-            value = replace(
-                value,
-                entries=tuple(selected if x.key == selected.key else x for x in value.entries),
-            )
         # The draft head's routed experts are read as the model's are.
         head = planned.draft_head if planned is not None else None
         sources = cast(tuple[str, ...], value.at("expert.source").value)
@@ -685,54 +622,24 @@ def _resolve(
                 raise ValueError("missing typed expert source: " + str(path))
         return value, threads, planned
 
-    def native_expert_defaults(value: Snapshot) -> bool:
-        return (
-            native_expert_fit and eligible_experts and value.at("expert.source").origin == "default"
-        )
-
-    def defer_derived_costs(value: Snapshot) -> bool:
-        return (
-            native_expert_fit
-            and not value.at("expert.source").value
-            and given.at("place.costs").origin == "default"
-            and value.at("place.costs").origin != "default"
-        )
-
-    def native_settings(value: Snapshot) -> Snapshot:
-        if not defer_derived_costs(value):
-            return value
-        return replace(
-            value,
-            entries=tuple(
-                given.at("place.costs") if entry.key == "place.costs" else entry
-                for entry in value.entries
-            ),
-        )
-
-    def pass_sizes(value: Snapshot, planned: Optional[Planned]) -> tuple[int, int, int]:
-        """Keep normal batch sizes until native fitting actually selects the guided executor."""
-        context = spec.context if spec.context is not None else AUTO_CONTEXT
-        one_pass = (
-            planned is not None
-            and planned.one_pass
-            and (not native_expert_fit or bool(value.at("expert.source").value))
-        )
-        batch = spec.batch or ((context or ONE_PASS_BATCH) if one_pass else BATCH)
-        ubatch = spec.ubatch or (batch if one_pass else BATCH)
-        return context, batch, ubatch
+    def expert_defaults(planned: Optional[Planned]) -> dict[str, int]:
+        if planned is None or not planned.one_pass:
+            return {}
+        prompt_batch = spec.batch or spec.context or ONE_PASS_BATCH
+        return {
+            key: prompt_batch
+            for key, size, env in (
+                ("batch", spec.batch, "LLAMA_ARG_BATCH"),
+                ("ubatch", spec.ubatch, "LLAMA_ARG_UBATCH"),
+            )
+            if size is None and env not in s.env
+        }
 
     def server(
         value: Snapshot, threads: Threads, planned: Optional[Planned], settings: str, telemetry: str
     ) -> list[str]:
         """The server command of a launch with VALUE, THREADS and PLANNED that reads its settings
         from the file SETTINGS and writes its events to TELEMETRY."""
-        context, batch, ubatch = pass_sizes(value, planned)
-        draft_uses_auto = (
-            automatic_host_limit is not None
-            and planned is not None
-            and planned.draft_head is not None
-        )
-        fit = fit_layers or bool(gpu_backends) and draft_uses_auto
         command = [binary, "-m", model, *placement]
         for shard in spec.shards:
             command += ["--shard", shard]
@@ -740,26 +647,12 @@ def _resolve(
             command += ["--mmproj", mmproj]
         if explicit_stream_mib is not None:
             command += [SSD_WEIGHT_BUDGET_OPTION, str(explicit_stream_mib)]
-        elif automatic_host_limit is not None and (
-            fit or may_stream or mmproj is not None or draft_uses_auto
-        ):
-            command += [SSD_WEIGHT_AUTO_OPTION, str(automatic_host_limit)]
+        else:
+            command += [SSD_WEIGHT_AUTO_OPTION, str(memory)]
         command += ["--ssd-settings", settings, "--ssd-telemetry", telemetry]
-        if native_expert_defaults(value):
-            defaults: dict[str, object] = {}
-            if planned is not None and planned.one_pass:
-                prompt_batch = spec.batch or context or ONE_PASS_BATCH
-                if spec.batch is None:
-                    defaults["batch"] = prompt_batch
-                if spec.ubatch is None:
-                    defaults["ubatch"] = prompt_batch
-            if defer_derived_costs(value):
-                defaults["place.costs"] = literal(value.at("place.costs"), platform)
-            if defaults:
-                command += [
-                    "--ssd-expert-fit-defaults",
-                    json.dumps(defaults, separators=(",", ":")),
-                ]
+        defaults = expert_defaults(planned)
+        if defaults:
+            command += ["--ssd-expert-fit-defaults", json.dumps(defaults, separators=(",", ":"))]
         if not spec.layer_events:
             command.append("--ssd-no-layer-events")
         for item in value.entries:
@@ -771,26 +664,19 @@ def _resolve(
         command += [
             "--mmap",
             "--no-repack",
-            "--fit",
-            "on" if fit else "off",
             "--no-warmup",
             # Each line starts with the local time and its level, so a log read later lines up
             # with the logs of the programs beside it (docs/server-log.md).
             "--log-prefix",
             "--log-timestamps",
-            "-ngl",
-            "auto" if fit else str(GPU_LAYERS),
         ]
-        # An explicit -c 0 requests the trained context. Omit it when desktop
-        # placement should let the native fitter reduce an unset context.
-        if spec.context is not None or not streams_weights:
-            command += ["-c", str(context)]
-        command += [
-            "-b",
-            str(batch),
-            "-ub",
-            str(ubatch),
-        ]
+        if "LLAMA_ARG_FIT" not in s.env:
+            command += ["--fit", "on"]
+        if "LLAMA_ARG_N_GPU_LAYERS" not in s.env:
+            command += ["-ngl", "auto"]
+        for option, size in (("-c", spec.context), ("-b", spec.batch), ("-ub", spec.ubatch)):
+            if size is not None:
+                command += [option, str(size)]
         if threads.decode is not None:
             command += ["-t", str(threads.decode)]
         if threads.batch is not None:
@@ -842,10 +728,10 @@ def _resolve(
             "-np",
             "1",
         ]
-        if spec.no_ssd_experts and streams_weights:
+        if spec.no_ssd_experts:
             command += ["--no-ssd-experts"]
         elif value.at("expert.source").value:
-            # Preserve an explicit expert source and the policy of older engines.
+            # An explicit expert source already selects the expert executor.
             command += ["--defer-experts"]
         # Flash Attention stays the server's auto choice on every platform: on for each layer
         # whose device runs it, which is every layer wherever the backends implement it.
@@ -861,7 +747,7 @@ def _resolve(
         """The engine's decode probe of the launch DRAFTED, which drafts with its head: the
         measurement this machine keeps for the same server, model and launch, else a new one."""
         value, threads, probed = launched(drafted)
-        text = materialized_settings(native_settings(value))
+        text = materialized_settings(value)
         settings = os_path.join(directory, "decode-probe.ssd")
         argv = server(
             value, threads, probed, settings, os_path.join(directory, "decode-probe-events.jsonl")
@@ -927,28 +813,24 @@ def _resolve(
         # the MTP head published with the model, looked for once the strategy runs
         drafter = (
             DraftHead(lambda: draft_head(s, model, os_path), head_facts, measure)
-            if draft_eligible and explicit_stream_mib is None
+            if plan_experts
+            and facts.architecture in DRAFT_ARCHITECTURES
+            and explicit_stream_mib is None
             else None
         )
         # The strategy fills what the user left unset; the checks below see the result.
-        # Size optional expert retention against the same live host envelope used for
-        # dense SSD placement. Streaming file pages may become reclaimable during decode.
-        plan_memory = memory
-        if experts and streams_weights and facts.total_tensor_bytes > host_weight_room(host_limit):
-            plan_memory = max(1 << 20, host_limit)
         planned = plan(
             s,
             platform,
-            plan_memory,
+            memory,
             paths,
             lambda: facts,
             value,
             spec.threads,
             gpu_backends,
             placement,
-            fit_layers=fit_layers or automatic_host_limit is not None and draft_eligible,
+            native_fit=True,
             draft_head=drafter,
-            benchmark=profile is not None or not may_stream or explicit_stream_mib is not None,
         )
     value, threads, planned = launched(planned)
     # The launch reads the VRAM tier's GPUs through their driver: nvidia-smi for CUDA, amdkfd for
@@ -985,21 +867,19 @@ def _resolve(
         raise ValueError("cpu.decode_participants exceeds the decode thread count")
     settings = os_path.join(directory, "settings.ssd")
     telemetry = os_path.join(directory, "native-events.jsonl")
-    emitted_settings = native_settings(value)
-    s.ask("write_exclusive", settings, materialized_settings(emitted_settings))
+    s.ask("write_exclusive", settings, materialized_settings(value))
     if planned is not None:
-        if native_expert_defaults(value) and (
-            defer_derived_costs(value)
-            or planned.one_pass
-            and (spec.batch is None or spec.ubatch is None)
-        ):
-            planned.receipt["expert_defaults_apply_after_native_fit"] = True
+        if defaults := expert_defaults(planned):
+            planned.receipt["native_expert_defaults"] = defaults
+        if planned.one_pass:
+            kept = cast(list[str], planned.receipt["kept"])
+            kept.extend(
+                "server " + name
+                for name, size in (("-b", spec.batch), ("-ub", spec.ubatch))
+                if size is not None
+            )
         receipt = json.dumps(planned.receipt, ensure_ascii=False, indent=2) + "\n"
         s.ask("write_exclusive", os_path.join(directory, "strategy.json"), receipt)
-    context, batch, ubatch = pass_sizes(value, planned)
-    if planned is not None and planned.one_pass:
-        given_sizes = [name for name, size in (("-b", spec.batch), ("-ub", spec.ubatch)) if size]
-        cast(list[str], planned.receipt["kept"]).extend("server " + name for name in given_sizes)
     command = server(value, threads, planned, settings, telemetry)
     if platform == "linux" and not contained:
         s.scope = (
@@ -1022,22 +902,21 @@ def _resolve(
     output: dict[str, object] = {
         "settings": settings,
         "telemetry": telemetry,
-        "effective": emitted_settings.document(),
+        "effective": value.document(),
         "profile": profile,
         "launch": {
             "decode_threads": threads.decode,
             "batch_threads": threads.batch,
             "cpus": list(threads.cpus),
             "decode_cpus": list(threads.decode_cpus),
-            "context": context,
-            "batch": batch,
-            "ubatch": ubatch,
+            "context": spec.context,
+            "batch": spec.batch,
+            "ubatch": spec.ubatch,
         },
     }
     if planned is not None:
         output["strategy"] = planned.receipt
-    if SSD_WEIGHT_AUTO_OPTION in command or SSD_WEIGHT_BUDGET_OPTION in command:
-        output["ssd_weights"] = stream_inputs
+    output["ssd_weights"] = stream_inputs
     s.emit(json.dumps(output, ensure_ascii=False) + "\n")
 
 

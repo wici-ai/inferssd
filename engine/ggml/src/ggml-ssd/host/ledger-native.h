@@ -61,14 +61,31 @@ struct envelopes {
     envelope item[3];
     size_t count = 0;
     void push(const envelope & e) { if (count < 3) { item[count++] = e; } }
-    uint64_t placement_room(uint64_t pending_device_commit) const {
+    uint64_t placement_room(uint64_t pending_device_commit, uint64_t * device_shortage = nullptr) const {
         uint64_t available = UINT64_MAX;
         for (size_t i = 0; i < count; ++i) {
             const auto & e = item[i];
             const uint64_t used = add(e.used, e.charges_device_commit ? pending_device_commit : 0);
             available = std::min(available, e.limit - std::min(e.limit, used));
+            if (device_shortage) { *device_shortage = std::max(*device_shortage, used - std::min(used, e.limit)); }
         }
         return available;
+    }
+
+    // A Job counts WDDM commit, while a host-only envelope does not. Each
+    // applies its own reserve to the same outstanding device work.
+    optional_device_commit bound_device_commit(optional_device_commit budget, uint64_t envelope_reserve,
+            uint64_t future_device, uint64_t required_ring, uint64_t allocated_ring) const {
+        for (size_t i = 0; i < count; ++i) {
+            const auto & e = item[i];
+            if (e.charges_device_commit) {
+                const auto job = dense_device_commit_budget(e.limit, add(e.used, envelope_reserve),
+                    future_device, required_ring, allocated_ring);
+                budget.spare = std::min(budget.spare, job.spare);
+                budget.shortage = std::max(budget.shortage, job.shortage);
+            }
+        }
+        return budget;
     }
 };
 
@@ -92,7 +109,7 @@ bool device_claimable(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 // False means the PCI identity or WDDM query was unavailable. True with 0 bytes means a budget is exhausted.
 bool device_placement_room(uint64_t & bytes, const char * pci_bus_id);
 // Host room after charging an exact, additional device allocation plan to WDDM commit.
-bool available_after_device_fit(uint64_t & bytes, uint64_t pending_commit);
+bool available_after_device_fit(uint64_t & bytes, uint64_t pending_commit, uint64_t * device_shortage = nullptr);
 // As available(), also returning the input terms from that exact measurement.
 bool available(uint64_t & bytes, const gpu_set & gpus, wddm_commit_sample & sample);
 

@@ -138,7 +138,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data(
         devs.push_back(llama_model_get_device(model, i));
     }
 
-    hp_ngl         = llama_model_n_weight_layers(model);
+    hp_ngl         = llama_model_n_layer(model);
     hp_n_ctx_train = llama_model_n_ctx_train(model);
     // Routed experts have already been placed in CPU buffers for SSD execution.
     hp_n_expert    = mparams_copy.defer_experts && cparams->ssd_options ? 0 : llama_model_n_expert(model);
@@ -209,7 +209,7 @@ static void common_params_fit_impl(
     for (size_t id = 0; id < nd; ++id) {
         const auto limit = load_limits.find(devs[id]);
         if (limit != load_limits.end()) {
-            dmds_full[id].free = std::min(dmds_full[id].free, int64_t(limit->second));
+            dmds_full[id].free = std::min<uint64_t>(std::max<int64_t>(0, dmds_full[id].free), limit->second);
         }
     }
 
@@ -866,6 +866,7 @@ common_ssd_weight_plan common_auto_weight_plan(const common_params & params,
                 if (dev.mb.model > 0 && planned > startup.device_fit_bytes) {
                     startup.device = devices[i];
                     startup.device_fit_bytes = planned;
+                    startup.device_margin_bytes = params.fit_params_target[i];
                 }
             }
             const uint64_t used = planned + params.fit_params_target[i];
@@ -875,7 +876,12 @@ common_ssd_weight_plan common_auto_weight_plan(const common_params & params,
     uint64_t projector = 0;
     bool partial_projector = false;
     if (!params.mmproj.path.empty()) {
-        const auto placed = params.ssd_projector_fit ? params.ssd_projector_fit(room) : std::nullopt;
+        const auto commit_headroom = params.ssd_projector_fit ?
+            llama_ssd_device_commit_room(cparams.ssd_options, device_commit) : 0;
+        const auto projector_commit_room = common_ssd_weight_room(
+                common_ssd_weight_room(commit_headroom, working, shared), COMMON_SSD_MIN_STAGING_BYTES);
+        const auto placed = params.ssd_projector_fit ?
+            params.ssd_projector_fit(room, projector_commit_room) : std::nullopt;
         if (placed) {
             projector = placed->host_bytes;
             device_commit += placed->device_commit_bytes;

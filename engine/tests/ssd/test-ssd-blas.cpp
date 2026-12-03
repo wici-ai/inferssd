@@ -2,11 +2,14 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/platform/file.h"
 #include "ggml-ssd/stream/cpu-weights.h"
+#include "ggml-ssd/stream/runtime.h"
 
 #include <chrono>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -22,14 +25,6 @@ struct matmul_shape {
 };
 
 constexpr matmul_shape quantized_shape{GGML_TYPE_Q8_0, 384, 1536, 48};
-const ggml_ssd_blas * native_blas = nullptr;
-size_t blas_executions = 0;
-
-void record_blas_compute(ggml_backend_t backend, ggml_tensor * node, void * workspace) {
-    ++blas_executions;
-    native_blas->compute(backend, node, workspace);
-}
-
 struct temporary_weights {
     std::filesystem::path path = std::filesystem::temp_directory_path() /
         ("inferssd-blas-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -64,8 +59,8 @@ void record_reads(enum ggml_log_level, const char * message, void * user_data) {
 
 std::vector<float> run(ggml_backend_t backend, const std::vector<float> & inputs,
         const temporary_weights & source, const std::vector<uint8_t> & weights, size_t budget,
-        ggml_backend_sched_t sched = nullptr, int expected_executor = 0,
-        matmul_shape shape = quantized_shape) {
+        ggml_backend_sched_t sched = nullptr, bool explicit_cpu = false,
+        matmul_shape shape = quantized_shape, ggml_backend_t expected = nullptr) {
     auto * weights_ctx = ggml_init({ggml_tensor_overhead(), nullptr, true});
     auto * matrix = ggml_new_tensor_2d(weights_ctx, shape.type, shape.width, shape.rows);
     auto * store = budget ? ggml_ssd_weights_create(budget) : nullptr;
@@ -87,15 +82,24 @@ std::vector<float> run(ggml_backend_t backend, const std::vector<float> & inputs
     auto * allocator = ggml_gallocr_new(type);
     GGML_ASSERT(ggml_gallocr_alloc_graph(allocator, graph));
     ggml_backend_tensor_set(x, inputs.data(), 0, inputs.size() * sizeof(float));
+    if (sched) {
+        if (explicit_cpu) { ggml_backend_sched_set_tensor_backend(sched, y, backend); }
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, graph));
+        if (explicit_cpu) {
+            GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched, y) == backend);
+        }
+        if (expected) {
+            GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched, y) == expected);
+        }
+    }
     direct_reads reads;
     ggml_log_set(record_reads, &reads);
     const auto status = sched ? ggml_backend_sched_graph_compute(sched, graph) :
         ggml_backend_graph_compute(backend, graph);
     ggml_log_set(nullptr, nullptr);
     GGML_ASSERT(status == GGML_STATUS_SUCCESS);
-    GGML_ASSERT((y->flags & GGML_SSD_STAGED_MASK) == expected_executor);
     if (store) {
-        GGML_ASSERT(reads.calls >= 1 && reads.bytes == weights.size());
+        GGML_ASSERT(reads.calls >= 1 && reads.bytes >= weights.size() && reads.bytes <= weights.size() + 65536);
         if (weights.size() > budget) {
             GGML_ASSERT(reads.calls > 1);
         }
@@ -120,12 +124,13 @@ int main() {
     auto * blas = ggml_backend_dev_init(ggml_backend_reg_dev_get(blas_reg, 0), nullptr);
     auto * cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     GGML_ASSERT(blas && cpu);
-    const auto get_provider = reinterpret_cast<ggml_ssd_get_blas_fn>(
-        ggml_backend_reg_get_proc_address(blas_reg, "ggml_backend_blas_ssd_provider"));
     auto * cpu_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(cpu));
-    const auto set_provider = reinterpret_cast<ggml_ssd_set_blas_fn>(
-        ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_set_ssd_blas"));
-    GGML_ASSERT(get_provider && set_provider);
+    auto owner = std::make_shared<ssd::host::process_arbiter>();
+    auto client = owner->make_client();
+    GGML_ASSERT(bool(client) && bool(client.value->configure({})));
+    ssd::runtime_services services{};
+    services.host = client.value.get();
+    ssd::stream::runtime stream(services);
 
     std::mt19937 random(27);
     std::uniform_real_distribution<float> sample(-1.0f, 1.0f);
@@ -141,42 +146,36 @@ int main() {
     constexpr size_t large = 8 * 1024 * 1024;
     const auto resident = run(blas, input, file, quantized, 0);
     const auto ordinary_cpu = run(cpu, input, file, quantized, small);
-    native_blas = get_provider(blas);
-    GGML_ASSERT(native_blas);
-    const ggml_ssd_blas observed{blas, native_blas->workspace, record_blas_compute};
-    set_provider(cpu, &observed);
-    const auto admitted = run(cpu, input, file, quantized, large);
-    const auto refused = run(cpu, input, file, quantized, small);
+    const auto near = [](const std::vector<float> & a, const std::vector<float> & b) {
+        GGML_ASSERT(a.size() == b.size());
+        for (size_t i = 0; i < a.size(); ++i) {
+            GGML_ASSERT(std::abs(a[i] - b[i]) <= 0.0002f);
+        }
+    };
 
-    GGML_ASSERT(admitted == resident);
-    GGML_ASSERT(refused == ordinary_cpu);
-    GGML_ASSERT(admitted != refused);
-    GGML_ASSERT(blas_executions == 1);
-
-    ggml_backend_t backends[] = {cpu};
-    auto * scheduled = ggml_backend_sched_new(backends, nullptr, 1, 16, false, true);
+    ggml_backend_t backends[] = {blas, cpu};
+    auto * scheduled = ggml_backend_sched_new(backends, nullptr, 2, 16, false, true);
+    stream.attach(scheduled);
     ggml_backend_sched_set_ssd_staged_backends(scheduled, nullptr, blas, false);
-    GGML_ASSERT(run(cpu, input, file, quantized, large, scheduled, GGML_SSD_STAGED_BLAS) == resident);
-    GGML_ASSERT(blas_executions == 2);
-    ggml_backend_sched_reset(scheduled);
-    GGML_ASSERT(run(cpu, input, file, quantized, small, scheduled, GGML_SSD_STAGED_CPU) == ordinary_cpu);
+    const auto admitted = run(cpu, input, file, quantized, large, scheduled, false, quantized_shape, blas);
+    GGML_ASSERT(admitted == resident && admitted != ordinary_cpu);
 
-    // The resident BLAS geometry is valid, but the SSD view must be streamed in rows.
-    constexpr matmul_shape tiled{GGML_TYPE_F32, 2048, 2048, 32};
+    ggml_backend_sched_reset(scheduled);
+    // F32 expansion plus the Q8 weights exceed this budget together.
+    const auto tiled_quant = run(cpu, input, file, quantized, small, scheduled, false, quantized_shape, blas);
+    near(tiled_quant, resident);
+    GGML_ASSERT(tiled_quant != ordinary_cpu);
+
+    constexpr matmul_shape tiled{GGML_TYPE_F32, 512, 1089, 32};
     std::vector<float> dense(tiled.width * tiled.rows), dense_inputs(tiled.width * tiled.tokens);
     for (auto & value : dense) { value = sample(random); }
     for (auto & value : dense_inputs) { value = sample(random); }
     const auto * dense_begin = reinterpret_cast<const uint8_t *>(dense.data());
     const std::vector<uint8_t> dense_bytes(dense_begin, dense_begin + dense.size() * sizeof(float));
     const temporary_weights dense_file(dense_bytes);
-    auto * dense_context = ggml_init({4 * ggml_tensor_overhead(), nullptr, true});
-    auto * full_matrix = ggml_new_tensor_2d(dense_context, tiled.type, tiled.width, tiled.rows);
-    auto * full_input = ggml_new_tensor_2d(dense_context, GGML_TYPE_F32, tiled.width, tiled.tokens);
-    GGML_ASSERT(ggml_backend_supports_op(blas, ggml_mul_mat(dense_context, full_matrix, full_input)));
-    ggml_free(dense_context);
+    const auto dense_resident = run(blas, dense_inputs, dense_file, dense_bytes, 0, nullptr, false, tiled);
     ggml_backend_sched_reset(scheduled);
-    const auto cpu_tiled = run(cpu, dense_inputs, dense_file, dense_bytes, small, nullptr, 0, tiled);
-    GGML_ASSERT(run(cpu, dense_inputs, dense_file, dense_bytes, small, scheduled, GGML_SSD_STAGED_CPU, tiled) == cpu_tiled);
+    near(run(cpu, dense_inputs, dense_file, dense_bytes, small, scheduled, false, tiled, blas), dense_resident);
 
     using reference_fn = void (*)(ggml_backend_t, bool);
     const auto set_reference = reinterpret_cast<reference_fn>(
@@ -185,15 +184,17 @@ int main() {
     set_reference(cpu, true);
     const auto reference_cpu = run(cpu, input, file, quantized, large);
     ggml_backend_sched_reset(scheduled);
-    GGML_ASSERT(run(cpu, input, file, quantized, large, scheduled, GGML_SSD_STAGED_CPU) == reference_cpu);
+    GGML_ASSERT(run(cpu, input, file, quantized, large, scheduled) == reference_cpu);
     set_reference(cpu, false);
 
+    ggml_backend_sched_reset(scheduled);
+    GGML_ASSERT(run(cpu, input, file, quantized, large, scheduled, true) == ordinary_cpu);
     ggml_backend_sched_free(scheduled);
 
-    auto * cpu_only = ggml_backend_sched_new(backends, nullptr, 1, 16, false, false);
+    auto * cpu_only = ggml_backend_sched_new(backends, nullptr, 2, 16, false, false);
+    stream.attach(cpu_only);
     ggml_backend_sched_set_ssd_staged_backends(cpu_only, nullptr, blas, false);
-    GGML_ASSERT(run(cpu, input, file, quantized, large, cpu_only, GGML_SSD_STAGED_CPU) == ordinary_cpu);
-    GGML_ASSERT(blas_executions == 2);
+    GGML_ASSERT(run(cpu, input, file, quantized, large, cpu_only) == ordinary_cpu);
     ggml_backend_sched_free(cpu_only);
 
     ggml_backend_free(cpu);

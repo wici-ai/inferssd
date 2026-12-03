@@ -2,6 +2,7 @@
 // Every read ring this OS builds, against one fixture: many concurrent reads
 // checked byte for byte, the end of file, a bad descriptor, drain, the
 // counters, and fixed buffers. Windows runs both of its backends.
+#include "io/expert-reads.h"
 #include "io/pool-ring.h"
 #include "platform/file.h"
 #if defined(__linux__)
@@ -260,6 +261,91 @@ template<class Ring> void exercise(const char * label, const fixture & f, bool p
     std::printf("%s: done\n", label);
 }
 
+static void exercise_expert_tiles(const fixture & f) {
+    using ssd::io::expert_read;
+    using ssd::io::expert_subrange;
+    ssd::io::expert_ring ring;
+    const auto initialized = ring.init(2, false);
+#if defined(__linux__)
+    if (!initialized) {
+        std::printf("expert_ring: skipped, native ring unavailable: %s\n", initialized.error.c_str());
+        return;
+    }
+#endif
+    CHECK(initialized);
+    if (!initialized) { return; }
+
+    expert_read ignored;
+    CHECK(!expert_subrange(f.fd, 100, 500, 480, 21, ignored));
+    CHECK(!expert_subrange(f.fd, INT64_MAX - 50, 51, 0, 1, ignored));
+    CHECK(!expert_subrange(f.fd, 100, 500, 0, 0, ignored));
+
+    const uint64_t tail = (f.size / block) * block;
+    std::vector<expert_read> reads(4);
+    CHECK(expert_subrange(f.fd, 1024, 3 * block, 5555, 217, reads[0]));
+    CHECK(expert_subrange(f.fd, tail + 3, f.size - tail - 3, 1199, 22, reads[2]));
+    CHECK(expert_subrange(f.fd, block - 10, 40, 3, 29, reads[3]));
+    CHECK(reads[0].range.offset == block && reads[0].range.nbytes == block);
+    CHECK(reads[2].range.offset == tail && reads[2].range.nbytes == block);
+    CHECK(reads[3].range.offset == 0 && reads[3].range.nbytes == 2 * block);
+
+    aligned_buffer arena(reads.size() * 2 * block);
+    size_t count = 0;
+    ring.read_batch(reads.size(), [&](size_t i) {
+        return std::make_pair(reads[i], arena.data + i * 2 * block);
+    }, [&](size_t i, int32_t bytes) {
+        const auto & request = reads[i];
+        const auto * payload = arena.data + i * 2 * block + request.data_offset;
+        CHECK(request.complete(bytes));
+        CHECK(!request.complete(int32_t(request.data_offset + request.payload - 1)));
+        CHECK(matches(payload, request.payload, request.range.offset + request.data_offset));
+        ++count;
+    });
+    CHECK(count == 3);
+    CHECK(ring.completed() == 3 && ring.pending() == 0);
+
+    // Grouped foreground and lookahead use the same credits as a synchronous batch.
+    ring.enqueue(reads[0], arena.data, 5);
+    ring.enqueue(reads[3], arena.data + 2 * block, 6);
+    CHECK(ring.available() == 0 && ring.pending() == 2 && ring.in_flight() == 0);
+    CHECK(!ring.reap([](const completion &) { CHECK(false); }));
+    CHECK(ring.submit_queued());
+    CHECK(ring.in_flight() == 2 && !ring.submit_queued());
+    size_t reaped = 0;
+    while (ring.in_flight()) {
+        ring.wait_for_completion();
+        ring.reap([&](const completion & done) {
+            CHECK(done.user_data == 5 || done.user_data == 6);
+            const auto & request = done.user_data == 5 ? reads[0] : reads[3];
+            CHECK(request.complete(done.res));
+            ++reaped;
+        });
+    }
+    CHECK(reaped == 2 && ring.available() == 2 && ring.completed() == 5);
+
+    // After a consumer fails, any submitted destination remains alive until
+    // the remaining completion has crossed the common drain boundary.
+    bool failed = false;
+    try {
+        ring.read_batch(2, [&](size_t i) {
+            return std::make_pair(reads[i ? 3 : 0], arena.data + i * 2 * block);
+        }, [](size_t, int32_t) {
+            throw std::runtime_error("fixture consumer failure");
+        });
+    } catch (const std::runtime_error & error) {
+        failed = std::strcmp(error.what(), "fixture consumer failure") == 0;
+    }
+    CHECK(failed && ring.pending() == 0 && !ring.initialized());
+    CHECK(ring.init(1, false));
+    ring.read_batch(1, [&](size_t) {
+        return std::make_pair(reads[0], arena.data);
+    }, [&](size_t, int32_t bytes) {
+        CHECK(reads[0].complete(bytes));
+    });
+    CHECK(ring.available() == 1 && ring.completed() == 1);
+
+}
+
 int main(int argc, char ** argv) {
     // An optional directory argument: direct I/O needs a disk filesystem.
     const fs::path base = argc > 1 ? fs::path(argv[1]) : fs::temp_directory_path();
@@ -285,6 +371,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
     const fixture f {fd, size};
+    exercise_expert_tiles(f);
 
     exercise<ssd::io::pool_ring>("pool_ring", f, true, [](const ssd::io::pool_ring & r) { return r.backend_name(); });
 #if defined(__linux__)

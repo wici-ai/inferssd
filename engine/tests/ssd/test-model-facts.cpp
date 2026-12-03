@@ -51,6 +51,15 @@ static std::string write(const std::filesystem::path & path, const std::vector<t
         gguf_set_val_u32(gguf.get(), key("expert_count").c_str(), 4);
         gguf_set_val_u32(gguf.get(), key("expert_used_count").c_str(), 2);
         gguf_set_val_f32(gguf.get(), key("attention.layer_norm_rms_epsilon").c_str(), 0.5f);
+        if (std::strcmp(arch, "qwen35moe") == 0) {
+            const int32_t sections[] = {8, 8, 8, 8};
+            gguf_set_arr_data(gguf.get(), key("rope.dimension_sections").c_str(), GGUF_TYPE_INT32, sections, 4);
+            gguf_set_val_u32(gguf.get(), key("ssm.conv_kernel").c_str(), 4);
+            gguf_set_val_u32(gguf.get(), key("ssm.inner_size").c_str(), 64);
+            gguf_set_val_u32(gguf.get(), key("ssm.state_size").c_str(), 32);
+            gguf_set_val_u32(gguf.get(), key("ssm.time_step_rank").c_str(), 2);
+            gguf_set_val_u32(gguf.get(), key("ssm.group_count").c_str(), 1);
+        }
         const bool pattern[3] = { true, false, true };
         gguf_set_arr_data(gguf.get(), key("test_pattern").c_str(), GGUF_TYPE_BOOL, pattern, 3);
         gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "gpt2");
@@ -104,16 +113,16 @@ static void scaled_expert_facts(const std::filesystem::path & directory) {
         { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
         { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
     };
-    const auto path = write(directory / "mellum-unscaled.gguf", weights, true, 0, 1, 3, "mellum");
+    const auto path = write(directory / "qwen35moe-unscaled.gguf", weights, true, 0, 1, 3, "qwen35moe");
     const json plain = facts(path);
     require(plain["experts"].is_object() && plain["experts"]["grouped_executor"] == true,
-            "unscaled Mellum should use the grouped executor");
+            "unscaled Qwen3.5 MoE should use the grouped executor");
     const auto params = llama_model_default_params();
     require(llama_ssd_grouped_expert_sources({ path }, params) == std::vector<std::string>{ path },
-            "automatic fit should resolve the grouped Mellum's model shard");
+            "automatic fit should resolve the grouped Qwen3.5 MoE's model shard");
     for (const char * sidecar : { "blk.0.ffn_up_exps.scale", "blk.0.ffn_up_exps.input_scale" }) {
         weights.push_back({ sidecar, GGML_TYPE_F32, { 4, 1, 1 } });
-        const auto scaled_path = write(directory / "mellum-scaled.gguf", weights, true, 0, 1, 4, "mellum");
+        const auto scaled_path = write(directory / "qwen35moe-scaled.gguf", weights, true, 0, 1, 4, "qwen35moe");
         const json scaled = facts(scaled_path);
         require(llama_ssd_grouped_expert_sources({ scaled_path }, params).empty(),
                 "automatic fit must retain the ordinary route for scaled experts");

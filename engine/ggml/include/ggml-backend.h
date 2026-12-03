@@ -385,6 +385,7 @@ extern "C" {
     // stream_copy is not called for them. stream_copy: the weight's bytes in its copy (item: its index in that order)
     // before the work the backend queues next. stream_release: the work queued on the backend that reads the item's
     // copy is all queued.
+    struct ggml_ssd_matmul_backend;
     struct ggml_backend_sched_ssd_hooks {
         uint32_t version;
         size_t size;
@@ -396,6 +397,10 @@ extern "C" {
         void (*phase)(void *, int);
         void (*stats)(void *, struct ggml_backend_sched_ssd_copy_stats *);
         void (*reset)(void *);
+        // Run the selected split on bounded file tiles. False declines the
+        // operation for CPU replay. A completed read error is propagated.
+        bool (*stream_matmul)(void *, ggml_backend_t, ggml_backend_t, struct ggml_tensor *,
+                             const struct ggml_ssd_matmul_backend *, size_t, enum ggml_status *);
     };
     GGML_API void ggml_backend_sched_set_ssd_runtime(ggml_backend_sched_t sched,
         const struct ggml_backend_sched_ssd_hooks * hooks, void * userdata);

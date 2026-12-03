@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Amazon Ergo
 
-InferSSD's bundled engine reads `ergo` GGUF weights. Use `inferssd serve` or `inferssd cli` with a compatible local Ergo GGUF or a Hub repository that publishes one. On Windows x64 and Apple Silicon, the shared launch strategy assigns an SSD budget when the engine's tensor facts exceed available weight memory. [llama.cpp Ergo backport source](https://github.com/ggml-org/llama.cpp/pull/33485)
+InferSSD's bundled engine reads `ergo` GGUF weights. Use `inferssd serve` or `inferssd cli` with a compatible local Ergo GGUF or a Hub repository that publishes one. The engine measures the available memory at launch and streams weights that exceed its fit budget. [llama.cpp Ergo backport source](https://github.com/ggml-org/llama.cpp/pull/33485)
 
 Amazon publishes the original model as 65 Hugging Face safetensors shards with MXFP4 routed experts and BF16 weights. Use the backported converter to create GGUF before launching those weights. The source tensor data totals about 626 GB. Plan for about 1.25 TB of space if the source and GGUF will share a disk, plus working space. Keep all converted GGUF shards together on a local SSD and pass the first shard as `-m`. [Amazon Ergo checkpoint](https://huggingface.co/Amazon-FMR/Ergo)
 
@@ -31,18 +31,21 @@ From the InferSSD checkout, install the bundled converter's dependencies in a Py
 python -m pip install -r engine/requirements/requirements-convert_hf_to_gguf.txt
 ```
 
-Use the path to a complete Amazon Ergo snapshot and choose an output path on a local SSD. The bundled `convert_hf_to_gguf.py` reads large local MXFP4 Ergo tensors in slices. It preserves MXFP4 routed experts, uses BF16 for eligible matrices with `--outtype bf16`, and keeps F32 where required. The resumable command below uses the same model and writer and resumes at the last completed shard. Keep the hidden `.Ergo.gguf.streaming` directory next to the output shards for the resume records and SHA-256 digests. Add `--plan` to print the shard sizes without writing GGUF files. The resumable command keeps 16 GiB of free disk space by default.
+Use the path to a complete Amazon Ergo snapshot and an empty output directory on a local SSD. With default lazy loading, the bundled `convert_hf_to_gguf.py` reads large local tensors in slices. It preserves MXFP4 routed experts, uses BF16 for eligible matrices with `--outtype bf16`, and keeps F32 where required. Add `--dry-run` to print the planned GGUF shard sizes before writing. If conversion is interrupted, restart in an empty output directory and use only the completed shard set.
 
 ```sh
-python engine/convert_ergo_streaming.py /path/to/Ergo --outfile /ssd/Ergo.gguf
-inferssd serve -m /ssd/Ergo-00001-of-00045.gguf --context 2048 --no-mmproj
+mkdir -p /ssd/Ergo-GGUF
+python engine/convert_hf_to_gguf.py /path/to/Ergo --outtype bf16 --split-max-size 16G \
+  --outfile /ssd/Ergo-GGUF/Ergo.gguf --torch-threads 2
+inferssd serve -m /ssd/Ergo-GGUF/Ergo-00001-of-00045.gguf --context 2048 --no-mmproj
 ```
 
 On Windows, run the same conversion from the InferSSD checkout in PowerShell. Use the drive and snapshot paths on your machine.
 
 ```powershell
-& .\.venv\Scripts\python.exe engine\convert_ergo_streaming.py D:\models\Ergo --outfile D:\models\Ergo-GGUF\Ergo.gguf --threads 2
-inferssd.exe serve -m D:\models\Ergo-GGUF\Ergo-00001-of-00045.gguf --context 2048 --no-mmproj
+New-Item -ItemType Directory 'D:\models\Ergo-GGUF'
+& .\.venv\Scripts\python.exe engine\convert_hf_to_gguf.py 'D:\models\Ergo' --outtype bf16 --split-max-size 16G --outfile 'D:\models\Ergo-GGUF\Ergo.gguf' --torch-threads 2
+inferssd.exe serve -m 'D:\models\Ergo-GGUF\Ergo-00001-of-00045.gguf' --context 2048 --no-mmproj
 ```
 
 The plan for revision `5700ec7df58ec686f71aff5705e640c03aa530f9` produces 45 shards totaling about 622 GB. Use the first shard path reported by your own conversion. Full-size Ergo throughput depends on CPU throughput and the effective SSD read rate. The attention, shared and eight routed experts per token, and output projections together require tens of gigabytes of weights if absent from cache. Context, activation and weight memory have separate allocations. [Amazon Ergo revision](https://huggingface.co/Amazon-FMR/Ergo/tree/5700ec7df58ec686f71aff5705e640c03aa530f9)
@@ -52,17 +55,17 @@ placement. The underlying server logs `InferSSD native SSD weights` when it
 uses the direct weight path.
 
 ```sh
-inferssd cli -m /ssd/Ergo-00001-of-00045.gguf --context 256 --no-mmproj \
+inferssd cli -m /ssd/Ergo-GGUF/Ergo-00001-of-00045.gguf --context 256 --no-mmproj \
   -p "What is the capital of France?" -n 4
 ```
 
 ## Validate on Windows or macOS
 
-The synthetic fixture covers four layers with local and global attention, a dense feed-forward block, shared experts, and MXFP4 routed experts. Generate and convert it with the bundled tools. Use the `.exe` binaries on Windows.
+The synthetic fixture covers four layers with local and global attention, a dense feed-forward block, shared experts, and MXFP4 routed experts. Generate its indexed Safetensors shards and convert them with the bundled tools. Use the `.exe` binaries on Windows.
 
 ```sh
-python tests/integration/fixtures/make-ergo-fixture.py ergo-hf-fixture
-python engine/convert_hf_to_gguf.py ergo-hf-fixture --outtype auto --outfile ergo-fixture.gguf
+python tests/integration/fixtures/make-ergo-fixture.py ergo-hf-fixture --shards 3
+python engine/convert_hf_to_gguf.py ergo-hf-fixture --outtype bf16 --outfile ergo-fixture.gguf
 python tests/integration/llama-ssd-ergo.py /path/to/installed/bin/inferssd-server ergo-fixture.gguf ergo-evidence --inferssd /path/to/installed/bin/inferssd
 ```
 

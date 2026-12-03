@@ -39,8 +39,7 @@ class Planned:
     threads: Threads
     server_args: tuple[str, ...]
     receipt: dict[str, object]
-    # A derived strategy prefills each prompt in one pass (-b and -ub as large as the context);
-    # a skipped one leaves the launch's sizes.
+    # The native grouped executor can request one pass per prompt.
     one_pass: bool = False
     # the MTP head the server drafts with, which the expert sources list too
     draft_head: Optional[str] = None
@@ -61,9 +60,6 @@ class DraftHead:
 
 # The draft tokens a step verifies at most with an MTP head; the server drafts the length that pays.
 DRAFT_MAX = 3
-# The native direct reader is enabled on the desktop packages. The budget leaves room
-# for the process, KV cache and compute buffers beside the staged weight pages.
-WEIGHT_STREAMING_PLATFORMS = ("darwin", "windows")
 SSD_WEIGHT_BUDGET_OPTION = "--ssd-weight-budget-mib"
 SSD_WEIGHT_AUTO_OPTION = "--ssd-weight-auto-host-bytes"
 MIN_WEIGHT_BUDGET_MIB = 2
@@ -105,9 +101,8 @@ def plan(
     gpu_backends: Optional[tuple[str, ...]] = None,
     placement: Sequence[str] = (),
     *,
-    fit_layers: bool = False,
+    native_fit: bool = False,
     draft_head: Optional[DraftHead] = None,
-    benchmark: bool = True,
 ) -> Planned:
     """SETTINGS and the user's THREADS completed by the strategy for this launch.
 
@@ -119,19 +114,14 @@ def plan(
     head published with the model. Unless the user configures speculative
     decoding, the launch drafts with it where that can be faster on this
     machine, the head's memory counted; the server then drafts the length that
-    pays as it runs, down to none. With BENCHMARK disabled, the live profile
-    reader uses OS facts and current saved measurements without timing new ones.
+    pays as it runs, down to none.
     """
 
     def skipped(reason: str) -> Planned:
         s.emit("inferssd launch: no launch strategy: " + reason + "\n", "stderr")
         return Planned(settings, threads, (), {"skipped": reason})
 
-    text = (
-        s.value("machine_characteristics")
-        if benchmark
-        else s.value("machine_characteristics", "facts-only")
-    )
+    text = s.value("machine_characteristics")
     if text is None:
         return skipped("no machine characteristics")
     characteristics = loads(cast(str, text))
@@ -163,7 +153,7 @@ def plan(
             model_drive_key=key,
             vram_reserve_mib=cast(int, reserve.value) if reserve.origin != "default" else None,
             force_unified="GGML_CUDA_ENABLE_UNIFIED_MEMORY" in s.env,
-            fit_layers=fit_layers,
+            native_fit=native_fit,
         )
 
     try:
@@ -210,8 +200,7 @@ def plan(
             "dropped": list(applied.dropped),
             "notes": list(strategy.notes),
         }
-        # One pass a prompt saves the weight reads a pass makes: a model with routed experts reads
-        # the experts each pass routes to; one without them reads none of its weights a pass.
+        # Fewer passes save expert reads when native placement selects grouped SSD routing.
         return Planned(
             applied.settings,
             applied.threads,

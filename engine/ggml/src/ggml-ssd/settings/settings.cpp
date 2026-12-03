@@ -338,6 +338,13 @@ void snapshot::use_model_expert_sources(const std::vector<std::string> & paths) 
     }
 }
 
+void snapshot::clear_model_expert_sources() {
+    auto & setting = values_.at("expert.source");
+    if (!sources()->empty()) {
+        setting = {std::vector<std::string>{}, "default", "registry", ""};
+    }
+}
+
 result<void> snapshot::use_fitted_expert_costs(const std::string & literal) {
     auto & setting = values_.at("place.costs");
     if (setting.origin != "default" || literal.empty()) { return {}; }

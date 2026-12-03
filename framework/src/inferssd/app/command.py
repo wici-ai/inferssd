@@ -68,23 +68,10 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
         )
         if mode == "serve":
             parser.add_argument(
-                "--model-draft",
-                "--spec-draft-model",
-                type=Path,
-                help="compatible local draft or assistant GGUF for speculative decoding",
-            )
-            parser.add_argument(
                 "--host",
                 default=LOOPBACK,
                 help="IPv4 address to listen on: 127.0.0.1 (default) is this machine only; "
                 "0.0.0.0 also accepts other devices on your network",
-            )
-            task = parser.add_mutually_exclusive_group()
-            task.add_argument(
-                "--embedding", "--embeddings", action="store_true", help="serve the embeddings API"
-            )
-            task.add_argument(
-                "--rerank", "--reranking", action="store_true", help="serve the reranking API"
             )
         typed_command.gpu_options(parser)
         parser.add_argument("--port", type=int, default=8080)
@@ -205,11 +192,6 @@ def run(args: argparse.Namespace) -> int:
     projector = args.mmproj.expanduser().absolute() if args.mmproj else None
     if projector is not None and not projector.is_file():
         raise ValueError(f"projector file does not exist: {projector}")
-    draft_model = None
-    if args.command == "serve" and args.model_draft:
-        draft_model = args.model_draft.expanduser().absolute()
-        if not draft_model.is_file():
-            raise ValueError(f"draft model file does not exist: {draft_model}")
     resources = args.resources or installed_resources()
     if not resources.is_file():
         raise ValueError(
@@ -276,16 +258,6 @@ def run(args: argparse.Namespace) -> int:
     # serve and cli run for a person, for as long as they like: without the per-layer events.
     if not args.layer_events:
         command.append("--no-layer-events")
-    if args.command == "serve":
-        server_flags: list[str] = []
-        if draft_model is not None:
-            server_flags.extend(["--spec-draft-model", str(draft_model)])
-        if args.embedding:
-            server_flags.append("--embedding")
-        elif args.rerank:
-            server_flags.append("--reranking")
-        if server_flags:
-            command.extend(["--", *server_flags])
     launch = parser.parse_args(command)
     if args.command == "serve":
         print(f"Starting API at http://{connect_host(host)}:{args.port}/v1", file=sys.stderr)

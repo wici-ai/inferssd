@@ -89,7 +89,8 @@ def test_windows_qwen4exp_command_uses_the_model_template_and_settings_envelope(
     # No scope: host.budget_mib reaches the server through its settings file, as given.
     assert expected["scope"] == [] and not any(word.startswith("--ssd-host") for word in argv)
     settings = expected["settings"]["C:\\inferssd\\runs\\qwen4exp\\settings.ssd"]
-    assert "host.budget_mib = 14336" in settings and json.dumps(case["shards"]) in settings
+    assert "host.budget_mib = 14336" in settings and "expert.source" not in settings
+    assert "--defer-experts" not in argv
 
 
 def test_windows_passes_cli_settings_and_pins_threads():

@@ -268,44 +268,6 @@ llama_kv_cache * llama_kv_cache_iswa::get_swa() const {
     return kv_swa.get();
 }
 
-llama_memory_context_ptr llama_kv_cache_iswa_readonly::init_batch(
-        llama_batch_allocr & balloc, uint32_t n_ubatch, bool) {
-    std::vector<llama_ubatch> ubatches;
-    llama_kv_cache::slot_info_vec_t base;
-    llama_kv_cache::slot_info_vec_t swa;
-    const auto slot = [](const llama_kv_cache & cache, llama_seq_id seq_id) {
-        llama_kv_cache::slot_info out;
-        const auto stream = cache.get_stream(seq_id);
-        out.s0 = out.s1 = stream;
-        out.strm = {int32_t(stream)};
-        out.idxs.resize(1);
-        return out;
-    };
-    balloc.split_reset();
-    while (true) {
-        auto ubatch = balloc.split_seq(n_ubatch);
-        if (ubatch.n_tokens == 0) {
-            break;
-        }
-        if (ubatch.n_seqs_unq != 1 || ubatch.seq_id_unq[0] >= int32_t(target.get_base()->get_n_seq_max())) {
-            return std::make_unique<llama_kv_cache_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
-        }
-        const auto seq = ubatch.seq_id_unq[0];
-        base.push_back(slot(*target.get_base(), seq));
-        swa .push_back(slot(*target.get_swa(), seq));
-        ubatches.push_back(std::move(ubatch));
-    }
-    return std::make_unique<llama_kv_cache_iswa_context>(&target, std::move(base), std::move(swa), std::move(ubatches), true);
-}
-
-llama_memory_context_ptr llama_kv_cache_iswa_readonly::init_full() {
-    return std::make_unique<llama_kv_cache_iswa_context>(&target, 0);
-}
-
-llama_memory_context_ptr llama_kv_cache_iswa_readonly::init_update(llama_context *, bool) {
-    return std::make_unique<llama_kv_cache_iswa_context>(LLAMA_MEMORY_STATUS_NO_UPDATE);
-}
-
 //
 // llama_kv_cache_iswa_context
 //
@@ -317,12 +279,6 @@ llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(
     ctx_base(kv->get_base()->init_full()),
     ctx_swa (kv->get_swa ()->init_full()),
     status(llama_memory_status_combine(ctx_base->get_status(), ctx_swa->get_status())) {
-}
-
-llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(llama_kv_cache_iswa * kv, llama_seq_id seq_id) :
-    ctx_base(std::make_unique<llama_kv_cache_context>(kv->get_base(), seq_id)),
-    ctx_swa (std::make_unique<llama_kv_cache_context>(kv->get_swa (), seq_id)),
-    status(LLAMA_MEMORY_STATUS_SUCCESS) {
 }
 
 llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(
@@ -338,12 +294,11 @@ llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(
         llama_kv_cache_iswa * kv,
         slot_info_vec_t sinfos_base,
         slot_info_vec_t sinfos_swa,
-        std::vector<llama_ubatch> ubatches,
-        bool read_only) :
+        std::vector<llama_ubatch> ubatches) :
     ubatches(std::move(ubatches)),
     // note: here we copy the ubatches. not sure if this is ideal
-    ctx_base(new llama_kv_cache_context(kv->get_base(), std::move(sinfos_base), this->ubatches, read_only)),
-    ctx_swa (new llama_kv_cache_context(kv->get_swa (), std::move(sinfos_swa),  this->ubatches, read_only)),
+    ctx_base(new llama_kv_cache_context(kv->get_base(), std::move(sinfos_base), this->ubatches)),
+    ctx_swa (new llama_kv_cache_context(kv->get_swa (), std::move(sinfos_swa),  this->ubatches)),
     status(llama_memory_status_combine(ctx_base->get_status(), ctx_swa->get_status())) {
 }
 

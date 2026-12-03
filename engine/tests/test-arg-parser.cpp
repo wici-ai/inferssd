@@ -58,8 +58,36 @@ static void test_ple_args() {
 #endif
 }
 
+static void test_ssd_weight_fit_args() {
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+    printf("test-arg-parser: test native SSD weight fitting and MTP shard arguments\n\n");
+    common_params auto_weights;
+    std::vector<std::string> argv = {
+        "binary_name", "-m", "model.gguf", "--fit", "on", "--ssd-weight-auto-host-bytes", "4294967296",
+        "--ple", "other-shard.gguf", "--spec-type", "draft-mtp", "--spec-draft-model", "mtp-head.gguf",
+    };
+    assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), auto_weights, LLAMA_EXAMPLE_SERVER));
+    assert(auto_weights.fit_params && auto_weights.ssd_enabled);
+    assert(auto_weights.ssd_weight_auto_host_bytes == 4294967296ULL);
+    assert(!auto_weights.ssd_weight_budget);
+    assert(!auto_weights.main_gpu_explicit);
+    assert(common_model_params_to_llama(auto_weights).split_mode == LLAMA_SPLIT_MODE_LAYER);
+    const std::vector<std::string> paths = {"model.gguf", "other-shard.gguf", "mtp-head.gguf"};
+    assert(auto_weights.model.get_paths() == paths);
+
+    common_params explicit_weights;
+    argv = {"binary_name", "-m", "model.gguf", "--ssd-weight-budget-mib", "64", "--split-mode", "none", "-mg", "0"};
+    assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), explicit_weights, LLAMA_EXAMPLE_SERVER));
+    assert(explicit_weights.ssd_enabled && explicit_weights.ssd_weight_budget == (64ULL << 20));
+    assert(!explicit_weights.ssd_weight_auto_host_bytes);
+    assert(explicit_weights.main_gpu_explicit);
+    assert(common_model_params_to_llama(explicit_weights).split_mode == LLAMA_SPLIT_MODE_NONE);
+#endif
+}
+
 int main(int argc, char ** args) {
     test_ple_args();
+    test_ssd_weight_fit_args();
     if (argc == 2 && std::string(args[1]) == "--ple-only") {
         return 0;
     }

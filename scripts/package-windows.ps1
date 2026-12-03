@@ -5,9 +5,10 @@ param(
   [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\dist'),
   [string]$BuildDirectory = '',
   [int]$Jobs = 2,
-  # Ship native Turing and Ampere kernels so their first SSD prefill can run without compiling PTX.
-  # Keep ggml-cuda's other architectures except 121a, which is for GB10.
-  [string]$CudaArchitectures = '50-virtual;61-virtual;70-virtual;75-real;75-virtual;80-real;80-virtual;86-real;89-real;120a-real',
+  # ggml-cuda's default for a CUDA 12.8+ toolkit (engine/ggml/src/ggml-cuda/CMakeLists.txt): PTX for
+  # Maxwell, Pascal, Volta, Turing and Ampere, compiled by the driver on first use, and real code for
+  # Ampere, Ada and Blackwell. Its 121a-real is left out: only the GB10, which runs no x64 Windows, has it.
+  [string]$CudaArchitectures = '50-virtual;61-virtual;70-virtual;75-virtual;80-virtual;86-real;89-real;120a-real',
   # The driver of the CUDA toolkit this package is built with (12.9 Update 1): the oldest that runs its
   # runtime and compiles its PTX.
   [string]$MinimumNvidiaDriver = '576.57',
@@ -48,8 +49,7 @@ function Remove-StagedDirectory([string]$Path) {
 try {
   $configure = @('-S', $root, '-B', $build, '-DGGML_NATIVE=OFF', '-DGGML_BACKEND_DL=OFF',
     '-DGGML_CPU_ALL_VARIANTS=OFF', '-DGGML_OPENMP=OFF', '-DLLAMA_OPENSSL=OFF', '-DLLAMA_BUILD_TESTS=OFF')
-  $targets = @('inferssd-server', 'inferssd-cpuprobe', 'inferssd-ssdprobe',
-    'llama-diffusion-cli', 'llama-mtmd-cli', 'llama-tts')
+  $targets = @('inferssd-server', 'inferssd-cpuprobe', 'inferssd-ssdprobe')
   if ($Backend -eq 'cuda') {
     $cuda = $env:CUDA_PATH.Replace('\', '/')
     # The package runs on every GPU its toolkit compiles for: its first architecture is the toolkit's
@@ -136,7 +136,6 @@ try {
     $version = (& $command --version --json | ConvertFrom-Json)
     if ($LASTEXITCODE -ne 0 -or !$version.label) { throw 'The packaged command has no valid build label.' }
     Native $command @('serve', '--help')
-    Native $command @('llama', 'version')
   } finally { $env:INFERSSD_RESOURCES = $previousResources }
   if ($version.version -notmatch '^[0-9]{6}\.[1-9][0-9]*$') { throw 'The packaged command has no <yymmdd>.<build> version.' }
   $name = 'inferssd-' + $version.version + '-' + $suffix

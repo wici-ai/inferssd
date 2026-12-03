@@ -140,7 +140,8 @@ def test_the_strategy_drafts_with_the_head_and_reads_its_experts(tmp_path):
         "--spec-draft-n-max",
         "3",
     ]
-    assert native(out, spec).at("expert.source").value == (spec.model, head)
+    # The native parser adds the MTP head to the model's shards before fitting.
+    assert native(out, spec).at("expert.source").origin == "default"
     notes = line["strategy"]["notes"]
     assert f"draft head: {head}, drafts of up to 3 tokens" in notes
     assert notes[-1].startswith("draft head: loaded; drafting 3 a step, all accepted, costs ")
@@ -180,10 +181,10 @@ def test_desktop_with_oversized_weights_still_prices_the_mtp_candidate(tmp_path)
 
     assert result.code == 0 and receipt["ssd_weights"]["mode"] == "auto"
     assert result.argv[result.argv.index("--spec-draft-model") + 1] == head
-    assert result.argv[result.argv.index("--ssd-weight-auto-host-bytes") + 1] == str(256 << 20)
+    assert result.argv[result.argv.index("--ssd-weight-auto-host-bytes") + 1] == str(4 << 30)
     (fact,) = asked(result, "decode_probe")
     request = decode_steps.Request.parse(fact.arguments)
-    assert request.argv[request.argv.index("--ssd-weight-auto-host-bytes") + 1] == str(256 << 20)
+    assert request.argv[request.argv.index("--ssd-weight-auto-host-bytes") + 1] == str(4 << 30)
 
 
 @linux_launch
@@ -191,7 +192,7 @@ def test_a_head_that_cannot_pay_is_left_out(tmp_path):
     inputs, spec, adapter, out, head = flash_launch(tmp_path, measured=NEVER)
     result, line, _ = resolved(inputs, spec, adapter, out)
     assert result.code == 0 and "--spec-type" not in result.argv and head not in result.argv
-    assert native(out, spec).at("expert.source").value == (spec.model,)
+    assert native(out, spec).at("expert.source").origin == "default"
     note = line["strategy"]["notes"][-1]
     assert note.startswith(f"draft head: {head} left out; no draft length costs less than the ")
     # The launch is the one derived without the head.
@@ -239,7 +240,7 @@ def test_without_a_head_nothing_drafts(tmp_path):
     inputs, spec, adapter, out, _ = flash_launch(tmp_path, head=False)
     result, _, stderr = resolved(inputs, spec, adapter, out)
     assert result.code == 0 and "--spec-type" not in result.argv
-    assert native(out, spec).at("expert.source").value == (spec.model,)
+    assert native(out, spec).at("expert.source").origin == "default"
     assert not any(asked(result, name) for name in DRAFT_FACTS) and stderr == ""
 
 

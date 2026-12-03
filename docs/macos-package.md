@@ -14,7 +14,7 @@ an installer from a release builds that release from source, as before. So does 
 
 ## What it is
 
-One archive, `inferssd-<version>-macos-arm64.tar.gz`, named by the
+One archive, `inferssd-<version>-macos-arm64.tar.gz`, about 30 MB, 80 MB unpacked, named by the
 build's [version](engine-resources.md), `<yymmdd>.<build>` (`inferssd-261119.301-macos-arm64`). A
 package built outside a release, by hand, is never published:
 
@@ -23,7 +23,6 @@ inferssd-<version>-macos-arm64/
   bin/inferssd               the command, on the package's own Python
   bin/inferssd-server        the engine, its libraries beside it
   bin/inferssd-cpuprobe, bin/inferssd-ssdprobe
-  bin/llama-*                inference and utilities from the same engine
   python/                    CPython 3.12 with the framework and Hugging Face support
   templates/                 the models' chat templates
   engine-resources.json      the engine descriptor, with paths relative to it

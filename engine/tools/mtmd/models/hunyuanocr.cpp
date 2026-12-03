@@ -4,7 +4,6 @@ ggml_cgraph * clip_graph_hunyuanocr::build() {
     const int merge = hparams.n_merge;
     const int pw    = n_patches_x;
     const int ph    = n_patches_y;
-    const bool flash = proj_type == PROJECTOR_TYPE_HY_V4_FLASH;
 
     // Position embedding interpolation.
     // HunyuanVL needs scale factors sf=(target+0.1)/n_grid, which the standard
@@ -14,7 +13,7 @@ ggml_cgraph * clip_graph_hunyuanocr::build() {
     // HunyuanOCR uses the same square layout and the standard ratio-based
     // interpolation provided by resize_position_embeddings().
     ggml_tensor * pos_embd = nullptr;
-    if ((proj_type == PROJECTOR_TYPE_HUNYUANVL || flash) && model.position_embeddings) {
+    if (proj_type == PROJECTOR_TYPE_HUNYUANVL && model.position_embeddings) {
         pos_embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, ph * pw);
         ggml_set_name(pos_embd, "hunyuanvl_pos_embd");
         ggml_set_input(pos_embd);
@@ -38,7 +37,7 @@ ggml_cgraph * clip_graph_hunyuanocr::build() {
     if (model.mm_0_b) {
         cur = ggml_add(ctx0, cur, ggml_reshape_3d(ctx0, model.mm_0_b, 1, 1, model.mm_0_b->ne[0]));
     }
-    cur = flash ? ggml_gelu_erf(ctx0, cur) : ggml_gelu(ctx0, cur);
+    cur = ggml_gelu(ctx0, cur);
     cur = ggml_conv_2d(ctx0, model.mm_1_w, cur, 1, 1, 0, 0, 1, 1);
     if (model.mm_1_b) {
         cur = ggml_add(ctx0, cur, ggml_reshape_3d(ctx0, model.mm_1_b, 1, 1, model.mm_1_b->ne[0]));
@@ -57,19 +56,17 @@ ggml_cgraph * clip_graph_hunyuanocr::build() {
     cur = ggml_permute(ctx0, cur, 1, 2, 0, 3);
     cur = ggml_cont_2d(ctx0, cur, idim, (ow + 1) * oh);
 
-    if (!flash) {
-        // project to LLM hidden size
-        cur = build_mm(model.mm_model_proj, cur);
-        if (model.mm_model_proj_b) {
-            cur = ggml_add(ctx0, cur, model.mm_model_proj_b);
-        }
-
-        // wrap with begin/end tokens
-        cur = ggml_concat(ctx0, ggml_reshape_2d(ctx0, model.mm_img_begin, model.mm_img_begin->ne[0], 1), cur, 1);
-        cur = ggml_concat(ctx0, cur, ggml_reshape_2d(ctx0, model.mm_img_end, model.mm_img_end->ne[0], 1), 1);
-
-        cur = build_norm(cur, model.mm_post_norm_w, nullptr, NORM_TYPE_RMS, eps, -1);
+    // project to LLM hidden size
+    cur = build_mm(model.mm_model_proj, cur);
+    if (model.mm_model_proj_b) {
+        cur = ggml_add(ctx0, cur, model.mm_model_proj_b);
     }
+
+    // wrap with begin/end tokens
+    cur = ggml_concat(ctx0, ggml_reshape_2d(ctx0, model.mm_img_begin, model.mm_img_begin->ne[0], 1), cur, 1);
+    cur = ggml_concat(ctx0, cur, ggml_reshape_2d(ctx0, model.mm_img_end, model.mm_img_end->ne[0], 1), 1);
+
+    cur = build_norm(cur, model.mm_post_norm_w, nullptr, NORM_TYPE_RMS, eps, -1);
 
     ggml_build_forward_expand(gf, cur);
     return gf;

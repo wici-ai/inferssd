@@ -1,7 +1,6 @@
 #include "arg.h"
 #include "chat.h"
 #include "common.h"
-#include "inferssd/options.h"
 #include "llama.h"
 #include "log.h"
 
@@ -512,7 +511,7 @@ static void diffusion_generate(llama_context *          ctx,
     n_generated = params.max_length;
 }
 
-static std::string format_input_text(const std::string & prompt, const std::string & system_prompt, bool use_chat_template, const llama_model * model) {
+static std::string format_input_text(const std::string & prompt, const std::string & system_prompt, bool use_chat_template, llama_model * model) {
     if (!use_chat_template) {
         return prompt;
     }
@@ -551,33 +550,46 @@ int main(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_DIFFUSION)) {
         return 1;
     }
-    const auto & diffusion = params.diffusion;
-    if (diffusion.steps <= 0 || diffusion.eps < 0 || diffusion.block_length < 0 ||
-            (diffusion.eps == 0) == (diffusion.block_length == 0)) {
-        LOG_ERR("error: choose positive diffusion steps and exactly one of --diffusion-eps and --diffusion-block-length\n");
-        return 1;
-    }
 
     llama_backend_init();
-    params.warmup = false;
-    common_ssd_enable_auto_host_limit(params);
-    auto initialized = common_init_from_params(params);
-    const llama_model * model = initialized->model();
+
+    llama_model_params model_params = llama_model_default_params();
+    model_params.n_gpu_layers       = params.n_gpu_layers;
+    model_params.devices            = params.devices.data();
+    model_params.use_mmap           = params.use_mmap;
+    model_params.use_direct_io      = params.use_direct_io;
+    model_params.use_mlock          = params.use_mlock;
+    model_params.check_tensors      = params.check_tensors;
+
+    llama_model * model = llama_model_load_from_file(params.model.path.c_str(), model_params);
     if (!model) {
         LOG_ERR("error: failed to load model '%s'\n", params.model.path.c_str());
         return 1;
     }
 
     if (!llama_model_is_diffusion(model)) {
-        LOG_ERR("error: unsupported model for diffusion\n");
+        LOG_ERR("error: unsupported model for diffusion");
+        llama_model_free(model);
         return 1;
     }
 
-    llama_context * ctx = initialized->context();
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx                = params.n_ctx;
+    ctx_params.n_batch              = params.n_batch;
+    ctx_params.n_ubatch             = params.n_ubatch;
+    ctx_params.flash_attn_type      = params.flash_attn_type;
+    ctx_params.no_perf              = params.no_perf;
+    ctx_params.type_k               = params.cache_type_k;
+    ctx_params.type_v               = params.cache_type_v;
+
+    llama_context * ctx = llama_init_from_model(model, ctx_params);
     if (!ctx) {
         LOG_ERR("error: failed to create context\n");
+        llama_model_free(model);
         return 1;
     }
+
+    llama_set_n_threads(ctx, params.cpuparams.n_threads, params.cpuparams_batch.n_threads);
 
     const llama_vocab * vocab            = llama_model_get_vocab(model);
 
@@ -589,28 +601,22 @@ int main(int argc, char ** argv) {
                                                             /*parse special*/ true);
 
     int n_input = input_tokens.size();
-    const uint32_t max_length = std::min({llama_n_ctx(ctx), llama_n_batch(ctx), llama_n_ubatch(ctx)});
-    if (static_cast<uint32_t>(n_input) >= max_length) {
-        LOG_ERR("error: input too long (%d tokens), max diffusion length is %u\n", n_input, max_length);
-        return 1;
-    }
-    if (diffusion.block_length && (max_length % diffusion.block_length != 0 ||
-            diffusion.steps % (max_length / diffusion.block_length) != 0)) {
-        LOG_ERR("error: the %u-token diffusion batch and step count do not align with the requested block length\n",
-                max_length);
+
+    if (static_cast<uint32_t>(n_input) >= llama_n_ctx(ctx)) {
+        LOG_ERR("error: input too long (%d tokens), max context is %d\n", n_input, llama_n_ctx(ctx));
+        llama_free(ctx);
+        llama_model_free(model);
         return 1;
     }
 
     llama_token mask_token_id = llama_vocab_mask(vocab);
-    if (mask_token_id == LLAMA_TOKEN_NULL) {
-        LOG_ERR("error: diffusion model has no mask token\n");
-        return 1;
-    }
+
+    GGML_ASSERT(mask_token_id != LLAMA_TOKEN_NULL);
 
     bool visual_mode = params.diffusion.visual_mode;
 
     int32_t                  n_generated = 0;
-    std::vector<llama_token> output_tokens(max_length);
+    std::vector<llama_token> output_tokens(params.n_ubatch);
 
     struct diffusion_params diff_params;
 
@@ -620,6 +626,9 @@ int main(int argc, char ** argv) {
     } else {
         diff_params.shift_logits = true;
     }
+
+    //Use either eps or block length, but not both
+    GGML_ASSERT((params.diffusion.eps == 0) ^ (params.diffusion.block_length == 0));
 
     if (params.diffusion.eps) {
         diff_params.schedule = TIMESTEP_BASED;
@@ -634,7 +643,7 @@ int main(int argc, char ** argv) {
     diff_params.temperature      = params.sampling.temp;
     diff_params.steps            = params.diffusion.steps;
     diff_params.algorithm        = static_cast<diffusion_algorithm>(params.diffusion.algorithm);
-    diff_params.max_length       = max_length;
+    diff_params.max_length       = params.n_ubatch;
     diff_params.top_p            = params.sampling.top_p;
     diff_params.top_k            = params.sampling.top_k;
     diff_params.visual_mode      = params.diffusion.visual_mode;
@@ -681,8 +690,9 @@ int main(int argc, char ** argv) {
         LOG_INF("Error: diffusion generation failed\n");
     }
 
-    initialized.reset();
+    llama_free(ctx);
+    llama_model_free(model);
     llama_backend_free();
 
-    return n_generated > 0 ? 0 : 1;
+    return 0;
 }

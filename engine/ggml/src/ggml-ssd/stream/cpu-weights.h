@@ -32,46 +32,44 @@ bool ggml_ssd_tensor_upload(const struct ggml_tensor * src, struct ggml_tensor *
 struct ggml_ssd_node;
 struct ggml_cplan;
 
-enum {
-    GGML_SSD_STAGED_DEVICE = 1 << 12,
-    GGML_SSD_STAGED_BLAS   = 1 << 13,
-    // A scheduled CPU operation must not inherit the direct backend's BLAS binding.
-    GGML_SSD_STAGED_CPU    = 1 << 14,
-    GGML_SSD_STAGED_MASK   = GGML_SSD_STAGED_DEVICE | GGML_SSD_STAGED_BLAS | GGML_SSD_STAGED_CPU,
-};
-// Select one staged provider for each file-backed matmul. On refusal the CPU
-// split still owns the staged rows and can complete the entire operation.
-typedef bool (*ggml_ssd_staged_supports_fn)(ggml_backend_t, const struct ggml_tensor *, bool prefill, bool cpu_arithmetic);
-typedef bool (*ggml_ssd_staged_eligible_fn)(ggml_backend_t cpu, const struct ggml_tensor *,
-        ggml_backend_t provider, int32_t executor);
-GGML_API void ggml_backend_sched_set_ssd_staged_backends(ggml_backend_sched_t sched,
-        ggml_backend_t device, ggml_backend_t blas, bool cpu_arithmetic);
-GGML_API void ggml_backend_sched_set_ssd_staged_prefill(ggml_backend_sched_t sched, bool prefill);
-struct ggml_ssd_blas {
-    ggml_backend_t backend;
-    // SIZE_MAX means the resident BLAS provider does not accept these dimensions/types.
-    size_t (*workspace)(const struct ggml_tensor * op);
-    void (*compute)(ggml_backend_t backend, struct ggml_tensor * op, void * workspace);
-};
-typedef const struct ggml_ssd_blas * (*ggml_ssd_get_blas_fn)(ggml_backend_t backend);
-typedef void (*ggml_ssd_set_blas_fn)(ggml_backend_t cpu, const struct ggml_ssd_blas * blas);
-
-// An optional accelerator may borrow a CPU staging arena only while this call
-// runs. It must finish reading it before returning. False runs the CPU kernel
-// on the same already-staged inputs and overwrites the complete result.
-typedef bool (*ggml_ssd_batch_fn)(ggml_backend_t, struct ggml_tensor *, const void *, size_t, void *, uint64_t);
-struct ggml_ssd_batch {
-    ggml_backend_t backend;
-    ggml_ssd_batch_fn compute;
+struct ggml_ssd_matmul_tile {
+    const void * arena;
+    size_t arena_bytes;
+    void * workspace;
+    void * host;
     uint64_t device_reserve;
 };
-typedef void (*ggml_ssd_set_batch_fn)(ggml_backend_t cpu, const struct ggml_ssd_batch * batch);
+// The scheduler assigns a file-backed matmul to one provider. Its output stays
+// in host storage so the regular CPU backend can recover it on admission refusal.
+struct ggml_ssd_matmul_backend {
+    bool prefill_only;
+    size_t (*rows)(ggml_backend_t, const struct ggml_tensor *, bool cpu_arithmetic);
+    size_t (*workspace)(const struct ggml_tensor *);
+    // Complete all reads of the borrowed tile before returning, also on refusal.
+    bool (*compute)(ggml_backend_t, struct ggml_tensor *, const struct ggml_ssd_matmul_tile *);
+    // Some device buffers are physically shared but remain in the device
+    // placement domain. The provider can expose scoped host access to them.
+    bool (*host_access)(ggml_backend_t, ggml_backend_buffer_type_t);
+};
+typedef const struct ggml_ssd_matmul_backend * (*ggml_ssd_matmul_backend_fn)(void);
+typedef bool (*ggml_ssd_matmul_cpu_reference_fn)(ggml_backend_t);
+struct ggml_ssd_matmul_result {
+    // False requests normal CPU replay. A read error is final, even if no
+    // output tile was completed.
+    bool completed;
+    enum ggml_status status;
+};
+GGML_API void ggml_backend_sched_set_ssd_staged_backends(ggml_backend_sched_t sched,
+        ggml_backend_t device, ggml_backend_t blas, bool cpu_arithmetic);
+// True when changed placement makes any previously allocated graph stale.
+GGML_API bool ggml_backend_sched_set_ssd_staged_prefill(ggml_backend_sched_t sched, bool prefill);
+struct ggml_ssd_matmul_result ggml_ssd_matmul_stream(ggml_backend_t backend, ggml_backend_t cpu,
+        struct ggml_tensor * op, const struct ggml_ssd_matmul_backend * provider, size_t rows, void * host,
+        uint64_t device_reserve);
 
 struct ggml_ssd_node * ggml_ssd_node_create(const struct ggml_cgraph * graph, void * host);
 GGML_BACKEND_API enum ggml_status ggml_graph_compute_with_ssd_host(
         struct ggml_cgraph * graph, struct ggml_cplan * plan, void * host);
-enum ggml_status ggml_graph_compute_with_ssd_accel(struct ggml_cgraph * graph, struct ggml_cplan * plan,
-        void * host, const struct ggml_ssd_blas * blas, const struct ggml_ssd_batch * batch);
 void ggml_ssd_node_free(struct ggml_ssd_node * node);
 enum ggml_ssd_node_status {
     GGML_SSD_NODE_ADMISSION_DENIED = -2,
@@ -83,9 +81,6 @@ enum ggml_ssd_node_status {
 // reported separately so callers can reduce the size of an unread operand.
 enum ggml_ssd_node_status ggml_ssd_node_prepare(struct ggml_ssd_node * node, struct ggml_tensor * original);
 struct ggml_tensor * ggml_ssd_node_tensor(struct ggml_ssd_node * node);
-bool ggml_ssd_node_try_batch(struct ggml_ssd_node * stage, struct ggml_tensor * bound, const struct ggml_ssd_batch * batch);
-// Operation-local scratch shares the file-backed weight budget and host admission.
-void * ggml_ssd_node_blas_workspace(struct ggml_ssd_node * node, size_t bytes);
 bool ggml_ssd_node_pack_channels(struct ggml_ssd_node * node, const struct ggml_tensor * source,
         struct ggml_tensor * packed, int axis, int64_t first, int64_t count);
 enum { GGML_SSD_EXPERT_BATCH_SIZE = 4 };

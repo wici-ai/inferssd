@@ -13,36 +13,15 @@ expert_requirements describe_experts(
         case LLM_ARCH_ERGO:
             return {expert_quantization::executor_checked, expert_activation::relu_sqr, 0.0f, false, true};
         case LLM_ARCH_KIMI_K3:
-        case LLM_ARCH_KIMI_K31:
             return {expert_quantization::executor_checked, expert_activation::situ};
-        case LLM_ARCH_DEEPSEEK4:
         case LLM_ARCH_DEEPSEEK41:
             return {expert_quantization::executor_checked, expert_activation::swiglu_clamp,
                 layer >= 0 ? hparams.swiglu_clamp_exp[layer] : 0.0f, true, false};
-        case LLM_ARCH_GLM5_NEXT:
-        case LLM_ARCH_HY_V4:
-        case LLM_ARCH_BAILINGMOE3:
-            if (layer >= 0 && hparams.swiglu_clamp_exp[layer] > 1e-6f) {
-                return {expert_quantization::executor_checked, expert_activation::swiglu_clamp,
-                    hparams.swiglu_clamp_exp[layer], true, false};
-            }
-            return {expert_quantization::executor_checked, expert_activation::swiglu};
         case LLM_ARCH_MUSE_SPARK:
             return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, true};
-        case LLM_ARCH_MINICPM5_MOE:
-        case LLM_ARCH_LAGUNA:
-        case LLM_ARCH_XING4_0:
-        case LLM_ARCH_DOTS3NOTE:
-        case LLM_ARCH_DEEPSEEK32:
-        case LLM_ARCH_MISTRAL_LARGE4:
-        case LLM_ARCH_MELLUM:
-        case LLM_ARCH_MAION_CODER:
-        case LLM_ARCH_KOLIBRI1:
-        case LLM_ARCH_HY_V3:
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_QWEN4EXP:
-        case LLM_ARCH_ZONOS3:
             return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, false};
         default:
             return {};

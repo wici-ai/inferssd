@@ -77,7 +77,6 @@
 
 // precomputed f32 table for f16 (256 KB) (simd-mappings.h)
 float ggml_table_f32_f16[1 << 16];
-float ggml_table_f32_f8_e4m3[1 << 8];
 
 // precomputed f32 table for e8m0 half (1 KB) (simd-mappings.h)
 float ggml_table_f32_e8m0_half[1 << 8];
@@ -287,11 +286,6 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_0,
         .nrows                    = 1,
     },
-    [GGML_TYPE_F8_E4M3] = {
-        .vec_dot                  = ggml_vec_dot_f8_e4m3_f32,
-        .vec_dot_type             = GGML_TYPE_F32,
-        .nrows                    = 1,
-    },
     [GGML_TYPE_NVFP4] = {
         .from_float               = quantize_row_nvfp4,
         .vec_dot                  = ggml_vec_dot_nvfp4_q8_0,
@@ -484,9 +478,6 @@ struct ggml_threadpool {
     struct ggml_ssd_node * ssd_node;
     struct ggml_tensor * ssd_tensor;
     enum ggml_ssd_node_status ssd_prepare_status;
-    const struct ggml_ssd_blas * ssd_blas;
-    const struct ggml_ssd_batch * ssd_batch;
-    bool ssd_accel_done;
     ggml_mutex_t mutex;       // mutex for cond.var
     ggml_cond_t  cond;        // cond.var for waiting for new work
 
@@ -3132,25 +3123,6 @@ static enum ggml_ssd_node_status ggml_cpu_ssd_compute_node(const struct ggml_com
     struct ggml_threadpool * tp = params->threadpool;
     if (params->ith == 0) {
         tp->ssd_tensor = ggml_cpu_ssd_bind(tp->ssd_node, node, &tp->ssd_prepare_status);
-        tp->ssd_accel_done = false;
-        const bool staged_matmul = tp->ssd_tensor != NULL && node->op == GGML_OP_MUL_MAT &&
-            ggml_ssd_tensor_is_weight(node->src[0]) && !ggml_ssd_tensor_is_weight(node->src[1]);
-        const int32_t executor = node->flags & GGML_SSD_STAGED_MASK;
-        if (staged_matmul && !params->use_ref && executor == GGML_SSD_STAGED_DEVICE) {
-            if (tp->ssd_batch) {
-                tp->ssd_accel_done = ggml_ssd_node_try_batch(tp->ssd_node, tp->ssd_tensor, tp->ssd_batch);
-            }
-        } else if (staged_matmul && !params->use_ref && tp->ssd_blas &&
-                (executor == GGML_SSD_STAGED_BLAS || executor == 0)) {
-            const size_t bytes = tp->ssd_blas->workspace(tp->ssd_tensor);
-            if (bytes != SIZE_MAX) {
-                void * work = bytes == 0 ? NULL : ggml_ssd_node_blas_workspace(tp->ssd_node, bytes);
-                if (bytes == 0 || work != NULL) {
-                    tp->ssd_blas->compute(tp->ssd_blas->backend, tp->ssd_tensor, work);
-                    tp->ssd_accel_done = true;
-                }
-            }
-        }
     }
     ggml_barrier(tp);
     if (tp->ssd_tensor == NULL) {
@@ -3158,9 +3130,6 @@ static enum ggml_ssd_node_status ggml_cpu_ssd_compute_node(const struct ggml_com
         // Every worker must see the failed binding before another tile can replace it.
         ggml_barrier(tp);
         return status;
-    }
-    if (tp->ssd_accel_done) {
-        return GGML_SSD_NODE_READY;
     }
 
     struct ggml_compute_params execution = *params;
@@ -3797,8 +3766,7 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
     return ggml_threadpool_new_impl(tpp, NULL, NULL);
 }
 
-enum ggml_status ggml_graph_compute_with_ssd_accel(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan,
-        void * host, const struct ggml_ssd_blas * blas, const struct ggml_ssd_batch * batch) {
+enum ggml_status ggml_graph_compute_with_ssd_host(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan, void * host) {
     ggml_cpu_init();
 
     GGML_ASSERT(cplan);
@@ -3832,9 +3800,6 @@ enum ggml_status ggml_graph_compute_with_ssd_accel(struct ggml_cgraph * cgraph, 
 
     threadpool->ssd_node = ssd_node;
     threadpool->ssd_tensor = NULL;
-    threadpool->ssd_blas = blas;
-    threadpool->ssd_batch = batch;
-    threadpool->ssd_accel_done = false;
 
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
@@ -3878,8 +3843,6 @@ enum ggml_status ggml_graph_compute_with_ssd_accel(struct ggml_cgraph * cgraph, 
 
     enum ggml_status ret = threadpool->ec;
     threadpool->ssd_node = NULL;
-    threadpool->ssd_blas = NULL;
-    threadpool->ssd_batch = NULL;
     ggml_ssd_node_free(ssd_node);
 
     if (disposable_threadpool) {
@@ -3887,10 +3850,6 @@ enum ggml_status ggml_graph_compute_with_ssd_accel(struct ggml_cgraph * cgraph, 
     }
 
     return ret;
-}
-
-enum ggml_status ggml_graph_compute_with_ssd_host(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan, void * host) {
-    return ggml_graph_compute_with_ssd_accel(cgraph, cplan, host, NULL, NULL);
 }
 
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
@@ -4308,10 +4267,9 @@ void ggml_cpu_init(void) {
                 ggml_table_gelu_quick_f16[i] = GGML_CPU_FP32_TO_FP16(ggml_gelu_quick_f32(f));
             }
 
-            // initialize both FP8 decode tables (256 entries each)
+            // initialize E8M0 half table (256 entries)
             for (int i = 0; i < (1 << 8); ++i) {
                 ggml_table_f32_e8m0_half[i] = GGML_E8M0_TO_FP32_HALF(i);
-                ggml_table_f32_f8_e4m3[i] = ggml_e4m3_to_fp32((uint8_t) i);
             }
 
             const uint64_t t_end = ggml_time_us(); UNUSED(t_end);

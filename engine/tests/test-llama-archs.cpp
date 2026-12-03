@@ -145,36 +145,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     uint32_t n_head  = 2;
     uint32_t n_ff    = 384;
     uint32_t n_layer = 2;
-    if (arch == LLM_ARCH_QWEN3TTS) {
-        n_vocab = 3072; // Match the codec output width used by the talker.
-    }
-    if (arch == LLM_ARCH_HRM_TEXT) {
-        n_layer = 12; // Two layers per stack, two high cycles and two low cycles.
-    } else if (arch == LLM_ARCH_GLM5_NEXT) {
-        n_embd = 128;
-        n_head = 2;
-        n_ff = 192;
-    } else if (arch == LLM_ARCH_RAON1_MINI) {
-        n_embd = 128;
-        n_head = 1;
-        n_ff = 192;
-    } else if (arch == LLM_ARCH_ZAYA1) {
-        n_head = 4;
-    } else if (arch == LLM_ARCH_LLAMA4) {
+    if (arch == LLM_ARCH_LLAMA4) {
         n_layer = 4; // hparams.n_no_rope_layer_step is hard-coded to 4
-    } else if (arch == LLM_ARCH_BEAM) {
-        n_head = 4;
-        n_layer = 4;
-    } else if (arch == LLM_ARCH_METIS16) {
-        n_layer = 4; // Two passes over one Mamba2 layer and one attention layer.
-    } else if (arch == LLM_ARCH_MAION_CODER) {
-        n_head = 4;
-        n_layer = 4;
-    } else if (arch == LLM_ARCH_RICURSIVE) {
-        n_head = 4;
-        n_layer = 4;
-    } else if (arch == LLM_ARCH_LIMITE || arch == LLM_ARCH_ZONOS3) {
-        n_layer = 4;
     } else if (arch == LLM_ARCH_GEMMA4) {
         n_embd = 128;
         n_head = 2;
@@ -191,33 +163,22 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head  = 8;
         n_ff    = 1024;
         n_layer = 6;
-    } else if (arch == LLM_ARCH_DEEPSEEK4) {
-        n_embd = 128;
-        n_ff   = 192;
-        n_layer = 3;
     } else if (arch == LLM_ARCH_DEEPSEEK2
-            || arch == LLM_ARCH_DEEPSEEK32
-            || arch == LLM_ARCH_MISTRAL_LARGE4
             || arch == LLM_ARCH_GLM_DSA
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_KIMI_K3
-            || arch == LLM_ARCH_KIMI_K31
-            || arch == LLM_ARCH_BAILINGMOE3
-            || arch == LLM_ARCH_XING4_0
-            || arch == LLM_ARCH_HY_V4
-            || arch == LLM_ARCH_HY_V4_FLASH
-            || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_MISTRAL4) {
         n_embd = 128;
         n_head = 1;
         n_ff   = 192;
-        if (arch == LLM_ARCH_HY_V4_FLASH) {
-            n_layer = 4;
-        }
-    } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE || arch == LLM_ARCH_ERGO) {
+    } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
         n_layer = 3;
     } else if (arch == LLM_ARCH_CHAMELEON) {
         n_vocab = 10240;
+    }
+
+    if (arch == LLM_ARCH_ERGO) {
+        n_layer = 3;
     }
 
     const uint32_t n_embd_head = n_embd / n_head;
@@ -229,9 +190,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_EMBEDDING_LENGTH,          n_embd);
     ms.add_kv(LLM_KV_FEATURES_LENGTH,           n_embd);
     ms.add_kv(LLM_KV_BLOCK_COUNT,               n_block);
-    if (arch != LLM_ARCH_KOLIBRI1) {
-        ms.add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT, uint32_t(1));
-    }
+    ms.add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT, uint32_t(1));
     if (n_nextn > 0) {
         ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, n_nextn);
     }
@@ -254,8 +213,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, uint32_t(2));
 
     if (arch == LLM_ARCH_PLAMO2 || arch == LLM_ARCH_JAMBA || arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE ||
-            arch == LLM_ARCH_GRANITE_HYBRID || arch == LLM_ARCH_LFM2 || arch == LLM_ARCH_LFM2MOE ||
-            arch == LLM_ARCH_LFM3 || arch == LLM_ARCH_KIMI_LINEAR) {
+            arch == LLM_ARCH_GRANITE_HYBRID || arch == LLM_ARCH_LFM2 || arch == LLM_ARCH_LFM2MOE || arch == LLM_ARCH_KIMI_LINEAR) {
         GGML_ASSERT(n_layer >= 2);
         std::vector<uint32_t> n_head_per_layer;
         n_head_per_layer.reserve(n_block);
@@ -264,24 +222,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         }
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head_per_layer);
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head_per_layer);
-    } else if (arch == LLM_ARCH_RAON1_MINI || arch == LLM_ARCH_GLM5_NEXT) {
-        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head);
-        std::vector<uint32_t> heads(n_block, 1);
-        heads[0] = 0;
-        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, heads);
-    } else if (arch == LLM_ARCH_HY_V4_FLASH) {
-        std::vector<uint32_t> heads(n_block);
-        for (uint32_t il = 0; il < n_block; ++il) {
-            heads[il] = n_head * (1 + il % 2);
-        }
-        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, heads);
-        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, uint32_t(1));
-    } else if (arch == LLM_ARCH_METIS16) {
-        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head);
-        std::vector<uint32_t> heads(n_block, n_head);
-        heads[0] = heads[2] = 0;
-        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, heads);
-    } else if (arch == LLM_ARCH_KIMI_K3 || arch == LLM_ARCH_KIMI_K31 || arch == LLM_ARCH_BAILINGMOE3) {
+    } else if (arch == LLM_ARCH_KIMI_K3) {
         // KDA layers keep their query heads and use a zero KV-head count to select recurrence.
         std::vector<uint32_t> kv_heads(n_block, n_head);
         kv_heads[1] = 0;
@@ -289,39 +230,22 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, kv_heads);
     } else {
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head);
-        const uint32_t n_head_kv = arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MINIMAX_M3
-            ? 1 : (arch == LLM_ARCH_MAION_CODER || arch == LLM_ARCH_ZAYA1 || arch == LLM_ARCH_BEAM) ? 2 : n_head;
-        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head_kv);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, arch == LLM_ARCH_DEEPSEEK41 ? uint32_t(1) : n_head);
     }
 
     ms.add_kv(LLM_KV_ATTENTION_MAX_ALIBI_BIAS, 8.0f);
-    if (arch == LLM_ARCH_COHERE2MOE) {
-        const uint32_t head_dim = 2 * n_embd_head;
-        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   head_dim);
-        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, head_dim);
-        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   head_dim);
-    } else if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MINIMAX_M3 || arch == LLM_ARCH_PLM) {
-        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   arch == LLM_ARCH_PLM ? n_embd_head + n_embd_head/2 : n_embd_head);
+    if (arch == LLM_ARCH_DEEPSEEK41) {
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   n_embd_head/2);
     } else if (arch == LLM_ARCH_DEEPSEEK2
-            || arch == LLM_ARCH_DEEPSEEK32
-            || arch == LLM_ARCH_MISTRAL_LARGE4
             || arch == LLM_ARCH_GLM_DSA
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_KIMI_K3
-            || arch == LLM_ARCH_KIMI_K31
-            || arch == LLM_ARCH_GLM5_NEXT
-            || arch == LLM_ARCH_RAON1_MINI
-            || arch == LLM_ARCH_BAILINGMOE3
-            || arch == LLM_ARCH_XING4_0
-            || arch == LLM_ARCH_HY_V4
-            || arch == LLM_ARCH_HY_V4_FLASH
-            || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_MISTRAL4) {
-        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,       arch == LLM_ARCH_GLM5_NEXT ? uint32_t(512) : uint32_t(576));
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,       uint32_t(576));
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,     uint32_t(512));
-        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,       arch == LLM_ARCH_GLM5_NEXT ? uint32_t(0) : uint32_t(64));
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,       uint32_t(64));
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_MLA,   uint32_t(192));
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_MLA, uint32_t(128));
     }
@@ -330,59 +254,12 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,      1e-5f);
     ms.add_kv(LLM_KV_ATTENTION_GROUPNORM_EPS,          1e-5f);
     ms.add_kv(LLM_KV_ATTENTION_GROUPNORM_GROUPS,       uint32_t(8));
-    ms.add_kv(LLM_KV_ATTENTION_Q_LORA_RANK,            arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 ? uint32_t(64) : uint32_t(512));
+    ms.add_kv(LLM_KV_ATTENTION_Q_LORA_RANK,            arch == LLM_ARCH_DEEPSEEK41 ? uint32_t(64) : uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_KV_LORA_RANK,           uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT, uint32_t(8));
     ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,         n_ctx/8);
 
-    if (arch == LLM_ARCH_SENSENOVA_U1) {
-        ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SPATIAL, 10000.0f);
-    }
-
-    if (arch == LLM_ARCH_LIMITE) {
-        ms.add_kv(LLM_KV_ATTENTION_SCALE, 0.1f);
-        ms.add_kv(LLM_KV_ATTENTION_XSA_EPS, 1e-4f);
-        gguf_set_arr_data(ret.get(), LLM_KV(arch)(LLM_KV_FINAL_LOGIT_SIGMOID_CAPPING).c_str(), GGUF_TYPE_FLOAT32,
-                std::array<float, 3>{23.0f, 5.0f, 7.5f}.data(), 3);
-        ms.add_kv(LLM_KV_MUDD_TAP_COUNT, uint32_t(3));
-        ms.add_kv(LLM_KV_MUDD_FEED_FORWARD_LENGTH, uint32_t(32));
-        gguf_set_arr_data(ret.get(), LLM_KV(arch)(LLM_KV_MUDD_TAP_INDICES).c_str(), GGUF_TYPE_INT32,
-                std::array<int32_t, 12>{-1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 3}.data(), 12);
-    }
-
-    if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
-        ms.add_kv(LLM_KV_VOCAB_SIZE_UNPADDED, n_vocab);
-        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{1, 0});
-        ms.add_kv(LLM_KV_ATTENTION_QK_CLIP, 4.0f);
-        ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE, uint32_t(1));
-        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH, uint32_t(8));
-        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT, n_ctx / 8);
-        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_CLIP, 4.0f);
-        ms.add_kv(LLM_KV_ATTENTION_LOG_SCALE_FLOOR, uint32_t(8));
-        ms.add_kv(LLM_KV_ATTENTION_LOG_SCALE_ALPHA, 0.25f);
-        ms.add_kv(LLM_KV_ACTIVATION_SITU_BETA, 4.0f);
-        ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, 25.0f);
-        if (arch == LLM_ARCH_INKLING2_LOOP) {
-            ms.add_kv(LLM_KV_LOOP_START, uint32_t(1));
-            ms.add_kv(LLM_KV_LOOP_END, n_layer);
-            ms.add_kv(LLM_KV_LOOP_COUNT, uint32_t(2));
-            ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(8));
-        }
-    } else if (arch == LLM_ARCH_MAION_CODER) {
-        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{1, 1, 0, 0});
-        ms.add_kv(LLM_KV_MOE_LATENT_SIZE, n_embd / 2);
-    } else if (arch == LLM_ARCH_DOMYN_EDGE) {
-        const std::vector<uint32_t> pattern{1, 0};
-        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
-        ms.add_kv(LLM_KV_ATTENTION_ROPE_PATTERN, pattern);
-        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_SWA, n_embd_head / 2);
-        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_SWA, n_embd_head / 2);
-        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT_SWA, n_embd_head / 2);
-    } else if (arch == LLM_ARCH_KOLIBRI1) {
-        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{1, 0});
-        ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff);
-        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, false);
-    } else if (arch == LLM_ARCH_GEMMA4) {
+    if (arch == LLM_ARCH_GEMMA4) {
         ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER,      n_embd/2);
         ms.add_kv(LLM_KV_ATTENTION_SHARED_KV_LAYERS,      uint32_t(0));
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_SWA,        n_embd_head);
@@ -390,222 +267,23 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA,              10000.0f);
         // SWA pattern: every 5th layer is full attention (matches E2B layer_types)
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, uint32_t(5));
-    } else if (arch == LLM_ARCH_GEMMA_EMBEDDING2) {
-        ms.add_kv(LLM_KV_EMBEDDING_LENGTH_OUT, n_embd / 4);
-        ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, n_embd / 2);
-        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, uint32_t(2));
-    } else if (arch == LLM_ARCH_LFM3) {
-        // LFM3 declares this pattern for its active trunk layers.
-        std::vector<uint32_t> pattern(n_layer);
-        pattern[0] = 1;
-        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
-        ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA, 10000.0f);
-    } else if (arch == LLM_ARCH_SPARK2_5) {
-        std::vector<uint32_t> pattern(n_layer);
-        for (uint32_t il = 0; il < n_layer; ++il) {
-            pattern[il] = il % 2;
+    } else if (arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_MUSE_SPARK) {
+        std::vector<uint32_t> pattern;
+        pattern.reserve(n_block);
+        for (uint32_t il = 0; il < n_block; il++) {
+            pattern.push_back(il % 2);
         }
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
-        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT_SWA, n_embd_head / 2);
-        ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA, 10000.0f);
-    } else if (arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_HY_V4_FLASH) {
-        const uint32_t pattern_layers = arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT ? n_layer : n_block;
-        std::vector<uint32_t> pattern(pattern_layers);
-        for (uint32_t il = 0; il < pattern_layers; il++) {
-            pattern[il] = il % 2;
-        }
-        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
-        if (arch == LLM_ARCH_FLINT) {
-            ms.add_kv(LLM_KV_ATTENTION_ROPE_PATTERN, pattern);
-            ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, n_ff);
-            ms.add_kv(LLM_KV_EXPERT_SHARED_COUNT, uint32_t(1));
-            ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff);
-            ms.add_kv(LLM_KV_EXPERT_GATING_FUNC, uint32_t(2));
-            ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
-        }
-    } else if (arch == LLM_ARCH_BEAM) {
-        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{1, 0, 1, 0});
-        ms.add_kv(LLM_KV_ATTENTION_TEMPERATURE_LENGTH, uint32_t(8));
-    } else if (arch == LLM_ARCH_RICURSIVE) {
-        const std::array<bool, 4> pattern{true, false, true, false};
-        std::vector<float> clamps(n_block, 0.0f);
-        clamps[0] = clamps[2] = 2.0f;
-        const LLM_KV kv(arch);
-        gguf_set_arr_data(ret.get(), kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(),
-                GGUF_TYPE_BOOL, pattern.data(), pattern.size());
-        gguf_set_arr_data(ret.get(), kv(LLM_KV_ATTENTION_ROPE_PATTERN).c_str(),
-                GGUF_TYPE_BOOL, pattern.data(), pattern.size());
-        gguf_set_arr_data(ret.get(), kv(LLM_KV_SWIGLU_CLAMP).c_str(), GGUF_TYPE_FLOAT32, clamps.data(), clamps.size());
-        ms.add_kv(LLM_KV_EMBEDDING_SCALE, 16.0f);
-    } else if (arch != LLM_ARCH_DOTS3NOTE) {
+    } else {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, uint32_t(2));
     }
 
-    if (arch == LLM_ARCH_NANBEIGE) {
-        ms.add_kv(LLM_KV_NUM_LOOPS, uint32_t(2));
-    }
-
-    if (arch == LLM_ARCH_BAILINGMOE3) {
-        ms.add_kv(LLM_KV_KDA_SAFE_GATE, true);
-        ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND, -5.0f);
-        ms.add_kv(LLM_KV_EXPERT_SHARED_COUNT, uint32_t(1));
-        ms.add_kv(LLM_KV_EXPERT_GATING_FUNC, uint32_t(2));
-        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
-        ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP, 7.0f);
-        ms.add_kv(LLM_KV_SWIGLU_CLAMP_SHEXP, 7.0f);
-    }
-
-    if (arch == LLM_ARCH_KIMI_K3 || arch == LLM_ARCH_KIMI_K31) {
+    if (arch == LLM_ARCH_KIMI_K3) {
         ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(2));
         ms.add_kv(LLM_KV_EXPERT_LATENT_LENGTH,        n_embd/2);
         ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND,        -5.0f);
         ms.add_kv(LLM_KV_ACTIVATION_SITU_BETA,        4.0f);
         ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, 25.0f);
-        if (arch == LLM_ARCH_KIMI_K31) {
-            const std::array<bool, 2> indexers{true, false};
-            gguf_set_arr_data(ret.get(), LLM_KV(arch)(LLM_KV_ATTENTION_INDEXER_TYPES).c_str(),
-                    GGUF_TYPE_BOOL, indexers.data(), indexers.size());
-        }
-    }
-
-    if (arch == LLM_ARCH_HRM_TEXT) {
-        ms.add_kv(LLM_KV_HRM_LAYERS_PER_STACK, uint32_t(2));
-        ms.add_kv(LLM_KV_HRM_H_CYCLES, uint32_t(2));
-        ms.add_kv(LLM_KV_HRM_L_CYCLES, uint32_t(2));
-        ms.add_kv(LLM_KV_HRM_PREFIX_LM, true);
-    }
-
-    if (arch == LLM_ARCH_METIS16) {
-        ms.add_kv(LLM_KV_METIS_PASS_COUNT,               uint32_t(2));
-        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,         uint32_t(4));
-        ms.add_kv(LLM_KV_METIS_MEMORY_LENGTH,            uint32_t(64));
-        ms.add_kv(LLM_KV_METIS_ROUTE_LENGTH,             uint32_t(32));
-        ms.add_kv(LLM_KV_ATTENTION_PASS_LORA_RANK,       uint32_t(8));
-        ms.add_kv(LLM_KV_METIS_CONTINUATION_LOGIT_LIMIT, 4.0f);
-        ms.add_kv(LLM_KV_SSM_NORM_EPS,                   1e-5f);
-        ms.add_kv(LLM_KV_MOE_LATENT_SIZE,                n_embd/2);
-        ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff/2);
-    }
-
-    if (arch == LLM_ARCH_MOSHI) {
-        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW, uint32_t(16));
-    }
-    if (arch == LLM_ARCH_GLM5_NEXT) {
-        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT, uint32_t(4));
-        ms.add_kv(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, uint32_t(2));
-        ms.add_kv(LLM_KV_HYPER_CONNECTION_EPSILON, 1e-6f);
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL, uint32_t(4));
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, true);
-    }
-    if (arch == LLM_ARCH_RAON1_MINI) {
-        ms.add_kv(LLM_KV_ATTENTION_LATENT_NORM_RMS_EPS, 1.0e-6f);
-        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
-        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT, uint32_t(4));
-        ms.add_kv(LLM_KV_HYPER_CONNECTION_EPSILON, 1.0e-5f);
-        ms.add_kv(LLM_KV_HYPER_CONNECTION_MAGNITUDE, 2.0f);
-        ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND, -5.0f);
-        ms.add_kv(LLM_KV_ACTIVATION_SITU_BETA, 4.0f);
-        ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, 25.0f);
-    }
-
-    if (arch == LLM_ARCH_ZAYA1) {
-        ms.add_kv(LLM_KV_ROUTER_HIDDEN_SIZE, uint32_t(64));
-    }
-
-    if (arch == LLM_ARCH_MINIMAX_01) {
-        ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, uint32_t(2));
-        ms.add_kv(LLM_KV_RESIDUAL_SCALE, 3.5565588f);
-    }
-
-    if (arch == LLM_ARCH_MINIMAX_M3) {
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,   uint32_t(8));
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS, uint32_t(1));
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,   uint32_t(1));
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,   n_embd_head);
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,        uint32_t(2));
-        ms.add_kv(LLM_KV_EXPERT_GATING_FUNC,             uint32_t(2));
-        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,            true);
-    }
-
-    if (arch == LLM_ARCH_DOTS3NOTE) {
-        ms.add_kv(LLM_KV_ATTENTION_KV_LORA_RANK_SWA, uint32_t(256));
-        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_SWA, uint32_t(320));
-        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_SWA, uint32_t(256));
-        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_MLA_SWA, uint32_t(256));
-        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_MLA_SWA, uint32_t(128));
-        ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA, 50000.0f);
-        ms.add_kv(LLM_KV_EXPERT_GATING_FUNC, uint32_t(2));
-        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
-        const auto kv = LLM_KV(arch);
-        const std::array<bool, 2> indexer_types{true, false};
-        gguf_set_arr_data(ret.get(), kv(LLM_KV_ATTENTION_INDEXER_TYPES).c_str(),
-                GGUF_TYPE_BOOL, indexer_types.data(), indexer_types.size());
-        const std::array<bool, 2> sliding_layers{false, true};
-        gguf_set_arr_data(ret.get(), kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(),
-                GGUF_TYPE_BOOL, sliding_layers.data(), sliding_layers.size());
-    }
-
-    if (arch == LLM_ARCH_HY_V4) {
-        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT, uint32_t(4));
-        ms.add_kv(LLM_KV_HYPER_CONNECTION_MAGNITUDE, 2.0f);
-        ms.add_kv(LLM_KV_HYPER_CONNECTION_EPSILON, 1e-6f);
-        ms.add_kv(LLM_KV_EXPERT_GATING_FUNC, uint32_t(2));
-        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
-        std::unique_ptr<bool[]> indexer_types(new bool[n_layer]{});
-        indexer_types[0] = true;
-        gguf_set_arr_data(ret.get(), LLM_KV(arch)(LLM_KV_ATTENTION_INDEXER_TYPES).c_str(),
-                GGUF_TYPE_BOOL, indexer_types.get(), n_layer);
-    }
-
-    if (arch == LLM_ARCH_HY_V4_FLASH) {
-        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT, uint32_t(4));
-        ms.add_kv(LLM_KV_HYPER_CONNECTION_MAGNITUDE, 2.0f);
-        ms.add_kv(LLM_KV_HYPER_CONNECTION_EPSILON, 1e-6f);
-        ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP, 10.0f);
-        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
-        ms.add_kv(LLM_KV_EXPERT_LATENT_LENGTH, uint32_t(64));
-        ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA, 10000.0f);
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL, uint32_t(4));
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, true);
-        ms.add_kv(LLM_KV_PLE_LAYERS, std::vector<uint32_t>{1});
-        ms.add_kv(LLM_KV_PLE_NGRAM_SIZE, uint32_t(3));
-        ms.add_kv(LLM_KV_PLE_HEADS_PER_NGRAM, uint32_t(2));
-        ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, uint32_t(32));
-        ms.add_kv(LLM_KV_ENGRAM_PAD_TOKEN_ID, uint32_t(0));
-        const auto kv = LLM_KV(arch);
-        const std::array<bool, 4> indexer_types{true, false, true, false};
-        gguf_set_arr_data(ret.get(), kv(LLM_KV_ATTENTION_INDEXER_TYPES).c_str(), GGUF_TYPE_BOOL,
-                indexer_types.data(), indexer_types.size());
-        const std::vector<int32_t> token_map(n_vocab, 0);
-        gguf_set_arr_data(ret.get(), kv(LLM_KV_ENGRAM_TOKEN_MAP).c_str(), GGUF_TYPE_INT32, token_map.data(), token_map.size());
-        const std::array<uint64_t, 3> multipliers{311, 1361, 8543};
-        const std::array<uint64_t, 4> buckets{7, 11, 13, 17}, offsets{0, 7, 18, 31};
-        gguf_set_arr_data(ret.get(), kv(LLM_KV_PLE_LAYER_MULTIPLIERS).c_str(), GGUF_TYPE_UINT64, multipliers.data(), multipliers.size());
-        gguf_set_arr_data(ret.get(), kv(LLM_KV_PLE_HEAD_VOCAB_SIZES).c_str(), GGUF_TYPE_UINT64, buckets.data(), buckets.size());
-        gguf_set_arr_data(ret.get(), kv(LLM_KV_PLE_HEAD_OFFSETS).c_str(), GGUF_TYPE_UINT64, offsets.data(), offsets.size());
-    }
-
-    if (arch == LLM_ARCH_XING4_0) {
-        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT, uint32_t(4));
-        ms.add_kv(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, uint32_t(20));
-        ms.add_kv(LLM_KV_HYPER_CONNECTION_EPSILON, 1e-6f);
-        ms.add_kv(LLM_KV_EXPERT_GATING_FUNC, uint32_t(2));
-        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
-    }
-
-    if (arch == LLM_ARCH_LAGUNA) {
-        ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff);
-        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE, 1.0f);
-        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
-        ms.add_kv(LLM_KV_EXPERT_GATING_FUNC, uint32_t(2));
-        ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA, 10000.0f);
-    }
-
-    if (arch == LLM_ARCH_MINICPM5_MOE) {
-        ms.add_kv(LLM_KV_EXPERT_SHARED_COUNT, uint32_t(1));
-        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE, 1.0f);
-        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
-        ms.add_kv(LLM_KV_EXPERT_GATING_FUNC, uint32_t(2));
     }
 
     if (arch == LLM_ARCH_MUSE_SPARK) {
@@ -617,10 +295,6 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,     true);
     }
 
-    if (arch == LLM_ARCH_MAPLE) {
-        ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP, 7.0f);
-    }
-
     if (arch == LLM_ARCH_QWEN4EXP) {
         ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,    uint32_t(4));
         ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK, uint32_t(8));
@@ -628,11 +302,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>(n_block, 4));
     }
 
-    if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) {
-        ms.add_kv(LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,         n_head);
+    if (arch == LLM_ARCH_DEEPSEEK41) {
+        ms.add_kv(LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,         uint32_t(8));
         ms.add_kv(LLM_KV_ATTENTION_OUTPUT_LORA_RANK,           uint32_t(32));
-        std::vector<uint32_t> compress_ratios = arch == LLM_ARCH_DEEPSEEK4 ?
-            std::vector<uint32_t>{0, 4, 128} : std::vector<uint32_t>{0, 0, 2, 2, 1, 1};
+        std::vector<uint32_t> compress_ratios = {0, 0, 2, 2, 1, 1};
         compress_ratios.resize(n_block, compress_ratios.back());
         ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,            compress_ratios);
         ms.add_kv(LLM_KV_ATTENTION_COMPRESS_ROPE_FREQ_BASE,    160000.0f);
@@ -642,9 +315,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_HASH_LAYER_COUNT,                     uint32_t(0));
         ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP,                     10.0f);
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,                  true);
-    }
 
-    if (arch == LLM_ARCH_DEEPSEEK41) {
         std::vector<int32_t> token_map(n_vocab);
         for (uint32_t i = 0; i < n_vocab; ++i) {
             token_map[i] = (int32_t) (i % 61);
@@ -666,25 +337,18 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     }
 
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(1));
-    // Hy4 keeps a non-rotary prefix. Qwen uses its full attention head width.
+    // qwen4exp ropes indexer keys with the main rotary width, so its head can't be < n_rot
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,
-              (arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH) ? uint32_t(128) : arch == LLM_ARCH_QWEN4EXP ? n_embd_head : uint32_t(64));
-    if (arch != LLM_ARCH_KOLIBRI1) {
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, uint32_t(8));
-    }
-    if (arch == LLM_ARCH_HY_V4_FLASH) {
-        ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>{12, 10, 10, 0});
-    } else if (arch != LLM_ARCH_BAILINGMOE3) {
-        ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({n_embd_head/4, n_embd_head/4, n_embd_head/4, n_embd_head/4}));
-    }
+              arch == LLM_ARCH_QWEN4EXP ? n_embd_head : uint32_t(64));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(8));
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({n_embd_head/4, n_embd_head/4, n_embd_head/4, n_embd_head/4}));
     ms.add_kv(LLM_KV_TOKENIZER_MODEL,         "no_vocab");
     // ms.add_kv(LLM_KV_DENSE_2_FEAT_OUT,     n_embd);
     // ms.add_kv(LLM_KV_DENSE_3_FEAT_IN,      n_embd);
 
     if (moe) {
-        if (arch == LLM_ARCH_COHERE2MOE || arch == LLM_ARCH_MAION_CODER || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_ERGO) {
-            const uint32_t expert_layers = arch == LLM_ARCH_MAION_CODER ? n_layer : n_block;
-            std::vector<uint32_t> expert_widths(expert_layers, n_ff);
+        if (arch == LLM_ARCH_ERGO) {
+            std::vector<uint32_t> expert_widths(n_block, n_ff);
             expert_widths[1] = n_ff / 2;
             ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, expert_widths);
         } else {
@@ -694,64 +358,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERT_COUNT,               uint32_t(2));
         ms.add_kv(LLM_KV_EXPERT_USED_COUNT,          uint32_t(1));
         ms.add_kv(LLM_KV_EXPERT_SHARED_COUNT,        uint32_t(1));
-        const uint32_t gating = arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 ? LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS :
-            arch == LLM_ARCH_MISTRAL_LARGE4 ? LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX : LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
-        ms.add_kv(LLM_KV_EXPERT_GATING_FUNC,         gating);
+        ms.add_kv(LLM_KV_EXPERT_GATING_FUNC,         arch == LLM_ARCH_DEEPSEEK41 ? uint32_t(4) : uint32_t(2)); // sqrtsoftplus : sigmoid
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,       1.0f);
         ms.add_kv(LLM_KV_EXPERT_GROUP_SCALE,         1.0f);
         ms.add_kv(LLM_KV_EXPERTS_PER_GROUP,          uint32_t(1));
-    }
-
-    if (arch == LLM_ARCH_BEAM) {
-        ms.add_kv(LLM_KV_EXPERT_COUNT, uint32_t(8));
-        ms.add_kv(LLM_KV_EXPERT_USED_COUNT, uint32_t(2));
-        ms.add_kv(LLM_KV_EXPERT_GROUP_COUNT, uint32_t(4));
-        ms.add_kv(LLM_KV_EXPERT_GROUP_USED_COUNT, uint32_t(2));
-        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE, 2.5f);
-        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
-    }
-
-    if (arch == LLM_ARCH_GRANITE_SWITCH) {
-        ms.add_kv(LLM_KV_ADAPTER_COUNT, uint32_t(2));
-        ms.add_kv(LLM_KV_ADAPTER_LORA_RANK, uint32_t(8));
-        ms.add_kv(LLM_KV_ADAPTER_ROUTER_GAIN, 15.0f);
-        ms.add_kv(LLM_KV_ADAPTER_TOKEN_IDS_ACTIVATE, std::vector<uint32_t>{4, 5});
-        ms.add_kv(LLM_KV_ADAPTER_TOKEN_IDS_SUBSTITUTE, std::vector<uint32_t>{6, 7});
-    }
-
-    if (arch == LLM_ARCH_ERGO) {
-        ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff / 2);
-        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
-    }
-
-    if (arch == LLM_ARCH_CLOVER_MOE) {
-        const std::array<bool, LLAMA_MAX_LAYERS> recurrent = {false, true};
-        const auto key = LLM_KV(arch)(LLM_KV_ATTENTION_RECURRENT_LAYERS);
-        gguf_set_arr_data(ms.gguf_ctx, key.c_str(), GGUF_TYPE_BOOL, recurrent.data(), n_block);
-        ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff / 2);
-    }
-
-    if (arch == LLM_ARCH_HY_V3) {
-        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, n_ff);
-        ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff);
-    }
-
-    if (arch == LLM_ARCH_GRANITE_SWA) {
-        std::vector<uint32_t> pattern(n_block, 0);
-        pattern[1] = 1;
-        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
-        std::vector<uint32_t> rope(n_block, 1);
-        rope[1] = 0;
-        ms.add_kv(LLM_KV_ATTENTION_ROPE_PATTERN, rope);
-        const int32_t deepstack[] = {-1, 1};
-        const auto key = LLM_KV(arch)(LLM_KV_DEEPSTACK_MAPPING);
-        gguf_set_arr_data(ms.gguf_ctx, key.c_str(), GGUF_TYPE_INT32, deepstack, 2);
-        if (moe) {
-            ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff / 2);
-            std::vector<uint32_t> expert_used(n_block, 1);
-            expert_used[1] = 2;
-            ms.add_kv(LLM_KV_EXPERT_USED_COUNT, expert_used);
-        }
     }
 
     ms.add_kv(LLM_KV_POSNET_EMBEDDING_LENGTH,   n_embd);
@@ -762,16 +372,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_XIELU_ALPHA_P,             1.0f);
     ms.add_kv(LLM_KV_XIELU_BETA,                1.0f);
     ms.add_kv(LLM_KV_XIELU_EPS,                 1.0e-7f);
-    ms.add_kv(LLM_KV_SSM_INNER_SIZE,            arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE ||
-                arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_CLEF || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_ZONOS3 ? 256 : 2*n_embd);
-    if (arch == LLM_ARCH_ZONOS3) {
-        ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, uint32_t(4));
-        ms.add_kv(LLM_KV_MOE_LATENT_SIZE, n_embd / 2);
-    }
-    ms.add_kv(LLM_KV_SSM_CONV_KERNEL,           arch == LLM_ARCH_ZAYA1 ? uint32_t(2) : uint32_t(4));
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE,            arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP ? 256 : 2*n_embd);
+    ms.add_kv(LLM_KV_SSM_CONV_KERNEL,           uint32_t(4));
     ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(128));
     ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        n_head);
-    ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : arch == LLM_ARCH_CLOVER_MOE ? uint32_t(1) : uint32_t(2));
+    ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : uint32_t(2));
     ms.add_kv(LLM_KV_KDA_HEAD_DIM,              uint32_t(128));
     if (arch == LLM_ARCH_RWKV6QWEN2 || arch == LLM_ARCH_RWKV7 || arch == LLM_ARCH_ARWKV7) {
         const uint32_t head_size = 64;
@@ -795,30 +400,6 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     }
     ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,         uint32_t(3));
 
-    if (arch == LLM_ARCH_VLLM_DECISION2) {
-        const LLM_TN tn(arch);
-        ggml_context_ptr meta(ggml_init({ggml_tensor_overhead(), nullptr, true}));
-        auto * key = ggml_new_tensor_2d(meta.get(), GGML_TYPE_F32, n_embd, 32);
-        ggml_set_name(key, tn(LLM_TENSOR_DECISION_KEY, "weight").str().c_str());
-        gguf_add_tensor(ret.get(), key);
-    }
-
-    if (llm_arch_uses_clef_head(arch)) {
-        ms.add_kv(LLM_KV_DECISION_ROUTING_BLOCK_COUNT, uint32_t(1));
-        ms.add_kv(LLM_KV_DECISION_BLOCK_COUNT,         uint32_t(1));
-        ms.add_kv(LLM_KV_DECISION_HEAD_COUNT,          uint32_t(2));
-
-        // The decision loader infers its hidden and feed-forward widths from these shapes.
-        const LLM_TN tn(arch);
-        ggml_context_ptr meta(ggml_init({2 * ggml_tensor_overhead(), nullptr, true}));
-        auto * memory = ggml_new_tensor_2d(meta.get(), GGML_TYPE_F32, n_embd, 32);
-        auto * expand = ggml_new_tensor_2d(meta.get(), GGML_TYPE_F32, 32, 64);
-        ggml_set_name(memory, tn(LLM_TENSOR_DECISION_PROJ_MEMORY, "weight").str().c_str());
-        ggml_set_name(expand, tn(LLM_TENSOR_DEC_FFN_UP, "weight", 0).str().c_str());
-        gguf_add_tensor(ret.get(), memory);
-        gguf_add_tensor(ret.get(), expand);
-    }
-
     for (uint32_t il = 0; il < n_layer; il++) {
         ggml_tensor t;
         memset(&t, 0, sizeof(ggml_tensor));
@@ -832,6 +413,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ggml_format_name(&t, "convnext.%" PRIu32 ".dw.weight", il);
         gguf_add_tensor(ms.gguf_ctx, &t);
     }
+    if (arch == LLM_ARCH_ERGO) {
+        ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff / 2);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
+    }
+
     return ret;
 }
 
@@ -840,7 +426,7 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
 }
 
 static bool test_returns_embeddings(const llama_model & model) {
-    return encoder_fixture(model.arch) || model.arch == LLM_ARCH_GEMMA_EMBEDDING2 || model.arch == LLM_ARCH_TINY_VOCA || llm_arch_uses_clef_head(model.arch);
+    return encoder_fixture(model.arch);
 }
 
 // One CPU thread: the models are tiny, a second thread does not make them faster, and on a machine with fewer cores
@@ -851,7 +437,7 @@ static llama_context_params get_ctx_params(const llama_model & model, bool encod
     ctx_params.n_ctx = 0;
     ctx_params.n_threads = 1;
     ctx_params.n_threads_batch = 1;
-    if (!encode && model.hparams.causal_attn && !llm_arch_uses_clef_head(model.arch)) {
+    if (!encode && model.hparams.causal_attn) {
         ctx_params.n_ubatch = 64;
     }
     if (test_returns_embeddings(model)) {
@@ -888,33 +474,6 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
 
 static std::vector<float> get_test_outputs(
         llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, bool encode = false) {
-    if (model->arch == LLM_ARCH_VLLM_DECISION2 || llm_arch_uses_clef_head(model->arch)) {
-        GGML_ASSERT(tokens.size() >= 6);
-        std::vector<llama_token> token_ids(tokens);
-        llama_batch batch = llama_batch_get_one(token_ids.data(), token_ids.size());
-        std::vector<int32_t> tags(tokens.size(), LLAMA_DECISION_ORDER_NONE);
-        std::vector<int8_t> outputs;
-        if (model->arch == LLM_ARCH_VLLM_DECISION2) {
-            // Separate the option spans and retain the last row of each span.
-            tags[0] = tags[1] = LLAMA_DECISION_ORDER_QUESTION_CHOICE;
-            tags[2] = tags[4] = tags[5] = LLAMA_DECISION_ORDER_OPTION;
-            outputs.resize(tokens.size());
-            outputs[1] = outputs[2] = outputs[5] = 1;
-            batch.logits = outputs.data();
-        } else {
-            tags[0] = tags[1] = (1 << LLAMA_DECISION_CLEF_TAG_SHIFT) | LLAMA_DECISION_ORDER_QUESTION_CHOICE;
-            tags[2] = tags[3] = (2 << LLAMA_DECISION_CLEF_TAG_SHIFT) | LLAMA_DECISION_ORDER_OPTION;
-            tags[4] = tags[5] = (3 << LLAMA_DECISION_CLEF_TAG_SHIFT) | LLAMA_DECISION_ORDER_OPTION;
-        }
-        if (llama_decode_with_decision_order(lctx, batch, tags.data()) != 0) {
-            throw std::runtime_error("failed to evaluate the decision head");
-        }
-        const float * scores = llama_get_embeddings(lctx);
-        if (!scores || !std::isfinite(scores[0]) || !std::isfinite(scores[1])) {
-            throw std::runtime_error("missing decision option scores");
-        }
-        return {scores[0], scores[1]};
-    }
     const bool embeddings = test_returns_embeddings(*model);
     const uint32_t output_width = embeddings ? model->hparams.n_embd_out() : llama_vocab_n_tokens(llama_model_get_vocab(model));
     const uint32_t n_ctx    = llama_n_ctx(lctx);
@@ -950,8 +509,6 @@ static std::vector<float> get_test_outputs(
 
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
-        case LLM_ARCH_INKLING2:
-        case LLM_ARCH_INKLING2_LOOP:
         case LLM_ARCH_NOMIC_BERT_MOE:
         case LLM_ARCH_LLAMA4:
         case LLM_ARCH_GROK:
@@ -959,31 +516,16 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_QWEN3MOE:
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_QWEN3VLMOE:
-        case LLM_ARCH_CLEF_OMNI:
-        case LLM_ARCH_ZONOS3:
         case LLM_ARCH_QWEN35MOE:
-        case LLM_ARCH_CLOVER_MOE:
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_PHIMOE:
         case LLM_ARCH_DBRX:
         case LLM_ARCH_OLMOE:
-        case LLM_ARCH_MINICPM5_MOE:
-        case LLM_ARCH_BEAM:
-        case LLM_ARCH_METIS16:
-        case LLM_ARCH_LAGUNA:
-        case LLM_ARCH_XING4_0:
-        case LLM_ARCH_HY_V4:
-        case LLM_ARCH_HY_V4_FLASH:
-        case LLM_ARCH_DOTS3NOTE:
-        case LLM_ARCH_MELLUM:
         case LLM_ARCH_MUSE_SPARK:
         case LLM_ARCH_ARCTIC:
         case LLM_ARCH_DEEPSEEK:
         case LLM_ARCH_DEEPSEEK2:
         case LLM_ARCH_DEEPSEEK2OCR:
-        case LLM_ARCH_DEEPSEEK32:
-        case LLM_ARCH_MISTRAL_LARGE4:
-        case LLM_ARCH_DEEPSEEK4:
         case LLM_ARCH_DEEPSEEK41:
         case LLM_ARCH_GLM4_MOE:
         case LLM_ARCH_GLM_DSA:
@@ -1000,27 +542,15 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_SMALLTHINKER:
         case LLM_ARCH_LLADA_MOE:
         case LLM_ARCH_GROVEMOE:
-        case LLM_ARCH_ZAYA1:
-        case LLM_ARCH_MINIMAX_01:
         case LLM_ARCH_MINIMAX_M2:
-        case LLM_ARCH_MINIMAX_M3:
         case LLM_ARCH_RND1:
         case LLM_ARCH_PADDLEOCR:
-        case LLM_ARCH_COHERE2MOE:
         case LLM_ARCH_ERGO:
         case LLM_ARCH_MIMO2:
-        case LLM_ARCH_BAILINGMOE3:
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:
-        case LLM_ARCH_KIMI_K31:
-        case LLM_ARCH_GLM5_NEXT:
-        case LLM_ARCH_RAON1_MINI:
         case LLM_ARCH_STEP35:
         case LLM_ARCH_MISTRAL4:
-        case LLM_ARCH_MAPLE:
-        case LLM_ARCH_FLINT:
-        case LLM_ARCH_MAION_CODER:
-        case LLM_ARCH_KOLIBRI1:
             return true;
         default:
             return false;
@@ -1036,8 +566,6 @@ static bool moe_implemented(const llm_arch arch) {
         case LLM_ARCH_REFACT:
         case LLM_ARCH_MINICPM:
         case LLM_ARCH_GRANITE:
-        case LLM_ARCH_GRANITE_SWA:
-        case LLM_ARCH_HY_V3:
         case LLM_ARCH_GRANITE_MOE:
         case LLM_ARCH_MISTRAL3:
         case LLM_ARCH_LLAMA_EMBED:
@@ -1072,15 +600,6 @@ static bool arch_supported(const llm_arch arch) {
     }
     if (arch == LLM_ARCH_DEEPSEEK2OCR) {
         return false;
-    }
-    if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
-        return false; // The file-backed matrix below exercises the hybrid attention and loop state.
-    }
-    if (arch == LLM_ARCH_VLLM_DECISION2) {
-        return false; // The file-backed test compares the scores from the tagged option spans.
-    }
-    if (arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
-        return false; // These sidecars require a paired target and cannot run standalone.
     }
 
     // FIXME some models are segfaulting with WebGPU:
@@ -1514,52 +1033,6 @@ struct test_temp_directory {
     }
 };
 
-// Compare an explicit GGUF scale table with the same powers of two folded into
-// each row of a dense weight or each row of each expert.
-static void save_row_scaled_weight(const llama_model & model, const gguf_context * kv, const std::string & path,
-        const ggml_tensor * w, bool fold) {
-    GGML_ASSERT(w && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w));
-    const size_t n_rows = size_t(w->ne[1] * w->ne[2]);
-    const size_t bytes = ggml_nbytes(w) + (n_rows + w->ne[2]) * sizeof(float) + 3 * (ggml_tensor_overhead() + GGML_MEM_ALIGN);
-    ggml_context_ptr ctx(ggml_init({bytes, nullptr, false}));
-    gguf_context_ptr file(gguf_init_empty());
-    gguf_set_kv(file.get(), kv);
-    auto * scale = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, w->ne[1], w->ne[2]);
-    const std::string name = ggml_get_name(w);
-    const std::string stem = name.substr(0, name.rfind('.'));
-    const std::string scale_name = stem + ".scale";
-    const std::string input_scale_name = stem + ".input_scale";
-    ggml_set_name(scale, scale_name.c_str());
-    auto * weight = ggml_dup_tensor(ctx.get(), w);
-    ggml_set_name(weight, name.c_str());
-    ggml_backend_tensor_get(w, weight->data, 0, ggml_nbytes(w));
-    for (size_t row = 0; row < n_rows; ++row) {
-        const float factor = std::ldexp(1.0f, int(row % 5) - 2);
-        static_cast<float *>(scale->data)[row] = factor;
-        if (fold) {
-            auto * values = static_cast<float *>(weight->data) + row * w->ne[0];
-            for (int64_t i = 0; i < w->ne[0]; ++i) {
-                values[i] *= factor;
-            }
-        }
-    }
-    for (const auto & [key, tensor] : model.tensors_by_name) {
-        if (key != scale_name && key != input_scale_name && gguf_find_tensor(file.get(), key.c_str()) < 0) {
-            gguf_add_tensor(file.get(), key == name ? weight : tensor);
-        }
-    }
-    if (!fold) {
-        gguf_add_tensor(file.get(), scale);
-        auto * input_scale = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, w->ne[2]);
-        ggml_set_name(input_scale, input_scale_name.c_str());
-        std::fill_n(static_cast<float *>(input_scale->data), w->ne[2], 0.625f);
-        gguf_add_tensor(file.get(), input_scale);
-    }
-    if (!gguf_write_to_file(file.get(), path.c_str(), false)) {
-        throw std::runtime_error("failed to write " + path);
-    }
-}
-
 // Read the same GGUF resident and from disk. An architecture only passes if the graph
 // reads file-backed weights, stays within budget and produces matching outputs.
 static int test_file_ssd(llm_arch target, size_t seed) {
@@ -1596,8 +1069,7 @@ static int test_file_ssd(llm_arch target, size_t seed) {
         if (!arch_supported(arch) && !encoder_fixture(arch) &&
                 arch != LLM_ARCH_RWKV6 && arch != LLM_ARCH_RWKV6QWEN2 && arch != LLM_ARCH_RWKV7 &&
                 arch != LLM_ARCH_ARWKV7 && arch != LLM_ARCH_CHAMELEON && arch != LLM_ARCH_GEMMA4 &&
-                arch != LLM_ARCH_DEEPSEEK2OCR && arch != LLM_ARCH_INKLING2 && arch != LLM_ARCH_INKLING2_LOOP &&
-                arch != LLM_ARCH_VLLM_DECISION2) {
+                arch != LLM_ARCH_DEEPSEEK2OCR) {
             continue;
         }
         const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA ||
@@ -1625,16 +1097,6 @@ static int test_file_ssd(llm_arch target, size_t seed) {
                     if (arch == LLM_ARCH_ERGO) {
                         save_model_file(model.get(), meta.get(), path + ".legacy", false, true);
                     }
-                    if (arch == LLM_ARCH_LLAMA) {
-                        const auto * weight = moe ? model->layers[0].ffn_down_exps : model->layers[0].ffn_down;
-                        save_row_scaled_weight(*model, meta.get(), path + ".scaled", weight, false);
-                        save_row_scaled_weight(*model, meta.get(), path + ".folded", weight, true);
-                    }
-                    if ((arch == LLM_ARCH_LLAMA && !moe) || arch == LLM_ARCH_DEEPSEEK2) {
-                        const auto * weight = arch == LLM_ARCH_LLAMA ? model->output : model->layers[0].wq_a;
-                        save_row_scaled_weight(*model, meta.get(), path + ".projection.scaled", weight, false);
-                        save_row_scaled_weight(*model, meta.get(), path + ".projection.folded", weight, true);
-                    }
                 }
                 const auto evaluate = [&](const std::string & input, uint64_t weight_budget, bool experts_off = false) {
                     params.ssd_weight_budget = weight_budget;
@@ -1658,39 +1120,6 @@ static int test_file_ssd(llm_arch target, size_t seed) {
                     }
                     return get_test_outputs(model.get(), ctx.get(), tokens, encode);
                 };
-                const auto compare_scales = [&](const std::string & stem) {
-                    const auto folded = evaluate(path + stem + ".folded", 0);
-                    const auto scaled = evaluate(path + stem + ".scaled", 0);
-                    log.counters = nullptr;
-                    const auto direct_scaled = evaluate(path + stem + ".scaled", budget);
-                    if (scaled.empty() || !(nmse(folded, scaled) < 1e-8) || scaled != direct_scaled ||
-                            !log.counters.is_object() || log.counters.at("direct_read_bytes") == 0 ||
-                            log.counters.at("peak_weight_bytes") > budget) {
-                        throw std::runtime_error("GGUF output-channel scales disagree with their folded weights");
-                    }
-                };
-                if (arch == LLM_ARCH_LLAMA) {
-                    compare_scales("");
-                }
-                if ((arch == LLM_ARCH_LLAMA && !moe) || arch == LLM_ARCH_DEEPSEEK2) {
-                    compare_scales(".projection");
-                }
-                if (arch == LLM_ARCH_LLAMA && !moe) {
-                    const auto input = path + ".projection.scaled";
-                    const auto output = path + ".resaved";
-                    params.ssd_weight_budget = 0;
-                    llama_model_ptr model(llama_model_load_from_file(input.c_str(), params));
-                    if (!model) {
-                        throw std::runtime_error("could not load the calibrated model for export");
-                    }
-                    llama_model_save_to_file(model.get(), output.c_str());
-                    gguf_context_ptr header(gguf_init_from_file(output.c_str(), {true, nullptr}));
-                    if (!header || gguf_find_tensor(header.get(), "output.scale") < 0 ||
-                            gguf_find_tensor(header.get(), "output.input_scale") < 0 ||
-                            evaluate(output, budget) != evaluate(input, 0)) {
-                        throw std::runtime_error("GGUF roundtrip lost output projection calibration");
-                    }
-                }
                 const auto resident = evaluate(path, 0);
                 if (arch == LLM_ARCH_LLAMA && moe) {
                     log.counters = nullptr;
@@ -1895,11 +1324,8 @@ static int test_seq_rm_startup(size_t seed) {
         { LLM_ARCH_LLAMA,      0, COMMON_CONTEXT_SEQ_RM_TYPE_PART, false },
         { LLM_ARCH_QWEN3NEXT,  0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, false },
         { LLM_ARCH_MAMBA,      0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, false },
-        { LLM_ARCH_LFM3,       0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, false },
         { LLM_ARCH_QWEN4EXP,   0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, false },
         { LLM_ARCH_QWEN4EXP,   2, COMMON_CONTEXT_SEQ_RM_TYPE_RS,   true  },
-        { LLM_ARCH_CLOVER_MOE, 0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, false },
-        { LLM_ARCH_CLOVER_MOE, 2, COMMON_CONTEXT_SEQ_RM_TYPE_RS,   true  },
         { LLM_ARCH_DEEPSEEK41, 0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, true  },
     };
     for (const auto & test : cases) {

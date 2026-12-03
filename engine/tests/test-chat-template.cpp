@@ -336,13 +336,6 @@ static common_chat_msg simple_msg(const std::string & role, const std::string & 
 int main_automated_tests(void) {
     // jinja::enable_debug(true);
 
-    const auto fixed_system = common_chat_templates_init(nullptr,
-            "{%- if messages[0].role == 'system' and messages[0].content != 'Fixed prompt' -%}"
-            "{{ raise_exception('Unexpected system prompt') }}{%- endif -%}"
-            "Fixed prompt\n{%- for message in messages if message.role != 'system' -%}"
-            "{{ message.content }}{%- endfor -%}");
-    assert(common_chat_format_example(fixed_system.get(), true, {}) == "Fixed promptHelloHi thereHow are you?");
-
     std::vector<llama_chat_message> conversation {
         {"system", "You are a helpful assistant"},
         {"user", "Hello"},

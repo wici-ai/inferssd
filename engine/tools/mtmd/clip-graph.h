@@ -43,8 +43,6 @@ struct clip_graph {
 
     // wrapper around ggml_mul_mat, allow hooking (e.g. LoRA, clamping) depending on the model
     // tensor w should be the weight matrix, and tensor x should be the input
-    ggml_tensor * nearest_audio_code(ggml_tensor * rows, ggml_tensor * book) const;
-    ggml_tensor * sample_audio_code(ggml_tensor * logits, ggml_tensor * uniform, int top_k, float top_p) const;
     virtual ggml_tensor * build_mm(ggml_tensor * w, ggml_tensor * x) const;
     // TODO: build_mm(w, b, x) to support bias
 
@@ -65,14 +63,11 @@ struct clip_graph {
                 norm_type norm_t,
                 ffn_op_type ffn_t,
                 ggml_tensor * learned_pos_embd,
-                std::function<ggml_tensor *(ggml_tensor *, const clip_layer &)> add_pos,
-                const std::vector<ggml_tensor *> & attn_mask_layers = {},
-                int output_skip_attention_layer = -1);
+                std::function<ggml_tensor *(ggml_tensor *, const clip_layer &)> add_pos);
 
     // build the input after conv2d (inp_raw --> patches)
     // returns tensor with shape [n_embd, n_patches]
-    ggml_tensor * build_inp(bool f32_conv = false);
-    ggml_tensor * build_conv_2d_f32(ggml_tensor * kernel, ggml_tensor * image, int stride);
+    ggml_tensor * build_inp();
 
     ggml_tensor * build_inp_raw(int channels = 3);
 
@@ -83,8 +78,6 @@ struct clip_graph {
             norm_type type,
             float norm_eps,
             int il) const;
-
-    ggml_tensor * build_moe_ffn(ggml_tensor * cur, const clip_layer & layer, ffn_op_type type_op, int il) const;
 
     ggml_tensor * build_ffn(
             ggml_tensor * cur,
@@ -105,8 +98,7 @@ struct clip_graph {
             ggml_tensor * v_cur,
             ggml_tensor * kq_mask,
             float kq_scale,
-            int il,
-            ggml_tensor * sinks = nullptr) const;
+            int il) const;
 
     // implementation of the 2D RoPE without adding a new op in ggml
     // this is not efficient (use double the memory), but works on all backends
