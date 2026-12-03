@@ -62,6 +62,8 @@ bool llama_magi2_preview_text_encode(llama_context * ctx,
                 throw std::invalid_argument("MAGI-2 text token outside encoder vocabulary");
             }
         }
+        llama_synchronize(ctx);
+        ctx->trim_dense_layers_for_host_commit();
         // Qwen3.5 is causal, not a bidirectional llama_encode model. The
         // native token batch broadcasts positions into all M-RoPE sections.
         // One last-output logit avoids N*vocab output; layer-input exports all rows.
@@ -74,7 +76,6 @@ bool llama_magi2_preview_text_encode(llama_context * ctx,
         batch.pos = positions.data();
         batch.logits = logits.data();
 
-        llama_synchronize(ctx);
         llama_memory_clear(llama_get_memory(ctx), true);
         if (!cp.embeddings_layer_inp.at(llama_magi2_preview_text_layer)) {
             llama_set_embeddings_layer_inp(ctx, llama_magi2_preview_text_layer, true);
