@@ -46,6 +46,10 @@ struct weight_profile {
     std::atomic<uint64_t> cache_backing_reserve_failures{0};
     std::atomic<uint64_t> cache_backing_commit_failures{0};
     std::atomic<uint64_t> cache_metadata_failures{0};
+    std::atomic<uint64_t> cache_bypassed_calls{0};
+    std::atomic<uint64_t> cache_bypassed_bytes{0};
+    std::atomic<uint64_t> cache_copy_ns{0};
+    std::atomic<uint64_t> cache_copied_bytes{0};
 };
 
 class profile_timer {
@@ -294,6 +298,7 @@ public:
         }
         std::memcpy(out, found->second->data.get(), key.length);
         entries.splice(entries.begin(), entries, found->second);
+        if (unused_large_evictions || scan_remaining) { reset_scan(); }
         state.cache_hit_calls.fetch_add(1, std::memory_order_relaxed);
         state.cache_hit_bytes.fetch_add(key.length, std::memory_order_relaxed);
         return true;
@@ -304,6 +309,13 @@ public:
         // holding its mutex.
         const size_t capacity = (key.length + arena_alignment - 1) & ~(arena_alignment - 1);
         auto * profile = state.profile_enabled ? &state.profile : nullptr;
+        if (bypass_scan_fill(key)) {
+            if (profile) {
+                profile->cache_bypassed_calls.fetch_add(1, std::memory_order_relaxed);
+                profile->cache_bypassed_bytes.fetch_add(key.length, std::memory_order_relaxed);
+            }
+            return;
+        }
         if (profile) { profile->cache_fill_attempts.fetch_add(1, std::memory_order_relaxed); }
         profile_timer admission(profile && host ? &profile->cache_host_admission_ns : nullptr);
         auto admitted = host ? host->take(capacity, 0, ssd::host::requester::ram_cache) :
@@ -332,7 +344,11 @@ public:
             state.resident_weights.fetch_sub(capacity, std::memory_order_relaxed);
             return;
         }
-        std::memcpy(payload.get(), data, key.length);
+        {
+            profile_timer copy(profile ? &profile->cache_copy_ns : nullptr);
+            std::memcpy(payload.get(), data, key.length);
+            if (profile) { profile->cache_copied_bytes.fetch_add(key.length, std::memory_order_relaxed); }
+        }
         admitted.value.commit();
         try {
             entries.push_front({key, std::move(payload)});
@@ -391,11 +407,42 @@ public:
                 ++it;
             }
         }
+        reset_scan();
     }
 
 private:
+    // A full cache's worth of discarded large payloads without a hit is evidence of a scan. Skip optional copies
+    // for one cache-sized window while keeping all direct reads and existing hits. Bound the window even if a new
+    // workload does not touch any old entry, and reopen sooner when a recently skipped key comes back.
+    bool bypass_scan_fill(const cache_key & key) {
+        if (key.length < io_block) { return false; }
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!scan_remaining && unused_large_evictions >= limit()) {
+            reset_scan();
+            scan_remaining = limit();
+        }
+        if (!scan_remaining) { return false; }
+        if (std::find(skipped.begin(), skipped.end(), key) != skipped.end()) {
+            reset_scan();
+            return false;
+        }
+        skipped[next_skipped] = key;
+        next_skipped = (next_skipped + 1) % skipped.size();
+        scan_remaining -= std::min(scan_remaining, key.length);
+        return true;
+    }
+
+    void reset_scan() {
+        unused_large_evictions = scan_remaining = next_skipped = 0;
+        skipped.fill({});
+    }
+
     entry_list::iterator erase(entry_list::iterator it) {
         const size_t capacity = it->data.get_deleter().capacity;
+        if (!scan_remaining && it->key.length >= io_block) {
+            const size_t room = limit() - unused_large_evictions;
+            unused_large_evictions += std::min(room, capacity);
+        }
         index.erase(it->key);
         const auto next = entries.erase(it);
         used -= capacity;
@@ -408,6 +455,8 @@ private:
     entry_list entries;
     std::unordered_map<cache_key, entry_list::iterator, cache_key_hash> index;
     size_t used = 0;
+    size_t unused_large_evictions = 0, scan_remaining = 0, next_skipped = 0;
+    std::array<cache_key, 8> skipped{};
 };
 
 struct owned_weights {
@@ -759,7 +808,7 @@ void ggml_ssd_node_free(struct ggml_ssd_node * node) {
         const uint64_t calls = state.read_calls.load(std::memory_order_relaxed);
         const uint64_t hits = state.cache_hit_calls.load(std::memory_order_relaxed);
         if (calls != node->initial_reads || hits != node->initial_hits) {
-            char profile_json[768];
+            char profile_json[1024];
             profile_json[0] = '\0';
             if (state.profile_enabled) {
                 const auto & profile = state.profile;
@@ -769,7 +818,9 @@ void ggml_ssd_node_free(struct ggml_ssd_node * node) {
                     ",\"cache_fills\":%" PRIu64 ",\"cache_host_admission_ns\":%" PRIu64
                     ",\"cache_host_denials\":%" PRIu64 ",\"cache_weight_budget_denials\":%" PRIu64
                     ",\"cache_backing_reserve_failures\":%" PRIu64 ",\"cache_backing_commit_failures\":%" PRIu64
-                    ",\"cache_metadata_failures\":%" PRIu64,
+                    ",\"cache_metadata_failures\":%" PRIu64
+                    ",\"cache_bypassed_calls\":%" PRIu64 ",\"cache_bypassed_bytes\":%" PRIu64
+                    ",\"cache_copy_ns\":%" PRIu64 ",\"cache_copied_bytes\":%" PRIu64,
                     profile.reader_service_ns.load(std::memory_order_relaxed),
                     profile.reader_completion_wait_ns.load(std::memory_order_relaxed),
                     profile.reader_serialization_wait_ns.load(std::memory_order_relaxed),
@@ -780,7 +831,11 @@ void ggml_ssd_node_free(struct ggml_ssd_node * node) {
                     profile.cache_weight_budget_denials.load(std::memory_order_relaxed),
                     profile.cache_backing_reserve_failures.load(std::memory_order_relaxed),
                     profile.cache_backing_commit_failures.load(std::memory_order_relaxed),
-                    profile.cache_metadata_failures.load(std::memory_order_relaxed));
+                    profile.cache_metadata_failures.load(std::memory_order_relaxed),
+                    profile.cache_bypassed_calls.load(std::memory_order_relaxed),
+                    profile.cache_bypassed_bytes.load(std::memory_order_relaxed),
+                    profile.cache_copy_ns.load(std::memory_order_relaxed),
+                    profile.cache_copied_bytes.load(std::memory_order_relaxed));
             }
             GGML_LOG_INFO("InferSSD SSD I/O {\"direct_read_calls\":%" PRIu64 ",\"direct_read_bytes\":%" PRIu64
                 ",\"cache_hit_calls\":%" PRIu64 ",\"cache_hit_bytes\":%" PRIu64
