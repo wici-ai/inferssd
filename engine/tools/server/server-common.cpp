@@ -394,6 +394,13 @@ const llama_tokens & server_tokens::get_tokens() const {
     return tokens;
 }
 
+const llama_tokens * server_tokens::get_tokens_if_text_only() const {
+    if (!map_idx_to_media.empty() || std::find(tokens.begin(), tokens.end(), LLAMA_TOKEN_NULL) != tokens.end()) {
+        return nullptr;
+    }
+    return &tokens;
+}
+
 llama_tokens server_tokens::get_text_tokens() const {
     llama_tokens res;
     res.reserve(tokens.size());
@@ -717,7 +724,7 @@ llama_tokens tokenize_chat_prompt(const llama_vocab * vocab, const json & data, 
             throw std::invalid_argument("This legacy template cannot track literal control tokens; enable Jinja");
         }
     }
-    const auto text = data.at("prompt").get<std::string>();
+    const auto & text = data.at("prompt").get_ref<const std::string &>();
     std::vector<llama_tokenize_input_span> spans;
     for (const auto & span : data.at("chat_input_spans")) {
         spans.push_back({span.at(0).get<int32_t>(), span.at(1).get<int32_t>()});
@@ -725,12 +732,18 @@ llama_tokens tokenize_chat_prompt(const llama_vocab * vocab, const json & data, 
     if (text.size() > size_t(INT32_MAX) || spans.size() > size_t(INT32_MAX)) {
         throw std::invalid_argument("Chat prompt exceeds tokenizer byte limit");
     }
-    int32_t count = llama_tokenize_with_input_spans(vocab, text.data(), int32_t(text.size()),
-        nullptr, 0, add_special, spans.data(), int32_t(spans.size()));
+    // Typical prompts fit in half their byte length. Size once and retry with the exact count only when denser.
+    llama_tokens tokens(text.size() / 2 + 8);
+    const auto tokenize = [&] {
+        return llama_tokenize_with_input_spans(vocab, text.data(), int32_t(text.size()),
+                tokens.data(), int32_t(tokens.size()), add_special, spans.data(), int32_t(spans.size()));
+    };
+    int32_t count = tokenize();
     if (count == INT32_MIN) throw std::invalid_argument("Invalid chat input spans");
-    llama_tokens tokens(size_t(-count));
-    count = llama_tokenize_with_input_spans(vocab, text.data(), int32_t(text.size()),
-        tokens.data(), int32_t(tokens.size()), add_special, spans.data(), int32_t(spans.size()));
+    if (count < 0) {
+        tokens.resize(size_t(-count));
+        count = tokenize();
+    }
     if (count < 0) throw std::runtime_error("Chat tokenization failed");
     tokens.resize(count);
     return tokens;
@@ -1267,24 +1280,125 @@ static std::string server_tool_mcp_server(const json & tool) {
     return name.substr(0, sep == std::string::npos ? name.size() : sep);
 }
 
-// The tools in the order every user of an app shares the most of: the client's own tools as sent, then the tools of MCP
-// servers, plugins and apps (named mcp__...), which differ from one user or computer to the next, grouped by server in
-// the order of the servers' names, each server's tools as sent, then the request's custom tools and the tools its
-// code-mode exec declares, as sent (custom_tools, their names). The tools of a Responses request's MCP servers that not
-// every user has are not among them: the user's context offers those (SERVER_CONTEXT_TOOLS). A custom tool takes
-// free-form text, and the ChatGPT desktop app's exec, which runs the JavaScript the model writes, lists the JavaScript
-// API of the app's own tools after a fixed preamble, so its description changes with the tools the app has, as do the
-// tools it declares. A tool is called by its name, so the order says nothing to the model. Returns the end of each
-// group in the new order: the client's own tools, each server's, the custom tools.
-static std::vector<size_t> server_order_tools(json & tools, const std::vector<std::string> & custom_tools) {
+// The set a tool belongs to: its MCP server (server_tool_mcp_server), or the namespace of a tool named
+// "<namespace>::<tool>" (a Responses namespace, such as functions or collaboration in the ChatGPT desktop app); empty
+// for any other tool.
+static std::string server_tool_set(const json & tool) {
+    const std::string server = server_tool_mcp_server(tool);
+    if (!server.empty()) {
+        return server;
+    }
+    const json function = json_value(tool, "function", json::object());
+    const std::string name = function.is_object() ? json_value(function, "name", std::string()) : std::string();
+    const size_t ns = name.find("::");
+    return ns == std::string::npos ? "" : name.substr(0, ns);
+}
+
+// Large contiguous runs of tools in one set (such as the ChatGPT desktop app's 35+ mcp__codex_app tools or Claude's
+// built-in tools) get intermediate branch points every SERVER_TOOL_SUBGROUP_CHARS serialized JSON characters when at
+// least SERVER_TOOL_SUBGROUP_TAIL_CHARS remain in the run, bounding recomputation if a tool inside the run changes.
+static constexpr size_t SERVER_TOOL_SUBGROUP_CHARS      = 18000;
+static constexpr size_t SERVER_TOOL_SUBGROUP_TAIL_CHARS = 9000;
+
+// The tools in the order every user of an app shares the most of. When canonical_tools is non-empty (from a matched
+// app profile, inferssd/app-versions.h), tools in canonical_tools whose schema contract matched (not in
+// unmatched_tools) come first in canonical_tools order, and any unknown or schema-changed tools follow them sorted
+// deterministically by (is_custom, server_tool_set, name). Without canonical_tools: the client's own tools as sent,
+// then MCP servers sorted by server name, then custom and code-mode tools as sent. Returns the end of each group and
+// subgroup in the new order.
+static std::vector<size_t> server_order_tools(json & tools, const std::vector<std::string> & custom_tools,
+                                              const std::vector<std::string> & canonical_tools,
+                                              const std::vector<std::string> & unmatched_tools) {
+    const auto name_of = [](const json & tool) {
+        const json function = json_value(tool, "function", json::object());
+        return function.is_object() ? json_value(function, "name", std::string()) : std::string();
+    };
+    const std::unordered_set<std::string> custom_set(custom_tools.begin(), custom_tools.end());
+    const auto run_key = [&](const json & tool) -> std::pair<bool, std::string> {
+        return { custom_set.count(name_of(tool)) > 0, server_tool_set(tool) };
+    };
+
+    std::vector<size_t> ends;
+    json ordered = json::array();
+    // Emit one contiguous group of tools, recording group ends and intermediate split points for very large runs.
+    const auto emit_runs = [&](std::vector<json> & group) {
+        size_t i = 0;
+        while (i < group.size()) {
+            const auto key = run_key(group[i]);
+            size_t j = i + 1;
+            while (j < group.size() && run_key(group[j]) == key) {
+                ++j;
+            }
+            std::vector<size_t> sizes(j - i);
+            size_t remaining = 0;
+            for (size_t k = i; k < j; ++k) {
+                sizes[k - i] = group[k].dump().size();
+                remaining += sizes[k - i];
+            }
+            size_t since_split = 0;
+            for (size_t k = i; k < j; ++k) {
+                ordered.push_back(std::move(group[k]));
+                since_split += sizes[k - i];
+                remaining   -= sizes[k - i];
+                if (k + 1 == j) {
+                    ends.push_back(ordered.size());
+                } else if (since_split >= SERVER_TOOL_SUBGROUP_CHARS && remaining >= SERVER_TOOL_SUBGROUP_TAIL_CHARS) {
+                    ends.push_back(ordered.size());
+                    since_split = 0;
+                }
+            }
+            i = j;
+        }
+    };
+
+    if (!canonical_tools.empty()) {
+        std::unordered_map<std::string, size_t> canonical_pos;
+        canonical_pos.reserve(canonical_tools.size());
+        for (size_t i = 0; i < canonical_tools.size(); ++i) {
+            canonical_pos.emplace(canonical_tools[i], i);
+        }
+        const std::unordered_set<std::string> unmatched_set(unmatched_tools.begin(), unmatched_tools.end());
+        std::vector<std::pair<size_t, json>> matched_indexed;
+        std::vector<json>                    trailing;
+        for (auto & tool : tools) {
+            const std::string name = name_of(tool);
+            const auto        it   = canonical_pos.find(name);
+            if (it != canonical_pos.end() && unmatched_set.count(name) == 0) {
+                matched_indexed.emplace_back(it->second, std::move(tool));
+            } else {
+                trailing.push_back(std::move(tool));
+            }
+        }
+        std::stable_sort(matched_indexed.begin(), matched_indexed.end(),
+                         [](const auto & a, const auto & b) { return a.first < b.first; });
+        std::vector<json> matched;
+        matched.reserve(matched_indexed.size());
+        for (auto & [pos, tool] : matched_indexed) {
+            matched.push_back(std::move(tool));
+        }
+        emit_runs(matched);
+        if (!trailing.empty()) {
+            std::stable_sort(trailing.begin(), trailing.end(), [&](const json & a, const json & b) {
+                const auto ka = run_key(a);
+                const auto kb = run_key(b);
+                if (ka != kb) {
+                    return ka < kb;
+                }
+                return name_of(a) < name_of(b);
+            });
+            emit_runs(trailing);
+        }
+        tools = std::move(ordered);
+        return ends;
+    }
+
     std::vector<json> own;
     std::vector<std::pair<std::string, json>> servers; // (server, tool)
     std::vector<json> custom;
     for (auto & tool : tools) {
-        const json function = json_value(tool, "function", json::object());
-        const std::string name = function.is_object() ? json_value(function, "name", std::string()) : std::string();
-        std::string server = server_tool_mcp_server(tool);
-        if (std::find(custom_tools.begin(), custom_tools.end(), name) != custom_tools.end()) {
+        const std::string name   = name_of(tool);
+        std::string       server = server_tool_mcp_server(tool);
+        if (custom_set.count(name) > 0) {
             custom.push_back(std::move(tool));
         } else if (server.empty()) {
             own.push_back(std::move(tool));
@@ -1294,26 +1408,14 @@ static std::vector<size_t> server_order_tools(json & tools, const std::vector<st
     }
     std::stable_sort(servers.begin(), servers.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
 
-    std::vector<size_t> ends;
-    json ordered = json::array();
-    for (auto & tool : own) {
-        ordered.push_back(std::move(tool));
+    std::vector<json> server_tools;
+    server_tools.reserve(servers.size());
+    for (auto & [srv, tool] : servers) {
+        server_tools.push_back(std::move(tool));
     }
-    if (!ordered.empty()) {
-        ends.push_back(ordered.size());
-    }
-    for (size_t i = 0; i < servers.size(); ++i) {
-        ordered.push_back(std::move(servers[i].second));
-        if (i + 1 == servers.size() || servers[i + 1].first != servers[i].first) {
-            ends.push_back(ordered.size());
-        }
-    }
-    for (auto & tool : custom) {
-        ordered.push_back(std::move(tool));
-    }
-    if (!custom.empty()) {
-        ends.push_back(ordered.size());
-    }
+    emit_runs(own);
+    emit_runs(server_tools);
+    emit_runs(custom);
     tools = std::move(ordered);
     return ends;
 }
@@ -1333,10 +1435,19 @@ json oaicompat_chat_params_parse(
     body.erase(SERVER_USER_CONTEXT_SYSTEM_MESSAGE);
     size_t user_context_data_chars = user_context_system ? json_value(body, SERVER_USER_CONTEXT_DATA_CHARS, (size_t) 0) : 0;
     body.erase(SERVER_USER_CONTEXT_DATA_CHARS);
+    const size_t user_context_mode_chars =
+        user_context_data_chars > 0 ? json_value(body, SERVER_USER_CONTEXT_MODE_DATA_CHARS, (size_t) 0) : 0;
+    body.erase(SERVER_USER_CONTEXT_MODE_DATA_CHARS);
     size_t first_user_context_chars = json_value(body, SERVER_FIRST_USER_CONTEXT_CHARS, (size_t) 0);
     body.erase(SERVER_FIRST_USER_CONTEXT_CHARS);
+    const bool working_directories_as_is = json_value(body, SERVER_WORKING_DIRECTORIES_AS_IS, false);
+    body.erase(SERVER_WORKING_DIRECTORIES_AS_IS);
     const std::vector<std::string> context_tool_names = json_value(body, SERVER_CONTEXT_TOOLS, std::vector<std::string>());
     body.erase(SERVER_CONTEXT_TOOLS);
+    const std::vector<std::string> canonical_tool_names = json_value(body, SERVER_CANONICAL_TOOLS, std::vector<std::string>());
+    body.erase(SERVER_CANONICAL_TOOLS);
+    const std::vector<std::string> unmatched_tool_names = json_value(body, SERVER_UNMATCHED_TOOLS, std::vector<std::string>());
+    body.erase(SERVER_UNMATCHED_TOOLS);
     if (body.contains("messages")) {
         server_strip_anthropic_billing_header(body.at("messages"));
         server_strip_claude_env_user_lines(body.at("messages"));
@@ -1379,7 +1490,8 @@ json oaicompat_chat_params_parse(
             first_user_context_chars = 0;
         }
     }
-    const server_identifier_map identifiers = server_identifiers_apply(body, server_identifier_env::current());
+    const server_identifier_map identifiers =
+        server_identifiers_apply(body, server_identifier_env::current(), working_directories_as_is);
     if (!identifiers.empty()) {
         llama_params["prompt_identifiers"] = identifiers.to_json();
         if (!user_context_data.empty()) {
@@ -1413,7 +1525,9 @@ json oaicompat_chat_params_parse(
     for (const auto & [name, string_input] : code_mode_tools.items()) {
         custom_tools.push_back(name);
     }
-    const std::vector<size_t> tool_groups = has_tools ? server_order_tools(tools, custom_tools) : std::vector<size_t>();
+    const std::vector<size_t> tool_groups =
+        has_tools ? server_order_tools(tools, custom_tools, canonical_tool_names, unmatched_tool_names)
+                  : std::vector<size_t>();
     auto stream = json_value(body, "stream", false);
     auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
 
@@ -1626,6 +1740,9 @@ json oaicompat_chat_params_parse(
 
     // Apply chat template to the list of messages
     auto chat_params = common_chat_templates_apply(opt.tmpls.get(), inputs);
+    // Subsequent renders below only read the rendered prompt (and input spans for the shown-tools prompt);
+    // the parser and grammar already came from the full render above.
+    inputs.prompt_only = true;
     // The tools the user's context offers (SERVER_CONTEXT_TOOLS) are in the grammar and the parser of the reply, which
     // take every tool, and not in the template's list of tools: the prompt, and its prefixes below, leave them out.
     if (inputs.tools.size() > n_shown_tools) {
@@ -1751,14 +1868,21 @@ json oaicompat_chat_params_parse(
         if (n_system > 0 && n_system < inputs.messages.size()) {
             size_t n_chars = 0;
             size_t n_context_chars = 0;
+            size_t n_system_end = 0;
             if (user_context_system && n_system == 2) {
                 n_chars = prefix_chars(1);
                 if (n_chars == 0) {
                     n_chars = merged_prefix_chars(1);
                 }
-                n_context_chars = prefix_chars(n_system);
+                n_system_end = prefix_chars(n_system);
+                n_context_chars = n_system_end;
+                // the environment that opens the conversation, up to its date (SERVER_FIRST_USER_CONTEXT_CHARS)
+                if (first_user_context_chars > 0 && inputs.messages[n_system].role == "user") {
+                    n_context_chars = std::max(n_context_chars, words_start_chars(n_system, first_user_context_chars));
+                }
             } else {
                 n_chars = prefix_chars(n_system);
+                n_system_end = n_chars;
                 if (first_user_context_chars > 0 && inputs.messages[n_system].role == "user") {
                     n_context_chars = words_start_chars(n_system, first_user_context_chars);
                 }
@@ -1770,13 +1894,15 @@ json oaicompat_chat_params_parse(
                 }
 
                 // Places inside these prefixes where the prompt of another user or setup is likely to part from
-                // this one, where the server keeps a state as well (server_prompt_points): where each group of
-                // tools ends (server_order_tools; a user with more or fewer MCP servers or plugins goes on differently
-                // there)
+                // this one, where the server keeps a state as well (server_prompt_points): where the tools start
+                // (a template that puts the instructions first renders them the same whatever the tools), where each
+                // group of tools ends (server_order_tools; a user with more or fewer MCP servers or plugins, or
+                // another version of the app, goes on differently there)
                 // and, in the user's context, where the data the user adds to over time starts
-                // (SERVER_USER_CONTEXT_DATA_CHARS), or would start. Each is where the leading messages with part of
-                // the tools, or of the context, and the same with one more tool, or one more line, stop being the
-                // same; the server keeps the state after the last whole token before it.
+                // (SERVER_USER_CONTEXT_DATA_CHARS), or would start, and where the user's own data starts after the
+                // sections of a detail mode (SERVER_USER_CONTEXT_MODE_DATA_CHARS). Each is where the leading
+                // messages with part of the tools, or of the context, and the same with one more tool, or one more
+                // line, stop being the same; the server keeps the state after the last whole token before it.
                 const size_t n_lead = user_context_system && n_system == 2 ? 1 : n_system;
                 const auto render = [&](size_t n, const std::vector<common_chat_tool> & with_tools,
                                         const std::string * last_text) -> std::optional<std::string> {
@@ -1810,7 +1936,11 @@ json oaicompat_chat_params_parse(
                 std::vector<size_t> branch;
                 std::vector<size_t> context_branch;
                 const common_chat_tool another = {"x", "x", R"({"type": "object", "properties": {}})"};
-                for (const size_t end : tool_groups) {
+                std::vector<size_t> tool_ends = tool_groups;
+                if (!tool_ends.empty()) {
+                    tool_ends.insert(tool_ends.begin(), 0);
+                }
+                for (const size_t end : tool_ends) {
                     if (end > inputs.tools.size()) {
                         break;
                     }
@@ -1838,6 +1968,23 @@ json oaicompat_chat_params_parse(
                     if (user_context_data_chars > 0 || more) {
                         branch.push_back(part_end(render(2, inputs.tools, &before), more));
                         context_branch.push_back(branch.back());
+                    }
+                    // where the user's own data starts, after the sections of the detail mode that open the data
+                    // (SERVER_USER_CONTEXT_MODE_DATA_CHARS), when some follows them
+                    const size_t mode_end = before.size() + (before.empty() ? 0 : 2) + user_context_mode_chars;
+                    if (user_context_data_chars > 0 && user_context_mode_chars > 0 && mode_end + 2 < context.size() &&
+                            context.compare(mode_end, 2, "\n\n") == 0) {
+                        const std::string mode = context.substr(0, mode_end);
+                        branch.push_back(part_end(render(2, inputs.tools, &mode), std::nullopt));
+                        context_branch.push_back(branch.back());
+                    }
+                    // Where the user's system/developer context ends (after user skills, deferred tools, etc.) and
+                    // before the first user turn's <environment_context>. Keeping a branch point here avoids re-prefilling
+                    // large user-owned context (e.g. installed skills) when <cwd> or <workspace_roots> changes across
+                    // conversations on both SWA (Gemma) and hybrid/recurrent (Qwen) models.
+                    if (user_context_data_chars > 0 && n_system_end > n_chars && n_system_end < n_context_chars) {
+                        branch.push_back(n_system_end);
+                        context_branch.push_back(n_system_end);
                     }
                 }
                 // the points inside the prefixes, each once; those in the user's context are also reported apart

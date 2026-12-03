@@ -400,6 +400,36 @@ static void test_claude_working_directories_share_their_context() {
             "a request whose stand-ins would not come back exactly stays");
 }
 
+
+// With the working directories in the user's part of the environment (SERVER_WORKING_DIRECTORIES_AS_IS), they keep
+// their place under the home's stand-in, so a folder beside the working directory is where the model sees it; the
+// memory folder in the system prompt still names the project's stand-in, the same for every user.
+static void test_claude_working_directories_as_is() {
+    const server_identifier_env alice = mac_env(users("alice"), "/var/folders/ab/abc123/T");
+    const server_identifier_env bob   = mac_env(users("bob"), "/var/folders/cd/def456/T");
+    const std::string cwd = alice.home + "/code/app";
+    json a = claude_code_env_request(alice.home, cwd);
+    json b = claude_code_env_request(bob.home, bob.home + "/work/site");
+    const json original = a;
+    const server_identifier_map map = server_identifiers_apply(a, alice, true);
+    server_identifiers_apply(b, bob, true);
+    require(a["messages"][0] == b["messages"][0], "two users with other project folders get the same system message: " +
+                                                      text_of(a["messages"][0]) + " | " + text_of(b["messages"][0]));
+    require(text_of(a["messages"][0]).find(STAND_IN + "/.claude/projects/-Users-infer-project/memory/") !=
+                std::string::npos,
+            "the memory folder's stand-in: " + text_of(a["messages"][0]));
+    require(env_text_of(a).find(" - Primary working directory: " + STAND_IN + "/code/app\n") != std::string::npos,
+            "the working directory keeps its place under the home's stand-in: " + env_text_of(a));
+    require(args_of(a) == json({{"file_path", STAND_IN + "/code/app/notes.txt"}, {"content", "hi"}}).dump(),
+            "tool-call arguments: " + args_of(a));
+    require(map.to_identifiers(env_text_of(a), false) == env_text_of(original) &&
+                map.to_identifiers(args_of(a), false) == args_of(original),
+            "the stand-ins come back out of the request exactly");
+    require(map.to_identifiers("Read " + STAND_IN + "/code/lib/x.py", false) == "Read " + alice.home + "/code/lib/x.py",
+            "a folder beside the working directory goes back to its own place: " +
+                map.to_identifiers("Read " + STAND_IN + "/code/lib/x.py", false));
+}
+
 // A working directory outside the home gets the same stand-in, on Windows in every spelling of it.
 static void test_claude_working_directories_outside_the_home() {
     const server_identifier_env alice = mac_env(users("alice"), "");
@@ -572,6 +602,89 @@ static void test_chatgpt_visualizations_share_their_context() {
     require(text_of(o["messages"][0]) == STAND_IN + "/.codex/visualizations/2026/11/notes and " + STAND_IN +
                                              "/.codex/visualizations/2026/11/25/abc",
             "other folders under visualizations stay: " + text_of(o["messages"][0]));
+}
+
+// Newer ChatGPT desktop versions (e.g. unrestricted filesystem) only emit the conversation folder and
+// visualization writable root inside the user message's <environment_context> block, never in developer messages.
+// They must still be normalized (on both macOS and Windows) while leaving ordinary user prose outside
+// <environment_context> untouched.
+static void test_chatgpt_env_context_folders_in_user_message() {
+    const server_identifier_env mac = mac_env(users("alice"), "");
+    const auto mac_req = [&](const std::string & date, const std::string & task,
+                             const std::string & vis_date, const std::string & vis_id,
+                             const std::string & prose = "") {
+        const std::string env_block =
+            "<environment_context>\n"
+            "  <cwd>" + mac.home + "/Documents/Codex/" + date + "/" + task + "</cwd>\n"
+            "  <filesystem>\n"
+            "    <workspace_roots>\n"
+            "      <root>" + mac.home + "/.codex/visualizations/" + vis_date + "/" + vis_id + "</root>\n"
+            "    </workspace_roots>\n"
+            "  </filesystem>\n"
+            "</environment_context>";
+        return json{{"messages", json::array({
+            {{"role", "developer"}, {"content", "You are Codex."}},
+            {{"role", "user"}, {"content", prose.empty() ? env_block : env_block + "\n\n" + prose}},
+        })}};
+    };
+
+    json a = mac_req("2026-12-03", "chat-a", "2026/12/03", "68a4d50f-cc98-4012-90ef-94303e2df3f7");
+    json b = mac_req("2026-12-04", "chat-b", "2026/12/04", "019d5584-f727-79f3-86dc-2f3e8c91a4b2");
+    const std::string original_a = text_of(a["messages"][1]);
+    const server_identifier_map mac_map = server_identifiers_apply(a, mac);
+    server_identifiers_apply(b, mac);
+    require(a["messages"][1] == b["messages"][1],
+            "macOS user <environment_context> folders share stand-ins: " +
+                text_of(a["messages"][1]) + " | " + text_of(b["messages"][1]));
+    require(text_of(a["messages"][1]).find("<cwd>" + STAND_IN + "/Documents/Codex/0000-00-00/task</cwd>") != std::string::npos &&
+                text_of(a["messages"][1]).find("<root>" + STAND_IN + "/.codex/visualizations/0000/00/00/00000000-0000-0000-0000-000000000000</root>") != std::string::npos,
+            "macOS stand-ins applied inside <environment_context>: " + text_of(a["messages"][1]));
+    require(mac_map.to_identifiers(text_of(a["messages"][1]), false) == original_a,
+            "macOS <environment_context> paths restore exactly");
+
+    // Windows backslash spelling inside user <environment_context>
+    server_identifier_env win;
+    win.home          = "C:\\Users\\bob";
+    win.home_stand_in = "C:\\Users\\infer";
+    win.windows       = true;
+    const auto win_req = [&](const std::string & vis_id) {
+        const std::string env_block =
+            "<environment_context>\n"
+            "  <cwd>C:\\Users\\bob\\Documents\\Codex\\2026-12-03\\demo</cwd>\n"
+            "  <filesystem>\n"
+            "    <workspace_roots>\n"
+            "      <root>C:\\Users\\bob\\.codex\\visualizations\\2026\\12\\03\\" + vis_id + "</root>\n"
+            "    </workspace_roots>\n"
+            "  </filesystem>\n"
+            "</environment_context>";
+        return json{{"messages", json::array({
+            {{"role", "developer"}, {"content", "You are Codex."}},
+            {{"role", "user"}, {"content", env_block}},
+        })}};
+    };
+    json wa = win_req("68a4d50f-cc98-4012-90ef-94303e2df3f7");
+    json wb = win_req("019d5584-f727-79f3-86dc-2f3e8c91a4b2");
+    const std::string original_wa = text_of(wa["messages"][1]);
+    const server_identifier_map win_map = server_identifiers_apply(wa, win);
+    server_identifiers_apply(wb, win);
+    require(wa["messages"][1] == wb["messages"][1],
+            "Windows user <environment_context> folders share stand-ins: " +
+                text_of(wa["messages"][1]) + " | " + text_of(wb["messages"][1]));
+    require(text_of(wa["messages"][1]).find("<root>C:\\Users\\infer\\.codex\\visualizations\\0000\\00\\00\\00000000-0000-0000-0000-000000000000</root>") != std::string::npos,
+            "Windows visualization stand-in applied: " + text_of(wa["messages"][1]));
+    require(win_map.to_identifiers(text_of(wa["messages"][1]), false) == original_wa,
+            "Windows <environment_context> paths restore exactly");
+
+    // Ordinary user prose outside <environment_context> must NOT teach new visualization or Codex task identifiers.
+    const std::string prose_vis = mac.home + "/.codex/visualizations/2026/12/03/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    json prose_only = {{"messages", json::array({
+        {{"role", "developer"}, {"content", "You are Codex."}},
+        {{"role", "user"}, {"content", "Inspect " + prose_vis + " and " + mac.home + "/Documents/Codex/2026-12-03/keep-me"}},
+    })}};
+    server_identifiers_apply(prose_only, mac);
+    require(text_of(prose_only["messages"][1]).find("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee") != std::string::npos &&
+                text_of(prose_only["messages"][1]).find("2026-12-03/keep-me") != std::string::npos,
+            "paths outside <environment_context> stay untouched: " + text_of(prose_only["messages"][1]));
 }
 
 // Codex and the ChatGPT desktop app list the skill folders of each plugin under its version's folder in the plugin
@@ -1038,6 +1151,7 @@ int main() {
     test_claude_desktop_sessions_share_their_context();
     test_claude_desktop_title_jobs_share_their_context();
     test_claude_working_directories_share_their_context();
+    test_claude_working_directories_as_is();
     test_claude_working_directories_outside_the_home();
     test_claude_working_directories_that_hold_the_home();
     test_claude_desktop_working_directories_stay();
@@ -1045,6 +1159,7 @@ int main() {
     test_claude_os_version();
     test_chatgpt_conversations_share_their_context();
     test_chatgpt_visualizations_share_their_context();
+    test_chatgpt_env_context_folders_in_user_message();
     test_plugin_versions_share_their_context();
     test_desktop_skill_alias_versions();
     test_skill_versions_across_roots();

@@ -334,6 +334,152 @@ int main() {
 
     if (provider->elastic->phase_complete(lane, 1, error, sizeof(error))) { fail(error); }
     if (provider->prefill->transient_available(lane)) { fail("decode gave the memory back: no expert may move"); }
+
+    // Decode host-GPU path (1-row and multi-row speculative decode) after phase_complete(1) released prefill memory.
+    {
+        if (!provider->format) { fail("the lane must expose format API v5"); }
+        const auto single_row_ref = [&](int expert, const float * x, float weight, int kind, bool quantize_activations) {
+            std::vector<float> u, g, d, h(hidden), out(size_t(latent), 0.0f);
+            const auto silu = [](float v) { return v / (1.0f + std::exp(-v)); };
+            multiply(GGML_TYPE_Q8_0, up[size_t(expert)].data(), hidden, latent, x, u, quantize_activations);
+            multiply(GGML_TYPE_Q8_0, gate[size_t(expert)].data(), hidden, latent, x, g, quantize_activations);
+            for (int i = 0; i < hidden; ++i) {
+                if (kind == SSD_VRAM_ACTIVATION_SWIGLU) { h[i] = silu(g[i]) * u[i]; }
+                else if (kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) { h[i] = silu(std::min(g[i], limit)) * std::clamp(u[i], -limit, limit); }
+                else { h[i] = beta * std::tanh(g[i] / beta) / (1.0f + std::exp(-g[i])) * linear_beta * std::tanh(u[i] / linear_beta); }
+            }
+            multiply(GGML_TYPE_Q8_0, down[size_t(expert)].data(), latent, hidden, h.data(), d, quantize_activations);
+            for (int i = 0; i < latent; ++i) { out[size_t(i)] = d[size_t(i)] * weight; }
+            return out;
+        };
+        std::vector<int> dec_slots(experts, 7);
+        if (provider->format->prepare(lane, requests.data(), experts, dec_slots.data(), error, sizeof(error))) { fail(error); }
+        for (int s : dec_slots) { if (s != -1) { fail("decode prepare must return -1 slots on the graph lane"); } }
+        const ssd_vram_activation dec_swiglu = { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f };
+        if (provider->format->launch(lane, input.data(), size_t(latent) * sizeof(float), &dec_swiglu, error, sizeof(error))) { fail(error); }
+        if (!provider->host->available(lane)) {
+            int accepted = 1;
+            const char * base = weights.at(0);
+            const ssd_vram_host_job job = { 0, 0.5f, { base, base + up_bytes, base + 2 * up_bytes } };
+            if (provider->host->launch(lane, &job, 1, &accepted, error, sizeof(error)) || accepted != 0) {
+                fail("unavailable decode host path must refuse jobs");
+            }
+            std::vector<float> sentinel(size_t(experts) * latent, 42.0f);
+            if (provider->api->finish(lane, sentinel.data(), latent, error, sizeof(error))) { fail(error); }
+            for (float v : sentinel) { if (v != 42.0f) { fail("refused decode host path modified contributions"); } }
+            std::printf("DECODE_HOST_SKIP backend lacks zero-residency persistent host import\n");
+        } else {
+            // 1-row decode: copied (exercises sub-batching over 8 experts) and in-place, across all activations.
+            const auto run_decode_one = [&](const ssd_vram_activation & act, const char * label, bool keep_odd_on_cpu) {
+                if (provider->format->prepare(lane, requests.data(), experts, dec_slots.data(), error, sizeof(error))) { fail(error); }
+                if (provider->format->launch(lane, input.data(), size_t(latent) * sizeof(float), &act, error, sizeof(error))) { fail(error); }
+                std::vector<ssd_vram_host_job> jobs;
+                std::vector<float> weights_one(experts);
+                for (int e = 0; e < experts; ++e) {
+                    weights_one[size_t(e)] = (e == 0) ? 1.0f : 0.15f * float(e + 1);
+                    if (keep_odd_on_cpu && (e % 2 == 1)) { continue; }
+                    const char * base = weights.at(size_t(e) * expert_bytes);
+                    jobs.push_back({ e, weights_one[size_t(e)], { base, base + up_bytes, base + 2 * up_bytes } });
+                }
+                int accepted = 0;
+                if (provider->host->launch(lane, jobs.data(), int(jobs.size()), &accepted, error, sizeof(error)) || !accepted) {
+                    fail("1-row decode host launch failed or refused");
+                }
+                const float sentinel_val = -123.5f;
+                std::vector<float> contrib(size_t(experts) * latent, sentinel_val);
+                if (provider->api->finish(lane, contrib.data(), latent, error, sizeof(error))) { fail(error); }
+                std::vector<float> gpu_out, ref_f32, ref_q8;
+                for (int e = 0; e < experts; ++e) {
+                    const float * row = contrib.data() + size_t(e) * latent;
+                    if (keep_odd_on_cpu && (e % 2 == 1)) {
+                        for (int c = 0; c < latent; ++c) {
+                            if (row[c] != sentinel_val) { fail("1-row decode overwrote CPU expert contribution"); }
+                        }
+                        continue;
+                    }
+                    gpu_out.insert(gpu_out.end(), row, row + latent);
+                    const auto rf = single_row_ref(e, input.data(), weights_one[size_t(e)], act.kind, false);
+                    const auto rq = single_row_ref(e, input.data(), weights_one[size_t(e)], act.kind, true);
+                    ref_f32.insert(ref_f32.end(), rf.begin(), rf.end());
+                    ref_q8.insert(ref_q8.end(), rq.begin(), rq.end());
+                }
+                compare_with(gpu_out, ref_f32, ref_q8, label);
+            };
+            // Finish the initial prepared/launched layer cleanly first.
+            if (provider->api->finish(lane, nullptr, latent, error, sizeof(error))) { fail(error); }
+            run_decode_one(dec_swiglu, "decode 1-row copied swiglu", false);
+            const ssd_vram_activation dec_clamp = { SSD_VRAM_ACTIVATION_SWIGLU_CLAMP, 0.0f, 0.0f, limit };
+            run_decode_one(dec_clamp, "decode 1-row copied clamp", true);
+            const ssd_vram_activation dec_situ = { SSD_VRAM_ACTIVATION_SITU, beta, linear_beta, 0.0f };
+            run_decode_one(dec_situ, "decode 1-row copied situ", false);
+
+            // Persistent in-place registration + multi-row speculative decode (4 rows, mixed 1..4 routes/expert,
+            // duplicate expert on same input row, two separate host_launch batches, CPU-kept experts preserved).
+            if (provider->host->register_host(lane, weights.data, weights.bytes, error, sizeof(error))) { fail(error); }
+            run_decode_one(dec_swiglu, "decode 1-row in-place swiglu", true);
+
+            const std::vector<int32_t> m_req = { 0, 1, 2, 7,   0, 1, 3, 6,   0, 3, 3, 4,   0, 1, 2, 5 };
+            const std::vector<int32_t> m_row = { 0, 0, 0, 0,   1, 1, 1, 1,   2, 2, 2, 2,   3, 3, 3, 3 };
+            const std::vector<float>   m_w   = { 0.4f, 0.3f, 0.2f, 0.1f,  0.5f, 0.2f, 0.15f, 0.15f,
+                                                 1.0f, 0.25f, 0.35f, 0.4f,  0.3f, 0.3f, 0.2f, 0.2f };
+            // Experts 0 (4 rows), 1 (3 rows), 2 (2 rows), 3 (2 rows, 3 routes with duplicate on row 2), 4 (1 row), 5 (1 row)
+            // run on GPU across two batches; experts 6 and 7 stay on CPU.
+            for (int iter = 0; iter < 2; ++iter) {
+                if (provider->format->prepare_rows(lane, requests.data(), experts, 4, dec_slots.data(), error, sizeof(error))) { fail(error); }
+                if (provider->format->launch_rows(lane, input.data(), size_t(latent) * sizeof(float),
+                        m_req.data(), m_row.data(), m_w.data(), int(m_req.size()), &dec_swiglu, error, sizeof(error))) { fail(error); }
+                std::vector<ssd_vram_host_job> b1, b2;
+                for (int e : { 0, 1, 2, 3 }) {
+                    const char * base = weights.at(size_t(e) * expert_bytes);
+                    b1.push_back({ e, 1.0f, { base, base + up_bytes, base + 2 * up_bytes } });
+                }
+                for (int e : { 4, 5 }) {
+                    const char * base = weights.at(size_t(e) * expert_bytes);
+                    b2.push_back({ e, 1.0f, { base, base + up_bytes, base + 2 * up_bytes } });
+                }
+                int accepted = 0;
+                if (provider->host->launch(lane, b1.data(), int(b1.size()), &accepted, error, sizeof(error)) || !accepted) {
+                    fail("multi-row decode batch 1 launch failed");
+                }
+                if (provider->host->launch(lane, b2.data(), int(b2.size()), &accepted, error, sizeof(error)) || !accepted) {
+                    fail("multi-row decode batch 2 launch failed");
+                }
+                const float sentinel_val = 77.25f;
+                std::vector<float> contrib(m_req.size() * size_t(latent), sentinel_val);
+                if (provider->api->finish(lane, contrib.data(), latent, error, sizeof(error))) { fail(error); }
+                std::vector<float> gpu_out, ref_f32, ref_q8;
+                for (size_t k = 0; k < m_req.size(); ++k) {
+                    const int e = m_req[k];
+                    const float * row = contrib.data() + k * size_t(latent);
+                    if (e == 6 || e == 7) {
+                        for (int c = 0; c < latent; ++c) {
+                            if (row[c] != sentinel_val) { fail("multi-row decode overwrote CPU route contribution"); }
+                        }
+                        continue;
+                    }
+                    gpu_out.insert(gpu_out.end(), row, row + latent);
+                    const float * x = input.data() + size_t(m_row[k]) * latent;
+                    const auto rf = single_row_ref(e, x, m_w[k], SSD_VRAM_ACTIVATION_SWIGLU, false);
+                    const auto rq = single_row_ref(e, x, m_w[k], SSD_VRAM_ACTIVATION_SWIGLU, true);
+                    ref_f32.insert(ref_f32.end(), rf.begin(), rf.end());
+                    ref_q8.insert(ref_q8.end(), rq.begin(), rq.end());
+                }
+                if (iter == 1) { compare_with(gpu_out, ref_f32, ref_q8, "decode 4-row in-place multi-batch"); }
+            }
+            ssd_vram_host_costs dec_costs = {};
+            provider->host->costs2(lane, &dec_costs);
+            double res_us = -1.0, host_us = -1.0;
+            provider->host->costs(lane, &res_us, &host_us);
+            if (!(dec_costs.host_call_us > 0.0) || !(dec_costs.host_expert_us > 0.0) || !(host_us > 0.0)) {
+                fail("decode host costs must report positive measured timing");
+            }
+            if (provider->prefill->transient_available(lane)) {
+                fail("decode working memory must not mark prefill pass ready");
+            }
+            if (provider->host->unregister_host(lane, weights.data, error, sizeof(error))) { fail(error); }
+            std::printf("DECODE_HOST_PASS call_us=%.1f expert_us=%.1f\n", dec_costs.host_call_us, dec_costs.host_expert_us);
+        }
+    }
     provider->api->destroy(lane);
 
     // Layers of three formats in a pass, the declared layout's: layer 0 of a type this device

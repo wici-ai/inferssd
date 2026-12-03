@@ -102,6 +102,7 @@
 #define FC_UPSCALE                     1500
 #define FC_GATED_DELTA_NET             1600
 #define FC_MUL_MV_MMA                  2300
+#define FC_TOPK_MOE                    2400
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -145,6 +146,15 @@
 
 #define OP_SUM_ROWS_NUM_SUM_ROWS 10
 #define OP_SUM_ROWS_NUM_MEAN     11
+
+#define OP_TOPK_MOE_GATE_SOFTMAX         0
+#define OP_TOPK_MOE_GATE_SIGMOID         1
+#define OP_TOPK_MOE_GATE_SQRT_SOFTPLUS   2
+#define OP_TOPK_MOE_GATE_DELAYED_SOFTMAX 3
+
+#define OP_TOPK_MOE_NORM_NONE            0
+#define OP_TOPK_MOE_NORM_CLAMP           1
+#define OP_TOPK_MOE_NORM_SCALE_BIAS      2
 
 // kernel argument structs
 //
@@ -190,6 +200,14 @@ typedef struct {
     uint64_t nb01;
     uint64_t nb02;
     uint64_t nb03;
+    int32_t  ne10;
+    int32_t  ne11;
+    int32_t  ne12;
+    int32_t  ne13;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
     int32_t  ne0;
     int32_t  ne1;
     int32_t  ne2;
@@ -329,6 +347,7 @@ typedef struct {
     int32_t  sect_1;
     int32_t  sect_2;
     int32_t  sect_3;
+    uint64_t nb30;
     bool     src2;
     bool     inplace;
 } ggml_metal_kargs_rope;
@@ -1172,6 +1191,67 @@ typedef struct {
 } ggml_metal_kargs_argmax;
 
 typedef struct {
+     int64_t ne0;
+    uint64_t nb1;
+     int32_t nth;
+} ggml_metal_kargs_row_mask;
+
+typedef struct {
+     int64_t n_kv;
+     int64_t ne1;
+     int64_t ne2;
+     int64_t m1;
+     int64_t m2;
+     int64_t m3;
+     int64_t n_top;
+     int64_t n_pick;
+     int64_t n_blk;
+     int64_t n_extra;
+    uint64_t nb_m1;
+    uint64_t nb_m2;
+    uint64_t nb_m3;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+    uint64_t nb_d3;
+    uint64_t nb_k0;
+    uint64_t nb_k1;
+    uint64_t nb_k2;
+    uint64_t nb_k3;
+    uint64_t nb_s0;
+    uint64_t nb_s1;
+    uint64_t nb_s2;
+    uint64_t nb_s3;
+    uint64_t nb_b0;
+    uint64_t nb_b1;
+    uint64_t nb_e0;
+    uint64_t nb_e1;
+    uint64_t nb_e2;
+    uint64_t nb_e3;
+    uint32_t has_score;
+    uint32_t has_blocks;
+} ggml_metal_kargs_top_k_mask;
+
+typedef struct {
+     int32_t n_embd;
+     int32_t n_head;
+     int32_t n_tokens;
+     int32_t n_kv;
+     int32_t n_stream;
+     int32_t nem3;
+    uint64_t nbq1;
+    uint64_t nbq2;
+    uint64_t nbq3;
+    uint64_t nbk2;
+    uint64_t nbk3;
+    uint64_t nbw1;
+    uint64_t nbw3;
+    uint64_t nbm1;
+    uint64_t nbm3;
+    uint64_t nbd1;
+    uint64_t nbd3;
+} ggml_metal_kargs_lightning_indexer;
+
+typedef struct {
      int32_t n_tokens;
      int32_t n_iter;
        float eps;
@@ -1225,5 +1305,17 @@ typedef struct {
 typedef struct {
     int64_t  np;
 } ggml_metal_kargs_opt_step_sgd;
+
+typedef struct {
+    int32_t  n_experts;
+    int32_t  n_expert_used;
+    int32_t  n_rows;
+    uint64_t nb_logits1;
+    uint64_t nb_ids1;
+    uint64_t nb_weights;
+    float    norm_scale;
+    float    norm_param;
+    float    scale_val;
+} ggml_metal_kargs_topk_moe;
 
 #endif // GGML_METAL_IMPL

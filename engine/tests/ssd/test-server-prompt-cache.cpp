@@ -188,16 +188,16 @@ static server_prompt_points shared_at(int64_t n_shared, int64_t n_context = 0, s
 }
 
 // The batches update_slots fills for a prompt of n_prompt tokens from n_start, for a memory that is checkpointed only
-// between batches.
+// between batches; with at_branch (--checkpoint-branch-points), at the branch points too.
 static std::vector<int64_t> prompt_batches(int64_t n_start, int64_t n_prompt, const server_prompt_points & points,
-                                           int64_t n_batch) {
+                                           int64_t n_batch, bool at_branch = false) {
     std::vector<int64_t> batches;
     for (int64_t n_done = n_start; n_done < n_prompt;) {
         int64_t n = 0;
         while (n_done < n_prompt && n < n_batch) {
             ++n_done;
             ++n;
-            if (server_prompt_batch_stops(n_done, n_prompt, points, n_batch)) {
+            if (server_prompt_batch_stops(n_done, n_prompt, points, n_batch, at_branch)) {
                 break;
             }
         }
@@ -237,6 +237,11 @@ static void test_prompt_batches_stop_at_kept_prefixes_only() {
             "a new prompt stops at its shared and context prefixes and before its end");
     require(prompt_batches(11000, 12700, points, 65536) == std::vector<int64_t>({ 1500, 196, 4 }),
             "a prompt resumed at the shared prefix stops only at the points after it");
+    // a server that makes prefix caches stops at every point, for a checkpoint at each in the cached prompt
+    require(prompt_batches(0, 12700, points, 65536, true) == std::vector<int64_t>({ 6000, 1000, 4000, 1400, 100, 196, 4 }),
+            "with --checkpoint-branch-points a new prompt stops at its branch points too");
+    require(prompt_batches(6500, 12700, points, 65536, true) == std::vector<int64_t>({ 500, 4000, 1400, 100, 196, 4 }),
+            "and a resumed one at those after where it resumes");
 }
 
 // A sliding-window model's prompt resumed at 8192 tokens, with batches of 2048 and ubatches of 512: a batch that holds
@@ -288,6 +293,15 @@ static void test_prompt_points() {
                 points.context_branch_in(12400, 12500) == 0,
             "a batch keeps the state at the context's point inside it");
     require(inside.context_branch_in(0, 12510) == 12410, "a tool group's end stays one without the shared prefix");
+
+    // where the data starts and, after a detail mode's sections, where the user's own data starts: a batch that holds
+    // both keeps the later one, a batch that holds one keeps it
+    server_prompt_points two = points;
+    two.branch.push_back(12450);
+    two.context_branch.push_back(12450);
+    require(two.context_branch_in(11000, 12500) == 12450, "a batch keeps the last of the context's points inside it");
+    require(two.context_branch_in(11000, 12420) == 12400 && two.context_branch_in(12400, 12500) == 12450,
+            "a batch that holds one of them keeps that one");
 }
 
 static void test_checkpoints_at_points_are_kept_by_count() {
@@ -864,6 +878,15 @@ static void test_kept_checkpoint_counts_against_the_limit() {
 }
 
 int main() {
+    for (bool multimodal : { false, true }) {
+        const llama_tokens text = { 1, 2, 3 };
+        const server_tokens plain(text, multimodal);
+        const auto * disk_tokens = plain.get_tokens_if_text_only();
+        require(disk_tokens && *disk_tokens == text, "text must be cacheable in either slot");
+        const server_tokens media(llama_tokens{ 1, LLAMA_TOKEN_NULL }, multimodal);
+        require(!media.get_tokens_if_text_only(), "media placeholders cannot identify an image on disk");
+    }
+
     test_prefix_dir_takes_only_this_models_files();
     test_writable_adapter_fingerprint();
     test_prefix_cache_outlives_the_cache_limits_and_newer_states();

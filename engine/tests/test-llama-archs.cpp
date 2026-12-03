@@ -29,7 +29,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -82,7 +84,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--kv-grow] [--nextn] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--kv-grow] [--nextn] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -1238,7 +1240,7 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
             bool grant = false;
             int calls = 0;
             size_t charged = 0;
-            mem->set_commit([&](size_t host, size_t device, const std::function<bool()> & allocate) {
+            mem->set_commit([&](size_t host, size_t device, bool, const std::function<bool()> & allocate) {
                 ++calls;
                 charged = host + device;
                 return grant && allocate();
@@ -2136,11 +2138,24 @@ static int test_kv_grow(const llm_arch target_arch, const size_t seed, const ggm
         llama_context_ptr grown = make_ctx(1);
         decode_range(grown.get(), tokens, 0, n0);
         const std::vector<uint8_t> state_n0 = seq_state(grown.get());
+        int decode_commits = 0;
+        int decode_restore_commits = 0;
+        llama_get_memory(grown.get())->set_commit([&](size_t, size_t, bool restoring, const std::function<bool()> & allocate) {
+            ++decode_commits;
+            decode_restore_commits += restoring ? 1 : 0;
+            return allocate();
+        });
         ud.grows = 0;
         decode_range(grown.get(), tokens, n0, n1);
-        LOG_INF("%s: %s: grew: %s (%s)\n", __func__, name, ud.grows > 0 ? "yes" : "no", grows ? "growable" : "not growable");
-        ok = ok && (ud.grows > 0) == grows;
+        llama_get_memory(grown.get())->set_commit({});
+        LOG_INF("%s: %s: grew: %s (%s, commits=%d, restore=%d)\n", __func__, name, ud.grows > 0 ? "yes" : "no",
+                grows ? "growable" : "not growable", decode_commits, decode_restore_commits);
+        ok = ok && (ud.grows > 0) == grows && (decode_commits > 0) == grows && decode_restore_commits == 0;
         const std::vector<uint8_t> state_n1 = seq_state(grown.get());
+        std::vector<uint8_t> whole_state(llama_state_get_size(grown.get()));
+        if (llama_state_get_data(grown.get(), whole_state.data(), whole_state.size()) != whole_state.size()) {
+            throw std::runtime_error("failed to save the whole state");
+        }
         const std::vector<float> logits_grown = decode_range(grown.get(), tokens, n1, n1 + 1);
 
         // every cell from the start: a sequence in a stream of its own
@@ -2158,8 +2173,23 @@ static int test_kv_grow(const llm_arch target_arch, const size_t seed, const ggm
         for (uint32_t i = 0; i < 2; i++) {
             llama_context_ptr restored = make_ctx(i + 1);
             const std::vector<uint8_t> & state = i == 0 ? state_n1 : state_full;
+            int restore_commits = 0;
+            int restore_non_restore = 0;
+            if (i == 0) {
+                llama_get_memory(restored.get())->set_commit([&](size_t, size_t, bool restoring, const std::function<bool()> & allocate) {
+                    ++restore_commits;
+                    restore_non_restore += restoring ? 0 : 1;
+                    return allocate();
+                });
+            }
             if (llama_state_seq_set_data(restored.get(), state.data(), state.size(), 0) != state.size()) {
                 throw std::runtime_error("failed to restore the sequence state");
+            }
+            if (i == 0) {
+                llama_get_memory(restored.get())->set_commit({});
+                LOG_INF("%s: %s: seq restore commits=%d, non_restore=%d\n", __func__, name,
+                        restore_commits, restore_non_restore);
+                ok = ok && (restore_commits > 0) == grows && restore_non_restore == 0;
             }
             logits_restored[i] = decode_range(restored.get(), tokens, n1, n1 + 1);
         }
@@ -2167,6 +2197,30 @@ static int test_kv_grow(const llm_arch target_arch, const size_t seed, const ggm
                 logits_restored[0] == logits_restored[1] ? "identical" : "DIFFERENT",
                 nmse(logits_restored[0], logits_restored[1]));
         ok = ok && logits_restored[0] == logits_restored[1];
+
+        // whole-cache restore into a cache of 8192 cells also marks every growth commit as restoring
+        {
+            llama_context_ptr restored_whole = make_ctx(1);
+            int whole_commits = 0;
+            int whole_non_restore = 0;
+            llama_get_memory(restored_whole.get())->set_commit([&](size_t, size_t, bool restoring, const std::function<bool()> & allocate) {
+                ++whole_commits;
+                whole_non_restore += restoring ? 0 : 1;
+                return allocate();
+            });
+            if (llama_state_set_data(restored_whole.get(), whole_state.data(), whole_state.size()) != whole_state.size()) {
+                throw std::runtime_error("failed to restore the whole state");
+            }
+            llama_get_memory(restored_whole.get())->set_commit({});
+            const std::vector<float> logits_whole = decode_range(restored_whole.get(), tokens, n1, n1 + 1);
+            const auto & whole_ref = arch == LLM_ARCH_DEEPSEEK41 ? logits_grown : logits_restored[0];
+            const double whole_nmse = nmse(logits_whole, whole_ref);
+            // Whole-cache restore compacts wrapped SWA cells from index 0, so DeepSeek-V4.1 FA tiling can differ by ~1 ULP.
+            const bool whole_ok = arch == LLM_ARCH_DEEPSEEK41 ? whole_nmse < 1e-10 : logits_whole == whole_ref;
+            LOG_INF("%s: %s: whole restore commits=%d, non_restore=%d, logits=%s (nmse %.3g)\n", __func__, name,
+                    whole_commits, whole_non_restore, whole_ok ? "identical" : "DIFFERENT", whole_nmse);
+            ok = ok && (whole_commits > 0) == grows && whole_non_restore == 0 && whole_ok;
+        }
 
         // the first n0 cells after the growth, where the cache can drop the later ones; then a request of one token
         // gives back the cells past 8192, and the cache decodes as one that never grew
@@ -2934,6 +2988,346 @@ static int test_engram_layouts(const size_t seed, const ggml_log_level log_level
     return ok && readers == 0 ? 0 : 1;
 }
 
+static std::string describe_node_signature(const ggml_tensor * t) {
+    char buf[512];
+    std::string op_name = ggml_op_name(t->op);
+    if (t->op == GGML_OP_UNARY) {
+        op_name += ":";
+        op_name += ggml_unary_op_name(ggml_get_unary_op(t));
+    } else if (t->op == GGML_OP_GLU) {
+        op_name += ":";
+        op_name += ggml_glu_op_name(ggml_get_glu_op(t));
+    } else if (t->op == GGML_OP_ROPE || t->op == GGML_OP_ROPE_BACK) {
+        const int32_t mode = t->op_params[2];
+        const int32_t offs = t->op_params[15];
+        char extra[64];
+        snprintf(extra, sizeof(extra), "(mode=%d,offs=%d)", mode, offs);
+        op_name += extra;
+    } else if (t->op == GGML_OP_CONCAT) {
+        char extra[32];
+        snprintf(extra, sizeof(extra), "(dim=%d)", t->op_params[0]);
+        op_name += extra;
+    } else if (t->op == GGML_OP_PAD) {
+        char extra[64];
+        snprintf(extra, sizeof(extra), "(lp=%d,%d,%d,%d,c=%d)",
+            t->op_params[0], t->op_params[2],
+            t->op_params[4], t->op_params[6],
+            t->op_params[8]);
+        op_name += extra;
+    } else if (t->op == GGML_OP_FLASH_ATTN_EXT) {
+        char extra[64];
+        snprintf(extra, sizeof(extra), "(dk=%" PRId64 ",dv=%" PRId64 ")",
+            t->src[0] ? t->src[0]->ne[0] : 0, t->src[2] ? t->src[2]->ne[0] : 0);
+        op_name += extra;
+    } else if (t->op == GGML_OP_GATED_DELTA_NET) {
+        char extra[64];
+        snprintf(extra, sizeof(extra), "(Sv=%" PRId64 ",planes=%d)",
+            t->src[2] ? t->src[2]->ne[0] : 0, t->src[6] != nullptr ? 1 : 0);
+        op_name += extra;
+    }
+
+    std::string srcs;
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (t->src[i] == nullptr) {
+            continue;
+        }
+        if (!srcs.empty()) {
+            srcs += ",";
+        }
+        const ggml_tensor * s = t->src[i];
+        char sb[96];
+        snprintf(sb, sizeof(sb), "%s[%c%c%c]",
+            ggml_type_name(s->type),
+            ggml_is_contiguous(s)      ? 'C' : '-',
+            ggml_is_contiguous_rows(s) ? 'R' : '-',
+            ggml_is_contiguous_1(s)    ? '1' : '-');
+        srcs += sb;
+    }
+
+    snprintf(buf, sizeof(buf), "%s -> %s[%c%c%c] (%s)",
+        op_name.c_str(),
+        ggml_type_name(t->type),
+        ggml_is_contiguous(t)      ? 'C' : '-',
+        ggml_is_contiguous_rows(t) ? 'R' : '-',
+        ggml_is_contiguous_1(t)    ? '1' : '-',
+        srcs.c_str());
+    return std::string(buf);
+}
+
+static bool is_compute_node(const ggml_tensor * t) {
+    if (t == nullptr || ggml_is_empty(t)) {
+        return false;
+    }
+    switch (t->op) {
+        case GGML_OP_NONE:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_VIEW:
+        case GGML_OP_TRANSPOSE:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_CUSTOM:
+            return false;
+        default:
+            return true;
+    }
+}
+
+static bool is_expected_cpu_node(const ggml_tensor * t) {
+    // Model weights explicitly pinned to host memory (e.g. DeepSeek-V4.1 Engram tables)
+    // legitimately run their GET_ROWS lookup on the CPU.
+    if (t->op == GGML_OP_GET_ROWS && t->src[0] != nullptr &&
+            t->src[0]->op == GGML_OP_NONE && t->src[0]->buffer != nullptr &&
+            ggml_backend_buffer_is_host(t->src[0]->buffer)) {
+        return true;
+    }
+    return false;
+}
+
+static std::vector<llm_arch> get_audit_archs(const llm_arch target_arch) {
+    if (target_arch != LLM_ARCH_UNKNOWN) {
+        return { target_arch };
+    }
+    return {
+        LLM_ARCH_DEEPSEEK41,
+        LLM_ARCH_QWEN4EXP,
+        LLM_ARCH_QWEN35MOE,
+        LLM_ARCH_MUSE_SPARK,
+        LLM_ARCH_KIMI_K3,
+        LLM_ARCH_DEEPSEEK2,
+        LLM_ARCH_GLM_DSA,
+        LLM_ARCH_QWEN3NEXT,
+        LLM_ARCH_KIMI_LINEAR,
+        LLM_ARCH_MISTRAL4,
+        LLM_ARCH_LLAMA4,
+        LLM_ARCH_MINIMAX_M2,
+        LLM_ARCH_STEP35,
+        LLM_ARCH_OPENAI_MOE,
+    };
+}
+
+static int run_decode_batch(llama_context * lctx, const std::vector<llama_token> & tokens, const uint32_t pos0) {
+    llama_batch batch = llama_batch_init((int32_t) tokens.size(), 0, 1);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        common_batch_add(batch, tokens[i], (llama_pos) (pos0 + i), { 0 }, i + 1 == tokens.size());
+    }
+    const int rc = llama_decode(lctx, batch);
+    llama_batch_free(batch);
+    return rc;
+}
+
+static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const ggml_log_level log_level, const bool dump_ops) {
+    struct log_data_t {
+        ggml_log_callback callback;
+        void * user_data;
+        ggml_log_level min_level;
+    } ld;
+    llama_log_get(&ld.callback, &ld.user_data);
+    ld.min_level = log_level;
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const auto * ld = (const log_data_t *) user_data;
+        ld->callback(level >= ld->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, ld->user_data);
+    }, &ld);
+
+    std::vector<ggml_backend_dev_t> devs;
+    if (dump_ops) {
+        ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (cpu != nullptr) {
+            devs.push_back(cpu);
+        }
+    } else {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            const auto dtype = ggml_backend_dev_type(dev);
+            if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                devs.push_back(dev);
+            }
+        }
+        if (devs.empty()) {
+            llama_log_set(ld.callback, ld.user_data);
+            printf("%s: no GPU device available, skipping\n", __func__);
+            return 0;
+        }
+    }
+
+    const std::vector<llm_arch> archs = get_audit_archs(target_arch);
+    const std::vector<llama_token> tokens = get_tokens(65, 128, seed);
+    const std::vector<llama_token> pp_tokens(tokens.begin(), tokens.begin() + 64);
+    const std::vector<llama_token> tg_tokens(tokens.begin() + 64, tokens.begin() + 65);
+
+    struct audit_state {
+        ggml_backend_dev_t gpu_dev = nullptr;
+        bool active = false;
+        bool dump_ops = false;
+        bool saw_fa = false;
+        size_t n_nodes = 0;
+        size_t n_expected_cpu = 0;
+        std::map<std::string, size_t> all_ops;
+        std::map<std::string, size_t> unsupported_ops;
+        std::map<std::string, size_t> unexpected_cpu_ops;
+    };
+
+    auto eval_cb = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
+        auto * st = (audit_state *) user_data;
+        if (!ask || !st->active || !is_compute_node(t)) {
+            return false;
+        }
+        ++st->n_nodes;
+        if (t->op == GGML_OP_FLASH_ATTN_EXT) {
+            st->saw_fa = true;
+        }
+        if (is_expected_cpu_node(t)) {
+            ++st->n_expected_cpu;
+            return false;
+        }
+        if (st->dump_ops) {
+            ++st->all_ops[describe_node_signature(t)];
+            return false;
+        }
+        if (!ggml_backend_dev_supports_op(st->gpu_dev, t)) {
+            ++st->unsupported_ops[describe_node_signature(t)];
+            return false;
+        }
+        if (t->buffer != nullptr) {
+            ggml_backend_dev_t assigned = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+            if (assigned != nullptr && assigned != st->gpu_dev) {
+                ++st->unexpected_cpu_ops[describe_node_signature(t)];
+            }
+        }
+        return false;
+    };
+
+    bool all_ok = true;
+    std::map<std::string, std::set<std::string>> global_ops;
+
+    if (!dump_ops) {
+        printf("|%14s|%28s|%4s|%4s|%6s|%6s|%6s|%6s|%6s|\n",
+            "Arch", "Device", "FA", "Pass", "Nodes", "ExpCPU", "Unsup", "Split", "Status");
+        printf("|--------------|----------------------------|----|----|------|------|------|------|------|\n");
+    }
+
+    // Use AUTO in GPU-split mode so synthetic fixtures whose shape intentionally falls outside
+    // a backend's specialized Flash Attention kernel (e.g. CUDA MLA dk=576 with n_head=1)
+    // resolve FA the same way production contexts do, while still auditing FA=on on all
+    // supported shapes and FA=off everywhere.
+    const std::array<llama_flash_attn_type, 2> fa_modes = dump_ops
+        ? std::array<llama_flash_attn_type, 2>{ LLAMA_FLASH_ATTN_TYPE_ENABLED, LLAMA_FLASH_ATTN_TYPE_DISABLED }
+        : std::array<llama_flash_attn_type, 2>{ LLAMA_FLASH_ATTN_TYPE_AUTO,    LLAMA_FLASH_ATTN_TYPE_DISABLED };
+
+    for (ggml_backend_dev_t dev : devs) {
+        for (const llm_arch arch : archs) {
+            const bool moe = moe_mandatory(arch) ? true : moe_implemented(arch);
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, /* n_ctx = */ 128);
+
+            for (const llama_flash_attn_type fa : fa_modes) {
+                const char * fa_req = fa == LLAMA_FLASH_ATTN_TYPE_DISABLED ? "off" :
+                                      (fa == LLAMA_FLASH_ATTN_TYPE_ENABLED ? "on" : "auto");
+
+                llama_model_params model_params = llama_model_default_params();
+                model_params.progress_callback = silent_model_load_progress;
+                ggml_backend_dev_t model_devs[2] = { dev, nullptr };
+                model_params.devices = model_devs;
+
+                size_t tmp_seed = seed;
+                llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp_seed, model_params));
+                if (!model) {
+                    fprintf(stderr, "%s: failed to create model for %s\n", __func__, llm_arch_name(arch));
+                    all_ok = false;
+                    continue;
+                }
+
+                audit_state st;
+                st.gpu_dev  = dev;
+                st.dump_ops = dump_ops;
+
+                llama_context_params ctx_params = get_ctx_params(/* encode = */ false);
+                ctx_params.flash_attn_type   = fa;
+                ctx_params.cb_eval           = eval_cb;
+                ctx_params.cb_eval_user_data = &st;
+
+                llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+                if (!lctx) {
+                    fprintf(stderr, "%s: failed to create context for %s (fa=%s)\n", __func__, llm_arch_name(arch), fa_req);
+                    all_ok = false;
+                    continue;
+                }
+
+                for (int phase = 0; phase < 2; ++phase) {
+                    const char * phase_str = phase == 0 ? "pp64" : "tg1";
+                    st.saw_fa = false;
+                    st.n_nodes = 0;
+                    st.n_expected_cpu = 0;
+                    st.all_ops.clear();
+                    st.unsupported_ops.clear();
+                    st.unexpected_cpu_ops.clear();
+                    st.active = true;
+
+                    const int rc = phase == 0
+                        ? run_decode_batch(lctx.get(), pp_tokens, 0)
+                        : run_decode_batch(lctx.get(), tg_tokens, 64);
+
+                    st.active = false;
+                    if (rc != 0) {
+                        fprintf(stderr, "%s: decode failed for %s (fa=%s, %s)\n", __func__, llm_arch_name(arch), fa_req, phase_str);
+                        all_ok = false;
+                        break;
+                    }
+
+                    const char * fa_eff = fa == LLAMA_FLASH_ATTN_TYPE_DISABLED ? "off" : (st.saw_fa ? "on" : "off*");
+                    if (dump_ops) {
+                        const std::string tag = std::string(llm_arch_name(arch)) + ":" + fa_req + ":" + phase_str;
+                        for (const auto & kv : st.all_ops) {
+                            global_ops[kv.first].insert(tag);
+                        }
+                    } else {
+                        const bool fa_required = fa == LLAMA_FLASH_ATTN_TYPE_AUTO &&
+                            (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_QWEN4EXP);
+                        const bool ok = st.unsupported_ops.empty() && st.unexpected_cpu_ops.empty() && (!fa_required || st.saw_fa);
+                        if (!ok) {
+                            all_ok = false;
+                        }
+                        printf("|%14s|%28s|%4s|%4s|%6zu|%6zu|%6zu|%6zu|%6s|\n",
+                            llm_arch_name(arch),
+                            ggml_backend_dev_description(dev),
+                            fa_eff,
+                            phase_str,
+                            st.n_nodes,
+                            st.n_expected_cpu,
+                            st.unsupported_ops.size(),
+                            st.unexpected_cpu_ops.size(),
+                            ok ? "OK" : "FAIL");
+                        if (fa_required && !st.saw_fa) {
+                            printf("  FA_FALLBACK [%s %s]: AUTO unexpectedly disabled FLASH_ATTN_EXT\n",
+                                llm_arch_name(arch), phase_str);
+                        }
+                        for (const auto & kv : st.unsupported_ops) {
+                            printf("  UNSUPPORTED [%s fa=%s %s] x%zu: %s\n",
+                                llm_arch_name(arch), fa_eff, phase_str, kv.second, kv.first.c_str());
+                        }
+                        for (const auto & kv : st.unexpected_cpu_ops) {
+                            printf("  CPU_SPLIT   [%s fa=%s %s] x%zu: %s\n",
+                                llm_arch_name(arch), fa_eff, phase_str, kv.second, kv.first.c_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (dump_ops) {
+        for (const auto & kv : global_ops) {
+            printf("OP\t%s\t", kv.first.c_str());
+            bool first = true;
+            for (const auto & tag : kv.second) {
+                printf("%s%s", first ? "" : ",", tag.c_str());
+                first = false;
+            }
+            printf("\n");
+        }
+    }
+
+    llama_log_set(ld.callback, ld.user_data);
+    return all_ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // FIXME these tests are disabled in the CI for macOS-latest-cmake-arm64 because they are segfaulting
     common_init();
@@ -2949,6 +3343,8 @@ int main(int argc, char ** argv) {
     bool dense_ssd = false;
     bool keep_at = false;
     bool keep_random = false;
+    bool gpu_splits = false;
+    bool dump_ops = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--kv-grow") == 0) {
@@ -2973,6 +3369,14 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--keep-random") == 0) {
             keep_random = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--gpu-splits") == 0) {
+            gpu_splits = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--dump-ops") == 0) {
+            dump_ops = true;
             continue;
         }
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -3032,6 +3436,9 @@ int main(int argc, char ** argv) {
         }
         if (keep_random) {
             return test_keep_random(log_level);
+        }
+        if (gpu_splits || dump_ops) {
+            return test_gpu_splits(arch, seed, log_level, dump_ops);
         }
         return test_backends(arch, seed, log_level);
     } catch (const std::exception & err) {

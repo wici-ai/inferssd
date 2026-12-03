@@ -8,13 +8,18 @@
 #include "ggml.h"
 #include "host/arbiter.h"
 #include "io/ring-types.h"
+#include "place/layer-plan.h"
 #include "platform/memory.h"
+#include "platform/threads.h"
+#include "../../ggml-impl.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -80,9 +85,12 @@ struct batch_fit {
 };
 
 struct lane {
+    using import_fn = ggml_backend_buffer_t (*)(ggml_backend_dev_t, void *, size_t, size_t);
     ggml_backend_dev_t device = nullptr;
     ggml_backend_t backend = nullptr;
     ssd::host::context_client * host = nullptr;
+    import_fn import_no_res = nullptr;
+    bool decode_host_enabled = false;
     size_t tensor_alignment = 1;
     std::mutex imports_mutex;
     std::vector<imported_range> imports;
@@ -94,6 +102,7 @@ struct lane {
     int latent = 0, hidden = 0;
     ggml_type up_type = GGML_TYPE_COUNT, gate_type = GGML_TYPE_COUNT, down_type = GGML_TYPE_COUNT;  // the prepared layer's
     bool format_known = false, usable = false;
+    int current_format = -1;
     // Every format of the declared layout, with the device's answer, and each layer's (layer_format, by layer ID). A
     // pass's working memory holds copies of the largest expert of those it runs, whichever layer comes next.
     struct known_format { ggml_type up, gate, down; bool usable; std::set<std::pair<int, size_t>> warmed = {}; };
@@ -102,8 +111,44 @@ struct lane {
     size_t largest_expert = 0;
     bool pass_ready = false;  // this pass's working memory is there (reserve_pass): else every expert stays on the CPU
     int pass_tokens = 0;      // the tokens it was reserved for
-    // One pass, from launch to finish.
+    // Persistent worker serving both grouped prefill passes and decode host batches.
+    struct decode_route {
+        int32_t out_route;
+        int32_t input_row;
+        float weight;
+    };
+    struct decode_batch {
+        std::vector<ssd_vram_host_job> jobs;
+    };
+    struct prepared_decode_job {
+        ssd_vram_host_job job;
+        std::vector<int32_t> urows;
+        std::vector<decode_route> routes;
+        std::vector<size_t> route_urow;
+        size_t copy_bytes = 0;
+    };
+    struct inflight_decode {
+        std::vector<prepared_decode_job> items;
+        size_t pos = 0, end = 0;
+        uint64_t sub_rows = 0;
+        ggml_context * ctx = nullptr;
+        std::vector<ggml_tensor *> outputs;
+        lane_clock::time_point compute_start = {};
+        double build_us = 0.0;
+        double submit_us = 0.0;
+        bool active = false;
+    };
+    std::mutex work_mutex;
+    std::condition_variable work_cv;
+    std::condition_variable done_cv;
     std::thread worker;
+    bool worker_started = false;
+    bool worker_stop = false;
+    bool prefill_pending = false;
+    bool worker_busy = false;
+    inflight_decode decode_inflight;
+    std::deque<decode_batch> decode_queue;
+    // One grouped-prefill pass, from launch to finish.
     std::vector<lane_expert> experts;
     const char * input = nullptr;
     size_t input_stride = 0;
@@ -118,21 +163,128 @@ struct lane {
     batch_fit fit;
     double last_fixed_us = 0, last_route_us = 0;
     uint64_t total_experts = 0, total_routes = 0, copied_bytes = 0;
+    // One decode layer (1-row or multi-row speculative), from format prepare/launch to finish.
+    bool decode_live = false;
+    bool decode_multi_row = false;
+    bool decode_work_ready = false;
+    bool decode_layer_used = false;
+    int decode_nrequests = 0;
+    int decode_routes = 0;
+    ssd_vram_activation decode_activation = {};
+    std::vector<float> decode_input_copy;
+    std::vector<std::vector<decode_route>> decode_req_routes;
+    std::vector<float> decode_out;
+    std::vector<uint8_t> decode_done;
+    std::string decode_failure;
+    std::mutex costs_mutex;
+    std::deque<std::pair<double, double>> decode_samples;
+    double decode_call_us = 0.0, decode_expert_us = 0.0;
+    double decode_build_us = 0.0, decode_submit_us = 0.0, decode_compute_us = 0.0, decode_out_us = 0.0, decode_wait_us = 0.0;
+    uint64_t decode_batches = 0, decode_experts = 0, decode_total_routes = 0;
 
     ~lane() {
         drain();
-        std::fprintf(stderr, "[graph_lane] experts=%llu routes=%llu copied_bytes=%llu\n", (unsigned long long) total_experts,
-            (unsigned long long) total_routes, (unsigned long long) copied_bytes);
+        {
+            std::lock_guard<std::mutex> lock(work_mutex);
+            worker_stop = true;
+        }
+        work_cv.notify_one();
+        if (worker.joinable()) { worker.join(); }
+        GGML_LOG_INFO("[graph_lane] experts=%llu routes=%llu copied_bytes=%llu decode_batches=%llu decode_experts=%llu "
+            "decode_routes=%llu decode_call_us=%.1f decode_expert_us=%.1f decode_build_ms=%.1f decode_submit_ms=%.1f "
+            "decode_compute_ms=%.1f decode_out_ms=%.1f decode_wait_ms=%.1f\n",
+            (unsigned long long) total_experts, (unsigned long long) total_routes, (unsigned long long) copied_bytes,
+            (unsigned long long) decode_batches, (unsigned long long) decode_experts,
+            (unsigned long long) decode_total_routes, decode_call_us, decode_expert_us,
+            decode_build_us / 1e3, decode_submit_us / 1e3, decode_compute_us / 1e3, decode_out_us / 1e3,
+            decode_wait_us / 1e3);
         release_work();
         for (const auto & range : imports) { ggml_backend_buffer_free(range.buffer); }
         if (backend) { ggml_backend_free(backend); }
     }
-    void drain() { if (worker.joinable()) { worker.join(); } }
+    void ensure_worker() {
+        std::lock_guard<std::mutex> lock(work_mutex);
+        if (worker_started) { return; }
+        worker = std::thread([this] { worker_loop(); });
+        worker_started = true;
+    }
+    void drain() {
+        std::unique_lock<std::mutex> lock(work_mutex);
+        done_cv.wait(lock, [this] {
+            return !prefill_pending && !decode_inflight.active && decode_queue.empty() && !worker_busy;
+        });
+    }
+    void worker_loop() {
+        (void) ssd::platform::set_thread_role(ssd::platform::thread_role::io);
+        for (;;) {
+            bool do_prefill = false;
+            inflight_decode inflight;
+            bool do_inflight = false;
+            decode_batch batch;
+            bool do_decode = false;
+            {
+                std::unique_lock<std::mutex> lock(work_mutex);
+                work_cv.wait(lock, [this] {
+                    return worker_stop || prefill_pending || decode_inflight.active || !decode_queue.empty();
+                });
+                if (prefill_pending) {
+                    prefill_pending = false;
+                    worker_busy = true;
+                    do_prefill = true;
+                } else if (decode_inflight.active) {
+                    inflight = std::move(decode_inflight);
+                    decode_inflight = {};
+                    worker_busy = true;
+                    do_inflight = true;
+                } else if (!decode_queue.empty()) {
+                    batch = std::move(decode_queue.front());
+                    decode_queue.pop_front();
+                    // Coalesce any decode batches already queued so the backend executes them in one graph.
+                    while (!decode_queue.empty()) {
+                        auto & more = decode_queue.front().jobs;
+                        batch.jobs.insert(batch.jobs.end(), more.begin(), more.end());
+                        decode_queue.pop_front();
+                    }
+                    worker_busy = true;
+                    do_decode = true;
+                } else if (worker_stop) {
+                    return;
+                }
+            }
+            if (do_prefill) {
+                run_pass();
+            } else if (do_inflight) {
+                try {
+                    complete_decode_subbatch(inflight);
+                    if (decode_failure.empty() && inflight.end < inflight.items.size()) {
+                        run_decode_items(inflight.items, inflight.end);
+                    }
+                } catch (const std::exception & e) {
+                    if (decode_failure.empty()) { decode_failure = e.what(); }
+                }
+            } else if (do_decode) {
+                try {
+                    if (decode_failure.empty()) {
+                        auto items = prepare_decode_items(batch.jobs.data(), batch.jobs.size());
+                        run_decode_items(items, 0);
+                    }
+                } catch (const std::exception & e) {
+                    if (decode_failure.empty()) { decode_failure = e.what(); }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(work_mutex);
+                worker_busy = false;
+                if (!prefill_pending && !decode_inflight.active && decode_queue.empty()) { done_cv.notify_all(); }
+            }
+        }
+    }
     void release_work() {
         if (work_buffer) { ggml_backend_buffer_free(work_buffer); work_buffer = nullptr; }
         if (work) { ssd::platform::aligned_free(work); work = nullptr; }
         work_bytes = 0; work_base = nullptr;
         pass_ready = false;
+        decode_work_ready = false;
     }
     size_t expert_bytes(ggml_type up, ggml_type gate, ggml_type down) const {
         return (ggml_row_size(up, latent) + ggml_row_size(gate, latent)) * hidden + ggml_row_size(down, hidden) * latent;
@@ -143,8 +295,19 @@ struct lane {
         const size_t bytes = size_t(rows) * row_bytes() + batch_experts * largest_expert + padding;
         return (bytes + work_alignment - 1) & ~(work_alignment - 1);
     }
-    void reserve_work(int rows) {
-        const size_t needed = work_needed(rows);
+    double decode_prior_expert_us() const {
+        // Conservative unified-memory read prior (~200 GB/s = 5 us/MB); do not reuse prefill's last_fixed_us because
+        // short tail prefill passes have no call_us intercept and absorb command-buffer overhead into last_fixed_us.
+        return std::max(10.0, double(largest_expert) / 1e6 * 5.0);
+    }
+    size_t decode_work_needed(int rows, size_t max_experts) const {
+        const size_t rows_cap = size_t(std::max(64, rows));
+        const size_t experts_cap = std::max<size_t>(32, max_experts);
+        const size_t padding = experts_cap * tensors_per_expert * std::max<size_t>(tensor_alignment, 64);
+        const size_t bytes = rows_cap * row_bytes() + size_t(2) * largest_expert + padding;
+        return (bytes + work_alignment - 1) & ~(work_alignment - 1);
+    }
+    void reserve_work_bytes(size_t needed) {
         if (work_bytes >= needed) { return; }
         release_work();
         // Room from the host budget, as the sink makes for its ring.
@@ -154,10 +317,22 @@ struct lane {
         work = ssd::platform::aligned_alloc_bytes(work_alignment, needed);
         if (!work) { throw std::runtime_error("the GPU lane cannot allocate its working memory"); }
         if (host) { ticket.value.commit(); }
-        work_buffer = ggml_backend_dev_buffer_from_host_ptr(device, work, needed, needed);
+        work_buffer = import_no_res ? import_no_res(device, work, needed, needed)
+                                    : ggml_backend_dev_buffer_from_host_ptr(device, work, needed, needed);
         if (!work_buffer) { throw std::runtime_error("the GPU cannot read the lane's working memory in place"); }
         work_bytes = needed;
         work_base = static_cast<char *>(ggml_backend_buffer_get_base(work_buffer));
+    }
+    void reserve_work(int rows) { reserve_work_bytes(work_needed(rows)); }
+    void ensure_decode_work(int rows, size_t max_experts) {
+        decode_work_ready = false;
+        if (!decode_host_enabled || !format_known || !usable || !largest_expert || rows <= 0) { return; }
+        try {
+            reserve_work_bytes(decode_work_needed(rows, max_experts));
+            decode_work_ready = true;
+        } catch (const std::exception & e) {
+            GGML_LOG_INFO("[graph_lane] decode stays on the CPU: %s\n", e.what());
+        }
     }
     // Before a pass's reads, the one point where the host budget can make room: no layer holds a lease. Sized for every
     // format the device runs (the layer about to be prepared may be any of them). The lane is optional, so a refusal
@@ -171,7 +346,7 @@ struct lane {
             pass_ready = true;
             pass_tokens = tokens;
         } catch (const std::exception & e) {
-            std::fprintf(stderr, "[graph_lane] this pass stays on the CPU: %s\n", e.what());
+            GGML_LOG_INFO("[graph_lane] this pass stays on the CPU: %s\n", e.what());
         }
     }
     char * host_of(const ggml_tensor * tensor) const {
@@ -199,6 +374,7 @@ struct lane {
         if (k < 0) { throw std::runtime_error("the GPU lane has no expert format for layer " + std::to_string(layer)); }
         const known_format & now = formats[size_t(k)];
         up_type = now.up; gate_type = now.gate; down_type = now.down; usable = now.usable;
+        current_format = k;
     }
     // Whether the device can run a format at all, from its own answer about the chain's operations: the layout's
     // formats in their order.
@@ -229,21 +405,21 @@ struct lane {
         if (known.usable) { largest_expert = std::max(largest_expert, expert_bytes(up_type_, gate_type_, down_type_)); }
     }
     // The fused operation where the device has it, else the same math from plain operations.
-    ggml_tensor * activate(ggml_context * ctx, ggml_tensor * gate, ggml_tensor * up) const {
-        switch (activation.kind) {
+    ggml_tensor * activate(ggml_context * ctx, ggml_tensor * gate, ggml_tensor * up, const ssd_vram_activation & act) const {
+        switch (act.kind) {
             case SSD_VRAM_ACTIVATION_SWIGLU: {
                 ggml_tensor * fused = ggml_swiglu_split(ctx, gate, up);
                 return ggml_backend_dev_supports_op(device, fused) ? fused : ggml_mul(ctx, ggml_silu(ctx, gate), up);
             }
             case SSD_VRAM_ACTIVATION_SWIGLU_CLAMP: {
-                const float limit = activation.swiglu_limit;
+                const float limit = act.swiglu_limit;
                 ggml_tensor * fused = ggml_swiglu_clamp(ctx, gate, up, limit);
                 if (ggml_backend_dev_supports_op(device, fused)) { return fused; }
                 ggml_tensor * bounded = ggml_clamp(ctx, gate, -std::numeric_limits<float>::max(), limit);
                 return ggml_mul(ctx, ggml_silu(ctx, bounded), ggml_clamp(ctx, up, -limit, limit));
             }
             case SSD_VRAM_ACTIVATION_SITU: {
-                const float beta = activation.situ_beta, linear = activation.situ_linear_beta;
+                const float beta = act.situ_beta, linear = act.situ_linear_beta;
                 // row_bytes() allows four hidden rows: up, gate, its bounded copy and its sigmoid.
                 ggml_tensor * bounded = ggml_scale(ctx, gate, 1.0f / beta);
                 bounded = ggml_tanh_inplace(ctx, bounded);
@@ -302,7 +478,7 @@ struct lane {
         struct context_free { ggml_context * c; ~context_free() { ggml_free(c); } } owner{ctx};
         ggml_cgraph * graph = ggml_new_graph_custom(ctx, nodes, false);
         ggml_tallocr scratch = ggml_tallocr_new(work_buffer);
-        std::vector<ggml_tensor *> inputs(count), outputs(count);
+        std::vector<ggml_tensor *> inputs(count), ups(count), gates(count), acts(count), outputs(count);
         uint64_t rows = 0;
         for (size_t i = 0; i < count; ++i) {
             const lane_expert & expert = experts[first + i];
@@ -314,13 +490,25 @@ struct lane {
             place_weights(gate, expert.role[1], scratch);
             place_weights(down, expert.role[2], scratch);
             inputs[i] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, int64_t(expert.rows.size()));
-            ggml_tensor * u = ggml_mul_mat(ctx, up, inputs[i]);
-            ggml_tensor * g = ggml_mul_mat(ctx, gate, inputs[i]);
-            outputs[i] = ggml_mul_mat(ctx, down, activate(ctx, g, u));
-            ggml_build_forward_expand(graph, outputs[i]);
             if (ggml_tallocr_alloc(&scratch, inputs[i]) != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("the GPU lane's working memory is too small");
             }
+            ups[i] = ggml_mul_mat(ctx, up, inputs[i]);
+            gates[i] = ggml_mul_mat(ctx, gate, inputs[i]);
+            acts[i] = activate(ctx, gates[i], ups[i], activation);
+            outputs[i] = ggml_mul_mat(ctx, down, acts[i]);
+        }
+        // Breadth-first expansion: all up/gate matmuls, then activations, then down matmuls.
+        // Grouping independent stages minimizes GPU synchronization barriers across experts.
+        for (size_t i = 0; i < count; ++i) {
+            ggml_build_forward_expand(graph, ups[i]);
+            ggml_build_forward_expand(graph, gates[i]);
+        }
+        for (size_t i = 0; i < count; ++i) {
+            ggml_build_forward_expand(graph, acts[i]);
+        }
+        for (size_t i = 0; i < count; ++i) {
+            ggml_build_forward_expand(graph, outputs[i]);
         }
         for (int n = 0; n < ggml_graph_n_nodes(graph); ++n) {
             ggml_tensor * node = ggml_graph_node(graph, n);
@@ -363,9 +551,7 @@ struct lane {
         const double add_us = elapsed_us(add_start);
         // Pipeline compilation belongs to request time, not the steady per-route fit. The cached format's
         // dimensions, activation and exact row count each omit their first successful graph only.
-        auto & known = *std::find_if(formats.begin(), formats.end(), [&](const known_format & f) {
-            return f.up == up_type && f.gate == gate_type && f.down == down_type;
-        });
+        auto & known = formats[size_t(current_format)];
         size_t new_shapes = 0;
         for (size_t i = 0; i < count; ++i) {
             // The graph succeeded; failed reads/graphs never mark a shape warm. Counts are bounded by the ubatch.
@@ -378,7 +564,7 @@ struct lane {
                 stats.host_fit_experts += 1; stats.host_fit_routes += r; stats.host_fit_routes_sq += r * r;
             }
         } else {
-            std::fprintf(stderr, "[graph_lane] event=calibration_cold up=%s gate=%s down=%s latent=%d hidden=%d "
+            GGML_LOG_INFO("[graph_lane] event=calibration_cold up=%s gate=%s down=%s latent=%d hidden=%d "
                 "activation=%d new_shapes=%zu experts=%zu routes=%llu compute_us=%.3f\n", ggml_type_name(up_type),
                 ggml_type_name(gate_type), ggml_type_name(down_type), latent, hidden, activation.kind, new_shapes, count,
                 (unsigned long long) rows, compute_us);
@@ -388,6 +574,186 @@ struct lane {
         stats.ssd_transient_routes += rows;
         total_experts += count;
         total_routes += rows;
+    }
+    std::vector<prepared_decode_job> prepare_decode_items(const ssd_vram_host_job * jobs, size_t count) {
+        const size_t role_nbytes[3] = {
+            ggml_row_size(up_type, latent) * size_t(hidden),
+            ggml_row_size(gate_type, latent) * size_t(hidden),
+            ggml_row_size(down_type, hidden) * size_t(latent),
+        };
+        std::vector<prepared_decode_job> items;
+        items.reserve(count);
+        for (size_t idx = 0; idx < count; ++idx) {
+            const auto & job = jobs[idx];
+            prepared_decode_job item = {};
+            item.job = job;
+            if (!decode_multi_row) {
+                item.urows.push_back(0);
+                item.routes.push_back({ job.row, 0, job.weight });
+                item.route_urow.push_back(0);
+            } else {
+                const auto & rr = decode_req_routes[size_t(job.row)];
+                if (rr.empty()) { continue; }
+                item.routes = rr;
+                item.route_urow.reserve(rr.size());
+                for (const auto & r : rr) {
+                    if (item.urows.empty() || item.urows.back() != r.input_row) {
+                        item.urows.push_back(r.input_row);
+                    }
+                    item.route_urow.push_back(item.urows.size() - 1);
+                }
+            }
+            for (int role = 0; role < 3; ++role) {
+                imported_range tmp = {};
+                if (!readable(job.role[role], role_nbytes[role], tmp)) { item.copy_bytes += role_nbytes[role]; }
+            }
+            items.push_back(std::move(item));
+        }
+        return items;
+    }
+    void submit_decode_subbatch(const std::vector<prepared_decode_job> & items, size_t pos, inflight_decode & out) {
+        const size_t pad = std::max<size_t>(tensor_alignment, 64);
+        const size_t row_size = size_t(latent) * sizeof(float);
+        size_t end = pos;
+        size_t used_bytes = 0;
+        uint64_t sub_rows = 0;
+        while (end < items.size()) {
+            const size_t need = items[end].urows.size() * row_bytes() + items[end].copy_bytes +
+                tensors_per_expert * pad;
+            if (end > pos && used_bytes + need > work_bytes) { break; }
+            used_bytes += need;
+            sub_rows += items[end].urows.size();
+            ++end;
+        }
+        const size_t count = end - pos;
+        const auto batch_start = lane_clock::now();
+        const size_t nodes = count * tensors_per_expert;
+        ggml_init_params params{ggml_tensor_overhead() * nodes + ggml_graph_overhead_custom(nodes, false), nullptr, true};
+        ggml_context * ctx = ggml_init(params);
+        if (!ctx) { throw std::runtime_error("the GPU lane cannot build a decode graph"); }
+        struct context_guard { ggml_context * c; ~context_guard() { if (c) { ggml_free(c); } } } guard{ctx};
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx, nodes, false);
+        ggml_tallocr scratch = ggml_tallocr_new(work_buffer);
+        std::vector<ggml_tensor *> inputs(count), ups(count), gates(count), acts(count), outputs(count);
+        for (size_t i = 0; i < count; ++i) {
+            const auto & item = items[pos + i];
+            ggml_tensor * up = ggml_new_tensor_2d(ctx, up_type, latent, hidden);
+            ggml_tensor * gate = ggml_new_tensor_2d(ctx, gate_type, latent, hidden);
+            ggml_tensor * down = ggml_new_tensor_2d(ctx, down_type, hidden, latent);
+            place_weights(up, item.job.role[0], scratch);
+            place_weights(gate, item.job.role[1], scratch);
+            place_weights(down, item.job.role[2], scratch);
+            inputs[i] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, int64_t(item.urows.size()));
+            if (ggml_tallocr_alloc(&scratch, inputs[i]) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("the GPU lane's decode working memory is too small");
+            }
+            ups[i] = ggml_mul_mat(ctx, up, inputs[i]);
+            gates[i] = ggml_mul_mat(ctx, gate, inputs[i]);
+            acts[i] = activate(ctx, gates[i], ups[i], decode_activation);
+            outputs[i] = ggml_mul_mat(ctx, down, acts[i]);
+        }
+        for (size_t i = 0; i < count; ++i) {
+            ggml_build_forward_expand(graph, ups[i]);
+            ggml_build_forward_expand(graph, gates[i]);
+        }
+        for (size_t i = 0; i < count; ++i) {
+            ggml_build_forward_expand(graph, acts[i]);
+        }
+        for (size_t i = 0; i < count; ++i) {
+            ggml_build_forward_expand(graph, outputs[i]);
+        }
+        for (int n = 0; n < ggml_graph_n_nodes(graph); ++n) {
+            ggml_tensor * node = ggml_graph_node(graph, n);
+            const ggml_status placed = node->view_src ? ggml_backend_view_init(node) : ggml_tallocr_alloc(&scratch, node);
+            if (placed != GGML_STATUS_SUCCESS) { throw std::runtime_error("the GPU lane's decode working memory is too small"); }
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const auto & item = items[pos + i];
+            char * to = host_of(inputs[i]);
+            for (int32_t row : item.urows) {
+                std::memcpy(to, decode_input_copy.data() + size_t(row) * size_t(latent), row_size);
+                to += row_size;
+            }
+        }
+        const double build_us = elapsed_us(batch_start);
+        const auto compute_start = lane_clock::now();
+        if (ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("the GPU lane's decode graph failed");
+        }
+        const double submit_us = elapsed_us(compute_start);
+        out.pos = pos;
+        out.end = end;
+        out.sub_rows = sub_rows;
+        out.ctx = ctx;
+        out.outputs = std::move(outputs);
+        out.compute_start = compute_start;
+        out.build_us = build_us;
+        out.submit_us = submit_us;
+        out.active = true;
+        guard.c = nullptr;
+    }
+    void complete_decode_subbatch(inflight_decode & in) {
+        struct context_free { ggml_context *& c; ~context_free() { if (c) { ggml_free(c); c = nullptr; } } } owner{in.ctx};
+        ggml_backend_synchronize(backend);
+        const double compute_us = elapsed_us(in.compute_start);
+        const auto out_start = lane_clock::now();
+        const size_t row_size = size_t(latent) * sizeof(float);
+        const size_t count = in.end - in.pos;
+        for (size_t i = 0; i < count; ++i) {
+            const auto & item = in.items[in.pos + i];
+            const float * out_base = reinterpret_cast<const float *>(host_of(in.outputs[i]));
+            for (size_t k = 0; k < item.routes.size(); ++k) {
+                const auto & r = item.routes[k];
+                const float * from = out_base + item.route_urow[k] * size_t(latent);
+                float * to = decode_out.data() + size_t(r.out_route) * size_t(latent);
+                if (r.weight == 1.0f) {
+                    std::memcpy(to, from, row_size);
+                } else {
+                    const float w = r.weight;
+                    for (int c = 0; c < latent; ++c) { to[c] = from[c] * w; }
+                }
+                decode_done[size_t(r.out_route)] = 1;
+            }
+        }
+        const double out_us = elapsed_us(out_start);
+        const double batch_us = in.build_us + compute_us + out_us;
+        decode_build_us += in.build_us;
+        decode_submit_us += in.submit_us;
+        decode_compute_us += compute_us;
+        decode_out_us += out_us;
+        auto & known = formats[size_t(current_format)];
+        size_t new_shapes = 0;
+        for (size_t i = 0; i < count; ++i) {
+            new_shapes += known.warmed.emplace(decode_activation.kind, in.items[in.pos + i].urows.size()).second;
+        }
+        if (!new_shapes) {
+            decode_samples.emplace_back(double(count), batch_us);
+            if (decode_samples.size() > 64) { decode_samples.pop_front(); }
+            ssd_prefill_fit s;
+            for (const auto & sample : decode_samples) { s.add(sample.first, sample.second); }
+            const double prior_call = 200.0;
+            const double prior_expert = decode_prior_expert_us();
+            double call = prior_call, expert = prior_expert;
+            ssd_prefill_fit_line(s, prior_call, prior_expert, call, expert);
+            std::lock_guard<std::mutex> lock(costs_mutex);
+            decode_call_us = call;
+            decode_expert_us = expert;
+        }
+        ++decode_batches;
+        decode_experts += count;
+        decode_total_routes += in.sub_rows;
+        in.active = false;
+    }
+    void run_decode_items(std::vector<prepared_decode_job> & items, size_t start_pos) {
+        size_t pos = start_pos;
+        while (pos < items.size()) {
+            inflight_decode sub;
+            submit_decode_subbatch(items, pos, sub);
+            sub.items = std::move(items);
+            complete_decode_subbatch(sub);
+            items = std::move(sub.items);
+            pos = sub.end;
+        }
     }
     void run_pass() {
         const auto start = lane_clock::now();
@@ -467,7 +833,12 @@ struct lane {
             }
             accumulator.assign(size_t(tokens) * size_t(latent), 0.0f);
             touched.assign(size_t(tokens), 0);
-            worker = std::thread([this] { run_pass(); });
+            ensure_worker();
+            {
+                std::lock_guard<std::mutex> lock(work_mutex);
+                prefill_pending = true;
+            }
+            work_cv.notify_one();
             return 0;
         } catch (const std::exception & e) {
             report(error, error_size, e.what());
@@ -489,6 +860,171 @@ struct lane {
         if (out) { *out = stats; }
         experts.clear();
         if (!failure.empty()) { report(error, error_size, failure.c_str()); return 1; }
+        return 0;
+    }
+    int decode_prepare(const ssd_vram_request * requests, int count, int * slots, bool multi_row,
+            char * error, size_t error_size) {
+        std::fill(slots, slots + count, -1);
+        decode_live = false;
+        decode_work_ready = false;
+        decode_layer_used = false;
+        decode_multi_row = multi_row;
+        decode_nrequests = count;
+        decode_routes = multi_row ? 0 : count;
+        decode_failure.clear();
+        if (!count) { return 0; }
+        try {
+            select(requests[0].layer);
+            return 0;
+        } catch (const std::exception & e) {
+            report(error, error_size, e.what());
+            return 1;
+        }
+    }
+    int decode_launch_one(const void * rows, size_t input_bytes, const ssd_vram_activation * act,
+            char * error, size_t error_size) {
+        if (!decode_host_enabled || !decode_nrequests) { decode_live = false; return 0; }
+        try {
+            drain();
+            const size_t row_bytes_f32 = size_t(latent) * sizeof(float);
+            if (!rows || input_bytes < row_bytes_f32 || !act) {
+                throw std::runtime_error("invalid GPU lane decode launch input");
+            }
+            decode_input_copy.resize(size_t(latent));
+            std::memcpy(decode_input_copy.data(), rows, row_bytes_f32);
+            decode_activation = *act;
+            decode_routes = decode_nrequests;
+            decode_out.resize(size_t(decode_routes) * size_t(latent));
+            decode_done.assign(size_t(decode_routes), 0);
+            decode_failure.clear();
+            ensure_decode_work(decode_routes, size_t(decode_nrequests));
+            decode_live = decode_work_ready;
+            return 0;
+        } catch (const std::exception & e) {
+            report(error, error_size, e.what());
+            return 1;
+        }
+    }
+    int decode_launch_rows(const void * rows, size_t stride, const int32_t * route_request,
+            const int32_t * route_row, const float * route_weight, int routes, const ssd_vram_activation * act,
+            char * error, size_t error_size) {
+        if (!decode_host_enabled || !decode_nrequests || routes <= 0) { decode_live = false; return 0; }
+        try {
+            drain();
+            const size_t row_bytes_f32 = size_t(latent) * sizeof(float);
+            if (!rows || stride < row_bytes_f32 || !route_request || !route_row || !route_weight || !act) {
+                throw std::runtime_error("invalid GPU lane multi-row decode launch input");
+            }
+            decode_req_routes.assign(size_t(decode_nrequests), {});
+            int32_t max_row = -1;
+            for (int k = 0; k < routes; ++k) {
+                if (route_request[k] < 0 || route_request[k] >= decode_nrequests || route_row[k] < 0) {
+                    throw std::runtime_error("GPU lane decode route index out of range");
+                }
+                if (k > 0 && route_row[k] < route_row[k - 1]) {
+                    throw std::runtime_error("GPU lane decode routes out of row order");
+                }
+                max_row = std::max(max_row, route_row[k]);
+                decode_req_routes[size_t(route_request[k])].push_back({ k, route_row[k], route_weight[k] });
+            }
+            decode_input_copy.resize(size_t(max_row + 1) * size_t(latent));
+            const char * src = static_cast<const char *>(rows);
+            for (int32_t r = 0; r <= max_row; ++r) {
+                std::memcpy(decode_input_copy.data() + size_t(r) * size_t(latent), src + size_t(r) * stride, row_bytes_f32);
+            }
+            decode_activation = *act;
+            decode_routes = routes;
+            decode_out.resize(size_t(routes) * size_t(latent));
+            decode_done.assign(size_t(routes), 0);
+            decode_failure.clear();
+            ensure_decode_work(routes, size_t(decode_nrequests));
+            decode_live = decode_work_ready;
+            return 0;
+        } catch (const std::exception & e) {
+            report(error, error_size, e.what());
+            return 1;
+        }
+    }
+    int decode_host_launch(const ssd_vram_host_job * jobs, int count, int * accepted, char * error, size_t error_size) {
+        if (accepted) { *accepted = 0; }
+        if (!decode_host_enabled || !decode_live || !usable || !decode_work_ready || count <= 0) { return 0; }
+        if (!jobs) { report(error, error_size, "null GPU lane host jobs"); return 1; }
+        for (int i = 0; i < count; ++i) {
+            if (jobs[i].row < 0 || jobs[i].row >= decode_nrequests) {
+                report(error, error_size, "GPU lane host job row out of range");
+                return 1;
+            }
+        }
+        try {
+            ensure_worker();
+            decode_layer_used = true;
+            bool submit_now = false;
+            {
+                std::lock_guard<std::mutex> lock(work_mutex);
+                if (!worker_busy && !prefill_pending && !decode_inflight.active && decode_queue.empty() && decode_failure.empty()) {
+                    worker_busy = true;
+                    submit_now = true;
+                } else {
+                    decode_queue.push_back({ std::vector<ssd_vram_host_job>(jobs, jobs + count) });
+                }
+            }
+            if (submit_now) {
+                // Encode and commit the command buffer on the calling thread before the CPU sink wakes its worker
+                // threads, guaranteeing true hardware overlap on Apple Silicon where 17+ CPU/IO threads can otherwise
+                // starve an idle helper thread until the CPU phase finishes.
+                bool handed_off = false;
+                struct busy_guard {
+                    lane * self;
+                    bool & handed;
+                    ~busy_guard() {
+                        if (!handed) {
+                            std::lock_guard<std::mutex> lock(self->work_mutex);
+                            self->worker_busy = false;
+                            if (!self->prefill_pending && !self->decode_inflight.active && self->decode_queue.empty()) {
+                                self->done_cv.notify_all();
+                            }
+                        }
+                    }
+                } guard{this, handed_off};
+                auto items = prepare_decode_items(jobs, size_t(count));
+                if (!items.empty()) {
+                    inflight_decode local;
+                    submit_decode_subbatch(items, 0, local);
+                    local.items = std::move(items);
+                    {
+                        std::lock_guard<std::mutex> lock(work_mutex);
+                        decode_inflight = std::move(local);
+                        handed_off = true;
+                    }
+                    work_cv.notify_one();
+                }
+            } else {
+                work_cv.notify_one();
+            }
+            if (accepted) { *accepted = 1; }
+            return 0;
+        } catch (const std::exception & e) {
+            report(error, error_size, e.what());
+            return 1;
+        }
+    }
+    int decode_finish(float * contributions, size_t stride, char * error, size_t error_size) {
+        if (!decode_live) { return 0; }
+        const auto wait_start = lane_clock::now();
+        drain();
+        if (decode_layer_used) { decode_wait_us += elapsed_us(wait_start); }
+        decode_live = false;
+        decode_layer_used = false;
+        if (!decode_failure.empty()) {
+            report(error, error_size, decode_failure.c_str());
+            decode_failure.clear();
+            return 1;
+        }
+        const size_t row_bytes_f32 = size_t(latent) * sizeof(float);
+        for (size_t r = 0; r < decode_done.size(); ++r) {
+            if (!decode_done[r]) { continue; }
+            std::memcpy(contributions + r * stride, decode_out.data() + r * size_t(latent), row_bytes_f32);
+        }
         return 0;
     }
 };
@@ -525,6 +1061,12 @@ void * create_lane(const settings::snapshot *, const runtime_services * services
         auto created = std::make_unique<lane>();
         created->device = device;
         created->host = services->host;
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(device);
+        created->import_no_res = reg ? reinterpret_cast<lane::import_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_buffer_from_host_ptr")) : nullptr;
+        // Enable decode host-GPU execution only on backends supporting zero-residency persistent host imports (Metal).
+        // Backends where host imports consume device heap / residency budget keep decode on the CPU.
+        created->decode_host_enabled = created->import_no_res != nullptr;
         // Its own backend: the lane's worker runs while the context's graph waits for the sink.
         created->backend = ggml_backend_dev_init(device, nullptr);
         if (!created->backend) { throw std::runtime_error("the GPU lane cannot open its device"); }
@@ -536,7 +1078,7 @@ void * create_lane(const settings::snapshot *, const runtime_services * services
     }
 }
 
-// ---- The tier's tables: no residency, so the sink keeps decode off them (sink_vram::prefill_only).
+// ---- The tier's tables: no residency across layers; decode host jobs run in place where supported.
 void * tier_create(uint64_t, char * error, size_t error_size) { report(error, error_size, "the GPU lane starts from settings"); return nullptr; }
 void tier_destroy(void * context) { delete self(context); }
 int tier_begin(void *, uint64_t, uint64_t, int, char *, size_t) { return 0; }
@@ -545,9 +1087,38 @@ int tier_declare(void * context, const ssd_expert_layout * layout, char * error,
     catch (const std::exception & e) { report(error, error_size, e.what()); return 1; }
 }
 int tier_admit(void *, const ssd_vram_request *, const void *, const void *, const void *, int, char *, size_t) { return 0; }
-int tier_finish(void *, float *, size_t, char *, size_t) { return 0; }
-int tier_cancel(void * context, char *, size_t) { self(context)->drain(); self(context)->experts.clear(); return 0; }
+int tier_finish(void * context, float * contributions, size_t stride, char * error, size_t error_size) {
+    return self(context)->decode_finish(contributions, stride, error, error_size);
+}
+int tier_cancel(void * context, char *, size_t) {
+    auto & l = *self(context);
+    l.drain();
+    l.experts.clear();
+    l.decode_live = false;
+    l.decode_failure.clear();
+    return 0;
+}
 const ssd_vram_tier_api tier_table = { 3, sizeof(ssd_vram_tier_api), tier_create, tier_destroy, tier_declare, tier_begin, tier_admit, tier_finish, tier_cancel };
+
+int format_prepare(void * context, const ssd_vram_request * requests, int count, int * slots, char * error, size_t error_size) {
+    return self(context)->decode_prepare(requests, count, slots, false, error, error_size);
+}
+int format_launch(void * context, const void * input, size_t input_bytes, const ssd_vram_activation * activation,
+        char * error, size_t error_size) {
+    return self(context)->decode_launch_one(input, input_bytes, activation, error, error_size);
+}
+int format_prepare_rows(void * context, const ssd_vram_request * requests, int count, int, int * slots,
+        char * error, size_t error_size) {
+    return self(context)->decode_prepare(requests, count, slots, true, error, error_size);
+}
+int format_launch_rows(void * context, const void * input, size_t input_stride, const int32_t * route_request,
+        const int32_t * route_row, const float * route_weight, int routes, const ssd_vram_activation * activation,
+        char * error, size_t error_size) {
+    return self(context)->decode_launch_rows(input, input_stride, route_request, route_row, route_weight, routes,
+        activation, error, error_size);
+}
+const ssd_vram_format_api format_table = { 5, sizeof(ssd_vram_format_api), format_prepare, format_launch,
+    format_prepare_rows, format_launch_rows };
 
 int prefill_prepare(void * context, const ssd_vram_request * requests, int count, int * slots, char * error, size_t error_size) {
     std::fill(slots, slots + count, -1);
@@ -609,21 +1180,28 @@ int elastic_reserve_pass(void *, int, char *, size_t) { return 0; }
 const ssd_vram_elastic_api elastic_table = { 8, sizeof(ssd_vram_elastic_api), elastic_phase_complete, elastic_reserve_accumulate,
     elastic_reserve, elastic_preload_slots, elastic_preload, elastic_reserve_pass };
 
-int host_available(void *) { return 0; }
-int host_launch(void *, const ssd_vram_host_job *, int, int * accepted, char *, size_t) { *accepted = 0; return 0; }
-void host_costs(void *, double * resident_us, double * host_us) { *resident_us = *host_us = 0; }
+int host_available(void * context) {
+    const auto & l = *self(context);
+    return l.decode_host_enabled && l.decode_live && l.usable && l.decode_work_ready ? 1 : 0;
+}
+int host_launch(void * context, const ssd_vram_host_job * jobs, int count, int * accepted, char * error, size_t error_size) {
+    return self(context)->decode_host_launch(jobs, count, accepted, error, error_size);
+}
+void host_costs(void * context, double * resident_us, double * host_us) {
+    *resident_us = 0.0;
+    auto & l = *self(context);
+    if (!l.decode_host_enabled) { *host_us = 0.0; return; }
+    std::lock_guard<std::mutex> lock(l.costs_mutex);
+    *host_us = l.decode_expert_us > 0.0 ? l.decode_expert_us : l.decode_prior_expert_us();
+}
 // Host memory the lane reads in place (the read ring, a RAM cache slot) for as long as it is registered: the backend's
 // import for such memory where it has one (ggml_backend_ssd_dev_buffer_from_host_ptr: Metal maps it without a residency
 // set), else buffer_from_host_ptr.
 int host_register(void * context, const void * pointer, size_t bytes, char * error, size_t error_size) {
     auto & l = *self(context);
-    using import_fn = ggml_backend_buffer_t (*)(ggml_backend_dev_t, void *, size_t, size_t);
-    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(l.device);
-    auto import = reg ? reinterpret_cast<import_fn>(
-        ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_buffer_from_host_ptr")) : nullptr;
     void * memory = const_cast<void *>(pointer);
-    ggml_backend_buffer_t buffer = import ? import(l.device, memory, bytes, bytes)
-                                          : ggml_backend_dev_buffer_from_host_ptr(l.device, memory, bytes, bytes);
+    ggml_backend_buffer_t buffer = l.import_no_res ? l.import_no_res(l.device, memory, bytes, bytes)
+                                                   : ggml_backend_dev_buffer_from_host_ptr(l.device, memory, bytes, bytes);
     if (!buffer) { report(error, error_size, "the device cannot read this memory in place"); return 1; }
     const char * base = static_cast<const char *>(pointer);
     std::lock_guard<std::mutex> lock(l.imports_mutex);
@@ -649,8 +1227,14 @@ void host_costs2(void * context, ssd_vram_host_costs * costs) {
     *costs = {};
     costs->in_place = 1;
     costs->in_place_only = 1;
+    auto & l = *self(context);
+    if (l.decode_host_enabled) {
+        std::lock_guard<std::mutex> lock(l.costs_mutex);
+        costs->host_call_us = l.decode_call_us > 0.0 ? l.decode_call_us : 200.0;
+        costs->host_expert_us = l.decode_expert_us > 0.0 ? l.decode_expert_us : l.decode_prior_expert_us();
+        return;
+    }
     // A one-expert graph: what the fit found, or until then no gain from the GPU over a CPU's expert.
-    const auto & l = *self(context);
     costs->host_expert_us = l.last_fixed_us + l.last_route_us > 0 ? l.last_fixed_us + l.last_route_us : 1e6;
 }
 const ssd_vram_host_api host_table = { 3, sizeof(ssd_vram_host_api), host_available, host_launch, host_costs, host_register, host_unregister, host_costs2 };
@@ -676,7 +1260,7 @@ void * no_stream(ggml_backend_t) { return nullptr; }
 const provider_v1 * graph_lane_provider() {
     static const provider_v1 provider = {
         2, sizeof(provider_v1),
-        &tier_table, nullptr, nullptr, &prefill_table, &elastic_table, nullptr,
+        &tier_table, nullptr, &format_table, &prefill_table, &elastic_table, nullptr,
         &host_table, nullptr, &settings_table, nullptr, nullptr,
         device_is_unified, device_ordinal, attach_services, no_stream,
     };

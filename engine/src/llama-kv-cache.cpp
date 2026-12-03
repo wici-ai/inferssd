@@ -590,7 +590,7 @@ bool llama_kv_cache::restore_cells(uint32_t n) {
         }
         return true;
     };
-    if (!(commit ? commit(host, device, allocate) : allocate())) {
+    if (!(commit ? commit(host, device, false, allocate) : allocate())) {
         return false;
     }
     for (auto & layer : layers) {
@@ -613,7 +613,7 @@ bool llama_kv_cache::needs_cells(uint32_t n) const {
     return n_grow > 0 && n > get_size() && get_size() < size_max;
 }
 
-bool llama_kv_cache::grow_cells(uint32_t n) {
+bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
     if (!needs_cells(n)) {
         return true;
     }
@@ -648,7 +648,7 @@ bool llama_kv_cache::grow_cells(uint32_t n) {
         return true;
     };
 
-    if (!(commit && !spill ? commit(host, device, allocate) : allocate())) {
+    if (!(commit && !spill ? commit(host, device, restoring, allocate) : allocate())) {
         LLAMA_LOG_ERROR("%s: no memory for %u cells of %u (%.1f MiB host, %.1f MiB device more)\n", __func__,
                 n, size_max, host/1024.0/1024.0, device/1024.0/1024.0);
         return false;
@@ -667,29 +667,26 @@ bool llama_kv_cache::grow_cells(uint32_t n) {
     return true;
 }
 
-bool llama_kv_cache::cells_short(uint32_t n_tokens) const {
+uint32_t llama_kv_cache::max_stream_used() const {
     uint32_t used = 0;
     for (const auto & cells : v_cells) {
         used = std::max(used, cells.get_used());
     }
-    return needs_cells(used + n_tokens);
+    return used;
+}
+
+bool llama_kv_cache::cells_short(uint32_t n_tokens) const {
+    return needs_cells(max_stream_used() + n_tokens);
 }
 
 bool llama_kv_cache::reserve_cells(uint32_t n_tokens) {
-    uint32_t used = 0;
-    for (const auto & cells : v_cells) {
-        used = std::max(used, cells.get_used());
-    }
-    return grow_cells(used + n_tokens);
+    return grow_cells(max_stream_used() + n_tokens);
 }
 
 bool llama_kv_cache::fit_cells(uint32_t n_tokens) {
-    uint32_t used = 0;
-    for (const auto & cells : v_cells) {
-        used = std::max(used, cells.get_used());
-    }
-    trim_cells(used + n_tokens);
-    return grow_cells(used + n_tokens);
+    const uint32_t needed = max_stream_used() + n_tokens;
+    trim_cells(needed);
+    return grow_cells(needed);
 }
 
 void llama_kv_cache::trim_cells(uint32_t n) {
@@ -2670,7 +2667,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             }
         } else {
             // the cells the sequence takes, where the cache allocates them as they are used
-            if (!reserve_cells(cell_count)) {
+            if (!grow_cells(max_stream_used() + cell_count, true)) {
                 LLAMA_LOG_ERROR("%s: no memory for %d more cells in kv cache\n", __func__, cell_count);
                 return false;
             }
@@ -2702,7 +2699,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
     } else {
         // whole KV cache restore
 
-        if (!grow_cells(cell_count)) {
+        if (!grow_cells(cell_count, true)) {
             LLAMA_LOG_ERROR("%s: no memory for %d cells in kv cache\n", __func__, cell_count);
             return false;
         }

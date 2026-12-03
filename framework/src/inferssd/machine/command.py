@@ -465,12 +465,29 @@ def run(
         number = getattr(args, name)
         if number is not None and (not math.isfinite(number) or number < 0):
             raise ValueError(f"--{name.replace('_', '-')} must be finite and nonnegative")
+    has_estimate = bool(args.model or args.estimate_gguf or args.estimate_facts)
+    if args.show and (
+        args.reprofile
+        or args.estimate_compute
+        or ((args.resources or args.build) and not has_estimate)
+    ):
+        raise ValueError(
+            "--show measures nothing; omit --reprofile and --estimate-compute, "
+            "and use --resources or --build only with an estimate target"
+        )
     host = host or NativeHost()
     path = args.output or default_path(host.platform(), environ, home)
+
+    def require_saved() -> Characteristics:
+        value = load_current(path)
+        if value is None:
+            raise ValueError(f"no machine profile at {path}; run inferssd profile first")
+        return value
+
+    saved = require_saved() if args.show and args.estimate_gguf is not None else None
     paths = [str(model) for model in args.model]
     resources = args.resources
     needs_engine = not args.show or args.estimate_gguf is not None
-    has_estimate = bool(paths or args.estimate_gguf or args.estimate_facts)
     if resources is None and args.build is None and (needs_engine or has_estimate):
         installed = installed_resources(environ, home)
         if installed.is_file():
@@ -578,19 +595,10 @@ def run(
             emit(line)
 
     if args.show:
-        if (
-            args.reprofile
-            or args.estimate_compute
-            or ((args.resources or args.build) and not has_estimate)
-        ):
-            raise ValueError(
-                "--show measures nothing; omit --reprofile and --estimate-compute, "
-                "and use --resources or --build only with an estimate target"
-            )
-        saved = load_current(path)
-        if saved is None:
-            raise ValueError(f"no machine profile at {path}; run inferssd profile first")
-        output(saved, models_drive(model_drives(host, paths)) if paths else None)
+        output(
+            saved if saved is not None else require_saved(),
+            models_drive(model_drives(host, paths)) if paths else None,
+        )
         return 0
     suffix = ".exe" if host.platform() == "windows" else ""
     probes = Probes(

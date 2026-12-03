@@ -847,12 +847,13 @@ void server_prompt_cache::save(
         return;
     }
 
-    const llama_tokens & tokens = prompt.tokens.get_tokens();
-    if (std::find(tokens.begin(), tokens.end(), LLAMA_TOKEN_NULL) != tokens.end()) {
+    const llama_tokens * text_tokens = prompt.tokens.get_tokens_if_text_only();
+    if (!text_tokens) {
         SRV_WRN("%s", " - prompts with media are not cached on disk\n");
         return;
     }
 
+    const auto & tokens = *text_tokens;
     uint64_t hash = 1469598103934665603ull; // FNV-1a over the tokens names the file
     for (llama_token t : tokens) {
         for (int b = 0; b < 4; ++b) {
@@ -870,7 +871,7 @@ void server_prompt_cache::save(
     const std::string tmp  = path + ".tmp";
 
     server_prompt entry;
-    entry.tokens = prompt.tokens.clone();
+    entry.tokens = server_tokens(tokens, false);
     entry.file   = path;
     entry.n_conversation = prompt.n_conversation;
     entry.adapter_key = prompt.adapter_key;
@@ -1153,6 +1154,8 @@ server_prompt_cache::take_result server_prompt_cache::take(
     // the slot takes over the cached prompt, cut back to the checkpoint it starts from; its checkpoints move to memory
     server_prompt loaded;
     loaded.tokens = entry.tokens.clone();
+    // A disk entry stores text. The live slot still accepts its model's input modalities.
+    loaded.tokens.has_mtmd = prompt.tokens.has_mtmd;
     loaded.adapter_key = entry.adapter_key;
     for (const auto & cp : entry.checkpoints) {
         if (checkpoint_best != nullptr && cp.n_tokens > n_tokens_best) {

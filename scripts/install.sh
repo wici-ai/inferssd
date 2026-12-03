@@ -23,6 +23,20 @@ package_list() {
     die "Cannot read the package list $packages. Set INFERSSD_FROM_SOURCE=1 to build from source."
 }
 
+# Compare numeric components so, for example, 15.10 sorts after 15.2.
+macos_version_at_least() {
+    awk -v installed="$1" -v required="$2" 'BEGIN {
+        if (installed !~ /^[0-9]+(\.[0-9]+)*$/ || required !~ /^[0-9]+(\.[0-9]+)*$/)
+            exit 1
+        a = split(installed, have, ".")
+        b = split(required, want, ".")
+        for (i = 1; i <= a || i <= b; ++i) {
+            if (have[i] + 0 != want[i] + 0)
+                exit !(have[i] + 0 > want[i] + 0)
+        }
+    }'
+}
+
 # The prebuilt package the package list names, with nothing but what macOS has.
 install_package() {
     release=$(mktemp -d "$install_home/releases/package.XXXXXXXX")
@@ -39,7 +53,7 @@ install_package() {
     size=$(field size)
     minimum=$(field minimum_macos)
     os_version=$(sw_vers -productVersion)
-    [ "${os_version%%.*}" -ge "${minimum%%.*}" ] ||
+    macos_version_at_least "$os_version" "$minimum" ||
         die "InferSSD $version needs macOS $minimum or later and this Mac has $os_version. Update macOS, or set INFERSSD_FROM_SOURCE=1 to build from source."
     printf 'Downloading InferSSD %s (%s MB).\n' "$version" "$(((size + 999999) / 1000000))"
     curl -fL --retry 3 -o "$release/package.tar.gz" "$url"
