@@ -27,21 +27,8 @@ void llama_clef_head::load_tensors(llama_model_loader & ml, llama_model & model,
     const auto tn = LLM_TN(model.arch);
     const int64_t n_embd = model.hparams.n_embd;
 
-    const auto shape = [&](const std::string & name) -> const int64_t * {
-        if (const auto * tensor = ml.get_tensor_meta(name.c_str())) {
-            return tensor->ne;
-        }
-        // The in-memory model API supplies its weight bytes through a callback.
-        if (ml.files.empty() && ml.set_tensor_data) {
-            const int64_t index = gguf_find_tensor(ml.metadata, name.c_str());
-            if (index >= 0) {
-                return gguf_get_tensor_ne(ml.metadata, index);
-            }
-        }
-        return nullptr;
-    };
-    const auto * w_memory = shape(tn(LLM_TENSOR_DECISION_PROJ_MEMORY, "weight").str());
-    const auto * w_ffn    = shape(tn(LLM_TENSOR_DEC_FFN_UP, "weight", 0).str());
+    const auto * w_memory = ml.get_tensor_shape(tn(LLM_TENSOR_DECISION_PROJ_MEMORY, "weight").str());
+    const auto * w_ffn    = ml.get_tensor_shape(tn(LLM_TENSOR_DEC_FFN_UP, "weight", 0).str());
     if (w_memory == nullptr || w_ffn == nullptr) {
         throw std::runtime_error("the decision head is missing");
     }

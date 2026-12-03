@@ -1004,6 +1004,20 @@ struct ggml_tensor * llama_model_loader::get_tensor_meta(const char * name) cons
     return weight->tensor;
 }
 
+const int64_t * llama_model_loader::get_tensor_shape(const std::string & name) const {
+    if (const auto * tensor = get_tensor_meta(name.c_str())) {
+        return tensor->ne;
+    }
+    // The in-memory model API supplies its weight bytes through a callback.
+    if (files.empty() && set_tensor_data) {
+        const int64_t index = gguf_find_tensor(metadata, name.c_str());
+        if (index >= 0) {
+            return gguf_get_tensor_ne(metadata, index);
+        }
+    }
+    return nullptr;
+}
+
 struct ggml_tensor * llama_model_loader::require_tensor_meta(const std::string & name) const {
     struct ggml_tensor * tensor = get_tensor_meta(name.c_str());
     if (!tensor) {

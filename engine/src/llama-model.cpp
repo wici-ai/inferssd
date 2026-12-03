@@ -7494,11 +7494,11 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     if (arch == LLM_ARCH_VLLM_DECISION2) {
                         const bool legacy = ml.get_arch() == LLM_ARCH_QWEN3;
                         const auto head_tn = LLM_TN(ml.get_arch());
-                        const auto * key = ml.get_tensor_meta(head_tn(LLM_TENSOR_DECISION_KEY, "weight").str().c_str());
-                        if (key == nullptr || key->ne[1] <= 0) {
+                        const auto * key_shape = ml.get_tensor_shape(head_tn(LLM_TENSOR_DECISION_KEY, "weight").str());
+                        if (key_shape == nullptr || key_shape[1] <= 0) {
                             throw std::runtime_error("the decision head is missing or invalid");
                         }
-                        const int64_t n_embd_h = key->ne[1];
+                        const int64_t n_embd_h = key_shape[1];
                         if (legacy) {
                             uint32_t head_dim = 0;
                             ml.get_key("qwen3.decision.head_dim", head_dim);

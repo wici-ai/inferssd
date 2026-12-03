@@ -795,6 +795,14 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     }
     ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,         uint32_t(3));
 
+    if (arch == LLM_ARCH_VLLM_DECISION2) {
+        const LLM_TN tn(arch);
+        ggml_context_ptr meta(ggml_init({ggml_tensor_overhead(), nullptr, true}));
+        auto * key = ggml_new_tensor_2d(meta.get(), GGML_TYPE_F32, n_embd, 32);
+        ggml_set_name(key, tn(LLM_TENSOR_DECISION_KEY, "weight").str().c_str());
+        gguf_add_tensor(ret.get(), key);
+    }
+
     if (llm_arch_uses_clef_head(arch)) {
         ms.add_kv(LLM_KV_DECISION_ROUTING_BLOCK_COUNT, uint32_t(1));
         ms.add_kv(LLM_KV_DECISION_BLOCK_COUNT,         uint32_t(1));
@@ -880,17 +888,24 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
 
 static std::vector<float> get_test_outputs(
         llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, bool encode = false) {
-    if (llm_arch_uses_clef_head(model->arch)) {
+    if (model->arch == LLM_ARCH_VLLM_DECISION2 || llm_arch_uses_clef_head(model->arch)) {
         GGML_ASSERT(tokens.size() >= 6);
         std::vector<llama_token> token_ids(tokens);
         llama_batch batch = llama_batch_get_one(token_ids.data(), token_ids.size());
         std::vector<int32_t> tags(tokens.size(), LLAMA_DECISION_ORDER_NONE);
-        const int32_t question = (1 << LLAMA_DECISION_CLEF_TAG_SHIFT) | LLAMA_DECISION_ORDER_QUESTION_CHOICE;
-        const int32_t option_a = (2 << LLAMA_DECISION_CLEF_TAG_SHIFT) | LLAMA_DECISION_ORDER_OPTION;
-        const int32_t option_b = (3 << LLAMA_DECISION_CLEF_TAG_SHIFT) | LLAMA_DECISION_ORDER_OPTION;
-        tags[0] = tags[1] = question;
-        tags[2] = tags[3] = option_a;
-        tags[4] = tags[5] = option_b;
+        std::vector<int8_t> outputs;
+        if (model->arch == LLM_ARCH_VLLM_DECISION2) {
+            // Separate the option spans and retain the last row of each span.
+            tags[0] = tags[1] = LLAMA_DECISION_ORDER_QUESTION_CHOICE;
+            tags[2] = tags[4] = tags[5] = LLAMA_DECISION_ORDER_OPTION;
+            outputs.resize(tokens.size());
+            outputs[1] = outputs[2] = outputs[5] = 1;
+            batch.logits = outputs.data();
+        } else {
+            tags[0] = tags[1] = (1 << LLAMA_DECISION_CLEF_TAG_SHIFT) | LLAMA_DECISION_ORDER_QUESTION_CHOICE;
+            tags[2] = tags[3] = (2 << LLAMA_DECISION_CLEF_TAG_SHIFT) | LLAMA_DECISION_ORDER_OPTION;
+            tags[4] = tags[5] = (3 << LLAMA_DECISION_CLEF_TAG_SHIFT) | LLAMA_DECISION_ORDER_OPTION;
+        }
         if (llama_decode_with_decision_order(lctx, batch, tags.data()) != 0) {
             throw std::runtime_error("failed to evaluate the decision head");
         }
@@ -1062,7 +1077,7 @@ static bool arch_supported(const llm_arch arch) {
         return false; // The file-backed matrix below exercises the hybrid attention and loop state.
     }
     if (arch == LLM_ARCH_VLLM_DECISION2) {
-        return false; // the decision head requires tagged endpoint embeddings instead of generation logits
+        return false; // The file-backed test compares the scores from the tagged option spans.
     }
     if (arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         return false; // These sidecars require a paired target and cannot run standalone.
@@ -1581,7 +1596,8 @@ static int test_file_ssd(llm_arch target, size_t seed) {
         if (!arch_supported(arch) && !encoder_fixture(arch) &&
                 arch != LLM_ARCH_RWKV6 && arch != LLM_ARCH_RWKV6QWEN2 && arch != LLM_ARCH_RWKV7 &&
                 arch != LLM_ARCH_ARWKV7 && arch != LLM_ARCH_CHAMELEON && arch != LLM_ARCH_GEMMA4 &&
-                arch != LLM_ARCH_DEEPSEEK2OCR && arch != LLM_ARCH_INKLING2 && arch != LLM_ARCH_INKLING2_LOOP) {
+                arch != LLM_ARCH_DEEPSEEK2OCR && arch != LLM_ARCH_INKLING2 && arch != LLM_ARCH_INKLING2_LOOP &&
+                arch != LLM_ARCH_VLLM_DECISION2) {
             continue;
         }
         const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA ||
