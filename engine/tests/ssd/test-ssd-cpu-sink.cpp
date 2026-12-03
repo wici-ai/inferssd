@@ -2,6 +2,8 @@
 // Independent CPU-only direct-read, read-ring and numerical coverage for the CPU sink.
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-backend-impl.h"
+#include "ssd/inkling-resident.h"
 #include "ggml-cpu.h"
 #include "ssd/cpu-sink.h"
 #include "ssd/cpu-prefill.h"
@@ -837,6 +839,98 @@ static void begin_cache(ssd_cpu_sink * sink, uint64_t epoch, uint64_t token, boo
     require(ssd_cpu_sink_cache_begin(sink, epoch, token, decode, error, sizeof(error)),
             std::string("cache begin: ") + error);
     cache_snapshot(sink);
+}
+
+// The mapper borrows the actual cache pages. Counting wrapper creation and destruction
+// lets CPU-only CI observe lifetime even if the OS reuses the same virtual address.
+static unsigned mapped_buffers = 0, freed_buffers = 0;
+static ggml_backend_buffer_t map_expert_buffer(ggml_backend_dev_t, void * address, size_t bytes, size_t) {
+    auto * buffer = ggml_backend_cpu_buffer_from_ptr(address, bytes);
+    if (buffer) {
+        ++mapped_buffers;
+        buffer->iface.free_buffer = [](ggml_backend_buffer_t) { ++freed_buffers; };
+    }
+    return buffer;
+}
+
+static void resident_buffer_tests(fixture_inputs & inputs) {
+    fixture f;
+    f.experts = 2;
+    f.type = GGML_TYPE_IQ3_XXS;
+    f.down_type = GGML_TYPE_IQ4_NL;
+    f.layer_types[2] = GGML_TYPE_IQ2_S;
+    f.layer_down_types[2] = GGML_TYPE_Q2_0;
+    f.native_ranges = true;
+    make_synthetic(f);
+
+    auto reg = ggml_backend_cpu_reg();
+    auto acquire = (inkling_acquire_fn) ggml_backend_reg_get_proc_address(reg, "ssd_inkling_resident_acquire");
+    auto release = (inkling_release_fn) ggml_backend_reg_get_proc_address(reg, "ssd_inkling_resident_release");
+    auto get = (inkling_get_buffer_fn) ggml_backend_reg_get_proc_address(reg, "ssd_inkling_resident_get_buffer");
+    require(acquire && release && get, "resident buffer operations missing from CPU backend");
+    auto dev = ggml_backend_reg_dev_get(reg, 0);
+    auto sink = make_sink(inputs, f, 2, 2);
+    configure_cache(sink.get(), 1 << 20, {1, 2}, 2);
+    char error[512] = {};
+    std::vector<inkling_resident_layer> layers(f.layer_ids.size());
+    auto load = [&](uint64_t epoch) {
+        require(ssd_cpu_sink_vram_reserve(sink.get(), f.experts, error, sizeof(error)), error);
+        require(ssd_cpu_sink_preload(sink.get(), error, sizeof(error)), error);
+        begin_cache(sink.get(), epoch, 1);
+    };
+    auto read = [&]() {
+        require(acquire(sink.get(), layers.data(), layers.size()), "full cache was not importable");
+        // Release the real cache lock before any assertion unwinds through sink destruction.
+        std::unique_ptr<ssd_cpu_sink, inkling_release_fn> window(sink.get(), release);
+        for (const auto & layer : layers) {
+            auto * buffer = get(sink.get(), dev, layer.base, layer.bytes, map_expert_buffer);
+            require(buffer && ggml_backend_buffer_get_base(buffer) == layer.base, "wrong imported base");
+            for (int e = 0; e < f.experts; ++e) {
+                for (int role = 0; role < 3; ++role) {
+                    const auto & src = f.entries.at({tensor_name(layer.id, role), e});
+                    const size_t offset = layer.role_offset[role] + size_t(e) * layer.stride +
+                            (layer.prefix[role] + size_t(e) * layer.step[role]) % 4096;
+                    require(layer.type[role] == f.role_type(layer.id, role) && offset <= layer.bytes &&
+                            src.raw_bytes <= layer.bytes - offset &&
+                            !std::memcmp(static_cast<const char *>(layer.base) + offset, src.data.data(), src.raw_bytes),
+                            "resident role does not contain its original quantized weights");
+                }
+            }
+        }
+    };
+
+    require(!acquire(sink.get(), layers.data(), layers.size()), "cold cache offered resident weights");
+    load(1);
+    read();
+    begin_cache(sink.get(), 1, 2);
+    read();
+    require(mapped_buffers == 2 && freed_buffers == 0, "stable weights were imported more than once");
+    require(!get(sink.get(), dev, layers[0].base, layers[0].bytes, map_expert_buffer),
+            "import outside an acquired window");
+
+    // An impossible reservation asks the host ledger to reclaim the slots without allocating a ballast.
+    require(!ssd_cpu_sink_cache_make_room(sink.get(), UINT64_MAX / 2, 0), "impossible allocation granted");
+    require(freed_buffers == 2 && cache_snapshot(sink.get()).committed_bytes == 0,
+            "cache reclaimed pages without retiring their backend buffers");
+    require(!acquire(sink.get(), layers.data(), layers.size()), "reclaimed weights offered for import");
+    compare_case(inputs, "resident_reclaim_fallback", f, sink.get(), 1, std::vector<float>(f.latent, .125f),
+            {1}, {1});
+    ssd_cpu_sink_cache_reset(sink.get());
+    load(2);
+    {
+        require(acquire(sink.get(), layers.data(), layers.size()), "reload did not restore the resident weights");
+        std::unique_ptr<ssd_cpu_sink, inkling_release_fn> window(sink.get(), release);
+        require(get(sink.get(), dev, layers[0].base, layers[0].bytes, map_expert_buffer),
+                "first layer of new generation did not import");
+        auto refuse = [](ggml_backend_dev_t, void *, size_t, size_t) -> ggml_backend_buffer_t { return nullptr; };
+        require(!get(sink.get(), dev, layers[1].base, layers[1].bytes, refuse), "failed mapping reported success");
+        require(mapped_buffers == 3 && freed_buffers == 3, "failed import retained a partially mapped epoch");
+    }
+    // Retry the exact same spans, including the one that was successfully imported before its neighbor failed.
+    read();
+    require(mapped_buffers == 5 && freed_buffers == 3, "retry reused a retired mapping");
+    ssd_cpu_sink_cache_reset(sink.get());
+    require(mapped_buffers == freed_buffers, "cache reset retained mapped buffers");
 }
 
 static sample_result cache_case(fixture_inputs & inputs, const char * name, fixture & f, ssd_cpu_sink * sink, int layer,
@@ -4854,7 +4948,7 @@ int main(int argc, char ** argv) {
     fixture_inputs inputs;
     try {
         real_options options; bool ring_set = false, registered_lifecycle = false, cache_mode = false, cache_pressure = false;
-        bool configured_runtime_mode = false;
+        bool configured_runtime_mode = false, resident_buffers_mode = false;
         bool trace_profile_mode = false, max_cache_mode = false, hitrate_mode = false, elastic_cache_mode = false;
         bool schedules_mode = false, schedule_invalid_mode = false, early_up_gate_mode = false;
         bool role_major_mode = false, nonblocking_down_mode = false;
@@ -4888,6 +4982,7 @@ int main(int argc, char ** argv) {
             else if (!std::strcmp(argv[i], "--schedule-tests")) { schedules_mode = true; }
             else if (!std::strcmp(argv[i], "--schedule-invalid")) { schedule_invalid_mode = true; }
             else if (!std::strcmp(argv[i], "--cache-tests")) { cache_mode = true; }
+            else if (!std::strcmp(argv[i], "--resident-buffers")) { resident_buffers_mode = true; }
             else if (!std::strcmp(argv[i], "--cache-pressure")) { cache_pressure = true; }
             else if (!std::strcmp(argv[i], "--cache-policy-tests")) { cache_policy_mode = true; }
             else if (!std::strcmp(argv[i], "--cache-hitrate-tests")) { hitrate_mode = true; }
@@ -4918,7 +5013,7 @@ int main(int argc, char ** argv) {
             test_resources::cpu_participants(required - 1, 1);
             test_resources::io_ring();
         }
-        if (cache_mode || hitrate_mode || elastic_cache_mode || cache_load_mode || work_reclaim_mode || max_cache_mode ||
+        if (resident_buffers_mode || cache_mode || hitrate_mode || elastic_cache_mode || cache_load_mode || work_reclaim_mode || max_cache_mode ||
                 early_up_gate_mode || rows_mode ||
                 role_major_mode || nonblocking_down_mode || poll_mode || poll_early_mode || schedules_mode ||
                 prefetch_mode || cache_policy_mode || cache_large_mode || activation_mode || muse_q8_mode || muse_bf16_mode ||
@@ -4952,6 +5047,7 @@ int main(int argc, char ** argv) {
         if (dsv41_iq_mode) { dsv41_iq_activation_test(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (hitrate_mode) { cache_hitrate_tests(inputs, options.threads, options.ring_experts); return 0; }
         if (elastic_cache_mode) { elastic_cache_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
+        if (resident_buffers_mode) { resident_buffer_tests(inputs); return 0; }
         if (cache_load_mode) { cache_load_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (work_reclaim_mode) { work_buffer_reclaim_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (max_cache_mode) { max_cache_tests(inputs, options.threads, options.ring_experts); return 0; }

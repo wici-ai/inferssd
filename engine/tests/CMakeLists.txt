@@ -571,6 +571,9 @@ if (TARGET ggml-cpu)
     target_include_directories(test-ssd-cpu-sink PRIVATE ../ggml/src ../ggml/src/ggml-cpu ../vendor)
     target_link_libraries(test-ssd-cpu-sink PRIVATE ggml-ssd-host ggml-ssd-settings ggml-cpu ggml-base Threads::Threads)
     add_test(NAME ssd_cpu_sink COMMAND test-ssd-cpu-sink)
+    add_test(NAME ssd_cpu_sink_resident_buffers COMMAND test-ssd-cpu-sink --resident-buffers --threads 2
+        --fixture cache_policy=lru --fixture cache_allocation=uniform --fixture cache_keep=1
+        --fixture cache_partial_reclaim=1)
     add_test(NAME dsv41_q2_cpu_sink_decode COMMAND test-ssd-cpu-sink
         --q2-activation-test --threads 9 --ring-experts 8)
 
