@@ -916,6 +916,40 @@ if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SERVER AND NOT EMSCRIPTEN)
     inferssd_ci_test(test-server-anthropic-stream test-server-anthropic-stream)
 endif()
 
+# The architecture fixture uses private engine APIs. Build its CPU-only executable
+# statically for the Windows DLL test suite, using the parent compiler/toolchain.
+# The normal shared targets keep their package ABI and backend selection.
+if (WIN32 AND BUILD_SHARED_LIBS AND LLAMA_SSD_STORE)
+    include(ExternalProject)
+    set(file_ssd_build "${CMAKE_CURRENT_BINARY_DIR}/file-ssd-static")
+    set(file_ssd_toolchain)
+    if (CMAKE_TOOLCHAIN_FILE)
+        list(APPEND file_ssd_toolchain "-DCMAKE_TOOLCHAIN_FILE:FILEPATH=${CMAKE_TOOLCHAIN_FILE}")
+    endif()
+    ExternalProject_Add(inferssd-file-ssd-static
+        SOURCE_DIR "${CMAKE_SOURCE_DIR}"
+        BINARY_DIR "${file_ssd_build}"
+        EXCLUDE_FROM_ALL TRUE
+        CMAKE_ARGS
+            ${file_ssd_toolchain}
+            "-DCMAKE_SYSTEM_NAME:STRING=${CMAKE_SYSTEM_NAME}"
+            "-DCMAKE_SYSTEM_PROCESSOR:STRING=${CMAKE_SYSTEM_PROCESSOR}"
+            "-DCMAKE_C_COMPILER:FILEPATH=${CMAKE_C_COMPILER}"
+            "-DCMAKE_CXX_COMPILER:FILEPATH=${CMAKE_CXX_COMPILER}"
+            "-DCMAKE_BUILD_TYPE:STRING=${CMAKE_BUILD_TYPE}"
+            "-DGGML_NATIVE:BOOL=${GGML_NATIVE}"
+            "-DGGML_OPENMP:BOOL=${GGML_OPENMP}"
+            -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_SSD_STORE=ON
+            -DLLAMA_OPENSSL=OFF
+        BUILD_COMMAND "${CMAKE_COMMAND}" --build <BINARY_DIR> --config $<CONFIG> --target test-llama-archs
+        BUILD_ALWAYS TRUE
+        INSTALL_COMMAND "")
+    add_test(NAME test-llama-archs-file-ssd COMMAND "${CMAKE_CTEST_COMMAND}"
+        --test-dir "${file_ssd_build}" -C $<CONFIG> --no-tests=error --output-on-failure
+        -R "^test-llama-archs-file-ssd$")
+    inferssd_ci_test(inferssd-file-ssd-static test-llama-archs-file-ssd)
+endif()
+
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
     llama_build_and_test(test-sampling.cpp)
