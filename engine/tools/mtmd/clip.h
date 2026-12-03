@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 #include "mtmd.h"
+#include "../../src/llama-ext.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -49,14 +50,33 @@ struct clip_context_params {
     ggml_backend_dev_t preferred_device = nullptr;
 };
 
+enum class mtmd_ssd_projector_mode {
+    encoder,                    // Independent media encoder
+    generator,                  // Requires backbone GPU layers
+    independent_generator,      // Uses its own GPU even with a CPU backbone
+    model_device_generator,     // Reuses a model device even with zero backbone GPU layers
+};
+
 inline void clip_set_generator_device(clip_context_params & params, bool gpu_requested,
-        int32_t n_gpu_layers, ggml_backend_dev_t model_device, ggml_backend_dev_t meta_device) {
-    params.use_gpu = gpu_requested && n_gpu_layers != 0 && model_device;
-    params.preferred_device = nullptr;
-    if (params.use_gpu) {
-        params.preferred_device = ggml_backend_dev_type(model_device) == GGML_BACKEND_DEVICE_TYPE_META
-            ? meta_device : model_device;
+        int32_t n_gpu_layers, ggml_backend_dev_t model_device, ggml_backend_dev_t meta_device,
+        mtmd_ssd_projector_mode mode = mtmd_ssd_projector_mode::generator) {
+    params.use_gpu = gpu_requested;
+    params.preferred_device = model_device;
+    if (mode == mtmd_ssd_projector_mode::generator) {
+        params.use_gpu = gpu_requested && n_gpu_layers != 0 && model_device;
+        if (params.use_gpu && ggml_backend_dev_type(model_device) == GGML_BACKEND_DEVICE_TYPE_META) {
+            params.preferred_device = meta_device;
+        }
+    } else if (mode == mtmd_ssd_projector_mode::model_device_generator) {
+        params.use_gpu = gpu_requested && model_device;
     }
+}
+
+inline void clip_set_generator_device(clip_context_params & params, bool gpu_requested,
+        const llama_model * model, const llama_model_params & placement) {
+    clip_set_generator_device(params, gpu_requested, placement.n_gpu_layers,
+        llama_model_n_devices(model) > 0 ? llama_model_get_device(model, 0) : nullptr,
+        placement.devices ? placement.devices[0] : nullptr);
 }
 
 struct clip_init_result {
