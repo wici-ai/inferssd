@@ -10,6 +10,7 @@
 #include "llama-adapter.h"
 #include "llama-ext.h"
 #include "llama-hparams.h"
+#include "llama-h2o-cygnet.h"
 #include "llama-impl.h"
 #include "llama-kimi-compat.h"
 #include "llama-mmap.h"
@@ -43,6 +44,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <map>
@@ -729,6 +731,7 @@ struct llama_model::impl {
     llama_mmaps mappings;
     std::vector<std::vector<llama_file_range>> expert_mmap_ranges;
     uint64_t ssd_deferred_bytes = 0;
+    std::unique_ptr<const llama_h2o_cygnet> h2o_cygnet;
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
@@ -838,6 +841,86 @@ static int64_t dsv41_engram_table_rows(const std::vector<uint64_t> & offsets, co
     return (int64_t) rows;
 }
 
+static std::unique_ptr<const llama_h2o_cygnet> load_h2o_cygnet(const gguf_context * ctx) {
+    const std::string prefix = "qwen35.decision.cygnet.";
+    const auto key = [&](const std::string & name, gguf_type type) {
+        const int64_t index = gguf_find_key(ctx, (prefix + name).c_str());
+        if (index < 0 || gguf_get_kv_type(ctx, index) != type) {
+            throw std::runtime_error("invalid H2O Cygnet metadata: " + name);
+        }
+        return index;
+    };
+    const auto array_key = [&](const std::string & name, gguf_type type, size_t count) {
+        const auto index = key(name, GGUF_TYPE_ARRAY);
+        if (gguf_get_arr_type(ctx, index) != type || gguf_get_arr_n(ctx, index) != count) {
+            throw std::runtime_error("invalid H2O Cygnet metadata shape: " + name);
+        }
+        return index;
+    };
+    const auto scalar = [&](const char * name) {
+        const double value = gguf_get_val_f64(ctx, key(name, GGUF_TYPE_FLOAT64));
+        if (!std::isfinite(value)) {
+            throw std::runtime_error(std::string("invalid H2O Cygnet calibration scalar: ") + name);
+        }
+        return value;
+    };
+    const auto values = [&](auto & output, const std::string & name, gguf_type type) {
+        const auto index = array_key(name, type, output.size());
+        std::memcpy(output.data(), gguf_get_arr_data(ctx, index), output.size() * sizeof(output.front()));
+        if (!std::all_of(output.begin(), output.end(), [](auto v) { return std::isfinite(v); })) {
+            throw std::runtime_error("invalid H2O Cygnet calibration weights: " + name);
+        }
+    };
+    const auto vector = [&](auto & output, const std::string & name, size_t n, gguf_type type) {
+        output.resize(n);
+        values(output, name, type);
+    };
+
+    auto result = std::make_unique<llama_h2o_cygnet>();
+    constexpr size_t label_count = 255;
+    const auto labels = array_key("labels", GGUF_TYPE_STRING, label_count);
+    std::set<std::string> unique_labels;
+    for (size_t i = 0; i < label_count; ++i) {
+        std::string label = gguf_get_arr_str(ctx, labels, i);
+        if (label.empty() || label.size() > 32 || (i < 26 && label != std::string(1, char('A' + i))) ||
+                !unique_labels.insert(label).second) {
+            throw std::runtime_error("invalid H2O Cygnet wide label");
+        }
+        result->labels.push_back(std::move(label));
+    }
+    vector(result->token_ids, "token_ids", label_count, GGUF_TYPE_INT32);
+    if (std::set<int32_t>(result->token_ids.begin(), result->token_ids.end()).size() != label_count ||
+            *std::min_element(result->token_ids.begin(), result->token_ids.end()) < 0) {
+        throw std::runtime_error("invalid H2O Cygnet wide label token IDs");
+    }
+    values(result->temperatures, "temperatures", GGUF_TYPE_FLOAT64);
+    result->noul_floor = scalar("noul_floor");
+    result->zlo = scalar("zlo");
+    result->zhi = scalar("zhi");
+    result->manifest_md5 = gguf_get_val_str(ctx, key("manifest_md5", GGUF_TYPE_STRING));
+    if (!std::all_of(result->temperatures.begin(), result->temperatures.end(), [](double t) { return 0.05 <= t && t <= 20; }) ||
+            result->noul_floor <= 0.5 || result->noul_floor >= 1 || result->zlo >= result->zhi ||
+            result->zlo < -3 || result->zhi > 3 || result->manifest_md5.size() != 32) {
+        throw std::runtime_error("invalid H2O Cygnet calibration bounds");
+    }
+    const auto fp32 = GGUF_TYPE_FLOAT32;
+    const auto fp64 = GGUF_TYPE_FLOAT64;
+    const size_t n = result->residual_width;
+    const size_t d = result->inputs;
+    vector(result->pca_mu, "pca_mu", n, fp32);
+    vector(result->pca_sd, "pca_sd", n, fp32);
+    vector(result->pca_mean, "pca_mean", n, fp64);
+    vector(result->pca_comp, "pca_comp", result->components * n, fp64);
+    vector(result->base_mu, "base_mu", d, fp64);
+    vector(result->base_sd, "base_sd", d, fp64);
+    vector(result->base_th, "base_th", d + 1, fp64);
+    if (*std::min_element(result->pca_sd.begin(), result->pca_sd.end()) <= 0 ||
+            *std::min_element(result->base_sd.begin(), result->base_sd.end()) <= 0) {
+        throw std::runtime_error("invalid H2O Cygnet calibration scales");
+    }
+    return result;
+}
+
 void llama_model::load_hparams(llama_model_loader & ml) {
     const gguf_context * ctx = ml.metadata;
 
@@ -847,15 +930,19 @@ void llama_model::load_hparams(llama_model_loader & ml) {
         dsv41_engram_encoding == "e4m3_e8m0_32_row264";
 
     const int64_t decision_type_key = gguf_find_key(ctx, "qwen35.decision.type");
-    const bool h2o_labels = arch == LLM_ARCH_QWEN35 && decision_type_key >= 0 &&
-        gguf_get_kv_type(ctx, decision_type_key) == GGUF_TYPE_STRING &&
-        std::string_view(gguf_get_val_str(ctx, decision_type_key)) == "h2o-lightning";
-    if (h2o_labels) {
-        uint32_t state_limit = 32000;
-        ml.get_key("qwen35.decision.max_state_tokens", state_limit, false);
-        if (state_limit != 16000 && state_limit != 32000) {
+    const std::string_view decision_type = arch == LLM_ARCH_QWEN35 && decision_type_key >= 0 &&
+        gguf_get_kv_type(ctx, decision_type_key) == GGUF_TYPE_STRING ? gguf_get_val_str(ctx, decision_type_key) : "";
+    const bool h2o_labels = decision_type == "h2o-lightning";
+    const bool h2o_v2 = decision_type == "h2o-lightning-cygnet";
+    if (h2o_labels || h2o_v2) {
+        uint32_t state_limit = h2o_v2 ? 16000 : 32000;
+        ml.get_key("qwen35.decision.max_state_tokens", state_limit, h2o_v2);
+        if (state_limit != 16000 && (h2o_v2 || state_limit != 32000)) {
             throw std::runtime_error("invalid H2O Lightning state token limit");
         }
+    }
+    if (h2o_v2 && !hparams.vocab_only) {
+        pimpl->h2o_cygnet = load_h2o_cygnet(ctx);
     }
     // get metadata as string
     for (int i = 0; i < gguf_get_n_kv(ctx); i++) {
@@ -14438,6 +14525,14 @@ uint64_t llama_model::ssd_deferred_bytes() const {
 
 uint64_t llama_model_ssd_deferred_bytes(const llama_model * model) {
     return model->ssd_deferred_bytes();
+}
+
+const llama_h2o_cygnet * llama_model_h2o_cygnet(const llama_model * model) {
+    return model->get_h2o_cygnet();
+}
+
+const llama_h2o_cygnet * llama_model::get_h2o_cygnet() const {
+    return pimpl->h2o_cygnet.get();
 }
 
 uint64_t llama_model::n_elements() const {

@@ -25,7 +25,12 @@ llm_build_qwen35::llm_build_qwen35(const llama_model & model, const llm_graph_pa
 
     for (int il = 0; il < n_layer; ++il) {
         if (cparams.embeddings_layer_inp[il]) {
-            res->t_layer_inp[il] = inpL;
+            if (cparams.embeddings_layer_inp_masked) {
+                res->t_layer_inp[il] = ggml_get_rows(ctx0, inpL, inp_out_ids);
+                ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+            } else {
+                res->t_layer_inp[il] = inpL;
+            }
         }
         ggml_tensor * inpSA = inpL;
 

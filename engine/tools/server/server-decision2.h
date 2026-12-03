@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -15,6 +16,7 @@
 struct common_chat_template;
 struct mtmd_context;
 struct server_tokens;
+struct llama_h2o_cygnet;
 
 enum class server_decision2_question_type {
     choice,
@@ -39,6 +41,10 @@ struct server_decision2_item {
     size_t label_input_tokens = 0;
     std::shared_ptr<const std::vector<int32_t>> label_prompt_groups;
     int32_t label_position = -1;
+    bool cygnet_causal = false;
+    bool cygnet_calibrate = true;
+    size_t cygnet_positive = 0;
+    std::optional<double> cygnet_threshold;
 };
 
 struct server_decision2_media_unsupported : std::runtime_error {
@@ -57,6 +63,7 @@ public:
     bool encoder_scorer() const { return is_laya; }
     bool pooled_scorer() const { return label_family == label_type::ocr_jev; }
     bool pointer_scorer() const { return label_family == label_type::kev; }
+    bool cygnet_scorer() const { return cygnet != nullptr; }
 
     // Prepare one complete sequence per question. Every option and question span has one output endpoint.
     // Invalid client input throws std::invalid_argument, with a separate error for unsupported media.
@@ -67,10 +74,12 @@ public:
     nlohmann::ordered_json format_response(
             const std::string & model_name,
             const std::vector<server_decision2_item> & items,
-            const std::vector<std::vector<float>> & scores) const;
+            const std::vector<std::vector<float>> & scores,
+            const std::vector<std::vector<float>> & residuals = {}, double elapsed_ms = 0) const;
 
 private:
-    enum class label_type { none, openjev, pplx, vllm_d3, lev, nimble, lfm2_d1, lfm3_d1, lfm3_d1_omni, ocr_jev, h2o, kev, granite_switch };
+    enum class label_type { none, openjev, pplx, vllm_d3, lev, nimble, lfm2_d1, lfm3_d1, lfm3_d1_omni, ocr_jev,
+        h2o, cygnet, kev, granite_switch };
     bool lfm3_labels() const { return label_family == label_type::lfm3_d1 || label_family == label_type::lfm3_d1_omni; }
     bool liquid_labels() const { return label_family == label_type::lfm2_d1 || lfm3_labels(); }
     label_type label_family = label_type::none;
@@ -90,6 +99,7 @@ private:
     std::vector<llama_token> labels;
     std::vector<std::string> label_texts;
     std::vector<std::string> quoted_controls;
+    const llama_h2o_cygnet * cygnet = nullptr;
 
     void init_labels();
     std::string quote_h2o(const std::string & text) const;
@@ -99,6 +109,10 @@ private:
     std::vector<std::string> liquid_label_codes(server_decision2_item & item) const;
     std::vector<server_decision2_item> prepare_labels(const nlohmann::ordered_json & body,
             size_t max_input_tokens, mtmd_context * mctx) const;
+    std::vector<server_decision2_item> prepare_cygnet(const nlohmann::ordered_json & body, size_t max_input_tokens) const;
+    nlohmann::ordered_json format_cygnet(const std::string & model_name,
+            const std::vector<server_decision2_item> & items, const std::vector<std::vector<float>> & scores,
+            const std::vector<std::vector<float>> & residuals, double elapsed_ms) const;
 
     void tokenize(
             const nlohmann::ordered_json & state, size_t max_input_tokens,

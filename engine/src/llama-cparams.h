@@ -46,6 +46,7 @@ struct llama_cparams {
     bool ssd_engram_prefetch = false;
     bool ssd_hc_fused = true;
     bool ssd_measure_experts = false;
+    bool embeddings_layer_inp_masked = false;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer + 1], extract layer input embeddings
 

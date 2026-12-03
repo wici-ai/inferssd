@@ -17,6 +17,7 @@
 #include "inferssd/options.h"
 #include "llama.h"
 #include "src/llama-ext.h"
+#include "src/llama-h2o-cygnet.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -1382,6 +1383,12 @@ private:
             decision2.init(model);
             if (decision2.noncausal_labels()) {
                 llama_set_causal_attn(ctx, false);
+            }
+            if (decision2.cygnet_scorer()) {
+                llama_set_embeddings_layer_inp_masked(ctx, true);
+                for (const auto layer : llama_h2o_cygnet::residual_layers) {
+                    llama_set_embeddings_layer_inp(ctx, layer, true);
+                }
             }
             if (decision2.pooled_scorer()) {
                 if (llama_pooling_type(ctx) != LLAMA_POOLING_TYPE_LAST) {
@@ -2986,6 +2993,9 @@ private:
             return;
         }
 
+        const bool cygnet = decision2.cygnet_scorer();
+        const bool noncausal_cygnet = cygnet && !task.decisions.empty() && !task.decisions.front().cygnet_causal;
+        if (cygnet) { llama_set_causal_attn(ctx, !noncausal_cygnet); }
         size_t max_tokens = 0;
         for (const auto & item : task.decisions) {
             if (decision2.label_head()) {
@@ -3036,11 +3046,16 @@ private:
 
         auto memory = llama_get_memory(decision_ctx);
         try {
+            const auto request_started = ggml_time_us();
             auto result = std::make_unique<server_task_result_decision2>();
             result->id = task.id;
             std::vector<std::vector<float>> scores;
             scores.reserve(task.decisions.size());
             const size_t ubatch = llama_n_ubatch(decision_ctx);
+            if (noncausal_cygnet && max_tokens > ubatch) {
+                throw std::invalid_argument("H2O Cygnet bidirectional read needs the complete prompt in one microbatch");
+            }
+            std::vector<std::vector<float>> residuals(cygnet ? task.decisions.size() : 0);
 
             if (decision2.label_head()) {
                 const server_tokens * previous = nullptr;
@@ -3073,6 +3088,14 @@ private:
                             answer.assign(pooled, pooled + 2);
                         } else {
                             append_decision_labels(decision_ctx, item.label_tokens, answer, item.label_position);
+                            if (cygnet && item.cygnet_calibrate) {
+                                auto & features = residuals[scores.size() - 1];
+                                features.reserve(llama_h2o_cygnet::residual_width);
+                                for (const auto layer : llama_h2o_cygnet::residual_layers) {
+                                    const float * row = llama_get_embeddings_layer_inp(decision_ctx, layer);
+                                    features.insert(features.end(), row, row + llama_h2o_cygnet::hidden);
+                                }
+                            }
                         }
                     }
                     const double elapsed_ms = (ggml_time_us() - started) / 1000.0;
@@ -3214,7 +3237,8 @@ private:
                 }
             }
 
-            result->response = decision2.format_response(model_name, task.decisions, scores);
+            result->response = decision2.format_response(model_name, task.decisions, scores, residuals,
+                    (ggml_time_us() - request_started) / 1000.0);
             queue_results.send(std::move(result));
         } catch (const std::invalid_argument & err) {
             send_error(task, err.what(), ERROR_TYPE_INVALID_REQUEST);

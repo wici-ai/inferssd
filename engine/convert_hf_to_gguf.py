@@ -18,7 +18,7 @@ from concurrent.futures import ProcessPoolExecutor
 from enum import IntEnum
 from functools import partial
 from pathlib import Path
-from hashlib import sha256
+from hashlib import md5, sha256
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Iterable, Iterator, Literal, Sequence, TypeVar, cast
 from itertools import chain
 from transformers import AutoConfig
@@ -29465,9 +29465,16 @@ class H2OLightningModel(Qwen3_5TextModel):
         with open(self.dir_model / "serve_config.json", "r", encoding="utf-8") as f:
             self._serve_config = json.load(f)
         prompt = self._serve_config["prompt"]
-        if prompt.get("contract") == "cygnet":
-            raise ValueError("the Cygnet release requires the separate H2O Lightning v2 calibration protocol")
+        self._cygnet = prompt.get("contract") == "cygnet"
         self._state_token_limit = prompt.get("max_state_tokens", 32000)
+        if self._cygnet:
+            if (self._state_token_limit != 16000 or not prompt.get("trim") or prompt.get("prefill") != ""
+                    or not prompt.get("noul_fallback_own_texts") or prompt.get("enable_thinking") is not False
+                    or self._serve_config.get("attention_mode") != "bidirectional"
+                    or self._serve_config.get("noul_floor_stage") != "after_calibrator"
+                    or self.hparams["hidden_size"] != 2560):
+                raise ValueError("unsupported H2O Cygnet serving profile")
+            return
         if self._state_token_limit not in self._STATE_TOKEN_LIMITS:
             raise ValueError(f"serve_config.json: unsupported state token limit {self._state_token_limit!r}")
         expected = {
@@ -29495,6 +29502,17 @@ class H2OLightningModel(Qwen3_5TextModel):
         # the server gives the template texts rendered as the shim renders them, it only lays them out
         prompt = self._serve_config["prompt"]
         nl = "{{ '\\n' }}"
+        if self._cygnet:
+            system = json.dumps(prompt["system_override"].strip(), ensure_ascii=False)
+            ask = json.dumps(prompt["ask"], ensure_ascii=False)
+            return (
+                "{% set user %}{{ state }}" + nl + nl + "{{ instructions }}" + nl + nl
+                + "{% for o in options %}{{ o.label }}. {{ o.description }}" + nl + "{% endfor %}"
+                + nl + "{{ " + ask + " }}{% endset %}"
+                + "<|im_start|>system" + nl + "{{ " + system + " }}<|im_end|>" + nl
+                + "<|im_start|>user" + nl + "{{ user | trim }}<|im_end|>" + nl
+                + "<|im_start|>assistant" + nl + "<think>{{ '\\n\\n' }}</think>{{ '\\n\\n' }}"
+            )
         description = (
             "{% if type == 'noul' %}"
             "{% if o.description %}{{ o.description }}{% elif o.key == 'true' %}the statement holds{% else %}it does not{% endif %}"
@@ -29513,8 +29531,12 @@ class H2OLightningModel(Qwen3_5TextModel):
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
-        self.gguf_writer.add_decision_type(gguf.DecisionType.H2O_LIGHTNING)
         self.gguf_writer.add_decision_max_state_tokens(self._state_token_limit)
+        if self._cygnet:
+            self.gguf_writer.add_decision_type(gguf.DecisionType.H2O_LIGHTNING_CYGNET)
+            self._set_cygnet_parameters()
+            return
+        self.gguf_writer.add_decision_type(gguf.DecisionType.H2O_LIGHTNING)
         # the answer follows "Answer:", so the token of a label has a leading space
         cfg = self._serve_config
         self.gguf_writer.add_decision_labels([" " + label for label in cfg["labels"][:cfg.get("max_options", len(cfg["labels"]))]])
@@ -29522,6 +29544,59 @@ class H2OLightningModel(Qwen3_5TextModel):
             self.gguf_writer.add_decision_temperature(name, self._serve_config["temperature"][name])
         # a request with images has this temperature for all question types
         self.gguf_writer.add_decision_temperature("image", self._serve_config["image"]["temperature"])
+
+    def _set_cygnet_parameters(self):
+        cfg = self._serve_config
+        prefix = "qwen35.decision.cygnet."
+        writer = self.gguf_writer
+        def array(name, values, vtype):
+            writer.add_key_value(prefix + name, values, gguf.GGUFValueType.ARRAY, vtype)
+
+        wide = cfg["wide_labels"]
+        labels = [label for label, _ in wide]
+        if len(wide) != 255 or labels[:26] != list("ABCDEFGHIJKLMNOPQRSTUVWXYZ") or len(set(labels)) != len(labels):
+            raise ValueError("invalid H2O Cygnet wide labels")
+        if any(len(tokens) != 1 or type(tokens[0]) is not int or tokens[0] < 0 for _, tokens in wide):
+            raise ValueError("H2O Cygnet labels must have exactly one token ID each")
+        ids = [tokens[0] for _, tokens in wide]
+        if len(set(ids)) != len(ids):
+            raise ValueError("duplicated H2O Cygnet wide label token ID")
+        array("labels", labels, gguf.GGUFValueType.STRING)
+        array("token_ids", ids, gguf.GGUFValueType.INT32)
+
+        temperature = cfg["temperature"]
+        choice = temperature["choice"]
+        if not choice["3"] == choice["4"] == choice["5"]:
+            raise ValueError("invalid H2O Cygnet choice temperature buckets")
+        fp64 = gguf.GGUFValueType.FLOAT64
+        array("temperatures", [choice["2"], choice["3"], choice[">=6"], temperature["noul"], temperature["score"]], fp64)
+        writer.add_float64(prefix + "noul_floor", cfg["noul_floor"])
+
+        spec = cfg["calibrators"]["residual"]
+        if spec.get("file") != "calhead_4b_yfr.json":
+            raise ValueError("H2O Cygnet requires the released Y_FR calibration manifest")
+        manifest_raw = (self.dir_model / spec["file"]).read_bytes()
+        if md5(manifest_raw, usedforsecurity=False).hexdigest() != spec["md5"]:
+            raise ValueError("H2O Cygnet calibration manifest checksum differs from serve_config.json")
+        manifest = json.loads(manifest_raw)
+        expected_indices = list(range(8)) + list(range(12, 16))
+        if (manifest.get("kind") != "Y_FR" or manifest.get("feature_index") != expected_indices
+                or manifest["residual"]["layers"] != [10, 16, 21, 26] or manifest["residual"]["dim"] != 2560
+                or manifest.get("weights") != "calhead_4b_yfr.npz"):
+            raise ValueError("unsupported H2O Cygnet residual calibration geometry")
+        weights = self.dir_model / manifest["weights"]
+        if weights.stat().st_size > 8 * 2**20 or md5(weights.read_bytes(), usedforsecurity=False).hexdigest() != manifest["weights_md5"]:
+            raise ValueError("H2O Cygnet calibration weights checksum differs from its manifest")
+        writer.add_string(prefix + "manifest_md5", spec["md5"])
+        with np.load(weights, allow_pickle=False) as data:
+            # The published fit selects the PCA and linear base (ep == 0), even though the archive stores candidate nets.
+            if int(data["d"]) != 32 or int(data["ep"]) != 0:
+                raise ValueError("unsupported H2O Cygnet calibration network")
+            for name in ("zlo", "zhi"):
+                writer.add_float64(prefix + name, float(data[name]))
+            for name in ("pca_mu", "pca_sd", "pca_mean", "pca_comp", "base_mu", "base_sd", "base_th"):
+                value = data[name][:32] if name == "pca_comp" else data[name]
+                array(name, value.ravel().tolist(), gguf.GGUFValueType.FLOAT32 if name in ("pca_mu", "pca_sd") else fp64)
 
 
 @ModelBase.register("H2OLightningModel")

@@ -802,6 +802,7 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.embeddings_layer_inp    == other.cparams.embeddings_layer_inp    &&
+            cparams.embeddings_layer_inp_masked == other.cparams.embeddings_layer_inp_masked &&
             cparams.causal_attn == other.cparams.causal_attn &&
             arch  == other.arch  &&
             gtype == other.gtype &&

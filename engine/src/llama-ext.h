@@ -37,6 +37,8 @@ LLAMA_API bool llama_ssd_host_room_after_device_fit(uint64_t & available, uint64
 LLAMA_API bool llama_ssd_device_charges_host_commit(ggml_backend_dev_t device);
 LLAMA_API int32_t llama_model_n_weight_layers(const llama_model * model);
 LLAMA_API uint64_t llama_model_ssd_deferred_bytes(const llama_model * model);
+struct llama_h2o_cygnet;
+LLAMA_API const llama_h2o_cygnet * llama_model_h2o_cygnet(const llama_model * model);
 
 // Consecutive tokens sharing a nonzero order make one question or option span.
 enum llama_decision_order {
@@ -169,6 +171,8 @@ LLAMA_API int32_t llama_decode_mtp(struct llama_context * ctx, struct llama_batc
 
 LLAMA_API void llama_set_embeddings_layer_inp(
         struct llama_context * ctx, uint32_t lid, bool value);
+// Only for graph implementations that gather their selected output rows at every requested layer.
+LLAMA_API void llama_set_embeddings_layer_inp_masked(struct llama_context * ctx, bool enable);
 LLAMA_API float * llama_get_embeddings_layer_inp(
         struct llama_context * ctx, uint32_t lid);
 

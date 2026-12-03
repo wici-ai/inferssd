@@ -28,6 +28,7 @@ struct llama_device_weight_shortfall : std::runtime_error {
 struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
+struct llama_h2o_cygnet;
 class llama_dense_homes;
 
 // available models
@@ -1020,6 +1021,7 @@ struct llama_model {
 
     // gguf metadata
     std::unordered_map<std::string, std::string> gguf_kv;
+    const llama_h2o_cygnet * get_h2o_cygnet() const;
 
     // list of devices used in this model
     std::vector<llama_device> devices;

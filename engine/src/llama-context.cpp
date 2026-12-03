@@ -1676,7 +1676,9 @@ bool llama_context::reserve_graph_ubatch(uint32_t ubatch, uint32_t horizon) {
 // (llama_prefill_ubatch_search below the size that failed), the batch to be split again with it. Every pass of a smaller
 // ubatch reads its layers' experts again. Each failure lowers the bound, so a prompt ends in a graph that fits or none.
 bool llama_context::prefill_refit() {
-    if (!cpu_prefill_actual_shape_active || !cpu_prefill_reserve_pending || cparams.n_ubatch <= 1) { return false; }
+    if (!cparams.causal_attn || !cpu_prefill_actual_shape_active || !cpu_prefill_reserve_pending || cparams.n_ubatch <= 1) {
+        return false;
+    }
     const int64_t start_us = ggml_time_us();
     const uint32_t failed = cparams.n_ubatch;
     const uint32_t fallback = llama_prefill_ubatch_search(failed, cpu_prefill_graph_granularity, [&](uint32_t ubatch) {
@@ -2144,6 +2146,14 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     GGML_ASSERT(lid < cparams.embeddings_layer_inp.size());
     cparams.embeddings_layer_inp[lid] = enable;
     sched_need_reserve = true;
+}
+
+void llama_context::set_embeddings_layer_inp_masked(bool enable) {
+    if (cparams.embeddings_layer_inp_masked != enable) {
+        GGML_ASSERT(model.arch == LLM_ARCH_QWEN35);
+        cparams.embeddings_layer_inp_masked = enable;
+        sched_need_reserve = true;
+    }
 }
 
 void llama_context::set_causal_attn(bool value) {
@@ -2852,8 +2862,8 @@ int llama_context::decode(const llama_batch & batch_inp, const int32_t * decisio
         return -1;
     }
 
-    const bool capture_rows = std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(),
-            [](bool capture) { return capture; });
+    const bool capture_rows = !cparams.embeddings_layer_inp_masked && std::any_of(cparams.embeddings_layer_inp.begin(),
+            cparams.embeddings_layer_inp.end(), [](bool capture) { return capture; });
     if (!balloc->init(batch_inp, vocab, mem_batch, n_embd, n_seq_max, output_all, decision_order,
             paired_embeddings, capture_rows)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
@@ -3156,6 +3166,16 @@ int llama_context::decode(const llama_batch & batch_inp, const int32_t * decisio
 
             if (capture_rows) {
                 extract_layer_inputs(res, ubatch.data->batch_rows);
+            } else if (cparams.embeddings_layer_inp_masked && n_outputs) {
+                const size_t width = model.hparams.n_embd;
+                for (size_t il = 0; il < embd_layer_inp.size(); ++il) {
+                    if (!embd_layer_inp[il].data) { continue; }
+                    auto * row = res->get_layer_inp(int(il));
+                    auto * backend = ggml_backend_sched_get_tensor_backend(sched.get(), row);
+                    GGML_ASSERT(backend && (n_outputs_prev + n_outputs) * width <= embd_layer_inp[il].size);
+                    ggml_backend_tensor_get_async(backend, row, embd_layer_inp[il].data + n_outputs_prev * width,
+                            0, n_outputs * width * sizeof(float));
+                }
             }
 
             if (t_embd && res->get_embd_pooled()) {
@@ -3369,9 +3389,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     embd_nextn.size = cparams.embeddings_nextn ? (size_t) hparams.n_embd_h() *
         (cparams.embeddings_nextn_masked ? (size_t) n_outputs_max : (size_t) n_batch) : 0;
 
+    const size_t layer_rows = cparams.embeddings_layer_inp_masked ? n_outputs_max : n_batch;
     for (bool enabled : cparams.embeddings_layer_inp) {
         if (enabled) {
-            embd_layer_inp_float_count += (size_t) n_embd * n_batch;
+            embd_layer_inp_float_count += (size_t) n_embd * layer_rows;
         }
     }
 
@@ -3452,7 +3473,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
         if (cparams.embeddings_layer_inp[il]) {
             embd_layer_inp[il] = buffer_view<float>{
-                (float *) (base + offset), (size_t) n_embd * n_batch};
+                (float *) (base + offset), (size_t) n_embd * layer_rows};
             offset += embd_layer_inp[il].size * sizeof(float);
         } else {
             embd_layer_inp[il] = {nullptr, 0};
@@ -5086,6 +5107,10 @@ void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+void llama_set_embeddings_layer_inp_masked(llama_context * ctx, bool enable) {
+    ctx->set_embeddings_layer_inp_masked(enable);
 }
 
 void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
