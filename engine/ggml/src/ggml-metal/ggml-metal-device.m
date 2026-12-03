@@ -1325,7 +1325,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 };
             }
         case GGML_OP_GET_ROWS:
-            return op->src[0]->type == GGML_TYPE_I32 || ggml_metal_weight_type_supported(op->src[0]->type);
+            switch (op->src[0]->type) {
+                case GGML_TYPE_I32:
+                case GGML_TYPE_Q2_0:
+                case GGML_TYPE_TQ2_0:
+                case GGML_TYPE_NVFP4:
+                    return true;
+                default:
+                    return ggml_metal_weight_type_supported(op->src[0]->type);
+            }
         case GGML_OP_SET_ROWS:
             {
                 if (op->src[0]->type != GGML_TYPE_F32) {
