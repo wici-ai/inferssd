@@ -124,12 +124,17 @@ const char * const ROLE_NAMES[SSD_EXPERT_ROLES] = { "up", "gate", "down" };
 // files.
 void experts(std::string & out, llama_model_loader & ml, const llama_hparams & hparams) {
     std::vector<ssd::store::expert_layout::routed_layer> routed;
+    bool has_scales = false;
     for (uint32_t il = 0; il < hparams.n_layer_all(); ++il) {
         ssd::store::expert_layout::routed_layer layer = { int32_t(il), {} };
         for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
-            const std::string name = "blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_exps.weight";
-            const auto * weight = ml.get_weight(name.c_str());
+            const std::string stem = "blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_exps";
+            const auto * weight = ml.get_weight((stem + ".weight").c_str());
             layer.role[r] = weight ? weight->tensor : nullptr;
+            if (weight && !has_scales) {
+                has_scales = ml.get_weight((stem + ".scale").c_str()) ||
+                             ml.get_weight((stem + ".input_scale").c_str());
+            }
         }
         layer.ungated = ml.get_arch() == LLM_ARCH_ERGO && !layer.role[SSD_EXPERT_GATE];
         if (layer.role[SSD_EXPERT_UP] && (layer.role[SSD_EXPERT_GATE] || layer.ungated) && layer.role[SSD_EXPERT_DOWN]) {
@@ -159,7 +164,9 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
     const auto cpu = ggml_backend_reg_by_name("CPU");
     const auto supports_format = cpu ? reinterpret_cast<ssd::cpu::supports_expert_format>(
         ggml_backend_reg_get_proc_address(cpu, "ggml_backend_cpu_ssd_supports_expert_format")) : nullptr;
-    const bool tuned = llama_ssd::describe_experts(ml.get_arch(), hparams, -1).activation !=
+    // The grouped executor does not apply per-expert or activation scales.
+    // Report the layout so the launcher can account for it and stream it with the ordinary operations.
+    const bool tuned = !has_scales && llama_ssd::describe_experts(ml.get_arch(), hparams, -1).activation !=
         llama_ssd::expert_activation::unsupported;
     if (tuned && (!supports_format || !std::all_of(layout.formats, layout.formats + layout.n_formats,
             [&](const ssd_expert_format & format) { return supports_format(&format); }))) {

@@ -30,26 +30,27 @@ struct tensor { const char * name; ggml_type type; int64_t ne[3]; };
 
 // One file of the toy model: KV (with the split's keys when SPLIT counts more than one file) and TENSORS.
 static std::string write(const std::filesystem::path & path, const std::vector<tensor> & tensors, bool head,
-        uint16_t split, uint16_t splits, int32_t total) {
+        uint16_t split, uint16_t splits, int32_t total, const char * arch = "qwen3moe") {
     ggml_init_params params = { 1u << 20, nullptr, false };
     std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init(params), ggml_free);
     std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf(gguf_init_empty(), gguf_free);
     if (head) {
-        gguf_set_val_str(gguf.get(), "general.architecture", "qwen3moe");
+        const auto key = [arch](const char * name) { return std::string(arch) + "." + name; };
+        gguf_set_val_str(gguf.get(), "general.architecture", arch);
         gguf_set_val_str(gguf.get(), "general.name", "toy \"quoted\"");
-        gguf_set_val_u32(gguf.get(), "qwen3moe.block_count", 3);
-        gguf_set_val_u32(gguf.get(), "qwen3moe.nextn_predict_layers", 1);
-        gguf_set_val_u32(gguf.get(), "qwen3moe.context_length", 64);
-        gguf_set_val_u32(gguf.get(), "qwen3moe.embedding_length", 64);
-        gguf_set_val_u32(gguf.get(), "qwen3moe.feed_forward_length", 32);
-        gguf_set_val_u32(gguf.get(), "qwen3moe.expert_feed_forward_length", 32);
-        gguf_set_val_u32(gguf.get(), "qwen3moe.attention.head_count", 2);
-        gguf_set_val_u32(gguf.get(), "qwen3moe.attention.head_count_kv", 1);
-        gguf_set_val_u32(gguf.get(), "qwen3moe.expert_count", 4);
-        gguf_set_val_u32(gguf.get(), "qwen3moe.expert_used_count", 2);
-        gguf_set_val_f32(gguf.get(), "qwen3moe.attention.layer_norm_rms_epsilon", 0.5f);
+        gguf_set_val_u32(gguf.get(), key("block_count").c_str(), 3);
+        gguf_set_val_u32(gguf.get(), key("nextn_predict_layers").c_str(), 1);
+        gguf_set_val_u32(gguf.get(), key("context_length").c_str(), 64);
+        gguf_set_val_u32(gguf.get(), key("embedding_length").c_str(), 64);
+        gguf_set_val_u32(gguf.get(), key("feed_forward_length").c_str(), 32);
+        gguf_set_val_u32(gguf.get(), key("expert_feed_forward_length").c_str(), 32);
+        gguf_set_val_u32(gguf.get(), key("attention.head_count").c_str(), 2);
+        gguf_set_val_u32(gguf.get(), key("attention.head_count_kv").c_str(), 1);
+        gguf_set_val_u32(gguf.get(), key("expert_count").c_str(), 4);
+        gguf_set_val_u32(gguf.get(), key("expert_used_count").c_str(), 2);
+        gguf_set_val_f32(gguf.get(), key("attention.layer_norm_rms_epsilon").c_str(), 0.5f);
         const bool pattern[3] = { true, false, true };
-        gguf_set_arr_data(gguf.get(), "qwen3moe.test_pattern", GGUF_TYPE_BOOL, pattern, 3);
+        gguf_set_arr_data(gguf.get(), key("test_pattern").c_str(), GGUF_TYPE_BOOL, pattern, 3);
         gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "gpt2");
     }
     if (splits > 1) {
@@ -91,6 +92,25 @@ static json facts(const std::string & path, std::string * error = nullptr, const
         return nullptr;
     }
     return json::parse(text);
+}
+
+static void scaled_expert_facts(const std::filesystem::path & directory) {
+    std::vector<tensor> weights = {
+        { "blk.0.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    };
+    const json plain = facts(write(directory / "mellum-unscaled.gguf", weights, true, 0, 1, 3, "mellum"));
+    require(plain["experts"].is_null() || plain["experts"]["grouped_executor"] == true,
+            "unscaled Mellum should use the grouped executor when the CPU backend is registered");
+    for (const char * sidecar : { "blk.0.ffn_up_exps.scale", "blk.0.ffn_up_exps.input_scale" }) {
+        weights.push_back({ sidecar, GGML_TYPE_F32, { 4, 1, 1 } });
+        const json scaled = facts(write(directory / "mellum-scaled.gguf", weights, true, 0, 1, 4, "mellum"));
+        require(scaled["experts"].is_object() && scaled["experts"]["grouped_executor"] == false &&
+                scaled["experts"]["count"] == 4 && scaled["tensors"].size() == 4,
+                std::string(sidecar) + " must use ordinary file-backed weights and retain expert facts");
+        weights.pop_back();
+    }
 }
 
 // The largest read of ROLE's experts (each read whole 4 KiB units) and the most one expert's three roles read.
@@ -244,6 +264,7 @@ int main(int argc, char ** argv) {
     try {
         split_model(directory, argv[1]);
         ple_table_elsewhere(directory);
+        scaled_expert_facts(directory);
 
         // Without routed experts the layout is null; a file that is not there says so.
         const std::string dense = write(directory / "dense.gguf", { { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } } },
