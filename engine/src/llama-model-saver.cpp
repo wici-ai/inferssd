@@ -768,6 +768,20 @@ void llama_model_saver::add_tensors_from_model() {
             add_tensor(layer.indexer_ssmax_b);
         }
     }
+    // Generic projection calibration may have no dedicated member in llama_layer.
+    for (const auto & named : model->tensors_by_name) {
+        const auto & name = named.first;
+        const auto suffix = name.rfind('.');
+        if (suffix == std::string::npos ||
+                (name.compare(suffix, std::string::npos, ".scale") != 0 &&
+                 name.compare(suffix, std::string::npos, ".input_scale") != 0)) {
+            continue;
+        }
+        const auto weight = name.substr(0, suffix) + ".weight";
+        if (gguf_find_tensor(gguf_ctx, weight.c_str()) >= 0 && gguf_find_tensor(gguf_ctx, name.c_str()) < 0) {
+            add_tensor(named.second);
+        }
+    }
 }
 
 void llama_model_saver::save(const std::string & path_model) {

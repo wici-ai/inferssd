@@ -1665,6 +1665,22 @@ static int test_file_ssd(llm_arch target, size_t seed) {
                 if ((arch == LLM_ARCH_LLAMA && !moe) || arch == LLM_ARCH_DEEPSEEK2) {
                     compare_scales(".projection");
                 }
+                if (arch == LLM_ARCH_LLAMA && !moe) {
+                    const auto input = path + ".projection.scaled";
+                    const auto output = path + ".resaved";
+                    params.ssd_weight_budget = 0;
+                    llama_model_ptr model(llama_model_load_from_file(input.c_str(), params));
+                    if (!model) {
+                        throw std::runtime_error("could not load the calibrated model for export");
+                    }
+                    llama_model_save_to_file(model.get(), output.c_str());
+                    gguf_context_ptr header(gguf_init_from_file(output.c_str(), {true, nullptr}));
+                    if (!header || gguf_find_tensor(header.get(), "output.scale") < 0 ||
+                            gguf_find_tensor(header.get(), "output.input_scale") < 0 ||
+                            evaluate(output, budget) != evaluate(input, 0)) {
+                        throw std::runtime_error("GGUF roundtrip lost output projection calibration");
+                    }
+                }
                 const auto resident = evaluate(path, 0);
                 log.counters = nullptr;
                 const auto direct = evaluate(path, budget);
