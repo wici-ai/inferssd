@@ -5,11 +5,13 @@ import json
 import sys
 from copy import deepcopy
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from test_launch_strategy import X86_DRIVE, X86_FILE, X86_GPU
 from test_machine_identity import ROCMINFO, amd_card, kfd, ok, write
 from test_strategy_inputs import RuntimeHost, linux_runtime, muse_like, recorded_facts
+from test_windows_platform import FakeSystem, WindowsHost
 
 from inferssd.app import command as app_command
 from inferssd.app import magi2
@@ -19,7 +21,7 @@ from inferssd.launch.types import Reply, Threads
 from inferssd.machine.characteristics import dumps, load
 from inferssd.platform.policy import Policy
 from inferssd.strategy.derive import Device, WholeGraph, place_graph
-from inferssd.strategy.inputs import read_runtime
+from inferssd.strategy.inputs import GPUState, read_runtime
 
 SECOND_GPU = "GPU-00000000-0000-4000-8000-000000000017"
 
@@ -345,6 +347,136 @@ def test_preview_keeps_dense_gpu_graph_when_experts_need_cpu(preview, tmp_path):
     native = dict(zip(args[::2], args[1::2]))
     assert native["--device"] == f"{backend}1"
     assert parse((tmp_path / "preview.ssd").read_text()).at("vram.budget").value == 0
+
+
+@pytest.mark.parametrize("preview", ("CUDA",), indirect=True)
+@pytest.mark.parametrize("profile", (True, False))
+@pytest.mark.parametrize(
+    ("platform", "backend"), (("windows", "ROCm"), ("linux", "ROCm"), ("windows", "CUDA"))
+)
+def test_preview_measured_resident_gpu_uses_cpu_experts_without_tier_reading(
+    preview, tmp_path, monkeypatch, profile, platform, backend
+):
+    _, model, found, receipts, _, _ = preview
+    selected = f"{backend}0"
+    device = dict(
+        name=selected,
+        backend=backend,
+        free_bytes=24 << 30,
+        gpu_experts=False,
+        pci_bus_id="0000:03:00.0",
+        resident_working_bytes=12 << 30,
+    )
+    found["devices"] = [device]
+    # Only the measured candidate fits, not the older generic working-set estimate.
+    found["minimum_workspace_bytes"] = 24 << 30
+    host = (
+        WindowsHost(tmp_path, FakeSystem())
+        if platform == "windows"
+        else RuntimeHost(tmp_path, affinity=tuple(range(8)))
+    )
+    assert read_runtime(host=host).gpus == ()
+    artifacts = magi2.LiveArtifacts.__call__
+
+    def missing_tier_artifacts(self, fact):
+        if fact.name == "gpu_available":
+            return Reply(False)
+        if fact.name == "runtime_facts":
+            self.native.strategy_host = host
+            return self.native(fact)
+        return artifacts(self, fact)
+
+    monkeypatch.setattr(magi2.LiveArtifacts, "__call__", missing_tier_artifacts)
+    monkeypatch.setattr(magi2, "host_platform", lambda: platform)
+    monkeypatch.setattr(app_command, "host_platform", lambda: platform)
+    fixture = (
+        Path(__file__).parent / "fixtures/machine/windows-x64-igpu.json"
+        if platform == "windows"
+        else X86_FILE
+    )
+    monkeypatch.setattr(
+        magi2, "characteristics", lambda *args: dumps(load(fixture)) if profile else None
+    )
+
+    path = tmp_path / "input.ssd"
+
+    def preview_device(requested, budget="auto", reserve=0):
+        path.write_text(
+            f"inferssd-settings 1\nvram.budget = {budget}\nvram.reserve_mib = {reserve}\n"
+        )
+        args = preview_arguments("native", model, 16, 16, 1, path, requested, None, tmp_path)
+        return dict(zip(args[::2], args[1::2]))
+
+    for requested in (None, selected):
+        for budget in ("auto", 0):
+            native = preview_device(requested, budget)
+            assert native["--device"] == selected
+            assert "--dense-device-budget" not in native
+            assert receipts[-1]["device_uuid"] is None
+            assert ("skipped" not in receipts[-1]) == profile
+            settings = parse((tmp_path / "preview.ssd").read_text(), platform=platform)
+            costs = dict(settings.at("place.costs").value)
+            assert "link_gbps" not in costs and "pageable_gbps" not in costs
+            assert settings.at("vram.budget").value == 0
+            assert settings.at("vram.reserve_mib").value == 0
+
+    with pytest.raises(ValueError, match=f"device {selected} cannot run this graph"):
+        preview_device(selected, budget=128)
+
+    device["free_bytes"] = 16 << 30
+    assert preview_device(selected, reserve=4096)["--device"] == selected
+    assert preview_device(None, budget=0, reserve=4097)["--device"] == "CPU"
+    with pytest.raises(ValueError, match="typed GPU execution requires the GPUs"):
+        preview_device(None, reserve=4097)
+    with pytest.raises(ValueError, match=f"device {selected} cannot run this graph"):
+        preview_device(selected, reserve=4097)
+
+
+def test_preview_missing_tier_reading_requires_a_resident_cpu_expert_route(tmp_path):
+    device = Device("ROCm0", "ROCm", 24 << 30, gpu_experts=False, resident_working_bytes=12 << 30)
+    runtime = read_runtime(host=WindowsHost(tmp_path, FakeSystem()))
+    for budget, candidate in (
+        ("auto", replace(device, gpu_experts=True)),
+        (128, device),
+        (0, replace(device, resident_working_bytes=None)),
+        (0, replace(device, resident_working_bytes=0)),
+        (0, replace(device, resident_working_bytes=None, staged_working_bytes=6 << 30)),
+        (0, replace(device, free_bytes=10 << 30, staged_working_bytes=6 << 30)),
+    ):
+        graph = WholeGraph("CPU", (candidate,), 12 << 30)
+        assert place_graph(graph, None, runtime, None, budget, False).device == "CPU"
+        with pytest.raises(ValueError, match="device ROCm0 cannot run this graph"):
+            place_graph(replace(graph, requested=device.name), None, runtime, None, budget, False)
+
+
+def test_preview_ambiguous_tier_reading_uses_only_native_resident_facts(tmp_path):
+    device = Device(
+        "CUDA0",
+        "CUDA",
+        24 << 30,
+        pci_bus_id="0000:03:00.0",
+        resident_working_bytes=12 << 30,
+        staged_working_bytes=6 << 30,
+    )
+    second = replace(device, name="CUDA1", free_bytes=16 << 30)
+    runtime = replace(
+        read_runtime(host=WindowsHost(tmp_path, FakeSystem())),
+        gpus=(GPUState(X86_GPU, 6 << 30, 1, pci_bus_id=device.pci_bus_id),),
+        gpu_backends=("CUDA",),
+    )
+    for requested, selected in ((None, device), (second.name, second)):
+        graph = WholeGraph("CPU", (device, second), 12 << 30, requested)
+        # An explicit zero means the expert provider will not be used.
+        result = place_graph(graph, None, runtime, 1024, 0, False)
+        assert result.device == selected.name and result.cpu_experts
+        assert result.uuid is None and result.runtime.gpus is None
+        assert result.runtime.cuda_uuids == () and result.dense_device_budget_bytes is None
+        assert result.reserve_mib == 1024
+        if requested:
+            with pytest.raises(ValueError, match="device CUDA1 cannot run this graph"):
+                place_graph(graph, None, runtime, 1024, "auto", False)
+        else:
+            assert place_graph(graph, None, runtime, 1024, "auto", False).device == "CPU"
 
 
 @pytest.mark.parametrize("preview", ("CUDA",), indirect=True)
