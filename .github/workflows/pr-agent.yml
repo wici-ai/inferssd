@@ -29,7 +29,8 @@ concurrency:
 
 jobs:
   pr-agent:
-    if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
+    # For edited events, run only when the base branch changed (a stacked PR retargeted to main).
+    if: (github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft) && (github.event.action != 'edited' || github.event.changes.base != null)
     runs-on: [self-hosted, pr-agent]
     timeout-minutes: 330
     steps:
