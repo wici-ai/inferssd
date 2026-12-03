@@ -8,6 +8,10 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from test_launch_strategy import X86_DRIVE, X86_FILE, X86_GPU
+from test_machine_identity import ROCMINFO, amd_card, kfd, ok, write
+from test_strategy_inputs import RuntimeHost, linux_runtime, muse_like, recorded_facts
+
 from inferssd.app import command as app_command
 from inferssd.app import magi2
 from inferssd.configuration.settings import parse
@@ -16,9 +20,6 @@ from inferssd.launch.types import Reply, Threads
 from inferssd.machine.characteristics import dumps, load
 from inferssd.strategy.derive import Device, WholeGraph, place_graph
 from inferssd.strategy.inputs import read_runtime
-from test_launch_strategy import X86_DRIVE, X86_FILE, X86_GPU
-from test_machine_identity import ROCMINFO, amd_card, kfd, ok, write
-from test_strategy_inputs import RuntimeHost, linux_runtime, muse_like, recorded_facts
 
 SECOND_GPU = "GPU-00000000-0000-4000-8000-000000000017"
 

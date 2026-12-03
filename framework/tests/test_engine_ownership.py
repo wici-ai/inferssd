@@ -13,10 +13,11 @@ from threading import Event
 from types import SimpleNamespace
 
 import pytest
+from test_engine_runtime import policy, resolution
+
 from inferssd.engine import owned
 from inferssd.platform import worker
 from inferssd.platform.run_directory import reserve
-from test_engine_runtime import policy, resolution
 
 if sys.platform != "win32":
     import fcntl
