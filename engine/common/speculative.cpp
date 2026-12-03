@@ -644,7 +644,8 @@ struct common_speculative_state_dflash : public common_speculative_state {
         const bool has_final_tap = lilicorr || std::strcmp(target_arch, "qwen3") == 0 ||
                 std::strcmp(target_arch, "mistral-large4") == 0 || std::strcmp(target_arch, "deepseek4") == 0 ||
                 std::strcmp(target_arch, "inkling2") == 0 ||
-                std::strcmp(target_arch, "inkling2_loop") == 0;
+                std::strcmp(target_arch, "inkling2_loop") == 0 || std::strcmp(target_arch, "minimax-m3") == 0 ||
+                std::strcmp(target_arch, "nemotron_h") == 0 || std::strcmp(target_arch, "nemotron_h_moe") == 0;
         const int32_t last_tap = llama_model_n_layer(target_model) - (has_final_tap ? 0 : 1);
         for (int32_t layer : taps) {
             if (layer < 0 || layer > last_tap) {
@@ -1755,7 +1756,9 @@ common_speculative * common_speculative_init(
                     ? std::strcmp(target_arch, "nemotron_h") == 0 || std::strcmp(target_arch, "nemotron_h_moe") == 0
                     : qwen3 || (dspark && (std::strcmp(target_arch, "mistral-large4") == 0 ||
                             std::strcmp(target_arch, "deepseek4") == 0 || std::strcmp(target_arch, "deepseek41") == 0 ||
-                            std::strcmp(target_arch, "gemma4") == 0)) ||
+                            std::strcmp(target_arch, "gemma4") == 0 || std::strcmp(target_arch, "minimax-m3") == 0 ||
+                            std::strcmp(target_arch, "bailingmoe3") == 0 || std::strcmp(target_arch, "nemotron_h") == 0 ||
+                            std::strcmp(target_arch, "nemotron_h_moe") == 0)) ||
                         ((selector_top_k || dspark) &&
                         (std::strcmp(target_arch, "qwen35") == 0 || std::strcmp(target_arch, "qwen35moe") == 0 ||
                             std::strcmp(target_arch, "qwen4exp") == 0 || std::strcmp(target_arch, "inkling2") == 0 ||
