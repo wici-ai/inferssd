@@ -101,6 +101,8 @@ static void verify(bool private_buffers, size_t slots) {
     uint64_t total = 0, reads = 0, ahead = 0;
     const char * driver = nullptr;
     for (const auto & pass : graphs) {
+        require(transport->stream_plan(owner, items.data(), items.size(), ring_bytes, pass_bytes, true, stream),
+            "repeat the same ring plan at a graph boundary");
         for (size_t i = 0; i < pass.size(); ++i) {
             ssd::gpu::stream_io io;
             bool ready = false;
@@ -112,6 +114,13 @@ static void verify(bool private_buffers, size_t slots) {
             ahead += ready;
             driver = io.backend;
             require(ggml_backend_graph_compute_async(backend, pass[i]) == GGML_STATUS_SUCCESS, "consumer graph");
+            if (i == 0) {
+                auto identical = items;
+                char name[] = "matrix";
+                identical.front().name = name;
+                require(transport->stream_plan(owner, identical.data(), identical.size(), ring_bytes, pass_bytes, true, stream),
+                    "resubmit the same plan after its first read with a different name storage");
+            }
             if (slots > 1 && i == 0) { continue; }
             require(transport->stream_release(owner, i, stream), "record Metal slot fence");
             if (slots > 1 && i == 1) {
@@ -130,6 +139,12 @@ static void verify(bool private_buffers, size_t slots) {
             }
         }
     }
+    require(transport->stream_use(owner, 0, stream, nullptr, nullptr), "start a partial pass");
+    require(ggml_backend_graph_compute_async(backend, graphs[0][0]) == GGML_STATUS_SUCCESS, "queue partial consumer");
+    require(transport->stream_plan(owner, items.data(), items.size(), ring_bytes, pass_bytes, true, stream),
+        "resubmit an identical plan after a partial pass");
+    require(transport->stream_use(owner, 0, stream, nullptr, nullptr), "restart a partial pass without an old release");
+    require(transport->stream_release(owner, 0, stream), "release the restarted pass");
     transport->quiesce(owner);
     const int writable = open(path.c_str(), O_WRONLY);
     require(writable >= 0 && ftruncate(writable, offset) == 0, "truncate borrowed file for the I/O error oracle");

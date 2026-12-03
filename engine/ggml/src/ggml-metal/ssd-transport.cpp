@@ -2,7 +2,7 @@
 #include "ssd-transport.h"
 
 #include "ggml-backend.h"
-#include "ggml-ssd/gpu/transport.h"
+#include "ggml-ssd/gpu/stream-plan.h"
 #include "ggml-ssd/io/pool-ring.h"
 #include "ggml-ssd/platform/file.h"
 
@@ -12,6 +12,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -25,6 +26,7 @@ using event_ptr = std::unique_ptr<ggml_backend_event, decltype(&ggml_backend_eve
 
 struct placement {
     stream_item item;
+    std::string name;
     event_ptr fence{nullptr, ggml_backend_event_free};
     int fd = -1;
     uint64_t file_offset = 0;
@@ -71,6 +73,19 @@ public:
     }
 
     bool plan(const stream_item * items, size_t count, uint64_t ring, uint64_t pass, bool repeat, ggml_backend_t backend) {
+        const stream_plan_key next_key{count, ring, pass, repeat};
+        if (count && items && backend) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (backend == backend_ && !paused_ && !failed_ && plan_key_.can_reuse(next_key, used_ != 0)) {
+                size_t i = 0;
+                for (; i < count; ++i) {
+                    auto current = entries_[i].item;
+                    current.name = entries_[i].name.c_str();
+                    if (!same_stream_item(current, items[i])) { break; }
+                }
+                if (i == count) { return true; }
+            }
+        }
         reset();
         if (!count) { return true; }
         if (!items || !backend || !ring || !pass || pass % ring || ring > SIZE_MAX) { return false; }
@@ -91,7 +106,8 @@ public:
             if (i == 0) { base = origin; }
             if (base != origin) { return false; }
 
-            placement next_item{item};
+            placement next_item{item, item.name ? item.name : ""};
+            next_item.item.name = nullptr;
             next_item.fence.reset(ggml_backend_event_new(ggml_backend_get_device(backend)));
             if (!next_item.fence) { return false; }
             next_item.io.source = item.pinned ? stream_source::pinned : stream_source::host;
@@ -118,7 +134,7 @@ public:
         if (!worker_.joinable()) { worker_ = std::thread([this] { work(); }); }
         backend_ = backend;
         entries_ = std::move(next);
-        repeat_ = repeat;
+        plan_key_ = next_key;
         paused_ = false;
         failed_ = false;
         staged_ = used_ = released_ = 0;
@@ -129,7 +145,15 @@ public:
     bool use(size_t index, ggml_backend_t backend, bool * ahead, stream_io * io) {
         std::unique_lock<std::mutex> lock(mutex_);
         if (backend != backend_ || index >= entries_.size() || paused_ || failed_) { return false; }
-        if (index == 0 && repeat_ && released_ == entries_.size()) {
+        if (index == 0 && plan_key_.repeat && used_ != 0) {
+            if (released_ != entries_.size()) {
+                // A graph can stop early. Readers and queued consumers must finish before
+                // the next graph may overwrite even a slot without a recorded release.
+                pause(lock);
+                ggml_backend_synchronize(backend_);
+                for (auto & entry : entries_) { entry.occupied = entry.fenced = false; }
+                paused_ = false;
+            }
             staged_ = used_ = released_ = 0;
             for (auto & entry : entries_) { entry.ready = false; }
             changed_.notify_all();
@@ -160,16 +184,14 @@ public:
         ggml_backend_t old = nullptr;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            paused_ = true;
-            ++generation_;
-            changed_.notify_all();
-            changed_.wait(lock, [&] { return !busy_; });
+            pause(lock);
             old = backend_;
         }
         // A cancellation may have queued a consumer without its release event.
         if (old) { ggml_backend_synchronize(old); }
         std::lock_guard<std::mutex> lock(mutex_);
         entries_.clear();
+        plan_key_ = {};
         backend_ = nullptr;
     }
 
@@ -178,6 +200,13 @@ public:
     }
 
 private:
+    void pause(std::unique_lock<std::mutex> & lock) {
+        paused_ = true;
+        ++generation_;
+        changed_.notify_all();
+        changed_.wait(lock, [&] { return !busy_; });
+    }
+
     bool read(const placement & entry, stream_io & info) {
         if (entry.fd < 0) {
             std::memcpy(entry.item.device, entry.item.host, entry.item.bytes);
@@ -271,9 +300,10 @@ private:
     std::vector<placement> entries_;
     std::thread worker_;
     ggml_backend_t backend_ = nullptr;
+    stream_plan_key plan_key_{};
     size_t staged_ = 0, used_ = 0, released_ = 0;
     uint64_t generation_ = 0;
-    bool repeat_ = false, paused_ = true, busy_ = false, failed_ = false, stop_ = false, readers_ready_ = false;
+    bool paused_ = true, busy_ = false, failed_ = false, stop_ = false, readers_ready_ = false;
 };
 
 void * create(const runtime_services *, int, char * error, size_t size) noexcept {
