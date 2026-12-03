@@ -4007,39 +4007,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_TTS, LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--tts-voice"}, "NAME",
-        "voice for the audio generator, e.g. af_heart for Kokoro or M2 for Tiny-Voca",
-        [](common_params & params, const std::string & value) {
-            params.vocoder.voice = value;
-        }
-    ).set_examples({LLAMA_EXAMPLE_TTS}));
-    add_opt(common_arg(
-        {"--tts-lang"}, "LANG",
-        "language for speech normalization, e.g. en-us or en-gb for Kokoro",
-        [](common_params & params, const std::string & value) {
-            params.vocoder.language = value;
-        }
-    ).set_examples({LLAMA_EXAMPLE_TTS}));
-    add_opt(common_arg(
-        {"--tts-phonemes"},
-        "pass a phoneme prompt directly to the audio generator",
-        [](common_params & params) {
-            params.vocoder.prompt_is_phonemes = true;
-        }
-    ).set_examples({LLAMA_EXAMPLE_TTS}));
-    add_opt(common_arg(
         {"--tts-speaker-file"}, "FNAME",
         "speaker file path for audio generation",
         [](common_params & params, const std::string & value) {
             params.vocoder.speaker_file = value;
-        }
-    ).set_examples({LLAMA_EXAMPLE_TTS}));
-
-    add_opt(common_arg(
-        {"--tts-speaker-text"}, "TEXT",
-        "transcript attached to a reference audio clip for supported speech models",
-        [](common_params & params, const std::string & value) {
-            params.vocoder.speaker_text = value;
         }
     ).set_examples({LLAMA_EXAMPLE_TTS}));
 
