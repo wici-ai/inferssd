@@ -892,10 +892,13 @@ def test_streaming_expert_plan_uses_the_live_host_envelope(tmp_path, platform):
     assert receipt["effective"]["values"]["host.budget_mib"] == 2048
 
 
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
 @pytest.mark.parametrize("explicit_sizes", [False, True])
-def test_qwen3next_tuning_waits_for_native_placement(tmp_path, explicit_sizes):
-    inputs, spec, host, adapter, out = setup(tmp_path, "darwin", automatic=True)
-    machine = json.loads((MACHINES / "macos-m5.json").read_text())
+def test_qwen3next_profile_spelling_preserves_expert_placement(tmp_path, explicit_sizes, platform):
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
+    machine = json.loads(
+        (MACHINES / "macos-m5.json" if platform == "darwin" else X86_FILE).read_text()
+    )
     host.update(
         machine_characteristics=machine,
         model_drive_key=machine["storage"][0]["drive_key"],
@@ -921,7 +924,7 @@ def test_qwen3next_tuning_waits_for_native_placement(tmp_path, explicit_sizes):
     named_run.mkdir()
     for profile, run_dir in (("", out), ("qwen3next", named_run)):
         result, receipt, stderr = resolved(
-            replace(inputs, profile=profile), spec, adapter, run_dir, "darwin"
+            replace(inputs, profile=profile), spec, adapter, run_dir, platform
         )
         assert result.code == 0, stderr
         argv = result.argv
@@ -932,6 +935,8 @@ def test_qwen3next_tuning_waits_for_native_placement(tmp_path, explicit_sizes):
         if explicit_sizes:
             assert "--ssd-expert-fit-defaults" not in argv
             assert receipt["effective"]["values"]["place.costs"] == {"drive_gbps": 3}
+        elif platform == "linux":
+            assert "--ssd-expert-fit-defaults" not in argv
         else:
             defaults = json.loads(argv[argv.index("--ssd-expert-fit-defaults") + 1])
             assert defaults["batch"] == defaults["ubatch"] == 1048576
