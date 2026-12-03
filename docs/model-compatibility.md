@@ -75,7 +75,7 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | Tiny-Voca English speech synthesis | `tiny-voca` with the matching `tiny_voca` audio generator GGUF |
 | hexgrad Kokoro 82M speech synthesis | `kokoro` with the matching Kokoro audio generator GGUF ([GGUF checkpoint](https://huggingface.co/prithivMLmods/Kokoro-82M-GGUF/tree/0561aa042111af213bde635518b7589cc4955e76)) |
 | Kyutai Pocket TTS speech synthesis | `pockettts` with its `pockettts_gen` audio generator GGUF. Supports plain text, built-in voices packaged with the generator, and conditioning from a local audio file. [Kyutai checkpoint](https://huggingface.co/kyutai/pocket-tts) |
-| Kyutai Hibiki | `moshi` uses a `moshi` input encoder and `moshi_gen` audio generator in the same projector. It translates French audio to English text and 24 kHz speech. [Publisher GGUFs](https://huggingface.co/ggml-org/hibiki-1b-GGUF/tree/9273d3322823160c6641962b05d6818c5f6457b0) |
+| Kyutai Hibiki | `moshi` uses a `moshi` input encoder and `moshi_gen` audio generator in the same projector. [Publisher GGUFs](https://huggingface.co/ggml-org/hibiki-1b-GGUF/tree/9273d3322823160c6641962b05d6818c5f6457b0) |
 | Zonos3 Mini | `zonos3` generates 44.1 kHz speech. The published BF16 generator includes preset voices and its MECT reference encoder. [Publisher GGUFs](https://huggingface.co/prithivMLmods/ZONOS3-Mini-GGUF/tree/9524c6be6be9e03cbd5826c0b426ddb26aca7831) |
 | Resemble AI Chatterbox Turbo and Multilingual | Run the GPT-2 Turbo or Llama Multilingual backbone with its matching `chatterbox` speech projector and `inferssd llama tts`. Select `--tts-voice default` or supply `--tts-speaker-file`. Both share the native SSD weight budget. [Turbo GGUFs](https://huggingface.co/ggml-org/chatterbox-turbo-GGUF/tree/66f0393558d0ac1e0337e23a4d15f26e8eca0e12) · [Multilingual GGUFs](https://huggingface.co/ggml-org/chatterbox-GGUF/tree/a5c19d4a1377a265a3488d13d9ef53314cc06e81) |
 | Clef and Clef-Omni | `clef` and `clef-omni` have native joint scoring graphs. The Omni model's projector handles image and audio inputs. Trained backbone slices exercised both families. [Clef-Omni weights](https://huggingface.co/gecBurton/clef-omni-gguf/tree/128ec9a955ab3aa3968740715235022165df1a7d) |
@@ -101,17 +101,6 @@ Run Qwen3-TTS with `inferssd llama tts -m TALKER.gguf -mm GENERATOR.gguf -p "Hel
 Add `--tts-speaker-file reference.wav` to condition on a recording. If the generator includes the reference tokenizer, `--tts-speaker-text "Transcript of the recording"` also conditions the speech on its codec frames. This mode uses reference clips up to 30 seconds. The talker, code predictor, waveform decoder and optional reference encoders share the native SSD path. On Windows and macOS, the native audio tool selects SSD placement when the combined weights exceed the available host weight budget. An explicit `--ssd-weight-budget-mib` overrides that selection.
 
 The native path follows [Qwen3-TTS support](https://github.com/ggml-org/llama.cpp/commit/07132750825a4f2d27a547cd9cdde1c6f6001885) and [reference transcript conditioning](https://github.com/ggml-org/llama.cpp/commit/8c16babba5d4c66e28a19d86e572e4b04f522d52).
-
-## Hibiki speech translation
-
-Run the bundled speech command with the text GGUF, the matching combined audio projector and a French input recording. It prints the translation and writes a mono 24 kHz WAV. The loader uses the same host budget for both files.
-
-```sh
-inferssd llama tts -m hibiki-1b-Q8_0.gguf --mmproj mmproj-hibiki-1b-BF16.gguf \
-  --audio french.wav --output english.wav
-```
-
-On macOS, the complete 1B model translated a 39-frame recording. The native command and the b12900 realtime server produced the same text and 71,040 samples. The native resident and 64 MiB SSD runs produced identical WAVs. The upstream waveform differed. [Upstream audio graph](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/tools/mtmd/models/moshi.cpp)
 
 ## IBM Granite Switch
 

@@ -11,7 +11,6 @@
 #include "gguf.h"
 #include "tiny-voca.h"
 #include "kokoro.h"
-#include "moshi.h"
 #include "pockettts.h"
 #include "qwen3tts.h"
 #include "soprano.h"
@@ -629,7 +628,6 @@ static std::optional<int> run_audio_generator(common_params params) {
     const std::string arch = index >= 0 ? gguf_get_val_str(header.get(), index) : "";
     const bool pockettts = arch == "pockettts";
     const bool qwen3tts = arch == "qwen3tts";
-    const bool moshi = arch == "moshi";
     const bool zonos3 = arch == "zonos3";
     const auto pre_type = header ? gguf_find_key(header.get(), "tokenizer.ggml.pre") : -1;
     const bool soprano = arch == "qwen3" && pre_type >= 0 && gguf_get_kv_type(header.get(), pre_type) == GGUF_TYPE_STRING &&
@@ -668,7 +666,7 @@ static std::optional<int> run_audio_generator(common_params params) {
             return 1;
         }
     }
-    if (arch != "tiny-voca" && arch != "kokoro" && !pockettts && !qwen3tts && !zonos3 && !moshi && !lfm3a &&
+    if (arch != "tiny-voca" && arch != "kokoro" && !pockettts && !qwen3tts && !zonos3 && !lfm3a &&
             !soprano && !chatterbox && !fish && !drama && !voxcpm2) {
         return std::nullopt;
     }
@@ -676,22 +674,19 @@ static std::optional<int> run_audio_generator(common_params params) {
         if (params.mmproj.path.empty()) {
             throw std::runtime_error("speech generation requires --mmproj");
         }
-        if (!moshi && params.prompt.empty()) {
+        if (params.prompt.empty()) {
             throw std::runtime_error("speech generation requires both --mmproj and --prompt");
         }
-        if (!pockettts && !qwen3tts && !zonos3 && !moshi && !fish && !chatterbox && !voxcpm2 && !params.vocoder.speaker_file.empty()) {
+        if (!pockettts && !qwen3tts && !zonos3 && !fish && !chatterbox && !voxcpm2 && !params.vocoder.speaker_file.empty()) {
             throw std::runtime_error("select a built-in voice with --tts-voice");
         }
         if (!params.vocoder.speaker_text.empty() && ((!qwen3tts && !fish && !voxcpm2) || params.vocoder.speaker_file.empty())) {
             throw std::runtime_error("--tts-speaker-text requires a reference-capable TTS model and --tts-speaker-file");
         }
 
-        if (moshi && (params.image.size() != 1 || !params.prompt.empty() || !params.vocoder.speaker_file.empty())) {
-            throw std::runtime_error("Hibiki translation requires one --audio FILE and no text prompt or speaker");
-        }
         params.embedding = true;
         params.pooling_type = LLAMA_POOLING_TYPE_NONE;
-        const bool causal = pockettts || qwen3tts || zonos3 || moshi || lfm3a || soprano || chatterbox || fish || drama || voxcpm2;
+        const bool causal = pockettts || qwen3tts || zonos3 || lfm3a || soprano || chatterbox || fish || drama || voxcpm2;
         params.attention_type = causal ? LLAMA_ATTENTION_TYPE_CAUSAL : LLAMA_ATTENTION_TYPE_NON_CAUSAL;
         params.warmup = false;
         if (!causal) {
@@ -712,25 +707,7 @@ static std::optional<int> run_audio_generator(common_params params) {
         const auto placement = common_model_params_to_llama(params);
         std::string voice = params.vocoder.voice;
         std::vector<float> audio;
-        if (moshi) {
-            auto * sampler = initialized->sampler(0);
-            if (!sampler) {
-                throw std::runtime_error("could not initialize the Hibiki text sampler");
-            }
-            auto translated = mtmd_moshi_translate(params.mmproj.path.c_str(), model, ctx, placement,
-                    params.mmproj_use_gpu, params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED,
-                    params.image.front(), params.n_predict, params.sampling.seed, [&] {
-                        const auto token = common_sampler_sample(sampler, ctx, -1);
-                        common_sampler_accept(sampler, token, true);
-                        return token;
-                    });
-            std::string text;
-            for (auto token : translated.tokens) {
-                text += common_token_to_piece(ctx, token, false);
-            }
-            LOG("%s\n", text.c_str());
-            audio = std::move(translated.pcm);
-        } else if (fish || drama) {
+        if (fish || drama) {
             if (!voice.empty()) {
                 throw std::runtime_error("set the Fish Audio speaker tag in the speech prompt");
             }
