@@ -298,7 +298,7 @@ public:
         }
         std::memcpy(out, found->second->data.get(), key.length);
         entries.splice(entries.begin(), entries, found->second);
-        if (unused_large_evictions || scan_remaining) { reset_scan(); }
+        if (unused_large_evictions || scan_level) { reset_scan(); }
         state.cache_hit_calls.fetch_add(1, std::memory_order_relaxed);
         state.cache_hit_bytes.fetch_add(key.length, std::memory_order_relaxed);
         return true;
@@ -411,29 +411,34 @@ public:
     }
 
 private:
-    // A full cache's worth of discarded large payloads without a hit is evidence of a scan. Skip optional copies
-    // for one cache-sized window while keeping all direct reads and existing hits. Bound the window even if a new
-    // workload does not touch any old entry, and reopen sooner when a recently skipped key comes back.
+    // A cache volume of discarded large payloads without a hit starts a bypass window. If a subsequent trial
+    // also discards a cache volume, defer fills for longer, up to four cache volumes. A real hit or a recently
+    // skipped key resets the window, including when it recurs during the fill trial between windows.
     bool bypass_scan_fill(const cache_key & key) {
         if (key.length < io_block) { return false; }
         std::lock_guard<std::mutex> lock(mutex);
-        if (!scan_remaining && unused_large_evictions >= limit()) {
-            reset_scan();
-            scan_remaining = limit();
-        }
-        if (!scan_remaining) { return false; }
-        if (std::find(skipped.begin(), skipped.end(), key) != skipped.end()) {
+        if (scan_level && std::find(skipped.begin(), skipped.end(), key) != skipped.end()) {
             reset_scan();
             return false;
         }
-        skipped[next_skipped] = key;
-        next_skipped = (next_skipped + 1) % skipped.size();
+        if (!scan_remaining && unused_large_evictions >= limit()) {
+            constexpr size_t max_level = 3;
+            scan_level = std::min(scan_level + 1, max_level);
+            const size_t multiplier = size_t(1) << (scan_level - 1);
+            scan_remaining = std::min(limit(), std::numeric_limits<size_t>::max() / multiplier) * multiplier;
+            unused_large_evictions = 0;
+        }
+        if (scan_level) {
+            skipped[next_skipped] = scan_remaining ? key : cache_key{};
+            next_skipped = (next_skipped + 1) % skipped.size();
+        }
+        if (!scan_remaining) { return false; }
         scan_remaining -= std::min(scan_remaining, key.length);
         return true;
     }
 
     void reset_scan() {
-        unused_large_evictions = scan_remaining = next_skipped = 0;
+        unused_large_evictions = scan_remaining = scan_level = next_skipped = 0;
         skipped.fill({});
     }
 
@@ -455,8 +460,8 @@ private:
     entry_list entries;
     std::unordered_map<cache_key, entry_list::iterator, cache_key_hash> index;
     size_t used = 0;
-    size_t unused_large_evictions = 0, scan_remaining = 0, next_skipped = 0;
-    std::array<cache_key, 8> skipped{};
+    size_t unused_large_evictions = 0, scan_remaining = 0, scan_level = 0, next_skipped = 0;
+    std::array<cache_key, 64> skipped{};
 };
 
 struct owned_weights {
