@@ -477,7 +477,13 @@ def _resolve(
     # The engine's facts of the model, read once for the profile and the strategy. They name the
     # files the engine loads the model from: its shards, as its split numbering and any --shard
     # values give them.
-    facts = model_facts_from(s.value("model_facts", binary, model, *spec.shards))
+    mmproj = s.text("absolute_path", spec.mmproj) if spec.mmproj else None
+    if mmproj is not None and not s.value("is_file", mmproj):
+        raise ValueError("missing multimodal projector: " + mmproj)
+    projector_query = ("--mmproj", mmproj) if mmproj is not None else ()
+    facts = model_facts_from(s.value("model_facts", binary, model, *projector_query, *spec.shards))
+    if mmproj is not None and (facts.projector is None or mmproj not in facts.projector.files):
+        raise ValueError("the engine returned no matching projector facts for " + mmproj)
     paths = list(facts.paths)
     for path in paths:
         if not s.value("is_file", path):
@@ -506,9 +512,6 @@ def _resolve(
         experts = spec.weight_budget_mib is not None or facts.total_tensor_bytes > host_weight_room(
             host_limit
         )
-    mmproj = s.text("absolute_path", spec.mmproj) if spec.mmproj else None
-    if mmproj is not None and not s.value("is_file", mmproj):
-        raise ValueError("missing multimodal projector: " + mmproj)
     automatic_host_limit = None
     explicit_stream_mib = None
     may_stream = False
@@ -517,11 +520,8 @@ def _resolve(
         # Host-only size selects preflight defaults. Only the native fitter decides
         # whether the final text, draft and projector placement needs staging.
         resident = facts.dense_bytes if experts else facts.total_tensor_bytes
-        if mmproj is not None:
-            if re.search(r"-[0-9]{5}-of-[0-9]{5}\.gguf$", mmproj):
-                resident += cast(int, s.value("projector_bytes", binary, mmproj))
-            else:
-                resident += cast(int, s.value("file_size", mmproj))
+        if mmproj is not None and facts.projector is not None:
+            resident += facts.projector.tensor_bytes
         may_stream = resident > host_weight_room(host_limit)
         stream_inputs = {
             "resident_bytes": resident,

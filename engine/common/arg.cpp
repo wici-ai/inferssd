@@ -559,7 +559,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         if (mtp && !params.speculative.draft.mparams.path.empty()) {
             shards.push_back(params.speculative.draft.mparams.path);
         }
-        exit(common_ssd_print_model_facts(params.ssd_model_facts, shards, mtp) ? 0 : 1);
+        exit(common_ssd_print_model_facts(params.ssd_model_facts, shards, mtp, params.mmproj.path) ? 0 : 1);
     }
 
     // TODO: Remove later
@@ -939,7 +939,7 @@ static void common_print_version() {
 // the version) need no compute backend. Given alone they are answered here, before the parser loads every backend, which
 // starts each GPU's driver; given with other arguments they are parsed as usual, where one can be another option's value.
 static void common_params_answer_query(int argc, char ** argv) {
-    if (argc < 2 || argc > 3) {
+    if (argc < 2) {
         return;
     }
     std::string arg = argv[1];
@@ -957,8 +957,13 @@ static void common_params_answer_query(int argc, char ** argv) {
         exit(common_ssd_print_projector_bytes(argv[2]) ? 0 : 1);
     }
     // the model's extra shards may come from LLAMA_ARG_SHARD, which the parser reads
-    if (argc == 3 && arg == "--ssd-model-facts" && !getenv("LLAMA_ARG_SHARD")) {
-        exit(common_ssd_print_model_facts(argv[2]) ? 0 : 1);
+    if (arg == "--ssd-model-facts" && !getenv("LLAMA_ARG_SHARD")) {
+        if (argc == 3 && !getenv("LLAMA_ARG_MMPROJ")) {
+            exit(common_ssd_print_model_facts(argv[2]) ? 0 : 1);
+        }
+        if (argc == 5 && (std::strcmp(argv[3], "--mmproj") == 0 || std::strcmp(argv[3], "-mm") == 0)) {
+            exit(common_ssd_print_model_facts(argv[2], {}, false, argv[4]) ? 0 : 1);
+        }
     }
     if (argc == 2 && arg == "--version") {
         common_print_version();
@@ -1126,7 +1131,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         exit(0);
     }));
     add_opt(common_arg({"--ssd-model-facts"}, "FNAME",
-        "print the facts of the GGUF model FNAME, with its --shard/--ple files and, with --spec-type draft-mtp, the MTP head it drafts with (--spec-draft-model), as the engine would load it, as JSON, and exit: no weight is read, and given alone no backend starts",
+        "print the facts of the GGUF model FNAME, with its --shard/--ple files and, with --spec-type draft-mtp, the MTP head it drafts with (--spec-draft-model), including the tensor bytes and resolved files of an optional --mmproj, as JSON, and exit without reading weights",
         [](common_params & p, const std::string & value) { p.ssd_model_facts = value; }));
     add_opt(common_arg({"--ssd-decode-probe"},
         "load the model and context as for serving, but with every routed expert run by the CPU expert sink (vram.budget=0, prefetch.depth=0), then measure and exit without serving: "

@@ -4,6 +4,7 @@
 //        INFERSSD_UPDATE_FIXTURES=1 rewrites it)
 #include "llama-ssd.h"
 #include "../../src/llama-ext.h"
+#include "../../src/llama-gguf-shards.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "ggml-ssd/store/expert-layout.h"
@@ -57,7 +58,9 @@ static std::string write(const std::filesystem::path & path, const std::vector<t
     if (splits > 1) {
         gguf_set_val_u16(gguf.get(), "split.no", split);
         gguf_set_val_u16(gguf.get(), "split.count", splits);
-        gguf_set_val_i32(gguf.get(), "split.tensors.count", total);
+        if (total >= 0) {
+            gguf_set_val_i32(gguf.get(), "split.tensors.count", total);
+        }
     }
     for (const auto & in : tensors) {
         ggml_tensor * t = in.ne[2] > 1 ? ggml_new_tensor_3d(ctx.get(), in.type, in.ne[0], in.ne[1], in.ne[2])
@@ -217,6 +220,14 @@ static void split_model(const std::filesystem::path & directory, const std::stri
     require(experts["expert_bytes"] == 3 * 2176 && experts["expert_read_bytes"] == most,
         "largest expert: " + experts.dump());
     contract(model, fixture);
+
+    const auto relocated = directory / "relocated" / std::filesystem::path(b).filename();
+    std::filesystem::create_directories(relocated.parent_path());
+    write(relocated, second, false, 1, 2, -1);
+    std::filesystem::remove(b);
+    const auto resolved = facts(a, nullptr, {relocated.string()});
+    require(resolved["files"] == json::array({a, relocated.string()}) && resolved["experts"] == experts,
+            "relocated backbone shard needs only the first shard's declared tensor total");
 }
 
 // A split model whose last shard holds only the per-layer embedding table, kept elsewhere under another name (as
@@ -259,6 +270,47 @@ static void ple_table_elsewhere(const std::filesystem::path & directory) {
         "the missing table shard without the table: " + error);
 }
 
+static void projector_shards(const std::filesystem::path & directory) {
+    const std::vector<tensor> first = {{ "mm.0.weight", GGML_TYPE_F32, { 8, 4, 1 } }};
+    const std::vector<tensor> second = {{ "mm.1.weight", GGML_TYPE_F16, { 8, 4, 1 } }};
+    const auto folder = directory / "projector";
+    std::filesystem::create_directories(folder);
+    const auto a = folder / "mmproj-00001-of-00002.gguf";
+    const auto b = folder / "mmproj-00002-of-00002.gguf";
+    const auto single = write(folder / "mmproj.gguf", first, true, 0, 1, 1, "clip");
+    const auto scratch = llama_gguf_weight_facts(single);
+    require(scratch.files == std::vector<std::string>{single} && scratch.tensor_bytes == 128,
+            "single projector counts tensor bytes, excluding headers and padding");
+
+    write(a, first, true, 0, 2, 2, "clip");
+    write(b, second, false, 1, 2, -1);
+    for (const auto & path : { a, b }) {
+        const auto split = llama_gguf_weight_facts(path.string());
+        require(split.files == std::vector<std::string>{a.string(), b.string()} && split.tensor_bytes == 192,
+                "split projector finds both files even when only the first has a tensor total");
+    }
+
+    const auto reject = [&](const std::filesystem::path & path, const std::string & expected) {
+        try {
+            llama_gguf_weight_facts(path.string());
+        } catch (const std::runtime_error & error) {
+            require(std::string(error.what()).find(expected) != std::string::npos, error.what());
+            return;
+        }
+        throw std::runtime_error("accepted malformed projector: " + expected);
+    };
+    write(b, second, false, 0, 2, -1);
+    reject(a, "inconsistent GGUF shard metadata");
+    write(b, second, false, 1, 2, -1);
+    write(a, first, true, 0, 2, 3, "clip");
+    reject(b, "wrong GGUF shard tensor count");
+    write(a, first, true, 0, 2, 2, "clip");
+    std::filesystem::resize_file(b, std::filesystem::file_size(b) - 1);
+    reject(a, "invalid GGUF tensor extent");
+    std::filesystem::remove(b);
+    reject(a, "cannot read GGUF header");
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         std::fprintf(stderr, "usage: %s FIXTURE\n", argv[0]);
@@ -273,6 +325,7 @@ int main(int argc, char ** argv) {
         ggml_backend_load_all();
         split_model(directory, argv[1]);
         ple_table_elsewhere(directory);
+        projector_shards(directory);
         scaled_expert_facts(directory);
 
         // Without routed experts the layout is null; a file that is not there says so.

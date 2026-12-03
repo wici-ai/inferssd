@@ -4,6 +4,7 @@
 #include "../../src/llama-ext.h"
 #include "../../src/llama-gguf-shards.h"
 #include "llama-ssd.h"
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cinttypes>
@@ -63,7 +64,8 @@ bool common_ssd_print_projector_bytes(const char * path) {
     }
 }
 
-bool common_ssd_print_model_facts(const std::string & path, const std::vector<std::string> & shards, bool mtp) {
+bool common_ssd_print_model_facts(const std::string & path, const std::vector<std::string> & shards, bool mtp,
+        const std::string & projector) {
     // the files the model loads from, as common_init_from_params takes them
     common_params_model model;
     model.path   = path;
@@ -77,6 +79,17 @@ bool common_ssd_print_model_facts(const std::string & path, const std::vector<st
     if (!llama_ssd_model_facts(c_paths.data(), c_paths.size(), mtp, append, &facts, error, sizeof error)) {
         std::fprintf(stderr, "error: %s\n", error);
         return false;
+    }
+    if (!projector.empty()) {
+        try {
+            const auto sidecar = llama_gguf_weight_facts(projector);
+            auto model = nlohmann::ordered_json::parse(facts);
+            model["projector"] = {{"files", sidecar.files}, {"tensor_bytes", sidecar.tensor_bytes}};
+            facts = model.dump();
+        } catch (const std::exception & error) {
+            std::fprintf(stderr, "error: %s\n", error.what());
+            return false;
+        }
     }
     std::fwrite(facts.data(), 1, facts.size(), stdout);
     std::fputc('\n', stdout);

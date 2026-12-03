@@ -117,6 +117,12 @@ class Experts:
 
 
 @dataclass(frozen=True)
+class ProjectorFacts:
+    files: tuple[str, ...]
+    tensor_bytes: int
+
+
+@dataclass(frozen=True)
 class ModelFacts:
     """Model facts from the engine; nothing here depends on the machine."""
 
@@ -135,6 +141,7 @@ class ModelFacts:
     # The dense weights a token reads whole (strategy.weights.dense_weights): dense_bytes less the
     # tables it reads a row of. None in facts recorded without it.
     dense_read_bytes: Optional[int] = None
+    projector: Optional[ProjectorFacts] = None
 
     @property
     def cpu_format(self) -> str:
@@ -284,6 +291,7 @@ def facts_from_engine(model: Mapping[str, Any]) -> ModelFacts:
         experts=found,
         cuda_layer_bytes=_cuda_layer_bytes(model, dense) if found and has_block_layout else (),
         draft_layers=model.get("draft_layers", 0),
+        projector=projector_facts_from(model.get("projector")),
     )
 
 
@@ -346,8 +354,15 @@ MODEL_RECORD = record(
         "cuda_layer_bytes": array(COUNT, minimum=1),
         "draft_layers": POSITIVE,
         "dense_read_bytes": COUNT,
+        "projector": record({"files": array(TEXT, minimum=1), "tensor_bytes": COUNT}),
     },
 )
+
+
+def projector_facts_from(value: Optional[Mapping[str, Any]]) -> Optional[ProjectorFacts]:
+    return (
+        ProjectorFacts(tuple(value["files"]), value["tensor_bytes"]) if value is not None else None
+    )
 
 
 def model_facts_json(facts: ModelFacts) -> dict[str, object]:
@@ -363,6 +378,16 @@ def model_facts_json(facts: ModelFacts) -> dict[str, object]:
         **(
             {"dense_read_bytes": facts.dense_read_bytes}
             if facts.dense_read_bytes is not None
+            else {}
+        ),
+        **(
+            {
+                "projector": {
+                    "files": list(facts.projector.files),
+                    "tensor_bytes": facts.projector.tensor_bytes,
+                }
+            }
+            if facts.projector is not None
             else {}
         ),
         "experts": None
@@ -446,6 +471,7 @@ def model_facts_from(value: object) -> ModelFacts:
         cuda_layer_bytes=tuple(item.get("cuda_layer_bytes", ())),
         draft_layers=item.get("draft_layers", 0),
         dense_read_bytes=item.get("dense_read_bytes"),
+        projector=projector_facts_from(item.get("projector")),
     )
 
 

@@ -1,4 +1,5 @@
 #include "llama-model-loader.h"
+#include "llama-gguf-shards.h"
 #include "ssd/model-source.h"
 #include "ssd/dense-homes.h"
 
@@ -99,33 +100,6 @@ static std::string llama_model_ftype_name(llama_ftype ftype) {
 
         default: return "unknown, may not work";
     }
-}
-
-// return a list of splits for a given path
-// for example, given "<name>-00002-of-00004.gguf", returns list of all 4 splits
-static std::vector<std::string> llama_get_list_splits(const std::string & path, const int idx, const int n_split) {
-    std::vector<std::string> paths;
-    std::string split_prefix;
-    std::vector<char> buf(llama_path_max(), 0);
-
-    {
-        int ret = llama_split_prefix(buf.data(), buf.size(), path.c_str(), idx, n_split);
-        if (!ret) {
-            throw std::runtime_error(format("invalid split file name: %s", path.c_str()));
-        }
-        split_prefix = std::string(buf.data(), ret);
-    }
-
-    if (split_prefix.empty()) {
-        throw std::runtime_error(format("invalid split file: %s", path.c_str()));
-    }
-
-    for (int idx = 0; idx < n_split; ++idx) {
-        int ret = llama_split_path(buf.data(), buf.size(), split_prefix.c_str(), idx, n_split);
-        paths.push_back(std::string(buf.data(), ret));
-    }
-
-    return paths;
 }
 
 namespace GGUFMeta {
@@ -644,9 +618,8 @@ llama_model_loader::llama_model_loader(
                 throw std::runtime_error(format("illegal split file idx: %d (file: %s), model must be loaded with the first split", idx, fname.c_str()));
             }
 
-            std::vector<char> prefix(llama_path_max(), 0);
-            if (split_paths.empty() || llama_split_prefix(prefix.data(), prefix.size(), fname.c_str(), idx, n_split)) {
-                auto backbone = llama_get_list_splits(fname, idx, n_split);
+            auto backbone = llama_gguf_numbered_paths(fname, idx, n_split);
+            if (!backbone.empty()) {
                 auto file_name = [](const std::string & path) {
                     return path.substr(path.find_last_of("/\\") + 1);
                 };
@@ -663,6 +636,8 @@ llama_model_loader::llama_model_loader(
                 }
                 split_paths = std::move(backbone);
                 split_paths.insert(split_paths.end(), extras.begin(), extras.end());
+            } else if (split_paths.empty()) {
+                throw std::runtime_error("invalid split file name: " + fname);
             } else if (split_paths.size() != n_split) {
                 throw std::runtime_error(format("invalid split count, given: %zu splits, but expected %d", split_paths.size(), n_split));
             }
@@ -693,7 +668,7 @@ llama_model_loader::llama_model_loader(
 
         size_t n_skipped = 0;
         size_t n_backbone_files = 1;
-        int n_backbone_tensors = gguf_get_n_tensors(metadata);
+        int64_t n_backbone_tensors = gguf_get_n_tensors(metadata);
         for (size_t idx = 1; idx < split_paths.size(); idx++) {
             const char * fname_split = split_paths[idx].c_str();
             if (skip_shard_order_validation && idx < n_backbone) {
@@ -721,17 +696,7 @@ llama_model_loader::llama_model_loader(
             // matrices too: the model's are kept, the head's copies are not loaded.
             bool keep_model_tensors = false;
             if (idx < n_backbone) {
-                const int kid = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str());
-                if (kid < 0) {
-                    throw std::runtime_error(format("missing key %s in GGUF split %s", kv_split_no.c_str(), fname_split));
-                }
-                if (gguf_get_kv_type(ctx_gguf.get(), kid) != GGUF_TYPE_UINT16) {
-                    throw std::runtime_error(format("invalid type for %s in GGUF split %s", kv_split_no.c_str(), fname_split));
-                }
-                const uint16_t idx_gguf = gguf_get_val_u16(ctx_gguf.get(), kid);
-                if (idx_gguf != idx) {
-                    throw std::runtime_error(format("invalid split file idx: %d (file: %s), expected %zu", idx_gguf, fname_split, idx));
-                }
+                llama_gguf_validate_shard(ctx_gguf.get(), fname_split, idx, n_split);
                 if (skip_shard_order_validation && is_ple_only(ctx_gguf.get())) {
                     LLAMA_LOG_INFO("%s: skipping GGUF split %s, per-layer embedding table given separately\n", __func__, fname_split);
                     n_skipped++;
@@ -784,21 +749,18 @@ llama_model_loader::llama_model_loader(
             }
         }
 
-        if (n_skipped > 0) {
-            // the external table can only replace one tensor of the numbered set
-            int declared_tensors = 0;
-            get_key(llm_kv(LLM_KV_SPLIT_TENSORS_COUNT), declared_tensors);
-            if (n_skipped != 1 || n_backbone_tensors + 1 != declared_tensors) {
-                throw std::runtime_error(format("incomplete model: %zu split(s) skipped, %d of %d tensors found in the split files", n_skipped, n_backbone_tensors, declared_tensors));
-            }
+        if (n_skipped > 1) {
+            throw std::runtime_error("incomplete model: more than one numbered split was skipped");
         }
-        if (n_split > 1 || has_extras) {
+        if (n_split > 1) {
+            // A separately provided per-layer table replaces one tensor from the numbered set.
+            llama_gguf_validate_tensor_total(metadata, fname, n_backbone_tensors + n_skipped,
+                    !has_extras || n_skipped > 0);
+        }
+        if (has_extras) {
             int declared_tensors = gguf_get_n_tensors(metadata);
-            get_key(llm_kv(LLM_KV_SPLIT_TENSORS_COUNT), declared_tensors, n_split > 1 && !has_extras);
+            get_key(llm_kv(LLM_KV_SPLIT_TENSORS_COUNT), declared_tensors, false);
             if (declared_tensors != (int) weights_map.size()) {
-                if (n_split > 1 && !has_extras) {
-                    throw std::runtime_error(format("corrupted model: %d tensors expected but %zu found", declared_tensors, weights_map.size()));
-                }
                 LLAMA_LOG_INFO("%s: using %zu registered tensors instead of %d declared tensors\n", __func__, weights_map.size(), declared_tensors);
             }
         }

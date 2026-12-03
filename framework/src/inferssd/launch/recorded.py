@@ -150,12 +150,6 @@ class RecordedArtifacts:
                     "Recorded host fact available_memory: expected a nonnegative integer or null"
                 )
             return Reply(value)
-        if name == "projector_bytes":
-            if type(value) is not int or value < 0:
-                raise ValueError(
-                    "Recorded host fact projector_bytes: expected a nonnegative integer"
-                )
-            return Reply(value)
         if name == "engine_gpu_backends":
             if value is not None and (
                 not isinstance(value, list)

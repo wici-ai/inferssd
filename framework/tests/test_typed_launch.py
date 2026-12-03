@@ -137,15 +137,15 @@ def test_large_engine_tensor_facts_request_native_ssd_planning(tmp_path, platfor
         {"general.architecture": "ergo"},
     )
     host["available_memory"] = 640 << 20
-    if projector == "split":
-        mmproj = model.with_name("mmproj-00002-of-00002.gguf")
+    if projector:
+        mmproj = model.with_name(
+            "mmproj-00002-of-00002.gguf" if projector == "split" else "mmproj.gguf"
+        )
         mmproj.write_bytes(b"GGUF")
-        host["projector_bytes"] = 80 << 20
-        spec = replace(spec, mmproj=str(mmproj))
-    elif projector:
-        mmproj = model.with_name("mmproj.gguf")
-        with mmproj.open("wb") as stream:
-            stream.truncate(80 << 20)
+        files = [str(mmproj)]
+        if projector == "split":
+            files.insert(0, str(model.with_name("mmproj-00001-of-00002.gguf")))
+        host["model_facts"]["projector"] = {"files": files, "tensor_bytes": 80 << 20}
         spec = replace(spec, mmproj=str(mmproj))
 
     result = resolve(inputs, spec, adapter, out, platform)
@@ -1048,6 +1048,7 @@ def test_multimodal_launch_uses_the_projector_without_the_text_prompt_cache(tmp_
     inputs, spec, host, adapter, out = setup(tmp_path, automatic=True)
     projector = tmp_path / "projector.gguf"
     projector.write_bytes(b"GGUF")
+    host["model_facts"]["projector"] = {"files": [str(projector)], "tensor_bytes": 123}
     result = resolve(inputs, replace(spec, mmproj=str(projector)), adapter, out)
     index = result.argv.index("--mmproj")
     assert result.argv[index + 1] == str(projector)
