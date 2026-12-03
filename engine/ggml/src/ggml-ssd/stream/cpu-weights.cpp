@@ -5,7 +5,6 @@
 #include "ggml-impl.h"
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/io/read-ring.h"
-#include "ggml-ssd/io/pool-ring.h"
 #include "ggml-ssd/platform/file.h"
 #include "ggml-ssd/platform/memory.h"
 #include "ggml-ssd/telemetry/telemetry.h"
@@ -103,34 +102,17 @@ public:
         profile_timer serialization(state.profile_enabled ? &state.profile.reader_serialization_wait_ns : nullptr);
         std::lock_guard<std::mutex> lock(mutex);
         serialization.stop();
-        if (!ring && !fallback) {
+        if (!ring) {
             auto native = std::make_unique<ssd::io::read_ring>();
             const auto initialized = native->init(depth, false);
-            if (initialized) {
-                ring = std::move(native);
-            } else {
-#if defined(__linux__)
-                auto pool = std::make_unique<ssd::io::pool_ring>();
-                const auto ready = pool->init(depth, false);
-                if (ready) {
-                    fallback = std::move(pool);
-                } else {
-                    GGML_LOG_ERROR("InferSSD could not initialize its SSD read rings: %s; %s\n",
-                        initialized.error.c_str(), ready.error.c_str());
-                    return false;
-                }
-#else
+            if (!initialized) {
                 GGML_LOG_ERROR("InferSSD could not initialize its SSD read ring: %s\n", initialized.error.c_str());
                 return false;
-#endif
             }
+            ring = std::move(native);
         }
-        if (ring && !read_batches(*ring, state, fd, ranges, count)) {
+        if (!read_batches(*ring, state, fd, ranges, count)) {
             ring.reset();
-            return false;
-        }
-        if (fallback && !read_batches(*fallback, state, fd, ranges, count)) {
-            fallback.reset();
             return false;
         }
         return true;
@@ -139,8 +121,7 @@ public:
 private:
     static constexpr unsigned depth = 4;
 
-    template<class Ring>
-    static bool read_batches(Ring & ring, weight_state & state, int fd, const weight_read * ranges, size_t count) {
+    static bool read_batches(ssd::io::read_ring & ring, weight_state & state, int fd, const weight_read * ranges, size_t count) {
         // The lock serializes this interval across batches sharing the reader. It
         // includes queue, submission and reaping time, plus any completion waits.
         profile_timer service(state.profile_enabled ? &state.profile.reader_service_ns : nullptr);
@@ -201,8 +182,7 @@ private:
         return true;
     }
 
-    template<class Ring>
-    static bool fail(Ring & ring, const std::string & error) {
+    static bool fail(ssd::io::read_ring & ring, const std::string & error) {
         GGML_LOG_ERROR("InferSSD SSD read ring: %s\n", error.c_str());
         const auto drained = ring.drain(nullptr, [](void *, const ssd::io::completion &) {});
         if (!drained) {
@@ -213,7 +193,6 @@ private:
 
     std::mutex mutex;
     std::unique_ptr<ssd::io::read_ring> ring;
-    std::unique_ptr<ssd::io::pool_ring> fallback;
 };
 
 void record_peak(std::atomic<size_t> & peak, size_t value) {
