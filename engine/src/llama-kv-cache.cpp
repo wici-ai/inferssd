@@ -1231,7 +1231,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     return updated;
 }
 
-llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
+llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont, llama_seq_id replacing) const {
 
     if (debug > 0) {
         for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
@@ -1375,7 +1375,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                 //    - (disabled) mask causally, if the sequence is the same as the one we are inserting
                 //    - mask SWA, using current max pos for that sequence in the cache
                 //                always insert in the cell with minimum pos
-                bool can_use = cells.is_empty(idx);
+                bool can_use = cells.is_empty(idx) ||
+                               (replacing >= 0 && cells.seq_count(idx) == 1 && cells.seq_has(idx, replacing));
 
                 if (!can_use && cells.seq_count(idx) == 1) {
                     const llama_pos pos_cell = cells.pos_get(idx);
@@ -2376,6 +2377,65 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
     return gf;
 }
 
+void llama_kv_cache::reserve_state_cells(llama_seq_id dest, uint32_t count) {
+    const auto & cells = v_cells[seq_to_stream.at(dest)];
+    uint32_t retained = cells.get_used();
+    for (const auto & position : cells.seq_pos_get(dest)) {
+        if (cells.seq_count(position.second) == 1) {
+            --retained;
+        }
+    }
+    const uint64_t needed = uint64_t(retained) + count;
+    if (!grow_cells(std::min<uint64_t>(size_max, needed), true)) {
+        throw llama_state_capacity_error("cannot commit KV rows for the saved sequence");
+    }
+    if (needed <= cells.size()) {
+        return;
+    }
+    // find_slot can also reuse single-owner rows outside another sequence's attention window.
+    uint64_t reusable = cells.size() - retained;
+    for (uint32_t i = 0; i < cells.size() && reusable < count; ++i) {
+        if (!cells.is_empty(i) && cells.seq_count(i) == 1 && !cells.seq_has(i, dest) &&
+            llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(cells.seq_get(i)) + 1)) {
+            ++reusable;
+        }
+    }
+    if (reusable < count) {
+        throw llama_state_capacity_error("not enough free KV cells for the saved sequence");
+    }
+}
+
+void llama_kv_cache::state_admit(const llama_state_rows & rows, llama_seq_id dest) {
+    const auto it = rows.find(this);
+    if (it == rows.end()) {
+        return;
+    }
+    reserve_state_cells(dest, it->second);
+}
+
+void llama_kv_cache::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
+    GGML_UNUSED(flags);
+    io.write(&n_stream, sizeof(n_stream));
+    bool has_cells = false;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        const uint32_t cells = io.next_u32();
+        if (cells == 0) {
+            continue;
+        }
+        if (has_cells) {
+            throw std::runtime_error("multiple non-empty streams in sequence state");
+        }
+        has_cells = true;
+        if (cells > get_size_max()) {
+            throw std::runtime_error("too many cells in sequence state");
+        }
+        io.note_rows(this, cells);
+        io.cells(cells, 1, has_cell_ext() ? sizeof(llama_kv_cell_ext) : 0);
+        // One logical range has the same byte layout as the writer's possibly fragmented ranges.
+        state_write_data(io, { s, { { 0, cells } } });
+    }
+}
+
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     state_write_range(io, seq_id, flags, std::numeric_limits<llama_pos>::min(), std::numeric_limits<llama_pos>::max());
 }
@@ -2592,8 +2652,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
     auto & head  = v_heads[strm];
 
     if (dest_seq_id != -1) {
-        // single sequence
-        seq_rm(dest_seq_id, -1, -1);
+        // Plan the replacement while the old sequence still owns its rows.
 
         llama_batch_allocr balloc(hparams.n_pos_per_embd());
 
@@ -2655,30 +2714,26 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             sinfo.s1 = strm;
             sinfo.strm[0] = strm;
 
-            // seq_rm above freed exactly the cells this sequence held
+            // The destination can give up only its exclusively owned rows.
             // anything else in the way is a cache that had already drifted, which this restore must not hide
             for (uint32_t i = 0; i < cell_count; ++i) {
                 const uint32_t idx = sinfo.idxs[0][i];
 
-                if (idx >= cells.size() || !cells.is_empty(idx)) {
+                if (idx >= cells.size() || (!cells.is_empty(idx) && !(cells.seq_count(idx) == 1 && cells.seq_has(idx, dest_seq_id)))) {
                     LLAMA_LOG_ERROR("%s: cell %u of the mirrored slot layout is not free\n", __func__, idx);
                     return false;
                 }
             }
         } else {
             // the cells the sequence takes, where the cache allocates them as they are used
-            if (!grow_cells(max_stream_used() + cell_count, true)) {
-                LLAMA_LOG_ERROR("%s: no memory for %d more cells in kv cache\n", __func__, cell_count);
-                return false;
-            }
-
-            sinfo = find_slot(ubatch, false);
+            reserve_state_cells(dest_seq_id, cell_count);
+            sinfo = find_slot(ubatch, false, dest_seq_id);
             if (sinfo.empty()) {
-                LLAMA_LOG_ERROR("%s: failed to find %d available cells in kv cache\n", __func__,  cell_count);
-                return false;
+                throw llama_state_capacity_error("not enough free KV cells for the saved sequence");
             }
         }
 
+        seq_rm(dest_seq_id, -1, -1);
         // note: apply_ubatch() rebuilds llama_kv_cell_ext from the ubatch
         //       only ext.tok and the M-RoPE 2D position round-trip through it
         //       see: https://github.com/ggml-org/llama.cpp/pull/16825#issuecomment-3460868350

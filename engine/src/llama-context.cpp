@@ -12,6 +12,7 @@
 #include "ggml-ssd/gpu/shared-memory.h"
 #include "ggml-ssd/platform/file.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -491,16 +492,20 @@ llama_context::llama_context(
         // needed them.
         if (memory) {
             memory->set_commit([this](size_t host_bytes, size_t device_bytes, bool restoring, const std::function<bool()> & allocate) {
+                const auto admit = [&](bool ok) {
+                    if (restoring && !ok) { ++n_state_resource_refusals; }
+                    return ok;
+                };
                 const auto grow = [&] {
                     return allocate() || (device_bytes && give_dense_layers(device_bytes) && allocate());
                 };
                 if (!cpu_sink_runtime) {
-                    return grow();
+                    return admit(grow());
                 }
                 auto granted = cpu_sink_runtime->primary().take_room(host_bytes, device_bytes);
                 if (!granted) {
                     LLAMA_LOG_ERROR("%s: no room for more KV cache: %s\n", __func__, granted.error.c_str());
-                    return false;
+                    return admit(false);
                 }
                 // A saved sequence is read before the request opens its prefill phase. Give its KV rows
                 // the same access to reclaimable VRAM that a cold prefill gets, without closing an open phase.
@@ -521,10 +526,10 @@ llama_context::llama_context(
                 const bool phase_ok = !reserve_restore || cpu_sink_runtime->phase_complete(false);
                 if (!allocated) {
                     granted.value.cancel();
-                    return false;
+                    return admit(false);
                 }
                 granted.value.commit();
-                return phase_ok;
+                return admit(phase_ok);
             });
         }
     }
@@ -4339,7 +4344,16 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     GGML_UNUSED(seq_id);
 
     if (memory) {
-        memory->state_read(io, seq_id, flags);
+        const auto refusals = n_state_resource_refusals;
+        try {
+            memory->state_read(io, seq_id, flags);
+        } catch (const llama_state_capacity_error &) {
+            // Device budget refusals are already counted by the commit callback.
+            if (n_state_resource_refusals == refusals) {
+                ++n_state_resource_refusals;
+            }
+            throw;
+        }
     }
 
     return io.n_bytes();
@@ -4795,6 +4809,36 @@ double llama_ssd_sink_time_us(const llama_context * ctx) {
     catch (const std::exception & failure) { LLAMA_LOG_ERROR("SSD sink time failed: %s\n", failure.what()); }
     catch (...) { LLAMA_LOG_ERROR("SSD sink time failed\n"); }
     return 0.0;
+}
+
+uint64_t llama_ssd_state_resource_refusals(const llama_context * ctx) {
+    return ctx ? ctx->state_resource_refusals() : 0;
+}
+
+llama_ssd_state_admission llama_ssd_state_admit(llama_context * ctx, llama_seq_id dest, FILE * file,
+                                              const uint8_t * bytes, size_t size, llama_state_seq_flags flags) {
+    if (!ctx || !ctx->get_memory() || dest < 0 || uint32_t(dest) >= ctx->n_seq_max() ||
+        ((file == nullptr) == (bytes == nullptr)) || !size) {
+        return LLAMA_SSD_STATE_INVALID;
+    }
+    try {
+        llama_state_rows rows;
+        llama_state_format_reader io(file, size, bytes, &rows);
+        ctx->get_memory()->state_check(io, flags);
+        if (io.n_bytes() != size) {
+            return LLAMA_SSD_STATE_INVALID;
+        }
+        ctx->get_memory()->state_admit(rows, dest);
+        return LLAMA_SSD_STATE_ADMITTED;
+    } catch (const llama_state_capacity_error &) {
+        return LLAMA_SSD_STATE_REFUSED;
+    } catch (const std::exception &) {
+        return LLAMA_SSD_STATE_INVALID;
+    }
+}
+
+bool llama_ssd_state_admits_before_replace(const llama_context * ctx) {
+    return ctx && dynamic_cast<llama_kv_cache *>(ctx->get_memory()) != nullptr;
 }
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {
@@ -5275,6 +5319,19 @@ size_t llama_state_seq_fwrite_at(llama_context * ctx, FILE * fp, llama_seq_id se
     ctx->synchronize();
 
     return ctx->state_seq_fwrite_at(seq_id, fp, flags, n_tokens);
+}
+
+bool llama_state_seq_file_compatible(const llama_context * ctx, FILE * fp, size_t size, llama_state_seq_flags flags) {
+    if (!ctx || !ctx->get_memory() || !fp || !size) {
+        return false;
+    }
+    try {
+        llama_state_format_reader io(fp, size);
+        ctx->get_memory()->state_check(io, flags);
+        return io.n_bytes() == size;
+    } catch (const std::exception &) {
+        return false;
+    }
 }
 
 size_t llama_state_seq_fread_ext(llama_context * ctx, FILE * fp, llama_seq_id seq_id, llama_state_seq_flags flags) {

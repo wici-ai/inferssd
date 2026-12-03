@@ -839,6 +839,30 @@ size_t llama_memory_recurrent::size_s_bytes() const {
     return size_s_bytes;
 }
 
+void llama_memory_recurrent::state_admit(const llama_state_rows & rows, llama_seq_id dest) {
+    const auto it = rows.find(this);
+    if (it == rows.end() || it->second == 0) {
+        return;
+    }
+    if (dest < 0 || uint32_t(dest) >= size ||
+        std::none_of(cells.begin(), cells.end(), [&](const mem_cell & cell) {
+            return cell.is_empty() || (cell.seq_id.size() == 1 && cell.has_seq_id(dest));
+        })) {
+        throw llama_state_capacity_error("no recurrent cell for the saved sequence");
+    }
+}
+
+void llama_memory_recurrent::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
+    GGML_UNUSED(flags);
+    const uint32_t count = io.next_u32();
+    if (count > 1) {
+        throw std::runtime_error("too many recurrent cells in sequence state");
+    }
+    io.note_rows(this, count);
+    io.cells(count, 0, 0);
+    state_write_data(io, { { 0, count } });
+}
+
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     GGML_UNUSED(flags);
 
@@ -1233,8 +1257,7 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
         ubatch.seq_id[0] = &dest_seq_id;
 
         if (!find_slot(ubatch)) {
-            LLAMA_LOG_ERROR("%s: failed to find available cells in kv cache\n", __func__);
-            return false;
+            throw llama_state_capacity_error("not enough free recurrent cells for the saved sequence");
         }
 
         // DEBUG CHECK: kv.head should be our first cell, kv.head + cell_count - 1 should be our last cell (verify seq_id and pos values)

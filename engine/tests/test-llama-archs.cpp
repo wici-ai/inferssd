@@ -1083,9 +1083,9 @@ static std::vector<float> decode_range(llama_context * lctx, const std::vector<l
     return ret;
 }
 
-static std::vector<uint8_t> seq_state(llama_context * lctx) {
-    std::vector<uint8_t> ret(llama_state_seq_get_size(lctx, 0));
-    if (llama_state_seq_get_data(lctx, ret.data(), ret.size(), 0) != ret.size()) {
+static std::vector<uint8_t> seq_state(llama_context * lctx, llama_seq_id seq = 0, llama_state_seq_flags flags = 0) {
+    std::vector<uint8_t> ret(llama_state_seq_get_size_ext(lctx, seq, flags));
+    if (llama_state_seq_get_data_ext(lctx, ret.data(), ret.size(), seq, flags) != ret.size()) {
         throw std::runtime_error("failed to save the sequence state");
     }
     return ret;
@@ -1141,12 +1141,16 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
         // another prompt of the same length
         const std::vector<llama_token> other = get_tokens(n + 1, n_vocab, seed + 1);
 
-        const auto make_ctx = [&](uint32_t n_ubatch, uint32_t n_seq = 1) {
+        const auto make_ctx = [&](uint32_t n_ubatch, uint32_t n_seq = 1, uint32_t capacity = 0, uint32_t planes = 0) {
             llama_context_params ctx_params = llama_context_default_params();
-            ctx_params.n_ctx           = n_ctx;
+            ctx_params.n_ctx           = capacity ? capacity : n_ctx;
             ctx_params.n_batch         = 512;
             ctx_params.n_ubatch        = n_ubatch;
             ctx_params.n_seq_max       = n_seq;
+            ctx_params.n_rs_seq        = planes;
+            if (planes) {
+                ctx_params.offload_kqv = false; // exercise CPU rollback planes
+            }
             ctx_params.kv_unified      = n_seq > 1; // a copy shares the cells
             ctx_params.n_threads       = KEEP_TEST_THREADS;
             ctx_params.n_threads_batch = KEEP_TEST_THREADS;
@@ -1158,10 +1162,10 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
         };
         // tokens [i0, i1) of the prompt at positions pos[i0 .. i1), in one batch; the last token's logits
         const auto decode_at = [&](llama_context * lctx, const std::vector<llama_token> & toks,
-                                   const std::vector<llama_pos> & pos, uint32_t i0, uint32_t i1) {
+                                   const std::vector<llama_pos> & pos, uint32_t i0, uint32_t i1, llama_seq_id seq = 0) {
             llama_batch batch = llama_batch_init(i1 - i0, 0, 1);
             for (uint32_t i = i0; i < i1; i++) {
-                common_batch_add(batch, toks[i], pos[i], {0}, i == i1 - 1);
+                common_batch_add(batch, toks[i], pos[i], {seq}, i == i1 - 1);
             }
             const int32_t ret = llama_decode(lctx, batch);
             llama_batch_free(batch);
@@ -1223,9 +1227,62 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
             ok = ok && exact && trimmed && unavailable;
         }
         if (arch == LLM_ARCH_QWEN4EXP) {
+            // Exercise hybrid-idx format validation and admission on both full and partial states.
+            llama_context_ptr src = make_ctx(512);
+            llama_context_ptr dst = make_ctx(512);
+            decode_at(src.get(), tokens, pos_index, 0, 64);
+            for (const llama_state_seq_flags flags : { llama_state_seq_flags(0), llama_state_seq_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) }) {
+                auto saved = seq_state(src.get(), 0, flags);
+                const bool admitted = llama_ssd_state_admit(dst.get(), 0, nullptr, saved.data(), saved.size(), flags) ==
+                                      LLAMA_SSD_STATE_ADMITTED;
+                const bool wrong_flags = llama_ssd_state_admit(dst.get(), 0, nullptr, saved.data(), saved.size(),
+                                                               flags ^ LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ==
+                                         LLAMA_SSD_STATE_INVALID;
+                auto truncated = saved;
+                truncated.pop_back();
+                const bool trunc_invalid = llama_ssd_state_admit(dst.get(), 0, nullptr, truncated.data(), truncated.size(), flags) ==
+                                           LLAMA_SSD_STATE_INVALID;
+                ok = ok && admitted && wrong_flags && trunc_invalid;
+            }
             // Its indexer follows the bounded export. Its model graph does not keep an in-batch state.
             failures += ok ? 0 : 1;
             continue;
+        }
+
+        if (arch == LLM_ARCH_QWEN35MOE) {
+            // Both consumers have live recurrent states. The sibling rolled back one token
+            // and can roll back once more; a whole-context restore would destroy that history.
+            constexpr uint32_t capacity = 256;
+            auto source = make_ctx(512, 2, capacity, 2);
+            auto live = make_ctx(512, 2, capacity, 2);
+            decode_at(source.get(), tokens, pos_index, 0, capacity);
+            const auto saved = seq_state(source.get());
+            decode_at(live.get(), other, pos_index, 0, 3);
+            decode_at(live.get(), tokens, pos_index, 0, 3, 1);
+            auto * memory = llama_get_memory(live.get());
+            if (!llama_memory_seq_rm(memory, 1, 2, -1)) {
+                throw std::runtime_error("sibling has no pending recurrent rollback");
+            }
+            const auto target_state = seq_state(live.get(), 0);
+            const auto sibling_state = seq_state(live.get(), 1);
+            const auto admit = [&] {
+                return llama_ssd_state_admit(live.get(), 0, nullptr, saved.data(), saved.size(), 0);
+            };
+            if (admit() != LLAMA_SSD_STATE_REFUSED || seq_state(live.get(), 0) != target_state ||
+                seq_state(live.get(), 1) != sibling_state || !llama_memory_seq_rm(memory, 1, 1, -1)) {
+                throw std::runtime_error("a refused hybrid import changed an active sequence or its rollback planes");
+            }
+            if (!llama_memory_seq_rm(memory, 1, -1, -1) || admit() != LLAMA_SSD_STATE_ADMITTED) {
+                throw std::runtime_error("hybrid admission failed after capacity was released");
+            }
+            if (llama_state_seq_set_data(live.get(), saved.data(), saved.size(), 0) != saved.size()) {
+                throw std::runtime_error("admitted hybrid import failed to restore");
+            }
+            if (llama_memory_seq_pos_max(memory, 0) != capacity - 1 ||
+                seq_state(live.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) !=
+                seq_state(source.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                throw std::runtime_error("restored hybrid prefix differs from the source");
+            }
         }
 
         if (arch == LLM_ARCH_QWEN35MOE) {
@@ -1453,6 +1510,76 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
             }
         }
         printf("%s: %s: %s\n", __func__, name.c_str(), ok ? "OK" : "FAIL");
+        failures += ok ? 0 : 1;
+    }
+
+    // Verify native state format validation and admission on the remaining memory implementations:
+    // llama_kv_cache_dsv4 (deepseek41), llama_memory_recurrent (mamba2), and llama_memory_hybrid_iswa (granitehybrid).
+    for (const llm_arch arch : { LLM_ARCH_DEEPSEEK41, LLM_ARCH_MAMBA2, LLM_ARCH_GRANITE_HYBRID }) {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe_mandatory(arch), n_ctx);
+        llama_model_params model_params = llama_model_default_params();
+        model_params.progress_callback = silent_model_load_progress;
+        std::vector<ggml_backend_dev_t> devs = { cpu, nullptr };
+        model_params.devices = devs.data();
+        size_t tmp = seed;
+        llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp, model_params));
+        if (!model) {
+            throw std::runtime_error("failed to create llama model for state format/admission check");
+        }
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        const std::vector<llama_token> tokens = get_tokens(64, n_vocab, seed);
+        auto make_ctx = [&]() {
+            llama_context_params ctx_params = llama_context_default_params();
+            ctx_params.n_ctx           = n_ctx;
+            ctx_params.n_batch         = 128;
+            ctx_params.n_ubatch        = 128;
+            ctx_params.n_seq_max       = 1;
+            ctx_params.n_threads       = KEEP_TEST_THREADS;
+            ctx_params.n_threads_batch = KEEP_TEST_THREADS;
+            llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+            if (!lctx) {
+                throw std::runtime_error("failed to create llama context for state format/admission check");
+            }
+            return lctx;
+        };
+        llama_context_ptr src = make_ctx();
+        llama_context_ptr dst = make_ctx();
+        {
+            llama_batch batch = llama_batch_init(64, 0, 1);
+            for (uint32_t i = 0; i < 64; ++i) {
+                common_batch_add(batch, tokens[i], (llama_pos) i, { 0 }, i == 63);
+            }
+            const int32_t ret = llama_decode(src.get(), batch);
+            llama_batch_free(batch);
+            if (ret != 0) {
+                throw std::runtime_error("failed to decode batch for state format/admission check");
+            }
+        }
+        bool ok = true;
+        const bool distinguishes_partial = arch != LLM_ARCH_MAMBA2;
+        for (const llama_state_seq_flags flags : { llama_state_seq_flags(0), llama_state_seq_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) }) {
+            auto saved = seq_state(src.get(), 0, flags);
+            const bool admitted = llama_ssd_state_admit(dst.get(), 0, nullptr, saved.data(), saved.size(), flags) ==
+                                  LLAMA_SSD_STATE_ADMITTED;
+            struct file_closer { void operator()(FILE * f) const { if (f) { std::fclose(f); } } };
+            std::unique_ptr<FILE, file_closer> fp(std::tmpfile());
+            const bool wrote = fp && std::fwrite(saved.data(), 1, saved.size(), fp.get()) == saved.size();
+            if (fp) { std::rewind(fp.get()); }
+            const bool file_ok = wrote && llama_state_seq_file_compatible(dst.get(), fp.get(), saved.size(), flags);
+            bool wrong_flags_ok = true;
+            if (distinguishes_partial) {
+                wrong_flags_ok = llama_ssd_state_admit(dst.get(), 0, nullptr, saved.data(), saved.size(),
+                                                       flags ^ LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ==
+                                 LLAMA_SSD_STATE_INVALID;
+            }
+            auto truncated = saved;
+            truncated.pop_back();
+            const bool trunc_invalid = llama_ssd_state_admit(dst.get(), 0, nullptr, truncated.data(), truncated.size(), flags) ==
+                                       LLAMA_SSD_STATE_INVALID;
+            ok = ok && admitted && file_ok && wrong_flags_ok && trunc_invalid;
+        }
+        const std::string name = llm_arch_name(arch);
+        printf("%s: %s state format/admit: %s\n", __func__, name.c_str(), ok ? "OK" : "FAIL");
         failures += ok ? 0 : 1;
     }
 
