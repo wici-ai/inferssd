@@ -7,12 +7,12 @@ import os
 import socket
 import subprocess
 import sys
-import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Optional
+from threading import Event, Thread
+from typing import IO, Any, Optional
 
 from inferssd.launch.types import Resolution
 from inferssd.platform.host import (
@@ -107,6 +107,12 @@ def worker_environment(environment: dict[str, str]) -> dict[str, str]:
     return control
 
 
+def watch_cleanup_notice(pipe: IO[bytes], notice: Event) -> None:
+    with pipe:
+        if pipe.read(1):
+            notice.set()
+
+
 class OwnedProcess:
     def __init__(
         self,
@@ -127,6 +133,7 @@ class OwnedProcess:
         self.host = listening_host(resolution.argv)
         self.connection: Optional[socket.socket] = None
         self.guardian: Optional[subprocess.Popen[bytes]] = None
+        self.cleanup_unconfirmed = Event()
         self._lock: Optional[int] = None
         if Path(policy.stop_path).exists() or (self.directory / "STOP").exists():
             raise InterruptedError("STOP exists before native launch")
@@ -166,12 +173,19 @@ class OwnedProcess:
                         str(descriptor(self._lock)),
                     ],
                     env=worker_environment(dict(resolution.effective_environment)),
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
+                    stdout=subprocess.PIPE if command_mode else log,
+                    stderr=log if command_mode else subprocess.STDOUT,
                     stdin=subprocess.DEVNULL,
                     start_new_session=True,
                     pass_fds=(child_end.fileno(), self._lock),
                 )
+            if command_mode:
+                assert self.guardian.stdout is not None
+                Thread(
+                    target=watch_cleanup_notice,
+                    args=(self.guardian.stdout, self.cleanup_unconfirmed),
+                    daemon=True,
+                ).start()
         except BaseException:
             if self.connection is not None:
                 self.connection.close()
@@ -210,6 +224,15 @@ class OwnedProcess:
             raise RuntimeError("owned server PID has not been published")
         Resources(self.policy).confirm_listener(pid, self.host, port)
 
+    def close_controller(self) -> None:
+        """Close only this controller's handles. The guardian retains its inherited lock."""
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+        if self._lock is not None:
+            os.close(self._lock)
+            self._lock = None
+
     def stop(self) -> None:
         assert self.guardian is not None
         (self.directory / "STOP").touch()
@@ -222,12 +245,7 @@ class OwnedProcess:
             ) from error
         if not cleanup_confirmed(self.directory / "ownership.json"):
             raise RuntimeError("native cleanup receipt is missing or unconfirmed")
-        if self.connection is not None:
-            self.connection.close()
-            self.connection = None
-        if self._lock is not None:
-            os.close(self._lock)
-            self._lock = None
+        self.close_controller()
         receipt = json.loads((self.directory / "ownership.json").read_text(encoding="utf-8"))
         if ended != 0 or receipt.get("status") != "passed":
             reason = receipt.get("error") or f"guardian exited with {ended}"
@@ -259,13 +277,19 @@ def run_owned_command(resolution: Resolution, directory: Path, policy: Policy) -
         resolution, str(directory), policy, reservation=reservation, command_mode=True
     )
     try:
-        while (status := process.poll()) is None:
+        while not process.cleanup_unconfirmed.is_set() and (status := process.poll()) is None:
             forward_output()
-            time.sleep(0.25)
+            process.cleanup_unconfirmed.wait(0.25)
+        if process.cleanup_unconfirmed.is_set():
+            raise RuntimeError(
+                f"native cleanup is unconfirmed for {directory}; guardian retains the device lock"
+            )
     finally:
         try:
-            process.stop()
+            if not process.cleanup_unconfirmed.is_set():
+                process.stop()
         finally:
+            process.close_controller()
             forward_output()
     if status != 0:
         raise RuntimeError(f"owned command exited with status {status}")

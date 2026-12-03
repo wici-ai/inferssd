@@ -220,6 +220,7 @@ def run_guardian(args: argparse.Namespace, specification: dict[str, Any], policy
         args.spec,
     ]
     confirmed = False
+    notified = False
 
     def interrupted() -> bool:
         try:
@@ -228,7 +229,7 @@ def run_guardian(args: argparse.Namespace, specification: dict[str, Any], policy
             return False
         return message == b"" or bool(message)
 
-    def cleanup(path: Path) -> bool:
+    def confirm_scope_cleanup(path: Path) -> bool:
         nonlocal confirmed
         record = scope.stop()
         if record is None:
@@ -246,6 +247,20 @@ def run_guardian(args: argparse.Namespace, specification: dict[str, Any], policy
             confirmed = True
             return True
         return False
+
+    def cleanup(path: Path) -> bool:
+        nonlocal notified
+        try:
+            return confirm_scope_cleanup(path)
+        finally:
+            if not confirmed and not notified and specification.get("command_mode") is True:
+                notified = True
+                # Let the finite controller return even if the volume cannot hold a receipt.
+                # The guardian still retries and retains the inherited lease until proof exists.
+                try:
+                    os.write(sys.stdout.fileno(), b"\x01")
+                except (OSError, ValueError):
+                    pass  # the controller may already have closed its pipe
 
     scope = open_scope(specification, policy, out)
     try:
