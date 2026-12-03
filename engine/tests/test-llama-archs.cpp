@@ -1273,7 +1273,7 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_file_model_and_ctx(cons
 // Writes the GGUF file PATH: the metadata KV and every tensor of MODEL. With NEXTN it also holds the
 // tensors of one NextN block after the model's blocks. Copy the last decoder block's tensors when they
 // use the blk. prefix and always add a NextN-only tensor, including for encoder-only models.
-static void save_model_file(const llama_model * model, const gguf_context * kv, const std::string & path, bool nextn) {
+static void save_model_file(const llama_model * model, const gguf_context * kv, const std::string & path, bool nextn, bool old_ergo_norm = false) {
     gguf_context_ptr out(gguf_init_empty());
     gguf_set_kv(out.get(), kv);
     for (const auto & named : model->tensors_by_name) {
@@ -1282,7 +1282,16 @@ static void save_model_file(const llama_model * model, const gguf_context * kv, 
             continue;
         }
         if (gguf_find_tensor(out.get(), named.first.c_str()) < 0) {
-            gguf_add_tensor(out.get(), named.second);
+            const std::string current_norm = ".ffn_post_shexp_norm.";
+            if (old_ergo_norm && named.first.find(current_norm) != std::string::npos) {
+                auto legacy = *named.second;
+                auto name = named.first;
+                name.replace(name.find(current_norm), current_norm.size(), ".ffn_post_norm_shexp.");
+                ggml_set_name(&legacy, name.c_str());
+                gguf_add_tensor(out.get(), &legacy);
+            } else {
+                gguf_add_tensor(out.get(), named.second);
+            }
         }
     }
     ggml_context_ptr ctx; // holds the NextN tensors until the file is written
@@ -1529,10 +1538,13 @@ static int test_file_ssd(llm_arch target, size_t seed) {
                         throw std::runtime_error("could not construct GGUF fixture");
                     }
                     save_model_file(model.get(), meta.get(), path, false);
+                    if (arch == LLM_ARCH_ERGO) {
+                        save_model_file(model.get(), meta.get(), path + ".legacy", false, true);
+                    }
                 }
-                const auto evaluate = [&](uint64_t weight_budget) {
+                const auto evaluate = [&](const std::string & input, uint64_t weight_budget) {
                     params.ssd_weight_budget = weight_budget;
-                    llama_model_ptr model(llama_model_load_from_file(path.c_str(), params));
+                    llama_model_ptr model(llama_model_load_from_file(input.c_str(), params));
                     if (!model) {
                         throw std::runtime_error("GGUF load failed");
                     }
@@ -1542,9 +1554,13 @@ static int test_file_ssd(llm_arch target, size_t seed) {
                     }
                     return get_test_outputs(model.get(), ctx.get(), tokens, encode);
                 };
-                const auto resident = evaluate(0);
+                const auto resident = evaluate(path, 0);
                 log.counters = nullptr;
-                const auto direct = evaluate(budget);
+                const auto direct = evaluate(path, budget);
+                if (arch == LLM_ARCH_ERGO && (evaluate(path + ".legacy", 0) != resident ||
+                        evaluate(path + ".legacy", budget) != direct)) {
+                    throw std::runtime_error("legacy Ergo shared-expert norms changed the outputs");
+                }
                 const double error = nmse(resident, direct);
                 const auto & io = log.counters;
                 const bool ok = !direct.empty() && std::isfinite(error) && error <= 1e-4 && io.is_object() &&

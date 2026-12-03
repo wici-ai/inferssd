@@ -813,7 +813,8 @@ class MODEL_TENSOR(IntEnum):
     FFN_POST_NORM        = auto()
     ATTN_RESID_SCALE     = auto()
     FFN_RESID_SCALE      = auto()
-    FFN_POST_NORM_SHEXP  = auto()
+    FFN_POST_SHEXP_NORM  = auto()
+    FFN_POST_NORM_SHEXP  = FFN_POST_SHEXP_NORM  # pre-merge Ergo API alias
     FFN_POST_EXP_NORM    = auto()
     FFN_POST_NORM_1      = auto() # gemma4
     FFN_POST_NORM_2      = auto() # gemma4
@@ -2004,7 +2005,7 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.MUDD_UP:                     "blk.{bid}.mudd_up",
     MODEL_TENSOR.ATTN_RESID_SCALE:                    "blk.{bid}.attn_resid_scale",
     MODEL_TENSOR.FFN_RESID_SCALE:                     "blk.{bid}.ffn_resid_scale",
-    MODEL_TENSOR.FFN_POST_NORM_SHEXP:                 "blk.{bid}.ffn_post_norm_shexp",
+    MODEL_TENSOR.FFN_POST_SHEXP_NORM:                 "blk.{bid}.ffn_post_shexp_norm",
     MODEL_TENSOR.FFN_POST_EXP_NORM:                   "blk.{bid}.ffn_post_exp_norm",
     MODEL_TENSOR.FFN_PRE_NORM_2:            "blk.{bid}.pre_ffw_norm_2",  # gemma4
     MODEL_TENSOR.FFN_POST_NORM_1:           "blk.{bid}.post_ffw_norm_1", # gemma4
@@ -5898,7 +5899,7 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_POST_EXP_NORM,
         MODEL_TENSOR.FFN_DOWN_SHEXP,
         MODEL_TENSOR.FFN_UP_SHEXP,
-        MODEL_TENSOR.FFN_POST_NORM_SHEXP,
+        MODEL_TENSOR.FFN_POST_SHEXP_NORM,
     ],
     MODEL_ARCH.NANBEIGE: [
         MODEL_TENSOR.TOKEN_EMBD,

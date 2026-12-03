@@ -14,6 +14,8 @@ inferssd cli -m /ssd/Ergo-IQ2_S-00001-of-00009.gguf --context 256 --no-mmproj \
   -p "The capital of France is" -n 4
 ```
 
+Native conversion uses the GGUF tensor names from merged upstream commit `9b4a75c47316f83f3d14ab8ac1189d9f459b7c26`. The loader also accepts the earlier shared-expert normalization name used by existing conversions.
+
 The llama.cpp team also publishes a seven-shard MXFP4 GGUF totaling 621.97 GB. To run that precision directly, download the complete set and pass its first shard to InferSSD. [Published Ergo MXFP4](https://huggingface.co/ggml-org/Ergo-GGUF/tree/ca71aedd45c61c8e1348ba5e03140a8a8f882b02)
 
 ```sh

@@ -3475,11 +3475,10 @@ class ErgoModel(TextModel):
     @staticmethod
     def _tensor_name(name: str) -> str:
         # many tensors have no .weight / .bias suffix
-        if name.endswith("_proj_scale"):
-            name = name.removesuffix("_scale") + ".scale"  # MXFP4 block scales
-        elif name.endswith(".scale"):
+        # MXFP4 block scales stay paired with their projection until repacking.
+        if name.endswith(".scale"):
             name = name.removesuffix(".scale") + ".weight"
-        elif not name.endswith((".weight", ".bias")):
+        elif not name.endswith((".weight", ".bias", "_proj_scale")):
             name += ".bias" if name.endswith("_bias") else ".weight"
         return name
 
@@ -3541,8 +3540,8 @@ class ErgoModel(TextModel):
         # not a generator: the expert tensors must leave model_tensors before get_tensors() runs
         if not self._is_mxfp4:
             return ()
-        for name in [n for n in self.model_tensors if n.endswith(("feed_forward.up_proj.scale", "feed_forward.down_proj.scale"))]:
-            weight_name = name.removesuffix(".scale") + ".weight"
+        for name in [n for n in self.model_tensors if n.endswith("_proj_scale")]:
+            weight_name = name.removesuffix("_scale") + ".weight"
             self._add_mxfp4_experts(
                 self.map_tensor_name(weight_name), self.model_tensors.pop(weight_name), self.model_tensors.pop(name),
             )

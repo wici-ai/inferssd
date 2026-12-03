@@ -11323,7 +11323,11 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
                             layer.ffn_up_shexp        = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,        "weight", i), {n_embd, n_ff_shexp}, 0);
                             layer.ffn_down_shexp      = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,      "weight", i), {n_ff_shexp, n_embd}, 0);
-                            layer.ffn_post_norm_shexp = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM_SHEXP, "weight", i), {n_embd}, 0);
+                            // GGUFs published before llama.cpp #33485 merged use the earlier tensor name.
+                            const auto norm = tn(LLM_TENSOR_FFN_POST_SHEXP_NORM, "weight", i);
+                            const auto old_norm = tn(LLM_TENSOR_FFN_POST_SHEXP_NORM_LEGACY, "weight", i);
+                            const bool use_old_norm = !ml.get_tensor_meta(norm.str().c_str()) && ml.get_tensor_meta(old_norm.str().c_str());
+                            layer.ffn_post_shexp_norm = create_tensor(use_old_norm ? old_norm : norm, {n_embd}, 0);
                         }
                     }
                 } break;

@@ -412,7 +412,7 @@ struct llama_layer {
     struct ggml_tensor * mudd_up = nullptr;
     struct ggml_tensor * mudd_up_b = nullptr;
     struct ggml_tensor * ffn_resid_scale = nullptr;
-    struct ggml_tensor * ffn_post_norm_shexp = nullptr;
+    struct ggml_tensor * ffn_post_shexp_norm = nullptr;
     struct ggml_tensor * attn_resid_alpha = nullptr;
     struct ggml_tensor * attn_resid_beta  = nullptr;
     struct ggml_tensor * ffn_resid_alpha  = nullptr;

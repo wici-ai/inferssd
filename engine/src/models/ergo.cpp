@@ -96,7 +96,7 @@ llm_build_ergo::llm_build_ergo(const llama_model & model, const llm_graph_params
                     layer.ffn_down_shexp, nullptr, nullptr,
                     NULL,
                     LLM_FFN_RELU_SQR, LLM_FFN_SEQ, il);
-            shexp_out = build_norm(shexp_out, layer.ffn_post_norm_shexp, NULL, LLM_NORM_RMS, il);
+            shexp_out = build_norm(shexp_out, layer.ffn_post_shexp_norm, NULL, LLM_NORM_RMS, il);
             cb(shexp_out, "ffn_shexp_out", il);
 
             cur = ggml_add(ctx0, moe_out, shexp_out);
