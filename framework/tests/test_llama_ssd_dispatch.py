@@ -57,7 +57,7 @@ def test_native_tools_preserve_arguments(windows_package, name, binary):
 def test_inference_aliases_use_the_managed_launch(windows_package, monkeypatch, alias, command):
     launch = Mock(return_value=7)
     monkeypatch.setattr(cli, "run_app", launch)
-    options = ["-m", "model dir/model.gguf", "--context", "256", "--no-mmproj"]
+    options = ["-m", "model dir/model.gguf", "-c", "256", "--no-mmproj"]
     assert cli.main(["llama", alias, *options]) == 7
     managed_args = launch.call_args.args[0]
     assert cli.main([command, *options]) == 7

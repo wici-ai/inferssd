@@ -89,6 +89,7 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
         typed_command.gpu_options(parser)
         parser.add_argument("--port", type=int, default=8080)
         parser.add_argument(
+            "-c",
             "--context",
             type=int,
             help="context in tokens (default: the largest multiple of 8192, up to the model's "
