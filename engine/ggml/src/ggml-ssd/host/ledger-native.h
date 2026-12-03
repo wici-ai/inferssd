@@ -69,6 +69,8 @@ bool process_use(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 #if defined(_WIN32)
 // The process's commit (PrivateUsage), which the kernel holds against a job's memory limits.
 bool commit_use(uint64_t & bytes);
+// The OS currently available commit without assuming pagefile growth.
+bool commit_available(uint64_t & bytes);
 // The video memory the process holds in the local segments of discrete adapters, which WDDM charges to its
 // commit. An adapter is discrete when it also has a non-local segment group and is not an indirect display adapter,
 // which reports the memory of the adapter it renders on; 0 without one.

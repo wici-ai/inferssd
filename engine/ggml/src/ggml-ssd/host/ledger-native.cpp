@@ -207,6 +207,14 @@ bool device_claimable(uint64_t & bytes, const gpu_set & gpus) {
     return discrete_memory(gpus, used, bytes);
 }
 
+bool commit_available(uint64_t & bytes) {
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status)) { return false; }
+    bytes = status.ullAvailPageFile;
+    return true;
+}
+
 bool device_placement_room(uint64_t & bytes, const char * pci_bus_id) {
     uint32_t pci = 0;
     if (!local_pci_address(pci_bus_id, pci)) { return false; }
@@ -224,9 +232,8 @@ bool device_placement_room(uint64_t & bytes, const char * pci_bus_id) {
 
     // A device-local WDDM allocation also consumes Windows commit. Use the current process's commit
     // room to plan the allocation without counting on pagefile growth.
-    MEMORYSTATUSEX status{};
-    status.dwLength = sizeof(status);
-    const uint64_t commit = GlobalMemoryStatusEx(&status) ? uint64_t(status.ullAvailPageFile) : UINT64_MAX;
+    uint64_t commit = UINT64_MAX;
+    (void) commit_available(commit);
     bytes = device_placement_room(local.budget, local.current_usage, commit);
     return true;
 }

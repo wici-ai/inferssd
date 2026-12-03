@@ -72,7 +72,9 @@ public:
 
     // holds the next layers in order while their copies fit in `budget` bytes of the device's memory: the bytes held
     // anew; a layer held gives up its pinned copy. The work queued on the device must not read the matrices meanwhile.
-    size_t hold(size_t budget, void * host, ssd::host::context_client * shared_room = nullptr);
+    // An optional device admission can recheck other live limits before each copy.
+    size_t hold(size_t budget, void * host, ssd::host::context_client * shared_room = nullptr,
+            const std::function<bool(size_t)> & admit_device = {});
     // a pinned copy of the next streamed layer without one, the last in order first (the last to be held again): false
     // when there is none or it cannot be had
     bool pin_next();

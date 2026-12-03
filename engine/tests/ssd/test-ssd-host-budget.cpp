@@ -256,7 +256,26 @@ static void job_limit() {
 }
 #endif
 
+static void dense_wddm_commit() {
+    const uint64_t host_reserve = 640 * MiB; // the shared floor and an outstanding host allocation
+    const uint64_t device_reserve = 1280 * MiB;
+    const uint64_t full_ring = 768 * MiB;
+    const uint64_t held_ring = 512 * MiB;
+    const auto before = dense_device_commit_budget(6000 * MiB, host_reserve, device_reserve, full_ring, held_ring);
+    const auto after = dense_device_commit_budget(6512 * MiB, host_reserve, device_reserve, full_ring, 0);
+    require(before.spare == 3824 * MiB && before.shortage == 0, "live room subtracts only pending streaming workspace");
+    require(after.spare == before.spare, "giving back the paid-for ring preserves the optional layer budget");
+    const auto refreshed = dense_device_commit_budget(3600 * MiB, host_reserve, device_reserve, full_ring, 0);
+    require(refreshed.spare == 912 * MiB && refreshed.spare < 1024 * MiB,
+            "later layers see current commit instead of the earlier placement snapshot");
+    const auto deficit = dense_device_commit_budget(1081 * MiB, 512 * MiB, 1024 * MiB, full_ring, full_ring);
+    require(deficit.spare == 0 && deficit.shortage == 455 * MiB, "a warm ring already counts toward observed commit");
+    const auto empty = dense_device_commit_budget(1536 * MiB, 512 * MiB, 1024 * MiB, full_ring, full_ring + MiB);
+    require(empty.spare == 0 && empty.shortage == 0, "a fully paid larger ring and exact headroom need no reclaim");
+}
+
 int main() {
+    dense_wddm_commit();
     use_tracks_allocation();
     machine();
     explicit_budget();
