@@ -5,11 +5,13 @@ import json
 import sys
 from copy import deepcopy
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from test_launch_strategy import X86_DRIVE, X86_FILE, X86_GPU
 from test_machine_identity import ROCMINFO, amd_card, kfd, ok, write
 from test_strategy_inputs import RuntimeHost, linux_runtime, muse_like, recorded_facts
+from test_windows_platform import FakeSystem, WindowsHost
 
 from inferssd.app import command as app_command
 from inferssd.app import magi2
@@ -349,6 +351,93 @@ def test_preview_keeps_dense_gpu_graph_when_experts_need_cpu(preview, tmp_path):
 
 @pytest.mark.parametrize("preview", ("CUDA",), indirect=True)
 @pytest.mark.parametrize("profile", (True, False))
+def test_preview_windows_rocm_resident_dense_uses_cpu_experts(
+    preview, tmp_path, monkeypatch, profile
+):
+    _, model, found, receipts, _, _ = preview
+    device = dict(
+        name="ROCm0",
+        backend="ROCm",
+        free_bytes=24 << 30,
+        gpu_experts=False,
+        pci_bus_id="0000:03:00.0",
+        resident_working_bytes=12 << 30,
+    )
+    found["devices"] = [device]
+    # Only the measured candidate fits, not the older generic working-set estimate.
+    found["minimum_workspace_bytes"] = 24 << 30
+    host = WindowsHost(tmp_path, FakeSystem())
+    assert read_runtime(host=host, rocm_pci=(device["pci_bus_id"],)).gpus == ()
+    artifacts = magi2.LiveArtifacts.__call__
+
+    def windows_artifacts(self, fact):
+        if fact.name == "gpu_available":
+            return Reply(False)
+        if fact.name == "runtime_facts":
+            self.native.strategy_host = host
+            return self.native(fact)
+        return artifacts(self, fact)
+
+    monkeypatch.setattr(magi2.LiveArtifacts, "__call__", windows_artifacts)
+    monkeypatch.setattr(magi2, "host_platform", lambda: "windows")
+    monkeypatch.setattr(app_command, "host_platform", lambda: "windows")
+    fixture = Path(__file__).parent / "fixtures/machine/windows-x64-igpu.json"
+    monkeypatch.setattr(
+        magi2, "characteristics", lambda *args: dumps(load(fixture)) if profile else None
+    )
+
+    path = tmp_path / "input.ssd"
+
+    def preview_device(requested, budget="auto", reserve=0):
+        path.write_text(
+            f"inferssd-settings 1\nvram.budget = {budget}\nvram.reserve_mib = {reserve}\n"
+        )
+        args = preview_arguments("native", model, 16, 16, 1, path, requested, None, tmp_path)
+        return dict(zip(args[::2], args[1::2]))
+
+    for requested in (None, "ROCm0"):
+        for budget in ("auto", 0):
+            native = preview_device(requested, budget)
+            assert native["--device"] == "ROCm0"
+            assert "--dense-device-budget" not in native
+            assert receipts[-1]["device_uuid"] is None
+            assert ("skipped" not in receipts[-1]) == profile
+            settings = parse((tmp_path / "preview.ssd").read_text(), platform="windows")
+            costs = dict(settings.at("place.costs").value)
+            assert "link_gbps" not in costs and "pageable_gbps" not in costs
+            assert settings.at("vram.budget").value == 0
+            assert settings.at("vram.reserve_mib").value == 0
+
+    with pytest.raises(ValueError, match="device ROCm0 cannot run this graph"):
+        preview_device("ROCm0", budget=128)
+
+    device["free_bytes"] = 16 << 30
+    assert preview_device("ROCm0", reserve=4096)["--device"] == "ROCm0"
+    assert preview_device(None, budget=0, reserve=4097)["--device"] == "CPU"
+    with pytest.raises(ValueError, match="typed GPU execution requires the GPUs"):
+        preview_device(None, reserve=4097)
+    with pytest.raises(ValueError, match="device ROCm0 cannot run this graph"):
+        preview_device("ROCm0", reserve=4097)
+
+
+def test_preview_missing_tier_reading_refuses_unmeasured_or_expert_routes(tmp_path):
+    device = Device("ROCm0", "ROCm", 24 << 30, gpu_experts=False, resident_working_bytes=12 << 30)
+    runtime = read_runtime(host=WindowsHost(tmp_path, FakeSystem()))
+    for platform, candidate in (
+        ("linux", device),
+        ("windows", replace(device, name="CUDA0", backend="CUDA")),
+        ("windows", replace(device, gpu_experts=True)),
+        ("windows", replace(device, resident_working_bytes=None)),
+        ("windows", replace(device, resident_working_bytes=0)),
+        ("windows", replace(device, resident_working_bytes=None, staged_working_bytes=6 << 30)),
+    ):
+        graph = WholeGraph("CPU", (candidate,), 12 << 30)
+        placement = place_graph(graph, None, runtime, None, "auto", False, platform=platform)
+        assert placement.device == "CPU"
+
+
+@pytest.mark.parametrize("preview", ("CUDA",), indirect=True)
+@pytest.mark.parametrize("profile", (True, False))
 def test_preview_uses_effective_cuda_room_for_staged_dense_blocks(
     preview, tmp_path, monkeypatch, profile
 ):
@@ -414,7 +503,13 @@ def test_preview_metal_staging_uses_shared_host_allowance(preview):
 
     def placement(available):
         return place_graph(
-            workload, None, replace(runtime, available_bytes=available), None, "auto", False
+            workload,
+            None,
+            replace(runtime, available_bytes=available),
+            None,
+            "auto",
+            False,
+            platform="darwin",
         )
 
     staged = placement(4 << 30)
@@ -444,7 +539,7 @@ def test_preview_private_metal_prices_the_measured_workspace(preview):
 
     def placement(room):
         candidates = replace(workload, devices=(replace(metal, free_bytes=room),))
-        return place_graph(candidates, None, runtime, None, "auto", False)
+        return place_graph(candidates, None, runtime, None, "auto", False, platform="darwin")
 
     assert placement(resident_and_persistent).device == "CPU"
     assert placement(measured - 1).device == "CPU"
