@@ -5223,10 +5223,6 @@ bool llama_host_reserve(llama_context * ctx, size_t bytes) {
     return ctx->host_reserve(bytes);
 }
 
-const ssd::runtime_services * llama_ssd_context_services(const llama_context * ctx) {
-    return ctx ? ctx->ssd_services() : nullptr;
-}
-
 llama_ssd_host_reservation * llama_ssd_host_reserve(
         llama_context * ctx, size_t bytes, char * error, size_t size) {
     if (error && size) { error[0] = '\0'; }

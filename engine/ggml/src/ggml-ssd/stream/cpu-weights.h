@@ -10,8 +10,6 @@ extern "C" {
 struct ggml_ssd_weights;
 size_t ggml_ssd_weights_minimum_budget(void);
 struct ggml_ssd_weights * ggml_ssd_weights_create(size_t budget);
-struct ggml_ssd_weights * ggml_ssd_weights_share(const struct ggml_ssd_weights * weights);
-size_t ggml_ssd_weights_budget(const struct ggml_ssd_weights * weights);
 // Staging and cache capacity still unmaterialized, beyond the bytes already charged to the host.
 size_t ggml_ssd_weights_unallocated_bytes(const struct ggml_ssd_weights * weights);
 void ggml_ssd_weights_free(struct ggml_ssd_weights * weights);
