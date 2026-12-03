@@ -23,8 +23,6 @@ from inferssd.version import line, report
 NATIVE_LLAMA_TOOLS = (
     "batched-bench",
     "bench",
-    "cli",
-    "completion",
     "cvector-generator",
     "diffusion-cli",
     "export-lora",
@@ -38,7 +36,14 @@ NATIVE_LLAMA_TOOLS = (
     "tokenize",
     "tts",
 )
-NATIVE_LLAMA_ALIASES = {"client": "cli", "complete": "completion", "serve": "server"}
+MANAGED_LLAMA_COMMANDS = {
+    "cli": "cli",
+    "client": "cli",
+    "complete": "cli",
+    "completion": "cli",
+    "serve": "serve",
+    "server": "serve",
+}
 
 
 def utf8_output() -> None:
@@ -50,16 +55,17 @@ def utf8_output() -> None:
 
 
 def run_llama(arguments: Sequence[str]) -> int:
-    """Run the named tool from the same engine build and preserve its arguments."""
+    """Use the managed launcher for inference and the bundled executable for other tools."""
     if not arguments or list(arguments) in (["help"], ["-h"], ["--help"]):
         print(
             "usage: inferssd llama {"
-            + ",".join((*NATIVE_LLAMA_TOOLS, "server", "version"))
+            + ",".join((*MANAGED_LLAMA_COMMANDS, *NATIVE_LLAMA_TOOLS, "version"))
             + "} ..."
         )
         return 0
-    tool = NATIVE_LLAMA_ALIASES.get(arguments[0], arguments[0])
-    options = list(arguments[1:])
+    tool, *options = arguments
+    if tool in MANAGED_LLAMA_COMMANDS:
+        return main([MANAGED_LLAMA_COMMANDS[tool], *options])
     if tool in ("version", "--version") and not options:
         tool, options = "server", ["--version"]
     if tool != "server" and tool not in NATIVE_LLAMA_TOOLS:
