@@ -3135,9 +3135,13 @@ static enum ggml_ssd_node_status ggml_cpu_ssd_compute_node(const struct ggml_com
         tp->ssd_accel_done = false;
         const bool staged_matmul = tp->ssd_tensor != NULL && node->op == GGML_OP_MUL_MAT &&
             ggml_ssd_tensor_is_weight(node->src[0]) && !ggml_ssd_tensor_is_weight(node->src[1]);
-        if ((node->flags & GGML_SSD_STAGED_DEVICE) && tp->ssd_batch != NULL && staged_matmul && !tp->cplan->use_ref) {
-            tp->ssd_accel_done = ggml_ssd_node_try_batch(tp->ssd_node, tp->ssd_tensor, tp->ssd_batch);
-        } else if ((node->flags & GGML_SSD_STAGED_BLAS) && tp->ssd_blas != NULL && staged_matmul && !params->use_ref) {
+        const int32_t executor = node->flags & GGML_SSD_STAGED_MASK;
+        if (staged_matmul && !params->use_ref && executor == GGML_SSD_STAGED_DEVICE) {
+            if (tp->ssd_batch) {
+                tp->ssd_accel_done = ggml_ssd_node_try_batch(tp->ssd_node, tp->ssd_tensor, tp->ssd_batch);
+            }
+        } else if (staged_matmul && !params->use_ref && tp->ssd_blas &&
+                (executor == GGML_SSD_STAGED_BLAS || executor == 0)) {
             const size_t bytes = tp->ssd_blas->workspace(tp->ssd_tensor);
             if (bytes != SIZE_MAX) {
                 void * work = bytes == 0 ? NULL : ggml_ssd_node_blas_workspace(tp->ssd_node, bytes);
