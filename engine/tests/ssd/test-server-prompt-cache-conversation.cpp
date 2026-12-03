@@ -1201,6 +1201,69 @@ static void test_responses_user_skills_move() {
     require(context_of(convert(odd)) == odd + "\n\n" + permissions, "another layout: as sent");
 }
 
+static void test_prompt_only_fast_path() {
+    auto verify = [](const std::string & src, const common_chat_templates_inputs & base) {
+        common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr, src));
+        common_chat_templates_inputs full_in = base;
+        full_in.prompt_only = false;
+        const auto full = common_chat_templates_apply(tmpls.get(), full_in);
+
+        common_chat_templates_inputs probe_in = base;
+        probe_in.prompt_only = true;
+        const auto probe = common_chat_templates_apply(tmpls.get(), probe_in);
+
+        require(probe.prompt == full.prompt, "prompt_only prompt diverged from full render");
+        require(probe.prompt_input_spans.size() == full.prompt_input_spans.size(),
+                "prompt_only span count diverged from full render");
+        for (size_t i = 0; i < full.prompt_input_spans.size(); ++i) {
+            require(probe.prompt_input_spans[i].offset == full.prompt_input_spans[i].offset &&
+                    probe.prompt_input_spans[i].length == full.prompt_input_spans[i].length,
+                    "prompt_only input spans diverged from full render");
+        }
+        require(probe.parser.empty() && probe.grammar.empty(),
+                "prompt_only fast path unexpectedly constructed parser or grammar");
+    };
+
+    common_chat_msg sys;
+    sys.role = "system";
+    sys.content = "System instructions.";
+    common_chat_msg user;
+    user.role = "user";
+    user.content = "Hello";
+
+    common_chat_tool tool;
+    tool.name = "lookup";
+    tool.description = "Look up a key.";
+    tool.parameters = R"({"type":"object","properties":{"key":{"type":"string"}},"required":["key"]})";
+
+    // Autoparser (ChatML/Qwen-like) template
+    const std::string chatml =
+        "{%- for m in messages -%}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{%- endfor -%}"
+        "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+    for (bool add_gen : { false, true }) {
+        common_chat_templates_inputs in;
+        in.messages = { sys, user };
+        in.tools = { tool };
+        in.use_jinja = true;
+        in.add_generation_prompt = add_gen;
+        verify(chatml, in);
+    }
+
+    // Gemma 4 template with <turn|>\n -> <|turn>model\n completion on add_generation_prompt
+    const std::string gemma4 =
+        "{#- OpenAI Chat Completions: test -#}"
+        "{%- for m in messages -%}<|turn>{{ m['role'] }}\n{{ m['content'] }}<turn|>\n{%- endfor -%}"
+        "{%- if tools -%}{# <|call: #}{%- endif -%}";
+    for (bool add_gen : { false, true }) {
+        common_chat_templates_inputs in;
+        in.messages = { sys, user };
+        in.tools = { tool };
+        in.use_jinja = true;
+        in.add_generation_prompt = add_gen;
+        verify(gemma4, in);
+    }
+}
+
 int main() {
     try {
         test_supersedes();
@@ -1218,6 +1281,7 @@ int main() {
         test_chatgpt_project_shares_the_context();
         test_responses_environment_date_at_end();
         test_responses_user_skills_move();
+        test_prompt_only_fast_path();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

@@ -717,7 +717,7 @@ llama_tokens tokenize_chat_prompt(const llama_vocab * vocab, const json & data, 
             throw std::invalid_argument("This legacy template cannot track literal control tokens; enable Jinja");
         }
     }
-    const auto text = data.at("prompt").get<std::string>();
+    const auto & text = data.at("prompt").get_ref<const std::string &>();
     std::vector<llama_tokenize_input_span> spans;
     for (const auto & span : data.at("chat_input_spans")) {
         spans.push_back({span.at(0).get<int32_t>(), span.at(1).get<int32_t>()});
@@ -725,12 +725,18 @@ llama_tokens tokenize_chat_prompt(const llama_vocab * vocab, const json & data, 
     if (text.size() > size_t(INT32_MAX) || spans.size() > size_t(INT32_MAX)) {
         throw std::invalid_argument("Chat prompt exceeds tokenizer byte limit");
     }
-    int32_t count = llama_tokenize_with_input_spans(vocab, text.data(), int32_t(text.size()),
-        nullptr, 0, add_special, spans.data(), int32_t(spans.size()));
+    // Typical prompts fit in half their byte length. Size once and retry with the exact count only when denser.
+    llama_tokens tokens(text.size() / 2 + 8);
+    const auto tokenize = [&] {
+        return llama_tokenize_with_input_spans(vocab, text.data(), int32_t(text.size()),
+                tokens.data(), int32_t(tokens.size()), add_special, spans.data(), int32_t(spans.size()));
+    };
+    int32_t count = tokenize();
     if (count == INT32_MIN) throw std::invalid_argument("Invalid chat input spans");
-    llama_tokens tokens(size_t(-count));
-    count = llama_tokenize_with_input_spans(vocab, text.data(), int32_t(text.size()),
-        tokens.data(), int32_t(tokens.size()), add_special, spans.data(), int32_t(spans.size()));
+    if (count < 0) {
+        tokens.resize(size_t(-count));
+        count = tokenize();
+    }
     if (count < 0) throw std::runtime_error("Chat tokenization failed");
     tokens.resize(count);
     return tokens;
@@ -1727,6 +1733,9 @@ json oaicompat_chat_params_parse(
 
     // Apply chat template to the list of messages
     auto chat_params = common_chat_templates_apply(opt.tmpls.get(), inputs);
+    // Subsequent renders below only read the rendered prompt (and input spans for the shown-tools prompt);
+    // the parser and grammar already came from the full render above.
+    inputs.prompt_only = true;
     // The tools the user's context offers (SERVER_CONTEXT_TOOLS) are in the grammar and the parser of the reply, which
     // take every tool, and not in the template's list of tools: the prompt, and its prefixes below, leave them out.
     if (inputs.tools.size() > n_shown_tools) {
