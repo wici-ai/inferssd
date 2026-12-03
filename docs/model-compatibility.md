@@ -30,6 +30,8 @@ The original family comparison used InferSSD [`c4dcdb2`](https://github.com/wici
 | Granite 4 Vision | `granite4_vision` uses the native vision and SSD paths. The complete F16 projector returned identical resident and SSD embeddings on three images. Relative L2 difference from the upstream CPU reference was below 0.70%. |
 | SenseNova U1 | `sensenova_u1` for native text and image understanding. The complete F16 projector matched between resident and SSD placement. The full IQ1_S release showed differences from upstream on image responses. |
 | Metis 1.6 and Raon-1 mini | `metis16` and `raon1`. Trained model slices produced matching output tokens with resident weights and 2 MiB SSD staging on macOS and Windows. |
+| Gemma 4 Assistant | `gemma4-assistant` for speculative decoding with a compatible Gemma 4 target. The sidecar reads the target’s full and sliding-window KV caches. The published E2B assistant was exercised with a trained target slice. |
+| DFlash and EAGLE-3 speculative decoding | `dflash` and `eagle3`. Use a compatible draft and target pair. Regular DFlash and EAGLE-3 were tested with small Qwen targets. DFlash2, DSpark and LiLiCorr require separate runtime implementations. |
 | Amazon Ergo | `ergo` ([conversion and inference](ergo.md)) |
 | Recursive Superintelligence Flint | `flint` ([GGUF checkpoint](https://huggingface.co/unsloth/flint-GGUF/tree/20468edfc38ab43d6914cc88b08cbecb05d0fc62)) |
 | Talkie 1930 | `talkie` ([GGUF checkpoint](https://huggingface.co/mradermacher/talkie-1930-13b-it-hf-i1-GGUF/tree/300e21c00da3c792adea0fd38ac5fe4219195b0b)) |
