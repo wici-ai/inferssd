@@ -120,7 +120,9 @@ struct mtmd_projector_placement {
     size_t tensor_bytes;      // logical weights selected by the requested loader
     size_t resident_bytes;    // logical weights that fit on the device
     size_t allocation_bytes;  // backend allocation including alignment and type-specific padding
+    size_t companion_bytes;   // separately loaded models in the same GGUF
 };
+// CPU and shared-memory devices return the selected weight sizes and zero discrete-device allocation.
 MTMD_API bool mtmd_projector_fit(const char * mmproj_fname, ggml_backend_dev_t device, size_t available,
                                  bool generation, bool speaker_requested, struct mtmd_projector_placement * result);
 // Logical projector weight bytes that can reside on a discrete device given the remaining allocation budget in bytes.
