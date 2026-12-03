@@ -9391,7 +9391,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
     ml.tensor_buft_overrides = original_tensor_buft_overrides;
 
-    if (use_mmap_buffer) {
+    if (use_mmap_buffer || !mapped_bufs.empty()) {
         for (auto & mapping : ml.mappings) {
             pimpl->mappings.emplace_back(std::move(mapping));
         }
