@@ -242,9 +242,8 @@ static preview_denoise_stats run_preview_denoiser_impl(
         throw std::invalid_argument("invalid materialized model or MAGI-2 Preview request tensor spans");
     }
     const auto * layout_abi = runtime.layout.abi();
-    if (!layout_abi || layout_abi->n_layers != preview_layers - 4 ||
-            (target != cpu && !runtime.services.gpu)) {
-        throw std::invalid_argument("MAGI-2 Preview must use its native SSD context and requested GPU provider");
+    if (!layout_abi || layout_abi->n_layers != preview_layers - 4) {
+        throw std::invalid_argument("MAGI-2 Preview must use its native SSD expert context");
     }
     const llama_diffusion::flow_unipc_schedule schedule(preview_training_steps, steps, preview_flow_shift);
     const ggml_backend_buffer_type_t buft = ggml_backend_sched_get_buffer_type(sched, target);

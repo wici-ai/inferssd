@@ -96,7 +96,6 @@ uint64_t resident_device_working_bytes(llama_magi2_preview_model & model, ggml_b
     probe.target = probe.gpu.get();
     probe.runtime = model.make_runtime(*options);
     probe.runtime->attach_backend(probe.target, LLAMA_SPLIT_MODE_NONE);
-    if (!probe.runtime->services.gpu) { throw std::runtime_error("cannot attach the MAGI-2 workspace probe"); }
     probe.bind_graph(model);
     return llama_magi2::preview_resident_working_bytes(model, probe.experts.primary(),
         probe.sched.get(), probe.cpu.get(), probe.target, layout, steps);
@@ -239,7 +238,9 @@ bool llama_magi2_preview_facts_for_request(const char * manifest, int32_t width,
             const auto get = reinterpret_cast<ssd::gpu::get_provider_v1>(
                     ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_provider_v1"));
             const auto * provider = get_dev ? get_dev(dev) : get ? get() : nullptr;
-            if (!provider || provider->version != 2 || provider->size != sizeof(*provider)) { continue; }
+            if (provider && (provider->version != 2 || provider->size != sizeof(*provider))) {
+                continue;
+            }
             using device_support = bool (*)(ggml_backend_dev_t);
             const auto bf16 = reinterpret_cast<device_support>(
                     ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_bf16_output_inner"));
@@ -249,13 +250,14 @@ bool llama_magi2_preview_facts_for_request(const char * manifest, int32_t width,
             ggml_backend_dev_get_props(dev, &props);
             // Native BF16 expert support is independent of the ordinary
             // graph. The scheduler decides each graph operation's backend.
-            const bool graph_experts = !provider->residency &&
+            const bool graph_experts = provider && !provider->residency &&
                 (type == GGML_BACKEND_DEVICE_TYPE_IGPU || props.caps.buffer_from_host_ptr);
+            const bool gpu_experts = provider && (bf16 ? bf16(dev) : graph_experts);
             const auto buft = ggml_backend_dev_buffer_type(dev);
             if (!buft) { continue; }
             const uint64_t request_bytes = preview_request_bytes(request, steps, buft);
             json candidate = {{"name", props.name}, {"backend", ggml_backend_reg_name(reg)},
-                {"free_bytes", props.memory_free}, {"gpu_experts", bf16 ? bf16(dev) : graph_experts},
+                {"free_bytes", props.memory_free}, {"gpu_experts", gpu_experts},
                 {"pci_bus_id", props.device_id ? json(props.device_id) : json(nullptr)},
                 {"shared_memory", shared ? shared(dev) : type == GGML_BACKEND_DEVICE_TYPE_IGPU}};
             if (llama_ssd_device_streams(dev)) {
@@ -379,9 +381,6 @@ llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
         result->runtime = result->model->make_runtime(*options);
         if (result->gpu) {
             result->runtime->attach_backend(result->target, LLAMA_SPLIT_MODE_NONE);
-            if (!result->runtime->services.gpu) {
-                throw std::runtime_error("requested GPU lacks a native InferSSD expert provider");
-            }
         }
         const auto resident_type = ggml_backend_get_default_buffer_type(result->target);
         const uint64_t workspace = budget ? llama_magi2::preview_request_bytes(

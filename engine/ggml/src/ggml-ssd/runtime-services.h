@@ -23,5 +23,7 @@ struct runtime_services {
     const store::source_view * source = nullptr;
     void * gpu_transport = nullptr;
     size_t gpu_reserve_bytes = 0;
+    // A backend can compute dense graphs in shared memory without an expert provider.
+    bool dense_gpu_shares_host_memory = false;
 };
 }  // namespace ssd

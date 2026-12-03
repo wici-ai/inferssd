@@ -2,6 +2,7 @@
 #include "llama-magi2.h"
 
 #if defined(LLAMA_MAGI2_TEST_SCHEMA)
+#include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
 #include "llama-graph.h"
 #include "models/magi2-preview-denoiser.h"
@@ -66,6 +67,31 @@ static void require(bool condition, const char * message) {
 static std::string sha_hex(const void * data, size_t bytes);
 
 #if defined(LLAMA_MAGI2_TEST_SCHEMA)
+static void test_dense_device_without_expert_provider() {
+    char error[256]{};
+    const std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(
+        llama_ssd_options_create(nullptr, nullptr, 0, nullptr, error, sizeof(error)), llama_ssd_options_free);
+    require(bool(options), error);
+    ggml_backend_reg registry{};
+    ggml_backend_device device{};
+    device.reg = &registry;
+    device.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_IGPU; };
+    ggml_backend dense{};
+    dense.device = &device;
+    llama_ssd_context runtime(*options);
+    runtime.attach_backend(&dense, LLAMA_SPLIT_MODE_NONE);
+    require(!runtime.services.gpu && !runtime.services.gpu_transport && runtime.services.dense_gpu_shares_host_memory,
+        "a shared dense GPU without an expert provider did not preserve CPU expert placement and host accounting");
+
+    const auto get_cpu = reinterpret_cast<ssd::cpu::get_api_v2>(
+        ggml_backend_reg_get_proc_address(ggml_backend_cpu_reg(), "ggml_backend_cpu_ssd_api_v2"));
+    require(get_cpu && ssd::cpu::valid(get_cpu()), "cannot find native SSD CPU admission API");
+    const auto envelope = get_cpu()->take_room(nullptr, &runtime.settings, &runtime.services, 0, 0, UINT64_MAX);
+    const auto combined = runtime.services.host->dram_bytes(4096, 8192);
+    require(bool(envelope) && bool(combined) && combined.value == 12288,
+        "dense GPU allocation without an expert provider bypassed shared host accounting");
+}
+
 static void reject_invalid_cpu_weight_sources(const char * fixture_path) {
     const std::unique_ptr<ggml_ssd_weights, decltype(&ggml_ssd_weights_free)> weights(
         ggml_ssd_weights_create(ggml_ssd_weights_minimum_budget()), ggml_ssd_weights_free);
@@ -667,6 +693,7 @@ static native_smoke_conditioning read_native_conditioning(const char * manifest)
 int main(int argc, char ** argv) {
     try {
 #if defined(LLAMA_MAGI2_TEST_SCHEMA)
+        test_dense_device_without_expert_provider();
         constexpr uint64_t mib = 1 << 20;
         const auto select = [mib](uint64_t available) {
             const auto room = ssd::host::dense_device_commit_budget(available, 512 * mib, 384 * mib, 32 * mib, 32 * mib);

@@ -8,6 +8,7 @@
 #include "ggml-ssd/host/ledger.h"
 #endif
 #include "ggml-ssd/gpu/provider.h"
+#include "ggml-ssd/gpu/shared-memory.h"
 #include "ggml-ssd/gpu/transport.h"
 #if defined(LLAMA_SSD_STORE)
 #include "ggml-ssd/store/index.h"
@@ -257,6 +258,7 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
         const auto used = host->use_gpu(props.device_id);
         if (!used) { throw std::runtime_error(used.error); }
     }
+    services.dense_gpu_shares_host_memory |= ssd::gpu::shares_host_memory(dev);
     const auto registry = ggml_backend_dev_backend_reg(dev);
     const auto get_dev = reinterpret_cast<ssd::gpu::get_dev_provider_v1>(
         ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_provider_v1"));
@@ -264,9 +266,9 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
         ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_provider_v1"));
     // A backend without the provider (the CPU) has no GPU tier: a GPU there runs
     // the dense layers, and the CPU sink every routed expert.
-    if (!get_dev && !get) { return; }
-    const auto * provider = get_dev ? get_dev(dev) : get();
-    if (!provider || provider->version != 2 || provider->size != sizeof(*provider) ||
+    const auto * provider = get_dev ? get_dev(dev) : get ? get() : nullptr;
+    if (!provider) { return; }
+    if (provider->version != 2 || provider->size != sizeof(*provider) ||
             !provider->device_is_unified || !provider->device_ordinal || !provider->attach_services || !provider->stream) {
         throw std::runtime_error("GPU backend has no compatible SSD provider table");
     }

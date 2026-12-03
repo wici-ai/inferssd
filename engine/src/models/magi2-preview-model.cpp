@@ -251,8 +251,8 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
     const bool host = ggml_backend_buft_is_host(resident_type);
     auto * dev = ggml_backend_buft_get_device(resident_type);
     const auto & services = runtime.services_for(dev);
-    if (!host && (!dev || !services.gpu)) {
-        throw std::runtime_error("attach the resident GPU to the native SSD context before MAGI-2 materialization");
+    if (!host && !dev) {
+        throw std::runtime_error("MAGI-2 resident buffer type has no device");
     }
     const auto reserve = [&](uint64_t host_bytes, uint64_t device_bytes) {
         auto room = api->take_room(nullptr, &runtime.settings, &services, host_bytes, device_bytes, UINT64_MAX);
