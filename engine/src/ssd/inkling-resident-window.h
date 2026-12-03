@@ -32,9 +32,15 @@ struct window {
         if (!reg) {
             return false;
         }
+        using supports_fn = bool (*)(ggml_backend_dev_t);
+        auto supports = (supports_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_supports_inkling_resident");
+        if (!supports) {
+            return false;
+        }
         for (int i = 0; i < ggml_backend_sched_get_n_backends(s); ++i) {
             auto * b = ggml_backend_sched_get_backend(s, i);
-            if (ggml_backend_dev_backend_reg(ggml_backend_get_device(b)) == reg) {
+            auto * dev = ggml_backend_get_device(b);
+            if (ggml_backend_dev_backend_reg(dev) == reg && supports(dev)) {
                 metal = b;
                 break;
             }
