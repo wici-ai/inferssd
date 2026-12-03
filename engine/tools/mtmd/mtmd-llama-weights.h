@@ -15,6 +15,7 @@ public:
 
     const gguf_context * metadata() const;
     const ggml_tensor * tensor(const std::string & name) const;
+    static bool is_stack_tensor(const std::string & local_name);
     llama_model * load(gguf_context * model, const std::string & prefix, size_t n_tensors,
             llama_model_params placement, ggml_ssd_weights * weights);
 

@@ -320,6 +320,21 @@ static bool ggml_backend_cpu_set_ssd_runtime_services(
     return true;
 }
 
+static bool ggml_backend_cpu_staged_eligible(ggml_backend_t cpu, const ggml_tensor * op,
+        ggml_backend_t backend, int32_t executor) {
+    const auto * ctx = static_cast<const ggml_backend_cpu_context *>(cpu->context);
+    size_t workspace_room = 0;
+    // Bounded row views use the reference dot product and strided output.
+    if (ctx->use_ref || !ggml_ssd_node_staging_room(op, &workspace_room)) {
+        return false;
+    }
+    if (executor == GGML_SSD_STAGED_DEVICE) {
+        return ctx->ssd_batch.backend == backend && ctx->ssd_batch.compute;
+    }
+    const auto * blas = ctx->ssd_blas;
+    return executor == GGML_SSD_STAGED_BLAS && blas && blas->backend == backend && blas->workspace(op) <= workspace_room;
+}
+
 static void ggml_backend_cpu_set_ssd_blas(ggml_backend_t backend, const ggml_ssd_blas * blas) {
     GGML_ASSERT(ggml_backend_is_cpu(backend));
     static_cast<ggml_backend_cpu_context *>(backend->context)->ssd_blas = blas;
@@ -921,6 +936,9 @@ static const ssd::cpu::api_v2 * ggml_backend_cpu_ssd_api_v2() {
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_cpu_set_ssd_runtime_services") == 0) {
         return (void *) ggml_backend_cpu_set_ssd_runtime_services;
+    }
+    if (strcmp(name, "ggml_backend_cpu_ssd_staged_eligible") == 0) {
+        return (void *) ggml_backend_cpu_staged_eligible;
     }
     if (strcmp(name, "ggml_backend_cpu_set_ssd_blas") == 0) {
         return (void *) ggml_backend_cpu_set_ssd_blas;

@@ -40,13 +40,17 @@ const ggml_tensor * mtmd_llama_weights::tensor(const std::string & name) const {
     return it == extents.end() ? nullptr : it->second.tensor;
 }
 
+bool mtmd_llama_weights::is_stack_tensor(const std::string & local_name) {
+    return local_name.rfind("blk.", 0) == 0 || local_name.rfind("output_norm.", 0) == 0;
+}
+
 llama_model * mtmd_llama_weights::load(gguf_context * model, const std::string & prefix, size_t n_tensors,
         llama_model_params placement, ggml_ssd_weights * weights) {
     selected.clear();
     for (auto it = extents.lower_bound(prefix); it != extents.end() && it->first.rfind(prefix, 0) == 0; ++it) {
         auto copy = *it->second.tensor;
         const std::string name = it->first.substr(prefix.size());
-        if (name.rfind("blk.", 0) != 0 && name.rfind("output_norm.", 0) != 0) {
+        if (!is_stack_tensor(name)) {
             continue;
         }
         ggml_set_name(&copy, name.c_str());
