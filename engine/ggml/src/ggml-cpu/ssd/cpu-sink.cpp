@@ -393,6 +393,7 @@ static ssd::host::expert_cache_options sink_cache_options(
     out.gpu_tier = (sink_layout_all_gated(layout) || sink_layout_uses_ungated_gpu_decode(value, layout)) &&
         (value.production ? tier && tier->tier_bytes(value.has_gpu) && value.gpu.residency : value.policy.vram_budget != 0);
     const auto & policy = value.policy;
+    if (!value.production && policy.cache_retention_pressure) { out.retention_pressure = policy.cache_retention_pressure; }
     out.cache_policy = policy.cache_policy;
     out.cache_allocation = policy.cache_allocation;
     out.cache_keep = policy.cache_keep;
@@ -1587,6 +1588,10 @@ struct ssd_cpu_sink {
             }
             jobs.push_back(std::move(job));
         }
+        if (cache.retention_blocked) {
+            for (const auto & job : jobs) { cache.prefetch_done(job->entry, job->generation, false); }
+            return;
+        }
         if (jobs.empty()) { return; }
         {
             std::lock_guard<std::mutex> lock(prefetch.mutex);
@@ -2099,12 +2104,16 @@ struct ssd_cpu_sink {
                     batch.push_back(r);
                 }
             }
-            // the reserved slots go back empty if the reads cannot finish
-            try { read_bytes += preload_all(reads, depth, batch); }
-            catch (...) { for (const auto & r : batch) { cache.prefetch_done(r.entry, cache.generation, false, false); } throw; }
-            for (const auto & r : batch) {
-                cache.prefetch_done(r.entry, cache.generation, !r.failed, false);
-                if (r.failed) { ++failed; } else { ++ram_experts; }
+            if (cache.retention_blocked) {
+                cache.release_retention();
+            } else {
+                // the reserved slots go back empty if the reads cannot finish
+                try { read_bytes += preload_all(reads, depth, batch); }
+                catch (...) { for (const auto & r : batch) { cache.prefetch_done(r.entry, cache.generation, false, false); } throw; }
+                for (const auto & r : batch) {
+                    cache.prefetch_done(r.entry, cache.generation, !r.failed, false);
+                    if (r.failed) { ++failed; } else { ++ram_experts; }
+                }
             }
         }
         GGML_LOG_INFO("[ssd_cpu_sink_preload] layers=%zu tier_slots=%zu tier_experts=%llu ram_experts=%llu failed=%llu "
@@ -3523,6 +3532,11 @@ struct ssd_cpu_sink {
         }
         r.declined = candidates.size() - skipped - plan.size();
         lookahead.unresolved += unresolved;
+        if (cache.retention_blocked) {
+            for (const auto & read : plan) { cache.prefetch_restore(read.entry, read.generation, read.prior); }
+            lookahead.fresh_room.cancel();
+            return;
+        }
         if (plan.empty()) { return; } // none resolves (the last routed layer's call), none pays, or no slot
         // the slots' bytes: the arena is mapped by now
         for (auto & read : plan) {
@@ -4542,6 +4556,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         // CPU-consumed RAM leases were released immediately. Transient GPU
         // sources remain leased until finish drained H2D and compute.
         sink->cache.release_prefill_leases(sink->requests);
+        if (sink->cache.retention_blocked) { sink->cache.release_retention(); }
         batch->ssd_bytes = sink->current.read_bytes;
         GGML_LOG_INFO(
             "[ssd_cpu_prefill_sources] layer=%d vram_experts=%llu vram_routes=%llu "
@@ -5212,6 +5227,9 @@ static bool sink_run_decode(
         sink->current.read_completions = sink->ring.completed() - completed_before;
         sink->current.pending_reads = sink->ring.pending();
         sink->observe_decode_layer(lanes_us, sink->current.total_us);
+        // Published cache targets no longer outlive this run. Drop optional
+        // retained pages before returning to an idle server or the next layer.
+        if (sink->cache.retention_blocked) { sink->cache.release_retention(); }
         sink->finish_observation();
         if (stats) { *stats = sink->current; }
         sink->print_observation(true);
