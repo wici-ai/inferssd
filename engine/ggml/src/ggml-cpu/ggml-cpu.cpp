@@ -661,13 +661,19 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
-    // CPU support for FP8 lookup tables only.
-    const auto fp8_table = [](ggml_type type) { return type == GGML_TYPE_MXFP8 || type == GGML_TYPE_F8_E4M3; };
-    if (fp8_table(op->type)) {
+    // Legacy packed MXFP8 is a lookup format. Raw E4M3 also supports weight matmuls.
+    const auto fp8 = [](ggml_type type) { return type == GGML_TYPE_MXFP8 || type == GGML_TYPE_F8_E4M3; };
+    if (fp8(op->type)) {
         return false;
     }
     for (int i = 0; i < GGML_MAX_SRC; i++) {
-        if (op->src[i] && fp8_table(op->src[i]->type) && !(op->op == GGML_OP_GET_ROWS && i == 0)) {
+        const ggml_tensor * src = op->src[i];
+        if (!src || !fp8(src->type)) {
+            continue;
+        }
+        const bool weight_op = op->op == GGML_OP_GET_ROWS || (src->type == GGML_TYPE_F8_E4M3 &&
+                (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID));
+        if (i != 0 || !weight_op) {
             return false;
         }
     }
