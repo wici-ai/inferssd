@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "dense-homes.h"
 #include "llama-impl.h"
+#include "llama-ext.h"
+#if defined(_WIN32)
+#include "ggml-ssd/host/ledger-native.h"
+#endif
 #include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/stream/cpu-weights.h"
@@ -215,8 +219,41 @@ size_t llama_dense_homes::device_bytes(const layer & l) const {
     return bytes;
 }
 
+llama_dense_commit_request llama_dense_homes::commit_request(ssd::host::context_client * host, uint64_t future_device,
+        uint64_t required_ring, uint64_t allocated_ring) const {
+    return {host && dev && llama_ssd_device_charges_host_commit(dev) ? host : nullptr,
+        future_device, required_ring, allocated_ring};
+}
+
+std::optional<ssd::host::optional_device_commit> llama_dense_homes::commit_room(const llama_dense_commit_request & request) {
+#if defined(_WIN32)
+    if (request.host) {
+        const auto host = request.host->state();
+        uint64_t available = 0;
+        if (!host || !ssd::host::native::commit_available(available)) {
+            // Without a live reading, no optional layer has proven available commit.
+            return ssd::host::optional_device_commit{0, 0};
+        }
+        const auto keep = ssd::host::add(host.value.floor, host.value.pending_bytes);
+        return ssd::host::dense_device_commit_budget(available, keep, request.future_device,
+            request.required_ring, request.allocated_ring);
+    }
+#else
+    (void) request;
+#endif
+    return std::nullopt;
+}
+
+bool llama_dense_homes::commit_fits(const llama_dense_commit_request & request, size_t bytes) {
+    const auto room = commit_room(request);
+    if (!room || bytes <= room->spare) { return true; }
+    LLAMA_LOG_INFO("dense SSD placement: WDDM shared commit keeps the next %.2f MiB layer on SSD "
+            "(%.2f MiB available for optional residency)\n", bytes / 1048576.0, room->spare / 1048576.0);
+    return false;
+}
+
 size_t llama_dense_homes::hold(size_t budget, void * host, ssd::host::context_client * shared_room,
-        const std::function<bool(size_t)> & admit_device) {
+        const llama_dense_commit_request & commit) {
     if (!dev) {
         return 0;
     }
@@ -226,7 +263,7 @@ size_t llama_dense_homes::hold(size_t budget, void * host, ssd::host::context_cl
     while (n_held < order.size()) {
         layer & l = layers[order[n_held]];
         const size_t bytes = device_bytes(l);
-        if (bytes > budget - held || (admit_device && !admit_device(bytes))) {
+        if (bytes > budget - held || !commit_fits(commit, bytes)) {
             break;
         }
         std::optional<ssd::host::allocation_ticket> ticket;
