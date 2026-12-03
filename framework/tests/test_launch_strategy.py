@@ -825,11 +825,10 @@ def test_owned_runtime_uses_the_shared_profile_reader_once(tmp_path, monkeypatch
     # The profile is measured lazily through the actual owned launch.
     ((given, platform, model, probes, events),) = calls
     assert (given, platform, model, probes) == (source, "linux", spec.model, {})
-    assert adapters and events == [
-        ("busy", 8080),
-        ("mkdir", str(out)),
-        ("open", str(out / "server.log")),
-    ]
+    assert adapters and len(events) == 3
+    assert events[:2] == [("busy", 8080), ("mkdir", str(out))]
+    action, path = events[2]
+    assert action == "open" and Path(path) == out / "server.log"
     assert host.asked == []
     engine.stop()
     plain = runtime.Runtime(

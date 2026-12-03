@@ -18,7 +18,6 @@ if TYPE_CHECKING:
 # Each weight type with a CPU vec_dot, and the type its input rows are quantized to.
 VEC_DOT_TYPE = {
     "F32": "F32",
-    "F8_E4M3": "F32",
     "F16": "F16",
     "BF16": "BF16",
     "Q1_0": "Q8_0",
@@ -86,7 +85,7 @@ def expert_format_refusal(layout: Mapping[str, Any]) -> Optional[str]:
 
 
 # The CUDA and ROCm expert tiers compile the same ggml_cuda_moe_stream_mmvq_supports switch.
-GPU_EXPERT_TYPES = frozenset(VEC_DOT_TYPE) - {"F32", "F8_E4M3", "TQ1_0", "TQ2_0"}
+GPU_EXPERT_TYPES = frozenset(VEC_DOT_TYPE) - {"F32", "TQ1_0", "TQ2_0"}
 
 
 _RETIRED_PAIR = "IQ2_XXS/Q2_K expert format is retired"
