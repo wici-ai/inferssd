@@ -122,7 +122,8 @@ void llm_build_dflash::build_dspark_mla(const llama_model & model) {
 }
 
 void llm_graph_context::build_dspark_output(
-        const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden, ggml_tensor * base, ggml_tensor * confidence_hidden) {
+        const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden, ggml_tensor * base,
+        ggml_tensor * confidence_hidden, ggml_tensor * recurrent_input) {
     const int64_t blocks = ubatch.n_seqs_unq;
     GGML_ASSERT(blocks > 0 && base->ne[1] % blocks == 0 && n_tokens % blocks == 0);
     const int64_t block_size = base->ne[1] / blocks;
@@ -134,6 +135,13 @@ void llm_graph_context::build_dspark_output(
     };
     auto * anchors = ggml_view_2d(ctx0, tokens, 1, blocks, tokens->nb[0] * input_block_size, 0);
     auto * prev = ggml_cont_1d(ctx0, anchors, blocks);
+    const auto recurrent_row = [&](int64_t width, int64_t pos, int64_t offset) {
+        return ggml_cont(ctx0, ggml_view_2d(ctx0, recurrent_input, width, blocks, recurrent_input->nb[1] * input_block_size,
+                pos * recurrent_input->nb[1] + offset * recurrent_input->nb[0]));
+    };
+    auto * markov_context = recurrent_input ? recurrent_row(n_embd, 0, 0) : nullptr;
+    auto * inv_temp = recurrent_input && first < block_size ? recurrent_row(1, first, 1) : nullptr;
+    auto * greedy = inv_temp ? ggml_scale_bias(ctx0, ggml_step(ctx0, inv_temp), -1.0f, 1.0f) : nullptr;
     ggml_tensor * packed = nullptr;
     if (first) {
         packed = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, blocks), 0.0f);
@@ -149,6 +157,9 @@ void llm_graph_context::build_dspark_output(
             }
             auto * joint = ggml_concat(ctx0, ggml_concat(ctx0, state, markov, 0),
                     ggml_cont(ctx0, block_rows(hidden, pos)), 0);
+            if (markov_context) {
+                joint = ggml_concat(ctx0, joint, markov_context, 0);
+            }
             joint = ggml_add(ctx0, build_lora_mm(model.dspark_joint_proj, joint), model.dspark_joint_proj_b);
             const auto chunk = [&](int64_t step) {
                 return ggml_cont(ctx0, ggml_view_2d(ctx0, joint, rank, blocks, joint->nb[1], step*rank*joint->nb[0]));
@@ -172,9 +183,40 @@ void llm_graph_context::build_dspark_output(
                     ggml_reshape_3d(ctx0, model.d2t, draft_vocab, 1, 1));
             logits = ggml_reshape_2d(ctx0, logits, target_vocab, blocks);
         }
+        if (markov_context && hparams.f_final_logit_softcapping > 0.0f) {
+            const float cap = hparams.f_final_logit_softcapping;
+            logits = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, logits, 1.0f/cap)), cap);
+        }
         cb(logits, "dspark_markov_logits", -1);
         prev = ggml_argmax(ctx0, logits);
         auto * id = ggml_reshape_2d(ctx0, ggml_cast(ctx0, prev, GGML_TYPE_F32), 1, blocks);
+
+        if (recurrent_input) {
+            const int64_t vocab = logits->ne[0];
+            const int64_t count = std::min<int64_t>(64, vocab);
+            auto * ids = ggml_top_k(ctx0, logits, count);
+            const auto select = [&](ggml_tensor * data, ggml_tensor * rows, int64_t width) {
+                return ggml_reshape_2d(ctx0,
+                        ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, data, 1, width, blocks), rows), rows->ne[0], blocks);
+            };
+            auto * scores = select(logits, ids, vocab);
+            auto * order = ggml_argsort(ctx0, scores, GGML_SORT_ORDER_DESC);
+            ids = select(ids, order, count);
+            scores = select(scores, order, count);
+            auto * probabilities = ggml_soft_max(ctx0, ggml_mul(ctx0, scores, inv_temp));
+            auto * above = ggml_step(ctx0, ggml_sub(ctx0, ggml_cumsum(ctx0, probabilities), recurrent_row(1, pos, 0)));
+            auto * index = ggml_scale_bias(ctx0, ggml_clamp(ctx0, ggml_sum_rows(ctx0, above), 1.0f, (float) count), -1.0f, (float) count);
+            index = ggml_cast(ctx0, index, GGML_TYPE_I32);
+            auto * ids_f = ggml_cast(ctx0, ids, GGML_TYPE_F32);
+            auto * drawn = select(ids_f, index, count);
+            auto * chosen = ggml_add(ctx0, drawn, ggml_mul(ctx0, greedy, ggml_sub(ctx0, id, drawn)));
+            prev = ggml_cast(ctx0, ggml_reshape_1d(ctx0, chosen, blocks), GGML_TYPE_I32);
+            auto * num = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, blocks), (float) count);
+            auto * row = ggml_concat(ctx0, ggml_concat(ctx0, chosen, num, 0), ggml_concat(ctx0, ids_f, probabilities, 0), 0);
+            row = ggml_pad(ctx0, row, n_embd - row->ne[0], 0, 0, 0);
+            packed = packed ? ggml_concat(ctx0, packed, row, 1) : row;
+            continue;
+        }
 
         ggml_tensor * confidence = nullptr;
         if (model.dspark_conf_proj) {

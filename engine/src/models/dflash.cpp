@@ -211,11 +211,28 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
         auto features = std::make_unique<llm_graph_input_embd>(width);
         features->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, width, n_tokens);
         ggml_set_input(features->embd);
-        auto * fused = build_norm(build_lora_mm(model.fc, features->embd, model.dflash_fc_s),
-                model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
-        if (hparams.lilicorr_candidate_topk) {
-            cb(fused, "lilicorr_projected_context", -1);
-            res->t_h_nextn = fused;
+        const bool per_layer_mix = hparams.dflash_context_mix && !model.fc;
+        auto * input = features->embd;
+        const auto mix = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
+            auto * mixed = ggml_reshape_2d(ctx0, build_lora_mm(weights, input), n_embd, n_tokens);
+            return build_norm(mixed, norm, nullptr, LLM_NORM_RMS, il);
+        };
+        ggml_tensor * fused = nullptr;
+        if (per_layer_mix) {
+            input = ggml_reshape_3d(ctx0, input, n_embd, width/n_embd, n_tokens);
+            input = ggml_cont(ctx0, ggml_permute(ctx0, input, 1, 0, 2, 3));
+            if (model.dspark_markov_ctx_mix) {
+                res->t_h_nextn = mix(model.dspark_markov_ctx_mix, model.dspark_markov_ctx_norm, -1);
+                cb(res->t_h_nextn, "f_rnn", -1);
+                ggml_build_forward_expand(gf, res->t_h_nextn);
+            }
+        } else {
+            fused = build_norm(build_lora_mm(model.fc, input, model.dflash_fc_s),
+                    model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
+            if (hparams.lilicorr_candidate_topk) {
+                cb(fused, "lilicorr_projected_context", -1);
+                res->t_h_nextn = fused;
+            }
         }
         res->add_input(std::move(features));
 
@@ -223,10 +240,14 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
             const auto & layer = model.layers[il];
             const int64_t dim = hparams.n_embd_head_k(il);
             const int64_t heads = hparams.n_head_kv(il);
-            auto * K = ggml_reshape_3d(ctx0, build_lora_mm(layer.wk, fused, layer.wk_s), dim, heads, n_tokens);
-            auto * V = layer.wv ? ggml_reshape_3d(ctx0, build_lora_mm(layer.wv, fused, layer.wv_s), dim, heads, n_tokens)
-                                : ggml_rms_norm(ctx0, K, hparams.f_norm_rms_eps);
-            K = rope(build_norm(K, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il), il);
+            auto * cur = per_layer_mix ? mix(layer.dflash_ctx_mix, layer.dflash_ctx_norm, il) : fused;
+            auto * wk = per_layer_mix ? layer.dflash_wk_ctx : layer.wk;
+            auto * wv = per_layer_mix ? layer.dflash_wv_ctx : layer.wv;
+            auto * k_norm = per_layer_mix ? layer.dflash_attn_k_ctx_norm : layer.attn_k_norm;
+            auto * K = ggml_reshape_3d(ctx0, build_lora_mm(wk, cur, per_layer_mix ? nullptr : layer.wk_s), dim, heads, n_tokens);
+            auto * V = wv ? ggml_reshape_3d(ctx0, build_lora_mm(wv, cur, per_layer_mix ? nullptr : layer.wv_s), dim, heads, n_tokens)
+                          : ggml_rms_norm(ctx0, K, hparams.f_norm_rms_eps);
+            K = rope(build_norm(K, k_norm, nullptr, LLM_NORM_RMS, il), il);
 
             const bool sliding = swa && hparams.is_swa(il);
             const auto * cache = attn ? attn->mctx : (sliding ? attn_swa->mctx->get_swa() : attn_swa->mctx->get_base());
@@ -254,10 +275,15 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
     ggml_set_input(tokens->tokens);
     res->t_inp_tokens = tokens->tokens;
     ggml_tensor * lilicorr_anchor = nullptr;
-    if (hparams.lilicorr_candidate_topk && ubatch.embd) {
+    ggml_tensor * markov_context = nullptr;
+    if ((hparams.lilicorr_candidate_topk || hparams.dspark_f_rnn) && ubatch.embd) {
         tokens->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
         ggml_set_input(tokens->embd);
-        lilicorr_anchor = tokens->embd;
+        if (hparams.dspark_f_rnn) {
+            markov_context = tokens->embd;
+        } else {
+            lilicorr_anchor = tokens->embd;
+        }
     }
     auto * x = model.dspark_mask_embd ? build_dspark_input(model, tokens->tokens, embeddings) :
         ggml_get_rows(ctx0, embeddings, tokens->tokens);
@@ -352,8 +378,9 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
         res->t_logits = x;
         build_dflash2_selector(*this, model, res->t_inp_tokens, head_hidden);
         res->t_logits = nullptr; // only the selector lattice is consumed by the draft driver
-    } else if (model.dspark_markov_w1) {
-        build_dspark_output(model, res->t_inp_tokens, head_hidden, x);
+    } else if (model.dspark_markov_w1 && (!hparams.dspark_f_rnn || markov_context)) {
+        cb(x, "result_output", -1);
+        build_dspark_output(model, res->t_inp_tokens, head_hidden, x, nullptr, markov_context);
     } else if (lilicorr_anchor) {
         res->t_logits = x;
         build_lilicorr_scores(model, embeddings, lilicorr_anchor);

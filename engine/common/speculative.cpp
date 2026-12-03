@@ -608,6 +608,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
     llama_token mask;
     int32_t selector_top_k;
     bool dspark;
+    bool dspark_context = false;
     int32_t first_draft;
     bool lilicorr;
     std::vector<llama_pos> anchor_positions;
@@ -662,10 +663,13 @@ struct common_speculative_state_dflash : public common_speculative_state {
         first_draft = dspark && llama_model_dspark_samples_anchor(draft_model) ? 0 : 1;
         const int32_t block_size = std::stoi(val);
         block_limit = std::min(capacity, block_size) - first_draft;
-        if (lilicorr) {
-            if (capacity < block_size) {
-                throw std::runtime_error("LiLiCorr draft context needs a complete block in one microbatch");
-            }
+        char recurrent[8] = {};
+        dspark_context = dspark && llama_model_meta_val_str(draft_model, "dflash.has_markov_context", recurrent, sizeof(recurrent)) >= 0 &&
+            std::strcmp(recurrent, "true") == 0;
+        if (lilicorr && capacity < block_size) {
+            throw std::runtime_error("LiLiCorr draft context needs a complete block in one microbatch");
+        }
+        if (lilicorr || dspark_context) {
             anchor_positions.assign(block_size + 1, -1);
             anchors.resize((size_t) anchor_positions.size() * hidden);
             noise_anchors.resize((size_t) block_size * hidden);
@@ -694,7 +698,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
 
     ~common_speculative_state_dflash() override {
         llama_batch_free(inject);
-        noise.embd = nullptr; // borrows storage from noise_anchors for LiLiCorr
+        noise.embd = nullptr; // borrows storage from noise_anchors
         llama_batch_free(noise);
     }
 
@@ -746,7 +750,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
             if (llama_decode(ctx, inject) != 0) {
                 return false;
             }
-            if (lilicorr) {
+            if (lilicorr || dspark_context) {
                 const float * projected = llama_get_embeddings_nextn(ctx);
                 if (!projected) {
                     return false;
@@ -777,7 +781,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
             return;
         }
         const int32_t noise_count = (lilicorr ? block_limit : count) + first_draft;
-        if (lilicorr) {
+        if (lilicorr || dspark_context) {
             if (start <= 0 || start + noise_count > (int32_t) llama_n_ctx_seq(ctx)) {
                 return;
             }
@@ -786,21 +790,27 @@ struct common_speculative_state_dflash : public common_speculative_state {
                 return;
             }
             const float * anchor = anchors.data() + slot * hidden;
-            for (int32_t i = 0; i < noise_count; ++i) {
-                std::copy_n(anchor, hidden, noise_anchors.data() + (size_t) i * hidden);
+            if (dspark_context) {
+                // The anchor supplies f_rnn; zero temperature in the subsequent rows requests greedy draft proposals.
+                std::copy_n(anchor, hidden, noise_anchors.data());
+                std::fill_n(noise_anchors.data() + hidden, (size_t) (noise_count - 1)*hidden, 0.0f);
+            } else {
+                for (int32_t i = 0; i < noise_count; ++i) {
+                    std::copy_n(anchor, hidden, noise_anchors.data() + (size_t) i * hidden);
+                }
             }
         }
         common_batch_clear(noise);
         for (int32_t i = 0; i < noise_count; ++i) {
             common_batch_add(noise, i == 0 ? last : mask, start + i, {0}, !selector_top_k && !dspark && i != 0);
         }
-        noise.embd = lilicorr ? noise_anchors.data() : nullptr;
-        const int rc = lilicorr ? llama_decode_target_draft(ctx, noise) : llama_decode(ctx, noise);
+        noise.embd = lilicorr || dspark_context ? noise_anchors.data() : nullptr;
+        const int rc = noise.embd ? llama_decode_target_draft(ctx, noise) : llama_decode(ctx, noise);
         if (rc == 0 && dspark) {
             if (const float * selected = llama_get_embeddings_nextn(ctx)) {
                 for (int32_t i = first_draft; i < count + first_draft; ++i) {
                     const float * row = selected + (size_t) i * hidden;
-                    if (row[1] < params.draft.p_min) {
+                    if (!dspark_context && row[1] < params.draft.p_min) {
                         break;
                     }
                     result.push_back((llama_token) row[0]);

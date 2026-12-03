@@ -567,6 +567,11 @@ struct llama_layer {
     struct ggml_tensor * attn_sinks = nullptr;
 
     struct ggml_tensor * dflash_attn_conv_base = nullptr;
+    struct ggml_tensor * dflash_ctx_mix = nullptr;
+    struct ggml_tensor * dflash_ctx_norm = nullptr;
+    struct ggml_tensor * dflash_wk_ctx = nullptr;
+    struct ggml_tensor * dflash_wv_ctx = nullptr;
+    struct ggml_tensor * dflash_attn_k_ctx_norm = nullptr;
     struct ggml_tensor * dflash_attn_conv_proj = nullptr;
     struct ggml_tensor * dflash_ffn_conv_base  = nullptr;
     struct ggml_tensor * dflash_ffn_conv_proj  = nullptr;
@@ -958,6 +963,8 @@ struct llama_model {
     struct ggml_tensor * dspark_mask_embd = nullptr;
     struct ggml_tensor * dspark_joint_proj = nullptr;
     struct ggml_tensor * dspark_joint_proj_b = nullptr;
+    struct ggml_tensor * dspark_markov_ctx_mix = nullptr;
+    struct ggml_tensor * dspark_markov_ctx_norm = nullptr;
 
     // Target-model hidden-state indices consumed by a paired draft model.
     std::vector<int32_t> target_layer_ids;

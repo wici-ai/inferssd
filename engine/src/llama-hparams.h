@@ -68,7 +68,9 @@ struct llama_hparams {
     float lilicorr_vector_eps = 0.0f;
     float lilicorr_logit_scale = 0.0f;
     bool dflash_softcap_post = false;
+    bool dflash_context_mix = false;
     bool dspark_sample_from_anchor = true;
+    bool dspark_f_rnn = false;
     uint32_t n_tokens_delay = 0; // Voxtral Realtime output delay
     uint32_t n_layer_decision = 0;
     uint32_t n_layer; // the blocks of the model; the file's block_count is n_block()

@@ -965,6 +965,13 @@ enum llm_tensor {
     LLM_TENSOR_SSM_RDA,             // Raon: correction from erase to write gate
     LLM_TENSOR_DSPARK_MASK_EMBD,
     LLM_TENSOR_DSPARK_JOINT_PROJ,
+    LLM_TENSOR_DSPARK_MARKOV_CTX_MIX,
+    LLM_TENSOR_DSPARK_MARKOV_CTX_NORM,
+    LLM_TENSOR_DFLASH_CTX_MIX,
+    LLM_TENSOR_DFLASH_CTX_NORM,
+    LLM_TENSOR_DFLASH_ATTN_K_CTX,
+    LLM_TENSOR_DFLASH_ATTN_V_CTX,
+    LLM_TENSOR_DFLASH_ATTN_K_CTX_NORM,
 };
 
 // These historic tensor IDs keep the retired range 102-108 unassigned.

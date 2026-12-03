@@ -5368,6 +5368,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
         case LLM_ARCH_DFLASH:
             {
                 hparams.causal_attn = false;
+                hparams.f_final_logit_softcapping = 0.0f;
                 ml.get_key(LLM_KV_ATTENTION_CAUSAL, hparams.causal_attn, false);
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
                 ml.get_key(LLM_KV_EMBEDDING_SCALE, hparams.f_embedding_scale, false);
@@ -5419,19 +5420,29 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     }
                 }
                 const bool dspark = ml.get_tensor_meta("markov_w1.weight") != nullptr;
+                hparams.dflash_context_mix = ml.get_tensor_meta("blk.0.ctx_mix.weight") != nullptr;
                 if (dspark) {
                     ml.get_key("dflash.sample_from_anchor", hparams.dspark_sample_from_anchor, false);
+                    ml.get_key("dflash.has_markov_context", hparams.dspark_f_rnn, false);
                     if (hparams.dflash_selector_top_k || has_lilicorr || hparams.n_embd < 2) {
                         throw std::runtime_error("invalid DSpark head geometry");
+                    }
+                    if (hparams.dspark_f_rnn) {
+                        ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING, hparams.f_final_logit_softcapping, false);
+                        if (!hparams.dflash_context_mix || hparams.dspark_sample_from_anchor ||
+                                ml.get_tensor_meta("conf_proj.weight") || ml.get_tensor_meta("fc.weight")) {
+                            throw std::runtime_error("DSpark Markov context requires per-layer context projections and a bonus anchor");
+                        }
                     }
                 }
                 const bool dspark_mla = ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK, hparams.n_lora_kv, false);
                 ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult, false);
                 const bool dspark_dsv4 = hparams.dsv4_hc_mult > 0;
-                if (ml.get_tensor_meta("blk.0.ctx_mix.weight") || ml.get_tensor_meta("markov_ctx_norm.weight") ||
-                        (!dspark_mla && !dspark_dsv4 && ml.get_tensor_meta("joint_proj.weight")) ||
+                if ((!hparams.dspark_f_rnn && ml.get_tensor_meta("markov_ctx_norm.weight")) ||
+                        (!dspark_mla && !dspark_dsv4 && !hparams.dspark_f_rnn && ml.get_tensor_meta("joint_proj.weight")) ||
                         (!dspark && (ml.get_tensor_meta("d2t") || ml.get_tensor_meta("mask_embd.weight"))) ||
-                        (dspark_mla && dspark_dsv4)) {
+                        (dspark_mla && dspark_dsv4) ||
+                        (hparams.dflash_context_mix && (dspark_mla || dspark_dsv4 || has_selector || has_lilicorr))) {
                     throw std::runtime_error("this DFlash draft requires a specialized draft graph");
                 }
                 if (dspark_dsv4) {
@@ -12435,18 +12446,28 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                             dspark_mask_embd = create_tensor(tn(LLM_TENSOR_DSPARK_MASK_EMBD, "weight"),
                                     {n_embd, hparams.dflash_block_size - 1}, hparams.n_lora_kv ? 0 : TENSOR_NOT_REQUIRED);
                         }
-                        if (hparams.is_mla()) {
-                            if (rank > std::min(INT64_MAX/3, (INT64_MAX - n_embd)/2)) {
+                        if (hparams.is_mla() || hparams.dspark_f_rnn) {
+                            const int64_t hidden = (hparams.dspark_f_rnn ? 2 : 1)*n_embd;
+                            if (rank > std::min(INT64_MAX/3, (INT64_MAX - hidden)/2)) {
                                 throw std::runtime_error("invalid DSpark joint Markov rank");
                             }
                             dspark_joint_proj = create_tensor(tn(LLM_TENSOR_DSPARK_JOINT_PROJ, "weight"),
-                                    {n_embd + 2*rank, 3*rank}, TENSOR_NOT_REQUIRED);
+                                    {hidden + 2*rank, 3*rank}, hparams.dspark_f_rnn ? 0 : TENSOR_NOT_REQUIRED);
                             dspark_joint_proj_b = create_tensor(tn(LLM_TENSOR_DSPARK_JOINT_PROJ, "bias"),
                                     {3*rank}, dspark_joint_proj ? 0 : TENSOR_NOT_REQUIRED);
                         }
+                        if (hparams.dspark_f_rnn) {
+                            if (n_embd < 2 + 2*std::min<int64_t>(64, n_vocab)) {
+                                throw std::runtime_error("DSpark Markov context cannot hold the sampled candidate row");
+                            }
+                            dspark_markov_ctx_mix = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_CTX_MIX, "weight"),
+                                    {int64_t(target_layer_ids.size())}, 0);
+                            dspark_markov_ctx_norm = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_CTX_NORM, "weight"), {n_embd}, 0);
+                        }
                     }
-                    fc = create_tensor(tn(LLM_TENSOR_FC, "weight"), {hparams.n_embd_inp_enc(), n_embd}, 0);
-                    output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    const int fc_flags = hparams.dflash_context_mix ? TENSOR_NOT_REQUIRED : 0;
+                    fc = create_tensor(tn(LLM_TENSOR_FC, "weight"), {hparams.n_embd_inp_enc(), n_embd}, fc_flags);
+                    output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), {n_embd}, fc_flags);
                     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
                     tok_norm = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), {n_embd}, TENSOR_NOT_REQUIRED);
 
@@ -12630,6 +12651,18 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), { n_embd, hparams.n_ff(i) }, 0);
                         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), { hparams.n_ff(i), n_embd }, 0);
                         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), { n_embd, hparams.n_ff(i) }, 0);
+
+                        if (hparams.dflash_context_mix) {
+                            layer.dflash_ctx_mix = create_tensor(tn(LLM_TENSOR_DFLASH_CTX_MIX, "weight", i),
+                                    {int64_t(target_layer_ids.size())}, 0);
+                            layer.dflash_ctx_norm = create_tensor(tn(LLM_TENSOR_DFLASH_CTX_NORM, "weight", i), {n_embd}, 0);
+                            layer.dflash_wk_ctx = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX, "weight", i),
+                                    {n_embd, hparams.n_embd_k_gqa(i)}, 0);
+                            layer.dflash_wv_ctx = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_V_CTX, "weight", i),
+                                    {n_embd, hparams.n_embd_v_gqa(i)}, 0);
+                            layer.dflash_attn_k_ctx_norm = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX_NORM, "weight", i),
+                                    {n_embd_head_k}, 0);
+                        }
                     }
                 } break;
             case LLM_ARCH_MOSHI:
