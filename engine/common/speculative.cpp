@@ -1744,7 +1744,8 @@ common_speculative * common_speculative_init(
             const bool supported_target = lilicorr_top_k
                     ? std::strcmp(target_arch, "nemotron_h") == 0 || std::strcmp(target_arch, "nemotron_h_moe") == 0
                     : qwen3 || (dspark && (std::strcmp(target_arch, "mistral-large4") == 0 ||
-                            std::strcmp(target_arch, "deepseek4") == 0 || std::strcmp(target_arch, "deepseek41") == 0)) ||
+                            std::strcmp(target_arch, "deepseek4") == 0 || std::strcmp(target_arch, "deepseek41") == 0 ||
+                            std::strcmp(target_arch, "gemma4") == 0)) ||
                         ((selector_top_k || dspark) &&
                         (std::strcmp(target_arch, "qwen35") == 0 || std::strcmp(target_arch, "qwen35moe") == 0 ||
                             std::strcmp(target_arch, "qwen4exp") == 0 || std::strcmp(target_arch, "inkling2") == 0 ||
