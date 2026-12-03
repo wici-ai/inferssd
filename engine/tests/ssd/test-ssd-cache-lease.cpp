@@ -13,6 +13,88 @@ static void lay_out(sink_cache & c, size_t stride, size_t role) {
     for (auto & l : c.layers) { l.stride = stride; std::fill(l.role_bytes, l.role_bytes + 3, role); }
     c.layout_slots();
 }
+
+template<class Require>
+static void test_retention_pressure(int fd, Require require) {
+    using namespace ssd::host;
+    bool pressure = false, have_system = true, have_envelope = true;
+    expert_cache_options options;
+    options.require_shared = false;
+    options.cache_prefill_read = true;
+    options.cache_keep = true;
+    options.cache_policy = "lru";
+    options.retention_pressure = [&] { return pressure; };
+    options.retention_measure = [&](uint64_t, bool) -> ssd::result<room> {
+        room measured;
+        measured.cgroup = have_envelope ? room_ok : room_unreadable;
+        measured.system = have_system;
+        return {measured};
+    };
+    sink_cache cache(options);
+    sink_cache::layer layer;
+    layer.id = 1;
+    layer.count = 1;
+    cache.layers.push_back(layer);
+    const size_t slot_size = std::max<size_t>(12288, cache.page_size);
+    cache.stats.budget_bytes = slot_size;
+    sink_request expert;
+    expert.id = 5;
+    for (int role = 0; role < 3; ++role) { expert.role[role] = {fd, uint64_t(role) * 4096, 4096}; }
+    auto warm = [&] {
+        cache.entries.resize(1);
+        lay_out(cache, slot_size, 4096);
+        require(cache.map_arena() == nullptr && cache.page_in(0));
+        auto & slot = cache.entries[0];
+        slot.id = expert.id;
+        slot.valid = slot.resident = slot.enabled = true;
+        for (int role = 0; role < 3; ++role) { slot.source[role] = sink_cache::key(expert.role[role]); }
+        cache.stats.committed_bytes = cache.stats.valid_bytes = cache.stride;
+    };
+    warm();
+    cache.begin(0, 0, true);
+    ssd_cpu_sink_stats current{};
+    std::vector<sink_request> requests{expert};
+    cache.prepare(requests, 1, current);
+    require(requests[0].cache_hit == 0 && current.cache_hits == 1);
+
+    // A later row must stop reusing already-resident pages. The CPU caller rolls back
+    // its earlier row plans when it sees pressure_stops change.
+    pressure = true;
+    const auto stops = cache.stats.pressure_stops;
+    std::vector<sink_request> later{expert};
+    cache.prepare(later, 1, current, true);
+    require(later[0].cache_hit < 0 && cache.stats.pressure_stops == stops + 1);
+    require(!cache.take_guard(0) && !cache.take_guard(cache.page_size));
+    cache.drop_run(requests, current);
+    require(requests[0].cache_hit < 0 && requests[0].cache_admit < 0 && current.cache_hits == 0);
+    require(cache.stats.committed_bytes == slot_size);
+    cache.begin(0, 1, true);
+    require(!cache.arena && !cache.stats.committed_bytes && cache.stats.released_bytes == slot_size);
+
+    pressure = false;
+    cache.begin(0, 2, true);
+    require(!cache.retention_blocked);
+    warm();
+    cache.begin(0, 2, false);
+    cache.prepare_prefill_read(requests, 1, current);
+    require(requests[0].cache_lease && cache.entries[0].leases == 1);
+    have_system = false;
+    cache.prepare_prefill_read(later, 1, current);
+    require(!later[0].cache_lease && cache.entries[0].leases == 1 && cache.arena);
+    require(cache.prefetch_reserve(1, 6, expert.role) == -1 && cache.preload_reserve(1, 6, expert.role) == -1);
+    cache.release_prefill_leases(requests);
+    cache.begin(0, 2, false);
+    require(!cache.arena && cache.stats.released_bytes == 2 * slot_size);
+
+    have_system = true;
+    have_envelope = false;
+    cache.begin(0, 3, true);
+    require(cache.retention_blocked && !cache.take_guard(0));
+    have_envelope = true;
+    cache.begin(0, 4, true);
+    require(!cache.retention_blocked && bool(cache.take_guard(0)));
+}
+
 int main() {
     // As llama_backend_init does: on Windows ggml_time_us divides by the timer frequency this records.
     ggml_time_init();
@@ -23,6 +105,8 @@ int main() {
     const int fd = ssd::platform::open_buffered(path.c_str()); require(fd >= 0);
     ssd::host::expert_cache_options configuration;
     configuration.require_shared = false; configuration.cache_policy = "lru";
+    // These metadata-only fixtures check slot identity independently of the machine's live pressure.
+    configuration.retention_pressure = {};
     sink_cache cache(configuration); sink_cache::layer layer; layer.id = 1; layer.count = 1;
     cache.layers.push_back(layer); cache.entries.resize(1); lay_out(cache, 12288, 4096);
     sink_request r; r.id = 5;
@@ -204,5 +288,6 @@ int main() {
         require(d.geometry(1) && d.entries.size() == 5 && d.layers[0].count == 3 && d.layers[1].count == 2 &&
                 d.stats.capacity_bytes == 3 * 12288 + 2 * 24576);
     }
-    ssd::platform::close_fd(fd); test_resources::remove_file(path); std::printf("CACHE_LEASE_PASS assertions=%d payload_allocated=0\n",checks); return 0;
+    test_retention_pressure(fd, require);
+    ssd::platform::close_fd(fd); test_resources::remove_file(path); std::printf("CACHE_LEASE_PASS assertions=%d retention_pressure=checked\n",checks); return 0;
 } catch (const std::exception & e) { std::fprintf(stderr,"CACHE_LEASE_FAIL: %s\n",e.what()); return 1; } }
