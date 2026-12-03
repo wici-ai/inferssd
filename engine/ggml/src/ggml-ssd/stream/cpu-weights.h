@@ -17,6 +17,7 @@ size_t ggml_ssd_payload_budget(const struct ggml_tensor * operation);
 bool ggml_ssd_graph_has_weights(const struct ggml_cgraph * graph);
 bool ggml_ssd_tensor_is_weight(const struct ggml_tensor * tensor);
 bool ggml_ssd_node_fits(const struct ggml_tensor * node);
+bool ggml_ssd_node_staging_room(const struct ggml_tensor * node, size_t * workspace_room);
 
 // Register a read-only byte range in a GGUF file. The returned host buffer's
 // addresses identify file offsets. The addresses do not map weight data.
@@ -39,6 +40,8 @@ enum {
 // Select one staged provider for each file-backed matmul. On refusal the CPU
 // split still owns the staged rows and can complete the entire operation.
 typedef bool (*ggml_ssd_staged_supports_fn)(ggml_backend_t, const struct ggml_tensor *, bool prefill, bool cpu_arithmetic);
+typedef bool (*ggml_ssd_staged_eligible_fn)(ggml_backend_t cpu, const struct ggml_tensor *,
+        ggml_backend_t provider, int32_t executor);
 GGML_API void ggml_backend_sched_set_ssd_staged_backends(ggml_backend_sched_t sched,
         ggml_backend_t device, ggml_backend_t blas, bool cpu_arithmetic);
 GGML_API void ggml_backend_sched_set_ssd_staged_prefill(ggml_backend_sched_t sched, bool prefill);

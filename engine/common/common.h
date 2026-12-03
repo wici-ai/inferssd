@@ -442,9 +442,10 @@ struct lr_opt {
 struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
 
 struct common_ssd_projector_placement {
-    uint64_t tensor_bytes;
-    uint64_t resident_bytes;
+    uint64_t host_bytes;
+    uint64_t companion_bytes;
     uint64_t device_commit_bytes;
+    bool requires_streaming;
 };
 
 struct common_ssd_device_room {
@@ -602,7 +603,7 @@ struct common_params {
     uint32_t ssd_expert_batch_default = 0;
     uint32_t ssd_expert_ubatch_default = 0;
     std::string ssd_expert_place_costs;
-    // Projector payload assigned to discrete GPU memory, or no discrete projector device.
+    // Selected projector and embedded companion weights for the actual load path.
     std::function<std::optional<common_ssd_projector_placement>(const std::vector<common_ssd_device_room> &)> ssd_projector_fit;
     bool defer_experts     = false; // defer expert mmap residency
 

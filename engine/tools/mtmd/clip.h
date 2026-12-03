@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ggml.h"
+#include "ggml-backend.h"
 #include "mtmd.h"
 
 #include <stddef.h>
@@ -48,6 +48,16 @@ struct clip_context_params {
     const ssd::runtime_services * ssd_services = nullptr;
     ggml_backend_dev_t preferred_device = nullptr;
 };
+
+inline void clip_set_generator_device(clip_context_params & params, bool gpu_requested,
+        int32_t n_gpu_layers, ggml_backend_dev_t model_device, ggml_backend_dev_t meta_device) {
+    params.use_gpu = gpu_requested && n_gpu_layers != 0 && model_device;
+    params.preferred_device = nullptr;
+    if (params.use_gpu) {
+        params.preferred_device = ggml_backend_dev_type(model_device) == GGML_BACKEND_DEVICE_TYPE_META
+            ? meta_device : model_device;
+    }
+}
 
 struct clip_init_result {
     struct clip_ctx * ctx_v; // vision context

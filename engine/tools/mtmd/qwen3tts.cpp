@@ -1,8 +1,6 @@
 #include "qwen3tts.h"
 
 #include "qwen3tts-graph.h"
-#include "qwen3tts-speaker.h"
-#include "qwen3tts-reference.h"
 #include "mtmd-audio-file.h"
 #include "src/llama-ext.h"
 
@@ -242,8 +240,7 @@ qwen3tts_weights::qwen3tts_weights(clip_ctx * clip, variant family, bool speaker
 
 std::vector<float> mtmd_qwen3tts_speak(const char * projector_path, const llama_model * model,
         llama_context * ctx, const llama_model_params & placement, bool use_gpu, bool flash_attention,
-        const std::string & text, const std::string & language, const std::string & speaker_file,
-        const std::string & speaker_text,
+        const std::string & text, const std::string & language,
         int max_frames, int top_k, float top_p, uint32_t seed, const std::function<llama_token()> & sample) {
     clip_context_params params{};
     params.ssd_services = llama_ssd_context_services(ctx);
@@ -262,34 +259,6 @@ std::vector<float> mtmd_qwen3tts_speak(const char * projector_path, const llama_
     const qwen3tts_weights weights(clip.get());
     const int threads = llama_n_threads(ctx);
     constexpr int groups = qwen3tts_graph::codebooks;
-    qwen3tts_reference reference;
-    std::vector<float> speaker;
-    if (!speaker_file.empty()) {
-        if (!has_speaker) {
-            throw std::runtime_error("this Qwen3-TTS sidecar has no speaker encoder");
-        }
-        auto pcm = mtmd_read_audio_file(speaker_file, 24000, qwen3tts_reference_max_samples + 1);
-        if (!speaker_text.empty()) {
-            if (pcm.size() <= qwen3tts_reference_max_samples && qwen3tts_has_reference_encoder(clip.get())) {
-                reference = qwen3tts_encode_reference(clip.get(), threads, pcm);
-                if (reference.codes.size() % groups || reference.talker_rows.size() !=
-                        (reference.codes.size() / groups) * size_t(width)) {
-                    throw std::runtime_error("Qwen3-TTS reference encoder returned incompatible codec rows");
-                }
-            } else {
-                LOG_WRN("Qwen3-TTS transcript conditioning requires a reference tokenizer and at most 30 seconds of audio; using the speaker embedding\n");
-            }
-        }
-        if (pcm.size() > qwen3tts_reference_max_samples) {
-            pcm.resize(qwen3tts_reference_max_samples);
-        }
-        speaker = qwen3tts_encode_speaker(clip.get(), threads, pcm);
-        if (speaker.size() != size_t(width)) {
-            throw std::runtime_error("Qwen3-TTS speaker encoder returned an incompatible embedding");
-        }
-    }
-    const int ref_frames = reference.codes.size() / groups;
-
     const auto * vocab = llama_model_get_vocab(model);
     const llama_token codec_zero = token(vocab, "<|codec_0|>");
     const llama_token codec_eos = token(vocab, "<|codec_eos_token|>");
@@ -318,33 +287,12 @@ std::vector<float> mtmd_qwen3tts_speak(const char * projector_path, const llama_
     append(tts_pad, token(vocab, "<|codec_language_" + name + "|>"));
     append(tts_pad, token(vocab, "<|codec_think_eos|>"));
     const auto overlay = embedding(model, tts_pad, width);
-    auto append_conditioning = [&](const float * row) {
-        const size_t offset = prompt.size();
-        prompt.resize(offset + width);
-        std::transform(row, row + width, overlay.begin(), prompt.begin() + offset, std::plus<float>());
-    };
-    if (!speaker.empty()) {
-        append_conditioning(speaker.data());
-    }
     append(token(vocab, "<tts_text_bos>"), codec_pad);
-    if (ref_frames > 0) {
-        const auto transcript = tokenize(vocab, "<|im_start|>assistant\n" + speaker_text + "<|im_end|>\n");
-        if (transcript.size() < 6) {
-            throw std::runtime_error("Qwen3-TTS could not tokenize the speaker transcript");
-        }
-        for (size_t i = 3; i < transcript.size() - 2; ++i) {
-            append(transcript[i], codec_pad);
-        }
-    }
     for (size_t i = 3; i < ids.size() - 5; ++i) {
         append(ids[i], codec_pad);
     }
     append(token(vocab, "<tts_text_eod>"), codec_pad);
     append(tts_pad, token(vocab, "<|codec_bos|>"));
-    for (int f = 0; f < ref_frames; ++f) {
-        append_conditioning(reference.talker_rows.data() + size_t(f) * width);
-    }
-
     llama_pos pos = 0;
     decode_rows(ctx, width, prompt, pos);
     const int available_frames = llama_n_ctx(ctx) - pos;
@@ -361,22 +309,16 @@ std::vector<float> mtmd_qwen3tts_speak(const char * projector_path, const llama_
         state.emplace(slot.name, std::vector<float>(slot.ne0 * slot.ne1));
     }
     std::vector<int32_t> codes;
-            std::vector<float> audio;
-    int next_window = window - std::min(ref_frames, window - 1);
-    bool first_wave = true;
+    std::vector<float> audio;
     auto flush = [&] {
         const int frames = codes.size() / groups;
         if (frames == 0) {
             return;
         }
-        const int prefix = first_wave ? std::min(ref_frames, window - frames) : 0;
         std::vector<int32_t> group_major(window * groups);
         for (int g = 0; g < groups; ++g) {
-            for (int f = 0; f < prefix; ++f) {
-                group_major[g * window + f] = reference.codes[(ref_frames - prefix + f) * groups + g];
-            }
             for (int f = 0; f < frames; ++f) {
-                group_major[g * window + prefix + f] = codes[f * groups + g];
+                group_major[g * window + f] = codes[f * groups + g];
             }
         }
         qwen3tts_graph graph(clip.get(), shape, weights, qwen3tts_graph::stage::waveform);
@@ -399,11 +341,8 @@ std::vector<float> mtmd_qwen3tts_speak(const char * projector_path, const llama_
                 !std::all_of(wave.begin(), wave.end(), [](float value) { return std::isfinite(value); })) {
             throw std::runtime_error("Qwen3-TTS waveform decoder returned invalid audio");
         }
-        audio.insert(audio.end(), wave.begin() + prefix * samples_per_frame,
-                wave.begin() + (prefix + frames) * samples_per_frame);
+        audio.insert(audio.end(), wave.begin(), wave.begin() + frames * samples_per_frame);
         codes.clear();
-        first_wave = false;
-        next_window = window;
     };
 
     std::mt19937 rng(seed == UINT32_MAX ? std::random_device{}() : seed);
@@ -444,7 +383,7 @@ std::vector<float> mtmd_qwen3tts_speak(const char * projector_path, const llama_
             }
             codes.push_back(int32_t(frame[g]));
         }
-        if (codes.size() == size_t(next_window) * groups) {
+        if (codes.size() == size_t(window) * groups) {
             flush();
         }
         std::transform(next.begin(), next.end(), overlay.begin(), next.begin(), std::plus<float>());

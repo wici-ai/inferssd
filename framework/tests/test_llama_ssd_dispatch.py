@@ -41,12 +41,6 @@ def windows_package(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "name,binary",
     [
-        ("completion", "llama-completion"),
-        ("complete", "llama-completion"),
-        ("cli", "llama-cli"),
-        ("client", "llama-cli"),
-        ("server", "inferssd-server"),
-        ("serve", "inferssd-server"),
         ("tts", "llama-tts"),
         ("quantize", "llama-quantize"),
     ],
@@ -59,10 +53,23 @@ def test_native_tools_preserve_arguments(windows_package, name, binary):
     )
 
 
+@pytest.mark.parametrize("alias, command", cli.MANAGED_LLAMA_COMMANDS.items())
+def test_inference_aliases_use_the_managed_launch(windows_package, monkeypatch, alias, command):
+    launch = Mock(return_value=7)
+    monkeypatch.setattr(cli, "run_app", launch)
+    options = ["-m", "model dir/model.gguf", "--context", "256", "--no-mmproj"]
+    assert cli.main(["llama", alias, *options]) == 7
+    managed_args = launch.call_args.args[0]
+    assert cli.main([command, *options]) == 7
+    assert vars(launch.call_args.args[0]) == vars(managed_args)
+    windows_package.execute.assert_not_called()
+
+
 def test_native_version_uses_the_same_server(windows_package):
     assert cli.main(["llama", "version"]) == 7
     windows_package.execute.assert_called_once_with(
-        [str(windows_package.binaries / "inferssd-server.exe"), "--version"], check=False
+        [str(windows_package.binaries / "inferssd-server.exe"), "--version"],
+        check=False,
     )
 
 
