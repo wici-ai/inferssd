@@ -327,19 +327,21 @@ def test_native_expert_fit_respects_explicit_sources(tmp_path, platform, disable
 
 
 @pytest.mark.parametrize("platform", ["linux", "darwin", "windows"])
-def test_explicit_cap_selects_the_native_reader_and_respects_available_memory(tmp_path, platform):
+@pytest.mark.parametrize("cap", [2, 385, 1024])
+def test_explicit_cap_reaches_native_admission_without_a_host_estimate(tmp_path, platform, cap):
     inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
     spec = replace(
         spec, template=str(Path(inputs.repo) / "engine/models/templates/muse-spark.jinja")
     )
     host["available_memory"] = 640 << 20
-    with pytest.raises(ValueError, match="at most 384"):
-        resolve(inputs, replace(spec, weight_budget_mib=385), adapter, out, platform)
-
-    result = resolve(inputs, replace(spec, weight_budget_mib=16), adapter, out, platform)
-
-    assert result.argv[result.argv.index("--ssd-weight-budget-mib") + 1] == "16"
+    result = resolve(inputs, replace(spec, weight_budget_mib=cap), adapter, out, platform)
+    assert result.argv[result.argv.index("--ssd-weight-budget-mib") + 1] == str(cap)
     assert "--ssd-weight-auto-host-bytes" not in result.argv
+    assert "available_memory" not in {fact.name for fact in result.observations}
+    assert json.loads(result.outputs[-1].text)["ssd_weights"] == {
+        "mode": "explicit",
+        "budget_mib": cap,
+    }
 
 
 def test_numbered_hub_shard_alias_reaches_native_loader(tmp_path):
@@ -1031,15 +1033,31 @@ def test_routed_models_can_use_the_standard_loader(tmp_path, platform, architect
     assert json.loads(result.outputs[-1].text)["effective"]["values"]["expert.source"] == []
 
 
-def test_multimodal_launch_uses_the_projector_without_the_text_prompt_cache(tmp_path):
-    inputs, spec, host, adapter, out = setup(tmp_path, automatic=True)
+@pytest.mark.parametrize("cache_enabled", [True, False])
+def test_multimodal_launch_preserves_configured_prompt_caches(tmp_path, cache_enabled):
+    platform = "windows" if sys.platform == "win32" else "linux"
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
     projector = tmp_path / "projector.gguf"
     projector.write_bytes(b"GGUF")
     host["model_facts"]["projector"] = {"files": [str(projector)], "tensor_bytes": 123}
-    result = resolve(inputs, replace(spec, mmproj=str(projector)), adapter, out)
-    index = result.argv.index("--mmproj")
-    assert result.argv[index + 1] == str(projector)
-    assert "--cache-disk" not in result.argv and "--prefix-cache" not in result.argv
+    spec = replace(spec, mmproj=str(projector))
+    if cache_enabled:
+        spec = replace(
+            spec,
+            prompt_cache=str(tmp_path / "cache"),
+            prompt_cache_mib=512,
+            prefix_cache=str(tmp_path / "prefixes"),
+        )
+    argv = resolve(inputs, spec, adapter, out, platform).argv
+    assert argv[argv.index("--mmproj") + 1] == str(projector)
+    if cache_enabled:
+        assert argv[argv.index("--cache-disk") + 1] == str(tmp_path / "cache" / "model")
+        assert argv[argv.index("--cache-disk-mib") + 1] == "512"
+        assert argv[argv.index("--prefix-cache") + 1] == str(tmp_path / "prefixes" / "model")
+        assert "--cache-ram" not in argv
+    else:
+        assert argv[argv.index("--cache-ram") + 1] == "0"
+        assert not {"--cache-disk", "--cache-disk-mib", "--prefix-cache"} & set(argv)
 
 
 def test_the_users_sampling_wins(tmp_path):

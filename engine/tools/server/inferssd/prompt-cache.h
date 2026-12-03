@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <list>
+#include <map>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -148,6 +149,13 @@ struct server_prompt {
     // Empty for the base model. No key means the slot's state cannot be shared.
     std::optional<std::string> adapter_key = std::string();
     std::optional<ssd::platform::file_identity> prefix_identity;
+    // Checked section offsets belong to this file version and this server context.
+    struct format_checks {
+        const llama_context * ctx = nullptr;
+        std::optional<ssd::platform::file_identity> file;
+        std::map<std::pair<size_t, llama_state_seq_flags>, bool> sections;
+    };
+    format_checks checked;
 
     size_t size() const {
         size_t res = file.empty() ? data.size() : file_data_size;
@@ -175,6 +183,7 @@ struct server_prompt {
             read_only,
             adapter_key,
             prefix_identity,
+            {},
         };
     }
 };
@@ -456,9 +465,13 @@ private:
     // with the checkpoint it starts from (nullptr for its whole state) and the tokens it lets the slot skip
     std::list<server_prompt>::iterator best_to_load(const server_prompt & prompt, const server_tokens & tokens_new,
                                                     int64_t n_reuse_slot, common_context_seq_rm_type seq_rm_type,
-                                                    const server_prompt_checkpoint ** checkpoint, int64_t * n_tokens);
-    enum class take_result { restored, stale_index, restore_failed };
-    // A stale index has not changed the sequence. A failed restore may have overwritten it.
+                                                    llama_context * ctx,
+                                                    const server_prompt_checkpoint ** checkpoint, int64_t * n_tokens,
+                                                    const std::vector<const server_prompt *> & refused = {});
+    enum class take_result { restored, stale_index, resource_refused, resource_refused_dirty, restore_failed };
+    // stale_index and resource_refused leave the sequence untouched. resource_refused_dirty keeps the cached
+    // entry for retry while signaling that the slot may have been partially overwritten and must be cleared.
+    // restore_failed removes an unusable entry and signals that the slot may have been overwritten.
     take_result take(std::list<server_prompt>::iterator it_best, const server_prompt_checkpoint * checkpoint_best,
               int64_t n_tokens_best, server_prompt & prompt, llama_context * ctx, int32_t id_slot);
     void remove_obsolete(const server_prompt & prompt, common_context_seq_rm_type seq_rm_type);

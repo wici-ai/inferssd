@@ -15,7 +15,6 @@
 #include "ggml-ssd/stream/cpu-weights.h"
 #include "llama-io.h"
 #include "llama-kv-cache.h"
-#include "llama-kv-cache-iswa.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -343,22 +342,6 @@ llama_context::llama_context(
         }
         backends.emplace_back(backend_cpu);
 
-        if (model.ssd_weights() && ssd_runtime) {
-            for (const auto & backend : backends) {
-                auto * dev = ggml_backend_get_device(backend.get());
-                auto * registry = ggml_backend_dev_backend_reg(dev);
-                if (!ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_matmul_provider")) {
-                    continue;
-                }
-                if (!ssd_staged_blas && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
-                    ssd_staged_blas = backend.get();
-                }
-                if (model.n_devices() == 1 && model.n_gpu_layers() > 0 && dev == model.devices.front().dev) {
-                    ssd_staged_device = backend.get();
-                }
-            }
-        }
-
         if (ssd_runtime) {
             for (const auto & backend : backends) { ssd_runtime->attach_backend(backend.get(), model.split_mode()); }
             // Dense-only models can stream mapped and pinned host weights. In MoE models, stream just the eligible
@@ -547,16 +530,20 @@ llama_context::llama_context(
         // needed them.
         if (memory) {
             memory->set_commit([this](size_t host_bytes, size_t device_bytes, bool restoring, const std::function<bool()> & allocate) {
+                const auto admit = [&](bool ok) {
+                    if (restoring && !ok) { ++n_state_resource_refusals; }
+                    return ok;
+                };
                 const auto grow = [&] {
                     return allocate() || (device_bytes && give_dense_layers(device_bytes) && allocate());
                 };
                 if (!cpu_sink_runtime) {
-                    return grow();
+                    return admit(grow());
                 }
                 auto granted = cpu_sink_runtime->primary().take_room(host_bytes, device_bytes);
                 if (!granted) {
                     LLAMA_LOG_ERROR("%s: no room for more KV cache: %s\n", __func__, granted.error.c_str());
-                    return false;
+                    return admit(false);
                 }
                 // A saved sequence is read before the request opens its prefill phase. Give its KV rows
                 // the same access to reclaimable VRAM that a cold prefill gets, without closing an open phase.
@@ -577,10 +564,10 @@ llama_context::llama_context(
                 const bool phase_ok = !reserve_restore || cpu_sink_runtime->phase_complete(false);
                 if (!allocated) {
                     granted.value.cancel();
-                    return false;
+                    return admit(false);
                 }
                 granted.value.commit();
-                return phase_ok;
+                return admit(phase_ok);
             });
         }
     }
@@ -986,25 +973,23 @@ void llama_context::hold_dense_layers() {
     if (!homes || homes->empty() || !homes->next_bytes() || !ssd_runtime || !ssd_runtime->services.gpu_transport) {
         return;
     }
-    // what the GPU keeps free beside them: the settings' reserve, the ring the streamed matrices land in, and the
-    // backend's work memory for a product of the largest matrix (a copy of it at 16 bits where it runs through BLAS);
-    // the ring now is part of what is free for them
     auto * host = ssd_runtime->host.get();
     const bool unified = ssd::gpu::shares_host_memory(homes->device());
     if (unified && !host) { return; }
     auto * shared = unified ? host : nullptr;
-    const auto work = llama_dense_homes::stream_work(homes->largest(), homes->largest_f16());
-    const uint64_t product = work.workspace_bytes;
-    const uint64_t future_device = ssd::host::add(ssd_runtime->services.gpu_reserve_bytes, product);
-    const uint64_t ring = work.ring_bytes;
-    const uint64_t current_ring = ssd_runtime->stream.ring_bytes();
-    const uint64_t pending_ring = shared ? ring - std::min(ring, current_ring) : ring;
-    const uint64_t keep = ssd::host::add(future_device, pending_ring);
-    auto commit = homes->commit_request(host, future_device, ring, current_ring);
+    // Text can stream any given-back layer. Reserve the work for the largest matrix.
+    const auto required = llama_dense_homes::stream_work(homes->largest(), homes->largest_f16());
+    const auto reserve = ssd_runtime->services.gpu_reserve_bytes;
+    const auto admit = [&](size_t free, size_t resident_limit = SIZE_MAX) {
+        const auto ring = ssd_runtime->stream.ring_bytes();
+        return homes->admit({free - std::min(free, reserve), resident_limit, shared ? ring : 0,
+            required, homes->commit_request(host, reserve, 0, ring)});
+    };
     size_t free = 0, total = 0;
     ggml_backend_dev_memory(homes->device(), &free, &total);
-    if (!shared) { free += current_ring; }
-    if (free < keep || free - keep < homes->next_bytes() || !homes->commit_fits(commit, homes->next_bytes())) {
+    const auto reclaimable = shared ? 0 : ssd_runtime->stream.ring_bytes();
+    const auto forecast = admit(size_t(std::min<uint64_t>(ssd::host::add(free, reclaimable), SIZE_MAX)));
+    if (!forecast.allocation_bytes) {
         return;
     }
     ssd::host::allocation_ticket staging;
@@ -1014,7 +999,7 @@ void llama_context::hold_dense_layers() {
         // Keep the unmaterialized portion of that staging plan and the future
         // device workspace charged while optional dense copies are attempted.
         const auto cpu_staging = ggml_ssd_weights_unallocated_bytes(model.ssd_weights());
-        const uint64_t shared_work = ssd::host::add(cpu_staging, ssd::host::add(product, pending_ring));
+        const uint64_t shared_work = ssd::host::add(cpu_staging, forecast.device_work_bytes);
         auto pending = shared->take(shared_work, 0, ssd::host::requester::gpu_tier);
         if (!pending) {
             LLAMA_LOG_INFO("%s: shared host budget keeps optional dense weights on SSD: %s\n", __func__, pending.error.c_str());
@@ -1027,11 +1012,10 @@ void llama_context::hold_dense_layers() {
     // A shared-device ring stays allocated while its outstanding capacity is
     // priced against host memory. Discrete placement can reuse it immediately.
     if (!shared) { ssd_runtime->stream.release_ring(); }
-    commit.allocated_ring = ssd_runtime->stream.ring_bytes();
     ggml_backend_dev_memory(homes->device(), &free, &total);
     const size_t pinned_before = homes->pinned_bytes();
-    const auto budget = size_t(std::min<uint64_t>(free > keep ? free - keep : 0, promotion_budget));
-    const size_t placed = homes->hold(budget, host, shared, commit);
+    const auto plan = admit(free, size_t(promotion_budget));
+    const size_t placed = homes->hold(plan, host, shared);
     if (shared && !placed) { return; }
     if (homes->pinned_bytes() != pinned_before && ssd_runtime->host) {
         (void) ssd_runtime->host->note_known_memory_change(); // the held layers' pinned copies went
@@ -1042,7 +1026,8 @@ void llama_context::hold_dense_layers() {
     LLAMA_LOG_INFO("%s: %s holds %.2f GiB of the layers' matrices, %.2f GiB stream (%.2f GiB of them pinned; "
             "%.2f GiB free, %.2f GiB kept)\n", __func__, ggml_backend_dev_name(homes->device()),
             homes->held_bytes() / 1073741824.0, homes->streamed_bytes() / 1073741824.0,
-            homes->pinned_bytes() / 1073741824.0, free / 1073741824.0, keep / 1073741824.0);
+            homes->pinned_bytes() / 1073741824.0, free / 1073741824.0,
+            ssd::host::add(reserve, forecast.device_work_bytes) / 1073741824.0);
     // the graph reserved before read the matrices in host memory and placed their copies in the ring just freed
     if (gf_res_prev) { gf_res_prev->reset(); }
     sched_need_reserve = true;
@@ -1670,12 +1655,6 @@ void llama_context::make_scheduler(size_t max_nodes) {
 
 void llama_context::attach_scheduler_ssd() {
     if (ssd_runtime) { ssd_runtime->stream.attach(sched.get()); }
-    // Rounding changes in streamed projections can affect near-tied expert
-    // selections. Tell staged providers which arithmetic the graph needs.
-    if (ssd_runtime && (ssd_staged_device || ssd_staged_blas)) {
-        ggml_backend_sched_set_ssd_staged_backends(sched.get(), ssd_staged_device, ssd_staged_blas,
-            model.hparams.n_expert != 0);
-    }
     if (cpu_sink_runtime && cpu_sink_runtime->uses_gpu_residency_tier()) {
         ggml_backend_sched_set_cpu_gpu_overlap(sched.get(), false);
     }
@@ -2343,9 +2322,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // a sequence that advances by more than one token: a prompt pass (a simple split counts each token a sequence
     // set, n_seqs, so the distinct sequences decide)
     const bool prompt_pass = ubatch.n_tokens > ubatch.n_seqs_unq && !cpu_sink_decode_active;
-    const bool staged_prefill = ubatch.n_tokens > 1 && !cpu_sink_decode_active &&
-        dense_stream.phase && std::strcmp(dense_stream.phase, "prefill") == 0;
-    const bool staged_placement_changed = ggml_backend_sched_set_ssd_staged_prefill(sched.get(), staged_prefill);
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
@@ -2353,7 +2329,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (dense_stream.phase != nullptr) {
         dense_stream.add(ubatch.n_tokens);
     }
-    if (!graph_reuse_disable && !staged_placement_changed && res->can_reuse(gparams)) {
+    if (!graph_reuse_disable && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
         res->prefetch_inputs(&ubatch);
 
@@ -3731,7 +3707,6 @@ ggml_cgraph * llama_context::graph_reserve(
     }
 
     const bool reserve_tg = n_tokens == n_seqs;
-    ggml_backend_sched_set_ssd_staged_prefill(sched.get(), !reserve_tg && !cpu_sink_decode_active);
     ggml_backend_sched_ssd_set_dense_decode(
         sched.get(),
         !dense_gpu_phase_gate_enabled ||
@@ -4501,7 +4476,16 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     GGML_UNUSED(seq_id);
 
     if (memory) {
-        memory->state_read(io, seq_id, flags);
+        const auto refusals = n_state_resource_refusals;
+        try {
+            memory->state_read(io, seq_id, flags);
+        } catch (const llama_state_capacity_error &) {
+            // Device budget refusals are already counted by the commit callback.
+            if (n_state_resource_refusals == refusals) {
+                ++n_state_resource_refusals;
+            }
+            throw;
+        }
     }
 
     return io.n_bytes();
@@ -4957,6 +4941,36 @@ double llama_ssd_sink_time_us(const llama_context * ctx) {
     catch (const std::exception & failure) { LLAMA_LOG_ERROR("SSD sink time failed: %s\n", failure.what()); }
     catch (...) { LLAMA_LOG_ERROR("SSD sink time failed\n"); }
     return 0.0;
+}
+
+uint64_t llama_ssd_state_resource_refusals(const llama_context * ctx) {
+    return ctx ? ctx->state_resource_refusals() : 0;
+}
+
+llama_ssd_state_admission llama_ssd_state_admit(llama_context * ctx, llama_seq_id dest, FILE * file,
+                                              const uint8_t * bytes, size_t size, llama_state_seq_flags flags) {
+    if (!ctx || !ctx->get_memory() || dest < 0 || uint32_t(dest) >= ctx->n_seq_max() ||
+        ((file == nullptr) == (bytes == nullptr)) || !size) {
+        return LLAMA_SSD_STATE_INVALID;
+    }
+    try {
+        llama_state_rows rows;
+        llama_state_format_reader io(file, size, bytes, &rows);
+        ctx->get_memory()->state_check(io, flags);
+        if (io.n_bytes() != size) {
+            return LLAMA_SSD_STATE_INVALID;
+        }
+        ctx->get_memory()->state_admit(rows, dest);
+        return LLAMA_SSD_STATE_ADMITTED;
+    } catch (const llama_state_capacity_error &) {
+        return LLAMA_SSD_STATE_REFUSED;
+    } catch (const std::exception &) {
+        return LLAMA_SSD_STATE_INVALID;
+    }
+}
+
+bool llama_ssd_state_admits_before_replace(const llama_context * ctx) {
+    return ctx && dynamic_cast<llama_kv_cache *>(ctx->get_memory()) != nullptr;
 }
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {
@@ -5453,6 +5467,19 @@ size_t llama_state_seq_fwrite_at(llama_context * ctx, FILE * fp, llama_seq_id se
     ctx->synchronize();
 
     return ctx->state_seq_fwrite_at(seq_id, fp, flags, n_tokens);
+}
+
+bool llama_state_seq_file_compatible(const llama_context * ctx, FILE * fp, size_t size, llama_state_seq_flags flags) {
+    if (!ctx || !ctx->get_memory() || !fp || !size) {
+        return false;
+    }
+    try {
+        llama_state_format_reader io(fp, size);
+        ctx->get_memory()->state_check(io, flags);
+        return io.n_bytes() == size;
+    } catch (const std::exception &) {
+        return false;
+    }
 }
 
 size_t llama_state_seq_fread_ext(llama_context * ctx, FILE * fp, llama_seq_id seq_id, llama_state_seq_flags flags) {

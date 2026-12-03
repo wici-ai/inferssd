@@ -170,10 +170,25 @@ static void lane_window_contract() {
         "a pass without lane work leaves the lane's line and samples");
     prefill_feedback one = {}; one.ntokens = 1;
     for (int i = 0; i < 8; ++i) { one.host.add(1, 450); }
-    s.cpu_fit = {}; (void) observe_prefill_lines(s, cost, prior, one);
+    for (int i = 0; i < 8; ++i) { s.cpu_fit = {}; (void) observe_prefill_lines(s, cost, prior, one); }
     check(cost.gpu_host_route_us > 0.5 && cost.gpu_host_route_us < 1.5 &&
         cost.gpu_host_fixed_us + 300 * cost.gpu_host_route_us < 1000,
-        "a layer of one-route experts after it does not set the lane's slope");
+        "a full window of one-route layers after a wide pass does not evict or poison the lane's slope");
+
+    // Cold-start short prompt (only narrow x=1 resident hits) keeps slope bounded by prior_slope,
+    // and immediately switches cleanly once a wide pass arrives.
+    prefill_learning cold; cold.window = 4; cost_lines cold_cost;
+    prefill_feedback short_res = {}; short_res.ntokens = 4;
+    for (int i = 0; i < 8; ++i) { short_res.gpu.add(1.0, 450.0); }
+    for (int i = 0; i < 4; ++i) { (void) observe_prefill_lines(cold, cold_cost, prior, short_res); }
+    check(near(cold_cost.gpu_route_us, prior.gpu_route_us) && near(cold_cost.gpu_fixed_us, 450.0 - prior.gpu_route_us),
+        "cold-start short pass does not scale gpu_route_us up to ~111 us/route");
+    prefill_feedback wide_gpu = {}; wide_gpu.ntokens = 2048;
+    for (const double x : {100.0, 300.0, 1000.0, 3000.0}) { wide_gpu.gpu.add(x, 100.0 + 0.94 * x); }
+    (void) observe_prefill_lines(cold, cold_cost, prior, wide_gpu);
+    check(std::fabs(cold_cost.gpu_route_us - 0.94) < 0.02 && std::fabs(cold_cost.gpu_fixed_us - 100.0) < 20.0 &&
+        cold.gpu.items.size() == 1,
+        "first wide pass replaces cold-start narrow samples immediately");
 }
 int main() {
     learning_contract(); prefetch_contract(); placement_contract(); calibration_contract(); lane_window_contract();

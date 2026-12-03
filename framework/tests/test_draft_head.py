@@ -126,8 +126,11 @@ def asked(result, name):
 
 
 @linux_launch
-def test_the_strategy_drafts_with_the_head_and_reads_its_experts(tmp_path):
+@pytest.mark.parametrize("weight_budget_mib", [None, 385])
+def test_the_strategy_drafts_with_the_head_and_reads_its_experts(tmp_path, weight_budget_mib):
     inputs, spec, adapter, out, head = flash_launch(tmp_path)
+    spec = replace(spec, weight_budget_mib=weight_budget_mib)
+    adapter.host["available_memory"] = 640 << 20
     result, line, stderr = resolved(inputs, spec, adapter, out)
     assert result.code == 0
     argv = list(result.argv)
@@ -155,6 +158,10 @@ def test_the_strategy_drafts_with_the_head_and_reads_its_experts(tmp_path):
         str(out / "decode-probe-events.jsonl"): str(out / "native-events.jsonl"),
     }
     assert [own.get(item, item) for item in request.argv] == argv + ["--ssd-decode-probe"]
+    if weight_budget_mib is not None:
+        assert request.argv[request.argv.index("--ssd-weight-budget-mib") + 1] == "385"
+        assert "--ssd-weight-auto-host-bytes" not in request.argv
+        assert line["ssd_weights"] == {"mode": "explicit", "budget_mib": 385}
     probed = (out / "decode-probe.ssd").read_text()
     assert probed == (out / "settings.ssd").read_text()
     assert request.settings_sha256 == hashlib.sha256(probed.encode()).hexdigest()
@@ -188,8 +195,10 @@ def test_desktop_with_oversized_weights_still_prices_the_mtp_candidate(tmp_path)
 
 
 @linux_launch
-def test_a_head_that_cannot_pay_is_left_out(tmp_path):
+@pytest.mark.parametrize("weight_budget_mib", [None, 2])
+def test_a_head_that_cannot_pay_is_left_out(tmp_path, weight_budget_mib):
     inputs, spec, adapter, out, head = flash_launch(tmp_path, measured=NEVER)
+    spec = replace(spec, weight_budget_mib=weight_budget_mib)
     result, line, _ = resolved(inputs, spec, adapter, out)
     assert result.code == 0 and "--spec-type" not in result.argv and head not in result.argv
     assert native(out, spec).at("expert.source").origin == "default"
@@ -199,7 +208,12 @@ def test_a_head_that_cannot_pay_is_left_out(tmp_path):
     plain_inputs, plain_spec, plain_adapter, plain_out, _ = flash_launch(
         tmp_path / "plain", head=False
     )
-    plain, plain_line, _ = resolved(plain_inputs, plain_spec, plain_adapter, plain_out)
+    plain, plain_line, _ = resolved(
+        plain_inputs,
+        replace(plain_spec, weight_budget_mib=weight_budget_mib),
+        plain_adapter,
+        plain_out,
+    )
     rebased = [item.replace(str(tmp_path / "plain"), str(tmp_path)) for item in plain.argv]
     assert list(result.argv) == rebased
     assert line["strategy"]["notes"][:-1] == plain_line["strategy"]["notes"]
@@ -226,6 +240,22 @@ def test_a_failed_probe_or_facts_leave_the_head_out(tmp_path):
 
 
 @linux_launch
+def test_native_admission_can_decline_the_head_with_an_explicit_cap(tmp_path):
+    reason = "the server exited with status 1: cannot reserve SSD weight staging"
+    inputs, spec, adapter, out, head = flash_launch(tmp_path, measured=reason)
+    result, line, _ = resolved(inputs, replace(spec, weight_budget_mib=2), adapter, out)
+    assert result.code == 0 and head not in result.argv
+    assert result.argv[result.argv.index("--ssd-weight-budget-mib") + 1] == "2"
+    (fact,) = asked(result, "decode_probe")
+    argv = decode_steps.Request.parse(fact.arguments).argv
+    assert argv[argv.index("--spec-draft-model") + 1] == head
+    assert argv[argv.index("--ssd-weight-budget-mib") + 1] == "2"
+    assert line["strategy"]["notes"][-1] == (
+        f"draft head: {head} left out; its decode probe failed: {reason}"
+    )
+
+
+@linux_launch
 def test_a_kept_measurement_is_reused_without_the_engine(tmp_path):
     inputs, spec, adapter, out, head = flash_launch(tmp_path, measured=None)
     adapter.host["decode_steps"] = PAYS
@@ -245,14 +275,24 @@ def test_without_a_head_nothing_drafts(tmp_path):
 
 
 @linux_launch
-def test_a_users_speculative_decoding_wins(tmp_path):
+@pytest.mark.parametrize("via_env", [False, True])
+def test_a_users_speculative_decoding_wins(tmp_path, via_env):
     inputs, spec, adapter, out, head = flash_launch(tmp_path)
-    inputs = replace(inputs, extra=("--spec-type", "ngram-simple"))
+    spec = replace(spec, weight_budget_mib=385)
+    if via_env:
+        inputs = replace(
+            inputs, environment=(*inputs.environment, ("LLAMA_ARG_SPEC_TYPE", "ngram-simple"))
+        )
+    else:
+        inputs = replace(inputs, extra=("--spec-type", "ngram-simple"))
     adapter = RecordedArtifacts(inputs, adapter.host)
     result, line, _ = resolved(inputs, spec, adapter, out)
     assert result.code == 0
     assert "draft-mtp" not in result.argv and head not in result.argv
-    assert list(result.argv[-2:]) == ["--spec-type", "ngram-simple"]
+    if via_env:
+        assert "--spec-type" not in result.argv
+    else:
+        assert list(result.argv[-2:]) == ["--spec-type", "ngram-simple"]
     assert not any(asked(result, name) for name in DRAFT_FACTS)
     assert line["strategy"]["notes"][-1] == "draft head: the user configures speculative decoding"
 

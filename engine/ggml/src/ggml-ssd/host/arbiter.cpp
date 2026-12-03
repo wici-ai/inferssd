@@ -2,6 +2,7 @@
 #include "arbiter.h"
 #include <algorithm>
 #include <condition_variable>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <new>
@@ -378,6 +379,30 @@ result<room> context_client::make_room(uint64_t extra) noexcept {
         return reclaimed.value ? measured() : observed;
     });
 }
+std::optional<optional_device_commit> context_client::device_commit_room(uint64_t future_device,
+        uint64_t required_ring, uint64_t allocated_ring, uint64_t host_margin) const {
+#if defined(_WIN32)
+    const auto host = state();
+    uint64_t available = 0;
+    envelopes limits;
+    // A live Job observation already includes the device allocations made so far.
+    if (!host || !native::commit_available(available) || !native::job_limits(limits, host.value.gpus, false)) {
+        return optional_device_commit{0, 0};
+    }
+    const auto extra_margin = host_margin > host.value.margin ? host_margin - host.value.margin : 0;
+    const auto keep = add(add(host.value.floor, extra_margin), host.value.pending_bytes);
+    const auto system = dense_device_commit_budget(available, keep, future_device, required_ring, allocated_ring);
+    return limits.bound_device_commit(system, add(host.value.reserve, host.value.pending_bytes),
+        future_device, required_ring, allocated_ring);
+#else
+    (void) future_device;
+    (void) required_ring;
+    (void) allocated_ring;
+    (void) host_margin;
+    return std::nullopt;
+#endif
+}
+
 result<allocation_ticket> context_client::take(uint64_t host, uint64_t device, requester who,
         bool finite, allocation_class classification) noexcept {
     return guarded<allocation_ticket>([&]() -> result<allocation_ticket> {

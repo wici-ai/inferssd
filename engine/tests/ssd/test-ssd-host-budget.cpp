@@ -258,6 +258,19 @@ static void job_limit() {
     auto owner = std::make_shared<process_arbiter>();
     auto c = client(owner, client_config{});
     admission("job arbiter", *c, 64 * MiB);
+
+    constexpr uint64_t file_ring = 384 * MiB;
+    const auto remaining = c->device_commit_room(0);
+    const auto growing = c->device_commit_room(0, file_ring);
+    const auto reusing = c->device_commit_room(0, file_ring, file_ring);
+    require(remaining && remaining->spare < file_ring && growing && growing->shortage > 0,
+            "the measured Job refuses an optional file ring larger than its remaining commit");
+    require(reusing && reusing->shortage < growing->shortage,
+            "a live Job observation already counts a file ring that was allocated earlier");
+    auto staging = c->take(2 * MiB);
+    require(bool(staging) && bool(staging.value), "a refused optional WDDM ring leaves room for CPU file staging");
+    staging.value.cancel();
+
     std::free(block);
     envelopes after;
     require(ledger.limits(after) && after.count == 2 && after.item[1].used + 100 * MiB <= job_used,

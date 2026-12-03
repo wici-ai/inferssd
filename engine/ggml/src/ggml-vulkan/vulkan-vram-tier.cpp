@@ -193,7 +193,10 @@ struct vk_tier {
     ggml_backend_buffer_t decode_in_buf = nullptr;
     ggml_backend_buffer_t decode_work_buf = nullptr;
     ggml_backend_buffer_t decode_out_buf = nullptr;
+    ggml_backend_buffer_t decode_pinned_in_buf = nullptr;
+    ggml_backend_buffer_t decode_pinned_out_buf = nullptr;
     size_t decode_in_bytes = 0, decode_work_bytes = 0, decode_out_bytes = 0;
+    size_t decode_pinned_in_bytes = 0, decode_pinned_out_bytes = 0;
     std::vector<uint8_t> decode_graph_mem;
     std::vector<uint8_t> decode_host_in;
     std::vector<uint8_t> decode_host_out;
@@ -1078,9 +1081,27 @@ struct vk_tier {
     // ---- Decode & Prefill Workspace Buffers ----
 
     void free_decode_buffers() {
-        if (decode_in_buf)   { ggml_backend_buffer_free(decode_in_buf);   decode_in_buf = nullptr;   decode_in_bytes = 0; }
-        if (decode_work_buf) { ggml_backend_buffer_free(decode_work_buf); decode_work_buf = nullptr; decode_work_bytes = 0; }
-        if (decode_out_buf)  { ggml_backend_buffer_free(decode_out_buf);  decode_out_buf = nullptr;  decode_out_bytes = 0; }
+        if (decode_in_buf)         { ggml_backend_buffer_free(decode_in_buf);         decode_in_buf = nullptr;         decode_in_bytes = 0; }
+        if (decode_work_buf)       { ggml_backend_buffer_free(decode_work_buf);       decode_work_buf = nullptr;       decode_work_bytes = 0; }
+        if (decode_out_buf)        { ggml_backend_buffer_free(decode_out_buf);        decode_out_buf = nullptr;        decode_out_bytes = 0; }
+        if (decode_pinned_in_buf)  { ggml_backend_buffer_free(decode_pinned_in_buf);  decode_pinned_in_buf = nullptr;  decode_pinned_in_bytes = 0; }
+        if (decode_pinned_out_buf) { ggml_backend_buffer_free(decode_pinned_out_buf); decode_pinned_out_buf = nullptr; decode_pinned_out_bytes = 0; }
+    }
+
+    uint8_t * decode_in_host_ptr(size_t need) {
+        if (decode_pinned_in_buf && decode_pinned_in_bytes >= need) {
+            return static_cast<uint8_t *>(ggml_backend_buffer_get_base(decode_pinned_in_buf));
+        }
+        if (decode_host_in.size() < need) { decode_host_in.resize(need); }
+        return decode_host_in.data();
+    }
+
+    uint8_t * decode_out_host_ptr(size_t need) {
+        if (decode_pinned_out_buf && decode_pinned_out_bytes >= need) {
+            return static_cast<uint8_t *>(ggml_backend_buffer_get_base(decode_pinned_out_buf));
+        }
+        if (decode_host_out.size() < need) { decode_host_out.resize(need); }
+        return decode_host_out.data();
     }
 
     void ensure_decode_buffers(size_t routes, size_t n_groups) {
@@ -1103,6 +1124,31 @@ struct vk_tier {
         decode_in_bytes = in_need;
         decode_work_bytes = work_need;
         decode_out_bytes = out_need;
+
+        // ggml_backend_vk_host_buffer_type() pins memory on Vulkan device 0; use it for
+        // zero-copy async D2H readback (and async H2D when !is_rebar) when on device 0.
+        if (device == 0) {
+            if (ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev)) {
+                if (ggml_backend_buffer_t pout = ggml_backend_buft_alloc_buffer(host_buft, out_need)) {
+                    if (ggml_backend_buffer_get_base(pout)) {
+                        decode_pinned_out_buf = pout;
+                        decode_pinned_out_bytes = out_need;
+                    } else {
+                        ggml_backend_buffer_free(pout);
+                    }
+                }
+                if (!is_rebar) {
+                    if (ggml_backend_buffer_t pin = ggml_backend_buft_alloc_buffer(host_buft, in_need)) {
+                        if (ggml_backend_buffer_get_base(pin)) {
+                            decode_pinned_in_buf = pin;
+                            decode_pinned_in_bytes = in_need;
+                        } else {
+                            ggml_backend_buffer_free(pin);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     void free_prefill_buffers() {
@@ -1423,25 +1469,42 @@ struct vk_tier {
             decode_group_out_offsets[i] = out_cursor;
             out_cursor = align_up(out_cursor + g_bytes, dev_alignment);
         }
-        if (decode_host_in.size() < in_cursor) { decode_host_in.resize(in_cursor); }
-        if (decode_host_out.size() < out_cursor) { decode_host_out.resize(out_cursor); }
+        uint8_t * host_in  = decode_in_host_ptr(in_cursor);
+        uint8_t * host_out = decode_out_host_ptr(out_cursor);
 
         ggml_tensor * shared_x = nullptr;
         if (shared_single_row) {
-            std::memcpy(decode_host_in.data(), decode_input_rows.data(), row_f32_bytes);
+            std::memcpy(host_in, decode_input_rows.data(), row_f32_bytes);
             shared_x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, 1);
             if (ggml_backend_tensor_alloc(decode_in_buf, shared_x, in_base) != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("Vulkan VRAM tier cannot bind shared decode input tensor");
             }
         }
 
+        const bool can_fuse_up_gate =
+            fmt.type[0] == fmt.type[1] &&
+            fmt.role_offset[1] == fmt.role_offset[0] + fmt.payload[0] &&
+            fmt.payload[0] == ggml_row_size(ggml_type(fmt.type[0]), latent) * size_t(hidden) &&
+            fmt.payload[1] == fmt.payload[0];
+
+        std::vector<ggml_tensor *> ug_nodes;
+        std::vector<ggml_tensor *> up_nodes;
+        std::vector<ggml_tensor *> gate_nodes;
+        std::vector<ggml_tensor *> act_nodes(n_groups);
         std::vector<ggml_tensor *> outputs(n_groups);
+        if (can_fuse_up_gate) {
+            ug_nodes.resize(n_groups);
+        } else {
+            up_nodes.resize(n_groups);
+            gate_nodes.resize(n_groups);
+        }
+
         for (size_t i = 0; i < n_groups; ++i) {
             const auto & g = decode_groups[i];
             const int64_t nr = int64_t(g.input_rows.size());
             ggml_tensor * x = shared_x;
             if (!shared_single_row) {
-                char * dst_in = reinterpret_cast<char *>(decode_host_in.data()) + in_offsets[i];
+                char * dst_in = reinterpret_cast<char *>(host_in) + in_offsets[i];
                 for (size_t r = 0; r < g.input_rows.size(); ++r) {
                     const float * src_row = decode_input_rows.data() + size_t(g.input_rows[r]) * size_t(latent);
                     std::memcpy(dst_in + r * row_f32_bytes, src_row, row_f32_bytes);
@@ -1452,17 +1515,60 @@ struct vk_tier {
                 }
             }
 
-            ggml_tensor * up   = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[0]), latent, hidden);
-            ggml_tensor * gate = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[1]), latent, hidden);
+            const slot_location & loc = slot_locations.at(size_t(g.slot));
+            char * w_base = static_cast<char *>(ggml_backend_buffer_get_base(loc.buffer));
             ggml_tensor * down = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[2]), hidden, latent);
-            bind_expert_weights(slot_locations.at(size_t(g.slot)), fmt, up, gate, down);
 
-            ggml_tensor * u = ggml_mul_mat(ctx, up, x);
-            ggml_tensor * gt = ggml_mul_mat(ctx, gate, x);
-            ggml_tensor * act = activate(ctx, gt, u, decode_activation);
-            outputs[i] = ggml_mul_mat(ctx, down, act);
-            ggml_build_forward_expand(graph, outputs[i]);
+            if (can_fuse_up_gate) {
+                ggml_tensor * up_gate = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[0]), latent, 2 * hidden);
+                if (ggml_backend_tensor_alloc(loc.buffer, up_gate,
+                        w_base + loc.offset + fmt.role_offset[0]) != GGML_STATUS_SUCCESS ||
+                    ggml_backend_tensor_alloc(loc.buffer, down,
+                        w_base + loc.offset + fmt.role_offset[2]) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("Vulkan VRAM tier cannot bind fused resident expert weight tensor");
+                }
+                ggml_tensor * ug = ggml_mul_mat(ctx, up_gate, x);
+                ug_nodes[i] = ug;
+
+                ggml_tensor * act = nullptr;
+                if (decode_activation.kind == SSD_VRAM_ACTIVATION_SWIGLU) {
+                    ggml_tensor * fused = ggml_swiglu_swapped(ctx, ug);
+                    if (ggml_backend_dev_supports_op(dev, fused)) {
+                        act = fused;
+                    }
+                }
+                if (!act) {
+                    ggml_tensor * u  = ggml_view_2d(ctx, ug, hidden, nr, ug->nb[1], 0);
+                    ggml_tensor * gt = ggml_view_2d(ctx, ug, hidden, nr, ug->nb[1], size_t(hidden) * sizeof(float));
+                    act = activate(ctx, gt, u, decode_activation);
+                }
+                act_nodes[i] = act;
+            } else {
+                ggml_tensor * up   = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[0]), latent, hidden);
+                ggml_tensor * gate = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[1]), latent, hidden);
+                bind_expert_weights(loc, fmt, up, gate, down);
+
+                ggml_tensor * u  = ggml_mul_mat(ctx, up, x);
+                ggml_tensor * gt = ggml_mul_mat(ctx, gate, x);
+                up_nodes[i]   = u;
+                gate_nodes[i] = gt;
+                act_nodes[i]  = activate(ctx, gt, u, decode_activation);
+            }
+            outputs[i] = ggml_mul_mat(ctx, down, act_nodes[i]);
         }
+
+        // Expand breadth-first by wave (all up/gate matvecs -> all activations -> all down matvecs)
+        // so shared_x is quantized once into prealloc_y and independent experts execute concurrently.
+        if (can_fuse_up_gate) {
+            for (size_t i = 0; i < n_groups; ++i) { ggml_build_forward_expand(graph, ug_nodes[i]); }
+        } else {
+            for (size_t i = 0; i < n_groups; ++i) {
+                ggml_build_forward_expand(graph, up_nodes[i]);
+                ggml_build_forward_expand(graph, gate_nodes[i]);
+            }
+        }
+        for (size_t i = 0; i < n_groups; ++i) { ggml_build_forward_expand(graph, act_nodes[i]); }
+        for (size_t i = 0; i < n_groups; ++i) { ggml_build_forward_expand(graph, outputs[i]); }
 
         // Bind outputs into decode_out_buf first, then allocate intermediates in decode_work_buf.
         for (size_t i = 0; i < n_groups; ++i) {
@@ -1483,11 +1589,34 @@ struct vk_tier {
             }
         }
 
-        write_buffer(decode_in_buf, 0, decode_host_in.data(), in_cursor);
-        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+        if (is_rebar) {
+            write_buffer(decode_in_buf, 0, host_in, in_cursor);
+        } else if (in_cursor > 0) {
+            ggml_tensor in_blob = {};
+            in_blob.type = GGML_TYPE_I8;
+            in_blob.ne[0] = int64_t(in_cursor); in_blob.ne[1] = 1; in_blob.ne[2] = 1; in_blob.ne[3] = 1;
+            in_blob.nb[0] = 1; in_blob.nb[1] = in_cursor; in_blob.nb[2] = in_cursor; in_blob.nb[3] = in_cursor;
+            if (ggml_backend_tensor_alloc(decode_in_buf, &in_blob, in_base) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("Vulkan VRAM tier cannot bind decode input upload tensor");
+            }
+            ggml_backend_tensor_set_async(backend, &in_blob, host_in, 0, in_cursor);
+        }
+
+        if (ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("Vulkan VRAM tier decode graph execution failed");
         }
-        read_buffer(decode_out_buf, 0, decode_host_out.data(), out_cursor);
+
+        if (out_cursor > 0) {
+            ggml_tensor out_blob = {};
+            out_blob.type = GGML_TYPE_I8;
+            out_blob.ne[0] = int64_t(out_cursor); out_blob.ne[1] = 1; out_blob.ne[2] = 1; out_blob.ne[3] = 1;
+            out_blob.nb[0] = 1; out_blob.nb[1] = out_cursor; out_blob.nb[2] = out_cursor; out_blob.nb[3] = out_cursor;
+            if (ggml_backend_tensor_alloc(decode_out_buf, &out_blob, out_base) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("Vulkan VRAM tier cannot bind decode readback tensor");
+            }
+            ggml_backend_tensor_get_async(backend, &out_blob, host_out, 0, out_cursor);
+        }
+        ggml_backend_synchronize(backend);
 
         const double us = micros(start);
         const double per_expert = us / double(total_routes);
@@ -2638,18 +2767,18 @@ struct vk_tier {
             if (!output || row_stride < size_t(latent)) {
                 throw std::runtime_error("Vulkan VRAM output geometry");
             }
+            const uint8_t * host_out = decode_out_host_ptr(0);
             for (size_t i = 0; i < decode_groups.size(); ++i) {
                 const auto & g = decode_groups[i];
                 const float * rows = reinterpret_cast<const float *>(
-                    decode_host_out.data() + decode_group_out_offsets[i]);
+                    host_out + decode_group_out_offsets[i]);
                 for (size_t r = 0; r < g.out_rows.size(); ++r) {
                     const size_t out_row = g.out_rows[r];
                     const float weight = g.weights[r];
                     const float * src = rows + r * size_t(latent);
                     float * dst = output + out_row * row_stride;
                     for (int c = 0; c < latent; ++c) {
-                        volatile float scaled = src[c] * weight;
-                        dst[c] = scaled;
+                        dst[c] = src[c] * weight;
                     }
                 }
             }

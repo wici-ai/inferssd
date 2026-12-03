@@ -32,41 +32,6 @@ bool ggml_ssd_tensor_upload(const struct ggml_tensor * src, struct ggml_tensor *
 struct ggml_ssd_node;
 struct ggml_cplan;
 
-struct ggml_ssd_matmul_tile {
-    const void * arena;
-    size_t arena_bytes;
-    void * workspace;
-    void * host;
-    uint64_t device_reserve;
-};
-// The scheduler assigns a file-backed matmul to one provider. Its output stays
-// in host storage so the regular CPU backend can recover it on admission refusal.
-struct ggml_ssd_matmul_backend {
-    bool prefill_only;
-    size_t (*rows)(ggml_backend_t, const struct ggml_tensor *, bool cpu_arithmetic);
-    size_t (*workspace)(const struct ggml_tensor *);
-    // Complete all reads of the borrowed tile before returning, also on refusal.
-    bool (*compute)(ggml_backend_t, struct ggml_tensor *, const struct ggml_ssd_matmul_tile *);
-    // Some device buffers are physically shared but remain in the device
-    // placement domain. The provider can expose scoped host access to them.
-    bool (*host_access)(ggml_backend_t, ggml_backend_buffer_type_t);
-};
-typedef const struct ggml_ssd_matmul_backend * (*ggml_ssd_matmul_backend_fn)(void);
-typedef bool (*ggml_ssd_matmul_cpu_reference_fn)(ggml_backend_t);
-struct ggml_ssd_matmul_result {
-    // False requests normal CPU replay. A read error is final, even if no
-    // output tile was completed.
-    bool completed;
-    enum ggml_status status;
-};
-GGML_API void ggml_backend_sched_set_ssd_staged_backends(ggml_backend_sched_t sched,
-        ggml_backend_t device, ggml_backend_t blas, bool cpu_arithmetic);
-// True when changed placement makes any previously allocated graph stale.
-GGML_API bool ggml_backend_sched_set_ssd_staged_prefill(ggml_backend_sched_t sched, bool prefill);
-struct ggml_ssd_matmul_result ggml_ssd_matmul_stream(ggml_backend_t backend, ggml_backend_t cpu,
-        struct ggml_tensor * op, const struct ggml_ssd_matmul_backend * provider, size_t rows, void * host,
-        uint64_t device_reserve);
-
 struct ggml_ssd_node * ggml_ssd_node_create(const struct ggml_cgraph * graph, void * host);
 GGML_BACKEND_API enum ggml_status ggml_graph_compute_with_ssd_host(
         struct ggml_cgraph * graph, struct ggml_cplan * plan, void * host);

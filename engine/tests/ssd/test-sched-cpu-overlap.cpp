@@ -89,7 +89,8 @@ enum class case_kind {
     view_only,
 };
 
-bool test_overlap_case(ggml_backend_t gpu_backend, case_kind kind, bool parallel, bool overlap_enabled = true) {
+bool test_overlap_case(ggml_backend_t gpu_backend, case_kind kind, bool parallel, bool overlap_enabled = true,
+                       bool check_fake_probe = true) {
     ggml_backend_t backends[2] = { gpu_backend, cpu };
     ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 128, parallel, false);
     if (!overlap_enabled) {
@@ -172,7 +173,7 @@ bool test_overlap_case(ggml_backend_t gpu_backend, case_kind kind, bool parallel
                 (int) kind, (int) parallel, (int) overlap_enabled, run);
             ok = false;
         }
-        if (ok && expect_overlap) {
+        if (ok && check_fake_probe && expect_overlap) {
             // Split 0 launched (1) and synchronized before CPU sink; Split 2 (shexp) must already be queued (2)
             // when CPU sink executes!
             if (probe.launches_before_cpu_sink != 2 || probe.queued_during_cpu_sink != 1) {
@@ -182,7 +183,7 @@ bool test_overlap_case(ggml_backend_t gpu_backend, case_kind kind, bool parallel
                 ok = false;
             }
         }
-        if (ok && !expect_overlap) {
+        if (ok && check_fake_probe && !expect_overlap) {
             if (probe.launches_before_cpu_sink != 1 || probe.queued_during_cpu_sink != 0) {
                 std::fprintf(stderr,
                     "kind=%d parallel=%d overlap=%d run=%d: unexpected GPU work queued during CPU sink (launches=%d queued=%d)\n",
@@ -203,6 +204,32 @@ bool test_overlap_case(ggml_backend_t gpu_backend, case_kind kind, bool parallel
 
     ggml_free(ctx);
     ggml_backend_sched_free(sched);
+    return ok;
+}
+
+bool test_real_gpu_backends() {
+    ggml_backend_load_all();
+    bool ok = true;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(dev);
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        ggml_backend_t real_gpu = ggml_backend_dev_init(dev, nullptr);
+        if (!real_gpu) {
+            continue;
+        }
+        std::printf("testing real GPU overlap on %s\n", ggml_backend_dev_name(dev));
+        const bool dev_ok =
+            test_overlap_case(real_gpu, case_kind::with_shexp, false, true,  false) &&
+            test_overlap_case(real_gpu, case_kind::with_shexp, true,  true,  false) &&
+            test_overlap_case(real_gpu, case_kind::with_shexp, false, false, false) &&
+            test_overlap_case(real_gpu, case_kind::no_shexp,   false, true,  false) &&
+            test_overlap_case(real_gpu, case_kind::view_only,  false, true,  false);
+        ggml_backend_free(real_gpu);
+        ok = ok && dev_ok;
+    }
     return ok;
 }
 
@@ -232,7 +259,8 @@ int main() {
         test_overlap_case(&gpu, case_kind::with_shexp, true,  true) &&
         test_overlap_case(&gpu, case_kind::with_shexp, false, false) &&
         test_overlap_case(&gpu, case_kind::no_shexp,   false, true) &&
-        test_overlap_case(&gpu, case_kind::view_only,  false, true);
+        test_overlap_case(&gpu, case_kind::view_only,  false, true) &&
+        test_real_gpu_backends();
     ggml_backend_free(cpu);
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

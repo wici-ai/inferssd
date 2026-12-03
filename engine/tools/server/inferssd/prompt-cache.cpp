@@ -1006,16 +1006,67 @@ void server_prompt_cache::save(
     }
 }
 
+static bool server_prompt_compatible(server_prompt & entry, const server_prompt_checkpoint * checkpoint,
+                                     const llama_context * ctx, FILE * file) {
+    if (entry.file.empty()) {
+        return true; // in-memory entries are serialized by this context
+    }
+    ssd::platform::file_identity version;
+    if (!ctx || !file || !server_prompt_file_identity(file, version) ||
+        (entry.prefix_identity && *entry.prefix_identity != version) ||
+        entry.file_data_offset > version.size || entry.file_data_size != version.size - entry.file_data_offset) {
+        return false;
+    }
+    if (checkpoint && checkpoint->data.empty() &&
+        (checkpoint->file_size == 0 || checkpoint->file_offset > version.size ||
+         checkpoint->file_size > version.size - checkpoint->file_offset)) {
+        return false;
+    }
+    auto & checked = entry.checked;
+    if (checked.ctx != ctx || checked.file != version) {
+        checked = { ctx, version, {} };
+    }
+    const auto compatible = [&](size_t offset, size_t size, llama_state_seq_flags flags) {
+        const auto key = std::make_pair(offset, flags);
+        const auto it = checked.sections.find(key);
+        if (it != checked.sections.end()) {
+            return it->second;
+        }
+        const bool result = server_prompt_file_seek(file, offset, SEEK_SET) == 0 &&
+                            llama_state_seq_file_compatible(ctx, file, size, flags);
+        if (!std::ferror(file)) {
+            checked.sections.emplace(key, result);
+        }
+        return result;
+    };
+    return compatible(entry.file_data_offset, entry.file_data_size, 0) &&
+           (!checkpoint || !checkpoint->data.empty() ||
+             compatible(checkpoint->file_offset, checkpoint->file_size, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+}
+
 std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
         const server_prompt              & prompt,
         const server_tokens              & tokens_new,
         int64_t                            n_reuse_slot,
         common_context_seq_rm_type         seq_rm_type,
+        llama_context                    * ctx,
         const server_prompt_checkpoint  ** checkpoint,
-        int64_t                          * n_tokens) {
+        int64_t                          * n_tokens,
+        const std::vector<const server_prompt *> & refused) {
     auto it_best = states.end();
     const server_prompt_checkpoint * checkpoint_best = nullptr;
     int64_t n_tokens_best = -1;
+
+    const auto is_refused = [&](const server_prompt & entry) {
+        return std::find(refused.begin(), refused.end(), &entry) != refused.end();
+    };
+    const auto compatible = [&](server_prompt & entry, const server_prompt_checkpoint * cp) {
+        if (entry.file.empty() || !ctx) {
+            return true;
+        }
+        server_prompt_file file(ssd::platform::open_stream(entry.file.c_str()), server_prompt_file_close);
+        return server_prompt_compatible(entry, cp, ctx, file.get());
+    };
 
     if (seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
         // A state that cannot be rolled back is reused up to its end or one of its checkpoints. Take the cached
@@ -1024,11 +1075,26 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
 
         n_tokens_best = n_reuse_slot;
         for (auto it = states.begin(); it != states.end(); ++it) {
-            if (it->adapter_key != prompt.adapter_key) {
+            if (it->adapter_key != prompt.adapter_key || is_refused(*it)) {
                 continue;
             }
             const server_prompt_checkpoint * checkpoint_cur = nullptr;
-            const int64_t n_tokens_cur = server_prompt_reuse_full(*it, tokens_new, &checkpoint_cur);
+            int64_t n_tokens_cur = server_prompt_reuse_full(*it, tokens_new, &checkpoint_cur);
+            if (n_tokens_cur > n_tokens_best && !compatible(*it, checkpoint_cur)) {
+                // A damaged partial need not disqualify an earlier compatible checkpoint.
+                if (!checkpoint_cur || !compatible(*it, nullptr)) {
+                    continue;
+                }
+                const int64_t limit = n_tokens_cur;
+                n_tokens_cur = n_tokens_best;
+                checkpoint_cur = nullptr;
+                for (const auto & cp : it->checkpoints) {
+                    if (!cp.empty() && cp.n_tokens < limit && cp.n_tokens > n_tokens_cur && compatible(*it, &cp)) {
+                        n_tokens_cur = cp.n_tokens;
+                        checkpoint_cur = &cp;
+                    }
+                }
+            }
             if (n_tokens_cur > n_tokens_best) {
                 it_best         = it;
                 checkpoint_best = checkpoint_cur;
@@ -1045,7 +1111,7 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
 
         // find the most similar cached prompt, that would also preserve the most context
         for (auto it = states.begin(); it != states.end(); ++it) {
-            if (it->adapter_key != prompt.adapter_key) {
+            if (it->adapter_key != prompt.adapter_key || is_refused(*it)) {
                 continue;
             }
             const int lcp_cur = it->tokens.get_common_prefix(tokens_new);
@@ -1058,7 +1124,7 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
                 continue;
             }
 
-            if (f_keep_best < f_keep_cur && sim_best < sim_cur) {
+            if (f_keep_best < f_keep_cur && sim_best < sim_cur && compatible(*it, nullptr)) {
                 f_keep_best = f_keep_cur;
                 sim_best    = sim_cur;
 
@@ -1089,10 +1155,12 @@ bool server_prompt_cache::load(
 
     // Discard stale candidates before touching the slot. If a native restore fails after starting to replace
     // the sequence, clear the slot before trying the next candidate.
+    std::vector<const server_prompt *> refused;
     for (;;) {
         const server_prompt_checkpoint * checkpoint_best = nullptr;
         int64_t n_tokens_best = -1;
-        const auto it_best = best_to_load(prompt, tokens_new, n_reuse_slot, seq_rm_type, &checkpoint_best, &n_tokens_best);
+        const auto it_best = best_to_load(prompt, tokens_new, n_reuse_slot, seq_rm_type, ctx,
+                                          &checkpoint_best, &n_tokens_best, refused);
         if (it_best == states.end()) {
             return true;
         }
@@ -1102,6 +1170,13 @@ bool server_prompt_cache::load(
         }
         if (result == take_result::stale_index) {
             continue;
+        }
+        if (result == take_result::resource_refused) {
+            refused.push_back(&*it_best);
+            continue;
+        }
+        if (result == take_result::resource_refused_dirty) {
+            refused.push_back(&*it_best);
         }
         llama_memory_seq_rm(llama_get_memory(ctx), id_slot, -1, -1);
         prompt.tokens.clear();
@@ -1134,14 +1209,61 @@ server_prompt_cache::take_result server_prompt_cache::take(
         }
         opened.file = it_best->file;
     }
+    if (!server_prompt_compatible(*it_best, checkpoint_best, ctx, file.get())) {
+        // A replacement or a read error after selection must leave the slot untouched.
+        if (it_best->read_only) {
+            prefix_dir_time = -1;
+        }
+        states.erase(it_best);
+        return take_result::stale_index;
+    }
     const server_prompt & entry = it_best->read_only ? opened : *it_best;
 
     SRV_WRN(" - found a better prompt%s%s: reuses %" PRId64 " tokens\n", checkpoint_best ? " checkpoint" : "",
             it_best->read_only ? " (prefix cache)" : "", n_tokens_best);
 
+    // A composite or checkpoint can need several independent allocations. Admit the
+    // actual native rows of every section before replacing any part of the live slot.
+    const bool single_kv_atomic = !checkpoint_best && llama_ssd_state_admits_before_replace(ctx);
+    if (!single_kv_atomic) {
+        const auto admit = [&](const server_state_bytes & data, size_t offset, size_t size, llama_state_seq_flags flags) {
+            if (!data.empty()) {
+                return llama_ssd_state_admit(ctx, id_slot, nullptr, data.data(), data.size(), flags);
+            }
+            if (!file || server_prompt_file_seek(file.get(), offset, SEEK_SET) != 0) {
+                return LLAMA_SSD_STATE_INVALID;
+            }
+            return llama_ssd_state_admit(ctx, id_slot, file.get(), nullptr, size, flags);
+        };
+        auto result = admit(entry.data, entry.file_data_offset, entry.file_data_size, 0);
+        if (result == LLAMA_SSD_STATE_ADMITTED && checkpoint_best) {
+            result = admit(checkpoint_best->data, checkpoint_best->file_offset, checkpoint_best->file_size,
+                           LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
+        if (result == LLAMA_SSD_STATE_REFUSED) {
+            SRV_WRN("%s", "state memory refused; keeping the cached prompt for a later request\n");
+            return take_result::resource_refused;
+        }
+        if (result == LLAMA_SSD_STATE_INVALID) {
+            if (it_best->read_only && file) {
+                ssd::platform::file_identity identity;
+                it_best->prefix_identity = ssd::platform::identity(ssd::platform::stream_fd(file.get()), identity)
+                    ? std::optional{identity} : std::nullopt;
+            }
+            file.reset();
+            remove(it_best);
+            return take_result::stale_index;
+        }
+    }
+
+    const auto refusals = llama_ssd_state_resource_refusals(ctx);
     if (!server_prompt_restore(entry, checkpoint_best, file.get(), ctx, id_slot)) {
+        if (llama_ssd_state_resource_refusals(ctx) != refusals) {
+            SRV_WRN("%s", "state memory refused; keeping the cached prompt for a later request\n");
+            return single_kv_atomic ? take_result::resource_refused : take_result::resource_refused_dirty;
+        }
         SRV_WRN("%s", "failed to restore the cached prompt\n");
-        if (it_best->read_only) {
+        if (it_best->read_only && file) {
             ssd::platform::file_identity identity;
             it_best->prefix_identity = ssd::platform::identity(ssd::platform::stream_fd(file.get()), identity)
                 ? std::optional{identity} : std::nullopt;

@@ -21,6 +21,7 @@ from test_machine_probes import PATHS, FakeRunner, replies
 from test_machine_profile import Clock, linux_machine
 from test_strategy_inputs import (
     F32,
+    Q4_K,
     Q8_0,
     SMI_APPS,
     SMI_GPUS,
@@ -53,6 +54,7 @@ from inferssd.machine.identity import Command
 from inferssd.machine.store import LockBusy, default_path
 from inferssd.platform.windows.system import Volume
 from inferssd.strategy.inputs import model_facts_from
+from inferssd.strategy.launch import explicit_weight_budget
 from inferssd.strategy.weights import dense_weights
 
 MACHINES = Path(__file__).parent / "fixtures" / "machine"
@@ -67,6 +69,17 @@ PROFILE_FILES = {
 }
 # What only a strategy asks; every launch asks the model's facts.
 STRATEGY_FACTS = {"machine_characteristics", "model_drive_key", "runtime_facts"}
+
+
+@pytest.mark.parametrize("requested", [2, 385, 2_147_483_647])
+def test_explicit_weight_budget_accepts_native_range(requested):
+    assert explicit_weight_budget(requested) == requested
+
+
+@pytest.mark.parametrize("requested", [-1, 0, 1, 2_147_483_648])
+def test_explicit_weight_budget_rejects_out_of_range_values(requested):
+    with pytest.raises(ValueError, match="must be at least 2 and at most 2147483647 MiB"):
+        explicit_weight_budget(requested)
 
 
 def runtime_record(cpus=range(61), gpus=((X86_GPU, 30 << 30, 0),)):
@@ -384,6 +397,144 @@ def test_managed_fit_preserves_the_native_device_choice(
     assert actual == expected
     if context:
         assert argv[argv.index("-c") + 1] == str(context)
+
+
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+@pytest.mark.parametrize(
+    ("fit", "extra", "first_mib", "placement", "placement_env", "expected"),
+    [
+        pytest.param(None, (), 64, {}, (), {}, id="native-default"),
+        pytest.param("on", (), 64, {}, (), {}, id="native-enabled"),
+        pytest.param(
+            "off",
+            (),
+            64,
+            {},
+            (),
+            {"--split-mode": "layer", "--tensor-split": "1,2"},
+            id="measured-split",
+        ),
+        pytest.param(
+            "disabled",
+            (),
+            63,
+            {},
+            (),
+            {"--split-mode": "none", "--main-gpu": "1"},
+            id="measured-single",
+        ),
+        pytest.param(
+            "false",
+            (),
+            64,
+            {"main_gpu": 0},
+            (),
+            {"--split-mode": "none", "--main-gpu": "0"},
+            id="explicit-main-gpu",
+        ),
+        pytest.param(
+            "0",
+            (),
+            64,
+            {"tensor_split": "2,1"},
+            (),
+            {"--split-mode": "layer", "--tensor-split": "2,1"},
+            id="explicit-tensor-split",
+        ),
+        pytest.param(
+            "off",
+            (),
+            64,
+            {},
+            (("LLAMA_ARG_SPLIT_MODE", "layer"), ("LLAMA_ARG_TENSOR_SPLIT", "2,1")),
+            {},
+            id="environment-tensor-split",
+        ),
+        pytest.param(
+            "off", (), 64, {}, (("LLAMA_ARG_MAIN_GPU", "0"),), {}, id="environment-main-gpu"
+        ),
+        pytest.param(
+            "off",
+            (),
+            64,
+            {},
+            (("LLAMA_ARG_DEVICE", "CUDA1,CUDA0"),),
+            {},
+            id="environment-device-order",
+        ),
+        pytest.param(
+            "off",
+            ("--device", "CUDA0,CUDA1"),
+            64,
+            {},
+            (("LLAMA_ARG_DEVICE", "none"),),
+            {},
+            id="explicit-device-overrides-environment",
+        ),
+        pytest.param("off", ("-fit", "enabled"), 64, {}, (), {}, id="fit-cli-on-overrides-off"),
+        pytest.param(
+            "true",
+            ("-fit", "off"),
+            64,
+            {},
+            (),
+            {"--split-mode": "layer", "--tensor-split": "1,2"},
+            id="fit-cli-off-overrides-on",
+        ),
+    ],
+)
+def test_gpu_strategy_uses_effective_native_fit(
+    tmp_path, fit, extra, first_mib, placement, placement_env, expected, platform
+):
+    second = "GPU-00000000-0000-4000-8000-000000000017"
+    inputs, spec, host, adapter, out = strategic(
+        tmp_path, gpus=((X86_GPU, first_mib << 20, 0), (second, 8 << 30, 0))
+    )
+    machine = json.loads(X86_FILE.read_text())
+    machine["gpus"].append(dict(machine["gpus"][0], uuid=second, index=1))
+    if platform == "windows":
+        host["platform_system"] = "Windows"
+        machine["identity"]["hard"]["platform"] = platform
+        spec = replace(
+            spec, template=str(Path(inputs.repo) / "engine/models/templates/muse-spark.jinja")
+        )
+    host["machine_characteristics"] = machine
+    host["runtime_facts"]["cuda_uuids"] = [X86_GPU, second]
+    tensors, kv = moe(
+        "muse-spark",
+        layers=2,
+        experts=256,
+        used=8,
+        latent=4096,
+        hidden=4096,
+        gate=Q4_K,
+        up=Q4_K,
+        down=Q4_K,
+    )
+    tensors = [tensor for tensor in tensors if "_exps." in tensor[0]]
+    tensors += [
+        ("blk.0.attn_q.weight", (4096, 4096), F32),
+        ("blk.1.attn_q.weight", (4096, 2048), F32),
+        ("output.weight", (4096, 2048), F32),
+    ]
+    host["model_facts"] = recorded_facts(tensors, kv, path=spec.model)
+    env = (*inputs.environment, *placement_env)
+    if fit is not None:
+        env += (("LLAMA_ARG_FIT", fit),)
+    inputs = replace(inputs, environment=env, extra=extra)
+    result, _, stderr = resolved(inputs, replace(spec, **placement), adapter, out, platform)
+
+    assert result.code == 0, stderr
+    argv = result.argv
+    assert ("--fit" in argv) is (fit is None and "-fit" not in extra)
+    assert all(dict(result.effective_environment).get(key) == value for key, value in env)
+    assert {
+        key: argv[argv.index(key) + 1]
+        for key in ("--split-mode", "--tensor-split", "--main-gpu")
+        if key in argv
+    } == expected
+    if extra:
+        assert argv[-len(extra) :] == extra
 
 
 def test_without_characteristics_the_strategy_is_skipped(tmp_path):
@@ -868,7 +1019,7 @@ def test_runtime_refreshes_the_profile_for_each_model_launch(
 
     def measured(source, system, model, probes, *, benchmark=True):
         assert "model_facts" in asked
-        assert ("available_memory" in asked) is (budget is not None)
+        assert "available_memory" not in asked
         calls.append((source, system, model, benchmark))
         return dumps(load(MACHINES / PROFILE_FILES[platform]))
 

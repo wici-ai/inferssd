@@ -3,9 +3,6 @@
 #include "llama-impl.h"
 #include "llama-ext.h"
 #include "ggml-ssd/host/arbiter.h"
-#if defined(_WIN32)
-#include "ggml-ssd/host/ledger-native.h"
-#endif
 #include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/stream/cpu-weights.h"
 #include "ggml-ssd/stream/runtime.h"
@@ -37,79 +34,129 @@ llama_dense_stream_work llama_dense_homes::stream_work(uint64_t matrix_bytes, ui
     return {ring_bytes, workspace_bytes};
 }
 
-llama_dense_packed_plan llama_dense_homes::fit_packed(const ggml_context * tensors,
-        ggml_backend_buffer_type_t buft, size_t available, bool can_stream,
-        const llama_dense_commit_request & commit, size_t resident_limit) {
+std::vector<llama_dense_group> llama_dense_homes::size_ordered_groups(const ggml_context * tensors,
+        ggml_backend_buffer_type_t buft, bool can_stream) {
     struct slot {
         ggml_tensor * tensor;
         size_t allocation;
-        llama_dense_stream_work work;
     };
-    if (const auto room = commit_room(commit)) {
-        available = std::min<uint64_t>(available, room->spare);
-    }
-    const auto max_buffer = ggml_backend_buft_get_max_size(buft);
     std::vector<slot> slots;
     for (auto * tensor = ggml_get_first_tensor(tensors); tensor; tensor = ggml_get_next_tensor(tensors, tensor)) {
-        const auto allocation = dense_tensor_bytes(buft, tensor);
-        const auto work = can_stream && ggml_n_dims(tensor) == 2 ?
-            stream_work(allocation, sizeof(uint16_t) * uint64_t(ggml_nelements(tensor))) : llama_dense_stream_work{};
-        slots.push_back({tensor, allocation, work});
+        slots.push_back({tensor, dense_tensor_bytes(buft, tensor)});
     }
-    // Pack independent small allocations first. Each slot then has the same offset in the plan and in hold().
     std::stable_sort(slots.begin(), slots.end(), [](const slot & a, const slot & b) {
         return a.allocation < b.allocation;
     });
-    llama_dense_packed_plan plan;
-    plan.available_bytes = available;
-    const auto limit = std::min({available, max_buffer, resident_limit});
+    std::vector<llama_dense_group> groups;
+    groups.reserve(slots.size());
+    for (const auto & slot : slots) {
+        const auto work = can_stream && ggml_n_dims(slot.tensor) == 2 ?
+            stream_work(slot.allocation, sizeof(uint16_t) * uint64_t(ggml_nelements(slot.tensor))) : llama_dense_stream_work{};
+        groups.push_back({{slot.tensor}, work});
+    }
+    return groups;
+}
+
+static llama_dense_stream_work max_stream_work(llama_dense_stream_work a, llama_dense_stream_work b) {
+    return {std::max(a.ring_bytes, b.ring_bytes), std::max(a.workspace_bytes, b.workspace_bytes)};
+}
+
+static uint64_t pending_stream_work(llama_dense_stream_work work, uint64_t allocated_ring) {
+    return ssd::host::add(work.workspace_bytes, work.ring_bytes - std::min(work.ring_bytes, allocated_ring));
+}
+
+llama_dense_residency_plan llama_dense_homes::admit(const std::vector<llama_dense_group> & groups,
+        ggml_backend_buffer_type_t buft, const llama_dense_admission & request) {
+    llama_dense_residency_plan plan;
+    plan.work = max_stream_work(request.required, {request.commit.required_ring, 0});
+    auto commit = request.commit;
+    // Price the fixed commitments once. Ring and workspace are evaluated
+    // together for each candidate against both capacity observations.
+    commit.required_ring = 0;
+    const auto measured_commit = commit_room(commit);
+    const auto commit_available = measured_commit ? measured_commit->spare : UINT64_MAX;
+    plan.available_bytes = std::min<uint64_t>(request.available, commit_available);
+    const auto work_room = [&](llama_dense_stream_work work) -> std::optional<uint64_t> {
+        const auto device_work = pending_stream_work(work, request.allocated_ring);
+        const auto commit_work = measured_commit ? pending_stream_work(work, commit.allocated_ring) : 0;
+        if (device_work > request.available || commit_work > commit_available) {
+            return std::nullopt;
+        }
+        return std::min(request.available - device_work, commit_available - commit_work);
+    };
+
+    const auto max_buffer = ggml_backend_buft_get_max_size(buft);
+    const auto required_room = work_room(plan.work);
+    if (!required_room) {
+        return plan;
+    }
+    const auto limit = std::min({*required_room, uint64_t(request.resident_limit),
+            request.packed ? uint64_t(max_buffer) : UINT64_MAX});
+    std::vector<uint64_t> allocation;
+    allocation.reserve(groups.size());
+    for (const auto & group : groups) {
+        uint64_t bytes = 0;
+        for (const auto * tensor : group.tensors) {
+            bytes = ssd::host::add(bytes, dense_tensor_bytes(buft, tensor));
+        }
+        allocation.push_back(bytes);
+    }
     size_t resident = 0;
-    while (resident < slots.size() && slots[resident].allocation <= limit - plan.allocation_bytes) {
-        plan.allocation_bytes += slots[resident++].allocation;
+    while (resident < groups.size() && allocation[resident] <= max_buffer &&
+            allocation[resident] <= limit - plan.allocation_bytes) {
+        plan.allocation_bytes += size_t(allocation[resident++]);
     }
 
-    // When some weights spill, keep room for the device to stream at least one
-    // matrix if the budget permits. Reuse the ring and workspace across eligible matrices.
-    if (can_stream && resident < slots.size()) {
-        const auto can_use_ring = [max_buffer](const slot & item) {
-            return item.work.ring_bytes != 0 && item.work.ring_bytes <= max_buffer;
-        };
-        uint64_t smallest = UINT64_MAX;
-        for (size_t i = resident; i < slots.size(); ++i) {
-            if (can_use_ring(slots[i])) {
-                smallest = std::min(smallest, slots[i].work.bytes());
-            }
+    const auto can_stream = [&](const llama_dense_group & group) {
+        return group.stream.ring_bytes != 0 && group.stream.ring_bytes <= max_buffer;
+    };
+    // Keep the caller's group order. Give back as few groups as possible to
+    // make some spilled group stream, then share that work across more groups.
+    std::optional<uint64_t> stream_room;
+    const auto consider = [&](const llama_dense_group & group) {
+        const auto room = can_stream(group) ? work_room(max_stream_work(plan.work, group.stream)) : std::nullopt;
+        if (room) {
+            stream_room = std::max(stream_room.value_or(0), *room);
         }
-        size_t split = resident;
-        size_t held = plan.allocation_bytes;
-        while (smallest <= available && split > 0 && smallest > available - held) {
-            const auto & item = slots[--split];
-            held -= item.allocation;
-            if (can_use_ring(item)) {
-                smallest = std::min(smallest, item.work.bytes());
-            }
-        }
-        if (smallest != UINT64_MAX && smallest <= available - held) {
-            resident = split;
-            plan.allocation_bytes = held;
-        }
-        for (size_t i = resident; i < slots.size(); ++i) {
-            const auto & item = slots[i];
-            const llama_dense_stream_work work{
-                std::max(plan.work.ring_bytes, item.work.ring_bytes),
-                std::max(plan.work.workspace_bytes, item.work.workspace_bytes),
-            };
-            if (can_use_ring(item) && work.bytes() <= available - plan.allocation_bytes) {
-                plan.stream.push_back(item.tensor);
+    };
+    for (size_t i = resident; i < groups.size(); ++i) {
+        consider(groups[i]);
+    }
+    while (stream_room && resident > 0 && plan.allocation_bytes > *stream_room) {
+        plan.allocation_bytes -= size_t(allocation[--resident]);
+        consider(groups[resident]);
+    }
+    for (size_t i = 0; i < groups.size(); ++i) {
+        const auto & group = groups[i];
+        if (i < resident) {
+            plan.resident.insert(plan.resident.end(), group.tensors.begin(), group.tensors.end());
+        } else if (can_stream(group)) {
+            const auto work = max_stream_work(plan.work, group.stream);
+            const auto room = work_room(work);
+            if (room && plan.allocation_bytes <= *room) {
+                plan.stream.insert(plan.stream.end(), group.tensors.begin(), group.tensors.end());
                 plan.work = work;
             }
         }
     }
-    plan.resident.reserve(resident);
-    for (size_t i = 0; i < resident; ++i) {
-        plan.resident.push_back(slots[i].tensor);
-    }
+    plan.device_work_bytes = pending_stream_work(plan.work, request.allocated_ring);
+    plan.streaming_available_bytes = *work_room(plan.work);
+    plan.commit = request.commit;
+    plan.commit.future_device = ssd::host::add(plan.commit.future_device, plan.work.workspace_bytes);
+    plan.commit.required_ring = plan.work.ring_bytes;
     return plan;
+}
+
+llama_dense_residency_plan llama_dense_homes::admit(const llama_dense_admission & request) const {
+    std::vector<llama_dense_group> groups;
+    groups.reserve(order.size() - n_held);
+    for (size_t i = n_held; i < order.size(); ++i) {
+        groups.emplace_back();
+        for (const auto & matrix : layers[order[i]].matrices) {
+            groups.back().tensors.push_back(matrix.tensor);
+        }
+    }
+    return admit(groups, ggml_backend_dev_buffer_type(dev), request);
 }
 
 llama_dense_homes::~llama_dense_homes() {
@@ -298,28 +345,8 @@ llama_dense_commit_request llama_dense_homes::commit_request(ssd::host::context_
 }
 
 std::optional<ssd::host::optional_device_commit> llama_dense_homes::commit_room(const llama_dense_commit_request & request) {
-#if defined(_WIN32)
-    if (request.host) {
-        const auto host = request.host->state();
-        uint64_t available = 0;
-        ssd::host::envelopes limits;
-        // Each Job observation already includes resident device memory.
-        if (!host || !ssd::host::native::commit_available(available) ||
-                !ssd::host::native::job_limits(limits, host.value.gpus, false)) {
-            // Without a live reading, no optional layer has proven available commit.
-            return ssd::host::optional_device_commit{0, 0};
-        }
-        const auto extra_margin = request.host_margin > host.value.margin ? request.host_margin - host.value.margin : 0;
-        const auto keep = ssd::host::add(ssd::host::add(host.value.floor, extra_margin), host.value.pending_bytes);
-        const auto system = ssd::host::dense_device_commit_budget(available, keep, request.future_device,
-            request.required_ring, request.allocated_ring);
-        return limits.bound_device_commit(system, ssd::host::add(host.value.reserve, host.value.pending_bytes),
-            request.future_device, request.required_ring, request.allocated_ring);
-    }
-#else
-    (void) request;
-#endif
-    return std::nullopt;
+    return request.host ? request.host->device_commit_room(request.future_device, request.required_ring,
+        request.allocated_ring, request.host_margin) : std::nullopt;
 }
 
 bool llama_dense_homes::commit_fits(const llama_dense_commit_request & request, size_t bytes) {
@@ -330,16 +357,8 @@ bool llama_dense_homes::commit_fits(const llama_dense_commit_request & request, 
     return false;
 }
 
-size_t llama_dense_homes::hold(size_t budget, void * host) {
-    return hold(budget, host, nullptr, {});
-}
-
-size_t llama_dense_homes::hold(size_t budget, void * host, const llama_dense_commit_request & commit) {
-    return hold(budget, host, nullptr, commit);
-}
-
-size_t llama_dense_homes::hold(size_t budget, void * host, ssd::host::context_client * shared_room,
-        const llama_dense_commit_request & commit) {
+size_t llama_dense_homes::hold(const llama_dense_residency_plan & plan, void * host,
+        ssd::host::context_client * shared_room) {
     if (!dev) {
         return 0;
     }
@@ -348,7 +367,7 @@ size_t llama_dense_homes::hold(size_t budget, void * host, ssd::host::context_cl
     while (n_held < order.size()) {
         layer & l = layers[order[n_held]];
         const size_t bytes = device_bytes(l);
-        if (bytes > budget - held || !commit_fits(commit, bytes)) {
+        if (bytes > plan.allocation_bytes - held || !commit_fits(plan.commit, bytes)) {
             break;
         }
         std::optional<ssd::host::allocation_ticket> ticket;

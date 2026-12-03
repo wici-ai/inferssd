@@ -826,8 +826,6 @@ struct ggml_ssd_node {
     arena expert;
     std::array<const void *, GGML_SSD_EXPERT_BATCH_SIZE> expert_data{};
     bool failed = false;
-    uint64_t batch_matmuls = 0;
-    uint64_t batch_weight_bytes = 0;
     uint64_t initial_reads = owner.state.read_calls.load(std::memory_order_relaxed);
     uint64_t initial_hits = owner.state.cache_hit_calls.load(std::memory_order_relaxed);
 };
@@ -877,13 +875,13 @@ void ggml_ssd_node_free(struct ggml_ssd_node * node) {
                 ",\"indexed_expert_read_calls\":%" PRIu64 ",\"indexed_expert_read_bytes\":%" PRIu64
                 ",\"routed_weight_cache_calls\":0"
                 ",\"peak_weight_bytes\":%zu,\"peak_staging_weight_bytes\":%zu,\"peak_cached_weight_bytes\":%zu"
-                ",\"weight_budget_bytes\":%zu,\"staged_gpu_matmuls\":%" PRIu64 ",\"staged_gpu_weight_bytes\":%" PRIu64 "%s}\n", calls,
+                ",\"weight_budget_bytes\":%zu%s}\n", calls,
                 state.read_bytes.load(std::memory_order_relaxed), hits, state.cache_hit_bytes.load(std::memory_order_relaxed),
                 state.indexed_expert_read_calls.load(std::memory_order_relaxed),
                 state.indexed_expert_read_bytes.load(std::memory_order_relaxed),
                 state.peak_weights.load(std::memory_order_relaxed), state.peak_staging_weights.load(std::memory_order_relaxed),
                 state.peak_cached_weights.load(std::memory_order_relaxed),
-                state.budget, node->batch_matmuls, node->batch_weight_bytes, profile_json);
+                state.budget, profile_json);
         }
     }
     delete node;
@@ -1243,86 +1241,4 @@ ggml_ssd_node_status ggml_ssd_node_prepare(struct ggml_ssd_node * stage, struct 
         stage->node.src[i] = &src;
     }
     return GGML_SSD_NODE_READY;
-}
-
-ggml_ssd_matmul_result ggml_ssd_matmul_stream(ggml_backend_t backend, ggml_backend_t cpu,
-        ggml_tensor * op, const ggml_ssd_matmul_backend * provider, size_t max_rows, void * host,
-        uint64_t device_reserve) {
-    const ggml_ssd_matmul_result refused{false, GGML_STATUS_SUCCESS};
-    auto * owner = weights_for(op);
-    if (!owner || !host || !max_rows || !provider || !provider->compute ||
-            !op->src[0] || !op->src[1] || !op->src[1]->data || !op->data) {
-        return refused;
-    }
-    using stage_ptr = std::unique_ptr<ggml_ssd_node, decltype(&ggml_ssd_node_free)>;
-    stage_ptr stage(new (std::nothrow) ggml_ssd_node(*owner, static_cast<ssd::host::context_client *>(host)),
-                    ggml_ssd_node_free);
-    if (!stage) {
-        return refused;
-    }
-    auto weight = *op->src[0];
-    auto output = *op;
-    output.src[0] = &weight;
-    const size_t rows = op->ne[0];
-    const size_t row_bytes = weight.nb[1];
-    if (row_bytes == 0) {
-        return refused;
-    }
-    max_rows = std::min(max_rows, ggml_ssd_payload_budget(op) / row_bytes);
-    if (max_rows == 0) {
-        return refused;
-    }
-
-    for (size_t first = 0; first < rows; ) {
-        size_t count = std::min(max_rows, rows - first);
-        weight.data = static_cast<char *>(op->src[0]->data) + first * row_bytes;
-        output.data = static_cast<char *>(op->data) + first * op->nb[0];
-        size_t workspace = 0;
-        for (;;) {
-            weight.ne[1] = output.ne[0] = count;
-            const size_t needed = provider->workspace ? provider->workspace(&output) : 0;
-            const size_t mask = arena_alignment - 1;
-            size_t room = 0;
-            if (needed <= SIZE_MAX - mask && ggml_ssd_node_staging_room(&output, &room)) {
-                workspace = (needed + mask) & ~mask;
-                if (workspace <= room) {
-                    const auto bound = ggml_ssd_node_prepare(stage.get(), &output);
-                    if (bound == GGML_SSD_NODE_FAILED) {
-                        return {true, GGML_STATUS_FAILED};
-                    }
-                    if (bound == GGML_SSD_NODE_READY) {
-                        break;
-                    }
-                }
-            }
-            if (count == 1) {
-                return refused;
-            }
-            count /= 2;
-            max_rows = count;
-        }
-
-        auto * ready = ggml_ssd_node_tensor(stage.get());
-        const bool scratch_ready = workspace == 0 || stage->expert.ensure(workspace, false);
-        const ggml_ssd_matmul_tile tile{stage->weights.data, stage->weights.size(),
-            workspace && scratch_ready ? stage->expert.data : nullptr, host, device_reserve};
-        if (!scratch_ready || !provider->compute(backend, ready, &tile)) {
-            // A complete resident operand can be replayed without I/O. After
-            // a partial accelerated multiply, replay the whole original op so
-            // every output uses the same CPU arithmetic.
-            if (first != 0 || count != rows) {
-                return refused;
-            }
-            ggml_cgraph resident{};
-            resident.size = resident.n_nodes = 1;
-            resident.nodes = &ready;
-            return {true, ggml_backend_graph_compute(cpu, &resident)};
-        }
-        first += count;
-    }
-    if (ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-        ++stage->batch_matmuls;
-        stage->batch_weight_bytes += rows * row_bytes;
-    }
-    return {true, GGML_STATUS_SUCCESS};
 }

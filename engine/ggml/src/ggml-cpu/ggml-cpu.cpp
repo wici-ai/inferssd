@@ -314,11 +314,6 @@ static bool ggml_backend_cpu_set_ssd_runtime_services(
     return true;
 }
 
-static bool ggml_backend_cpu_ssd_matmul_reference(ggml_backend_t cpu) {
-    const auto * ctx = static_cast<const ggml_backend_cpu_context *>(cpu->context);
-    return ctx->use_ref || ctx->abort_callback != nullptr;
-}
-
 void ggml_backend_cpu_set_n_threads(ggml_backend_t backend_cpu, int n_threads) {
     GGML_ASSERT(ggml_backend_is_cpu(backend_cpu));
 
@@ -903,9 +898,6 @@ static const ssd::cpu::api_v2 * ggml_backend_cpu_ssd_api_v2() {
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_cpu_set_ssd_runtime_services") == 0) {
         return (void *) ggml_backend_cpu_set_ssd_runtime_services;
-    }
-    if (strcmp(name, "ggml_backend_cpu_ssd_matmul_reference") == 0) {
-        return (void *) ggml_backend_cpu_ssd_matmul_reference;
     }
     if (strcmp(name, "ggml_backend_cpu_ssd_api_v2") == 0) {
         return (void *) ggml_backend_cpu_ssd_api_v2;

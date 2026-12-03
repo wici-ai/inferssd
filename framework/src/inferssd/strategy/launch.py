@@ -63,23 +63,18 @@ DRAFT_MAX = 3
 SSD_WEIGHT_BUDGET_OPTION = "--ssd-weight-budget-mib"
 SSD_WEIGHT_AUTO_OPTION = "--ssd-weight-auto-host-bytes"
 MIN_WEIGHT_BUDGET_MIB = 2
-MIB = 1024**2
+# The native option is parsed into a signed 32-bit int before conversion to bytes.
+MAX_WEIGHT_BUDGET_MIB = (1 << 31) - 1
 # The server's speculative decoding options: a user who sets one decides it all.
 SPEC_OPTIONS = ("--spec-", "-md", "--model-draft", "--draft")
 
 
-def host_weight_room(available: int) -> int:
-    """Conservative host-only room for selecting launch defaults before native placement."""
-    reserve = max(256 * MIB, available // 4)
-    return max(0, available - reserve)
-
-
-def explicit_weight_budget(available: int, requested: int) -> int:
-    limit_mib = host_weight_room(available) // MIB
-    if not MIN_WEIGHT_BUDGET_MIB <= requested <= limit_mib:
+def explicit_weight_budget(requested: int) -> int:
+    """Validate the native staging option before the host ledger admits allocations."""
+    if not MIN_WEIGHT_BUDGET_MIB <= requested <= MAX_WEIGHT_BUDGET_MIB:
         raise ValueError(
             f"{SSD_WEIGHT_BUDGET_OPTION} must be at least {MIN_WEIGHT_BUDGET_MIB} and at most "
-            f"{limit_mib} with the available memory and runtime reserve"
+            f"{MAX_WEIGHT_BUDGET_MIB} MiB"
         )
     return requested
 

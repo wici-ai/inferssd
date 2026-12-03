@@ -46,6 +46,25 @@ LLAMA_API bool llama_ssd_model_facts(const char * const * paths, size_t n_paths,
 LLAMA_API bool llama_ssd_prefill_phase(struct llama_context * ctx, bool active,
     uint32_t prompt_tokens, uint32_t prefill_tokens);
 
+// KV storage refused while importing saved states since the context was created. A cache can compare before and
+// after a failed read to distinguish a temporary resource limit from unusable file contents.
+LLAMA_API uint64_t llama_ssd_state_resource_refusals(const struct llama_context * ctx);
+
+enum llama_ssd_state_admission {
+    LLAMA_SSD_STATE_INVALID,
+    LLAMA_SSD_STATE_REFUSED,
+    LLAMA_SSD_STATE_ADMITTED,
+};
+
+// Preallocate rows for one native section without changing sequence membership or tensors.
+// Supply a bounded byte buffer or a file positioned at the start of the validated section.
+LLAMA_API enum llama_ssd_state_admission llama_ssd_state_admit(
+    struct llama_context * ctx, llama_seq_id dest, FILE * file, const uint8_t * bytes, size_t size,
+    llama_state_seq_flags flags);
+
+// A single KV reader admits replacement rows before changing its destination.
+LLAMA_API bool llama_ssd_state_admits_before_replace(const struct llama_context * ctx);
+
 // Once the load's passes are done and before any request: the expert caches filled from the drive (the GPU tier's
 // empty slots and the RAM cache's), each routed layer's experts taken in their order, since no request has named one.
 // What no request uses is as good as an empty slot to what allocates later. A context without SSD experts returns

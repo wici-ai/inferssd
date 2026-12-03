@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "server-context.h"
+#include "server-prompt-cache-fixture.h"
+#include "inferssd/prompt-cache.h"
 #include "gguf.h"
 
 #include <algorithm>
@@ -220,6 +222,116 @@ static void save_completed_prefix(const common_params & params, std::optional<fl
     require(has_prompt_file(cache), "the completed prefix was not saved on slot reuse");
 }
 
+static void test_cold_state_format(common_params params) {
+    params.prefix_cache = params.cache_disk;
+    params.cache_disk.clear();
+    params.cache_ram_mib = 4;
+    const server_tokens tokens(make_prompt(3 + 'y'), false);
+    for (const auto key_type : { GGML_TYPE_F16, GGML_TYPE_F32 }) {
+        params.cache_type_k = key_type;
+        server_run run(params);
+        llama_context * ctx = run.server.get_llama_context();
+        char desc[256];
+        llama_model_desc(llama_get_model(ctx), desc, sizeof(desc));
+        server_prompt_cache index(0, 0);
+        index.use_prefix_dir(params.prefix_cache,
+                             "prefix-cache 1|" + server_model_files_identity({ params.model.path }) + "|" + desc);
+        const int64_t expected = key_type == GGML_TYPE_F16 ? prefix_tokens : 0;
+        require(!index.states.empty(), "the saved native state must be present for both cache types");
+        for (int pass = 0; pass < 2; ++pass) {
+            require(server_prompt_cache_testing::best_compatible(
+                        index, tokens, COMMON_CONTEXT_SEQ_RM_TYPE_PART, ctx) == expected,
+                    "cold selection must exclude incompatible serialized K types");
+            require(llama_memory_seq_pos_max(llama_get_memory(ctx), 0) < 0,
+                    "format checks must leave the cold slot empty");
+        }
+        require_completion(first_token(run.server), expected, base_token,
+                           "generation must agree with cold format validation");
+    }
+}
+
+static void test_damaged_checkpoint_fallback(common_params params, const fs::path & work) {
+    params.cache_disk.clear();
+    params.cache_ram_mib = 4;
+    auto runtime = common_init_from_params(params);
+    auto * ctx = runtime->context();
+    require(ctx != nullptr, "could not create checkpoint fallback fixture");
+    const auto decode_range = [&](int start, int count, llama_token tok) {
+        auto batch = llama_batch_init(count, 0, 1);
+        for (int i = 0; i < count; ++i) {
+            common_batch_add(batch, tok, start + i, { 0 }, i + 1 == count);
+        }
+        const int res = llama_decode(ctx, batch);
+        llama_batch_free(batch);
+        require(res == 0, "could not decode checkpoint fallback tokens");
+    };
+    const auto capture_checkpoint = [&](int n_tok) {
+        server_prompt_checkpoint cp = {};
+        cp.pos_min  = 0;
+        cp.pos_max  = n_tok - 1;
+        cp.n_tokens = n_tok;
+        const size_t sz = llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        cp.data.resize(sz);
+        require(sz > 0 && llama_state_seq_get_data_ext(ctx, cp.data.data(), sz, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == sz,
+                "could not capture partial checkpoint");
+        return cp;
+    };
+
+    server_prompt saved;
+    saved.tokens = server_tokens(llama_tokens(96, base_token), false);
+    decode_range(0, 32, base_token);
+    saved.checkpoints.push_back(capture_checkpoint(32));
+    decode_range(32, 32, base_token);
+    saved.checkpoints.push_back(capture_checkpoint(64));
+    decode_range(64, 32, base_token);
+
+    const auto dir = work / "damaged-checkpoint";
+    require(fs::create_directory(dir), "could not create damaged-checkpoint cache dir");
+    size_t cp64_offset = 0;
+    std::string saved_file;
+    {
+        server_prompt_cache cache(4, 0);
+        cache.use_dir(dir.string(), "damaged-checkpoint-test");
+        cache.save(saved, true, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL);
+        require(cache.states.size() == 1 && cache.states.front().checkpoints.size() == 2,
+                "expected one cached prompt with two disk checkpoints");
+        saved_file = cache.states.front().file;
+        for (const auto & cp : cache.states.front().checkpoints) {
+            if (cp.n_tokens == 64) {
+                cp64_offset = cp.file_offset;
+            }
+        }
+        require(cp64_offset > 0, "expected a disk offset for the 64-token checkpoint");
+    }
+
+    // Corrupt only the 64-token checkpoint header while keeping the file size, 32-token checkpoint, and full state intact.
+    {
+        std::fstream file(saved_file, std::ios::binary | std::ios::in | std::ios::out);
+        const uint32_t bad_stream_count = 0xffffffffu;
+        file.seekp(static_cast<std::streamoff>(cp64_offset));
+        file.write(reinterpret_cast<const char *>(&bad_stream_count), sizeof(bad_stream_count));
+        require(bool(file), "could not corrupt the 64-token checkpoint header");
+    }
+
+    server_prompt_cache reloaded(4, 0);
+    reloaded.use_dir(dir.string(), "damaged-checkpoint-test");
+    require(reloaded.states.size() == 1, "reloaded cache must index the saved prompt");
+
+    llama_tokens query_tokens(80, base_token);
+    query_tokens.push_back(adapted_token);
+    const server_tokens query(query_tokens, false);
+    int64_t chosen_cp = 0;
+    require(server_prompt_cache_testing::best_compatible(
+                reloaded, query, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, ctx, &chosen_cp) == 32 && chosen_cp == 32,
+            "a damaged later checkpoint must fall back to an earlier compatible checkpoint");
+
+    llama_memory_clear(llama_get_memory(ctx), true);
+    server_prompt slot;
+    require(reloaded.load(slot, query, 0, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL) &&
+            slot.n_tokens() == 32 && llama_memory_seq_pos_max(llama_get_memory(ctx), 0) == 31,
+            "restoring with a damaged later checkpoint must restore the earlier compatible checkpoint");
+}
+
 static void test_import_replacement(common_params params, const fs::path & work) {
     fs::path source;
     for (const auto & item : fs::directory_iterator(params.cache_disk)) {
@@ -397,6 +509,84 @@ static void test_live_slot_text_reuse(common_params params) {
     }
 }
 
+static void test_full_shared_cache_retry(common_params params, const fs::path & work) {
+    constexpr int capacity = 256, hot = 16, shared = 8, imported = 32;
+    params.n_ctx = params.n_batch = params.n_ubatch = capacity;
+    params.n_parallel = 3;
+    params.kv_unified = true;
+    auto runtime = common_init_from_params(params);
+    auto * ctx = runtime->context();
+    require(ctx && llama_n_ctx(ctx) == capacity, "expected a bounded, shared KV cache");
+    auto memory = llama_get_memory(ctx);
+    const auto decode = [&](llama_seq_id seq, int pos, int count, llama_token id) {
+        auto batch = llama_batch_init(count, 0, 1);
+        for (int i = 0; i < count; ++i) {
+            common_batch_add(batch, id, pos + i, {seq}, i + 1 == count);
+        }
+        const int result = llama_decode(ctx, batch);
+        llama_batch_free(batch);
+        require(result == 0, "could not decode the KV capacity fixture");
+    };
+    const auto state = [&](llama_seq_id seq) {
+        std::vector<uint8_t> bytes(llama_state_seq_get_size(ctx, seq));
+        require(!bytes.empty() && llama_state_seq_get_data(ctx, bytes.data(), bytes.size(), seq) == bytes.size(),
+                "could not read the native hot state");
+        return bytes;
+    };
+
+    // Write a normal writable .prompt from a live sequence.
+    server_prompt_cache cache(4, 0);
+    const auto dir = work / "full-shared-kv";
+    require(fs::create_directory(dir), "could not create the writable cache");
+    cache.use_dir(dir.string(), "bounded-shared-KV");
+    server_prompt disk;
+    disk.tokens = server_tokens(llama_tokens(imported, base_token), false);
+    decode(0, 0, imported, base_token);
+    cache.save(disk, true, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+    require(cache.states.size() == 1, "expected one saved disk candidate");
+    const fs::path path = cache.states.front().file;
+    const auto read_file = [&] {
+        std::ifstream file(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    };
+    const auto file_bytes = read_file();
+    require(!file_bytes.empty(), "expected a nonempty writable state file");
+    auto query = disk.tokens.clone();
+    query.push_back(base_token);
+
+    llama_memory_clear(memory, true);
+    decode(0, 0, hot, adapted_token);
+    llama_memory_seq_cp(memory, 0, 2, 0, shared);
+    decode(1, 0, capacity - hot, base_token);
+    const auto hot_state = state(0), sibling_state = state(2);
+    server_prompt slot;
+    slot.tokens = server_tokens(llama_tokens(hot, adapted_token), false);
+    const auto hot_tokens = slot.tokens.clone();
+    require(cache.load(slot, query, 0, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART), "cache selection failed");
+    require(slot.tokens.get_tokens() == hot_tokens.get_tokens() && state(0) == hot_state,
+            "capacity refusal discarded the hot slot or its native KV state");
+    require(state(2) == sibling_state, "capacity refusal changed the shared prefix of another sequence");
+    require(cache.states.size() == 1 && read_file() == file_bytes,
+            "capacity refusal discarded the writable file or its index entry");
+
+    // Give the hot sequence one row and continue it. The sibling still owns its eight shared rows.
+    const int blocker = capacity - hot;
+    require(llama_memory_seq_rm(memory, 1, blocker - 1, -1), "could not release one blocker row");
+    decode(0, hot, 1, adapted_token);
+    slot.tokens.push_back(adapted_token);
+    require(llama_memory_seq_pos_min(memory, 0) == 0 && llama_memory_seq_pos_max(memory, 0) == hot,
+            "could not continue the original hot prefix after refusal");
+
+    // Free exactly enough rows when combined with this slot's exclusive rows. Reuse the same
+    // in-process cache and path, without resaving or rescanning.
+    const int need = imported - (hot + 1 - shared);
+    require(llama_memory_seq_rm(memory, 1, blocker - 1 - need, -1), "could not release the retry rows");
+    require(cache.load(slot, query, 0, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART) &&
+            slot.tokens.get_tokens() == disk.tokens.get_tokens() && llama_memory_seq_pos_max(memory, 0) == imported - 1,
+            "same writable file did not restore after releasing KV capacity");
+    require(state(2) == sibling_state && read_file() == file_bytes, "retry replaced the shared sibling or file");
+}
+
 static void test_vision_slot_disk_cache(common_params params, const fs::path & dir) {
     params.cache_disk.clear();
     server_context server;
@@ -439,9 +629,12 @@ static void test_restart(const fs::path & work) {
     params.fit_params = false;
 
     test_vision_slot_disk_cache(params, work / "vision-cache");
+    test_full_shared_cache_retry(params, work);
+    test_damaged_checkpoint_fallback(params, work);
     save_completed_prefix(params);
     require_completion(first_token(params), prefix_tokens, base_token,
             "restart did not restore the exact shared prefix for a different suffix");
+    test_cold_state_format(params);
     test_import_replacement(params, work);
 
     const fs::path adapter = work / "adapter.gguf";

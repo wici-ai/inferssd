@@ -43,6 +43,7 @@ private:
     int phase_ = 0;
     bool streaming_ = true;
     bool file_weights_ = false;
+    bool transport_disabled_ = false;
     ggml_backend_dev_t file_device_ = nullptr;
     const std::set<const ggml_tensor *> * file_matrices_ = nullptr;
     uint64_t file_room_ = 0;

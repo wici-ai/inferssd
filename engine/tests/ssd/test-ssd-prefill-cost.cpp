@@ -23,16 +23,38 @@ static void test_fit() {
     check(near(slope, 250.0, 0.002) && std::fabs(fixed - 300.0) < 30.0, "fit recovers fixed and per-route terms");
     std::printf("fit: fixed=%.1f slope=%.2f (300, 250)\n", fixed, slope);
 
-    // One route count only (a window of 1-token passes): solvable, the line passes through the data there, and keeps
-    // the prior's shape: both terms scaled by the data over the prior there.
+    // One route count only (a window of 1-token passes): solvable, passes through the data there, and keeps
+    // the prior slope unscaled upward (assigning the fixed launch residual to fixed, like overhead fit).
     ssd_prefill_fit one;
     for (int i = 0; i < 240; ++i) { one.add(1.0, 1000.0 + (i % 7)); }
     ssd_prefill_fit_line(one, 204.0, 87.0, fixed, slope);
-    const double scale = (one.t / one.n) / (204.0 + 87.0);
     check(std::isfinite(fixed) && std::isfinite(slope) && fixed >= 0 && slope >= 0, "one route count stays solvable");
     check(near(fixed + slope, one.t / one.n, 1e-3), "one route count: the line passes through the data");
-    check(near(slope, 87.0 * scale, 1e-3) && near(fixed, 204.0 * scale, 1e-3), "one route count: the prior's shape");
+    check(near(slope, 87.0, 1e-9) && near(fixed, one.t / one.n - 87.0, 1e-3), "one route count: keeps prior slope unscaled");
     std::printf("fit one route count: fixed=%.1f slope=%.2f\n", fixed, slope);
+
+    // Cold-start 1-token or noisy 4-token tail batch on a high-fixed-cost GPU lane (prior 25 + 8.2*x,
+    // measured ~409 us at x=1): slope must NOT be inflated by mean_y / prior_mean (~101 us/route) or by
+    // small-sample jitter between x=1 and x=2.
+    ssd_prefill_fit cold_tail;
+    for (int i = 0; i < 90; ++i) { cold_tail.add(1.0, 405.0); }
+    for (int i = 0; i < 10; ++i) { cold_tail.add(2.0, 455.0); }
+    ssd_prefill_fit_line(cold_tail, 25.0, 8.2, fixed, slope);
+    check(slope <= 15.0 && fixed > 350.0 && near(fixed + slope * (cold_tail.x / cold_tail.n), cold_tail.t / cold_tail.n, 1e-6),
+        "noisy 1-2 route tail batch does not poison per-route slope");
+
+    // Single-point observation below prior_slope * mean clamps slope to mean_y / mean with fixed = 0.
+    ssd_prefill_fit below_prior;
+    below_prior.add(1.0, 5.0);
+    ssd_prefill_fit_line(below_prior, 25.0, 8.2, fixed, slope);
+    check(fixed == 0.0 && near(slope, 5.0, 1e-9), "below-prior single observation uses nonnegative boundary");
+
+    // Moderate-variance decode expert counts (x in 1..8, n=64): ridge weight vanishes cleanly and recovers
+    // the true slope without permanent prior bias.
+    ssd_prefill_fit dec;
+    for (int i = 0; i < 64; ++i) { const double x = 1.0 + (i % 8); dec.add(x, 350.0 + 45.0 * x); }
+    ssd_prefill_fit_line(dec, 150.0, 20.0, fixed, slope);
+    check(near(slope, 45.0, 0.02) && near(fixed, 350.0, 0.02), "moderate-variance decode fit has negligible prior bias");
 
     // The drive's line per layer, read time against MB: 40 warm-up layers of ~190 MB and big layers of ~4.6 GB, a 12 ms
     // queue fill and drain per layer at 7.2 GB/s. The ratio of the sums would give 6.7 GB/s; the line keeps the rate.

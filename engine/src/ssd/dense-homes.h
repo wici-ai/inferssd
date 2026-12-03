@@ -29,16 +29,32 @@ struct llama_dense_stream_work {
     uint64_t bytes() const { return ssd::host::add(ring_bytes, workspace_bytes); }
 };
 
-struct llama_dense_packed_plan {
+struct llama_dense_group {
+    std::vector<ggml_tensor *> tensors;
+    llama_dense_stream_work stream; // optional work to stream this group
+};
+
+struct llama_dense_admission {
+    size_t available; // device room after the user's VRAM reserve
+    size_t resident_limit = SIZE_MAX; // a stricter limit for allocations such as shared DRAM
+    uint64_t allocated_ring = 0; // device ring already charged in available
+    llama_dense_stream_work required;
+    llama_dense_commit_request commit; // outstanding work before adding the stream
+    bool packed = false; // all resident groups must fit in one buffer
+};
+
+struct llama_dense_residency_plan {
     std::vector<ggml_tensor *> resident;
     std::vector<ggml_tensor *> stream;
     size_t allocation_bytes = 0;
     llama_dense_stream_work work;
-    size_t available_bytes = 0;
+    uint64_t device_work_bytes = 0;
+    uint64_t available_bytes = 0, streaming_available_bytes = 0;
+    llama_dense_commit_request commit;
 
     size_t remaining(size_t held, bool streaming) const {
-        const auto used = ssd::host::add(held, streaming ? work.bytes() : 0);
-        return used < available_bytes ? available_bytes - size_t(used) : 0;
+        const auto available = streaming ? streaming_available_bytes : available_bytes;
+        return held < available ? size_t(available - held) : 0;
     }
 };
 
@@ -84,12 +100,13 @@ public:
     // the order the layers are held in, once every matrix is added
     LLAMA_API void finish();
 
-    // Independent tensors whose resident copies must share one buffer. Uses
-    // tensor metadata alone so sizing and loading can make the same plan.
-    // A zero resident limit can plan transport without attempting promotion.
-    LLAMA_API static llama_dense_packed_plan fit_packed(const ggml_context * tensors,
-            ggml_backend_buffer_type_t buft, size_t available, bool can_stream,
-            const llama_dense_commit_request & commit = {}, size_t resident_limit = SIZE_MAX);
+    // Supply the desired grouping and ordering. Both metadata estimates and
+    // live placement use this admission before attempting any allocations.
+    LLAMA_API static llama_dense_residency_plan admit(const std::vector<llama_dense_group> & groups,
+            ggml_backend_buffer_type_t buft, const llama_dense_admission & request);
+    LLAMA_API llama_dense_residency_plan admit(const llama_dense_admission & request) const;
+    LLAMA_API static std::vector<llama_dense_group> size_ordered_groups(const ggml_context * tensors,
+            ggml_backend_buffer_type_t buft, bool can_stream);
     static llama_dense_stream_work stream_work(uint64_t matrix_bytes, uint64_t workspace_bytes);
 
     bool empty() const { return layers.empty(); }
@@ -107,16 +124,14 @@ public:
     size_t pinned_bytes() const;
     size_t next_pin_bytes() const;
 
-    // holds the next layers in order while their copies fit in `budget` bytes of the device's memory: the bytes held
-    // anew; a layer held gives up its pinned copy. The work queued on the device must not read the matrices meanwhile.
-    LLAMA_API size_t hold(size_t budget, void * host);
+    // Hold admitted groups in order, rechecking live commit before each
+    // allocation. The queued device work must not read the weights meanwhile.
+    LLAMA_API size_t hold(const llama_dense_residency_plan & plan, void * host,
+            ssd::host::context_client * shared_room = nullptr);
     LLAMA_API llama_dense_commit_request commit_request(ssd::host::context_client * host, uint64_t future_device,
             uint64_t required_ring, uint64_t allocated_ring) const;
     static std::optional<ssd::host::optional_device_commit> commit_room(const llama_dense_commit_request & request);
     LLAMA_API static bool commit_fits(const llama_dense_commit_request & request, size_t bytes);
-    LLAMA_API size_t hold(size_t budget, void * host, const llama_dense_commit_request & commit);
-    LLAMA_API size_t hold(size_t budget, void * host, ssd::host::context_client * shared_room,
-            const llama_dense_commit_request & commit);
     // a pinned copy of the next streamed layer without one, the last in order first (the last to be held again): false
     // when there is none or it cannot be had
     bool pin_next();

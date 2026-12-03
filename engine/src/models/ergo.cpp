@@ -129,7 +129,7 @@ llm_build_ergo::llm_build_ergo(const llama_model & model, const llm_graph_params
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    cur = build_lora_mm(model.output, cur, nullptr, GGML_PREC_F32);
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;

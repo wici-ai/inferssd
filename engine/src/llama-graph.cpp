@@ -1320,8 +1320,14 @@ ggml_tensor * llm_graph_context::build_cvec(
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,
-          ggml_tensor * w_s) const {
-    ggml_tensor * res = ggml_mul_mat(ctx0, w, cur);
+          ggml_tensor * w_s,
+            ggml_prec   prec) const {
+    const auto mul_mat = [&](ggml_tensor * weight, ggml_tensor * input) {
+        ggml_tensor * product = ggml_mul_mat(ctx0, weight, input);
+        ggml_mul_mat_set_prec(product, prec);
+        return product;
+    };
+    ggml_tensor * res = mul_mat(w, cur);
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
@@ -1332,10 +1338,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         const float adapter_scale = lora.second;
         const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
 
-        ggml_tensor * ab_cur = ggml_mul_mat(
-                ctx0, lw->b,
-                ggml_mul_mat(ctx0, lw->a, cur)
-                );
+        ggml_tensor * ab_cur = mul_mat(lw->b, mul_mat(lw->a, cur));
 
         ab_cur = ggml_scale(ctx0, ab_cur, scale);
         res = ggml_add(ctx0, res, ab_cur);
@@ -1672,8 +1675,7 @@ llama_expert_gating_func_type gating_op,
     }
     // a router that reads the stream as it is has no norm of its own
     ggml_tensor * x = next_norm ? build_norm(ffn_inp, next_norm, nullptr, LLM_NORM_RMS, il) : ffn_inp;
-    ggml_tensor * logits = build_lora_mm(next_gate_inp, x);
-    ggml_prec_set_acc(logits, GGML_PREC_F32);
+    ggml_tensor * logits = build_lora_mm(next_gate_inp, x, nullptr, GGML_PREC_F32);
     ggml_tensor * probs = nullptr;
     switch (gating_op) {
         case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:       probs = ggml_soft_max(ctx0, logits); break;
@@ -1803,10 +1805,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * logits = nullptr;
 
     if (probs_in == nullptr) {
-        logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
-        if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS) {
-            ggml_prec_set_acc(logits, GGML_PREC_F32);
-        }
+        const bool fp32_logits = arch == LLM_ARCH_ERGO || gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS;
+        logits = build_lora_mm(gate_inp, cur, nullptr, fp32_logits ? GGML_PREC_F32 : GGML_PREC_DEFAULT);
         cb(logits, "ffn_moe_logits", il);
     } else {
         logits = probs_in;

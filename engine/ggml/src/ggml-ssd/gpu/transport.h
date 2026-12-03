@@ -36,8 +36,8 @@ inline constexpr uint32_t transport_version = 4;
 
 // The context's GPU transport. CUDA pointers are opaque here; L1 owns no CUDA resources. stream_plan: the items of the
 // graphs to come, in the order their copies are used, in a ring of ring_bytes whose passes are pass_bytes, after the
-// work queued on the stream (no items: the transport finishes its copies and keeps none); a plan equal to the current
-// one keeps the copies already made.
+// work queued on the stream. An empty plan finishes pending copies and releases their staging resources while
+// keeping registered files. An equivalent healthy plan keeps the copies already made.
 // stream_use: the item's bytes are in place before the work queued on the stream next (ahead: whether its copy was
 // issued before); its copies follow the plan's order, wrapping into the next graph's. stream_release: the work that
 // reads the item's place is queued on the stream. stream_files: the files the context maps; the transport owns their

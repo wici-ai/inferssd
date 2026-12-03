@@ -425,6 +425,7 @@ def _resolve(
         "-sm",
     )
     selected_devices = s.env.get("LLAMA_ARG_DEVICE")
+    fit_setting = s.env.get("LLAMA_ARG_FIT")
     for index, x in enumerate(s.inputs.extra):
         name, separator, argument = x.partition("=")
         if name in ("-dev", "--device"):
@@ -432,6 +433,8 @@ def _resolve(
                 selected_devices = argument
             elif index + 1 < len(s.inputs.extra):
                 selected_devices = s.inputs.extra[index + 1]
+        if x == "-fit" and index + 1 < len(s.inputs.extra):
+            fit_setting = s.inputs.extra[index + 1]
         if name.startswith("--"):
             name = name.replace("_", "-")  # the server's long option spelling
         if name in protected or name.startswith(("--ssd-",) + glued):
@@ -482,10 +485,7 @@ def _resolve(
     stream_inputs: dict[str, object] = {"mode": "auto", "host_cap_bytes": memory}
     explicit_stream_mib = spec.weight_budget_mib
     if explicit_stream_mib is not None:
-        available = cast(Optional[int], s.value("available_memory"))
-        explicit_stream_mib = explicit_weight_budget(
-            memory if available is None else min(memory, available), explicit_stream_mib
-        )
+        explicit_stream_mib = explicit_weight_budget(explicit_stream_mib)
         stream_inputs = {"mode": "explicit", "budget_mib": explicit_stream_mib}
     # The engine's GPU backends: the descriptor's, else its build's; None when neither says.
     gpu_backends = resources.gpu_backends if resources is not None else None
@@ -670,7 +670,7 @@ def _resolve(
             "--log-prefix",
             "--log-timestamps",
         ]
-        if "LLAMA_ARG_FIT" not in s.env:
+        if fit_setting is None:
             command += ["--fit", "on"]
         if "LLAMA_ARG_N_GPU_LAYERS" not in s.env:
             command += ["-ngl", "auto"]
@@ -701,8 +701,8 @@ def _resolve(
         for option, number in zip(sampling[::2], sampling[1::2]):
             if option not in named:
                 command += [option, number]
-        # Durable cached state is keyed by the language model and does not identify the projector.
-        if spec.prompt_cache is None or mmproj is not None:
+        # The server checks each prompt for media before caching it.
+        if spec.prompt_cache is None:
             command += ["--cache-ram", "0"]
         else:
             # One directory per model, named as its file is without the shard suffix.
@@ -813,9 +813,7 @@ def _resolve(
         # the MTP head published with the model, looked for once the strategy runs
         drafter = (
             DraftHead(lambda: draft_head(s, model, os_path), head_facts, measure)
-            if plan_experts
-            and facts.architecture in DRAFT_ARCHITECTURES
-            and explicit_stream_mib is None
+            if plan_experts and facts.architecture in DRAFT_ARCHITECTURES
             else None
         )
         # The strategy fills what the user left unset; the checks below see the result.
@@ -829,7 +827,7 @@ def _resolve(
             spec.threads,
             gpu_backends,
             placement,
-            native_fit=True,
+            native_fit=fit_setting not in ("off", "disabled", "false", "0"),
             draft_head=drafter,
         )
     value, threads, planned = launched(planned)

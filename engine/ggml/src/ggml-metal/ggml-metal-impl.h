@@ -383,6 +383,18 @@ typedef struct {
 
 typedef struct {
     int32_t  ne01;
+    int32_t  ne11;
+    int32_t  ne32;
+    int32_t  ne33;
+    uint64_t nb31;
+    uint64_t nb32;
+    uint64_t nb33;
+    int32_t  n_kv_max;
+    int32_t  sp_stride;
+} ggml_metal_kargs_flash_attn_ext_sparse_idx;
+
+typedef struct {
+    int32_t  ne01;
     int32_t  ne02;
     int32_t  ne03;
     uint64_t nb01;
@@ -414,6 +426,7 @@ typedef struct {
     float    m1;
     int32_t  n_head_log2;
     float    logit_softcap;
+    int32_t  sp_stride;
 } ggml_metal_kargs_flash_attn_ext;
 
 typedef struct {
@@ -449,6 +462,7 @@ typedef struct {
     float    m1;
     int32_t  n_head_log2;
     float    logit_softcap;
+    int32_t  sp_stride;
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {

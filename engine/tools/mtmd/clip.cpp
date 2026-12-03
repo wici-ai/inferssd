@@ -171,6 +171,7 @@ struct clip_weight_stream {
     }
 
     ~clip_weight_stream() {
+        runtime.release_ring();
         if (services.gpu_transport) {
             services.gpu->transport->destroy(services.gpu_transport);
         }
@@ -1765,20 +1766,20 @@ struct clip_model_loader {
         const llama_dense_commit_request available_commit{
             llama_ssd_device_charges_host_commit(device) ? services->host : nullptr, services->gpu_reserve_bytes, 0, 0,
         };
-        auto plan = llama_dense_homes::fit_packed(clip.ctx_data.get(), buft, device_room(), can_stream, available_commit);
+        const auto groups = llama_dense_homes::size_ordered_groups(clip.ctx_data.get(), buft, can_stream);
+        llama_dense_admission admission{device_room(), SIZE_MAX, 0, {}, available_commit, true};
+        auto plan = llama_dense_homes::admit(groups, buft, admission);
         for (auto * tensor : plan.resident) {
             clip.ssd_homes.add(0, device, tensor);
         }
         clip.ssd_homes.finish();
-        auto commit = available_commit;
-        commit.future_device = ssd::host::add(commit.future_device, plan.work.workspace_bytes);
-        commit.required_ring = plan.work.ring_bytes;
-        const auto held = clip.ssd_homes.hold(plan.allocation_bytes, services->host,
-                shared ? services->host : nullptr, commit);
+        const auto held = clip.ssd_homes.hold(plan, services->host, shared ? services->host : nullptr);
         if (held == 0 && plan.allocation_bytes != 0 && can_stream) {
             // The packed group was not committed. Its file-backed tensors
             // can still use the stream if the device has room for its work.
-            plan = llama_dense_homes::fit_packed(clip.ctx_data.get(), buft, device_room(), can_stream, available_commit, 0);
+            admission.available = device_room();
+            admission.resident_limit = 0;
+            plan = llama_dense_homes::admit(groups, buft, admission);
         }
 
         size_t spilled = 0;
@@ -2677,9 +2678,10 @@ struct clip_model_loader {
                 size_t free = 0, total = 0;
                 ggml_backend_dev_memory(device, &free, &total);
                 const auto available = free - std::min(free, services->gpu_reserve_bytes);
-                const auto plan = llama_dense_homes::fit_packed(ctx_clip.ctx_data.get(), buft, available, false);
-                resident_admitted = plan.resident.size() == tensors_to_load.size() &&
-                    llama_dense_homes::commit_fits({host, services->gpu_reserve_bytes, 0, 0}, plan.allocation_bytes);
+                const auto groups = llama_dense_homes::size_ordered_groups(ctx_clip.ctx_data.get(), buft, false);
+                const auto plan = llama_dense_homes::admit(groups, buft,
+                    {available, SIZE_MAX, 0, {}, {host, services->gpu_reserve_bytes, 0, 0}, true});
+                resident_admitted = plan.resident.size() == tensors_to_load.size();
             }
             if (resident_admitted && load_resident_tensor_data(ctx_clip, tensors_to_load, buft)) {
                 return;
@@ -3020,7 +3022,9 @@ bool mtmd_projector_fit(const char * fname, ggml_backend_dev_t device, size_t av
             if (!discrete) {
                 return;
             }
-            const auto plan = llama_dense_homes::fit_packed(tensors, ggml_backend_dev_buffer_type(device), available, can_stream);
+            auto * buft = ggml_backend_dev_buffer_type(device);
+            const auto groups = llama_dense_homes::size_ordered_groups(tensors, buft, can_stream);
+            const auto plan = llama_dense_homes::admit(groups, buft, {available, SIZE_MAX, 0, {}, {}, true});
             for (const auto * tensor : plan.resident) {
                 placement.resident_bytes += ggml_nbytes(tensor);
             }

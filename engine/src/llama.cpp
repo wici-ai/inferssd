@@ -14,10 +14,10 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "ggml-backend.h"
+#include "ggml-ssd/gpu/shared-memory.h"
 #include "ggml-ssd/platform/file.h"
 #include "ggml-ssd/stream/cpu-weights.h"
 #if defined(__APPLE__) || defined(_WIN32)
-#include "ggml-ssd/gpu/shared-memory.h"
 #include "ggml-ssd/host/ledger-native.h"
 #endif
 #include "gguf.h"
@@ -63,17 +63,7 @@ bool llama_ssd_host_room_after_device_fit(uint64_t & available, uint64_t planned
 }
 
 bool llama_ssd_device_charges_host_commit(ggml_backend_dev_t device) {
-#if defined(_WIN32)
-    if (ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-        ggml_backend_dev_props props{};
-        ggml_backend_dev_get_props(device, &props);
-        uint64_t bytes;
-        return ssd::host::native::device_placement_room(bytes, props.device_id);
-    }
-#else
-    GGML_UNUSED(device);
-#endif
-    return false;
+    return ssd::gpu::charges_host_commit(device);
 }
 
 bool llama_ssd_shared_device_room(ggml_backend_dev_t device, uint64_t & available) {
