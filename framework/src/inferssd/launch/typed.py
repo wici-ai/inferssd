@@ -385,6 +385,7 @@ def _resolve(
         "--cpu-range-batch",
         "--cpu-strict-batch",
         "--fit",
+        "--ssd-expert-fit-defaults",
         "--chat-template-file",
         "--chat-template",
         "--chat-template-kwargs",
@@ -507,7 +508,7 @@ def _resolve(
     if (
         experts
         and (not legacy_experts or facts.architecture == "qwen3next")
-        and not s.inputs.profile
+        and (native_expert_fit or not s.inputs.profile)
     ):
         experts = spec.weight_budget_mib is not None or facts.total_tensor_bytes > host_weight_room(
             host_limit
@@ -535,7 +536,7 @@ def _resolve(
             stream_inputs["budget_mib"] = explicit_stream_mib
     elif spec.weight_budget_mib is not None:
         raise ValueError(f"{SSD_WEIGHT_BUDGET_OPTION} requires the Windows or macOS SSD runtime")
-    if routed is not None and not experts:
+    if routed is not None and not experts and not (native_expert_fit and eligible_experts):
         formats = Counter(dict(facts.layer_format_bytes))
         formats.update(dict(routed.format_bytes))
         facts = replace(
@@ -688,10 +689,38 @@ def _resolve(
                 raise ValueError("missing typed expert source: " + str(path))
         return value, threads, planned
 
-    def pass_sizes(planned: Optional[Planned]) -> tuple[int, int, int]:
-        """The context, batch and micro-batch sizes of a launch with PLANNED."""
+    def native_expert_defaults(value: Snapshot) -> bool:
+        return (
+            native_expert_fit and eligible_experts and value.at("expert.source").origin == "default"
+        )
+
+    def defer_derived_costs(value: Snapshot) -> bool:
+        return (
+            native_expert_fit
+            and not value.at("expert.source").value
+            and given.at("place.costs").origin == "default"
+            and value.at("place.costs").origin != "default"
+        )
+
+    def native_settings(value: Snapshot) -> Snapshot:
+        if not defer_derived_costs(value):
+            return value
+        return replace(
+            value,
+            entries=tuple(
+                given.at("place.costs") if entry.key == "place.costs" else entry
+                for entry in value.entries
+            ),
+        )
+
+    def pass_sizes(value: Snapshot, planned: Optional[Planned]) -> tuple[int, int, int]:
+        """Keep normal batch sizes until native fitting actually selects the guided executor."""
         context = spec.context if spec.context is not None else AUTO_CONTEXT
-        one_pass = planned is not None and planned.one_pass
+        one_pass = (
+            planned is not None
+            and planned.one_pass
+            and (not native_expert_fit or bool(value.at("expert.source").value))
+        )
         batch = spec.batch or ((context or ONE_PASS_BATCH) if one_pass else BATCH)
         ubatch = spec.ubatch or (batch if one_pass else BATCH)
         return context, batch, ubatch
@@ -701,7 +730,7 @@ def _resolve(
     ) -> list[str]:
         """The server command of a launch with VALUE, THREADS and PLANNED that reads its settings
         from the file SETTINGS and writes its events to TELEMETRY."""
-        context, batch, ubatch = pass_sizes(planned)
+        context, batch, ubatch = pass_sizes(value, planned)
         draft_uses_auto = (
             automatic_host_limit is not None
             and planned is not None
@@ -720,6 +749,21 @@ def _resolve(
         ):
             command += [SSD_WEIGHT_AUTO_OPTION, str(automatic_host_limit)]
         command += ["--ssd-settings", settings, "--ssd-telemetry", telemetry]
+        if native_expert_defaults(value):
+            defaults: dict[str, object] = {}
+            if planned is not None and planned.one_pass:
+                prompt_batch = spec.batch or context or ONE_PASS_BATCH
+                if spec.batch is None:
+                    defaults["batch"] = prompt_batch
+                if spec.ubatch is None:
+                    defaults["ubatch"] = prompt_batch
+            if defer_derived_costs(value):
+                defaults["place.costs"] = literal(value.at("place.costs"), platform)
+            if defaults:
+                command += [
+                    "--ssd-expert-fit-defaults",
+                    json.dumps(defaults, separators=(",", ":")),
+                ]
         if not spec.layer_events:
             command.append("--ssd-no-layer-events")
         for item in value.entries:
@@ -821,7 +865,7 @@ def _resolve(
         """The engine's decode probe of the launch DRAFTED, which drafts with its head: the
         measurement this machine keeps for the same server, model and launch, else a new one."""
         value, threads, probed = launched(drafted)
-        text = materialized_settings(value)
+        text = materialized_settings(native_settings(value))
         settings = os_path.join(directory, "decode-probe.ssd")
         argv = server(
             value, threads, probed, settings, os_path.join(directory, "decode-probe-events.jsonl")
@@ -945,11 +989,18 @@ def _resolve(
         raise ValueError("cpu.decode_participants exceeds the decode thread count")
     settings = os_path.join(directory, "settings.ssd")
     telemetry = os_path.join(directory, "native-events.jsonl")
-    s.ask("write_exclusive", settings, materialized_settings(value))
+    emitted_settings = native_settings(value)
+    s.ask("write_exclusive", settings, materialized_settings(emitted_settings))
     if planned is not None:
+        if native_expert_defaults(value) and (
+            defer_derived_costs(value)
+            or planned.one_pass
+            and (spec.batch is None or spec.ubatch is None)
+        ):
+            planned.receipt["expert_defaults_apply_after_native_fit"] = True
         receipt = json.dumps(planned.receipt, ensure_ascii=False, indent=2) + "\n"
         s.ask("write_exclusive", os_path.join(directory, "strategy.json"), receipt)
-    context, batch, ubatch = pass_sizes(planned)
+    context, batch, ubatch = pass_sizes(value, planned)
     if planned is not None and planned.one_pass:
         given_sizes = [name for name, size in (("-b", spec.batch), ("-ub", spec.ubatch)) if size]
         cast(list[str], planned.receipt["kept"]).extend("server " + name for name in given_sizes)
@@ -975,7 +1026,7 @@ def _resolve(
     output: dict[str, object] = {
         "settings": settings,
         "telemetry": telemetry,
-        "effective": value.document(),
+        "effective": emitted_settings.document(),
         "profile": profile,
         "launch": {
             "decode_threads": threads.decode,

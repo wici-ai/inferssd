@@ -1174,7 +1174,8 @@ llama_model * common_fit_and_load_model(common_params & params, llama_context_pa
             if (may_infer_experts && (params.defer_experts || params.ssd_weight_budget || weight_plan.expert_pressure)) {
                 may_infer_experts = false;
                 const auto sources = llama_ssd_grouped_expert_sources(paths, mparams);
-                auto * selected = llama_ssd_options_with_expert_sources(params.ssd_options.get(), sources);
+                auto * selected = llama_ssd_options_with_expert_sources(params.ssd_options.get(), sources,
+                    params.ssd_expert_place_costs);
                 if (selected) {
                     params.ssd_options.reset(selected, llama_ssd_options_free);
                     params.defer_experts = true;
@@ -1182,6 +1183,13 @@ llama_model * common_fit_and_load_model(common_params & params, llama_context_pa
                     params.n_parallel = 1;
                     initial_context.n_seq_max = 1;
                     initial_context.ssd_options = selected;
+                    if (params.ssd_expert_batch_default) {
+                        initial_context.n_batch = params.n_batch = params.ssd_expert_batch_default;
+                    }
+                    if (params.ssd_expert_ubatch_default) {
+                        initial_context.n_ubatch = params.n_ubatch = std::min(initial_context.n_batch,
+                            params.ssd_expert_ubatch_default);
+                    }
                     cparams = initial_context;
                     std::copy(split.begin(), split.end(), params.tensor_split);
                     params.tensor_buft_overrides = overrides;

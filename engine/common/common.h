@@ -604,6 +604,9 @@ struct common_params {
     std::optional<uint64_t> ssd_weight_auto_host_bytes;
     bool ssd_auto_experts = true;
     bool ssd_auto_parallel = false;
+    uint32_t ssd_expert_batch_default = 0;
+    uint32_t ssd_expert_ubatch_default = 0;
+    std::string ssd_expert_place_costs;
     // Projector payload assigned to discrete GPU memory, or no discrete projector device.
     std::function<std::optional<common_ssd_projector_placement>(const std::vector<common_ssd_device_room> &)> ssd_projector_fit;
     bool defer_experts     = false; // defer expert mmap residency

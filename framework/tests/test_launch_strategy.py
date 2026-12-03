@@ -892,6 +892,54 @@ def test_streaming_expert_plan_uses_the_live_host_envelope(tmp_path, platform):
     assert receipt["effective"]["values"]["host.budget_mib"] == 2048
 
 
+@pytest.mark.parametrize("explicit_sizes", [False, True])
+def test_qwen3next_tuning_waits_for_native_placement(tmp_path, explicit_sizes):
+    inputs, spec, host, adapter, out = setup(tmp_path, "darwin", automatic=True)
+    machine = json.loads((MACHINES / "macos-m5.json").read_text())
+    host.update(
+        machine_characteristics=machine,
+        model_drive_key=machine["storage"][0]["drive_key"],
+        runtime_facts=runtime_record(),
+        available_memory=4 << 30,
+    )
+    model_file(
+        Path(spec.model),
+        host,
+        [("blk.0.attn_norm.weight", (4096,), F32)]
+        + [
+            (f"blk.0.ffn_{role}_exps.weight", (4096, 4096, 8), Q8_0)
+            for role in ("up", "gate", "down")
+        ],
+        {"general.architecture": "qwen3next"},
+    )
+    host["model_facts"]["experts"]["grouped_executor"] = True
+    spec = replace(spec, strategy=True)
+    if explicit_sizes:
+        spec = replace(spec, batch=78, ubatch=36, overrides=(("place.costs", "drive_gbps=3"),))
+
+    named_run = out.with_name("named-profile")
+    named_run.mkdir()
+    for profile, run_dir in (("", out), ("qwen3next", named_run)):
+        result, receipt, stderr = resolved(
+            replace(inputs, profile=profile), spec, adapter, run_dir, "darwin"
+        )
+        assert result.code == 0, stderr
+        argv = result.argv
+        assert argv[argv.index("-b") + 1] == ("78" if explicit_sizes else "512")
+        assert argv[argv.index("-ub") + 1] == ("36" if explicit_sizes else "512")
+        assert "--defer-experts" not in argv
+        assert receipt["effective"]["values"]["expert.source"] == []
+        if explicit_sizes:
+            assert "--ssd-expert-fit-defaults" not in argv
+            assert receipt["effective"]["values"]["place.costs"] == {"drive_gbps": 3}
+        else:
+            defaults = json.loads(argv[argv.index("--ssd-expert-fit-defaults") + 1])
+            assert defaults["batch"] == defaults["ubatch"] == 1048576
+            assert "drive_gbps=" in defaults["place.costs"]
+            assert receipt["effective"]["values"]["place.costs"] == {}
+            assert receipt["strategy"]["expert_defaults_apply_after_native_fit"] is True
+
+
 def launch_arguments(tmp_path, *extra):
     inputs, spec, host, _, out = setup(tmp_path)
     contract = tmp_path / "policy.json"

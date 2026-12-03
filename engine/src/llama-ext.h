@@ -31,7 +31,7 @@ LLAMA_API const ssd::runtime_services * llama_ssd_context_services(const llama_c
 LLAMA_API llama_ssd_options * llama_ssd_options_for_auxiliary_context(const llama_ssd_options * options);
 LLAMA_API bool llama_ssd_options_can_infer_experts(const llama_ssd_options * options);
 LLAMA_API llama_ssd_options * llama_ssd_options_with_expert_sources(const llama_ssd_options * options,
-        const std::vector<std::string> & paths);
+        const std::vector<std::string> & paths, const std::string & place_costs);
 LLAMA_API std::vector<std::string> llama_ssd_grouped_expert_sources(const std::vector<std::string> & paths,
         const llama_model_params & params);
 

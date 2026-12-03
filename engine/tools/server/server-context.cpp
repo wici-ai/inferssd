@@ -1321,6 +1321,8 @@ private:
         params_dft.mmproj = {};
         params_dft.ssd_projector_fit = {};
         params_dft.defer_experts = false;
+        params_dft.ssd_expert_batch_default = params_dft.ssd_expert_ubatch_default = 0;
+        params_dft.ssd_expert_place_costs.clear();
         params_dft.ssd_settings_file.clear();
         params_dft.ssd_telemetry_file.clear();
         params_dft.ssd_overrides.clear();

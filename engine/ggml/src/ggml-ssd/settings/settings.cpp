@@ -338,6 +338,15 @@ void snapshot::use_model_expert_sources(const std::vector<std::string> & paths) 
     }
 }
 
+result<void> snapshot::use_fitted_expert_costs(const std::string & literal) {
+    auto & setting = values_.at("place.costs");
+    if (setting.origin != "default" || literal.empty()) { return {}; }
+    auto value = typed(*describe("place.costs"), literal);
+    if (!value) { return {value.code, value.error}; }
+    setting = {std::move(value.value), "file", "native SSD fit", "source=strategy; fitted grouped experts"};
+    return {};
+}
+
 const std::vector<std::string> * snapshot::paths(const std::string & key) const noexcept {
     const auto * v = find(key);
     return v ? std::get_if<std::vector<std::string>>(&v->data) : nullptr;
