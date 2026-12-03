@@ -93,7 +93,9 @@ std::vector<description::safetensor_shard> safetensor_shards(const std::string &
     if (manifest.empty() || (tensors.empty() && resident.empty())) {
         throw std::runtime_error("Safetensors manifest or tensor list is empty");
     }
-    std::unique_ptr<FILE, decltype(&std::fclose)> file(ssd::platform::open_stream(manifest.c_str()), std::fclose);
+    const auto manifest_path = std::filesystem::canonical(std::filesystem::u8path(manifest));
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(
+            ssd::platform::open_stream(manifest_path.u8string().c_str()), std::fclose);
     uint64_t size = 0;
     if (!file || !ssd::platform::file_size(ssd::platform::stream_fd(file.get()), size) || size > max_manifest_bytes) {
         throw std::runtime_error("invalid Safetensors manifest file");
@@ -106,7 +108,8 @@ std::vector<description::safetensor_shard> safetensor_shards(const std::string &
     std::map<std::string, description::safetensor_shard> by_file;
     std::map<std::string, safetensor_header> headers;
     std::set<std::string> seen;
-    const auto root = std::filesystem::u8path(manifest).parent_path();
+    const auto root = manifest_path.parent_path();
+    std::map<std::string, std::string> resolved_shards;
     const auto path_for = [&](const std::string & key) {
         const auto & leaf = field(map, key, 's').text;
         const auto path = std::filesystem::u8path(leaf);
@@ -114,7 +117,11 @@ std::vector<description::safetensor_shard> safetensor_shards(const std::string &
                 path.extension() != ".safetensors" || path.filename() != path) {
             throw std::runtime_error("invalid Safetensors shard filename for " + key);
         }
-        return (root / path).u8string();
+        auto found = resolved_shards.find(leaf);
+        if (found == resolved_shards.end()) {
+            found = resolved_shards.emplace(leaf, std::filesystem::canonical(root / path).u8string()).first;
+        }
+        return found->second;
     };
     const auto header_for = [&](const std::string & path) -> const node & {
         auto it = headers.find(path);
@@ -128,11 +135,11 @@ std::vector<description::safetensor_shard> safetensor_shards(const std::string &
         }
         return it->second.metadata;
     };
-    const auto append = [&](const ssd::store::safetensor_resident_tensor & tensor, uint32_t slices) {
+    const auto append = [&](const ssd::store::safetensor_resident_tensor & tensor, uint32_t experts) {
         if (tensor.name.empty() || tensor.name.size() >= sizeof(expert_pack_entry::tensor) ||
                 tensor.name.find('\0') != std::string::npos || !seen.insert(tensor.name).second ||
-                !slices || tensor.shape.empty() || tensor.shape.size() > 4 ||
-                (slices != 1 && tensor.shape[0] != slices)) {
+                tensor.shape.empty() || tensor.shape.size() > 4 ||
+                (experts && tensor.shape[0] != experts)) {
             throw std::runtime_error("invalid Safetensors tensor declaration");
         }
         // Validate the product before allocating entries or computing file offsets.
@@ -157,7 +164,7 @@ std::vector<description::safetensor_shard> safetensor_shards(const std::string &
         }
         auto & shard = by_file[path];
         shard.path = path;
-        shard.tensors.push_back({tensor, slices, name});
+        shard.tensors.push_back({tensor, experts, name});
     };
     for (const auto & tensor : tensors) {
         if (!tensor.experts || tensor.experts > 65536 || !tensor.first || tensor.first > 16384 ||
@@ -182,17 +189,19 @@ std::vector<description::safetensor_shard> safetensor_shards(const std::string &
         append({scale, {tensor.experts}, "F32"}, tensor.experts);
         by_file.at(path).nvfp4_markers.emplace_back(marker, tensor.experts);
     }
-    for (const auto & tensor : resident) { append(tensor, 1); }
+    for (const auto & tensor : resident) { append(tensor, 0); }
     std::vector<description::safetensor_shard> shards;
     for (auto & entry : by_file) { shards.push_back(std::move(entry.second)); }
     return shards;
 }
 
 bool append_safetensor_shard(parser_state & state, const description::safetensor_shard & shard,
-        std::vector<expert_pack_entry> & entries, bool direct_required) {
+        std::vector<expert_pack_entry> & entries, bool direct_required, ssd::store::safetensor_layout & layout) {
     const int32_t source_idx = int32_t(state.sources.size());
     if (!open_data_source(state, shard.path.c_str(), "Safetensors", false, direct_required)) { return false; }
     const auto & source = state.sources.back();
+    const size_t file_idx = layout.files.size();
+    layout.files.push_back(shard.path);
     const auto header = read_header(source.file, source.file_size, shard.path);
     const auto & metadata = header.metadata;
     const uint64_t data_start = header.data_start;
@@ -234,12 +243,15 @@ bool append_safetensor_shard(parser_state & state, const description::safetensor
             }
             bytes *= spec.shape[i];  // declaration's product was already validated
         }
-        const uint64_t part_bytes = bytes / span.slices;
+        const uint32_t slices = span.experts ? span.experts : 1;
+        const uint64_t part_bytes = bytes / slices;
         if (end < first || end - first != bytes || end > source.file_size - data_start) {
             throw std::runtime_error("Safetensors tensor extent mismatch: " + spec.name);
         }
         ranges.emplace_back(first, end);
-        for (uint32_t expert = 0; expert < span.slices; ++expert) {
+        layout.tensors.push_back({span.checkpoint_name, spec.dtype, spec.shape, file_idx,
+            data_start + first, bytes, span.experts != 0});
+        for (uint32_t expert = 0; expert < slices; ++expert) {
             expert_pack_entry entry = {};
             std::memcpy(entry.tensor, spec.name.data(), spec.name.size());
             entry.expert_idx = int32_t(expert);

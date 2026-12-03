@@ -183,46 +183,7 @@ bool llama_magi2_preview_facts_for_request(const char * manifest, int32_t width,
         const preview_t2v_layout request(width, height, cond_rows, uncond_rows);
         const auto model = llama_magi2_preview_model::open(manifest);
         const auto layout = ssd::store::expert_layout::build(model->routed_layers(), model->source());
-        const auto & experts = *layout.abi(); // This checkpoint has one logical BF16 expert layout.
-        json roles = json::object();
-        uint64_t cache_bytes = 0, read_bytes = 0;
-        constexpr const char * names[] = {"up", "gate", "down"};
-        for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
-            const auto & role = experts.formats[0].role[r];
-            roles[names[r]] = {{"rows", role.rows}, {"cols", role.columns},
-                {"formats", {{"BF16", experts.n_layers, role.bytes}}}};
-            cache_bytes += role.bytes;
-            uint64_t max_read = 0;
-            for (int layer = 0; layer < experts.n_layers; ++layer) {
-                for (int expert = 0; expert < experts.experts; ++expert) {
-                    const auto & extent = experts.layers[layer].extents[expert * SSD_EXPERT_ROLES + r];
-                    uint64_t bytes = ssd_expert_read_of(extent.offset, experts.nvfp4 ? role.bytes / 4 : role.bytes).bytes;
-                    if (experts.nvfp4) {
-                        bytes += ssd_expert_read_of(extent.scales.block_scales, role.bytes / 32).bytes;
-                        bytes += ssd_expert_read_of(extent.scales.expert_scale, sizeof(float)).bytes;
-                    }
-                    max_read = std::max(max_read, bytes);
-                }
-            }
-            read_bytes += max_read;
-        }
-        const auto & schema = llama_magi2_preview_tensor_schema();
-        uint64_t f32_bytes = 0;
-        for (const auto & spec : schema.resident) {
-            if (spec.dtype != "F32") { continue; }
-            uint64_t bytes = sizeof(float);
-            for (uint32_t dim : spec.shape) { bytes *= dim; }
-            f32_bytes += bytes;
-        }
-        const json facts = {
-            {"paths", {manifest}}, {"architecture", "magi2-preview"},
-            {"dense_bytes", schema.resident_bytes},
-            {"layer_format_bytes", json::array({{"BF16", schema.resident_bytes - f32_bytes}, {"F32", f32_bytes}})},
-            {"experts", {{"layers", experts.n_layers}, {"count", experts.experts},
-                {"used", preview_routed_heads * preview_routes_per_head}, {"roles", roles},
-                {"expert_bytes", cache_bytes}, {"expert_read_bytes", read_bytes},
-                {"format_bytes", json::array({{"BF16", cache_bytes * experts.experts * experts.n_layers}})}}},
-        };
+        const auto facts = model->model_facts(*layout.abi());
         ggml_backend_load_all();
         auto * cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         if (!cpu) { throw std::runtime_error("MAGI-2 Preview requires a CPU backend"); }
@@ -279,10 +240,10 @@ bool llama_magi2_preview_facts_for_request(const char * manifest, int32_t width,
             }
             devices.push_back(std::move(candidate));
         }
-        const auto payload = json{{"model", facts}, {"cpu", ggml_backend_dev_name(cpu)}, {"cond_rows", cond_rows},
+        const auto payload = json{{"model", json::parse(facts)}, {"cpu", ggml_backend_dev_name(cpu)}, {"cond_rows", cond_rows},
             {"uncond_rows", uncond_rows},
             {"devices", devices}, {"minimum_workspace_bytes", workspace},
-            {"checkpoint_format", experts.nvfp4 ? "NVFP4" : "BF16"}}.dump();
+            {"checkpoint_format", layout.abi()->nvfp4 ? "NVFP4" : "BF16"}}.dump();
         sink(payload.data(), payload.size(), userdata);
         return true;
     } catch (const std::exception & e) {

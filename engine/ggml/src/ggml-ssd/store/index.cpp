@@ -13,6 +13,7 @@ struct source_index::implementation {
     std::unique_ptr<c0::expert_index> index;
     std::unordered_set<std::string> resident_names;
     bool nvfp4 = false;
+    safetensor_layout safetensors;
 };
 
 source_index::source_index(std::unique_ptr<implementation> state) : state_(std::move(state)) {}
@@ -95,6 +96,7 @@ result<std::unique_ptr<source_index>> source_index::open_safetensors(const std::
         auto state = std::make_unique<implementation>();
         description.safetensors = c0::safetensor_shards(manifest, tensors, resident, allow_nvfp4, state->nvfp4);
         description.read_safetensors = c0::append_safetensor_shard;
+        description.safetensor_layout = &state->safetensors;
         for (const auto & tensor : resident) { state->resident_names.insert(tensor.name); }
         state->index = c0::expert_index::open(description);
         return from_parsed(std::move(state));
@@ -107,6 +109,8 @@ result<std::unique_ptr<source_index>> source_index::open_safetensors(const std::
         return {nullptr, status::invalid, "Safetensors expert source invalid"};
     }
 }
+
+const safetensor_layout & source_index::safetensors() const noexcept { return state_->safetensors; }
 
 bool source_index::read_resident(const std::string & name, size_t tensor_bytes,
         size_t offset, void * destination, size_t bytes) const noexcept {

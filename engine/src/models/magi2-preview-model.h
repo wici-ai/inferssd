@@ -66,6 +66,7 @@ public:
     void bind_experts(llama_ssd_context & runtime, llama_ssd_executor_group & group, uint64_t epoch) const;
     const std::vector<ssd::store::expert_layout::routed_layer> & routed_layers() const noexcept { return routed_; }
     ssd::store::source_view source() const noexcept { return source_->view(); }
+    std::string model_facts(const ssd_expert_layout & layout) const;
 
     // Allocate and first-touch real resident weights under the existing context
     // host ledger. Call after attaching the context's target backend, before

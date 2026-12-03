@@ -10,12 +10,13 @@ from pathlib import Path
 import pytest
 from test_launch_strategy import X86_DRIVE, X86_FILE, X86_GPU
 from test_machine_identity import ROCMINFO, amd_card, kfd, ok, write
-from test_strategy_inputs import RuntimeHost, linux_runtime, muse_like, recorded_facts
+from test_strategy_inputs import RuntimeHost, engine_facts, linux_runtime, muse_like
 from test_windows_platform import FakeSystem, WindowsHost
 
 from inferssd.app import command as app_command
 from inferssd.app import magi2
 from inferssd.configuration.settings import parse
+from inferssd.contracts import ContractError
 from inferssd.launch.live import LiveArtifacts
 from inferssd.launch.types import Reply, Threads
 from inferssd.machine.characteristics import dumps, load
@@ -28,6 +29,10 @@ SECOND_GPU = "GPU-00000000-0000-4000-8000-000000000017"
 
 def preview_arguments(*args, **kwargs):
     return magi2.plan_launch(*args, **kwargs).arguments
+
+
+def native_dense_bytes(found):
+    return sum(tensor["bytes"] for tensor in found["model"]["tensors"] if "storage" not in tensor)
 
 
 @pytest.fixture(
@@ -46,7 +51,8 @@ def preview(monkeypatch, tmp_path, request):
     model = tmp_path / "preview.safetensors.index.json"
     weights = tmp_path / "preview-01.safetensors"
     weights.touch()
-    model.write_text(json.dumps({"weight_map": {"a": weights.name, "b": weights.name}}))
+    # The source is inspected natively. A Python reopen of this manifest would fail.
+    model.write_text("manifest provided by the native probe fixture")
     # One eligible card is full and another can hold the graph.
     devices = [
         {"name": f"{backend}0", "backend": backend, "free_bytes": 30 << 30},
@@ -96,7 +102,12 @@ def preview(monkeypatch, tmp_path, request):
         for copy in measured["h2d"][mode]:
             copy["Bps"] = rate
     characteristics["gpus"].append(measured)
-    facts = recorded_facts(*muse_like(), path=str(model))
+    facts = engine_facts(*muse_like(), path=str(weights.resolve()))
+    facts["source_format"] = "safetensors"
+    for tensor in facts["tensors"]:
+        if ".ffn_" in tensor["name"] and "_exps.weight" in tensor["name"]:
+            tensor["name"] = tensor["name"].replace("blk.", "expert.")
+            tensor["storage"] = "expert"
     native_facts = {
         "model": facts,
         "cpu": "CPU",
@@ -140,7 +151,7 @@ def preview(monkeypatch, tmp_path, request):
             if fact.name == "machine_characteristics":
                 return Reply(self.machine)
             if fact.name == "model_drive_key":
-                assert fact.arguments == (str(model.resolve()), str(weights.resolve()))
+                assert fact.arguments == (str(weights.resolve()),)
                 return Reply(X86_DRIVE)
             assert fact.name == "runtime_facts"
             if backend == "ROCm":
@@ -166,12 +177,27 @@ def preview(monkeypatch, tmp_path, request):
     return backend, model, native_facts, receipts, second, runtime_host
 
 
+@pytest.mark.parametrize("preview", ("CUDA",), indirect=True)
+def test_preview_rejects_unverified_model_facts(preview, tmp_path):
+    _, model, found, _, _, _ = preview
+    file = found["model"]["files"][0]
+    found["model"]["files"].append(str(Path(file).with_name("unowned.safetensors")))
+    with pytest.raises(ContractError, match="no verified tensors"):
+        preview_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+    found["model"]["files"] = [Path(file).name]
+    with pytest.raises(ContractError, match="absolute paths"):
+        preview_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+    found["model"] = engine_facts(*muse_like(), path=file)
+    with pytest.raises(ValueError, match="must describe Safetensors sources"):
+        preview_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+
+
 @pytest.mark.parametrize("profile", (True, False))
 def test_preview_uses_planned_device_pools_and_settings(preview, tmp_path, monkeypatch, profile):
     backend, model, found, receipts, second, _ = preview
     if not profile:
         monkeypatch.setattr(magi2, "characteristics", lambda *args: None)
-    found["minimum_workspace_bytes"] = (10 << 30) - found["model"]["dense_bytes"]
+    found["minimum_workspace_bytes"] = (10 << 30) - native_dense_bytes(found)
     args = preview_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
     native = dict(zip(args[::2], args[1::2]))
     assert native["--device"] == f"{backend}1"
@@ -192,7 +218,7 @@ def test_preview_uses_planned_device_pools_and_settings(preview, tmp_path, monke
         assert "link_gbps" not in costs and "pageable_gbps" not in costs
     assert settings.at("vram.reserve_mib").value == 1024
     # The second GPU still shows 16 GiB free, but is already working for another process.
-    found["minimum_workspace_bytes"] = (31 << 29) - found["model"]["dense_bytes"]
+    found["minimum_workspace_bytes"] = (31 << 29) - native_dense_bytes(found)
     rejected = preview_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
     assert dict(zip(rejected[::2], rejected[1::2]))["--device"] == "CPU"
     path = tmp_path / "input.ssd"
@@ -213,7 +239,7 @@ def test_preview_reconciles_cuda_pci_when_the_ordinal_probe_fails(preview, tmp_p
         host.env["CUDA_VISIBLE_DEVICES"] = mask
         found["devices"] = [dict(found["devices"][1], name="CUDA0")]
         selected = "CUDA0"
-    found["minimum_workspace_bytes"] = (10 << 30) - found["model"]["dense_bytes"]
+    found["minimum_workspace_bytes"] = (10 << 30) - native_dense_bytes(found)
     with_pci = preview_arguments(
         "native", model, 16, 16, 1, None, selected if mask else None, None, tmp_path
     )
@@ -265,7 +291,7 @@ def test_preview_preserves_native_thread_defaults(preview, tmp_path, monkeypatch
 
 def test_preview_respects_explicit_threads_and_ssd_settings(preview, tmp_path):
     backend, model, found, _, _, _ = preview
-    found["minimum_workspace_bytes"] = (10 << 30) - found["model"]["dense_bytes"]
+    found["minimum_workspace_bytes"] = (10 << 30) - native_dense_bytes(found)
     path = tmp_path / "input.ssd"
     path.write_text("inferssd-settings 1\nvram.budget = 0\n")
     args = preview_arguments("native", model, 16, 16, 1, path, "CPU", 2, tmp_path)
@@ -342,7 +368,7 @@ def test_preview_uses_shared_owned_execution(platform, tmp_path, monkeypatch):
 def test_preview_keeps_dense_gpu_graph_when_experts_need_cpu(preview, tmp_path):
     backend, model, found, _, _, _ = preview
     found["devices"][1]["gpu_experts"] = False
-    found["minimum_workspace_bytes"] = (10 << 30) - found["model"]["dense_bytes"]
+    found["minimum_workspace_bytes"] = (10 << 30) - native_dense_bytes(found)
     args = preview_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
     native = dict(zip(args[::2], args[1::2]))
     assert native["--device"] == f"{backend}1"
@@ -501,7 +527,7 @@ def test_preview_uses_effective_cuda_room_for_staged_dense_blocks(
     _, model, found, receipts, second, _ = preview
     if not profile:
         monkeypatch.setattr(magi2, "characteristics", lambda *args: None)
-    found["minimum_workspace_bytes"] = (18 << 30) - found["model"]["dense_bytes"]
+    found["minimum_workspace_bytes"] = (18 << 30) - native_dense_bytes(found)
     busy = found["devices"][1]
     # Management reports 16 GiB free; native WDDM allocation has a lower ceiling.
     busy.update(free_bytes=11 << 30, staged_working_bytes=10 << 30, gpu_experts=False)
@@ -534,7 +560,7 @@ def test_preview_uses_effective_cuda_room_for_staged_dense_blocks(
 @pytest.mark.parametrize("preview", ("CUDA",), indirect=True)
 def test_preview_prefers_full_gpu_residency_when_available(preview, tmp_path):
     _, model, found, receipts, _, _ = preview
-    found["minimum_workspace_bytes"] = (7 << 30) - found["model"]["dense_bytes"]
+    found["minimum_workspace_bytes"] = (7 << 30) - native_dense_bytes(found)
     resident, staged = found["devices"]
     resident["gpu_experts"] = False
     staged.update(free_bytes=6 << 30, staged_working_bytes=4 << 30)
@@ -602,7 +628,8 @@ def test_preview_uses_native_candidate_residency_at_aligned_request_boundary(pre
     _, model, found, _, _, _ = preview
     available = 10263 << 20
     dense = 10674696448
-    found["model"]["dense_bytes"] = dense
+    tensor, *others = (t for t in found["model"]["tensors"] if "storage" not in t)
+    tensor["bytes"] = dense - sum(t["bytes"] for t in others)
     found["minimum_workspace_bytes"] = 78383104
     found["devices"][1].update(
         free_bytes=available,
@@ -624,7 +651,7 @@ def test_preview_uses_native_candidate_residency_at_aligned_request_boundary(pre
 @pytest.mark.parametrize("preview", ("CUDA",), indirect=True)
 def test_preview_passes_actual_prompt_files_to_staged_admission(preview, tmp_path, monkeypatch):
     _, model, found, _, _, _ = preview
-    found["minimum_workspace_bytes"] = (18 << 30) - found["model"]["dense_bytes"]
+    found["minimum_workspace_bytes"] = (18 << 30) - native_dense_bytes(found)
     found["devices"][1].update(free_bytes=11 << 30, gpu_experts=False)
     encoder = tmp_path / "encoder.gguf"
     positive = tmp_path / "prompt.txt"

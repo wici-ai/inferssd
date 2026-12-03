@@ -244,7 +244,9 @@ def facts_from_engine(model: Mapping[str, Any]) -> ModelFacts:
             # refusal (or successful admission) as the actual ordered layer formats.
             if gpu_expert_refusal(found, layer_formats=actual) != gpu_expert_refusal(found):
                 found = replace(found, layer_formats=actual)
-    dense = [t for t in model["tensors"] if t["name"] not in routed]
+    dense = [
+        t for t in model["tensors"] if t["name"] not in routed and t.get("storage") != "expert"
+    ]
     per_type: Counter[str] = Counter()
     has_decoder = any(t["name"].startswith("dec.blk.") for t in dense)
     for t in dense:

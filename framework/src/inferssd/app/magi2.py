@@ -14,6 +14,7 @@ from typing import Optional
 
 from inferssd.app.command import default_policy, physical_memory
 from inferssd.configuration.settings import host_platform, parse
+from inferssd.engine import model as engine_model
 from inferssd.engine.owned import run_owned_command
 from inferssd.launch.live import LiveArtifacts, NativeHost
 from inferssd.launch.machine import MachineSource, characteristics
@@ -34,7 +35,7 @@ from inferssd.launch.typed import (
 from inferssd.launch.types import Fact, LaunchInput, Reply, Resolution, State, Threads
 from inferssd.platform.policy import Policy
 from inferssd.strategy.derive import Device, WholeGraph
-from inferssd.strategy.inputs import memory_limit_bytes, model_facts_from
+from inferssd.strategy.inputs import facts_from_engine, memory_limit_bytes
 from inferssd.strategy.launch import plan
 
 
@@ -115,15 +116,11 @@ def plan_launch(
     if result is None:
         raise RuntimeError("native Preview checkpoint inspection did not capture its facts")
     found = json.loads(result)
-    facts = model_facts_from(found["model"])
-    # The native reader validated the shards. Resolve their paths for the shared drive profile,
-    # including models whose index and shard symlinks live on different storage.
-    weights = json.loads(model.read_text(encoding="utf-8"))["weight_map"]
-    paths = (
-        str(model),
-        *dict.fromkeys(str((model.parent / shard).resolve()) for shard in weights.values()),
-    )
-    facts = replace(facts, paths=paths)
+    inspection = engine_model.validate(found["model"])
+    if inspection.get("source_format") != "safetensors":
+        raise ValueError("native Preview checkpoint facts must describe Safetensors sources")
+    facts = facts_from_engine(inspection)
+    paths = facts.paths
     candidates = tuple(Device(**candidate) for candidate in found["devices"])
     graph = WholeGraph(
         found["cpu"], candidates, facts.dense_bytes + found["minimum_workspace_bytes"], device

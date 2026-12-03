@@ -1113,7 +1113,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         exit(0);
     }));
     add_opt(common_arg({"--ssd-model-facts"}, "FNAME",
-        "print the facts of the GGUF model FNAME, with its --shard/--ple files and, with --spec-type draft-mtp, the MTP head it drafts with (--spec-draft-model), as the engine would load it, as JSON, and exit: no weight is read, and given alone no backend starts",
+        "print JSON facts for GGUF FNAME or a MAGI-2 Preview Safetensors index and exit. For GGUF, --shard/--ple adds files "
+        "and --spec-type draft-mtp includes the head from --spec-draft-model. No weight is read and given alone no backend starts",
         [](common_params & p, const std::string & value) { p.ssd_model_facts = value; }));
     add_opt(common_arg({"--ssd-decode-probe"},
         "load the model and context as for serving, but with every routed expert run by the CPU expert sink (vram.budget=0, prefetch.depth=0), then measure and exit without serving: "

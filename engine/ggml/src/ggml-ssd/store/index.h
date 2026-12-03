@@ -23,6 +23,19 @@ struct safetensor_resident_tensor {
     std::string preferred_if_same_shape = {};
 };
 
+// Physical tensors selected by the verified model schema. Shapes use Safetensors order.
+struct safetensor_layout {
+    struct tensor {
+        std::string name, type;
+        std::vector<uint32_t> shape;
+        size_t file;
+        uint64_t offset, bytes;
+        bool routed;
+    };
+    std::vector<std::string> files;
+    std::vector<tensor> tensors;
+};
+
 class source_index {
 public:
     [[nodiscard]] static result<std::unique_ptr<source_index>> open(const std::vector<std::string> & paths) noexcept;
@@ -36,6 +49,7 @@ public:
     source_index(const source_index &) = delete;
     source_index & operator=(const source_index &) = delete;
     source_view view() noexcept;
+    const safetensor_layout & safetensors() const noexcept;
     // One-time model intake: copy a subrange of a declared resident tensor from the
     // verified shard, never an expert. No file reopen, padding, or separate index.
     // The caller owns admission, destination/staging lifetime, and backend upload.

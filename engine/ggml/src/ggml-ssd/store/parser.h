@@ -26,7 +26,7 @@ struct description {
     bool (*read_gguf)(parser_state &, const char *, std::vector<expert_pack_entry> &, bool, source_open_hooks) = nullptr;
     struct safetensor_span {
         ssd::store::safetensor_resident_tensor tensor;
-        uint32_t slices;
+        uint32_t experts;
         std::string checkpoint_name;
     };
     struct safetensor_shard {
@@ -35,7 +35,9 @@ struct description {
         std::vector<std::pair<std::string, uint32_t>> nvfp4_markers;
     };
     std::vector<safetensor_shard> safetensors = {};
-    bool (*read_safetensors)(parser_state &, const safetensor_shard &, std::vector<expert_pack_entry> &, bool) = nullptr;
+    ssd::store::safetensor_layout * safetensor_layout = nullptr;
+    bool (*read_safetensors)(parser_state &, const safetensor_shard &, std::vector<expert_pack_entry> &, bool,
+        ssd::store::safetensor_layout &) = nullptr;
 };
 
 // Append into the caller-owned parser state. Transport setup and immutable
@@ -51,6 +53,7 @@ bool append_gguf_source(parser_state & state, const char * path, std::vector<exp
 std::vector<description::safetensor_shard> safetensor_shards(const std::string & manifest,
     const std::vector<ssd::store::safetensor_expert_tensor> & tensors,
     const std::vector<ssd::store::safetensor_resident_tensor> & resident, bool allow_nvfp4, bool & nvfp4);
-bool append_safetensor_shard(parser_state &, const description::safetensor_shard &, std::vector<expert_pack_entry> &, bool);
+bool append_safetensor_shard(parser_state &, const description::safetensor_shard &, std::vector<expert_pack_entry> &, bool,
+    ssd::store::safetensor_layout &);
 bool finalize_entries(std::vector<expert_pack_entry> & entries, bool replace_duplicates);
 } // namespace c0

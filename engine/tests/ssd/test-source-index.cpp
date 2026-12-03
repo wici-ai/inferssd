@@ -157,6 +157,13 @@ static void safetensors_alias_source(const std::filesystem::path & directory) {
     const std::vector<ssd::store::safetensor_expert_tensor> expected{{role, 2, 32, 32}};
     const auto native = ssd::store::source_index::open_safetensors(manifest.string(), expected);
     require(bool(native), "native Safetensors manifest source failed");
+    const auto & checkpoint = native.value->safetensors();
+    require(checkpoint.files == std::vector<std::string>{std::filesystem::canonical(shard).u8string()} &&
+            checkpoint.tensors.size() == 1, "model facts must list only verified sources and selected tensors");
+    const auto & fact = checkpoint.tensors.front();
+    require(fact.name == role && fact.type == "BF16" && fact.shape == std::vector<uint32_t>{2, 32, 32} &&
+            fact.file == 0 && fact.offset == data_start && fact.bytes == 2 * expert_bytes && fact.routed,
+            "model facts must publish the whole raw routed tensor");
     const auto headers = native.value->view();
     require(headers.resolve(headers.userdata, role, 1, expert_bytes, 2, &safe_fd, &offset, &bytes) &&
             ssd::platform::is_direct(safe_fd) && offset == data_start + expert_bytes && bytes == expert_bytes,
@@ -174,6 +181,10 @@ static void safetensors_alias_source(const std::filesystem::path & directory) {
         const auto selected = ssd::store::source_index::open_safetensors(manifest.string(), {},
             {{role, {2, 32, 32}, "BF16", candidate}});
         require(bool(selected), "Safetensors preferred resident parameter index failed");
+        const auto & selected_fact = selected.value->safetensors().tensors.front();
+        require(selected_fact.name == (candidate == "ema" ? "ema" : role) && !selected_fact.routed &&
+                selected_fact.offset == data_start + (candidate == "ema" ? 4096 : 0),
+                "model facts must identify the selected physical resident tensor and its extent");
         const auto resident = selected.value->view();
         require(resident.resolve(resident.userdata, role, 0, 4096, 1, &safe_fd, &offset, &bytes) &&
                 offset == data_start + (candidate == "ema" ? 4096 : 0),

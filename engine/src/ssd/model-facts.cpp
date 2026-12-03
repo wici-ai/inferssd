@@ -2,7 +2,7 @@
 // The facts of a model as the engine would load it (llama_ssd_model_facts), from its files' headers alone: a planner
 // takes them before any weight is read or any backend starts. They come from the steps the load takes (the loader,
 // the architecture's hyperparameters, the NextN blocks dropped or the MTP head's kept, the routed experts' layout over
-// their source index), so nothing outside the engine reads a GGUF again or keeps a copy of ggml's types.
+// their source index), so nothing outside the engine reads the checkpoint again or keeps a copy of ggml's types.
 #include "llama-ssd.h"
 
 #include "llama-arch.h"
@@ -11,6 +11,8 @@
 #include "ggml-ssd/store/expert-layout.h"
 #if defined(LLAMA_SSD_STORE)
 #include "ggml-ssd/store/index.h"
+#include "models/magi2-preview-model.h"
+#include "models/magi2-transformer.h"
 #endif
 
 #include <algorithm>
@@ -19,6 +21,7 @@
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -117,28 +120,8 @@ void role(std::string & out, const char * name, int32_t type, uint64_t bytes) {
 
 const char * const ROLE_NAMES[SSD_EXPERT_ROLES] = { "up", "gate", "down" };
 
-// The routed experts: every layer whose up, gate and down are routed expert tensors, the MTP head's block among them,
-// laid out as the engine lays them out at load (ssd::store::expert_layout), over the source index of the model's own
-// files.
-void experts(std::string & out, llama_model_loader & ml, const llama_hparams & hparams) {
-    std::vector<ssd::store::expert_layout::routed_layer> routed;
-    for (uint32_t il = 0; il < hparams.n_layer_all(); ++il) {
-        ssd::store::expert_layout::routed_layer layer = { int32_t(il), {} };
-        for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
-            const std::string name = "blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_exps.weight";
-            const auto * weight = ml.get_weight(name.c_str());
-            layer.role[r] = weight ? weight->tensor : nullptr;
-        }
-        if (layer.role[SSD_EXPERT_UP] && layer.role[SSD_EXPERT_GATE] && layer.role[SSD_EXPERT_DOWN]) {
-            routed.push_back(layer);
-        }
-    }
-    if (routed.empty()) { out += "null"; return; }
 #if defined(LLAMA_SSD_STORE)
-    auto opened = ssd::store::source_index::open(ml.paths);
-    if (!opened) { throw std::runtime_error(opened.error); }
-    const auto built = ssd::store::expert_layout::build(routed, opened.value->view());
-    const ssd_expert_layout & layout = *built.abi();
+void expert_facts(std::string & out, const ssd_expert_layout & layout, int64_t used) {
     // The largest expert's bytes (its three roles) and the most one expert's three role reads come to.
     uint64_t expert_bytes = 0, expert_read_bytes = 0;
     for (int i = 0; i < layout.n_layers; ++i) {
@@ -150,8 +133,13 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
         for (int32_t e = 0; e < layout.experts; ++e) {
             uint64_t read = 0;
             for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
-                read += ssd_expert_read_of(layer.extents[size_t(e) * SSD_EXPERT_ROLES + size_t(r)].offset,
-                    format.role[r].bytes).bytes;
+                const auto & extent = layer.extents[size_t(e) * SSD_EXPERT_ROLES + size_t(r)];
+                const auto role_bytes = format.role[r].bytes;
+                read += ssd_expert_read_of(extent.offset, layout.nvfp4 ? role_bytes / 4 : role_bytes).bytes;
+                if (layout.nvfp4) {
+                    read += ssd_expert_read_of(extent.scales.block_scales, role_bytes / 32).bytes;
+                    read += ssd_expert_read_of(extent.scales.expert_scale, sizeof(float)).bytes;
+                }
             }
             expert_read_bytes = std::max(expert_read_bytes, read);
         }
@@ -159,7 +147,7 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
     out += "{\"count\":";
     number(out, int64_t(layout.experts));
     out += ",\"used\":";
-    number(out, int64_t(hparams.n_expert_used));
+    number(out, used);
     out += ",\"latent\":";
     number(out, int64_t(layout.latent));
     out += ",\"hidden\":";
@@ -193,9 +181,74 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
     out += ",\"expert_read_bytes\":";
     number(out, expert_read_bytes);
     out += '}';
+}
+#endif
+
+// The routed experts: every layer whose up, gate and down are routed expert tensors, the MTP head's block among them,
+// laid out as the engine lays them out at load (ssd::store::expert_layout), over the source index of the model's own
+// files.
+void experts(std::string & out, llama_model_loader & ml, const llama_hparams & hparams) {
+    std::vector<ssd::store::expert_layout::routed_layer> routed;
+    for (uint32_t il = 0; il < hparams.n_layer_all(); ++il) {
+        ssd::store::expert_layout::routed_layer layer = { int32_t(il), {} };
+        for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+            const std::string name = "blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_exps.weight";
+            const auto * weight = ml.get_weight(name.c_str());
+            layer.role[r] = weight ? weight->tensor : nullptr;
+        }
+        if (layer.role[SSD_EXPERT_UP] && layer.role[SSD_EXPERT_GATE] && layer.role[SSD_EXPERT_DOWN]) {
+            routed.push_back(layer);
+        }
+    }
+    if (routed.empty()) { out += "null"; return; }
+#if defined(LLAMA_SSD_STORE)
+    auto opened = ssd::store::source_index::open(ml.paths);
+    if (!opened) { throw std::runtime_error(opened.error); }
+    const auto built = ssd::store::expert_layout::build(routed, opened.value->view());
+    expert_facts(out, *built.abi(), hparams.n_expert_used);
 #else
     throw std::runtime_error("the routed experts' layout needs the SSD expert store (LLAMA_SSD_STORE=ON)");
 #endif
+}
+
+// GGUF shapes follow ggml order. Safetensors shapes reflect the checkpoint order.
+template<class Dim>
+void tensor_fact(std::string & out, const std::string & name, const char * type,
+        const Dim * shape, size_t dims, uint64_t file, uint64_t offset, uint64_t bytes, bool routed = false) {
+    out += "{\"name\":";
+    quote(out, name.c_str());
+    out += ",\"type\":";
+    quote(out, type);
+    out += ",\"shape\":[";
+    for (size_t d = 0; d < dims; ++d) {
+        out += d ? "," : "";
+        number(out, uint64_t(shape[d]));
+    }
+    out += "],\"file\":";
+    number(out, file);
+    out += ",\"offset\":";
+    number(out, offset);
+    out += ",\"bytes\":";
+    number(out, bytes);
+    if (routed) { out += ",\"storage\":\"expert\""; }
+    out += '}';
+}
+
+std::string facts_header(const char * arch, int64_t layers, int64_t draft_layers,
+        const std::vector<std::string> & files) {
+    std::string out = "{\"version\":1,\"architecture\":";
+    quote(out, arch);
+    out += ",\"layers\":";
+    number(out, layers);
+    out += ",\"draft_layers\":";
+    number(out, draft_layers);
+    out += ",\"files\":[";
+    for (size_t i = 0; i < files.size(); ++i) {
+        out += i ? "," : "";
+        quote(out, files[i].c_str());
+    }
+    out += ']';
+    return out;
 }
 
 std::string model_facts(const char * const * paths, size_t n_paths, bool mtp) {
@@ -219,42 +272,18 @@ std::string model_facts(const char * const * paths, size_t n_paths, bool mtp) {
         model.drop_nextn_blocks(ml);
     }
 
-    const std::string arch = llm_arch_name(model.arch);
-    std::string out = "{\"version\":1,\"architecture\":";
-    quote(out, arch.c_str());
-    out += ",\"layers\":";
-    number(out, int64_t(model.hparams.n_layer));
-    out += ",\"draft_layers\":";
-    number(out, int64_t(model.hparams.n_mtp));
-    out += ",\"files\":[";
-    for (size_t i = 0; i < ml.paths.size(); ++i) {
-        out += i ? "," : "";
-        quote(out, ml.paths[i].c_str());
-    }
-    out += "],\"metadata\":";
+    std::string out = facts_header(llm_arch_name(model.arch), model.hparams.n_layer, model.hparams.n_mtp, ml.paths);
+    out += ",\"metadata\":";
     metadata(out, ml.metadata, ml.get_arch_name());
     // The tensors the engine loads, in the loader's order: each one's file (into files), first byte and bytes.
     out += ",\"tensors\":[";
     bool first = true;
     for (const auto & entry : ml.weights_map) {
         const ggml_tensor * t = entry.second.tensor;
-        out += first ? "{\"name\":" : ",{\"name\":";
+        out += first ? "" : ",";
         first = false;
-        quote(out, entry.first.c_str());
-        out += ",\"type\":";
-        quote(out, ggml_type_name(t->type));
-        out += ",\"shape\":[";
-        for (int d = 0; d < ggml_n_dims(t); ++d) {
-            out += d ? "," : "";
-            number(out, int64_t(t->ne[d]));
-        }
-        out += "],\"file\":";
-        number(out, uint64_t(entry.second.idx));
-        out += ",\"offset\":";
-        number(out, uint64_t(entry.second.offs));
-        out += ",\"bytes\":";
-        number(out, uint64_t(ggml_nbytes(t)));
-        out += '}';
+        tensor_fact(out, entry.first, ggml_type_name(t->type), t->ne, ggml_n_dims(t),
+            entry.second.idx, entry.second.offs, ggml_nbytes(t));
     }
     out += "],\"experts\":";
     experts(out, ml, model.hparams);
@@ -262,6 +291,23 @@ std::string model_facts(const char * const * paths, size_t n_paths, bool mtp) {
     return out;
 }
 } // namespace
+
+#if defined(LLAMA_SSD_STORE)
+std::string llama_magi2_preview_model::model_facts(const ssd_expert_layout & layout) const {
+    const auto & checkpoint = source_->safetensors();
+    std::string out = facts_header("magi2-preview", llama_magi2::preview_layers, 0, checkpoint.files);
+    out += ",\"source_format\":\"safetensors\",\"metadata\":{},\"tensors\":[";
+    for (size_t i = 0; i < checkpoint.tensors.size(); ++i) {
+        const auto & t = checkpoint.tensors[i];
+        out += i ? "," : "";
+        tensor_fact(out, t.name, t.type.c_str(), t.shape.data(), t.shape.size(), t.file, t.offset, t.bytes, t.routed);
+    }
+    out += "],\"experts\":";
+    expert_facts(out, layout, llama_magi2::preview_routed_heads * llama_magi2::preview_routes_per_head);
+    out += '}';
+    return out;
+}
+#endif
 
 bool llama_ssd_model_facts(const char * const * paths, size_t n_paths, bool mtp,
         void (*write)(const char * text, size_t size, void * user), void * user, char * error, size_t error_size) {
@@ -271,7 +317,24 @@ bool llama_ssd_model_facts(const char * const * paths, size_t n_paths, bool mtp,
         if (!path || !write || std::find(paths, paths + n_paths, nullptr) != paths + n_paths) {
             throw std::invalid_argument("model facts need a model path and a writer");
         }
-        const std::string facts = model_facts(paths, n_paths, mtp);
+        constexpr std::string_view manifest_suffix = ".safetensors.index.json";
+        const std::string_view filename(path);
+        std::string facts;
+        if (filename.size() >= manifest_suffix.size() &&
+                filename.substr(filename.size() - manifest_suffix.size()) == manifest_suffix) {
+#if defined(LLAMA_SSD_STORE)
+            if (n_paths != 1 || mtp) {
+                throw std::invalid_argument("Safetensors facts require one index manifest without MTP");
+            }
+            const auto model = llama_magi2_preview_model::open(path);
+            const auto layout = ssd::store::expert_layout::build(model->routed_layers(), model->source());
+            facts = model->model_facts(*layout.abi());
+#else
+            throw std::runtime_error("Safetensors facts require the SSD store (LLAMA_SSD_STORE=ON)");
+#endif
+        } else {
+            facts = model_facts(paths, n_paths, mtp);
+        }
         write(facts.data(), facts.size(), user);
         return true;
     } catch (const std::exception & exception) {
