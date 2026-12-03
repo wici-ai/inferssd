@@ -257,7 +257,7 @@ size_t llama_dense_homes::hold(size_t budget, void * host, ssd::host::context_cl
         }
         std::optional<ssd::host::allocation_ticket> ticket;
         if (shared_room) {
-            auto room = shared_room->take(bytes, 0, ssd::host::requester::ram_cache);
+            auto room = shared_room->take(bytes, 0, ssd::host::requester::gpu_tier);
             if (!room) { break; }
             ticket.emplace(std::move(room.value));
         }

@@ -936,27 +936,55 @@ void llama_context::hold_dense_layers() {
     // what the GPU keeps free beside them: the settings' reserve, the ring the streamed matrices land in, and the
     // backend's work memory for a product of the largest matrix (a copy of it at 16 bits where it runs through BLAS);
     // the ring now is part of what is free for them
-    const uint64_t future_device = ssd::host::add(ssd_runtime->services.gpu_reserve_bytes, homes->largest_f16());
+    auto * host = ssd_runtime->host.get();
+    const bool unified = ssd::gpu::shares_host_memory(homes->device());
+    if (unified && !host) { return; }
+    auto * shared = unified ? host : nullptr;
+    const uint64_t product = homes->largest_f16();
+    const uint64_t future_device = ssd::host::add(ssd_runtime->services.gpu_reserve_bytes, product);
     const uint64_t ring = ssd::stream::runtime::ring_bytes_for(homes->largest(), ssd_runtime->stream.ring_weights());
-    const uint64_t keep = ssd::host::add(future_device, ring);
-    auto commit = homes->commit_request(ssd_runtime->host.get(), future_device, ring, ssd_runtime->stream.ring_bytes());
+    const uint64_t current_ring = ssd_runtime->stream.ring_bytes();
+    const uint64_t pending_ring = shared ? ring - std::min(ring, current_ring) : ring;
+    const uint64_t keep = ssd::host::add(future_device, pending_ring);
+    auto commit = homes->commit_request(host, future_device, ring, current_ring);
     size_t free = 0, total = 0;
     ggml_backend_dev_memory(homes->device(), &free, &total);
-    free += ssd_runtime->stream.ring_bytes();
+    if (!shared) { free += current_ring; }
     if (free < keep || free - keep < homes->next_bytes() || !homes->commit_fits(commit, homes->next_bytes())) {
         return;
     }
+    ssd::host::allocation_ticket staging;
+    uint64_t promotion_budget = SIZE_MAX;
+    if (shared) {
+        // Shared device copies consume the same host memory as CPU SSD weights.
+        // Keep the unmaterialized portion of that staging plan and the future
+        // device workspace charged while optional dense copies are attempted.
+        const auto cpu_staging = ggml_ssd_weights_unallocated_bytes(model.ssd_weights());
+        const uint64_t shared_work = ssd::host::add(cpu_staging, ssd::host::add(product, pending_ring));
+        auto pending = shared->take(shared_work, 0, ssd::host::requester::gpu_tier);
+        if (!pending) {
+            LLAMA_LOG_INFO("%s: shared host budget keeps optional dense weights on SSD: %s\n", __func__, pending.error.c_str());
+            return;
+        }
+        promotion_budget = pending.value.observation().surplus();
+        staging = std::move(pending.value);
+    }
     if (sched) { ggml_backend_sched_synchronize(sched.get()); }
-    // the ring was cut for every matrix streamed: a new one for those that still stream
-    ssd_runtime->stream.release_ring();
+    // A shared-device ring stays allocated while its outstanding capacity is
+    // priced against host memory. Discrete placement can reuse it immediately.
+    if (!shared) { ssd_runtime->stream.release_ring(); }
     commit.allocated_ring = ssd_runtime->stream.ring_bytes();
     ggml_backend_dev_memory(homes->device(), &free, &total);
     const size_t pinned_before = homes->pinned_bytes();
-    homes->hold(free > keep ? size_t(free - keep) : 0, ssd_runtime->host.get(), nullptr, commit);
+    const auto budget = size_t(std::min<uint64_t>(free > keep ? free - keep : 0, promotion_budget));
+    const size_t placed = homes->hold(budget, host, shared, commit);
+    if (shared && !placed) { return; }
     if (homes->pinned_bytes() != pinned_before && ssd_runtime->host) {
         (void) ssd_runtime->host->note_known_memory_change(); // the held layers' pinned copies went
     }
     pin_dense_layers();
+    staging.cancel();
+    if (shared) { ssd_runtime->stream.release_ring(); }
     LLAMA_LOG_INFO("%s: %s holds %.2f GiB of the layers' matrices, %.2f GiB stream (%.2f GiB of them pinned; "
             "%.2f GiB free, %.2f GiB kept)\n", __func__, ggml_backend_dev_name(homes->device()),
             homes->held_bytes() / 1073741824.0, homes->streamed_bytes() / 1073741824.0,
