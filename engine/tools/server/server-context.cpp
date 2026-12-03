@@ -312,6 +312,7 @@ struct server_decision_session {
     size_t prompt = 0;
     size_t offset = 0;
     size_t extra_tokens = 0;
+    uint32_t planned_tokens = 0;
     int64_t work_us = 0;
     bool rereading = false;
     bool noncausal_cygnet = false;
@@ -3053,6 +3054,16 @@ private:
         if (decision2.cygnet_scorer()) {
             decision->residuals.resize(task.decisions.size());
         }
+        for (const auto & item : task.decisions) {
+            decision->planned_tokens = std::max(decision->planned_tokens, static_cast<uint32_t>(item.tokens.size()));
+            for (const auto & prompt : item.label_prompts) {
+                decision->planned_tokens = std::max(decision->planned_tokens, static_cast<uint32_t>(prompt->size()));
+            }
+            if (item.cygnet_reread) {
+                decision->planned_tokens = std::max(decision->planned_tokens,
+                        static_cast<uint32_t>(item.cygnet_reread->size()));
+            }
+        }
 
         if (prompt_cache && slot.prompt.n_tokens() != 0) {
             slot_save_and_clear(slot);
@@ -3338,7 +3349,6 @@ private:
         const auto & task = *slot.task;
         auto & state = *slot.decision_session;
         const int64_t started = ggml_time_us();
-        const size_t ubatch = std::min(llama_n_ubatch(ctx), llama_n_batch(ctx));
         try {
             common_set_adapter_lora(ctx, slot.lora);
             if (decision2.label_head()) {
@@ -3347,11 +3357,12 @@ private:
             if (decision2.cygnet_scorer()) {
                 llama_set_causal_attn(ctx, !state.noncausal_cygnet);
             }
-            if (!server_moe_phase_report(ctx, "request_begin", task.id, ubatch)) {
+            if (!server_moe_phase_report(ctx, "request_begin", task.id, state.planned_tokens)) {
                 throw std::runtime_error("failed to prepare model memory for decision processing");
             }
             slot.request_open = true;
             slot.request_task_id = task.id;
+            const size_t ubatch = std::min(llama_n_ubatch(ctx), llama_n_batch(ctx));
             const size_t completed = decision2.label_head() ? step_decision_labels(slot, ubatch) : step_decision_head(slot, ubatch);
             slot.end_request();
             state.work_us += ggml_time_us() - started;
@@ -3532,7 +3543,14 @@ private:
             return;
         }
 
-        const int32_t n = std::min<int32_t>(llama_n_ubatch(ctx), session.n_rows - session.row_offset);
+        const bool prefill = slot.n_decoded == 0;
+        const auto remaining = session.n_rows - session.row_offset;
+        if (prefill && !server_moe_phase_report(ctx, "request_begin", slot.task->id,
+                std::min<int32_t>(llama_n_batch(ctx), remaining))) {
+            fail("Failed to prepare memory for realtime transcription", ERROR_TYPE_SERVER);
+            return;
+        }
+        const int32_t n = std::min<int32_t>(llama_n_ubatch(ctx), remaining);
         const int width = llama_model_n_embd_inp(model);
         struct scoped_batch {
             llama_batch batch;
@@ -3552,11 +3570,6 @@ private:
         llama_set_sampler(ctx, slot.id, nullptr);
         llama_set_embeddings(ctx, false);
 
-        const bool prefill = slot.n_decoded == 0;
-        if (prefill && !server_moe_phase_report(ctx, "request_begin", slot.task->id, n)) {
-            fail("Failed to prepare memory for realtime transcription", ERROR_TYPE_SERVER);
-            return;
-        }
         const int status = llama_decode(ctx, input);
         const bool phase_restored = !prefill || server_moe_phase_report(ctx, "prefill_done", slot.task->id);
         if (status != 0 || !phase_restored) {
