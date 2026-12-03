@@ -13,6 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Optional
 
+from inferssd.engine import ENGINE_ENV_PREFIXES
 from inferssd.launch.types import Resolution
 from inferssd.platform.host import (
     Resources,
@@ -82,24 +83,10 @@ def worker_environment(environment: dict[str, str]) -> dict[str, str]:
     # Engine loaders/knobs belong to the server, not the Python lock owner.
     # Carry them privately in the process environment; never persist values in
     # runtime.json or command arguments. A worker restores them only for Popen.
-    prefixes = (
-        "GGML_",
-        "LLAMA_",
-        "SSD_LLAMA_",
-        "LD_",
-        "DYLD_",
-        "CUDA_",
-        "HIP_",
-        "ROCR_",
-        "HSA_",
-        "OMP_",
-        "KMP_",
-        "OPENBLAS_",
-    )
     moved = {
         key: value
         for key, value in environment.items()
-        if key.startswith(prefixes) or key in ("PYTHONPATH", "PYTHONHOME")
+        if key.startswith(ENGINE_ENV_PREFIXES) or key in ("PYTHONPATH", "PYTHONHOME")
     }
     control = {key: value for key, value in environment.items() if key not in moved}
     control["INFERSSD_INTERNAL_SERVER_ENV"] = json.dumps(moved)

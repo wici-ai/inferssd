@@ -65,7 +65,6 @@ class snapshot {
     const std::vector<std::string> *  sources() const noexcept;
     void use_model_expert_sources(const std::vector<std::string> & paths);
     void clear_model_expert_sources();
-    [[nodiscard]] result<void> use_fitted_expert_costs(const std::string & literal);
     const std::vector<std::string> *  paths(const std::string & key) const noexcept;
     const std::vector<uint32_t> *     cpus(const std::string & key) const noexcept;
     const cost_table *                costs() const noexcept;

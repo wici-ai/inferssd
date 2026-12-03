@@ -19,9 +19,8 @@ inline void mtmd_configure_ssd_projector_fit(common_params & params) {
             uint64_t device_commit_room) -> std::optional<common_ssd_projector_placement> {
         const auto model_device = devices.empty() ? nullptr : devices.front().device;
         const auto selected = use_gpu ? mtmd_projector_device(model_device) : nullptr;
-        uint64_t shared_room;
         if (!selected || ggml_backend_dev_type(selected) != GGML_BACKEND_DEVICE_TYPE_GPU ||
-            llama_ssd_shared_device_room(selected, shared_room)) {
+            llama_ssd_device_shares_host_memory(selected)) {
             return std::nullopt;
         }
         size_t available = 0;

@@ -524,17 +524,23 @@ def _resolve(
     if source.value and not eligible_experts:
         raise ValueError("expert.source names routed experts; the model has none")
     plan_experts = eligible_experts and (source.origin == "default" or bool(source.value))
-    if routed is not None and not plan_experts:
-        formats = Counter(dict(facts.layer_format_bytes))
-        formats.update(dict(routed.format_bytes))
-        facts = replace(
-            facts,
+
+    def launch_facts(model: ModelFacts) -> ModelFacts:
+        experts = model.experts
+        if experts is None or (plan_experts and experts.grouped_executor is not False):
+            return model
+        formats = Counter(dict(model.layer_format_bytes))
+        formats.update(dict(experts.format_bytes))
+        return replace(
+            model,
             experts=None,
-            dense_bytes=facts.dense_bytes + routed.routed_bytes,
+            dense_bytes=model.dense_bytes + experts.routed_bytes,
             dense_read_bytes=None,
             layer_format_bytes=tuple(formats.most_common()),
             cuda_layer_bytes=(),
         )
+
+    facts = launch_facts(facts)
     if profile == "dsv":
         value = replace(
             value,
@@ -741,7 +747,7 @@ def _resolve(
 
     def head_facts(head: str) -> Union[ModelFacts, str]:
         found = s.value("draft_model_facts", binary, model, head, *spec.shards)
-        return found if isinstance(found, str) else model_facts_from(found)
+        return found if isinstance(found, str) else launch_facts(model_facts_from(found))
 
     def measure(drafted: Planned) -> Union[Mapping[str, Any], str]:
         """The engine's decode probe of the launch DRAFTED, which drafts with its head: the
@@ -813,7 +819,7 @@ def _resolve(
         # the MTP head published with the model, looked for once the strategy runs
         drafter = (
             DraftHead(lambda: draft_head(s, model, os_path), head_facts, measure)
-            if plan_experts and facts.architecture in DRAFT_ARCHITECTURES
+            if facts.architecture in DRAFT_ARCHITECTURES
             else None
         )
         # The strategy fills what the user left unset; the checks below see the result.

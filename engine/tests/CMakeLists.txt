@@ -155,18 +155,25 @@ set(query_absent_model ${CMAKE_CURRENT_BINARY_DIR}/absent.gguf)
 add_test(NAME ssd_query_schema COMMAND test-ssd-backend-free-query --ssd-schema)
 add_test(NAME ssd_query_schema_underscore COMMAND test-ssd-backend-free-query --ssd_schema)
 add_test(NAME ssd_query_model_facts COMMAND test-ssd-backend-free-query --ssd-model-facts ${query_absent_model})
+add_test(NAME ssd_query_hub_plan COMMAND test-ssd-backend-free-query --ssd-hub-plan
+    [=[{"files":["draft-Model-Q4_0.gguf","lora-Model-Q4_0.gguf","Model-Q4_0.gguf"],"quant":"Q4_0","filename":"","auto_projector":false,"require_unique":true}]=])
+add_test(NAME ssd_query_hub_plan_ambiguous COMMAND test-ssd-backend-free-query --ssd-hub-plan
+    [=[{"files":["Other-Q4_0.gguf","Model-Q4_0.gguf"],"quant":"Q4_0","filename":"","auto_projector":false,"require_unique":true}]=])
 add_test(NAME ssd_query_version COMMAND test-ssd-backend-free-query --version)
 set_tests_properties(ssd_query_schema ssd_query_schema_underscore PROPERTIES PASS_REGULAR_EXPRESSION "InferSSD settings v1")
 set_tests_properties(ssd_query_model_facts PROPERTIES PASS_REGULAR_EXPRESSION "absent[.]gguf: ")
+set_tests_properties(ssd_query_hub_plan PROPERTIES PASS_REGULAR_EXPRESSION "\"model\":\\[\"Model-Q4_0[.]gguf\"\\]")
+set_tests_properties(ssd_query_hub_plan_ambiguous PROPERTIES PASS_REGULAR_EXPRESSION "ambiguous GGUF selection")
 set_tests_properties(ssd_query_version PROPERTIES PASS_REGULAR_EXPRESSION "built with ")
-set_tests_properties(ssd_query_schema ssd_query_schema_underscore ssd_query_model_facts ssd_query_version PROPERTIES
+set_tests_properties(ssd_query_schema ssd_query_schema_underscore ssd_query_model_facts
+    ssd_query_hub_plan ssd_query_hub_plan_ambiguous ssd_query_version PROPERTIES
     FAIL_REGULAR_EXPRESSION "attempted to load;unexpected backend")
 # with other arguments, the same options reach the parser, which loads the backends first
 add_test(NAME ssd_query_option_value COMMAND test-ssd-backend-free-query --expect-backend --model --ssd-schema)
 add_test(NAME ssd_query_mixed_args COMMAND test-ssd-backend-free-query --expect-backend --ssd-schema --help)
 add_test(NAME ssd_query_facts_mixed COMMAND test-ssd-backend-free-query --expect-backend --ssd-model-facts absent.gguf -v)
 inferssd_ci_test(test-ssd-backend-free-query
-    ssd_query_schema ssd_query_schema_underscore ssd_query_model_facts ssd_query_version
+    ssd_query_schema ssd_query_schema_underscore ssd_query_model_facts ssd_query_hub_plan ssd_query_hub_plan_ambiguous ssd_query_version
     ssd_query_option_value ssd_query_mixed_args ssd_query_facts_mixed)
 
 add_executable(test-moe-common-dynamic-tier ssd/test-moe-common-dynamic-tier.cpp)

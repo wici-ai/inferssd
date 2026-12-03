@@ -183,8 +183,7 @@ static void common_params_fit_impl(
     if (mparams->ssd_weight_budget != 0 || auto_host_limit) {
         std::vector<size_t> shared_devices;
         for (size_t id = 0; id < nd; ++id) {
-            uint64_t available;
-            if (llama_ssd_shared_device_room(devs[id], available)) {
+            if (llama_ssd_device_shares_host_memory(devs[id])) {
                 shared_devices.push_back(id);
             }
         }
@@ -833,6 +832,14 @@ enum common_params_fit_status common_fit_params(
     return status;
 }
 
+bool common_ssd_charge_shared_device(ggml_backend_dev_t device, const llama_memory_breakdown_data & usage,
+        uint64_t & weights, uint64_t & working) {
+    if (!llama_ssd_device_shares_host_memory(device)) { return false; }
+    weights += usage.model;
+    working += uint64_t(usage.context) + usage.compute;
+    return true;
+}
+
 common_ssd_weight_plan common_auto_weight_plan(const common_params & params,
         const llama_model_params & mparams, const llama_context_params & cparams, uint64_t companion_weight_bytes) {
     constexpr uint64_t MiB = 1024 * 1024;
@@ -852,10 +859,7 @@ common_ssd_weight_plan common_auto_weight_plan(const common_params & params,
     std::vector<common_ssd_device_room> room;
     for (size_t i = 0; i < devices.size(); ++i) {
         const auto & dev = fitted[i];
-        uint64_t shared_room;
-        if (llama_ssd_shared_device_room(devices[i], shared_room)) {
-            shared += dev.mb.model;
-            working += uint64_t(dev.mb.context) + dev.mb.compute;
+        if (common_ssd_charge_shared_device(devices[i], dev.mb, shared, working)) {
             room.push_back({devices[i], 0});
         } else {
             const uint64_t free = std::max(int64_t(0), dev.free);

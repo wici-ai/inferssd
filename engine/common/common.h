@@ -603,7 +603,6 @@ struct common_params {
     bool ssd_auto_parallel = false;
     uint32_t ssd_expert_batch_default = 0;
     uint32_t ssd_expert_ubatch_default = 0;
-    std::string ssd_expert_place_costs;
     // Selected projector and embedded companion weights for the actual load path.
     std::function<std::optional<common_ssd_projector_placement>(
         const std::vector<common_ssd_device_room> &, uint64_t device_commit_room)> ssd_projector_fit;

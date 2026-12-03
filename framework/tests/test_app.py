@@ -19,31 +19,17 @@ from inferssd.engine import command as engine_command
 from inferssd.platform.policy import Policy
 
 
-def test_tested_quantizations_and_shards():
-    files = [f"UD-Q4_K_XL/Muse-UD-Q4_K_XL-{n:05}-of-00002.gguf" for n in (1, 2)]
-    names = files + ["Q8_0/Muse-Q8_0.gguf", "Muse-Q4_K_M.gguf"]
-    assert hub.catalog_files(names, hub.MODELS[list(hub.MODELS)[1]]) == files
-    assert hub.catalog_files(names, "q4_k_m") == ["Muse-Q4_K_M.gguf"]
-    assert hub.catalog_files(names, "ud-q4_k_xl") == files
-    with pytest.raises(ValueError, match="incomplete"):
-        hub.catalog_files(files[:1], "UD-Q4_K_XL")
+def test_hub_reference():
     assert hub.selection("other/model:Q4_K_M") == ("other/model", "Q4_K_M")
     assert hub.selection("other/model") == ("other/model", "")
     with pytest.raises(ValueError, match="owner/name"):
         hub.selection("../model")
-    with pytest.raises(ValueError, match="unsafe"):
-        hub.catalog_files(["../model-Q8_0.gguf"], "Q8_0")
 
 
-def test_new_models_use_complete_quant_tokens_and_ignore_projectors():
-    flash = "bartowski/Qwen3.8-Flash-Next-GGUF"
-    gemma = "google/gemma-4-E4B-it-qat-q4_0-gguf"
-    assert hub.MODELS[flash] == "IQ4_XS"
-    assert hub.MODELS[gemma] == "Q4_0"
-    model = "gemma-4-E4B_q4_0-it.gguf"
-    assert hub.catalog_files([model, "gemma-4-E4B-it-mmproj.gguf"], "Q4_0") == [model]
-    with pytest.raises(ValueError, match="no Q4_0"):
-        hub.catalog_files(["Q4_0/gemma-4-E4B-Q4_0_4_8.gguf"], "Q4_0")
+def test_catalog_tested_quantizations():
+    assert hub.MODELS["bartowski/Qwen3.8-Flash-Next-GGUF"] == "IQ4_XS"
+    assert hub.MODELS["google/gemma-4-E4B-it-qat-q4_0-gguf"] == "Q4_0"
+    assert hub.MODELS["unsloth/Qwen3.6-35B-A3B-GGUF"] == "UD-Q4_K_XL"
 
 
 @pytest.mark.parametrize("name", ["NUL.gguf", ".. /model.gguf", "shards /model.gguf"])
@@ -86,7 +72,7 @@ def test_download_pins_revision_and_reuses_local_files(tmp_path, fake_hub, monke
     repo = next(iter(hub.MODELS))
     first = hub.download(repo, "main", tmp_path, binary="engine").model
     hub.native_plan.assert_called_once_with(
-        "engine", snapshot.call_args.kwargs["allow_patterns"], "", first.name, True
+        "engine", snapshot.call_args.kwargs["allow_patterns"], hub.MODELS[repo], "", True, True
     )
     assert first.name.endswith("00001-of-00002.gguf")
     assert first.read_bytes() == b"GGUF"
@@ -127,21 +113,42 @@ def test_download_never_launches_with_partial_shards(tmp_path, fake_hub):
         hub.download(next(iter(hub.MODELS)), "main", tmp_path, binary="engine")
 
 
-def test_catalog_ambiguity_refuses_before_native_selection_or_download(tmp_path, fake_hub):
+def test_catalog_ambiguity_is_decided_by_the_engine_before_download(tmp_path, fake_hub):
     api, snapshot = fake_hub
     repo = next(iter(hub.MODELS))
     tag = hub.MODELS[repo]
     names = [f"other-{tag}.gguf", f"tested-{tag}.gguf"]
     api.model_info.return_value.siblings = [SimpleNamespace(rfilename=n, size=4) for n in names]
+    hub.native_plan.side_effect = [ValueError("ambiguous GGUF selection"), ([names[1]], [])]
     with pytest.raises(ValueError, match="ambiguous GGUF selection"):
         hub.download(repo, "main", tmp_path, binary="engine")
-    hub.native_plan.assert_not_called()
+    hub.native_plan.assert_called_once_with("engine", names, tag, "", True, True)
     snapshot.assert_not_called()
 
-    hub.native_plan.return_value = ([names[1]], [])
     selected = hub.download(repo, "main", tmp_path, binary="engine", filename=names[1])
     assert selected.model.name == names[1]
-    hub.native_plan.assert_called_once_with("engine", names, "", names[1], True)
+    hub.native_plan.assert_called_with("engine", names, "", names[1], True, False)
+
+
+@pytest.mark.parametrize("use_catalog_quant", [True, False])
+def test_explicit_quantization_is_sent_to_the_engine(tmp_path, fake_hub, use_catalog_quant):
+    api, _ = fake_hub
+    repo = next(iter(hub.MODELS))
+    tag = hub.MODELS[repo]
+    quant = tag.lower() if use_catalog_quant else "BF16"
+    names = [item.rfilename for item in api.model_info.return_value.siblings]
+    hub.download(f"{repo}:{quant}", "main", tmp_path, binary="engine")
+    hub.native_plan.assert_called_once_with(
+        "engine", names, tag if use_catalog_quant else quant, "", True, use_catalog_quant
+    )
+
+
+def test_exact_path_is_checked_before_native_planning(tmp_path, fake_hub):
+    _, snapshot = fake_hub
+    with pytest.raises(ValueError, match="unsafe GGUF filename"):
+        hub.download("example/model", "main", tmp_path, binary="engine", filename="../model.gguf")
+    hub.native_plan.assert_not_called()
+    snapshot.assert_not_called()
 
 
 def test_projector_follows_the_selected_model_and_can_be_disabled(tmp_path, fake_hub):
@@ -185,7 +192,29 @@ def test_generic_hub_selection_uses_native_command(monkeypatch):
         "filename": "",
         "quant": "",
         "auto_projector": True,
+        "require_unique": False,
     }
+
+
+@pytest.mark.parametrize(
+    ("role", "path", "listed", "error"),
+    [
+        ("model", "../model.gguf", True, "unsafe GGUF filename"),
+        ("projector", "C:/mmproj.gguf", True, "unsafe GGUF filename"),
+        ("projector", "missing/mmproj.gguf", False, "invalid projector files"),
+    ],
+)
+def test_native_hub_plan_rejects_invalid_returned_paths(monkeypatch, role, path, listed, error):
+    reply = {"model": ["model.gguf"], "projector": []}
+    reply[role] = [path]
+    names = ["model.gguf", path] if listed else ["model.gguf"]
+    monkeypatch.setattr(
+        hub,
+        "run_captured",
+        Mock(return_value=SimpleNamespace(returncode=0, stdout=json.dumps(reply))),
+    )
+    with pytest.raises(ValueError, match=error):
+        hub.native_plan("engine", names, "", "", True)
 
 
 def test_native_hub_selector_on_the_packaged_entry_point():
@@ -200,6 +229,26 @@ def test_native_hub_selector_on_the_packaged_entry_point():
     assert hub.native_plan(binary, files, "F16", "", False) == (["Model-F16.gguf"], [])
     with pytest.raises(ValueError, match="incomplete GGUF shard set"):
         hub.native_plan(binary, files[1:], "Q8_0", "", True)
+    assert hub.native_plan(binary, files, "q8_0", "", True, require_unique=True) == (
+        model,
+        projector,
+    )
+    with pytest.raises(ValueError, match="incomplete or ambiguous GGUF selection"):
+        hub.native_plan(binary, files[1:], "Q8_0", "", True, require_unique=True)
+
+    primary = "Model-Q4_0.gguf"
+    draft = "draft-Model-Q4_0.gguf"
+    adapter = "lora-Model-Q4_0.gguf"
+    misleading = ["Q4_0/Model-Q4_0_4_8.gguf", "Other-notq4_0.gguf"]
+    files = [draft, adapter, *misleading, primary]
+    assert hub.native_plan(binary, files, "Q4_0", "", False, require_unique=True) == ([primary], [])
+    assert hub.native_plan(binary, files, "F16", draft, False) == ([draft], [])
+    with pytest.raises(ValueError, match="no Q4_0 GGUF files"):
+        hub.native_plan(binary, files[:-1], "Q4_0", "", False, require_unique=True)
+    ambiguous = [*files, "Other-Q4_0.gguf"]
+    with pytest.raises(ValueError, match="ambiguous GGUF selection"):
+        hub.native_plan(binary, ambiguous, "Q4_0", "", False, require_unique=True)
+    assert hub.native_plan(binary, ambiguous, "Q4_0", primary, False) == ([primary], [])
 
 
 @pytest.fixture

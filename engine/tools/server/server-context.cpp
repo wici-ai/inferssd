@@ -1242,7 +1242,6 @@ private:
         params_dft.ssd_projector_fit = {};
         params_dft.defer_experts = false;
         params_dft.ssd_expert_batch_default = params_dft.ssd_expert_ubatch_default = 0;
-        params_dft.ssd_expert_place_costs.clear();
         params_dft.ssd_settings_file.clear();
         params_dft.ssd_telemetry_file.clear();
         params_dft.ssd_overrides.clear();
@@ -1264,10 +1263,9 @@ private:
             uint64_t resident = 0;
             for (const auto & [buft, bytes] : llama_get_memory_breakdown(ctx)) {
                 const auto device = ggml_backend_buft_get_device(buft);
-                uint64_t available;
                 if (ggml_backend_buft_is_host(buft) || (device &&
                         (ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU ||
-                            llama_ssd_shared_device_room(device, available)))) {
+                            llama_ssd_device_shares_host_memory(device)))) {
                     resident += bytes.model;
                 }
             }

@@ -2432,16 +2432,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_DEFER_EXPERTS"));
     add_opt(common_arg(
         {"--ssd-expert-fit-defaults"}, "JSON",
-        "optional launch defaults applied when native fitting selects grouped SSD experts",
+        "batch and ubatch defaults applied when native fitting selects grouped SSD experts",
         [](common_params & params, const std::string & value) {
             const auto defaults = json::parse(value, nullptr, false);
             if (!defaults.is_object()) {
                 throw std::invalid_argument("SSD expert fit defaults must be a JSON object");
             }
             for (const auto & item : defaults.items()) {
-                if (item.key() == "place.costs" && item.value().is_string()) {
-                    params.ssd_expert_place_costs = item.value().get<std::string>();
-                } else if ((item.key() == "batch" || item.key() == "ubatch") &&
+                if ((item.key() == "batch" || item.key() == "ubatch") &&
                         item.value().is_number_unsigned() && item.value().get<uint64_t>() <= INT32_MAX) {
                     auto & size = item.key() == "batch" ? params.ssd_expert_batch_default : params.ssd_expert_ubatch_default;
                     size = item.value().get<uint32_t>();

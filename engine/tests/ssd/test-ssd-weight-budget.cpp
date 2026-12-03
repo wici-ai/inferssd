@@ -2,10 +2,104 @@
 #include "fit.h"
 #include "arg.h"
 #include "common.h"
+#include "inferssd/options.h"
 #include "../../src/llama-ext.h"
+#include "../../ggml/src/ggml-backend-impl.h"
 #include "../../ggml/src/ggml-ssd/host/room.h"
+#if defined(__linux__)
+#include "../../ggml/src/ggml-ssd/host/ledger.h"
+#endif
+
+#include <cstring>
+
+static void shared_device_fit() {
+    constexpr uint64_t gib = uint64_t{1} << 30;
+    bool unified = true;
+    bool discrete = false;
+    ggml_backend_reg registry{};
+    registry.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
+        if (std::strcmp(name, "ggml_backend_ssd_dev_shares_host_memory") != 0) { return nullptr; }
+        auto shares = +[](ggml_backend_dev_t dev) { return *static_cast<const bool *>(dev->context); };
+        return reinterpret_cast<void *>(shares);
+    };
+    ggml_backend_device gpu{};
+    gpu.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; };
+    gpu.reg = &registry;
+
+    const llama_memory_breakdown_data usage{2 * gib, gib / 2, gib / 4};
+    uint64_t weights = 0;
+    uint64_t working = gib / 4; // CPU work already in the host budget.
+    gpu.context = &unified;
+    GGML_ASSERT(llama_ssd_device_shares_host_memory(&gpu));
+    GGML_ASSERT(common_ssd_charge_shared_device(&gpu, usage, weights, working));
+    GGML_ASSERT(weights == 2 * gib && working == gib);
+
+    const ssd::host::ledger_terms ledger;
+    const auto uncapped = ledger.fit_room(16 * gib, 8 * gib, UINT64_MAX);
+    GGML_ASSERT(common_ssd_weight_room(uncapped.preferred, working, weights) == 4 * gib + gib / 2);
+    const auto capped = ledger.fit_room(16 * gib, 8 * gib, 4 * gib);
+    const auto shared_room = common_ssd_weight_room(capped.hard, working, weights);
+    GGML_ASSERT(shared_room == gib);
+    GGML_ASSERT(common_ssd_weights_spill(shared_room, 2 * gib, 0));
+
+    gpu.context = &discrete;
+    weights = 0;
+    working = gib / 4;
+    GGML_ASSERT(!llama_ssd_device_shares_host_memory(&gpu));
+    GGML_ASSERT(!common_ssd_charge_shared_device(&gpu, usage, weights, working));
+    GGML_ASSERT(weights == 0 && working == gib / 4);
+    GGML_ASSERT(!common_ssd_weights_spill(common_ssd_weight_room(capped.hard, working, weights), 2 * gib, 0));
+
+    ggml_backend_device igpu{};
+    igpu.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_IGPU; };
+    GGML_ASSERT(llama_ssd_device_shares_host_memory(&igpu));
+    gpu.reg = nullptr;
+    GGML_ASSERT(!llama_ssd_device_shares_host_memory(&gpu));
+    GGML_ASSERT(!llama_ssd_device_shares_host_memory(nullptr));
+}
+
+#if defined(__linux__)
+static void linux_native_host_fit() {
+    const std::map<std::string, std::string> files{
+        {"/proc/self/cgroup", "0::/fixture\n"},
+        {"/proc/meminfo", "MemAvailable: 16777216 kB\n"},
+        {"/sys/fs/cgroup/fixture/memory.max", "10737418240\n"},
+        {"/sys/fs/cgroup/fixture/memory.current", "3221225472\n"},
+        {"/sys/fs/cgroup/fixture/memory.stat", "active_file 0\ninactive_file 1073741824\n"},
+    };
+    ssd::host::room measured;
+    GGML_ASSERT(ssd_host_ledger::placement_terms(measured, [&](const std::string & path, std::string & text) {
+        const auto found = files.find(path);
+        if (found == files.end()) { return false; }
+        text = found->second;
+        return true;
+    }));
+    GGML_ASSERT(measured.available == (uint64_t{16} << 30) && measured.surplus() == (uint64_t{8} << 30));
+
+    // Also check the ordinary native entry point on hosts with readable placement accounting.
+    if (ssd_host_ledger::placement_terms(measured)) {
+        uint64_t available = 0;
+        GGML_ASSERT(llama_ssd_host_room(available));
+        common_params automatic;
+        common_ssd_enable_auto_host_limit(automatic);
+        GGML_ASSERT(automatic.ssd_enabled && automatic.ssd_weight_auto_host_bytes.has_value());
+    }
+    common_params explicit_cap;
+    explicit_cap.ssd_weight_auto_host_bytes = uint64_t{4} << 30;
+    common_ssd_enable_auto_host_limit(explicit_cap);
+    GGML_ASSERT(explicit_cap.ssd_weight_auto_host_bytes == (uint64_t{4} << 30));
+    common_params explicit_staging;
+    explicit_staging.ssd_weight_budget = 2 << 20;
+    common_ssd_enable_auto_host_limit(explicit_staging);
+    GGML_ASSERT(!explicit_staging.ssd_weight_auto_host_bytes);
+}
+#endif
 
 int main() {
+    shared_device_fit();
+#if defined(__linux__)
+    linux_native_host_fit();
+#endif
     constexpr uint64_t mib = 1 << 20;
     common_params arguments;
     char program[] = "weight-budget";

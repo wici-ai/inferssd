@@ -18,7 +18,6 @@ from inferssd.platform.captured_command import run_captured
 MODELS = {model.repo: model.quantization for model in catalog.MODELS}
 HEADS = {model.repo: model.head for model in catalog.MODELS if model.head}
 REPO = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
-SPLIT = re.compile(r"(.+)-([0-9]{5})-of-([0-9]{5})\.gguf", re.I)
 GLOB_LITERAL = str.maketrans({"[": "[[]", "*": "[*]", "?": "[?]"})
 
 
@@ -54,50 +53,17 @@ def check_filename(name: str) -> None:
         raise ValueError(f"GGUF filename cannot be stored on Windows: '{name}'")
 
 
-def is_model(name: str) -> bool:
-    filename = PurePosixPath(name).name.lower()
-    return (
-        filename.endswith(".gguf")
-        and "mmproj" not in filename
-        and "imatrix" not in filename
-        and not filename.startswith(("mtp-", "lora-"))
-    )
-
-
 def quant_pattern(quant: str) -> re.Pattern[str]:
     return re.compile(r"(?:^|[-._])" + re.escape(quant) + r"(?=[-.]|$)", re.I)
 
 
-def catalog_files(names: Sequence[str], quant: str) -> list[str]:
-    """Require one complete, unambiguous candidate at the catalog's tested quantization."""
-    token = quant_pattern(quant)
-    files = sorted(
-        name for name in names if is_model(name) and token.search(PurePosixPath(name).name)
-    )
-    if not files:
-        raise ValueError(f"no {quant} GGUF files found in the Hugging Face repository")
-    for name in files:
-        check_filename(name)
-    matches = [SPLIT.fullmatch(name) for name in files]
-    if len(files) == 1 and matches[0] is None:
-        return files
-    if any(match is None for match in matches):
-        raise ValueError("ambiguous GGUF selection: expected one complete shard set")
-    parts = [match.groups() for match in matches if match is not None]
-    prefix, _, total = parts[0]
-    count = int(total)
-    if (
-        count < 1
-        or len(files) != count
-        or any(p != prefix or t != total for p, _, t in parts)
-        or [int(number) for _, number, _ in parts] != list(range(1, count + 1))
-    ):
-        raise ValueError("incomplete or ambiguous GGUF shard set; refusing to download")
-    return files
-
-
 def native_plan(
-    binary: str, names: Sequence[str], quant: str, filename: str, auto_projector: bool
+    binary: str,
+    names: Sequence[str],
+    quant: str,
+    filename: str,
+    auto_projector: bool,
+    require_unique: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Ask the installed downloader to select from this revision's already resolved files."""
     request = {
@@ -105,6 +71,7 @@ def native_plan(
         "quant": quant,
         "filename": filename,
         "auto_projector": auto_projector,
+        "require_unique": require_unique,
     }
     result = run_captured([binary, "--ssd-hub-plan"], input_text=json.dumps(request), timeout=30.0)
     if result.returncode:
@@ -127,6 +94,8 @@ def native_plan(
             not isinstance(name, str) or name not in available for name in files
         ):
             raise ValueError(f"invalid {key} files in engine Hub download plan")
+        for name in files:
+            check_filename(name)
         groups.append(files)
     model, projector = groups
     if not model or (not auto_projector and projector):
@@ -156,13 +125,17 @@ def download(
         siblings = info.siblings or []
         names = [item.rfilename for item in siblings]
         default_quant = MODELS.get(repo)
+        require_unique = False
         if filename:
             check_filename(filename)
         elif default_quant is not None and (
             not quant or quant.casefold() == default_quant.casefold()
         ):
-            filename = catalog_files(names, default_quant)[0]
-        files, projectors = native_plan(binary, names, quant, filename, auto_projector)
+            quant = default_quant
+            require_unique = True
+        files, projectors = native_plan(
+            binary, names, quant, filename, auto_projector, require_unique
+        )
         model = files[0]
         projector = projectors[0] if projectors else None
         files.extend(projectors)
@@ -174,6 +147,7 @@ def download(
             and default_quant
             and quant_pattern(default_quant).search(PurePosixPath(model).name)
         ):
+            check_filename(head)
             files.append(head)
         files = list(dict.fromkeys(files))
         sizes = {

@@ -157,7 +157,11 @@ def plan(
         return skipped(str(error))
 
     def planned(
-        strategy: Strategy, note: Optional[str] = None, head: Optional[str] = None
+        strategy: Strategy,
+        note: Optional[str] = None,
+        head: Optional[str] = None,
+        *,
+        one_pass: bool = model.experts is not None,
     ) -> Planned:
         if note is not None:
             strategy = replace(strategy, notes=strategy.notes + (note,))
@@ -201,7 +205,7 @@ def plan(
             applied.threads,
             arguments,
             receipt,
-            one_pass=model.experts is not None,
+            one_pass=one_pass,
             draft_head=head,
         )
 
@@ -223,12 +227,14 @@ def plan(
         server_args=drafted.server_args + drafting_args,
         notes=drafted.notes + (f"draft head: {head}, drafts of up to {DRAFT_MAX} tokens",),
     )
-    measured = draft_head.measure(planned(drafted, head=head))
+    one_pass = facts.experts is not None
+    measured = draft_head.measure(planned(drafted, head=head, one_pass=one_pass))
     if isinstance(measured, str):
         return planned(
             strategy, f"draft head: {head} left out; its decode probe failed: {measured}"
         )
-    if measured["draft"] is None:
+    draft = measured["draft"]
+    if draft is None:
         return planned(strategy, f"draft head: {head} left out; its decode probe timed no draft")
 
     def estimated(priced: ModelFacts) -> Estimate:
@@ -236,31 +242,40 @@ def plan(
         read = priced.dense_bytes if priced.dense_read_bytes is None else priced.dense_read_bytes
         return decode_estimate(characteristics, priced, read, runtime, platform, key)
 
-    # Both launches' routed experts are priced alike, before inference; the dense work is measured.
-    plain, loaded = estimated(model), estimated(facts)
-    plain_ms, head_ms = routed_ms(plain), routed_ms(loaded)
-    layers = facts.experts.layers if facts.experts is not None else 0
     rows = measured["rows"][: DRAFT_MAX + 1]
-    choice = drafting(
-        [row["dense_ms"] for row in rows],
-        measured["draft"]["dense_ms"],
-        plain_ms,
-        head_ms,
-        layers,
-        facts.draft_layers,
-    )
-    if plain_ms is None or head_ms is None:
-        reason = plain.detail if plain_ms is None else loaded.detail
-        experts = f"routed experts unpriced ({reason}), so the dense work alone is compared"
+    if (
+        model.experts is not None
+        and facts.experts is not None
+        and any(step["sink_ms"] > 0 for step in (*rows, draft))
+    ):
+        # The probe removes grouped SSD sink time so cache costs can be priced for both launches.
+        time_key, timing = "dense_ms", "dense"
+        plain, loaded = estimated(model), estimated(facts)
+        plain_ms, head_ms = routed_ms(plain), routed_ms(loaded)
+        layers, draft_layers = facts.experts.layers, facts.draft_layers
+        if plain_ms is None or head_ms is None:
+            reason = plain.detail if plain_ms is None else loaded.detail
+            experts = f"routed experts unpriced ({reason}), so the dense work alone is compared"
+        else:
+            experts = (
+                f"routed experts {plain_ms:.2f} ms a token without the head, "
+                f"{head_ms:.2f} ms with it "
+                f"over {layers} routed layers, {draft_layers} of them the head's"
+            )
     else:
-        experts = (
-            f"routed experts {plain_ms:.2f} ms a token without the head, {head_ms:.2f} ms with it "
-            f"over {layers} routed layers, {facts.draft_layers} of them the head's"
-        )
+        # The ordinary graph runs experts as part of each measured step, including the draft.
+        # This also covers an automatic fit that kept experts on the ordinary path.
+        time_key, timing = "ms", "wall"
+        plain_ms = head_ms = 0.0
+        layers = draft_layers = 0
+        experts = "the measured steps already include expert work"
+    step_ms = [row[time_key] for row in rows]
+    draft_ms = draft[time_key]
+    choice = drafting(step_ms, draft_ms, plain_ms, head_ms, layers, draft_layers)
     numbers = (
-        f"dense ms of a step of 1 to {len(rows)} rows "
-        + ", ".join(f"{row['dense_ms']:.2f}" for row in rows)
-        + f" and of a draft {measured['draft']['dense_ms']:.2f}, measured with the head loaded "
+        f"{timing} ms of a step of 1 to {len(rows)} rows "
+        + ", ".join(f"{step:.2f}" for step in step_ms)
+        + f" and of a draft {draft_ms:.2f}, measured with the head loaded "
         "(its one-row step stands for the launch without the head, which would save only the "
         f"cache writes the head adds to it); {experts}"
     )
@@ -271,6 +286,7 @@ def plan(
             f"draft head: loaded; drafting {choice.length} a step, all accepted, costs {cost:.2f} "
             f"ms a token against {choice.plain_ms:.2f} ms without it; " + numbers,
             head,
+            one_pass=one_pass,
         )
     least = min(choice.costs_ms, default=None)
     return planned(

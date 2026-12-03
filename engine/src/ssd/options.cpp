@@ -137,14 +137,12 @@ bool llama_ssd_options_can_infer_experts(const llama_ssd_options * options) {
 }
 
 llama_ssd_options * llama_ssd_options_with_expert_sources(const llama_ssd_options * options,
-        const std::vector<std::string> & paths, const std::string & place_costs) {
+        const std::vector<std::string> & paths) {
     if (!llama_ssd_options_can_infer_experts(options) || paths.empty()) {
         return nullptr;
     }
     auto selected = std::make_unique<llama_ssd_options>(*options);
     selected->settings.use_model_expert_sources(paths);
-    const auto fitted = selected->settings.use_fitted_expert_costs(place_costs);
-    if (!fitted) { throw std::runtime_error(fitted.error); }
     return selected.release();
 }
 

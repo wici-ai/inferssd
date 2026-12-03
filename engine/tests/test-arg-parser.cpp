@@ -65,15 +65,23 @@ static void test_ssd_weight_fit_args() {
     std::vector<std::string> argv = {
         "binary_name", "-m", "model.gguf", "--fit", "on", "--ssd-weight-auto-host-bytes", "4294967296",
         "--ple", "other-shard.gguf", "--spec-type", "draft-mtp", "--spec-draft-model", "mtp-head.gguf",
+        "--ssd-expert-fit-defaults", R"({"batch":512,"ubatch":128})", "--ssd-place-costs", "cpu_fixed_us=204",
     };
     assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), auto_weights, LLAMA_EXAMPLE_SERVER));
     assert(auto_weights.fit_params && auto_weights.ssd_enabled);
     assert(auto_weights.ssd_weight_auto_host_bytes == 4294967296ULL);
     assert(!auto_weights.ssd_weight_budget);
+    assert(auto_weights.ssd_expert_batch_default == 512 && auto_weights.ssd_expert_ubatch_default == 128);
+    const decltype(auto_weights.ssd_overrides) expected_overrides = {{"place.costs", "cpu_fixed_us=204"}};
+    assert(auto_weights.ssd_overrides == expected_overrides);
     assert(!auto_weights.main_gpu_explicit);
     assert(common_model_params_to_llama(auto_weights).split_mode == LLAMA_SPLIT_MODE_LAYER);
     const std::vector<std::string> paths = {"model.gguf", "other-shard.gguf", "mtp-head.gguf"};
     assert(auto_weights.model.get_paths() == paths);
+
+    common_params invalid_defaults;
+    argv = {"binary_name", "-m", "model.gguf", "--ssd-expert-fit-defaults", R"({"place.costs":"cpu_fixed_us=204"})"};
+    assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), invalid_defaults, LLAMA_EXAMPLE_SERVER));
 
     common_params explicit_weights;
     argv = {"binary_name", "-m", "model.gguf", "--ssd-weight-budget-mib", "64", "--split-mode", "none", "-mg", "0"};

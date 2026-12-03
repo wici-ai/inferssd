@@ -13,7 +13,7 @@ import os
 import platform
 import re
 import shutil
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional, Protocol, Union
@@ -72,7 +72,9 @@ class Command:
 
 
 class Host(Protocol):
-    def command(self, argv: Sequence[str], timeout: float = 10) -> Command: ...
+    def command(
+        self, argv: Sequence[str], timeout: float = 10, *, env: Optional[Mapping[str, str]] = None
+    ) -> Command: ...
     def exists(self, path: str) -> bool: ...
     def readable(self, path: str) -> bool: ...
     def which(self, name: str) -> bool: ...
@@ -87,8 +89,10 @@ class Host(Protocol):
 class NativeHost:
     """Concrete standard-library host operations, with bounded command waits."""
 
-    def command(self, argv: Sequence[str], timeout: float = 10) -> Command:
-        result = run_captured(argv, timeout=timeout)
+    def command(
+        self, argv: Sequence[str], timeout: float = 10, *, env: Optional[Mapping[str, str]] = None
+    ) -> Command:
+        result = run_captured(argv, timeout=timeout, env=env)
         return Command(result.returncode, result.stdout, result.stderr)
 
     def exists(self, path: str) -> bool:
@@ -284,13 +288,17 @@ class LiveArtifacts:
             # A decode probe (inferssd.engine.decode_steps): the measurement kept for it, or None;
             # or the probe run now, its measurement kept, or why it measured nothing.
             request = decode_steps.Request.parse(args)
+            environment = dict(self.inputs.environment)
             kept = self.measurements or decode_steps.store_path(
-                self.strategy_host.platform(), dict(self.inputs.environment)
+                self.strategy_host.platform(), environment
             )
             if name == "decode_steps":
-                return decode_steps.cached(request, kept)
+                return decode_steps.cached(request, kept, environment=environment)
             return decode_steps.probe(
-                request, kept, lambda argv: host.command(argv, timeout=decode_steps.TIMEOUT_S)
+                request,
+                kept,
+                lambda argv: host.command(argv, timeout=decode_steps.TIMEOUT_S, env=environment),
+                environment=environment,
             )
         if name == "engine_gpu_backends":
             # The build the server executable came from: build/bin/inferssd-server lies beside

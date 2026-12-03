@@ -76,6 +76,10 @@ inline bool common_ssd_weights_spill(uint64_t room, uint64_t model, uint64_t pro
     return model > room || projector > room - std::min(room, model);
 }
 
+// Account device weights and work buffers that consume the same DRAM as CPU staging.
+bool common_ssd_charge_shared_device(ggml_backend_dev_t device, const struct llama_memory_breakdown_data & usage,
+        uint64_t & weights, uint64_t & working);
+
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
 //   - returns true if the parameters could be successfully modified to fit device memory
 //   - this function is NOT thread safe because it modifies the global llama logger state

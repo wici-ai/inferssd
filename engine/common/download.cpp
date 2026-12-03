@@ -677,7 +677,8 @@ static common_hf_file_role gguf_filename_role(const std::string & path) {
     if (string_starts_with(filename, "vocoder-") || string_starts_with(filename, "wavtokenizer-")) {
         return common_hf_file_role::vocoder;
     }
-    if (string_starts_with(filename, "engram-") || string_starts_with(filename, "ple-")) {
+    if (string_starts_with(filename, "engram-") || string_starts_with(filename, "ple-") ||
+            string_starts_with(filename, "lora-")) {
         return common_hf_file_role::attachment;
     }
     if (string_starts_with(filename, "mtp-") || string_starts_with(filename, "draft-") ||
@@ -693,22 +694,46 @@ static common_hf_file_role gguf_filename_role(const std::string & path) {
     return common_hf_file_role::model;
 }
 
-static hf_cache::hf_file find_best_model(const hf_cache::hf_files & files,
-                                         const std::string        & tag,
-                                         common_hf_file_role        role) {
-    const bool named_role = std::any_of(files.begin(), files.end(), [&](const auto & f) {
+static hf_cache::hf_files complete_shard_set(const hf_cache::hf_files & files, const hf_cache::hf_file & file) {
+    auto shards = get_split_files(files, file);
+    if (shards.empty()) {
+        throw std::invalid_argument("incomplete GGUF shard set for '" + file.path + "'");
+    }
+    return shards;
+}
+
+static hf_cache::hf_files find_best_model(const hf_cache::hf_files & files, const std::string & tag,
+                                          common_hf_file_role role, bool require_unique) {
+    const auto has_role = [&](const auto & f) {
         return string_ends_with(f.path, ".gguf") &&
                 (role == common_hf_file_role::projector || gguf_filename_is_model(f.path)) &&
                 gguf_filename_role(f.path) == role;
-    });
-    const auto eligible = [&](const hf_cache::hf_file & f) {
-        if (named_role) {
-            return string_ends_with(f.path, ".gguf") &&
-                    (role == common_hf_file_role::projector || gguf_filename_is_model(f.path)) &&
-                    gguf_filename_role(f.path) == role;
+    };
+    if (require_unique) {
+        if (tag.empty()) {
+            throw std::invalid_argument("unique GGUF selection requires a quantization");
         }
+        const std::regex pattern("(^|[-._])" + regex_escape(tag) + "(?=[-.]|$)", std::regex::icase);
+        hf_cache::hf_files matches;
+        for (const auto & f : files) {
+            if (has_role(f) && std::regex_search(gguf_basename_lower(f.path), pattern)) {
+                matches.push_back(f);
+            }
+        }
+        if (matches.empty()) {
+            return {};
+        }
+        // Every matching file must belong to the same complete shard set.
+        auto shards = get_split_files(matches, matches.front());
+        if (shards.size() != matches.size()) {
+            throw std::invalid_argument("incomplete or ambiguous GGUF selection; expected one complete shard set");
+        }
+        return shards;
+    }
+    const bool named_role = std::any_of(files.begin(), files.end(), has_role);
+    const auto eligible = [&](const hf_cache::hf_file & f) {
         // Standalone artifacts may use a generic filename.
-        return gguf_filename_is_model(f.path);
+        return named_role ? has_role(f) : gguf_filename_is_model(f.path);
     };
     std::vector<std::string> tags;
 
@@ -726,7 +751,7 @@ static hf_cache::hf_file find_best_model(const hf_cache::hf_files & files,
                 if (split.count > 1 && split.index != 1) {
                     continue;
                 }
-                return f;
+                return complete_shard_set(files, f);
             }
         }
     }
@@ -739,7 +764,7 @@ static hf_cache::hf_file find_best_model(const hf_cache::hf_files & files,
                 if (split.count > 1 && split.index != 1) {
                     continue;
                 }
-                return f;
+                return complete_shard_set(files, f);
             }
         }
     }
@@ -766,12 +791,15 @@ static hf_plan plan_hf_files(const hf_cache::hf_files & all,
                              const std::string & tag,
                              const std::string & requested,
                              bool download_mmproj,
-                             common_hf_file_role role) {
+                             common_hf_file_role role,
+                             bool require_unique = false) {
     hf_plan plan;
 
-    hf_cache::hf_file primary;
     if (requested.empty()) {
-        primary = find_best_model(all, tag, role);
+        plan.model_files = find_best_model(all, tag, role, require_unique);
+        if (plan.model_files.empty()) {
+            throw std::invalid_argument("no " + (tag.empty() ? "" : tag + " ") + "GGUF files found in repository");
+        }
     } else {
         auto exact = std::find_if(all.begin(), all.end(), [&](const auto & file) {
             return file.path == requested && string_ends_with(file.path, ".gguf");
@@ -779,24 +807,13 @@ static hf_plan plan_hf_files(const hf_cache::hf_files & all,
         if (exact == all.end()) {
             throw std::invalid_argument("GGUF file '" + requested + "' not found in repository");
         }
-        primary = *exact;
-    }
-    if (primary.path.empty()) {
-        throw std::invalid_argument("no " + (tag.empty() ? "" : tag + " ") + "GGUF files found in repository");
-    }
-
-    plan.model_files = get_split_files(all, primary);
-    if (plan.model_files.empty()) {
-        throw std::invalid_argument("incomplete GGUF shard set for '" + primary.path + "'");
+        plan.model_files = complete_shard_set(all, *exact);
     }
 
     if (download_mmproj && role == common_hf_file_role::model) {
-        auto projector = find_best_mmproj(all, primary.path);
+        auto projector = find_best_mmproj(all, plan.model_files.front().path);
         if (!projector.path.empty()) {
-            plan.projector_files = get_split_files(all, projector);
-            if (plan.projector_files.empty()) {
-                throw std::invalid_argument("incomplete GGUF shard set for '" + projector.path + "'");
-            }
+            plan.projector_files = complete_shard_set(all, projector);
         }
     }
     return plan;
@@ -838,7 +855,8 @@ bool common_print_hf_plan() {
             throw std::invalid_argument("invalid GGUF artifact role");
         }
         const auto plan = plan_hf_files(files, input.at("quant").get<std::string>(),
-            input.at("filename").get<std::string>(), input.at("auto_projector").get<bool>(), roles.at(role));
+            input.at("filename").get<std::string>(), input.at("auto_projector").get<bool>(), roles.at(role),
+            input.value("require_unique", false));
         const auto paths = [](const hf_cache::hf_files & entries) {
             std::vector<std::string> result;
             for (const auto & entry : entries) {
