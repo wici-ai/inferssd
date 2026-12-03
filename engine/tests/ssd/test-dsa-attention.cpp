@@ -187,7 +187,8 @@ struct input {
     llama_seq_id seq;
 };
 
-std::vector<float> run(const std::filesystem::path & file, bool unified, bool single, bool ssd = false) {
+std::vector<float> run(const std::filesystem::path & file, bool unified, bool single, bool ssd = false,
+        ggml_type cache_type = GGML_TYPE_F16) {
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
     auto cp = llama_context_default_params();
@@ -197,6 +198,7 @@ std::vector<float> run(const std::filesystem::path & file, bool unified, bool si
     cp.n_threads = cp.n_threads_batch = 2;
     cp.offload_kqv = false;
     cp.kv_unified = unified;
+    cp.type_k = cp.type_v = cache_type;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     evaluation ev;
 #ifdef DEEPSEEK32_ORACLE
@@ -312,6 +314,14 @@ void equivalent(const std::vector<float> & reference, const std::vector<float> &
         throw std::runtime_error("DSA history or SSD logits differ");
     }
 }
+
+void equivalent_histories(const std::filesystem::path & model) {
+    // Unified and split layouts can present different batches to CPU kernels.
+    // Keep F16 cache rounding out of the strict history placement comparison.
+    const auto unified = run(model, true, false, false, GGML_TYPE_F32);
+    const auto split = run(model, false, false, false, GGML_TYPE_F32);
+    equivalent(unified, split, 1e-5f);
+}
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -322,8 +332,8 @@ int main(int argc, char ** argv) {
         ggml_backend_load_all();
         const auto mistral_path = dir / "mistral-large4.gguf";
         write_model(mistral_path, true);
+        equivalent_histories(mistral_path);
         const auto mistral = run(mistral_path, true, false);
-        equivalent(mistral, run(mistral_path, false, false), 1e-5f);
 #ifndef DEEPSEEK32_ORACLE
         const auto roundtrip = [&](const std::filesystem::path & source, const std::vector<float> & expected) {
             auto params = llama_model_default_params();
@@ -350,8 +360,8 @@ int main(int argc, char ** argv) {
         }
         const auto path = dir / "deepseek32.gguf";
         write_model(path, false);
+        equivalent_histories(path);
         const auto reference = run(path, true, false);
-        equivalent(reference, run(path, false, false), 1e-5f);
 #ifndef DEEPSEEK32_ORACLE
         roundtrip(path, reference);
         // Fixed llama.cpp b12900 CPU samples exercise the two streams and the
