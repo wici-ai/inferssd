@@ -74,10 +74,22 @@ enum common_params_fit_status common_fit_params(
                                   std::optional<uint64_t>   auto_host_limit = std::nullopt,
         const std::map<ggml_backend_dev_t, uint64_t> & load_limits = {});
 
+struct common_ssd_wddm_startup {
+    ggml_backend_dev_t device = nullptr;
+    uint64_t device_fit_bytes = 0;
+    uint64_t device_work_bytes = 0;
+    uint64_t host_work_bytes = 0;
+
+    bool fits(uint64_t preferred_after_device_work) const {
+        return common_ssd_weight_room(preferred_after_device_work, host_work_bytes) >= COMMON_SSD_MIN_STAGING_BYTES;
+    }
+};
+
 struct common_ssd_weight_plan {
     uint64_t staging_bytes;
     bool stream;
     bool expert_pressure;
+    common_ssd_wddm_startup wddm_startup;
 };
 
 // Size the file-backed staging cache for the already fitted params. No model data is read.

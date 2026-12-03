@@ -1207,11 +1207,26 @@ llama_model * common_fit_and_load_model(common_params & params, llama_context_pa
                 params.n_ubatch = cparams.n_ubatch;
             }
             llama_ssd_device_shortfall shortfall;
-            llama_model * model = llama_model_load_paths_shared_weights(paths, mparams, &shortfall, shared_weights);
+            llama_model_ptr model(llama_model_load_paths_shared_weights(paths, mparams, &shortfall, shared_weights));
+            const bool may_refit_device = fitted && params.ssd_weight_auto_host_bytes &&
+                params.n_gpu_layers == llama_model_default_params().n_gpu_layers;
+            const auto & startup = weight_plan.wddm_startup;
+            if (model && may_refit_device && weight_plan.stream && startup.device) {
+                // The driver and loader have now charged the resident weights. Recheck only the
+                // outstanding context and staging work before handing an unreclaimable model to the context.
+                const auto live = llama_ssd_host_fit(cparams.ssd_options, startup.device_work_bytes,
+                    *params.ssd_weight_auto_host_bytes);
+                if (!startup.fits(live.preferred)) {
+                    LOG_WRN("%s: WDDM commit leaves %" PRIu64 " MiB for %" PRIu64 " MiB of host work and SSD staging after device work\n",
+                        __func__, live.preferred >> 20, startup.host_work_bytes >> 20);
+                    shortfall.device = startup.device;
+                    shortfall.free_bytes = startup.device_fit_bytes - 1;
+                    model.reset();
+                }
+            }
             auto dev = shortfall.device;
-            if (model || !dev || !fitted || !params.ssd_weight_auto_host_bytes ||
-                    params.n_gpu_layers != llama_model_default_params().n_gpu_layers) {
-                return model;
+            if (model || !dev || !may_refit_device) {
+                return model.release();
             }
             if (!common_ssd_refit_device(load_limits, dev, shortfall.free_bytes)) {
                 return nullptr;

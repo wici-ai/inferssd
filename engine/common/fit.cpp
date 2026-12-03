@@ -848,6 +848,7 @@ common_ssd_weight_plan common_auto_weight_plan(const common_params & params,
     uint64_t working = uint64_t(host.context) + host.compute;
     uint64_t shared = 0;
     uint64_t device_commit = 0;
+    common_ssd_wddm_startup startup;
     std::vector<common_ssd_device_room> room;
     for (size_t i = 0; i < devices.size(); ++i) {
         const auto & dev = fitted[i];
@@ -859,7 +860,14 @@ common_ssd_weight_plan common_auto_weight_plan(const common_params & params,
         } else {
             const uint64_t free = std::max(int64_t(0), dev.free);
             const uint64_t planned = dev.mb.total();
-            if (llama_ssd_device_charges_host_commit(devices[i])) { device_commit += planned; }
+            if (llama_ssd_device_charges_host_commit(devices[i])) {
+                device_commit += planned;
+                startup.device_work_bytes += uint64_t(dev.mb.context) + dev.mb.compute;
+                if (dev.mb.model > 0 && planned > startup.device_fit_bytes) {
+                    startup.device = devices[i];
+                    startup.device_fit_bytes = planned;
+                }
+            }
             const uint64_t used = planned + params.fit_params_target[i];
             room.push_back({devices[i], free - std::min(free, used)});
         }
@@ -871,6 +879,7 @@ common_ssd_weight_plan common_auto_weight_plan(const common_params & params,
         if (placed) {
             projector = placed->host_bytes;
             device_commit += placed->device_commit_bytes;
+            startup.device_work_bytes += placed->device_commit_bytes;
             partial_projector = placed->requires_streaming;
             if (placed->companion_bytes > UINT64_MAX - companion_weight_bytes) {
                 throw std::runtime_error("companion weights exceed the supported size range");
@@ -895,7 +904,8 @@ common_ssd_weight_plan common_auto_weight_plan(const common_params & params,
             ", staging=%" PRIu64 ", host-companion=%" PRIu64 "\n",
             __func__, available.preferred/MiB, working/MiB, shared/MiB, device_commit/MiB, text/MiB, projector/MiB,
             staging/MiB, companion_weight_bytes/MiB);
-    return {staging, stream, expert_pressure};
+    startup.host_work_bytes = working;
+    return {staging, stream, expert_pressure, startup};
 }
 
 void common_memory_breakdown_print(const struct llama_context * ctx) {
