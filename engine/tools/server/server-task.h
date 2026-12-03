@@ -215,6 +215,8 @@ struct server_task {
     // which every user of the app shares, and the end of all of them, which the users with the same context share;
     // and the places inside them where a prompt of another user or setup is likely to part from this one
     server_prompt_points points;
+    bool prewarm = false; // idle-only, stops after evaluating the prefix
+    std::string published_prefix; // content-addressed basename in the prefix index
 
     // tokens of the prompt that every state of its conversation starts with: the shared prefix and the user
     // messages before the first reply (0 if unknown); the prompt cache keeps one state per conversation by them
@@ -633,6 +635,12 @@ struct server_task_result_slot_save_load : server_task_result {
     double t_ms;
 
     virtual json to_json() override;
+};
+
+struct server_task_result_prewarm : server_task_result {
+    int cached = 0;
+    int evaluated = 0;
+    json to_json() override { return {{"cached_tokens", cached}, {"evaluated_tokens", evaluated}}; }
 };
 
 struct server_task_result_slot_erase : server_task_result {

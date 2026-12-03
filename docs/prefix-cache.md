@@ -156,3 +156,26 @@ The publisher updates the entry for the requested system, model, app, app versio
 engine to an existing legacy entry when the size and SHA-256 match both that entry and the native import inventory
 in the named engine commit. Fetch the engine commits before publishing so the publisher can inspect their source.
 The publisher keeps the existing download and verifies the bytes it serves before writing the updated list.
+
+## Prefill before the first chat
+
+Once the model server is ready, a client can POST a JSON object to `/prewarm`.
+Set `sha256` to a published prefix digest, supply a text Responses recipe, or
+supply both. The server resolves the digest in the loaded model's validated
+prefix index. A recipe uses the Responses converter, active app profile, model
+template and tokenizer. Supply the representative client's `user_agent`, its
+leading system or developer messages and a placeholder user turn. The evaluated
+prefix ends at the template's shared or context boundary. The placeholder and
+generation prompt stay outside the saved state.
+
+```json
+{"user_agent":"codex-tui/0.173.0 (prewarm)","responses":{"input":[{"role":"developer","content":"The client's standing instructions."},{"role":"user","content":"Hello"}]}}
+```
+
+The response reports `cached_tokens` and `evaluated_tokens`. Prewarming produces
+no output tokens or chat usage event. The slot retains the prefix, and the
+ordinary writable prompt cache saves it subject to its capacity and admission
+rules. Interactive inference can interrupt it between batches. A busy or
+interrupted warmup returns HTTP 503. A missing compatible target returns HTTP
+400. Clients may also cancel the HTTP request. A successful warmup describes
+the sample; the actual first request determines how many tokens it can reuse.

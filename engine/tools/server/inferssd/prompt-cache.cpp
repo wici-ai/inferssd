@@ -1012,7 +1012,7 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
         int64_t                            n_reuse_slot,
         common_context_seq_rm_type         seq_rm_type,
         const server_prompt_checkpoint  ** checkpoint,
-        int64_t                          * n_tokens) {
+        int64_t                          * n_tokens, bool longest_prefix) {
     auto it_best = states.end();
     const server_prompt_checkpoint * checkpoint_best = nullptr;
     int64_t n_tokens_best = -1;
@@ -1033,6 +1033,17 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
                 it_best         = it;
                 checkpoint_best = checkpoint_cur;
                 n_tokens_best   = n_tokens_cur;
+            }
+        }
+    } else if (longest_prefix) {
+        // An idle prefill can spend disk I/O to move every possible token off the first chat.
+        n_tokens_best = n_reuse_slot;
+        for (auto it = states.begin(); it != states.end(); ++it) {
+            if (it->adapter_key != prompt.adapter_key) continue;
+            const auto count = (int64_t) it->tokens.get_common_prefix(tokens_new);
+            if (count > n_tokens_best) {
+                it_best = it;
+                n_tokens_best = count;
             }
         }
     } else {
@@ -1073,13 +1084,24 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
     return it_best;
 }
 
+server_tokens server_prompt_cache::published_tokens(const std::string & filename) {
+    std::lock_guard<std::recursive_mutex> index(index_mutex);
+    scan_prefix_dir();
+    for (const auto & state : states) {
+        if (state.read_only && std::filesystem::u8path(state.file).filename().u8string() == filename) {
+            return state.tokens.clone();
+        }
+    }
+    return {};
+}
+
 bool server_prompt_cache::load(
         server_prompt              & prompt,
         const server_tokens        & tokens_new,
         int64_t                      n_reuse_slot,
         llama_context              * ctx,
         int32_t                      id_slot,
-        common_context_seq_rm_type   seq_rm_type) {
+        common_context_seq_rm_type   seq_rm_type, bool longest_prefix) {
     if (!prompt.adapter_key) {
         return true;
     }
@@ -1092,7 +1114,7 @@ bool server_prompt_cache::load(
     for (;;) {
         const server_prompt_checkpoint * checkpoint_best = nullptr;
         int64_t n_tokens_best = -1;
-        const auto it_best = best_to_load(prompt, tokens_new, n_reuse_slot, seq_rm_type, &checkpoint_best, &n_tokens_best);
+        const auto it_best = best_to_load(prompt, tokens_new, n_reuse_slot, seq_rm_type, &checkpoint_best, &n_tokens_best, longest_prefix);
         if (it_best == states.end()) {
             return true;
         }

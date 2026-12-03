@@ -210,6 +210,29 @@ static completion first_token(const common_params & params, std::optional<float>
     return first_token(restarted.server, scale);
 }
 
+static void test_prewarm(common_params params, const fs::path & cache) {
+    require(fs::create_directory(cache), "could not create prewarm cache");
+    params.cache_disk = cache.string();
+    {
+        server_run run(params);
+        for (bool repeat : {false, true}) {
+            auto reader = run.server.get_response_reader();
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.id = reader.get_new_id();
+            task.prewarm = true;
+            task.tokens = server_tokens(llama_tokens(prefix_tokens, base_token), false);
+            reader.post_task(std::move(task));
+            auto result = receive(reader);
+            const auto * receipt = dynamic_cast<const server_task_result_prewarm *>(result.get());
+            require(receipt && receipt->evaluated == (repeat ? 0 : prefix_tokens) &&
+                    receipt->cached == (repeat ? prefix_tokens : 0), "incorrect prewarm token counts");
+        }
+        require(has_prompt_file(cache), "prewarm must persist before slot eviction");
+        require_completion(first_token(run.server), prefix_tokens, base_token, "first chat must reuse the live prefix");
+    }
+    require_completion(first_token(params), prefix_tokens, base_token, "first chat must reuse prewarm after restart");
+}
+
 static void save_completed_prefix(const common_params & params, std::optional<float> scale = {}) {
     const fs::path cache = params.cache_disk;
     require(fs::create_directory(cache), "could not create prompt-cache directory");
@@ -438,6 +461,7 @@ static void test_restart(const fs::path & work) {
     params.warmup = false;
     params.fit_params = false;
 
+    test_prewarm(params, work / "prewarm");
     test_vision_slot_disk_cache(params, work / "vision-cache");
     save_completed_prefix(params);
     require_completion(first_token(params), prefix_tokens, base_token,
