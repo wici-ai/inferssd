@@ -451,7 +451,7 @@ struct expert_cache {
                 shrink_to(prefill_slots, false, "prefill_phase", true);
                 elastic_prefill = true;
                 const bool room = partial_reclaim
-                        ? reclaim_for_guard(0, "prefill_headroom") : guard(0);
+                        ? reclaim_for_guard(0, "prefill_headroom", true) : guard(0);
                 if (room) {
                     GGML_LOG_INFO(
                             "[ssd_cpu_sink_cache] retained_prefill=1 elastic=1 enabled_bytes=%llu resident_bytes=%llu valid_bytes=%llu\n",
@@ -466,7 +466,7 @@ struct expert_cache {
                     release();
                 }
             } else if (keep_across_requests && arena &&
-                    (partial_reclaim ? reclaim_for_guard(0, "prefill_headroom") : guard(0))) {
+                    (partial_reclaim ? reclaim_for_guard(0, "prefill_headroom", true) : guard(0))) {
                 if (active) {
                     GGML_LOG_INFO("[ssd_cpu_sink_cache] retained_prefill=1 valid_bytes=%llu\n",
                             (unsigned long long) stats.valid_bytes);

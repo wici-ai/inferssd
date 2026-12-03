@@ -390,16 +390,18 @@ struct machine {
     }
 };
 // The zones of a DGX Spark (GB10, 4 KiB pages): their low watermarks reach the largest boost at DMA 613 and
-// Normal 111957 pages, and MemAvailable keeps back (112570 + 20799) pages more at the full boost than with none.
+// Normal 111957 pages. /proc/zoneinfo prints min, low and high with the boost added. MemAvailable keeps back
+// (112570 + 20799) pages more at the full boost than with none, and the boosted min watermarks exceed unboosted
+// high watermarks by (61 + 613 - 409) + (11230 + 111957 - 74638) = 48814 pages.
 static std::string spark_zones(uint64_t dma_boost, uint64_t normal_boost) {
-    auto zone = [&](const char * name, uint64_t boost, uint64_t low, uint64_t high, uint64_t managed) {
+    auto zone = [&](const char * name, uint64_t boost, uint64_t min_w, uint64_t low, uint64_t high, uint64_t managed) {
         return std::string("Node 0, zone ") + name + "\n  pages free     1000\n        boost    " + std::to_string(boost) +
-            "\n        min      61\n        low      " + std::to_string(low + boost) + "\n        high     " +
-            std::to_string(high + boost) + "\n        spanned  524288\n        managed  " + std::to_string(managed) +
-            "\n  pagesets\n    cpu: 0\n              count: 12\n              high:  999999\n              batch: 63\n";
+            "\n        min      " + std::to_string(min_w + boost) + "\n        low      " + std::to_string(low + boost) +
+            "\n        high     " + std::to_string(high + boost) + "\n        spanned  524288\n        managed  " +
+            std::to_string(managed) + "\n  pagesets\n    cpu: 0\n              count: 12\n              high:  999999\n              batch: 63\n";
     };
-    return zone("DMA", dma_boost, 235, 409, 174798) + zone("DMA32", 0, 0, 0, 0) +
-        zone("Normal", normal_boost, 42934, 74638, 31726918) + zone("Movable", 0, 32, 32, 0);
+    return zone("DMA", dma_boost, 61, 235, 409, 174798) + zone("DMA32", 0, 0, 0, 0, 0) +
+        zone("Normal", normal_boost, 11230, 42934, 74638, 31726918) + zone("Movable", 0, 32, 32, 32, 0);
 }
 // What a take outside the caches asks of the context's reclaimer, in order: on unified memory the deferred uploads,
 // then the GPU tier for the allocation and the open prefill's pages, then the RAM cache; on a discrete GPU the RAM
@@ -475,17 +477,20 @@ static void reclaim_order() {
         require(calls.size() >= 2 && calls[1] == "tier" && tier_bytes == 256*MiB + 1*GiB,
             "prefill pages: the tier was not asked to keep them free beside the allocation");
     }
-    // At the full watermark boost: room for what the boost can still withdraw from MemAvailable.
+    // At the full watermark boost: room for what the boost can still withdraw from MemAvailable and for the boosted
+    // min-watermark excess above unboosted high watermarks.
     calls.clear();
     m.zoneinfo = spark_zones(0, 0); m.limit = 100*GiB; m.current = 1*GiB; m.file_pages = 300*MiB; m.refaults = 10;
     {
         auto [owner, u] = client(true);
         require(u->update_file_reserve(), "boost: the file reserve was not measured");
-        const uint64_t page = uint64_t(sysconf(_SC_PAGESIZE)), full = (112570 + 20799) * page;
-        m.available = 812*MiB + checkpoint + 64*MiB; // fits MemAvailable as it is, not at the full boost
+        const uint64_t page = uint64_t(sysconf(_SC_PAGESIZE));
+        const uint64_t excess = ((61 + 613 - 409) + (11230 + 111957 - 74638)) * page;
+        const uint64_t full = (112570 + 20799) * page + excess;
+        m.available = 812*MiB + checkpoint + full - 256*MiB; // fits MemAvailable as it is, not at the full boost
         const auto plain = u->measure(checkpoint), boosted = u->measure(checkpoint, true);
         require(plain.fits() && plain.boost_headroom == 0 && !boosted.fits() && boosted.boost_headroom == full &&
-            boosted.system_shortage == full - 64*MiB, "boost: the two readings of MemAvailable");
+            boosted.system_shortage == 256*MiB, "boost: the two readings of MemAvailable");
         auto t = u->take(checkpoint);
         require(bool(t) && calls == std::vector<std::string>({ "collect", "tier" }) && m.available >= 812*MiB + checkpoint + full,
             "boost: a take did not make room for the boost");
@@ -688,13 +693,87 @@ static void cache_load_at_full_boost() {
     require(loaded * cache.stride <= 32*MiB, "load step: the slots took the boost's headroom");
 }
 
+// Discrete Linux host with MemoryMax == MemTotal, empty page cache, non-zero CmaFree, and watermark_boost_factor=15000:
+// MemAvailable stays inflated by CmaFree plus the boosted min-watermark excess above unboosted WMARK_HIGH right up to
+// global OOM. The RAM cache must leave both reserves and its floor free at load and during decode growth.
+static void discrete_cma_and_boost_oom_guard() {
+    const uint64_t page = uint64_t(sysconf(_SC_PAGESIZE));
+    uint64_t available = 2*GiB, cma_free = 472*MiB, normal_boost = 0;
+    auto reader = [&](const std::string & path, std::string & text) -> bool {
+        if (path == "/proc/self/cgroup") { text = "0::/system.slice/run-1.scope\n"; return true; }
+        if (path == "/sys/fs/cgroup/system.slice/memory.max") { text = "max\n"; return true; }
+        if (path == "/sys/fs/cgroup/system.slice/run-1.scope/memory.max") { text = std::to_string(126*GiB) + "\n"; return true; }
+        if (path == "/sys/fs/cgroup/system.slice/run-1.scope/memory.current") { text = std::to_string(120*GiB) + "\n"; return true; }
+        if (path == "/sys/fs/cgroup/system.slice/run-1.scope/memory.stat") {
+            text = "active_file 0\ninactive_file 0\nfile 0\nworkingset_refault_file 0\n";
+            return true;
+        }
+        if (path == "/proc/meminfo") {
+            text = "MemTotal:       131747816 kB\nMemFree:        1495012 kB\nMemAvailable:   " +
+                std::to_string(available / 1024) + " kB\nActive(file):          0 kB\nInactive(file):        0 kB\n"
+                "KReclaimable:      47884 kB\nCmaTotal:         524288 kB\nCmaFree:          " +
+                std::to_string(cma_free / 1024) + " kB\nHugePages_Total:       0\nHugepagesize:       2048 kB\n";
+            return true;
+        }
+        if (path == "/proc/zoneinfo") {
+            auto z = [&](const char * name, uint64_t boost, uint64_t min_w, uint64_t low, uint64_t high, uint64_t managed) {
+                return std::string("Node 0, zone ") + name + "\n  pages free     1000\n        boost    " +
+                    std::to_string(boost) + "\n        min      " + std::to_string(min_w + boost) +
+                    "\n        low      " + std::to_string(low + boost) + "\n        high     " +
+                    std::to_string(high + boost) + "\n        spanned  524288\n        managed  " +
+                    std::to_string(managed) + "\n";
+            };
+            text = z("DMA", 0, 2, 5, 8, 3840) + z("DMA32", 0, 317, 892, 1467, 667301) +
+                z("Normal", normal_boost, 16576, 46581, 76586, 32265813);
+            return true;
+        }
+        if (path == "/proc/sys/vm/watermark_boost_factor") { text = "15000\n"; return true; }
+        return false;
+    };
+    auto owner = std::make_shared<process_arbiter>(reader);
+    auto client = checked(owner->make_client());
+    checked(client->configure(config(false)));
+    const uint64_t expected_excess = ((2 + 512 - 8) + (317 + 2200 - 1467) + (16576 + 114879 - 76586)) * page;
+    const room plain = checked(client->measure(0, false));
+    require(plain.system && plain.available == available - cma_free && plain.boost_headroom == 0,
+        "discrete OOM guard: plain measure did not deduct CmaFree");
+    const room full_unboosted = checked(client->measure(0, true));
+    require(full_unboosted.system && full_unboosted.boost_headroom == expected_excess &&
+        full_unboosted.available == available - cma_free - expected_excess,
+        "discrete OOM guard: full-boost measure missed min_watermark_excess with empty page cache");
+    // Even after Normal reaches its peak boost (114879 pages), excess stays identical.
+    normal_boost = 114879;
+    const room full_boosted = checked(client->measure(0, true));
+    require(full_boosted.boost_headroom == expected_excess && full_boosted.available == full_unboosted.available,
+        "discrete OOM guard: min_watermark_excess changed across boost transitions");
+    // At the real OOM boundary (MemAvailable = 673 MiB < CmaFree + excess + floor), RAM cache admission is refused.
+    available = 673*MiB;
+    require(!client->take(14*MiB, 0, requester::ram_cache, false, allocation_class::tracked),
+        "discrete OOM guard: RAM cache grew into CmaFree + boosted min watermark");
+    // With 32 MiB above CmaFree + excess + floor, load step fits only within that 32 MiB.
+    normal_boost = 0;
+    available = 512*MiB + cma_free + expected_excess + 32*MiB;
+    expert_cache_options options;
+    options.host = client.get(); options.budget = config(false);
+    options.cache_policy = "lru"; options.cache_allocation = "uniform"; options.cache_keep = true;
+    options.cache_partial_reclaim = true;
+    expert_cache cache(options);
+    const int32_t layers[2] = { 1, 2 };
+    const uint64_t read[3] = { 64*1024, 64*1024, 64*1024 };
+    cache.configure(expert_cache::auto_budget, layers, 2, 256, read, 256);
+    double us = 0;
+    const size_t loaded = cache.reserve_at_load(8, 1, us);
+    require(loaded > 0 && cache.stats.committed_bytes <= 32*MiB,
+        "discrete OOM guard: load step exceeded usable non-CMA, above-boosted-min room");
+}
+
 int main() {
     try {
         serial_equivalence(); holds_and_pending(); races_and_reclaim(); process_reserves_and_rollback();
         interval_isolation_and_close(); close_waits_for_reclaimer();
         result_errors_and_tracked_allocations(); unified_device_held(); reclaim_order(); needed_allocations();
         pass_while_others_take_memory(); margin_learning(); zero_takes_measure_nothing(); cache_load_at_full_boost();
-        gpus_in_use();
-        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost and the GPUs in use passed\n";
+        discrete_cma_and_boost_oom_guard(); gpus_in_use();
+        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard and the GPUs in use passed\n";
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }
