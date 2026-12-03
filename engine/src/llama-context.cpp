@@ -2499,7 +2499,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     return res;
 }
 
-int llama_context::encode(const llama_batch & batch_inp, const int32_t * decision_order) {
+int llama_context::encode(const llama_batch & batch_inp, const int32_t * decision_order, bool decision_input) {
     if (model.arch == LLM_ARCH_LIMITE && batch_inp.embd) {
         LLAMA_LOG_ERROR("%s: Limite requires token IDs for its value embeddings\n", __func__);
         return -1;
@@ -2528,7 +2528,7 @@ int llama_context::encode(const llama_batch & batch_inp, const int32_t * decisio
 
     llama_batch input = batch_inp;
     if (input.token && input.embd) {
-        if (!llama_model_supports_mixed_input(&model)) {
+        if (!decision_input && !llama_model_supports_mixed_input(&model)) {
             LLAMA_LOG_ERROR("%s: model does not support mixed token and embedding input\n", __func__);
             return -1;
         }
@@ -2547,7 +2547,8 @@ int llama_context::encode(const llama_batch & batch_inp, const int32_t * decisio
 
     // note: during encode, we always pass the full sequence starting from pos = 0
     const bool all_outputs = !model.is_lfm3_decision() || !input.logits;
-    if (!balloc->init(input, model.vocab, nullptr, n_embd, cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max, all_outputs, decision_order)) {
+    if (!balloc->init(input, model.vocab, nullptr, n_embd, cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max,
+            all_outputs, decision_order, false, false, decision_input)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
@@ -2851,7 +2852,8 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch & batch_inp, const int32_t * decision_order, bool paired_embeddings) {
+int llama_context::decode(const llama_batch & batch_inp, const int32_t * decision_order,
+        bool paired_embeddings, bool decision_input) {
     if (decision_order && ((model.arch != LLM_ARCH_VLLM_DECISION2 && !llm_arch_uses_clef_head(model.arch) &&
             !model.is_lfm3_decision()) ||
             batch_inp.n_tokens > static_cast<int32_t>(cparams.n_ubatch))) {
@@ -2866,7 +2868,7 @@ int llama_context::decode(const llama_batch & batch_inp, const int32_t * decisio
 
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
-        return encode(batch_inp, decision_order);
+        return encode(batch_inp, decision_order, decision_input);
     }
 
     const bool lilicorr_block = model.arch == LLM_ARCH_DFLASH && model.hparams.lilicorr_candidate_topk && paired_embeddings;
@@ -2877,7 +2879,7 @@ int llama_context::decode(const llama_batch & batch_inp, const int32_t * decisio
             LLAMA_LOG_ERROR("%s: target-conditioned decoding requires paired tokens and draft features\n", __func__);
             return -1;
         }
-    } else if (bool(batch_inp.token) == bool(batch_inp.embd)) {
+    } else if ((!batch_inp.token && !batch_inp.embd) || (!decision_input && batch_inp.token && batch_inp.embd)) {
         LLAMA_LOG_ERROR("%s: a decoder batch requires either tokens or embeddings\n", __func__);
         return -1;
     }
@@ -2948,7 +2950,7 @@ int llama_context::decode(const llama_batch & batch_inp, const int32_t * decisio
     const bool capture_rows = !cparams.embeddings_layer_inp_masked && std::any_of(cparams.embeddings_layer_inp.begin(),
             cparams.embeddings_layer_inp.end(), [](bool capture) { return capture; });
     if (!balloc->init(batch_inp, vocab, mem_batch, n_embd, n_seq_max, output_all, decision_order,
-            paired_embeddings, capture_rows)) {
+            paired_embeddings, capture_rows, decision_input)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
@@ -5752,11 +5754,11 @@ int32_t llama_decode_mtp(llama_context * ctx, llama_batch batch, const float * h
     return ret;
 }
 
-int32_t llama_decode_with_decision_order(
-        llama_context * ctx, llama_batch batch, const int32_t * order) {
+static int32_t llama_decode_checked(
+        llama_context * ctx, llama_batch batch, const int32_t * order, bool decision_input) {
     int ret = -3;
     try {
-        ret = ctx->decode(batch, order);
+        ret = ctx->decode(batch, order, false, decision_input);
     } catch (const std::exception & error) {
         LLAMA_LOG_ERROR("%s: graph/runtime error: %s\n", __func__, error.what());
         ctx->discard_failed_graph();
@@ -5771,8 +5773,13 @@ int32_t llama_decode_with_decision_order(
     return ret;
 }
 
+int32_t llama_decode_with_decision_order(
+        llama_context * ctx, llama_batch batch, const int32_t * order) {
+    return llama_decode_checked(ctx, batch, order, true);
+}
+
 int32_t llama_decode(llama_context * ctx, llama_batch batch) {
-    return llama_decode_with_decision_order(ctx, batch, nullptr);
+    return llama_decode_checked(ctx, batch, nullptr, false);
 }
 
 //

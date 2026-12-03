@@ -3098,12 +3098,9 @@ private:
                 if (!step_decision_media(prompt, state)) {
                     return false;
                 }
-                // With a bidirectional prompt, text and media must share one graph.
+                state.tokens.resize(count);
                 for (size_t i = 0; i < count; ++i) {
-                    if (prompt[i] != LLAMA_TOKEN_NULL &&
-                            !llama_model_read_token_embedding(model, prompt[i], state.media_rows.data() + i * width)) {
-                        throw std::runtime_error("failed to read a decision prompt token embedding");
-                    }
+                    state.tokens[i] = prompt[i];
                 }
             } else {
                 state.tokens = prompt.get_tokens();
