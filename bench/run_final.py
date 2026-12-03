@@ -131,6 +131,9 @@ def read_result(path, tier, timeout):
             or protocol.get("prompt_sha256") != expected_hash or protocol.get("output_tokens") != 256
             or protocol.get("timeout_s") != timeout):
         raise ValueError("result does not match the fixed final benchmark protocol")
+    rendered_hash = protocol.get("rendered_prompt_sha256")
+    if not sha(rendered_hash) or result.get("rendered_prompt_sha256") != rendered_hash:
+        raise ValueError("result and protocol need the same rendered prompt SHA-256")
     ids = protocol.get("prompt_ids")
     context = final_chat.validate_context(ids, protocol.get("server_props", {}))
     if (protocol.get("server_context_tokens") != context or result.get("prompt_ids") != ids

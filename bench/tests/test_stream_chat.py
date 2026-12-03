@@ -211,7 +211,7 @@ def test_recorder_writes_unicode_json_and_events_as_utf8(tmp_path, monkeypatch):
 
 def test_compare_rejects_different_protocol_and_reports_first_divergence():
     a = summary(fixture(8), 8)
-    a.update(status="passed", prompt_sha256="hash", rendered_prompt_sha256="render", prompt_ids=[7, 8, 9])
+    a.update(status="passed", prompt_sha256="a" * 64, rendered_prompt_sha256="b" * 64, prompt_ids=[7, 8, 9])
     b = copy.deepcopy(a)
     assert compare_outputs.compare(a, b)["exact"]
     b["tokens"][2] = 99
@@ -225,6 +225,14 @@ def test_compare_rejects_different_protocol_and_reports_first_divergence():
     with pytest.raises(ValueError, match="protocol mismatch"):
         compare_outputs.compare(a, b)
 
+
+@pytest.mark.parametrize("field", ["prompt_sha256", "rendered_prompt_sha256"])
+def test_compare_requires_actual_sha256_fingerprints(field):
+    result = summary(fixture(8), 8)
+    result.update(status="passed", prompt_sha256="a" * 64, rendered_prompt_sha256="b" * 64)
+    result[field] = None
+    with pytest.raises(ValueError, match=f"invalid {field}"):
+        compare_outputs.compare(result, result)
 
 @pytest.mark.parametrize("response", [
     {"prompt": "text with <|im_end|>"},
@@ -267,7 +275,7 @@ def test_template_requires_authoritative_tokens_without_flattened_fallback(tmp_p
 def test_probability_contract_is_validated_by_recorder_and_comparer(change):
     records = fixture(8)
     value = summary(records, 8)
-    value.update(status="passed", prompt_sha256="hash", rendered_prompt_sha256="render", prompt_ids=[7, 8, 9])
+    value.update(status="passed", prompt_sha256="a" * 64, rendered_prompt_sha256="b" * 64, prompt_ids=[7, 8, 9])
     change(records[0]["event"]["completion_probabilities"][0])
     with pytest.raises(ValueError):
         summary(records, 8)
