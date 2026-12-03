@@ -5682,7 +5682,7 @@ struct test_concat : public test_case {
     const std::array<int64_t, 4> ne_a;
     const int64_t ne_b_d;
     const int dim;
-    const int v; // view (1 << 0: non-cont a, 1 << 1: non-cont b)
+    const int v; // view (1 << 0: non-cont a, 1 << 1: non-cont b, 1 << 2: transposed b)
 
     std::string vars() override {
         return VARS_TO_STR5(type, ne_a, ne_b_d, dim, v);
@@ -5710,7 +5710,14 @@ struct test_concat : public test_case {
             ggml_set_name(a, "a");
         }
         ggml_tensor * b;
-        if (v & 2) {
+        if (v & 4) {
+            std::array<int64_t, 4> ne_t = { ne_b[1], ne_b[0], ne_b[2], ne_b[3] };
+            b = ggml_new_tensor(ctx, type, 4, ne_t.data());
+            ggml_set_name(b, "b");
+
+            b = ggml_transpose(ctx, b);
+            ggml_set_name(b, "transposed_b");
+        } else if (v & 2) {
             auto ne = ne_b; ne[0] *= 3; ne[1] *= 2; ne[2] *= 4;
             b = ggml_new_tensor(ctx, type, 4, ne.data());
             ggml_set_name(b, "b");
@@ -8903,8 +8910,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     for (int64_t d_conv : {3, 4}) {
+        test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv - 1 + 45, 77, 2, 1}, {d_conv, 77, 1, 1}));
         test_cases.emplace_back(new test_ssm_conv_silu(GGML_TYPE_F32, {d_conv, 256, 1, 1}, {d_conv, 256, 1, 1}));
         test_cases.emplace_back(new test_ssm_conv_silu(GGML_TYPE_F32, {d_conv - 1 + 64, 256, 2, 1}, {d_conv, 256, 1, 1}));
+        test_cases.emplace_back(new test_ssm_conv_silu(GGML_TYPE_F32, {d_conv - 1 + 45, 77, 2, 1}, {d_conv, 77, 1, 1}));
     }
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
         for (ggml_unary_op uop : {GGML_UNARY_OP_SILU, GGML_UNARY_OP_SIGMOID, GGML_UNARY_OP_SOFTPLUS, GGML_UNARY_OP_RELU}) {
@@ -9105,6 +9114,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 64, 77, 77, {12,1}, {1,1}));
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 576, 512, 576, {1,1}, {1,1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 300, 256, {1,1}, {1,1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16,  GGML_TYPE_F32, 256, 300, 256, {1,1}, {1,1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 1, 2048, 8192, {1,  1}, {1, 1}));
     for (ggml_type type_a : all_types) {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1, 64, 256, {1,  1}, {1, 1}));
@@ -9469,6 +9480,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_concat(GGML_TYPE_F16, {17, 16,  1, 1}, 33, 0, 0));
     test_cases.emplace_back(new test_concat(GGML_TYPE_F16, {64, 16,  1, 1}, 64, 0, 0));
     test_cases.emplace_back(new test_concat(GGML_TYPE_F16, {64,  1, 17, 1}, 33, 2, 0));
+    // Transposed src1 concat along dim 0 (SSM/GDN conv_states + transpose(qkv))
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_I32}) {
+        test_cases.emplace_back(new test_concat(type, { 3, 64, 1, 1}, 128, 0, 4));
+        test_cases.emplace_back(new test_concat(type, { 3, 77, 2, 1},  95, 0, 4));
+        test_cases.emplace_back(new test_concat(type, {35, 50, 2, 2},  45, 0, 4));
+    }
 
     for (ggml_sort_order order : {GGML_SORT_ORDER_ASC, GGML_SORT_ORDER_DESC}) {
         for (uint32_t i = 4; i <= 1024*1024; i *= 2) {
@@ -9770,6 +9787,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+
+    // Multi-range flash attention cases (nb >= 2 * VK_FA_ROW_GRANULE = 128)
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 512, 192, true,  false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 512, 200, true,  false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 512, 200, false, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16));
 
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {   10, 5, 4, 3}));
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {30000, 1, 1, 1}));
