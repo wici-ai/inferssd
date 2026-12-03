@@ -280,8 +280,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   head_dim);
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, head_dim);
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   head_dim);
-    } else if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MINIMAX_M3) {
-        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
+    } else if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MINIMAX_M3 || arch == LLM_ARCH_PLM) {
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   arch == LLM_ARCH_PLM ? n_embd_head + n_embd_head/2 : n_embd_head);
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   n_embd_head/2);
     } else if (arch == LLM_ARCH_DEEPSEEK2
@@ -995,9 +995,6 @@ static bool arch_supported(const llm_arch arch) {
     if (arch == LLM_ARCH_BERT || arch == LLM_ARCH_MODERN_BERT || arch == LLM_ARCH_NOMIC_BERT || arch == LLM_ARCH_NOMIC_BERT_MOE ||
             arch == LLM_ARCH_NEO_BERT || arch == LLM_ARCH_JINA_BERT_V2 || arch == LLM_ARCH_JINA_BERT_V3 || arch == LLM_ARCH_EUROBERT) {
         return false; // TODO vocab
-    }
-    if (arch == LLM_ARCH_PLM) {
-        return false; // TODO tensor shapes
     }
     if (arch == LLM_ARCH_DEEPSEEK2OCR) {
         return false;

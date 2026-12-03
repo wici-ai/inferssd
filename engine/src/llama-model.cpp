@@ -154,6 +154,14 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             // Repeated weights and independent cache slots have different indices.
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
         }
+        if (ud->model->arch == LLM_ARCH_PLM &&
+                (std::regex_match(tensor_name, pattern_q_weight) ||
+                 std::regex_match(tensor_name, pattern_attn_out_weight) ||
+                 std::regex_match(tensor_name, pattern_kv_cache))) {
+            // The shared latent K/V projection and RoPE key feed every attention head.
+            // Mirror the rest of this attention block with them and shard the FFN normally.
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        }
         // standard attention
         if (std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_kv_weight)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
