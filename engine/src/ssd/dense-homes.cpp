@@ -2,8 +2,8 @@
 #include "dense-homes.h"
 #include "llama-impl.h"
 #include "llama-ext.h"
-#if defined(_WIN32)
 #include "ggml-ssd/host/arbiter.h"
+#if defined(_WIN32)
 #include "ggml-ssd/host/ledger-native.h"
 #endif
 #include "ggml-ssd/gpu/provider.h"
@@ -230,10 +230,15 @@ bool llama_dense_homes::commit_fits(const llama_dense_commit_request & request, 
 }
 
 size_t llama_dense_homes::hold(size_t budget, void * host) {
-    return hold(budget, host, {});
+    return hold(budget, host, nullptr, {});
 }
 
 size_t llama_dense_homes::hold(size_t budget, void * host, const llama_dense_commit_request & commit) {
+    return hold(budget, host, nullptr, commit);
+}
+
+size_t llama_dense_homes::hold(size_t budget, void * host, ssd::host::context_client * shared_room,
+        const llama_dense_commit_request & commit) {
     if (!dev) {
         return 0;
     }
@@ -245,6 +250,12 @@ size_t llama_dense_homes::hold(size_t budget, void * host, const llama_dense_com
         const size_t bytes = device_bytes(l);
         if (bytes > budget - held || !commit_fits(commit, bytes)) {
             break;
+        }
+        std::optional<ssd::host::allocation_ticket> ticket;
+        if (shared_room) {
+            auto room = shared_room->take(bytes, 0, ssd::host::requester::gpu_tier);
+            if (!room) { break; }
+            ticket.emplace(std::move(room.value));
         }
         ggml_backend_buffer_t copy = ggml_backend_buft_alloc_buffer(buft, bytes);
         if (!copy) {
@@ -298,6 +309,10 @@ size_t llama_dense_homes::hold(size_t budget, void * host, const llama_dense_com
             }
         }
         l.copy = copy;
+        if (ticket) {
+            ticket->commit();
+            (void) shared_room->note_known_memory_change();
+        }
         held += bytes;
         ++n_held;
     }

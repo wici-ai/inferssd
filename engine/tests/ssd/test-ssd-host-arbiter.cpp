@@ -708,8 +708,46 @@ static void file_weights_reclaim_before_experts() {
         "file-weight copies did not make room before tuned experts");
 }
 
+static void optional_dense_promotion_preserves_staging() {
+    files f;
+    f.limit = 32*GiB;
+    f.available = 16*GiB;
+    test_owner owner(f.reader());
+    auto client = owner.make_client();
+    client->configure(config(true));
+    unsigned reclaims = 0;
+    actions reclaim;
+    reclaim.reclaim_cache = [&](uint64_t) { ++reclaims; return false; };
+    client->set_reclaimer(reclaim);
+
+    constexpr uint64_t cpu_staging = 10*GiB;
+    constexpr uint64_t pending_device_work = 256*MiB;
+    constexpr uint64_t large_promotion = 6*GiB;
+    auto unguarded = client->take(large_promotion, 0, requester::gpu_tier);
+    require(bool(unguarded), "fixture must expose the unguarded promotion");
+    unguarded.cancel();
+
+    auto staging = client->take(cpu_staging + pending_device_work, 0, requester::gpu_tier);
+    require(bool(staging), "required staged workspace must fit");
+    require(staging.observation().surplus() < large_promotion, "promotion cannot use the staged workspace");
+    require(!client->take(large_promotion, 0, requester::gpu_tier), "large optional copy spent staging room");
+    f.available = 11*GiB;
+    require(!client->take(GiB, 0, requester::gpu_tier), "optional copy ignored lower live host room");
+    require(reclaims == 0, "optional GPU copies cannot evict staging/cache to fit");
+    f.available = 16*GiB;
+    auto small_copy = client->take(2*GiB, 0, requester::gpu_tier);
+    require(bool(small_copy), "a bounded promotion with healthy room should fit");
+    f.available -= 2*GiB;
+    f.current += 2*GiB;
+    small_copy.commit();
+    staging.cancel();
+    require(bool(client->take(cpu_staging + pending_device_work, 0, requester::pass)),
+            "staging must fit after the optional copy is physically charged");
+}
+
 int main() {
     try {
+        optional_dense_promotion_preserves_staging();
         serial_equivalence(); holds_and_pending(); races_and_reclaim(); process_reserves_and_rollback();
         interval_isolation_and_close(); close_waits_for_reclaimer();
         result_errors_and_tracked_allocations(); unified_device_held(); reclaim_order(); needed_allocations();

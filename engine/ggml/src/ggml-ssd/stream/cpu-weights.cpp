@@ -656,6 +656,12 @@ size_t ggml_ssd_weights_budget(const ggml_ssd_weights * weights) {
     return weights ? weights->value->state.budget : 0;
 }
 
+size_t ggml_ssd_weights_unallocated_bytes(const ggml_ssd_weights * weights) {
+    if (!weights) { return 0; }
+    const auto & state = weights->value->state;
+    return state.budget - std::min(state.budget, state.resident_weights.load(std::memory_order_relaxed));
+}
+
 void ggml_ssd_weights_free(ggml_ssd_weights * weights) { delete weights; }
 void ggml_ssd_weights_reclaim(ggml_ssd_weights * weights, uint64_t bytes) {
     if (weights) { weights->value->cache.reclaim(bytes); }
