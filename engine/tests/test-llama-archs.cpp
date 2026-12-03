@@ -945,6 +945,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_ARCTIC:
         case LLM_ARCH_DEEPSEEK:
         case LLM_ARCH_DEEPSEEK2:
+        case LLM_ARCH_DEEPSEEK2OCR:
         case LLM_ARCH_DEEPSEEK32:
         case LLM_ARCH_MISTRAL_LARGE4:
         case LLM_ARCH_DEEPSEEK4:
@@ -1513,7 +1514,8 @@ static int test_file_ssd(llm_arch target, size_t seed) {
         }
         if (!arch_supported(arch) && !encoder_fixture(arch) &&
                 arch != LLM_ARCH_RWKV6 && arch != LLM_ARCH_RWKV6QWEN2 && arch != LLM_ARCH_RWKV7 &&
-                arch != LLM_ARCH_ARWKV7 && arch != LLM_ARCH_CHAMELEON && arch != LLM_ARCH_GEMMA4) {
+                arch != LLM_ARCH_ARWKV7 && arch != LLM_ARCH_CHAMELEON && arch != LLM_ARCH_GEMMA4 &&
+                arch != LLM_ARCH_DEEPSEEK2OCR) {
             continue;
         }
         const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA ||
