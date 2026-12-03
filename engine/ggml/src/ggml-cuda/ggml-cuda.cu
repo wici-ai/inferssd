@@ -685,10 +685,14 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         return ggml_cuda_pool_alloc_size(size);
     }
 
+    static size_t mapped_size(size_t size, size_t granularity) {
+        return granularity * ((size + granularity - 1) / granularity);
+    }
+
     // the physical memory to add so that `size` more bytes fit, a multiple of the granularity
     size_t growth_for(size_t size) const {
         const size_t avail = pool_size - pool_used;
-        return size <= avail ? 0 : granularity * ((size - avail + granularity - 1) / granularity);
+        return size <= avail ? 0 : mapped_size(size - avail, granularity);
     }
 
     // Maps `bytes` of new physical memory at the end of the pool. When the device is out of memory, a
@@ -6059,27 +6063,49 @@ static size_t ggml_cuda_op_pool_size(ggml_backend_cuda_context & ctx, ggml_tenso
     }
 }
 
-// Sizes the memory pool for the graph, while the device is idle: to what the graph's ops take from it, so that
-// the pool does not grow while the graph runs (where running out of device memory can only abort) and does not
-// keep memory the graph does not use. Growing may let an OOM reclaimer (a cache that can shrink now) make room;
-// if that is not enough, the failure is reported to the scheduler.
-static bool ggml_backend_cuda_graph_reserve(ggml_backend_t backend, ggml_cgraph * const * graphs, int n_graphs) {
-    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-    ggml_cuda_set_device(cuda_ctx->device);
-
+static size_t ggml_cuda_graph_pool_size(ggml_backend_cuda_context & ctx, ggml_cgraph * const * graphs, int n_graphs,
+        bool & needs_cublas, const ggml_tensor * & largest) {
     // the ops release what they take from the pool when they return, so it must hold the largest op
     size_t size = 0;
-    bool needs_cublas = false;
-    const ggml_tensor * largest = nullptr;
     for (int g = 0; g < n_graphs; ++g) {
         for (int i = 0; i < graphs[g]->n_nodes; ++i) {
-            const size_t node_size = ggml_cuda_op_pool_size(*cuda_ctx, graphs[g]->nodes[i], needs_cublas);
+            const size_t node_size = ggml_cuda_op_pool_size(ctx, graphs[g]->nodes[i], needs_cublas);
             if (node_size > size) {
                 size    = node_size;
                 largest = graphs[g]->nodes[i];
             }
         }
     }
+    return size;
+}
+
+static bool ggml_backend_cuda_graph_scratch_size(ggml_backend_t backend, ggml_cgraph * const * graphs, int n_graphs,
+        size_t * bytes) {
+    auto & ctx = *static_cast<ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_set_device(ctx.device);
+    bool needs_cublas = false;
+    const ggml_tensor * largest = nullptr;
+    size_t size = ggml_cuda_pool_alloc_size(ggml_cuda_graph_pool_size(ctx, graphs, n_graphs, needs_cublas, largest));
+#if defined(GGML_USE_VMM)
+    const auto & device = ggml_cuda_info().devices[ctx.device];
+    if (device.vmm) {
+        size = ggml_cuda_pool_vmm::mapped_size(size, device.vmm_granularity);
+        if (size > ggml_cuda_pool_vmm::CUDA_POOL_VMM_MAX_SIZE) {
+            return false;
+        }
+    }
+#endif
+    *bytes = size;
+    return true;
+}
+
+// Size the live pool before the graph runs. Growing may let a quiescent cache release memory for it.
+static bool ggml_backend_cuda_graph_reserve(ggml_backend_t backend, ggml_cgraph * const * graphs, int n_graphs) {
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_set_device(cuda_ctx->device);
+    bool needs_cublas = false;
+    const ggml_tensor * largest = nullptr;
+    const size_t size = ggml_cuda_graph_pool_size(*cuda_ctx, graphs, n_graphs, needs_cublas, largest);
     if (size > cuda_ctx->pool_reserve_logged) {
         GGML_LOG_INFO("%s: device %d memory pool needs %.2f MiB for %s (%s)\n", __func__, cuda_ctx->device,
             size/1024.0/1024.0, largest->name, ggml_op_desc(largest));
@@ -7180,6 +7206,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_pool_hold") == 0) {
         return (void *)ggml_backend_cuda_pool_hold;
+    }
+    if (strcmp(name, "ggml_backend_graph_scratch_size") == 0) {
+        return (void *)ggml_backend_cuda_graph_scratch_size;
     }
 #ifdef USE_CUDA_GRAPH
     if (strcmp(name, "ggml_backend_graph_cache_begin_phase") == 0) {

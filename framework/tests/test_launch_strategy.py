@@ -144,7 +144,7 @@ def test_recorded_strategy_fills_what_the_user_left_unset(tmp_path):
     assert receipt["chosen"]["threads"] == {"decode": 61, "batch": 60}
     assert receipt["chosen"]["server_args"] == ["--ctx-checkpoints", "1"]
     assert any(note.startswith("prefill: one pass a prompt") for note in receipt["notes"])
-    # The context is the engine's: the largest that fits memory (0); one pass, as large as it.
+    # Auto context (0) leaves the capped window to the engine; one pass can cover that window.
     assert (line["launch"]["context"], line["launch"]["batch"], line["launch"]["ubatch"]) == (
         0,
         1048576,
@@ -360,7 +360,11 @@ def test_without_characteristics_the_strategy_is_skipped(tmp_path):
     assert [arg.replace(str(out), "RUN") for arg in result.argv] == [
         arg.replace(str(plain_out), "RUN") for arg in plain.argv
     ]
-    assert (out / "settings.ssd").read_text() == (plain_out / "settings.ssd").read_text()
+    assert (out / "settings.ssd").read_text().replace(
+        json.dumps(str(out), ensure_ascii=False), '"RUN"'
+    ) == (plain_out / "settings.ssd").read_text().replace(
+        json.dumps(str(plain_out), ensure_ascii=False), '"RUN"'
+    )
     assert "strategy" not in plain_line and not (plain_out / "strategy.json").exists()
     assert not STRATEGY_FACTS & {fact.name for fact in plain.observations}
 

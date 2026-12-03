@@ -115,7 +115,8 @@ public:
                      uint32_t   n_pad,
                      uint32_t   n_rs_seq, // must be 0 in this fork
         const layer_filter_cb & filter,
-        const  layer_reuse_cb & reuse);
+        const  layer_reuse_cb & reuse,
+                         bool   compact_kv = false);
 
     // fork: same as above with n_rs_seq = 0 (this fork has no cparams.n_rs_seq)
     llama_kv_cache_dsv4(
@@ -131,7 +132,8 @@ public:
                      uint32_t   n_ubatch,
                      uint32_t   n_pad,
         const layer_filter_cb & filter,
-        const  layer_reuse_cb & reuse);
+        const  layer_reuse_cb & reuse,
+                         bool   compact_kv = false);
 
     ~llama_kv_cache_dsv4() = default;
 
@@ -166,6 +168,10 @@ public:
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
     void set_commit(const commit_cb & commit) override;
+    bool set_kv_spill(const std::string & directory, uint32_t resident,
+                      const std::function<void(bool)> & synchronize) override;
+    std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override;
+    bool can_spill() const override;
     bool cells_short(uint32_t n_tokens) const override;
     bool reserve_cells(uint32_t n_tokens) override;
     bool fit_cells(uint32_t n_tokens) override;

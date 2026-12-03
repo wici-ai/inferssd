@@ -61,12 +61,19 @@ holds; zero sets no limit of its own, and a value below the starting size keeps
 the starting size. To keep part of a card for something else, set one of these
 rather than a smaller budget.
 
-`kv.spill_directory` accepts one existing local SSD directory. With a growable attention
-cache and one sequence, context fitting admits a larger logical window when the SSD
-has room for the cache and the original devices can stage the active layers. The
-cache starts resident. Crossing the fitted resident boundary backs it with private
-temporary storage and stages attention inputs to their existing devices. Existing
-backends that cannot grow their cache keep their normal fitted context.
+The automatic context is capped at 262,144 tokens and the model's trained window.
+In an owned launch, SSD-backed KV is enabled by default in the engine's run
+directory. Fixed device buffers keep their resident layout when the KV and decode
+graph fit in memory. When only part of the cache fits, the cache grows in memory
+and moves to a private temporary file at its resident limit or when an allocation
+is refused. If a device cannot stage the spilled cache, attention runs on the CPU
+until the cache is restored. `--context` selects an explicit window and uses the
+same backing policy for an owned single-slot launch.
+
+`kv.spill_directory` accepts one existing local SSD directory to use instead of the
+run directory. An explicit `kv.spill_directory=[]` disables SSD backing. With
+backing disabled, the automatic window fits the resident KV, decode graph and
+its backend scratch space within the available memory.
 
 ```sh
 inferssd serve -m /path/to/model.gguf --set 'kv.spill_directory=["/path/to/kv-ssd"]'

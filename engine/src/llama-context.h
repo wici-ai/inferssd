@@ -296,7 +296,8 @@ public:
         uint32_t pass_tokens = 0, const llm_graph_result * pass_graph = nullptr);
 
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx,
+        bool split_only = false, size_t * sizes = nullptr, size_t * scratch = nullptr);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -313,10 +314,13 @@ private:
     // positions currently held by the memory module (max over sequences of pos_max + 1)
     uint32_t memory_n_pos() const;
 
-    // The context, a multiple of 8192 up to the trained one, whose KV cache memory still fits when full (n_ctx 0 with
-    // SSD experts, whose KV cache allocates its cells as they are used).
-    uint32_t fit_context(const llama_memory_params & params_mem, const std::string & spill_directory,
-                         uint32_t & resident_cells) const;
+    struct context_residency {
+        uint32_t cells;
+        bool can_spill = false;
+        bool compact = false;
+        bool staging_needs_host = false;
+    };
+    context_residency fit_context_residency(const llama_memory_params & params_mem, bool backing);
     uint32_t kv_spilled_caches = 0;
     bool kv_default_pipeline = false;
 
@@ -353,6 +357,7 @@ private:
 
     const llama_model & model;
 
+    uint32_t logical_n_ctx = 0; // an automatic single sequence limit, before physical KV padding
     std::unique_ptr<llama_ssd_context> ssd_runtime;
 
     llama_cparams cparams;

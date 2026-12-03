@@ -105,6 +105,8 @@ def test_settings_file_and_cli_provenance_reach_native_argv(tmp_path, platform):
     assert native.at("prefetch.depth").origin == "cli"
     assert native.at("vram.budget").origin == "default"
     assert native.at("expert.source").origin == "file"
+    assert native.at("kv.spill_directory").value == (str(out),)
+    assert "input=run directory" in native.at("kv.spill_directory").receipt
     assert not any("GGML_KIMI" in x for x in result.argv)
     assert ("MemoryMax=4294967296" in result.scope) == (platform == "linux")
     # Every platform's SSD executor reads the routed experts; none stay with the model.
@@ -112,6 +114,26 @@ def test_settings_file_and_cli_provenance_reach_native_argv(tmp_path, platform):
     assert not (out / "native-events.jsonl").exists()  # only the native writer owns creation
     with pytest.raises(FileExistsError):
         resolve(inputs, spec, adapter, out, platform)
+
+
+@pytest.mark.parametrize("origin", ["file", "cli"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_explicit_spill_directory_is_not_replaced(tmp_path, origin, enabled):
+    inputs, spec, _, adapter, out = setup(tmp_path, "darwin")
+    picked = tmp_path / "kv"
+    picked.mkdir()
+    value = (str(picked),) if enabled else ()
+    literal = json.dumps(value)
+    if origin == "cli":
+        spec = replace(spec, overrides=(*spec.overrides, ("kv.spill_directory", literal)))
+    else:
+        with Path(spec.settings_file).open("a") as file:
+            file.write(f"kv.spill_directory={literal}\n")
+    result = resolve(inputs, spec, adapter, out, "darwin")
+    assert result.code == 0
+    parsed = parse((out / "settings.ssd").read_text(), overrides=spec.overrides, platform="darwin")
+    assert parsed.at("kv.spill_directory").value == value
+    assert parsed.at("kv.spill_directory").origin == origin
 
 
 @pytest.mark.parametrize(

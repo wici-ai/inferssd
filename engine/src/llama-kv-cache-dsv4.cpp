@@ -922,9 +922,10 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
                  uint32_t   n_ubatch,
                  uint32_t   n_pad,
     const layer_filter_cb & filter,
-    const  layer_reuse_cb & reuse) :
+    const  layer_reuse_cb & reuse,
+                     bool   compact_kv) :
     llama_kv_cache_dsv4(model, type_k, type_v, v_trans, offload, swa_full, unified, kv_size, n_seq_max, n_ubatch, n_pad,
-            /*n_rs_seq =*/ 0, filter, reuse) {
+            /*n_rs_seq =*/ 0, filter, reuse, compact_kv) {
 }
 
 llama_kv_cache_dsv4::llama_kv_cache_dsv4(
@@ -941,7 +942,8 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
                  uint32_t   n_pad,
                  uint32_t   n_rs_seq,
     const layer_filter_cb & filter,
-    const  layer_reuse_cb & reuse) :
+    const  layer_reuse_cb & reuse,
+                     bool   compact_kv) :
     hparams_raw(model.hparams),
     hparams_csa(model.hparams),
     hparams_hca(model.hparams),
@@ -979,7 +981,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     kv_raw = std::make_unique<llama_kv_cache_iswa>(
             model, hparams_raw, type_k, type_v,
             v_trans, offload, swa_full, unified_raw, kv_size, n_seq_max, n_ubatch, n_pad,
-            filter_raw, reuse);
+            filter_raw, reuse, compact_kv);
 
     dsv4_make_k_only(hparams_csa);
     dsv4_make_k_only(hparams_hca);
@@ -1115,7 +1117,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     kv_csa = std::make_unique<llama_kv_cache>(
             model, hparams_csa, type_k, type_v,
             v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_kv), 256u), n_seq_max, n_pad,
-            0, LLAMA_SWA_TYPE_NONE, filter_csa, reuse_kv, "", dsv4_comp_grow);
+            0, LLAMA_SWA_TYPE_NONE, filter_csa, reuse_kv, "", dsv4_comp_grow, compact_kv);
 
     LLAMA_LOG_INFO("%s: creating DSV4 HCA compressed KV cache, ratio = %u, size = %u cells\n",
             __func__, ratio_b, dsv4_comp_size(kv_size, ratio_b));
@@ -1123,7 +1125,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     kv_hca = std::make_unique<llama_kv_cache>(
             model, hparams_hca, type_k, type_v,
             v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_b), 256u), n_seq_max, n_pad,
-            0, LLAMA_SWA_TYPE_NONE, filter_hca, nullptr, "", dsv4_comp_grow);
+            0, LLAMA_SWA_TYPE_NONE, filter_hca, nullptr, "", dsv4_comp_grow, compact_kv);
 
     LLAMA_LOG_INFO("%s: creating DSV4 lightning-indexer KV cache, size = %u cells\n",
             __func__, dsv4_comp_size(kv_size, ratio_kv));
@@ -1131,7 +1133,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     kv_lid = std::make_unique<llama_kv_cache>(
             model, hparams_lid, type_k, type_v,
             v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_kv), 256u), n_seq_max, n_pad,
-            0, LLAMA_SWA_TYPE_NONE, filter_lid, reuse_lid, "", dsv4_comp_grow);
+            0, LLAMA_SWA_TYPE_NONE, filter_lid, reuse_lid, "", dsv4_comp_grow, compact_kv);
 
     LLAMA_LOG_INFO("%s: creating DSV4 CSA compressor state\n", __func__);
 
@@ -1400,6 +1402,32 @@ void llama_kv_cache_dsv4::set_commit(const commit_cb & commit) {
     kv_csa->set_commit(commit);
     kv_hca->set_commit(commit);
     kv_lid->set_commit(commit);
+}
+
+bool llama_kv_cache_dsv4::set_kv_spill(const std::string & directory, uint32_t resident,
+        const std::function<void(bool)> & synchronize) {
+    const bool fully_resident = resident >= kv_raw->get_base()->get_size_max();
+    const auto set_compressed_spill = [&](llama_kv_cache & cache, uint32_t ratio) {
+        const uint32_t limit = fully_resident ? cache.get_size_max() :
+            std::max(llama_kv_cache::n_grow_default, dsv4_comp_size(resident, ratio) + 1);
+        return cache.set_kv_spill(directory, limit, synchronize);
+    };
+    return kv_raw->set_kv_spill(directory, resident, synchronize) &&
+        set_compressed_spill(*kv_csa, ratio_kv) &&
+        set_compressed_spill(*kv_lid, ratio_kv) &&
+        set_compressed_spill(*kv_hca, hca_state->get_ratio());
+}
+
+bool llama_kv_cache_dsv4::can_spill() const {
+    return kv_raw->can_spill() && kv_csa->can_spill() && kv_lid->can_spill() && kv_hca->can_spill();
+}
+
+std::map<ggml_backend_dev_t, size_t> llama_kv_cache_dsv4::kv_stage_bytes() const {
+    auto result = kv_raw->kv_stage_bytes();
+    for (const auto * cache : {kv_csa.get(), kv_lid.get(), kv_hca.get()}) {
+        for (const auto & [device, bytes] : cache->kv_stage_bytes()) { result[device] += bytes; }
+    }
+    return result;
 }
 
 // The rows for the positions the sequences reach with n_tokens more tokens, rounded as the raw cache rounds its cells,

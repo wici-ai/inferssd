@@ -6,6 +6,7 @@
 #include "llama-context.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -123,9 +124,10 @@ llama_kv_cache::llama_kv_cache(
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
               const char * name_tag,
-                 uint32_t   n_grow) :
+                 uint32_t   n_grow,
+                     bool   compact_kv) :
     llama_kv_cache(model, model.hparams, type_k, type_v, v_trans, offload, unified, kv_size, n_seq_max, n_pad,
-            n_swa, swa_type, filter, reuse, name_tag, n_grow) {
+            n_swa, swa_type, filter, reuse, name_tag, n_grow, compact_kv) {
 }
 
 llama_kv_cache::llama_kv_cache(
@@ -144,7 +146,8 @@ llama_kv_cache::llama_kv_cache(
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
               const char * name_tag,
-                 uint32_t   n_grow) :
+                 uint32_t   n_grow,
+                     bool   compact_kv) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type),
     size_max(kv_size) {
@@ -244,11 +247,14 @@ llama_kv_cache::llama_kv_cache(
         layers.push_back(std::move(layer));
     }
 
-    // a cache no larger than one step has nothing to grow
-    can_grow = grows || (n_grow > 0 && kv_size <= n_grow);
+    // Fixed buffers start small and replace their storage as the cache grows.
+    const uint32_t compact_step = std::max(n_grow, n_grow_default);
+    const bool compact = compact_kv && !grows && n_grow > 0 && n_stream == 1;
+    can_grow = grows || compact || (n_grow > 0 && kv_size <= n_grow);
     grows = grows && !hparams.no_alloc;
-    this->n_grow = grows ? n_grow : 0;
-    const uint32_t n_cells = grows ? n_grow : kv_size;
+    compact_resident = compact && kv_size > compact_step && !hparams.no_alloc;
+    this->n_grow = grows ? n_grow : compact_resident ? compact_step : 0;
+    const uint32_t n_cells = this->n_grow ? this->n_grow : kv_size;
 
     v_cells.resize(n_stream);
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -264,7 +270,7 @@ llama_kv_cache::llama_kv_cache(
             if (grows) {
                 store->buft = growable[i];
             }
-            if (!alloc_tensor(*store) || (grows && !commit_cells(*store, 0, n_cells))) {
+            if (!alloc_tensor(*store, compact_resident ? n_cells : size_max) || (grows && !commit_cells(*store, 0, n_cells))) {
                 throw std::runtime_error("failed to allocate buffer for kv cache");
             }
             if (!grows && !hparams.no_alloc) {
@@ -388,7 +394,7 @@ void llama_kv_cache::clear(bool data) {
             for (kv_store * store : { &layer.k_store, &layer.v_store }) {
                 if (store->buf && n_grow > 0) {
                     // the cells allocated, the only ones that hold memory
-                    ggml_backend_tensor_memset(store->t, 0, 0, ggml_row_size(store->type, store->ne0)*get_size());
+                    clear_cells(*store, 0, get_size(), v_trans && store == &layer.v_store);
                 } else if (store->buf) {
                     ggml_backend_buffer_clear(store->buf.get(), 0);
                 }
@@ -422,7 +428,7 @@ size_t llama_kv_cache::store_bytes(const kv_store & store) const {
     return n_grow > 0 ? llama_kv_committed(store.buf.get()) : ggml_backend_buffer_get_size(store.buf.get());
 }
 
-bool llama_kv_cache::alloc_tensor(kv_store & store) const {
+bool llama_kv_cache::alloc_tensor(kv_store & store, uint32_t capacity, void * mapped, size_t bytes) const {
     ggml_init_params params = {
         /*.mem_size   =*/ size_t(1 + n_stream)*ggml_tensor_overhead(),
         /*.mem_buffer =*/ NULL,
@@ -434,16 +440,26 @@ bool llama_kv_cache::alloc_tensor(kv_store & store) const {
         throw std::runtime_error("failed to create ggml context for kv cache");
     }
 
-    ggml_tensor * t = ggml_new_tensor_3d(ctx.get(), store.type, store.ne0, size_max, n_stream);
+    ggml_tensor * t = ggml_new_tensor_3d(ctx.get(), store.type, store.ne0, capacity, n_stream);
     ggml_set_name(t, store.name.c_str());
 
     std::vector<ggml_tensor *> streams;
     for (uint32_t s = 0; s < n_stream; ++s) {
-        streams.push_back(ggml_view_2d(ctx.get(), t, store.ne0, size_max, t->nb[1], s*t->nb[2]));
+        streams.push_back(ggml_view_2d(ctx.get(), t, store.ne0, capacity, t->nb[1], s*t->nb[2]));
     }
 
     ggml_backend_buffer_t buf;
-    if (hparams.no_alloc) {
+    if (mapped) {
+        ggml_backend_buffer_ptr cpu(ggml_backend_cpu_buffer_from_ptr(mapped, bytes));
+        if (!cpu || ggml_backend_tensor_alloc(cpu.get(), t, mapped) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        ggml_backend_buffer_set_usage(cpu.get(), GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+        for (auto * view : streams) {
+            if (ggml_backend_view_init(view) != GGML_STATUS_SUCCESS) { return false; }
+        }
+        buf = cpu.release();
+    } else if (hparams.no_alloc) {
         buf = ggml_backend_buft_alloc_buffer(store.buft, /*size =*/ 0); // dummy buffer
         for (ggml_tensor * x = ggml_get_first_tensor(ctx.get()); x != nullptr; x = ggml_get_next_tensor(ctx.get(), x)) {
             x->buffer = buf; // set dummy buffer for KV cache so that the backend scheduler won't try to allocate it
@@ -469,14 +485,16 @@ void llama_kv_cache::set_commit(const commit_cb & cb) {
 
 bool llama_kv_cache::set_kv_spill(const std::string & directory, uint32_t resident,
                                   const std::function<void(bool)> & synchronize) {
-    if (resident >= size_max || layers.empty()) {
+    if (layers.empty() || (n_grow == 0 && resident >= size_max)) {
         return true;
     }
     if (n_grow == 0 || resident < get_size()) {
         return false;
     }
     spill_directory = directory;
-    resident_cells = resident;
+    // The last resident row can require the rest of its allocation block, especially the
+    // compressed caches' padding row. Actual growth still needs to pass the commit callback.
+    resident_cells = std::min<uint32_t>(GGML_PAD(resident, n_grow), size_max);
     synchronize_spill = synchronize;
     return true;
 }
@@ -495,14 +513,62 @@ std::map<ggml_backend_dev_t, size_t> llama_kv_cache::kv_stage_bytes() const {
     return result;
 }
 
+void llama_kv_cache::copy_cells(kv_store & dst, const kv_store & src, uint32_t n, bool transposed) const {
+    // The resident transposed V tensor has one row per channel. Change its stride
+    // when moving between a compact buffer and the full SSD layout.
+    const size_t rows = transposed ? src.ne0 : 1;
+    const size_t src_stride = transposed ? ggml_row_size(src.type, src.t->ne[1]) : 0;
+    const size_t dst_stride = transposed ? ggml_row_size(dst.type, dst.t->ne[1]) : 0;
+    const size_t bytes = transposed ? ggml_row_size(src.type, n) : ggml_row_size(src.type, src.ne0)*n;
+    const bool dst_host = ggml_backend_buffer_is_host(dst.buf.get());
+    const bool src_host = ggml_backend_buffer_is_host(src.buf.get());
+    std::array<char, 65536> scratch;
+    for (size_t row = 0; row < rows; ++row) {
+        if (dst_host) {
+            ggml_backend_tensor_get(src.t, static_cast<char *>(dst.t->data) + row*dst_stride, row*src_stride, bytes);
+        } else if (src_host) {
+            ggml_backend_tensor_set(dst.t, static_cast<const char *>(src.t->data) + row*src_stride, row*dst_stride, bytes);
+        } else {
+            for (size_t offset = 0; offset < bytes;) {
+                const size_t chunk = std::min(scratch.size(), bytes - offset);
+                ggml_backend_tensor_get(src.t, scratch.data(), row*src_stride + offset, chunk);
+                ggml_backend_tensor_set(dst.t, scratch.data(), row*dst_stride + offset, chunk);
+                offset += chunk;
+            }
+        }
+    }
+}
+
+void llama_kv_cache::clear_cells(kv_store & store, uint32_t from, uint32_t to, bool transposed) const {
+    const size_t rows = transposed ? store.ne0 : 1;
+    const size_t stride = transposed ? ggml_row_size(store.type, store.t->ne[1]) : 0;
+    const size_t row_size = transposed ? 0 : ggml_row_size(store.type, store.ne0);
+    const size_t offset = transposed ? ggml_row_size(store.type, from) : row_size*from;
+    const size_t bytes = transposed ? ggml_row_size(store.type, to - from) : row_size*(to - from);
+    for (size_t row = 0; row < rows; ++row) {
+        ggml_backend_tensor_memset(store.t, 0, row*stride + offset, bytes);
+    }
+}
+
+void llama_kv_cache::rebind_layers() {
+    for (auto & layer : layers) {
+        layer.k = layer.k_store.t;
+        layer.k_stream = layer.k_store.streams;
+        layer.v = layer.v_store.t;
+        if (layer.v_store.t) { layer.v_stream = layer.v_store.streams; }
+    }
+}
+
 bool llama_kv_cache::spill_cells(uint32_t n_old) {
     struct mapped_store {
         kv_store * store;
+        bool transposed;
         size_t offset;
-        size_t size;
-        ggml_backend_buffer_ptr buffer;
+        size_t bytes;
+        kv_store replacement;
     };
     const size_t alignment = ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type());
+    std::unique_ptr<ssd::kv_backing> backing;
     std::vector<mapped_store> mapped;
     size_t total = 0;
     for (auto & layer : layers) {
@@ -510,15 +576,17 @@ bool llama_kv_cache::spill_cells(uint32_t n_old) {
             if (!store->buf) {
                 continue;
             }
-            const size_t bytes = ggml_nbytes(store->t);
+            const size_t bytes = ggml_row_size(store->type, store->ne0)*size_max;
             if (bytes > SIZE_MAX - alignment - total) {
                 return false;
             }
-            mapped.push_back({store, total, bytes, nullptr});
+            mapped.push_back({store, v_trans && store == &layer.v_store, total, bytes, {}});
             total += GGML_PAD(bytes, alignment);
         }
     }
-    std::unique_ptr<ssd::kv_backing> backing;
+    if (mapped.empty()) {
+        return true;
+    }
     try {
         backing = std::make_unique<ssd::kv_backing>(std::filesystem::u8path(spill_directory), total);
     } catch (const std::exception & error) {
@@ -527,39 +595,38 @@ bool llama_kv_cache::spill_cells(uint32_t n_old) {
     }
     auto * base = static_cast<char *>(backing->data());
     for (auto & entry : mapped) {
-        entry.buffer.reset(ggml_backend_cpu_buffer_from_ptr(base + entry.offset, entry.size));
-        if (!entry.buffer) {
+        const auto & store = *entry.store;
+        auto & next = entry.replacement;
+        next.buft = store.buft;
+        next.type = store.type;
+        next.ne0 = store.ne0;
+        next.name = store.name;
+        if (!alloc_tensor(next, size_max, base + entry.offset, entry.bytes)) {
             return false;
         }
-        ggml_backend_buffer_set_usage(entry.buffer.get(), GGML_BACKEND_BUFFER_USAGE_SSD_KV);
     }
     synchronize_spill(true);
     for (auto & entry : mapped) {
-        const kv_store & store = *entry.store;
-        ggml_backend_tensor_get(store.t, base + entry.offset, 0, ggml_row_size(store.type, store.ne0)*n_old);
+        copy_cells(entry.replacement, *entry.store, n_old, entry.transposed);
     }
-    // The backing and every copy are ready before any live tensor is rebound.
+    // Commit all replacements together so no layer can read a half-migrated cache.
     for (auto & entry : mapped) {
-        kv_store & store = *entry.store;
-        store.t->buffer = nullptr;
-        store.t->data = nullptr;
-        store.t->extra = nullptr;
-        GGML_ASSERT(ggml_backend_tensor_alloc(entry.buffer.get(), store.t, base + entry.offset) == GGML_STATUS_SUCCESS);
-        for (auto * view : store.streams) {
-            view->buffer = nullptr;
-            view->extra = nullptr;
-            GGML_ASSERT(ggml_backend_view_init(view) == GGML_STATUS_SUCCESS);
-        }
-        store.buf = std::move(entry.buffer);
+        *entry.store = std::move(entry.replacement);
     }
+    rebind_layers();
     spill = std::move(backing);
     ++generation;
     LLAMA_LOG_INFO("[ssd_kv_spill] resident_cells=%u backing_bytes=%zu\n", n_old, total);
     return true;
 }
 
-bool llama_kv_cache::restore_cells(uint32_t n) {
-    std::vector<std::pair<kv_store *, kv_store>> replacements;
+bool llama_kv_cache::replace_resident_cells(uint32_t n_copy, uint32_t n) {
+    struct replacement {
+        kv_store * store;
+        bool transposed;
+        kv_store next;
+    };
+    std::vector<replacement> replacements;
     size_t host = 0;
     size_t device = 0;
     for (auto & layer : layers) {
@@ -572,20 +639,30 @@ bool llama_kv_cache::restore_cells(uint32_t n) {
             next.type = store->type;
             next.ne0 = store->ne0;
             next.name = store->name;
+            // A fixed buffer needs room for the full replacement while the old
+            // tensor holds live cells. A growable restore has no resident source.
             (ggml_backend_buft_is_host(store->buft) ? host : device) += ggml_row_size(store->type, store->ne0)*n;
-            replacements.emplace_back(store, std::move(next));
+            replacements.push_back({store, v_trans && store == &layer.v_store, std::move(next)});
         }
     }
     const auto allocate = [&] {
-        for (auto & [store, next] : replacements) {
+        for (auto & [store, transposed, next] : replacements) {
             const size_t bytes = ggml_row_size(store->type, store->ne0)*n;
-            if (!alloc_tensor(next) || !llama_kv_set_committed(next.buf.get(), bytes)) {
+            if (!alloc_tensor(next, compact_resident ? n : size_max) ||
+                    (!compact_resident && !llama_kv_set_committed(next.buf.get(), bytes))) {
                 return false;
             }
+            if (n_copy < n) {
+                clear_cells(next, n_copy, n, transposed);
+            }
         }
-        synchronize_spill(false);
-        for (auto & [store, next] : replacements) {
-            ggml_backend_tensor_set(next.t, store->t->data, 0, ggml_row_size(store->type, store->ne0)*n);
+        if (spill) {
+            synchronize_spill(false);
+        }
+        for (auto & [store, transposed, next] : replacements) {
+            copy_cells(next, *store, n_copy, transposed);
+        }
+        for (auto & [store, transposed, next] : replacements) {
             *store = std::move(next);
         }
         return true;
@@ -593,11 +670,13 @@ bool llama_kv_cache::restore_cells(uint32_t n) {
     if (!(commit ? commit(host, device, allocate) : allocate())) {
         return false;
     }
-    for (auto & layer : layers) {
-        layer.k = layer.k_store.t;
-        layer.v = layer.v_store.t;
-        layer.k_stream = layer.k_store.streams;
-        if (layer.v_store.t) { layer.v_stream = layer.v_store.streams; }
+    rebind_layers();
+    return true;
+}
+
+bool llama_kv_cache::restore_cells(uint32_t n) {
+    if (!replace_resident_cells(n, n)) {
+        return false;
     }
     spill.reset();
     ++generation;
@@ -625,12 +704,14 @@ bool llama_kv_cache::grow_cells(uint32_t n) {
         return false;
     }
 
+    const bool compact = !spill && compact_resident && !layers.empty();
+    const uint32_t capacity = compact ? layers.front().k_store.t->ne[1] : n_old;
     size_t host   = 0;
     size_t device = 0;
     for (const auto & layer : layers) {
         for (const kv_store * store : { &layer.k_store, &layer.v_store }) {
-            if (store->buf && !spill) {
-                (ggml_backend_buft_is_host(store->buft) ? host : device) += ggml_row_size(store->type, store->ne0)*(n - n_old);
+            if (store->buf && !spill && n > capacity) {
+                (ggml_backend_buft_is_host(store->buft) ? host : device) += ggml_row_size(store->type, store->ne0)*(n - capacity);
             }
         }
     }
@@ -648,10 +729,35 @@ bool llama_kv_cache::grow_cells(uint32_t n) {
         return true;
     };
 
-    if (!(commit && !spill ? commit(host, device, allocate) : allocate())) {
-        LLAMA_LOG_ERROR("%s: no memory for %u cells of %u (%.1f MiB host, %.1f MiB device more)\n", __func__,
-                n, size_max, host/1024.0/1024.0, device/1024.0/1024.0);
-        return false;
+    // Trimming a compact cache only changes its logical size. Reuse the buffer
+    // when it still holds n cells, without charging the same storage twice.
+    bool allocated;
+    if (compact) {
+        if (n > capacity) {
+            allocated = replace_resident_cells(n_old, n);
+        } else {
+            for (auto & layer : layers) {
+                for (kv_store * store : { &layer.k_store, &layer.v_store }) {
+                    if (store->buf) {
+                        clear_cells(*store, n_old, n, v_trans && store == &layer.v_store);
+                    }
+                }
+            }
+            allocated = true;
+        }
+    } else {
+        allocated = commit && !spill ? commit(host, device, allocate) : allocate();
+    }
+    if (!allocated) {
+        if (spill || spill_directory.empty() || !spill_cells(n_old)) {
+            LLAMA_LOG_ERROR("%s: no memory for %u cells of %u (%.1f MiB host, %.1f MiB device more)\n", __func__,
+                    n, size_max, host/1024.0/1024.0, device/1024.0/1024.0);
+            return false;
+        }
+        // Growth after a spill needs only cell metadata. Keep this smaller resident limit for
+        // future requests so a trim cannot immediately restore beyond the available memory.
+        resident_cells = n_old;
+        host = device = 0;
     }
 
     if (!layers.empty()) {
@@ -729,7 +835,7 @@ void llama_kv_cache::trim_cells(uint32_t n) {
                 continue;
             }
             const size_t before = store_bytes(*store);
-            if (commit_cells(*store, n, n)) {
+            if (!compact_resident && commit_cells(*store, n, n)) {
                 (ggml_backend_buft_is_host(store->buft) ? host : device) += before - store_bytes(*store);
             }
         }
@@ -1847,8 +1953,8 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
             }
         }
     } else {
-        // note: the V cache is transposed when not using flash attention
-        const int64_t kv_size = get_size();
+        // Backing storage can hold more cells than the stream currently uses.
+        const int64_t kv_size = layers.empty() ? get_size() : layers.front().k->ne[1];
 
         const int64_t n_embd_v_gqa = hparams.n_embd_v_gqa_max();
 
@@ -2492,8 +2598,6 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
 }
 
 void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
-    const auto & cells = v_cells[cr.strm];
-
     const uint32_t v_trans = this->v_trans ? 1 : 0;
     const uint32_t n_layer = layers.size();
 
@@ -2553,8 +2657,6 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         }
     } else {
         // When v is transposed, we also need the element size and get the element ranges from each row
-        const uint32_t kv_size = cells.size();
-
         for (const auto & layer : layers) {
             const uint32_t il = layer.il;
 
@@ -2564,6 +2666,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             if (!v) {
                 continue;
             }
+            const size_t kv_size = v->ne[1];
 
             // Write value type
             const int32_t v_type_i = (int32_t) v->type;
@@ -2882,6 +2985,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             if (!v) {
                 continue;
             }
+            const size_t kv_size = v->ne[1];
 
             // Read type of value
             int32_t v_type_i_ref;
@@ -2914,7 +3018,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                     // Fast path: contiguous cells
                     const uint32_t h = sinfo.head();
                     for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
-                        const size_t dst_offset = (h + j * cells.size()) * v_size_el;
+                        const size_t dst_offset = (h + j * kv_size) * v_size_el;
                         ggml_backend_tensor_set(v, io.read(cell_count * v_size_el), dst_offset, cell_count * v_size_el);
                     }
                 } else {
@@ -2922,7 +3026,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                     for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
                         const void * src = io.read(cell_count * v_size_el);
                         for (uint32_t i = 0; i < cell_count; ++i) {
-                            const size_t dst_offset = (sinfo.idxs[0][i] + j * cells.size()) * v_size_el;
+                            const size_t dst_offset = (sinfo.idxs[0][i] + j * kv_size) * v_size_el;
                             ggml_backend_tensor_set(v, (const char*)src + i * v_size_el, dst_offset, v_size_el);
                         }
                     }

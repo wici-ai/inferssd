@@ -1027,9 +1027,14 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # llama_build_and_test(test-double-float.cpp) # SLOW
 
     llama_build_and_test(test-llama-archs.cpp)
+    if (NOT WIN32)
+        target_include_directories(test-llama-archs PRIVATE ../ggml/src)
+    endif()
     llama_test(test-llama-archs NAME test-kv-cache-grow ARGS --kv-grow -s 42)
     llama_test(test-llama-archs NAME test-dsv41-engram-layouts ARGS --engram-layouts -s 42)
     llama_test(test-llama-archs NAME test-llama-archs-dense-ssd ARGS --dense-ssd -s 42)
+    llama_test(test-llama-archs NAME test-default-ssd-context ARGS --default-ssd-context -s 42)
+    inferssd_ci_test(test-llama-archs test-default-ssd-context)
     llama_test(test-llama-archs NAME test-llama-archs-gpu-splits ARGS --gpu-splits -s 42)
     # On the hosted macOS runner's paravirtual GPU it aborts on a MUL_MAT the Metal backend does not encode.
     if (NOT APPLE)

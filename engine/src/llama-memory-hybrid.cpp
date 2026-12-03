@@ -33,7 +33,8 @@ llama_memory_hybrid::llama_memory_hybrid(
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                  uint32_t   attn_n_grow,
-                 uint32_t   n_rs_seq) :
+                 uint32_t   n_rs_seq,
+                     bool   compact_kv) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -52,7 +53,8 @@ llama_memory_hybrid::llama_memory_hybrid(
             : filter_attn,
         nullptr,
         "",
-        attn_n_grow
+        attn_n_grow,
+        compact_kv
     )),
     mem_recr(new llama_memory_recurrent(
         model,

@@ -2426,13 +2426,25 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
     ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
 }
 
-static bool ggml_backend_sched_reserve_backend_scratch(ggml_backend_sched_t sched) {
+static bool ggml_backend_sched_backend_scratch(ggml_backend_sched_t sched, size_t * sizes = nullptr) {
     // each backend sizes its scratch memory for its splits now, rather than while the graph runs
+    using scratch_size_fn = bool (*)(ggml_backend_t, ggml_cgraph * const *, int, size_t *);
     bool ok = true;
     std::vector<struct ggml_cgraph *> graphs;
     for (int b = 0; b < sched->n_backends && ok; b++) {
         ggml_backend_t backend = sched->backends[b];
-        if (backend->iface.graph_reserve == NULL) {
+        scratch_size_fn query = nullptr;
+        if (sizes) {
+            sizes[b] = 0;
+            auto * dev = ggml_backend_get_device(backend);
+            auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            query = reg ? reinterpret_cast<scratch_size_fn>(ggml_backend_reg_get_proc_address(reg,
+                    "ggml_backend_graph_scratch_size")) : nullptr;
+            if (!query && backend->iface.graph_reserve) {
+                return false;
+            }
+        }
+        if (sizes ? query == nullptr : backend->iface.graph_reserve == nullptr) {
             continue;
         }
         graphs.clear();
@@ -2441,7 +2453,8 @@ static bool ggml_backend_sched_reserve_backend_scratch(ggml_backend_sched_t sche
                 graphs.push_back(&sched->splits[i].graph);
             }
         }
-        ok = backend->iface.graph_reserve(backend, graphs.data(), (int) graphs.size());
+        ok = sizes ? query(backend, graphs.data(), (int) graphs.size(), &sizes[b]) :
+            backend->iface.graph_reserve(backend, graphs.data(), (int) graphs.size());
     }
 
     return ok;
@@ -2456,7 +2469,7 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
         return false;
     }
     const bool ok = ggml_gallocr_reserve_n(sched->galloc, &sched->graph,
-        sched->node_backend_ids, sched->leaf_backend_ids) && ggml_backend_sched_reserve_backend_scratch(sched);
+        sched->node_backend_ids, sched->leaf_backend_ids) && ggml_backend_sched_backend_scratch(sched);
     ggml_backend_sched_reset(sched);
     return ok;
 }
@@ -2489,6 +2502,11 @@ static bool ggml_backend_sched_is_prepared(ggml_backend_sched_t sched, struct gg
     return !sched->is_alloc && sched->prepared_graph == graph && graph && graph->uid == sched->prepared_uid;
 }
 
+bool ggml_backend_sched_prepared_scratch_size(ggml_backend_sched_t sched, struct ggml_cgraph * graph, size_t * sizes) {
+    GGML_ASSERT(sched && sizes);
+    return ggml_backend_sched_is_prepared(sched, graph) && ggml_backend_sched_backend_scratch(sched, sizes);
+}
+
 bool ggml_backend_sched_reserve_prepared(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
     if (!ggml_backend_sched_is_prepared(sched, graph) || sched->prepared_reserved) {
@@ -2496,7 +2514,7 @@ bool ggml_backend_sched_reserve_prepared(ggml_backend_sched_t sched, struct ggml
         return false;
     }
     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids) ||
-            !ggml_backend_sched_reserve_backend_scratch(sched)) {
+            !ggml_backend_sched_backend_scratch(sched)) {
         ggml_backend_sched_reset(sched);
         return false;
     }

@@ -117,7 +117,7 @@ class Request:
     """A decode probe a launch asks for: its server command and what its measurement holds for."""
 
     characteristics_sha256: str  # the machine characteristics the launch was derived from
-    settings_sha256: str  # the content of the settings file the command names
+    settings_sha256: str  # the settings fingerprint with derived run-local paths normalized
     model: tuple[str, ...]  # the model's files
     head: str  # the MTP head file the command drafts with
     argv: tuple[str, ...]  # the server command, FLAG among its arguments
@@ -146,7 +146,7 @@ class Request:
 
     def stable_arguments(self) -> list[str]:
         """The command without what is the run's own: VOLATILE options left out, the settings
-        file named by the digest of its content."""
+        file identified by its settings fingerprint."""
         stable: list[str] = []
         argv = list(self.argv)
         while argv:
