@@ -201,7 +201,8 @@ void run() {
 
     require(mem.get_can_grow() && mem.can_spill(), "CPU DSA storage must support growth and spill");
     unsigned admissions = 0;
-    mem.set_commit([&](size_t, size_t, const std::function<bool()> & allocate) {
+    mem.set_commit([&](size_t, size_t, bool restoring, const std::function<bool()> & allocate) {
+        require(!restoring, "growth must not be charged as a restored allocation");
         return ++admissions == 1 && allocate();
     });
     require(!mem.reserve_cells(96) && admissions == 2 && mem.get_mla().get_size() == 64,
