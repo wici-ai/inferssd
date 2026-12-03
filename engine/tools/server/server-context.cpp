@@ -1036,6 +1036,7 @@ private:
     common_init_result_ptr llama_init;
 
     llama_context * ctx = nullptr;
+    llama_context_ptr text_decision_ctx;
 
     llama_batch batch {};
 
@@ -1085,6 +1086,7 @@ private:
         mtmd_free(mctx);
         mctx = nullptr;
 
+        text_decision_ctx.reset();
         llama_init.reset();
 
         threadpool.reset();
@@ -2995,18 +2997,50 @@ private:
             }
         }
 
-        if (!server_moe_phase_report(ctx, "request_begin", task.id, max_tokens)) {
+        auto * decision_ctx = ctx;
+        if (decision2.also_generates_text()) {
+            // The label scorer clears its scratch KV between prompts. Keep it apart
+            // from live completion slots while sharing the loaded model and weights.
+            if (!text_decision_ctx || llama_n_ctx_seq(text_decision_ctx.get()) < max_tokens) {
+                text_decision_ctx.reset();
+                auto cparams = common_context_params_to_llama(params_base);
+                std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> auxiliary_options(
+                        llama_ssd_options_for_auxiliary_context(cparams.ssd_options), llama_ssd_options_free);
+                if (cparams.ssd_options && !auxiliary_options) {
+                    send_error(task, "failed to copy the decision context SSD settings");
+                    return;
+                }
+                cparams.ssd_options = auxiliary_options.get();
+                cparams.n_ctx = static_cast<uint32_t>(max_tokens);
+                cparams.n_seq_max = 1;
+                cparams.n_rs_seq = 0;
+                cparams.embeddings = false;
+                cparams.pooling_type = LLAMA_POOLING_TYPE_NONE;
+                text_decision_ctx.reset(llama_init_from_model(model, cparams));
+                llama_ssd_host_note_memory_change(ctx);
+                if (!text_decision_ctx) {
+                    send_error(task, "failed to allocate the decision context");
+                    return;
+                }
+                if (threadpool) {
+                    llama_attach_threadpool(text_decision_ctx.get(), threadpool.get(), threadpool_batch.get());
+                }
+            }
+            decision_ctx = text_decision_ctx.get();
+        }
+
+        if (!server_moe_phase_report(decision_ctx, "request_begin", task.id, max_tokens)) {
             send_error(task, "failed to prepare model memory for decision processing");
             return;
         }
 
-        auto memory = llama_get_memory(ctx);
+        auto memory = llama_get_memory(decision_ctx);
         try {
             auto result = std::make_unique<server_task_result_decision2>();
             result->id = task.id;
             std::vector<std::vector<float>> scores;
             scores.reserve(task.decisions.size());
-            const size_t ubatch = llama_n_ubatch(ctx);
+            const size_t ubatch = llama_n_ubatch(decision_ctx);
 
             if (decision2.label_head()) {
                 const server_tokens * previous = nullptr;
@@ -3028,7 +3062,7 @@ private:
                                     }
                                 }
                             }
-                            evaluate_decision_prompt(*prompt, ubatch, item.label_prompt_groups.get(), outputs);
+                            evaluate_decision_prompt(decision_ctx, *prompt, ubatch, item.label_prompt_groups.get(), outputs);
                             previous = prompt.get();
                         }
                         if (decision2.pooled_scorer()) {
@@ -3038,7 +3072,7 @@ private:
                             }
                             answer.assign(pooled, pooled + 2);
                         } else {
-                            append_decision_labels(item.label_tokens, answer, item.label_position);
+                            append_decision_labels(decision_ctx, item.label_tokens, answer, item.label_position);
                         }
                     }
                     const double elapsed_ms = (ggml_time_us() - started) / 1000.0;
@@ -3189,16 +3223,16 @@ private:
         }
 
         llama_memory_clear(memory, false);
-        server_moe_phase_report(ctx, "request_end", task.id);
+        server_moe_phase_report(decision_ctx, "request_end", task.id);
     }
 
-    void evaluate_decision_prompt(const server_tokens & prompt, size_t ubatch,
+    void evaluate_decision_prompt(llama_context * decision_ctx, const server_tokens & prompt, size_t ubatch,
             const std::vector<int32_t> * groups, std::vector<int8_t> & outputs, size_t final_batch_offset = 0) {
         const size_t count = prompt.size();
         if (decision2.noncausal_labels() && count > ubatch) {
             throw std::invalid_argument("the complete decision prompt must fit in one microbatch");
         }
-        llama_memory_clear(llama_get_memory(ctx), false);
+        llama_memory_clear(llama_get_memory(decision_ctx), false);
         const size_t width = llama_model_n_embd_inp(model);
         std::vector<float> rows;
         std::vector<llama_pos> positions;
@@ -3233,7 +3267,7 @@ private:
                 batch.pos = batch_positions.data();
                 batch.embd = rows.data() + offset * width;
             }
-            if (llama_decode_with_decision_order(ctx, batch, groups ? groups->data() + offset : nullptr) != 0) {
+            if (llama_decode_with_decision_order(decision_ctx, batch, groups ? groups->data() + offset : nullptr) != 0) {
                 throw std::runtime_error("failed to evaluate the decision prompt");
             }
             metrics.on_decoded(slots);
@@ -3250,7 +3284,7 @@ private:
         }
         auto outputs = options;
         outputs.back() = 1;
-        evaluate_decision_prompt(prompt, ubatch, nullptr, outputs, tail);
+        evaluate_decision_prompt(ctx, prompt, ubatch, nullptr, outputs, tail);
 
         const auto * query = llama_get_embeddings_ith(ctx, -1);
         const size_t width = llama_model_n_embd_out(model) / 2;
@@ -3274,9 +3308,9 @@ private:
         }
     }
 
-    void append_decision_labels(const std::vector<std::vector<llama_token>> & labels,
+    void append_decision_labels(llama_context * decision_ctx, const std::vector<std::vector<llama_token>> & labels,
             std::vector<float> & scores, int32_t position) {
-        const float * logits = llama_get_logits_ith(ctx, position);
+        const float * logits = llama_get_logits_ith(decision_ctx, position);
         if (!logits) {
             throw std::runtime_error("failed to read the decision labels");
         }
@@ -3462,7 +3496,7 @@ private:
             case SERVER_TASK_TYPE_EMBEDDING:
             case SERVER_TASK_TYPE_RERANK:
                 {
-                    if (decision2.supported()) {
+                    if (decision2.supported() && !decision2.also_generates_text()) {
                         send_error(task, "This decision model uses /v1/systemone", ERROR_TYPE_NOT_SUPPORTED);
                         break;
                     }
@@ -5068,6 +5102,7 @@ server_context_meta server_context::get_meta() const {
         /* has_inp_audio          */ impl->chat_params.allow_audio,
         /* has_audio_stream       */ impl->mctx && mtmd_support_audio_stream(impl->mctx),
         /* has_decision2          */ impl->decision2.supported(),
+        /* decisions_with_text     */ impl->decision2.also_generates_text(),
         /* json_webui_settings    */ impl->json_webui_settings,
         /* slot_n_ctx             */ impl->get_slot_n_ctx(),
         /* pooling_type           */ llama_pooling_type(impl->ctx),
@@ -6147,7 +6182,8 @@ void server_routes::init_routes() {
                     {"type", "model"},
                     {"description", ""},
                     {"tags", {""}},
-                    {"capabilities", meta->has_decision2 ? json({"decisions"}) :
+                    {"capabilities", meta->decisions_with_text ? json({"completion", "decisions"}) :
+                        meta->has_decision2 ? json({"decisions"}) :
                         (meta->has_mtmd ? json({"completion", "multimodal"}) : json({"completion"}))},
                     {"parameters", ""},
                     {"details", {
@@ -6184,7 +6220,7 @@ void server_routes::init_routes() {
         if (meta->has_decision2) {
             models["data"][0]["architecture"] = {
                 {"input_modalities", json::array({"text"})},
-                {"output_modalities", json::array({"decisions"})},
+                {"output_modalities", meta->decisions_with_text ? json::array({"text", "decisions"}) : json::array({"decisions"})},
             };
         }
 

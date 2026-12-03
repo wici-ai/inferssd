@@ -49,6 +49,7 @@ class server_decision2_context {
 public:
     void init(const llama_model * model);
     bool supported() const { return tmpl != nullptr; }
+    bool also_generates_text() const { return label_family == label_type::granite_switch; }
     bool joint_head() const { return is_joint; }
     bool lfm2_d1_omni() const { return is_d1_omni; }
     bool label_head() const { return label_family != label_type::none; }
@@ -69,7 +70,7 @@ public:
             const std::vector<std::vector<float>> & scores) const;
 
 private:
-    enum class label_type { none, openjev, pplx, vllm_d3, lev, nimble, lfm2_d1, lfm3_d1, lfm3_d1_omni, ocr_jev, h2o, kev };
+    enum class label_type { none, openjev, pplx, vllm_d3, lev, nimble, lfm2_d1, lfm3_d1, lfm3_d1_omni, ocr_jev, h2o, kev, granite_switch };
     bool lfm3_labels() const { return label_family == label_type::lfm3_d1 || label_family == label_type::lfm3_d1_omni; }
     bool liquid_labels() const { return label_family == label_type::lfm2_d1 || lfm3_labels(); }
     label_type label_family = label_type::none;

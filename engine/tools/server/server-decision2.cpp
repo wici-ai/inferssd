@@ -623,6 +623,7 @@ void server_decision2_context::init(const llama_model * model) {
         {"lfm2-d1", label_type::lfm2_d1}, {"lfm3-d1", label_type::lfm3_d1}, {"lfm3-d1-omni", label_type::lfm3_d1_omni},
         {"openbmb-minicpm-ocr-jev", label_type::ocr_jev},
         {"h2o-lightning", label_type::h2o}, {"kev", label_type::kev},
+        {"granite-switch", label_type::granite_switch},
     };
     if (auto found = label_types.find(type); found != label_types.end()) {
         label_family = found->second;
@@ -637,6 +638,9 @@ void server_decision2_context::init(const llama_model * model) {
     }
     if (label_family == label_type::h2o && architecture != "qwen35") {
         throw std::runtime_error("H2O Lightning requires a Qwen3.5 checkpoint");
+    }
+    if (also_generates_text() && architecture != "graniteswitch") {
+        throw std::runtime_error("Granite Switch decision metadata requires a Granite Switch checkpoint");
     }
     if (pointer_scorer() && (architecture != "qwen35" || llama_model_n_embd_out(model) < 2 ||
                 llama_model_n_embd_out(model) % 2 != 0)) {
@@ -971,6 +975,9 @@ std::vector<server_decision2_item> server_decision2_context::prepare_labels(cons
     if (pointer_scorer() && !files.empty()) {
         throw server_decision2_media_unsupported("Kev decision requests accept text and JSON state");
     }
+    if (also_generates_text() && !files.empty()) {
+        throw server_decision2_media_unsupported("Granite Switch decision requests accept text and JSON state");
+    }
     if (!files.empty() && !mctx) {
         throw server_decision2_media_unsupported("decision media requires a matching --mmproj");
     }
@@ -1049,7 +1056,8 @@ std::vector<server_decision2_item> server_decision2_context::prepare_labels(cons
         if (!liquid_labels() && item.options.size() > labels.size()) {
             throw std::invalid_argument("questions." + id + ": too many options for the decision model vocabulary");
         }
-        if ((label_family == label_type::openjev || liquid_labels() || h2o) && item.type == server_decision2_question_type::noul) {
+        if ((label_family == label_type::openjev || liquid_labels() || h2o || also_generates_text()) &&
+                item.type == server_decision2_question_type::noul) {
             std::swap(item.options[0], item.options[1]);
         }
         if (liquid_labels()) {

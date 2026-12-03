@@ -26,6 +26,10 @@ LLAMA_API llama_model * llama_model_load_paths_shared_weights(const std::vector<
 // Borrowed by the native projector. Its context must be freed before this one.
 LLAMA_API const ssd::runtime_services * llama_ssd_context_services(const llama_context * ctx);
 
+// Preserve the loaded model's SSD policy for an auxiliary context that has no
+// separate telemetry file. Free the snapshot with llama_ssd_options_free.
+LLAMA_API llama_ssd_options * llama_ssd_options_for_auxiliary_context(const llama_ssd_options * options);
+
 // The live host allocation room for a device that shares DRAM on a native SSD platform.
 LLAMA_API bool llama_ssd_shared_device_room(ggml_backend_dev_t device, uint64_t & available);
 LLAMA_API bool llama_ssd_host_room(uint64_t & available);

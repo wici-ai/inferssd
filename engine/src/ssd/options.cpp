@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "options.h"
+#include "../llama-ext.h"
 #include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/gpu/transport.h"
 #if defined(LLAMA_SSD_STORE)
@@ -103,6 +104,19 @@ void llama_ssd_options_set_layer_events(llama_ssd_options * options, bool enable
 }
 
 void llama_ssd_options_free(llama_ssd_options * options) { delete options; }
+
+llama_ssd_options * llama_ssd_options_for_auxiliary_context(const llama_ssd_options * options) {
+    if (!options) {
+        return nullptr;
+    }
+    try {
+        auto debug = options->debug;
+        debug.trace = debug.profile = false;
+        return new llama_ssd_options{options->settings, std::move(debug), {}, false};
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
+}
 
 bool llama_ssd_options_has_experts(const llama_ssd_options * options) {
     return options && !options->settings.sources()->empty();

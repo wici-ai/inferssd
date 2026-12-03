@@ -23,6 +23,7 @@ struct server_context_meta {
     bool has_inp_audio;
     bool has_audio_stream;
     bool has_decision2;
+    bool decisions_with_text;
     json json_webui_settings;
     int slot_n_ctx;
     enum llama_pooling_type pooling_type;

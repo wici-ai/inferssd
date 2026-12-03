@@ -117,7 +117,7 @@ On macOS, the complete 1B model translated a 39-frame recording. The native comm
 
 ## IBM Granite Switch
 
-Granite Switch GGUFs use the native text graph. The graph keeps adapter selections in the sequence KV cache and reads the selected LoRA weight slots through the CPU SSD path when weight streaming is enabled. The native text endpoints can process adapter control tokens. The converter preserves the Decision adapter metadata and System One template.
+Granite Switch GGUFs use the native text graph. The graph keeps adapter selections in the sequence KV cache and reads the selected LoRA weight slots through the CPU SSD path when weight streaming is enabled. Checkpoints with the embedded Decision adapter support both text generation and `/v1/systemone`. Decision requests use the checkpoint's System One template and keep their KV state separate from text generation.
 
 The port uses llama.cpp [Granite Switch support](https://github.com/ggml-org/llama.cpp/commit/157b81fe6dbfec7d7ce91ef7cd9c6bc0c218d6fe), the [MultiSwitch converter fix](https://github.com/ggml-org/llama.cpp/commit/59d5fad7c111d30a547d690b69235ed9e05c035d), and the [b12900 graph and converter](https://github.com/ggml-org/llama.cpp/tree/441d0459869d534e94919e61c2193b4b7e8ef4a4). IBM publishes the [Granite Switch 4.1 8B GGUF](https://huggingface.co/ibm-granite/granite-switch-4.1-8b-GGUF).
 
