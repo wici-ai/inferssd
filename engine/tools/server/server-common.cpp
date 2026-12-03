@@ -394,6 +394,13 @@ const llama_tokens & server_tokens::get_tokens() const {
     return tokens;
 }
 
+const llama_tokens * server_tokens::get_tokens_if_text_only() const {
+    if (!map_idx_to_media.empty() || std::find(tokens.begin(), tokens.end(), LLAMA_TOKEN_NULL) != tokens.end()) {
+        return nullptr;
+    }
+    return &tokens;
+}
+
 llama_tokens server_tokens::get_text_tokens() const {
     llama_tokens res;
     res.reserve(tokens.size());

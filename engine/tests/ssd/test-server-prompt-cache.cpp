@@ -878,6 +878,15 @@ static void test_kept_checkpoint_counts_against_the_limit() {
 }
 
 int main() {
+    for (bool multimodal : { false, true }) {
+        const llama_tokens text = { 1, 2, 3 };
+        const server_tokens plain(text, multimodal);
+        const auto * disk_tokens = plain.get_tokens_if_text_only();
+        require(disk_tokens && *disk_tokens == text, "text must be cacheable in either slot");
+        const server_tokens media(llama_tokens{ 1, LLAMA_TOKEN_NULL }, multimodal);
+        require(!media.get_tokens_if_text_only(), "media placeholders cannot identify an image on disk");
+    }
+
     test_prefix_dir_takes_only_this_models_files();
     test_writable_adapter_fingerprint();
     test_prefix_cache_outlives_the_cache_limits_and_newer_states();

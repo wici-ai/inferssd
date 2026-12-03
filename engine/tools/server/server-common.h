@@ -187,6 +187,9 @@ public:
     // for compatibility with speculative decoding, ctx shift, slot save/load
     const llama_tokens & get_tokens() const;
 
+    // Disk prompt files can represent only sequences without media chunks.
+    const llama_tokens * get_tokens_if_text_only() const;
+
     llama_tokens get_text_tokens() const;
 
     // for compatibility with speculative decoding
