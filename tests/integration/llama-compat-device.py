@@ -11,13 +11,18 @@ import socket
 import subprocess
 import sys
 import time
+import wave
+from array import array
 from pathlib import Path
 from urllib.request import ProxyHandler, Request, build_opener
 
 EMBEDDING = "ggml-org/embeddinggemma-2-GGUF:Q8_0"
+SPEECH = "ggml-org/Kokoro-82M-GGUF"
 SMALL_TEXT = "ggml-org/models-moved"
 SMALL_TEXT_REVISION = "499bc8821c6b12b4e53c5bffcb21ec206f212d81"
 SMALL_TEXT_FILE = "tinyllamas/stories260K.gguf"
+SMALL_SPEECH = "ggml-org/tiny-voca-GGUF"
+SMALL_SPEECH_REVISION = "cd50a37f77b8b75923624e1d70f9ea202fe4e969"
 LOCAL = build_opener(ProxyHandler({}))
 
 
@@ -126,7 +131,44 @@ def embedding_test(command, work, env):
     return {"model": EMBEDDING, "dimensions": 768, "cold_and_offline_match": True}
 
 
+def speech_test(command, work, env, model, source, voice):
+    audio = work / "speech.wav"
+    argv = [
+        command,
+        "llama",
+        "tts",
+        *source,
+        "-p",
+        "Testing local speech generation.",
+        "--tts-voice",
+        voice,
+        "--output",
+        str(audio),
+    ]
+    with (work / "speech.log").open("wb") as output:
+        subprocess.run(
+            argv,
+            env=env,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            check=True,
+            timeout=300,
+        )
+    with wave.open(str(audio)) as stream:
+        sample_rate, frames = stream.getframerate(), stream.getnframes()
+        if frames < sample_rate // 4 or stream.getsampwidth() != 2:
+            raise RuntimeError("speech model did not produce audio samples")
+        samples = array("h", stream.readframes(frames))
+        if sys.byteorder == "big":
+            samples.byteswap()
+        if max(map(abs, samples), default=0) < 16:
+            raise RuntimeError("speech model produced a silent waveform")
+    return {"model": model, "sample_rate": sample_rate, "frames": frames}
+
+
 def compact_test(command, work, env):
+    from inferssd.app.hub import download
+
     models = work / "models"
     text = server_query(
         command,
@@ -152,6 +194,17 @@ def compact_test(command, work, env):
     )
     if not text.get("content", "").strip() or not text.get("tokens_predicted", 0):
         raise RuntimeError("the pinned Hugging Face model did not generate text")
+    fetched = download(SMALL_SPEECH, SMALL_SPEECH_REVISION, models)
+    if fetched.projector is None:
+        raise RuntimeError("the pinned speech model had no projector")
+    spoken = speech_test(
+        command,
+        work,
+        env,
+        SMALL_SPEECH,
+        ["-m", str(fetched.model), "--mmproj", str(fetched.projector), "--offline"],
+        "F2",
+    )
     return {
         "completion": {
             "model": SMALL_TEXT,
@@ -159,6 +212,7 @@ def compact_test(command, work, env):
             "file": SMALL_TEXT_FILE,
             "tokens": text["tokens_predicted"],
         },
+        "speech": dict(spoken, revision=SMALL_SPEECH_REVISION, offline=True),
     }
 
 
@@ -171,7 +225,7 @@ def main():
     parser.add_argument(
         "--compact",
         action="store_true",
-        help="test a small, pinned text GGUF",
+        help="test small, pinned text and speech GGUFs",
     )
     args = parser.parse_args()
     command = str(args.command.resolve(strict=True))
@@ -197,6 +251,9 @@ def main():
         report.update(compact_test(command, work, env))
     else:
         report["embedding"] = embedding_test(command, work, env)
+        report["speech"] = speech_test(
+            command, work, env, SPEECH, ["-hf", SPEECH], "af_heart"
+        )
     result = json.dumps(report, indent=2) + "\n"
     (work / "result.json").write_text(result, encoding="utf-8")
     print(result, end="")

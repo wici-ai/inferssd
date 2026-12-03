@@ -74,3 +74,12 @@ struct mtmd_tiny_voca_graph {
 
     static ggml_tensor * run(ggml_context * ctx, const mtmd_tiny_voca & weights, ggml_tensor * input, bool duration, float eps);
 };
+
+struct mtmd_tiny_voca_context;
+MTMD_API mtmd_tiny_voca_context * mtmd_tiny_voca_init(const char * projector_path, const llama_model * model,
+        llama_context * ctx, size_t budget, int threads, const llama_model_params & placement,
+        bool projector_use_gpu);
+MTMD_API void mtmd_tiny_voca_free(mtmd_tiny_voca_context * ctx);
+MTMD_API std::string mtmd_tiny_voca_phonemize_word(const mtmd_tiny_voca_context * ctx, const std::string & word);
+MTMD_API std::vector<float> mtmd_tiny_voca_speak(const mtmd_tiny_voca_context * ctx, const std::string & phonemes,
+        const std::string & voice, float speed, uint32_t seed);

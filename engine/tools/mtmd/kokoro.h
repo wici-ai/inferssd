@@ -55,3 +55,11 @@ private:
     ggml_cgraph * build_f0n();
     ggml_cgraph * build_dec();
 };
+
+struct mtmd_kokoro_context;
+MTMD_API mtmd_kokoro_context * mtmd_kokoro_init(const char * path, const llama_model * model, llama_context * ctx,
+        const llama_model_params & placement, bool use_gpu);
+MTMD_API void mtmd_kokoro_free(mtmd_kokoro_context * ctx);
+MTMD_API const std::string & mtmd_kokoro_default_voice(const mtmd_kokoro_context * ctx);
+MTMD_API std::vector<float> mtmd_kokoro_speak(const mtmd_kokoro_context * ctx,
+        const std::string & phonemes, const std::string & voice, float speed, uint32_t seed);
