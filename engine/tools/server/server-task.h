@@ -31,6 +31,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_DECISION2,
+    SERVER_TASK_TYPE_TRANSCRIBE_RT,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -187,6 +188,13 @@ struct task_result_state {
         const common_chat_output_source * source = nullptr);
 };
 
+enum class server_audio_action {
+    start,
+    append,
+    commit,
+    finish,
+};
+
 struct server_task {
     int id = -1; // to be filled by server_queue
 
@@ -196,6 +204,8 @@ struct server_task {
     // used by SERVER_TASK_TYPE_CANCEL
     int id_target = -1;
 
+    server_audio_action audio_action = server_audio_action::start;
+    std::vector<float> audio_samples;
     int id_slot   = -1;
 
     // used by parallel sampling (multiple completions from same prompt)
@@ -580,6 +590,13 @@ struct server_task_result_rerank : server_task_result {
     int32_t n_tokens;
 
     virtual json to_json() override;
+};
+
+struct server_task_result_transcribe_rt : server_task_result {
+    std::vector<std::string> deltas;
+    bool ended = false;
+
+    json to_json() override { return {{"deltas", deltas}, {"ended", ended}}; }
 };
 
 struct server_task_result_decision2 : server_task_result {
