@@ -11,6 +11,7 @@
 #include "ssd/host-gather.h"
 #include "ssd/dense-homes.h"
 #include "ggml-ssd/gpu/shared-memory.h"
+#include "ggml-ssd/host/ledger-native.h"
 #include "ggml-ssd/platform/file.h"
 #include "ggml-ssd/stream/cpu-weights.h"
 #include "llama-io.h"
@@ -935,24 +936,55 @@ void llama_context::hold_dense_layers() {
     // what the GPU keeps free beside them: the settings' reserve, the ring the streamed matrices land in, and the
     // backend's work memory for a product of the largest matrix (a copy of it at 16 bits where it runs through BLAS);
     // the ring now is part of what is free for them
-    const size_t keep = ssd_runtime->services.gpu_reserve_bytes +
-        ssd::stream::runtime::ring_bytes_for(homes->largest()) + homes->largest_f16();
+    auto * host = ssd_runtime->host.get();
+    const bool unified = ssd::gpu::shares_host_memory(homes->device());
+    if (unified && !host) { return; }
+    auto * shared = unified ? host : nullptr;
+    const uint64_t product = homes->largest_f16();
+    const uint64_t future_device = ssd::host::add(ssd_runtime->services.gpu_reserve_bytes, product);
+    const uint64_t ring = ssd::stream::runtime::ring_bytes_for(homes->largest(), ssd_runtime->stream.ring_weights());
+    const uint64_t current_ring = ssd_runtime->stream.ring_bytes();
+    const uint64_t pending_ring = shared ? ring - std::min(ring, current_ring) : ring;
+    const uint64_t keep = ssd::host::add(future_device, pending_ring);
+    auto commit = homes->commit_request(host, future_device, ring, current_ring);
     size_t free = 0, total = 0;
     ggml_backend_dev_memory(homes->device(), &free, &total);
-    free += ssd_runtime->stream.ring_bytes();
-    if (free < keep || free - keep < homes->next_bytes()) {
+    if (!shared) { free += current_ring; }
+    if (free < keep || free - keep < homes->next_bytes() || !homes->commit_fits(commit, homes->next_bytes())) {
         return;
     }
+    ssd::host::allocation_ticket staging;
+    uint64_t promotion_budget = SIZE_MAX;
+    if (shared) {
+        // Shared device copies consume the same host memory as CPU SSD weights.
+        // Keep the unmaterialized portion of that staging plan and the future
+        // device workspace charged while optional dense copies are attempted.
+        const auto cpu_staging = ggml_ssd_weights_unallocated_bytes(model.ssd_weights());
+        const uint64_t shared_work = ssd::host::add(cpu_staging, ssd::host::add(product, pending_ring));
+        auto pending = shared->take(shared_work, 0, ssd::host::requester::gpu_tier);
+        if (!pending) {
+            LLAMA_LOG_INFO("%s: shared host budget keeps optional dense weights on SSD: %s\n", __func__, pending.error.c_str());
+            return;
+        }
+        promotion_budget = pending.value.observation().surplus();
+        staging = std::move(pending.value);
+    }
     if (sched) { ggml_backend_sched_synchronize(sched.get()); }
-    // the ring was cut for every matrix streamed: a new one for those that still stream
-    ssd_runtime->stream.release_ring();
+    // A shared-device ring stays allocated while its outstanding capacity is
+    // priced against host memory. Discrete placement can reuse it immediately.
+    if (!shared) { ssd_runtime->stream.release_ring(); }
+    commit.allocated_ring = ssd_runtime->stream.ring_bytes();
     ggml_backend_dev_memory(homes->device(), &free, &total);
     const size_t pinned_before = homes->pinned_bytes();
-    homes->hold(free > keep ? free - keep : 0, ssd_runtime->host.get());
+    const auto budget = size_t(std::min<uint64_t>(free > keep ? free - keep : 0, promotion_budget));
+    const size_t placed = homes->hold(budget, host, shared, commit);
+    if (shared && !placed) { return; }
     if (homes->pinned_bytes() != pinned_before && ssd_runtime->host) {
         (void) ssd_runtime->host->note_known_memory_change(); // the held layers' pinned copies went
     }
     pin_dense_layers();
+    staging.cancel();
+    if (shared) { ssd_runtime->stream.release_ring(); }
     LLAMA_LOG_INFO("%s: %s holds %.2f GiB of the layers' matrices, %.2f GiB stream (%.2f GiB of them pinned; "
             "%.2f GiB free, %.2f GiB kept)\n", __func__, ggml_backend_dev_name(homes->device()),
             homes->held_bytes() / 1073741824.0, homes->streamed_bytes() / 1073741824.0,
@@ -963,7 +995,7 @@ void llama_context::hold_dense_layers() {
     sched_reserve();
 }
 
-bool llama_context::give_dense_layers(size_t bytes) {
+bool llama_context::give_dense_layers(size_t bytes, bool host_commit_pressure) {
     llama_dense_homes * homes = model.dense_homes();
     if (!homes || homes->held_bytes() == 0 || !ssd_runtime) {
         return false;
@@ -972,11 +1004,15 @@ bool llama_context::give_dense_layers(size_t bytes) {
     if (sched) { ggml_backend_sched_synchronize(sched.get()); }
     const uint64_t ring = ssd::stream::runtime::ring_bytes_for(homes->largest());
     const uint64_t ring_now = ssd_runtime->stream.ring_bytes();
-    const size_t given = homes->give_back(bytes + size_t(ring > ring_now ? ring - ring_now : 0));
+    const uint64_t pending_ring = !host_commit_pressure && ring > ring_now ? ring - ring_now : 0;
+    const size_t given = homes->give_back(size_t(std::min<uint64_t>(ssd::host::add(bytes, pending_ring), SIZE_MAX)));
     if (!given) {
         return false;
     }
-    pin_dense_layers();
+    // A shared-commit giveback already priced the ring. Keep the released
+    // capacity available to the host instead of replacing it with pinned copies.
+    if (host_commit_pressure) { host_note_memory_change(); }
+    else { pin_dense_layers(); }
     LLAMA_LOG_INFO("%s: %s gave back %.2f GiB of the layers' matrices for %.2f MiB: %.2f GiB held, %.2f GiB stream "
             "(%.2f GiB of them pinned)\n", __func__, ggml_backend_dev_name(homes->device()), given / 1073741824.0,
             bytes / 1048576.0, homes->held_bytes() / 1073741824.0, homes->streamed_bytes() / 1073741824.0,
@@ -1224,6 +1260,9 @@ void llama_context::sched_reserve() {
                 cparams.pipeline_parallel = false;
                 sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
     if (ssd_runtime) { ssd_runtime->stream.attach(sched.get()); }
+    if (cpu_sink_runtime && cpu_sink_runtime->uses_gpu_residency_tier()) {
+        ggml_backend_sched_set_cpu_gpu_overlap(sched.get(), false);
+    }
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
             }
             if (!gf) {
@@ -1341,8 +1380,34 @@ bool llama_context::host_reserve(size_t bytes) {
 }
 
 ssd::result<ssd::host::allocation_ticket> llama_context::host_take(size_t bytes) {
-    if (!cpu_sink_runtime) { return {}; }
-    return cpu_sink_runtime->primary().take_room(bytes);
+    auto * host = ssd_runtime ? ssd_runtime->host.get() : nullptr;
+    auto * homes = model.dense_homes();
+    const auto dev = bytes && host && ssd_runtime->services.gpu_transport && homes ? homes->device() : nullptr;
+    const bool unified = dev && ssd::gpu::shares_host_memory(dev);
+    const bool wddm = dev && llama_ssd_device_charges_host_commit(dev);
+    const auto take = [&]() -> ssd::result<ssd::host::allocation_ticket> {
+        if (cpu_sink_runtime) { return cpu_sink_runtime->primary().take_room(bytes); }
+        return unified || wddm ? host->take(bytes) : ssd::result<ssd::host::allocation_ticket>{};
+    };
+    if (!unified && !wddm) { return take(); }
+
+    return ssd::host::take_with_dense_giveback(unified, take, [&](const auto & grant) -> uint64_t {
+#if defined(_WIN32)
+        // A successful ticket has already charged the requested bytes.
+        if (wddm) {
+            return host->wddm_commit_room(grant ? 0 : bytes, 0, 0, ssd::host::requester::outside).shortage;
+        }
+#else
+        (void) grant;
+#endif
+        return 0;
+    }, [&](uint64_t shortage) {
+        // Replacing a resident layer requires a streaming ring. Preserve the
+        // portion already committed; giveback will not repin the released copy.
+        const uint64_t ring = ssd::stream::runtime::ring_bytes_for(homes->largest(), ssd_runtime->stream.ring_weights());
+        const uint64_t pending_ring = ring - std::min(ring, ssd_runtime->stream.ring_bytes());
+        return give_dense_layers(size_t(std::min<uint64_t>(ssd::host::add(shortage, pending_ring), SIZE_MAX)), true);
+    });
 }
 
 void llama_context::host_note_memory_change() noexcept {
@@ -1521,6 +1586,9 @@ void llama_context::make_scheduler(size_t max_nodes) {
 
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
     if (ssd_runtime) { ssd_runtime->stream.attach(sched.get()); }
+    if (cpu_sink_runtime && cpu_sink_runtime->uses_gpu_residency_tier()) {
+        ggml_backend_sched_set_cpu_gpu_overlap(sched.get(), false);
+    }
     sched_max_nodes = max_nodes;
 }
 
@@ -5163,10 +5231,6 @@ llama_pos llama_state_seq_pos_min_at(llama_context * ctx, llama_seq_id seq_id, i
 
 bool llama_host_reserve(llama_context * ctx, size_t bytes) {
     return ctx->host_reserve(bytes);
-}
-
-const ssd::runtime_services * llama_ssd_context_services(const llama_context * ctx) {
-    return ctx ? ctx->ssd_services() : nullptr;
 }
 
 llama_ssd_host_reservation * llama_ssd_host_reserve(

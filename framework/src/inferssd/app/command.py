@@ -9,6 +9,7 @@ import os
 import sys
 import uuid
 from pathlib import Path
+from typing import Optional
 
 from inferssd.app.hub import download, selection
 from inferssd.configuration.settings import host_platform, schema
@@ -127,14 +128,14 @@ def memory_budget() -> int:
     return physical_memory()
 
 
-def default_policy(state: Path) -> dict[str, object]:
+def default_policy(state: Path, *, memory_bytes: Optional[int] = None) -> dict[str, object]:
     """The whole machine (or container): the engine uses what is available and keeps its own
     margin."""
     return {
         "platform": host_platform(),
         "lock_path": str(state / "runtime.lock"),
         "stop_path": str(state / "runtime.stop"),
-        "memory_budget_bytes": memory_budget(),
+        "memory_budget_bytes": memory_budget() if memory_bytes is None else memory_bytes,
         "minimum_memlock_bytes": 0,
         "cleanup_seconds": 30,
     }

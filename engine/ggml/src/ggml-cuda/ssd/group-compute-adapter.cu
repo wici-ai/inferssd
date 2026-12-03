@@ -35,7 +35,12 @@ using mm_destroy_fn = void (*)(void *);
 using mm_release_fn = void (*)(void *);
 using mm_device_bytes_fn = size_t (*)(void *);
 
+struct cuda_memory_refused : std::runtime_error { using std::runtime_error::runtime_error; };
+
 void cuda_check(cudaError_t rc, const char * operation) {
+    if (rc == cudaErrorMemoryAllocation) {
+        throw cuda_memory_refused(std::string(operation) + ": " + cudaGetErrorString(rc));
+    }
     if (rc != cudaSuccess) {
         throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(rc));
     }
@@ -244,15 +249,18 @@ struct group_engine {
         // up and gate: hidden rows of latent values; down: latent rows of hidden values. Every format's products (the
         // reservations add up; a gate of up's type shares up's), and operands as large as the largest format's.
         size_t up_operand_bytes = 0, gate_operand_bytes = 0, down_operand_bytes = 0;
+        const auto reserve_products = [&](int type, int r, int c, bool raw) {
+            const auto status = ggml_cuda_moe_stream_mm_reserve_layout_checked(mm_context, type, r, c, chunk, stream, raw);
+            if (status != cudaSuccess) {
+                mm_release(mm_context);
+                cuda_check(status, "CUDA grouped expert product reservation");
+            }
+        };
         for (const auto & f : formats) {
             const bool raw_up = f.raw(SSD_EXPERT_UP), raw_gate = f.raw(SSD_EXPERT_GATE), raw_down = f.raw(SSD_EXPERT_DOWN);
-            if (!ggml_cuda_moe_stream_mm_reserve_layout(mm_context, f.up, hidden, latent, chunk, stream, raw_up) ||
-                    (f.split_gate() && !ggml_cuda_moe_stream_mm_reserve_layout(mm_context, f.gate, hidden, latent,
-                        chunk, stream, raw_gate)) ||
-                    !ggml_cuda_moe_stream_mm_reserve_layout(mm_context, f.down, latent, hidden, chunk, stream, raw_down)) {
-                mm_release(mm_context);
-                throw std::runtime_error("CUDA grouped expert product reservation");
-            }
+            reserve_products(f.up, hidden, latent, raw_up);
+            if (f.split_gate()) { reserve_products(f.gate, hidden, latent, raw_gate); }
+            reserve_products(f.down, latent, hidden, raw_down);
             up_operand_bytes = std::max(up_operand_bytes,
                 ggml_cuda_moe_stream_mm_operand_bytes_layout(mm_context, f.up, latent, chunk, raw_up));
             if (f.split_gate()) {
@@ -272,7 +280,7 @@ struct group_engine {
             scratch = nullptr;
             scratch_bytes = 0;
             mm_release(mm_context);
-            throw std::runtime_error(std::string("cudaMalloc grouped scratch: ") + cudaGetErrorString(rc));
+            cuda_check(rc, "cudaMalloc grouped scratch");
         }
         char * p = scratch;
         auto take = [&](size_t bytes) { char * q = p; p += bytes; return q; };
@@ -611,6 +619,10 @@ int reserve(void * context, int rows, int routes, char * error, size_t error_siz
         if (!context) { throw std::runtime_error("null grouped VRAM engine"); }
         static_cast<group_engine *>(context)->reserve(rows, routes);
         return 0;
+    } catch (const cuda_memory_refused & e) {
+        (void) cudaGetLastError();
+        fail(e, error, error_size);
+        return VRAM_GROUP_RESERVE_NO_MEMORY;
     } catch (const std::exception & e) { return fail(e, error, error_size); }
 }
 

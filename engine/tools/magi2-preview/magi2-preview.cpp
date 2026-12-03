@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "llama-magi2.h"
 #include "common.h"
-#include "fit.h"
 #include "ggml-cpu.h"
 #include "llama-ext.h"
 #include "models/magi2-preview-conditioning.h"
@@ -206,17 +205,8 @@ conditioning encode_text(const char * path, const std::string & prompt, const st
     params.cpuparams_batch.n_threads = batch_threads;
     params.ssd_enabled = true;
     params.ssd_options = std::move(ssd);
-    uint64_t host_room = 0;
-    // The native fitter charges the actual device commitment after placement.
-    if (llama_ssd_host_room_after_device_fit(host_room, 0)) {
-        // A long text request leaves room for pressure changes across physical batches on a shared Metal GPU.
-        auto * metal = ggml_backend_dev_by_name("MTL0");
-        uint64_t shared_room = 0;
-        if (params.n_batch > params.n_ubatch && metal && llama_ssd_shared_device_room(metal, shared_room)) {
-            host_room = common_ssd_weight_room(std::min(host_room, shared_room));
-        }
-        params.ssd_weight_auto_host_bytes = host_room;
-    }
+    // Let the shared GGUF fitter size staging against the live host and this request's graph.
+    params.ssd_weight_auto_host_bytes = UINT64_MAX;
     if (reserve_mib >= 0 && llama_supports_gpu_offload()) {
         std::fill(params.fit_params_target.begin(), params.fit_params_target.end(), size_t(reserve_mib) << 20);
     }

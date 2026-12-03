@@ -2389,7 +2389,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--ssd-weight-auto-host-bytes"}, "N",
         "size SSD staging after native model placement, with at most N available host bytes",
         [](common_params & params, const std::string & value) {
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
             if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
                 throw std::invalid_argument("automatic SSD host limit must be a byte count");
             }
@@ -2398,7 +2398,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
 #else
             GGML_UNUSED(params);
             GGML_UNUSED(value);
-            throw std::invalid_argument("automatic SSD weight placement requires Windows or macOS");
+            throw std::invalid_argument("automatic SSD weight placement requires Linux, macOS, or Windows");
 #endif
         }));
     add_opt(common_arg(

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "magi2-preview-model.h"
+// The CPU file buffer and GPU transport share the source index but own distinct read lifetimes.
+#include "ggml-ssd/stream/cpu-weights.h"
 
 #if defined(LLAMA_SSD_STORE)
 #include "llama-impl.h"
@@ -16,6 +18,7 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -94,14 +97,6 @@ ggml_context * metadata_context(size_t n) {
     return ctx;
 }
 
-std::vector<ssd::store::safetensor_resident_tensor> block_tensors(
-        const llama_magi2_preview_schema & schema, int32_t layer) {
-    const size_t first = layer == 0 ? 0 : schema.block_ends.at(size_t(layer - 1));
-    const size_t end = schema.block_ends.at(size_t(layer));
-    return {schema.resident.begin() + first, schema.resident.begin() + end};
-}
-
-
 } // namespace
 
 const llama_magi2_preview_schema & llama_magi2_preview_tensor_schema() {
@@ -120,31 +115,33 @@ size_t llama_magi2_preview_resident_bytes(ggml_backend_buffer_type_t buft, bool 
     return ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
 }
 
-uint64_t llama_magi2_preview_stream_workspace(uint64_t request_bytes) {
+size_t llama_magi2_preview_cpu_weight_budget(const ssd::host::room & room, uint64_t resident_request,
+        uint64_t matrix_bytes) {
+    const uint64_t minimum = ggml_ssd_weights_minimum_budget();
+    const uint64_t available = room.system || room.cgroup != ssd::host::room_unreadable ? room.surplus() : 0;
+    const uint64_t optional = available - std::min(available, resident_request);
+    const uint64_t maximum = std::min<uint64_t>(SIZE_MAX, ssd::host::add(matrix_bytes, minimum));
+    return size_t(std::clamp(optional, minimum, maximum));
+}
+
+uint64_t llama_magi2_preview_stream_workspace(uint64_t request_bytes, unsigned ring_weights) {
     const auto & schema = llama_magi2_preview_tensor_schema();
     const auto matrix = schema.largest_streamed_matrix_bytes;
-    const auto ring_workspace = ssd::stream::runtime::ring_bytes_for(matrix) + matrix;
+    const auto ring_workspace = ssd::stream::runtime::ring_bytes_for(matrix, ring_weights) + matrix;
     return schema.largest_block_bytes + ring_workspace + request_bytes;
 }
 
-struct llama_magi2_preview_model::mapped_shard {
-    mapped_shard(int buffered, int direct, size_t bytes, bool require_direct)
-        : direct(direct), bytes(bytes), base(ssd::platform::map_readonly(buffered, bytes)),
-          buffer(base ? ggml_backend_cpu_buffer_from_ptr(base, bytes) : nullptr, ggml_backend_buffer_free) {
-        if (buffer) {
-            ggml_backend_buffer_set_usage(buffer.get(), require_direct ?
-                GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT : GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+unsigned llama_magi2_preview_ring_weights(uint64_t device_budget, uint64_t mandatory_bytes, uint64_t request_bytes) {
+    constexpr unsigned preferred = ssd::stream::runtime::default_ring_weights;
+    if (!device_budget) { return preferred; }
+    if (device_budget < mandatory_bytes) { return 0; }
+    for (unsigned weights = preferred; weights > 0; weights /= 2) {
+        if (llama_magi2_preview_stream_workspace(request_bytes, weights) <= device_budget - mandatory_bytes) {
+            return weights;
         }
     }
-    ~mapped_shard() {
-        buffer.reset();
-        if (base) { (void) ssd::platform::unmap_view(base, bytes); }
-    }
-    const int direct;
-    const size_t bytes;
-    void * const base;
-    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer;
-};
+    return 0;
+}
 
 llama_magi2_preview_model::llama_magi2_preview_model()
     : expert_ctx_(nullptr, ggml_free) {}
@@ -189,6 +186,56 @@ void llama_magi2_preview_model::bind_experts(llama_ssd_context & runtime, llama_
     group.add(epoch, routed_, runtime.settings, runtime.services, runtime.sources);
 }
 
+void llama_magi2_preview_model::bind_cpu_matrix_extents(size_t budget, ssd::host::context_client & host,
+        ggml_backend_dev_t device) {
+    const auto & schema = llama_magi2_preview_tensor_schema();
+    auto weights = std::shared_ptr<ggml_ssd_weights>(ggml_ssd_weights_create(budget), ggml_ssd_weights_free);
+    if (!weights) { throw std::runtime_error("cannot create the MAGI-2 CPU SSD weight reader"); }
+    std::map<int, ggml_backend_buffer_t> opened;
+    uint64_t streamed_bytes = 0;
+    for (size_t i = 0; i < schema.resident.size(); ++i) {
+        const auto & spec = schema.resident[i];
+        if (!streams_matrix(spec)) { continue; }
+        auto * tensor = llama_ssd_resident_tensor_metadata(streamed_ctx_.get(), spec);
+        const size_t bytes = ggml_nbytes(tensor);
+        int buffered = -1, direct = -1;
+        uint64_t offset = 0;
+        if (!source_->resident_file_extent(spec.name.c_str(), bytes, buffered, direct, offset)) {
+            throw std::runtime_error("missing verified MAGI-2 CPU matrix extent: " + spec.name);
+        }
+        auto & buffer = opened[direct];
+        if (!buffer) {
+            uint64_t extent = 0;
+            if (!ssd::platform::file_size(buffered, extent) || !extent || extent > SIZE_MAX) {
+                throw std::runtime_error("invalid size of a verified MAGI-2 CPU shard");
+            }
+            buffer = ggml_ssd_buffer_from_direct(weights.get(), direct, 0, size_t(extent));
+            if (!buffer) { throw std::runtime_error("cannot open the verified MAGI-2 CPU SSD weight buffer"); }
+            cpu_weight_buffers_.emplace_back(buffer, ggml_backend_buffer_free);
+        }
+        const size_t extent = ggml_backend_buffer_get_size(buffer);
+        if (offset > extent || bytes > extent - offset || ggml_backend_tensor_alloc(buffer, tensor,
+                static_cast<char *>(ggml_backend_buffer_get_base(buffer)) + offset) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("invalid direct MAGI-2 CPU SSD matrix extent: " + spec.name);
+        }
+        if (dense_homes_) {
+            const auto block = std::upper_bound(schema.block_ends.begin(), schema.block_ends.end(), i);
+            if (block == schema.block_ends.end()) { throw std::logic_error("MAGI-2 matrix outside a transformer block"); }
+            const auto layer = int32_t(block - schema.block_ends.begin());
+            dense_homes_->add(layer, device, tensor);
+            layer_matrices_[layer] = tensor;
+        }
+        streamed_bytes += bytes;
+    }
+    const auto reclaim = host.set_file_weight_reclaimer([file = std::weak_ptr<ggml_ssd_weights>(weights)](uint64_t bytes) {
+        if (auto active = file.lock()) { ggml_ssd_weights_reclaim(active.get(), bytes); }
+    });
+    if (!reclaim) { throw std::runtime_error(reclaim.error); }
+    cpu_weights_ = std::move(weights);
+    LLAMA_LOG_INFO("MAGI-2 native CPU dense SSD placement: %llu matrix bytes, %zu-byte reader budget\n",
+        (unsigned long long) streamed_bytes, budget);
+}
+
 void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_backend_t cpu,
         ggml_backend_buffer_type_t resident_type, uint64_t device_budget, uint64_t request_bytes) {
     if (materialized() || runtime.source_owner.get() != source_.get() || !cpu || !resident_type) {
@@ -204,11 +251,19 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
     const bool host = ggml_backend_buft_is_host(resident_type);
     auto * dev = ggml_backend_buft_get_device(resident_type);
     const auto & services = runtime.services_for(dev);
-    if (!host && (!dev || !services.gpu)) {
-        throw std::runtime_error("attach the resident GPU to the native SSD context before MAGI-2 materialization");
+    if (!host && !dev) {
+        throw std::runtime_error("MAGI-2 resident buffer type has no device");
     }
     const auto reserve = [&](uint64_t host_bytes, uint64_t device_bytes) {
-        return api->take_room(nullptr, &runtime.settings, &services, host_bytes, device_bytes, UINT64_MAX);
+        auto room = api->take_room(nullptr, &runtime.settings, &services, host_bytes, device_bytes, UINT64_MAX);
+        if (!room) {
+            const auto & observed = room.value.observation();
+            LLAMA_LOG_INFO("MAGI-2 resident admission: %llu host bytes, %llu device bytes, %llu available system bytes, "
+                    "%llu bytes short of the allocation limit\n", (unsigned long long) host_bytes,
+                    (unsigned long long) device_bytes, (unsigned long long) observed.available,
+                    (unsigned long long) observed.limits_shortage);
+        }
+        return room;
     };
     const auto note = [&] { if (services.host) { (void) services.host->note_known_memory_change(); } };
     const auto load = [&](const std::vector<ssd::store::safetensor_resident_tensor> & tensors) {
@@ -218,26 +273,49 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
     if (device_budget && !can_stream) {
         throw std::invalid_argument("MAGI-2 device streaming requires a native dense weight transport");
     }
-    if (!device_budget) {
-        try {
-            resident_.push_back(load(schema.resident));
-            return;
-        } catch (const llama_ssd_resident_allocation_error &) {
-            if (!can_stream || !request_bytes) { throw; }
-        }
+    if (!host && !can_stream) {
+        resident_.push_back(load(schema.resident));
+        return;
     }
 
     std::vector<ssd::store::safetensor_resident_tensor> always_resident;
     for (const auto & spec : schema.resident) {
         if (!streams_matrix(spec)) { always_resident.push_back(spec); }
     }
+    size_t cpu_budget = 0;
+    // A matrix left on CPU by the shared scheduler still has its verified
+    // direct-file backing, even when other operations run on the device.
+    if (host || can_stream) {
+        if (!services.host || !api->attach_services(cpu, &services)) {
+            throw std::runtime_error("cannot attach MAGI-2 CPU SSD host admission");
+        }
+        if (!api->cache_make_room(nullptr, &runtime.settings, &services, 0, 0)) {
+            throw std::runtime_error("cannot configure MAGI-2 CPU host admission");
+        }
+        const auto current = services.host->measure(0, true);
+        const uint64_t resident_request = ssd::host::add(llama_magi2_preview_resident_bytes(resident_type, true), request_bytes);
+        // File-backed matrices allocate only on execution, when the request graph
+        // and expert scratch already hold their tickets. Optional cache entries
+        // remain reclaimable even when the whole set would fit at session open.
+        cpu_budget = llama_magi2_preview_cpu_weight_budget(current ? current.value : ssd::host::room{},
+            resident_request, schema.resident_bytes - schema.always_resident_bytes);
+    }
     auto auxiliary = load(always_resident);
     const auto auxiliary_bytes = ggml_backend_buffer_get_size(auxiliary.buffer.get());
     if (device_budget && (auxiliary_bytes >= device_budget || request_bytes > device_budget - auxiliary_bytes)) {
         throw std::runtime_error("MAGI-2 device budget cannot hold the aligned resident parameters and request tensors");
     }
+    // Direct native callers can probe a smaller budget than the catalog's
+    // conservative floor. The real scheduler still has to admit a full graph.
+    const unsigned ring_weights = std::max(1u,
+        llama_magi2_preview_ring_weights(device_budget, auxiliary_bytes, request_bytes));
 
     streamed_ctx_.reset(metadata_context(schema.resident.size() - always_resident.size()));
+    if (host) {
+        bind_cpu_matrix_extents(cpu_budget, *services.host, nullptr);
+        resident_.push_back(std::move(auxiliary));
+        return;
+    }
     dense_homes_ = std::make_unique<llama_dense_homes>();
     using shared_dense = bool (*)(ggml_backend_dev_t);
     const auto shared = reinterpret_cast<shared_dense>(ggml_backend_reg_get_proc_address(
@@ -253,55 +331,26 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
         });
     }
     layer_matrices_.resize(layer_count, nullptr);
-    std::map<int, mapped_shard *> opened;
-    for (int32_t layer = 0; layer < layer_count; ++layer) {
-        for (const auto & spec : block_tensors(schema, layer)) {
-            if (!streams_matrix(spec)) { continue; }
-            auto * tensor = llama_ssd_resident_tensor_metadata(streamed_ctx_.get(), spec);
-            const size_t bytes = ggml_nbytes(tensor);
-            uint64_t offset = 0;
-            int buffered = -1, direct = -1;
-            if (!source_->resident_file_extent(spec.name.c_str(), bytes, buffered, direct, offset)) {
-                throw std::runtime_error("missing verified MAGI-2 matrix extent: " + spec.name);
-            }
-            auto found = opened.find(direct);
-            if (found == opened.end()) {
-                uint64_t length = 0;
-                if (!ssd::platform::file_size(buffered, length) || !length || length > SIZE_MAX) {
-                    throw std::runtime_error("invalid size of a verified MAGI-2 shard");
-                }
-                auto shard = std::make_unique<mapped_shard>(buffered, direct, length, require_direct);
-                if (!shard->buffer) { throw std::runtime_error("cannot map verified MAGI-2 shard"); }
-                found = opened.emplace(direct, shard.get()).first;
-                mapped_shards_.push_back(std::move(shard));
-            }
-            auto * shard = found->second;
-            if (offset > shard->bytes || bytes > shard->bytes - offset ||
-                    ggml_backend_tensor_alloc(shard->buffer.get(), tensor,
-                        static_cast<char *>(shard->base) + offset) != GGML_STATUS_SUCCESS) {
-                throw std::runtime_error("invalid mapped MAGI-2 matrix extent: " + spec.name);
-            }
-            dense_homes_->add(layer, dev, tensor);
-            layer_matrices_[layer] = tensor;
-        }
-    }
+    bind_cpu_matrix_extents(cpu_budget, *services.host, dev);
     dense_homes_->finish();
 
     std::vector<ssd::gpu::stream_file> files;
-    files.reserve(mapped_shards_.size());
-    for (const auto & shard : mapped_shards_) {
-        const int fd = ssd::platform::duplicate_fd(shard->direct);
+    files.reserve(cpu_weight_buffers_.size());
+    for (const auto & buffer : cpu_weight_buffers_) {
+        const int fd = ssd::platform::duplicate_fd(ggml_ssd_weight_fd(buffer.get()));
         if (fd < 0) {
             for (const auto & file : files) { ssd::platform::close_fd(file.fd); }
             throw std::runtime_error("cannot retain verified MAGI-2 shard for the shared direct transport");
         }
-        files.push_back({shard->base, shard->bytes, fd});
+        files.push_back({ggml_backend_buffer_get_base(buffer.get()),
+            ggml_backend_buffer_get_size(buffer.get()), fd});
     }
     if (!runtime.stream.stream_files(files.data(), files.size())) {
         throw std::runtime_error("cannot register MAGI-2 file extents with the shared dense transport");
     }
     runtime.stream.set_repeat_graphs(false);
-    if (require_direct) { runtime.stream.use_file_weights(); }
+    runtime.stream.set_ring_weights(ring_weights);
+    runtime.stream.use_file_weights();
     stream_ = &runtime.stream;
     if (services.gpu->device_is_unified(services.gpu_device)) { shared_dense_room_ = services.host; }
     resident_.push_back(std::move(auxiliary));
@@ -309,7 +358,20 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
     retained_device_bytes_ = auxiliary_bytes;
 }
 
-void llama_magi2_preview_model::hold_dense(uint64_t workspace, uint64_t extra_room) {
+uint64_t llama_magi2_preview_model::dense_ring_requirement() const {
+    if (!dense_homes_ || !stream_) { return 0; }
+    // The measured graph templates have established the largest live ring.
+    // If it was released during a retry, price the selected width until its next reservation.
+    if (const auto allocated = stream_->ring_bytes()) { return allocated; }
+    const auto buft = ggml_backend_dev_buffer_type(dense_homes_->device());
+    const auto alignment = ggml_backend_buft_get_alignment(buft);
+    const auto matrix = (dense_homes_->largest() + alignment - 1) / alignment * alignment;
+    return std::min(llama_magi2_preview_tensor_schema().largest_block_bytes,
+        ssd::stream::runtime::ring_bytes_for(matrix, stream_->ring_weights()));
+}
+
+void llama_magi2_preview_model::hold_dense(uint64_t workspace, uint64_t pending_device, uint64_t pending_host,
+        const ssd::runtime_services & services) {
     if (!needs_dense_placement()) { return; }
     if (!device_workspace_fits(workspace)) {
         throw std::runtime_error("MAGI-2 graph cannot fit the configured device budget");
@@ -317,9 +379,22 @@ void llama_magi2_preview_model::hold_dense(uint64_t workspace, uint64_t extra_ro
     auto * dev = dense_homes_->device();
     size_t free = 0, total = 0;
     ggml_backend_dev_memory(dev, &free, &total);
-    uint64_t room = free > extra_room ? free - extra_room : 0;
+    const auto future_device = ssd::host::add(pending_device, services.gpu_reserve_bytes);
+    const auto future_commit = ssd::host::add(future_device, pending_host);
+    const auto commit = dense_homes_->commit_request(services.host, future_commit,
+        dense_ring_requirement(), stream_ring_bytes());
+    uint64_t room = free > future_device ? free - future_device : 0;
     if (device_budget_) { room = std::min(room, device_budget_ - retained_device_bytes_ - workspace); }
-    retained_device_bytes_ += dense_homes_->hold(size_t(room), nullptr, shared_dense_room_);
+    ssd::host::allocation_ticket deferred_pass;
+    if (shared_dense_room_ && (pending_device || pending_host)) {
+        // Hold both parts of the future pass in the shared host ledger while
+        // every optional layer asks for room. The provider will obtain its own
+        // ticket when the buffers are actually allocated.
+        auto reservation = shared_dense_room_->take(pending_host, pending_device, ssd::host::requester::pass);
+        if (reservation) { deferred_pass = std::move(reservation.value); }
+        else { room = 0; }
+    }
+    retained_device_bytes_ += dense_homes_->hold(size_t(room), nullptr, shared_dense_room_, commit);
     dense_placed_ = true;
     LLAMA_LOG_INFO("MAGI-2 shared dense placement on %s: %.2f MiB resident, %.2f MiB streamed\n",
         ggml_backend_dev_name(dev), retained_device_bytes_ / 1048576.0, dense_homes_->streamed_bytes() / 1048576.0);
@@ -332,6 +407,16 @@ size_t llama_magi2_preview_model::give_back_dense(size_t bytes) {
     return released;
 }
 
+llama_magi2_preview_model::commit_reclaim llama_magi2_preview_model::reclaim_dense_commit(
+        const ssd::runtime_services & services) {
+    if (!dense_homes_) { return {}; }
+    const auto request = dense_homes_->commit_request(services.host, services.gpu_reserve_bytes,
+        dense_ring_requirement(), stream_ring_bytes());
+    const auto room = dense_homes_->commit_room(request);
+    if (!room || !room->shortage) { return {}; }
+    return {room->shortage, give_back_dense(size_t(std::min<uint64_t>(room->shortage, SIZE_MAX)))};
+}
+
 bool llama_magi2_preview_model::materialized() const noexcept { return !resident_.empty(); }
 
 bool llama_magi2_preview_model::streams_block(int32_t layer) const noexcept {
@@ -340,19 +425,30 @@ bool llama_magi2_preview_model::streams_block(int32_t layer) const noexcept {
     return matrix && ggml_backend_buffer_is_host(matrix->buffer);
 }
 
-bool llama_magi2_preview_model::is_streamed_weight(const ggml_tensor * tensor) const noexcept {
-    if (!tensor) { return false; }
-    const auto * base = tensor->view_src ? tensor->view_src : tensor;
-    return streamed_ctx_ && base->buffer && ggml_backend_buffer_is_host(base->buffer) &&
-        ggml_get_tensor(streamed_ctx_.get(), ggml_get_name(base)) == base;
-}
 
 size_t llama_magi2_preview_model::pin_dense(ssd::host::context_client * host) {
     return dense_homes_ && host && !shared_dense_room_ ? dense_homes_->pin_available(*host) : 0;
 }
 
+unsigned llama_magi2_preview_model::stream_ring_weights() const noexcept {
+    return stream_ ? stream_->ring_weights() : 0;
+}
+
 uint64_t llama_magi2_preview_model::stream_ring_bytes() const noexcept {
     return stream_ ? stream_->ring_bytes() : 0;
+}
+
+uint64_t llama_magi2_preview_model::release_stream_ring() noexcept {
+    const uint64_t released = stream_ring_bytes();
+    if (released) { stream_->release_ring(); }
+    return released;
+}
+
+bool llama_magi2_preview_model::shrink_stream_ring() noexcept {
+    const unsigned weights = stream_ring_weights();
+    if (weights <= 1) { return false; }
+    stream_->set_ring_weights(weights / 2);
+    return true;
 }
 
 void llama_magi2_preview_model::set_dense_reserve_only(bool enabled) noexcept {

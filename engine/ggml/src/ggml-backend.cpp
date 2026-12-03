@@ -790,6 +790,10 @@ struct ggml_backend_sched_split {
     int i_end;
     struct ggml_tensor * inputs[GGML_SCHED_MAX_SPLIT_INPUTS];
     int n_inputs;
+    bool has_compute;
+    bool has_foreign_src;
+    bool has_shared_nonweight_src;
+    bool overlap_next; // CPU split whose immediately following GPU split is independent and can run concurrently
     // graph view of this split
     struct ggml_cgraph graph;
 };
@@ -848,14 +852,15 @@ struct ggml_backend_sched {
     size_t context_buffer_size;
 
     bool op_offload;
+    bool cpu_gpu_overlap;
     const struct ggml_backend_sched_ssd_hooks * ssd_hooks;
     void * ssd_userdata;
 
     // the streamed weights of the split graph (ggml_backend_sched_ssd_hooks) in the order the splits copy them: the
-    // weights, their copies, the last split that reads each copy, and whether the runtime placed the copies
+    // weights, their copies, their consumer lifetimes, and whether the runtime placed the copies
     const struct ggml_tensor ** stream_weights;
     struct ggml_tensor ** stream_copies;
-    int * stream_last_split;
+    ggml_backend_sched_ssd_stream_lifetime * stream_lifetimes;
     int n_stream;
     int stream_capacity;
     bool stream_placed;
@@ -1137,8 +1142,9 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
         if (cur_split < sched->n_splits && i == sched->splits[cur_split].i_start) {
             active_split = cur_split;
             ggml_backend_t split_backend = sched->backends[sched->splits[cur_split].backend_id];
-            GGML_LOG_DEBUG("\n## SPLIT #%d: %s # %d inputs", cur_split, ggml_backend_name(split_backend),
-                sched->splits[cur_split].n_inputs);
+            GGML_LOG_DEBUG("\n## SPLIT #%d: %s # %d inputs%s", cur_split, ggml_backend_name(split_backend),
+                sched->splits[cur_split].n_inputs,
+                sched->splits[cur_split].overlap_next ? " (overlap_next)" : "");
             for (int j = 0; j < sched->splits[cur_split].n_inputs; j++) {
                 if (j == 0) {
                     GGML_LOG_DEBUG(": ");
@@ -1270,7 +1276,7 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
 static void ggml_backend_sched_stream_read(ggml_backend_sched_t sched, struct ggml_tensor * copy, int split_id) {
     for (int k = sched->n_stream - 1; k >= 0; k--) {
         if (sched->stream_copies[k] == copy) {
-            sched->stream_last_split[k] = split_id;
+            sched->stream_lifetimes[k].last_split = split_id;
             return;
         }
     }
@@ -1280,13 +1286,13 @@ static void ggml_backend_sched_stream_read(ggml_backend_sched_t sched, struct gg
             sched->stream_capacity * sizeof(sched->stream_weights[0]));
         sched->stream_copies = (struct ggml_tensor **) realloc(sched->stream_copies,
             sched->stream_capacity * sizeof(sched->stream_copies[0]));
-        sched->stream_last_split = (int *) realloc(sched->stream_last_split,
-            sched->stream_capacity * sizeof(sched->stream_last_split[0]));
-        GGML_ASSERT(sched->stream_weights && sched->stream_copies && sched->stream_last_split);
+        sched->stream_lifetimes = (ggml_backend_sched_ssd_stream_lifetime *) realloc(sched->stream_lifetimes,
+            sched->stream_capacity * sizeof(sched->stream_lifetimes[0]));
+        GGML_ASSERT(sched->stream_weights && sched->stream_copies && sched->stream_lifetimes);
     }
     sched->stream_weights[sched->n_stream] = nullptr; // set once the splits are known
     sched->stream_copies[sched->n_stream] = copy;
-    sched->stream_last_split[sched->n_stream] = split_id;
+    sched->stream_lifetimes[sched->n_stream] = {split_id, split_id};
     sched->n_stream++;
 }
 
@@ -1603,6 +1609,10 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
         }
         split->i_start = 0;
         split->n_inputs = 0;
+        split->has_compute = false;
+        split->has_foreign_src = false;
+        split->has_shared_nonweight_src = false;
+        split->overlap_next = false;
         int cur_backend_id = split->backend_id;
         for (; i < graph->n_nodes; i++) {
             struct ggml_tensor * node = graph->nodes[i];
@@ -1617,7 +1627,30 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
 
             // check if we should start a new split based on the sources of the current node
             bool need_new_split = false;
-            if (node_backend_id == cur_backend_id && split->n_inputs > 0) {
+            if (sched->cpu_gpu_overlap &&
+                node_backend_id == cur_backend_id &&
+                i_split > 0 &&
+                sched->splits[i_split - 1].backend_id == sched->n_backends - 1 &&
+                cur_backend_id != sched->n_backends - 1 &&
+                split->n_inputs == 0 &&
+                split->has_compute &&
+                !split->has_foreign_src) {
+                // Separate an independent GPU compute prefix (e.g. MoE shared experts) right after a CPU split
+                // from the first GPU node that consumes a cross-backend input (e.g. add(moe_out, ffn_shexp))
+                // so the prefix can execute asynchronously on GPU while the CPU split runs.
+                for (int j = 0; j < GGML_MAX_SRC; j++) {
+                    struct ggml_tensor * src = node->src[j];
+                    if (src == NULL) {
+                        continue;
+                    }
+                    const int src_backend_id = tensor_backend_id(src);
+                    if (src_backend_id != cur_backend_id) {
+                        need_new_split = true;
+                        break;
+                    }
+                }
+            }
+            if (node_backend_id == cur_backend_id && !need_new_split && split->n_inputs > 0) {
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     struct ggml_tensor * src = node->src[j];
                     if (src == NULL) {
@@ -1666,7 +1699,15 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
                 split->backend_id = node_backend_id;
                 split->i_start = i;
                 split->n_inputs = 0;
+                split->has_compute = false;
+                split->has_foreign_src = false;
+                split->has_shared_nonweight_src = false;
+                split->overlap_next = false;
                 cur_backend_id = node_backend_id;
+            }
+
+            if (!ggml_is_view_op(node->op) && node->op != GGML_OP_NONE) {
+                split->has_compute = true;
             }
 
             // find inputs that are not on the same backend
@@ -1679,6 +1720,10 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
                 size_t src_id = hash_id(src);
                 const int src_backend_id = sched->hv_tensor_backend_ids[src_id];
                 GGML_ASSERT(src_backend_id != -1); // all inputs should be assigned by now
+
+                if (src_backend_id != cur_backend_id) {
+                    split->has_foreign_src = true;
+                }
 
                 if (src->flags & GGML_TENSOR_FLAG_INPUT && sched->n_copies > 1) {
                     if (tensor_id_copy(src_id, src_backend_id, 0) == NULL) {
@@ -1724,11 +1769,29 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
                     if (cur_backend_id != sched->n_backends - 1 && ggml_backend_sched_stream_home(sched, src) != nullptr) {
                         ggml_backend_sched_stream_read(sched, node->src[j], i_split);
                     }
+                } else if (src_backend_id != cur_backend_id && cur_backend_id == sched->n_backends - 1) {
+                    ggml_backend_buffer_t src_buf = src->view_src ? src->view_src->buffer : src->buffer;
+                    if (src_buf == NULL || src_buf->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                        split->has_shared_nonweight_src = true;
+                    }
                 }
             }
         }
         split->i_end = graph->n_nodes;
         sched->n_splits = i_split + 1;
+
+        for (int s = 0; s + 1 < sched->n_splits; s++) {
+            struct ggml_backend_sched_split * cur  = &sched->splits[s];
+            struct ggml_backend_sched_split * next = &sched->splits[s + 1];
+            cur->overlap_next =
+                sched->cpu_gpu_overlap &&
+                cur->backend_id == sched->n_backends - 1 &&
+                !cur->has_shared_nonweight_src &&
+                next->backend_id != cur->backend_id &&
+                next->n_inputs == 0 &&
+                next->has_compute &&
+                !next->has_foreign_src;
+        }
     }
 
     if (sched->debug) {
@@ -1874,7 +1937,8 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
         // the items in copy order (a copy is read first by the split that copies it, so the reads list them so)
         if (found == sched->n_stream && stream_backend_id >= 0 && sched->n_copies == 1) {
             sched->stream_placed = sched->ssd_hooks->stream_place(sched->ssd_userdata,
-                sched->backends[stream_backend_id], sched->stream_weights, sched->stream_copies, sched->n_stream);
+                sched->backends[stream_backend_id], sched->stream_weights, sched->stream_copies,
+                sched->stream_lifetimes, sched->n_stream);
         }
     }
 }
@@ -1962,7 +2026,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 void ggml_backend_sched_set_ssd_runtime(ggml_backend_sched_t sched,
         const struct ggml_backend_sched_ssd_hooks * hooks, void * userdata) {
     GGML_ASSERT(sched && !sched->is_alloc);
-    GGML_ASSERT(!hooks || (hooks->version == 2 && hooks->size == sizeof(*hooks) && hooks->stream_home &&
+    GGML_ASSERT(!hooks || (hooks->version == 3 && hooks->size == sizeof(*hooks) && hooks->stream_home &&
         hooks->stream_place && hooks->stream_copy && hooks->stream_release && hooks->phase && hooks->stats &&
         hooks->reset));
     sched->ssd_hooks = hooks;
@@ -1986,6 +2050,10 @@ void ggml_backend_sched_ssd_copy_stats_get(ggml_backend_sched_t sched,
 
 int ggml_backend_sched_ssd_prepared_streams(ggml_backend_sched_t sched) {
     return sched && sched->stream_placed ? sched->n_stream : 0;
+}
+
+bool ggml_backend_sched_ssd_streams_ready(ggml_backend_sched_t sched) {
+    return sched && (sched->n_stream == 0 || sched->stream_placed);
 }
 
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
@@ -2173,6 +2241,49 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         if (!sched->callback_eval) {
+            if (split->overlap_next && split_id + 1 < sched->n_splits) {
+                struct ggml_backend_sched_split * next = &splits[split_id + 1];
+                ggml_backend_t next_backend = sched->backends[next->backend_id];
+
+                // All inputs of this CPU split have been copied to host memory and synchronized.
+                // Launch the immediately following independent GPU split asynchronously before
+                // running the synchronous CPU split so GPU work (e.g. shared experts) overlaps CPU/SSD work.
+                enum ggml_status ec_next = ggml_backend_graph_compute_async(next_backend, &next->graph);
+                if (ec_next != GGML_STATUS_SUCCESS) {
+                    return ec_next;
+                }
+                if (sched->stream_placed) {
+                    for (int k = 0; k < sched->n_stream; k++) {
+                        if (sched->stream_lifetimes[k].last_split == split_id + 1) {
+                            sched->ssd_hooks->stream_release(sched->ssd_userdata, next_backend, k);
+                        }
+                    }
+                }
+                if (sched->events[next->backend_id][sched->cur_copy] != NULL) {
+                    ggml_backend_event_record(sched->events[next->backend_id][sched->cur_copy], next_backend);
+                }
+
+                enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+                if (ec != GGML_STATUS_SUCCESS) {
+                    ggml_backend_synchronize(next_backend);
+                    return ec;
+                }
+                if (sched->stream_placed) {
+                    for (int k = 0; k < sched->n_stream; k++) {
+                        if (sched->stream_lifetimes[k].last_split == split_id) {
+                            sched->ssd_hooks->stream_release(sched->ssd_userdata, split_backend, k);
+                        }
+                    }
+                }
+                if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                    ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+                }
+
+                prev_backend_id = next->backend_id;
+                split_id++;
+                continue;
+            }
+
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
@@ -2214,7 +2325,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // the work that reads these streamed copies is all queued
         if (sched->stream_placed) {
             for (int k = 0; k < sched->n_stream; k++) {
-                if (sched->stream_last_split[k] == split_id) {
+                if (sched->stream_lifetimes[k].last_split == split_id) {
                     sched->ssd_hooks->stream_release(sched->ssd_userdata, split_backend, k);
                 }
             }
@@ -2255,6 +2366,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->debug_realloc = GGML_SCHED_DEBUG_REALLOC ? atoi(GGML_SCHED_DEBUG_REALLOC) : sched->debug_realloc;
 
     sched->auto_reserve = true;
+    sched->cpu_gpu_overlap = true;
     sched->n_backends = n_backends;
     sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
 
@@ -2328,7 +2440,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->graph.leafs);
     free(sched->stream_weights);
     free(sched->stream_copies);
-    free(sched->stream_last_split);
+    free(sched->stream_lifetimes);
     free(sched);
 }
 
@@ -2350,6 +2462,20 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
         sched->is_reset = true;
     }
     sched->is_alloc = false;
+}
+
+size_t ggml_backend_sched_release_compute_buffers(ggml_backend_sched_t sched) {
+    ggml_backend_sched_synchronize(sched);
+    ggml_backend_sched_reset(sched);
+    size_t bytes = 0;
+    for (int b = 0; b < sched->n_backends; ++b) {
+        bytes += ggml_gallocr_get_buffer_size(sched->galloc, b);
+    }
+    if (bytes) {
+        ggml_gallocr_free(sched->galloc);
+        sched->galloc = ggml_gallocr_new_n(sched->bufts, sched->n_backends);
+    }
+    return bytes;
 }
 
 void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {
@@ -2557,6 +2683,11 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_eval = callback;
     sched->callback_eval_user_data = user_data;
+}
+
+void ggml_backend_sched_set_cpu_gpu_overlap(ggml_backend_sched_t sched, bool enable) {
+    GGML_ASSERT(sched);
+    sched->cpu_gpu_overlap = enable;
 }
 
 int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {

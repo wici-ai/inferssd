@@ -96,10 +96,10 @@ inline ggml_tensor * build_routed_ffn(
     if (observed_routes) { *observed_routes = routes; }
     const auto activation = ssd_cpu_sink_activation{SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16, 0, 0, 7, nullptr, 0};
     auto * experts = llama_ssd_multihead_expert_graph_node(ctx, scheduler, cpu, owned, runtime, layer,
-        activation, static_cast<int32_t>(rg->ne[1]), heads, routes.ids, routes.weights);
+        activation, static_cast<int32_t>(rg->ne[1]), heads, routes.ids, routes.weights, true);
     ggml_set_name(experts->view_src ? experts->view_src : experts, "magi2.phase.shared_ssd_experts");
-    auto * merged = routed_linear_bf16(ctx, w.merge, ggml_reshape_2d(ctx,
-        ggml_cast(ctx, experts, GGML_TYPE_BF16), routed_width, rows));
+    auto * expert_states = experts->type == GGML_TYPE_BF16 ? experts : ggml_cast(ctx, experts, GGML_TYPE_BF16);
+    auto * merged = routed_linear_bf16(ctx, w.merge, ggml_reshape_2d(ctx, expert_states, routed_width, rows));
     auto * common = routed_linear_bf16(ctx, w.shared_down,
         routed_interleaved_swiglu7(ctx, routed_linear_bf16(ctx, w.shared_up_gate, normed)));
     ggml_tensor * modal = nullptr;

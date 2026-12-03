@@ -62,6 +62,7 @@ struct vram_group_layer_stats {
     double span_us;             // version 2: from the first chain's start to the last one's end (the chains and
                                 // whatever the stream waited for between them: the copies they were ready after)
 };
+enum { VRAM_GROUP_RESERVE_NO_MEMORY = 2 }; // only reserve() returns this recoverable failure
 struct vram_group_compute_api {
     uint32_t version, size;   // 5
     // An engine for `formats` expert formats of one geometry: format f has up of up_types[f], gate of gate_types[f]
@@ -74,7 +75,8 @@ struct vram_group_compute_api {
     // Buffers for passes of up to `rows` input rows and `routes` routes a layer (device and page-locked host memory,
     // the products' own reservations). Grows only; release frees all of it. A pass reserves once, before its first
     // layer, for its tokens and tokens x slots routes (no layer has more rows with GPU work); a later reserve that grows
-    // drains the engine and reallocates, which moves input_rows().
+    // drains the engine and reallocates, which moves input_rows(). The caller releases partially held scratch
+    // on VRAM_GROUP_RESERVE_NO_MEMORY before taking the CPU lane.
     int (*reserve)(void *, int rows, int routes, char * error, size_t error_size);
     int (*release)(void *, char * error, size_t error_size);
     // Page-locked rows [reserved rows][latent] that the caller fills with the layer's input rows before begin_layer.

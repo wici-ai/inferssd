@@ -183,12 +183,12 @@ size_t gemm_weight_scratch(ggml_type type, int64_t nrows, int64_t ncols, bool wi
 // the product's own kernel, the stream-k fixup, cuBLAS's GEMM), by a product of every column count on a zeroed matrix in
 // a scratch freed afterwards, on the stream the products will run on (its queue keeps their scratch under HIP). Once per
 // type and shape: a kernel stays loaded for the process.
-bool warm_kernels(moe_stream_mm & mm, ggml_type type, int64_t nrows, int64_t ncols, int64_t max_columns,
+cudaError_t warm_kernels(moe_stream_mm & mm, ggml_type type, int64_t nrows, int64_t ncols, int64_t max_columns,
         cudaStream_t stream, bool output_inner) {
     for (const auto & w : mm.warm) {
         if (w.type == type && w.nrows == nrows && w.ncols == ncols && w.columns >= max_columns && w.stream == stream &&
                 w.output_inner == output_inner) {
-            return true;
+            return cudaSuccess;
         }
     }
     const size_t weight_bytes  = aligned_bytes(ggml_row_size(type, ncols) * nrows);
@@ -197,29 +197,32 @@ bool warm_kernels(moe_stream_mm & mm, ggml_type type, int64_t nrows, int64_t nco
     const size_t operand_bytes = aligned_bytes(ggml_cuda_moe_stream_mm_operand_bytes_layout(&mm, type, ncols, max_columns, output_inner));
     const size_t dst_bytes     = aligned_bytes(size_t(max_columns) * nrows * sizeof(float));
     char * scratch = nullptr;
-    if (ggml_cuda_malloc_reclaiming(reinterpret_cast<void **>(&scratch),
-            weight_bytes + input_bytes + ids_bytes + operand_bytes + dst_bytes, mm.device) != cudaSuccess) {
+    const cudaError_t allocated = ggml_cuda_malloc_reclaiming(reinterpret_cast<void **>(&scratch),
+            weight_bytes + input_bytes + ids_bytes + operand_bytes + dst_bytes, mm.device);
+    if (allocated != cudaSuccess) {
         (void) cudaGetLastError();
-        return false;
+        return allocated;
     }
     const float * input = reinterpret_cast<const float *>(scratch + weight_bytes);
     const int32_t * ids = reinterpret_cast<const int32_t *>(scratch + weight_bytes + input_bytes);
     void * operand = scratch + weight_bytes + input_bytes + ids_bytes;
     float * dst = reinterpret_cast<float *>(scratch + weight_bytes + input_bytes + ids_bytes + operand_bytes);
-    bool ok = cudaMemsetAsync(scratch, 0, weight_bytes + input_bytes + ids_bytes, stream) == cudaSuccess;
+    const auto initialized = cudaMemsetAsync(scratch, 0, weight_bytes + input_bytes + ids_bytes, stream);
+    bool ok = initialized == cudaSuccess;
     // every column gathers the one zeroed input row, so the gathering kernels load too
     for (int64_t n = 1; ok && n <= max_columns; ++n) {
         ok = ggml_cuda_moe_stream_mm_quantize_layout(&mm, type, input, ids, ncols, ncols, n, operand, stream, output_inner) &&
             ggml_cuda_moe_stream_mm_layout(&mm, type, scratch, nrows, ncols, operand, n, dst, stream, output_inner);
     }
-    ok = cudaStreamSynchronize(stream) == cudaSuccess && ok;
+    const auto synchronized = cudaStreamSynchronize(stream);
     (void) cudaFree(scratch);
-    if (!ok) {
+    if (!ok || synchronized != cudaSuccess) {
         (void) cudaGetLastError();
-        return false;
+        if (initialized != cudaSuccess) { return initialized; }
+        return synchronized != cudaSuccess ? synchronized : cudaErrorUnknown;
     }
     mm.warm.push_back({ type, nrows, ncols, max_columns, stream, output_inner });
-    return true;
+    return cudaSuccess;
 }
 } // namespace
 
@@ -256,12 +259,12 @@ extern "C" int ggml_cuda_moe_stream_mm_kernel(void * context, int type, int64_t 
 // stream-k fixup in the pool, for the GEMM a dequantize scratch of one matrix and the cuBLAS handle and workspace, and
 // the kernels loaded on that stream (warm_kernels; the first time for a type and shape, a scratch of one matrix and its
 // operands is taken and given back). Calls add up (a layer's up/gate and down types and shapes each call once).
-extern "C" bool ggml_cuda_moe_stream_mm_reserve_layout(void * context, int type, int64_t nrows, int64_t ncols,
+extern "C" cudaError_t ggml_cuda_moe_stream_mm_reserve_layout_checked(void * context, int type, int64_t nrows, int64_t ncols,
         int64_t max_columns, cudaStream_t stream, bool output_inner) {
     auto * mm = static_cast<moe_stream_mm *>(context);
     if (!mm || !stream || !supported_layout(*mm, type, output_inner) || nrows < 1 || ncols < 1 || max_columns < 1 ||
             ncols % ggml_blck_size((ggml_type) type)) {
-        return false;
+        return cudaErrorUnknown;
     }
     ggml_cuda_set_device(mm->device);
     bool mmq = false, gemm = false;
@@ -276,7 +279,7 @@ extern "C" bool ggml_cuda_moe_stream_mm_reserve_layout(void * context, int type,
         ggml_cuda_pool & pool = mm->ctx->pool();
         // the products' own pool holds the largest fixup until release
         if (!pool.reserve(mm->fixup_bytes, true)) {
-            return false;
+            return cudaErrorMemoryAllocation; // the private fixup pool is quiescent
         }
         // a pool that allocates on demand keeps the largest fixup from here on
         ggml_cuda_pool_alloc<char> warm(pool, mm->fixup_bytes);
@@ -289,28 +292,39 @@ extern "C" bool ggml_cuda_moe_stream_mm_reserve_layout(void * context, int type,
                 mm->dequant = nullptr;
                 mm->dequant_bytes = 0;
             }
-            if (ggml_cuda_malloc_reclaiming(&mm->dequant, bytes, mm->device) != cudaSuccess) {
+            const auto rc = ggml_cuda_malloc_reclaiming(&mm->dequant, bytes, mm->device);
+            if (rc != cudaSuccess) {
                 (void) cudaGetLastError();
                 mm->dequant = nullptr;
-                return false;
+                return rc;
             }
             mm->dequant_bytes = bytes;
         }
         if (!mm->workspace) {
-            if (ggml_cuda_malloc_reclaiming(&mm->workspace, moe_stream_mm_workspace_bytes, mm->device) != cudaSuccess) {
+            const auto rc = ggml_cuda_malloc_reclaiming(&mm->workspace, moe_stream_mm_workspace_bytes, mm->device);
+            if (rc != cudaSuccess) {
                 (void) cudaGetLastError();
                 mm->workspace = nullptr;
-                return false;
+                return rc;
             }
         }
         // The workspace goes to the handle now, not at the first product: rocBLAS allocates a default workspace with
         // the handle and gives it back when one is set, which would change the device's memory in the middle of a pass
         // (cuBLAS allocates none with the handle). A product sets it again after cublasSetStream, which resets it.
-        if (cublasSetWorkspace(mm->ctx->cublas_handle(), mm->workspace, moe_stream_mm_workspace_bytes) != CUBLAS_STATUS_SUCCESS) {
-            return false;
+        auto rc = mm->ctx->ensure_cublas_handle(mm->device);
+        if (rc == CUBLAS_STATUS_SUCCESS) {
+            rc = cublasSetWorkspace(mm->ctx->cublas_handle(), mm->workspace, moe_stream_mm_workspace_bytes);
+        }
+        if (rc != CUBLAS_STATUS_SUCCESS) {
+            return rc == CUBLAS_STATUS_ALLOC_FAILED ? cudaErrorMemoryAllocation : cudaErrorUnknown;
         }
     }
     return warm_kernels(*mm, (ggml_type) type, nrows, ncols, max_columns, stream, output_inner);
+}
+
+extern "C" bool ggml_cuda_moe_stream_mm_reserve_layout(void * context, int type, int64_t nrows, int64_t ncols,
+        int64_t max_columns, cudaStream_t stream, bool output_inner) {
+    return ggml_cuda_moe_stream_mm_reserve_layout_checked(context, type, nrows, ncols, max_columns, stream, output_inner) == cudaSuccess;
 }
 
 extern "C" bool ggml_cuda_moe_stream_mm_reserve(void * context, int type, int64_t nrows, int64_t ncols,

@@ -1393,7 +1393,10 @@ int elastic_preload(void *, const ssd_vram_request *, const void *, const void *
 }
 // The lane's working memory is optional (a pass it cannot have runs on the CPU, reserve_pass): nothing a pass cannot
 // run without, so nothing to hold with the prompt's graph.
-int elastic_reserve_pass(void *, int, char *, size_t) { return 0; }
+int elastic_reserve_pass(void *, int, ssd_vram_grouped_pass_memory * outstanding, char *, size_t) {
+    if (outstanding) { *outstanding = {}; }
+    return 0;
+}
 const ssd_vram_elastic_api elastic_table = { SSD_VRAM_ELASTIC_API_VERSION, sizeof(ssd_vram_elastic_api), elastic_phase_complete, elastic_reserve_accumulate,
     elastic_reserve, elastic_preload_slots, elastic_preload, elastic_reserve_pass };
 

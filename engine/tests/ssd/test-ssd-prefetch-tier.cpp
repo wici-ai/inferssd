@@ -65,7 +65,8 @@ const ssd::gpu::provider_v1 * stand_in_provider() {
         [](void *, int * slots, char *, size_t) { *slots = 0; return 0; },
         [](void *, const ssd_vram_request *, const void *, const void *, const void *, int * copied, char *, size_t) {
             *copied = 0; return 0; },
-        [](void *, int, char *, size_t) { return 0; } };
+        [](void *, int, ssd_vram_grouped_pass_memory * outstanding, char *, size_t) {
+            if (outstanding) { *outstanding = {}; } return 0; } };
     static const ssd_vram_deferred_api deferred = { 3, sizeof(ssd_vram_deferred_api),
         [](void *, const ssd_vram_request *, const void *, const void *, const void *, int * queued, char * e, size_t n) {
             *queued = 0; return refuse(nullptr, e, n); },

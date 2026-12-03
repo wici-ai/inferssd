@@ -2111,9 +2111,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * result = llama_ssd_expert_graph_node(ctx0, sched, backend_cpu, res->cpu_sink_nodes,
             *cpu_sink_runtime->by_layer.at(il), il, cpu_sink_prefill, active, cur, selected_experts, weights,
             execution.post_norm ? post_exp_norm : nullptr, cpu_sink_prefetch_hint);
-        cb(result->src[0], "ffn_moe_cpu_sink_in", il);
-        cb(result->src[1], "ffn_moe_cpu_sink_ids", il);
-        cb(result->src[2], "ffn_moe_cpu_sink_weights", il);
+        if (result->src[0] != cur) { cb(result->src[0], "ffn_moe_cpu_sink_in", il); }
+        if (result->src[1] != selected_experts) { cb(result->src[1], "ffn_moe_cpu_sink_ids", il); }
+        if (result->src[2] != weights) { cb(result->src[2], "ffn_moe_cpu_sink_weights", il); }
         cb(result, "ffn_moe_cpu_sink", il);
         ggml_build_forward_expand(gf, result);
         return result;

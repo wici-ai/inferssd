@@ -9059,49 +9059,28 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    const auto * user_source = ml.user_ssd_file;
-    std::unique_ptr<llama_file> user_file;
-    if (user_source) {
-        user_file = std::make_unique<llama_file>(user_source->path, "rb");
-        if (user_file->size() != user_source->bytes) {
-            throw std::runtime_error("SSD source size changed after indexing");
-        }
-    }
-    std::vector<ggml_backend_buffer_t> shard_buffers(ml.ssd_weight_budget ? (user_file ? 1 : ml.files.size()) : 0);
+    std::vector<ggml_backend_buffer_t> shard_buffers(ml.ssd_weight_budget ? ml.files.size() : 0);
     if (ml.ssd_weight_budget) {
-        pimpl->ssd_weights.reset(user_source ? ggml_ssd_weights_share(user_source->weights) : ggml_ssd_weights_create(ml.ssd_weight_budget));
+        pimpl->ssd_weights.reset(ggml_ssd_weights_create(ml.ssd_weight_budget));
         if (!pimpl->ssd_weights) {
             throw std::runtime_error("unable to allocate SSD CPU weight placement");
         }
     }
-    auto bind_file_weights = [&](ggml_context_ptr & ctx_ptr, ggml_backend_buffer_type_t buft) {
+    auto bind_file_weights = [&](ggml_context_ptr & ctx_ptr) {
         std::vector<uint8_t> validation;
         std::vector<ggml_backend_buffer_ptr> bufs;
-        std::vector<ggml_tensor *> generated;
         for (ggml_tensor * tensor = ggml_get_first_tensor(ctx_ptr.get()); tensor;
                 tensor = ggml_get_next_tensor(ctx_ptr.get(), tensor)) {
-            uint32_t idx = 0;
-            size_t offset;
-            if (user_source) {
-                if (!user_source->offset(tensor, ml.set_tensor_data_ud, &offset)) {
-                    if (gguf_find_tensor(ml.metadata, tensor->name) >= 0) {
-                        throw std::runtime_error(format("missing SSD extent for %s", tensor->name));
-                    }
-                    generated.push_back(tensor);
-                    continue;
-                }
-            } else {
-                const auto * weight = ml.get_weight(ggml_get_name(tensor));
-                if (!weight) {
-                    throw std::runtime_error(format("missing SSD extent for %s", tensor->name));
-                }
-                idx = weight->idx;
-                offset = weight->offs;
+            const auto * weight = ml.get_weight(ggml_get_name(tensor));
+            if (!weight) {
+                throw std::runtime_error(format("missing SSD extent for %s", tensor->name));
             }
+            const uint32_t idx = weight->idx;
+            const size_t offset = weight->offs;
             auto & buffer = shard_buffers.at(idx);
             if (!buffer) {
-                const char * path = user_source ? user_source->path : ml.paths.at(idx).c_str();
-                const auto & file = user_file ? *user_file : *ml.files.at(idx);
+                const char * path = ml.paths.at(idx).c_str();
+                const auto & file = *ml.files.at(idx);
                 ggml_backend_buffer_ptr opened(ggml_ssd_buffer_open(pimpl->ssd_weights.get(), path, file.file_id(), 0, file.size()));
                 if (!opened) {
                     throw std::runtime_error(format("cannot open SSD extent in %s", path));
@@ -9129,17 +9108,6 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 }
             }
         }
-        if (!generated.empty()) {
-            ggml_backend_buffer_ptr resident(ggml_backend_alloc_ctx_tensors_from_buft(ctx_ptr.get(), buft));
-            if (!resident || !ml.set_tensor_data) {
-                throw std::runtime_error("cannot initialize generated tensors for the SSD model");
-            }
-            ggml_backend_buffer_set_usage(resident.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            for (ggml_tensor * tensor : generated) {
-                ml.set_tensor_data(tensor, ml.set_tensor_data_ud);
-            }
-            bufs.push_back(std::move(resident));
-        }
         pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
     };
 
@@ -9156,7 +9124,8 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     // memory with system memory, succeeds and runs the weights across the bus.
     if (!ml.no_alloc) {
         std::map<ggml_backend_dev_t, size_t> gpu_weights;
-        for (auto & [buft, ctx_ptr] : ml.ctx_map) {
+        for (auto & [backing, ctx_ptr] : ml.ctx_map) {
+            const auto buft = backing.buft;
             ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
             if (dev == nullptr || ggml_backend_buft_is_host(buft) || ggml_get_first_tensor(ctx_ptr.get()) == nullptr) {
                 continue;
@@ -9191,15 +9160,16 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     pimpl->ctxs_bufs.reserve(n_max_backend_buffer);
     std::set<ggml_backend_buffer_t> mapped_bufs;   // the buffers over the mapping of the GGUF
 
-    for (auto & [buft, ctx_ptr] : ml.ctx_map) {
+    for (auto & [backing, ctx_ptr] : ml.ctx_map) {
+        const auto buft = backing.buft;
         ggml_context * ctx = ctx_ptr.get();
 
         // skip contexts without tensors
         if (ggml_get_first_tensor(ctx) == nullptr) {
             continue;
         }
-        if (pimpl->ssd_weights && ggml_backend_buft_is_host(buft)) {
-            bind_file_weights(ctx_ptr, buft);
+        if (pimpl->ssd_weights && !backing.ordinary_routed && ggml_backend_buft_is_host(buft)) {
+            bind_file_weights(ctx_ptr);
             continue;
         }
 
@@ -9253,7 +9223,8 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
 #endif
         std::vector<ggml_backend_buffer_ptr> bufs;
-        if (ml.use_mmap && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if (ml.use_mmap && (use_mmap_buffer || backing.ordinary_routed) &&
+                buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
                 // only the mmap region containing the tensors in the model is mapped to the backend buffer
@@ -9349,7 +9320,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     }
     if (pimpl->ssd_weights) {
         LLAMA_LOG_INFO("InferSSD native SSD weights: gguf_bytes=%zu, weight_budget_bytes=%zu, architecture=%s\n",
-            user_source ? ml.size_done : size_t(ml.n_bytes), ml.ssd_weight_budget, llm_arch_name(arch));
+            size_t(ml.n_bytes), ml.ssd_weight_budget, llm_arch_name(arch));
         if (ctx_buf_maps.empty() && params.progress_callback &&
                 !params.progress_callback(1.0f, params.progress_callback_user_data)) {
             return false;
@@ -9420,7 +9391,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
     ml.tensor_buft_overrides = original_tensor_buft_overrides;
 
-    if (use_mmap_buffer) {
+    if (use_mmap_buffer || !mapped_bufs.empty()) {
         for (auto & mapping : ml.mappings) {
             pimpl->mappings.emplace_back(std::move(mapping));
         }
@@ -9439,7 +9410,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         homes->finish();
         for (size_t i = 0; i < shard_buffers.size(); ++i) {
             if (auto * buffer = shard_buffers[i]) {
-                homes->add_file(user_source ? user_source->path : ml.paths[i], ggml_backend_buffer_get_base(buffer),
+                homes->add_file(ml.paths[i], ggml_backend_buffer_get_base(buffer),
                     ggml_backend_buffer_get_size(buffer), ggml_ssd_weight_fd(buffer));
             }
         }
@@ -9473,10 +9444,6 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
 ggml_ssd_weights * llama_model::ssd_weights() const {
     return pimpl->ssd_weights.get();
-}
-
-ggml_ssd_weights * llama_model_ssd_weights(const llama_model * model) {
-    return model ? model->ssd_weights() : nullptr;
 }
 
 llama_dense_homes * llama_model::dense_homes() const {

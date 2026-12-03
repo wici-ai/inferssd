@@ -6,6 +6,7 @@
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-ssd-reservation.h"
+#include "inferssd/app-versions.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -18,6 +19,7 @@
 #include "mtmd-helper.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cinttypes>
@@ -157,6 +159,19 @@ static size_t save_slot_state(llama_context * ctx, const std::string & path, lla
     }
     std::filesystem::remove(temp_path, ec);
     return 0;
+}
+
+// A request's User-Agent header, whatever case the client wrote its name in; it names the app and its version
+// (server_app_texts_of in inferssd/app-versions.h).
+static std::string user_agent_of(const server_http_req & req) {
+    for (const auto & [key, value] : req.headers) {
+        if (key.size() == 10 && std::equal(key.begin(), key.end(), "user-agent", [](unsigned char a, unsigned char b) {
+                return std::tolower(a) == b;
+            })) {
+            return value;
+        }
+    }
+    return std::string();
 }
 
 // The first n_chars of a chat prompt tokenized on their own, as the prompt is (its chat input spans cut there); empty
@@ -1445,6 +1460,7 @@ private:
             SRV_WRN("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
         if (!params_base.prefix_cache.empty()) {
+            server_app_profiles_use_dir(params_base.prefix_cache);
             if (!prompt_cache || model_fp.empty()) {
                 SRV_WRN("prefix caches in %s are not used: %s\n", params_base.prefix_cache.c_str(),
                         prompt_cache ? "the model files cannot be read" : "the prompt cache is disabled");
@@ -5073,7 +5089,7 @@ void server_routes::init_routes() {
         // counted before the body is read, so a request that fails to parse still counts
         return counted(req, [&](const server_usage_request_ptr & usage) {
         std::vector<raw_buffer> files;
-        json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
+        json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body), user_agent_of(req));
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         json body_parsed = oaicompat_chat_params_parse(
@@ -5123,7 +5139,7 @@ void server_routes::init_routes() {
         // counted before the body is read, so a request that fails to parse still counts
         return counted(req, [&](const server_usage_request_ptr & usage) {
         std::vector<raw_buffer> files;
-        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
+        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body), user_agent_of(req));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         json body_parsed = oaicompat_chat_params_parse(
@@ -5143,7 +5159,7 @@ void server_routes::init_routes() {
     this->post_anthropic_count_tokens = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
-        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
+        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body), user_agent_of(req));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         json body_parsed = oaicompat_chat_params_parse(

@@ -2,11 +2,20 @@
 #include "llama-magi2.h"
 
 #if defined(LLAMA_MAGI2_TEST_SCHEMA)
+#include "ggml-backend-impl.h"
+#include "ggml-cpu.h"
+#include "llama-graph.h"
 #include "models/magi2-preview-denoiser.h"
 #include "models/magi2-preview-model.h"
 #include "models/magi2-preview-pipeline.h"
+#include "models/magi2-transformer.h"
+#include "ggml-ssd/platform/file.h"
+#include "ggml-ssd/host/ledger-native.h"
+#include "ggml-ssd/stream/cpu-weights.h"
+#include "ssd/compute-graph.h"
 #include "ssd/options.h"
 #include "ssd/cpu-runtime.h"
+#include "ssd/resident-tensors.h"
 #endif
 
 #include "nlohmann/json.hpp"
@@ -20,6 +29,7 @@ extern "C" {
 #include <limits>
 #include <chrono>
 #include <memory>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <utility>
@@ -56,6 +66,270 @@ static void require(bool condition, const char * message) {
 
 static std::string sha_hex(const void * data, size_t bytes);
 
+#if defined(LLAMA_MAGI2_TEST_SCHEMA)
+static void test_dense_device_without_expert_provider() {
+    char error[256]{};
+    const std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(
+        llama_ssd_options_create(nullptr, nullptr, 0, nullptr, error, sizeof(error)), llama_ssd_options_free);
+    require(bool(options), error);
+    ggml_backend_reg registry{};
+    ggml_backend_device device{};
+    device.reg = &registry;
+    device.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_IGPU; };
+    ggml_backend dense{};
+    dense.device = &device;
+    llama_ssd_context runtime(*options);
+    runtime.attach_backend(&dense, LLAMA_SPLIT_MODE_NONE);
+    require(!runtime.services.gpu && !runtime.services.gpu_transport && runtime.services.dense_gpu_shares_host_memory,
+        "a shared dense GPU without an expert provider did not preserve CPU expert placement and host accounting");
+
+    const auto get_cpu = reinterpret_cast<ssd::cpu::get_api_v2>(
+        ggml_backend_reg_get_proc_address(ggml_backend_cpu_reg(), "ggml_backend_cpu_ssd_api_v2"));
+    require(get_cpu && ssd::cpu::valid(get_cpu()), "cannot find native SSD CPU admission API");
+    const auto envelope = get_cpu()->take_room(nullptr, &runtime.settings, &runtime.services, 0, 0, UINT64_MAX);
+    const auto combined = runtime.services.host->dram_bytes(4096, 8192);
+    require(bool(envelope) && bool(combined) && combined.value == 12288,
+        "dense GPU allocation without an expert provider bypassed shared host accounting");
+}
+
+static void reject_invalid_cpu_weight_sources(const char * fixture_path) {
+    const std::unique_ptr<ggml_ssd_weights, decltype(&ggml_ssd_weights_free)> weights(
+        ggml_ssd_weights_create(ggml_ssd_weights_minimum_budget()), ggml_ssd_weights_free);
+    require(bool(weights), "cannot create the CPU SSD reader for invalid source fixture");
+    require(!ggml_ssd_buffer_open(weights.get(), "", -1, 0, 1), "CPU SSD reader accepted a missing path");
+    require(!ggml_ssd_buffer_from_direct(weights.get(), -1, 0, 1), "CPU SSD reader accepted an invalid descriptor");
+
+    const int source = ssd::platform::open_direct(fixture_path);
+    require(source >= 0, "cannot open the CPU SSD invalid-range fixture");
+    const auto buffer = ggml_ssd_buffer_from_direct(weights.get(), source, UINT64_MAX, 1);
+    ssd::platform::close_fd(source);
+    require(!buffer, "CPU SSD reader accepted a range beyond its verified source");
+}
+
+static int compare_routed_heads(const char * manifest) {
+    using namespace llama_magi2;
+    constexpr int rows = 3, heads = preview_routed_heads, slots = 3, latent = preview_hidden / heads;
+    std::vector<float> input(latent * heads * rows);
+    std::vector<ggml_bf16_t> compact_input(input.size());
+    std::vector<int32_t> ids(slots * heads * rows);
+    std::vector<float> weights(ids.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+        compact_input[i] = ggml_fp32_to_bf16(.03f * std::sin(float(i) * .013f));
+        input[i] = ggml_bf16_to_fp32(compact_input[i]);
+    }
+    for (size_t i = 0; i < ids.size(); i += slots) {
+        ids[i] = 13;
+        ids[i + 1] = 89;
+        ids[i + 2] = 13;
+        weights[i] = .3f;
+        weights[i + 1] = .4f;
+        weights[i + 2] = .2f;
+    }
+    struct result {
+        std::vector<float> output;
+        uint64_t reads, bytes;
+    };
+    const auto run = [&](bool segmented, bool compact) {
+        char error[512] = {};
+        const llama_ssd_override edits[] = {{"host.budget_mib", "3072"}, {"vram.budget", "0"},
+            {"host.headroom_mib", segmented ? "65536" : "512"}};
+        const std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(
+            llama_ssd_options_create(nullptr, edits, 3, nullptr, error, sizeof(error)), llama_ssd_options_free);
+        require(bool(options), error);
+        auto model = llama_magi2_preview_model::open(manifest);
+        auto runtime = model->make_runtime(*options);
+        const std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(ggml_backend_init_by_type(
+            GGML_BACKEND_DEVICE_TYPE_CPU, nullptr), ggml_backend_free);
+        require(bool(backend), "CPU backend unavailable");
+        auto * cpu = backend.get();
+        ggml_backend_cpu_set_n_threads(cpu, 2);
+        auto * buft = ggml_backend_get_default_buffer_type(cpu);
+        llama_ssd_executor_group executors;
+        model->bind_experts(*runtime, executors, llama_ssd_next_context_epoch());
+        auto & executor = executors.primary();
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(cpu));
+        executor.prepare_graph(reg);
+        executor.begin_request();
+        llm_graph_result graph(preview_graph_nodes);
+        const std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> sched(
+            ggml_backend_sched_new(&cpu, &buft, 1, preview_graph_nodes, false, false), ggml_backend_sched_free);
+        require(bool(sched), "CPU scheduler unavailable");
+        auto * ctx = graph.get_ctx();
+        auto * x = ggml_new_tensor_3d(ctx, compact ? GGML_TYPE_BF16 : GGML_TYPE_F32, latent, heads, rows);
+        auto * i = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, slots, heads, rows);
+        auto * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, slots, heads, rows);
+        ggml_set_input(x);
+        ggml_set_input(i);
+        ggml_set_input(w);
+        const ssd_cpu_sink_activation activation{SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16, 0, 0, 7, nullptr, 0};
+        auto * out = llama_ssd_multihead_expert_graph_node(ctx, sched.get(), cpu, graph.cpu_sink_nodes, executor, 2,
+            activation, executor.layout.abi()->experts / heads, x, i, w, compact);
+        require(out->type == x->type, "routed data was widened across the backend boundary");
+        ggml_set_output(out);
+        auto * g = graph.get_gf();
+        ggml_build_forward_expand(g, out);
+        std::vector<size_t> sizes;
+        require(llama_ssd_prepare_compute_graph(sched.get(), g, sizes, {}), "cannot prepare the routed head fixture");
+        require(llama_ssd_reserve_prepared_compute_graph(sched.get(), g, sizes, executor, UINT64_MAX, {}) &&
+            ggml_backend_sched_alloc_prepared(sched.get(), g), "cannot allocate the routed head fixture");
+        ggml_backend_tensor_set(x, compact ? static_cast<const void *>(compact_input.data()) : input.data(), 0,
+            ggml_nbytes(x));
+        ggml_backend_tensor_set(i, ids.data(), 0, ids.size() * sizeof(ids.front()));
+        ggml_backend_tensor_set(w, weights.data(), 0, weights.size() * sizeof(weights.front()));
+        require(ggml_backend_sched_graph_compute(sched.get(), g) == GGML_STATUS_SUCCESS, "routed head compute failed");
+        require(executor.prefill_headwise == segmented, "the live host budget selected the wrong prefill shape");
+        require(executor.calls == 1 && executor.read_requests && !executor.read_errors && !executor.fallback_count,
+            "not a single successful native routed layer with direct SSD reads");
+        result evidence{std::vector<float>(input.size()), executor.read_requests, executor.read_bytes};
+        if (compact) {
+            std::vector<ggml_bf16_t> compact_output(input.size());
+            ggml_backend_tensor_get(out, compact_output.data(), 0, ggml_nbytes(out));
+            ggml_bf16_to_fp32_row(compact_output.data(), evidence.output.data(), compact_output.size());
+        } else {
+            ggml_backend_tensor_get(out, evidence.output.data(), 0, ggml_nbytes(out));
+        }
+        return evidence;
+    };
+    const auto grouped = run(false, false);
+    const auto segmented = run(true, false);
+    require(grouped.reads == segmented.reads && grouped.bytes == segmented.bytes,
+        "separate head passes changed direct expert reads");
+    require(std::all_of(segmented.output.begin(), segmented.output.end(), [](float value) { return std::isfinite(value); }),
+        "nonfinite head-pass output");
+    require(!std::memcmp(grouped.output.data(), segmented.output.data(), grouped.output.size() * sizeof(float)),
+        "separate head passes changed expert output or duplicate-slot reduction");
+    const auto compact_grouped = run(false, true);
+    const auto compact_heads = run(true, true);
+    require(grouped.reads == compact_grouped.reads && grouped.bytes == compact_grouped.bytes &&
+        grouped.reads == compact_heads.reads && grouped.bytes == compact_heads.bytes,
+        "packed routed inputs changed direct expert reads");
+    for (size_t i = 0; i < grouped.output.size(); ++i) {
+        const float expected = ggml_bf16_to_fp32(ggml_fp32_to_bf16(grouped.output[i]));
+        require(compact_grouped.output[i] == expected && compact_heads.output[i] == expected,
+            "packed BF16 output differs from the original cast of the F32 sink result");
+    }
+    const auto sha = sha_hex(segmented.output.data(), segmented.output.size() * sizeof(float));
+    std::printf("MAGI2_SSD_HEAD_PASSES_PASS heads=%d rows=%d direct_reads=%llu direct_bytes=%llu fp32_sha256=%s\n",
+        heads, rows, (unsigned long long) segmented.reads, (unsigned long long) segmented.bytes, sha.c_str());
+    return 0;
+}
+
+static int compare_cpu_ssd_first_block(const char * manifest, const char * headroom) {
+    using namespace llama_magi2;
+    constexpr int rows = 12, columns = preview_hidden * preview_streams, phases = 3 * preview_head_dim / 8;
+    std::vector<ggml_bf16_t> input(columns * rows);
+    std::vector<float> sin(phases * rows), cos(sin.size());
+    for (size_t i = 0; i < input.size(); ++i) { input[i] = ggml_fp32_to_bf16(.03f * std::sin(float(i) * .013f)); }
+    for (size_t i = 0; i < sin.size(); ++i) {
+        sin[i] = std::sin(float(i) * .017f);
+        cos[i] = std::cos(float(i) * .017f);
+    }
+    enum class weight_path { resident, streamed, inplace, split, tiled };
+    const auto run = [&](weight_path path) {
+        const bool streamed = path != weight_path::resident;
+        char error[512] = {};
+        const llama_ssd_override overrides[] = {{"host.budget_mib", "3072"}, {"host.headroom_mib", headroom},
+            {"model.hc_fused", "1"}};
+        const std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(
+            llama_ssd_options_create(nullptr, overrides, 3, nullptr, error, sizeof(error)), llama_ssd_options_free);
+        require(bool(options), error);
+        auto model = llama_magi2_preview_model::open(manifest);
+        auto runtime = model->make_runtime(*options);
+        const std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(ggml_backend_init_by_type(
+            GGML_BACKEND_DEVICE_TYPE_CPU, nullptr), ggml_backend_free);
+        require(bool(backend), "CPU backend unavailable");
+        auto * cpu = backend.get();
+        ggml_backend_cpu_set_n_threads(cpu, 2);
+        auto * buft = ggml_backend_get_default_buffer_type(cpu);
+        llama_ssd_executor_group executors;
+        model->bind_experts(*runtime, executors, llama_ssd_next_context_epoch());
+        llama_ssd_admitted_tensor_set resident;
+        const auto & schema = llama_magi2_preview_tensor_schema();
+        if (streamed) {
+            model->materialize(*runtime, cpu, buft, 0, input.size() * sizeof(ggml_bf16_t));
+        } else {
+            const std::vector<ssd::store::safetensor_resident_tensor> specs(schema.resident.begin(),
+                schema.resident.begin() + schema.block_ends.front());
+            resident = llama_ssd_materialize_resident_set(*runtime->source_owner, specs, buft,
+                [&](uint64_t host, uint64_t device) { return executors.primary().take_room(host, device); }, {});
+        }
+        const auto weights = bind_preview_block(0, [&](const std::string & name) {
+            return streamed ? model->resident(name.c_str()) : resident.get(name.c_str());
+        });
+        require(ggml_ssd_tensor_is_weight(weights.attention.qkv) == streamed,
+            "first block does not use the requested weight path");
+        llm_graph_result graph(preview_graph_nodes);
+        const std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> sched(
+            ggml_backend_sched_new(&cpu, &buft, 1, preview_graph_nodes, false, false), ggml_backend_sched_free);
+        require(bool(sched), "CPU scheduler unavailable");
+        const std::unique_ptr<ggml_context, decltype(&ggml_free)> persistent(
+            ggml_init({4 * ggml_tensor_overhead(), nullptr, true}), ggml_free);
+        require(bool(persistent), "cannot create persistent first-block tensors");
+        auto * residual = ggml_new_tensor_2d(persistent.get(), GGML_TYPE_BF16, columns, rows);
+        const bool reuse_state = path == weight_path::inplace || path == weight_path::tiled;
+        auto * output = reuse_state ? residual : ggml_new_tensor_2d(persistent.get(), GGML_TYPE_BF16, columns, rows);
+        auto * s = ggml_new_tensor_2d(persistent.get(), GGML_TYPE_F32, phases, rows);
+        auto * c = ggml_new_tensor_2d(persistent.get(), GGML_TYPE_F32, phases, rows);
+        const std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> state(
+            ggml_backend_alloc_ctx_tensors_from_buft(persistent.get(), buft), ggml_backend_buffer_free);
+        require(bool(state), "cannot allocate persistent first-block tensors");
+        const llama_magi2_row_order order{{4, 4, 4}};
+        const int64_t offsets[] = {0, rows / 2, rows};
+        ggml_backend_tensor_set(residual, input.data(), 0, input.size() * sizeof(input.front()));
+        ggml_backend_tensor_set(s, sin.data(), 0, sin.size() * sizeof(sin.front()));
+        ggml_backend_tensor_set(c, cos.data(), 0, cos.size() * sizeof(cos.front()));
+        const auto compute = [&](ggml_tensor * update) {
+            require(update->op == GGML_OP_CPY && update->type == GGML_TYPE_BF16, "first dense output shape/type");
+            auto * gf = graph.get_gf();
+            ggml_build_forward_expand(gf, update);
+            std::vector<size_t> required;
+            require(llama_ssd_prepare_compute_graph(sched.get(), gf, required, {}), "cannot prepare the first-block graph");
+            require(llama_ssd_reserve_prepared_compute_graph(sched.get(), gf, required, executors.primary(), UINT64_MAX, {}),
+                "cannot reserve the first-block graph");
+            require(ggml_backend_sched_alloc_prepared(sched.get(), gf), "cannot allocate the first-block graph");
+            require(ggml_backend_sched_graph_compute(sched.get(), gf) == GGML_STATUS_SUCCESS, "first dense block compute failed");
+            ggml_backend_sched_reset(sched.get());
+            graph.reset();
+        };
+        if (path == weight_path::split || path == weight_path::tiled) {
+            auto * attention = build_preview_attention(graph.get_ctx(), residual, weights, order, s, c, offsets, 2, true);
+            compute(ggml_cpy(graph.get_ctx(), attention, output));
+            // Five rows cuts through a modality, exercising both offset and row counts.
+            const int64_t per_graph = path == weight_path::tiled ? 5 : rows;
+            for (int64_t first = 0; first < rows; first += per_graph) {
+                compute(build_preview_mlp_update(graph.get_ctx(), sched.get(), cpu, graph.cpu_sink_nodes, executors.primary(),
+                    output, weights, order, first, std::min<int64_t>(per_graph, rows - first)));
+            }
+        } else {
+            auto * block = build_preview_block(graph.get_ctx(), sched.get(), cpu, graph.cpu_sink_nodes, executors.primary(),
+                residual, weights, order, s, c, offsets, 2);
+            compute(ggml_cpy(graph.get_ctx(), block, output));
+        }
+        std::vector<ggml_bf16_t> result(input.size());
+        ggml_backend_tensor_get(output, result.data(), 0, result.size() * sizeof(result.front()));
+        return result;
+    };
+    const auto resident = run(weight_path::resident);
+    const auto streamed = run(weight_path::streamed);
+    const auto inplace = run(weight_path::inplace);
+    const auto split = run(weight_path::split);
+    const auto tiled = run(weight_path::tiled);
+    require(std::all_of(streamed.begin(), streamed.end(), [](ggml_bf16_t v) { return std::isfinite(ggml_bf16_to_fp32(v)); }),
+        "nonfinite native CPU SSD output");
+    require(!std::memcmp(resident.data(), streamed.data(), streamed.size() * sizeof(streamed.front())),
+        "native CPU SSD and resident first dense block output differs");
+    require(!std::memcmp(inplace.data(), streamed.data(), streamed.size() * sizeof(streamed.front())),
+        "reusing the first dense block residual changed output");
+    require(!std::memcmp(split.data(), streamed.data(), streamed.size() * sizeof(streamed.front())),
+        "separate attention and MLP changed the first dense block output");
+    require(!std::memcmp(tiled.data(), streamed.data(), streamed.size() * sizeof(streamed.front())),
+        "row-tiled dense MLP changed the first dense block output");
+    const auto sha = sha_hex(streamed.data(), streamed.size() * sizeof(streamed.front()));
+    std::printf("MAGI2_CPU_SSD_BLOCK_TWIN_PASS layer=0 rows=%d output_elements=%zu bf16_sha256=%s\n", rows, streamed.size(), sha.c_str());
+    return 0;
+}
+#endif
+
 struct native_smoke_media {
     const char * turbo_manifest = nullptr, * rgb_output = nullptr;
     const char * audio_manifest = nullptr, * pcm_output = nullptr;
@@ -69,7 +343,8 @@ struct native_smoke_conditioning {
 
 static int run_denoise_smoke(const char * source, const char * device, const char * trace,
         int width, int height, int stop_after, bool fused_hc,
-        const native_smoke_media & media = {}, const native_smoke_conditioning * real = nullptr, int32_t steps = 1) {
+        const native_smoke_media & media = {}, const native_smoke_conditioning * real = nullptr, int32_t steps = 1,
+        const char * host_budget = nullptr) {
     require(steps >= 1 && steps <= 100, "invalid Preview smoke step count");
     require(bool(media.turbo_manifest) == bool(media.rgb_output) &&
             bool(media.audio_manifest) == bool(media.pcm_output) &&
@@ -84,15 +359,18 @@ static int run_denoise_smoke(const char * source, const char * device, const cha
             "PCM proof file exists or aliases RGB");
     }
     char error[512] = {};
-    const llama_ssd_override config[] = {{"vram.budget", "auto"}, {"model.hc_fused", fused_hc ? "1" : "0"}};
+    const llama_ssd_override config[] = {{"vram.budget", "auto"}, {"model.hc_fused", fused_hc ? "1" : "0"},
+        {"host.budget_mib", host_budget}};
     std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(
-        llama_ssd_options_create(nullptr, config, 2, trace, error, sizeof(error)), llama_ssd_options_free);
+        llama_ssd_options_create(nullptr, config, host_budget ? 3 : 2, trace, error, sizeof(error)), llama_ssd_options_free);
     require(bool(options), error);
 
     const auto before_load = std::chrono::steady_clock::now();
     const auto load_counters = process_usage_now();
+    const llama_magi2_preview_dense_budget layout = {0, width, height, steps, real ? 14 : 2, real ? 429 : 1};
     std::unique_ptr<llama_magi2_preview_session, decltype(&llama_magi2_preview_close)> session(
-        llama_magi2_preview_open(source, device, 6, options.get(), error, sizeof(error)), llama_magi2_preview_close);
+        llama_magi2_preview_open_budgeted(source, device, host_budget ? 3 : 6, options.get(),
+            host_budget ? &layout : nullptr, error, sizeof(error)), llama_magi2_preview_close);
     require(bool(session), error);
     const auto load_us = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - before_load).count();
@@ -414,6 +692,145 @@ static native_smoke_conditioning read_native_conditioning(const char * manifest)
 
 int main(int argc, char ** argv) {
     try {
+#if defined(LLAMA_MAGI2_TEST_SCHEMA)
+        test_dense_device_without_expert_provider();
+        constexpr uint64_t mib = 1 << 20;
+        const auto select = [mib](uint64_t available) {
+            const auto room = ssd::host::dense_device_commit_budget(available, 512 * mib, 384 * mib, 32 * mib, 32 * mib);
+            const auto reserve = [&](uint32_t pass_rows, int) {
+                return uint64_t(pass_rows) * mib <= room.spare;
+            };
+            return llama_ssd_reserve_prefill_heads(16, 12, reserve);
+        };
+        require(select(1088 * mib) == 1 && select(1088 * mib - 1) == 12 &&
+                select(912 * mib) == 12 && select(912 * mib - 1) == 0,
+            "grouped and independent expert passes respect the commit remaining after graph and ring reservation");
+        uint64_t free_workspace = 256 * mib, dense_held = 48 * mib, request = 200 * mib;
+        bool release_started = false;
+        const auto missing = [&] { return request - std::min(request, free_workspace); };
+        const auto release_previous = [&] { release_started = true; };
+        const auto return_optional = [&](uint64_t bytes) {
+            require(release_started && bytes == 44 * mib, "only the new request deficit is reclaimed");
+            if (!dense_held) { return false; }
+            free_workspace += dense_held;
+            dense_held = 0;
+            return true;
+        };
+        require(llama_magi2::preview_reclaim_workspace(missing, release_previous, return_optional) &&
+                !release_started && dense_held == 48 * mib, "the small request retains its optional layers");
+        request = 300 * mib;
+        require(llama_magi2::preview_reclaim_workspace(missing, release_previous, return_optional) &&
+                release_started && !dense_held && free_workspace == 304 * mib,
+                "the larger request succeeds after returning the older request's optional layer");
+        {
+            // Two requests reuse one admission context with a retained device
+            // allocation and an old graph arena debited to the same host budget.
+            ssd::host::client_config config;
+            config.unified = true;
+            ssd::host::process_arbiter::reader reader;
+#if defined(__linux__)
+            reader = [mib](const std::string & path, std::string & out) {
+                if (path == "/proc/self/cgroup") { out = "0::/magi2-pressure\n"; }
+                else if (path == "/sys/fs/cgroup/magi2-pressure/memory.max") { out = std::to_string(128 * mib); }
+                else if (path == "/sys/fs/cgroup/magi2-pressure/memory.current") { out = "0"; }
+                else if (path == "/sys/fs/cgroup/magi2-pressure/memory.stat") {
+                    out = "active_file 0\ninactive_file 0\nfile 0\nworkingset_refault_file 0\n";
+                }
+                else if (path == "/proc/meminfo") { out = "MemAvailable: 4194304 kB\n"; }
+                else { return false; }
+                return true;
+            };
+#else
+            uint64_t process_use = 0;
+            require(ssd::host::native::process_use(process_use), "cannot read process memory for the staging fixture");
+            config.budget_bytes = process_use + 128 * mib;
+#endif
+            const auto owner = std::make_shared<ssd::host::process_arbiter>(reader);
+            auto context = owner->make_client();
+            require(bool(context) && bool(context.value->configure(config)), "cannot configure the shared staging fixture");
+            auto old_dense = context.value->take(0, 80 * mib);
+            auto old_arena = context.value->take(16 * mib);
+            require(bool(old_dense) && bool(old_arena), "cannot reserve the earlier request's optional memory");
+            int releases = 0, returns = 0;
+            const auto release_arena = [&] { ++releases; old_arena.value.cancel(); };
+            const auto give_back = [&](uint64_t bytes) {
+                require(releases == 1 && bytes > 0 && returns == 0, "host staging must reclaim after the old arena");
+                ++returns;
+                old_dense.value.cancel();
+                return true;
+            };
+            auto small = llama_magi2::preview_admit_workspace([&] { return context.value->take(16 * mib); },
+                release_arena, give_back);
+            require(bool(small) && !releases && !returns, "small host staging should retain prior dense placement");
+            small.value.cancel();
+            require(!context.value->take(80 * mib), "the larger host staging must initially be refused");
+            auto large = llama_magi2::preview_admit_workspace([&] { return context.value->take(80 * mib); },
+                release_arena, give_back);
+            require(bool(large) && releases == 1 && returns == 1,
+                "the same denoiser context should admit host staging after synchronized dense giveback");
+        }
+        ssd::host::room unbounded;
+        unbounded.system = true;
+        unbounded.available = 5120 * mib;
+        unbounded.floor = 512 * mib;
+        unbounded.system_surplus = 4608 * mib;
+        require(llama_magi2_preview_cpu_weight_budget(unbounded, 608 * mib, 10 * 1024 * mib) == 4000 * mib,
+                "an unbounded cgroup still limits the CPU matrix cache by readable system room");
+        require(llama_magi2_preview_cpu_weight_budget(unbounded, 4608 * mib, 10 * 1024 * mib) ==
+                ggml_ssd_weights_minimum_budget(),
+                "mandatory request buffers at the room boundary leave only the reader minimum");
+        constexpr auto full_pass = ssd_vram_grouped_pass_size(29189, 3248);
+        constexpr uint64_t free_vram = 1024 * mib;
+        const auto commit_only = ssd::host::dense_device_commit_budget(3 * 1024 * mib, 0, full_pass.commit(), 0, 0);
+        require(full_pass.device == 762183168 && full_pass.host == 762183168 &&
+                full_pass.commit() == 1524366336 && full_pass.device < free_vram &&
+                full_pass.commit() > free_vram && commit_only.spare > free_vram - full_pass.device,
+                "ample commit and tight VRAM must leave room for dense weights beside the device portion of the pass");
+        constexpr uint64_t shared_room = 2048 * mib, first_dense_layer = 679919616;
+        require(first_dense_layer <= shared_room - full_pass.device &&
+                first_dense_layer > shared_room - full_pass.commit(),
+                "the same cold pass should admit this layer on discrete VRAM and stream it on shared memory");
+#if defined(__linux__)
+        {
+            auto owner = std::make_shared<ssd::host::process_arbiter>([](const std::string & path, std::string & out) {
+                if (path == "/proc/self/cgroup") { out = "0::/magi2-pass\n"; }
+                else if (path == "/sys/fs/cgroup/magi2-pass/memory.max") { out = "2684354560"; }
+                else if (path == "/sys/fs/cgroup/magi2-pass/memory.current") { out = "0"; }
+                else if (path == "/sys/fs/cgroup/magi2-pass/memory.stat") {
+                    out = "active_file 0\ninactive_file 0\nfile 0\nworkingset_refault_file 0\n";
+                }
+                else if (path == "/proc/meminfo") { out = "MemAvailable: 2621440 kB\n"; }
+                else { return false; }
+                return true;
+            });
+            auto context = owner->make_client();
+            ssd::host::client_config config;
+            config.unified = true;
+            require(bool(context) && bool(context.value->configure(config)), "cannot configure the unified pass ledger");
+            auto & client = *context.value;
+            auto device_only = client.take(0, full_pass.device, ssd::host::requester::pass);
+            require(bool(device_only) && bool(client.take(first_dense_layer, 0, ssd::host::requester::ram_cache)),
+                "the fixture must expose the mistaken device-only placement");
+            device_only.value.cancel();
+            auto both = client.take(full_pass.host, full_pass.device, ssd::host::requester::pass);
+            require(bool(both) && !client.take(first_dense_layer, 0, ssd::host::requester::ram_cache),
+                "both outstanding pass allocations must stay charged through optional admission");
+            both.value.cancel();
+            require(bool(client.take(first_dense_layer, 0, ssd::host::requester::ram_cache)),
+                "returning the forecast ticket must restore its host budget");
+        }
+#endif
+        if (argc == 3 && std::string(argv[1]) == "--compare-routed-heads") {
+            return compare_routed_heads(argv[2]);
+        }
+        if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--compare-cpu-ssd-first-block") {
+            return compare_cpu_ssd_first_block(argv[2], argc == 4 ? argv[3] : "512");
+        }
+#endif
+        if (argc == 4 && std::string(argv[1]) == "--denoise-cpu-ssd-probe") {
+            // An explicit host cap fits the request and one dense block's working graph, with no room for the full model.
+            return run_denoise_smoke(argv[2], "CPU", argv[3], 16, 16, 0, true, {}, nullptr, 1, "2048");
+        }
         if (argc == 13 && std::string(argv[1]) == "--denoise-native-conditioned-av") {
             const auto condition = read_native_conditioning(argv[9]);
             const auto raw_model = read_metadata(fs::u8path(argv[2]), 16u << 20);
@@ -449,6 +866,7 @@ int main(int argc, char ** argv) {
         require(!llama_magi2_preview_begin_media(nullptr, msg, sizeof(msg)) && msg[0],
             "media transition did not reject a null session");
 #if defined(LLAMA_MAGI2_TEST_SCHEMA)
+        reject_invalid_cpu_weight_sources(argv[0]);
         const llama_ssd_override settings[] = {{"host.budget_mib", "1536"}, {"host.headroom_mib", "128"},
             {"vram.budget", "536870912"}, {"vram.reserve_mib", "128"}};
         std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> denoiser(
@@ -492,12 +910,25 @@ int main(int argc, char ** argv) {
         const auto long_workspace = llama_magi2::preview_request_bytes(long_request, 1, buft);
         const auto multi_step = llama_magi2::preview_request_bytes(long_request, 2, buft);
         const auto aligned_weights = llama_magi2_preview_resident_bytes(buft);
-        const uint64_t room = 10263ull << 20;
-        require(long_workspace >= 99998504 && multi_step > long_workspace &&
+        const uint64_t room = 10220ull << 20;
+        require(long_workspace >= 60947240 && multi_step > long_workspace &&
                 aligned_weights + short_workspace <= room && aligned_weights + long_workspace > room,
                 "native MAGI-2 residency omits aligned conditioning, rotary tables, indices, times or solver history");
         std::printf("MAGI2_PREVIEW_REQUEST_BYTES positive=1025 negative=0 aligned=%zu full=%zu multi_step=%zu\n",
                 long_workspace, aligned_weights + long_workspace, multi_step);
+        // 448×256 now keeps one 29,189 × 12,288 BF16 residual across graphs.
+        constexpr uint64_t windows_mandatory = 475513984, windows_request = 740406016;
+        const auto floor = [&](unsigned weights) {
+            return windows_mandatory + llama_magi2_preview_stream_workspace(windows_request, weights);
+        };
+        const auto slots = [&](uint64_t budget) {
+            return llama_magi2_preview_ring_weights(budget, windows_mandatory, windows_request);
+        };
+        require(floor(4) == 3408372920 && floor(2) == 2804393144 && floor(1) == 2502403256 &&
+                slots(0) == 4 && slots(floor(4)) == 4 && slots(floor(4) - 1) == 2 &&
+                slots(3000000000) == 2 && slots(floor(2) - 1) == 1 &&
+                slots(floor(1)) == 1 && slots(floor(1) - 1) == 0,
+                "MAGI-2 staged workspace must match the allocated ring width at each budget boundary");
         size_t f32 = 0, bf16 = 0, ema = 0;
         std::set<std::string> names;
         for (const auto & tensor : schema.experts) {

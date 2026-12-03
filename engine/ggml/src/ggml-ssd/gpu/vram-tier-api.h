@@ -22,6 +22,7 @@ struct ssd_vram_request {
 };
 // Layer IDs the tier takes: 0 .. SSD_VRAM_MAX_LAYERS - 1, more than any model has; its slot table indexes that range.
 #define SSD_VRAM_MAX_LAYERS 1024
+struct ssd_vram_grouped_pass_memory;
 #ifdef __cplusplus
 // A role's payload as the RAM cache and the VRAM tier know it: the file behind the expert-pack resolver's
 // descriptor (from ssd::platform::identity), the role's logical offset in it (where the resolver says its bytes
@@ -34,6 +35,20 @@ static inline ssd_vram_source ssd_vram_source_identity(const ssd::platform::file
     ssd_vram_source s = { file.device, file.id_lo, file.size, offset, bytes,
         mtime_s, file.mtime_ns - mtime_s * 1000000000, ctime_s, file.ctime_ns - ctime_s * 1000000000, file.id_hi };
     return s;
+}
+// The discrete grouped accumulator holds an input, result, and 16 index/weight pairs per row on the
+// device and in pinned host staging. Fixed kernel and operand scratch is separate.
+struct ssd_vram_grouped_pass_memory {
+    uint64_t device = 0;
+    uint64_t host = 0;
+    constexpr uint64_t commit() const {
+        return host > UINT64_MAX - device ? UINT64_MAX : host + device;
+    }
+};
+
+static inline constexpr ssd_vram_grouped_pass_memory ssd_vram_grouped_pass_size(uint64_t rows, uint64_t latent) {
+    const uint64_t bytes = rows * (2 * latent * sizeof(float) + 16 * (sizeof(int32_t) + sizeof(float)));
+    return {bytes, bytes};
 }
 #endif
 struct ssd_vram_tier_api {
@@ -285,7 +300,7 @@ struct ssd_vram_deferred_api {
 // allocator recovery. phase_complete(false) disarms after a successful prefill
 // reserve; phase_complete(true) runs only after the decode graph is reserved
 // and grows best-effort into currently free device memory.
-#define SSD_VRAM_ELASTIC_API_VERSION 9
+#define SSD_VRAM_ELASTIC_API_VERSION 10
 struct ssd_vram_elastic_api {
     uint32_t version, size;   // SSD_VRAM_ELASTIC_API_VERSION
     int (*phase_complete)(void * context, int decode, char * error, size_t error_size);
@@ -309,8 +324,10 @@ struct ssd_vram_elastic_api {
     // memory back: the working memory a pass of that many tokens cannot run without, held at exactly that size (what
     // a larger graph reserved before is given back). A failure refuses the graph, so the prompt takes a smaller ubatch
     // instead of a pass that cannot get its memory. Memory a pass can do without (it runs on the CPU then) is not
-    // taken here.
-    int (*reserve_pass)(void * context, int tokens, char * error, size_t error_size);
+    // taken here. Return any known device and pinned-host pass bytes still outstanding on success, if requested.
+    // A materialized pass and a provider with no deferred allocation return zero.
+    int (*reserve_pass)(void * context, int tokens, struct ssd_vram_grouped_pass_memory * outstanding,
+                        char * error, size_t error_size);
 };
 // Optional decode extension: the GPU computes experts that sit in host memory (a RAM cache slot or a ring
 // buffer). How depends on the device, and costs2 says which:

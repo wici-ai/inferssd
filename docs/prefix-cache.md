@@ -62,10 +62,22 @@ The published prefix caches are listed at `https://appapi.wici.ai/versioning/inf
       "model": "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
       "app": "claude-code",
       "app_version": "2.1.328",
+      "kind": "chat",
+      "profile_id": "20261202-e1",
       "tokens": 10592,
       "size": 283085613,
       "sha256": "<64-hex>",
       "url": "https://cdn.wici.ai/apps/inferssd/prefix-cache-<sha256>.prompt"
+    }
+  ],
+  "profiles": [
+    {
+      "engines": ["<40-hex engine commit>", "..."],
+      "profile_id": "20261202-e1",
+      "apps": ["chatgpt-desktop", "claude-code", "claude-cowork", "claude-desktop-code", "codex"],
+      "size": 494190,
+      "sha256": "<64-hex>",
+      "url": "https://cdn.wici.ai/apps/inferssd/prefix-profile-<sha256>.json"
     }
   ]
 }
@@ -74,6 +86,12 @@ The published prefix caches are listed at `https://appapi.wici.ai/versioning/inf
 - `engines` are the engine commits (`inferssd --version --json`, `revision`) the file is published for.
 - `os` is the system the app ran on: an app's prompt names it, in its paths and its tools.
 - `model` is the model's first GGUF file, the one `inferssd serve -m` takes.
+- `kind` (optional) names the request kind (`chat`, `title`, `codex-cli`, `code`, `cowork`) so clients can download
+  chat caches ahead of auxiliary title caches.
+- `profiles` (optional) lists external app compatibility profiles (`schema: "inferssd-app-profile 1"`) synced beside
+  the `.prompt` files in `--prefix-cache DIR`, allowing app compatibility updates and epoch transitions without a new
+  engine release. An empty `engines` list applies to all profile-aware engine revisions; otherwise `engines` pins the
+  profile to those commits (`--profile-engine`).
 - Files are named by their SHA-256 and never change.
 
 The WiCi AI desktop app keeps each local model's prefix-cache directory to the files the list names for the installed engine and
@@ -114,6 +132,20 @@ system's servers do only when told which system they come from. With `INFERSSD_I
 app version describes a tool differently on each system (`tools/server/inferssd/app-versions.h`): set them to the
 folders the app ran with, and a faster machine of any system makes the prefix caches of all of them. Only the state's
 numbers then differ, as between two backends.
+
+The descriptions of an app's own tools and skills come from the version the published prefix caches were made from,
+matched per tool by name and JSON schema contract digest (`schema_sha256`, computed after stripping description
+strings). `scripts/app-texts.py` extracts each app's tool contracts, descriptions, skill descriptions and canonical
+rendered tool order into an `inferssd-app-profile 1` table (`tools/server/inferssd/app-texts.json` as the built-in
+default, or external `profile-*.json` / `prefix-profile-*.json` files synced into `--prefix-cache DIR` and reloaded
+automatically on directory changes). Each app entry sets a `min_version` and an optional `max_version` (unset for
+forward-open compatibility with newer minor updates) plus optional per-tool `max_version` caps. When a request's tool
+matches its `schema_sha256`, its descriptions become the profile's and it stays in canonical tool order; a tool whose
+schema changed or a newly added built-in tool keeps its sent schema and description and moves to the end of the tool
+list after a branch point, preserving the cached prefix for all unchanged tools. Large contiguous tool groups also
+receive intermediate branch points, and per-machine shell lines in Codex and Claude environment blocks move to the end
+alongside the date. Use `scripts/check-app-profile-diff.py` to classify newly captured app versions into L0 (auto
+compatible), L1 (isolated tool additions or schema changes) or L2 (new epoch needed).
 
 For a new engine, each published prefix cache is made again. If the new state differs from the published one by no
 more than two backends differ, the file is kept and the new engine is added to its `engines`; otherwise the new file

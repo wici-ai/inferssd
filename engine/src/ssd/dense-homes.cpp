@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "dense-homes.h"
 #include "llama-impl.h"
+#include "llama-ext.h"
 #include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/stream/cpu-weights.h"
@@ -215,7 +216,33 @@ size_t llama_dense_homes::device_bytes(const layer & l) const {
     return bytes;
 }
 
-size_t llama_dense_homes::hold(size_t budget, void * host, ssd::host::context_client * shared_room) {
+llama_dense_commit_request llama_dense_homes::commit_request(ssd::host::context_client * host, uint64_t future_device,
+        uint64_t required_ring, uint64_t allocated_ring) const {
+    return {host && dev && llama_ssd_device_charges_host_commit(dev) ? host : nullptr,
+        future_device, required_ring, allocated_ring};
+}
+
+std::optional<ssd::host::optional_device_commit> llama_dense_homes::commit_room(const llama_dense_commit_request & request) {
+#if defined(_WIN32)
+    if (request.host) {
+        return request.host->wddm_commit_room(request.future_device, request.required_ring, request.allocated_ring);
+    }
+#else
+    (void) request;
+#endif
+    return std::nullopt;
+}
+
+bool llama_dense_homes::commit_fits(const llama_dense_commit_request & request, size_t bytes) {
+    const auto room = commit_room(request);
+    if (!room || bytes <= room->spare) { return true; }
+    LLAMA_LOG_INFO("dense SSD placement: WDDM shared commit keeps the next %.2f MiB layer on SSD "
+            "(%.2f MiB available for optional residency)\n", bytes / 1048576.0, room->spare / 1048576.0);
+    return false;
+}
+
+size_t llama_dense_homes::hold(size_t budget, void * host, ssd::host::context_client * shared_room,
+        const llama_dense_commit_request & commit) {
     if (!dev) {
         return 0;
     }
@@ -225,12 +252,12 @@ size_t llama_dense_homes::hold(size_t budget, void * host, ssd::host::context_cl
     while (n_held < order.size()) {
         layer & l = layers[order[n_held]];
         const size_t bytes = device_bytes(l);
-        if (bytes > budget - held) {
+        if (bytes > budget - held || !commit_fits(commit, bytes)) {
             break;
         }
         std::optional<ssd::host::allocation_ticket> ticket;
         if (shared_room) {
-            auto room = shared_room->take(bytes, 0, ssd::host::requester::ram_cache);
+            auto room = shared_room->take(bytes, 0, ssd::host::requester::gpu_tier);
             if (!room) { break; }
             ticket.emplace(std::move(room.value));
         }

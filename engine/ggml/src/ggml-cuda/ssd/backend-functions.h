@@ -24,6 +24,7 @@ bool ggml_cuda_moe_stream_mm(void *, int, const void *, int64_t, int64_t, const 
 // axis. Use the same orientation for reserve, gather and product. The legacy
 // functions above keep input-inner layout and the existing dispatch thresholds.
 bool ggml_cuda_moe_stream_mm_reserve_layout(void *, int, int64_t, int64_t, int64_t, cudaStream_t, bool output_inner);
+cudaError_t ggml_cuda_moe_stream_mm_reserve_layout_checked(void *, int, int64_t, int64_t, int64_t, cudaStream_t, bool output_inner);
 size_t ggml_cuda_moe_stream_mm_operand_bytes_layout(void *, int, int64_t, int64_t, bool output_inner);
 bool ggml_cuda_moe_stream_mm_quantize_layout(void *, int, const float *, const int32_t *, int64_t, int64_t, int64_t,
     void *, cudaStream_t, bool output_inner);

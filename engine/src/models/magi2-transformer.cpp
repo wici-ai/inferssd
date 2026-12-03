@@ -108,17 +108,13 @@ preview_block_weights bind_preview_block(int32_t layer, const preview_parameter_
     });
 }
 
-ggml_tensor * build_preview_block(
-        ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
-        std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes, llama_ssd_cpu_sink_runtime & runtime,
-        ggml_tensor * residual, const preview_block_weights & w, const llama_magi2_row_order & order,
-        ggml_tensor * sin, ggml_tensor * cos, const int64_t * offsets, int64_t samples, llama_ssd::head_routes * observed_routes) {
+ggml_tensor * build_preview_attention(ggml_context * ctx, ggml_tensor * residual,
+        const preview_block_weights & w, const llama_magi2_row_order & order,
+        ggml_tensor * sin, ggml_tensor * cos, const int64_t * offsets, int64_t samples, bool fused_pre,
+        int64_t mhc_rows) {
     if (!residual || residual->type != GGML_TYPE_BF16 || residual->ne[0] != hidden * streams) {
         throw std::invalid_argument("MAGI-2 Preview block needs grouped four-stream BF16 state");
     }
-    const bool dense = preview_layer_is_dense(w.layer);
-    const auto * hc_fused = runtime.settings.integer("model.hc_fused");
-    const bool fused_pre = hc_fused && *hc_fused != 0;
     auto am = llama_magi2_mhc_prepare(ctx, residual, w.mhc_attention, order.counts, streams, fused_pre);
     if (!am.input) {
         throw std::runtime_error("invalid MAGI-2 Preview attention residual mix");
@@ -127,18 +123,55 @@ ggml_tensor * build_preview_block(
     auto * attention = llama_magi2_build_attention_layer(ctx, am.input, w.attention, order,
         d, attention_heads, attention_heads, sin, cos, offsets, samples);
     if (attention) { ggml_set_name(attention, "magi2.phase.attention_output"); }
-    auto * state = attention ? llama_magi2_mhc_finish(ctx, residual, attention, am) : nullptr;
+    auto * state = attention ? llama_magi2_mhc_finish(ctx, residual, attention, am, mhc_rows) : nullptr;
     if (!state) {
         throw std::runtime_error("invalid MAGI-2 Preview attention graph");
     }
     ggml_set_name(state, "magi2.phase.mhc_attention_residual");
-    auto mm = llama_magi2_mhc_prepare(ctx, state, w.mhc_mlp, order.counts, streams, fused_pre);
+    return state;
+}
+
+void build_preview_attention_sample(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * residual,
+        const preview_block_weights & w, const std::array<int64_t, 3> & first,
+        const std::array<int64_t, 3> & counts, ggml_tensor * sin, ggml_tensor * cos,
+        int64_t rotary_first, bool fused_pre, int64_t mhc_rows) {
+    const auto slice = [&](ggml_tensor * t, int64_t start, int64_t count) {
+        return ggml_view_2d(ctx, t, t->ne[0], count, t->nb[1], start * t->nb[1]);
+    };
+    std::array<ggml_tensor *, 3> dest{};
+    ggml_tensor * packed = nullptr;
+    for (size_t i = 0; i < counts.size(); ++i) {
+        if (!counts[i]) { continue; }
+        dest[i] = slice(residual, first[i], counts[i]);
+        packed = packed ? ggml_concat(ctx, packed, dest[i], 1) : dest[i];
+    }
+    if (!packed) { throw std::invalid_argument("empty MAGI-2 attention sample"); }
+    const auto length = packed->ne[1];
+    const int64_t offsets[] = {0, length};
+    const llama_magi2_row_order order{counts};
+    auto * state = build_preview_attention(ctx, packed, w, order,
+        slice(sin, rotary_first, length), slice(cos, rotary_first, length), offsets, 1, fused_pre, mhc_rows);
+    int64_t next = 0;
+    for (size_t i = 0; i < counts.size(); ++i) {
+        if (!dest[i]) { continue; }
+        ggml_build_forward_expand(graph, ggml_cpy(ctx, slice(state, next, counts[i]), dest[i]));
+        next += counts[i];
+    }
+}
+
+ggml_tensor * build_preview_mlp(ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
+        std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes, llama_ssd_cpu_sink_runtime & runtime,
+        ggml_tensor * residual, const preview_block_weights & w, const llama_magi2_row_order & order,
+        llama_ssd::head_routes * observed_routes, int64_t mhc_rows) {
+    const auto * hc_fused = runtime.settings.integer("model.hc_fused");
+    const bool fused_pre = hc_fused && *hc_fused != 0;
+    auto mm = llama_magi2_mhc_prepare(ctx, residual, w.mhc_mlp, order.counts, streams, fused_pre);
     if (!mm.input) {
         throw std::runtime_error("invalid MAGI-2 Preview MLP residual mix");
     }
     ggml_set_name(mm.input, "magi2.phase.mhc_mlp_input");
     ggml_tensor * mlp = nullptr;
-    if (dense) {
+    if (preview_layer_is_dense(w.layer)) {
         mlp = llama_magi2_build_dense_ffn(ctx, mm.input, w.dense, order.counts);
     } else {
         auto rw = w.routed;
@@ -147,11 +180,42 @@ ggml_tensor * build_preview_block(
         mlp = build_routed_ffn(ctx, scheduler, cpu, nodes, runtime, w.layer, mm.input, order.counts, rw, observed_routes);
     }
     if (mlp) { ggml_set_name(mlp, "magi2.phase.mlp_output"); }
-    auto * out = mlp ? llama_magi2_mhc_finish(ctx, state, mlp, mm) : nullptr;
+    auto * out = mlp ? llama_magi2_mhc_finish(ctx, residual, mlp, mm, mhc_rows) : nullptr;
     if (!out) {
         throw std::runtime_error("invalid MAGI-2 Preview MLP graph");
     }
     ggml_set_name(out, "magi2.phase.mhc_mlp_residual");
     return out;
+}
+
+ggml_tensor * build_preview_mlp_update(ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
+        std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes, llama_ssd_cpu_sink_runtime & runtime,
+        ggml_tensor * residual, const preview_block_weights & w, const llama_magi2_row_order & order,
+        int64_t first, int64_t count, int64_t mhc_rows) {
+    auto * slice = residual;
+    auto rows = order;
+    if (first || count != residual->ne[1]) {
+        if (!preview_layer_is_dense(w.layer) || first < 0 || count <= 0 || count > residual->ne[1] - first) {
+            throw std::invalid_argument("invalid MAGI-2 Preview dense MLP row range");
+        }
+        slice = ggml_view_2d(ctx, residual, residual->ne[0], count, residual->nb[1], first * residual->nb[1]);
+        int64_t at = 0;
+        for (size_t i = 0; i < rows.counts.size(); ++i) {
+            const auto next = at + order.counts[i];
+            rows.counts[i] = std::max<int64_t>(0, std::min(first + count, next) - std::max(first, at));
+            at = next;
+        }
+    }
+    return ggml_cpy(ctx, build_preview_mlp(ctx, scheduler, cpu, nodes, runtime, slice, w, rows, nullptr, mhc_rows), slice);
+}
+
+ggml_tensor * build_preview_block(
+        ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
+        std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes, llama_ssd_cpu_sink_runtime & runtime,
+        ggml_tensor * residual, const preview_block_weights & w, const llama_magi2_row_order & order,
+        ggml_tensor * sin, ggml_tensor * cos, const int64_t * offsets, int64_t samples, llama_ssd::head_routes * observed_routes) {
+    const auto * hc_fused = runtime.settings.integer("model.hc_fused");
+    auto * state = build_preview_attention(ctx, residual, w, order, sin, cos, offsets, samples, hc_fused && *hc_fused != 0);
+    return build_preview_mlp(ctx, scheduler, cpu, nodes, runtime, state, w, order, observed_routes);
 }
 } // namespace llama_magi2

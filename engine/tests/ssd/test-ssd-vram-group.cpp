@@ -939,11 +939,19 @@ void run_reserve_reclaim(size_t & checks) {
     engine.check(api->release(engine.p, error, sizeof(error)), error);
     r = {};
     require(ggml_cuda_oom_reclaimer_inject_failures(0, 1), "OOM injection was not armed");
-    require(api->reserve(engine.p, 64, 64 * 16, error, sizeof(error)) != 0 && std::strstr(error, "out of memory") &&
+    require(api->reserve(engine.p, 64, 64 * 16, error, sizeof(error)) == VRAM_GROUP_RESERVE_NO_MEMORY &&
+        std::strstr(error, "out of memory") &&
         r.calls == 1 && api->device_bytes(engine.p) == 0, "a reserve out of memory with nothing given back did not fail");
+    engine.check(api->reserve(engine.p, 64, 64 * 16, error, sizeof(error)), error);
+    require(ggml_cuda_oom_reclaimer_inject_failures(0, 1), "late OOM injection was not armed");
+    require(api->reserve(engine.p, 128, 128 * 16, error, sizeof(error)) == VRAM_GROUP_RESERVE_NO_MEMORY &&
+        std::strstr(error, "cudaMalloc grouped input"), "a growing pass did not report typed memory pressure");
+    engine.check(api->release(engine.p, error, sizeof(error)), error);
+    require(api->device_bytes(engine.p) == 0, "release kept part of a refused grouped pass");
+    engine.check(api->reserve(engine.p, 64, 64 * 16, error, sizeof(error)), error);
     require(ggml_cuda_oom_reclaimer_unregister(0, callback, &r), "the OOM reclaimer did not unregister");
-    std::printf("[ssd_vram_group_reclaim] retried=PASS refused=PASS\n");
-    checks += 2;
+    std::printf("[ssd_vram_group_reclaim] retried=PASS cold_refused=PASS growth_refused=PASS recovered=PASS\n");
+    checks += 4;
 }
 
 // Exactly distinguish merged routes and an accumulator rounded back to BF16, using the production grouped CUDA lane.

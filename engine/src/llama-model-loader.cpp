@@ -1198,10 +1198,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     bool stream_file = false;
     bool homed = false;                 // a layer's matrix homed in host memory (home_layer_matrices)
+    bool ordinary_routed = false;
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        auto it = ctx_map.find(buft);
+        const tensor_backing backing{buft, ordinary_routed && ggml_backend_buft_is_host(buft)};
+        auto it = ctx_map.find(backing);
         if (it == ctx_map.end()) {
-            // one ggml context per buffer type
             int max_n_tensors = n_tensors;
             max_n_tensors += 1;                 // duplicated output tensor
             max_n_tensors += hparams.n_layer*2; // duplicated rope freq tensors
@@ -1221,7 +1222,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 throw std::runtime_error(format("failed to create ggml context"));
             }
 
-            ctx_map.emplace(buft, ctx);
+            ctx_map.emplace(backing, ctx);
 
             return ctx;
         }
@@ -1310,8 +1311,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // PLE and the deferred routed experts must remain ordinary CPU mmaps, including when other weights are
         // overridden: never a repacked, host or device copy.
         uint32_t expert_layer = 0;
+        const bool expert_name = (map_deferred_experts || ssd_weight_budget) &&
+            llama_is_expert_tensor_name(t_meta->name, expert_layer);
+        ordinary_routed = ssd_weight_budget && !files.empty() &&
+            (info.op == GGML_OP_MUL_MAT_ID || op == GGML_OP_MUL_MAT_ID || expert_name);
         const bool plain_mmap = (get_arch() == LLM_ARCH_QWEN4EXP && tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD) ||
-            (map_deferred_experts && llama_is_expert_tensor_name(tn.str(), expert_layer));
+            (map_deferred_experts && expert_name);
         if (plain_mmap) {
             buft = ggml_backend_cpu_buffer_type();
         }

@@ -1465,7 +1465,6 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const int64_t ir1_start,
     const int64_t ir1_end,
     const char * src0_cur,
-    const int64_t base_row,
     const struct mmid_row_mapping * matrix_rows,
     const size_t row_size,
     const bool src1_cont,
@@ -1509,7 +1508,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
                 float * dst_col = (float *) ((char *) dst->data + (i1*nb1 + i2*nb2));
 
                 for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
-                    vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + (ir0 - base_row)*nb01, 0, src1_col, 0, 1);
+                    vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
                 }
 
                 memcpy(&dst_col[iir0], tmp, (MIN(iir0 + blck_0, ir0_end) - iir0)*sizeof(float));
@@ -1644,37 +1643,6 @@ static void ggml_compute_forward_mul_mat_id(
 
     ggml_barrier(params->threadpool);
 
-    struct ggml_ssd_node * ssd = params->threadpool->ssd_node;
-    if (ssd && ggml_ssd_tensor_is_weight(src0)) {
-        const size_t payload = MIN(ggml_ssd_payload_budget(dst) / 2, (size_t) 32 << 20);
-        const int64_t tile_rows = MAX(1, (int64_t) (payload / nb01));
-        const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
-        const size_t row_size = ggml_row_size(vec_dot_type, ne10);
-        for (int cur_a = 0; cur_a < n_as; ++cur_a) {
-            const int64_t cne1 = matrix_row_counts[cur_a];
-            if (!cne1) {
-                continue;
-            }
-            for (int64_t first = 0; first < ne01; first += tile_rows) {
-                const int64_t rows = MIN(tile_rows, ne01 - first);
-                if (ith == 0) {
-                    ggml_ssd_expert_read(ssd, src0, cur_a, first, rows);
-                }
-                ggml_barrier(params->threadpool);
-                const char * data = ggml_ssd_expert_data(ssd);
-                if (!data) {
-                    return;
-                }
-                const int64_t begin = first + rows * ith / nth;
-                const int64_t end = first + rows * (ith + 1) / nth;
-                ggml_compute_forward_mul_mat_id_one_chunk(dst, src0, src1, ids, cur_a,
-                        begin, end, 0, cne1, data, first, matrix_rows, row_size, src1_cont, wdata);
-                ggml_barrier(params->threadpool);
-            }
-        }
-        return;
-    }
-
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
 
@@ -1725,7 +1693,7 @@ static void ggml_compute_forward_mul_mat_id(
             ggml_compute_forward_mul_mat_id_one_chunk(
                 dst, src0, src1, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, 0, matrix_rows, row_size, src1_cont, wdata
+                src0_cur, matrix_rows, row_size, src1_cont, wdata
             );
 
             if (nth >= nchunk0 * nchunk1) {
@@ -3102,10 +3070,6 @@ static bool ggml_cpu_ssd_compute_node(const struct ggml_compute_params * params,
 
     struct ggml_compute_params execution = *params;
     ggml_compute_forward(&execution, tp->ssd_tensor);
-    if (node->op == GGML_OP_MUL_MAT_ID && ggml_ssd_tensor_is_weight(node->src[0])) {
-        ggml_barrier(tp);
-        return !ggml_ssd_node_failed(tp->ssd_node);
-    }
     return true;
 }
 

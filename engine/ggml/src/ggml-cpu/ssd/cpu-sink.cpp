@@ -245,6 +245,7 @@ struct sink_configuration {
     ssd::host::context_client * host = nullptr;
     ssd::gpu::provider_v1 gpu{};
     bool has_gpu = false;
+    bool dense_gpu_shares_host_memory = false;
     int gpu_device = 0;
     const ssd::store::source_view * source = nullptr;
     void * gpu_transport = nullptr;
@@ -354,7 +355,7 @@ struct sink_route {
 
 // Device facts are selected by L3 from this context's actual GPU backend.
 static bool sink_unified_memory(const sink_configuration & value) {
-    return value.has_gpu && value.gpu.device_is_unified(value.gpu_device);
+    return value.dense_gpu_shares_host_memory || (value.has_gpu && value.gpu.device_is_unified(value.gpu_device));
 }
 
 static void sink_copy_services(sink_configuration & value, const ssd::runtime_services * services) {
@@ -362,6 +363,7 @@ static void sink_copy_services(sink_configuration & value, const ssd::runtime_se
     value.host = services->host;
     value.source = services->source;
     value.gpu_transport = services->gpu_transport;
+    value.dense_gpu_shares_host_memory = services->dense_gpu_shares_host_memory;
     value.events = services->events;
     if (services->debug) { value.debug = *services->debug; }
     if (services->gpu) {
@@ -4960,10 +4962,17 @@ bool ssd_cpu_sink_reserve_routed_accumulator(struct ssd_cpu_sink * sink, int tok
 
 extern "C" bool ssd_cpu_sink_vram_reserve_pass(
         struct ssd_cpu_sink * sink, int tokens, char * error, size_t error_size) {
+    return ssd_cpu_sink_vram_reserve_pass_with_memory(sink, tokens, nullptr, error, error_size);
+}
+
+extern "C" bool ssd_cpu_sink_vram_reserve_pass_with_memory(
+        struct ssd_cpu_sink * sink, int tokens, struct ssd_vram_grouped_pass_memory * outstanding,
+        char * error, size_t error_size) {
     sink_error(error, error_size, "");
+    if (outstanding) { *outstanding = {}; }
     if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
-    try { sink->vram.reserve_pass(tokens); return true; }
+    try { sink->vram.reserve_pass(tokens, outstanding); return true; }
     catch (const std::exception & e) { sink_error(error, error_size, e.what()); return false; }
 }
 

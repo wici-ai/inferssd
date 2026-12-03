@@ -398,7 +398,9 @@ int main() {
     // ---- Test 4: Grouped prefill with resident hits (0..3) + 7 RAM transients (4..10) +
     //              4 SSD transients (11..14, forcing 3 ping-pong bank swaps) + host seed (15) + post_norm ----
     if (provider->api->begin(tier, 1, 0, 0, err, sizeof(err))) { fail(err); }
-    if (provider->elastic->reserve_pass(tier, tokens, err, sizeof(err))) { fail(err); }
+    ssd_vram_grouped_pass_memory outstanding{123, 456};
+    if (provider->elastic->reserve_pass(tier, tokens, &outstanding, err, sizeof(err))) { fail(err); }
+    if (outstanding.commit()) { fail("the Vulkan pass did not finish its reservation"); }
     if (provider->elastic->reserve_accumulate(tier, tokens, tokens, err, sizeof(err))) { fail(err); }
     if (!provider->prefill->transient_available(tier)) { fail("prefill transient scratch unavailable"); }
 

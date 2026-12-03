@@ -3,6 +3,7 @@
 
 #include "ggml.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -128,7 +129,8 @@ llama_magi2_mhc_stage llama_magi2_mhc_prepare(
 }
 
 ggml_tensor * llama_magi2_mhc_finish(
-        ggml_context * ctx, ggml_tensor * residual, ggml_tensor * out, const llama_magi2_mhc_stage & stage) {
+        ggml_context * ctx, ggml_tensor * residual, ggml_tensor * out, const llama_magi2_mhc_stage & stage,
+        int64_t row_limit) {
     if (!ctx || !state_matrix(residual) || !state_matrix(out) || !stage.post || !stage.mix ||
             stage.post->type != GGML_TYPE_BF16 || stage.mix->type != GGML_TYPE_BF16 ||
             !ggml_is_contiguous(stage.post) || !ggml_is_contiguous(stage.mix)) {
@@ -143,9 +145,26 @@ ggml_tensor * llama_magi2_mhc_finish(
         return nullptr;
     }
 
-    auto * blended = ggml_mul_mat(ctx, state_transpose(ctx, residual, s), f32(ctx, stage.mix));
-    auto * block_mix = ggml_mul_mat(ctx, ggml_reshape_3d(ctx, out, 1, h, rows),
-            f32(ctx, ggml_reshape_3d(ctx, stage.post, 1, s, rows)));
-    auto * next = ggml_add_inplace(ctx, blended, block_mix);
-    return ggml_cast(ctx, ggml_reshape_2d(ctx, next, h*s, rows), GGML_TYPE_BF16);
+    const auto blend = [&](ggml_tensor * x, ggml_tensor * delta, ggml_tensor * mix, ggml_tensor * post) {
+        const int64_t count = x->ne[1];
+        auto * blended = ggml_mul_mat(ctx, state_transpose(ctx, x, s), f32(ctx, mix));
+        auto * block_mix = ggml_mul_mat(ctx, ggml_reshape_3d(ctx, delta, 1, h, count),
+                f32(ctx, ggml_reshape_3d(ctx, post, 1, s, count)));
+        auto * next = ggml_add_inplace(ctx, blended, block_mix);
+        return ggml_cast(ctx, ggml_reshape_2d(ctx, next, h*s, count), GGML_TYPE_BF16);
+    };
+    if (row_limit <= 0 || row_limit >= rows) {
+        return blend(residual, out, stage.mix, stage.post);
+    }
+    ggml_tensor * result = nullptr;
+    for (int64_t first = 0; first < rows; first += row_limit) {
+        const auto count = std::min(row_limit, rows - first);
+        const auto slice = [&](ggml_tensor * t) {
+            return ggml_view_2d(ctx, t, t->ne[0], count, t->nb[1], first*t->nb[1]);
+        };
+        auto * mix = ggml_view_3d(ctx, stage.mix, s, s, count, stage.mix->nb[1], stage.mix->nb[2], first*stage.mix->nb[2]);
+        auto * block = blend(slice(residual), slice(out), mix, slice(stage.post));
+        result = result ? ggml_concat(ctx, result, block, 1) : block;
+    }
+    return result;
 }

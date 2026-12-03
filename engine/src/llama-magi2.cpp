@@ -59,6 +59,12 @@ struct llama_magi2_preview_session {
         }
     }
 
+    void bind_graph(llama_magi2_preview_model & source) {
+        source.bind_experts(*runtime, experts, llama_ssd_next_context_epoch());
+        create_scheduler();
+        runtime->stream.attach(sched.get());
+    }
+
     void create_scheduler() {
         ggml_backend_t backends[] = {target, cpu.get()};
         ggml_backend_buffer_type_t bufts[] = {ggml_backend_get_default_buffer_type(target),
@@ -77,22 +83,22 @@ void error_to(char * error, size_t n, const char * msg) noexcept {
 struct request_cancelled {};
 
 #if defined(LLAMA_SSD_STORE)
-bool supports_preview_graph(ggml_backend_dev_t device) {
-    using namespace llama_magi2;
-    std::unique_ptr<ggml_context, decltype(&ggml_free)> context(
-            ggml_init({16 * ggml_tensor_overhead(), nullptr, true}), ggml_free);
-    if (!context) { throw std::runtime_error("cannot create MAGI-2 device probe"); }
-    auto * ctx = context.get();
-    constexpr int64_t rows = 256;
-    auto * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, preview_hidden, preview_hidden);
-    auto * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, preview_hidden, rows);
-    auto * query = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, preview_head_dim, rows, preview_attention_heads);
-    auto * key = ggml_new_tensor_3d(ctx, GGML_TYPE_BF16, preview_head_dim, rows, preview_attention_heads);
-    auto * value = ggml_new_tensor_3d(ctx, GGML_TYPE_BF16, preview_head_dim, rows, preview_attention_heads);
-    auto * attention = ggml_flash_attn_ext(ctx, query, key, value, nullptr, 1.0f, 0.0f, 0.0f);
-    ggml_flash_attn_ext_add_sinks(attention, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, preview_attention_heads));
-    return ggml_backend_dev_supports_op(device, ggml_mul_mat(ctx, weights, input)) &&
-           ggml_backend_dev_supports_op(device, attention);
+uint64_t resident_device_working_bytes(llama_magi2_preview_model & model, ggml_backend_dev_t cpu,
+        ggml_backend_dev_t device, const llama_magi2::preview_t2v_layout & layout, int32_t steps) {
+    llama_magi2_preview_session probe;
+    char error[256]{};
+    const std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(
+        llama_ssd_options_create(nullptr, nullptr, 0, nullptr, error, sizeof(error)), llama_ssd_options_free);
+    if (!options) { throw std::runtime_error(error); }
+    probe.cpu.reset(ggml_backend_dev_init(cpu, nullptr));
+    probe.gpu.reset(ggml_backend_dev_init(device, nullptr));
+    if (!probe.cpu || !probe.gpu) { throw std::runtime_error("cannot initialize the MAGI-2 workspace probe"); }
+    probe.target = probe.gpu.get();
+    probe.runtime = model.make_runtime(*options);
+    probe.runtime->attach_backend(probe.target, LLAMA_SPLIT_MODE_NONE);
+    probe.bind_graph(model);
+    return llama_magi2::preview_resident_working_bytes(model, probe.experts.primary(),
+        probe.sched.get(), probe.cpu.get(), probe.target, layout, steps);
 }
 
 #endif
@@ -232,30 +238,44 @@ bool llama_magi2_preview_facts_for_request(const char * manifest, int32_t width,
             const auto get = reinterpret_cast<ssd::gpu::get_provider_v1>(
                     ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_provider_v1"));
             const auto * provider = get_dev ? get_dev(dev) : get ? get() : nullptr;
-            if (!provider || provider->version != 2 || provider->size != sizeof(*provider)) { continue; }
+            if (provider && (provider->version != 2 || provider->size != sizeof(*provider))) {
+                continue;
+            }
             using device_support = bool (*)(ggml_backend_dev_t);
             const auto bf16 = reinterpret_cast<device_support>(
                     ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_bf16_output_inner"));
-            // The shared graph lane transposes these weights even if it also exposes a decode format.
-            // A device-resident tier must report its output-inner support explicitly.
-            if (!bf16 && provider->residency) { continue; }
             const auto shared = reinterpret_cast<device_support>(
                     ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_shares_host_memory"));
             ggml_backend_dev_props props{};
             ggml_backend_dev_get_props(dev, &props);
-            if (!bf16 && type != GGML_BACKEND_DEVICE_TYPE_IGPU && !props.caps.buffer_from_host_ptr) { continue; }
-            if (!supports_preview_graph(dev)) { continue; }
+            // Native BF16 expert support is independent of the ordinary
+            // graph. The scheduler decides each graph operation's backend.
+            const bool graph_experts = provider && !provider->residency &&
+                (type == GGML_BACKEND_DEVICE_TYPE_IGPU || props.caps.buffer_from_host_ptr);
+            const bool gpu_experts = provider && (bf16 ? bf16(dev) : graph_experts);
             const auto buft = ggml_backend_dev_buffer_type(dev);
             if (!buft) { continue; }
             const uint64_t request_bytes = preview_request_bytes(request, steps, buft);
             json candidate = {{"name", props.name}, {"backend", ggml_backend_reg_name(reg)},
-                {"free_bytes", props.memory_free}, {"gpu_experts", !bf16 || bf16(dev)},
+                {"free_bytes", props.memory_free}, {"gpu_experts", gpu_experts},
                 {"pci_bus_id", props.device_id ? json(props.device_id) : json(nullptr)},
-                {"shared_memory", shared ? shared(dev) : type == GGML_BACKEND_DEVICE_TYPE_IGPU},
-                {"resident_working_bytes", llama_magi2_preview_resident_bytes(buft) + request_bytes}};
+                {"shared_memory", shared ? shared(dev) : type == GGML_BACKEND_DEVICE_TYPE_IGPU}};
             if (llama_ssd_device_streams(dev)) {
+                // The native scheduler establishes dense residency after reserving this request's graph.
                 candidate["staged_working_bytes"] = llama_magi2_preview_resident_bytes(buft, true) +
-                    llama_magi2_preview_stream_workspace(request_bytes);
+                    llama_magi2_preview_stream_workspace(request_bytes, 1);
+            } else {
+                // Skip the scratch probe if even resident payloads and
+                // persistent tensors cannot fit this advertised device.
+                if (ssd::host::add(llama_magi2_preview_resident_bytes(buft), request_bytes) > props.memory_free) {
+                    continue;
+                }
+                try {
+                    candidate["resident_working_bytes"] = resident_device_working_bytes(*model, cpu, dev, request, steps);
+                } catch (const std::exception & e) {
+                    std::fprintf(stderr, "MAGI-2 resident workspace on %s is unavailable: %s\n", props.name, e.what());
+                    continue;
+                }
             }
             devices.push_back(std::move(candidate));
         }
@@ -361,9 +381,6 @@ llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
         result->runtime = result->model->make_runtime(*options);
         if (result->gpu) {
             result->runtime->attach_backend(result->target, LLAMA_SPLIT_MODE_NONE);
-            if (!result->runtime->services.gpu) {
-                throw std::runtime_error("requested GPU lacks a native InferSSD expert provider");
-            }
         }
         const auto resident_type = ggml_backend_get_default_buffer_type(result->target);
         const uint64_t workspace = budget ? llama_magi2::preview_request_bytes(
@@ -385,26 +402,31 @@ llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
                     if (host_room) { room = std::min(room, host_room.value.surplus()); }
                 }
                 if (!room) { throw std::runtime_error("no MAGI-2 GPU placement room remains"); }
-                const auto resident = llama_magi2_preview_resident_bytes(resident_type);
-                if (workspace) {
-                    // Shared devices can keep the complete model without creating a second host home.
-                    // A staged request reserves its graph before keeping optional blocks.
-                    if (dense_budget || !shared || workspace > room || resident > room - workspace) {
-                        dense_budget = dense_budget ? std::min(dense_budget, room) : room;
-                    }
-                } else if (resident > room) {
-                    throw std::invalid_argument("MAGI-2 SSD staging requires the request dimensions and token counts");
-                }
+                dense_budget = dense_budget ? std::min(dense_budget, room) : room;
             }
         }
-        if (dense_budget && !workspace) {
-            throw std::invalid_argument("MAGI-2 SSD staging requires the request dimensions and token counts");
+        if (result->gpu && !llama_ssd_device_streams(target_device) && budget) {
+            // Text encoding or another process may have changed the room
+            // since planning. Recheck the exact graph before reading weights.
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(target_device, &free, &total);
+            const auto reserve = result->runtime->services.gpu_reserve_bytes;
+            const uint64_t available = free - std::min<uint64_t>(free, reserve);
+            const auto resident = llama_magi2_preview_resident_bytes(resident_type);
+            if (ssd::host::add(resident, workspace) > available) {
+                throw std::runtime_error("MAGI-2 resident weights and request do not fit this device");
+            }
+            result->bind_graph(*result->model);
+            const auto working = llama_magi2::preview_resident_working_bytes(*result->model, result->experts.primary(),
+                result->sched.get(), result->cpu.get(), result->target, llama_magi2::preview_t2v_layout(
+                    budget->width, budget->height, budget->cond_rows, budget->uncond_rows), budget->steps);
+            if (working > available) {
+                throw std::runtime_error("MAGI-2 resident weights and graph workspace do not fit this device");
+            }
         }
         result->model->materialize(*result->runtime, result->cpu.get(),
             resident_type, dense_budget, workspace);
-        result->model->bind_experts(*result->runtime, result->experts, llama_ssd_next_context_epoch());
-        result->create_scheduler();
-        result->runtime->stream.attach(result->sched.get());
+        if (!result->sched) { result->bind_graph(*result->model); }
         return result.release();
     } catch (const std::exception & e) {
         error_to(error, error_size, e.what());

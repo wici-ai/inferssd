@@ -55,11 +55,21 @@ namespace ssd { namespace host {
 struct envelope {
     const char * source; // "job", "job process", "budget" or "machine"
     uint64_t limit, used;
+    bool charges_device_commit = false;
 };
 struct envelopes {
     envelope item[3];
     size_t count = 0;
     void push(const envelope & e) { if (count < 3) { item[count++] = e; } }
+    uint64_t placement_room(uint64_t pending_device_commit) const {
+        uint64_t available = UINT64_MAX;
+        for (size_t i = 0; i < count; ++i) {
+            const auto & e = item[i];
+            const uint64_t used = add(e.used, e.charges_device_commit ? pending_device_commit : 0);
+            available = std::min(available, e.limit - std::min(e.limit, used));
+        }
+        return available;
+    }
 };
 
 namespace native {
@@ -69,6 +79,8 @@ bool process_use(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 #if defined(_WIN32)
 // The process's commit (PrivateUsage), which the kernel holds against a job's memory limits.
 bool commit_use(uint64_t & bytes);
+// The OS currently available commit without assuming pagefile growth.
+bool commit_available(uint64_t & bytes);
 // The video memory the process holds in the local segments of discrete adapters, which WDDM charges to its
 // commit. An adapter is discrete when it also has a non-local segment group and is not an indirect display adapter,
 // which reports the memory of the adapter it renders on; 0 without one.
@@ -97,7 +109,7 @@ bool available(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 // The machine's physical memory.
 bool physical(uint64_t & bytes);
 // Windows: appends the memory limits of the process's job; true with none outside a job. Elsewhere true, none.
-bool job_limits(envelopes & out, const gpu_set & gpus = gpu_set::all());
+bool job_limits(envelopes & out, const gpu_set & gpus = gpu_set::all(), bool reserve_claimable = true);
 } // namespace native
 
 // reclaimable_file and the file counters of ledger_terms stay inert here.
@@ -116,9 +128,9 @@ struct native_ledger : ledger_terms {
     bool unbounded() const { return false; }
 
     // The finite envelopes in force; false when one that applies cannot be read.
-    bool limits(envelopes & out) const {
+    bool limits(envelopes & out, bool reserve_claimable = true) const {
         out.count = 0;
-        if (!native::job_limits(out, gpus)) { return false; }
+        if (!native::job_limits(out, gpus, reserve_claimable)) { return false; }
         if (!budget && out.count) { return true; }
         uint64_t used = 0;
         if (!native::process_use(used, gpus)) { return false; }

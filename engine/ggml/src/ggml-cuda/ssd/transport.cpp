@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "ggml-ssd/gpu/transport.h"
+#include "ggml-ssd/gpu/stream-plan.h"
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/io/read-ring.h"
 #include "ggml-ssd/platform/file.h"
@@ -439,13 +439,12 @@ bool stream_plan_impl(transport_owner & owner, const ssd::gpu::stream_item * ite
     std::unique_lock<std::mutex> lock(owner.mutex);
     if (owner.closed || cudaSetDevice(owner.device) != cudaSuccess) return false;
     stream_state & s = owner.stream;
-    bool same = n == s.items.size() && ring_bytes == s.ring_bytes && pass_bytes == s.pass_bytes &&
-        repeat == s.repeat && (repeat || s.used == 0);
+    const ssd::gpu::stream_plan_key current{s.items.size(), s.ring_bytes, s.pass_bytes, s.repeat};
+    bool same = current.can_reuse({n, ring_bytes, pass_bytes, repeat}, s.used != 0);
     for (size_t i = 0; same && i < n; ++i) {
         const auto & a = s.items[i];
-        same = a.name == items[i].name && a.host == items[i].host && a.bytes == items[i].bytes &&
-            a.device == items[i].device && a.start == items[i].start && a.require_file == items[i].require_file &&
-            (a.io.source == ssd::gpu::stream_source::pinned) == items[i].pinned;
+        same = ssd::gpu::same_stream_item({a.name.c_str(), a.host, a.bytes, a.device, a.start,
+                a.io.source == ssd::gpu::stream_source::pinned, a.require_file}, items[i]);
     }
     if (same) return true;
     drive_hold(lock, owner);

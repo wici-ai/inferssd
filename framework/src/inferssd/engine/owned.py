@@ -11,7 +11,8 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Optional
+from threading import Event, Thread
+from typing import IO, Any, Optional
 
 from inferssd.launch.types import Resolution
 from inferssd.platform.host import (
@@ -23,7 +24,7 @@ from inferssd.platform.host import (
     spawn_detached,
 )
 from inferssd.platform.policy import Policy
-from inferssd.platform.run_directory import Reservation
+from inferssd.platform.run_directory import COMMAND_STDOUT, Reservation, reserve
 from inferssd.platform.worker import cleanup_confirmed, save
 
 SERVER_LOG_TAIL_LINES = 10
@@ -106,6 +107,12 @@ def worker_environment(environment: dict[str, str]) -> dict[str, str]:
     return control
 
 
+def watch_cleanup_notice(pipe: IO[bytes], notice: Event) -> None:
+    with pipe:
+        if pipe.read(1):
+            notice.set()
+
+
 class OwnedProcess:
     def __init__(
         self,
@@ -116,6 +123,7 @@ class OwnedProcess:
         reservation: Reservation,
         inherited_lock_fd: Optional[int] = None,
         command_mode: bool = False,
+        capture_stdout: bool = False,
     ) -> None:
         if resolution.code != 0 or resolution.needed is not None or not resolution.argv:
             raise ValueError("native launch requires a complete successful resolution")
@@ -126,6 +134,7 @@ class OwnedProcess:
         self.host = listening_host(resolution.argv)
         self.connection: Optional[socket.socket] = None
         self.guardian: Optional[subprocess.Popen[bytes]] = None
+        self.cleanup_unconfirmed = Event()
         self._lock: Optional[int] = None
         if Path(policy.stop_path).exists() or (self.directory / "STOP").exists():
             raise InterruptedError("STOP exists before native launch")
@@ -138,6 +147,10 @@ class OwnedProcess:
             "policy": asdict(policy),
             "command_mode": command_mode,
         }
+        if capture_stdout:
+            if not command_mode:
+                raise ValueError("separate stdout requires owned command mode")
+            specification["capture_stdout"] = True
         path = self.directory / "runtime.json"
         child_end: Optional[socket.socket] = None
         try:
@@ -165,12 +178,19 @@ class OwnedProcess:
                         str(descriptor(self._lock)),
                     ],
                     env=worker_environment(dict(resolution.effective_environment)),
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
+                    stdout=subprocess.PIPE if command_mode else log,
+                    stderr=log if command_mode else subprocess.STDOUT,
                     stdin=subprocess.DEVNULL,
                     start_new_session=True,
                     pass_fds=(child_end.fileno(), self._lock),
                 )
+            if command_mode:
+                assert self.guardian.stdout is not None
+                Thread(
+                    target=watch_cleanup_notice,
+                    args=(self.guardian.stdout, self.cleanup_unconfirmed),
+                    daemon=True,
+                ).start()
         except BaseException:
             if self.connection is not None:
                 self.connection.close()
@@ -209,6 +229,15 @@ class OwnedProcess:
             raise RuntimeError("owned server PID has not been published")
         Resources(self.policy).confirm_listener(pid, self.host, port)
 
+    def close_controller(self) -> None:
+        """Close only this controller's handles. The guardian retains its inherited lock."""
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+        if self._lock is not None:
+            os.close(self._lock)
+            self._lock = None
+
     def stop(self) -> None:
         assert self.guardian is not None
         (self.directory / "STOP").touch()
@@ -221,12 +250,7 @@ class OwnedProcess:
             ) from error
         if not cleanup_confirmed(self.directory / "ownership.json"):
             raise RuntimeError("native cleanup receipt is missing or unconfirmed")
-        if self.connection is not None:
-            self.connection.close()
-            self.connection = None
-        if self._lock is not None:
-            os.close(self._lock)
-            self._lock = None
+        self.close_controller()
         receipt = json.loads((self.directory / "ownership.json").read_text(encoding="utf-8"))
         if ended != 0 or receipt.get("status") != "passed":
             reason = receipt.get("error") or f"guardian exited with {ended}"
@@ -234,3 +258,51 @@ class OwnedProcess:
                 f"owned native execution failed: {reason}; see {self.directory}"
                 + server_log_tail(self.directory)
             )
+
+
+def run_owned_command(
+    resolution: Resolution, directory: Path, policy: Policy, *, capture_stdout: bool = False
+) -> Optional[str]:
+    """Run a finite command in the same owned resource envelope as a native server."""
+    reservation = reserve(str(directory))
+    offset = 0
+
+    def forward_output() -> None:
+        nonlocal offset
+        try:
+            log = (directory / "server.log").open("rb")
+        except FileNotFoundError:
+            return
+        with log:
+            log.seek(offset)
+            while chunk := log.read(64 * 1024):
+                sys.stderr.buffer.write(chunk)
+                offset += len(chunk)
+        sys.stderr.flush()
+
+    process = OwnedProcess(
+        resolution,
+        str(directory),
+        policy,
+        reservation=reservation,
+        command_mode=True,
+        capture_stdout=capture_stdout,
+    )
+    try:
+        while not process.cleanup_unconfirmed.is_set() and (status := process.poll()) is None:
+            forward_output()
+            process.cleanup_unconfirmed.wait(0.25)
+        if process.cleanup_unconfirmed.is_set():
+            raise RuntimeError(
+                f"native cleanup is unconfirmed for {directory}; guardian retains the device lock"
+            )
+    finally:
+        try:
+            if not process.cleanup_unconfirmed.is_set():
+                process.stop()
+        finally:
+            process.close_controller()
+            forward_output()
+    if status != 0:
+        raise RuntimeError(f"owned command exited with status {status}")
+    return (directory / COMMAND_STDOUT).read_text(encoding="utf-8") if capture_stdout else None
