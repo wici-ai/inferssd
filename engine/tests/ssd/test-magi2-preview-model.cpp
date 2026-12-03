@@ -677,6 +677,16 @@ int main(int argc, char ** argv) {
         require(select(1088 * mib) == 1 && select(1088 * mib - 1) == 12 &&
                 select(912 * mib) == 12 && select(912 * mib - 1) == 0,
             "grouped and independent expert passes respect the commit remaining after graph and ring reservation");
+        ssd::host::room unbounded;
+        unbounded.system = true;
+        unbounded.available = 5120 * mib;
+        unbounded.floor = 512 * mib;
+        unbounded.system_surplus = 4608 * mib;
+        require(llama_magi2_preview_cpu_weight_budget(unbounded, 608 * mib, 10 * 1024 * mib) == 4000 * mib,
+                "an unbounded cgroup still limits the CPU matrix cache by readable system room");
+        require(llama_magi2_preview_cpu_weight_budget(unbounded, 4608 * mib, 10 * 1024 * mib) ==
+                ggml_ssd_weights_minimum_budget(),
+                "mandatory request buffers at the room boundary leave only the reader minimum");
         constexpr auto full_pass = ssd_vram_grouped_pass_size(29189, 3248);
         constexpr uint64_t free_vram = 1024 * mib;
         const auto commit_only = ssd::host::dense_device_commit_budget(3 * 1024 * mib, 0, full_pass.commit(), 0, 0);

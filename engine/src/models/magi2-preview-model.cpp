@@ -123,6 +123,15 @@ size_t llama_magi2_preview_resident_bytes(ggml_backend_buffer_type_t buft, bool 
     return ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
 }
 
+size_t llama_magi2_preview_cpu_weight_budget(const ssd::host::room & room, uint64_t resident_request,
+        uint64_t matrix_bytes) {
+    const uint64_t minimum = ggml_ssd_weights_minimum_budget();
+    const uint64_t available = room.system || room.cgroup != ssd::host::room_unreadable ? room.surplus() : 0;
+    const uint64_t optional = available - std::min(available, resident_request);
+    const uint64_t maximum = std::min<uint64_t>(SIZE_MAX, ssd::host::add(matrix_bytes, minimum));
+    return size_t(std::clamp(optional, minimum, maximum));
+}
+
 uint64_t llama_magi2_preview_stream_workspace(uint64_t request_bytes, unsigned ring_weights) {
     const auto & schema = llama_magi2_preview_tensor_schema();
     const auto matrix = schema.largest_streamed_matrix_bytes;
@@ -282,25 +291,9 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
     if (device_budget && !can_stream) {
         throw std::invalid_argument("MAGI-2 device streaming requires a native dense weight transport");
     }
-    const auto host_room = [&]() -> std::optional<uint64_t> {
-        if (!host || !services.host) { return {}; }
-        if (!api->cache_make_room(nullptr, &runtime.settings, &services, 0, 0)) {
-            throw std::runtime_error("cannot configure MAGI-2 CPU host admission");
-        }
-        const auto room = services.host->measure(0, true);
-        return room && room.value.cgroup != ssd::host::room_unreadable
-            ? std::optional<uint64_t>(room.value.surplus()) : std::nullopt;
-    };
-    const auto available = host_room();
-    const bool full_host_fit = !available ||
-        ssd::host::add(llama_magi2_preview_resident_bytes(resident_type), request_bytes) <= *available;
-    if (!can_stream && full_host_fit) {
-        try {
-            resident_.push_back(load(schema.resident));
-            return;
-        } catch (const llama_ssd_resident_allocation_error &) {
-            if (!host) { throw; }
-        }
+    if (!host && !can_stream) {
+        resident_.push_back(load(schema.resident));
+        return;
     }
 
     std::vector<ssd::store::safetensor_resident_tensor> always_resident;
@@ -312,14 +305,16 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
         if (!services.host || !api->attach_services(cpu, &services)) {
             throw std::runtime_error("cannot attach MAGI-2 CPU SSD host admission");
         }
+        if (!api->cache_make_room(nullptr, &runtime.settings, &services, 0, 0)) {
+            throw std::runtime_error("cannot configure MAGI-2 CPU host admission");
+        }
+        const auto current = services.host->measure(0, true);
         const uint64_t resident_request = ssd::host::add(llama_magi2_preview_resident_bytes(resident_type, true), request_bytes);
-        const uint64_t minimum = ggml_ssd_weights_minimum_budget();
-        const auto current = host_room();
-        // The soft floor sizes the optional cache. The resident tensors, graph
-        // and minimum read scratch have their own mandatory admission tickets.
-        const uint64_t optional = current && *current > resident_request ? *current - resident_request : 0;
-        const uint64_t full_matrix_budget = 2 * schema.largest_streamed_matrix_bytes + minimum;
-        cpu_budget = size_t(std::clamp(optional, minimum, full_matrix_budget));
+        // File-backed matrices allocate only on execution, when the request graph
+        // and expert scratch already hold their tickets. Optional cache entries
+        // remain reclaimable even when the whole set would fit at session open.
+        cpu_budget = llama_magi2_preview_cpu_weight_budget(current ? current.value : ssd::host::room{},
+            resident_request, schema.resident_bytes - schema.always_resident_bytes);
     }
     auto auxiliary = load(always_resident);
     const auto auxiliary_bytes = ggml_backend_buffer_get_size(auxiliary.buffer.get());

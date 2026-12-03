@@ -19,7 +19,7 @@ struct ggml_ssd_weights;
 class llama_dense_homes;
 namespace ssd { struct runtime_services; namespace stream { class runtime; } }
 namespace ssd { namespace gpu { struct stream_totals; } }
-namespace ssd { namespace host { class context_client; } }
+namespace ssd { namespace host { class context_client; struct room; } }
 
 // The original Preview transformer, not the Qwen encoder or AV decoders.
 // Header declarations are raw Safetensors row-major shapes. Expert metadata
@@ -37,6 +37,8 @@ struct llama_magi2_preview_schema {
 
 const llama_magi2_preview_schema & llama_magi2_preview_tensor_schema();
 size_t llama_magi2_preview_resident_bytes(ggml_backend_buffer_type_t buft, bool mandatory_only = false);
+size_t llama_magi2_preview_cpu_weight_budget(const ssd::host::room & room, uint64_t resident_request,
+        uint64_t matrix_bytes);
 uint64_t llama_magi2_preview_stream_workspace(uint64_t request_bytes, unsigned ring_weights);
 unsigned llama_magi2_preview_ring_weights(uint64_t device_budget, uint64_t mandatory_bytes, uint64_t request_bytes);
 
@@ -68,7 +70,7 @@ public:
     // Allocate and first-touch real resident weights under the existing context
     // host ledger. Call after attaching the context's target backend, before
     // graph allocation or requests. No payload is loaded for the expert roles.
-    // CPU matrix operands use the shared direct reader when full residency is too large.
+    // CPU matrix operands use the shared direct reader, with reclaimable caching after graph admission.
     // A device with dense transport can keep a subset of the matrices and serve
     // the rest directly from the verified file through the shared scheduler.
     void materialize(llama_ssd_context & runtime, ggml_backend_t cpu,
