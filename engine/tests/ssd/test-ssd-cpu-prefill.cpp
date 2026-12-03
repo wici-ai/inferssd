@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "ssd/bf16-paired-dot-arm.h"
 #include "ssd/cpu-sink.h"
 #include "ssd/cpu-prefill.h"
 #include "ssd/runtime.h"
@@ -17,6 +18,9 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#ifdef SSD_ORDERED_BF16_NEON_PAIR
+#include <cfenv>
+#endif
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -1293,11 +1297,57 @@ static void nvfp4_checkpoint_test(int threads) {
         (unsigned long long)packed.second, (unsigned long long)raw.second);
 }
 
+#ifdef SSD_ORDERED_BF16_NEON_PAIR
+static void test_ordered_bf16_pairs() {
+    using namespace ssd::cpu_prefill_bf16;
+    require(ordered_math_mode(), "test requires the default floating-point mode");
+    const auto dot = ggml_get_type_traits_cpu(GGML_TYPE_BF16)->vec_dot;
+    std::minstd_rand random(17);
+    for (int n : {256, 1280}) {
+        std::vector<ggml_bf16_t> weights(n), first(n), second(n);
+        for (int sample = 0; sample < 128; ++sample) {
+            for (int i = 0; i < n; ++i) {
+                for (auto * row : {&weights, &first, &second}) {
+                    const uint16_t sign = (random() & 1u) << 15;
+                    const uint16_t value = sample % 3 == 0 ? random() % 0x5f01 :
+                        sample % 3 == 1 ? 0x3f00 + random() % 256 : random() % 128;
+                    (*row)[i].bits = i % 13 == 0 ? sign : sign | value;
+                }
+            }
+            float expected[2], actual[2];
+            dot(n, expected, 0, weights.data(), 0, first.data(), 0, 1);
+            dot(n, expected + 1, 0, weights.data(), 0, second.data(), 0, 1);
+            require(dot_neon_pair(n, actual, weights.data(), first.data(), second.data()) &&
+                    std::memcmp(expected, actual, sizeof(expected)) == 0, "ordered pair changed BF16 dot bits");
+        }
+        float rejected[2] = {17, 29};
+        for (const uint16_t beyond_bound : {0x5f01, 0x7f80, 0x7fc1}) {
+            weights[n - 1].bits = beyond_bound;
+            require(!dot_neon_pair(n, rejected, weights.data(), first.data(), second.data()) &&
+                    rejected[0] == 17 && rejected[1] == 29, "unsafe operands were accepted by the ordered BF16 pair");
+        }
+        require(!dot_neon_pair(n - 1, rejected, weights.data(), first.data(), second.data()),
+                "unexpected dot width did not fall back");
+    }
+    require(std::fesetround(FE_DOWNWARD) == 0, "cannot set alternate rounding mode");
+    const bool supported = ordered_math_mode();
+    require(std::fesetround(FE_TONEAREST) == 0 && !supported, "ordered BF16 pair accepted alternate rounding");
+}
+#endif
+
 int main(int argc, char ** argv) {
     // As llama_backend_init does: on Windows ggml_time_us divides by the timer frequency this records.
     ggml_time_init();
     fixture_inputs inputs;
     try {
+        if (argc == 2 && std::strcmp(argv[1], "--ordered-bf16-pairs") == 0) {
+#ifdef SSD_ORDERED_BF16_NEON_PAIR
+            test_ordered_bf16_pairs();
+            return 0;
+#else
+            throw test_resources::unavailable("ordered BF16 pair requires Apple arm64 without fast math");
+#endif
+        }
         if (argc == 2 && std::string(argv[1]) == "--nvfp4") {
             test_resources::cpu_participants(1, 1);
             test_resources::io_ring();
@@ -1333,7 +1383,7 @@ int main(int argc, char ** argv) {
             else if (arg == "--cache-lifecycle") { cache_lifecycle = true; }
             else if (arg == "--cache-retention") { cache_retention = true; }
             else if (arg == "--cache-prefill-read") { cache_prefill_read = true; }
-            else { throw std::runtime_error("usage: test-ssd-cpu-prefill [--cache-lifecycle] [--threads N --ring-experts N] [--fixture KEY=VALUE] [--real-pack FILE --fixture-prefix PREFIX --start-token N --tokens 1..64 --mode grouped|per-token|both --warmup N --repeats N --jsonl FILE] or --checkpoint-expert-manifest FILE --checkpoint-expert-prefix PREFIX [--checkpoint-expert-layer ID] [--checkpoint-expert-full-preview-layout] [--checkpoint-expert-telemetry FILE]"); }
+            else { throw std::runtime_error("usage: test-ssd-cpu-prefill [--ordered-bf16-pairs] [--cache-lifecycle] [--threads N --ring-experts N] [--fixture KEY=VALUE] [--real-pack FILE --fixture-prefix PREFIX --start-token N --tokens 1..64 --mode grouped|per-token|both --warmup N --repeats N --jsonl FILE] or --checkpoint-expert-manifest FILE --checkpoint-expert-prefix PREFIX [--checkpoint-expert-layer ID] [--checkpoint-expert-full-preview-layout] [--checkpoint-expert-telemetry FILE]"); }
         }
         require(o.threads >= 2 && o.threads <= 128 && o.ring >= 1 && o.ring <= 32 &&
                 o.repeats >= 1 && o.repeats <= 1000 && o.warmup >= 0 && o.warmup <= 1000, "invalid thread/ring/repeat count");

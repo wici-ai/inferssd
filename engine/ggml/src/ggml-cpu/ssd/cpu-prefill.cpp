@@ -1,3 +1,4 @@
+#include "ssd/bf16-paired-dot-arm.h"
 #include "ssd/cpu-prefill.h"
 #include "ssd/cpu-sink-internal.h"
 #include "../../ggml-ssd/io/ring-types.h"
@@ -127,6 +128,9 @@ struct ssd_cpu_prefill {
     bool down_phase = false;
     int mxfp4_gemm = 2; // 0: scalar, 1: two columns, 2: four columns
     int active_mxfp4_gemm = 0;
+#ifdef SSD_ORDERED_BF16_NEON_PAIR
+    bool ordered_bf16_pairs = false;
+#endif
     bool group_trace = false;
     ssd_cpu_prefill_stats current = {};
 
@@ -219,6 +223,12 @@ struct ssd_cpu_prefill {
         output_inner_roles = k->output_inner_roles;
         const ssd_expert_layout & layout = ssd_cpu_sink_layout(sink);
         latent = layout.latent; hidden = layout.hidden;
+#ifdef SSD_ORDERED_BF16_NEON_PAIR
+        ordered_bf16_pairs = !layout.nvfp4 && k->bf16 &&
+            k->input_type == GGML_TYPE_BF16 && k->hidden_type == GGML_TYPE_BF16 &&
+            activation_config.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16 &&
+            latent == 256 && hidden == 1280;
+#endif
 #if defined(__x86_64__) || defined(_M_X64)
         active_mxfp4_gemm = k->mxfp4 ? mxfp4_gemm : 0;
 #else
@@ -302,9 +312,22 @@ struct ssd_cpu_prefill {
         auto & self = *static_cast<ssd_cpu_prefill *>(userdata);
         const auto & columns = self.active_group->columns;
         const int rows = self.down_phase ? self.latent : self.hidden;
+#ifdef SSD_ORDERED_BF16_NEON_PAIR
+        const bool bf16_pair = self.ordered_bf16_pairs && ssd::cpu_prefill_bf16::ordered_math_mode();
+        const auto dot_pair = [bf16_pair](ggml_vec_dot_t dot, int n, float * out,
+                                          const void * weights, const void * first, const void * second) {
+            if (bf16_pair && ssd::cpu_prefill_bf16::dot_neon_pair(n, out, weights, first, second)) {
+                return;
+            }
+            prefill_mxfp4_dot_pair(dot, n, out, weights, first, second);
+        };
+#else
+        constexpr bool bf16_pair = false;
+        constexpr auto dot_pair = prefill_mxfp4_dot_pair;
+#endif
         auto compute_range = [&](int begin, int end) {
         // Keep a weight row hot across token columns while preserving each dot's reductions.
-        const size_t tile = self.active_mxfp4_gemm == 2 ? 4 : self.active_mxfp4_gemm == 1 ? 2 : 1;
+        const size_t tile = bf16_pair ? 2 : self.active_mxfp4_gemm == 2 ? 4 : self.active_mxfp4_gemm == 1 ? 2 : 1;
         auto compute_row_columns = [&](int row, size_t first, size_t last) {
             for (size_t column = first; column < last; column += tile) {
                 const size_t count = std::min(tile, last - column);
@@ -325,8 +348,8 @@ struct ssd_cpu_prefill {
                         const void * input = self.quant_input.data() + columns[column].token * self.quant_bytes_input;
                         if (count >= 2) {
                             const void * next = self.quant_input.data() + columns[column + 1].token * self.quant_bytes_input;
-                            prefill_mxfp4_dot_pair(self.dot_up, self.latent, u, up, input, next);
-                            prefill_mxfp4_dot_pair(self.dot_gate, self.latent, g, gate, input, next);
+                            dot_pair(self.dot_up, self.latent, u, up, input, next);
+                            dot_pair(self.dot_gate, self.latent, g, gate, input, next);
                         }
                         if (count == 1 || count == 3) {
                             const size_t offset = count == 1 ? 0 : 2;
@@ -372,7 +395,7 @@ struct ssd_cpu_prefill {
                                 input + self.quant_bytes_hidden, input + 2 * self.quant_bytes_hidden,
                                 input + 3 * self.quant_bytes_hidden);
                     } else if (count >= 2) {
-                        prefill_mxfp4_dot_pair(self.dot_down, self.hidden, values,
+                        dot_pair(self.dot_down, self.hidden, values,
                                 self.down_data + row * self.row_bytes_down,
                                 input, input + self.quant_bytes_hidden);
                     }
