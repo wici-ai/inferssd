@@ -58,9 +58,11 @@ enum llama_decision_order {
 inline constexpr int32_t LLAMA_DECISION_CLEF_TAG_SHIFT = 3;
 inline constexpr int32_t LLAMA_DECISION_CLEF_TAG_MASK = (1 << LLAMA_DECISION_CLEF_TAG_SHIFT) - 1;
 
-// Decode one decision batch. The caller supplies one order per token and marks
-// the final token of at least one option and exactly one question for output.
-// The returned per-token embeddings begin with one scalar per option in span order.
+// When order is supplied, it has one entry per token. The question and option
+// endpoints are marked for output, and their scores are returned in span order.
+// Mixed prompts pass token IDs and projected embeddings together: LLAMA_TOKEN_NULL
+// selects the projected row. Explicit M-RoPE positions are section-major for
+// these mixed batches (one array of batch.n_tokens positions per section).
 LLAMA_API int32_t llama_decode_with_decision_order(
         llama_context * ctx, llama_batch batch, const int32_t * order);
 
