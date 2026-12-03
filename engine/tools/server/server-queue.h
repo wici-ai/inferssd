@@ -27,7 +27,7 @@ private:
 
     // callback functions
     std::function<void(server_task &&)> callback_new_task;
-    std::function<void(void)>           callback_update_slots;
+    std::function<bool(void)>           callback_update_slots;
     std::function<bool()>               callback_can_sleep;
     std::function<void(bool)>           callback_sleeping_state;
 
@@ -92,7 +92,7 @@ public:
     }
 
     // Register the function to be called when all slots data is ready to be processed
-    void on_update_slots(std::function<void(void)> callback) {
+    void on_update_slots(std::function<bool(void)> callback) {
         callback_update_slots = std::move(callback);
     }
 

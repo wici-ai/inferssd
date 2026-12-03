@@ -139,7 +139,10 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
     while (true) {
         QUE_DBG("%s", "processing new tasks\n");
 
-        while (true) {
+        // Producer traffic can refill the queue faster than it drains. Give
+        // admitted slots a turn after a bounded number of control tasks.
+        constexpr int max_tasks_per_turn = 32;
+        for (int i = 0; i < max_tasks_per_turn; ++i) {
             std::unique_lock<std::mutex> lock(mutex_tasks);
             if (!running) {
                 QUE_DBG("%s", "terminate\n");
@@ -156,17 +159,20 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             QUE_DBG("processing task, id = %d\n", task.id);
             callback_new_task(std::move(task));
         }
-        // all tasks in the current loop is processed, slots data is now ready
+        // Advance admitted work before consuming another group of tasks.
         QUE_DBG("%s", "update slots\n");
 
         // this will run the main inference process for all slots
-        callback_update_slots();
+        const bool slots_pending = callback_update_slots();
         {
             // update_slots() may take a while to finish, we need to make sure it's not counted as idle
             std::unique_lock<std::mutex> lock(mutex_tasks);
             time_last_task = ggml_time_ms();
         }
 
+        if (slots_pending) {
+            continue;
+        }
         QUE_DBG("%s", "waiting for new tasks\n");
         while (true) {
             std::unique_lock<std::mutex> lock(mutex_tasks);
