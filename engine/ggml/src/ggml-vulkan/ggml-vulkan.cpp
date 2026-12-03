@@ -3044,6 +3044,10 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         } catch (const vk::SystemError& e) {
         }
     } else {
+        const bool requests_device_local = std::any_of(req_flags_list.begin(), req_flags_list.end(),
+            [](const vk::MemoryPropertyFlags & flags) {
+                return bool(flags & vk::MemoryPropertyFlagBits::eDeviceLocal);
+            });
         for (;;) {
             bool done = false;
             std::exception_ptr last_err;
@@ -3077,7 +3081,7 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
             }
             if (last_err) {
                 size_t freed = 0;
-                if (ggml_vk_oom_reclaimer_invoke(device->idx, mem_req.size, &freed) > 0 && freed > 0) {
+                if (requests_device_local && ggml_vk_oom_reclaimer_invoke(device->idx, mem_req.size, &freed) > 0 && freed > 0) {
                     GGML_LOG_WARN("ggml_vulkan: device %zu allocation of %.2f MiB OOM; reclaimer freed %.2f MiB, retrying\n",
                                   device->idx, mem_req.size / 1048576.0, freed / 1048576.0);
                     continue;
@@ -7358,6 +7362,7 @@ static void ggml_vk_ensure_sync_staging_buffer(vk_device& device, size_t size) {
     if (device->sync_staging == nullptr || device->sync_staging->size < size) {
         VK_LOG_MEMORY("ggml_vk_ensure_sync_staging_buffer(" << size << ")");
         ggml_vk_destroy_buffer(device->sync_staging);
+        ssd::gpu::vk_oom_reclaimer_suppress suppress;
         device->sync_staging = ggml_vk_create_buffer_check(device, size,
             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
@@ -7368,6 +7373,7 @@ static void ggml_vk_ensure_sync_staging_buffer(ggml_backend_vk_context * ctx, si
     if (ctx->sync_staging == nullptr || ctx->sync_staging->size < size) {
         VK_LOG_MEMORY("ggml_vk_ensure_sync_staging_buffer(" << size << ")");
         ggml_vk_destroy_buffer(ctx->sync_staging);
+        ssd::gpu::vk_oom_reclaimer_suppress suppress;
         ctx->sync_staging = ggml_vk_create_buffer_check(ctx->device, size,
             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);

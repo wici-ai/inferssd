@@ -264,10 +264,15 @@ struct vk_tier {
     std::vector<int>     sink_seed_slot;
     std::vector<uint8_t> sink_seed_pending;
 
-    // Worker + upload threads.
-    std::thread worker, upload_thread;
+    // Worker, transient/deferred upload, and dedicated host-seed threads.
+    // Host-seed uploads MUST NOT share upload_thread with prefill_stage:
+    // prefill_stage blocks in item.stage(..., 0) waiting for SSD ring reads,
+    // while the CPU consumer calls seed_host() + seed_wait() BEFORE releasing
+    // its ring slot. Sharing one thread creates a 3-way deadlock:
+    // CPU (seed_wait) -> upload_thread (stage wait) -> SSD I/O (ring slot) -> CPU.
+    std::thread worker, upload_thread, seed_thread;
     std::mutex mutex;
-    std::condition_variable cv, upload_cv;
+    std::condition_variable cv, upload_cv, seed_cv;
     bool stopping = false;
     bool decode_queued = false, prefill_queued = false, done = true;
 
@@ -378,8 +383,10 @@ struct vk_tier {
             }
             cv.notify_all();
             upload_cv.notify_all();
+            seed_cv.notify_all();
             if (worker.joinable()) { worker.join(); }
             if (upload_thread.joinable()) { upload_thread.join(); }
+            if (seed_thread.joinable()) { seed_thread.join(); }
             report("destroy");
             free_decode_buffers();
             free_prefill_buffers();
@@ -709,7 +716,8 @@ struct vk_tier {
     bool busy() {
         std::lock_guard<std::mutex> lock(mutex);
         return (table && (table->in_flight || table->lease_generation)) ||
-               !done || decode_queued || prefill_queued || prefill_launched || !upload_jobs.empty();
+               !done || decode_queued || prefill_queued || prefill_launched ||
+               !upload_jobs.empty() || !seed_jobs.empty() || seed_running;
     }
 
     // Requires lifecycle_mutex.
@@ -1247,6 +1255,9 @@ struct vk_tier {
         if (upload_thread.joinable()) {
             (void) ssd::platform::pin_thread(upload_thread.native_handle(), thread_cpus);
         }
+        if (seed_thread.joinable()) {
+            (void) ssd::platform::pin_thread(seed_thread.native_handle(), thread_cpus);
+        }
     }
 
     void initialize_format(int32_t layer, bool allocate_cache = true) {
@@ -1259,6 +1270,7 @@ struct vk_tier {
             backend_ready = true;
             worker = std::thread([this] { worker_loop(); });
             upload_thread = std::thread([this] { upload_loop(); });
+            seed_thread = std::thread([this] { seed_loop(); });
             place_threads();
         }
         if (table) { return; }
@@ -1849,19 +1861,34 @@ struct vk_tier {
             }
         }
 
-        // Guard ensures upload_thread never outlives req_rows/req_weights on any unexpected throw.
+        // Guard ensures upload_thread never outlives req_rows/req_weights and
+        // any remaining SSD ring credits are drained on any unexpected throw.
+        size_t next = 0;
         struct stage_guard {
             vk_tier * self;
+            size_t * next_ptr;
             ~stage_guard() {
-                std::unique_lock<std::mutex> lock(self->mutex);
-                if (self->prefill_stage.active) {
-                    self->cv.wait(lock, [&] {
-                        return !self->prefill_stage.active || self->prefill_stage.done || self->stopping;
-                    });
-                    self->prefill_stage = {};
+                size_t consumed = 0;
+                {
+                    std::unique_lock<std::mutex> lock(self->mutex);
+                    if (self->prefill_stage.active) {
+                        self->cv.wait(lock, [&] {
+                            return !self->prefill_stage.active || self->prefill_stage.done || self->stopping;
+                        });
+                        consumed = self->prefill_stage.consumed;
+                        self->prefill_stage = {};
+                    }
+                }
+                *next_ptr += consumed;
+                for (; *next_ptr < self->prefill_transient.size(); ++(*next_ptr)) {
+                    const auto & item = self->prefill_transient[*next_ptr];
+                    if (item.stage) {
+                        (void) item.stage(item.stage_context, item.request_index, 0);
+                        item.stage(item.stage_context, item.request_index, 1);
+                    }
                 }
             }
-        } guard{ this };
+        } guard{ this, &next };
 
         // Upload X_all and post_norm once per layer for GPU gather & fused post-norm/weight scaling.
         bool gpu_gather_ready = false;
@@ -1899,7 +1926,6 @@ struct vk_tier {
         // Kick off Bank 0 transient upload on upload_thread while worker computes resident hits.
         bool staged_in_flight = false;
         int cur_bank = 0;
-        size_t next = 0;
         if (!prefill_transient.empty() && prefill_transient_banks >= 2 && prefill_transient_bank_slots >= 1) {
             start_prefill_stage(0, 0, row_limit, &fmt, &req_rows, &req_weights);
             staged_in_flight = true;
@@ -2036,7 +2062,6 @@ struct vk_tier {
 
     void upload_loop() {
         std::unique_lock<std::mutex> lock(mutex);
-        bool prefer_seed = false;
         for (;;) {
             auto next_deferred = std::find_if(deferred.begin(), deferred.end(),
                 [](const deferred_job & d) { return !d.started && !d.aborted; });
@@ -2044,14 +2069,13 @@ struct vk_tier {
                 next_deferred = std::find_if(deferred.begin(), deferred.end(),
                     [](const deferred_job & d) { return !d.started && !d.aborted; });
                 const bool stage_ready = prefill_stage.active && !prefill_stage.claimed;
-                return stopping || stage_ready || !seed_jobs.empty() || next_deferred != deferred.end();
+                return stopping || stage_ready || next_deferred != deferred.end();
             });
             if (stopping) { return; }
 
             const bool stage_ready = prefill_stage.active && !prefill_stage.claimed;
-            if (stage_ready && (!prefer_seed || seed_jobs.empty())) {
+            if (stage_ready) {
                 prefill_stage.claimed = true;
-                prefer_seed = !seed_jobs.empty();
                 const int bank = prefill_stage.bank;
                 const size_t start_index = prefill_stage.start_index;
                 const size_t row_limit = prefill_stage.row_limit;
@@ -2085,28 +2109,6 @@ struct vk_tier {
                 prefill_stage.ssd_upload_us = ssd_us_v;
                 prefill_stage.error = std::move(err);
                 prefill_stage.done = true;
-                cv.notify_all();
-                continue;
-            }
-
-            if (!seed_jobs.empty()) {
-                seed_job sj = seed_jobs.front();
-                seed_jobs.pop_front();
-                seed_running = true;
-                prefer_seed = false;
-                lock.unlock();
-                std::string err;
-                try {
-                    upload_roles(sj.loc, *sj.fmt, sj.data);
-                } catch (const std::exception & e) {
-                    err = e.what();
-                }
-                lock.lock();
-                if (!err.empty() && failure.empty()) { failure = std::move(err); }
-                if (sj.request >= 0 && size_t(sj.request) < sink_seed_pending.size()) {
-                    sink_seed_pending[size_t(sj.request)] = 0;
-                }
-                seed_running = false;
                 cv.notify_all();
                 continue;
             }
@@ -2147,6 +2149,35 @@ struct vk_tier {
                 }
                 cv.notify_all();
             }
+        }
+    }
+
+    // Dedicated host-seed uploader: never calls item.stage(..., 0) or waits on
+    // worker/upload_thread, guaranteeing bounded progress for CPU seed_wait().
+    void seed_loop() {
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;) {
+            seed_cv.wait(lock, [&] { return stopping || !seed_jobs.empty(); });
+            if (stopping) { return; }
+            seed_job sj = seed_jobs.front();
+            seed_jobs.pop_front();
+            seed_running = true;
+            lock.unlock();
+
+            std::string err;
+            try {
+                upload_roles(sj.loc, *sj.fmt, sj.data);
+            } catch (const std::exception & e) {
+                err = e.what();
+            }
+
+            lock.lock();
+            if (!err.empty() && failure.empty()) { failure = std::move(err); }
+            if (sj.request >= 0 && size_t(sj.request) < sink_seed_pending.size()) {
+                sink_seed_pending[size_t(sj.request)] = 0;
+            }
+            seed_running = false;
+            cv.notify_all();
         }
     }
 
@@ -2239,7 +2270,7 @@ struct vk_tier {
             seed_copies += 3;
             seed_bytes += moved_bytes(fmt);
         }
-        upload_cv.notify_one();
+        seed_cv.notify_one();
     }
 
     void wait_host_seed(int32_t request) {
@@ -2840,6 +2871,7 @@ struct vk_tier {
             std::lock_guard<std::mutex> lock(mutex);
             prefill_launched = false;
         }
+        drain_seeds();
         prefill_live = false;
         prefill_generation = 0;
         prefill_slots.clear();
@@ -2856,7 +2888,11 @@ struct vk_tier {
             std::lock_guard<std::mutex> lock(lifecycle_mutex);
             cancel_seeds();
         }
-        if (!prefill_live) { return; }
+        if (!prefill_live) {
+            sink_seed_slot.clear();
+            sink_seed_pending.clear();
+            return;
+        }
         drain();
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -2870,6 +2906,8 @@ struct vk_tier {
         prefill_routes.clear();
         prefill_weights.clear();
         prefill_transient.clear();
+        sink_seed_slot.clear();
+        sink_seed_pending.clear();
     }
 
     // ---- Deferred Upload API ----
