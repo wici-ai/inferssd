@@ -350,7 +350,25 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
                 std::array<int32_t, 12>{-1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 3}.data(), 12);
     }
 
-    if (arch == LLM_ARCH_MAION_CODER) {
+    if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+        ms.add_kv(LLM_KV_VOCAB_SIZE_UNPADDED, n_vocab);
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{1, 0});
+        ms.add_kv(LLM_KV_ATTENTION_QK_CLIP, 4.0f);
+        ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE, uint32_t(1));
+        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH, uint32_t(8));
+        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT, n_ctx / 8);
+        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_CLIP, 4.0f);
+        ms.add_kv(LLM_KV_ATTENTION_LOG_SCALE_FLOOR, uint32_t(8));
+        ms.add_kv(LLM_KV_ATTENTION_LOG_SCALE_ALPHA, 0.25f);
+        ms.add_kv(LLM_KV_ACTIVATION_SITU_BETA, 4.0f);
+        ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, 25.0f);
+        if (arch == LLM_ARCH_INKLING2_LOOP) {
+            ms.add_kv(LLM_KV_LOOP_START, uint32_t(1));
+            ms.add_kv(LLM_KV_LOOP_END, n_layer);
+            ms.add_kv(LLM_KV_LOOP_COUNT, uint32_t(2));
+            ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(8));
+        }
+    } else if (arch == LLM_ARCH_MAION_CODER) {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{1, 1, 0, 0});
         ms.add_kv(LLM_KV_MOE_LATENT_SIZE, n_embd / 2);
     } else if (arch == LLM_ARCH_DOMYN_EDGE) {
@@ -917,6 +935,8 @@ static std::vector<float> get_test_outputs(
 
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
+        case LLM_ARCH_INKLING2:
+        case LLM_ARCH_INKLING2_LOOP:
         case LLM_ARCH_NOMIC_BERT_MOE:
         case LLM_ARCH_LLAMA4:
         case LLM_ARCH_GROK:
@@ -1039,7 +1059,7 @@ static bool arch_supported(const llm_arch arch) {
         return false;
     }
     if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
-        return false; // this synthetic fixture has no hybrid relative/conv weights or loop controllers
+        return false; // The file-backed matrix below exercises the hybrid attention and loop state.
     }
     if (arch == LLM_ARCH_VLLM_DECISION2) {
         return false; // the decision head requires tagged endpoint embeddings instead of generation logits
@@ -1561,7 +1581,7 @@ static int test_file_ssd(llm_arch target, size_t seed) {
         if (!arch_supported(arch) && !encoder_fixture(arch) &&
                 arch != LLM_ARCH_RWKV6 && arch != LLM_ARCH_RWKV6QWEN2 && arch != LLM_ARCH_RWKV7 &&
                 arch != LLM_ARCH_ARWKV7 && arch != LLM_ARCH_CHAMELEON && arch != LLM_ARCH_GEMMA4 &&
-                arch != LLM_ARCH_DEEPSEEK2OCR) {
+                arch != LLM_ARCH_DEEPSEEK2OCR && arch != LLM_ARCH_INKLING2 && arch != LLM_ARCH_INKLING2_LOOP) {
             continue;
         }
         const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA ||
