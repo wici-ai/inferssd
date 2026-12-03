@@ -30,4 +30,28 @@ struct provider_v1 {
 };
 using get_provider_v1 = const provider_v1 * (*)();
 using get_dev_provider_v1 = const provider_v1 * (*)(ggml_backend_dev_t);
+
+inline const provider_v1 * provider_for_device(ggml_backend_dev_t dev) {
+    const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg) { return nullptr; }
+    const auto get_dev = reinterpret_cast<get_dev_provider_v1>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_provider_v1"));
+    if (get_dev) { return get_dev(dev); }
+    const auto get = reinterpret_cast<get_provider_v1>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_provider_v1"));
+    return get ? get() : nullptr;
+}
+
+inline const transport_v2 * dense_transport(const provider_v1 * provider) {
+    if (!provider || provider->version != 2 || provider->size != sizeof(*provider) ||
+            !provider->device_ordinal || !provider->attach_services || !provider->stream) {
+        return nullptr;
+    }
+    const auto * transport = provider->transport;
+    return transport && transport->version == transport_version && transport->size == sizeof(*transport) &&
+        transport->runtime_services_size == sizeof(runtime_services) && transport->create &&
+        transport->quiesce && transport->destroy && transport->stream_plan && transport->stream_use &&
+        transport->stream_release && transport->stream_files && transport->stream_wait_stats ? transport : nullptr;
+}
+
 }} // namespace ssd::gpu

@@ -95,7 +95,9 @@ public:
         std::vector<expert_pack_entry> entries;
         if (!append_sources(g_expert_pack, desc, entries)) { return {}; }
         for (const auto & path : desc.ggufs) {
-            if (!desc.read_gguf || !desc.read_gguf(g_expert_pack, path.c_str(), entries, desc.require_direct, {})) { return {}; }
+            source_open_hooks hooks{};
+            hooks.gguf_routed_tensors = desc.gguf_routed_tensors;
+            if (!desc.read_gguf || !desc.read_gguf(g_expert_pack, path.c_str(), entries, desc.require_direct, hooks)) { return {}; }
         }
         if (entries.empty()) { return {}; }
         if (!finalize_entries(entries, desc.replace_duplicates || !desc.page_cache_packs.empty())) { return {}; }

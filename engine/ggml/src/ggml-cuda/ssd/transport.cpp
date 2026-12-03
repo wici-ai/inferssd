@@ -3,6 +3,7 @@
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/io/read-ring.h"
 #include "ggml-ssd/platform/file.h"
+#include "ggml-ssd/telemetry/telemetry.h"
 #include "ggml-cuda.h"
 #include "gpu-runtime.h"
 #include <atomic>
@@ -51,6 +52,8 @@ struct stream_item_state {
     int file = -1;                  // the registered file it is read from, -1 for an item in host memory
     uint64_t file_offset = 0;
     int64_t copied = -1;            // a drive item: the position the worker copied last
+    cudaEvent_t wait_begin = nullptr, wait_end = nullptr;
+    bool wait_pending = false, wait_in_phase = false;
 };
 
 struct stream_state {
@@ -62,6 +65,7 @@ struct stream_state {
     int64_t released = -1;     // every position up to it released
     std::vector<int64_t> released_at; // each item's last released position
     bool drive = false;        // an item is read from the drive
+    ssd::gpu::stream_wait_profile wait_profile;
 };
 
 // a model file the context maps, readable around the page cache
@@ -87,6 +91,7 @@ struct drive_stage {
 struct transport_owner {
     int device;
     ssd::host::context_client * host;
+    const bool profile;
     std::mutex mutex;
     std::condition_variable changed; // a release, a drive copy done, a new plan, the end
     std::atomic<bool> closed{false};
@@ -98,10 +103,29 @@ struct transport_owner {
     bool busy = false;               // the drive worker copies a position
     bool failed = false;             // a drive read failed: the plan's uses fail
     int64_t drive_next = 0;          // the next position the drive worker considers
-    transport_owner(const ssd::runtime_services & services, int ordinal) : device(ordinal), host(services.host) {}
+    transport_owner(const ssd::runtime_services & services, int ordinal) :
+        device(ordinal), host(services.host), profile(services.debug && services.debug->profile) {}
 };
 
 uint64_t align_up(uint64_t value, uint64_t a) { return (value + a - 1) / a * a; }
+
+void collect_wait(stream_item_state & item, ssd::gpu::stream_wait_profile & profile, bool phase_boundary) {
+    if (!item.wait_pending) return;
+    const auto completed = cudaEventQuery(item.wait_end);
+    if (completed == cudaErrorNotReady) {
+        // Do not carry an incomplete wait into the next phase's count.
+        if (phase_boundary) { item.wait_in_phase = false; }
+        return;
+    }
+    item.wait_pending = false;
+    if (completed == cudaSuccess && item.wait_in_phase) {
+        float elapsed_ms = 0;
+        if (cudaEventElapsedTime(&elapsed_ms, item.wait_begin, item.wait_end) == cudaSuccess && elapsed_ms >= 0) {
+            ++profile.samples;
+            profile.wait_ns += uint64_t(elapsed_ms * 1000000.0);
+        }
+    }
+}
 
 uint64_t virtual_start(const stream_state & s, int64_t position) {
     const size_t n = s.items.size();
@@ -124,8 +148,8 @@ int64_t overwritten(const stream_state & s, int64_t position) {
 // the slots and their ring, admitted by the host budget and touched inside its reservation
 bool stage_allocate(transport_owner & owner, size_t align) {
     drive_stage & st = owner.stage;
-    if (st.block) return true;
     if (st.failed || !owner.host) return false;
+    if (st.block) return true;
     const size_t slot_bytes = size_t(align_up(drive_chunk + 2 * align, align));
     const size_t bytes = slot_bytes * drive_slots + align;
     auto ticket = owner.host->take(bytes);
@@ -356,6 +380,11 @@ bool stream_drop(stream_state & s) noexcept {
     for (auto & item : s.items) {
         if (item.ready && cudaEventDestroy(item.ready) != cudaSuccess) ok = false;
         if (item.released && cudaEventDestroy(item.released) != cudaSuccess) ok = false;
+        if (item.wait_begin) {
+            collect_wait(item, s.wait_profile, true);
+            (void) cudaEventDestroy(item.wait_begin);
+        }
+        if (item.wait_end) { (void) cudaEventDestroy(item.wait_end); }
     }
     s.items.clear();
     s.released_at.clear();
@@ -445,6 +474,19 @@ bool stream_plan_impl(transport_owner & owner, const ssd::gpu::stream_item * ite
                 break;
             }
         }
+        if (owner.profile && item.file >= 0) {
+            if (cudaEventCreate(&item.wait_begin) != cudaSuccess) {
+                item.wait_begin = nullptr;
+            }
+            if (item.wait_begin && cudaEventCreate(&item.wait_end) != cudaSuccess) {
+                item.wait_end = nullptr;
+            }
+        }
+        if (items[i].require_file && item.file < 0) {
+            std::fprintf(stderr, "[ssd.transport] no direct source for %s\n", items[i].name);
+            if (!stream_drop(s)) fatal("stream copies");
+            return false;
+        }
         if (cudaEventCreateWithFlags(&item.ready, cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&item.released, cudaEventDisableTiming) != cudaSuccess) {
             if (!stream_drop(s)) fatal("stream copies");
@@ -504,7 +546,20 @@ bool stream_use_impl(transport_owner & owner, size_t index, void * stream_ptr, b
             if (!stream_issue(s)) return false;
         }
     }
+    bool timing = false;
+    if (owner.profile && item.file >= 0) {
+        ++s.wait_profile.items;
+        collect_wait(item, s.wait_profile, false);
+        // The compute stream records the time it reaches the dependency and the
+        // time it can proceed. Query completed timing events without blocking it.
+        timing = item.wait_begin && item.wait_end && !item.wait_pending &&
+            cudaEventRecord(item.wait_begin, stream) == cudaSuccess;
+    }
     if (cudaStreamWaitEvent(stream, item.ready, 0) != cudaSuccess) return false;
+    if (timing && cudaEventRecord(item.wait_end, stream) == cudaSuccess) {
+        item.wait_pending = true;
+        item.wait_in_phase = true;
+    }
     item.used = position;
     s.used = position + 1;
     stream_ahead(s);
@@ -616,9 +671,22 @@ bool stream_files(void * p, const ssd::gpu::stream_file * files, size_t n) noexc
     try { return stream_files_impl(*static_cast<transport_owner *>(p), files, n); }
     catch (...) { quiesce(p); return false; }
 }
+void stream_wait_stats(void * value, ssd::gpu::stream_wait_profile & profile) noexcept {
+    if (!value) return;
+    auto & owner = *static_cast<transport_owner *>(value);
+    if (!owner.profile) return;
+    std::lock_guard<std::mutex> lock(owner.mutex);
+    if (!owner.closed && cudaSetDevice(owner.device) == cudaSuccess) {
+        for (auto & item : owner.stream.items) {
+            collect_wait(item, owner.stream.wait_profile, true);
+        }
+    }
+    profile = owner.stream.wait_profile;
+}
 } // namespace
 extern "C" const ssd::gpu::transport_v2 * ggml_backend_cuda_ssd_transport_v2() {
-    static const ssd::gpu::transport_v2 api{3, sizeof(ssd::gpu::transport_v2), sizeof(ssd::runtime_services),
-        create, quiesce, destroy, stream_plan, stream_use, stream_release, stream_files};
+    static const ssd::gpu::transport_v2 api{ssd::gpu::transport_version, sizeof(ssd::gpu::transport_v2),
+        sizeof(ssd::runtime_services), create, quiesce, destroy, stream_plan, stream_use, stream_release, stream_files,
+        stream_wait_stats};
     return &api;
 }

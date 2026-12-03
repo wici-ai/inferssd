@@ -61,8 +61,31 @@ class DraftHead:
 
 # The draft tokens a step verifies at most with an MTP head; the server drafts the length that pays.
 DRAFT_MAX = 3
+# The native direct reader is enabled on the desktop packages. The budget leaves room
+# for the process, KV cache and compute buffers beside the staged weight pages.
+WEIGHT_STREAMING_PLATFORMS = ("darwin", "windows")
+SSD_WEIGHT_BUDGET_OPTION = "--ssd-weight-budget-mib"
+SSD_WEIGHT_AUTO_OPTION = "--ssd-weight-auto-host-bytes"
+MIN_WEIGHT_BUDGET_MIB = 2
+MIB = 1024**2
 # The server's speculative decoding options: a user who sets one decides it all.
 SPEC_OPTIONS = ("--spec-", "-md", "--model-draft", "--draft")
+
+
+def host_weight_room(available: int) -> int:
+    """Conservative host-only room for selecting launch defaults before native placement."""
+    reserve = max(256 * MIB, available // 4)
+    return max(0, available - reserve)
+
+
+def explicit_weight_budget(available: int, requested: int) -> int:
+    limit_mib = host_weight_room(available) // MIB
+    if not MIN_WEIGHT_BUDGET_MIB <= requested <= limit_mib:
+        raise ValueError(
+            f"{SSD_WEIGHT_BUDGET_OPTION} must be at least {MIN_WEIGHT_BUDGET_MIB} and at most "
+            f"{limit_mib} with the available memory and runtime reserve"
+        )
+    return requested
 
 
 def user_speculates(extra: Sequence[str], environment: Mapping[str, str]) -> bool:
@@ -84,6 +107,7 @@ def plan(
     *,
     fit_layers: bool = False,
     draft_head: Optional[DraftHead] = None,
+    benchmark: bool = True,
 ) -> Planned:
     """SETTINGS and the user's THREADS completed by the strategy for this launch.
 
@@ -95,14 +119,19 @@ def plan(
     head published with the model. Unless the user configures speculative
     decoding, the launch drafts with it where that can be faster on this
     machine, the head's memory counted; the server then drafts the length that
-    pays as it runs, down to none.
+    pays as it runs, down to none. With BENCHMARK disabled, the live profile
+    reader uses OS facts and current saved measurements without timing new ones.
     """
 
     def skipped(reason: str) -> Planned:
         s.emit("inferssd launch: no launch strategy: " + reason + "\n", "stderr")
         return Planned(settings, threads, (), {"skipped": reason})
 
-    text = s.value("machine_characteristics")
+    text = (
+        s.value("machine_characteristics")
+        if benchmark
+        else s.value("machine_characteristics", "facts-only")
+    )
     if text is None:
         return skipped("no machine characteristics")
     characteristics = loads(cast(str, text))

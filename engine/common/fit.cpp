@@ -4,7 +4,9 @@
 #include "log.h"
 
 #include "../src/llama-ext.h"
+#include "../src/llama-gguf-shards.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <stdexcept>
@@ -35,7 +37,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data(
         uint32_t & hp_ngl,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        uint64_t * deferred_bytes = nullptr) {
     struct user_data_t {
         struct {
             ggml_log_callback callback;
@@ -67,11 +70,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data(
         throw std::runtime_error("failed to load model");
     }
 
-    // A sizing probe must not open the live request's exclusive telemetry file or
-    // allocate its expert caches. Those are created once, after placement is chosen.
-    llama_context_params probe_context = *cparams;
-    probe_context.ssd_options = nullptr;
-    llama_context * ctx = llama_init_from_model(model, probe_context);
+    // A no-allocation context measures the routed graph without opening the live SSD runtime.
+    llama_context * ctx = llama_init_from_model(model, *cparams);
     if (ctx == nullptr) {
         llama_model_free(model);
         llama_log_set(ud.original_logger.callback, ud.original_logger.user_data);
@@ -84,14 +84,15 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data(
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
 
     for (const auto & [buft, mb] : memory_breakdown) {
-        if (ggml_backend_buft_is_host(buft)) {
+        const auto dev = ggml_backend_buft_get_device(buft);
+        // CPU-specific layouts such as CPU_REPACK still consume system memory.
+        if (ggml_backend_buft_is_host(buft) || (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU)) {
             ret.back().mb.model   += mb.model;
             ret.back().mb.context += mb.context;
             ret.back().mb.compute += mb.compute;
             continue;
         }
 
-        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
         if (!dev) {
             continue;
         }
@@ -137,10 +138,13 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data(
         devs.push_back(llama_model_get_device(model, i));
     }
 
-    hp_ngl         = llama_model_n_layer(model);
+    hp_ngl         = llama_model_n_weight_layers(model);
     hp_n_ctx_train = llama_model_n_ctx_train(model);
     // Routed experts have already been placed in CPU buffers for SSD execution.
     hp_n_expert    = mparams_copy.defer_experts && cparams->ssd_options ? 0 : llama_model_n_expert(model);
+    if (deferred_bytes && mparams_copy.defer_experts && cparams->ssd_options) {
+        *deferred_bytes = llama_model_ssd_deferred_bytes(model);
+    }
 
     common_memory_breakdown_print(ctx);
 
@@ -154,7 +158,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data(
 static void common_params_fit_impl(
         const std::vector<std::string> & paths_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
-        size_t * margins_s, uint32_t n_ctx_min, enum ggml_log_level log_level) {
+        size_t * margins_s, uint32_t n_ctx_min, enum ggml_log_level log_level, std::optional<uint64_t> auto_host_limit,
+        const std::map<ggml_backend_dev_t, uint64_t> & load_limits) {
     if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
     }
@@ -170,8 +175,43 @@ static void common_params_fit_impl(
     // step 1: get data for default parameters and check whether any changes are necessary in the first place
 
     LOG_INF("%s: getting device memory data for initial parameters:\n", __func__);
-    const dmds_t dmds_full = common_get_device_memory_data(paths_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+    dmds_t dmds_full = common_get_device_memory_data(paths_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
     const size_t nd = devs.size(); // number of devices
+    if (auto_host_limit) {
+        *auto_host_limit = llama_ssd_host_fit(cparams->ssd_options, 0, *auto_host_limit).preferred;
+    }
+    if (mparams->ssd_weight_budget != 0 || auto_host_limit) {
+        std::vector<size_t> shared_devices;
+        for (size_t id = 0; id < nd; ++id) {
+            uint64_t available;
+            if (llama_ssd_shared_device_room(devs[id], available)) {
+                shared_devices.push_back(id);
+            }
+        }
+        if (!shared_devices.empty()) {
+            const uint64_t host_free = auto_host_limit ? *auto_host_limit :
+                llama_ssd_host_fit(cparams->ssd_options, 0, UINT64_MAX).preferred;
+            const auto & host = dmds_full.back().mb;
+            const uint64_t staging = mparams->ssd_weight_budget ? mparams->ssd_weight_budget : COMMON_SSD_MIN_STAGING_BYTES;
+            const uint64_t shared_room = common_ssd_weight_room(host_free, uint64_t(host.context) + host.compute, staging);
+            const uint64_t per_device = shared_room / shared_devices.size();
+            for (size_t id : shared_devices) {
+                dmds_full[id].free = std::min<int64_t>(std::max<int64_t>(0, dmds_full[id].free), per_device);
+            }
+            LOG_INF("%s: SSD unified memory fit: %" PRIu64 " MiB host room, %" PRIu64
+                    " MiB reserved, %" PRIu64 " MiB per shared device before its margin\n",
+                    __func__, host_free/MiB, (host_free-shared_room)/MiB, per_device/MiB);
+        }
+    }
+
+    // The model loader observes live device room with its tokenizer and mappings
+    // already allocated. A metadata-only probe can see substantially more room.
+    for (size_t id = 0; id < nd; ++id) {
+        const auto limit = load_limits.find(devs[id]);
+        if (limit != load_limits.end()) {
+            dmds_full[id].free = std::min(dmds_full[id].free, int64_t(limit->second));
+        }
+    }
 
     std::vector<int64_t> margins; // this function uses int64_t rather than size_t for memory sizes to more conveniently handle deficits
     margins.reserve(nd);
@@ -209,7 +249,7 @@ static void common_params_fit_impl(
 
     if (nd == 0) {
         sum_projected_used = dmds_full.back().mb.total();
-        sum_free           = dmds_full.back().total;
+        sum_free           = std::min<uint64_t>(dmds_full.back().total, auto_host_limit.value_or(UINT64_MAX));
         sum_projected_free = sum_free - sum_projected_used;
         LOG_INF("%s: projected to use %" PRId64 " MiB of host memory vs. %" PRId64 " MiB of total host memory\n",
             __func__, sum_projected_used/MiB, sum_free/MiB);
@@ -515,7 +555,7 @@ static void common_params_fit_impl(
             paths_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
 
         for (size_t id = 0; id < nd; id++) {
-            global_surplus_cpu_moe += dmds_cpu_moe[id].free;
+            global_surplus_cpu_moe += dmds_full[id].free;
             global_surplus_cpu_moe -= int64_t(dmds_cpu_moe[id].mb.total()) + margins[id];
         }
 
@@ -772,11 +812,14 @@ enum common_params_fit_status common_fit_params(
         llama_model_tensor_buft_override * tensor_buft_overrides,
         size_t * margins,
         uint32_t n_ctx_min,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        std::optional<uint64_t> auto_host_limit,
+        const std::map<ggml_backend_dev_t, uint64_t> & load_limits) {
     const int64_t t0_us = llama_time_us();
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, log_level);
+        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides,
+                               margins, n_ctx_min, log_level, auto_host_limit, load_limits);
         LOG_INF("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_exception & e) {
         LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());
@@ -788,6 +831,71 @@ enum common_params_fit_status common_fit_params(
     const int64_t t1_us = llama_time_us();
     LOG_INF("%s: fitting params to free memory took %.2f seconds\n", __func__, (t1_us - t0_us) * 1e-6);
     return status;
+}
+
+common_ssd_weight_plan common_auto_weight_plan(const common_params & params,
+        const llama_model_params & mparams, const llama_context_params & cparams, uint64_t companion_weight_bytes) {
+    constexpr uint64_t MiB = 1024 * 1024;
+    const uint64_t host_cap = params.ssd_weight_auto_host_bytes.value();
+
+    uint32_t layers, context, experts;
+    uint64_t deferred = 0;
+    std::vector<ggml_backend_dev_t> devices;
+    const auto fitted = common_get_device_memory_data(params.model.get_paths(), &mparams, &cparams,
+        devices, layers, context, experts, GGML_LOG_LEVEL_ERROR, &deferred);
+    const auto & host = fitted.back().mb;
+    const uint64_t text = uint64_t(host.model) - std::min(uint64_t(host.model), deferred);
+    uint64_t working = uint64_t(host.context) + host.compute;
+    uint64_t shared = 0;
+    uint64_t device_commit = 0;
+    std::vector<common_ssd_device_room> room;
+    for (size_t i = 0; i < devices.size(); ++i) {
+        const auto & dev = fitted[i];
+        uint64_t shared_room;
+        if (llama_ssd_shared_device_room(devices[i], shared_room)) {
+            shared += dev.mb.model;
+            working += uint64_t(dev.mb.context) + dev.mb.compute;
+            room.push_back({devices[i], 0});
+        } else {
+            const uint64_t free = std::max(int64_t(0), dev.free);
+            const uint64_t planned = dev.mb.total();
+            if (llama_ssd_device_charges_host_commit(devices[i])) { device_commit += planned; }
+            const uint64_t used = planned + params.fit_params_target[i];
+            room.push_back({devices[i], free - std::min(free, used)});
+        }
+    }
+    uint64_t projector = 0;
+    bool partial_projector = false;
+    if (!params.mmproj.path.empty()) {
+        const auto placed = params.ssd_projector_fit ? params.ssd_projector_fit(room) : std::nullopt;
+        if (placed) {
+            projector = placed->host_bytes;
+            device_commit += placed->device_commit_bytes;
+            partial_projector = placed->requires_streaming;
+            if (placed->companion_bytes > UINT64_MAX - companion_weight_bytes) {
+                throw std::runtime_error("companion weights exceed the supported size range");
+            }
+            companion_weight_bytes += placed->companion_bytes;
+        } else {
+            projector = llama_gguf_weight_bytes(params.mmproj.path);
+        }
+    }
+
+    const auto available = llama_ssd_host_fit(cparams.ssd_options, device_commit, host_cap);
+    const uint64_t remaining = common_ssd_weight_room(available.preferred, working, shared);
+    const uint64_t hard_remaining = common_ssd_weight_room(available.hard, working, shared);
+    if (companion_weight_bytes > UINT64_MAX - projector) {
+        throw std::runtime_error("companion weights exceed the supported size range");
+    }
+    const bool expert_pressure = common_ssd_weights_spill(remaining, text, projector + companion_weight_bytes);
+    const bool stream = partial_projector || expert_pressure;
+    const uint64_t staging = stream ? common_ssd_staging_bytes(remaining, hard_remaining) : 0;
+    LOG_INF("%s: SSD placement [MiB]: available=%" PRIu64 ", working=%" PRIu64
+            ", shared-device=%" PRIu64 ", device-commit=%" PRIu64 ", host-model=%" PRIu64 ", host-projector=%" PRIu64
+            ", staging=%" PRIu64 ", host-companion=%" PRIu64 "\n",
+            __func__, available.preferred/MiB, working/MiB, shared/MiB, device_commit/MiB, text/MiB, projector/MiB,
+            staging/MiB, companion_weight_bytes/MiB);
+    return {staging, stream, expert_pressure};
 }
 
 void common_memory_breakdown_print(const struct llama_context * ctx) {

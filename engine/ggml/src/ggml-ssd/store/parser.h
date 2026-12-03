@@ -1,6 +1,7 @@
 #pragma once
 #include "catalog.h"
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace c0 {
@@ -10,6 +11,7 @@ struct source_open_hooks {
     // Non-null only when that provider was built with io_uring support.
     void (*report_iouring_enabled)(const char * label, const char * path) = nullptr;
     void (*page_cache_source_opened)() = nullptr;
+    const std::unordered_set<std::string> * gguf_routed_tensors = nullptr;
 };
 
 struct description {
@@ -20,6 +22,7 @@ struct description {
     int io_backend = 0;
     bool require_direct = false;
     std::vector<std::string> ggufs = {}; // a model's GGUF files: their routed experts, indexed from their headers
+    const std::unordered_set<std::string> * gguf_routed_tensors = nullptr;
     // Reads one of them (append_gguf_source, given by the source index): the GGUF reader is ggml's, and this parser
     // links without ggml.
     bool (*read_gguf)(parser_state &, const char *, std::vector<expert_pack_entry> &, bool, source_open_hooks) = nullptr;

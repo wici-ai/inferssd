@@ -1,4 +1,6 @@
 #include "lexer.h"
+
+#include <charconv>
 #include "runtime.h"
 
 #include <cctype>
@@ -75,6 +77,26 @@ lexer_result lexer::tokenize(const std::string & source) {
                 }
                 // add escaped char
                 char escaped_char = src[pos++];
+                if (escaped_char == 'x') {
+                    if (pos + 1 >= src.size()) {
+                        throw lexer_exception("incomplete hexadecimal escape", source, pos);
+                    }
+                    unsigned int value = 0;
+                    const char * begin = src.data() + pos;
+                    const char * end = begin + 2;
+                    const auto [next, ec] = std::from_chars(begin, end, value, 16);
+                    if (ec != std::errc{} || next != end) {
+                        throw lexer_exception("invalid hexadecimal escape", source, pos);
+                    }
+                    if (value < 0x80) {
+                        str += static_cast<char>(value);
+                    } else {
+                        str += static_cast<char>(0xc0 | (value >> 6));
+                        str += static_cast<char>(0x80 | (value & 0x3f));
+                    }
+                    pos += 2;
+                    continue;
+                }
                 if (escape_chars.find(escaped_char) == escape_chars.end()) {
                     throw lexer_exception(std::string("unknown escape character \\") + escaped_char, source, pos);
                 }

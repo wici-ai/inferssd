@@ -41,10 +41,12 @@ bool append_gguf_source(parser_state & state, const char * path, std::vector<exp
     const uint64_t data = gguf_get_data_offset(gguf.get());
     for (int64_t i = 0; i < gguf_get_n_tensors(gguf.get()); ++i) {
         const char * name = gguf_get_tensor_name(gguf.get(), i);
-        if (!routed_expert_tensor(name)) { continue; }
+        const bool routed = hooks.gguf_routed_tensors ? hooks.gguf_routed_tensors->count(name) : routed_expert_tensor(name);
+        if (!routed) { continue; }
         const ggml_tensor * t = ggml_get_tensor(tensors.get(), name);
         // experts after experts, each its rows: ne[2] experts of nb[2] bytes
-        if (!t || std::strlen(name) >= sizeof(expert_pack_entry::tensor) || ggml_n_dims(t) != 3 || t->ne[2] <= 0 ||
+        if (!t || std::strlen(name) >= sizeof(expert_pack_entry::tensor) || t->ne[3] != 1 || t->ne[2] <= 0 ||
+                (!hooks.gguf_routed_tensors && ggml_n_dims(t) != 3) ||
                 t->ne[2] > INT32_MAX || !ggml_is_contiguous(t) || t->nb[2] == 0) {
             std::fprintf(stderr, "[moe_stream_batch] GGUF: %s is not one tensor of routed experts: %s\n", name, path);
             return false;

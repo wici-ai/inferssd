@@ -11,7 +11,7 @@ Every platform uses `wici-ai/inferssd`. A release has one version, `<yymmdd>.<bu
 ## Before you start
 
 - For a manual source build, install Git, CMake, Ninja, a C/C++ compiler, and Python 3.9 or later. macOS also needs the Xcode Command Line Tools; Linux needs a compatible CUDA toolkit on a machine with an NVIDIA GPU, or the ROCm HIP SDK on a machine whose AMD GPU runs on ROCm. Prebuilt macOS and Windows packages need none of these tools.
-- Choose a [tested GGUF checkpoint](../README.md#models). `cli -hf` and `serve -hf` download all shards of its tested quantization. For manual `launch`, obtain a complete local copy and keep all shards together.
+- Choose a GGUF whose architecture is supported by the bundled engine. The [tested GGUF checkpoints](../README.md#models) are a starting point. For manual `launch`, obtain a complete local copy and keep all shards together.
 - Plan storage for the checkpoint. The benchmarked DeepSeek GGUF files take about **473 GiB**; an optional DeepSeek expert pack adds about **269 GiB**, and a Muse pack about **450 GiB**. The framework can index GGUF experts directly, so a pack is optional and must match its source checkpoint.
 - Choose CPU, cache and process-memory budgets for your machine. The README benchmark settings describe their recorded runs, not universal deployment defaults.
 
@@ -79,27 +79,51 @@ inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF -p 'Explain MoE.' -n 2
 
 # Existing local weights, including fully offline launches after installation
 inferssd serve -m /path/on/ssd/model-00001-of-00010.gguf
+
+# Choose a Hugging Face quantization or an exact repository-relative path
+inferssd cli -hf ggml-org/tinygemma3-GGUF:Q8_0
+inferssd serve -hf ggml-org/models-moved -hff bert-bge-small/ggml-model-f16.gguf --embedding
 ```
 
-`-hf` accepts these repositories and their tested quantizations only;
-explicit `:Q8_0` and `:UD-Q4_K_XL` suffixes are accepted. It fetches repository
-metadata, pins the resolved commit, checks the complete shard set and disk space,
-then downloads just those GGUF files. It never downloads every quantization.
-The first shard's local directory is printed; use `-m` with that path to avoid
-contacting Hugging Face on subsequent launches. Model access uses the standard
-Hugging Face token store or `HF_TOKEN`. `--revision` pins a model revision;
-`--model-dir` chooses storage. Keep all shards together and do not edit them.
+`-hf owner/repo[:quant]` accepts GGUF repositories on Hugging Face. The suffix is
+case-insensitive. `-hff` takes precedence over the suffix and selects one exact path,
+including paths in subdirectories. Model access supports `HF_TOKEN`. Use `-m` for a
+local model, or `--model-dir` to choose storage. Keep all shards together.
 
-Downloads use the Hub client's local metadata and resume support. The disk check
-conservatively reserves the full size of unfinished shards plus 1 GiB, so a
-partially downloaded shard may require more free space than its remaining bytes.
-The engine reads the routed experts from these files directly; no expert pack is needed.
+On Windows x64 and Apple Silicon, InferSSD uses facts from its bundled engine to size the
+GGUF's resident weights across all shards. The engine fits the model to the
+selected devices, then budgets residual host weights alongside the projector,
+any selected MTP head, and the context and compute buffers. Weights beyond
+that budget can be read directly from SSD. Tuned checkpoints
+continue to use the native expert tiers for the weights they already stream. Both
+checkpoint types can be launched with `inferssd serve` or `inferssd cli`.
 
-Both commands use the owned runtime, machine measurement, model profile
-selection and chat templates. They need no memory settings: the engine
-uses the memory it finds available and keeps its own margin for the host. The
-runtime enforces its Linux cgroup requirements; on Windows a job object holds the
-owned processes and their memory budget.
+`--ssd-weight-budget-mib N` selects bounded direct reads and sets the most RAM the
+engine may use for staging weights. Context, batch and activation buffers use additional
+memory. The native fitter selects an automatic context from the model and
+available memory. Set `--context` to request a specific size. Use
+`inferssd llama help` to list the bundled tools. The `llama serve` and
+`llama completion` aliases use the same model fitting and arguments as
+`inferssd serve` and `inferssd cli`. Use each tool’s `--help` to see its options.
+
+For diffusion GGUFs, use `inferssd llama diffusion-cli` with the schedule used
+by the checkpoint. For example, a Dream-style run uses `--diffusion-eps 0.01`
+and a block-based run uses `--diffusion-block-length`. The tool uses the
+available host memory on Windows and macOS to choose SSD weight placement.
+
+```sh
+inferssd serve -m /path/on/ssd/model.gguf --ssd-weight-budget-mib 512 --context 2048
+inferssd serve -hf ggml-org/embeddinggemma-2-GGUF:Q8_0 --embedding --no-mmproj
+```
+
+The typed `serve` and `cli` commands keep the tested quantization defaults, then try
+`Q4_K_M` and `Q8_0`. They use the Hugging Face token store, check disk space and obtain
+the complete shard set before launch. `--revision` pins the repository version.
+`--model-dir` changes where these inputs are downloaded. The matching `mmproj` is
+included when the hub finds it. Use `--no-mmproj` for text-only loading or `--mmproj FILE`
+for a local projector. Use `serve --embedding` or `serve --reranking` with a dedicated
+model. Set `INFERSSD_SSD_STATS=1` to log actual weight reads and the staging high-water
+mark. The raw tools also accept upstream `--verbosity` controls.
 
 Use `--context`, `--settings`, `--set`, `--machine` and `--reprofile` to override
 launch choices. `--resources` selects a manually built engine descriptor. The

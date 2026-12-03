@@ -15,6 +15,11 @@ source_index::source_index(std::unique_ptr<implementation> state) : state_(std::
 source_index::~source_index() = default;
 
 result<std::unique_ptr<source_index>> source_index::open(const std::vector<std::string> & paths) noexcept {
+    return open(paths, nullptr);
+}
+
+result<std::unique_ptr<source_index>> source_index::open(const std::vector<std::string> & paths,
+        const std::unordered_set<std::string> * gguf_routed_tensors) noexcept {
     try {
         if (paths.empty()) { return {nullptr, status::invalid, "expert.source requires an index path"}; }
         c0::description description;
@@ -23,6 +28,7 @@ result<std::unique_ptr<source_index>> source_index::open(const std::vector<std::
         description.io_backend = 1;
         description.require_direct = true;
         description.read_gguf = c0::append_gguf_source;
+        description.gguf_routed_tensors = gguf_routed_tensors;
         for (const auto & path : paths) {
             std::unique_ptr<FILE, close_probe> probe(platform::open_stream(path.c_str()));
             if (!probe) { return {nullptr, status::io, "cannot open expert index: " + path}; }

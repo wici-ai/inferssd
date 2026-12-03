@@ -48,6 +48,12 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
         const float freq_scale_l = model.get_rope_freq_scale(cparams, il);
         const int   n_rot_l      = hparams.n_rot(il);
 
+        if (cparams.embeddings_layer_inp[il]) {
+            res->t_layer_inp[il] = inpL;
+            cb(inpL, "layer_inp", il);
+            ggml_build_forward_expand(gf, inpL);
+        }
+
         // norm
         cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
@@ -243,6 +249,7 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+    res->t_h_nextn = cur; // the assistant consumes the target's post-final-norm state
 
     // lm_head
     cur = build_lora_mm(model.output, cur);

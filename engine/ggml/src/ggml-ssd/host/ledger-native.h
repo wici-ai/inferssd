@@ -55,11 +55,21 @@ namespace ssd { namespace host {
 struct envelope {
     const char * source; // "job", "job process", "budget" or "machine"
     uint64_t limit, used;
+    bool charges_device_commit = false;
 };
 struct envelopes {
     envelope item[3];
     size_t count = 0;
     void push(const envelope & e) { if (count < 3) { item[count++] = e; } }
+    uint64_t placement_room(uint64_t pending_device_commit) const {
+        uint64_t available = UINT64_MAX;
+        for (size_t i = 0; i < count; ++i) {
+            const auto & e = item[i];
+            const uint64_t used = add(e.used, e.charges_device_commit ? pending_device_commit : 0);
+            available = std::min(available, e.limit - std::min(e.limit, used));
+        }
+        return available;
+    }
 };
 
 namespace native {
@@ -69,6 +79,8 @@ bool process_use(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 #if defined(_WIN32)
 // The process's commit (PrivateUsage), which the kernel holds against a job's memory limits.
 bool commit_use(uint64_t & bytes);
+// The OS currently available commit without assuming pagefile growth.
+bool commit_available(uint64_t & bytes);
 // The video memory the process holds in the local segments of discrete adapters, which WDDM charges to its
 // commit. An adapter is discrete when it also has a non-local segment group and is not an indirect display adapter,
 // which reports the memory of the adapter it renders on; 0 without one.
@@ -76,13 +88,35 @@ bool device_commit(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 // The video memory the process may still allocate in the local segments of the discrete adapters it holds memory on
 // (each one's budget less its usage), which WDDM will charge to its commit when it does; 0 without one.
 bool device_claimable(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
+// Placement room on one matched discrete WDDM device, including a selected device with no local usage yet.
+// False means the PCI identity or WDDM query was unavailable. True with 0 bytes means a budget is exhausted.
+bool device_placement_room(uint64_t & bytes, const char * pci_bus_id);
+// Host room after charging an exact, additional device allocation plan to WDDM commit.
+bool available_after_device_fit(uint64_t & bytes, uint64_t pending_commit);
+// As available(), also returning the input terms from that exact measurement.
+bool available(uint64_t & bytes, const gpu_set & gpus, wddm_commit_sample & sample);
+
+constexpr uint64_t device_placement_room(uint64_t budget, uint64_t usage, uint64_t commit_room) noexcept {
+    return std::min(budget > usage ? budget - usage : uint64_t{0}, commit_room);
+}
+
+constexpr uint64_t host_placement_room(uint64_t physical_room, uint64_t commit_room,
+        uint64_t pending_device_commit) noexcept {
+    return std::min(physical_room, commit_room > pending_device_commit ? commit_room - pending_device_commit : 0);
+}
+
+#endif
+#if defined(__APPLE__)
+// True while the kernel asks processes to relieve memory pressure, or the pressure level is unavailable.
+// Only optional retained weights consult this signal. Required streaming uses the measured byte limits.
+bool retention_pressure();
 #endif
 // Memory available to a new allocation (the system term before the floor).
 bool available(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 // The machine's physical memory.
 bool physical(uint64_t & bytes);
 // Windows: appends the memory limits of the process's job; true with none outside a job. Elsewhere true, none.
-bool job_limits(envelopes & out, const gpu_set & gpus = gpu_set::all());
+bool job_limits(envelopes & out, const gpu_set & gpus = gpu_set::all(), bool reserve_claimable = true);
 } // namespace native
 
 // reclaimable_file and the file counters of ledger_terms stay inert here.
@@ -101,9 +135,9 @@ struct native_ledger : ledger_terms {
     bool unbounded() const { return false; }
 
     // The finite envelopes in force; false when one that applies cannot be read.
-    bool limits(envelopes & out) const {
+    bool limits(envelopes & out, bool reserve_claimable = true) const {
         out.count = 0;
-        if (!native::job_limits(out, gpus)) { return false; }
+        if (!native::job_limits(out, gpus, reserve_claimable)) { return false; }
         if (!budget && out.count) { return true; }
         uint64_t used = 0;
         if (!native::process_use(used, gpus)) { return false; }
@@ -137,7 +171,12 @@ struct native_ledger : ledger_terms {
         room r;
         envelope_term(extra, r);
         uint64_t available = 0, headroom = 0;
+#if defined(_WIN32)
+        (void) full_boost; // Windows has no watermark boost.
+        if (native::available(available, gpus, r.wddm)) {
+#else
         if (full_boost ? memory_available_at_full_boost(available, headroom) : memory_available(available)) {
+#endif
             system_term(available, headroom, extra, r);
         }
         return r;

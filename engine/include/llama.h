@@ -223,6 +223,8 @@ extern "C" {
     //
     // - token  : the token ids of the input (used when embd is NULL)
     // - embd   : token embeddings (i.e. float vector of size n_embd) (used when token is NULL)
+    //   Models reporting llama_model_supports_mixed_input() accept both arrays in llama_encode(). A row with
+    //   token[i] == LLAMA_TOKEN_NULL uses embd[i]; all other rows use their token id and ignore the embedding row.
     // - pos    : the positions of the respective token in the sequence
     //            (if set to NULL, the token position will be tracked automatically by llama_encode/llama_decode)
     // - seq_id : the sequence to which the respective token belongs
@@ -311,6 +313,9 @@ extern "C" {
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
 
+        // Positive limit selects direct file-backed host weights with this CPU staging budget.
+        uint64_t ssd_weight_budget;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool use_mmap;        // use mmap if possible
@@ -324,6 +329,7 @@ extern "C" {
                               // load into host memory, and the context moves into a discrete GPU those its memory
                               // holds (the rest streamed)
         bool no_alloc;        // only load metadata and simulate memory allocations
+        bool ssd_weights_dense_only; // keep ordinary routed GGUF operands outside the host weight cache
         bool check_tensor_split; // reject positive split weights outside the load's selected devices
         bool mtp;             // keep the NextN block of a model that runs it as its draft head (MTP), from the file
                               // or from a head file given as an extra file; without it NextN blocks are not loaded
@@ -624,6 +630,9 @@ extern "C" {
     // Returns true if the model contains a decoder that requires llama_decode() call
     LLAMA_API bool llama_model_has_decoder(const struct llama_model * model);
 
+    // Whether the encoder accepts a batch of interleaved token IDs and externally prepared embeddings.
+    LLAMA_API bool llama_model_supports_mixed_input(const struct llama_model * model);
+
     // For encoder-decoder models, this function returns id of the token that must be provided
     // to the decoder to start generating output sequence. For other models, it returns -1.
     LLAMA_API llama_token llama_model_decoder_start_token(const struct llama_model * model);
@@ -722,6 +731,10 @@ extern "C" {
               llama_seq_id seq_id,
                  llama_pos p0,
                  llama_pos p1);
+
+    // True for memory implementations that guarantee removal of any valid sequence range.
+    // False means this capability is not guaranteed without checking the context.
+    LLAMA_API bool llama_memory_guarantees_partial_seq_rm(llama_memory_t mem);
 
     // Copy all tokens that belong to the specified sequence to another sequence
     // p0 < 0 : [0,  p1]
@@ -1142,6 +1155,9 @@ extern "C" {
     LLAMA_API llama_token llama_vocab_nl (const struct llama_vocab * vocab); // next-line
     LLAMA_API llama_token llama_vocab_pad(const struct llama_vocab * vocab); // padding
     LLAMA_API llama_token llama_vocab_mask(const struct llama_vocab * vocab); // mask
+
+    // Model-specific tokens excluded from sampling. The returned pointer belongs to the vocabulary.
+    LLAMA_API const llama_token * llama_vocab_get_suppress_tokens(const struct llama_vocab * vocab, int32_t * n_suppress_tokens);
 
     LLAMA_API bool llama_vocab_get_add_bos(const struct llama_vocab * vocab);
     LLAMA_API bool llama_vocab_get_add_eos(const struct llama_vocab * vocab);

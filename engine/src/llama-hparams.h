@@ -39,16 +39,40 @@ struct llama_hparams_convnext {
 #define LLAMA_MAX_PLE_NGRAM 8  // qwen4exp
 #define LLAMA_MAX_PLE_HEADS 64 // qwen4exp
 
+enum llama_rope_section_order : uint8_t {
+    LLAMA_ROPE_SECTION_ORDER_TYXZ = 0,
+    LLAMA_ROPE_SECTION_ORDER_ZYXT = 1,
+};
+
 struct llama_hparams {
     bool vocab_only;
     bool no_alloc;
     bool rope_finetuned;
     bool use_par_res;
     bool swin_norm;
+    llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ;
 
     uint32_t n_ctx_train; // context size the model was trained on
     uint32_t n_embd;
     uint32_t n_embd_inp_enc_impl = 0;
+    uint32_t dflash_block_size = 16;
+    uint32_t dflash_ffn_op = 0;
+    uint32_t dflash_conv_kernel_size = 0;
+    uint32_t dflash_conv_group_size = 0;
+    uint32_t dflash_selector_rank = 0;
+    uint32_t dflash_selector_top_k = 0;
+    uint32_t lilicorr_hidden_size = 0;
+    uint32_t lilicorr_candidate_topk = 0;
+    uint32_t lilicorr_num_heads = 0;
+    uint32_t lilicorr_layers = 0;
+    float lilicorr_vector_eps = 0.0f;
+    float lilicorr_logit_scale = 0.0f;
+    bool dflash_softcap_post = false;
+    bool dflash_context_mix = false;
+    bool dspark_sample_from_anchor = true;
+    bool dspark_f_rnn = false;
+    uint32_t n_tokens_delay = 0; // Voxtral Realtime output delay
+    uint32_t n_layer_decision = 0;
     uint32_t n_layer; // the blocks of the model; the file's block_count is n_block()
     int32_t n_layer_kv_from_start = -1; // if non-negative, the first n_layer_kv_from_start layers have KV cache
     uint32_t n_expert = 0;
@@ -67,13 +91,43 @@ struct llama_hparams {
 
     // note: deepseek2 using MLA converts into MQA with larger heads, then decompresses to MHA
     uint32_t n_embd_head_k_mla_impl = 0;
+    uint32_t n_embd_head_k_mla_swa = 0;
     uint32_t n_embd_head_v_mla_impl = 0;
+    uint32_t n_embd_head_v_mla_swa = 0;
 
     // for WavTokenizer
     struct llama_hparams_posnet   posnet;
     struct llama_hparams_convnext convnext;
 
     uint32_t n_shortconv_l_cache  = 0;
+    float    ssm_norm_eps = 0.0f;
+
+    uint32_t metis_n_pass         = 0;
+    uint32_t metis_n_mem          = 0;
+    uint32_t metis_n_route        = 0;
+    uint32_t metis_pass_lora_rank = 0;
+    float    metis_cont_limit     = 0.0f;
+
+    // Relative attention for hybrid KV and short convolution layers.
+    uint32_t n_relative        = 0;
+    uint32_t n_relative_extent = 0;
+    uint32_t n_vocab_unpadded  = 0;
+    uint32_t n_vocab_padded    = 0;
+    uint32_t n_log_scale_floor = 0;
+    uint32_t n_sconv_channels  = 0;
+
+    // The loop core shares physical weights across passes but owns separate cache slots.
+    uint32_t n_inkling2_phys = 0;
+    uint32_t inkling2_loop_start = 0;
+    uint32_t inkling2_loop_end = 0;
+    uint32_t inkling2_loop_passes = 0;
+    uint32_t inkling2_loop_gate_rank = 0;
+    // Some routed checkpoints vary expert selection by block.
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_expert_used_by_layer{};
+    uint32_t inkling2_weight_layer(uint32_t slot) const;
+    float    f_log_scale_alpha = 0.0f;
+    float    f_qk_clip         = 0.0f;
+    float    f_relative_clip   = 0.0f;
 
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_arr;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_kv_arr;
@@ -82,7 +136,22 @@ struct llama_hparams {
     uint32_t n_layer_dense_lead = 0;
     uint32_t n_lora_q           = 0;
     uint32_t n_lora_kv          = 0;
+    uint32_t n_lora_kv_swa = 0;
     uint32_t n_ff_exp           = 0;
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_ergo{};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_k2_horizon{};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_cohere2moe{};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_maple{};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_flint{};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_maion{};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_by_layer{};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_minicpm5{};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_bailingmoe3{};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_clover{};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_kolibri{};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_hy_v3{};
+    uint32_t n_value_expert      = 0;
+    uint32_t n_value_expert_used = 0;
     uint32_t n_ff_shexp         = 0;
     uint32_t n_ff_chexp         = 0;
     uint32_t n_expert_shared    = 0;
@@ -99,15 +168,22 @@ struct llama_hparams {
     uint32_t moe_latent_size      = 0;
     uint32_t nextn_predict_layers = 0; // NextN blocks after the model's in the file
     uint32_t n_mtp = 0; // the NextN blocks loaded (layers n_layer .. n_layer + n_mtp - 1), the MTP draft head; 0 without
+    int32_t router_layer = -1; // extra KV layer for Granite Switch's weightless adapter router
 
     float f_norm_eps;
     float f_norm_rms_eps;
+    float    f_norm_rms_eps_latent = 0.0f;
     float f_norm_group_eps;
     float f_post_norm_eps = 0.0f;
 
     float f_attn_logit_softcapping   = 50.0f;
     float f_router_logit_softcapping = 30.0f;
     float f_final_logit_softcapping  = 30.0f;
+    float f_xsa_eps = 0.0f;
+    std::array<float, 3> final_logit_sigmoid_capping{};
+    uint32_t n_mudd_taps = 0;
+    uint32_t n_mudd_ff = 0;
+    std::array<int32_t, LLAMA_MAX_LAYERS> mudd_tap_idx{};
 
     // for RWKV
     uint32_t rescale_every_n_layers = 0;
@@ -122,6 +198,7 @@ struct llama_hparams {
 
     float    rope_attn_factor = 1.0f;
     float    rope_freq_base_train;
+    float    rope_freq_base_spatial = 0.0f;
     float    rope_freq_base_train_swa  = 10000.0f;
     float    rope_freq_scale_train;
     float    rope_freq_scale_train_swa = 1.0f;
@@ -147,6 +224,9 @@ struct llama_hparams {
     // note: using uint32_t type for compatibility reason
     std::array<uint32_t, LLAMA_MAX_LAYERS> swa_layers;
 
+    // During KV shift, skip K tensors that the model graph leaves unrotated.
+    std::array<uint32_t, LLAMA_MAX_LAYERS> rope_disabled_layers{};
+
     // for State Space Models
     uint32_t ssm_d_conv  = 0;
     uint32_t ssm_d_inner = 0;
@@ -156,6 +236,9 @@ struct llama_hparams {
 
     // for Kimi Linear KDA
     uint32_t n_embd_head_kda = 0;
+    uint32_t n_embd_head_la = 0;
+    uint32_t n_cca_qk = 0;
+    uint32_t n_router_hidden = 0;
 
     // Kimi K3
     uint32_t n_expert_latent      = 0;
@@ -191,6 +274,8 @@ struct llama_hparams {
     uint32_t n_cls_out = 1;
 
     // output embedding dimension (0 = use n_embd)
+    uint32_t n_embd_h_impl   = 0;
+    uint32_t n_embd_inp_impl = 0;
     uint32_t n_embd_out_impl = 0;
 
     // llama4 smallthinker
@@ -199,6 +284,7 @@ struct llama_hparams {
     uint32_t n_attn_temp_floor_scale = 0;
     float    f_attn_temp_scale       = 0.0f;
     float    f_attn_temp_offset      = 0.0f; // offset position index
+    bool     attn_temp_pow           = false;
 
     // gemma3n altup
     uint32_t n_altup      = 4; // altup_num_inputs
@@ -222,17 +308,23 @@ struct llama_hparams {
     uint32_t indexer_n_head    = 0;
     uint32_t indexer_head_size = 0;
     uint32_t indexer_top_k     = 0;
+    uint32_t indexer_block_size   = 0;
+    uint32_t indexer_local_blocks = 0;
+    std::array<bool, LLAMA_MAX_LAYERS> indexer_full{};
     uint32_t indexer_kpool     = 0; // k-pool size: the indexer keys are pooled per block of this many cells
+    bool     indexer_kpool_select_tail = false;
 
     // DeepSeek-V4.1 (LLM_ARCH_DEEPSEEK41). Field names follow upstream so the model code ports as is;
     // this fork's own DEEPSEEK4 port does not read them.
     uint32_t dsv4_o_group_count        = 0;
     uint32_t dsv4_o_lora_rank          = 0;
     uint32_t dsv4_hc_mult              = 0;
+    float    hc_magnitude              = 0.0f;
     uint32_t dsv4_hc_sinkhorn_iters    = 0;
     uint32_t dsv4_hash_layer_count     = 0;
     float    dsv4_compress_rope_base   = 0.0f;
     float    dsv4_hc_eps               = 0.0f;
+    bool     dsv4_hc_single_pass       = false;
     std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_compress_ratios;
 
     // Qwen4Exp low-rank hyper-connections and n-gram PLE.
@@ -243,6 +335,7 @@ struct llama_hparams {
     uint32_t ple_conv_kernel     = 0;
     uint32_t ple_n_heads         = 0;   // (ngram_size - 1) * heads_per_ngram
     uint32_t ple_head_dim        = 0;
+    uint32_t ple_n_modules      = 0;
     uint32_t ple_eos_token_id    = 0;
     // the id the PLE hash stands in at image positions; 0 makes the loader fall back to EOS
     uint32_t ple_image_token_id  = 0;
@@ -330,6 +423,9 @@ struct llama_hparams {
     // dimension of main + auxiliary input embeddings
     uint32_t n_embd_inp() const;
 
+    bool eagle3_norm_before_residual = false;
+    bool eagle3_norm_before_fc = false;
+
     // Encoder input width can differ from the decoder/token embedding width.
     uint32_t n_embd_inp_enc() const;
 
@@ -362,13 +458,29 @@ struct llama_hparams {
     uint32_t n_embd_s() const;
 
     // the blocks of the file, which per-block metadata covers: the model's and its NextN blocks
+    uint32_t num_loops = 1;
+    bool skip_loop_final_norm = false;
+    // Weight blocks can be reused across passes, each with its own KV history.
+    uint32_t n_hrm_layers_per_stack = 0;
+    uint32_t n_hrm_h_cycles = 0;
+    uint32_t n_hrm_l_cycles = 0;
+    bool     hrm_prefix_lm = false;
+
+    uint32_t n_weight_layers() const {
+        if (n_inkling2_phys) {
+            return n_inkling2_phys;
+        }
+        return n_hrm_layers_per_stack ? 2 * n_hrm_layers_per_stack : n_layer / num_loops;
+    }
+
+    uint32_t hrm_weight_layer(uint32_t slot) const;
     uint32_t n_block() const;
 
     // the layers loaded: the model's and the MTP head's
-    uint32_t n_layer_all() const { return n_layer + n_mtp; }
+    uint32_t n_layer_all() const { return n_layer + n_mtp + (router_layer >= 0 ? 1 : 0); }
 
     // the hidden state of a token an MTP head reads: the residual before the final norm, all hc streams of qwen4exp
-    uint32_t n_embd_h() const { return n_embd * (dsv4_hc_mult > 1 ? dsv4_hc_mult : 1); }
+    uint32_t n_embd_h() const { return n_embd_h_impl ? n_embd_h_impl : n_embd * (dsv4_hc_mult > 1 ? dsv4_hc_mult : 1); }
 
     // whether or not the given layer is recurrent (for hybrid models)
     bool is_recurrent(uint32_t il) const;

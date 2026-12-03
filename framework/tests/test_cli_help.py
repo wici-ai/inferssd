@@ -12,7 +12,7 @@ def test_help_lists_every_command(capsys):
     with pytest.raises(SystemExit) as error:
         main(["--help"])
     text = " ".join(capsys.readouterr().out.split())
-    assert error.value.code == 0 and "{cli,serve,profile}" in text
+    assert error.value.code == 0 and "{cli,serve,profile,llama}" in text
     for line in ("chat in the terminal", "start the OpenAI-compatible API", "measure this machine"):
         assert line in text
 
@@ -64,7 +64,15 @@ def test_version_names_the_build_the_installer_recorded(capsys, monkeypatch, tmp
         "branch": "main",
         "label": "261106.202.03af979",
         "capabilities": {
-            "model_profiles": ["dsv", "muse", "kimi-k3", "qwen4exp", "qwen35moe", "gemma4"]
+            "model_profiles": [
+                "dsv",
+                "muse",
+                "kimi-k3",
+                "qwen4exp",
+                "qwen3next",
+                "qwen35moe",
+                "gemma4",
+            ]
         },
     }
 

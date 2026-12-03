@@ -24,6 +24,12 @@ source tree.
    models and tensor formats, is ported into the engine under the same notice;
    the commit that ports a change names its upstream commit. Copyright (c)
    2023-2026 The ggml authors. MIT (engine/LICENSE).
+   Amazon Ergo support in the bundled engine and converter is by Xuan Son Nguyen,
+   backported from llama.cpp pull request 33485 at revision
+   c2f3eee984da93dd421d02f392d3fe8f987e48c7. The same MIT license applies.
+   The Fish codec converter in engine/convert_fish_audio_codec.py is adapted
+   from conversion/drama3.py at llama.cpp revision
+   441d0459869d534e94919e61c2193b4b7e8ef4a4. The same MIT license applies.
 
    Slot-start SSE headers and idle pings are backported from llama.cpp revisions
    0821c5fcfd729af70037bc1e9e60769d42c081ba and
@@ -72,6 +78,13 @@ source tree.
    engine/models/templates/README.md lists each one's source, revision and
    license. The other templates there come with llama.cpp (entry 1).
 
+7. Unicode Character Database
+   https://www.unicode.org/ucd/
+   The generated tables in engine/src/unicode-data.cpp use Unicode Character
+   Database data. The canonical normalization tables use Unicode 16.0.0,
+   accessed via Python's unicodedata module. The Unicode License v3 notice
+   below applies to these data.
+
 MIT permission notice for entries 1-5 and the MIT templates of entry 6
 ----------------------------------------------------------------------
 
@@ -92,6 +105,46 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2026 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
 
 InferSSD source under engine/
 -----------------------------

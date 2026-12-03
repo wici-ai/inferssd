@@ -95,6 +95,19 @@ static std::vector<std::function<void(const common_chat_template & tmpl, autopar
               LOG_DBG(ANSI_ORANGE "[Patch: Functionary 3.1]\n" ANSI_RESET);
           }
       },
+      // Laguna templates can add whitespace around tags that the model emits bare.
+      [](const common_chat_template & tmpl, autoparser & analysis) -> void {
+          if (tmpl.src.find("laguna_glm_thinking") != std::string::npos) {
+              analysis.reasoning.start               = trim_whitespace(analysis.reasoning.start);
+              analysis.reasoning.end                 = trim_whitespace(analysis.reasoning.end);
+              analysis.tools.arguments.value_prefix  = trim_whitespace(analysis.tools.arguments.value_prefix);
+              analysis.tools.arguments.value_suffix  = trim_whitespace(analysis.tools.arguments.value_suffix);
+              analysis.tools.arguments.separator     = trim_whitespace(analysis.tools.arguments.separator);
+              analysis.tools.arguments.tolerate_intertag_whitespace = true;
+              // The turn delimiter can arrive as several ordinary tokens.
+              analysis.additional_stops.push_back("</assistant>");
+          }
+      },
       // DeepSeek-R1-Distill-Qwen
       [](const common_chat_template & tmpl, autoparser & analysis) -> void {
           if (tmpl.src.find(

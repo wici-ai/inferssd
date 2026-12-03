@@ -149,6 +149,9 @@ class context_client {
     // executor must not hold anything they wait for.
     [[nodiscard]] result<void> set_reclaimer(const actions &) noexcept;
     void clear_reclaimer() noexcept;
+    // File-backed operands retain optional copies. Reclaim those cold ranges
+    // before asking the tuned expert RAM cache to give back its slots.
+    [[nodiscard]] result<void> set_file_weight_reclaimer(const std::function<void(uint64_t)> &) noexcept;
     // Observation/reclaim compatibility seam for an allocation outside the
     // caches: the reclaimer runs as take() runs it, and the room's limits
     // (room::within_limits) answer. It does not reserve a future allocation.
@@ -183,5 +186,34 @@ class context_client {
     std::shared_ptr<process_arbiter> owner_;
     std::shared_ptr<detail::client_state> state_;
 };
+
+// The mandatory allocation first gives the regular arbiter and its existing
+// reclaimers a chance. Dense giveback can synchronize a graph, so it runs only
+// after that call drops its ledger/executor locks. Retry admission once after
+// the caller restores the streamed weights.
+template<class Take, class CommitShortage, class GiveBack>
+result<allocation_ticket> take_with_dense_giveback(bool unified, Take take, CommitShortage commit_shortage, GiveBack give_back) {
+    auto grant = take();
+    if (!grant && grant.code != status::resource) { return grant; }
+
+    const auto & observed = grant.value.observation();
+    const uint64_t physical_shortage = observed.system_shortage > observed.floor
+        ? observed.system_shortage - observed.floor : 0;
+    const uint64_t shared_shortage = unified ? std::max(observed.limits_shortage, physical_shortage) : 0;
+    uint64_t commit = commit_shortage(grant);
+    const uint64_t shortage = std::max(shared_shortage, commit);
+    if (shortage && give_back(shortage)) {
+        grant.value.cancel();
+        grant = take();
+        if (grant) { commit = commit_shortage(grant); }
+    }
+    // The normal outside ticket checks process limits. An independently
+    // observed WDDM commit shortage can still prevent the actual allocation.
+    if (grant && commit) {
+        grant.value.cancel();
+        return {{}, status::resource, "host WDDM commit refused"};
+    }
+    return grant;
+}
 
 }} // namespace ssd::host

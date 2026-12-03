@@ -688,13 +688,71 @@ static void cache_load_at_full_boost() {
     require(loaded * cache.stride <= 32*MiB, "load step: the slots took the boost's headroom");
 }
 
+static void file_weights_reclaim_before_experts() {
+    files f;
+    f.limit = 2*GiB;
+    f.current = f.available = GiB;
+    auto owner = std::make_shared<test_owner>(f.reader());
+    auto client = owner->make_client();
+    client->configure(config());
+    uint64_t file_reclaimed = 0;
+    bool expert_reclaimed = false;
+    client->set_reclaimer({{}, {}, [&](uint64_t) { expert_reclaimed = true; return false; }});
+    checked(client->raw->set_file_weight_reclaimer([&](uint64_t shortage) {
+        file_reclaimed = shortage;
+        f.current -= shortage;
+        f.available += shortage;
+    }));
+    auto ticket = client->take(768*MiB, 0, requester::ram_cache);
+    require(bool(ticket) && file_reclaimed == 256*MiB && !expert_reclaimed,
+        "file-weight copies did not make room before tuned experts");
+}
+
+static void optional_dense_promotion_preserves_staging() {
+    files f;
+    f.limit = 32*GiB;
+    f.available = 16*GiB;
+    test_owner owner(f.reader());
+    auto client = owner.make_client();
+    client->configure(config(true));
+    unsigned reclaims = 0;
+    actions reclaim;
+    reclaim.reclaim_cache = [&](uint64_t) { ++reclaims; return false; };
+    client->set_reclaimer(reclaim);
+
+    constexpr uint64_t cpu_staging = 10*GiB;
+    constexpr uint64_t pending_device_work = 256*MiB;
+    constexpr uint64_t large_promotion = 6*GiB;
+    auto unguarded = client->take(large_promotion, 0, requester::gpu_tier);
+    require(bool(unguarded), "fixture must expose the unguarded promotion");
+    unguarded.cancel();
+
+    auto staging = client->take(cpu_staging + pending_device_work, 0, requester::gpu_tier);
+    require(bool(staging), "required staged workspace must fit");
+    require(staging.observation().surplus() < large_promotion, "promotion cannot use the staged workspace");
+    require(!client->take(large_promotion, 0, requester::gpu_tier), "large optional copy spent staging room");
+    f.available = 11*GiB;
+    require(!client->take(GiB, 0, requester::gpu_tier), "optional copy ignored lower live host room");
+    require(reclaims == 0, "optional GPU copies cannot evict staging/cache to fit");
+    f.available = 16*GiB;
+    auto small_copy = client->take(2*GiB, 0, requester::gpu_tier);
+    require(bool(small_copy), "a bounded promotion with healthy room should fit");
+    f.available -= 2*GiB;
+    f.current += 2*GiB;
+    small_copy.commit();
+    staging.cancel();
+    require(bool(client->take(cpu_staging + pending_device_work, 0, requester::pass)),
+            "staging must fit after the optional copy is physically charged");
+}
+
 int main() {
     try {
+        optional_dense_promotion_preserves_staging();
         serial_equivalence(); holds_and_pending(); races_and_reclaim(); process_reserves_and_rollback();
         interval_isolation_and_close(); close_waits_for_reclaimer();
         result_errors_and_tracked_allocations(); unified_device_held(); reclaim_order(); needed_allocations();
         pass_while_others_take_memory(); margin_learning(); zero_takes_measure_nothing(); cache_load_at_full_boost();
-        gpus_in_use();
+        gpus_in_use(); file_weights_reclaim_before_experts();
         std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost and the GPUs in use passed\n";
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }

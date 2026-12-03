@@ -42,8 +42,8 @@ def render(case):
         if name == "write_exclusive":
             written[arguments[0]] = arguments[1]
             return Reply()
-        if name == "engine_gpu_backends":
-            # As a recorded launch: an engine whose GPU backends a case leaves out is unknown.
+        if name in ("engine_gpu_backends", "available_memory"):
+            # The older recording can omit live host memory or engine backend facts.
             return Reply(case["host"].get(name))
         return Reply(case["host"][name])
 

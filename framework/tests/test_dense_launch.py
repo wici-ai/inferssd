@@ -53,9 +53,14 @@ def test_a_dense_model_takes_the_ssd_launch(tmp_path, platform, backends):
     argv = list(result.argv)
     # The engine maps the model and puts its layers on the GPU; nothing locks or copies it.
     assert "--mmap" in argv and "--no-mmap" not in argv and "--mlock" not in argv
-    assert argv[argv.index("-ngl") + 1] == "99"
-    # The engine fits the context to the memory it measures.
-    assert argv[argv.index("-c") + 1] == "0"
+    if platform == "linux":
+        assert argv[argv.index("-ngl") + 1] == "99"
+        assert argv[argv.index("-c") + 1] == "0"
+        assert argv[argv.index("--fit") + 1] == "off"
+    else:
+        assert argv[argv.index("-ngl") + 1] == "auto"
+        assert "-c" not in argv
+        assert argv[argv.index("--fit") + 1] == "on"
     # A pass reads none of the model's weights: no prompt in one pass.
     assert argv[argv.index("-b") + 1] == argv[argv.index("-ub") + 1] == "512"
     settings = Path(argv[argv.index("--ssd-settings") + 1])

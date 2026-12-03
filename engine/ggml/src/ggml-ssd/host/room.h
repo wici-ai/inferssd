@@ -20,7 +20,32 @@ namespace ssd { namespace host {
 
 inline uint64_t add(uint64_t a, uint64_t b) noexcept { return b > UINT64_MAX - a ? UINT64_MAX : a + b; }
 
+struct optional_device_commit {
+    uint64_t spare;
+    uint64_t shortage;
+};
+
+// Windows counts discrete-device allocations against system commit. The
+// observation already charges allocated weights and the current streaming
+// ring. Reserve only future workspace and any as-yet unallocated ring bytes.
+inline optional_device_commit dense_device_commit_budget(uint64_t available, uint64_t host_reserve,
+        uint64_t device_reserve, uint64_t ring_bytes, uint64_t allocated_ring_bytes) noexcept {
+    const uint64_t pending_ring = ring_bytes > allocated_ring_bytes ? ring_bytes - allocated_ring_bytes : 0;
+    const uint64_t needed = add(add(host_reserve, device_reserve), pending_ring);
+    if (available >= needed) { return {available - needed, 0}; }
+    return {0, needed - available};
+}
+
 enum room_state { room_ok, room_pressure, room_unreadable };
+
+#if defined(_WIN32)
+// Measurements behind the system term, taken with the same OS queries used for admission.
+struct wddm_commit_sample {
+    uint64_t physical_available = 0, commit_available = 0, pagefile_growth = 0;
+    uint64_t local_budget = 0, local_used = 0, local_claimable = 0;
+    uint64_t pending_host = 0;
+};
+#endif
 
 struct room {
     // The envelope term (named for Linux, where it is the cgroup). A term that cannot be read does not bind; the
@@ -30,6 +55,9 @@ struct room {
     bool system = false; // the available memory was read
     // available: what a new allocation may take, less boost_headroom when measured at the full watermark boost
     uint64_t available = 0, floor = 0, system_shortage = 0, system_surplus = 0, boost_headroom = 0;
+#if defined(_WIN32)
+    wddm_commit_sample wddm;
+#endif
     [[nodiscard]] bool fits() const noexcept { return !cgroup_shortage && !system_shortage; }
     [[nodiscard]] uint64_t shortage() const noexcept { return std::max(cgroup_shortage, system_shortage); }
     // What both readable terms leave; UINT64_MAX when neither binds.
@@ -86,6 +114,11 @@ struct gpu_set {
     }
 };
 
+struct placement_limits {
+    uint64_t preferred;
+    uint64_t hard;
+};
+
 // What both ledgers hold and compute; each adds only where its numbers come from.
 struct ledger_terms {
     bool unified = false;            // the GPU allocates out of this DRAM
@@ -133,6 +166,18 @@ struct ledger_terms {
         const uint64_t need = add(add(r.floor, prefill_pages), extra);
         r.system_shortage = need > available ? need - available : 0;
         r.system_surplus = available > need ? available - need : 0;
+    }
+
+    // The configured floor binds only the system observation. The envelope has
+    // its own reserve, and a caller's cap already specifies its entire allowance.
+    [[nodiscard]] placement_limits fit_room(uint64_t system_available, uint64_t envelope_available,
+            uint64_t caller_cap) const noexcept {
+        room system;
+        system_term(system_available, 0, 0, system);
+        const uint64_t envelope_preferred = envelope_available == UINT64_MAX ? UINT64_MAX :
+            envelope_available - std::min(envelope_available, reserve);
+        return {std::min({caller_cap, envelope_preferred, system.system_surplus}),
+                std::min({caller_cap, envelope_available, system_available})};
     }
 };
 
