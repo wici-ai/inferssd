@@ -1241,6 +1241,7 @@ void llama_context::sched_reserve() {
     if (cpu_sink_runtime && cpu_sink_runtime->uses_gpu_residency_tier()) {
         ggml_backend_sched_set_cpu_gpu_overlap(sched.get(), false);
     }
+    ggml_backend_sched_set_uma_input_zero_copy(sched.get(), true);
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
             }
             if (!gf) {
@@ -1536,6 +1537,7 @@ void llama_context::make_scheduler(size_t max_nodes) {
     if (cpu_sink_runtime && cpu_sink_runtime->uses_gpu_residency_tier()) {
         ggml_backend_sched_set_cpu_gpu_overlap(sched.get(), false);
     }
+    ggml_backend_sched_set_uma_input_zero_copy(sched.get(), !cparams.pipeline_parallel);
     sched_max_nodes = max_nodes;
 }
 
@@ -2275,6 +2277,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // set the input data for the input tensors
     {
+        // When graph inputs are allocated directly in a unified-memory GPU compute buffer (n_copies == 1),
+        // synchronize any in-flight async graph before overwriting the shared input memory.
+        if (!cparams.pipeline_parallel) {
+            for (ggml_backend_buffer_type_t buft : backend_buft) {
+                if (!ggml_backend_buft_is_host(buft) && ggml_backend_buft_is_host_accessible(buft)) {
+                    ggml_backend_sched_synchronize(sched.get());
+                    break;
+                }
+            }
+        }
+
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated

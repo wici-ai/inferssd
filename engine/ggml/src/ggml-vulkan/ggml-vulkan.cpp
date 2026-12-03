@@ -843,6 +843,7 @@ struct vk_device_struct {
     uint32_t subgroup_size_log2;
     uint32_t shader_core_count;
     bool uma;
+    bool uma_host_accessible;
     bool rebar;
     bool prefer_host_memory;
     bool float_controls_rte_fp16;
@@ -2331,11 +2332,16 @@ struct ggml_backend_vk_context {
 
 static void * const vk_ptr_base = (void *)(uintptr_t) 0x1000;  // NOLINT
 
+static bool ggml_backend_buffer_is_vk(ggml_backend_buffer_t buffer);
+static void * ggml_backend_vk_buffer_get_base(ggml_backend_buffer_t buffer);
+
 static uint64_t vk_tensor_offset(const ggml_tensor * tensor) {
-    if (tensor->view_src) {
-        return (uint8_t *) tensor->view_src->data - (uint8_t *) vk_ptr_base;
-    }
-    return (uint8_t *) tensor->data - (uint8_t *) vk_ptr_base;
+    const ggml_tensor * base_tensor = tensor->view_src != nullptr ? tensor->view_src : tensor;
+    const uint8_t * base = (const uint8_t *) (
+        base_tensor->buffer != nullptr && ggml_backend_buffer_is_vk(base_tensor->buffer)
+            ? ggml_backend_vk_buffer_get_base(base_tensor->buffer)
+            : vk_ptr_base);
+    return (const uint8_t *) base_tensor->data - base;
 }
 
 static uint32_t get_misalign_bytes(const ggml_backend_vk_context * ctx, const ggml_tensor * t)
@@ -3206,6 +3212,15 @@ static std::vector<vk::MemoryPropertyFlags> ggml_vk_device_memory_flags(const vk
     if (device->prefer_host_memory) {
         return { vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
                  vk::MemoryPropertyFlagBits::eDeviceLocal };
+    }
+    if (device->uma_host_accessible) {
+        // Keep every non-sparse device buffer persistently mapped in coherent host-visible memory
+        // so CPU splits can access tensors in place with zero copy.
+        return { vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible |
+                     vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+                 vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent |
+                     vk::MemoryPropertyFlagBits::eHostCached,
+                 vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent };
     }
     if (device->uma) {
         // The CPU and the GPU share this memory, and a type both can use spares each tensor copy a submit and a
@@ -6321,6 +6336,40 @@ static vk_device ggml_vk_get_device(size_t idx) {
             device->transfer_queue.cmd_pool.init(device, &device->transfer_queue);
 
             device->async_use_transfer_queue = false;
+        }
+
+        device->uma_host_accessible = false;
+        if (device->uma && !device->prefer_host_memory &&
+            device->properties.limits.minMemoryMapAlignment >= TENSOR_ALIGNMENT) {
+            vk::BufferUsageFlags probe_usage = vk::BufferUsageFlagBits::eStorageBuffer |
+                vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst;
+            if (device->buffer_device_address) {
+                probe_usage |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
+            }
+            try {
+                vk::Buffer probe_buf = device->device.createBuffer(
+                    { {}, 4096, probe_usage, vk::SharingMode::eExclusive, 0, nullptr });
+                vk::MemoryRequirements mem_req = device->device.getBufferMemoryRequirements(probe_buf);
+                device->device.destroyBuffer(probe_buf);
+                vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
+                const auto cached_flags = vk::MemoryPropertyFlagBits::eDeviceLocal |
+                    vk::MemoryPropertyFlagBits::eHostVisible |
+                    vk::MemoryPropertyFlagBits::eHostCoherent |
+                    vk::MemoryPropertyFlagBits::eHostCached;
+                const auto cached_types = ggml_vk_find_memory_properties(&mem_props, &mem_req, cached_flags);
+                const auto dev_types    = ggml_vk_find_memory_properties(&mem_props, &mem_req, vk::MemoryPropertyFlagBits::eDeviceLocal);
+                vk::DeviceSize max_cached_heap = 0;
+                vk::DeviceSize max_dev_heap    = 0;
+                for (uint32_t mt : cached_types) {
+                    max_cached_heap = std::max(max_cached_heap, mem_props.memoryHeaps[mem_props.memoryTypes[mt].heapIndex].size);
+                }
+                for (uint32_t mt : dev_types) {
+                    max_dev_heap = std::max(max_dev_heap, mem_props.memoryHeaps[mem_props.memoryTypes[mt].heapIndex].size);
+                }
+                device->uma_host_accessible = !cached_types.empty() && max_cached_heap >= max_dev_heap;
+            } catch (const vk::SystemError&) {
+                device->uma_host_accessible = false;
+            }
         }
 
         device->buffer_type = {
@@ -15238,9 +15287,13 @@ static void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
 }
 
 static void * ggml_backend_vk_buffer_get_base(ggml_backend_buffer_t buffer) {
+    ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *) buffer->context;
+    if (ctx && ctx->dev_buffer && ctx->dev_buffer->device &&
+        ctx->dev_buffer->device->uma_host_accessible &&
+        !ctx->dev_buffer->sparse && ctx->dev_buffer->ptr != nullptr) {
+        return ctx->dev_buffer->ptr;
+    }
     return vk_ptr_base;
-
-    UNUSED(buffer);
 }
 
 static enum ggml_status ggml_backend_vk_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
@@ -18166,8 +18219,19 @@ bool vk_device_is_rebar(int index) {
 }
 }} // namespace ssd::gpu
 
+static bool ggml_backend_vk_buft_is_host_accessible(ggml_backend_buffer_type_t buft) {
+    if (buft == nullptr || buft->iface.alloc_buffer != ggml_backend_vk_buffer_type_alloc_buffer) {
+        return false;
+    }
+    ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+    return ctx != nullptr && ctx->device != nullptr && ctx->device->uma_host_accessible;
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_buft_is_host_accessible") == 0) {
+        return (void *) ggml_backend_vk_buft_is_host_accessible;
+    }
     if (strcmp(name, "ggml_backend_ssd_dev_provider_v1") == 0) {
         return (void *) ggml_backend_vk_ssd_dev_provider_v1;
     }

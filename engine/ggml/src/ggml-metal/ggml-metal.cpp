@@ -946,6 +946,20 @@ static bool ggml_backend_metal_device_shares_host_memory(ggml_backend_dev_t dev)
     return ggml_metal_device_get_props(ctx_dev)->has_unified_memory;
 }
 
+// Whether tensors in this buffer type reside in coherent unified-memory shared storage directly accessible by the CPU.
+static bool ggml_backend_metal_buft_is_host_accessible(ggml_backend_buffer_type_t buft) {
+    if (buft == nullptr || buft->device == nullptr) {
+        return false;
+    }
+    if (buft->iface.alloc_buffer != ggml_backend_metal_buffer_type_shared_alloc_buffer &&
+        buft->iface.alloc_buffer != ggml_backend_metal_buffer_type_mapped_alloc_buffer) {
+        return false;
+    }
+    ggml_metal_device_t ctx_dev = (ggml_metal_device_t) buft->device->context;
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx_dev);
+    return props_dev->has_unified_memory && props_dev->use_shared_buffers;
+}
+
 // ggml_backend_dev_buffer_type_growable: the device's growable buffer type, null without shared buffers
 static ggml_backend_buffer_type_t ggml_backend_metal_device_buffer_type_growable(ggml_backend_dev_t dev) {
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
@@ -981,6 +995,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_ssd_dev_shares_host_memory") == 0) {
         return (void *)ggml_backend_metal_device_shares_host_memory;
+    }
+    if (strcmp(name, "ggml_backend_buft_is_host_accessible") == 0) {
+        return (void *)ggml_backend_metal_buft_is_host_accessible;
     }
     if (strcmp(name, "ggml_backend_dev_buffer_type_growable") == 0) {
         return (void *)ggml_backend_metal_device_buffer_type_growable;
