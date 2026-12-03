@@ -489,11 +489,15 @@ def _resolve(
     routed = facts.experts
     legacy_experts = facts.architecture in SSD_ARCHITECTURES
     grouped = routed.grouped_executor if routed is not None else None
-    experts = (
+    eligible_experts = (
         routed is not None
         and not spec.no_ssd_experts
         and (legacy_experts if grouped is None else grouped and (legacy_experts or streams_weights))
     )
+    # Current desktop engines select grouped experts after fitting the real placement.
+    # The estimate here is for strategy sizing and older engine recordings.
+    native_expert_fit = streams_weights and grouped is not None
+    experts = eligible_experts
     if (
         experts
         and (not legacy_experts or facts.architecture == "qwen3next")
@@ -648,9 +652,10 @@ def _resolve(
                 chosen["threads"] = actual
                 strategy_receipt["chosen"] = chosen
                 planned = replace(planned, threads=threads, receipt=strategy_receipt)
-        if not experts and value.at("expert.source").value:
+        source = value.at("expert.source")
+        if not eligible_experts and source.value:
             raise ValueError("expert.source names routed experts; the model has none")
-        if experts and not value.at("expert.source").value:
+        if experts and not native_expert_fit and not source.value:
             if value.at("expert.source").origin != "default":
                 raise ValueError("typed launch requires a nonempty explicit expert.source")
             # The engine indexes the routed experts from the model's own GGUF headers.
@@ -668,7 +673,7 @@ def _resolve(
         # The draft head's routed experts are read as the model's are.
         head = planned.draft_head if planned is not None else None
         sources = cast(tuple[str, ...], value.at("expert.source").value)
-        if experts and head is not None and head not in sources:
+        if sources and head is not None and head not in sources:
             source = value.at("expert.source")
             added = replace(
                 source,
@@ -797,8 +802,10 @@ def _resolve(
             "-np",
             "1",
         ]
-        if experts:
-            # The SSD executor reads the routed experts; their mapped pages stay unread.
+        if spec.no_ssd_experts and streams_weights:
+            command += ["--no-ssd-experts"]
+        elif value.at("expert.source").value:
+            # Preserve an explicit expert source and the policy of older engines.
             command += ["--defer-experts"]
         # Flash Attention stays the server's auto choice on every platform: on for each layer
         # whose device runs it, which is every layer wherever the backends implement it.

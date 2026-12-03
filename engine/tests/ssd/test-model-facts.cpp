@@ -3,6 +3,7 @@
 // usage: test-ssd-model-facts FIXTURE   (FIXTURE: the split toy model's facts, which the framework's tests read too;
 //        INFERSSD_UPDATE_FIXTURES=1 rewrites it)
 #include "llama-ssd.h"
+#include "../../src/llama-ext.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "ggml-ssd/store/expert-layout.h"
@@ -100,12 +101,19 @@ static void scaled_expert_facts(const std::filesystem::path & directory) {
         { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
         { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
     };
-    const json plain = facts(write(directory / "mellum-unscaled.gguf", weights, true, 0, 1, 3, "mellum"));
-    require(plain["experts"].is_null() || plain["experts"]["grouped_executor"] == true,
-            "unscaled Mellum should use the grouped executor when the CPU backend is registered");
+    const auto path = write(directory / "mellum-unscaled.gguf", weights, true, 0, 1, 3, "mellum");
+    const json plain = facts(path);
+    require(plain["experts"].is_object() && plain["experts"]["grouped_executor"] == true,
+            "unscaled Mellum should use the grouped executor");
+    const auto params = llama_model_default_params();
+    require(llama_ssd_grouped_expert_sources({ path }, params) == std::vector<std::string>{ path },
+            "automatic fit should resolve the grouped Mellum's model shard");
     for (const char * sidecar : { "blk.0.ffn_up_exps.scale", "blk.0.ffn_up_exps.input_scale" }) {
         weights.push_back({ sidecar, GGML_TYPE_F32, { 4, 1, 1 } });
-        const json scaled = facts(write(directory / "mellum-scaled.gguf", weights, true, 0, 1, 4, "mellum"));
+        const auto scaled_path = write(directory / "mellum-scaled.gguf", weights, true, 0, 1, 4, "mellum");
+        const json scaled = facts(scaled_path);
+        require(llama_ssd_grouped_expert_sources({ scaled_path }, params).empty(),
+                "automatic fit must retain the ordinary route for scaled experts");
         require(scaled["experts"].is_object() && scaled["experts"]["grouped_executor"] == false &&
                 scaled["experts"]["count"] == 4 && scaled["tensors"].size() == 4,
                 std::string(sidecar) + " must use ordinary file-backed weights and retain expert facts");
@@ -262,6 +270,7 @@ int main(int argc, char ** argv) {
     std::filesystem::create_directories(directory);
     int status = 0;
     try {
+        ggml_backend_load_all();
         split_model(directory, argv[1]);
         ple_table_elsewhere(directory);
         scaled_expert_facts(directory);

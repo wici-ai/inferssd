@@ -596,6 +596,8 @@ struct common_params {
     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
     uint64_t ssd_weight_budget = 0;
     std::optional<uint64_t> ssd_weight_auto_host_bytes;
+    bool ssd_auto_experts = true;
+    bool ssd_auto_parallel = false;
     // Projector payload assigned to discrete GPU memory, or no discrete projector device.
     std::function<std::optional<uint64_t>(const std::vector<common_ssd_device_room> &)> ssd_projector_gpu_bytes;
     bool defer_experts     = false; // defer expert mmap residency

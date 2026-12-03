@@ -70,8 +70,14 @@ enum common_params_fit_status common_fit_params(
                                   uint64_t   auto_host_limit = UINT64_MAX,
         const std::map<ggml_backend_dev_t, uint64_t> & load_limits = {});
 
+struct common_ssd_weight_plan {
+    uint64_t staging_bytes;
+    bool stream;
+    bool expert_pressure;
+};
+
 // Size the file-backed staging cache for the already fitted params. No model data is read.
-uint64_t common_auto_weight_budget(const struct common_params & params,
+common_ssd_weight_plan common_auto_weight_plan(const struct common_params & params,
     const struct llama_model_params & mparams, const struct llama_context_params & cparams,
     uint64_t companion_weight_bytes = 0);
 

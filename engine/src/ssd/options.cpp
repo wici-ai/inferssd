@@ -122,6 +122,21 @@ bool llama_ssd_options_has_experts(const llama_ssd_options * options) {
     return options && !options->settings.sources()->empty();
 }
 
+bool llama_ssd_options_can_infer_experts(const llama_ssd_options * options) {
+    const auto * source = options ? options->settings.find("expert.source") : nullptr;
+    return source && source->origin == "default";
+}
+
+llama_ssd_options * llama_ssd_options_with_expert_sources(const llama_ssd_options * options,
+        const std::vector<std::string> & paths) {
+    if (!llama_ssd_options_can_infer_experts(options) || paths.empty()) {
+        return nullptr;
+    }
+    auto selected = std::make_unique<llama_ssd_options>(*options);
+    selected->settings.use_model_expert_sources(paths);
+    return selected.release();
+}
+
 bool llama_ssd_check_environment(char * error, size_t size) {
     error_text(error, size, "");
     try {

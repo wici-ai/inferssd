@@ -1145,12 +1145,16 @@ struct common_init_result::impl {
 
 llama_model * common_fit_and_load_model(common_params & params, llama_context_params & cparams,
         const llama_model * share_ssd_with, uint64_t companion_weight_bytes) {
-    const auto initial_context = cparams;
+    auto initial_context = cparams;
     const auto split = std::vector<float>(std::begin(params.tensor_split), std::end(params.tensor_split));
     const auto overrides = params.tensor_buft_overrides;
     const auto paths = params.model.get_paths();
     const auto * shared_weights = llama_model_ssd_weights(share_ssd_with);
     std::map<ggml_backend_dev_t, uint64_t> load_limits;
+    bool may_infer_experts = params.ssd_auto_experts && llama_ssd_options_can_infer_experts(params.ssd_options.get()) &&
+        params.use_mmap && !params.use_mlock && !params.check_tensors && params.lora_adapters.empty() &&
+        (params.n_parallel == 1 || params.ssd_auto_parallel) &&
+        params.split_mode != LLAMA_SPLIT_MODE_ROW && params.split_mode != LLAMA_SPLIT_MODE_TENSOR;
     for (;;) {
         auto mparams = common_model_params_to_llama(params);
         bool fitted = false;
@@ -1163,8 +1167,34 @@ llama_model * common_fit_and_load_model(common_params & params, llama_context_pa
         uint32_t next_batch = cparams.n_batch;
         uint32_t next_ubatch = cparams.n_ubatch;
         try {
+            common_ssd_weight_plan weight_plan{};
             if (params.ssd_weight_auto_host_bytes) {
-                mparams.ssd_weight_budget = common_auto_weight_budget(params, mparams, cparams, companion_weight_bytes);
+                weight_plan = common_auto_weight_plan(params, mparams, cparams, companion_weight_bytes);
+            }
+            if (may_infer_experts && (params.defer_experts || params.ssd_weight_budget || weight_plan.expert_pressure)) {
+                may_infer_experts = false;
+                const auto sources = llama_ssd_grouped_expert_sources(paths, mparams);
+                auto * selected = llama_ssd_options_with_expert_sources(params.ssd_options.get(), sources);
+                if (selected) {
+                    params.ssd_options.reset(selected, llama_ssd_options_free);
+                    params.defer_experts = true;
+                    params.warmup = false;
+                    params.n_parallel = 1;
+                    initial_context.n_seq_max = 1;
+                    initial_context.ssd_options = selected;
+                    cparams = initial_context;
+                    std::copy(split.begin(), split.end(), params.tensor_split);
+                    params.tensor_buft_overrides = overrides;
+                    LOG_INF("%s: using grouped SSD experts from %zu model shard(s) with one sequence\n", __func__, sources.size());
+                    continue;
+                }
+            }
+            if (params.ssd_weight_auto_host_bytes) {
+                if (weight_plan.stream && weight_plan.staging_bytes < COMMON_SSD_MIN_STAGING_BYTES) {
+                    throw common_ssd_staging_unavailable(
+                        "insufficient available host memory for the native SSD weight buffers after placement");
+                }
+                mparams.ssd_weight_budget = weight_plan.staging_bytes;
                 params.n_batch = cparams.n_batch;
                 params.n_ubatch = cparams.n_ubatch;
             }

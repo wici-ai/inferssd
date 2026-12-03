@@ -5151,6 +5151,7 @@ server_context_meta server_context::get_meta() const {
         /* decisions_with_text     */ impl->decision2.also_generates_text(),
         /* json_webui_settings    */ impl->json_webui_settings,
         /* slot_n_ctx             */ impl->get_slot_n_ctx(),
+        /* slot_count             */ impl->params_base.n_parallel,
         /* pooling_type           */ llama_pooling_type(impl->ctx),
 
         /* chat_params            */ impl->chat_params,
@@ -5743,7 +5744,7 @@ void server_routes::init_routes() {
         json props = {
             { "default_generation_settings", default_generation_settings_for_props },
             { "reasoning",                   reasoning },
-            { "total_slots",                 params.n_parallel },
+            { "total_slots",                 meta->slot_count },
             { "model_alias",                 meta->model_name },
             { "model_path",                  meta->model_path },
             { "modalities",                  json {

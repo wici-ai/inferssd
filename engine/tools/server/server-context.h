@@ -26,6 +26,7 @@ struct server_context_meta {
     bool decisions_with_text;
     json json_webui_settings;
     int slot_n_ctx;
+    int slot_count;
     enum llama_pooling_type pooling_type;
 
     // chat params

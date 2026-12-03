@@ -4,6 +4,7 @@
 // the architecture's hyperparameters, the NextN blocks dropped or the MTP head's kept, the routed experts' layout over
 // their source index), so nothing outside the engine reads a GGUF again or keeps a copy of ggml's types.
 #include "llama-ssd.h"
+#include "llama-ext.h"
 
 #include "llama-arch.h"
 #include "llama-model-loader.h"
@@ -122,7 +123,8 @@ const char * const ROLE_NAMES[SSD_EXPERT_ROLES] = { "up", "gate", "down" };
 // The routed experts: every layer whose up, gate and down are routed expert tensors, the MTP head's block among them,
 // laid out as the engine lays them out at load (ssd::store::expert_layout), over the source index of the model's own
 // files.
-void experts(std::string & out, llama_model_loader & ml, const llama_hparams & hparams) {
+bool experts(std::string * facts, llama_model_loader & ml, const llama_hparams & hparams,
+        std::vector<std::string> * grouped_sources = nullptr) {
     std::vector<ssd::store::expert_layout::routed_layer> routed;
     bool has_scales = false;
     for (uint32_t il = 0; il < hparams.n_layer_all(); ++il) {
@@ -141,24 +143,22 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
             routed.push_back(layer);
         }
     }
-    if (routed.empty()) { out += "null"; return; }
+    if (routed.empty()) { return false; }
     // Every Qwen3-Next block is routed. A file can pack gate/up together, so
     // select the grouped executor only if every layer has its separate triple.
     if (ml.get_arch() == LLM_ARCH_QWEN3NEXT && routed.size() != hparams.n_layer_all()) {
-        out += "null";
-        return;
+        return false;
     }
 #if defined(LLAMA_SSD_STORE)
     auto opened = ssd::store::source_index::open(ml.paths);
-    if (!opened) { out += "null"; return; }
+    if (!opened) { return false; }
     ssd::store::expert_layout built;
     try {
         built = ssd::store::expert_layout::build(routed, opened.value->view());
     } catch (const std::runtime_error &) {
         // A valid ordinary GGUF can have changing expert shapes or another layout the
         // SSD store cannot stream. The ordinary loader still needs the model's tensor facts.
-        out += "null";
-        return;
+        return false;
     }
     const ssd_expert_layout & layout = *built.abi();
     const auto cpu = ggml_backend_reg_by_name("CPU");
@@ -172,9 +172,11 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
             [&](const ssd_expert_format & format) { return supports_format(&format); }))) {
         // The generic loader can stream tensor layouts that do not fit the
         // tuned executor's quantized activation contract.
-        out += "null";
-        return;
+        return false;
     }
+    if (grouped_sources && tuned) { *grouped_sources = ml.paths; }
+    if (!facts) { return true; }
+    auto & out = *facts;
     // The largest expert's bytes (its three roles) and the most one expert's three role reads come to.
     uint64_t expert_bytes = 0, expert_read_bytes = 0;
     for (int i = 0; i < layout.n_layers; ++i) {
@@ -230,30 +232,35 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
     number(out, expert_read_bytes);
     out += tuned ? ",\"grouped_executor\":true" : ",\"grouped_executor\":false";
     out += '}';
+    return true;
 #else
-    out += "null";
+    GGML_UNUSED(facts);
+    GGML_UNUSED(grouped_sources);
+    return false;
 #endif
 }
 
-std::string model_facts(const char * const * paths, size_t n_paths, bool mtp) {
+std::string model_facts(const char * const * paths, size_t n_paths, const llama_model_params & params,
+        std::vector<std::string> * grouped_sources = nullptr) {
     // as llama_model_load_from_file takes one path and llama_model_load_from_splits several
     std::vector<std::string> splits;
     if (n_paths > 1) { splits.assign(paths, paths + n_paths); }
     llama_model_loader ml(nullptr, nullptr, nullptr, paths[0], splits, nullptr, /* use_mmap */ false,
         /* use_direct_io */ false, /* check_tensors */ false, /* defer_experts */ false, /* no_alloc */ true,
-        nullptr, nullptr);
-    llama_model_params params = llama_model_default_params();
-    params.use_mmap = false;
-    params.no_alloc = true;
-    params.mtp = mtp;
+        params.kv_overrides, nullptr);
     llama_model model(params);
     model.load_arch(ml);
     model.load_hparams(ml);
     // as llama_model_load: the block of the MTP head a model drafts with stays, any other NextN block goes
-    if (mtp) {
+    if (params.mtp) {
         model.keep_nextn_blocks(ml);
     } else {
         model.drop_nextn_blocks(ml);
+    }
+
+    if (grouped_sources) {
+        experts(nullptr, ml, model.hparams, grouped_sources);
+        return {};
     }
 
     const std::string arch = llm_arch_name(model.arch);
@@ -294,7 +301,7 @@ std::string model_facts(const char * const * paths, size_t n_paths, bool mtp) {
         out += '}';
     }
     out += "],\"experts\":";
-    experts(out, ml, model.hparams);
+    if (!experts(&out, ml, model.hparams)) { out += "null"; }
     out += '}';
     return out;
 }
@@ -308,7 +315,11 @@ bool llama_ssd_model_facts(const char * const * paths, size_t n_paths, bool mtp,
         if (!path || !write || std::find(paths, paths + n_paths, nullptr) != paths + n_paths) {
             throw std::invalid_argument("model facts need a model path and a writer");
         }
-        const std::string facts = model_facts(paths, n_paths, mtp);
+        auto params = llama_model_default_params();
+        params.use_mmap = false;
+        params.no_alloc = true;
+        params.mtp = mtp;
+        const std::string facts = model_facts(paths, n_paths, params);
         write(facts.data(), facts.size(), user);
         return true;
     } catch (const std::exception & exception) {
@@ -317,4 +328,17 @@ bool llama_ssd_model_facts(const char * const * paths, size_t n_paths, bool mtp,
         if (error && error_size) { std::snprintf(error, error_size, "%s: model facts failed", path ? path : "(null)"); }
     }
     return false;
+}
+
+std::vector<std::string> llama_ssd_grouped_expert_sources(const std::vector<std::string> & paths,
+        const llama_model_params & params) {
+    if (paths.empty()) { return {}; }
+    std::vector<const char *> files;
+    for (const auto & path : paths) { files.push_back(path.c_str()); }
+    auto metadata_params = params;
+    metadata_params.use_mmap = false;
+    metadata_params.no_alloc = true;
+    std::vector<std::string> sources;
+    model_facts(files.data(), files.size(), metadata_params, &sources);
+    return sources;
 }

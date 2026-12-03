@@ -101,6 +101,7 @@ int main(int argc, char ** argv) {
         LOG_INF("%s: n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n", __func__);
 
         params.n_parallel = 4;
+        params.ssd_auto_parallel = true;
         params.kv_unified = true;
     }
 

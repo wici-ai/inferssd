@@ -2424,6 +2424,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_DEFER_EXPERTS"));
     add_opt(common_arg(
+        {"--no-ssd-experts"},
+        "disable automatic grouped SSD experts",
+        [](common_params & params) {
+            params.ssd_auto_experts = false;
+        }
+    ));
+    add_opt(common_arg(
         {"--numa"}, "TYPE",
         "attempt optimizations that help on some NUMA systems\n"
         "- distribute: spread execution evenly over all nodes\n"

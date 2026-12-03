@@ -831,7 +831,7 @@ enum common_params_fit_status common_fit_params(
     return status;
 }
 
-uint64_t common_auto_weight_budget(const common_params & params,
+common_ssd_weight_plan common_auto_weight_plan(const common_params & params,
         const llama_model_params & mparams, const llama_context_params & cparams, uint64_t companion_weight_bytes) {
     constexpr uint64_t MiB = 1024 * 1024;
     uint64_t available = params.ssd_weight_auto_host_bytes.value();
@@ -881,16 +881,14 @@ uint64_t common_auto_weight_budget(const common_params & params,
     if (companion_weight_bytes > UINT64_MAX - projector) {
         throw std::runtime_error("companion weights exceed the supported size range");
     }
-    const bool stream = partial_projector || common_ssd_weights_spill(remaining, text, projector + companion_weight_bytes);
+    const bool expert_pressure = common_ssd_weights_spill(remaining, text, projector + companion_weight_bytes);
+    const bool stream = partial_projector || expert_pressure;
     LOG_INF("%s: SSD placement [MiB]: available=%" PRIu64 ", working=%" PRIu64
             ", shared-device=%" PRIu64 ", device-commit=%" PRIu64 ", host-model=%" PRIu64 ", host-projector=%" PRIu64
             ", staging=%" PRIu64 ", host-companion=%" PRIu64 "\n",
             __func__, available/MiB, working/MiB, shared/MiB, device_commit/MiB, text/MiB, projector/MiB,
             stream ? remaining/MiB : 0, companion_weight_bytes/MiB);
-    if (stream && remaining < COMMON_SSD_MIN_STAGING_BYTES) {
-        throw common_ssd_staging_unavailable("insufficient available host memory for the native SSD weight buffers after placement");
-    }
-    return stream ? remaining : 0;
+    return {stream ? remaining : 0, stream, expert_pressure};
 }
 
 void common_memory_breakdown_print(const struct llama_context * ctx) {

@@ -251,9 +251,8 @@ def test_qwen3next_keeps_experts_resident_when_they_fit(tmp_path):
 
 @pytest.mark.parametrize("platform", ["darwin", "windows"])
 @pytest.mark.parametrize("grouped_executor", [True, False, None])
-def test_native_capability_selects_grouped_experts_for_oversized_models(
-    tmp_path, platform, grouped_executor
-):
+@pytest.mark.parametrize("host_mib", [640, 2048])
+def test_desktop_grouped_expert_selection_is_native(tmp_path, platform, grouped_executor, host_mib):
     inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
     model_file(
         Path(spec.model),
@@ -264,15 +263,14 @@ def test_native_capability_selects_grouped_experts_for_oversized_models(
     )
     if grouped_executor is not None:
         host["model_facts"]["experts"]["grouped_executor"] = grouped_executor
-    host["available_memory"] = 640 << 20
+    host["available_memory"] = host_mib << 20
 
     result = resolve(replace(inputs, profile=None), spec, adapter, out, platform)
 
-    assert ("--defer-experts" in result.argv) is (grouped_executor is True)
+    assert "--defer-experts" not in result.argv
+    assert result.argv[result.argv.index("--ssd-weight-auto-host-bytes") + 1] == str(host_mib << 20)
     receipt = json.loads(result.outputs[-1].text)
-    assert receipt["effective"]["values"]["expert.source"] == (
-        [spec.model] if grouped_executor is True else []
-    )
+    assert receipt["effective"]["values"]["expert.source"] == []
 
 
 @pytest.mark.parametrize("platform", ["darwin", "windows"])
@@ -308,12 +306,41 @@ def test_ungated_experts_use_only_two_projections(tmp_path, platform):
     host["model_facts"] = model_facts_json(model)
     host["available_memory"] = 640 << 20
     result = resolve(replace(inputs, profile=None), spec, adapter, out, platform)
-    assert "--defer-experts" in result.argv
-    assert json.loads(result.outputs[-1].text)["effective"]["values"]["expert.source"] == [
-        spec.model
-    ]
+    assert "--defer-experts" not in result.argv
+    assert json.loads(result.outputs[-1].text)["effective"]["values"]["expert.source"] == []
     assert model_facts_from(model_facts_json(model)) == model
     assert [role.name for role in model.experts.roles] == ["up", "down"]
+
+
+@pytest.mark.parametrize("disabled,explicit", [(True, None), (False, []), (False, ["model"])])
+def test_native_expert_fit_respects_explicit_sources(tmp_path, disabled, explicit):
+    inputs, spec, host, adapter, out = setup(tmp_path, "darwin", automatic=True)
+    model_file(
+        Path(spec.model),
+        host,
+        [("blk.0.attn_norm.weight", (256,), F32)]
+        + [(f"blk.0.ffn_{r}_exps.weight", (256, 256, 4), Q8_0) for r in ("up", "gate", "down")],
+        {"general.architecture": "qwen3next"},
+    )
+    host["model_facts"]["experts"]["grouped_executor"] = True
+    host["available_memory"] = 2048 << 20
+    if explicit is not None:
+        overrides = (
+            *spec.overrides,
+            ("expert.source", json.dumps([spec.model] if explicit else [])),
+        )
+        spec = replace(spec, overrides=overrides)
+
+    argv = resolve(
+        replace(inputs, profile=None),
+        replace(spec, no_ssd_experts=disabled),
+        adapter,
+        out,
+        "darwin",
+    ).argv
+
+    assert ("--no-ssd-experts" in argv) is disabled
+    assert ("--defer-experts" in argv) is bool(explicit)
 
 
 def test_explicit_cap_selects_the_native_reader_and_respects_available_memory(tmp_path):

@@ -57,12 +57,13 @@ struct override_value {
     std::string key, literal;
 };
 
-// Copyable value object. All public accessors are const; contexts own a copy.
+// Copyable value object. Contexts own a copy; native fitting can supply default expert sources.
 class snapshot {
   public:
     const setting *                   find(const std::string & key) const noexcept;
     const uint64_t *                  integer(const std::string & key) const noexcept;
     const std::vector<std::string> *  sources() const noexcept;
+    void use_model_expert_sources(const std::vector<std::string> & paths);
     const std::vector<std::string> *  paths(const std::string & key) const noexcept;
     const std::vector<uint32_t> *     cpus(const std::string & key) const noexcept;
     const cost_table *                costs() const noexcept;

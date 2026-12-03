@@ -29,6 +29,11 @@ LLAMA_API const ssd::runtime_services * llama_ssd_context_services(const llama_c
 // Preserve the loaded model's SSD policy for an auxiliary context that has no
 // separate telemetry file. Free the snapshot with llama_ssd_options_free.
 LLAMA_API llama_ssd_options * llama_ssd_options_for_auxiliary_context(const llama_ssd_options * options);
+LLAMA_API bool llama_ssd_options_can_infer_experts(const llama_ssd_options * options);
+LLAMA_API llama_ssd_options * llama_ssd_options_with_expert_sources(const llama_ssd_options * options,
+        const std::vector<std::string> & paths);
+LLAMA_API std::vector<std::string> llama_ssd_grouped_expert_sources(const std::vector<std::string> & paths,
+        const llama_model_params & params);
 
 // The live host allocation room for a device that shares DRAM on a native SSD platform.
 LLAMA_API bool llama_ssd_shared_device_room(ggml_backend_dev_t device, uint64_t & available);
