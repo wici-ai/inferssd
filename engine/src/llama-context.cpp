@@ -2506,6 +2506,7 @@ int llama_context::encode(const llama_batch & batch_inp, const int32_t * decisio
         LLAMA_LOG_ERROR("%s: empty encoder input\n", __func__);
         return -1;
     }
+    trim_dense_layers_for_host_commit();
 
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         LLAMA_LOG_ERROR("%s: a Gemma 4 assistant uses target-conditioned decoding\n", __func__);
@@ -2876,6 +2877,7 @@ int llama_context::decode(const llama_batch & batch_inp, const int32_t * decisio
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
     }
+    trim_dense_layers_for_host_commit();
 
     const auto & vocab   = model.vocab;
     const auto & hparams = model.hparams;
