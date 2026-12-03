@@ -102,6 +102,7 @@
 #define FC_UPSCALE                     1500
 #define FC_GATED_DELTA_NET             1600
 #define FC_MUL_MV_MMA                  2300
+#define FC_TOPK_MOE                    2400
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -145,6 +146,15 @@
 
 #define OP_SUM_ROWS_NUM_SUM_ROWS 10
 #define OP_SUM_ROWS_NUM_MEAN     11
+
+#define OP_TOPK_MOE_GATE_SOFTMAX         0
+#define OP_TOPK_MOE_GATE_SIGMOID         1
+#define OP_TOPK_MOE_GATE_SQRT_SOFTPLUS   2
+#define OP_TOPK_MOE_GATE_DELAYED_SOFTMAX 3
+
+#define OP_TOPK_MOE_NORM_NONE            0
+#define OP_TOPK_MOE_NORM_CLAMP           1
+#define OP_TOPK_MOE_NORM_SCALE_BIAS      2
 
 // kernel argument structs
 //
@@ -337,6 +347,7 @@ typedef struct {
     int32_t  sect_1;
     int32_t  sect_2;
     int32_t  sect_3;
+    uint64_t nb30;
     bool     src2;
     bool     inplace;
 } ggml_metal_kargs_rope;
@@ -1294,5 +1305,17 @@ typedef struct {
 typedef struct {
     int64_t  np;
 } ggml_metal_kargs_opt_step_sgd;
+
+typedef struct {
+    int32_t  n_experts;
+    int32_t  n_expert_used;
+    int32_t  n_rows;
+    uint64_t nb_logits1;
+    uint64_t nb_ids1;
+    uint64_t nb_weights;
+    float    norm_scale;
+    float    norm_param;
+    float    scale_val;
+} ggml_metal_kargs_topk_moe;
 
 #endif // GGML_METAL_IMPL

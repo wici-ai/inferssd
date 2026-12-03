@@ -1899,10 +1899,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rope(ggml_metal_library_t lib, const ggml_tensor * op) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rope(ggml_metal_library_t lib, const ggml_tensor * op, const ggml_tensor * set_rows) {
     assert(op->op == GGML_OP_ROPE || op->op == GGML_OP_ROPE_BACK);
 
-    const bool is_back = op->op == GGML_OP_ROPE_BACK;
+    const bool is_back     = op->op == GGML_OP_ROPE_BACK;
+    const bool is_set_rows = set_rows != nullptr;
+    const bool is_idx_i32  = is_set_rows && set_rows->src[1]->type == GGML_TYPE_I32;
 
     char base[256];
     char name[256];
@@ -1914,26 +1916,79 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rope(ggml_metal_
     const bool is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
     const bool is_vision = mode == GGML_ROPE_TYPE_VISION;
 
+    const char * kind = nullptr;
     if (is_neox) {
-        snprintf(base, 256, "kernel_rope_neox_%s", ggml_type_name(op->src[0]->type));
+        kind = "neox";
     } else if ((is_mrope || is_imrope) && !is_vision) {
         GGML_ASSERT(op->src[1]->ne[0]*4 >= op->src[0]->ne[2]); // need at least 4 pos per token
-        snprintf(base, 256, "kernel_rope_multi_%s", ggml_type_name(op->src[0]->type));
+        kind = "multi";
     } else if (is_vision) {
         GGML_ASSERT(op->src[1]->ne[0]*4 >= op->src[0]->ne[2]); // need at least 4 pos per token
-        snprintf(base, 256, "kernel_rope_vision_%s", ggml_type_name(op->src[0]->type));
+        kind = "vision";
     } else {
-        snprintf(base, 256, "kernel_rope_norm_%s", ggml_type_name(op->src[0]->type));
+        kind = "norm";
     }
 
-    snprintf(name, 256, "%s_imrope=%d_is_back=%d", base, is_imrope ? 1 : 0, is_back ? 1 : 0);
+    if (is_set_rows && set_rows->type != op->src[0]->type) {
+        snprintf(base, 256, "kernel_rope_%s_%s_%s", kind, ggml_type_name(op->src[0]->type), ggml_type_name(set_rows->type));
+    } else {
+        snprintf(base, 256, "kernel_rope_%s_%s", kind, ggml_type_name(op->src[0]->type));
+    }
+
+    snprintf(name, 256, "%s_imrope=%d_is_back=%d_sr=%d_i32=%d",
+            base, is_imrope ? 1 : 0, is_back ? 1 : 0, is_set_rows ? 1 : 0, is_idx_i32 ? 1 : 0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
-        ggml_metal_cv_set_bool(cv, is_imrope, FC_ROPE + 0);
-        ggml_metal_cv_set_bool(cv, is_back,   FC_ROPE + 1);
+        ggml_metal_cv_set_bool(cv, is_imrope,   FC_ROPE + 0);
+        ggml_metal_cv_set_bool(cv, is_back,     FC_ROPE + 1);
+        ggml_metal_cv_set_bool(cv, is_set_rows, FC_ROPE + 2);
+        ggml_metal_cv_set_bool(cv, is_idx_i32,  FC_ROPE + 3);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe(
+        ggml_metal_library_t lib,
+        int32_t n_experts,
+        bool    has_bias,
+        int32_t gate_mode,
+        int32_t norm_mode) {
+    int ept = 32;
+    if (n_experts <= 32) {
+        ept = 1;
+    } else if (n_experts <= 64) {
+        ept = 2;
+    } else if (n_experts <= 128) {
+        ept = 4;
+    } else if (n_experts <= 256) {
+        ept = 8;
+    } else if (n_experts <= 384) {
+        ept = 12;
+    } else if (n_experts <= 512) {
+        ept = 16;
+    }
+    GGML_ASSERT(ept * 32 >= n_experts);
+
+    char base[256];
+    char name[256];
+
+    snprintf(base, sizeof(base), "kernel_topk_moe_e%d_%d", ept, has_bias ? 1 : 0);
+    snprintf(name, sizeof(name), "%s_gate=%d_norm=%d", base, gate_mode, norm_mode);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, (int16_t) gate_mode, FC_TOPK_MOE + 0);
+        ggml_metal_cv_set_int16(cv, (int16_t) norm_mode, FC_TOPK_MOE + 1);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 

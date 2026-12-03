@@ -64,6 +64,41 @@ int ggml_metal_mul_mv_mma_rt(const struct ggml_tensor * op);
 // the weights of K per simdgroup step of the few-row MMA kernel for a src0 type and rt src1 tiles, 0 if none takes the type
 int64_t ggml_metal_mul_mv_mma_k_step(enum ggml_type type, int rt);
 
+struct ggml_metal_rope_set_rows_match {
+    int raw_start;
+    int raw_end;
+    int n_non_empty;
+    struct ggml_tensor * set_rows;
+};
+
+bool ggml_metal_match_rope_set_rows(
+        const struct ggml_cgraph * gf,
+        int raw_idx,
+        struct ggml_metal_rope_set_rows_match * match);
+
+struct ggml_metal_topk_moe_match {
+    int raw_start;
+    int raw_count;
+    int last_non_empty_raw_idx;
+    int n_non_empty;
+    int ids_raw_idx;
+    int weights_raw_idx;
+    int gate_mode;
+    int norm_mode;
+    float norm_scale;
+    float norm_param;
+    float scale_val;
+    struct ggml_tensor * logits;
+    struct ggml_tensor * bias;
+    struct ggml_tensor * ids;
+    struct ggml_tensor * weights;
+};
+
+bool ggml_metal_match_topk_moe(
+        const struct ggml_cgraph * gf,
+        int raw_idx,
+        struct ggml_metal_topk_moe_match * match);
+
 #ifdef __cplusplus
 }
 #endif

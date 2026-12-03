@@ -2488,10 +2488,11 @@ struct test_rope_set_rows : public test_case {
     const std::array<int64_t, 4> ne_a;
     int mode;
     const int n_ctx{512};
-    const int n_dims{128};
+    const int n_dims;
+    const int n_offs;
 
     std::string vars() override {
-        return VARS_TO_STR4(type, type_idx, ne_a, mode);
+        return VARS_TO_STR6(type, type_idx, ne_a, mode, n_dims, n_offs);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -2504,8 +2505,10 @@ struct test_rope_set_rows : public test_case {
     test_rope_set_rows(ggml_type type,
             ggml_type type_idx,
             std::array<int64_t, 4> ne_a,
-            int mode)
-        : type(type), type_idx(type_idx), ne_a(ne_a), mode(mode) {}
+            int mode,
+            int n_dims = 128,
+            int n_offs = 0)
+        : type(type), type_idx(type_idx), ne_a(ne_a), mode(mode), n_dims(n_dims), n_offs(n_offs) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne_a[0], ne_a[1], ne_a[2], 1);
@@ -2539,7 +2542,10 @@ struct test_rope_set_rows : public test_case {
                 rope = ggml_rope_multi(ctx, a, pos, freq, n_dims, rope_sections, mode, 0, 10000.0f, fs, ef, af, 1.0f, 1.0f);
             }
         } else {
-            rope = ggml_rope(ctx, a, pos, ne_a[0], mode);
+            rope = ggml_rope(ctx, a, pos, n_offs > 0 ? n_dims : ne_a[0], mode);
+            if (n_offs > 0) {
+                rope = ggml_rope_set_offset(rope, n_offs);
+            }
         }
 
         ggml_tensor * view = ggml_view_2d(ctx, rope, ne_a[0] * ne_a[1], ne_a[2], rope->nb[2], 0);
@@ -5902,6 +5908,7 @@ enum MoeGatingFunc {
     GATING_FUNC_SOFTMAX,
     GATING_FUNC_SIGMOID,
     GATING_FUNC_SOFTMAX_WEIGHT,
+    GATING_FUNC_SQRT_SOFTPLUS,
 };
 
 struct test_topk_moe : public test_case {
@@ -5911,25 +5918,28 @@ struct test_topk_moe : public test_case {
     const bool bias_probs;
     const MoeGatingFunc gating_func;
     const float scale_w;
+    const bool use_scale_bias_norm;
     ggml_tensor * weights {};
     ggml_tensor * selected_experts {};
 
-    test_topk_moe(std::array<int64_t, 4> ne              = { 10, 5, 1, 1 },
-                  int                    n_expert_used   = 1,
-                  bool                   with_norm       = false,
-                  bool                   bias_probs      = false,
-                  MoeGatingFunc          gating_func     = GATING_FUNC_SOFTMAX,
-                  float                  scale_w         = 0.0f) :
+    test_topk_moe(std::array<int64_t, 4> ne                  = { 10, 5, 1, 1 },
+                  int                    n_expert_used       = 1,
+                  bool                   with_norm           = false,
+                  bool                   bias_probs          = false,
+                  MoeGatingFunc          gating_func         = GATING_FUNC_SOFTMAX,
+                  float                  scale_w             = 0.0f,
+                  bool                   use_scale_bias_norm = false) :
         ne(ne),
         n_expert_used(n_expert_used),
         with_norm(with_norm),
         bias_probs(bias_probs),
         gating_func(gating_func),
-        scale_w(scale_w) {
+        scale_w(scale_w),
+        use_scale_bias_norm(use_scale_bias_norm) {
         GGML_ASSERT(n_expert_used <= ne[0]);
     }
 
-    std::string vars() override { return VARS_TO_STR6(ne, n_expert_used, with_norm, bias_probs, gating_func, scale_w); }
+    std::string vars() override { return VARS_TO_STR7(ne, n_expert_used, with_norm, bias_probs, gating_func, scale_w, use_scale_bias_norm); }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5944,8 +5954,9 @@ struct test_topk_moe : public test_case {
 
         ggml_tensor * logits = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
         ggml_tensor * probs            =
-            (gating_func == GATING_FUNC_SOFTMAX) ? ggml_soft_max(ctx, logits) :
-            (gating_func == GATING_FUNC_SIGMOID) ? ggml_sigmoid(ctx, logits) : logits;
+            (gating_func == GATING_FUNC_SOFTMAX)       ? ggml_soft_max(ctx, logits) :
+            (gating_func == GATING_FUNC_SIGMOID)       ? ggml_sigmoid(ctx, logits) :
+            (gating_func == GATING_FUNC_SQRT_SOFTPLUS) ? ggml_sqrt(ctx, ggml_softplus(ctx, logits)) : logits;
         ggml_set_name(probs, "probs");
 
         ggml_tensor * selection_probs = probs;
@@ -5973,7 +5984,9 @@ struct test_topk_moe : public test_case {
             ggml_tensor * weights_sum = ggml_sum_rows(ctx, weights); // [1, n_tokens]
             ggml_set_name(weights_sum, "weights_sum");
 
-            weights_sum = ggml_clamp(ctx, weights_sum, 6.103515625e-5, INFINITY);
+            weights_sum = use_scale_bias_norm
+                ? ggml_scale_bias(ctx, weights_sum, 1.0f, 1e-20f)
+                : ggml_clamp(ctx, weights_sum, 6.103515625e-5, INFINITY);
             weights = ggml_div(ctx, weights, weights_sum); // [n_expert_used, n_tokens]
             weights = ggml_reshape_3d(ctx, weights, 1, n_expert_used, n_tokens);
         }
@@ -8339,12 +8352,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, true));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, true));
 
-    for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION }) {
+    for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE, GGML_ROPE_TYPE_VISION }) {
         for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
             for (int ne2 : {1, 8, 512}) {
                 test_cases.emplace_back(new test_rope_set_rows(type, GGML_TYPE_I64, { 128, 32, ne2, 1 }, mode));
                 test_cases.emplace_back(new test_rope_set_rows(type, GGML_TYPE_I64, { 128, 32, ne2, 3 }, mode));
             }
+        }
+    }
+    for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX }) {
+        for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+            test_cases.emplace_back(new test_rope_set_rows(type, GGML_TYPE_I64, { 192, 1, 8, 2 }, mode, 64, 128));
+            test_cases.emplace_back(new test_rope_set_rows(type, GGML_TYPE_I32, { 128, 4, 8, 2 }, mode));
         }
     }
 
@@ -9806,6 +9825,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_topk_moe({896, 4, 1, 1}, 16, true, false, GATING_FUNC_SIGMOID, 1.0f));
+    test_cases.emplace_back(new test_topk_moe({256, 1, 1, 1}, 8, true, true, GATING_FUNC_SQRT_SOFTPLUS, 2.5f, true));
+    test_cases.emplace_back(new test_topk_moe({256, 8, 1, 1}, 8, true, true, GATING_FUNC_SQRT_SOFTPLUS, 2.5f, true));
+    test_cases.emplace_back(new test_topk_moe({256, 8, 1, 1}, 8, true, false, GATING_FUNC_SQRT_SOFTPLUS, 0.0f, true));
+    test_cases.emplace_back(new test_topk_moe({384, 1, 1, 1}, 6, true, true, GATING_FUNC_SQRT_SOFTPLUS, 2.5f, true));
+    test_cases.emplace_back(new test_topk_moe({384, 8, 1, 1}, 6, true, true, GATING_FUNC_SQRT_SOFTPLUS, 2.5f, true));
+    test_cases.emplace_back(new test_topk_moe({384, 64, 1, 1}, 6, true, true, GATING_FUNC_SQRT_SOFTPLUS, 2.5f, true));
+    test_cases.emplace_back(new test_topk_moe({512, 1, 1, 1}, 10, true, false, GATING_FUNC_SOFTMAX, 0.0f, false));
+    test_cases.emplace_back(new test_topk_moe({512, 8, 1, 1}, 10, true, false, GATING_FUNC_SOFTMAX, 0.0f, false));
+    test_cases.emplace_back(new test_topk_moe({512, 64, 1, 1}, 10, true, false, GATING_FUNC_SOFTMAX, 0.0f, false));
+    test_cases.emplace_back(new test_topk_moe({576, 4, 1, 1}, 8, true, true, GATING_FUNC_SQRT_SOFTPLUS, 2.5f, true));
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1));

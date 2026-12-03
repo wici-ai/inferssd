@@ -4923,6 +4923,8 @@ template [[host_name("kernel_mul_mv_bf16_bf16_short")]] kernel mul_mv_t_t_short_
 
 constant bool FC_rope_is_imrope [[function_constant(FC_ROPE + 0)]];
 constant bool FC_rope_is_back   [[function_constant(FC_ROPE + 1)]];
+constant bool FC_rope_set_rows  [[function_constant(FC_ROPE + 2)]];
+constant bool FC_rope_idx_i32   [[function_constant(FC_ROPE + 3)]];
 
 static float rope_yarn_ramp(const float low, const float high, const int i0) {
     const float y = (i0 / 2 - low) / max(0.001f, high - low);
@@ -4965,19 +4967,26 @@ static void rope_yarn_corr_dims(
     dims[1] = min(n_dims - 1.0f, ceil(rope_yarn_corr_factor(n_dims, n_ctx_orig, beta_slow, freq_base)));
 }
 
-template<typename T>
+template<typename T_src, typename T_dst>
 kernel void kernel_rope_norm(
         constant ggml_metal_kargs_rope & args,
         device const char * src0,
         device const char * src1,
         device const char * src2,
         device       char * dst,
+        device const char * src3,
         ushort  tiitg[[thread_index_in_threadgroup]],
         ushort3 tptg [[threads_per_threadgroup]],
         uint3   tgpig[[threadgroup_position_in_grid]]) {
     const int i3 = tgpig[2];
     const int i2 = tgpig[1];
     const int i1 = tgpig[0];
+
+    const int64_t dst_i2 = FC_rope_set_rows
+        ? (FC_rope_idx_i32
+            ? (int64_t) ((device const int32_t *) (src3 + (uint64_t) i2*args.nb30))[0]
+            :           ((device const int64_t *) (src3 + (uint64_t) i2*args.nb30))[0])
+        : (int64_t) i2;
 
     float corr_dims[2];
     rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
@@ -5001,41 +5010,48 @@ kernel void kernel_rope_norm(
 
             rope_yarn(theta/freq_factor, args.freq_scale, corr_dims, iw, args.ext_factor, args.attn_factor, &cos_theta, &sin_theta);
 
-            device const T * const src = (device T *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
-            device       T * dst_data  = (device T *)( dst + i3*args.nb3  + i2*args.nb2  + i1*args.nb1  + i0*args.nb0);
+            device const T_src * const src = (device const T_src *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
+            device       T_dst * dst_data  = (device       T_dst *)( dst + i3*args.nb3  + (uint64_t) dst_i2*args.nb2 + i1*args.nb1 + i0*args.nb0);
 
             const float x0 = src[0];
             const float x1 = src[1];
 
-            dst_data[0] = x0*cos_theta - x1*sin_theta;
-            dst_data[1] = x0*sin_theta + x1*cos_theta;
+            dst_data[0] = (T_dst) (x0*cos_theta - x1*sin_theta);
+            dst_data[1] = (T_dst) (x0*sin_theta + x1*cos_theta);
         } else {
             if (args.inplace) {
                 continue;
             }
 
-            device const T * const src = (device T *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
-            device       T * dst_data  = (device T *)( dst + i3*args.nb3  + i2*args.nb2  + i1*args.nb1  + i0*args.nb0);
+            device const T_src * const src = (device const T_src *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
+            device       T_dst * dst_data  = (device       T_dst *)( dst + i3*args.nb3  + (uint64_t) dst_i2*args.nb2 + i1*args.nb1 + i0*args.nb0);
 
-            dst_data[0] = src[0];
-            dst_data[1] = src[1];
+            dst_data[0] = (T_dst) src[0];
+            dst_data[1] = (T_dst) src[1];
         }
     }
 }
 
-template<typename T>
+template<typename T_src, typename T_dst>
 kernel void kernel_rope_neox(
         constant ggml_metal_kargs_rope & args,
         device const char * src0,
         device const char * src1,
         device const char * src2,
         device       char * dst,
+        device const char * src3,
         ushort  tiitg[[thread_index_in_threadgroup]],
         ushort3 tptg [[threads_per_threadgroup]],
         uint3   tgpig[[threadgroup_position_in_grid]]) {
     const int i3 = tgpig[2];
     const int i2 = tgpig[1];
     const int i1 = tgpig[0];
+
+    const int64_t dst_i2 = FC_rope_set_rows
+        ? (FC_rope_idx_i32
+            ? (int64_t) ((device const int32_t *) (src3 + (uint64_t) i2*args.nb30))[0]
+            :           ((device const int64_t *) (src3 + (uint64_t) i2*args.nb30))[0])
+        : (int64_t) i2;
 
     float corr_dims[2];
     rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
@@ -5059,41 +5075,48 @@ kernel void kernel_rope_neox(
 
             rope_yarn(theta/freq_factor, args.freq_scale, corr_dims, iw, args.ext_factor, args.attn_factor, &cos_theta, &sin_theta);
 
-            device const T * const src = (device T *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + (args.n_offs + ic)*args.nb00);
-            device       T * dst_data  = (device T *)( dst + i3*args.nb3  + i2*args.nb2  + i1*args.nb1  + (args.n_offs + ic)*args.nb0);
+            device const T_src * const src = (device const T_src *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + (args.n_offs + ic)*args.nb00);
+            device       T_dst * dst_data  = (device       T_dst *)( dst + i3*args.nb3  + (uint64_t) dst_i2*args.nb2 + i1*args.nb1 + (args.n_offs + ic)*args.nb0);
 
             const float x0 = src[0];
             const float x1 = src[args.n_dims/2];
 
-            dst_data[0]             = x0*cos_theta - x1*sin_theta;
-            dst_data[args.n_dims/2] = x0*sin_theta + x1*cos_theta;
+            dst_data[0]             = (T_dst) (x0*cos_theta - x1*sin_theta);
+            dst_data[args.n_dims/2] = (T_dst) (x0*sin_theta + x1*cos_theta);
         } else {
             if (args.inplace) {
                 continue;
             }
 
-            device const T * const src = (device T *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
-            device       T * dst_data  = (device T *)( dst + i3*args.nb3  + i2*args.nb2  + i1*args.nb1  + i0*args.nb0);
+            device const T_src * const src = (device const T_src *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
+            device       T_dst * dst_data  = (device       T_dst *)( dst + i3*args.nb3  + (uint64_t) dst_i2*args.nb2 + i1*args.nb1 + i0*args.nb0);
 
-            dst_data[0] = src[0];
-            dst_data[1] = src[1];
+            dst_data[0] = (T_dst) src[0];
+            dst_data[1] = (T_dst) src[1];
         }
     }
 }
 
-template<typename T>
+template<typename T_src, typename T_dst>
 kernel void kernel_rope_multi(
         constant ggml_metal_kargs_rope & args,
         device const char * src0,
         device const char * src1,
         device const char * src2,
         device       char * dst,
+        device const char * src3,
         ushort  tiitg[[thread_index_in_threadgroup]],
         ushort3 tptg [[threads_per_threadgroup]],
         uint3   tgpig[[threadgroup_position_in_grid]]) {
     const int i3 = tgpig[2];
     const int i2 = tgpig[1];
     const int i1 = tgpig[0];
+
+    const int64_t dst_i2 = FC_rope_set_rows
+        ? (FC_rope_idx_i32
+            ? (int64_t) ((device const int32_t *) (src3 + (uint64_t) i2*args.nb30))[0]
+            :           ((device const int64_t *) (src3 + (uint64_t) i2*args.nb30))[0])
+        : (int64_t) i2;
 
     float corr_dims[2];
     rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
@@ -5147,41 +5170,48 @@ kernel void kernel_rope_multi(
 
             rope_yarn(theta/freq_factor, args.freq_scale, corr_dims, iw, args.ext_factor, args.attn_factor, &cos_theta, &sin_theta);
 
-            device const T * const src = (device T *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + (args.n_offs + ic)*args.nb00);
-            device       T * dst_data  = (device T *)( dst + i3*args.nb3  + i2*args.nb2  + i1*args.nb1  + (args.n_offs + ic)*args.nb0);
+            device const T_src * const src = (device const T_src *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + (args.n_offs + ic)*args.nb00);
+            device       T_dst * dst_data  = (device       T_dst *)( dst + i3*args.nb3  + (uint64_t) dst_i2*args.nb2 + i1*args.nb1 + (args.n_offs + ic)*args.nb0);
 
             const float x0 = src[0];
             const float x1 = src[args.n_dims/2];
 
-            dst_data[0]             = x0*cos_theta - x1*sin_theta;
-            dst_data[args.n_dims/2] = x0*sin_theta + x1*cos_theta;
+            dst_data[0]             = (T_dst) (x0*cos_theta - x1*sin_theta);
+            dst_data[args.n_dims/2] = (T_dst) (x0*sin_theta + x1*cos_theta);
         } else {
             if (args.inplace) {
                 continue;
             }
 
-            device const T * const src = (device T *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
-            device       T * dst_data  = (device T *)( dst + i3*args.nb3  + i2*args.nb2  + i1*args.nb1  + i0*args.nb0);
+            device const T_src * const src = (device const T_src *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
+            device       T_dst * dst_data  = (device       T_dst *)( dst + i3*args.nb3  + (uint64_t) dst_i2*args.nb2 + i1*args.nb1 + i0*args.nb0);
 
-            dst_data[0] = src[0];
-            dst_data[1] = src[1];
+            dst_data[0] = (T_dst) src[0];
+            dst_data[1] = (T_dst) src[1];
         }
     }
 }
 
-template<typename T>
+template<typename T_src, typename T_dst>
 kernel void kernel_rope_vision(
         constant ggml_metal_kargs_rope & args,
         device const char * src0,
         device const char * src1,
         device const char * src2,
         device       char * dst,
+        device const char * src3,
         ushort  tiitg[[thread_index_in_threadgroup]],
         ushort3 tptg [[threads_per_threadgroup]],
         uint3   tgpig[[threadgroup_position_in_grid]]) {
     const int i3 = tgpig[2];
     const int i2 = tgpig[1];
     const int i1 = tgpig[0];
+
+    const int64_t dst_i2 = FC_rope_set_rows
+        ? (FC_rope_idx_i32
+            ? (int64_t) ((device const int32_t *) (src3 + (uint64_t) i2*args.nb30))[0]
+            :           ((device const int64_t *) (src3 + (uint64_t) i2*args.nb30))[0])
+        : (int64_t) i2;
 
     float corr_dims[2];
     rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
@@ -5218,40 +5248,44 @@ kernel void kernel_rope_vision(
 
             rope_yarn(theta/freq_factor, args.freq_scale, corr_dims, i0, args.ext_factor, args.attn_factor, &cos_theta, &sin_theta);
 
-            device const T * const src = (device T *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + ic*args.nb00);
-            device       T * dst_data  = (device T *)( dst + i3*args.nb3  + i2*args.nb2  + i1*args.nb1  + ic*args.nb0);
+            device const T_src * const src = (device const T_src *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + ic*args.nb00);
+            device       T_dst * dst_data  = (device       T_dst *)( dst + i3*args.nb3  + (uint64_t) dst_i2*args.nb2 + i1*args.nb1 + ic*args.nb0);
 
             const float x0 = src[0];
             const float x1 = src[args.n_dims]; // different from kernel_rope_multi
 
-            dst_data[0]           = x0*cos_theta - x1*sin_theta;
-            dst_data[args.n_dims] = x0*sin_theta + x1*cos_theta; // different from kernel_rope_multi
+            dst_data[0]           = (T_dst) (x0*cos_theta - x1*sin_theta);
+            dst_data[args.n_dims] = (T_dst) (x0*sin_theta + x1*cos_theta); // different from kernel_rope_multi
         } else {
-            device const T * const src = (device T *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
-            device       T * dst_data  = (device T *)( dst + i3*args.nb3  + i2*args.nb2  + i1*args.nb1  + i0*args.nb0);
+            device const T_src * const src = (device const T_src *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
+            device       T_dst * dst_data  = (device       T_dst *)( dst + i3*args.nb3  + (uint64_t) dst_i2*args.nb2 + i1*args.nb1 + i0*args.nb0);
 
-            dst_data[0] = src[0];
-            dst_data[1] = src[1];
+            dst_data[0] = (T_dst) src[0];
+            dst_data[1] = (T_dst) src[1];
         }
     }
 }
 
-typedef decltype(kernel_rope_norm<float>) kernel_rope_norm_t;
-typedef decltype(kernel_rope_neox<float>) kernel_rope_neox_t;
-typedef decltype(kernel_rope_multi<float>) kernel_rope_multi_t;
-typedef decltype(kernel_rope_vision<float>) kernel_rope_vision_t;
+typedef decltype(kernel_rope_norm<float, float>)   kernel_rope_norm_t;
+typedef decltype(kernel_rope_neox<float, float>)   kernel_rope_neox_t;
+typedef decltype(kernel_rope_multi<float, float>)  kernel_rope_multi_t;
+typedef decltype(kernel_rope_vision<float, float>) kernel_rope_vision_t;
 
-template [[host_name("kernel_rope_norm_f32")]] kernel kernel_rope_norm_t kernel_rope_norm<float>;
-template [[host_name("kernel_rope_norm_f16")]] kernel kernel_rope_norm_t kernel_rope_norm<half>;
+template [[host_name("kernel_rope_norm_f32")]]       kernel kernel_rope_norm_t   kernel_rope_norm<float, float>;
+template [[host_name("kernel_rope_norm_f16")]]       kernel kernel_rope_norm_t   kernel_rope_norm<half,  half>;
+template [[host_name("kernel_rope_norm_f32_f16")]]   kernel kernel_rope_norm_t   kernel_rope_norm<float, half>;
 
-template [[host_name("kernel_rope_neox_f32")]] kernel kernel_rope_neox_t kernel_rope_neox<float>;
-template [[host_name("kernel_rope_neox_f16")]] kernel kernel_rope_neox_t kernel_rope_neox<half>;
+template [[host_name("kernel_rope_neox_f32")]]       kernel kernel_rope_neox_t   kernel_rope_neox<float, float>;
+template [[host_name("kernel_rope_neox_f16")]]       kernel kernel_rope_neox_t   kernel_rope_neox<half,  half>;
+template [[host_name("kernel_rope_neox_f32_f16")]]   kernel kernel_rope_neox_t   kernel_rope_neox<float, half>;
 
-template [[host_name("kernel_rope_multi_f32")]] kernel kernel_rope_multi_t kernel_rope_multi<float>;
-template [[host_name("kernel_rope_multi_f16")]] kernel kernel_rope_multi_t kernel_rope_multi<half>;
+template [[host_name("kernel_rope_multi_f32")]]      kernel kernel_rope_multi_t  kernel_rope_multi<float, float>;
+template [[host_name("kernel_rope_multi_f16")]]      kernel kernel_rope_multi_t  kernel_rope_multi<half,  half>;
+template [[host_name("kernel_rope_multi_f32_f16")]]  kernel kernel_rope_multi_t  kernel_rope_multi<float, half>;
 
-template [[host_name("kernel_rope_vision_f32")]] kernel kernel_rope_vision_t kernel_rope_vision<float>;
-template [[host_name("kernel_rope_vision_f16")]] kernel kernel_rope_vision_t kernel_rope_vision<half>;
+template [[host_name("kernel_rope_vision_f32")]]     kernel kernel_rope_vision_t kernel_rope_vision<float, float>;
+template [[host_name("kernel_rope_vision_f16")]]     kernel kernel_rope_vision_t kernel_rope_vision<half,  half>;
+template [[host_name("kernel_rope_vision_f32_f16")]] kernel kernel_rope_vision_t kernel_rope_vision<float, half>;
 
 typedef void (im2col_t)(
         constant ggml_metal_kargs_im2col & args,
@@ -11935,3 +11969,210 @@ kernel void kernel_count_equal(
 typedef decltype(kernel_count_equal<int32_t>) kernel_count_equal_t;
 
 template [[host_name("kernel_count_equal_i32")]] kernel kernel_count_equal_t kernel_count_equal<int32_t>;
+
+constant short FC_topk_moe_gate [[function_constant(FC_TOPK_MOE + 0)]];
+constant short FC_topk_moe_norm [[function_constant(FC_TOPK_MOE + 1)]];
+
+template<int EPT, bool KEEP_NEG_INF>
+static void topk_moe_softmax_simd(thread float (&vals)[EPT], const int limit, const ushort lane) {
+    float max_val = -INFINITY;
+    FOR_UNROLL (int i = 0; i < EPT; ++i) {
+        if ((int) lane + i * 32 < limit) {
+            max_val = max(max_val, vals[i]);
+        }
+    }
+    max_val = simd_max(max_val);
+
+    float sum = 0.0f;
+    FOR_UNROLL (int i = 0; i < EPT; ++i) {
+        if ((int) lane + i * 32 < limit) {
+            const float v = exp(vals[i] - max_val);
+            vals[i] = v;
+            sum += v;
+        } else {
+            vals[i] = KEEP_NEG_INF ? -INFINITY : 0.0f;
+        }
+    }
+    sum = simd_sum(sum);
+
+    const float inv_sum = 1.0f / sum;
+    FOR_UNROLL (int i = 0; i < EPT; ++i) {
+        if ((int) lane + i * 32 < limit) {
+            vals[i] *= inv_sum;
+        }
+    }
+}
+
+template<int EPT, bool HAS_BIAS>
+kernel void kernel_topk_moe(
+        constant ggml_metal_kargs_topk_moe & args,
+        device const char * logits,
+        device const char * bias,
+        device       char * ids,
+        device       char * weights,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort nsg  [[simdgroups_per_threadgroup]]) {
+    const int row = (int) (tgpig.x * nsg + sgitg);
+    if (row >= args.n_rows) {
+        return;
+    }
+
+    const ushort lane = tiisg;
+    constexpr int INVALID_EXPERT = 0x7fffffff;
+
+    device const float * row_logits  = (device const float *) (logits  + (uint64_t) row * args.nb_logits1);
+    device int32_t *     row_ids     = (device int32_t *)     (ids     + (uint64_t) row * args.nb_ids1);
+    device float *       row_weights = (device float *)       (weights + (uint64_t) row * args.nb_weights);
+
+    float wt[EPT];
+    FOR_UNROLL (int i = 0; i < EPT; ++i) {
+        const int expert = (int) lane + i * 32;
+        wt[i] = (expert < args.n_experts) ? row_logits[expert] : -INFINITY;
+    }
+
+    if (FC_topk_moe_gate == OP_TOPK_MOE_GATE_SOFTMAX) {
+        topk_moe_softmax_simd<EPT, true>(wt, args.n_experts, lane);
+    } else if (FC_topk_moe_gate == OP_TOPK_MOE_GATE_SIGMOID) {
+        FOR_UNROLL (int i = 0; i < EPT; ++i) {
+            const int expert = (int) lane + i * 32;
+            wt[i] = (expert < args.n_experts) ? (1.0f / (1.0f + exp(-wt[i]))) : -INFINITY;
+        }
+    } else if (FC_topk_moe_gate == OP_TOPK_MOE_GATE_SQRT_SOFTPLUS) {
+        FOR_UNROLL (int i = 0; i < EPT; ++i) {
+            const int expert = (int) lane + i * 32;
+            if (expert < args.n_experts) {
+                const float x  = wt[i];
+                const float sp = select(log(1.0f + exp(x)), x, x > 20.0f);
+                wt[i] = sqrt(sp);
+            } else {
+                wt[i] = -INFINITY;
+            }
+        }
+    }
+
+    // sanitize NaN on active slots so iterative argmax always selects unique experts
+    FOR_UNROLL (int i = 0; i < EPT; ++i) {
+        if ((int) lane + i * 32 < args.n_experts && isnan(wt[i])) {
+            wt[i] = -FLT_MAX;
+        }
+    }
+
+    float selection_wt[HAS_BIAS ? EPT : 1];
+    if (HAS_BIAS) {
+        device const float * bias_f32 = (device const float *) bias;
+        FOR_UNROLL (int i = 0; i < EPT; ++i) {
+            const int si     = HAS_BIAS ? i : 0;
+            const int expert = (int) lane + i * 32;
+            if (expert < args.n_experts) {
+                const float s = wt[i] + bias_f32[expert];
+                selection_wt[si] = isnan(s) ? -FLT_MAX : s;
+            } else {
+                selection_wt[si] = -INFINITY;
+            }
+        }
+    } else {
+        selection_wt[0] = -INFINITY;
+    }
+
+    float output_weights[EPT];
+    FOR_UNROLL (int i = 0; i < EPT; ++i) {
+        output_weights[i] = 0.0f;
+    }
+
+    for (int k = 0; k < args.n_expert_used; ++k) {
+        float max_val    = wt[0];
+        float max_val_s  = HAS_BIAS ? selection_wt[0] : wt[0];
+        int   max_expert = ((int) lane < args.n_experts) ? (int) lane : INVALID_EXPERT;
+
+        FOR_UNROLL (int i = 1; i < EPT; ++i) {
+            const int   si = HAS_BIAS ? i : 0;
+            const float s  = HAS_BIAS ? selection_wt[si] : wt[i];
+            if (s > max_val_s) {
+                max_val    = wt[i];
+                max_val_s  = s;
+                max_expert = (int) lane + i * 32;
+            }
+        }
+
+        const float g_max_s  = simd_max(max_val_s);
+        const int   g_expert = simd_min(select(INVALID_EXPERT, max_expert, max_val_s == g_max_s));
+        const float g_val    = HAS_BIAS ? simd_shuffle(max_val, (ushort) (g_expert & 31)) : g_max_s;
+
+        const int chosen_slot = g_expert >> 5;
+        if ((g_expert & 31) == (int) lane) {
+            FOR_UNROLL (int i = 0; i < EPT; ++i) {
+                if (i == chosen_slot) {
+                    if (HAS_BIAS) {
+                        const int si = HAS_BIAS ? i : 0;
+                        selection_wt[si] = -INFINITY;
+                    } else {
+                        wt[i] = -INFINITY;
+                    }
+                }
+            }
+        }
+
+        const int out_slot = k >> 5;
+        if ((k & 31) == (int) lane) {
+            FOR_UNROLL (int i = 0; i < EPT; ++i) {
+                if (i == out_slot) {
+                    output_weights[i] = g_val;
+                }
+            }
+            row_ids[k] = g_expert;
+        }
+    }
+
+    if (FC_topk_moe_gate == OP_TOPK_MOE_GATE_DELAYED_SOFTMAX) {
+        topk_moe_softmax_simd<EPT, false>(output_weights, args.n_expert_used, lane);
+    }
+
+    if (FC_topk_moe_norm != OP_TOPK_MOE_NORM_NONE) {
+        float wt_sum = 0.0f;
+        FOR_UNROLL (int i = 0; i < EPT; ++i) {
+            if ((int) lane + i * 32 < args.n_expert_used) {
+                wt_sum += output_weights[i];
+            }
+        }
+        wt_sum = simd_sum(wt_sum);
+
+        float denom;
+        if (FC_topk_moe_norm == OP_TOPK_MOE_NORM_CLAMP) {
+            denom = max(wt_sum, args.norm_param);
+        } else {
+            denom = wt_sum * args.norm_scale + args.norm_param;
+        }
+
+        FOR_UNROLL (int i = 0; i < EPT; ++i) {
+            if ((int) lane + i * 32 < args.n_expert_used) {
+                output_weights[i] /= denom;
+            }
+        }
+    }
+
+    FOR_UNROLL (int i = 0; i < EPT; ++i) {
+        const int idx = (int) lane + i * 32;
+        if (idx < args.n_expert_used) {
+            row_weights[idx] = output_weights[i] * args.scale_val;
+        }
+    }
+}
+
+typedef decltype(kernel_topk_moe<1, false>) kernel_topk_moe_t;
+
+template [[host_name("kernel_topk_moe_e1_0")]]  kernel kernel_topk_moe_t kernel_topk_moe<1,  false>;
+template [[host_name("kernel_topk_moe_e1_1")]]  kernel kernel_topk_moe_t kernel_topk_moe<1,  true>;
+template [[host_name("kernel_topk_moe_e2_0")]]  kernel kernel_topk_moe_t kernel_topk_moe<2,  false>;
+template [[host_name("kernel_topk_moe_e2_1")]]  kernel kernel_topk_moe_t kernel_topk_moe<2,  true>;
+template [[host_name("kernel_topk_moe_e4_0")]]  kernel kernel_topk_moe_t kernel_topk_moe<4,  false>;
+template [[host_name("kernel_topk_moe_e4_1")]]  kernel kernel_topk_moe_t kernel_topk_moe<4,  true>;
+template [[host_name("kernel_topk_moe_e8_0")]]  kernel kernel_topk_moe_t kernel_topk_moe<8,  false>;
+template [[host_name("kernel_topk_moe_e8_1")]]  kernel kernel_topk_moe_t kernel_topk_moe<8,  true>;
+template [[host_name("kernel_topk_moe_e12_0")]] kernel kernel_topk_moe_t kernel_topk_moe<12, false>;
+template [[host_name("kernel_topk_moe_e12_1")]] kernel kernel_topk_moe_t kernel_topk_moe<12, true>;
+template [[host_name("kernel_topk_moe_e16_0")]] kernel kernel_topk_moe_t kernel_topk_moe<16, false>;
+template [[host_name("kernel_topk_moe_e16_1")]] kernel kernel_topk_moe_t kernel_topk_moe<16, true>;
+template [[host_name("kernel_topk_moe_e32_0")]] kernel kernel_topk_moe_t kernel_topk_moe<32, false>;
+template [[host_name("kernel_topk_moe_e32_1")]] kernel kernel_topk_moe_t kernel_topk_moe<32, true>;
