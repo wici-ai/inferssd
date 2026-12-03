@@ -1603,7 +1603,7 @@ llm_build_deepseek4_family::llm_build_deepseek4_family(const llama_model & model
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = ggml_mul_mat(ctx0, model.output, cur);
+    cur = build_weight_mm(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 

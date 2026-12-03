@@ -21,6 +21,7 @@ struct ggml_tensor;
 
 struct llama_cparams;
 struct llama_layer;
+struct llama_model;
 struct llama_ssd_cpu_sink_node;
 struct llama_ssd_executor_group;
 
@@ -846,6 +847,8 @@ public:
     llm_graph_input_i * add_input(llm_graph_input_ptr input);
 
     void set_params(const llm_graph_params & params);
+    void set_weight_model(const llama_model * model) { weight_model = model; }
+    const llama_model * get_weight_model() const { return weight_model; }
 
     // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;
@@ -883,6 +886,7 @@ private:
 
     // env: LLAMA_GRAPH_RESULT_DEBUG
     int debug = 0;
+    const llama_model * weight_model = nullptr;
 };
 
 using llm_graph_result_ptr = std::unique_ptr<llm_graph_result>;
@@ -979,6 +983,13 @@ struct llm_graph_context {
     ggml_tensor * build_cvec(
              ggml_tensor * cur,
                      int   il) const;
+
+    ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
+
+    // Base projection with the GGUF scale. Callers of a plain projection keep
+    // their existing adapter policy; LoRA is added separately when requested.
+    ggml_tensor * build_weight_mm(ggml_tensor * w, ggml_tensor * cur, ggml_tensor * w_s = nullptr,
+                                  ggml_prec prec = GGML_PREC_DEFAULT) const;
 
     // do mat_mul, while optionally apply lora and per-tensor scale
     ggml_tensor * build_lora_mm(

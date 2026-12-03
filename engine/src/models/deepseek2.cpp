@@ -73,9 +73,9 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
             ggml_tensor * Kcur = NULL;
             ggml_tensor * Vcur = NULL;
 
-            Qcur = ggml_mul_mat(ctx0, model.layers[il].wq, cur);
-            Kcur = ggml_mul_mat(ctx0, model.layers[il].wk, cur);
-            Vcur = ggml_mul_mat(ctx0, model.layers[il].wv, cur);
+            Qcur = build_weight_mm(model.layers[il].wq, cur);
+            Kcur = build_weight_mm(model.layers[il].wk, cur);
+            Vcur = build_weight_mm(model.layers[il].wv, cur);
             cb(Qcur, "q", il);
             cb(Kcur, "k", il);
             cb(Vcur, "v", il);
@@ -103,7 +103,7 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
             const bool is_lite = layer.wq;
 
             if (!is_lite) {
-                q = is_dsa ? build_lora_mm(layer.wq_a, cur) : ggml_mul_mat(ctx0, layer.wq_a, cur);
+                q = is_dsa ? build_lora_mm(layer.wq_a, cur) : build_weight_mm(layer.wq_a, cur);
                 cb(q, "q", il);
 
                 q = build_norm(q, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
@@ -112,10 +112,10 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
                 if (is_dsa) {
                     top_k = build_dsa_top_k(inp_attn_dsa, layer, cur, q, inp_pos, il);
                 }
-                q = is_dsa ? build_lora_mm(layer.wq_b, q) : ggml_mul_mat(ctx0, layer.wq_b, q);
+                q = is_dsa ? build_lora_mm(layer.wq_b, q) : build_weight_mm(layer.wq_b, q);
                 cb(q, "q", il);
             } else {
-                q = ggml_mul_mat(ctx0, model.layers[il].wq, cur);
+                q = build_weight_mm(model.layers[il].wq, cur);
                 cb(q, "q", il);
             }
             // split into {n_embd_head_qk_nope, n_head, n_tokens}
@@ -131,7 +131,7 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
             cb(q_pe, "q_pe", il);
 
             ggml_tensor * kv_cmpr_pe = is_dsa ? build_lora_mm(layer.wkv_a_mqa, cur) :
-                ggml_mul_mat(ctx0, layer.wkv_a_mqa, cur);
+                build_weight_mm(layer.wkv_a_mqa, cur);
             cb(kv_cmpr_pe, "kv_cmpr_pe", il);
 
             // split into {kv_lora_rank, n_tokens}
@@ -165,7 +165,7 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
 
                 // {n_embd_head_qk_nope, kv_lora_rank, n_head} x {n_embd_head_qk_nope, n_tokens, n_head}
                 ggml_tensor * q_nope_absorbed = is_dsa ? build_lora_mm(layer.wk_b, q_nope) :
-                    ggml_mul_mat(ctx0, layer.wk_b, q_nope);
+                    build_weight_mm(layer.wk_b, q_nope);
                 cb(q_nope_absorbed, "q_nope_absorbed", il);
 
                 // {kv_lora_rank, n_head, n_tokens}
@@ -199,7 +199,7 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
                         layer.wo, nullptr, layer.wo_s,
                         Qcur, Kcur, Vcur, nullptr, nullptr, layer.wv_b, top_k, kq_scale, il);
             } else {
-                ggml_tensor * kv = ggml_mul_mat(ctx0, model.layers[il].wkv_b, kv_cmpr);
+                ggml_tensor * kv = build_weight_mm(model.layers[il].wkv_b, kv_cmpr);
                 cb(kv, "kv", il);
 
                 // split into {n_embd_head_qk_nope, n_head, n_tokens}
@@ -301,7 +301,7 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
     res->t_embd = cur;
 
     // lm_head
-    cur = is_dsa ? build_lora_mm(model.output, cur) : ggml_mul_mat(ctx0, model.output, cur);
+    cur = is_dsa ? build_lora_mm(model.output, cur) : build_weight_mm(model.output, cur);
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;

@@ -65,6 +65,26 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const llama_hparams & hparams = ud->model->hparams;
     const std::string tensor_name = tensor->name;
 
+    constexpr const char scale_suffix[] = ".scale";
+    constexpr size_t scale_suffix_length = sizeof(scale_suffix) - 1;
+    if (!ggml_is_scalar(tensor) && tensor_name.size() > scale_suffix_length &&
+            tensor_name.compare(tensor_name.size() - scale_suffix_length, scale_suffix_length, scale_suffix) == 0) {
+        const auto weight_name = tensor_name.substr(0, tensor_name.size() - scale_suffix_length) + ".weight";
+        const auto * weight = ud->model->get_tensor(weight_name.c_str());
+        if (weight && ud->model->get_weight_scale(weight) == tensor) {
+            auto split = llama_meta_device_get_split_state(weight, userdata);
+            const bool output_rows = tensor->ne[0] == weight->ne[1] && tensor->ne[1] == weight->ne[2];
+            if (output_rows && split.axis == GGML_BACKEND_SPLIT_AXIS_1) {
+                split.axis = GGML_BACKEND_SPLIT_AXIS_0;
+                return split;
+            }
+            if (split.axis == GGML_BACKEND_SPLIT_AXIS_2) {
+                split.axis = output_rows ? GGML_BACKEND_SPLIT_AXIS_1 : GGML_BACKEND_SPLIT_AXIS_0;
+                return split;
+            }
+        }
+    }
+
     const std::regex pattern_q_weight        ("blk\\.\\d*\\.attn_q.weight");
     const std::regex pattern_kv_weight       ("blk\\.\\d*\\.attn_(k|v).weight");
     const std::regex pattern_qkv_weight      ("blk\\.\\d*\\.attn_qkv.weight");
@@ -716,6 +736,7 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
 }
 
 struct llama_model::impl {
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> weight_scales;
     impl() = default;
     ~impl() = default;
 
@@ -6054,6 +6075,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     const auto TENSOR_DUPLICATED      = llama_model_loader::TENSOR_DUPLICATED;
     const auto TENSOR_NOT_REQUIRED    = llama_model_loader::TENSOR_NOT_REQUIRED;
     const auto TENSOR_SKIP_IF_VIRTUAL = llama_model_loader::TENSOR_SKIP_IF_VIRTUAL;
+    const auto TENSOR_NO_SCALE        = llama_model_loader::TENSOR_NO_SCALE;
 
     // create tensors for the weights
     {
@@ -6078,17 +6100,44 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             throw std::runtime_error("model has expert layers but no expert layers are used");
         }
 
-        auto create_tensor = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) -> ggml_tensor * {
-            const buft_list_t * buft_list_layer = tn.bid == -1 ? nullptr : pimpl->dev_layer.at(tn.bid).buft_list;
-            return ml.create_tensor(
+        std::unordered_map<std::string, ggml_tensor *> scales_by_name;
+        auto create_with_scale = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
+                const buft_list_t * buft_list_layer) -> ggml_tensor * {
+            const bool is_scale = tn.suffix && std::strcmp(tn.suffix, "scale") == 0;
+            if (is_scale) {
+                const auto found = scales_by_name.find(tn.str());
+                if (found != scales_by_name.end()) { return found->second; }
+            }
+            auto * tensor = ml.create_tensor(
                 hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
                 tn, ne, flags);
+            if (!tensor || !tn.suffix) { return tensor; }
+            if (is_scale) {
+                scales_by_name.emplace(tn.str(), tensor);
+                return tensor;
+            }
+            if (std::strcmp(tn.suffix, "weight") != 0 || (flags & TENSOR_NO_SCALE)) { return tensor; }
+            const auto op = llm_tensor_info_for(tn.tensor).op;
+            if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID) { return tensor; }
+
+            const LLM_TN_IMPL factor(tn.arch, tn.tensor, "scale", tn.bid, tn.xid);
+            const auto name = factor.str();
+            if (!ml.get_tensor_meta(name.c_str()) && gguf_find_tensor(ml.metadata, name.c_str()) < 0) { return tensor; }
+            auto & scale = scales_by_name[name];
+            if (!scale) {
+                scale = ml.create_tensor(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list,
+                    buft_list_layer, factor, {1}, TENSOR_NOT_REQUIRED);
+            }
+            if (scale) { pimpl->weight_scales.emplace(tensor, scale); }
+            return tensor;
+        };
+        auto create_tensor = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) -> ggml_tensor * {
+            const buft_list_t * buft_list_layer = tn.bid == -1 ? nullptr : pimpl->dev_layer.at(tn.bid).buft_list;
+            return create_with_scale(tn, ne, flags, buft_list_layer);
         };
         // Auxiliary scoring blocks have their own index space and execute after the backbone.
         auto create_output_layer_tensor = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) -> ggml_tensor * {
-            return ml.create_tensor(
-                hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list,
-                pimpl->dev_output.buft_list, tn, ne, flags);
+            return create_with_scale(tn, ne, flags, pimpl->dev_output.buft_list);
         };
 
         layers.resize(hparams.n_layer_all());
@@ -6423,7 +6472,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     // output
                     output           = create_tensor(tn(LLM_TENSOR_OUTPUT,           "weight"), {n_embd, n_vocab_padded}, 0);
                     output_norm      = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,      "weight"), {n_embd}, 0);
-                    output_res_query = create_tensor(tn(LLM_TENSOR_OUTPUT_RES_QUERY, "weight"), {n_embd}, 0);
+                    output_res_query = create_tensor(tn(LLM_TENSOR_OUTPUT_RES_QUERY, "weight"), {n_embd}, TENSOR_NO_SCALE);
 
                     for (uint32_t i = 0; i < hparams.n_weight_layers(); ++i) {
                         auto & layer = layers[i];
@@ -6446,7 +6495,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
                         // relative-position bias
                         layer.attn_rel      = create_tensor(tn(LLM_TENSOR_ATTN_REL,      "weight", i), {n_embd, n_rel*n_head}, 0);
-                        layer.attn_rel_bias = create_tensor(tn(LLM_TENSOR_ATTN_REL_BIAS, "weight", i), {n_rel, n_extent}, 0);
+                        layer.attn_rel_bias = create_tensor(tn(LLM_TENSOR_ATTN_REL_BIAS, "weight", i), {n_rel, n_extent}, TENSOR_NO_SCALE);
                         layer.attn_rel_clip = create_tensor(tn(LLM_TENSOR_ATTN_REL_CLIP, "weight", i), {n_rel, n_head}, 0);
 
                         // short convolutions
@@ -6468,9 +6517,9 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
                         // block attention residuals
                         if (i > 0) {
-                            layer.attn_res_query = create_tensor(tn(LLM_TENSOR_ATTN_RES_QUERY, "weight", i), {n_embd, hparams.is_swa(i) ? 1 : 3}, 0);
+                            layer.attn_res_query = create_tensor(tn(LLM_TENSOR_ATTN_RES_QUERY, "weight", i), {n_embd, hparams.is_swa(i) ? 1 : 3}, TENSOR_NO_SCALE);
                         }
-                        layer.ffn_res_query = create_tensor(tn(LLM_TENSOR_FFN_RES_QUERY, "weight", i), {n_embd}, 0);
+                        layer.ffn_res_query = create_tensor(tn(LLM_TENSOR_FFN_RES_QUERY, "weight", i), {n_embd}, TENSOR_NO_SCALE);
 
                         // MoE
                         layer.ffn_norm         = create_tensor(tn(LLM_TENSOR_FFN_NORM,         "weight", i), {n_embd}, 0);
@@ -6494,7 +6543,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         for (uint32_t il = hparams.inkling2_loop_start; il < hparams.inkling2_loop_end; ++il) {
                             auto & l = inkling2_loop_layers[il - hparams.inkling2_loop_start];
                             // the q, k, v and ffn message queries
-                            l.msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, llama_inkling2_loop_layer::COUNT}, 0);
+                            l.msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, llama_inkling2_loop_layer::COUNT}, TENSOR_NO_SCALE);
                             for (int c = 0; c < llama_inkling2_loop_layer::COUNT; ++c) {
                                 l.ctrl_down[c]   = create_tensor(tn(down[c],   "weight", il), {2*n_embd, rank}, 0);
                                 l.ctrl_gain[c]   = create_tensor(tn(gain[c],   "weight", il), {rank, n_embd}, 0);
@@ -8282,7 +8331,8 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.ffn_post_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", i), {n_embd}, 0);
 
                         // MoE router
-                        layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, TENSOR_NOT_REQUIRED);
+                        layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert},
+                            TENSOR_NOT_REQUIRED | TENSOR_NO_SCALE);
                         bool has_expert = layer.ffn_gate_inp != nullptr;
 
                         // norm
@@ -12238,7 +12288,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
                         layer.ssm_conv1d   = create_tensor(tn(LLM_TENSOR_SSM_CONV1D,   "weight", i), {d_conv, n_qk}, 0);
                         layer.ssm_conv1d_b = create_tensor(tn(LLM_TENSOR_SSM_CONV1D,   "bias",   i), {n_qk}, 0);
-                        z.cca_conv_grp     = create_tensor(tn(LLM_TENSOR_CCA_CONV_GRP, "weight", i), {n_embd_head, n_embd_head, n_group, d_conv}, 0);
+                        z.cca_conv_grp     = create_tensor(tn(LLM_TENSOR_CCA_CONV_GRP, "weight", i), {n_embd_head, n_embd_head, n_group, d_conv}, TENSOR_NO_SCALE);
                         z.cca_conv_grp_b   = create_tensor(tn(LLM_TENSOR_CCA_CONV_GRP, "bias",   i), {n_qk}, 0);
                         z.cca_temp         = create_tensor(tn(LLM_TENSOR_CCA_TEMP,     "weight", i), {n_head_kv}, 0);
 
@@ -14846,6 +14896,11 @@ bool llama_model::has_tensor_overrides() const {
     return pimpl->has_tensor_overrides;
 }
 
+ggml_tensor * llama_model::get_weight_scale(const ggml_tensor * weight) const {
+    const auto found = pimpl->weight_scales.find(weight);
+    return found == pimpl->weight_scales.end() ? nullptr : found->second;
+}
+
 const ggml_tensor * llama_model::get_tensor(const char * name) const {
     auto it = std::find_if(tensors_by_name.begin(), tensors_by_name.end(),
             [name](const std::pair<std::string, ggml_tensor *> & it) {
@@ -15135,6 +15190,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
 }
 
 ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+    params.res->set_weight_model(this);
     std::unique_ptr<llm_graph_context> llm;
 
     switch (arch) {

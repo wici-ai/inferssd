@@ -1424,18 +1424,49 @@ ggml_tensor * llm_graph_context::build_cvec(
     return cvec->apply_to(ctx0, cur, il);
 }
 
+ggml_tensor * llm_graph_context::get_weight_scale(const ggml_tensor * weight) const {
+    if (!weight) { return nullptr; }
+    const auto * model = res->get_weight_model();
+    const auto * other = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
+    const auto find = [&](const ggml_tensor * key) {
+        auto * scale = model ? model->get_weight_scale(key) : nullptr;
+        return scale || !other ? scale : other->get_weight_scale(key);
+    };
+    if (auto * scale = find(weight)) { return scale; }
+    const auto * origin = weight->view_src;
+    auto * scale = origin ? find(origin) : nullptr;
+    if (!scale || ggml_is_scalar(scale)) { return scale; }
+    if (weight->view_offs == 0 && weight->ne[0] == origin->ne[0] && weight->ne[1] == origin->ne[1] &&
+            weight->ne[2] == origin->ne[2] && weight->nb[0] == origin->nb[0] && weight->nb[1] == origin->nb[1]) {
+        return scale;
+    }
+    // A contiguous row subrange retains the corresponding channels of its
+    // source projection. A stride or transpose can change their meaning.
+    if (ggml_n_dims(origin) <= 2 && weight->ne[0] == origin->ne[0] && weight->nb[1] == origin->nb[1] &&
+            ggml_is_contiguous(weight) && weight->view_offs % origin->nb[1] == 0) {
+        const size_t first = weight->view_offs / origin->nb[1];
+        if (first <= size_t(scale->ne[0]) && size_t(weight->ne[1]) <= size_t(scale->ne[0]) - first) {
+            return ggml_view_1d(ctx0, scale, weight->ne[1], first * scale->nb[0]);
+        }
+    }
+    throw std::runtime_error("unsupported view of a row-scaled GGUF weight: " + std::string(origin->name));
+}
+
+ggml_tensor * llm_graph_context::build_weight_mm(ggml_tensor * w, ggml_tensor * cur, ggml_tensor * w_s, ggml_prec prec) const {
+    if (!w_s) { w_s = get_weight_scale(w); }
+    ggml_tensor * res = ggml_mul_mat(ctx0, w, cur);
+    if (prec != GGML_PREC_DEFAULT) {
+        ggml_mul_mat_set_prec(res, prec);
+    }
+    return w_s ? ggml_mul(ctx0, res, w_s) : res;
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,
           ggml_tensor * w_s,
             ggml_prec   prec) const {
-    ggml_tensor * res = ggml_mul_mat(ctx0, w, cur);
-    if (prec != GGML_PREC_DEFAULT) {
-        ggml_mul_mat_set_prec(res, prec);
-    }
-    if (w_s) {
-        res = ggml_mul(ctx0, res, w_s);
-    }
+    ggml_tensor * res = build_weight_mm(w, cur, w_s, prec);
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
@@ -1463,6 +1494,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * cur, // ggml_tensor * b
           ggml_tensor * ids,
           ggml_tensor * w_s) const {
+    if (!w_s) { w_s = get_weight_scale(w); }
     ggml_tensor * res = ggml_mul_mat_id(ctx0, w, cur, ids);
     if (w_s) {
         ggml_tensor * selected = w_s;
@@ -1791,8 +1823,7 @@ llama_expert_gating_func_type gating_op,
     }
     // a router that reads the stream as it is has no norm of its own
     ggml_tensor * x = next_norm ? build_norm(ffn_inp, next_norm, nullptr, LLM_NORM_RMS, il) : ffn_inp;
-    ggml_tensor * logits = build_lora_mm(next_gate_inp, x);
-    ggml_prec_set_acc(logits, GGML_PREC_F32);
+    ggml_tensor * logits = build_lora_mm(next_gate_inp, x, nullptr, GGML_PREC_F32);
     ggml_tensor * probs = nullptr;
     switch (gating_op) {
         case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:       probs = ggml_soft_max(ctx0, logits); break;
@@ -1928,10 +1959,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * logits = nullptr;
 
     if (probs_in == nullptr) {
-        logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
-        if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS) {
-            ggml_prec_set_acc(logits, GGML_PREC_F32);
-        }
+        logits = build_lora_mm(gate_inp, cur, nullptr, gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS ?
+            GGML_PREC_F32 : GGML_PREC_DEFAULT); // [n_expert, n_tokens]
         cb(logits, "ffn_moe_logits", il);
     } else {
         logits = probs_in;
@@ -2217,6 +2246,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 
+    if (gate_up_exps) {
+        if (auto * merged_scale = get_weight_scale(gate_up_exps)) { up_exps_s = merged_scale; }
+    } else if (!up_exps_s) {
+        up_exps_s = get_weight_scale(up_exps);
+    }
+    if (!gate_exps_s) { gate_exps_s = get_weight_scale(gate_exps); }
+    if (!down_exps_s) { down_exps_s = get_weight_scale(down_exps); }
     const bool run_grouped = cpu_sink_decode || cpu_sink_prefill;
     bool measure_grouped = false;
     llama_ssd::expert_validation adapted;

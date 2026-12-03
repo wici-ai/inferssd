@@ -258,10 +258,7 @@ ggml_tensor * llm_build_inkling2::build_layer(int il, int ip, ggml_tensor * cur,
     }
     cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
 
-    auto * logits = build_lora_mm(layer.ffn_gate_inp, cur, layer.ffn_gate_inp_s);
-    if (logits->op == GGML_OP_MUL_MAT) {
-        ggml_mul_mat_set_prec(logits, GGML_PREC_F32);
-    }
+    auto * logits = build_lora_mm(layer.ffn_gate_inp, cur, layer.ffn_gate_inp_s, GGML_PREC_F32);
     cb(logits, "ffn_moe_logits", il);
 
     cur = build_moe_ffn(cur,
@@ -307,10 +304,7 @@ void llm_build_inkling2::build_output(ggml_tensor * cur, const std::vector<ggml_
     res->t_embd = cur;
 
     // lm_head
-    cur = build_lora_mm(model.output, cur);
-    if (cur->op == GGML_OP_MUL_MAT) {
-        ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
-    }
+    cur = build_lora_mm(model.output, cur, nullptr, GGML_PREC_F32);
 
     if (hparams.f_final_logit_softcapping != 0.0f) {
         const float cap = hparams.f_final_logit_softcapping;

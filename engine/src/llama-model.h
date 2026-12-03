@@ -1019,6 +1019,7 @@ struct llama_model {
 
     std::vector<llama_layer> layers;
 
+
     //Dense linear projections for SentenceTransformers models like embeddinggemma
     // For Sentence Transformers models structure see
     // https://sbert.net/docs/sentence_transformer/usage/custom_models.html#structure-of-sentence-transformer-models
@@ -1107,6 +1108,7 @@ struct llama_model {
 
     // TODO: move this to new llm_arch_model_i interface
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
+    ggml_tensor * get_weight_scale(const ggml_tensor * weight) const;
 
 private:
     llama_model_params params;

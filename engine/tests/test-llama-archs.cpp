@@ -1481,8 +1481,8 @@ struct test_temp_directory {
 
 // Compare an explicit GGUF scale table with the same powers of two folded into
 // each row of a dense weight or each row of each expert.
-static void save_row_scaled_llama(const llama_model & model, const gguf_context * kv, const std::string & path, bool moe, bool fold) {
-    const auto * w = moe ? model.layers[0].ffn_down_exps : model.layers[0].ffn_down;
+static void save_row_scaled_weight(const llama_model & model, const gguf_context * kv, const std::string & path,
+        const ggml_tensor * w, bool fold) {
     GGML_ASSERT(w && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w));
     const size_t n_rows = size_t(w->ne[1] * w->ne[2]);
     const size_t bytes = ggml_nbytes(w) + n_rows * sizeof(float) + 3 * (ggml_tensor_overhead() + GGML_MEM_ALIGN);
@@ -1584,8 +1584,14 @@ static int test_file_ssd(llm_arch target, size_t seed) {
                         save_model_file(model.get(), meta.get(), path + ".legacy", false, true);
                     }
                     if (arch == LLM_ARCH_LLAMA) {
-                        save_row_scaled_llama(*model, meta.get(), path + ".scaled", moe, false);
-                        save_row_scaled_llama(*model, meta.get(), path + ".folded", moe, true);
+                        const auto * weight = moe ? model->layers[0].ffn_down_exps : model->layers[0].ffn_down;
+                        save_row_scaled_weight(*model, meta.get(), path + ".scaled", weight, false);
+                        save_row_scaled_weight(*model, meta.get(), path + ".folded", weight, true);
+                    }
+                    if ((arch == LLM_ARCH_LLAMA && !moe) || arch == LLM_ARCH_DEEPSEEK2) {
+                        const auto * weight = arch == LLM_ARCH_LLAMA ? model->output : model->layers[0].wq_a;
+                        save_row_scaled_weight(*model, meta.get(), path + ".projection.scaled", weight, false);
+                        save_row_scaled_weight(*model, meta.get(), path + ".projection.folded", weight, true);
                     }
                 }
                 const auto evaluate = [&](const std::string & input, uint64_t weight_budget) {
@@ -1600,16 +1606,22 @@ static int test_file_ssd(llm_arch target, size_t seed) {
                     }
                     return get_test_outputs(model.get(), ctx.get(), tokens, encode);
                 };
-                if (arch == LLM_ARCH_LLAMA) {
-                    const auto folded = evaluate(path + ".folded", 0);
-                    const auto scaled = evaluate(path + ".scaled", 0);
+                const auto compare_scales = [&](const std::string & stem) {
+                    const auto folded = evaluate(path + stem + ".folded", 0);
+                    const auto scaled = evaluate(path + stem + ".scaled", 0);
                     log.counters = nullptr;
-                    const auto direct_scaled = evaluate(path + ".scaled", budget);
+                    const auto direct_scaled = evaluate(path + stem + ".scaled", budget);
                     if (scaled.empty() || !(nmse(folded, scaled) < 1e-8) || scaled != direct_scaled ||
                             !log.counters.is_object() || log.counters.at("direct_read_bytes") == 0 ||
                             log.counters.at("peak_weight_bytes") > budget) {
                         throw std::runtime_error("GGUF output-channel scales disagree with their folded weights");
                     }
+                };
+                if (arch == LLM_ARCH_LLAMA) {
+                    compare_scales("");
+                }
+                if ((arch == LLM_ARCH_LLAMA && !moe) || arch == LLM_ARCH_DEEPSEEK2) {
+                    compare_scales(".projection");
                 }
                 const auto resident = evaluate(path, 0);
                 log.counters = nullptr;
