@@ -28,6 +28,15 @@ bool ggml_ssd_tensor_upload(const struct ggml_tensor * src, struct ggml_tensor *
 
 struct ggml_ssd_node;
 struct ggml_cplan;
+
+enum {
+    GGML_SSD_STAGED_DEVICE = 1 << 12,
+    GGML_SSD_STAGED_BLAS   = 1 << 13,
+};
+// The scheduler may select a device that borrows staged rows and an optional BLAS
+// fallback. The CPU split still owns the file buffer and can complete the whole op.
+GGML_API void ggml_backend_sched_set_ssd_staged_backends(ggml_backend_sched_t sched,
+        ggml_backend_t device, ggml_backend_t blas);
 struct ggml_ssd_blas {
     ggml_backend_t backend;
     // SIZE_MAX means the resident BLAS provider does not accept these dimensions/types.

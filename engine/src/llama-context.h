@@ -74,6 +74,7 @@ struct llama_context {
     void drop_scheduler();
     // A new scheduler and graph results holding graphs of up to `max_nodes` nodes, nothing reserved yet.
     void make_scheduler(size_t max_nodes);
+    void attach_scheduler_ssd();
     // A stand-in graph of `ubatch` tokens over `horizon` positions reserved in a new scheduler: false, and none, when it
     // does not fit.
     bool reserve_graph_ubatch(uint32_t ubatch, uint32_t horizon);
@@ -466,6 +467,8 @@ private:
     bool sched_need_reserve = true;
 
     ggml_backend_t backend_cpu = nullptr;
+    ggml_backend_t ssd_staged_device = nullptr;
+    ggml_backend_t ssd_staged_blas = nullptr;
     std::vector<ggml_backend_ptr> backends;
 
     // training

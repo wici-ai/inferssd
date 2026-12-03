@@ -97,7 +97,7 @@ bool reject_after_first_tile(ggml_backend_t backend, ggml_tensor * output, const
 }
 
 std::vector<float> run(ggml_backend_t cpu, const fixture & source, int64_t width, int64_t rows, int64_t tokens,
-        observation & io) {
+        observation & io, ggml_backend_t device = nullptr, bool plan_tile = false, bool op_offload = true) {
     context_ptr context(ggml_init({4 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true}), ggml_free);
     auto * weight = ggml_new_tensor_2d(context.get(), GGML_TYPE_BF16, width, rows);
     auto * input = ggml_new_tensor_2d(context.get(), GGML_TYPE_F32, width, tokens);
@@ -117,9 +117,20 @@ std::vector<float> run(ggml_backend_t cpu, const fixture & source, int64_t width
     std::vector<float> activations(width * tokens);
     for (size_t i = 0; i < activations.size(); ++i) { activations[i] = float(int(i % 17) - 8) / 64.0f; }
     ggml_backend_tensor_set(input, activations.data(), 0, ggml_nbytes(input));
+    ggml_backend_t backends[] = { device, cpu };
+    std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> sched(
+        device ? ggml_backend_sched_new(backends, nullptr, 2, 16, false, op_offload) : nullptr,
+        ggml_backend_sched_free);
+    if (sched) {
+        ggml_backend_sched_set_ssd_staged_backends(sched.get(), device, nullptr);
+    } else if (plan_tile) {
+        output->flags |= GGML_SSD_STAGED_DEVICE; // Inject a scheduler plan for portable fallback coverage.
+    }
     ggml_log_set(record, &io);
-    const auto result = ggml_backend_graph_compute(cpu, graph);
+    const auto result = sched ? ggml_backend_sched_graph_compute(sched.get(), graph) :
+        ggml_backend_graph_compute(cpu, graph);
     ggml_log_set(nullptr, nullptr);
+    require(bool(output->flags & GGML_SSD_STAGED_DEVICE) == plan_tile, "scheduler tile placement follows policy");
     require(result == GGML_STATUS_SUCCESS, "native SSD graph executes after optional accelerator refusal");
     std::vector<float> saved(rows * tokens);
     ggml_backend_tensor_get(output, saved.data(), 0, ggml_nbytes(output));
@@ -175,19 +186,24 @@ void verify(bool on_metal) {
     const auto phase = reinterpret_cast<ggml_ssd_batch_phase_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_ssd_batch_phase"));
     require(bind && set_batch && phase && bind(cpu.get(), &services), "bind ordinary CPU staged runtime callbacks");
 
-    observation baseline, late_refusal, decode;
+    observation baseline, late_refusal, decode, disabled;
     const auto reference = run(cpu.get(), file, width, rows, tokens, baseline);
     const ggml_ssd_batch injection{metal.get(), reject_after_first_tile, 0};
     set_batch(cpu.get(), &injection);
     phase(cpu.get(), true);
-    const auto recovered = run(cpu.get(), file, width, rows, tokens, late_refusal);
+    const auto recovered = run(cpu.get(), file, width, rows, tokens, late_refusal, metal.get(), true);
     require(attempts == 1 && first_tile_completed, "optional first tile completed before simulated late refusal");
     require(std::memcmp(reference.data(), recovered.data(), reference.size() * sizeof(float)) == 0,
         "the CPU overwrites every output with its original result");
     require(baseline.calls && late_refusal.calls == baseline.calls && late_refusal.bytes == baseline.bytes,
         "late refusal reuses the existing staged file reads");
+    if (metal) {
+        const auto cpu_control = run(cpu.get(), file, width, rows, tokens, disabled, metal.get(), false, false);
+        require(attempts == 1 && cpu_control == reference && disabled.bytes == baseline.bytes,
+            "the scheduler's host operation policy disables staged device work");
+    }
     phase(cpu.get(), false);
-    const auto decode_control = run(cpu.get(), file, width, rows, tokens, decode);
+    const auto decode_control = run(cpu.get(), file, width, rows, tokens, decode, metal.get(), true);
     require(attempts == 1 && decode_control == reference && decode.calls == baseline.calls && decode.bytes == baseline.bytes,
         "decode keeps the CPU path even when the batch callback is bound");
     std::printf("staged GPU fallback: %s, %zu output values and %" PRIu64 " direct bytes\n",

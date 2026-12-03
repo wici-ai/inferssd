@@ -428,6 +428,7 @@ llama_context::llama_context(
                     if (compute) {
                         const ggml_ssd_batch batch{backend.get(), compute, ssd_runtime->services.gpu_reserve_bytes};
                         set_batch(backend_cpu, &batch);
+                        ssd_staged_device = backend.get();
                     }
                     break;
                 }
@@ -442,6 +443,7 @@ llama_context::llama_context(
                     if (get_blas) {
                         if (const auto * provider = get_blas(backend.get())) {
                             set_blas(backend_cpu, provider);
+                            ssd_staged_blas = backend.get();
                             break;
                         }
                     }
@@ -1408,7 +1410,7 @@ void llama_context::sched_reserve() {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
                 cparams.pipeline_parallel = false;
                 sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
-    if (ssd_runtime) { ssd_runtime->stream.attach(sched.get()); }
+                attach_scheduler_ssd();
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
             }
             if (!gf) {
@@ -1703,8 +1705,13 @@ void llama_context::make_scheduler(size_t max_nodes) {
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
 
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
-    if (ssd_runtime) { ssd_runtime->stream.attach(sched.get()); }
+    attach_scheduler_ssd();
     sched_max_nodes = max_nodes;
+}
+
+void llama_context::attach_scheduler_ssd() {
+    if (ssd_runtime) { ssd_runtime->stream.attach(sched.get()); }
+    ggml_backend_sched_set_ssd_staged_backends(sched.get(), ssd_staged_device, ssd_staged_blas);
 }
 
 void llama_context::drop_scheduler() {

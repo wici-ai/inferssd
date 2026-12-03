@@ -12,6 +12,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
+#include "ggml-ssd/stream/cpu-weights.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -848,6 +849,8 @@ struct ggml_backend_sched {
     size_t context_buffer_size;
 
     bool op_offload;
+    ggml_backend_t ssd_staged_device;
+    ggml_backend_t ssd_staged_blas;
     const struct ggml_backend_sched_ssd_hooks * ssd_hooks;
     void * ssd_userdata;
 
@@ -1287,6 +1290,27 @@ static void ggml_backend_sched_stream_read(ggml_backend_sched_t sched, struct gg
     sched->n_stream++;
 }
 
+static void ggml_backend_sched_plan_staged_op(ggml_backend_sched_t sched, ggml_tensor * node) {
+    node->flags &= ~(GGML_SSD_STAGED_DEVICE | GGML_SSD_STAGED_BLAS);
+    if (!sched->op_offload || tensor_backend_id(node) != sched->n_backends - 1 ||
+            node->op != GGML_OP_MUL_MAT) {
+        return;
+    }
+    const auto * weight = node->src[0]->view_src ? node->src[0]->view_src : node->src[0];
+    const auto * input = node->src[1]->view_src ? node->src[1]->view_src : node->src[1];
+    if (!weight->buffer || weight->buffer->usage != GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT ||
+            (input->buffer && input->buffer->usage == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT)) {
+        return;
+    }
+    if (sched->ssd_staged_device && ggml_backend_supports_op(sched->ssd_staged_device, node) &&
+            ggml_backend_offload_op(sched->ssd_staged_device, node)) {
+        node->flags |= GGML_SSD_STAGED_DEVICE;
+    }
+    if (sched->ssd_staged_blas && ggml_backend_supports_op(sched->ssd_staged_blas, node)) {
+        node->flags |= GGML_SSD_STAGED_BLAS;
+    }
+}
+
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend; stops after
 // the first pass when a pre-allocated tensor cannot be placed (sched->unplaceable)
 static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
@@ -1583,6 +1607,12 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
         if (sched->ctx == NULL) {
             GGML_ABORT("%s: failed to initialize context\n", __func__);
         }
+    }
+
+    // A staged matmul borrows operands from its CPU split. The scheduler chooses
+    // eligible providers without allocating a full device copy of the weights.
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        ggml_backend_sched_plan_staged_op(sched, graph->nodes[i]);
     }
 
     // pass 5: split graph, find tensors that need to be copied
@@ -1954,6 +1984,13 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     }
 
     return true;
+}
+
+void ggml_backend_sched_set_ssd_staged_backends(ggml_backend_sched_t sched,
+        ggml_backend_t device, ggml_backend_t blas) {
+    GGML_ASSERT(sched && !sched->is_alloc);
+    sched->ssd_staged_device = device;
+    sched->ssd_staged_blas = blas;
 }
 
 void ggml_backend_sched_set_ssd_runtime(ggml_backend_sched_t sched,
