@@ -17,6 +17,18 @@ int main() {
     GGML_ASSERT(!common_ssd_refit_device(limits, first, 4096 * mib));
     GGML_ASSERT(!common_ssd_refit_device(limits, second, 512 * mib));
 
+    // On WDDM, observe the resident weights once, then admit only the pending context work.
+    const common_ssd_wddm_startup startup{first, 9109 * mib, 322 * mib, 54 * mib};
+    const ssd::host::ledger_terms startup_ledger;
+    const auto room_after_weights = [&](uint64_t commit) {
+        const auto after_device_work = common_ssd_weight_room(commit, startup.device_work_bytes);
+        return startup_ledger.fit_room(after_device_work, UINT64_MAX, UINT64_MAX).preferred;
+    };
+    GGML_ASSERT(!startup.fits(room_after_weights(332 * mib)));
+    GGML_ASSERT(!startup.fits(room_after_weights(890 * mib - 1)));
+    GGML_ASSERT(startup.fits(room_after_weights(890 * mib)));
+    GGML_ASSERT(startup.fits(room_after_weights(1097 * mib)));
+
     constexpr uint64_t gib = 1024 * mib;
     ssd::host::ledger_terms ledger;
     ledger.margin = 8 * gib;
