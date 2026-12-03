@@ -205,8 +205,6 @@ conditioning encode_text(const char * path, const std::string & prompt, const st
     params.cpuparams_batch.n_threads = batch_threads;
     params.ssd_enabled = true;
     params.ssd_options = std::move(ssd);
-    // Let the shared GGUF fitter size staging against the live host and this request's graph.
-    params.ssd_weight_auto_host_bytes = UINT64_MAX;
     if (reserve_mib >= 0 && llama_supports_gpu_offload()) {
         std::fill(params.fit_params_target.begin(), params.fit_params_target.end(), size_t(reserve_mib) << 20);
     }

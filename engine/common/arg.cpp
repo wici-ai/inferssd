@@ -2377,32 +2377,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_DIO"));
     add_opt(common_arg(
-        {"--ssd-weight-budget-mib"}, "N",
-        "place GGUF weights on SSD with a CPU staging budget of at least 2 MiB",
-        [](common_params & params, int value) {
-            if (value < 2) {
-                throw std::invalid_argument("SSD weight budget must be at least 2 MiB");
-            }
-            params.ssd_weight_budget = uint64_t(value) << 20;
-            params.ssd_enabled = true;
-        }));
-    add_opt(common_arg(
-        {"--ssd-weight-auto-host-bytes"}, "N",
-        "size SSD staging after native model placement, with at most N available host bytes",
-        [](common_params & params, const std::string & value) {
-#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
-            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
-                throw std::invalid_argument("automatic SSD host limit must be a byte count");
-            }
-            params.ssd_weight_auto_host_bytes = std::stoull(value);
-            params.ssd_enabled = true;
-#else
-            GGML_UNUSED(params);
-            GGML_UNUSED(value);
-            throw std::invalid_argument("automatic SSD weight placement requires Linux, macOS, or Windows");
-#endif
-        }));
-    add_opt(common_arg(
         {"--defer-experts"},
         "defer expert mmap residency to reduce load-time host RSS",
         [](common_params & params) {

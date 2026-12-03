@@ -4,6 +4,7 @@
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
+#include "inferssd/options.h"
 #include "log.h"
 #include "llama.h"
 #include "sampling.h"
@@ -1143,6 +1144,9 @@ struct common_init_result::impl {
 
 common_init_result::common_init_result(common_params & params) :
     pimpl(new impl{}) {
+    if (params.ssd_enabled && !params.model.path.empty()) {
+        common_ssd_enable_auto_host_limit(params);
+    }
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
