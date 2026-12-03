@@ -3043,8 +3043,8 @@ static void test_flash_spill_backend(const std::filesystem::path & directory, si
     // F16 gives Llama direct KV inputs, while F32 inserts casts. DeepSeek joins
     // raw and compressed KV, so attention has no direct SSD-backed tensor input.
     for (auto [arch, type, trained, reserve, available] : {
-            std::tuple{LLM_ARCH_LLAMA, GGML_TYPE_F16, 16384u, 8193u, size_t(1024)},
-            std::tuple{LLM_ARCH_LLAMA, GGML_TYPE_F32, 16384u, 8193u, size_t(1024)},
+            std::tuple{LLM_ARCH_LLAMA, GGML_TYPE_F16, 65536u, 8193u, size_t(32) << 20},
+            std::tuple{LLM_ARCH_LLAMA, GGML_TYPE_F32, 65536u, 8193u, size_t(64) << 20},
             std::tuple{LLM_ARCH_DEEPSEEK41, GGML_TYPE_F16, 131072u, 32769u, size_t(42) << 20},
             std::tuple{LLM_ARCH_DEEPSEEK41, GGML_TYPE_F32, 131072u, 32769u, size_t(84) << 20}}) {
         const bool compressed = arch == LLM_ARCH_DEEPSEEK41;
@@ -3095,8 +3095,18 @@ static void test_flash_spill_backend(const std::filesystem::path & directory, si
             return true;
         };
 
-        // Simulate a GPU with too little staging room during the initial fit,
-        // without constraining the physical device while running the fixture.
+        if (arch == LLM_ARCH_LLAMA && type == GGML_TYPE_F16) {
+            auto rejected_options = spill_options(directory, (directory / "flash-insufficient-prefix.jsonl").u8string());
+            auto rejected_params = params;
+            rejected_params.ssd_options = rejected_options.get();
+            reported_device_room measured(gpu, 1024);
+            llama_context_ptr rejected(llama_init_from_model(model.get(), rejected_params));
+            if (rejected) {
+                throw std::runtime_error("KV spill must reject a device that cannot hold its resident prefix and decode workspace");
+            }
+        }
+
+        // Simulate enough room for the resident prefix and decode but too little for full-window staging.
         llama_context_ptr context;
         {
             reported_device_room measured(gpu, available);

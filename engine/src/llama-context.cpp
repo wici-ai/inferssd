@@ -869,11 +869,13 @@ llama_context::context_residency llama_context::fit_context_residency(
     uint32_t cells = target;
     if (!fits(target)) {
         uint32_t unit = step;
-        if (!can_spill && !fits(step)) {
-            unit = 256;
-            if (!fits(unit)) {
+        if (!fits(step)) {
+            // A spill-backed cache must first hold its initial resident chunk.
+            const uint32_t minimum = 256;
+            if (can_spill || !fits(minimum)) {
                 throw std::runtime_error("no room for the minimum resident KV and decode graph");
             }
+            unit = minimum;
         }
         uint32_t low = 1;
         uint32_t high = (target - 1)/unit;
