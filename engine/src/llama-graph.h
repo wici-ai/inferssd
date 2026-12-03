@@ -764,6 +764,7 @@ struct llm_graph_params {
             cpu_sink_prefill == other.cpu_sink_prefill &&
             cpu_sink_prefill_hint == other.cpu_sink_prefill_hint &&
             cpu_sink_runtime == other.cpu_sink_runtime &&
+            cparams.ssd_measure_experts == other.cparams.ssd_measure_experts &&
             cparams.embeddings  == other.cparams.embeddings  &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
@@ -945,7 +946,8 @@ struct llm_graph_context {
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,
               ggml_tensor * cur,
-              ggml_tensor * w_s = nullptr) const;
+              ggml_tensor * w_s = nullptr,
+                ggml_prec   prec = GGML_PREC_DEFAULT) const;
 
     // do mat_mul_id, while optionally apply lora
     ggml_tensor * build_lora_mm_id(

@@ -75,6 +75,15 @@ static ggml_backend_reg two_gpus = {
     /* .context     = */ nullptr,
 };
 
+static void check_split_mode(const char * label, common_params & params, llama_split_mode expected) {
+    const auto mode = common_model_params_to_llama(params).split_mode;
+    if (mode != expected) {
+        throw std::runtime_error(std::string(label) + ": split mode " + std::to_string(mode) + ", expected " +
+                                 std::to_string(expected));
+    }
+    std::printf("%s: split mode %d\n", label, mode);
+}
+
 // The split mode a launch's model parameters take with two such GPUs and no placement of its own.
 static void check_default(const char * label, bool ssd, bool experts, bool explicit_split,
                           llama_split_mode expected) {
@@ -88,12 +97,7 @@ static void check_default(const char * label, bool ssd, bool experts, bool expli
         }
     }
     common_ssd_prepare(params);
-    const auto mode = common_model_params_to_llama(params).split_mode;
-    if (mode != expected) {
-        throw std::runtime_error(std::string(label) + ": split mode " + std::to_string(mode) + ", expected " +
-                                 std::to_string(expected));
-    }
-    std::printf("%s: split mode %d\n", label, mode);
+    check_split_mode(label, params, expected);
 }
 
 int main() {
@@ -122,10 +126,24 @@ int main() {
         two_gpus_name = name;
         std::printf("two %s GPUs\n", name);
         check_default("SSD launch with routed experts", true, true, false, LLAMA_SPLIT_MODE_NONE);
-        // Its layers' matrices are homed for one GPU: split over two, the load refused them.
         check_default("SSD launch without routed experts", true, false, false, LLAMA_SPLIT_MODE_NONE);
         check_default("explicit layer split", true, false, true, LLAMA_SPLIT_MODE_LAYER);
         check_default("launch without the SSD path", false, false, false, LLAMA_SPLIT_MODE_LAYER);
+
+        common_params fitted;
+        fitted.ssd_enabled = true;
+        fitted.ssd_weight_auto_host_bytes = 4ULL << 30;
+        common_ssd_prepare(fitted);
+        check_split_mode("native fit retains both devices", fitted, LLAMA_SPLIT_MODE_LAYER);
+        fitted.main_gpu_explicit = true;
+        check_split_mode("explicit main GPU stays single-device", fitted, LLAMA_SPLIT_MODE_NONE);
+        fitted.main_gpu_explicit = false;
+        fitted.fit_params = false;
+        check_split_mode("disabled fit keeps single-device default", fitted, LLAMA_SPLIT_MODE_NONE);
+        fitted.fit_params = true;
+        fitted.ssd_weight_auto_host_bytes.reset();
+        fitted.ssd_weight_budget = 64ULL << 20;
+        check_split_mode("explicit staging budget retains both devices", fitted, LLAMA_SPLIT_MODE_LAYER);
     }
     return 0;
 }

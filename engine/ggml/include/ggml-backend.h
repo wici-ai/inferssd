@@ -51,6 +51,7 @@ extern "C" {
         GGML_BACKEND_BUFFER_USAGE_WEIGHTS = 1,
         GGML_BACKEND_BUFFER_USAGE_COMPUTE = 2,
         GGML_BACKEND_BUFFER_USAGE_SSD_KV = 3, // CPU-mapped KV that accelerators must stage
+        GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT = 4, // file extents materialized by the CPU executor
     };
 
     GGML_API const char *                   ggml_backend_buffer_name          (ggml_backend_buffer_t buffer);
@@ -380,8 +381,9 @@ extern "C" {
     // A streamed weight is a weight in host memory whose matrix products a GPU runs at any batch size, its bytes
     // copied in for each graph. stream_home: whether the weight (a matrix in a host buffer) is one. stream_place: the
     // input copies of the graph's streamed weights, in the order the splits copy them, placed by the runtime (it
-    // allocates each one in memory of its own, which ggml-alloc then leaves alone); false leaves them to ggml-alloc and
-    // stream_copy is not called for them. stream_copy: the weight's bytes in its copy (item: its index in that order)
+    // allocates each one in memory of its own, which ggml-alloc then leaves alone). A refused file placement is
+    // rescheduled on the CPU before execution, unless an explicit placement cannot run there. Ordinary host copies
+    // still use ggml-alloc when placement is refused. stream_copy: the weight's bytes in its copy (item: its index)
     // before the work the backend queues next. stream_release: the work queued on the backend that reads the item's
     // copy is all queued.
     struct ggml_backend_sched_ssd_hooks {

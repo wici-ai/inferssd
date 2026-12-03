@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ssd/options.h"
+#include "llama-ext.h"
 
 #include <cstdio>
 #include <fstream>
@@ -40,6 +41,35 @@ int main() {
     context.reset();
     require(bool(independent->events->event("ssd.io.read", "{\"bytes\":8192}")), "other context closed this writer");
     independent.reset();
+
+    const llama_ssd_override target[] = {
+        {"expert.source", "[\"target.gguf\"]"}, {"host.headroom_mib", "1024"},
+#if defined(__APPLE__)
+        {"host.budget_mib", "65536"},
+#endif
+    };
+    options = llama_ssd_options_create(nullptr, target, sizeof(target) / sizeof(*target), first.c_str(), error, sizeof(error));
+    require(options, error);
+    auto * auxiliary = llama_ssd_options_for_auxiliary_context(options);
+    require(auxiliary && llama_ssd_options_has_experts(options) && !llama_ssd_options_has_experts(auxiliary),
+        "the auxiliary model inherited the target's experts or changed the target settings");
+    require(llama_ssd_options_can_infer_experts(auxiliary) && auxiliary->telemetry_file.empty() && !auxiliary->layer_events,
+        "the auxiliary model could not select its own experts or inherited target telemetry");
+    require(*auxiliary->settings.integer("host.headroom_mib") == 1024, "the auxiliary model lost configured host headroom");
+#if defined(__APPLE__)
+    require(*auxiliary->settings.integer("host.budget_mib") == 65536, "the auxiliary model lost its host envelope");
+#endif
+    llama_ssd_options_free(auxiliary);
+    llama_ssd_options_free(options);
+
+    const llama_ssd_override experts_disabled[] = {{"expert.source", "[]"}};
+    options = llama_ssd_options_create(nullptr, experts_disabled, 1, nullptr, error, sizeof(error));
+    require(options, error);
+    auxiliary = llama_ssd_options_for_auxiliary_context(options);
+    require(auxiliary && !llama_ssd_options_has_experts(auxiliary) && !llama_ssd_options_can_infer_experts(auxiliary),
+        "the auxiliary snapshot replaced an explicit request to disable expert sources");
+    llama_ssd_options_free(auxiliary);
+    llama_ssd_options_free(options);
 
     // Without layer events the file still gets the settings and the contract line, and the executors get no writer.
     const std::string quiet = std::string(directory) + "/quiet.jsonl";

@@ -791,6 +791,7 @@ static ggml_backend_buffer_t ggml_backend_metal_device_buffer_mapped_transient(g
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
 
     ggml_metal_buffer_t res = ggml_metal_buffer_map_ext(ctx_dev, ptr, size, max_tensor_size, false);
+    if (!res) { return nullptr; }
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx_dev);
 
@@ -980,6 +981,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
         return (void *)ssd::gpu::graph_lane_provider;
     }
     if (strcmp(name, "ggml_backend_ssd_dev_shares_host_memory") == 0) {
+        return (void *)ggml_backend_metal_device_shares_host_memory;
+    }
+    if (strcmp(name, "ggml_backend_ssd_dev_ungated_relu_sqr") == 0) {
         return (void *)ggml_backend_metal_device_shares_host_memory;
     }
     if (strcmp(name, "ggml_backend_dev_buffer_type_growable") == 0) {

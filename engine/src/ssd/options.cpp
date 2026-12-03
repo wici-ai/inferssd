@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "options.h"
+#include "dense-homes.h"
+#include "../llama-ext.h"
+#include "ggml-ssd/host/room.h"
+#if defined(__APPLE__) || defined(_WIN32)
+#include "ggml-ssd/host/ledger-native.h"
+#elif defined(__linux__)
+#include "ggml-ssd/host/ledger.h"
+#endif
 #include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/gpu/transport.h"
 #if defined(LLAMA_SSD_STORE)
@@ -104,8 +112,106 @@ void llama_ssd_options_set_layer_events(llama_ssd_options * options, bool enable
 
 void llama_ssd_options_free(llama_ssd_options * options) { delete options; }
 
+llama_ssd_options * llama_ssd_options_for_auxiliary_context(const llama_ssd_options * options) {
+    if (!options) {
+        return nullptr;
+    }
+    try {
+        auto debug = options->debug;
+        debug.trace = debug.profile = false;
+        auto settings = options->settings;
+        settings.clear_model_expert_sources();
+        return new llama_ssd_options{std::move(settings), std::move(debug), {}, false};
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
+}
+
 bool llama_ssd_options_has_experts(const llama_ssd_options * options) {
     return options && !options->settings.sources()->empty();
+}
+
+bool llama_ssd_options_can_infer_experts(const llama_ssd_options * options) {
+    const auto * source = options ? options->settings.find("expert.source") : nullptr;
+    return source && source->origin == "default";
+}
+
+bool llama_ssd_options_make_empty_expert_source_explicit(llama_ssd_options & options, const char * option) {
+    return options.settings.make_empty_expert_source_explicit(option);
+}
+
+llama_ssd_options * llama_ssd_options_with_expert_sources(const llama_ssd_options * options,
+        const std::vector<std::string> & paths) {
+    if (!llama_ssd_options_can_infer_experts(options) || paths.empty()) {
+        return nullptr;
+    }
+    auto selected = std::make_unique<llama_ssd_options>(*options);
+    selected->settings.use_model_expert_sources(paths);
+    return selected.release();
+}
+
+llama_ssd_host_fit_limits llama_ssd_host_fit(const llama_ssd_options * options,
+        uint64_t planned_device_commit, uint64_t caller_cap, uint64_t host_work) {
+    uint64_t envelope = UINT64_MAX;
+    uint64_t system = UINT64_MAX;
+    uint64_t system_shortage = 0;
+    uint64_t envelope_shortage = 0;
+#if defined(__linux__)
+    GGML_UNUSED(planned_device_commit);
+    ssd::host::room measured;
+    if (!ssd_host_ledger::placement_terms(measured)) {
+        throw std::runtime_error("cannot read live host memory for automatic SSD weight placement");
+    }
+    system = measured.available;
+    if (measured.cgroup != ssd::host::room_unreadable) { envelope = measured.cgroup_surplus; }
+#else
+#if defined(__APPLE__) || defined(_WIN32)
+    ssd::host::native_ledger native;
+    if (options) {
+        if (const auto * budget = options->settings.integer("host.budget_mib")) {
+            native.budget = uint64_t(*budget) << 20;
+        }
+    }
+    ssd::host::envelopes process_limits;
+    if (!native.limits(process_limits, false)) {
+        throw std::runtime_error("cannot read the process envelope for automatic SSD weight placement");
+    }
+    envelope = process_limits.placement_room(planned_device_commit, &envelope_shortage);
+#endif
+    if (!llama_ssd_host_room_after_device_fit(system, planned_device_commit, &system_shortage)) {
+        system = UINT64_MAX;
+        if (std::min(caller_cap, envelope) == UINT64_MAX) {
+            throw std::runtime_error("cannot read live host memory for automatic SSD weight placement");
+        }
+    }
+#endif
+    ssd::host::ledger_terms ledger;
+    if (options) {
+        if (const auto * headroom = options->settings.integer("host.headroom_mib")) {
+            ledger.margin = std::max(ledger.reserve, uint64_t(*headroom) << 20);
+        }
+    }
+    const auto limits = ledger.fit_room(system, envelope, caller_cap, host_work, system_shortage, envelope_shortage);
+    return {limits.preferred, limits.hard, limits.preferred_shortage};
+}
+
+uint64_t llama_ssd_device_commit_room(const llama_ssd_options * options, uint64_t pending_bytes) {
+#if defined(_WIN32)
+    const auto owner = host_owner();
+    const auto client = owner->make_client();
+    if (!client) {
+        return 0;
+    }
+    const auto * reserve = options ? options->settings.integer("vram.reserve_mib") : nullptr;
+    const auto * headroom = options ? options->settings.integer("host.headroom_mib") : nullptr;
+    const auto room = llama_dense_homes::commit_room({client.value.get(),
+            ssd::host::add(pending_bytes, (reserve ? *reserve : 0) << 20), 0, 0, (headroom ? *headroom : 0) << 20});
+    return room ? room->spare : 0;
+#else
+    GGML_UNUSED(options);
+    GGML_UNUSED(pending_bytes);
+    return UINT64_MAX;
+#endif
 }
 
 bool llama_ssd_check_environment(char * error, size_t size) {
@@ -201,10 +307,10 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
         throw std::runtime_error("GPU backend has no compatible SSD provider table");
     }
     const auto * transport = provider->transport;
-    if (transport && (transport->version != 3 || transport->size != sizeof(*transport) ||
+    if (transport && (transport->version != ssd::gpu::transport_version || transport->size != sizeof(*transport) ||
             transport->runtime_services_size != sizeof(services) || !transport->create ||
             !transport->quiesce || !transport->destroy || !transport->stream_plan || !transport->stream_use ||
-            !transport->stream_release || !transport->stream_files)) {
+            !transport->stream_release || !transport->stream_files || !transport->stream_wait_stats)) {
         throw std::runtime_error("GPU backend has no compatible context transport table");
     }
     // Without routed experts a GPU that has no transport adds nothing: the backend's own rules place the weights.
@@ -233,6 +339,17 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
     }
     bound->gpu = provider;
     bound->gpu_device = device;
+    using supports_ungated = bool (*)(ggml_backend_dev_t);
+    const auto ungated = reinterpret_cast<supports_ungated>(
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_ungated_relu_sqr"));
+    const auto ungated_prefill = reinterpret_cast<supports_ungated>(
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_ungated_relu_sqr_prefill"));
+    bound->gpu_ungated_relu_sqr = provider->residency
+        ? ungated_prefill && ungated_prefill(dev)
+        : provider->device_is_unified(device) && ungated && ungated(dev);
+    const auto ungated_decode = reinterpret_cast<supports_ungated>(
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_ungated_relu_sqr_decode"));
+    bound->gpu_ungated_relu_sqr_decode = provider->residency && ungated_decode && ungated_decode(dev);
     char error[512] {};
     // The transport streams the weights the context keeps in host memory to the GPU, with routed experts or without.
     if (transport) {

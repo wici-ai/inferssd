@@ -155,18 +155,25 @@ set(query_absent_model ${CMAKE_CURRENT_BINARY_DIR}/absent.gguf)
 add_test(NAME ssd_query_schema COMMAND test-ssd-backend-free-query --ssd-schema)
 add_test(NAME ssd_query_schema_underscore COMMAND test-ssd-backend-free-query --ssd_schema)
 add_test(NAME ssd_query_model_facts COMMAND test-ssd-backend-free-query --ssd-model-facts ${query_absent_model})
+add_test(NAME ssd_query_hub_plan COMMAND test-ssd-backend-free-query --ssd-hub-plan
+    [=[{"files":["draft-Model-Q4_0.gguf","lora-Model-Q4_0.gguf","Model-Q4_0.gguf"],"quant":"Q4_0","filename":"","auto_projector":false,"require_unique":true}]=])
+add_test(NAME ssd_query_hub_plan_ambiguous COMMAND test-ssd-backend-free-query --ssd-hub-plan
+    [=[{"files":["Other-Q4_0.gguf","Model-Q4_0.gguf"],"quant":"Q4_0","filename":"","auto_projector":false,"require_unique":true}]=])
 add_test(NAME ssd_query_version COMMAND test-ssd-backend-free-query --version)
 set_tests_properties(ssd_query_schema ssd_query_schema_underscore PROPERTIES PASS_REGULAR_EXPRESSION "InferSSD settings v1")
 set_tests_properties(ssd_query_model_facts PROPERTIES PASS_REGULAR_EXPRESSION "absent[.]gguf: ")
+set_tests_properties(ssd_query_hub_plan PROPERTIES PASS_REGULAR_EXPRESSION "\"model\":\\[\"Model-Q4_0[.]gguf\"\\]")
+set_tests_properties(ssd_query_hub_plan_ambiguous PROPERTIES PASS_REGULAR_EXPRESSION "ambiguous GGUF selection")
 set_tests_properties(ssd_query_version PROPERTIES PASS_REGULAR_EXPRESSION "built with ")
-set_tests_properties(ssd_query_schema ssd_query_schema_underscore ssd_query_model_facts ssd_query_version PROPERTIES
+set_tests_properties(ssd_query_schema ssd_query_schema_underscore ssd_query_model_facts
+    ssd_query_hub_plan ssd_query_hub_plan_ambiguous ssd_query_version PROPERTIES
     FAIL_REGULAR_EXPRESSION "attempted to load;unexpected backend")
 # with other arguments, the same options reach the parser, which loads the backends first
 add_test(NAME ssd_query_option_value COMMAND test-ssd-backend-free-query --expect-backend --model --ssd-schema)
 add_test(NAME ssd_query_mixed_args COMMAND test-ssd-backend-free-query --expect-backend --ssd-schema --help)
 add_test(NAME ssd_query_facts_mixed COMMAND test-ssd-backend-free-query --expect-backend --ssd-model-facts absent.gguf -v)
 inferssd_ci_test(test-ssd-backend-free-query
-    ssd_query_schema ssd_query_schema_underscore ssd_query_model_facts ssd_query_version
+    ssd_query_schema ssd_query_schema_underscore ssd_query_model_facts ssd_query_hub_plan ssd_query_hub_plan_ambiguous ssd_query_version
     ssd_query_option_value ssd_query_mixed_args ssd_query_facts_mixed)
 
 add_executable(test-moe-common-dynamic-tier ssd/test-moe-common-dynamic-tier.cpp)
@@ -239,6 +246,39 @@ target_link_libraries(test-gallocr-shared-size PRIVATE ggml)
 add_test(NAME gallocr_shared_size COMMAND test-gallocr-shared-size)
 set_property(TEST gallocr_shared_size PROPERTY LABELS main)
 inferssd_ci_test(test-gallocr-shared-size gallocr_shared_size)
+
+llama_build_and_test(ssd/test-ssd-weight-budget.cpp)
+inferssd_ci_test(test-ssd-weight-budget test-ssd-weight-budget)
+
+llama_build_and_test(ssd/test-dense-residency.cpp)
+target_include_directories(test-dense-residency PRIVATE ../ggml/src ../src)
+inferssd_ci_test(test-dense-residency test-dense-residency)
+
+if (TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
+    add_executable(test-ssd-dense-cache ssd/test-ssd-dense-cache.cpp)
+    target_compile_features(test-ssd-dense-cache PRIVATE cxx_std_17)
+    target_include_directories(test-ssd-dense-cache PRIVATE ../ggml/src)
+    target_link_libraries(test-ssd-dense-cache PRIVATE ggml ggml-cpu ggml-ssd-host ggml-ssd-stream)
+    add_test(NAME ssd_dense_cache_scan COMMAND test-ssd-dense-cache)
+    set_tests_properties(ssd_dense_cache_scan PROPERTIES LABELS main SKIP_RETURN_CODE 77 TIMEOUT 45 ENVIRONMENT "INFERSSD_DEBUG=profile")
+    inferssd_ci_test(test-ssd-dense-cache ssd_dense_cache_scan)
+
+    add_executable(test-ssd-file-placement ssd/test-ssd-file-placement.cpp)
+    target_compile_features(test-ssd-file-placement PRIVATE cxx_std_17)
+    target_include_directories(test-ssd-file-placement PRIVATE ../ggml/src)
+    target_link_libraries(test-ssd-file-placement PRIVATE ggml ggml-cpu ggml-ssd-host ggml-ssd-stream)
+    add_test(NAME ssd_file_placement COMMAND test-ssd-file-placement)
+    set_tests_properties(ssd_file_placement PROPERTIES LABELS main TIMEOUT 60)
+    inferssd_ci_test(test-ssd-file-placement ssd_file_placement)
+
+    add_executable(test-sched-stream-refusal ssd/test-sched-stream-refusal.cpp)
+    target_compile_features(test-sched-stream-refusal PRIVATE cxx_std_17)
+    target_include_directories(test-sched-stream-refusal PRIVATE ../ggml/src)
+    target_link_libraries(test-sched-stream-refusal PRIVATE ggml ggml-cpu ggml-ssd-host ggml-ssd-stream)
+    add_test(NAME sched_stream_refusal COMMAND test-sched-stream-refusal)
+    set_tests_properties(sched_stream_refusal PROPERTIES LABELS main SKIP_RETURN_CODE 77 TIMEOUT 30)
+    inferssd_ci_test(test-sched-stream-refusal sched_stream_refusal)
+endif()
 
 add_executable(test-ssd-runtime-policy ssd/test-ssd-runtime-policy.cpp)
 target_compile_features(test-ssd-runtime-policy PRIVATE cxx_std_17)
@@ -331,7 +371,7 @@ endif()
 if (APPLE OR WIN32)
     add_executable(test-ssd-host-budget ssd/test-ssd-host-budget.cpp)
     target_include_directories(test-ssd-host-budget PRIVATE ../ggml/src)
-    target_link_libraries(test-ssd-host-budget PRIVATE ggml-ssd-host)
+    target_link_libraries(test-ssd-host-budget PRIVATE ggml ggml-cpu ggml-ssd-host ggml-ssd-stream)
     add_test(NAME ssd_host_budget COMMAND test-ssd-host-budget)
     set_tests_properties(ssd_host_budget PROPERTIES LABELS main TIMEOUT 30)
     inferssd_ci_test(test-ssd-host-budget ssd_host_budget)
@@ -431,6 +471,7 @@ if (TARGET ggml-cpu)
         add_test(NAME ssd_kv_spill COMMAND test-ssd-kv-spill)
         inferssd_ci_test(test-ssd-kv-spill ssd_kv_spill)
     endif()
+
     add_executable(test-ssd-settings-telemetry ssd/test-settings-telemetry.cpp)
     target_compile_options(test-ssd-settings-telemetry PRIVATE -UNDEBUG)
     target_include_directories(test-ssd-settings-telemetry PRIVATE ../ggml/src)
@@ -720,6 +761,9 @@ if (TARGET ggml-cpu)
     add_test(NAME ssd_cpu_sink_work_reclaim COMMAND test-ssd-cpu-sink --work-reclaim-tests --threads 2 --ring-experts 2
                     --fixture read_fixed=0 --fixture profile=0)
     set_tests_properties(ssd_cpu_sink_work_reclaim PROPERTIES TIMEOUT 180)
+    if (APPLE)
+        add_test(NAME ssd_cpu_sink_retention_streaming COMMAND test-ssd-cpu-sink --cache-retention-streaming --threads 2 --ring-experts 2)
+    endif ()
     # the prefetch against the GPU tier's residency, with a stand-in tier the executable exports (no GPU)
     add_executable(test-ssd-prefetch-tier ssd/test-ssd-prefetch-tier.cpp)
     target_include_directories(test-ssd-prefetch-tier PRIVATE ../ggml/src ../ggml/src/ggml-cpu ../vendor)
@@ -899,6 +943,40 @@ if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SERVER AND NOT EMSCRIPTEN)
     inferssd_ci_test(test-server-anthropic-stream test-server-anthropic-stream)
 endif()
 
+# The architecture fixture uses private engine APIs. Build its CPU-only executable
+# statically for the Windows DLL test suite, using the parent compiler/toolchain.
+# The normal shared targets keep their package ABI and backend selection.
+if (WIN32 AND BUILD_SHARED_LIBS AND LLAMA_SSD_STORE)
+    include(ExternalProject)
+    set(file_ssd_build "${CMAKE_CURRENT_BINARY_DIR}/file-ssd-static")
+    set(file_ssd_toolchain)
+    if (CMAKE_TOOLCHAIN_FILE)
+        list(APPEND file_ssd_toolchain "-DCMAKE_TOOLCHAIN_FILE:FILEPATH=${CMAKE_TOOLCHAIN_FILE}")
+    endif()
+    ExternalProject_Add(inferssd-file-ssd-static
+        SOURCE_DIR "${CMAKE_SOURCE_DIR}"
+        BINARY_DIR "${file_ssd_build}"
+        EXCLUDE_FROM_ALL TRUE
+        CMAKE_ARGS
+            ${file_ssd_toolchain}
+            "-DCMAKE_SYSTEM_NAME:STRING=${CMAKE_SYSTEM_NAME}"
+            "-DCMAKE_SYSTEM_PROCESSOR:STRING=${CMAKE_SYSTEM_PROCESSOR}"
+            "-DCMAKE_C_COMPILER:FILEPATH=${CMAKE_C_COMPILER}"
+            "-DCMAKE_CXX_COMPILER:FILEPATH=${CMAKE_CXX_COMPILER}"
+            "-DCMAKE_BUILD_TYPE:STRING=${CMAKE_BUILD_TYPE}"
+            "-DGGML_NATIVE:BOOL=${GGML_NATIVE}"
+            "-DGGML_OPENMP:BOOL=${GGML_OPENMP}"
+            -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_SSD_STORE=ON
+            -DLLAMA_OPENSSL=OFF
+        BUILD_COMMAND "${CMAKE_COMMAND}" --build <BINARY_DIR> --config $<CONFIG> --target test-llama-archs
+        BUILD_ALWAYS TRUE
+        INSTALL_COMMAND "")
+    add_test(NAME test-llama-archs-file-ssd COMMAND "${CMAKE_CTEST_COMMAND}"
+        --test-dir "${file_ssd_build}" -C $<CONFIG> --no-tests=error --output-on-failure
+        -R "^test-llama-archs-file-ssd$")
+    inferssd_ci_test(inferssd-file-ssd-static test-llama-archs-file-ssd)
+endif()
+
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
     llama_build_and_test(test-sampling.cpp)
@@ -1054,9 +1132,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # NextN blocks: every architecture, on the CPU alone; with the expert store, the facts of a model with an MTP head
     if (LLAMA_SSD_STORE)
         target_compile_definitions(test-llama-archs PRIVATE LLAMA_SSD_STORE=1)
+        llama_test(test-llama-archs NAME test-llama-archs-file-ssd ARGS --file-ssd -s 42)
+        inferssd_ci_test(test-llama-archs test-llama-archs-file-ssd)
     endif()
     llama_test(test-llama-archs NAME test-llama-archs-nextn ARGS --nextn -s 42)
     inferssd_ci_test(test-llama-archs test-llama-archs-nextn)
+    llama_test(test-llama-archs NAME test-llama-archs-seq-rm-startup ARGS --seq-rm-startup -s 42)
+    inferssd_ci_test(test-llama-archs test-llama-archs-seq-rm-startup)
     # a recurrent state kept inside a ubatch, on the CPU alone
     llama_test(test-llama-archs NAME test-llama-archs-keep-at ARGS --keep-at -s 42)
     inferssd_ci_test(test-llama-archs test-llama-archs-keep-at)
@@ -1207,6 +1289,7 @@ set(LLAMA_TEST_NAME test-mtmd-c-api)
 llama_build_and_test(test-mtmd-c-api.c)
 target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
 unset(LLAMA_TEST_NAME)
+
 
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)

@@ -11,7 +11,7 @@
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/host/expert-cache.h"
 #include "ggml-ssd/gpu/vram-tier-api.h"
-#include "ggml-ssd/io/read-ring.h"
+#include "ggml-ssd/io/expert-reads.h"
 #include "ggml-ssd/platform/file.h"
 #include "ggml-ssd/platform/memory.h"
 #include "ggml-ssd/platform/threads.h"
@@ -113,7 +113,11 @@ struct sink_record {
 // Saturating byte sums for the ledger's held-memory view.
 static uint64_t sink_add(uint64_t a, uint64_t b) { return b > UINT64_MAX - a ? UINT64_MAX : a + b; }
 
-using sink_ring = ssd::io::read_ring;
+using sink_ring = ssd::io::expert_ring;
+
+static ssd::io::expert_read expert_read(const ssd_cpu_sink_source & source) {
+    return {{source.fd_direct, source.offset, source.nbytes}, source.data_offset, source.payload_nbytes};
+}
 using sink_completion = ssd::io::completion;
 template<class T> static T sink_io_value(ssd::result<T> value) {
     if (!value) { throw std::runtime_error(value.error.empty() ? "direct I/O operation failed" : value.error); }
@@ -166,6 +170,7 @@ static ssd_cpu_expert_kernels sink_expert_kernels(const ssd_expert_format & f, s
     why.clear();
     const ggml_type_traits_cpu * traits[SSD_EXPERT_ROLES] = {};
     for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+        if (r == SSD_EXPERT_GATE && !f.role[r].bytes) { continue; }
         const ggml_type type = ggml_type(f.role[r].type);
         traits[r] = ggml_get_type_traits_cpu(type);
         const auto * input = traits[r] && traits[r]->vec_dot && traits[r]->vec_dot_type != GGML_TYPE_F32 ?
@@ -178,7 +183,7 @@ static ssd_cpu_expert_kernels sink_expert_kernels(const ssd_expert_format & f, s
         k.dot[r] = traits[r]->vec_dot;
         k.row_bytes[r] = size_t(f.role[r].row_bytes);
     }
-    if (traits[SSD_EXPERT_GATE]->vec_dot_type != traits[SSD_EXPERT_UP]->vec_dot_type) {
+    if (traits[SSD_EXPERT_GATE] && traits[SSD_EXPERT_GATE]->vec_dot_type != traits[SSD_EXPERT_UP]->vec_dot_type) {
         why = std::string("the CPU sink multiplies up and gate against one quantized input, but up=") +
             ggml_type_name(ggml_type(f.role[SSD_EXPERT_UP].type)) + " and gate=" +
             ggml_type_name(ggml_type(f.role[SSD_EXPERT_GATE].type)) + " need different ones";
@@ -190,7 +195,8 @@ static ssd_cpu_expert_kernels sink_expert_kernels(const ssd_expert_format & f, s
     k.quantize_hidden = ggml_get_type_traits_cpu(k.hidden_type)->from_float;
     k.input_row_bytes = ggml_row_size(k.input_type, f.role[SSD_EXPERT_UP].columns);
     k.hidden_row_bytes = ggml_row_size(k.hidden_type, f.role[SSD_EXPERT_DOWN].columns);
-    k.mxfp4 = f.role[0].type == GGML_TYPE_MXFP4 && f.role[1].type == GGML_TYPE_MXFP4 && f.role[2].type == GGML_TYPE_MXFP4;
+    k.mxfp4 = traits[SSD_EXPERT_GATE] && f.role[0].type == GGML_TYPE_MXFP4 &&
+        f.role[1].type == GGML_TYPE_MXFP4 && f.role[2].type == GGML_TYPE_MXFP4;
     return k;
 }
 
@@ -202,6 +208,8 @@ struct sink_configuration {
     ssd::host::context_client * host = nullptr;
     ssd::gpu::provider_v1 gpu{};
     bool has_gpu = false;
+    bool gpu_ungated_relu_sqr = false;
+    bool gpu_ungated_relu_sqr_decode = false;
     int gpu_device = 0;
     const ssd::store::source_view * source = nullptr;
     void * gpu_transport = nullptr;
@@ -332,6 +340,8 @@ static void sink_copy_services(sink_configuration & value, const ssd::runtime_se
         value.gpu = *gpu;
         value.gpu_device = services->gpu_device;
         value.has_gpu = true;
+        value.gpu_ungated_relu_sqr = services->gpu_ungated_relu_sqr;
+        value.gpu_ungated_relu_sqr_decode = services->gpu_ungated_relu_sqr_decode && gpu->residency;
     }
 }
 
@@ -360,16 +370,34 @@ static ssd::host::client_config sink_host_configuration(const sink_configuration
 // factory has an isolated owner; no production backend creates a budget singleton.
 
 using sink_cache = ssd::host::expert_cache;
-static ssd::host::expert_cache_options sink_cache_options(const sink_configuration & value) {
+static bool sink_format_has_gate(const ssd_expert_format & format) {
+    return format.role[SSD_EXPERT_GATE].bytes != 0;
+}
+
+static bool sink_layout_all_gated(const ssd_expert_layout & layout) {
+    return std::all_of(layout.formats, layout.formats + layout.n_formats, sink_format_has_gate);
+}
+
+static bool sink_layout_all_ungated(const ssd_expert_layout & layout) {
+    return std::none_of(layout.formats, layout.formats + layout.n_formats, sink_format_has_gate);
+}
+
+static bool sink_layout_uses_ungated_gpu_decode(const sink_configuration & value, const ssd_expert_layout & layout) {
+    return value.gpu_ungated_relu_sqr_decode && sink_layout_all_ungated(layout);
+}
+
+static ssd::host::expert_cache_options sink_cache_options(
+        const sink_configuration & value, const ssd_expert_layout & layout) {
     ssd::host::expert_cache_options out;
     out.host = value.host;
     out.budget = sink_host_configuration(value);
     out.require_shared = value.production;
     const auto * tier = value.settings.vram_budget();
     // a tier that keeps experts: a provider with residency (the graph lane has none)
-    out.gpu_tier = value.production ? tier && tier->tier_bytes(value.has_gpu) && value.gpu.residency :
-        value.policy.vram_budget != 0;
+    out.gpu_tier = (sink_layout_all_gated(layout) || sink_layout_uses_ungated_gpu_decode(value, layout)) &&
+        (value.production ? tier && tier->tier_bytes(value.has_gpu) && value.gpu.residency : value.policy.vram_budget != 0);
     const auto & policy = value.policy;
+    if (!value.production && policy.cache_retention_pressure) { out.retention_pressure = policy.cache_retention_pressure; }
     out.cache_policy = policy.cache_policy;
     out.cache_allocation = policy.cache_allocation;
     out.cache_keep = policy.cache_keep;
@@ -629,16 +657,26 @@ struct ssd_cpu_sink {
         const ssd_expert_layer & l = layout.layers[index];
         const ssd_expert_extent & x = l.extents[size_t(expert) * SSD_EXPERT_ROLES + size_t(role)];
         const uint64_t bytes = layout.formats[l.format].role[role].bytes;
-        const ssd_expert_read read = ssd_expert_read_of(x.offset, bytes);
         *source = {};
-        source->fd_direct = x.fd; source->offset = read.offset; source->nbytes = size_t(read.bytes);
-        source->data_offset = size_t(read.data_offset); source->payload_nbytes = size_t(bytes);
+        if (!bytes) { source->fd_direct = -1; return true; }
+        ssd::io::expert_read read;
+        if (bytes > SIZE_MAX || !ssd::io::expert_subrange(x.fd, x.offset, bytes, 0, size_t(bytes), read)) {
+            return false;
+        }
+        source->fd_direct = read.range.fd_direct; source->offset = read.range.offset; source->nbytes = read.range.nbytes;
+        source->data_offset = read.data_offset; source->payload_nbytes = read.payload;
         for (const auto & known : file_identities) {
             if (known.first == source->fd_direct) { source->file = known.second; return true; }
         }
         if (!ssd::platform::identity(source->fd_direct, source->file)) { return false; }
         file_identities.emplace_back(source->fd_direct, source->file);
         return true;
+    }
+
+    const char * payload_of(const sink_request & request, int role) {
+        if (!request.role[role].nbytes) { return nullptr; }
+        const void * base = request.cache_hit >= 0 ? cache.data(request.cache_hit, role) : request.read_target[role];
+        return static_cast<const char *>(base) + request.role[role].data_offset;
     }
 
     // Next-layer expert prefetch (typed prefetch.depth: the most hint ranks it weighs, 0 for none). The graph applies
@@ -657,13 +695,14 @@ struct ssd_cpu_sink {
         uint64_t generation = 0;
         ssd_cpu_sink_source role[3] = {};
         char * target[3] = {};
+        int reads = 0; // nonempty roles, fixed when the job is created
         int done = 0, running = 0, queued = 0; // roles read / being read / waiting, under the prefetch mutex
         bool failed = false;
         bool activated = false; // published as a hit of a run that waits for the rest of its reads
         bool started = false;   // a read of one of its roles started (started_r)
         sink_clock::time_point started_at; // when it did: its read time ends when its last role is read (read_time)
         // The only field a run's scheduler reads without the prefetch mutex: 0 while the reads may still complete,
-        // 1 once all three roles are read, 2 once the job cannot complete (a read failed or a role was dropped).
+        // 1 once all its roles are read, 2 once the job cannot complete (a read failed or a role was dropped).
         std::atomic<int> state{0};
     };
     struct prefetch_state {
@@ -750,7 +789,6 @@ struct ssd_cpu_sink {
     // (io_execute), or a decode run that reads for itself (io_by_run, until they are over: io_poll). The ring has one
     // owner at a time.
     size_t io_next = 0;
-    unsigned io_inflight = 0;
     bool io_failed = false, io_by_run = false;
     sink_clock::time_point io_start;
     ssd_cpu_sink_stats current = {};
@@ -785,7 +823,6 @@ struct ssd_cpu_sink {
         // finished and the slots it paged in are counted.
         ssd::host::allocation_ticket fresh_room;
         size_t next = 0;
-        unsigned inflight = 0;                     // role reads in flight
         std::vector<std::pair<size_t, int>> batch; // (plan index, role) of the reads one step queues
         bool active = false, stop = false;
         int32_t job_layer = -1;                    // the grouped-prefill call of the job the I/O thread runs
@@ -971,7 +1008,7 @@ struct ssd_cpu_sink {
 
     ssd_cpu_sink(int depth, const ssd_expert_layout * experts, const sink_configuration & input = {}) :
         configuration(input), ring_experts(depth), layout(ssd::store::checked_layout(experts)), slots(depth),
-        cache(sink_cache_options(configuration)),
+        cache(sink_cache_options(configuration, layout)),
         ready_first(configuration.policy.ready_first),
         early_up_gate(configuration.policy.early_up_gate), role_major(configuration.policy.role_major),
         nonblocking_down_sched(configuration.policy.nonblocking_down_sched), poll_us(configuration.policy.poll_us),
@@ -1027,6 +1064,7 @@ struct ssd_cpu_sink {
             const auto * x = layout.layers[i].extents;
             for (size_t e = 0; e < size_t(layout.experts); ++e) {
                 for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+                    if (!format.role[r].bytes) { continue; }
                     auto & read = layer_reads[size_t(i) * SSD_EXPERT_ROLES + size_t(r)];
                     read = std::max(read, ssd_expert_read_of(x[e * SSD_EXPERT_ROLES + size_t(r)].offset, format.role[r].bytes).bytes);
                 }
@@ -1037,7 +1075,9 @@ struct ssd_cpu_sink {
             std::vector<int> fds;
             for (int i = 0; i < layout.n_layers; ++i) {
                 const auto * x = layout.layers[i].extents;
+                const auto & format = layout.formats[layout.layers[i].format];
                 for (size_t j = 0; j < size_t(layout.experts) * SSD_EXPERT_ROLES; ++j) {
+                    if (!format.role[j % SSD_EXPERT_ROLES].bytes) { continue; }
                     if (std::find(fds.begin(), fds.end(), x[j].fd) == fds.end()) { fds.push_back(x[j].fd); }
                 }
             }
@@ -1082,7 +1122,9 @@ struct ssd_cpu_sink {
         if (nonblocking_down_sched && !ready_first) {
             throw std::runtime_error("NONBLOCKING_DOWN_SCHED requires READY_FIRST=1");
         }
-        sink_io_value(ring.init(static_cast<unsigned>(3 * depth), configuration.policy.read_fixed));
+        // Fixed reads index registered buffers by the three-role completion tag.
+        const bool fixed = configuration.policy.read_fixed && reads[SSD_EXPERT_GATE] != 0;
+        sink_io_value(ring.init(static_cast<unsigned>(3 * depth), fixed));
         try {
             io_thread = std::thread([this] {
                 (void) ssd::platform::set_thread_role(ssd::platform::thread_role::io);
@@ -1200,7 +1242,7 @@ struct ssd_cpu_sink {
             lock.lock();
             if (self.spill) { prefetch_end_spill(self, sink_clock::now()); }
             self.job = nullptr;
-            if (ok) { if (++job.done == 3) { prefetch.read_time.add(elapsed_us(job.started_at)); } } else { job.failed = true; }
+            if (ok) { if (++job.done == job.reads) { prefetch.read_time.add(elapsed_us(job.started_at)); } } else { job.failed = true; }
             prefetch.reader_bytes += done;
             if (!--prefetch.running) { prefetch.reader_busy_us += elapsed_us(prefetch.busy_since); }
             --job.running;
@@ -1228,7 +1270,7 @@ struct ssd_cpu_sink {
     static void prefetch_settle(prefetch_job & job) {
         if (job.state.load() != 0) { return; }
         if (job.failed) { job.state = 2; }
-        else if (job.done == 3) { job.state = 1; }
+        else if (job.done == job.reads) { job.state = 1; }
         else if (job.running == 0 && job.queued == 0) { job.state = 2; }
     }
     // When a run's own reads are done (io_end), or when a decode run without any schedules: the drive's idle window
@@ -1302,7 +1344,7 @@ struct ssd_cpu_sink {
         for (auto it = prefetch.jobs.begin(); it != prefetch.jobs.end();) {
             prefetch_job & job = **it;
             if (job.running || job.queued) {
-                if (needed(job) && !job.activated && job.state.load() == 0 && job.done + job.running + job.queued == 3 &&
+                if (needed(job) && !job.activated && job.state.load() == 0 && job.done + job.running + job.queued == job.reads &&
                         cache.prefetch_activate(job.entry, job.generation)) {
                     job.activated = true;
                     prefetch.pending.emplace_back(job.entry, &job);
@@ -1312,7 +1354,7 @@ struct ssd_cpu_sink {
                 ++it;
                 continue;
             }
-            const bool ok = !job.failed && job.done == 3;
+            const bool ok = !job.failed && job.done == job.reads;
             if (ok) { ++prefetch.ready; } else if (job.failed) { ++prefetch.failed; } else { ++prefetch.cancelled; }
             cache.prefetch_done(job.entry, job.generation, ok);
             it = prefetch.jobs.erase(it);
@@ -1544,8 +1586,16 @@ struct ssd_cpu_sink {
             if (job->entry == -2) { ++prefetch.skip_cached; continue; }
             if (job->entry < 0) { ++prefetch.no_slot; continue; }
             job->generation = cache.generation;
-            for (int role = 0; role < 3; ++role) { job->target[role] = cache.data(job->entry, role); }
+            for (int role = 0; role < 3; ++role) {
+                if (!job->role[role].nbytes) { continue; }
+                ++job->reads;
+                job->target[role] = cache.data(job->entry, role);
+            }
             jobs.push_back(std::move(job));
+        }
+        if (cache.retention_blocked) {
+            for (const auto & job : jobs) { cache.prefetch_done(job->entry, job->generation, false); }
+            return;
         }
         if (jobs.empty()) { return; }
         {
@@ -1558,6 +1608,7 @@ struct ssd_cpu_sink {
                 ++prefetch.issued_r[queued->rank];
                 // counted as queued, so after a failed allocation the drain settles the job as dropped
                 for (int role = 0; role < 3; ++role) {
+                    if (!queued->role[role].nbytes) { continue; }
                     prefetch_alloc(prefetch.throw_schedule, prefetch.allocs_schedule);
                     prefetch.queue.emplace_back(queued, role);
                     ++queued->queued;
@@ -1695,7 +1746,13 @@ struct ssd_cpu_sink {
             parallel_fn(parallel_userdata, ith, active_threads);
         } else {
             auto compute_range = [&](const sink_work_item & w, int begin, int end) {
-                if (!is_down && activation_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP) {
+                if (!is_down && activation_kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR) {
+                    for (int row = begin; row < end; ++row) {
+                        float value;
+                        dot_up(latent, &value, 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
+                        w.hidden[row] = ssd_cpu_sink_relu_sqr(value);
+                    }
+                } else if (!is_down && activation_kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP) {
                     // The scalar expression of ggml_compute_forward_swiglu_clamp_f32
                     // (gate=src0, up=src1): each row is bit-identical to the graph op.
                     const float limit = swiglu_limit;
@@ -2016,11 +2073,14 @@ struct ssd_cpu_sink {
         // device memory back takes the last blocks first, the same few experts of every layer
         std::vector<preload_read> batch;
         auto upload = [&] {
-            read_bytes += preload_all(reads, depth, batch);
+            read_bytes += preload_all(reads, batch);
             for (auto & r : batch) {
                 if (r.failed) { ++failed; continue; }
                 const void * data[3];
-                for (int role = 0; role < 3; ++role) { data[role] = r.target[role] + r.expert.role[role].data_offset; }
+                for (int role = 0; role < 3; ++role) {
+                    const auto & source = r.expert.role[role];
+                    data[role] = source.nbytes ? r.target[role] + source.data_offset : nullptr;
+                }
                 tier_experts += vram.preload(r.layer, r.expert, data);
             }
             batch.clear();
@@ -2049,12 +2109,16 @@ struct ssd_cpu_sink {
                     batch.push_back(r);
                 }
             }
-            // the reserved slots go back empty if the reads cannot finish
-            try { read_bytes += preload_all(reads, depth, batch); }
-            catch (...) { for (const auto & r : batch) { cache.prefetch_done(r.entry, cache.generation, false, false); } throw; }
-            for (const auto & r : batch) {
-                cache.prefetch_done(r.entry, cache.generation, !r.failed, false);
-                if (r.failed) { ++failed; } else { ++ram_experts; }
+            if (cache.retention_blocked) {
+                cache.release_retention();
+            } else {
+                // the reserved slots go back empty if the reads cannot finish
+                try { read_bytes += preload_all(reads, batch); }
+                catch (...) { for (const auto & r : batch) { cache.prefetch_done(r.entry, cache.generation, false, false); } throw; }
+                for (const auto & r : batch) {
+                    cache.prefetch_done(r.entry, cache.generation, !r.failed, false);
+                    if (r.failed) { ++failed; } else { ++ram_experts; }
+                }
             }
         }
         GGML_LOG_INFO("[ssd_cpu_sink_preload] layers=%zu tier_slots=%zu tier_experts=%llu ram_experts=%llu failed=%llu "
@@ -2070,35 +2134,22 @@ struct ssd_cpu_sink {
         for (int role = 0; role < 3; ++role) { if (!source_of(index, expert, role, &r.expert.role[role])) { return false; } }
         return true;
     }
-    // Reads every role of `batch` into its targets, `depth` reads in flight at most; a failed or short read fails its
-    // expert. Returns the bytes read.
-    uint64_t preload_all(sink_ring & ring_, unsigned depth, std::vector<preload_read> & batch) {
-        const size_t total = 3 * batch.size();
-        size_t next = 0, done = 0;
-        unsigned inflight = 0;
+    // Reads each role into its target. A failed or short read fails its expert.
+    uint64_t preload_all(sink_ring & ring_, std::vector<preload_read> & batch) {
         uint64_t bytes = 0;
-        while (done < total) {
-            unsigned queued = 0;
-            for (; next < total && inflight + queued < depth; ++next, ++queued) {
-                const auto & r = batch[next / 3];
-                const auto & source = r.expert.role[next % 3];
-                sink_io_value(ring_.queue({ source.fd_direct, source.offset, source.nbytes }, r.target[next % 3], next, false));
+        ring_.read_batch(3 * batch.size(), [&](size_t index) {
+            const auto & r = batch[index / 3];
+            return std::make_pair(expert_read(r.expert.role[index % 3]), r.target[index % 3]);
+        }, [&](size_t index, int32_t completed) {
+            auto & r = batch[index / 3];
+            const auto & source = r.expert.role[index % 3];
+            if (!expert_read(source).complete(completed)) {
+                r.failed = true;
+            } else {
+                r.ready |= 1u << (index % 3);
+                bytes += uint64_t(completed);
             }
-            if (queued) { sink_io_value(ring_.submit(queued)); inflight += queued; }
-            sink_completion cqe;
-            bool popped = sink_io_value(ring_.pop(cqe));
-            if (!popped) { sink_io_value(ring_.wait()); popped = sink_io_value(ring_.pop(cqe)); }
-            while (popped) {
-                if (cqe.user_data >= total || !inflight) { throw std::runtime_error("invalid CPU sink preload CQE"); }
-                --inflight; ++done;
-                auto & r = batch[size_t(cqe.user_data / 3)];
-                const auto & range = r.expert.role[cqe.user_data % 3];
-                const size_t required = range.payload_nbytes ? range.data_offset + range.payload_nbytes : range.nbytes;
-                if (cqe.res < 0 || size_t(cqe.res) < required || size_t(cqe.res) > range.nbytes) { r.failed = true; }
-                else { r.ready |= 1u << (cqe.user_data % 3); bytes += uint64_t(cqe.res); }
-                popped = sink_io_value(ring_.pop(cqe));
-            }
-        }
+        });
         return bytes;
     }
     // The ledger's floor moves with the file reserve on unified memory; the GPU tier keeps it free.
@@ -2215,7 +2266,12 @@ struct ssd_cpu_sink {
             const prefetch_job & job = *p.second;
             if (job.state.load() != 0) { continue; }
             uint64_t bytes = 0;
-            for (int role = std::max(0, job.done); role < 3; ++role) { bytes += job.role[role].nbytes; }
+            int finished = job.done;
+            for (const auto & role : job.role) {
+                if (!role.nbytes) { continue; }
+                if (finished > 0) { --finished; }
+                else { bytes += role.nbytes; }
+            }
             for (size_t i = 0; i < requests.size(); ++i) {
                 if (requests[i].cache_hit == p.first) { mb[i] = double(bytes) / 1e6; }
             }
@@ -2342,7 +2398,11 @@ struct ssd_cpu_sink {
         std::vector<std::pair<const void *, size_t>> buffers;
         size_t bytes = 0;
         for (const auto & slot : slots) {
-            for (const auto & buffer : slot.role) { buffers.push_back({ buffer.data, buffer.size }); bytes += buffer.size; }
+            for (const auto & buffer : slot.role) {
+                if (!buffer.size) { continue; }
+                buffers.push_back({ buffer.data, buffer.size });
+                bytes += buffer.size;
+            }
         }
         const auto start = sink_clock::now();
         std::string why;
@@ -2833,7 +2893,6 @@ struct ssd_cpu_sink {
             std::abort();
         }
         ring.close_ring();
-        io_inflight = 0;
         io_failed = true;
         std::lock_guard<std::mutex> error_lock(io_mutex);
         poisoned = true;
@@ -2854,17 +2913,16 @@ struct ssd_cpu_sink {
 
     void io_execute() {
         io_next = 0;
-        io_inflight = 0;
         io_failed = false;
-        while (io_next < io_requests.size() || io_inflight) {
+        while (io_next < io_requests.size() || ring.in_flight()) {
             io_issue();
             const bool consumed = io_reap();
-            if (io_failed && !io_inflight) { return; }
-            if (io_inflight && !consumed) {
+            if (io_failed && !ring.in_flight()) { return; }
+            if (ring.in_flight() && !consumed) {
                 const auto wait_start = profile_enabled ? sink_clock::now() : sink_clock::time_point();
-                sink_io_value(ring.wait());
+                ring.wait_for_completion();
                 if (profile_enabled) { current.io_wait_us += elapsed_us(wait_start); }
-            } else if (!io_inflight && io_next < io_requests.size()) {
+            } else if (!ring.in_flight() && io_next < io_requests.size()) {
                 // Always timed: the drive is idle here, and the prefill cost model takes the drive rate
                 // from the read bytes over the I/O time without these waits.
                 const auto wait_start = sink_clock::now();
@@ -2878,20 +2936,22 @@ struct ssd_cpu_sink {
     // Queues the run's next reads, as many as the free ring slots take, and submits them.
     void io_issue() {
         const size_t batch_begin = io_next;
-        unsigned queued = 0;
         {
             std::lock_guard<std::mutex> lock(io_mutex);
             io_failed = io_failed || io_cancel;
             auto queue_role = [&](size_t ordinal, unsigned role) {
                 const size_t index = ordinal % slots.size();
                 auto & request = requests[io_requests[ordinal]];
+                if (!request.role[role].nbytes) {
+                    slots[index].ready_roles |= 1u << role;
+                    --slots[index].remaining;
+                    return;
+                }
                 const bool cache_fill = request.cache_admit >= 0;
                 const bool external_target = cache_fill ||
                     (request.vram_ssd_transient && !request.vram_ssd_streaming);
                 const bool fixed = ring.read_fixed() && !external_target;
-                sink_io_value(ring.queue({request.role[role].fd_direct, request.role[role].offset, request.role[role].nbytes},
-                    request.read_target[role], 3 * index + role, fixed));
-                ++queued;
+                ring.enqueue(expert_read(request.role[role]), request.read_target[role], 3 * index + role, fixed);
                 ++current.read_requests;
                 if (cache_fill) { ++current.cache_fill_read_requests; }
                 else { ++current.ring_read_requests; }
@@ -2920,10 +2980,8 @@ struct ssd_cpu_sink {
                 for (size_t j = batch_begin; j < io_next; ++j) { queue_role(j, 2); }
             }
         }
-        if (!queued) { return; }
         const uint64_t submit_begin = timeline_active ? ggml_time_us() : 0;
-        sink_io_value(ring.submit(queued)); io_inflight += queued;
-        if (timeline_active) {
+        if (ring.submit_queued() && timeline_active) {
             const uint64_t submit_end = ggml_time_us();
             for (size_t j = batch_begin; j < io_next; ++j) {
                 auto & t = timeline[io_requests[j]];
@@ -2934,30 +2992,26 @@ struct ssd_cpu_sink {
 
     // Takes every completion the ring has; false when it had none.
     bool io_reap() {
-        sink_completion cqe;
-        bool consumed = false;
-        while (sink_io_value(ring.pop(cqe))) {
-            consumed = true;
+        return ring.reap([&](const sink_completion & cqe) {
             // A run's reads never share the ring with a read-ahead (each entry stops it first): still, one is the
             // read-ahead's, never this run's.
-            if (cqe.user_data >= sink_lookahead_tag) { lookahead_completion(cqe); continue; }
-            if (!io_inflight || cqe.user_data >= 3 * slots.size()) {
-                throw std::runtime_error("invalid CPU sink CQE");
-            }
-            --io_inflight;
+            if (cqe.user_data >= sink_lookahead_tag) { lookahead_completion(cqe); return; }
+            if (cqe.user_data >= 3 * slots.size()) { throw std::runtime_error("invalid CPU sink CQE"); }
             const size_t index = cqe.user_data / 3;
             const unsigned role = static_cast<unsigned>(cqe.user_data % 3);
             std::lock_guard<std::mutex> lock(io_mutex);
             sink_slot & slot = slots[index];
+            if (slot.state != sink_slot::reading || !slot.remaining || (slot.ready_roles & (1u << role))) {
+                throw std::runtime_error("CPU sink CQE for an idle or completed role");
+            }
             if (timeline_active) { timeline[slot.request].io[3 + role] = ggml_time_us(); }
             const auto & range = requests[slot.request].role[role];
             const size_t expected = range.nbytes;
-            const size_t required = range.payload_nbytes ? range.data_offset + range.payload_nbytes : expected;
             account_read_bytes(cqe);
             // A final GGUF payload may end before the rounded physical
             // read does. Accept only a complete logical payload, never a
             // truncated weight, and preserve the actual CQE byte count.
-            if (cqe.res < 0 || size_t(cqe.res) < required || size_t(cqe.res) > expected) {
+            if (!expert_read(range).complete(cqe.res)) {
                 ++current.read_errors;
                 io_failed = true;
                 if (io_error.empty()) {
@@ -2969,8 +3023,7 @@ struct ssd_cpu_sink {
             }
             if (!--slot.remaining) { slot.state = sink_slot::ready; }
             io_cv.notify_all();
-        }
-        return consumed;
+        });
     }
 
     // A decode run's reads go out as soon as prepare has given them targets, before the input's quantization and
@@ -2990,7 +3043,6 @@ struct ssd_cpu_sink {
         }
         if (!io_by_run) { io_cv.notify_one(); return; }
         io_next = 0;
-        io_inflight = 0;
         io_failed = false;
         io_start = sink_clock::now();
         io_step();
@@ -3006,7 +3058,7 @@ struct ssd_cpu_sink {
         } catch (const std::exception & e) {
             io_break(e);
         }
-        if (!io_inflight && (io_failed || io_next == io_requests.size())) {
+        if (!ring.in_flight() && (io_failed || io_next == io_requests.size())) {
             std::lock_guard<std::mutex> lock(io_mutex);
             io_end();
         }
@@ -3054,14 +3106,17 @@ struct ssd_cpu_sink {
         try {
             {
                 std::lock_guard<std::mutex> lock(io_mutex);
-                const size_t depth = 3 * slots.size(); // the depth the layers' own reads reach
                 while (!lookahead.stop && !io_stop && lookahead.next < lookahead.plan.size() &&
-                        lookahead.inflight + batch.size() + 3 <= depth) {
+                        batch.size() + SSD_EXPERT_ROLES <= ring.available()) {
                     auto & read = lookahead.plan[lookahead.next];
                     if (read.fresh && (!may_page || !batch.empty())) { break; }
                     read.issued = true;
-                    read.remaining = 3;
-                    for (int role = 0; role < 3; ++role) { batch.push_back({ lookahead.next, role }); }
+                    read.remaining = 0;
+                    for (int role = 0; role < 3; ++role) {
+                        if (!read.role[role].nbytes) { read.ready_roles |= 1u << role; continue; }
+                        batch.push_back({ lookahead.next, role });
+                        ++read.remaining;
+                    }
                     ++lookahead.next;
                     ++lookahead.issued;
                     if (read.fresh) { paging = lookahead.next - 1; break; }
@@ -3087,22 +3142,16 @@ struct ssd_cpu_sink {
             for (const auto & item : batch) {
                 const auto & read = lookahead.plan[item.first];
                 const auto & source = read.role[item.second];
-                sink_io_value(ring.queue({ source.fd_direct, source.offset, source.nbytes }, read.target[item.second],
-                    sink_lookahead_tag + 3 * item.first + unsigned(item.second), false));
+                ring.enqueue(expert_read(source), read.target[item.second],
+                    sink_lookahead_tag + 3 * item.first + unsigned(item.second));
             }
-            if (!batch.empty()) {
-                sink_io_value(ring.submit(unsigned(batch.size())));
-                lookahead.inflight += unsigned(batch.size());
-            }
-            sink_completion cqe;
-            bool consumed = false;
-            while (sink_io_value(ring.pop(cqe))) {
-                consumed = true;
+            const bool submitted = ring.submit_queued();
+            const bool consumed = ring.reap([&](const sink_completion & cqe) {
                 if (cqe.user_data < sink_lookahead_tag) { throw std::runtime_error("a run's CQE beside the read-ahead"); }
                 lookahead_completion(cqe);
-            }
+            });
             // a slot that failed to page in settled its read: progress, which may leave nothing in flight to wait for
-            return consumed || !batch.empty() || paging != SIZE_MAX;
+            return consumed || submitted || paging != SIZE_MAX;
         } catch (const std::exception & e) {
             lookahead_break(e);
             return false;
@@ -3112,10 +3161,9 @@ struct ssd_cpu_sink {
     // slot goes back once the next entry finishes the plan; nothing else fails, and the ring stays usable.
     void lookahead_completion(const sink_completion & cqe) {
         const uint64_t tag = cqe.user_data - sink_lookahead_tag;
-        if (!lookahead.inflight || tag >= 3 * uint64_t(lookahead.plan.size())) {
+        if (tag >= 3 * uint64_t(lookahead.plan.size())) {
             throw std::runtime_error("invalid CPU sink read-ahead CQE");
         }
-        --lookahead.inflight;
         const size_t index = size_t(tag / 3);
         const int role = int(tag % 3);
         std::lock_guard<std::mutex> lock(io_mutex);
@@ -3123,9 +3171,8 @@ struct ssd_cpu_sink {
         if (!read.issued || !read.remaining) { throw std::runtime_error("CPU sink read-ahead CQE for an expert not being read"); }
         const auto & range = read.role[role];
         const size_t expected = range.nbytes;
-        const size_t required = range.payload_nbytes ? range.data_offset + range.payload_nbytes : expected;
         const bool injected = lookahead.fail_every && ++lookahead.completions % lookahead.fail_every == 0;
-        if (injected || cqe.res < 0 || size_t(cqe.res) < required || size_t(cqe.res) > expected) {
+        if (injected || !expert_read(range).complete(cqe.res)) {
             if (!read.failed) {
                 GGML_LOG_INFO("[ssd_cpu_prefill_lookahead] event=read_failed layer=%d expert=%d role=%d result=%d"
                     " expected=%zu injected=%d\n", lookahead.layer, read.expert, role, int(cqe.res), expected, int(injected));
@@ -3146,10 +3193,10 @@ struct ssd_cpu_sink {
             std::unique_lock<std::mutex> lock(io_mutex);
             if (!lookahead.active) { return; } // the ring broke (lookahead_break)
             const bool more = !lookahead.stop && !io_stop && lookahead.next < lookahead.plan.size();
-            if (!lookahead.inflight && !more) { break; }
+            if (!ring.in_flight() && !more) { break; }
             if (progressed && more) { continue; }
             lock.unlock();
-            try { sink_io_value(ring.wait()); }
+            try { ring.wait_for_completion(); }
             catch (const std::exception & e) { lookahead_break(e); return; }
         }
         std::lock_guard<std::mutex> lock(io_mutex);
@@ -3168,7 +3215,6 @@ struct ssd_cpu_sink {
         }
         ring.close_ring();
         std::lock_guard<std::mutex> lock(io_mutex);
-        lookahead.inflight = 0;
         for (auto & read : lookahead.plan) {
             if (read.issued && read.remaining) { read.remaining = 0; read.failed = true; ++lookahead.failed; }
         }
@@ -3452,6 +3498,11 @@ struct ssd_cpu_sink {
         }
         r.declined = candidates.size() - skipped - plan.size();
         lookahead.unresolved += unresolved;
+        if (cache.retention_blocked) {
+            for (const auto & read : plan) { cache.prefetch_restore(read.entry, read.generation, read.prior); }
+            lookahead.fresh_room.cancel();
+            return;
+        }
         if (plan.empty()) { return; } // none resolves (the last routed layer's call), none pays, or no slot
         // the slots' bytes: the arena is mapped by now
         for (auto & read : plan) {
@@ -3562,8 +3613,10 @@ struct ssd_cpu_sink {
                 needs_resize |= slot.role[role].size < max_bytes[role];
             }
         }
-        // One alignment page per role is separate from the payload limit.
-        const size_t alignment_bytes = slots.size() * 3 * 4096;
+        // One alignment page per allocated role is separate from the payload limit.
+        const size_t allocated_roles = std::count_if(max_bytes, max_bytes + SSD_EXPERT_ROLES,
+            [](size_t bytes) { return bytes != 0; });
+        const size_t alignment_bytes = slots.size() * allocated_roles * 4096;
         if (allocated > 768ull * 1024 * 1024 + alignment_bytes) {
             throw std::runtime_error("CPU sink ring payload exceeds 768 MiB limit");
         }
@@ -3581,6 +3634,7 @@ struct ssd_cpu_sink {
         if (needs_resize) { sink_io_value(ring.unregister_buffers()); ring_unlock(); }
         for (auto & slot : slots) {
             for (int role = 0; role < 3; ++role) {
+                if (!max_bytes[role]) { continue; }
                 const bool new_block = slot.role[role].size < max_bytes[role];
                 slot.role[role].reserve(max_bytes[role]);
                 if (new_block) { ssd::host::touch_pages(slot.role[role].data, slot.role[role].size, size_t(cache.page_size)); }
@@ -3736,6 +3790,7 @@ struct ssd_cpu_sink {
             auto & request = requests[index];
             has_ring_reads |= request.cache_admit < 0;
             for (int role = 0; role < 3; ++role) {
+                if (!request.role[role].nbytes) { continue; }
                 request.read_target[role] = request.cache_admit >= 0 ?
                     cache.data(request.cache_admit, role) : slots[request.io_slot].role[role].data;
             }
@@ -3825,9 +3880,7 @@ struct ssd_cpu_sink {
         std::fill(expert_cpu_us.begin(), expert_cpu_us.end(), 0.0);
         expert_cpu_us.resize(requests.size(), 0.0);
         auto payload = [&](size_t i, int role) {
-            const auto & r = requests[i];
-            return static_cast<const char *>(r.cache_hit >= 0 ? cache.data(r.cache_hit, role) : r.read_target[role]) +
-                r.role[role].data_offset;
+            return payload_of(requests[i], role);
         };
         std::vector<size_t> batch;           // the experts of the next phase, in request order
         std::vector<uint8_t> source_whole;   // up/gate work: the expert's three roles are in memory
@@ -4336,11 +4389,11 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             for (size_t i : ssd_transient_requests) {
                 const auto & request = sink->requests[i];
                 const void * data[3] = {
-                    static_cast<const char *>(request.read_target[0]) + request.role[0].data_offset,
-                    static_cast<const char *>(request.read_target[1]) + request.role[1].data_offset,
-                    static_cast<const char *>(request.read_target[2]) + request.role[2].data_offset,
+                    sink->payload_of(request, SSD_EXPERT_UP),
+                    sink->payload_of(request, SSD_EXPERT_GATE),
+                    sink->payload_of(request, SSD_EXPERT_DOWN),
                 };
-                sink->vram.bind_prefill_ssd_transient(i, data, streaming_stage, sink);
+                sink->vram.bind_prefill_ssd_transient(i, request, data, streaming_stage, sink);
             }
         }
         sink->current.cache_misses = sink->io_requests.size();
@@ -4416,7 +4469,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             const double cpu_start = sink->profile_enabled ? sink_thread_cpu_us() : 0.0;
             const void * data[3];
             for (int role = 0; role < 3; ++role) {
-                data[role] = static_cast<const char *>(request.cache_hit >= 0 ? sink->cache.data(request.cache_hit, role) : request.read_target[role]) + request.role[role].data_offset;
+                data[role] = sink->payload_of(request, role);
             }
             // a seed's copy reads the payload beside the compute; it is done before the payload goes back
             sink->vram.seed_host(expert, data);
@@ -4469,6 +4522,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         // CPU-consumed RAM leases were released immediately. Transient GPU
         // sources remain leased until finish drained H2D and compute.
         sink->cache.release_prefill_leases(sink->requests);
+        if (sink->cache.retention_blocked) { sink->cache.release_retention(); }
         batch->ssd_bytes = sink->current.read_bytes;
         GGML_LOG_INFO(
             "[ssd_cpu_prefill_sources] layer=%d vram_experts=%llu vram_routes=%llu "
@@ -4853,6 +4907,7 @@ static bool sink_activation_valid(const ssd_cpu_sink_activation * activation) {
         case SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP:
             return !std::isnan(activation->swiglu_limit) && activation->swiglu_limit > 1e-6f;
         case SSD_CPU_SINK_ACTIVATION_SWIGLU:
+        case SSD_CPU_SINK_ACTIVATION_RELU_SQR:
             return true;
         default:
             return false;
@@ -4861,6 +4916,17 @@ static bool sink_activation_valid(const ssd_cpu_sink_activation * activation) {
 
 namespace ssd {
 namespace cpu {
+bool expert_format_supported(const ssd_expert_format * format) noexcept {
+    if (!format) { return false; }
+    try {
+        std::string why;
+        (void) sink_expert_kernels(*format, why);
+        return why.empty();
+    } catch (...) {
+        return false;
+    }
+}
+
 result<host::allocation_ticket> take_room_configured(ssd_cpu_sink * sink, const settings::snapshot * input,
         const runtime_services * services, uint64_t host_bytes, uint64_t device_bytes, uint64_t pages) noexcept {
     if (!input || !services || !services->host) { return sink_host_failure(status::invalid, "missing host client or settings"); }
@@ -4937,6 +5003,10 @@ static bool sink_run_decode(
             (ntokens > 1 && size_t(nslots) * size_t(ntokens) > 256) || !sink_activation_valid(activation)) {
             throw std::runtime_error(activation && activation->kind == SSD_CPU_SINK_ACTIVATION_SITU ?
                 "invalid CPU sink input or SiTU parameters" : "invalid CPU sink input or activation parameters");
+        }
+        const bool ungated = sink->kernels_of(index).dot[SSD_EXPERT_GATE] == nullptr;
+        if (ungated != (activation->kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR)) {
+            throw std::runtime_error("CPU decode activation does not match the expert gate layout");
         }
         // the rows' routes meet in the ordered reduction of each row, which the nonblocking scheduler computes
         if (ntokens > 1 && (!sink->ready_first || !sink->nonblocking_down_sched)) {
@@ -5027,7 +5097,7 @@ static bool sink_run_decode(
             compute_start = sink_clock::now();
             const void * data[3];
             for (int role = 0; role < 3; ++role) {
-                data[role] = static_cast<const char *>(request.cache_hit >= 0 ? sink->cache.data(request.cache_hit, role) : request.read_target[role]) + request.role[role].data_offset;
+                data[role] = sink->payload_of(request, role);
             }
             const bool borrow_upload = request.cache_hit >= 0 || request.cache_admit >= 0;
             // A cache hit has all three roles. A cache admission is also an I/O
@@ -5103,8 +5173,7 @@ static bool sink_run_decode(
                 float * sum = output + size_t(r.row) * size_t(sink->latent);
                 const bool first = route == 0 || sink->routes[route - 1].row != r.row;
                 if (activation->post_exp_norm) {
-                    ssd_cpu_sink_normalize_expert(contribution, sink->latent,
-                        activation->post_exp_norm, activation->post_exp_norm_eps);
+                    ssd_cpu_sink_normalize_expert(contribution, sink->latent, *activation, sink->requests[r.request].id);
                     for (int row = 0; row < sink->latent; ++row) {
                         volatile float scaled = contribution[row] * r.weight;
                         sum[row] = first ? scaled : sum[row] + scaled;
@@ -5124,6 +5193,9 @@ static bool sink_run_decode(
         sink->current.read_completions = sink->ring.completed() - completed_before;
         sink->current.pending_reads = sink->ring.pending();
         sink->observe_decode_layer(lanes_us, sink->current.total_us);
+        // Published cache targets no longer outlive this run. Drop optional
+        // retained pages before returning to an idle server or the next layer.
+        if (sink->cache.retention_blocked) { sink->cache.release_retention(); }
         sink->finish_observation();
         if (stats) { *stats = sink->current; }
         sink->print_observation(true);

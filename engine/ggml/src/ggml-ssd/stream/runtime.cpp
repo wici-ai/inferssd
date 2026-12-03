@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "runtime.h"
 #include "../gpu/provider.h"
+#include "../host/arbiter.h"
 #include "../platform/file.h"
+#include "../telemetry/telemetry.h"
+#if defined(_WIN32)
+#include "../gpu/shared-memory.h"
+#endif
 #include <algorithm>
 
 namespace ssd { namespace stream {
@@ -18,11 +23,11 @@ const ggml_backend_sched_ssd_hooks runtime::hooks_{
         std::lock_guard<std::mutex> lock(r.mutex_); r.phase_ = phase >= 0 && phase <= 2 ? phase : 0; },
     [](void * p, ggml_backend_sched_ssd_copy_stats * out) { auto & r = *static_cast<runtime *>(p);
         std::lock_guard<std::mutex> lock(r.mutex_); *out = r.stats_; },
-    [](void *) {} // The placed copies stay valid across graph replacement; counters survive it.
+    [](void * p) { static_cast<runtime *>(p)->refresh_file_room(); }
 };
 
 runtime::~runtime() {
-    if (ring_) { ggml_backend_buffer_free(ring_); } // freeing device memory waits for the copies into it
+    release_ring();
 }
 
 void runtime::attach(ggml_backend_sched_t scheduler) {
@@ -34,26 +39,75 @@ uint64_t runtime::ring_bytes() const {
 }
 
 bool runtime::stream_files(const gpu::stream_file * files, size_t n) noexcept {
-    if (!services_.gpu || !services_.gpu_transport) {
+    if (!services_.gpu || !services_.gpu_transport || transport_disabled_) {
         for (size_t i = 0; i < n; ++i) { platform::close_fd(files[i].fd); }
         return false;
     }
     return services_.gpu->transport->stream_files(services_.gpu_transport, files, n);
 }
 
+void runtime::use_spilled_matrices(ggml_backend_dev_t device, const std::set<const ggml_tensor *> & matrices) noexcept {
+    file_device_ = device;
+    file_matrices_ = &matrices;
+    refresh_file_room();
+}
+
+void runtime::refresh_file_room() noexcept {
+    if (!file_device_) {
+        return;
+    }
+    size_t available = 0, total = 0;
+    ggml_backend_dev_memory(file_device_, &available, &total);
+    // The device can reuse its existing ring, but new allocations also need the provider's workspace reserve.
+    const uint64_t room = available + ring_bytes();
+    file_room_ = room > services_.gpu_reserve_bytes ? room - services_.gpu_reserve_bytes : 0;
+}
+
+gpu::stream_wait_profile runtime::wait_profile() const noexcept {
+    gpu::stream_wait_profile result;
+    if (services_.debug && services_.debug->profile && services_.gpu && services_.gpu_transport) {
+        services_.gpu->transport->stream_wait_stats(services_.gpu_transport, result);
+    }
+    return result;
+}
+
 void runtime::release_ring() noexcept {
     if (!ring_) { return; }
     if (services_.gpu && services_.gpu_transport) {
-        (void) services_.gpu->transport->stream_plan(services_.gpu_transport, nullptr, 0, 0, 0, nullptr);
+        const auto * transport = services_.gpu->transport;
+        if (!transport->stream_plan(services_.gpu_transport, nullptr, 0, 0, 0, nullptr)) {
+            // The transport must stop borrowing this ring before it can be freed.
+            transport->quiesce(services_.gpu_transport);
+            transport_disabled_ = true;
+        }
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    items_.clear();
-    ggml_backend_buffer_free(ring_); // freeing device memory waits for the work that reads it
-    ring_ = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        items_.clear();
+        ggml_backend_buffer_free(ring_);
+        ring_ = nullptr;
+    }
+    if (services_.host) { (void) services_.host->note_known_memory_change(); }
+    refresh_file_room();
 }
 
 bool runtime::stream_home(const ggml_tensor * tensor) const noexcept {
-    return streaming_ && tensor && services_.gpu && services_.gpu_transport;
+    if (!tensor || !services_.gpu || !services_.gpu_transport || transport_disabled_) {
+        return false;
+    }
+    const auto usage = ggml_backend_buffer_get_usage(tensor->buffer);
+    if (file_matrices_ && usage == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT) {
+        if (file_matrices_->count(tensor) == 0) {
+            return false;
+        }
+        const auto buft = ggml_backend_dev_buffer_type(file_device_);
+        const auto size = ggml_backend_buft_get_alloc_size(buft, tensor);
+        const auto align = ggml_backend_buft_get_alignment(buft);
+        const uint64_t aligned = (size + align - 1) / align * align;
+        const uint64_t workspace = sizeof(uint16_t) * uint64_t(ggml_nelements(tensor));
+        return workspace <= file_room_ && aligned <= (file_room_ - workspace) / ring_weights;
+    }
+    return streaming_ && (usage != GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT || file_weights_);
 }
 
 // The copies in a ring of a few of the largest weights, each at the same place in every graph: a graph's copies follow
@@ -62,9 +116,18 @@ bool runtime::stream_home(const ggml_tensor * tensor) const noexcept {
 bool runtime::stream_place(ggml_backend_t backend, const ggml_tensor * const * weights, ggml_tensor * const * copies,
         int n) noexcept {
     const auto * gpu = services_.gpu;
-    if (!gpu || !services_.gpu_transport || n <= 0 || gpu->device_ordinal(backend) != services_.gpu_device) {
+    if (!gpu || !services_.gpu_transport || transport_disabled_ ||
+            n <= 0 || gpu->device_ordinal(backend) != services_.gpu_device) {
         return false;
     }
+    const auto discard = [&]() {
+        if (ring_) {
+            // The previous graph can still be reading a reused ring.
+            ggml_backend_synchronize(backend);
+            release_ring();
+        }
+        return false;
+    };
     try {
         ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
         const uint64_t align = ggml_backend_buft_get_alignment(buft);
@@ -77,13 +140,26 @@ bool runtime::stream_place(ggml_backend_t backend, const ggml_tensor * const * w
             total += bytes[size_t(k)];
         }
         const uint64_t ring = std::min(total, ring_weights * largest);
+        if (!ring) { return discard(); }
+#if defined(_WIN32)
+        const auto allocated_ring = ring_bytes();
+        // WDDM also charges the growth to host commit. The ring already in use is in the live observation.
+        const bool wddm_file_growth = ring > allocated_ring &&
+            std::any_of(weights, weights + n, [](const ggml_tensor * weight) {
+                return ggml_backend_buffer_get_usage(weight->buffer) == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT;
+            }) && gpu::charges_host_commit(ggml_backend_get_device(backend));
+        if (wddm_file_growth) {
+            const auto room = services_.host ? services_.host->device_commit_room(services_.gpu_reserve_bytes) : std::nullopt;
+            if (!room || ring - allocated_ring > room->spare) { return discard(); }
+        }
+#endif
         void * stream = gpu->stream(backend);
         if (!ring_ || ggml_backend_buffer_get_size(ring_) < ring) {
-            // the work queued before may still read the ring and copy into it
-            ggml_backend_synchronize(backend);
-            if (!gpu->transport->stream_plan(services_.gpu_transport, nullptr, 0, 0, 0, stream)) { return false; }
-            items_.clear();
-            if (ring_) { ggml_backend_buffer_free(ring_); }
+            if (ring_) {
+                ggml_backend_synchronize(backend);
+                release_ring();
+                if (transport_disabled_) { return false; }
+            }
             ring_ = ggml_backend_buft_alloc_buffer(buft, size_t(ring));
             if (!ring_) { return false; }
             // a place is shared by the weights copied there in turn: placing a copy must not write it (a weights
@@ -97,19 +173,20 @@ bool runtime::stream_place(ggml_backend_t backend, const ggml_tensor * const * w
         for (int k = 0; k < n; ++k) {
             const uint64_t size = bytes[size_t(k)];
             if (at % ring + size > ring) { at = (at / ring + 1) * ring; }
-            if (ggml_backend_tensor_alloc(ring_, copies[k], base + at % ring) != GGML_STATUS_SUCCESS) { return false; }
-            items[size_t(k)] = {weights[k]->name, weights[k]->data, ggml_nbytes(weights[k]), base + at % ring, at};
+            if (ggml_backend_tensor_alloc(ring_, copies[k], base + at % ring) != GGML_STATUS_SUCCESS) { return discard(); }
+            const bool require_file = ggml_backend_buffer_get_usage(weights[k]->buffer) == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT;
+            items[size_t(k)] = {weights[k]->name, weights[k]->data, ggml_nbytes(weights[k]), base + at % ring, at, require_file};
             at += size;
         }
         const uint64_t pass = (at + ring - 1) / ring * ring;
         if (!gpu->transport->stream_plan(services_.gpu_transport, items.data(), items.size(), ring, pass, stream)) {
-            return false;
+            return discard();
         }
         std::lock_guard<std::mutex> lock(mutex_);
         items_ = std::move(items);
         return true;
     } catch (...) {
-        return false;
+        return discard();
     }
 }
 

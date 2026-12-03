@@ -36,10 +36,16 @@ struct llama_dense_stream_meter {
     const char * phase = nullptr;       // nullptr: between requests
     uint64_t tokens = 0;
     ggml_backend_sched_ssd_copy_stats start = {};
+    ssd::gpu::stream_wait_profile wait_start;
 
-    void begin(const char * p, const ggml_backend_sched_ssd_copy_stats & now) { phase = p; tokens = 0; start = now; }
+    void begin(const char * p, const ggml_backend_sched_ssd_copy_stats & now, const ssd::gpu::stream_wait_profile & waits) {
+        phase = p;
+        tokens = 0;
+        start = now;
+        wait_start = waits;
+    }
     void add(uint32_t n_tokens) { tokens += n_tokens; }
-    std::string end(const ggml_backend_sched_ssd_copy_stats & now);
+    std::string end(const ggml_backend_sched_ssd_copy_stats & now, const ssd::gpu::stream_wait_profile & waits);
 };
 
 // The ubatch of a request's prefill graph when a graph of the request's own size, target, does not fit (graphs sized
@@ -47,7 +53,6 @@ struct llama_dense_stream_meter {
 // size that fits: binary, in steps of the granularity, at least 256 tokens and at most half the target, and ending
 // with one token.  reserve(n): reserve the graph of n tokens.  Returns the selected ubatch, 0 if none fits.  Each
 // reserve replaces the graph the previous one left, so on return the graph reserved is the one of the size returned.
-uint32_t llama_prefill_ubatch_search(uint32_t target, uint32_t granularity, const std::function<bool(uint32_t)> & reserve);
 
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
@@ -68,6 +73,7 @@ struct llama_context {
     void drop_scheduler();
     // A new scheduler and graph results holding graphs of up to `max_nodes` nodes, nothing reserved yet.
     void make_scheduler(size_t max_nodes);
+    void attach_scheduler_ssd();
     // A stand-in graph of `ubatch` tokens over `horizon` positions reserved in a new scheduler: false, and none, when it
     // does not fit.
     bool reserve_graph_ubatch(uint32_t ubatch, uint32_t horizon);
@@ -93,6 +99,8 @@ struct llama_context {
     bool host_reserve(size_t bytes);
     ssd::result<ssd::host::allocation_ticket> host_take(size_t bytes);
     void host_note_memory_change() noexcept;
+    // Give optional device copies back when Windows needs their shared commit.
+    void trim_dense_layers_for_host_commit();
 
 
     const llama_model   & get_model()   const;
@@ -282,6 +290,7 @@ private:
 
 public:
     uint32_t graph_max_nodes(uint32_t n_tokens) const;
+    const ssd::runtime_services * ssd_services() const { return ssd_runtime ? &ssd_runtime->services : nullptr; }
 
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;
@@ -325,7 +334,7 @@ private:
     // streams: the GPU holds those its memory has room for once the graph is reserved, ahead of the expert caches, and
     // gives layers back when the KV cache grows past what the expert caches can give (they stream from then on).
     void hold_dense_layers();
-    bool give_dense_layers(size_t bytes);
+    bool give_dense_layers(size_t bytes, bool host_commit_pressure = false);
     // the streamed layers' pinned host copies, as far as the context's host budget has room
     void pin_dense_layers();
     // the memory's generation the reserved graphs were sized for (llama_memory_i::get_generation)

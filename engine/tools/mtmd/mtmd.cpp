@@ -6,6 +6,7 @@
 #include "debug/mtmd-debug.h"
 
 #include "llama.h"
+#include "src/llama-ext.h"
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -132,6 +133,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* image_max_tokens  */ -1,
         /* cb_eval           */ nullptr,
         /* cb_eval_user_data */ nullptr,
+        /* ssd_context       */ nullptr,
     };
     return params;
 }
@@ -210,6 +212,7 @@ struct mtmd_context {
                 throw std::runtime_error(string_format("unsupported decoder rope type: %d\n", decoder_rope_type));
         }
 
+        auto * ssd_weights = llama_model_ssd_weights(text_model);
         clip_context_params ctx_clip_params {
             /* use_gpu           */ ctx_params.use_gpu,
             /* flash_attn_type   */ mtmd_get_clip_flash_attn_type(ctx_params.flash_attn_type),
@@ -218,9 +221,12 @@ struct mtmd_context {
             /* warmup            */ ctx_params.warmup,
             /* cb_eval           */ ctx_params.cb_eval,
             /* cb_eval_user_data */ ctx_params.cb_eval_user_data,
+            /* ssd_services      */ llama_ssd_context_services(ctx_params.ssd_context),
+            /* preferred_device  */ llama_model_n_devices(text_model) > 0 ?
+                                    llama_model_get_device(text_model, 0) : nullptr,
         };
 
-        auto res = clip_init(mmproj_fname, ctx_clip_params);
+        auto res = clip_init(mmproj_fname, ctx_clip_params, ssd_weights);
         ctx_v = res.ctx_v;
         ctx_a = res.ctx_a;
         if (!ctx_v && !ctx_a) {

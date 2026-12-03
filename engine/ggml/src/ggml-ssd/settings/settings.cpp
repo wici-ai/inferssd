@@ -331,6 +331,32 @@ const std::vector<std::string> * snapshot::sources() const noexcept {
     return paths("expert.source");
 }
 
+void snapshot::use_model_expert_sources(const std::vector<std::string> & paths) {
+    auto & setting = values_.at("expert.source");
+    if (setting.origin == "default" && !paths.empty()) {
+        setting = {paths, "file", "native SSD fit", "source=model; input=verified GGUF shards"};
+    }
+}
+
+bool snapshot::make_empty_expert_source_explicit(const char * option) {
+    if (!sources()->empty()) {
+        return false;
+    }
+    auto & source = values_.at("expert.source");
+    if (source.origin == "default") {
+        source.location = option;
+        source.origin = "cli";
+    }
+    return true;
+}
+
+void snapshot::clear_model_expert_sources() {
+    auto & setting = values_.at("expert.source");
+    if (!sources()->empty()) {
+        setting = {std::vector<std::string>{}, "default", "registry", ""};
+    }
+}
+
 const std::vector<std::string> * snapshot::paths(const std::string & key) const noexcept {
     const auto * v = find(key);
     return v ? std::get_if<std::vector<std::string>>(&v->data) : nullptr;

@@ -13,10 +13,10 @@ import os
 import platform
 import re
 import shutil
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Optional, Protocol
+from typing import Optional, Protocol, Union
 
 from inferssd.engine import decode_steps
 from inferssd.engine import model as engine_model
@@ -52,11 +52,12 @@ def model_facts(
     run: engine_model.Run,
     shards: Sequence[str] = (),
     head: Optional[str] = None,
+    projector: Optional[str] = None,
 ) -> object:
     """The model_facts fact of the model PATH, with its --shard/--ple values SHARDS, as the
     server BINARY would load it (inferssd.strategy.inputs); with the MTP head HEAD loaded too,
     the draft_model_facts fact."""
-    model = engine_model.query(binary, path, run, shards, head)
+    model = engine_model.query(binary, path, run, shards, head, projector)
     facts = strategy_inputs.facts_from_engine(model)
     # what a token reads whole, which the strategy's decode estimates take
     read = dense_weights(model).active_bytes
@@ -71,7 +72,9 @@ class Command:
 
 
 class Host(Protocol):
-    def command(self, argv: Sequence[str], timeout: float = 10) -> Command: ...
+    def command(
+        self, argv: Sequence[str], timeout: float = 10, *, env: Optional[Mapping[str, str]] = None
+    ) -> Command: ...
     def exists(self, path: str) -> bool: ...
     def readable(self, path: str) -> bool: ...
     def which(self, name: str) -> bool: ...
@@ -86,8 +89,10 @@ class Host(Protocol):
 class NativeHost:
     """Concrete standard-library host operations, with bounded command waits."""
 
-    def command(self, argv: Sequence[str], timeout: float = 10) -> Command:
-        result = run_captured(argv, timeout=timeout)
+    def command(
+        self, argv: Sequence[str], timeout: float = 10, *, env: Optional[Mapping[str, str]] = None
+    ) -> Command:
+        result = run_captured(argv, timeout=timeout, env=env)
         return Command(result.returncode, result.stdout, result.stderr)
 
     def exists(self, path: str) -> bool:
@@ -121,7 +126,7 @@ class NativeHost:
 HOST_FACTS = frozenset(
     "gpu_available ss_available systemd cgroup_v2 scope_memory user_manager memory_controller "
     "euid memory_kib filesystem gpu_memory gpu_processes port_busy scope_suffix "
-    "platform_system platform_machine default_threads physical_memory disk_free "
+    "platform_system platform_machine default_threads physical_memory available_memory disk_free "
     "runtime_facts model_drive_key engine_gpu_backends cpu_topology model_facts "
     "draft_model_facts decode_steps decode_probe".split()
 )
@@ -133,11 +138,11 @@ class LiveArtifacts:
         inputs: LaunchInput,
         *,
         host: Host,
-        machine: Optional[str] = None,
+        machine: Optional[Union[str, Callable[[bool], Optional[str]]]] = None,
         strategy_host: Optional[strategy_inputs.Host] = None,
         measurements: Optional[Path] = None,
     ) -> None:
-        """MACHINE: the characteristics text the launch strategy derives from, if any.
+        """MACHINE: characteristics text, or a reader told whether benchmarks are needed.
 
         STRATEGY_HOST reads the strategy's runtime facts; by default this host,
         with the launch's environment. MEASUREMENTS is the file of the decode
@@ -151,6 +156,8 @@ class LiveArtifacts:
 
     def __call__(self, fact: Fact) -> Reply:
         if fact.name == "machine_characteristics":
+            if callable(self.machine):
+                return Reply(self.machine(fact.arguments != ("facts-only",)))
             return Reply(self.machine)
         if fact.name not in HOST_FACTS:
             return self.artifacts(fact)
@@ -235,6 +242,8 @@ class LiveArtifacts:
             return host.machine()
         if name == "physical_memory":
             return self.output(["sysctl", "-n", "hw.memsize"])
+        if name == "available_memory":
+            return strategy_inputs.available_memory(self.strategy_host)
         if name == "disk_free":
             return host.disk_free(args[0])
         if name == "runtime_facts":
@@ -249,13 +258,17 @@ class LiveArtifacts:
         if name == "model_drive_key":
             return strategy_inputs.model_drive_key(args, self.strategy_host)
         if name == "model_facts":
-            # The engine's facts of the model ARGS[1] with its shards ARGS[2:], as the server
-            # ARGS[0] would load it.
+            # The optional projector is read by the same native query, before the
+            # remaining positional arguments name the model's extra shards.
+            projector, shards = (
+                (args[3], args[4:]) if args[2:3] == ("--mmproj",) else (None, args[2:])
+            )
             return model_facts(
                 args[0],
                 args[1],
                 lambda argv: host.command(argv, timeout=engine_model.TIMEOUT_S),
-                args[2:],
+                shards,
+                projector=projector,
             )
         if name == "draft_model_facts":
             # The engine's facts of the model ARGS[1] with its shards ARGS[3:] and the MTP head
@@ -275,13 +288,17 @@ class LiveArtifacts:
             # A decode probe (inferssd.engine.decode_steps): the measurement kept for it, or None;
             # or the probe run now, its measurement kept, or why it measured nothing.
             request = decode_steps.Request.parse(args)
+            environment = dict(self.inputs.environment)
             kept = self.measurements or decode_steps.store_path(
-                self.strategy_host.platform(), dict(self.inputs.environment)
+                self.strategy_host.platform(), environment
             )
             if name == "decode_steps":
-                return decode_steps.cached(request, kept)
+                return decode_steps.cached(request, kept, environment=environment)
             return decode_steps.probe(
-                request, kept, lambda argv: host.command(argv, timeout=decode_steps.TIMEOUT_S)
+                request,
+                kept,
+                lambda argv: host.command(argv, timeout=decode_steps.TIMEOUT_S, env=environment),
+                environment=environment,
             )
         if name == "engine_gpu_backends":
             # The build the server executable came from: build/bin/inferssd-server lies beside

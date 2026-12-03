@@ -45,6 +45,7 @@ struct llama_cparams {
     bool pipeline_parallel;
     bool ssd_engram_prefetch = false;
     bool ssd_hc_fused = true;
+    bool ssd_measure_experts = false;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer + 1], extract layer input embeddings
 
@@ -53,5 +54,6 @@ struct llama_cparams {
     ggml_backend_sched_eval_callback cb_eval;
     void * cb_eval_user_data;
 
+    // Latest physical target KV layer for each attention kind.
     llama_context * ctx_other;
 };

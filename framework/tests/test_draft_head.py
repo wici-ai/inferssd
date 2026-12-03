@@ -82,13 +82,18 @@ def test_heads_beside_above_and_in_an_mtp_directory(tmp_path):
     assert draft_head(Files(), touch(tmp_path / "alone" / FLASH), os.path) is None
 
 
-def probe(dense, draft=0.5):
-    """What the engine's decode probe prints: dense ms of target steps of 1, 2, ... rows."""
+def probe(dense, draft=0.5, sink=True):
+    """What the engine's decode probe prints for target steps of 1, 2, ... rows."""
+    sink_ms, draft_sink_ms = (2.0, 0.25) if sink else (0.0, 0.0)
     rows = [
-        {"rows": index + 1, "ms": ms + 2, "sink_ms": 2.0, "dense_ms": ms}
+        {"rows": index + 1, "ms": ms + sink_ms, "sink_ms": sink_ms, "dense_ms": ms}
         for index, ms in enumerate(dense)
     ]
-    step = None if draft is None else {"ms": draft + 0.25, "sink_ms": 0.25, "dense_ms": draft}
+    step = (
+        None
+        if draft is None
+        else {"ms": draft + draft_sink_ms, "sink_ms": draft_sink_ms, "dense_ms": draft}
+    )
     return {"version": 1, "steps": 8, "rows": rows, "draft": step}
 
 
@@ -126,8 +131,11 @@ def asked(result, name):
 
 
 @linux_launch
-def test_the_strategy_drafts_with_the_head_and_reads_its_experts(tmp_path):
+@pytest.mark.parametrize("weight_budget_mib", [None, 385])
+def test_the_strategy_drafts_with_the_head_and_reads_its_experts(tmp_path, weight_budget_mib):
     inputs, spec, adapter, out, head = flash_launch(tmp_path)
+    spec = replace(spec, weight_budget_mib=weight_budget_mib)
+    adapter.host["available_memory"] = 640 << 20
     result, line, stderr = resolved(inputs, spec, adapter, out)
     assert result.code == 0
     argv = list(result.argv)
@@ -140,7 +148,8 @@ def test_the_strategy_drafts_with_the_head_and_reads_its_experts(tmp_path):
         "--spec-draft-n-max",
         "3",
     ]
-    assert native(out, spec).at("expert.source").value == (spec.model, head)
+    # The native parser adds the MTP head to the model's shards before fitting.
+    assert native(out, spec).at("expert.source").origin == "default"
     notes = line["strategy"]["notes"]
     assert f"draft head: {head}, drafts of up to 3 tokens" in notes
     assert notes[-1].startswith("draft head: loaded; drafting 3 a step, all accepted, costs ")
@@ -154,6 +163,13 @@ def test_the_strategy_drafts_with_the_head_and_reads_its_experts(tmp_path):
         str(out / "decode-probe-events.jsonl"): str(out / "native-events.jsonl"),
     }
     assert [own.get(item, item) for item in request.argv] == argv + ["--ssd-decode-probe"]
+    if weight_budget_mib is not None:
+        assert request.argv[request.argv.index("--ssd-weight-budget-mib") + 1] == "385"
+        assert "--ssd-weight-auto-host-bytes" not in request.argv
+        assert line["ssd_weights"] == {"mode": "explicit", "budget_mib": 385}
+    else:
+        assert request.argv[request.argv.index("--ssd-weight-auto-host-bytes") + 1] == str(4 << 30)
+        assert "--ssd-weight-budget-mib" not in request.argv
     probed = (out / "decode-probe.ssd").read_text()
     assert probed == (out / "settings.ssd").read_text()
     assert request.settings_sha256 == hashlib.sha256(probed.encode()).hexdigest()
@@ -162,18 +178,105 @@ def test_the_strategy_drafts_with_the_head_and_reads_its_experts(tmp_path):
 
 
 @linux_launch
-def test_a_head_that_cannot_pay_is_left_out(tmp_path):
+@pytest.mark.parametrize(
+    "loader,weight_budget_mib",
+    [("disabled", None), ("disabled", 385), ("empty-source", None), ("auto-resident", None)],
+)
+def test_the_strategy_prices_ordinary_experts_in_the_measured_wall_time(
+    tmp_path, monkeypatch, loader, weight_budget_mib
+):
+    measured = probe([12.0, 16.0, 20.0, 24.0], 4.0, sink=False)
+    inputs, spec, adapter, out, head = flash_launch(tmp_path, measured=measured)
+    spec = replace(spec, weight_budget_mib=weight_budget_mib, no_ssd_experts=loader == "disabled")
+    if loader == "empty-source":
+        spec = replace(spec, overrides=(*spec.overrides, ("expert.source", "[]")))
+    adapter.host["available_memory"] = 640 << 20
+    estimate = Mock(side_effect=AssertionError("ordinary graph includes expert work"))
+    monkeypatch.setattr("inferssd.strategy.launch.decode_estimate", estimate)
+
+    result, line, _ = resolved(inputs, spec, adapter, out)
+
+    assert result.code == 0
+    assert len(asked(result, "draft_model_facts")) == 1
+    (fact,) = asked(result, "decode_probe")
+    request = decode_steps.Request.parse(fact.arguments)
+    same_launch = {
+        str(out / "decode-probe.ssd"): str(out / "settings.ssd"),
+        str(out / "decode-probe-events.jsonl"): str(out / "native-events.jsonl"),
+    }
+    effective = [same_launch.get(item, item) for item in request.argv]
+    assert effective == [*result.argv, decode_steps.FLAG]
+    assert request.argv[request.argv.index("--spec-draft-model") + 1] == head
+    assert "--no-ssd-experts" not in request.argv
+    assert ("--ssd-expert-fit-defaults" in request.argv) is (loader == "auto-resident")
+    if loader != "auto-resident":
+        assert request.argv[request.argv.index("--ssd-expert-source") + 1] == "[]"
+        assert request.argv[request.argv.index("-tb") + 1] == "61"
+        assert native(out, spec).at("cpu.io_cpus").value == ()
+        assert line["effective"]["sources"]["expert.source"]["origin"] == "cli"
+    else:
+        assert "--ssd-expert-source" not in request.argv
+        assert request.argv[request.argv.index("-tb") + 1] == "60"
+        assert native(out, spec).at("cpu.io_cpus").value == (60,)
+    assert "--defer-experts" not in request.argv
+    if weight_budget_mib is None:
+        assert request.argv[request.argv.index("--ssd-weight-auto-host-bytes") + 1] == str(4 << 30)
+        assert "--ssd-weight-budget-mib" not in request.argv
+    else:
+        assert request.argv[request.argv.index("--ssd-weight-budget-mib") + 1] == "385"
+        assert "--ssd-weight-auto-host-bytes" not in request.argv
+    assert (out / "decode-probe.ssd").read_text() == (out / "settings.ssd").read_text()
+    assert native(out, spec).at("expert.source").value == ()
+    assert "costs 9.00 ms a token against 12.00 ms" in line["strategy"]["notes"][-1]
+    assert "wall ms of a step" in line["strategy"]["notes"][-1]
+    estimate.assert_not_called()
+
+
+@linux_launch
+def test_desktop_with_oversized_weights_still_prices_the_mtp_candidate(tmp_path):
+    inputs, spec, adapter, out, head = flash_launch(tmp_path)
+    host = adapter.host
+    host["platform_system"] = "Windows"
+    host["available_memory"] = 256 << 20
+    characteristic = host["machine_characteristics"]
+    host["machine_characteristics"] = {
+        **characteristic,
+        "identity": {
+            **characteristic["identity"],
+            "hard": {**characteristic["identity"]["hard"], "platform": "windows"},
+        },
+    }
+
+    result, receipt, _ = resolved(inputs, spec, adapter, out, "windows")
+
+    assert result.code == 0 and receipt["ssd_weights"]["mode"] == "auto"
+    assert result.argv[result.argv.index("--spec-draft-model") + 1] == head
+    assert result.argv[result.argv.index("--ssd-weight-auto-host-bytes") + 1] == str(4 << 30)
+    (fact,) = asked(result, "decode_probe")
+    request = decode_steps.Request.parse(fact.arguments)
+    assert request.argv[request.argv.index("--ssd-weight-auto-host-bytes") + 1] == str(4 << 30)
+
+
+@linux_launch
+@pytest.mark.parametrize("weight_budget_mib", [None, 2])
+def test_a_head_that_cannot_pay_is_left_out(tmp_path, weight_budget_mib):
     inputs, spec, adapter, out, head = flash_launch(tmp_path, measured=NEVER)
+    spec = replace(spec, weight_budget_mib=weight_budget_mib)
     result, line, _ = resolved(inputs, spec, adapter, out)
     assert result.code == 0 and "--spec-type" not in result.argv and head not in result.argv
-    assert native(out, spec).at("expert.source").value == (spec.model,)
+    assert native(out, spec).at("expert.source").origin == "default"
     note = line["strategy"]["notes"][-1]
     assert note.startswith(f"draft head: {head} left out; no draft length costs less than the ")
     # The launch is the one derived without the head.
     plain_inputs, plain_spec, plain_adapter, plain_out, _ = flash_launch(
         tmp_path / "plain", head=False
     )
-    plain, plain_line, _ = resolved(plain_inputs, plain_spec, plain_adapter, plain_out)
+    plain, plain_line, _ = resolved(
+        plain_inputs,
+        replace(plain_spec, weight_budget_mib=weight_budget_mib),
+        plain_adapter,
+        plain_out,
+    )
     rebased = [item.replace(str(tmp_path / "plain"), str(tmp_path)) for item in plain.argv]
     assert list(result.argv) == rebased
     assert line["strategy"]["notes"][:-1] == plain_line["strategy"]["notes"]
@@ -200,6 +303,22 @@ def test_a_failed_probe_or_facts_leave_the_head_out(tmp_path):
 
 
 @linux_launch
+def test_native_admission_can_decline_the_head_with_an_explicit_cap(tmp_path):
+    reason = "the server exited with status 1: cannot reserve SSD weight staging"
+    inputs, spec, adapter, out, head = flash_launch(tmp_path, measured=reason)
+    result, line, _ = resolved(inputs, replace(spec, weight_budget_mib=2), adapter, out)
+    assert result.code == 0 and head not in result.argv
+    assert result.argv[result.argv.index("--ssd-weight-budget-mib") + 1] == "2"
+    (fact,) = asked(result, "decode_probe")
+    argv = decode_steps.Request.parse(fact.arguments).argv
+    assert argv[argv.index("--spec-draft-model") + 1] == head
+    assert argv[argv.index("--ssd-weight-budget-mib") + 1] == "2"
+    assert line["strategy"]["notes"][-1] == (
+        f"draft head: {head} left out; its decode probe failed: {reason}"
+    )
+
+
+@linux_launch
 def test_a_kept_measurement_is_reused_without_the_engine(tmp_path):
     inputs, spec, adapter, out, head = flash_launch(tmp_path, measured=None)
     adapter.host["decode_steps"] = PAYS
@@ -214,19 +333,29 @@ def test_without_a_head_nothing_drafts(tmp_path):
     inputs, spec, adapter, out, _ = flash_launch(tmp_path, head=False)
     result, _, stderr = resolved(inputs, spec, adapter, out)
     assert result.code == 0 and "--spec-type" not in result.argv
-    assert native(out, spec).at("expert.source").value == (spec.model,)
+    assert native(out, spec).at("expert.source").origin == "default"
     assert not any(asked(result, name) for name in DRAFT_FACTS) and stderr == ""
 
 
 @linux_launch
-def test_a_users_speculative_decoding_wins(tmp_path):
+@pytest.mark.parametrize("via_env", [False, True])
+def test_a_users_speculative_decoding_wins(tmp_path, via_env):
     inputs, spec, adapter, out, head = flash_launch(tmp_path)
-    inputs = replace(inputs, extra=("--spec-type", "ngram-simple"))
+    spec = replace(spec, weight_budget_mib=385)
+    if via_env:
+        inputs = replace(
+            inputs, environment=(*inputs.environment, ("LLAMA_ARG_SPEC_TYPE", "ngram-simple"))
+        )
+    else:
+        inputs = replace(inputs, extra=("--spec-type", "ngram-simple"))
     adapter = RecordedArtifacts(inputs, adapter.host)
     result, line, _ = resolved(inputs, spec, adapter, out)
     assert result.code == 0
     assert "draft-mtp" not in result.argv and head not in result.argv
-    assert list(result.argv[-2:]) == ["--spec-type", "ngram-simple"]
+    if via_env:
+        assert "--spec-type" not in result.argv
+    else:
+        assert list(result.argv[-2:]) == ["--spec-type", "ngram-simple"]
     assert not any(asked(result, name) for name in DRAFT_FACTS)
     assert line["strategy"]["notes"][-1] == "draft head: the user configures speculative decoding"
 
@@ -256,7 +385,8 @@ def test_the_hub_fetches_the_catalog_head(tmp_path, monkeypatch):
         SimpleNamespace(HfApi=lambda: api, snapshot_download=snapshot),
     )
     monkeypatch.setattr(hub.shutil, "disk_usage", lambda _: SimpleNamespace(free=10 * 1024**3))
-    first = hub.download(repo, "main", tmp_path)
+    monkeypatch.setattr(hub, "native_plan", lambda *args: (shards.copy(), []))
+    first = hub.download(repo, "main", tmp_path, binary="engine").model
     assert first.name == shards[0].split("/")[1]
     assert snapshot.call_args.kwargs["allow_patterns"] == shards + [hub.HEADS[repo]]
     assert (tmp_path / repo.replace("/", "--") / hub.HEADS[repo]).is_file()
@@ -404,9 +534,11 @@ class Engine:
 
     def __init__(self, printed=PAYS):
         self.printed, self.asked = printed, []
+        self.environments = []
 
-    def command(self, argv, timeout=10):
+    def command(self, argv, timeout=10, *, env=None):
         self.asked.append((list(argv), timeout))
+        self.environments.append(env)
         if isinstance(self.printed, Command):
             return self.printed
         return Command(0, "loading the model\n" + json.dumps(self.printed) + "\n")
@@ -456,6 +588,49 @@ def test_a_probe_is_measured_once_and_kept_for_what_it_depends_on(tmp_path):
     Path(request.model[1]).write_bytes(b"G" * 8)
     server.write_bytes(b"server build 2")
     assert ask("decode_steps") is None
+
+
+def test_probe_cache_tracks_the_native_environment(tmp_path):
+    request, _ = probe_files(tmp_path)
+    kept = tmp_path / "decode-steps.json"
+    legacy = decode_steps.identity(request)
+    del legacy["key"]
+    legacy["key"] = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()
+    legacy.update(measured_utc="2026-11-27T00:00:00Z", measurement=PAYS)
+    kept.write_text(json.dumps({"schema": decode_steps.SCHEMA, "entries": [legacy]}))
+    assert decode_steps.kept(kept) == [legacy]
+    assert decode_steps.cached(request, kept) is None
+
+    credential = "do-not-store-the-auth-token"
+    enabled = probe([12.0, 16.0], sink=False)
+    disabled = probe([14.0, 18.0], sink=False)
+
+    def launch(environment, printed):
+        return LiveArtifacts(
+            LaunchInput("", tuple(environment.items())), host=Engine(printed), measurements=kept
+        )
+
+    probe_now = Fact("decode_probe", request.arguments())
+    read_cached = Fact("decode_steps", request.arguments())
+    on = {"LLAMA_ARG_FLASH_ATTN": "on", "CUDA_VISIBLE_DEVICES": "0", "HF_TOKEN": credential}
+    off = dict(on, LLAMA_ARG_FLASH_ATTN="off")
+    first = launch(on, enabled)
+    assert first(probe_now).value == enabled
+    assert first.host.environments == [on]
+    second = launch(off, disabled)
+    assert second(read_cached).value is None and not second.host.asked
+    assert second(probe_now).value == disabled
+    assert second.host.environments == [off]
+    assert first(read_cached).value == enabled and second(read_cached).value == disabled
+    assert launch(dict(on, CUDA_VISIBLE_DEVICES="1"), enabled)(read_cached).value is None
+    assert launch(dict(on, HF_TOKEN="other-token"), enabled)(read_cached).value == enabled
+    assert launch(dict(on, LLAMA_API_KEY=credential), enabled)(read_cached).value == enabled
+    assert launch(dict(on, PYTHONPATH="/unrelated/python"), enabled)(read_cached).value == enabled
+
+    stored = kept.read_text()
+    assert credential not in stored and "HF_TOKEN" not in stored
+    assert "LLAMA_ARG_FLASH_ATTN" not in stored and "CUDA_VISIBLE_DEVICES" not in stored
+    assert len(decode_steps.kept(kept)) == 3
 
 
 def test_a_failed_probe_says_why_and_keeps_nothing(tmp_path):
@@ -513,7 +688,7 @@ def test_the_estimates_take_a_kept_measurement_of_the_model(tmp_path):
         return row["components"]["dense_ms"]
 
     priced = dense_ms()
-    # A launch on this machine and engine measured the model with any arguments.
+    # An older cache entry can supply a grouped one-row measurement.
     kept = tmp_path / "state" / "inferssd" / decode_steps.FILENAME
     entry = {
         "key": "k",
@@ -526,13 +701,30 @@ def test_the_estimates_take_a_kept_measurement_of_the_model(tmp_path):
         "measurement": probe([3.25, 3.5]),
     }
     kept.parent.mkdir(parents=True)
-    kept.write_text(json.dumps({"schema": decode_steps.SCHEMA, "entries": [entry]}))
+
+    def save_measurements(*entries):
+        kept.write_text(json.dumps({"schema": decode_steps.SCHEMA, "entries": entries}))
+
+    save_measurements(entry)
     assert priced != 3.25 and dense_ms() == 3.25
-    # Not another engine's, nor another model's.
-    kept.write_text(
-        json.dumps({"schema": decode_steps.SCHEMA, "entries": [dict(entry, server_sha256="x")]})
+    # The ordinary step includes its experts. Positive sink time in a wider step or in the
+    # draft alone still does not establish a separate dense time for the one-row model step.
+    ordinary = dict(
+        entry,
+        key="ordinary",
+        measured_utc="2026-11-27T00:01:00Z",
+        measurement=probe([9.0, 9.5], sink=False),
     )
+    mixed = probe([7.0, 7.5])
+    mixed["rows"][0].update(ms=7.0, sink_ms=0.0)
+    partially_measured = dict(ordinary, key="mixed", measurement=mixed)
+    save_measurements(entry, ordinary, partially_measured)
+    assert dense_ms() == 3.25
+    save_measurements(ordinary, partially_measured)
+    assert dense_ms() == priced
+    # Not another engine's, nor another model's.
+    save_measurements(dict(entry, server_sha256="x"))
     assert dense_ms() == priced
     entry["model"] = [["/elsewhere/other.gguf", 1]]
-    kept.write_text(json.dumps({"schema": decode_steps.SCHEMA, "entries": [entry]}))
+    save_measurements(entry)
     assert dense_ms() == priced

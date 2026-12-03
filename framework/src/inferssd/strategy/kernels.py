@@ -64,6 +64,8 @@ def expert_format_refusal(layout: Mapping[str, Any]) -> Optional[str]:
         inputs = {}
         for role in ("up", "gate", "down"):
             weight = str(roles[role]["type"]).upper()
+            if role == "gate" and weight == "NONE" and roles[role]["bytes"] == 0:
+                continue
             input_type = VEC_DOT_TYPE.get(weight)
             columns = layout["hidden"] if role == "down" else layout["latent"]
             if (
@@ -73,7 +75,7 @@ def expert_format_refusal(layout: Mapping[str, Any]) -> Optional[str]:
             ):
                 return f"the CPU expert executor cannot compute {weight} experts"
             inputs[role] = input_type
-        if inputs["up"] != inputs["gate"]:
+        if "gate" in inputs and inputs["up"] != inputs["gate"]:
             return (
                 "the CPU expert executor multiplies up and gate against one quantized input, but "
                 f"up={roles['up']['type'].upper()} and gate={roles['gate']['type'].upper()} need "

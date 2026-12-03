@@ -383,6 +383,27 @@ def test_the_engine_query_reports_what_the_engine_said():
 
     assert engine_model.query("/bin/server", "/m.gguf", run) == model
     assert seen == [["/bin/server", "--ssd-model-facts", "/m.gguf"]]
+    sidecar = {"files": ["/p-00001-of-00002.gguf", "/p-00002-of-00002.gguf"], "tensor_bytes": 321}
+    combined = {**model, "projector": sidecar}
+    assert (
+        engine_model.query(
+            "/bin/server",
+            "/m.gguf",
+            lambda argv: run(argv, stdout=json.dumps(combined)),
+            ["/m-shard.gguf"],
+            projector="/p-00002-of-00002.gguf",
+        )
+        == combined
+    )
+    assert seen[-1] == [
+        "/bin/server",
+        "--ssd-model-facts",
+        "/m.gguf",
+        "--mmproj",
+        "/p-00002-of-00002.gguf",
+        "--shard",
+        "/m-shard.gguf",
+    ]
     said = "llama_model_loader: loading\nerror: /m.gguf: key not found\n"
     with pytest.raises(ValueError, match="cannot read the model /m.gguf: /m.gguf: key not found$"):
         engine_model.query("/bin/server", "/m.gguf", lambda argv: run(argv, 1, "", said))

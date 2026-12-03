@@ -5,8 +5,10 @@ an owned runtime that supervises one local server. The runtime uses only the
 Python standard library.
 
 For download-and-run usage, `inferssd cli -hf REPO` opens terminal chat and
-`inferssd serve -hf REPO` starts the API. These commands prepare model files and
-a default resource policy, then use the owned runtime. Install the optional
+`inferssd serve -hf REPO` starts the API. On Windows and Apple Silicon, the
+shared launch strategy uses native engine facts and available RAM to budget
+resident weights. The engine streams over-budget weights from SSD and retains
+its expert placement strategy for tuned models. Install the optional
 Hub client with `python3 -m pip install './framework[hf]'`, or use the
 [one-command installer](../docs/quickstart.md#one-command-installation), which also
 builds the native engine. `-m FILE` uses local weights without the Hub dependency.
@@ -15,8 +17,8 @@ builds the native engine. `-m FILE` uses local weights without the Hub dependenc
 
 | Command | Input | Output |
 | --- | --- | --- |
-| `inferssd cli` | Tested Hugging Face repository or local GGUF | Streaming terminal chat; owned server stops on exit |
-| `inferssd serve` | Tested Hugging Face repository or local GGUF | OpenAI-compatible API with automatic resource policy |
+| `inferssd cli` | Hugging Face GGUF repository or local GGUF | Streaming terminal chat; owned server stops on exit |
+| `inferssd serve` | Hugging Face GGUF repository or local GGUF | OpenAI-compatible API with automatic resource policy |
 | `inferssd profile` | This machine, optional model paths and the native probes | Machine characteristics file and a summary per section; see [machine profile](../docs/machine-profile.md) |
 
 ## Settings and launch choices
@@ -81,7 +83,7 @@ per-layer embedding table kept apart from it ([DeepSeek-V4.1
 Engram](../docs/deepseek-v41-engram.md)). An omitted `expert.source` names the
 files the engine loads the model from, and the engine indexes the routed experts from the
 GGUF headers; explicit sources must be nonempty existing paths (GGUF files, expert
-packs or alias indexes). Native source validation remains a separate boundary. `serve` and `cli` download a tested model with `-hf`, or take
+packs or alias indexes). Native source validation remains a separate boundary. `serve` and `cli` download a GGUF model with `-hf`, or take
 a local one with `-m`. Other compute processes on the GPU do not stop a launch:
 it leaves them VRAM (`vram.reserve_mib` in the [settings](../docs/configuration.md)).
 
@@ -250,9 +252,10 @@ interval or a guaranteed bound, and microbenchmark quartiles describe only the
 profiling window. No historical tokens/s multiplier is used.
 
 `--estimate-gguf FILE` and `--estimate-facts JSON` estimate a specific checkpoint.
-A dense decoder can run without a named model profile. Routed experts need a profile
-and a layout the SSD executor supports. An architecture or expert format that the
-engine cannot run yields a refusal reason in place of a decode rate. Placement uses the
+This estimator measures the optimized runtime. Its routed expert executor uses a
+supported layout and a model profile. The packaged generic SSD runtime can stream
+untuned models independently of the estimator. An architecture or expert format
+outside the estimator's coverage yields a refusal reason in place of a decode rate. Placement uses the
 selected engine's GPU backends, including when replaying a saved machine profile.
 Checks the engine makes when it starts are left to the launch. These include the
 devices chosen through launch settings and values inside the model.

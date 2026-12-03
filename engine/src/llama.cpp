@@ -4,6 +4,7 @@
 
 #include "llama-chat.h"
 #include "llama-context.h"
+#include "llama-ext.h"
 #include "llama-mmap.h"
 #include "llama-vocab.h"
 #include "llama-model-loader.h"
@@ -13,6 +14,14 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "ggml-backend.h"
+#include "ggml-ssd/gpu/shared-memory.h"
+#include "ggml-ssd/platform/file.h"
+#include "ggml-ssd/stream/cpu-weights.h"
+#if defined(__APPLE__) || defined(_WIN32)
+#include "ggml-ssd/host/ledger-native.h"
+#elif defined(__linux__)
+#include "ggml-ssd/host/ledger.h"
+#endif
 #include "gguf.h"
 
 #include <algorithm>
@@ -33,6 +42,40 @@
 //
 // interface implementation
 //
+
+bool llama_ssd_host_room(uint64_t & available) {
+    available = 0;
+#if defined(__APPLE__) || defined(_WIN32)
+    return ssd::host::native::available(available);
+#elif defined(__linux__)
+    ssd::host::room measured;
+    if (!ssd_host_ledger::placement_terms(measured)) { return false; }
+    available = measured.surplus();
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool llama_ssd_host_room_after_device_fit(uint64_t & available, uint64_t planned_device_commit,
+        uint64_t * device_shortage) {
+    available = 0;
+#if defined(_WIN32)
+    return ssd::host::native::available_after_device_fit(available, planned_device_commit, device_shortage);
+#else
+    GGML_UNUSED(planned_device_commit);
+    GGML_UNUSED(device_shortage);
+    return llama_ssd_host_room(available);
+#endif
+}
+
+bool llama_ssd_device_charges_host_commit(ggml_backend_dev_t device) {
+    return ssd::gpu::charges_host_commit(device);
+}
+
+bool llama_ssd_device_shares_host_memory(ggml_backend_dev_t device) {
+    return ssd::gpu::shares_host_memory(device);
+}
 
 const char * llama_flash_attn_type_name(enum llama_flash_attn_type flash_attn_type) {
     switch (flash_attn_type) {
@@ -113,7 +156,9 @@ int64_t llama_time_us(void) {
 
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static int llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
-        const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model & model, llama_model_params & params) {
+        const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model & model, llama_model_params & params,
+        llama_ssd_device_shortfall * shortfall,
+        const ggml_ssd_weights * shared_weights) {
     // loading time will be recalculated after the first eval, so
     // we take page faults deferred by mmap() into consideration
     model.t_load_us = 0;
@@ -124,6 +169,15 @@ static int llama_model_load(struct gguf_context * metadata, llama_model_set_tens
     try {
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.use_mmap, params.use_direct_io,
             params.check_tensors, params.defer_experts, params.no_alloc, params.kv_overrides, params.tensor_buft_overrides);
+
+        if (params.ssd_weight_budget && !params.no_alloc && !params.vocab_only) {
+            if (fname.empty() || params.ssd_weight_budget > SIZE_MAX || params.ssd_weight_budget < 2 * 1024 * 1024) {
+                throw std::runtime_error("SSD weight placement requires GGUF files and a budget of at least 2 MiB");
+            }
+            ml.ssd_weight_budget = size_t(params.ssd_weight_budget);
+            ml.ssd_weights_dense_only = params.ssd_weights_dense_only;
+            ml.shared_ssd_weights = shared_weights;
+        }
 
         ml.print_info();
 
@@ -145,10 +199,11 @@ static int llama_model_load(struct gguf_context * metadata, llama_model_set_tens
         } else {
             model.drop_nextn_blocks(ml);
         }
-        // A model without routed experts homes its layers' matrices for the SSD context; one with them loads its layers
-        // into the GPU as before, its experts placed by the SSD expert executor.
-        ml.home_layer_matrices = params.ssd_homes && model.hparams.n_expert == 0;
-        if (params.defer_experts && params.use_mmap) {
+        // Dense-only models can rebalance initially GPU-assigned matrices between GPU and host. MoE models keep
+        // that resident placement; matrices left on SSD are separately eligible for the dense transport.
+        // Each dense homes instance owns one device. Layer splits place resident weights directly.
+        ml.home_layer_matrices = params.ssd_homes && model.hparams.n_expert == 0 && model.n_devices() == 1;
+        if (params.defer_experts && (ml.use_mmap || ml.ssd_weight_budget)) {
             ml.build_expert_tensor_index(model.hparams);
         }
         if (model.arch == LLM_ARCH_CLIP) {
@@ -171,6 +226,12 @@ static int llama_model_load(struct gguf_context * metadata, llama_model_set_tens
         if (!model.load_tensors(ml)) {
             return -2;
         }
+    } catch (const llama_device_weight_shortfall & err) {
+        if (shortfall) {
+            *shortfall = {err.device, err.free_bytes};
+        }
+        LLAMA_LOG_ERROR("%s: error loading model: %s\n", __func__, err.what());
+        return -1;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading model: %s\n", __func__, err.what());
         return -1;
@@ -186,7 +247,9 @@ static struct llama_model * llama_model_load_from_file_impl(
         const std::string & path_model,
         std::vector<std::string> & splits,
         FILE * file,
-        struct llama_model_params params) {
+        struct llama_model_params params,
+        llama_ssd_device_shortfall * shortfall = nullptr,
+        const ggml_ssd_weights * shared_weights = nullptr) {
     {
         int n_sources_defined = 0;
         if (metadata != nullptr) {
@@ -384,12 +447,16 @@ static struct llama_model * llama_model_load_from_file_impl(
         ggml_backend_dev_props props;
         ggml_backend_dev_get_props(dev.dev, &props);
         // The CUDA-family backend reports zero capacity after a failed context or memory probe.
-        const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev.dev));
-        if (props.memory_total == 0 && (strcmp(reg_name, "CUDA") == 0 || strcmp(reg_name, "ROCm") == 0 || strcmp(reg_name, "MUSA") == 0)) {
-            LLAMA_LOG_ERROR("%s: memory probe failed for selected device %s; free VRAM or exclude the device\n",
-                            __func__, props.name);
-            llama_model_free(model);
-            return nullptr;
+        // A virtual tensor-split device has no backend registry of its own.
+        if (props.memory_total == 0) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev.dev);
+            const char * reg_name = reg == nullptr ? "" : ggml_backend_reg_name(reg);
+            if (strcmp(reg_name, "CUDA") == 0 || strcmp(reg_name, "ROCm") == 0 || strcmp(reg_name, "MUSA") == 0) {
+                LLAMA_LOG_ERROR("%s: memory probe failed for selected device %s; free VRAM or exclude the device\n",
+                                __func__, props.name);
+                llama_model_free(model);
+                return nullptr;
+            }
         }
         LLAMA_LOG_INFO("%s: using device %s (%s) (%s) - %zu MiB free\n", __func__,
                 ggml_backend_dev_name(dev.dev), ggml_backend_dev_description(dev.dev),
@@ -397,7 +464,8 @@ static struct llama_model * llama_model_load_from_file_impl(
                 props.memory_free/1024/1024);
     }
 
-    const int status = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, file, *model, params);
+    const int status = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, file, *model, params,
+            shortfall, shared_weights);
     GGML_ASSERT(status <= 0);
     if (status < 0) {
         if (status == -1) {
@@ -425,6 +493,7 @@ struct llama_model * llama_model_init_from_user(
     params.use_extra_bufts = false;
     return llama_model_load_from_file_impl(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, /*file*/ nullptr, params);
 }
+
 // deprecated
 struct llama_model * llama_load_model_from_file(
         const char * path_model,
@@ -453,6 +522,34 @@ struct llama_model * llama_model_load_from_splits(
         splits.push_back(paths[i]);
     }
     return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, splits.front(), splits, /*file*/ nullptr, params);
+}
+
+llama_model * llama_model_load_paths(const std::vector<std::string> & paths, llama_model_params params,
+        llama_ssd_device_shortfall * shortfall) {
+    return llama_model_load_paths_shared_weights(paths, params, shortfall, nullptr);
+}
+
+llama_model * llama_model_load_paths_shared_weights(const std::vector<std::string> & paths, llama_model_params params,
+        llama_ssd_device_shortfall * shortfall, const ggml_ssd_weights * shared_weights) {
+    if (shortfall) {
+        *shortfall = {};
+    }
+    if (paths.empty()) {
+        LLAMA_LOG_ERROR("%s: list of model paths is empty\n", __func__);
+        return nullptr;
+    }
+    // A single filename uses the normal GGUF shard discovery. Explicit lists retain their order.
+    std::vector<std::string> splits;
+    if (paths.size() > 1) {
+        splits = paths;
+    }
+    if (shared_weights && params.ssd_weight_budget) {
+        params.ssd_weight_budget = ggml_ssd_weights_budget(shared_weights);
+        LLAMA_LOG_INFO("%s: sharing the target's native SSD weight budget of %" PRIu64 " bytes\n",
+                __func__, params.ssd_weight_budget);
+    }
+    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, paths.front(), splits, nullptr,
+            params, shortfall, shared_weights);
 }
 
 struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_model_params params) {
