@@ -505,11 +505,7 @@ def _resolve(
     # The estimate here is for strategy sizing and older engine recordings.
     native_expert_fit = streams_weights and grouped is not None
     experts = eligible_experts
-    if (
-        experts
-        and (not legacy_experts or facts.architecture == "qwen3next")
-        and (native_expert_fit or not s.inputs.profile)
-    ):
+    if experts and (not legacy_experts or facts.architecture == "qwen3next"):
         experts = spec.weight_budget_mib is not None or facts.total_tensor_bytes > host_weight_room(
             host_limit
         )

@@ -19,7 +19,6 @@ add_library(mtmd
             yue2.cpp yue2.h
             music-vae.cpp
             music3.cpp
-            moshi.cpp
             pockettts.cpp
             qwen3tts.cpp
             qwen3tts.h
