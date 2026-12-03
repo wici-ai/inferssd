@@ -15,7 +15,7 @@ from test_strategy_inputs import RuntimeHost, linux_runtime, muse_like, recorded
 from inferssd.app import magi2
 from inferssd.configuration.settings import parse
 from inferssd.launch.live import LiveArtifacts
-from inferssd.launch.types import Reply
+from inferssd.launch.types import Reply, Threads
 from inferssd.machine.characteristics import dumps, load
 from inferssd.strategy.derive import Device, WholeGraph, place_graph
 from inferssd.strategy.inputs import read_runtime
@@ -161,10 +161,10 @@ def test_preview_uses_planned_device_pools_and_settings(preview, tmp_path, monke
     assert native["--device"] == f"{backend}1"
     assert native["--encoder-vram-reserve-mib"] == "auto"
     assert receipts[-1]["device_uuid"] == second
-    assert int(native["--threads"]) > 0
     settings = parse((tmp_path / "preview.ssd").read_text())
     costs = dict(settings.at("place.costs").value)
     if profile:
+        assert int(native["--threads"]) > 0
         assert int(native["--batch-threads"]) == 60
         assert settings.at("cpu.io_cpus").value == (60,)
         assert costs["link_gbps"] == 3.3
@@ -172,6 +172,7 @@ def test_preview_uses_planned_device_pools_and_settings(preview, tmp_path, monke
         assert "second card host-to-device" in settings.at("place.costs").receipt
         assert "drive_gbps" in costs
     else:
+        assert "--threads" not in native and "--batch-threads" not in native
         assert "link_gbps" not in costs and "pageable_gbps" not in costs
     assert settings.at("vram.reserve_mib").value == 1024
     # The second GPU still shows 16 GiB free, but is already working for another process.
@@ -229,6 +230,21 @@ def test_text_reserve_preserves_explicit_values_with_cpu_denoiser(preview, tmp_p
     native = dict(zip(args[::2], args[1::2]))
     assert native["--encoder-vram-reserve-mib"] == str(reserve_mib)
     assert parse((tmp_path / "preview.ssd").read_text()).at("vram.reserve_mib").origin == "default"
+
+
+@pytest.mark.parametrize("batch_threads", (None, 5))
+def test_preview_preserves_native_thread_defaults(preview, tmp_path, monkeypatch, batch_threads):
+    _, model, _, _, _, _ = preview
+    plan = magi2.plan
+
+    def implied_threads(*args, **kwargs):
+        return replace(plan(*args, **kwargs), threads=Threads(None, batch_threads))
+
+    monkeypatch.setattr(magi2, "plan", implied_threads)
+    args = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+    native = dict(zip(args[::2], args[1::2]))
+    assert "--threads" not in native
+    assert native.get("--batch-threads") == (None if batch_threads is None else str(batch_threads))
 
 
 def test_preview_respects_explicit_threads_and_ssd_settings(preview, tmp_path):

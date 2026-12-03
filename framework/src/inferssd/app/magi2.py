@@ -21,7 +21,7 @@ from inferssd.launch.typed import materialized_settings, threadpools
 from inferssd.launch.types import Fact, LaunchInput, Reply, State, Threads
 from inferssd.platform.captured_command import run_captured
 from inferssd.strategy.derive import Device, WholeGraph
-from inferssd.strategy.inputs import memory_limit_bytes, model_facts_from, read_runtime
+from inferssd.strategy.inputs import memory_limit_bytes, model_facts_from
 from inferssd.strategy.launch import plan
 
 
@@ -113,14 +113,11 @@ def planned_arguments(
     for message in state.outputs:
         print(message.text, end="", file=sys.stderr)
     pools = threadpools(planned.threads, platform)
-    decode, batch = pools.decode, pools.batch
-    if decode is None or batch is None:
-        default = min(256, max(1, len(read_runtime(host=artifacts.strategy_host).cpus)))
-        decode, batch = decode or default, batch or default
     assert planned.device is not None
     print(
         f"inferssd launch: MAGI-2 {found['checkpoint_format']} on {planned.device}, "
-        f"decode threads {decode}, batch threads {batch} ({planned.receipt['device_reason']})",
+        f"decode threads {pools.decode or 'native default'}, batch threads {pools.batch or 'native default'} "
+        f"({planned.receipt['device_reason']})",
         file=sys.stderr,
         flush=True,
     )
@@ -139,15 +136,14 @@ def planned_arguments(
     arguments = [
         "--device",
         planned.device,
-        "--threads",
-        str(decode),
-        "--batch-threads",
-        str(batch),
         "--ssd-settings",
         str(rendered),
         "--encoder-vram-reserve-mib",
         "auto" if reserve.origin == "default" else str(reserve.value),
     ]
+    for flag, count in (("--threads", pools.decode), ("--batch-threads", pools.batch)):
+        if count is not None:
+            arguments.extend((flag, str(count)))
     if planned.dense_device_budget_bytes is not None:
         arguments.extend(("--dense-device-budget", str(planned.dense_device_budget_bytes)))
     for flag, ids in (("--cpu-mask", pools.cpus), ("--decode-cpu-mask", pools.decode_cpus)):
