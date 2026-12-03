@@ -91,7 +91,6 @@ public:
     struct commit_reclaim { uint64_t shortage; size_t released; };
     commit_reclaim reclaim_dense_commit(const ssd::runtime_services & services);
     bool streams_block(int32_t layer) const noexcept;
-    bool is_streamed_weight(const ggml_tensor * tensor) const noexcept;
     size_t pin_dense(ssd::host::context_client * host);
     unsigned stream_ring_weights() const noexcept;
     uint64_t stream_ring_bytes() const noexcept;
@@ -102,15 +101,13 @@ public:
 
 private:
     llama_magi2_preview_model();
-    void bind_cpu_matrix_extents(size_t budget, ssd::host::context_client & host);
+    void bind_cpu_matrix_extents(size_t budget, ssd::host::context_client & host, ggml_backend_dev_t device);
     uint64_t dense_ring_requirement() const;
     std::string manifest_;
     std::shared_ptr<ssd::store::source_index> source_;
     std::unique_ptr<ggml_context, decltype(&ggml_free)> expert_ctx_;
     std::vector<ssd::store::expert_layout::routed_layer> routed_;
     std::vector<llama_ssd_admitted_tensor_set> resident_;
-    struct mapped_shard;
-    std::vector<std::unique_ptr<mapped_shard>> mapped_shards_;
     std::shared_ptr<ggml_ssd_weights> cpu_weights_;
     std::vector<std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>> cpu_weight_buffers_;
     std::unique_ptr<ggml_context, decltype(&ggml_free)> streamed_ctx_{nullptr, ggml_free};

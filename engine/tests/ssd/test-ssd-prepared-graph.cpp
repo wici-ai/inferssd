@@ -91,7 +91,7 @@ struct graph_case {
     ggml_backend_buffer_t weight_buffer = nullptr;
     ggml_tensor * x = nullptr, * a = nullptr, * b = nullptr, * output = nullptr;
     ggml_cgraph * graph = nullptr;
-    explicit graph_case(executor & executor) {
+    explicit graph_case(executor & executor, bool explicit_placement = true) {
         require(context, "metadata allocation failed");
         x = ggml_new_tensor_1d(context, GGML_TYPE_F32, 16);
         ggml_set_name(x, "input"); ggml_set_input(x);
@@ -113,11 +113,13 @@ struct graph_case {
         ggml_set_name(b, "cpu_custom");
         output = ggml_add(context, weight, b); ggml_set_name(output, "output"); ggml_set_output(output);
         graph = ggml_new_graph_custom(context, 128, false); ggml_build_forward_expand(graph, output);
-        // Assignments make is_reset=false, but do not create split metadata.
-        ggml_backend_sched_set_tensor_backend(executor.scheduler.get(), x, executor.cpu.get());
-        ggml_backend_sched_set_tensor_backend(executor.scheduler.get(), a, &executor.domain.backend);
-        ggml_backend_sched_set_tensor_backend(executor.scheduler.get(), b, executor.cpu.get());
-        ggml_backend_sched_set_tensor_backend(executor.scheduler.get(), output, &executor.domain.backend);
+        if (explicit_placement) {
+            // Assignments make is_reset=false, but do not create split metadata.
+            ggml_backend_sched_set_tensor_backend(executor.scheduler.get(), x, executor.cpu.get());
+            ggml_backend_sched_set_tensor_backend(executor.scheduler.get(), a, &executor.domain.backend);
+            ggml_backend_sched_set_tensor_backend(executor.scheduler.get(), b, executor.cpu.get());
+            ggml_backend_sched_set_tensor_backend(executor.scheduler.get(), output, &executor.domain.backend);
+        }
     }
     ~graph_case() { ggml_backend_buffer_free(weight_buffer); ggml_free(context); }
     std::array<ggml_tensor *, 3> copies() const { return {a->src[1], b->src[0], output->src[1]}; }
@@ -132,18 +134,24 @@ struct graph_case {
     }
 };
 
-static void numerical(bool parallel) {
+static void numerical(bool parallel, bool explicit_placement = true) {
     executor executor(parallel);
     // Preparation synchronizes (preserving the scheduler's stable copy-0
     // policy), but all configured parallel input-copy metadata must survive.
     require(ggml_backend_sched_get_n_copies(executor.scheduler.get()) == (parallel ? 4 : 1), "parallel copies were not configured");
     for (int iteration = 0; iteration < 2; ++iteration) {
         ggml_backend_sched_reset(executor.scheduler.get());
-        graph_case graph(executor);
+        graph_case graph(executor, explicit_placement);
         size_t sizes[2] = {};
         const unsigned allocations = executor.domain.allocations;
         require(ggml_backend_sched_prepare_graph(executor.scheduler.get(), graph.graph, sizes), "explicit assignments prevented preparation");
         require(sizes[0] && sizes[1] && executor.domain.allocations == allocations, "probe allocated storage or lost a domain");
+        auto * sched = executor.scheduler.get();
+        require(ggml_backend_sched_get_tensor_backend(sched, graph.a) == &executor.domain.backend &&
+                ggml_backend_sched_get_tensor_backend(sched, graph.b) == executor.cpu.get() &&
+                ggml_backend_sched_get_tensor_backend(sched, graph.output) == &executor.domain.backend,
+                "the unsupported operation did not split into the CPU domain");
+        require(ggml_backend_sched_ssd_streams_ready(sched), "a graph without streams cannot have a stream refusal");
         const auto copies = graph.copies();
         require(ggml_backend_sched_reserve_prepared(executor.scheduler.get(), graph.graph), "prepared reservation failed");
         require(copies == graph.copies(), "reservation rewrote copy metadata");
@@ -311,10 +319,12 @@ static void stream_reservation_only() {
         size_t sizes[2] = {};
         require(ggml_backend_sched_prepare_graph(sched, graph, sizes), "could not prepare streamed graph");
         if (repeated && width == 1) {
-            require(ggml_backend_sched_ssd_prepared_streams(sched) == 0 && !stream.ring_bytes() &&
+            require(!ggml_backend_sched_ssd_streams_ready(sched) &&
+                ggml_backend_sched_ssd_prepared_streams(sched) == 0 && !stream.ring_bytes() &&
                 source.plans == prior_plans && source.reads == prior_reads, "overlapping live weights started reading");
         } else {
-            require(ggml_backend_sched_ssd_prepared_streams(sched) == int(count) &&
+            require(ggml_backend_sched_ssd_streams_ready(sched) &&
+                ggml_backend_sched_ssd_prepared_streams(sched) == int(count) &&
                 ggml_backend_sched_reserve_prepared(sched, graph), "could not reserve streamed graph");
             require(stream.ring_weights() == width && stream.ring_bytes() == std::min(width, count) * weight_bytes,
                 "preparation allocated a ring with a different width");
@@ -349,7 +359,7 @@ static void stream_reservation_only() {
 
 int main() {
     try {
-        numerical(false); numerical(true); invalidation_and_failure(); incompatible_output();
+        numerical(false); numerical(true); numerical(false, false); invalidation_and_failure(); incompatible_output();
         stream_reservation_only();
         std::cout << "prepared graph: three real copy splits, CPU custom math, parallel copies, reset/storage/scratch refusal passed\n";
         std::cout << "SSD ring: width changes, reserve-only sizing, real graph reads and overlapping lifetimes passed\n";

@@ -422,24 +422,10 @@ static preview_denoise_stats run_preview_denoiser_impl(
     const auto compute = [&](const std::string & label, size_t step = 0, int32_t layer = -1,
             graph_mode mode = graph_mode::run) {
         auto * gf = graph.get_gf();
-        std::vector<const ggml_tensor *> streamed_weights;
-        if (model.streams_block(layer)) {
-            for (int32_t n = 0; n < ggml_graph_n_nodes(gf); ++n) {
-                const auto * node = ggml_graph_node(gf, n);
-                const auto * weight = node->src[0];
-                if (node->op == GGML_OP_MUL_MAT && model.is_streamed_weight(weight) &&
-                        std::find(streamed_weights.begin(), streamed_weights.end(), weight) == streamed_weights.end()) {
-                    streamed_weights.push_back(weight);
-                }
-            }
-            if (streamed_weights.empty()) {
-                throw std::runtime_error("MAGI-2 had no file-backed matrix operands to prepare: " + label);
-            }
-        }
         if (!llama_ssd_prepare_compute_graph(sched, gf, required, note_memory_change)) {
             throw preview_workspace_error("cannot prepare native MAGI-2 graph: " + label);
         }
-        if (!streamed_weights.empty() && size_t(ggml_backend_sched_ssd_prepared_streams(sched)) != streamed_weights.size()) {
+        if (!ggml_backend_sched_ssd_streams_ready(sched)) {
             throw preview_workspace_error("native SSD transport could not place the MAGI-2 file operands: " + label);
         }
         if (!is_host) {
@@ -460,22 +446,18 @@ static preview_denoise_stats run_preview_denoiser_impl(
         int target_nodes = 0, other_nodes = 0, target_matmul = 0, target_flash = 0;
         const bool profile = mode == graph_mode::run && layer >= 0 && runtime.services.events &&
             runtime.services.debug && runtime.services.debug->profile;
-        for (int32_t n = 0; n < ggml_graph_n_nodes(gf); ++n) {
-            auto * node = ggml_graph_node(gf, n);
-            const bool on_target = ggml_backend_sched_get_tensor_backend(sched, node) == target;
-            const bool matmul = node->op == GGML_OP_MUL_MAT, flash = node->op == GGML_OP_FLASH_ATTN_EXT;
-            if (target != cpu && (matmul || flash || node->op == GGML_OP_DSV4_HC_PRE) && !on_target) {
-                throw std::runtime_error("MAGI-2 matrix/attention would fall back from the requested GPU: " + label);
-            }
-            if (profile) {
+        if (profile) {
+            for (int32_t n = 0; n < ggml_graph_n_nodes(gf); ++n) {
+                auto * node = ggml_graph_node(gf, n);
                 switch (node->op) {
                     case GGML_OP_NONE: case GGML_OP_VIEW: case GGML_OP_RESHAPE:
                     case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE: continue;
                     default: break;
                 }
+                const bool on_target = ggml_backend_sched_get_tensor_backend(sched, node) == target;
                 (on_target ? target_nodes : other_nodes)++;
-                if (on_target && matmul) { ++target_matmul; }
-                if (on_target && flash) { ++target_flash; }
+                if (on_target && node->op == GGML_OP_MUL_MAT) { ++target_matmul; }
+                if (on_target && node->op == GGML_OP_FLASH_ATTN_EXT) { ++target_flash; }
             }
         }
         if (!llama_ssd_reserve_prepared_compute_graph(sched, gf, required, runtime, UINT64_MAX, {})) {

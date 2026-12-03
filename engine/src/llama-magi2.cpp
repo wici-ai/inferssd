@@ -102,24 +102,6 @@ uint64_t resident_device_working_bytes(llama_magi2_preview_model & model, ggml_b
         probe.sched.get(), probe.cpu.get(), probe.target, layout, steps);
 }
 
-bool supports_preview_graph(ggml_backend_dev_t device) {
-    using namespace llama_magi2;
-    std::unique_ptr<ggml_context, decltype(&ggml_free)> context(
-            ggml_init({16 * ggml_tensor_overhead(), nullptr, true}), ggml_free);
-    if (!context) { throw std::runtime_error("cannot create MAGI-2 device probe"); }
-    auto * ctx = context.get();
-    constexpr int64_t rows = 256;
-    auto * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, preview_hidden, preview_hidden);
-    auto * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, preview_hidden, rows);
-    auto * query = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, preview_head_dim, rows, preview_attention_heads);
-    auto * key = ggml_new_tensor_3d(ctx, GGML_TYPE_BF16, preview_head_dim, rows, preview_attention_heads);
-    auto * value = ggml_new_tensor_3d(ctx, GGML_TYPE_BF16, preview_head_dim, rows, preview_attention_heads);
-    auto * attention = ggml_flash_attn_ext(ctx, query, key, value, nullptr, 1.0f, 0.0f, 0.0f);
-    ggml_flash_attn_ext_add_sinks(attention, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, preview_attention_heads));
-    return ggml_backend_dev_supports_op(device, ggml_mul_mat(ctx, weights, input)) &&
-           ggml_backend_dev_supports_op(device, attention);
-}
-
 #endif
 } // namespace
 
@@ -261,20 +243,19 @@ bool llama_magi2_preview_facts_for_request(const char * manifest, int32_t width,
             using device_support = bool (*)(ggml_backend_dev_t);
             const auto bf16 = reinterpret_cast<device_support>(
                     ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_bf16_output_inner"));
-            // The shared graph lane transposes these weights even if it also exposes a decode format.
-            // A device-resident tier must report its output-inner support explicitly.
-            if (!bf16 && provider->residency) { continue; }
             const auto shared = reinterpret_cast<device_support>(
                     ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_shares_host_memory"));
             ggml_backend_dev_props props{};
             ggml_backend_dev_get_props(dev, &props);
-            if (!bf16 && type != GGML_BACKEND_DEVICE_TYPE_IGPU && !props.caps.buffer_from_host_ptr) { continue; }
-            if (!supports_preview_graph(dev)) { continue; }
+            // Native BF16 expert support is independent of the ordinary
+            // graph. The scheduler decides each graph operation's backend.
+            const bool graph_experts = !provider->residency &&
+                (type == GGML_BACKEND_DEVICE_TYPE_IGPU || props.caps.buffer_from_host_ptr);
             const auto buft = ggml_backend_dev_buffer_type(dev);
             if (!buft) { continue; }
             const uint64_t request_bytes = preview_request_bytes(request, steps, buft);
             json candidate = {{"name", props.name}, {"backend", ggml_backend_reg_name(reg)},
-                {"free_bytes", props.memory_free}, {"gpu_experts", !bf16 || bf16(dev)},
+                {"free_bytes", props.memory_free}, {"gpu_experts", bf16 ? bf16(dev) : graph_experts},
                 {"pci_bus_id", props.device_id ? json(props.device_id) : json(nullptr)},
                 {"shared_memory", shared ? shared(dev) : type == GGML_BACKEND_DEVICE_TYPE_IGPU}};
             if (llama_ssd_device_streams(dev)) {

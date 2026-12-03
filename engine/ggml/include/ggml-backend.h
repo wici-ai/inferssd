@@ -375,6 +375,8 @@ extern "C" {
     };
     GGML_API void                 ggml_backend_sched_ssd_copy_stats_get(ggml_backend_sched_t sched, struct ggml_backend_sched_ssd_copy_stats * stats);
     GGML_API int                  ggml_backend_sched_ssd_prepared_streams(ggml_backend_sched_t sched);
+    // True if every GPU stream selected by the last preparation is ready.
+    GGML_API bool                 ggml_backend_sched_ssd_streams_ready(ggml_backend_sched_t sched);
 
     // Same-build extension: borrowed from the owning context until the scheduler
     // is destroyed. ggml-base has no dependency on any SSD implementation/backend.

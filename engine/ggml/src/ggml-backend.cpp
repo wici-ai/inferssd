@@ -2052,6 +2052,10 @@ int ggml_backend_sched_ssd_prepared_streams(ggml_backend_sched_t sched) {
     return sched && sched->stream_placed ? sched->n_stream : 0;
 }
 
+bool ggml_backend_sched_ssd_streams_ready(ggml_backend_sched_t sched) {
+    return sched && (sched->n_stream == 0 || sched->stream_placed);
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;

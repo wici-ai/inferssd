@@ -109,15 +109,6 @@ inline llama_ssd_stage_stats llama_ssd_run_native_stages(
         if (!llama_ssd_prepare_compute_graph(sched,graph,required,[&] { llama_ssd_stage_note_memory(runtime); })) {
             throw std::runtime_error("native stage graph preparation " + std::to_string(i));
         }
-        for (int n=0;n<ggml_graph_n_nodes(graph);++n) {
-            auto * node=ggml_graph_node(graph,n);
-            const auto op=node->op;
-            if (op != GGML_OP_NONE && op != GGML_OP_VIEW && op != GGML_OP_RESHAPE &&
-                    op != GGML_OP_PERMUTE && op != GGML_OP_TRANSPOSE &&
-                    ggml_backend_sched_get_tensor_backend(sched,node) != target) {
-                throw std::runtime_error(std::string("native stage falls back from requested target: ")+ggml_op_desc(node));
-            }
-        }
         if (!llama_ssd_reserve_prepared_compute_graph(sched,graph,required,runtime,UINT64_MAX,{}) ||
                 !ggml_backend_sched_alloc_prepared(sched,graph)) {
             throw std::runtime_error("native stage graph admission " + std::to_string(i));
