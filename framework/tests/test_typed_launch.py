@@ -161,6 +161,29 @@ def test_large_engine_tensor_facts_request_native_ssd_planning(tmp_path, platfor
         assert receipt["resident_bytes"] == 400 << 20
 
 
+@pytest.mark.parametrize("platform", ["darwin", "windows"])
+@pytest.mark.parametrize("host_mib, context", [(640, None), (1024, None), (640, 2736)])
+def test_desktop_context_is_fitted_only_when_unset(tmp_path, platform, host_mib, context):
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
+    model_file(
+        Path(spec.model),
+        host,
+        [("blk.0.attn_q.weight", (4096, 4096, 7), F32)],
+        {"general.architecture": "llama"},
+    )
+    host["available_memory"] = host_mib << 20
+
+    argv = resolve(
+        replace(inputs, profile=None), replace(spec, context=context), adapter, out, platform
+    ).argv
+
+    assert argv[argv.index("--fit") + 1] == "on"
+    if context is None:
+        assert "-c" not in argv
+    else:
+        assert argv[argv.index("-c") + 1] == str(context)
+
+
 def test_tuned_route_keeps_the_native_deferred_expert_budget(tmp_path):
     inputs, spec, host, adapter, out = setup(tmp_path, "darwin", automatic=True)
     model_file(

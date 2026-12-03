@@ -551,20 +551,10 @@ def _resolve(
     # context has no GPU tier, even if another process is using a visible GPU.
     if selected_devices == "none":
         gpu_backends = ()
-    # Fit oversized and ordinary weights. K3 also fits its dense weights
-    # before the SSD tier takes the remaining device memory.
+    # The Windows/macOS fitter sizes context and placement together, including on CPU.
+    # Linux retains its K3 device fit and the existing resident launch for other profiles.
     draft_eligible = experts and facts.architecture in DRAFT_ARCHITECTURES
-    fit_layers = bool(gpu_backends) and (
-        may_stream
-        or mmproj is not None
-        and automatic_host_limit is not None
-        or explicit_stream_mib is not None
-        or profile in ("kimi-k3", "qwen3next")
-        or experts
-        and not legacy_experts
-        or not experts
-        and profile != "gemma4"
-    )
+    fit_layers = streams_weights or profile == "kimi-k3" and bool(gpu_backends)
     bundled = PROFILES[profile] if profile else None
     template_path = spec.template
     if not template_path and profile and bundled:
@@ -695,7 +685,7 @@ def _resolve(
 
     def pass_sizes(planned: Optional[Planned]) -> tuple[int, int, int]:
         """The context, batch and micro-batch sizes of a launch with PLANNED."""
-        context = spec.context or (2048 if may_stream or explicit_stream_mib else AUTO_CONTEXT)
+        context = spec.context if spec.context is not None else AUTO_CONTEXT
         one_pass = planned is not None and planned.one_pass
         batch = spec.batch or ((context or ONE_PASS_BATCH) if one_pass else BATCH)
         ubatch = spec.ubatch or (batch if one_pass else BATCH)
@@ -745,8 +735,12 @@ def _resolve(
             "--log-timestamps",
             "-ngl",
             "auto" if fit else str(GPU_LAYERS),
-            "-c",
-            str(context),
+        ]
+        # An explicit -c 0 requests the trained context. Omit it when desktop
+        # placement should let the native fitter reduce an unset context.
+        if spec.context is not None or not streams_weights:
+            command += ["-c", str(context)]
+        command += [
             "-b",
             str(batch),
             "-ub",
