@@ -2274,15 +2274,27 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             post_exp_norm = ggml_cast(ctx0, post_exp_norm, GGML_TYPE_F32);
         }
         ggml_tensor * hint = cpu_sink_prefetch_hint;
+        auto sink_arg = [&](ggml_tensor * t, const char * cont_name) -> ggml_tensor * {
+            if (!t) {
+                return nullptr;
+            }
+            if (ggml_is_contiguous(t) && (t->view_src == nullptr || (t->op != GGML_OP_NONE && t->view_offs == 0))) {
+                return t;
+            }
+            ggml_tensor * cont = ggml_cont(ctx0, t);
+            if (cont_name) {
+                cb(cont, cont_name, il);
+            }
+            return cont;
+        };
         // slots: input, ids, weights, then the post-expert norm, then the hint
         ggml_tensor * args[] = {
-            ggml_cont(ctx0, cur), ggml_cont(ctx0, selected_experts), ggml_cont(ctx0, weights),
-            post_exp_norm ? ggml_cont(ctx0, post_exp_norm) : nullptr,
-            hint ? ggml_cont(ctx0, hint) : nullptr,
+            sink_arg(cur,              "ffn_moe_cpu_sink_in"),
+            sink_arg(selected_experts, "ffn_moe_cpu_sink_ids"),
+            sink_arg(weights,          "ffn_moe_cpu_sink_weights"),
+            sink_arg(post_exp_norm,    nullptr),
+            sink_arg(hint,             nullptr),
         };
-        cb(args[0], "ffn_moe_cpu_sink_in", il);
-        cb(args[1], "ffn_moe_cpu_sink_ids", il);
-        cb(args[2], "ffn_moe_cpu_sink_weights", il);
         // every CPU thread of the graph is a compute participant of the node's call
         ggml_tensor * result = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, n_tokens, 1, 1,
             args, hint ? 5 : post_exp_norm ? 4 : 3, llama_ssd_cpu_sink_compute,

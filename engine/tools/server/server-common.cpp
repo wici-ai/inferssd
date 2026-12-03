@@ -1302,25 +1302,111 @@ static std::string server_tool_set(const json & tool) {
     return ns == std::string::npos ? "" : name.substr(0, ns);
 }
 
-// The tools in the order every user of an app shares the most of: the client's own tools as sent, then the tools of MCP
-// servers, plugins and apps (named mcp__...), which differ from one user or computer to the next, grouped by server in
-// the order of the servers' names, each server's tools as sent, then the request's custom tools and the tools its
-// code-mode exec declares, as sent (custom_tools, their names). The tools of a Responses request's MCP servers that not
-// every user has are not among them: the user's context offers those (SERVER_CONTEXT_TOOLS). A custom tool takes
-// free-form text, and the ChatGPT desktop app's exec, which runs the JavaScript the model writes, lists the JavaScript
-// API of the app's own tools after a fixed preamble, so its description changes with the tools the app has, as do the
-// tools it declares. A tool is called by its name, so the order says nothing to the model. Returns the end of each
-// group in the new order: each server's, and among the client's own tools and among the custom tools the end of each
-// run of tools of one set (server_tool_set), where another version or setup of the app may offer other tools.
-static std::vector<size_t> server_order_tools(json & tools, const std::vector<std::string> & custom_tools) {
+// Large contiguous runs of tools in one set (such as the ChatGPT desktop app's 35+ mcp__codex_app tools or Claude's
+// built-in tools) get intermediate branch points every SERVER_TOOL_SUBGROUP_CHARS serialized JSON characters when at
+// least SERVER_TOOL_SUBGROUP_TAIL_CHARS remain in the run, bounding recomputation if a tool inside the run changes.
+static constexpr size_t SERVER_TOOL_SUBGROUP_CHARS      = 18000;
+static constexpr size_t SERVER_TOOL_SUBGROUP_TAIL_CHARS = 9000;
+
+// The tools in the order every user of an app shares the most of. When canonical_tools is non-empty (from a matched
+// app profile, inferssd/app-versions.h), tools in canonical_tools whose schema contract matched (not in
+// unmatched_tools) come first in canonical_tools order, and any unknown or schema-changed tools follow them sorted
+// deterministically by (is_custom, server_tool_set, name). Without canonical_tools: the client's own tools as sent,
+// then MCP servers sorted by server name, then custom and code-mode tools as sent. Returns the end of each group and
+// subgroup in the new order.
+static std::vector<size_t> server_order_tools(json & tools, const std::vector<std::string> & custom_tools,
+                                              const std::vector<std::string> & canonical_tools,
+                                              const std::vector<std::string> & unmatched_tools) {
+    const auto name_of = [](const json & tool) {
+        const json function = json_value(tool, "function", json::object());
+        return function.is_object() ? json_value(function, "name", std::string()) : std::string();
+    };
+    const std::unordered_set<std::string> custom_set(custom_tools.begin(), custom_tools.end());
+    const auto run_key = [&](const json & tool) -> std::pair<bool, std::string> {
+        return { custom_set.count(name_of(tool)) > 0, server_tool_set(tool) };
+    };
+
+    std::vector<size_t> ends;
+    json ordered = json::array();
+    // Emit one contiguous group of tools, recording group ends and intermediate split points for very large runs.
+    const auto emit_runs = [&](std::vector<json> & group) {
+        size_t i = 0;
+        while (i < group.size()) {
+            const auto key = run_key(group[i]);
+            size_t j = i + 1;
+            while (j < group.size() && run_key(group[j]) == key) {
+                ++j;
+            }
+            std::vector<size_t> sizes(j - i);
+            size_t remaining = 0;
+            for (size_t k = i; k < j; ++k) {
+                sizes[k - i] = group[k].dump().size();
+                remaining += sizes[k - i];
+            }
+            size_t since_split = 0;
+            for (size_t k = i; k < j; ++k) {
+                ordered.push_back(std::move(group[k]));
+                since_split += sizes[k - i];
+                remaining   -= sizes[k - i];
+                if (k + 1 == j) {
+                    ends.push_back(ordered.size());
+                } else if (since_split >= SERVER_TOOL_SUBGROUP_CHARS && remaining >= SERVER_TOOL_SUBGROUP_TAIL_CHARS) {
+                    ends.push_back(ordered.size());
+                    since_split = 0;
+                }
+            }
+            i = j;
+        }
+    };
+
+    if (!canonical_tools.empty()) {
+        std::unordered_map<std::string, size_t> canonical_pos;
+        canonical_pos.reserve(canonical_tools.size());
+        for (size_t i = 0; i < canonical_tools.size(); ++i) {
+            canonical_pos.emplace(canonical_tools[i], i);
+        }
+        const std::unordered_set<std::string> unmatched_set(unmatched_tools.begin(), unmatched_tools.end());
+        std::vector<std::pair<size_t, json>> matched_indexed;
+        std::vector<json>                    trailing;
+        for (auto & tool : tools) {
+            const std::string name = name_of(tool);
+            const auto        it   = canonical_pos.find(name);
+            if (it != canonical_pos.end() && unmatched_set.count(name) == 0) {
+                matched_indexed.emplace_back(it->second, std::move(tool));
+            } else {
+                trailing.push_back(std::move(tool));
+            }
+        }
+        std::stable_sort(matched_indexed.begin(), matched_indexed.end(),
+                         [](const auto & a, const auto & b) { return a.first < b.first; });
+        std::vector<json> matched;
+        matched.reserve(matched_indexed.size());
+        for (auto & [pos, tool] : matched_indexed) {
+            matched.push_back(std::move(tool));
+        }
+        emit_runs(matched);
+        if (!trailing.empty()) {
+            std::stable_sort(trailing.begin(), trailing.end(), [&](const json & a, const json & b) {
+                const auto ka = run_key(a);
+                const auto kb = run_key(b);
+                if (ka != kb) {
+                    return ka < kb;
+                }
+                return name_of(a) < name_of(b);
+            });
+            emit_runs(trailing);
+        }
+        tools = std::move(ordered);
+        return ends;
+    }
+
     std::vector<json> own;
     std::vector<std::pair<std::string, json>> servers; // (server, tool)
     std::vector<json> custom;
     for (auto & tool : tools) {
-        const json function = json_value(tool, "function", json::object());
-        const std::string name = function.is_object() ? json_value(function, "name", std::string()) : std::string();
-        std::string server = server_tool_mcp_server(tool);
-        if (std::find(custom_tools.begin(), custom_tools.end(), name) != custom_tools.end()) {
+        const std::string name   = name_of(tool);
+        std::string       server = server_tool_mcp_server(tool);
+        if (custom_set.count(name) > 0) {
             custom.push_back(std::move(tool));
         } else if (server.empty()) {
             own.push_back(std::move(tool));
@@ -1330,26 +1416,14 @@ static std::vector<size_t> server_order_tools(json & tools, const std::vector<st
     }
     std::stable_sort(servers.begin(), servers.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
 
-    std::vector<size_t> ends;
-    json ordered = json::array();
-    // tools as sent, with the end of each run of one set
-    const auto add_runs = [&](std::vector<json> & group) {
-        for (size_t i = 0; i < group.size(); ++i) {
-            const bool last = i + 1 == group.size() || server_tool_set(group[i + 1]) != server_tool_set(group[i]);
-            ordered.push_back(std::move(group[i]));
-            if (last) {
-                ends.push_back(ordered.size());
-            }
-        }
-    };
-    add_runs(own);
-    for (size_t i = 0; i < servers.size(); ++i) {
-        ordered.push_back(std::move(servers[i].second));
-        if (i + 1 == servers.size() || servers[i + 1].first != servers[i].first) {
-            ends.push_back(ordered.size());
-        }
+    std::vector<json> server_tools;
+    server_tools.reserve(servers.size());
+    for (auto & [srv, tool] : servers) {
+        server_tools.push_back(std::move(tool));
     }
-    add_runs(custom);
+    emit_runs(own);
+    emit_runs(server_tools);
+    emit_runs(custom);
     tools = std::move(ordered);
     return ends;
 }
@@ -1437,6 +1511,10 @@ json oaicompat_chat_params_parse(
     body.erase(SERVER_WORKING_DIRECTORIES_AS_IS);
     const std::vector<std::string> context_tool_names = json_value(body, SERVER_CONTEXT_TOOLS, std::vector<std::string>());
     body.erase(SERVER_CONTEXT_TOOLS);
+    const std::vector<std::string> canonical_tool_names = json_value(body, SERVER_CANONICAL_TOOLS, std::vector<std::string>());
+    body.erase(SERVER_CANONICAL_TOOLS);
+    const std::vector<std::string> unmatched_tool_names = json_value(body, SERVER_UNMATCHED_TOOLS, std::vector<std::string>());
+    body.erase(SERVER_UNMATCHED_TOOLS);
     if (body.contains("messages")) {
         server_strip_anthropic_billing_header(body.at("messages"));
         server_strip_claude_env_user_lines(body.at("messages"));
@@ -1514,7 +1592,9 @@ json oaicompat_chat_params_parse(
     for (const auto & [name, string_input] : code_mode_tools.items()) {
         custom_tools.push_back(name);
     }
-    const std::vector<size_t> tool_groups = has_tools ? server_order_tools(tools, custom_tools) : std::vector<size_t>();
+    const std::vector<size_t> tool_groups =
+        has_tools ? server_order_tools(tools, custom_tools, canonical_tool_names, unmatched_tool_names)
+                  : std::vector<size_t>();
     auto stream = json_value(body, "stream", false);
     auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
 

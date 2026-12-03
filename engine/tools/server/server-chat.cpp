@@ -353,10 +353,10 @@ static std::string responses_move_user_skills(std::string & text) {
 // Codex's system skills, those of a skill root skills/.system, get in a skills_instructions part the descriptions the
 // app's version gives them (server_app_texts_skill): each is a line "- <name>: <description> (file: <root>/...)" of
 // the list of skills, as Codex 0.172 writes it. Other skills, and a part laid out otherwise, stay as sent.
-static void responses_unify_system_skills(std::string & text, const server_app_texts * texts) {
+static void responses_unify_system_skills(std::string & text, const server_app_match & texts) {
     static const std::string roots_heading = "### Skill roots\n", skills_heading = "### Available skills\n",
                              close = "</skills_instructions>";
-    if (texts == nullptr || text.find("<skills_instructions>") == std::string::npos) {
+    if (!texts || text.find("<skills_instructions>") == std::string::npos) {
         return;
     }
     const size_t r = text.find(roots_heading);
@@ -634,17 +634,20 @@ static size_t responses_environment_date_to_end(std::vector<json> & messages) {
             before += text->size();
             continue;
         }
-        // the lines "  <current_date>...</current_date>" and "  <timezone>...</timezone>", each with the line break
-        // before it, in the order sent
+        // the lines "  <shell>...</shell>" (when present), "  <current_date>...</current_date>" and
+        // "  <timezone>...</timezone>", each with the line break before it, in the order sent
         std::vector<std::pair<size_t, size_t>> lines;
-        for (const char * tag : { "current_date", "timezone" }) {
+        bool has_date = false;
+        for (const char * tag : { "shell", "current_date", "timezone" }) {
             const size_t at = text->find("\n  <" + std::string(tag) + ">");
             const size_t line_end = at == std::string::npos ? at : text->find('\n', at + 1);
             if (at != std::string::npos && line_end != std::string::npos && line_end <= end) {
                 lines.emplace_back(at, line_end);
-            } else if (lines.empty()) {
-                return 0; // no date
+                has_date = has_date || std::string(tag) == "current_date";
             }
+        }
+        if (!has_date) {
+            return 0; // no date
         }
         std::sort(lines.begin(), lines.end());
         std::string head, moved;
@@ -670,7 +673,7 @@ struct responses_code_mode {
     std::vector<server_code_mode_tool> tools;
 };
 
-static responses_code_mode responses_code_mode_of(const json & response_body, const server_app_texts * texts) {
+static responses_code_mode responses_code_mode_of(const json & response_body) {
     std::vector<json> tools;
     if (response_body.contains("tools") && response_body.at("tools").is_array()) {
         tools.insert(tools.end(), response_body.at("tools").begin(), response_body.at("tools").end());
@@ -687,7 +690,6 @@ static responses_code_mode responses_code_mode_of(const json & response_body, co
         }
     }
     for (json tool : tools) {
-        server_app_texts_tool(texts, tool);
         server_unify_codex_tool(tool, server_identifier_env::current().windows);
         const std::string type = json_value(tool, "type", std::string());
         if (type == "namespace") {
@@ -762,9 +764,9 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body, const
     const json input_value = response_body.at("input");
     json chatcmpl_body = response_body;
     chatcmpl_body.erase("input");
-    // the texts of the app's own tools and skills, as the version of the published prefix caches sends them
-    const server_app_texts * app_version_texts = server_app_texts_of(user_agent, server_identifier_env::current().windows);
-    const responses_code_mode code_mode = responses_code_mode_of(response_body, app_version_texts);
+    // the profile of the app's own tools and skills, as the version of the published prefix caches sends them
+    const server_app_match app_version_texts = server_app_texts_of(user_agent, server_identifier_env::current().windows);
+    const responses_code_mode code_mode = responses_code_mode_of(response_body);
     std::vector<json> chatcmpl_messages;
     std::vector<json> input_tools; // tools that additional_tools input items declare
 
@@ -1110,8 +1112,9 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body, const
         std::vector<std::string> custom_tools; // see SERVER_CUSTOM_TOOLS
         // the tools of the user's own MCP servers, with their server (responses_context_tools_text)
         std::vector<std::pair<std::string, json>> context_tools;
+        std::vector<std::string> unmatched_tools; // non-context tools whose schema did not match the profile
         std::string context_server; // the server of the namespace whose tools are being added, if one of those
-        const auto add_tool = [&](json function, bool custom) {
+        const auto add_tool = [&](json function, bool custom, const std::string & ns_desc = std::string()) {
             const std::string name = json_value(function, "name", std::string());
             if (!tool_names.insert(name).second) {
                 return;
@@ -1121,6 +1124,14 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body, const
             }
             if (function.contains("description") && function.at("description").is_string()) {
                 function["description"] = responses_tool_without_model_list(function.at("description").get<std::string>());
+            }
+            if (app_version_texts && context_server.empty()) {
+                if (!server_app_texts_tool(app_version_texts, function)) {
+                    unmatched_tools.push_back(name);
+                }
+            }
+            if (!ns_desc.empty()) {
+                function["description"] = ns_desc + "\n" + json_value(function, "description", std::string());
             }
             if (!function.contains("strict")) {
                 function["strict"] = true;
@@ -1134,8 +1145,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body, const
             }
         };
         for (json resp_tool : resp_tools) {
-            // the tools of Codex versions render as one (see inferssd/app-versions.h)
-            server_app_texts_tool(app_version_texts, resp_tool);
+            // structural unification first (worktree tools, codex_app section, local host only), then profile texts
             server_unify_codex_tool(resp_tool, server_identifier_env::current().windows);
             const std::string type = json_value(resp_tool, "type", std::string());
             if (type == "namespace") {
@@ -1143,9 +1153,12 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body, const
                 // ChatGPT app: exec in "functions"). Offer each as "namespace::name", the qualified name
                 // DeepSeek-V4.1's encoding uses, with the namespace's description ahead of its own; the Responses
                 // output splits the name again.
-                const std::string ns      = json_value(resp_tool, "name", std::string());
-                const std::string ns_desc = json_value(resp_tool, "description", std::string());
+                const std::string ns = json_value(resp_tool, "name", std::string());
+                std::string ns_desc  = json_value(resp_tool, "description", std::string());
                 context_server = ns.rfind("mcp__", 0) == 0 && !server_mcp_server_every_user_has(ns) ? ns : "";
+                if (context_server.empty()) {
+                    server_app_texts_namespace(app_version_texts, ns, ns_desc);
+                }
                 for (json sub_tool : json_value(resp_tool, "tools", json::array())) {
                     const std::string sub_type = json_value(sub_tool, "type", std::string());
                     if (ns.empty() || (sub_type != "function" && sub_type != "custom")) {
@@ -1161,10 +1174,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body, const
                     }
                     sub_tool.erase("type");
                     sub_tool["name"] = ns + "::" + json_value(sub_tool, "name", std::string());
-                    if (!ns_desc.empty()) {
-                        sub_tool["description"] = ns_desc + "\n" + json_value(sub_tool, "description", std::string());
-                    }
-                    add_tool(sub_tool, sub_type == "custom");
+                    add_tool(std::move(sub_tool), sub_type == "custom", ns_desc);
                 }
                 context_server.clear();
                 continue;
@@ -1184,7 +1194,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body, const
                 continue;
             }
             resp_tool.erase("type");
-            add_tool(resp_tool, false);
+            add_tool(std::move(resp_tool), false);
         }
         // The tools a code-mode exec declares, each as a function: a string tool (apply_patch) as a custom tool is.
         // A tool of the same name the request offers otherwise keeps its own definition.
@@ -1201,7 +1211,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body, const
                 function["strict"]     = false;
                 function["parameters"] = tool.parameters;
             }
-            add_tool(function, false);
+            add_tool(std::move(function), false);
             code_mode_tools[tool.name] = tool.string_input;
         }
         if (!code_mode_tools.empty()) {
@@ -1209,6 +1219,13 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body, const
         }
         if (!custom_tools.empty()) {
             chatcmpl_body[SERVER_CUSTOM_TOOLS] = custom_tools;
+        }
+        const auto & canonical_order = server_app_texts_tool_order(app_version_texts);
+        if (!canonical_order.empty()) {
+            chatcmpl_body[SERVER_CANONICAL_TOOLS] = canonical_order;
+            if (!unmatched_tools.empty()) {
+                chatcmpl_body[SERVER_UNMATCHED_TOOLS] = unmatched_tools;
+            }
         }
         // The tools of the user's own MCP servers join the data at the end of the user's context
         // (SERVER_USER_CONTEXT_DATA_CHARS) as text, and the template leaves them out (SERVER_CONTEXT_TOOLS); the request
@@ -1377,7 +1394,7 @@ static std::string anthropic_environment_text(const json & message) {
 // anthropic_join_environment puts the parts after the rest of the block. The app's own skills that stay get the
 // descriptions the app's version gives them (server_app_texts_skill).
 static std::string anthropic_claude_code_user_part(std::string & environment, bool * working_directories,
-                                                   const server_app_texts * texts) {
+                                                   const server_app_match & texts) {
     // a list ends at a blank line or, in the desktop app's Code mode, where its reminder closes
     const auto list_end = [&](size_t from) {
         return std::min({ environment.find("\n\n", from), environment.find("\n</system-reminder>", from), environment.size() });
@@ -1386,22 +1403,27 @@ static std::string anthropic_claude_code_user_part(std::string & environment, bo
     static const std::string invoked = "You have been invoked in the following environment: \n";
     size_t at = environment.find(invoked);
     if (at != std::string::npos) {
-        // the working directories (the primary one, the additional ones under their line) and whether the primary
-        // one is a git repository, in the order sent; the platform, the shell and the rest stay
+        // the working directories (the primary one, the additional ones under their line), whether the primary one is
+        // a git repository, and the user's shell, in the order sent; the platform, OS version and the rest stay
         const size_t stop = list_end(at);
         const size_t list = at + invoked.size();
         std::vector<std::string> kept, moved;
         bool additional = false;
+        bool moved_cwd  = false;
         for (const std::string & line : split_lines(environment.substr(list, stop - list))) {
             additional = line == " - Additional working directories:" || (additional && line.rfind("  - ", 0) == 0);
-            const bool own = additional || line.rfind(" - Primary working directory: ", 0) == 0 ||
-                             line.rfind(" - Is a git repository: ", 0) == 0;
+            const bool is_cwd = additional || line.rfind(" - Primary working directory: ", 0) == 0;
+            const bool own    = is_cwd || line.rfind(" - Is a git repository: ", 0) == 0 ||
+                                line.rfind(" - Shell: ", 0) == 0;
+            moved_cwd = moved_cwd || is_cwd;
             (own ? moved : kept).push_back(line);
         }
         if (!moved.empty()) {
             parts.push_back(invoked + join_lines(moved));
             environment.replace(list, stop - list, join_lines(kept));
-            *working_directories = true;
+            if (moved_cwd) {
+                *working_directories = true;
+            }
         }
     }
     static const std::string deferred = "The following deferred tools are now available via ToolSearch.";
@@ -1470,7 +1492,7 @@ static bool anthropic_user_reminder(const std::string & text) {
 }
 
 static size_t anthropic_join_environment(json & messages, bool * working_directories, const std::string & after = "",
-                                         bool claude_code = false, const server_app_texts * texts = nullptr) {
+                                         bool claude_code = false, const server_app_match & texts = {}) {
     const auto role_of = [](const json & message) { return json_value(message, "role", std::string()); };
     size_t first = 0;
     while (first < messages.size() && role_of(messages[first]) == "system") {
@@ -1576,8 +1598,8 @@ static size_t anthropic_join_environment(json & messages, bool * working_directo
 
 json server_chat_convert_anthropic_to_oai(const json & body, const std::string & user_agent) {
     json oai_body;
-    // the texts of the app's own tools and skills, as the version of the published prefix caches sends them
-    const server_app_texts * app_version_texts = server_app_texts_of(user_agent, server_identifier_env::current().windows);
+    // the profile of the app's own tools and skills, as the version of the published prefix caches sends them
+    const server_app_match app_version_texts = server_app_texts_of(user_agent, server_identifier_env::current().windows);
 
     // Convert system prompt
     json oai_messages = json::array();
@@ -1743,14 +1765,21 @@ json server_chat_convert_anthropic_to_oai(const json & body, const std::string &
     json oai_tools;
     // the tools of the user's own MCP servers, with their server (responses_context_tools_text)
     std::vector<std::pair<std::string, json>> context_tools;
+    std::vector<std::string> unmatched_tools;
     if (body.contains("tools") && body.at("tools").is_array()) {
         oai_tools = json::array();
         for (json tool : body.at("tools")) {
-            server_app_texts_tool(app_version_texts, tool);
             if (claude_code) {
                 server_unify_claude_code_tool(tool);
             }
             const std::string name = json_value(tool, "name", std::string());
+            const size_t sep = name.rfind("mcp__", 0) == 0 ? name.find("__", 5) : std::string::npos;
+            const bool user_mcp = sep != std::string::npos && !server_claude_mcp_server_app_has(name.substr(5, sep - 5));
+            if (app_version_texts && !user_mcp) {
+                if (!server_app_texts_tool(app_version_texts, tool)) {
+                    unmatched_tools.push_back(name);
+                }
+            }
             oai_tools.push_back({
                 {"type", "function"},
                 {"function", {
@@ -1759,8 +1788,7 @@ json server_chat_convert_anthropic_to_oai(const json & body, const std::string &
                     {"parameters", tool.contains("input_schema") ? tool.at("input_schema") : json::object()}
                 }}
             });
-            const size_t sep = name.rfind("mcp__", 0) == 0 ? name.find("__", 5) : std::string::npos;
-            if (sep != std::string::npos && !server_claude_mcp_server_app_has(name.substr(5, sep - 5))) {
+            if (user_mcp) {
                 context_tools.emplace_back(name.substr(0, sep), oai_tools.back());
             }
         }
@@ -1800,6 +1828,13 @@ json server_chat_convert_anthropic_to_oai(const json & body, const std::string &
 
     if (!oai_tools.is_null()) {
         oai_body["tools"] = oai_tools;
+        const auto & canonical_order = server_app_texts_tool_order(app_version_texts);
+        if (!canonical_order.empty()) {
+            oai_body[SERVER_CANONICAL_TOOLS] = canonical_order;
+            if (!unmatched_tools.empty()) {
+                oai_body[SERVER_UNMATCHED_TOOLS] = unmatched_tools;
+            }
+        }
     }
 
     // Convert tool_choice

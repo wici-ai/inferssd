@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Publish prefix caches and name them in the prefix cache list (docs/prefix-cache.md).
+"""Publish prefix caches and optional app profiles in the prefix cache list (docs/prefix-cache.md).
 
-Usage: APP_VERSIONING_TOKEN=... scripts/publish-prefix-caches.py ENTRIES.json [--dry-run]
+Usage: APP_VERSIONING_TOKEN=... scripts/publish-prefix-caches.py ENTRIES.json [--profile PROFILE.json ...] [--dry-run]
 
 ENTRIES.json is a list of the prefix caches to publish, each
 
     {"file": "<a .prompt file>", "engines": ["<engine commit>", ...], "os": "windows",
-     "model": "<the model's first GGUF file name>", "app": "claude-code", "app_version": "2.1.328"}
+     "model": "<the model's first GGUF file name>", "app": "claude-code", "app_version": "2.1.328",
+     "kind": "chat", "profile_id": "20261202-e1"}
+
+The fields "kind" (e.g. chat, title, codex-cli, code, cowork) and "profile_id" are optional metadata for clients.
+Optional --profile PROFILE.json files (schema "inferssd-app-profile 1", written by scripts/app-texts.py) are uploaded
+as prefix-profile-<sha256>.json and listed under the top-level "profiles" array for the same engines, allowing app
+compatibility updates and epoch transitions without a new engine release.
 
 Each file goes to cdn.wici.ai/apps/inferssd/ as prefix-cache-<sha256>.prompt through WiCi AI's release
 service, as the engine's packages do; a file already there is skipped. Only then the list,
@@ -19,6 +25,7 @@ written.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -35,6 +42,7 @@ from typing import NoReturn
 SERVICE = os.environ.get("INFERSSD_PUBLISH_SERVICE", "https://appapi.wici.ai/versioning/inferssd")
 LIST = "prefix-cache.json"
 SCHEMA = "inferssd-prefix-cache 1"
+PROFILE_SCHEMA = "inferssd-app-profile 1"
 # The CDN in front of the service refuses Python's default User-Agent.
 AGENT = "inferssd-publish"
 # a cached prompt file: "LPCF", version 1, the fingerprint, the tokens (tools/server/inferssd/prompt-cache.cpp)
@@ -117,6 +125,9 @@ def merged(current: list[dict], new: list[dict]) -> list[dict]:
             files.append(entry)
         else:
             same["engines"] = sorted(set(same["engines"]) | set(entry["engines"]))
+            for field in ("kind", "profile_id"):
+                if field in entry:
+                    same[field] = entry[field]
     kept = []
     for entry in files:
         versions = sorted({f["app_version"] for f in files
@@ -127,17 +138,64 @@ def merged(current: list[dict], new: list[dict]) -> list[dict]:
     return kept
 
 
+def merged_profiles(current: list[dict], new: list[dict]) -> list[dict]:
+    profiles = [dict(entry) for entry in current]
+    for entry in new:
+        same = next((p for p in profiles if p.get("profile_id") == entry["profile_id"] and p.get("sha256") == entry["sha256"]), None)
+        if same is None:
+            profiles.append(entry)
+        else:
+            same["engines"] = sorted(set(same["engines"]) | set(entry["engines"]))
+            same["apps"] = entry["apps"]
+    return profiles
+
+
+def upload_blob(name: str, data: bytes, digest: str, dry_run: bool, token: str | None) -> str:
+    if dry_run:
+        return f"https://cdn.wici.ai/apps/inferssd/{name}"
+    status, body = call("POST", f"{SERVICE}/upload",
+                        json.dumps({"name": name, "length": len(data), "sha256": digest}).encode(),
+                        {"Content-Type": "application/json"}, token)
+    if status != 200:
+        fail(f"the upload request for {name} answered {status}: {body[:300]!r}")
+    upload = json.loads(body)
+    if upload["status"] == "ready":
+        if upload.get("replacing"):
+            fail(f"{name} is already published with other bytes")
+        status, body = call("PUT", upload["upload_url"], data, upload["headers"])
+        if status != 200:
+            fail(f"uploading {name} answered {status}: {body[:300]!r}")
+        print(f"uploaded {name} ({len(data)} bytes)")
+    elif upload["status"] == "exists":
+        print(f"{name} is already published")
+    else:
+        fail(f"unexpected upload answer {upload!r}")
+    # The CDN must serve exactly these bytes before the list names them.
+    status, served = call("GET", upload["url"])
+    if status != 200 or hashlib.sha256(served).hexdigest() != digest:
+        fail(f"{upload['url']} does not serve {name} (status {status})")
+    return upload["url"]
+
+
 def main() -> None:
-    args = [a for a in sys.argv[1:] if a != "--dry-run"]
-    dry_run = len(args) != len(sys.argv) - 1
-    if len(args) != 1:
-        fail("usage: publish-prefix-caches.py ENTRIES.json [--dry-run]")
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("entries")
+    parser.add_argument("--profile", action="append", default=[], help="App profile JSON to publish alongside entries")
+    parser.add_argument("--profile-engine", action="append", default=[],
+                        help="40-hex engine commit(s) for --profile (defaults to engines from entries, or [] for all)")
+    parser.add_argument("--dry-run", action="store_true")
+    ns = parser.parse_args()
+    dry_run = ns.dry_run
     token = os.environ.get("APP_VERSIONING_TOKEN")
     if not token and not dry_run:
         fail("APP_VERSIONING_TOKEN is not set")
-    base = Path(args[0]).parent
+    for eng in ns.profile_engine:
+        if not re.fullmatch(r"[0-9a-f]{40}", eng):
+            fail(f"--profile-engine: {eng!r} is not a 40-hex engine commit")
+    base = Path(ns.entries).parent
     planned = []
-    for item in json.loads(Path(args[0]).read_text(encoding="utf-8")):
+    all_engines: set[str] = set(ns.profile_engine)
+    for item in json.loads(Path(ns.entries).read_text(encoding="utf-8")):
         path = base / item["file"]
         if item.get("os") not in ("macos", "windows", "linux"):
             fail(f"{path}: os is macos, windows or linux")
@@ -145,13 +203,36 @@ def main() -> None:
             fail(f"{path}: engines are 40-hex engine commits")
         if not str(item.get("model", "")).endswith(".gguf") or "/" in item["model"] or "\\" in item["model"]:
             fail(f"{path}: model is the model's first GGUF file name")
+        all_engines.update(item["engines"])
         data = path.read_bytes()
         tokens, has_base_provenance = prompt_metadata(path, data)
         digest = hashlib.sha256(data).hexdigest()
-        planned.append((path, data, has_base_provenance,
-                        {"engines": sorted(item["engines"]), "os": item["os"], "model": item["model"],
-                         "app": item["app"], "app_version": item["app_version"],
-                         "tokens": tokens, "size": len(data), "sha256": digest}))
+        record = {
+            "engines": sorted(item["engines"]), "os": item["os"], "model": item["model"],
+            "app": item["app"], "app_version": item["app_version"],
+            "tokens": tokens, "size": len(data), "sha256": digest,
+        }
+        for field in ("kind", "profile_id"):
+            if isinstance(item.get(field), str) and item[field]:
+                record[field] = item[field]
+        planned.append((path, data, has_base_provenance, record))
+
+    planned_profiles = []
+    for p_arg in ns.profile:
+        p_path = Path(p_arg)
+        raw = p_path.read_bytes()
+        parsed = json.loads(raw.decode("utf-8"))
+        if parsed.get("schema") != PROFILE_SCHEMA or not isinstance(parsed.get("profile_id"), str) or not parsed.get("apps"):
+            fail(f"{p_path}: expected {PROFILE_SCHEMA} with profile_id and apps")
+        digest = hashlib.sha256(raw).hexdigest()
+        app_names = sorted({a["name"] for a in parsed["apps"] if isinstance(a, dict) and isinstance(a.get("name"), str)})
+        planned_profiles.append((raw, {
+            "engines": sorted(all_engines),
+            "profile_id": parsed["profile_id"],
+            "apps": app_names,
+            "size": len(raw),
+            "sha256": digest,
+        }))
 
     status, body = call("GET", f"{SERVICE}/config/{LIST}")
     if status == 200:
@@ -159,8 +240,10 @@ def main() -> None:
         if current.get("schema") != SCHEMA:
             fail(f"{LIST} has schema {current.get('schema')!r}")
         current_files = current["files"]
+        current_profiles = current.get("profiles", [])
     elif status == 404:
         current_files = []
+        current_profiles = []
     else:
         fail(f"reading {LIST} answered {status}")
 
@@ -188,36 +271,30 @@ def main() -> None:
                 if status != 200 or len(served) != entry["size"] or hashlib.sha256(served).hexdigest() != entry["sha256"]:
                     fail(f"{existing['url']} does not serve {name} (status {status})")
             print(f"{'would add engines' if dry_run else 'adding engines'} to already published {name}")
-            new.append({**existing, "engines": entry["engines"]})
+            updated = {**existing, "engines": entry["engines"]}
+            for field in ("kind", "profile_id"):
+                if field in entry:
+                    updated[field] = entry[field]
+            new.append(updated)
             continue
         if dry_run:
             print(f"would upload {name} ({len(data)} bytes, {entry['tokens']} tokens)")
-            new.append({**entry, "url": f"https://cdn.wici.ai/apps/inferssd/{name}"})
-            continue
-        status, body = call("POST", f"{SERVICE}/upload",
-                            json.dumps({"name": name, "length": len(data), "sha256": entry["sha256"]}).encode(),
-                            {"Content-Type": "application/json"}, token)
-        if status != 200:
-            fail(f"the upload request for {name} answered {status}: {body[:300]!r}")
-        upload = json.loads(body)
-        if upload["status"] == "ready":
-            if upload.get("replacing"):
-                fail(f"{name} is already published with other bytes")
-            status, body = call("PUT", upload["upload_url"], data, upload["headers"])
-            if status != 200:
-                fail(f"uploading {name} answered {status}: {body[:300]!r}")
-            print(f"uploaded {name} ({len(data)} bytes)")
-        elif upload["status"] == "exists":
-            print(f"{name} is already published")
-        else:
-            fail(f"unexpected upload answer {upload!r}")
-        # The CDN must serve exactly these bytes before the list names them.
-        status, served = call("GET", upload["url"])
-        if status != 200 or hashlib.sha256(served).hexdigest() != entry["sha256"]:
-            fail(f"{upload['url']} does not serve {name} (status {status})")
-        new.append({**entry, "url": upload["url"]})
+        url = upload_blob(name, data, entry["sha256"], dry_run, token)
+        new.append({**entry, "url": url})
 
-    listing = json.dumps({"schema": SCHEMA, "files": merged(current_files, new)}, indent=2).encode() + b"\n"
+    new_profiles = []
+    for raw, entry in planned_profiles:
+        name = f"prefix-profile-{entry['sha256']}.json"
+        if dry_run:
+            print(f"would upload {name} ({len(raw)} bytes, profile {entry['profile_id']})")
+        url = upload_blob(name, raw, entry["sha256"], dry_run, token)
+        new_profiles.append({**entry, "url": url})
+
+    payload: dict = {"schema": SCHEMA, "files": merged(current_files, new)}
+    all_profiles = merged_profiles(current_profiles, new_profiles)
+    if all_profiles:
+        payload["profiles"] = all_profiles
+    listing = json.dumps(payload, indent=2).encode() + b"\n"
     if dry_run:
         print(f"would write {SERVICE}/config/{LIST}:")
         print(listing.decode())
@@ -225,7 +302,7 @@ def main() -> None:
     status, body = call("PUT", f"{SERVICE}/config/{LIST}", listing, {"Content-Type": "application/json"}, token)
     if status != 200:
         fail(f"writing {LIST} answered {status}: {body[:300]!r}")
-    print(f"{json.loads(body)['url']} updates {len(new)} prefix cache(s)")
+    print(f"{json.loads(body)['url']} updates {len(new)} prefix cache(s) and {len(new_profiles)} profile(s)")
 
 
 if __name__ == "__main__":

@@ -4,14 +4,25 @@
 // app-texts.json as an array of bytes, app_texts_json (scripts/xxd.cmake)
 #include "app-texts.json.hpp"
 
+extern "C" {
+#include "sha256/sha256.h"
+}
+
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <regex>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -1416,21 +1427,29 @@ bool server_claude_code_skill_app_has(const std::string & name) {
            std::any_of(std::begin(own), std::end(own), [&](const char * own_name) { return name == own_name; });
 }
 
+struct app_tool_texts {
+    std::string                        schema_sha256; // empty for namespace-level entries ("<ns>::")
+    std::optional<std::string>         description;
+    std::map<std::string, std::string> parameters;    // JSON pointer -> description
+    std::optional<std::vector<long>>   max_version;   // optional per-tool upper-bound cap
+};
+
 struct server_app_texts {
-    std::map<std::string, std::string>                        descriptions; // by tool name
-    std::map<std::string, std::map<std::string, std::string>> parameters;   // by tool name, then JSON pointer
-    std::map<std::string, std::map<std::string, std::string>> entries;      // exec's, by tool name, then heading
-    std::map<std::string, std::string>                        skills;       // by skill name
+    std::map<std::string, app_tool_texts> tools;      // by tool name (or "<ns>::" for namespaces)
+    std::map<std::string, std::string>    skills;     // by skill name
+    std::vector<std::string>              tool_order; // canonical rendered tool order
 };
 
 namespace {
 
-// An app of app-texts.json: the User-Agent pattern whose first group is the version, the range of versions, and the
-// texts on Windows ([1]) and on macOS ([0]), which the other systems render as well.
+// An app entry of an inferssd-app-profile table: User-Agent regex whose first group is the version, lower bound
+// min_version, optional upper bound max_version (open when unset), and texts on macOS ([0]) and Windows ([1]).
 struct app_texts_app {
-    std::regex                        user_agent;
-    std::vector<long>                 first, last;
-    std::unique_ptr<server_app_texts> texts[2];
+    std::regex                              user_agent;
+    std::vector<long>                       min_version;
+    std::optional<std::vector<long>>        max_version;
+    std::shared_ptr<const server_app_texts> texts[2];
+    bool                                    external = false;
 };
 
 std::vector<long> version_numbers(const std::string & version) {
@@ -1453,159 +1472,388 @@ const json * text_on(const json & value, bool windows) {
     return value.is_object() && value.contains(system) && value.at(system).is_string() ? &value.at(system) : nullptr;
 }
 
-const std::vector<app_texts_app> & app_texts_apps() {
-    static const std::vector<app_texts_app> apps = [] {
-        std::vector<app_texts_app> out;
-        const json table = json::parse(app_texts_json, app_texts_json + app_texts_json_len);
-        for (const json & app : table.at("apps")) {
-            app_texts_app a;
+// A tool_order value on one system: an array is shared by both, an object holds per-system arrays.
+const json * order_on(const json & value, bool windows) {
+    if (value.is_array()) {
+        return &value;
+    }
+    const char * system = windows ? "windows" : "macos";
+    return value.is_object() && value.contains(system) && value.at(system).is_array() ? &value.at(system) : nullptr;
+}
+
+// Canonical description-stripped JSON schema with sorted object keys and sorted "required" arrays (matches
+// strip_schema_descriptions in scripts/app-texts.py).
+nlohmann::json strip_schema_descriptions(const json & value) {
+    if (value.is_object()) {
+        nlohmann::json out = nlohmann::json::object();
+        for (const auto & [key, val] : value.items()) {
+            if (key == "description" && val.is_string()) {
+                continue;
+            }
+            if (key == "required" && val.is_array() &&
+                std::all_of(val.begin(), val.end(), [](const json & item) { return item.is_string(); })) {
+                std::vector<std::string> req;
+                req.reserve(val.size());
+                for (const json & item : val) {
+                    req.push_back(item.get<std::string>());
+                }
+                std::sort(req.begin(), req.end());
+                out[key] = std::move(req);
+            } else {
+                out[key] = strip_schema_descriptions(val);
+            }
+        }
+        return out;
+    }
+    if (value.is_array()) {
+        nlohmann::json out = nlohmann::json::array();
+        for (const json & item : value) {
+            out.push_back(strip_schema_descriptions(item));
+        }
+        return out;
+    }
+    if (value.is_null()) {
+        return nullptr;
+    }
+    if (value.is_boolean()) {
+        return value.get<bool>();
+    }
+    if (value.is_number_integer()) {
+        return value.get<int64_t>();
+    }
+    if (value.is_number_unsigned()) {
+        return value.get<uint64_t>();
+    }
+    if (value.is_number_float()) {
+        return value.get<double>();
+    }
+    if (value.is_string()) {
+        return value.get<std::string>();
+    }
+    return nullptr;
+}
+
+std::vector<app_texts_app> parse_app_profile_table(const json & table, bool external) {
+    std::vector<app_texts_app> out;
+    if (!table.is_object() || !table.contains("apps") || !table.at("apps").is_array()) {
+        return out;
+    }
+    for (const json & app : table.at("apps")) {
+        if (!app.is_object() || !app.contains("user_agent") || !app.at("user_agent").is_string()) {
+            continue;
+        }
+        app_texts_app a;
+        a.external   = external;
+        try {
             a.user_agent = std::regex(app.at("user_agent").get<std::string>());
-            a.first      = version_numbers(app.at("versions").at(0).get<std::string>());
-            a.last       = version_numbers(app.at("versions").at(1).get<std::string>());
-            for (const bool windows : { false, true }) {
-                auto texts = std::make_unique<server_app_texts>();
-                for (const auto & [name, tool] : app.at("tools").items()) {
-                    if (tool.contains("description")) {
-                        if (const json * text = text_on(tool.at("description"), windows)) {
-                            texts->descriptions[name] = text->get<std::string>();
-                        }
-                    }
-                    for (const char * kind : { "parameters", "entries" }) {
-                        std::map<std::string, std::string> on_system;
-                        const json                         texts_of_kind = tool.value(kind, json::object());
-                        for (const auto & [key, value] : texts_of_kind.items()) {
-                            if (const json * text = text_on(value, windows)) {
-                                on_system[key] = text->get<std::string>();
-                            }
-                        }
-                        if (!on_system.empty()) {
-                            (kind[0] == 'p' ? texts->parameters : texts->entries)[name] = std::move(on_system);
+        } catch (const std::regex_error &) {
+            continue;
+        }
+        if (app.contains("min_version") && app.at("min_version").is_string()) {
+            a.min_version = version_numbers(app.at("min_version").get<std::string>());
+            if (app.contains("max_version") && app.at("max_version").is_string()) {
+                a.max_version = version_numbers(app.at("max_version").get<std::string>());
+            }
+        } else if (app.contains("versions") && app.at("versions").is_array() && app.at("versions").size() == 2) {
+            a.min_version = version_numbers(app.at("versions").at(0).get<std::string>());
+            a.max_version = version_numbers(app.at("versions").at(1).get<std::string>());
+        } else {
+            continue;
+        }
+        for (const bool windows : { false, true }) {
+            auto texts = std::make_shared<server_app_texts>();
+            if (app.contains("tool_order")) {
+                if (const json * order = order_on(app.at("tool_order"), windows)) {
+                    for (const json & item : *order) {
+                        if (item.is_string()) {
+                            texts->tool_order.push_back(item.get<std::string>());
                         }
                     }
                 }
+            }
+            if (app.contains("tools") && app.at("tools").is_object()) {
+                for (const auto & [name, tool] : app.at("tools").items()) {
+                    if (!tool.is_object()) {
+                        continue;
+                    }
+                    app_tool_texts entry;
+                    bool           has_any = false;
+                    if (tool.contains("schema_sha256")) {
+                        if (const json * digest = text_on(tool.at("schema_sha256"), windows)) {
+                            entry.schema_sha256 = digest->get<std::string>();
+                            has_any             = true;
+                        }
+                    }
+                    if (tool.contains("description")) {
+                        if (const json * text = text_on(tool.at("description"), windows)) {
+                            entry.description = text->get<std::string>();
+                            has_any           = true;
+                        }
+                    }
+                    if (tool.contains("parameters") && tool.at("parameters").is_object()) {
+                        for (const auto & [key, value] : tool.at("parameters").items()) {
+                            if (const json * text = text_on(value, windows)) {
+                                entry.parameters[key] = text->get<std::string>();
+                                has_any               = true;
+                            }
+                        }
+                    }
+                    if (tool.contains("max_version") && tool.at("max_version").is_string()) {
+                        entry.max_version = version_numbers(tool.at("max_version").get<std::string>());
+                    }
+                    if (has_any) {
+                        texts->tools[name] = std::move(entry);
+                    }
+                }
+            }
+            if (app.contains("skills") && app.at("skills").is_object()) {
                 for (const auto & [name, value] : app.at("skills").items()) {
                     if (const json * text = text_on(value, windows)) {
                         texts->skills[name] = text->get<std::string>();
                     }
                 }
-                if (!texts->descriptions.empty() || !texts->parameters.empty() || !texts->entries.empty() ||
-                    !texts->skills.empty()) {
-                    a.texts[windows ? 1 : 0] = std::move(texts);
-                }
             }
-            out.push_back(std::move(a));
+            if (!texts->tools.empty() || !texts->skills.empty() || !texts->tool_order.empty()) {
+                a.texts[windows ? 1 : 0] = std::move(texts);
+            }
         }
-        return out;
-    }();
-    return apps;
-}
-
-// Whether a line of exec's description opens an entry of its JavaScript API: "## <tool set>" or "### `<tool>`".
-bool exec_heading(const std::string & line) {
-    if (line.rfind("### `", 0) == 0) {
-        return line.size() > 6 && line.back() == '`' && line.find('`', 5) == line.size() - 1;
-    }
-    return line.rfind("## ", 0) == 0 && line.size() > 3 &&
-           std::all_of(line.begin() + 3, line.end(), [](unsigned char c) {
-               return std::isalnum(c) || c == '_' || c == '.' || c == '-';
-           });
-}
-
-// exec's description with the entries the texts have in their place: an entry runs from its heading line (or the
-// description's start) to the next heading line, without the line breaks that end it, which stay.
-std::string exec_with_entries(const std::string & description, const std::map<std::string, std::string> & entries) {
-    std::vector<size_t> starts = { 0 };
-    for (size_t nl = description.find('\n'); nl != std::string::npos; nl = description.find('\n', nl + 1)) {
-        const size_t line = nl + 1;
-        const size_t end  = std::min(description.find('\n', line), description.size());
-        if (exec_heading(description.substr(line, end - line))) {
-            starts.push_back(line);
-        }
-    }
-    starts.push_back(description.size());
-    std::string out;
-    for (size_t i = 0; i + 1 < starts.size(); ++i) {
-        const std::string part = description.substr(starts[i], starts[i + 1] - starts[i]);
-        size_t            body = part.size();
-        while (body > 0 && part[body - 1] == '\n') {
-            --body;
-        }
-        // the text before the first heading is the entry ""
-        const std::string first = part.substr(0, part.find('\n'));
-        const auto        it    = entries.find(exec_heading(first) ? first : std::string());
-        out += (it == entries.end() ? part.substr(0, body) : it->second) + part.substr(body);
+        out.push_back(std::move(a));
     }
     return out;
 }
 
-void app_texts_tool(const server_app_texts & texts, const std::string & name, json & tool) {
-    const auto description = texts.descriptions.find(name);
-    if (description != texts.descriptions.end() && tool.contains("description") && tool.at("description").is_string()) {
-        tool["description"] = description->second;
+const std::shared_ptr<const std::vector<app_texts_app>> & embedded_app_texts() {
+    static const std::shared_ptr<const std::vector<app_texts_app>> apps = std::make_shared<std::vector<app_texts_app>>(
+        parse_app_profile_table(json::parse(app_texts_json, app_texts_json + app_texts_json_len), false));
+    return apps;
+}
+
+bool is_profile_file_name(const std::string & filename) {
+    static const std::string ext = ".json";
+    if (filename.size() <= ext.size() || filename.compare(filename.size() - ext.size(), ext.size(), ext) != 0) {
+        return false;
     }
-    const auto entries = texts.entries.find(name);
-    if (entries != texts.entries.end() && tool.contains("description") && tool.at("description").is_string()) {
-        tool["description"] = exec_with_entries(tool.at("description").get<std::string>(), entries->second);
+    return filename.rfind("profile-", 0) == 0 || filename.rfind("prefix-profile-", 0) == 0;
+}
+
+int64_t directory_mtime_ns(const std::string & dir, bool & exists) {
+    std::error_code ec;
+    const auto      wt = std::filesystem::last_write_time(std::filesystem::u8path(dir), ec);
+    if (ec) {
+        exists = false;
+        return -1;
     }
-    const auto parameters = texts.parameters.find(name);
-    const char * schema_key = tool.contains("input_schema") ? "input_schema" : "parameters";
-    if (parameters == texts.parameters.end() || !tool.contains(schema_key)) {
-        return;
-    }
-    json & schema = tool.at(schema_key);
-    for (const auto & [pointer, text] : parameters->second) {
-        try {
-            const json::json_pointer at(pointer);
-            if (schema.contains(at) && schema.at(at).is_string()) {
-                schema.at(at) = text;
-            }
-        } catch (const json::exception &) {
-            // a place the schema cannot have: it stays as sent
+    exists = true;
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(wt.time_since_epoch()).count();
+}
+
+struct app_profile_store {
+    std::mutex                                        mutex;
+    std::string                                       dir;
+    int64_t                                           dir_mtime = -1;
+    std::shared_ptr<const std::vector<app_texts_app>> active    = embedded_app_texts();
+
+    void reload_locked(bool force) {
+        if (dir.empty()) {
+            active    = embedded_app_texts();
+            dir_mtime = -1;
+            return;
         }
+        bool          exists = false;
+        const int64_t mtime  = directory_mtime_ns(dir, exists);
+        if (!force && exists && mtime == dir_mtime) {
+            return;
+        }
+        auto merged = std::make_shared<std::vector<app_texts_app>>();
+        if (exists) {
+            std::vector<std::filesystem::path> paths;
+            std::error_code                    ec;
+            for (const auto & entry : std::filesystem::directory_iterator(std::filesystem::u8path(dir), ec)) {
+                if (ec) {
+                    break;
+                }
+                if (entry.is_regular_file(ec) && is_profile_file_name(entry.path().filename().u8string())) {
+                    paths.push_back(entry.path());
+                }
+            }
+            std::sort(paths.begin(), paths.end());
+            for (const auto & path : paths) {
+                try {
+                    std::ifstream in(path, std::ios::binary);
+                    if (!in.good()) {
+                        continue;
+                    }
+                    std::ostringstream buf;
+                    buf << in.rdbuf();
+                    const json table = json::parse(buf.str());
+                    if (!table.is_object() || table.value("schema", std::string()) != "inferssd-app-profile 1") {
+                        continue;
+                    }
+                    auto parsed = parse_app_profile_table(table, true);
+                    merged->insert(merged->end(), std::make_move_iterator(parsed.begin()),
+                                   std::make_move_iterator(parsed.end()));
+                } catch (const std::exception &) {
+                    // ignore unreadable or malformed external profile files
+                }
+            }
+        }
+        const auto & built_in = *embedded_app_texts();
+        merged->insert(merged->end(), built_in.begin(), built_in.end());
+        active    = std::move(merged);
+        dir_mtime = exists ? mtime : -1;
     }
+
+    std::shared_ptr<const std::vector<app_texts_app>> snapshot() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!dir.empty()) {
+            reload_locked(false);
+        }
+        return active;
+    }
+};
+
+app_profile_store & profile_store() {
+    static app_profile_store * store = new app_profile_store();
+    return *store;
 }
 
 } // namespace
 
-const server_app_texts * server_app_texts_of(const std::string & user_agent, bool windows) {
-    if (user_agent.empty()) {
-        return nullptr;
+void server_app_profiles_use_dir(const std::string & dir) {
+    auto &                      store = profile_store();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    store.dir       = dir;
+    store.dir_mtime = -1;
+    store.reload_locked(true);
+}
+
+std::string server_app_schema_sha256(const json & schema) {
+    const nlohmann::json canonical = strip_schema_descriptions(schema.is_object() ? schema : json::object());
+    const std::string    raw       = canonical.dump(-1, ' ', false);
+    unsigned char        digest[SHA256_DIGEST_SIZE];
+    sha256_hash(digest, reinterpret_cast<const unsigned char *>(raw.data()), raw.size());
+    char hex[17];
+    for (int i = 0; i < 8; ++i) {
+        std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
     }
-    for (const app_texts_app & app : app_texts_apps()) {
+    return std::string(hex, 16);
+}
+
+server_app_match server_app_texts_of(const std::string & user_agent, bool windows) {
+    if (user_agent.empty()) {
+        return {};
+    }
+    const auto apps = profile_store().snapshot();
+    // If any external profile declares this app's User-Agent pattern (regardless of version), external profiles are
+    // authoritative for this app so an external max_version cap cleanly blocks fallback to the built-in default table.
+    bool external_owns_app = false;
+    for (const app_texts_app & app : *apps) {
+        if (!app.external) {
+            continue;
+        }
+        std::smatch match;
+        if (std::regex_search(user_agent, match, app.user_agent) && match.size() >= 2) {
+            external_owns_app = true;
+            break;
+        }
+    }
+    server_app_match          best;
+    const std::vector<long> * best_min = nullptr;
+    for (const app_texts_app & app : *apps) {
+        if (external_owns_app && !app.external) {
+            continue;
+        }
         std::smatch match;
         if (!std::regex_search(user_agent, match, app.user_agent) || match.size() < 2) {
             continue;
         }
         const std::vector<long> version = version_numbers(match[1].str());
-        if (version < app.first || app.last < version) {
-            return nullptr;
+        if (version < app.min_version) {
+            continue;
         }
-        return app.texts[windows ? 1 : 0].get();
+        if (app.max_version && *app.max_version < version) {
+            continue;
+        }
+        const auto & texts = app.texts[windows ? 1 : 0];
+        if (!texts) {
+            continue;
+        }
+        if (best_min == nullptr || *best_min < app.min_version) {
+            best.texts   = texts;
+            best.version = version;
+            best_min     = &app.min_version;
+        }
     }
-    return nullptr;
+    return best;
 }
 
-void server_app_texts_tool(const server_app_texts * texts, json & tool) {
-    if (texts == nullptr || !tool.is_object() || !tool.contains("name") || !tool.at("name").is_string()) {
-        return;
+bool server_app_texts_tool(const server_app_match & match, json & tool) {
+    if (!match || !tool.is_object() || !tool.contains("name") || !tool.at("name").is_string()) {
+        return false;
     }
     const std::string name = tool.at("name").get<std::string>();
-    if (tool.contains("type") && tool.at("type") == "namespace" && tool.contains("tools") && tool.at("tools").is_array()) {
-        app_texts_tool(*texts, name + "::", tool);
-        for (json & sub : tool.at("tools")) {
-            if (sub.is_object() && sub.contains("name") && sub.at("name").is_string()) {
-                app_texts_tool(*texts, name + "::" + sub.at("name").get<std::string>(), sub);
+    const auto        it   = match.texts->tools.find(name);
+    if (it == match.texts->tools.end()) {
+        return false;
+    }
+    const app_tool_texts & entry = it->second;
+    if (entry.max_version && *entry.max_version < match.version) {
+        return false;
+    }
+    const char * schema_key = tool.contains("input_schema") ? "input_schema" : "parameters";
+    if (!entry.schema_sha256.empty()) {
+        static const json empty_schema = json::object();
+        const json &      schema =
+            tool.contains(schema_key) && tool.at(schema_key).is_object() ? tool.at(schema_key) : empty_schema;
+        if (server_app_schema_sha256(schema) != entry.schema_sha256) {
+            return false;
+        }
+    }
+    if (entry.description && tool.contains("description") && tool.at("description").is_string()) {
+        tool["description"] = *entry.description;
+    }
+    if (!entry.parameters.empty() && tool.contains(schema_key) && tool.at(schema_key).is_object()) {
+        json & schema = tool.at(schema_key);
+        for (const auto & [pointer, text] : entry.parameters) {
+            try {
+                const json::json_pointer at(pointer);
+                if (schema.contains(at) && schema.at(at).is_string()) {
+                    schema.at(at) = text;
+                }
+            } catch (const json::exception &) {
+                // a place the schema cannot have: it stays as sent
             }
         }
-        return;
     }
-    app_texts_tool(*texts, name, tool);
+    return true;
 }
 
-const std::string * server_app_texts_skill(const server_app_texts * texts, const std::string & name) {
-    if (texts == nullptr) {
+void server_app_texts_namespace(const server_app_match & match, const std::string & ns, std::string & description) {
+    if (!match || ns.empty()) {
+        return;
+    }
+    const auto it = match.texts->tools.find(ns + "::");
+    if (it == match.texts->tools.end()) {
+        return;
+    }
+    const app_tool_texts & entry = it->second;
+    if (entry.max_version && *entry.max_version < match.version) {
+        return;
+    }
+    if (entry.description) {
+        description = *entry.description;
+    }
+}
+
+const std::vector<std::string> & server_app_texts_tool_order(const server_app_match & match) {
+    static const std::vector<std::string> empty;
+    return match ? match.texts->tool_order : empty;
+}
+
+const std::string * server_app_texts_skill(const server_app_match & match, const std::string & name) {
+    if (!match) {
         return nullptr;
     }
-    const auto it = texts->skills.find(name);
-    return it == texts->skills.end() ? nullptr : &it->second;
+    const auto it = match.texts->skills.find(name);
+    return it == match.texts->skills.end() ? nullptr : &it->second;
 }
