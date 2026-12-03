@@ -32,6 +32,9 @@ struct ggml_cplan;
 enum {
     GGML_SSD_STAGED_DEVICE = 1 << 12,
     GGML_SSD_STAGED_BLAS   = 1 << 13,
+    // A scheduled CPU operation must not inherit the direct backend's BLAS binding.
+    GGML_SSD_STAGED_CPU    = 1 << 14,
+    GGML_SSD_STAGED_MASK   = GGML_SSD_STAGED_DEVICE | GGML_SSD_STAGED_BLAS | GGML_SSD_STAGED_CPU,
 };
 // Select one staged provider for each file-backed matmul. On refusal the CPU
 // split still owns the staged rows and can complete the entire operation.
