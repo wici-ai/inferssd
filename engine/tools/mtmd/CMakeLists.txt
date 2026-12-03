@@ -16,7 +16,6 @@ add_library(mtmd
             chatterbox.h
             kokoro.cpp
             lfm3a.cpp
-            moshi.cpp
             pockettts.cpp
             qwen3tts.cpp
             qwen3tts.h

@@ -2346,7 +2346,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.image.emplace_back(item);
             }
         }
-    ).set_examples({LLAMA_EXAMPLE_MTMD, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_TTS}));
+    ).set_examples({LLAMA_EXAMPLE_MTMD, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
         {"--image-min-tokens"}, "N",
         "minimum number of tokens each image can take, only used by vision models with dynamic resolution (default: read from model)",
@@ -4049,7 +4049,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
 
     add_opt(common_arg(
         {"--tts-speaker-text"}, "TEXT",
-        "transcript of the reference audio for Qwen3-TTS with a reference tokenizer",
+        "transcript attached to a reference audio clip for supported speech models",
         [](common_params & params, const std::string & value) {
             params.vocoder.speaker_text = value;
         }

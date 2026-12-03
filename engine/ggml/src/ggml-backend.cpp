@@ -858,6 +858,7 @@ struct ggml_backend_sched {
     ggml_backend_t ssd_staged_device;
     ggml_backend_t ssd_staged_blas;
     ggml_ssd_staged_supports_fn ssd_staged_supports;
+    ggml_ssd_staged_eligible_fn ssd_staged_eligible;
     bool ssd_staged_prefill;
     bool ssd_cpu_arithmetic;
     const struct ggml_backend_sched_ssd_hooks * ssd_hooks;
@@ -1310,16 +1311,19 @@ static int32_t ggml_backend_sched_staged_executor(ggml_backend_sched_t sched, co
             (input->buffer && input->buffer->usage == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT)) {
         return 0;
     }
-    if (!sched->op_offload) {
+    if (!sched->op_offload || !sched->ssd_staged_eligible) {
         return GGML_SSD_STAGED_CPU;
     }
+    auto * cpu = sched->backends[sched->n_backends - 1];
     if (sched->ssd_staged_supports &&
             sched->ssd_staged_supports(sched->ssd_staged_device, node, prefill, sched->ssd_cpu_arithmetic) &&
             ggml_backend_supports_op(sched->ssd_staged_device, node) &&
-            ggml_backend_offload_op(sched->ssd_staged_device, node)) {
+            ggml_backend_offload_op(sched->ssd_staged_device, node) &&
+            sched->ssd_staged_eligible(cpu, node, sched->ssd_staged_device, GGML_SSD_STAGED_DEVICE)) {
         return GGML_SSD_STAGED_DEVICE;
     }
-    if (sched->ssd_staged_blas && ggml_backend_supports_op(sched->ssd_staged_blas, node)) {
+    if (sched->ssd_staged_blas &&
+            sched->ssd_staged_eligible(cpu, node, sched->ssd_staged_blas, GGML_SSD_STAGED_BLAS)) {
         return GGML_SSD_STAGED_BLAS;
     }
     return GGML_SSD_STAGED_CPU;
@@ -2064,6 +2068,10 @@ void ggml_backend_sched_set_ssd_staged_backends(ggml_backend_sched_t sched,
     sched->ssd_staged_blas = blas;
     sched->ssd_cpu_arithmetic = cpu_arithmetic;
     sched->ssd_staged_supports = nullptr;
+    auto * cpu_device = ggml_backend_get_device(sched->backends[sched->n_backends - 1]);
+    auto * cpu_registry = ggml_backend_dev_backend_reg(cpu_device);
+    sched->ssd_staged_eligible = reinterpret_cast<ggml_ssd_staged_eligible_fn>(
+        ggml_backend_reg_get_proc_address(cpu_registry, "ggml_backend_cpu_ssd_staged_eligible"));
     if (device) {
         auto * registry = ggml_backend_dev_backend_reg(ggml_backend_get_device(device));
         sched->ssd_staged_supports = reinterpret_cast<ggml_ssd_staged_supports_fn>(

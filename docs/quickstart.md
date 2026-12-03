@@ -102,8 +102,9 @@ checkpoint types can be launched with `inferssd serve` or `inferssd cli`.
 engine may use for staging weights. Context, batch and activation buffers use additional
 memory. When the host-only preflight finds a potential spill, the launch
 defaults to a 2,048-token context unless you specify `--context`. Use
-`inferssd llama help` to list the bundled tools and use each tool's
-`--help` for its native arguments.
+`inferssd llama help` to list the bundled tools. The `llama serve` and
+`llama completion` aliases use the same model fitting and arguments as
+`inferssd serve` and `inferssd cli`. Use each tool’s `--help` to see its options.
 
 For diffusion GGUFs, use `inferssd llama diffusion-cli` with the schedule used
 by the checkpoint. For example, a Dream-style run uses `--diffusion-eps 0.01`

@@ -106,7 +106,8 @@ bool reject_after_first_tile(ggml_backend_t backend, ggml_tensor * output, const
 
 std::vector<float> run(ggml_backend_t cpu, const fixture & source, int64_t width, int64_t rows, int64_t tokens,
         observation & io, ggml_backend_t device = nullptr, bool plan_tile = false, bool op_offload = true,
-        bool prefill = true, bool cpu_arithmetic = false, ggml_backend_t blas = nullptr) {
+        bool prefill = true, bool cpu_arithmetic = false, ggml_backend_t blas = nullptr,
+        size_t weight_budget = 4 << 20) {
     context_ptr context(ggml_init({4 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true}), ggml_free);
     auto * weight = ggml_new_tensor_2d(context.get(), GGML_TYPE_BF16, width, rows);
     auto * input = ggml_new_tensor_2d(context.get(), GGML_TYPE_F32, width, tokens);
@@ -114,7 +115,7 @@ std::vector<float> run(ggml_backend_t cpu, const fixture & source, int64_t width
     auto * graph = ggml_new_graph_custom(context.get(), 16, false);
     ggml_build_forward_expand(graph, output);
     std::unique_ptr<ggml_ssd_weights, decltype(&ggml_ssd_weights_free)> store(
-        ggml_ssd_weights_create(4 << 20), ggml_ssd_weights_free);
+        ggml_ssd_weights_create(weight_budget), ggml_ssd_weights_free);
     require(bool(store), "allocate SSD weight state");
     buffer_ptr file(ggml_ssd_buffer_open(store.get(), source.path.c_str(), source.indexed, 0, source.bytes),
         ggml_backend_buffer_free);
@@ -221,6 +222,17 @@ void verify(bool on_metal) {
             true, true, true);
         require(attempts == 1 && precision == reference && cpu_precision.bytes == baseline.bytes,
             "an operation requiring the CPU arithmetic does not run the Metal approximation");
+        constexpr size_t tile_budget = 2 << 20;
+        const int64_t tiled_rows = rows * 2;
+        const fixture tiled_file(size_t(width * tiled_rows) * sizeof(ggml_bf16_t));
+        observation tiled_reference, tiled_actual;
+        const auto expected = run(cpu.get(), tiled_file, width, tiled_rows, tokens, tiled_reference, nullptr,
+            false, true, true, false, nullptr, tile_budget);
+        const auto actual = run(cpu.get(), tiled_file, width, tiled_rows, tokens, tiled_actual, metal.get(),
+            false, true, true, false, nullptr, tile_budget);
+        require(attempts == 1 && actual == expected && tiled_actual.calls > 1 &&
+                tiled_actual.calls == tiled_reference.calls && tiled_actual.bytes == tiled_reference.bytes,
+            "a genuinely tiled BF16 source uses the CPU's reference plan");
     }
     const auto decode_control = run(cpu.get(), file, width, rows, tokens, decode, metal.get(), false, true, false);
     require(attempts == 1 && decode_control == reference && decode.calls == baseline.calls && decode.bytes == baseline.bytes,

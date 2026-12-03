@@ -1023,10 +1023,21 @@ bool layout_operands(const ggml_tensor * original, std::array<operand, GGML_MAX_
 
 } // namespace
 
-bool ggml_ssd_node_fits(const ggml_tensor * original) {
+bool ggml_ssd_node_staging_room(const ggml_tensor * original, size_t * workspace_room) {
     std::array<operand, GGML_MAX_SRC> operands{};
     size_t used = 0;
-    return layout_operands(original, operands, used, false);
+    if (!layout_operands(original, operands, used, false)) {
+        return false;
+    }
+    if (workspace_room) {
+        const auto * weights = weights_for(original);
+        *workspace_room = weights ? (weights->state.budget - used) & ~(arena_alignment - 1) : 0;
+    }
+    return true;
+}
+
+bool ggml_ssd_node_fits(const ggml_tensor * original) {
+    return ggml_ssd_node_staging_room(original, nullptr);
 }
 
 int ggml_ssd_expert_batch_limit(const ggml_tensor * operation) {
