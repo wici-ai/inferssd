@@ -1065,6 +1065,7 @@ struct vk_device_struct {
     std::map<vk_fa_pipeline_state, vk_pipeline> pipeline_flash_attn_f32_f16[GGML_TYPE_COUNT];
 
     std::map<std::pair<uint32_t, uint32_t>, vk_pipeline> pipeline_fa_mask_opt;
+    vk_pipeline pipeline_fa_sparse_idx;
 
     vk_pipeline pipeline_flash_attn_split_k_reduce;
     vk_pipeline pipeline_count_experts;
@@ -1944,6 +1945,17 @@ struct vk_op_flash_attn_mask_opt_push_constants {
     uint32_t nbd1;
     uint32_t nbd2;
     uint32_t nbd3;
+};
+
+struct vk_op_flash_attn_sparse_idx_push_constants {
+    uint32_t kv_len;
+    uint32_t n_rows;
+    uint32_t nem2;
+    uint32_t nbm1;
+    uint32_t nbm2;
+    uint32_t nbm3;
+    uint32_t n_kv_max;
+    uint32_t sp_stride;
 };
 
 // Allow pre-recording command buffers
@@ -3440,10 +3452,10 @@ struct vk_fa_tuning_params {
     }
 };
 
-static bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, ggml_type kv_type);
-static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc);
+static bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, ggml_type kv_type, bool sparse = false);
+static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, bool sparse = false);
 
-static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type kv_type, bool f32acc) {
+static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type kv_type, bool f32acc, bool sparse = false) {
 
     vk_fa_tuning_params result{};
     result.path = FA_SCALAR;
@@ -3495,7 +3507,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
 
     result.shmem_staging = (device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) ? 1 : 0;
 
-    if (!reduce_block_rows && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, kv_type)) {
+    if (!reduce_block_rows && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, kv_type, sparse)) {
         result.block_rows /= 2;
     }
 
@@ -3576,8 +3588,9 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat2(const vk_device& device
     return result;
 }
 
-static vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type kv_type, bool f32acc) {
-    FaCodePath path = device->coopmat2 ? FA_COOPMAT2 :
+static vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type kv_type, bool f32acc, bool sparse = false) {
+    // coopmat2 loads contiguous 2D K/V tiles via tensor addressing and cannot gather sparse KV rows.
+    FaCodePath path = (!sparse && device->coopmat2) ? FA_COOPMAT2 :
                       device->coopmat1_fa_support ? FA_COOPMAT1 : FA_SCALAR;
 
     if (path == FA_COOPMAT1 && device->architecture == vk_device_architecture::NVIDIA_TURING) {
@@ -3589,7 +3602,7 @@ static vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_
         bool shape_ok = (f32acc && device->coopmat_support_16x16x16_f32acc) ||
                         (!f32acc && device->coopmat_support_16x16x16_f16acc);
         const vk_fa_tuning_params params = get_fa_tuning_params_coopmat1(device, hsk, hsv, n_rows, n_kv, kv_type, f32acc);
-        bool shmem_ok = ggml_vk_flash_attn_coopmat_shmem_support(device, params, hsk, hsv, f32acc);
+        bool shmem_ok = ggml_vk_flash_attn_coopmat_shmem_support(device, params, hsk, hsv, f32acc, sparse);
 
         if (!shape_ok || !shmem_ok) {
             path = FA_SCALAR;
@@ -3603,7 +3616,7 @@ static vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_
 
     switch (path) {
     case FA_SCALAR:
-        return get_fa_tuning_params_scalar(device, hsk, hsv, n_rows, n_kv, kv_type, f32acc);
+        return get_fa_tuning_params_scalar(device, hsk, hsv, n_rows, n_kv, kv_type, f32acc, sparse);
     case FA_COOPMAT1:
         return get_fa_tuning_params_coopmat1(device, hsk, hsv, n_rows, n_kv, kv_type, f32acc);
     case FA_COOPMAT2:
@@ -3614,14 +3627,15 @@ static vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_
 }
 
 static vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
-                                                  bool use_mask, bool use_mask_opt, bool use_logit_softcap) {
+                                                  bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse = false) {
     const bool old_amd_windows = device->vendor_id == VK_VENDOR_ID_AMD && device->driver_id == vk::DriverId::eAmdProprietary &&
                                  (device->architecture == AMD_GCN || device->architecture == AMD_RDNA1 || device->architecture == AMD_RDNA2);
 
-    uint32_t flags = (use_mask_opt      ? 1 : 0) |
-                     (use_mask          ? 2 : 0) |
-                     (use_logit_softcap ? 4 : 0) |
-                     (old_amd_windows   ? 8 : 0);
+    uint32_t flags = (use_mask_opt      ?  1 : 0) |
+                     (use_mask          ?  2 : 0) |
+                     (use_logit_softcap ?  4 : 0) |
+                     (old_amd_windows   ?  8 : 0) |
+                     (use_sparse        ? 16 : 0);
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 
@@ -4901,6 +4915,12 @@ static void ggml_vk_load_shaders(vk_device& device) {
     for (auto &it : device->pipeline_fa_mask_opt) {
         auto BrBc = it.first;
         ggml_vk_create_pipeline(device, it.second, "fa_mask_opt", fa_mask_opt_len, fa_mask_opt_data, "main", 2, sizeof(vk_op_flash_attn_mask_opt_push_constants), {1, 1, 1}, {128, 128 / device->subgroup_size, BrBc.first, BrBc.second}, 1, true, true, device->subgroup_size);
+    }
+
+    if (device->subgroup_arithmetic && device->subgroup_require_full_support && device->subgroup_size >= 8 && device->subgroup_size <= 256) {
+        const uint32_t sp_block_size = std::min(256u, device->subgroup_size * device->subgroup_size);
+        const uint32_t sp_num_subgroups = sp_block_size / device->subgroup_size;
+        ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_idx, "fa_sparse_idx", fa_sparse_idx_len, fa_sparse_idx_data, "main", 2, sizeof(vk_op_flash_attn_sparse_idx_push_constants), {1, 1, 1}, {sp_block_size, sp_num_subgroups}, 1, true, true, device->subgroup_size);
     }
 
     if (device->subgroup_clustered && device->subgroup_require_full_support) {
@@ -7391,10 +7411,16 @@ static uint64_t ggml_vk_node_flops(const ggml_tensor * node) {
     case GGML_OP_MUL_MAT_ID:
         return 2ULL * (uint64_t) node->src[0]->ne[0] * (uint64_t) node->src[0]->ne[1] *
                       (uint64_t) node->src[2]->ne[0] * (uint64_t) node->src[2]->ne[1];
-    case GGML_OP_FLASH_ATTN_EXT:
-        return 2ULL * (uint64_t) node->src[0]->ne[1] * (uint64_t) node->src[1]->ne[1] *
+    case GGML_OP_FLASH_ATTN_EXT: {
+        const int64_t kv = node->src[1]->ne[1];
+        const int32_t n_kv_max = ggml_get_op_params_i32(node, 4);
+        const uint64_t eff_kv = (node->src[3] && n_kv_max > 0 && kv >= 64 && (int64_t) n_kv_max * 2 <= kv)
+            ? (uint64_t) n_kv_max
+            : (uint64_t) kv;
+        return 2ULL * (uint64_t) node->src[0]->ne[1] * eff_kv *
                       (uint64_t) node->src[0]->ne[2] * (uint64_t) node->src[0]->ne[3] *
                       (uint64_t) (node->src[1]->ne[0] + node->src[2]->ne[0]);
+    }
     case GGML_OP_LIGHTNING_INDEXER:
         return 2ULL * (uint64_t) node->src[0]->ne[0] * (uint64_t) node->src[0]->ne[1] *
                       (uint64_t) node->src[0]->ne[2] * (uint64_t) node->src[0]->ne[3] *
@@ -9641,7 +9667,7 @@ static void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx
     }
 }
 
-static bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, ggml_type kv_type) {
+static bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, ggml_type kv_type, bool sparse) {
     GGML_UNUSED(f32acc);
     // Needs to be kept up to date on shader changes
     const uint32_t wg_size = params.workgroup_size;
@@ -9691,7 +9717,8 @@ static bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, con
         kblocksh_size = 0;
     }
 
-    const uint32_t total_size = tmpsh + tmpshv4 + masksh + Qf + kvsh + kblocksh_size;
+    const uint32_t sp_idx_sh = sparse ? Bc * (uint32_t) sizeof(uint32_t) : (uint32_t) sizeof(uint32_t);
+    const uint32_t total_size = tmpsh + tmpshv4 + masksh + Qf + kvsh + kblocksh_size + sp_idx_sh;
     const bool supported = total_size <= device->properties.limits.maxComputeSharedMemorySize;
 
     VK_LOG_DEBUG("ggml_vk_flash_attn_scalar_shmem_support(HSK=" << hsk << ", HSV=" << hsv << ", mmq=" << mmq << ", total_size=" << total_size << ", supported=" << supported);
@@ -9699,7 +9726,7 @@ static bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, con
     return supported;
 }
 
-static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc) {
+static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, bool sparse) {
     // Needs to be kept up to date on shader changes
     const uint32_t Br = params.block_rows;
     const uint32_t Bc = params.block_cols;
@@ -9719,27 +9746,47 @@ static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, co
     const uint32_t qstride = hsk_pad / 4 + 2;
     const uint32_t Qf = Br * qstride * f16vec4;
 
-    const uint32_t psh_stride = Br / 4 + 2;
+    const uint32_t psh_stride = (hsk > 256) ? (Br / 4) : (Br / 4 + 2);
     const uint32_t Psh = Bc * psh_stride * f16vec4;
 
     const uint32_t sfshstride = (hsk <= 128) ? (Br + 8) : Br;
     const uint32_t sfsh = Bc * sfshstride * acctype;
 
     const uint32_t kvshstride = (params.shmem_staging ? std::max(hsk_pad, hsv_pad) : MatBr) / 4 + 2;
-    const uint32_t vsh_stride = MatBc / 4 * row_split;
-    const uint32_t ksh = ((kvshstride >= vsh_stride) ? (Bc * kvshstride) : (Bc * vsh_stride)) * f16vec4;
-
+    const uint32_t vsh_stride = MatBc / 4 * row_split + 2;
     const uint32_t osh_stride = params.row_split * MatBr / 4;
     const uint32_t pvsh = MatBc * osh_stride * f16vec4;
+    const uint32_t k_or_v_bytes = (params.shmem_staging ? (Bc * kvshstride) : (Bc * vsh_stride)) * f16vec4;
+    const uint32_t ksh = std::max(k_or_v_bytes, sfsh);
 
     const uint32_t slope = Br * acctype;
+    const uint32_t sp_idx_sh = sparse ? Bc * (uint32_t) sizeof(uint32_t) : (uint32_t) sizeof(uint32_t);
+    const uint32_t sp_mask_sh = sparse ? Bc * (uint32_t) sizeof(ggml_fp16_t) : (uint32_t) sizeof(ggml_fp16_t);
 
-    const uint32_t total_size = tmpsh + Qf + Psh + sfsh + ksh + pvsh + slope;
+    const uint32_t total_size = tmpsh + Qf + Psh + ksh + pvsh + slope + sp_idx_sh + sp_mask_sh;
     const bool supported = total_size <= device->properties.limits.maxComputeSharedMemorySize;
 
     VK_LOG_DEBUG("ggml_vk_flash_attn_coopmat_shmem_support(HSK=" << hsk << ", HSV=" << hsv << ", f32acc=" << f32acc << ", total_size=" << total_size << ", supported=" << supported);
 
     return supported;
+}
+
+static constexpr uint64_t VK_FA_SPARSE_MAX_BYTES = 256ULL * 1024 * 1024;
+
+static uint32_t ggml_vk_flash_attn_sparse_n_kv_max(const vk_device & device, const ggml_tensor * k, const ggml_tensor * mask, const ggml_tensor * dst) {
+    if (!mask || !device->pipeline_fa_sparse_idx ||
+        !device->subgroup_arithmetic || !device->subgroup_shuffle || !device->subgroup_vote || !device->subgroup_require_full_support) {
+        return 0;
+    }
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+    const int64_t kv = k->ne[1];
+    if (n_kv_max <= 0 || kv < 64 || (int64_t) n_kv_max * 2 > kv) {
+        return 0;
+    }
+    if (mask->ne[0] != kv || !ggml_is_contiguous(mask)) {
+        return 0;
+    }
+    return (uint32_t) n_kv_max;
 }
 
 // One dispatch of a flash attention over the query rows that q, mask and dst hold. n_rows_all is the row count of the
@@ -9806,13 +9853,39 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
 
     const bool f32acc = !ctx->device->fp16 || dst->op_params[3] == GGML_PREC_F32;
 
-    // For scalar/coopmat1 FA, we can use the "large" size to accommodate qga.
+    const uint32_t sparse_n_kv_max = ggml_vk_flash_attn_sparse_n_kv_max(ctx->device, k, mask, dst);
+    const uint64_t sp_stride = sparse_n_kv_max > 0 ? ROUNDUP_POW2((uint64_t) sparse_n_kv_max + 4, 4) : 0;
+    const uint64_t sparse_buf_size = sparse_n_kv_max > 0
+        ? (4ULL + (uint64_t) neq1 * nem2 * nem3 * sp_stride) * sizeof(uint32_t)
+        : 0;
+    const uint64_t max_sparse_bytes = std::min<uint64_t>(VK_FA_SPARSE_MAX_BYTES, ctx->device->properties.limits.maxStorageBufferRange);
+    const bool use_sparse = sparse_n_kv_max > 0 && sparse_buf_size <= max_sparse_bytes;
+    const uint32_t effective_kv = use_sparse ? sparse_n_kv_max : KV;
+
+    // For scalar/coopmat1 FA, we can use the "large" size to accommodate gqa.
     // For coopmat2 FA, we always use the small size (which is still pretty large for gqa).
-    vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 512, KV, k->type, f32acc);
+    vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 512, effective_kv, k->type, f32acc, use_sparse);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
-    if (N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
-        qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
+    if (use_sparse) {
+        if (qk_ratio > 1 && qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
+            // Group up to max_gqa heads sharing the same KV head and query token so all
+            // Br rows in a workgroup share one compacted KV index list.
+            uint32_t best_gqa = 1;
+            for (uint32_t g = std::min(qk_ratio, max_gqa); g > 1; --g) {
+                if (qk_ratio % g == 0) {
+                    best_gqa = g;
+                    break;
+                }
+            }
+            if (best_gqa > 1) {
+                gqa_ratio = best_gqa;
+                N = gqa_ratio;
+                workgroups_y /= gqa_ratio;
+            }
+        }
+    } else if (N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
+               qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
         // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
         // and change addressing calculations to index Q's dimension 2.
@@ -9821,9 +9894,32 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
         workgroups_y /= gqa_ratio;
     }
     // the rows the pipeline, its tiles and the KV split are chosen for (ggml_vk_flash_attn_rows)
-    const uint32_t N_all = gqa_ratio > 1 ? N : n_rows_all;
+    // In sparse mode without GQA head grouping, each query row has its own compacted KV list,
+    // so force Br=1 (scalar) by passing N_all=1 to get_fa_tuning_params.
+    uint32_t N_all = gqa_ratio > 1 ? N : (use_sparse ? 1u : n_rows_all);
 
-    tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N_all, KV, k->type, f32acc);
+    tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N_all, effective_kv, k->type, f32acc, use_sparse);
+    if (use_sparse && gqa_ratio > tuning_params.block_rows) {
+        workgroups_y = (uint32_t) neq2;
+        gqa_ratio = 1;
+        for (uint32_t g = std::min(qk_ratio, tuning_params.block_rows); g > 1; --g) {
+            if (qk_ratio % g == 0) {
+                gqa_ratio = g;
+                break;
+            }
+        }
+        if (gqa_ratio > 1) {
+            N = gqa_ratio;
+            workgroups_y /= gqa_ratio;
+            N_all = gqa_ratio;
+        } else {
+            N = (uint32_t) neq1;
+            N_all = 1u;
+        }
+        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N_all, effective_kv, k->type, f32acc, use_sparse);
+    }
+    GGML_ASSERT(gqa_ratio == 1 || gqa_ratio <= tuning_params.block_rows);
+    GGML_ASSERT(!use_sparse || gqa_ratio > 1 || tuning_params.block_rows == 1);
 
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
     uint32_t k_stride = (uint32_t)(nbk1 / ggml_type_size(k->type));
@@ -9838,7 +9934,9 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     }
 
     const uint32_t alignment = tuning_params.block_cols;
-    bool aligned = (KV % alignment) == 0 &&
+    // Sparse compaction has runtime per-row sp_nkv counts that may not divide Bc, so always bounds-check KV.
+    bool aligned = !use_sparse &&
+                   (KV % alignment) == 0 &&
                    // the "aligned" shader variant will forcibly align strides, for performance
                    (q_stride & 7) == 0 && (k_stride & 7) == 0 && (v_stride & 7) == 0;
 
@@ -9860,9 +9958,9 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     }
 
     // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
-    bool use_mask_opt = mask && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16;
+    bool use_mask_opt = !use_sparse && mask && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16;
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
-                                                                   mask != nullptr, use_mask_opt, logit_softcap != 0);
+                                                                   mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse);
 
     vk_pipeline pipeline = nullptr;
 
@@ -9881,7 +9979,7 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     // Compile early to initialize wg_denoms.
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
-    uint32_t split_kv = KV;
+    uint32_t split_kv = effective_kv;
     uint32_t split_k = 1;
 
     // Intel Alchemist prefers more workgroups
@@ -9895,11 +9993,11 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
 
     GGML_ASSERT(Br == pipeline->wg_denoms[0]);
     const uint32_t Tr = CEIL_DIV(N, Br);
-    const uint32_t Tr_all = CEIL_DIV(N_all, Br);
+    const uint32_t Tr_all = CEIL_DIV(gqa_ratio > 1 ? N : n_rows_all, Br);
 
     // Try to use split_k when KV is large enough to be worth the overhead.
-    if (gqa_ratio > 1 && workgroups_x <= Br) {
-        split_k = shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z);
+    if (gqa_ratio > 1 && n_rows_all <= Br) {
+        split_k = shader_core_count * 2 / (n_rows_all * workgroups_y * workgroups_z);
     } else if (gqa_ratio <= 1) {
         uint32_t total_wgs_no_split = Tr_all * workgroups_y * workgroups_z;
         if (total_wgs_no_split < shader_core_count * 2) {
@@ -9910,8 +10008,8 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     if (split_k > 1) {
         // Try to evenly split KV into split_k chunks, but it needs to be a multiple
         // of "align", so recompute split_k based on that.
-        split_kv = ROUNDUP_POW2(std::max(1u, KV / split_k), alignment);
-        split_k = CEIL_DIV(KV, split_kv);
+        split_kv = ROUNDUP_POW2(std::max(1u, effective_kv / split_k), alignment);
+        split_k = CEIL_DIV(effective_kv, split_kv);
     }
 
     // Reserve space for split_k temporaries. For each split x batch, we need to store the O matrix (D x ne1)
@@ -9931,7 +10029,17 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     const uint64_t mask_opt_size = sizeof(uint32_t) * mask_opt_num_dwords * CEIL_DIV(nem1, Br) * nem2 * nem3;
 
     vk_pipeline pipeline_fa_mask_opt = nullptr;
-    if (use_mask_opt) {
+    if (use_sparse) {
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_fa_sparse_idx, 1);
+
+        if (ctx->prealloc_size_y < sparse_buf_size) {
+            ctx->prealloc_size_y = sparse_buf_size;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        if (ctx->prealloc_y_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+    } else if (use_mask_opt) {
         std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
         auto &pipelines = ctx->device->pipeline_fa_mask_opt;
         auto it = pipelines.find({Br, Bc});
@@ -9963,11 +10071,29 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
     vk_subbuffer mask_buf = mask ? ggml_vk_tensor_subbuffer(ctx, mask) : q_buf;
     vk_subbuffer sinks_buf = sinks ? ggml_vk_tensor_subbuffer(ctx, sinks) : q_buf;
-    vk_subbuffer mask_opt_buf = use_mask_opt ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
+    vk_subbuffer mask_opt_buf = (use_mask_opt || use_sparse) ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
 
     uint32_t mask_n_head_log2 = ((sinks != nullptr) << 24) | n_head_log2;
 
-    if (use_mask_opt)
+    if (use_sparse)
+    {
+        const vk_op_flash_attn_sparse_idx_push_constants sp_pc = {
+            KV,
+            (uint32_t) neq1,
+            nem2,
+            (uint32_t) (mask->nb[1] / sizeof(ggml_fp16_t)),
+            (uint32_t) (mask->nb[2] / sizeof(ggml_fp16_t)),
+            (uint32_t) (mask->nb[3] / sizeof(ggml_fp16_t)),
+            sparse_n_kv_max,
+            (uint32_t) sp_stride,
+        };
+
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_sparse_idx,
+                                  { mask_buf, mask_opt_buf }, sp_pc,
+                                  { (uint32_t) neq1, nem2, nem3 });
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+    else if (use_mask_opt)
     {
         const vk_op_flash_attn_mask_opt_push_constants opt_pc = {
             nem0,
@@ -10018,9 +10144,16 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
         }
 
         vk_subbuffer split_k_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-                                    {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf},
-                                    pc, { dispatch_x, workgroups_y, workgroups_z });
+        if (use_sparse && gqa_ratio > 1 && qk_ratio > gqa_ratio) {
+            // Schedule all head-groups sharing the same KV head and query token along X for L2/L3 locality.
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                        {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf},
+                                        pc, { workgroups_y * pipeline->wg_denoms[0], split_k * (uint32_t) neq1, workgroups_z });
+        } else {
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                        {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf},
+                                        pc, { dispatch_x, workgroups_y, workgroups_z });
+        }
 
         ggml_vk_sync_buffers(ctx, subctx);
         const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3, split_k, (sinks != nullptr) };
@@ -10029,15 +10162,22 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
                                     pc2, { (uint32_t)ne1, HSV, (uint32_t)(ne2 * ne3) });
         ctx->prealloc_split_k_need_sync = true;
     } else {
-        if (gqa_ratio > 1) {
-            // When using gqa, we want one actual workgroup per batch, so cancel out wg_denoms
-            workgroups_x *= pipeline->wg_denoms[0];
+        if (use_sparse && gqa_ratio > 1 && qk_ratio > gqa_ratio) {
+            // Schedule all head-groups sharing the same KV head and query token along X for L2/L3 locality.
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                        {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf},
+                                        pc, { workgroups_y * pipeline->wg_denoms[0], workgroups_x, workgroups_z });
+        } else {
+            if (gqa_ratio > 1) {
+                // When using gqa, we want one actual workgroup per batch, so cancel out wg_denoms
+                workgroups_x *= pipeline->wg_denoms[0];
+            }
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                        {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf},
+                                        pc, { workgroups_x, workgroups_y, workgroups_z });
         }
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-                                    {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf},
-                                    pc, { workgroups_x, workgroups_y, workgroups_z });
     }
-    if (use_mask_opt) {
+    if (use_mask_opt || use_sparse) {
         ctx->prealloc_y_need_sync = true;
         ctx->prealloc_y_last_tensor_used = nullptr;
         ctx->prealloc_y_last_pipeline_used = nullptr;
@@ -10089,9 +10229,19 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         if (mask) {
             fit = std::min(fit, ggml_vk_rows_in_binding(ctx->device, mask, 1) - mask_pad);
         }
-        // Dense upper bound on FLOPs per query row; causal attention's late rows approach dense.
+        const uint32_t sparse_n_kv_max = ggml_vk_flash_attn_sparse_n_kv_max(ctx->device, k, mask, dst);
+        if (sparse_n_kv_max > 0) {
+            const uint64_t sp_stride = ROUNDUP_POW2((uint64_t) sparse_n_kv_max + 4, 4);
+            const uint64_t max_sp_bytes = std::min<uint64_t>(VK_FA_SPARSE_MAX_BYTES, ctx->device->properties.limits.maxStorageBufferRange);
+            const int64_t sp_fit = (max_sp_bytes > 16) ? (int64_t) ((max_sp_bytes / sizeof(uint32_t) - 4) / sp_stride) : 0;
+            if (sp_fit >= VK_FA_ROW_GRANULE) {
+                fit = std::min(fit, sp_fit);
+            }
+        }
+        // Upper bound on FLOPs per query row; sparse attention bounds KV by n_kv_max.
         int64_t work_fit = N;
-        const uint64_t flops_per_row = 2ULL * (uint64_t) k->ne[1] * (uint64_t) q->ne[2] * (uint64_t) (k->ne[0] + v->ne[0]);
+        const uint64_t eff_kv = sparse_n_kv_max > 0 ? (uint64_t) sparse_n_kv_max : (uint64_t) k->ne[1];
+        const uint64_t flops_per_row = 2ULL * eff_kv * (uint64_t) q->ne[2] * (uint64_t) (k->ne[0] + v->ne[0]);
         if (!vk_perf_logger_enabled && flops_per_row > 0) {
             const uint64_t max_flops = ctx->device->max_flops_per_submit;
             if ((uint64_t) N > max_flops / flops_per_row) {

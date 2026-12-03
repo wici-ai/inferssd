@@ -9821,17 +9821,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 512, 200, true,  false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 512, 200, false, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16));
 
-    // Sparse FLASH_ATTN_EXT (ggml_flash_attn_ext_set_n_kv_max) covering decode (vec),
-    // prefill GQA head-grouped MMA (DeepSeek-V4.1 MLA 576/512 + sinks & Qwen3.8 QSA 256/256),
-    // quantized KV, softcap, and MHA sparse vec fallback.
-    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 512,  1, true, true,  0.0f,  0.0f, GGML_PREC_F32, GGML_TYPE_F16,  {0, 1, 2, 3}, 64));
-    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 512, 24, true, true,  0.0f,  0.0f, GGML_PREC_F32, GGML_TYPE_F16,  {0, 1, 2, 3}, 64));
-    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 512,  1, true, false, 0.0f,  0.0f, GGML_PREC_F32, GGML_TYPE_F16,  {0, 1, 2, 3}, 70));
-    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 512, 24, true, false, 0.0f,  0.0f, GGML_PREC_F32, GGML_TYPE_F16,  {0, 1, 2, 3}, 70));
-    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 512,  1, true, false, 0.0f,  0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, {0, 1, 2, 3}, 70));
-    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 512, 24, true, false, 0.0f,  0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, {0, 1, 2, 3}, 70));
-    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, { 1, 1}, 512, 24, true, false, 0.0f, 30.0f, GGML_PREC_F32, GGML_TYPE_F16,  {0, 1, 2, 3}, 48));
-    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, { 1, 1}, 512,  3, true, true,  0.0f, 30.0f, GGML_PREC_F32, GGML_TYPE_F16,  {0, 1, 2, 3}, 48));
+    // Sparse FLASH_ATTN_EXT (ggml_flash_attn_ext_set_n_kv_max) covering decode,
+    // prefill GQA head-grouped attention (DeepSeek-V4.1 MLA 576/512 + sinks & Qwen3.8 QSA 256/256),
+    // quantized KV, ALiBi, softcap, large qk_ratio sub-tiling, and MHA fallback.
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1},  512,  1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3},  64));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1},  512, 24, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3},  64));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {128, 1}, 1024,  1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3}, 130));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {128, 1}, 1024, 20, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3}, 130));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1},  512,  1, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3},  70));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1},  512, 24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3},  70));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1},  512,  1, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 1, 2, 3},  70));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1},  512, 24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 1, 2, 3},  70));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1},  512, 16, true, false, 0.0f,  0.0f, GGML_PREC_DEFAULT, GGML_TYPE_Q4_0, {0, 1, 2, 3},  70));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  4, 1},  512,  8, true, false, 8.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3},  64));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  1, 1},  512, 24, true, false, 0.0f, 30.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3},  48));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  1, 1},  512,  3, true, true,  0.0f, 30.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3},  48));
 
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {   10, 5, 4, 3}));
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {30000, 1, 1, 1}));
