@@ -809,6 +809,7 @@ static ggml_backend_buffer_t ggml_backend_metal_device_buffer_mapped_transient(g
 static bool ggml_backend_metal_staged_batch_matmul(ggml_backend_t backend, ggml_tensor * op,
         const void * arena, size_t arena_bytes, void * host, uint64_t device_reserve) {
     constexpr size_t min_matrix = 1 << 20;
+    constexpr int64_t min_inner_width = 2048;
     constexpr int64_t min_tokens = 32;
     constexpr size_t min_tile_rows = 32;
     constexpr size_t tile_limit = 16 << 20;
@@ -822,7 +823,7 @@ static bool ggml_backend_metal_staged_batch_matmul(ggml_backend_t backend, ggml_
 
     const auto * weight = op->src[0];
     const auto * activation = op->src[1];
-    if (weight->type != GGML_TYPE_BF16 || ggml_nbytes(weight) < min_matrix ||
+    if (weight->type != GGML_TYPE_BF16 || weight->ne[0] < min_inner_width || ggml_nbytes(weight) < min_matrix ||
             activation->type != GGML_TYPE_F32 || activation->ne[1] < min_tokens || op->type != GGML_TYPE_F32 ||
             op->src[2] || ggml_n_dims(weight) != 2 || ggml_n_dims(activation) != 2 || ggml_n_dims(op) != 2 ||
             !ggml_is_contiguous(weight) || !ggml_is_contiguous(activation) ||
@@ -905,10 +906,10 @@ static bool ggml_backend_metal_staged_batch_matmul(ggml_backend_t backend, ggml_
         buffer_ptr view(ggml_backend_metal_device_buffer_mapped_transient(device, data, count * row_bytes,
             count * row_bytes), ggml_backend_buffer_free);
         if (!view || ggml_backend_tensor_alloc(view.get(), tile.weight, data) != GGML_STATUS_SUCCESS) { return false; }
-        const auto computed = ggml_backend_graph_compute(backend, tile.graph);
+        const bool computed = ggml_metal_compute_staged_matmul(static_cast<ggml_metal_t>(backend->context), tile.graph);
         tile.weight->buffer = nullptr;
         tile.weight->data = nullptr;
-        if (computed != GGML_STATUS_SUCCESS) { return false; }
+        if (!computed) { return false; }
         const size_t output_row_bytes = count * sizeof(float);
         for (size_t token = 0; token < tokens; ++token) {
             std::memcpy(static_cast<char *>(op->data) + token * op->nb[1] + row * sizeof(float),
