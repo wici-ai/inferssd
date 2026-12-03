@@ -1,5 +1,6 @@
 #include "vec.h"
 
+#include <array>
 #include <cassert>
 
 // precomputed gelu table for f16 (128 KB)
@@ -136,6 +137,61 @@ void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * G
     *s = sumf;
 }
 
+#if (defined(__AVX__) || defined(__AVX2__)) && !defined(__AVX512F__) && !defined(__AVX512BF16__)
+static inline __m256 bf16_avx_load(const ggml_bf16_t * values) {
+    const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i *>(values));
+#if defined(__AVX2__)
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(packed), 16));
+#else
+    const __m128i low = _mm_slli_epi32(_mm_cvtepu16_epi32(packed), 16);
+    const __m128i high = _mm_slli_epi32(_mm_cvtepu16_epi32(_mm_bsrli_si128(packed, 8)), 16);
+    return _mm256_castsi256_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(low), high, 1));
+#endif
+}
+
+static inline ggml_float bf16_avx_reduce(const __m256 (&sum)[4]) {
+    const __m256 combined = _mm256_add_ps(_mm256_add_ps(sum[0], sum[2]), _mm256_add_ps(sum[1], sum[3]));
+    __m128 lanes = _mm_add_ps(_mm256_extractf128_ps(combined, 1), _mm256_castps256_ps128(combined));
+    lanes = _mm_add_ps(lanes, _mm_movehl_ps(lanes, lanes));
+    lanes = _mm_add_ss(lanes, _mm_movehdup_ps(lanes));
+    // Start at positive FP64 zero before combining with any scalar tail.
+    return ggml_float(0) + _mm_cvtss_f32(lanes);
+}
+
+// Each column has four independent accumulators. Only the input weight load
+// is shared between columns, so pairing preserves the single dot's arithmetic.
+template<size_t Columns>
+static inline std::array<ggml_float, Columns> bf16_avx_dot(int n, const ggml_bf16_t * x,
+        const std::array<const ggml_bf16_t *, Columns> & y) {
+    __m256 sum[Columns][4]{};
+    for (int i = 0; i < n; i += 32) {
+        for (int lane = 0; lane < 4; ++lane) {
+            const int offset = i + 8 * lane;
+            const __m256 weights = bf16_avx_load(x + offset);
+            for (size_t column = 0; column < Columns; ++column) {
+                auto & acc = sum[column][lane];
+                acc = _mm256_add_ps(_mm256_mul_ps(weights, bf16_avx_load(y[column] + offset)), acc);
+            }
+        }
+    }
+    std::array<ggml_float, Columns> result;
+    for (size_t column = 0; column < Columns; ++column) {
+        result[column] = bf16_avx_reduce(sum[column]);
+    }
+    return result;
+}
+#endif
+
+#ifdef GGML_BF16_AVX2_PAIR
+void ggml_vec_dot_bf16_2x(int n, float * s, const ggml_bf16_t * x,
+        const ggml_bf16_t * y0, const ggml_bf16_t * y1) {
+    assert(n % 32 == 0);
+    const auto sums = bf16_avx_dot<2>(n, x, {y0, y1});
+    s[0] = float(sums[0]);
+    s[1] = float(sums[1]);
+}
+#endif
+
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc) {
     assert(nrc == 1);
     GGML_UNUSED(nrc);
@@ -170,31 +226,8 @@ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * 
 
 #undef LOAD
 #elif defined(__AVX2__) || defined(__AVX__)
-#if defined(__AVX2__)
-#define LOAD(p) _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(p))), 16))
-#else
-#define LOAD(p) _mm256_castsi256_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(_mm_slli_epi32(_mm_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(p))), 16)), (_mm_slli_epi32(_mm_cvtepu16_epi32(_mm_bsrli_si128(_mm_loadu_si128((const __m128i *)(p)), 8)), 16)), 1))
-#endif
-    __m256 c1 = _mm256_setzero_ps();
-    __m256 c2 = _mm256_setzero_ps();
-    __m256 c3 = _mm256_setzero_ps();
-    __m256 c4 = _mm256_setzero_ps();
-    for (; i + 32 <= n; i += 32) {
-        c1 = _mm256_add_ps(_mm256_mul_ps(LOAD(x + i), LOAD(y + i)), c1);
-        c2 = _mm256_add_ps(_mm256_mul_ps(LOAD(x + i + 8), LOAD(y + i + 8)), c2);
-        c3 = _mm256_add_ps(_mm256_mul_ps(LOAD(x + i + 16), LOAD(y + i + 16)), c3);
-        c4 = _mm256_add_ps(_mm256_mul_ps(LOAD(x + i + 24), LOAD(y + i + 24)), c4);
-    }
-    __m128 g;
-    c1 = _mm256_add_ps(_mm256_add_ps(c1, c3),
-                       _mm256_add_ps(c2, c4));
-    g = _mm_add_ps(_mm256_extractf128_ps(c1, 1),
-                   _mm256_castps256_ps128(c1));
-    g = _mm_add_ps(g, _mm_movehl_ps(g, g));
-    g = _mm_add_ss(g, _mm_movehdup_ps(g));
-    sumf += (ggml_float)_mm_cvtss_f32(g);
-
-#undef LOAD
+    i = n - n % 32;
+    sumf = bf16_avx_dot<1>(i, x, {y})[0];
 #elif defined(__riscv_v_intrinsic) && defined(__riscv_zvfbfwma)
     size_t vl = __riscv_vsetvlmax_e32m4();
 
