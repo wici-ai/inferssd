@@ -181,6 +181,12 @@ llm_build_lfm2<iswa>::llm_build_lfm2(const llama_model & model, const llm_graph_
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     for (int il = 0; il < n_layer; ++il) {
+        if (cparams.embeddings_layer_inp[il]) {
+            res->t_layer_inp[il] = cur;
+            cb(cur, "layer_inp", il);
+            ggml_build_forward_expand(gf, cur);
+        }
+
         const bool is_moe_layer = il >= static_cast<int>(hparams.n_layer_dense_lead);
 
         auto * prev_cur = cur;

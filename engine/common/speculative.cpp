@@ -1737,8 +1737,11 @@ common_speculative * common_speculative_init(
             params.type == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
             params.type == COMMON_SPECULATIVE_TYPE_EAGLE3 || params.type == COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT) {
         char target_arch[32] = {};
-        llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", target_arch, sizeof(target_arch));
+        const auto * target_model = llama_get_model(ctx_tgt);
+        llama_model_meta_val_str(target_model, "general.architecture", target_arch, sizeof(target_arch));
         const bool qwen3 = std::strcmp(target_arch, "qwen3") == 0;
+        const bool lfm2 = (std::strcmp(target_arch, "lfm2") == 0 || std::strcmp(target_arch, "lfm2moe") == 0) &&
+                llama_model_has_decoder(target_model);
         if (gemma_assistant || params.type == COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT) {
             if (!gemma_assistant || std::strcmp(target_arch, "gemma4") != 0) {
                 LOG_ERR("%s: draft-gemma4-assistant requires a Gemma 4 target and its assistant GGUF\n", __func__);
@@ -1758,7 +1761,7 @@ common_speculative * common_speculative_init(
                             std::strcmp(target_arch, "deepseek4") == 0 || std::strcmp(target_arch, "deepseek41") == 0 ||
                             std::strcmp(target_arch, "gemma4") == 0 || std::strcmp(target_arch, "minimax-m3") == 0 ||
                             std::strcmp(target_arch, "bailingmoe3") == 0 || std::strcmp(target_arch, "nemotron_h") == 0 ||
-                            std::strcmp(target_arch, "nemotron_h_moe") == 0)) ||
+                            std::strcmp(target_arch, "nemotron_h_moe") == 0 || lfm2)) ||
                         ((selector_top_k || dspark) &&
                         (std::strcmp(target_arch, "qwen35") == 0 || std::strcmp(target_arch, "qwen35moe") == 0 ||
                             std::strcmp(target_arch, "qwen4exp") == 0 || std::strcmp(target_arch, "inkling2") == 0 ||
