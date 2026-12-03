@@ -84,7 +84,7 @@ public:
     LLAMA_API llama_dense_commit_request commit_request(ssd::host::context_client * host, uint64_t future_device,
             uint64_t required_ring, uint64_t allocated_ring) const;
     static std::optional<ssd::host::optional_device_commit> commit_room(const llama_dense_commit_request & request);
-    static bool commit_fits(const llama_dense_commit_request & request, size_t bytes);
+    LLAMA_API static bool commit_fits(const llama_dense_commit_request & request, size_t bytes);
     LLAMA_API size_t hold(size_t budget, void * host, const llama_dense_commit_request & commit);
     size_t hold(size_t budget, void * host, ssd::host::context_client * shared_room,
             const llama_dense_commit_request & commit);

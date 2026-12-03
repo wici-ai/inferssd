@@ -17,6 +17,7 @@
 #include "ggml/src/ggml-ssd/runtime-services.h"
 #include "ggml/src/ggml-ssd/stream/cpu-weights.h"
 #include "ggml/src/ggml-ssd/stream/runtime.h"
+#include "src/llama-ext.h"
 #include "src/llama-gguf-shards.h"
 #include "src/ssd/dense-homes.h"
 #include "gguf.h"
@@ -1405,6 +1406,7 @@ struct clip_model_loader {
     const gguf_context * ctx_gguf;
     std::vector<tensor_location> tensors;
     std::unordered_map<std::string, size_t> tensor_index;
+    std::vector<size_t> shard_tensor_ends;
     std::vector<std::shared_ptr<ggml_backend_buffer>> ssd_buffers;
 
     std::string fname;
@@ -1418,9 +1420,7 @@ struct clip_model_loader {
     // TODO @ngxson : we should not pass clip_ctx here, it should be clip_model
     clip_model_loader(const char * fname, ggml_ssd_weights * ssd_weights)
         : shards(llama_gguf_open_shards(fname, true)), ctx_gguf(shards.front().header.get()), fname(fname) {
-        if (ssd_weights) {
-            ssd_buffers.resize(shards.size());
-        }
+        shard_tensor_ends.reserve(shards.size());
         for (size_t i = 0; i < shards.size(); ++i) {
             const auto & shard = shards[i];
             const size_t data_offset = gguf_get_data_offset(shard.header.get());
@@ -1450,13 +1450,10 @@ struct clip_model_loader {
                 cur = ggml_get_next_tensor(shard.tensors.get(), cur);
             }
             metadata_size += ggml_get_mem_size(shard.tensors.get());
-            if (ssd_weights && data_end > data_offset) {
-                auto * buffer = ggml_ssd_buffer_open(ssd_weights, shard.path.c_str(), fd, 0, data_end);
-                if (!buffer) {
-                    throw std::runtime_error("failed to open SSD projector weights: " + shard.path);
-                }
-                ssd_buffers[i].reset(buffer, ggml_backend_buffer_free);
-            }
+            shard_tensor_ends.push_back(data_end > data_offset ? data_end : 0);
+        }
+        if (ssd_weights) {
+            open_ssd_buffers(ssd_weights);
         }
 
         // print gguf info
@@ -5057,27 +5054,87 @@ struct clip_model_loader {
         v.noise_b     = tensor("a.gen.voc.noise.bias",       {36});
     }
 
-    void load_tensor_data(clip_ctx & ctx_clip, const std::vector<const tensor_location *> & tensors_to_load) {
-        if (!ssd_buffers.empty()) {
-            for (const auto * location : tensors_to_load) {
-                auto * const buffer = ssd_buffers[location->shard].get();
-                auto * const base = static_cast<char *>(ggml_backend_buffer_get_base(buffer));
-                auto * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), location->meta->name);
-                cur->buffer = nullptr;
-                cur->data = nullptr;
-                if (ggml_backend_tensor_alloc(buffer, cur, base + location->offset) != GGML_STATUS_SUCCESS) {
-                    throw std::runtime_error(string_format("failed to bind SSD projector tensor %s", cur->name));
-                }
+    void open_ssd_buffers(ggml_ssd_weights * weights) {
+        ssd_buffers.resize(shards.size());
+        for (size_t i = 0; i < shards.size(); ++i) {
+            if (shard_tensor_ends[i] == 0) {
+                continue;
             }
-            ctx_clip.ssd_buffers = ssd_buffers;
-            place_ssd_weights(ctx_clip);
-            return;
+            const auto & shard = shards[i];
+            const int fd = ssd::platform::stream_fd(shard.file.get());
+            auto * buffer = ggml_ssd_buffer_open(weights, shard.path.c_str(), fd, 0, shard_tensor_ends[i]);
+            if (!buffer) {
+                throw std::runtime_error("failed to open SSD projector weights: " + shard.path);
+            }
+            ssd_buffers[i].reset(buffer, ggml_backend_buffer_free);
         }
+    }
 
-        const auto buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
+    void load_tensor_data(clip_ctx & ctx_clip, const std::vector<const tensor_location *> & tensors_to_load) {
+        if (ssd_buffers.empty()) {
+            const auto * services = ctx_clip.ssd_services;
+            auto * host = services ? services->host : nullptr;
+            const auto device = ggml_backend_get_device(ctx_clip.backend);
+            auto * buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
+            bool resident_admitted = true;
+            if (host && llama_ssd_device_charges_host_commit(device)) {
+                ggml_backend_dev_props props{};
+                ggml_backend_dev_get_props(device, &props);
+                const auto registered = host->use_gpu(props.device_id);
+                if (!registered) {
+                    throw std::runtime_error(registered.error);
+                }
+                size_t free = 0, total = 0;
+                ggml_backend_dev_memory(device, &free, &total);
+                const auto available = free - std::min(free, services->gpu_reserve_bytes);
+                const auto plan = clip_plan_projector(ctx_clip.ctx_data.get(), device, available, false);
+                resident_admitted = plan.count == plan.slots.size() &&
+                    llama_dense_homes::commit_fits({host, services->gpu_reserve_bytes, 0, 0}, plan.device_bytes);
+            }
+            if (resident_admitted && load_resident_tensor_data(ctx_clip, tensors_to_load, buft)) {
+                return;
+            }
+            if (!host || ctx_clip.backend == ctx_clip.backend_cpu) {
+                throw std::runtime_error("failed to allocate resident projector weights");
+            }
+
+            const auto room = host->measure(0);
+            if (!room) {
+                throw std::runtime_error("could not measure native SSD projector staging room: " + room.error);
+            }
+            size_t selected_bytes = 0;
+            for (const auto * location : tensors_to_load) {
+                selected_bytes += ggml_nbytes(location->meta);
+            }
+            const uint64_t budget = std::min<uint64_t>(room.value.surplus(), std::max<size_t>(2 << 20, selected_bytes));
+            const std::unique_ptr<ggml_ssd_weights, decltype(&ggml_ssd_weights_free)> weights(
+                    ggml_ssd_weights_create(size_t(budget)), ggml_ssd_weights_free);
+            if (!weights) {
+                throw std::runtime_error("insufficient host memory for native SSD projector staging");
+            }
+            open_ssd_buffers(weights.get());
+            LOG_INF("%s: accelerator residency unavailable, using native SSD projector staging with %" PRIu64 " bytes\n",
+                    __func__, budget);
+        }
+        for (const auto * location : tensors_to_load) {
+            auto * const buffer = ssd_buffers[location->shard].get();
+            auto * const base = static_cast<char *>(ggml_backend_buffer_get_base(buffer));
+            auto * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), location->meta->name);
+            cur->buffer = nullptr;
+            cur->data = nullptr;
+            if (ggml_backend_tensor_alloc(buffer, cur, base + location->offset) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error(string_format("failed to bind SSD projector tensor %s", cur->name));
+            }
+        }
+        ctx_clip.ssd_buffers = ssd_buffers;
+        place_ssd_weights(ctx_clip);
+    }
+
+    bool load_resident_tensor_data(clip_ctx & ctx_clip, const std::vector<const tensor_location *> & tensors_to_load,
+            ggml_backend_buffer_type_t buft) {
         auto * buffer = ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft);
         if (!buffer) {
-            throw std::runtime_error("failed to allocate resident projector weights");
+            return false;
         }
         ctx_clip.buf.reset(buffer, ggml_backend_buffer_free);
         ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -5098,6 +5155,7 @@ struct clip_model_loader {
             }
         }
         LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
+        return true;
     }
 
     struct support_info_op {
