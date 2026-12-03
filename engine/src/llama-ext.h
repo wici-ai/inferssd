@@ -8,6 +8,19 @@
 #include <cstdint>
 #include <map>
 
+// The live host allocation room for a device that shares DRAM on a native SSD platform.
+LLAMA_API bool llama_ssd_shared_device_room(ggml_backend_dev_t device, uint64_t & available);
+LLAMA_API bool llama_ssd_host_room(uint64_t & available);
+LLAMA_API bool llama_ssd_host_room_after_device_fit(uint64_t & available, uint64_t planned_device_commit);
+// Bound an automatic fit by the caller's host budget and live process/job use, before planner margins.
+LLAMA_API void llama_ssd_bound_host_fit(const llama_ssd_options * options, uint64_t planned_device_commit, uint64_t & available);
+// Preferred placements preserve the shared ledger's floor and reserve. Hard room also admits indispensable work.
+struct llama_ssd_host_fit_limits { uint64_t preferred, hard; };
+LLAMA_API llama_ssd_host_fit_limits llama_ssd_host_fit(const llama_ssd_options * options,
+        uint64_t planned_device_commit, uint64_t caller_cap);
+LLAMA_API bool llama_ssd_device_charges_host_commit(ggml_backend_dev_t device);
+LLAMA_API uint64_t llama_model_ssd_deferred_bytes(const llama_model * model);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,

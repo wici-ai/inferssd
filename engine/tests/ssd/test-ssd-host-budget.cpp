@@ -4,6 +4,7 @@
 // allocation the run needs go up to the limit itself.
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/host/ledger-native.h"
+#include "ggml-ssd/platform/memory.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -183,6 +184,14 @@ static void explicit_budget() {
 // within the physical memory available however far the paging files may grow, leaving the commit the process's
 // discrete-GPU allocations may still take.
 static void host_use_and_commit() {
+    static_assert(native::host_placement_room(12 * GiB, 11 * GiB, 0) == 11 * GiB,
+                  "the initial fit sees host commit before any device plan");
+    static_assert(native::host_placement_room(12 * GiB, 11 * GiB, 9 * GiB) == 2 * GiB,
+                  "only the fitted GPU commitment is charged to host staging");
+    static_assert(native::host_placement_room(512 * MiB, 11 * GiB, 9 * GiB) == 512 * MiB,
+                  "physical room bounds the remaining host stage");
+    static_assert(native::host_placement_room(12 * GiB, 4 * GiB, 9 * GiB) == 0,
+                  "an exhausted commitment cannot admit host staging");
     uint64_t commit = 0, device = 0, host = 0, claimable = 0;
     require(native::commit_use(commit) && native::device_commit(device) && native::process_use(host) &&
             native::device_claimable(claimable), "commit, device, host use and claimable video memory read");
@@ -248,7 +257,135 @@ static void job_limit() {
 }
 #endif
 
+// A small output keeps dense placement. The subsequent 80 MiB output
+// refuses the live native envelope until a real mapped allocation is freed.
+static void mandatory_dense_giveback() {
+    const auto owner = std::make_shared<process_arbiter>();
+    client_config config;
+    config.unified = true;
+    config.budget_bytes = process_use() + 112 * MiB;
+    auto c = client(owner, config);
+    const auto materialize = [](size_t bytes) {
+        void * p = ssd::platform::arena_reserve(bytes, nullptr, 0);
+        require(p && ssd::platform::arena_commit(p, bytes), "backing memory for dense giveback");
+        ssd::platform::arena_populate(p, bytes);
+        return p;
+    };
+
+    constexpr size_t dense_bytes = 64 * MiB, first_bytes = 16 * MiB, second_bytes = 80 * MiB;
+    void * dense = materialize(dense_bytes);
+    int takes = 0, returns = 0;
+    const auto no_commit_shortage = [](const auto &) -> uint64_t { return 0; };
+    const auto give_back = [&](uint64_t bytes) {
+        require(bytes > 0 && bytes <= dense_bytes && dense, "real shortage before releasing dense backing");
+        const auto before = process_use();
+        require(bool(c->state()), "giveback may reacquire the host ledger");
+        ssd::platform::arena_release(dense, dense_bytes);
+        dense = nullptr;
+        require(bool(c->note_known_memory_change()), "publish the released backing");
+        require(process_use() + 56 * MiB <= before, "releasing dense backing must give real memory back");
+        ++returns;
+        return true;
+    };
+    auto first = take_with_dense_giveback(true, [&] { ++takes; return c->take(first_bytes); },
+        no_commit_shortage, give_back);
+    require(bool(first) && takes == 1 && returns == 0 && dense, "first branch keeps optional dense memory");
+    void * first_output = materialize(first_bytes);
+    first.value.commit();
+
+    auto second = take_with_dense_giveback(true, [&] { ++takes; return c->take(second_bytes); },
+        no_commit_shortage, give_back);
+    require(bool(second) && takes == 3 && returns == 1 && !dense, "second branch fits after the dense release and retry");
+    void * second_output = materialize(second_bytes);
+    second.value.commit();
+    require(c->state().value.pending_bytes == 0, "successful tickets leave no pending memory");
+
+    int refused = 0;
+    auto failure = take_with_dense_giveback(true, [&] { ++takes; return c->take(second_bytes); },
+        no_commit_shortage, [&](uint64_t bytes) { require(bytes > 0, "native hard shortage"); ++refused; return false; });
+    require(!failure && failure.error == "host memory limit refused" && takes == 4 && refused == 1 &&
+        c->state().value.pending_bytes == 0, "preserve the native refusal when no dense capacity can be freed");
+    ssd::platform::arena_release(second_output, second_bytes);
+    ssd::platform::arena_release(first_output, first_bytes);
+    std::puts("mandatory dense admission: native 64 MiB giveback, 80 MiB retry, no-release refusal");
+}
+
+static void mandatory_wddm_giveback() {
+    // Simulate the WDDM system-commit reading while exercising live accounting.
+    // The process envelope allows a take; only current shared commit is short.
+    const auto owner = std::make_shared<process_arbiter>();
+    client_config config;
+    config.budget_bytes = process_use() + 160 * MiB;
+    auto c = client(owner, config);
+    constexpr uint64_t requested = 80 * MiB;
+    uint64_t available_commit = 32 * MiB;
+    int takes = 0, returns = 0;
+    const auto take = [&] {
+        require(c->state().value.pending_bytes == 0, "retry replaced the earlier, unmaterialized reservation");
+        ++takes;
+        return c->take(requested);
+    };
+    const auto shortage = [&](const auto & grant) {
+        require(bool(grant) && c->state().value.pending_bytes == requested, "charge the pending reservation exactly once");
+        return dense_device_commit_budget(available_commit, c->state().value.pending_bytes, 0, 0, 0).shortage;
+    };
+    auto success = take_with_dense_giveback(false, take, shortage, [&](uint64_t bytes) {
+        require(bytes == 48 * MiB, "real WDDM commit deficit, excluding optional headroom");
+        ++returns;
+        available_commit += 64 * MiB;
+        return true;
+    });
+    require(bool(success) && takes == 2 && returns == 1, "WDDM grant survives after giveback");
+    success.value.cancel();
+
+    available_commit = 32 * MiB;
+    auto failure = take_with_dense_giveback(false, take, shortage, [](uint64_t) { return false; });
+    require(!failure && failure.error == "host WDDM commit refused" && takes == 3 &&
+        c->state().value.pending_bytes == 0, "WDDM refusal rolls back the ticket when no layer is available");
+    std::puts("mandatory WDDM admission: simulated commit giveback, pending rollback, no-release refusal");
+}
+
+static void dense_wddm_commit() {
+    const auto pending = dense_device_commit_budget(1024 * MiB, 512 * MiB + 384 * MiB, 0, 32 * MiB, 32 * MiB);
+    require(pending.spare == 128 * MiB && pending.spare < 256 * MiB,
+        "a live optional dense copy cannot spend the host ledger's pending reservations");
+    const uint64_t host_reserve = 640 * MiB; // the shared floor and an outstanding host allocation
+    const uint64_t device_reserve = 1280 * MiB;
+    const uint64_t full_ring = 768 * MiB;
+    const uint64_t held_ring = 512 * MiB;
+    const auto before = dense_device_commit_budget(6000 * MiB, host_reserve, device_reserve, full_ring, held_ring);
+    const auto after = dense_device_commit_budget(6512 * MiB, host_reserve, device_reserve, full_ring, 0);
+    require(before.spare == 3824 * MiB && before.shortage == 0, "live room subtracts only pending streaming workspace");
+    require(after.spare == before.spare, "giving back the paid-for ring preserves the optional layer budget");
+    const auto refreshed = dense_device_commit_budget(3600 * MiB, host_reserve, device_reserve, full_ring, 0);
+    require(refreshed.spare == 912 * MiB && refreshed.spare < 1024 * MiB,
+            "later layers see current commit instead of the earlier placement snapshot");
+    const auto deficit = dense_device_commit_budget(1081 * MiB, 512 * MiB, 1024 * MiB, full_ring, full_ring);
+    require(deficit.spare == 0 && deficit.shortage == 455 * MiB, "a warm ring already counts toward observed commit");
+    const auto empty = dense_device_commit_budget(1536 * MiB, 512 * MiB, 1024 * MiB, full_ring, full_ring + MiB);
+    require(empty.spare == 0 && empty.shortage == 0, "a fully paid larger ring and exact headroom need no reclaim");
+}
+
+static void placement_envelopes() {
+    envelopes limits;
+    limits.push({"budget", 6 * 1024 * MiB, 3 * 1024 * MiB});
+    limits.push({"job", 10 * 1024 * MiB, 3 * 1024 * MiB, true});
+    require(limits.placement_room(1024 * MiB) == 3 * 1024 * MiB,
+            "dedicated device allocations do not consume the explicit host envelope");
+    require(limits.placement_room(5 * 1024 * MiB) == 2 * 1024 * MiB,
+            "the fitted device charge consumes the WDDM job envelope");
+    ledger_terms terms;
+    terms.margin = 8 * 1024 * MiB;
+    const auto fit = terms.fit_room(16 * 1024 * MiB, limits.placement_room(1024 * MiB), UINT64_MAX);
+    require(fit.hard == 3 * 1024 * MiB && fit.preferred == 3 * 1024 * MiB - terms.reserve,
+            "device commit and the budget's own reserve bind independently of the system floor");
+}
+
 int main() {
+    placement_envelopes();
+    dense_wddm_commit();
+    mandatory_dense_giveback();
+    mandatory_wddm_giveback();
     use_tracks_allocation();
     machine();
     explicit_budget();

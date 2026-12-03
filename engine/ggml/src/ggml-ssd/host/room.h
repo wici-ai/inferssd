@@ -20,6 +20,22 @@ namespace ssd { namespace host {
 
 inline uint64_t add(uint64_t a, uint64_t b) noexcept { return b > UINT64_MAX - a ? UINT64_MAX : a + b; }
 
+struct optional_device_commit {
+    uint64_t spare;
+    uint64_t shortage;
+};
+
+// Windows counts discrete-device allocations against system commit. The
+// observation already charges allocated weights and the current streaming
+// ring. Reserve only future workspace and any as-yet unallocated ring bytes.
+inline optional_device_commit dense_device_commit_budget(uint64_t available, uint64_t host_reserve,
+        uint64_t device_reserve, uint64_t ring_bytes, uint64_t allocated_ring_bytes) noexcept {
+    const uint64_t pending_ring = ring_bytes > allocated_ring_bytes ? ring_bytes - allocated_ring_bytes : 0;
+    const uint64_t needed = add(add(host_reserve, device_reserve), pending_ring);
+    if (available >= needed) { return {available - needed, 0}; }
+    return {0, needed - available};
+}
+
 enum room_state { room_ok, room_pressure, room_unreadable };
 
 struct room {
@@ -86,6 +102,11 @@ struct gpu_set {
     }
 };
 
+struct placement_limits {
+    uint64_t preferred;
+    uint64_t hard;
+};
+
 // What both ledgers hold and compute; each adds only where its numbers come from.
 struct ledger_terms {
     bool unified = false;            // the GPU allocates out of this DRAM
@@ -133,6 +154,18 @@ struct ledger_terms {
         const uint64_t need = add(add(r.floor, prefill_pages), extra);
         r.system_shortage = need > available ? need - available : 0;
         r.system_surplus = available > need ? available - need : 0;
+    }
+
+    // The configured floor binds only the system observation. The envelope has
+    // its own reserve, and a caller's cap already specifies its entire allowance.
+    [[nodiscard]] placement_limits fit_room(uint64_t system_available, uint64_t envelope_available,
+            uint64_t caller_cap) const noexcept {
+        room system;
+        system_term(system_available, 0, 0, system);
+        const uint64_t envelope_preferred = envelope_available == UINT64_MAX ? UINT64_MAX :
+            envelope_available - std::min(envelope_available, reserve);
+        return {std::min({caller_cap, envelope_preferred, system.system_surplus}),
+                std::min({caller_cap, envelope_available, system_available})};
     }
 };
 

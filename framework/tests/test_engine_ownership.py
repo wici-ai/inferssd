@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import io
 import json
 import os
 import subprocess
 import sys
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -45,6 +48,7 @@ class Connection:
 class Guardian:
     def __init__(self):
         self.returncode, self.timeout = None, False
+        self.stdout = io.BytesIO()
 
     def poll(self):
         return self.returncode
@@ -217,6 +221,106 @@ def test_guardian_entry_literal_under_main_and_disconnect_port(tmp_path, monkeyp
     assert worker.run_guardian(args, {"directory": str(out), "scope": [], "unit": None}, p) == 0
     assert captured["argv"][1:4] == ["-I", "-m", "inferssd.platform.worker"]
     assert captured["closed"] == 7 and connection.closed
+
+
+@pytest.mark.parametrize("broken_pipe", (False, True))
+def test_finite_guardian_notifies_even_when_receipts_cannot_be_written(
+    tmp_path, monkeypatch, broken_pipe
+):
+    connection = Connection()
+    monkeypatch.setattr(worker, "watch", lambda fd: connection)
+    monkeypatch.setattr(worker, "adopt", lambda fd: fd)
+    seen = []
+
+    def notify(_fd, data):
+        seen.append(data)
+        if broken_pipe:
+            raise BrokenPipeError(errno.EPIPE, "controller closed its pipe")
+        return len(data)
+
+    def guard(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "cannot write ownership receipts")
+
+    def retry(_seconds):
+        assert not connection.closed and "lock closed" not in seen
+        assert seen.count(b"\x01") == 1
+        # The isolated guardian can finish once cleanup is independently verified.
+        if seen.count("retry"):
+            worker.save(
+                tmp_path / "ownership.json",
+                {"server": {"owned_processes_gone": True, "resource_scope_gone": True}},
+            )
+        seen.append("retry")
+
+    monkeypatch.setattr(worker.os, "write", notify)
+    monkeypatch.setattr(worker.os, "close", lambda fd: seen.append("lock closed"))
+    monkeypatch.setattr(worker, "guard_worker", guard)
+    monkeypatch.setattr(worker.time, "sleep", retry)
+    args = argparse.Namespace(controller_fd=6, lock_fd=7, spec=str(tmp_path / "runtime.json"))
+    specification = {"directory": str(tmp_path), "scope": [], "unit": None, "command_mode": True}
+    with pytest.raises(OSError, match="cannot write ownership receipts"):
+        worker.run_guardian(args, specification, policy(tmp_path))
+    assert seen == [b"\x01", "retry", "retry", "lock closed"]
+    assert connection.closed
+
+
+@pytest.mark.parametrize("outcome", (0, 7, "unconfirmed"))
+def test_finite_controller_returns_without_stopping_a_quarantined_guardian(
+    tmp_path, monkeypatch, outcome
+):
+    notice = Event()
+    calls = []
+    if outcome == "unconfirmed":
+        owned.watch_cleanup_notice(io.BytesIO(b"\x01"), notice)
+    fake = SimpleNamespace(
+        cleanup_unconfirmed=notice,
+        poll=lambda: outcome if isinstance(outcome, int) else None,
+        stop=lambda: calls.append("stop"),
+        close_controller=lambda: calls.append("detach"),
+    )
+    monkeypatch.setattr(owned, "OwnedProcess", lambda *args, **kw: fake)
+    if outcome:
+        message = "retains the device lock" if outcome == "unconfirmed" else "status 7"
+        with pytest.raises(RuntimeError, match=message):
+            owned.run_owned_command(resolution(), tmp_path / "run", policy(tmp_path))
+    else:
+        owned.run_owned_command(resolution(), tmp_path / "run", policy(tmp_path))
+    assert calls == (["detach"] if outcome == "unconfirmed" else ["stop", "detach"])
+
+
+def test_owned_worker_keeps_command_stdout_separate_from_diagnostics(tmp_path, monkeypatch):
+    child = SimpleNamespace(pid=412, returncode=0, poll=lambda: 0)
+    machine = SimpleNamespace(baseline=None, scope=None, prepare=lambda: {})
+    lease = SimpleNamespace(fd=3, close=lambda: None)
+
+    def spawn(_arguments, *, stdout, stderr, **_kwargs):
+        assert stdout is not stderr
+        stdout.write(b'{"measured_workspace_bytes":17}\n')
+        stderr.write(b"probe diagnostic\n")
+        return child
+
+    monkeypatch.setenv("INFERSSD_INTERNAL_SERVER_ENV", "{}")
+    monkeypatch.setattr(worker, "Resources", lambda _policy: machine)
+    monkeypatch.setattr(worker, "Lease", lambda _socket, **_kwargs: lease)
+    monkeypatch.setattr(worker, "spawn_owned", spawn)
+    monkeypatch.setattr(
+        worker,
+        "stop_owned",
+        lambda *_args: {"group_gone": True, "forced_kill": False, "orphaned_descendants": False},
+    )
+    result = worker.run_worker(
+        argparse.Namespace(socket="probe", lock_dev=1, lock_ino=2),
+        {
+            "directory": str(tmp_path),
+            "argv": ["probe"],
+            "command_mode": True,
+            "capture_stdout": True,
+        },
+        policy(tmp_path),
+    )
+    assert result == 0 and worker.cleanup_confirmed(tmp_path / "ownership.json")
+    assert json.loads((tmp_path / "command.stdout").read_text()) == {"measured_workspace_bytes": 17}
+    assert (tmp_path / "server.log").read_text() == "probe diagnostic\n"
 
 
 @pytest.mark.parametrize(

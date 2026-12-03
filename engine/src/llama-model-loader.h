@@ -91,9 +91,9 @@ struct llama_model_loader {
     int n_tensors = 0;
     int n_created = 0;
     std::set<std::string> created_tensor_names;
-    // the weights created for a matrix product (the tensor table's op, GGML_OP_MUL_MAT): what a weight homed on the
-    // drive can be (the load receipt of the dense homes)
-    std::set<const ggml_tensor *> mul_mat_weights;
+    // File-backed matrix products eligible for the dense transport. Explicit buffer overrides and routed weights
+    // keep their own placements.
+    std::set<const ggml_tensor *> file_stream_matrices;
 
     uint64_t n_elements = 0;
     size_t   n_bytes    = 0;
@@ -111,6 +111,7 @@ struct llama_model_loader {
     bool home_layer_matrices = false;
     std::vector<std::pair<int, ggml_tensor *>> homed_matrices;
     bool no_alloc;
+    size_t ssd_weight_budget = 0;
 
     llama_files files;
     std::vector<std::string> paths; // files[i]'s path: load_all_data opens its own handles under mmap
@@ -137,14 +138,18 @@ struct llama_model_loader {
     size_t size_data = 0;
     std::vector<std::pair<size_t, size_t>> mmaps_used;
 
-    // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
-    struct ggml_backend_buft_comparator {
-        bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
-            return strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs)) < 0;
+    // Routed tensors can keep ordinary backing while dense tensors of the same type use file extents.
+    struct tensor_backing {
+        ggml_backend_buffer_type_t buft;
+        bool ordinary_routed;
+
+        bool operator<(const tensor_backing & rhs) const {
+            const int order = strcmp(ggml_backend_buft_name(buft), ggml_backend_buft_name(rhs.buft));
+            return order ? order < 0 : ordinary_routed < rhs.ordinary_routed;
         }
     };
 
-    std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
+    std::map<tensor_backing, ggml_context_ptr> ctx_map;
 
     // track tensors that had to be moved for debugging:
     size_t n_tensors_moved = 0;

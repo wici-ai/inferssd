@@ -1196,12 +1196,13 @@ static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hpara
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
-    ggml_op weight_op = GGML_OP_NONE;   // the op the tensor table gives the weight (buft_for_tensor)
+    bool stream_file = false;
     bool homed = false;                 // a layer's matrix homed in host memory (home_layer_matrices)
+    bool ordinary_routed = false;
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        auto it = ctx_map.find(buft);
+        const tensor_backing backing{buft, ordinary_routed && ggml_backend_buft_is_host(buft)};
+        auto it = ctx_map.find(backing);
         if (it == ctx_map.end()) {
-            // one ggml context per buffer type
             int max_n_tensors = n_tensors;
             max_n_tensors += 1;                 // duplicated output tensor
             max_n_tensors += hparams.n_layer*2; // duplicated rope freq tensors
@@ -1221,7 +1222,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 throw std::runtime_error(format("failed to create ggml context"));
             }
 
-            ctx_map.emplace(buft, ctx);
+            ctx_map.emplace(backing, ctx);
 
             return ctx;
         }
@@ -1275,7 +1276,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         } else {
             op = info.op;
         }
-        weight_op = op;
 
         // sanity checks
         if (info.layer == LLM_TENSOR_LAYER_INPUT || info.layer == LLM_TENSOR_LAYER_OUTPUT) {
@@ -1311,8 +1311,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // PLE and the deferred routed experts must remain ordinary CPU mmaps, including when other weights are
         // overridden: never a repacked, host or device copy.
         uint32_t expert_layer = 0;
+        const bool expert_name = (map_deferred_experts || ssd_weight_budget) &&
+            llama_is_expert_tensor_name(t_meta->name, expert_layer);
+        ordinary_routed = ssd_weight_budget && !files.empty() &&
+            (info.op == GGML_OP_MUL_MAT_ID || op == GGML_OP_MUL_MAT_ID || expert_name);
         const bool plain_mmap = (get_arch() == LLM_ARCH_QWEN4EXP && tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD) ||
-            (map_deferred_experts && llama_is_expert_tensor_name(tn.str(), expert_layer));
+            (map_deferred_experts && expert_name);
         if (plain_mmap) {
             buft = ggml_backend_cpu_buffer_type();
         }
@@ -1359,6 +1363,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 buft = ggml_backend_cpu_buffer_type();
                 homed = true;
             }
+            stream_file = ssd_weight_budget && op == GGML_OP_MUL_MAT && ggml_n_dims(t_meta) <= 2 &&
+                ggml_backend_buft_is_host(buft);
         }
 
         // avoid using a host buffer when using mmap
@@ -1422,6 +1428,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         if (homed) {
             homed_matrices.emplace_back(tn.bid, ret);
         }
+        if (stream_file) {
+            file_stream_matrices.insert(ret);
+        }
         return ret;
     }
 
@@ -1436,8 +1445,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     if (flags & TENSOR_DUPLICATED) {
         ggml_tensor * t = ggml_get_tensor(ctx, tn.str().c_str());
         if (t) {
-            if (weight_op == GGML_OP_MUL_MAT) {
-                mul_mat_weights.insert(t);
+            if (stream_file) {
+                file_stream_matrices.insert(t);
             }
             return t;
         }
@@ -1454,8 +1463,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     struct ggml_tensor * tensor = ggml_dup_tensor(ctx, cur);
     ggml_set_name(tensor, ggml_get_name(cur));
-    if (weight_op == GGML_OP_MUL_MAT) {
-        mul_mat_weights.insert(tensor);
+    if (stream_file) {
+        file_stream_matrices.insert(tensor);
     }
     if (homed) {
         homed_matrices.emplace_back(tn.bid, tensor);
@@ -1935,7 +1944,7 @@ bool llama_model_loader::load_all_data(
     // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
         // unmap offloaded tensors and metadata
-        if (use_mmap) {
+        if (use_mmap && !ssd_weight_budget) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
                 const auto & mmap_used = mmaps_used.at(idx);
                 auto & mapping = mappings.at(idx);

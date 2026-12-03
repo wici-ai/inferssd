@@ -11,7 +11,7 @@
 // borrow it only while that backend stays loaded, just as for its other procs.
 namespace ssd { namespace cpu {
 struct api_v2 {
-    uint32_t version;   // 12: a prompt pass's CPU workspace with its graph (prefill_reserve)
+    uint32_t version;   // 13: reserve_pass reports deferred provider working memory
     size_t size;
     decltype(&create_configured) create;
     decltype(&ssd_cpu_sink_run) run;
@@ -41,7 +41,7 @@ struct api_v2 {
         uint64_t, uint64_t, uint64_t) noexcept;
     bool (*attach_services)(ggml_backend_t, const ssd::runtime_services *) noexcept;
     size_t runtime_services_size;
-    decltype(&ssd_cpu_sink_vram_reserve_pass) vram_reserve_pass;
+    decltype(&ssd_cpu_sink_vram_reserve_pass_with_memory) vram_reserve_pass;
     decltype(&ssd_cpu_sink_run_rows) run_rows;
     decltype(&ssd_cpu_prefill_reserve) prefill_reserve;
 };
@@ -49,7 +49,7 @@ using get_api_v2 = const api_v2 * (*)();
 
 // Check the prefix before accessing members from a possibly different build.
 inline bool valid(const api_v2 * api) noexcept {
-    return api && api->version == 12 && api->size == sizeof(api_v2) &&
+    return api && api->version == 13 && api->size == sizeof(api_v2) &&
         api->runtime_services_size == sizeof(runtime_services) &&
         api->create &&
         api->run &&

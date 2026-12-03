@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "options.h"
+#include "../llama-ext.h"
+#include "ggml-ssd/host/room.h"
+#if defined(__APPLE__) || defined(_WIN32)
+#include "ggml-ssd/host/ledger-native.h"
+#elif defined(__linux__)
+#include "ggml-ssd/host/ledger.h"
+#endif
 #include "ggml-ssd/gpu/provider.h"
+#include "ggml-ssd/gpu/shared-memory.h"
 #include "ggml-ssd/gpu/transport.h"
 #if defined(LLAMA_SSD_STORE)
 #include "ggml-ssd/store/index.h"
@@ -108,6 +116,58 @@ bool llama_ssd_options_has_experts(const llama_ssd_options * options) {
     return options && !options->settings.sources()->empty();
 }
 
+void llama_ssd_bound_host_fit(const llama_ssd_options * options, uint64_t planned_device_commit, uint64_t & available) {
+#if defined(__APPLE__) || defined(_WIN32)
+    if (!options) { return; }
+    ssd::host::native_ledger ledger;
+    if (const auto * budget = options->settings.integer("host.budget_mib")) {
+        ledger.budget = *budget << 20;
+    }
+    ssd::host::envelopes limits;
+    // The fitter measures the exact device plan. Do not pre-charge every byte
+    // WDDM could eventually claim as the cache's long-term envelope does.
+    if (!ledger.limits(limits, false)) {
+        throw std::runtime_error("cannot read the process envelope for automatic SSD weight placement");
+    }
+    available = std::min(available, limits.placement_room(planned_device_commit));
+#else
+    GGML_UNUSED(options);
+    GGML_UNUSED(planned_device_commit);
+    GGML_UNUSED(available);
+#endif
+}
+
+llama_ssd_host_fit_limits llama_ssd_host_fit(const llama_ssd_options * options,
+        uint64_t planned_device_commit, uint64_t caller_cap) {
+    uint64_t envelope = UINT64_MAX;
+    uint64_t system = UINT64_MAX;
+#if defined(__linux__)
+    GGML_UNUSED(planned_device_commit);
+    ssd::host::room measured;
+    if (!ssd_host_ledger::placement_terms(measured)) {
+        throw std::runtime_error("cannot read live host memory for automatic SSD weight placement");
+    }
+    system = measured.available;
+    if (measured.cgroup != ssd::host::room_unreadable) { envelope = measured.cgroup_surplus; }
+#else
+    llama_ssd_bound_host_fit(options, planned_device_commit, envelope);
+    if (!llama_ssd_host_room_after_device_fit(system, planned_device_commit)) {
+        system = UINT64_MAX;
+        if (std::min(caller_cap, envelope) == UINT64_MAX) {
+            throw std::runtime_error("cannot read live host memory for automatic SSD weight placement");
+        }
+    }
+#endif
+    ssd::host::ledger_terms ledger;
+    if (options) {
+        if (const auto * headroom = options->settings.integer("host.headroom_mib")) {
+            ledger.margin = std::max(ledger.reserve, uint64_t(*headroom) << 20);
+        }
+    }
+    const auto limits = ledger.fit_room(system, envelope, caller_cap);
+    return {limits.preferred, limits.hard};
+}
+
 bool llama_ssd_check_environment(char * error, size_t size) {
     error_text(error, size, "");
     try {
@@ -131,7 +191,8 @@ size_t llama_ssd_schema_json(char * output, size_t size) {
     return required;
 }
 
-llama_ssd_context::llama_ssd_context(const llama_ssd_options & options)
+llama_ssd_context::llama_ssd_context(const llama_ssd_options & options,
+        std::shared_ptr<ssd::store::source_index> model_source, const std::string & model_manifest)
     : settings(options.settings), debug(options.debug), stream(services) {
     // Every SSD context measures host memory, with routed experts or without: the context size
     // the engine fits (llama_context::fit_context) and the expert caches both take its reading.
@@ -139,13 +200,23 @@ llama_ssd_context::llama_ssd_context(const llama_ssd_options & options)
     auto registered = host_owner->make_client();
     if (!registered) { throw std::runtime_error(registered.error); }
     host = std::move(registered.value);
-    if (!settings.sources()->empty()) {
+    if (model_source || !settings.sources()->empty()) {
 #if defined(LLAMA_SSD_STORE)
-        auto opened = ssd::store::source_index::open(*settings.sources());
-        if (!opened) { throw std::runtime_error(opened.error); }
-        sources = opened.value->view();
-        source_owner = std::unique_ptr<void, llama_ssd_source_delete>(opened.value.release(),
-            llama_ssd_source_delete{[](void * value) noexcept { delete static_cast<ssd::store::source_index *>(value); }});
+        if (model_source) {
+            // The adapter has already validated the original manifest. Never
+            // silently substitute a second source specified in expert.source.
+            const auto & configured = *settings.sources();
+            if (model_manifest.empty() || (!configured.empty() &&
+                    (configured.size() != 1 || configured.front() != model_manifest))) {
+                throw std::runtime_error("native model source conflicts with expert.source");
+            }
+            source_owner = std::move(model_source);
+        } else {
+            auto opened = ssd::store::source_index::open(*settings.sources());
+            if (!opened) { throw std::runtime_error(opened.error); }
+            source_owner = std::move(opened.value);
+        }
+        sources = source_owner->view();
 #else
         throw std::runtime_error("SSD experts require LLAMA_SSD_STORE=ON");
 #endif
@@ -187,6 +258,7 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
         const auto used = host->use_gpu(props.device_id);
         if (!used) { throw std::runtime_error(used.error); }
     }
+    services.dense_gpu_shares_host_memory |= ssd::gpu::shares_host_memory(dev);
     const auto registry = ggml_backend_dev_backend_reg(dev);
     const auto get_dev = reinterpret_cast<ssd::gpu::get_dev_provider_v1>(
         ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_provider_v1"));
@@ -194,14 +266,14 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
         ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_provider_v1"));
     // A backend without the provider (the CPU) has no GPU tier: a GPU there runs
     // the dense layers, and the CPU sink every routed expert.
-    if (!get_dev && !get) { return; }
-    const auto * provider = get_dev ? get_dev(dev) : get();
-    if (!provider || provider->version != 2 || provider->size != sizeof(*provider) ||
+    const auto * provider = get_dev ? get_dev(dev) : get ? get() : nullptr;
+    if (!provider) { return; }
+    if (provider->version != 2 || provider->size != sizeof(*provider) ||
             !provider->device_is_unified || !provider->device_ordinal || !provider->attach_services || !provider->stream) {
         throw std::runtime_error("GPU backend has no compatible SSD provider table");
     }
     const auto * transport = provider->transport;
-    if (transport && (transport->version != 3 || transport->size != sizeof(*transport) ||
+    if (transport && (transport->version != ssd::gpu::transport_version || transport->size != sizeof(*transport) ||
             transport->runtime_services_size != sizeof(services) || !transport->create ||
             !transport->quiesce || !transport->destroy || !transport->stream_plan || !transport->stream_use ||
             !transport->stream_release || !transport->stream_files)) {

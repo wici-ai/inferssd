@@ -15,7 +15,7 @@ Python resource. There are no environment mirrors or legacy-name aliases.
 | `prefill.lookahead` | integer / boolean | `1` | plan | all |  |
 | `vram.budget` | budget / bytes | `auto` | plan | all |  |
 | `vram.max_slots` | integer / slots | `0` | plan | all | CUDA, ROCm |
-| `vram.reserve_mib` | integer / MiB | `0` | launch | all | CUDA, ROCm |
+| `vram.reserve_mib` | integer / MiB | `0` | launch | all | CUDA, ROCm, Vulkan |
 | `host.headroom_mib` | integer / MiB | `512` | plan | all |  |
 | `host.budget_mib` | integer / MiB | `0` | plan | darwin, windows |  |
 | `kv.spill_directory` | paths / path | `[]` | launch | all |  |

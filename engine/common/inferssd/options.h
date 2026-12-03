@@ -6,6 +6,7 @@
 struct common_params;
 
 std::string common_ssd_option_name(const char * key);
+void common_ssd_enable_auto_host_limit(common_params & params);
 void common_ssd_prepare(common_params & params);
 void common_ssd_print_schema();
 // Prints the facts of the model PATH with its extra SHARDS (--shard/--ple, an MTP head's file) as JSON, loaded to draft

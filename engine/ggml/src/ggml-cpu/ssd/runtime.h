@@ -10,6 +10,9 @@ namespace settings {
 class snapshot;
 }
 namespace cpu {
+using supports_expert_format = bool (*)(const ssd_expert_format *) noexcept;
+[[nodiscard]] bool expert_format_supported(const ssd_expert_format * format) noexcept;
+
 // Copy settings/debug before starting any thread; the read ring has eight
 // expert slots. The layout and writer remain borrowed until sink destruction.
 [[nodiscard]] GGML_BACKEND_API ssd_cpu_sink * create_configured(

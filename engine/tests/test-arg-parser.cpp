@@ -1,6 +1,7 @@
 #include "arg.h"
 #include "common.h"
 #include "download.h"
+#include "inferssd/options.h"
 
 #include <string>
 #include <vector>
@@ -63,6 +64,20 @@ int main(int argc, char ** args) {
     if (argc == 2 && std::string(args[1]) == "--ple-only") {
         return 0;
     }
+    for (const char * option : {"--ssd-weight-auto-host-bytes", "--ssd-weight-budget-mib"}) {
+        common_params direct_stage;
+        std::vector<std::string> ssd_args = {"binary_name", "-m", "model.gguf", option, "64"};
+        assert(!common_params_parse(ssd_args.size(), list_str_to_char(ssd_args).data(), direct_stage, LLAMA_EXAMPLE_COMMON));
+    }
+    common_params fixed_stage;
+    fixed_stage.ssd_weight_budget = 64u << 20;
+    common_ssd_enable_auto_host_limit(fixed_stage);
+    assert(fixed_stage.ssd_weight_budget == (64u << 20) && !fixed_stage.ssd_weight_auto_host_bytes);
+
+    common_params explicit_cap;
+    explicit_cap.ssd_weight_auto_host_bytes = 0;
+    common_ssd_enable_auto_host_limit(explicit_cap);
+    assert(explicit_cap.ssd_weight_auto_host_bytes == 0);
     common_params params;
 
     printf("test-arg-parser: make sure there is no duplicated arguments in any examples\n\n");

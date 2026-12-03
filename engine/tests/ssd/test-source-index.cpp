@@ -92,6 +92,139 @@ static void gguf_sources(const std::filesystem::path & directory) {
     require(!ssd::store::source_index::open({flat}), "a two-dimensional expert tensor was indexed");
 }
 
+
+// A fixed Safetensors fixture with two BF16 expert matrices in raw input-major
+// order. The loader's alias metadata and GGUF may share one context: the native
+// index reads the exact source bytes and does not normalize matrix layout.
+static void safetensors_alias_source(const std::filesystem::path & directory) {
+    const auto shard = directory / "experts.safetensors";
+    const auto alias = directory / "safetensors.tsv";
+    const char * role = "block.layers.2.mlp.moe_mlp.W_gate";
+    constexpr size_t expert_bytes = 2 * 32 * 32;
+    std::string header = R"({"block.layers.2.mlp.moe_mlp.W_gate":{"dtype":"BF16","shape":[2,32,32],"data_offsets":[0,4096]},"ema":{"dtype":"BF16","shape":[2,32,32],"data_offsets":[4096,8192]},"wrong_shape":{"dtype":"BF16","shape":[2,16,64],"data_offsets":[8192,12288]},"tail":{"dtype":"U8","shape":[4096],"data_offsets":[12288,16384]}})";
+    header.append((8 - header.size() % 8) % 8, ' ');
+    const uint64_t data_start = 8 + uint64_t(header.size());
+    auto payload_byte = [](int expert, size_t i) { return static_cast<unsigned char>((i * 13 + expert * 7) % 251); };
+    {
+        std::ofstream out(shard, std::ios::binary);
+        for (unsigned bit = 0; bit < 64; bit += 8) { out.put(char((uint64_t(header.size()) >> bit) & 0xffu)); }
+        out << header;
+        for (int expert = 0; expert < 2; ++expert) {
+            for (size_t i = 0; i < expert_bytes; ++i) { out.put(char(payload_byte(expert, i))); }
+        }
+        out << std::string(12288, '\0');
+        out.close();
+        require(bool(out), "Safetensors fixture write failed");
+    }
+    {
+        std::ofstream out(alias);
+        out << "tensor\texpert_idx\tnbytes\tsource_path\toffset\n";
+        for (int expert = 0; expert < 2; ++expert) {
+            out << role << '\t' << expert << '\t' << expert_bytes << '\t' << shard.string() << '\t'
+                << data_start + uint64_t(expert) * expert_bytes << '\n';
+        }
+        out.close();
+        require(bool(out), "Safetensors alias write failed");
+    }
+
+    const std::string gguf = write_gguf(directory / "mixed.gguf", {
+        { "blk.0.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 3, 4 } },
+    });
+    auto opened = ssd::store::source_index::open({gguf, alias.string()});
+    require(bool(opened), "mixed GGUF and Safetensors alias index failed");
+    const auto source = opened.value->view();
+    int gguf_fd = -1, safe_fd = -1;
+    uint64_t offset = 0;
+    size_t bytes = 0;
+    require(source.resolve(source.userdata, "blk.0.ffn_up_exps.weight", 0, 3 * 68, 4, &gguf_fd, &offset, &bytes),
+            "GGUF role lookup regressed in the mixed index");
+    void * buffer = ssd::platform::aligned_alloc_bytes(4096, 8192);
+    require(buffer != nullptr, "Safetensors staging buffer allocation failed");
+    std::unique_ptr<void, decltype(&ssd::platform::aligned_free)> owned(buffer, ssd::platform::aligned_free);
+    for (int expert = 0; expert < 2; ++expert) {
+        require(source.resolve(source.userdata, role, expert, expert_bytes, 2, &safe_fd, &offset, &bytes) &&
+                safe_fd != gguf_fd && ssd::platform::is_direct(safe_fd) &&
+                offset == data_start + uint64_t(expert) * expert_bytes && bytes == expert_bytes,
+                "Safetensors BF16 span did not preserve its source range");
+        const ssd_expert_read read = ssd_expert_read_of(offset, bytes);
+        require(read.bytes <= 8192 && ssd::platform::pread_exact(safe_fd, buffer, size_t(read.bytes), read.offset),
+                "shared reader failed to read Safetensors BF16 span");
+        const auto * payload = static_cast<unsigned char *>(buffer) + read.data_offset;
+        for (size_t i = 0; i < bytes; ++i) { require(payload[i] == payload_byte(expert, i), "raw BF16 layout changed"); }
+    }
+    const auto manifest = directory / "model.safetensors.index.json";
+    std::ofstream(manifest) << "{\"weight_map\":{\"" << role << "\":\"experts.safetensors\"}}\n";
+    const std::vector<ssd::store::safetensor_expert_tensor> expected{{role, 2, 32, 32}};
+    const auto native = ssd::store::source_index::open_safetensors(manifest.string(), expected);
+    require(bool(native), "native Safetensors manifest source failed");
+    const auto & checkpoint = native.value->safetensors();
+    require(checkpoint.files == std::vector<std::string>{std::filesystem::canonical(shard).u8string()} &&
+            checkpoint.tensors.size() == 1, "model facts must list only verified sources and selected tensors");
+    const auto & fact = checkpoint.tensors.front();
+    require(fact.name == role && fact.type == "BF16" && fact.shape == std::vector<uint32_t>{2, 32, 32} &&
+            fact.file == 0 && fact.offset == data_start && fact.bytes == 2 * expert_bytes && fact.routed,
+            "model facts must publish the whole raw routed tensor");
+    const auto headers = native.value->view();
+    require(headers.resolve(headers.userdata, role, 1, expert_bytes, 2, &safe_fd, &offset, &bytes) &&
+            ssd::platform::is_direct(safe_fd) && offset == data_start + expert_bytes && bytes == expert_bytes,
+            "native Safetensors manifest changed the span");
+    require(!ssd::store::source_index::open_safetensors(manifest.string(), {{role, 2, 16, 64}}),
+            "Safetensors wrong shape with correct byte count was accepted");
+    require(!ssd::store::source_index::open_safetensors(manifest.string(), {{role, 2, 32, 32}, {role, 2, 32, 32}}),
+            "Safetensors duplicate role requirement accepted");
+    std::ofstream(manifest) << "{\"weight_map\":{\"" << role << "\":\"../experts.safetensors\"}}\n";
+    require(!ssd::store::source_index::open_safetensors(manifest.string(), expected),
+            "Safetensors manifest allowed a non-sibling shard");
+    std::ofstream(manifest) << "{\"weight_map\":{\"" << role << "\":\"experts.safetensors\","
+                             "\"ema\":\"experts.safetensors\",\"wrong_shape\":\"experts.safetensors\"}}\n";
+    for (const std::string candidate : {"ema", "missing", "wrong_shape"}) {
+        const auto selected = ssd::store::source_index::open_safetensors(manifest.string(), {},
+            {{role, {2, 32, 32}, "BF16", candidate}});
+        require(bool(selected), "Safetensors preferred resident parameter index failed");
+        const auto & selected_fact = selected.value->safetensors().tensors.front();
+        require(selected_fact.name == (candidate == "ema" ? "ema" : role) && !selected_fact.routed &&
+                selected_fact.offset == data_start + (candidate == "ema" ? 4096 : 0),
+                "model facts must identify the selected physical resident tensor and its extent");
+        const auto resident = selected.value->view();
+        require(resident.resolve(resident.userdata, role, 0, 4096, 1, &safe_fd, &offset, &bytes) &&
+                offset == data_start + (candidate == "ema" ? 4096 : 0),
+                "Safetensors preferred same shape/fallback resolution mismatch");
+        int buffered_fd = -1, direct_fd = -1, compatibility_fd = -1;
+        uint64_t file_offset = 0, compatibility_offset = 0;
+        require(selected.value->resident_file_extent(role, 4096, buffered_fd, direct_fd, file_offset) &&
+                file_offset == offset && direct_fd == safe_fd &&
+                selected.value->resident_direct_extent(role, 4096, compatibility_fd, compatibility_offset) &&
+                compatibility_fd == direct_fd && compatibility_offset == file_offset,
+                "resident file extent lost its selected checkpoint or direct descriptor");
+        ssd::platform::file_identity buffered_id, direct_id;
+        require(ssd::platform::identity(buffered_fd, buffered_id) && ssd::platform::identity(direct_fd, direct_id) &&
+                buffered_id == direct_id && !ssd::platform::is_direct(buffered_fd) && ssd::platform::is_direct(direct_fd),
+                "resident file extent did not preserve the indexed file and read modes");
+        const auto mapped_size = size_t(buffered_id.size);
+        void * mapping = ssd::platform::map_readonly(buffered_fd, mapped_size);
+        require(mapping != nullptr, "resident file extent did not map");
+        const auto * mapped = static_cast<const unsigned char *>(mapping);
+        require(mapped[file_offset + 3] == (candidate == "ema" ? 0 : payload_byte(0, 3)),
+                "mapped extent pointed to a different parameter");
+        require(ssd::platform::unmap_view(mapping, mapped_size), "resident unmap failed");
+        require(!native.value->resident_file_extent(role, expert_bytes, buffered_fd, direct_fd, file_offset) &&
+                !selected.value->resident_file_extent(role, 4095, buffered_fd, direct_fd, file_offset) &&
+                direct_fd == safe_fd && file_offset == offset,
+                "resident file extent accepted the wrong size or changed outputs on failure");
+        unsigned char fragment[13] = {};
+        require(selected.value->read_resident(role, 4096, 3, fragment, sizeof(fragment)),
+                "resident subrange read failed");
+        for (size_t i = 0; i < sizeof(fragment); ++i) {
+            require(fragment[i] == (candidate == "ema" ? 0 : payload_byte(0, i + 3)),
+                    "resident read ignored the selected checkpoint range");
+        }
+        require(!selected.value->read_resident(role, 4096, 4090, fragment, sizeof(fragment)) &&
+                !selected.value->read_resident(role, 4095, 3, fragment, sizeof(fragment)) &&
+                !native.value->read_resident(role, expert_bytes, 3, fragment, sizeof(fragment)),
+                "resident read accepted a bad extent or routed expert");
+    }
+}
+
 int main() {
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const std::filesystem::path directory =
@@ -156,6 +289,7 @@ int main() {
     require(!ssd::store::source_index::open({bad.string()}), "out-of-file source published");
     require(!ssd::store::source_index::open({aliases[0], (directory / "missing.tsv").string()}), "partial source set published");
     gguf_sources(directory);
+    safetensors_alias_source(directory);
 #if !defined(_WIN32)
     // A FIFO index or payload must neither block startup nor be published.
     const auto fifo = directory / "fifo";

@@ -1,5 +1,6 @@
 #pragma once
 #include "catalog.h"
+#include "index.h"
 #include <string>
 #include <vector>
 
@@ -23,6 +24,20 @@ struct description {
     // Reads one of them (append_gguf_source, given by the source index): the GGUF reader is ggml's, and this parser
     // links without ggml.
     bool (*read_gguf)(parser_state &, const char *, std::vector<expert_pack_entry> &, bool, source_open_hooks) = nullptr;
+    struct safetensor_span {
+        ssd::store::safetensor_resident_tensor tensor;
+        uint32_t experts;
+        std::string checkpoint_name;
+    };
+    struct safetensor_shard {
+        std::string path;
+        std::vector<safetensor_span> tensors;
+        std::vector<std::pair<std::string, uint32_t>> nvfp4_markers;
+    };
+    std::vector<safetensor_shard> safetensors = {};
+    ssd::store::safetensor_layout * safetensor_layout = nullptr;
+    bool (*read_safetensors)(parser_state &, const safetensor_shard &, std::vector<expert_pack_entry> &, bool,
+        ssd::store::safetensor_layout &) = nullptr;
 };
 
 // Append into the caller-owned parser state. Transport setup and immutable
@@ -35,5 +50,10 @@ bool append_sources(parser_state & state, const description & desc,
 // (blk.N.ffn_{up,gate,down}_exps.weight), at that expert's bytes in the file, read from the header with ggml's reader.
 bool append_gguf_source(parser_state & state, const char * path, std::vector<expert_pack_entry> & entries,
         bool direct_required, source_open_hooks hooks = {});
+std::vector<description::safetensor_shard> safetensor_shards(const std::string & manifest,
+    const std::vector<ssd::store::safetensor_expert_tensor> & tensors,
+    const std::vector<ssd::store::safetensor_resident_tensor> & resident, bool allow_nvfp4, bool & nvfp4);
+bool append_safetensor_shard(parser_state &, const description::safetensor_shard &, std::vector<expert_pack_entry> &, bool,
+    ssd::store::safetensor_layout &);
 bool finalize_entries(std::vector<expert_pack_entry> & entries, bool replace_duplicates);
 } // namespace c0

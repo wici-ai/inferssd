@@ -8,6 +8,7 @@
 #include "ggml-impl.h"
 #include "quants.h"
 #include "ggml-threading.h"
+#include "ggml-ssd/stream/cpu-weights.h"
 #include "unary-ops.h"
 #include "binary-ops.h"
 #include "vec.h"
@@ -474,6 +475,8 @@ typedef pthread_mutex_t    ggml_mutex_t;
 
 // Threadpool def
 struct ggml_threadpool {
+    struct ggml_ssd_node * ssd_node;
+    struct ggml_tensor * ssd_tensor;
     ggml_mutex_t mutex;       // mutex for cond.var
     ggml_cond_t  cond;        // cond.var for waiting for new work
 
@@ -2785,6 +2788,29 @@ void ggml_threadpool_resume(struct ggml_threadpool * threadpool) {
 #endif
 }
 
+static int ggml_cpu_ssd_mul_mat_axis(const struct ggml_tensor * node) {
+    const bool left = ggml_ssd_tensor_is_weight(node->src[0]);
+    const bool right = ggml_ssd_tensor_is_weight(node->src[1]);
+    if ((!left && !right) || ggml_ssd_node_fits(node)) {
+        return -1;
+    }
+    return right && (!left || ggml_nbytes(node->src[1]) > ggml_nbytes(node->src[0])) ? 1 : 0;
+}
+
+static size_t ggml_cpu_ssd_max_rows(const struct ggml_tensor * node, const struct ggml_tensor * rows) {
+    return MAX(1, ggml_ssd_payload_budget(node) / rows->nb[1]);
+}
+
+static bool ggml_cpu_ssd_transpose_tiles(const struct ggml_tensor * node) {
+    return ggml_ssd_tensor_is_weight(node->src[0]) && !ggml_ssd_node_fits(node);
+}
+
+static size_t ggml_cpu_ssd_transpose_channels(const struct ggml_tensor * node, const struct ggml_tensor * kernel, int axis) {
+    const size_t per_channel = ggml_row_size(kernel->type, kernel->ne[0]) *
+        (axis == 1 ? kernel->ne[2] : kernel->ne[1]) * (axis == 3 ? 1 : kernel->ne[3]);
+    return MIN((size_t) kernel->ne[axis], MAX(1, ggml_ssd_payload_budget(node) / 2 / per_channel));
+}
+
 struct ggml_cplan ggml_graph_plan(
           const struct ggml_cgraph * cgraph,
                                int   n_threads,
@@ -2904,7 +2930,8 @@ struct ggml_cplan ggml_graph_plan(
                         GGML_ASSERT(node->src[1]->ne[3] == 1);
 
                         const int64_t ne00 = node->src[0]->ne[0];  // K
-                        const int64_t ne01 = node->src[0]->ne[1];  // Cout
+                        const int64_t ne01 = ggml_cpu_ssd_transpose_tiles(node) ?
+                            ggml_cpu_ssd_transpose_channels(node, node->src[0], 1) : node->src[0]->ne[1];  // Cout
                         const int64_t ne02 = node->src[0]->ne[2];  // Cin
                         const int64_t ne10 = node->src[1]->ne[0];  // L
                         const int64_t ne11 = node->src[1]->ne[1];  // Cin
@@ -2931,7 +2958,8 @@ struct ggml_cplan ggml_graph_plan(
                     {
                         const int64_t ne00 = node->src[0]->ne[0]; // W
                         const int64_t ne01 = node->src[0]->ne[1]; // H
-                        const int64_t ne02 = node->src[0]->ne[2]; // Channels Out
+                        const int64_t ne02 = ggml_cpu_ssd_transpose_tiles(node) ?
+                            ggml_cpu_ssd_transpose_channels(node, node->src[0], 2) : node->src[0]->ne[2]; // Channels Out
                         const int64_t ne03 = node->src[0]->ne[3]; // Channels In
 
                         const int64_t ne10 = node->src[1]->ne[0]; // W
@@ -3022,6 +3050,292 @@ struct ggml_cplan ggml_graph_plan(
     return cplan;
 }
 
+static struct ggml_tensor * ggml_cpu_ssd_bind(struct ggml_ssd_node * stage, struct ggml_tensor * node) {
+    const int staged = ggml_ssd_node_prepare(stage, node);
+    if (staged < 0) {
+        return NULL;
+    }
+    return staged == 0 ? node : ggml_ssd_node_tensor(stage);
+}
+
+static bool ggml_cpu_ssd_compute_node(const struct ggml_compute_params * params, struct ggml_tensor * node) {
+    struct ggml_threadpool * tp = params->threadpool;
+    if (params->ith == 0) {
+        tp->ssd_tensor = ggml_cpu_ssd_bind(tp->ssd_node, node);
+    }
+    ggml_barrier(tp);
+    if (tp->ssd_tensor == NULL) {
+        return false;
+    }
+
+    struct ggml_compute_params execution = *params;
+    ggml_compute_forward(&execution, tp->ssd_tensor);
+    return true;
+}
+
+static bool ggml_cpu_ssd_compute_bound(const struct ggml_compute_params * params, struct ggml_tensor * node) {
+    const bool computed = ggml_cpu_ssd_compute_node(params, node);
+    // The staging buffer may be overwritten by the next tile as soon as this call returns.
+    ggml_barrier(params->threadpool);
+    return computed;
+}
+
+static bool ggml_cpu_ssd_get_rows(const struct ggml_compute_params * params, struct ggml_tensor * node) {
+    const struct ggml_tensor * weights = node->src[0];
+    const struct ggml_tensor * ids = node->src[1];
+    struct ggml_tensor row = *weights;
+    struct ggml_tensor index = *ids;
+    struct ggml_tensor dst = *node;
+    int32_t zero = 0;
+    index.data = &zero;
+    index.buffer = NULL;
+    index.view_src = NULL;
+    for (int i = 1; i < GGML_MAX_DIMS; i++) {
+        row.ne[i] = 1;
+        dst.ne[i] = 1;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        index.ne[i] = 1;
+    }
+    dst.src[0] = &row;
+    dst.src[1] = &index;
+
+    // Reuse the native row conversion on each selected row, through the same
+    // budgeted reader that stages other graph inputs.
+    struct ggml_compute_params serial = *params;
+    serial.nth = 1;
+    for (int64_t plane = 0; plane < ids->ne[2]; plane++) {
+        for (int64_t group = 0; group < ids->ne[1]; group++) {
+            for (int64_t column = 0; column < ids->ne[0]; column++) {
+                const size_t index_offset = column*ids->nb[0] + group*ids->nb[1] + plane*ids->nb[2];
+                int32_t selected;
+                memcpy(&selected, (const char *) ids->data + index_offset, sizeof(selected));
+                if (selected < 0 || selected >= weights->ne[1]) {
+                    GGML_LOG_ERROR("InferSSD invalid row %d for %s\n", selected, weights->name);
+                    return false;
+                }
+                row.data = (char *) weights->data + selected*weights->nb[1] + group*weights->nb[2] + plane*weights->nb[3];
+                dst.data = (char *) node->data + column*node->nb[1] + group*node->nb[2] + plane*node->nb[3];
+                struct ggml_tensor * ready = ggml_cpu_ssd_bind(params->threadpool->ssd_node, &dst);
+                if (ready == NULL) {
+                    return false;
+                }
+                ggml_compute_forward_get_rows(&serial, ready);
+            }
+        }
+    }
+    return true;
+}
+
+static bool ggml_cpu_ssd_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * node, int axis) {
+    const struct ggml_tensor * left = node->src[0];
+    const struct ggml_tensor * right = node->src[1];
+    const struct ggml_tensor * scale = node->src[2];
+    struct ggml_tensor planes[2] = {*left, *right};
+    struct ggml_tensor * rows_view = &planes[axis];
+    const size_t row_stride = node->src[axis]->nb[1];
+    struct ggml_tensor scale_rows;
+    struct ggml_tensor dst = *node;
+    for (int i = 2; i < GGML_MAX_DIMS; i++) {
+        planes[0].ne[i] = 1;
+        planes[1].ne[i] = 1;
+        dst.ne[i] = 1;
+    }
+    dst.src[0] = &planes[0];
+    dst.src[1] = &planes[1];
+    if (scale != NULL) {
+        scale_rows = *scale;
+        scale_rows.ne[2] = 1;
+        scale_rows.ne[3] = 1;
+        dst.src[2] = &scale_rows;
+    }
+
+    // Reuse the native dot product with strided output views. Fusions such as
+    // Hadamard transforms operate on the full row set and are bypassed here.
+    struct ggml_compute_params reference = *params;
+    reference.use_ref = true;
+    const int64_t broadcast2 = right->ne[2] / left->ne[2];
+    const int64_t broadcast3 = right->ne[3] / left->ne[3];
+    const size_t max_rows = ggml_cpu_ssd_max_rows(node, node->src[axis]);
+    for (int64_t i3 = 0; i3 < node->ne[3]; i3++) {
+        for (int64_t i2 = 0; i2 < node->ne[2]; i2++) {
+            planes[0].data = (char *) left->data + i2/broadcast2*left->nb[2] + i3/broadcast3*left->nb[3];
+            planes[1].data = (char *) right->data + i2*right->nb[2] + i3*right->nb[3];
+            char * plane_data = rows_view->data;
+            for (int64_t first = 0; first < node->ne[axis]; ) {
+                size_t rows = MIN(max_rows, (size_t) (node->ne[axis] - first));
+                if (scale != NULL) {
+                    const int64_t scale_first = first % scale->ne[axis];
+                    if (scale->ne[axis] > 1) {
+                        rows = MIN(rows, (size_t) (scale->ne[axis] - scale_first));
+                    }
+                    scale_rows.data = (char *) scale->data + scale_first*scale->nb[axis] +
+                        (i2 % scale->ne[2])*scale->nb[2] + (i3 % scale->ne[3])*scale->nb[3];
+                }
+                rows_view->data = plane_data + first*row_stride;
+                dst.data = (char *) node->data + first*node->nb[axis] + i2*node->nb[2] + i3*node->nb[3];
+                for (;;) {
+                    rows_view->ne[1] = rows;
+                    dst.ne[axis] = rows;
+                    if (scale != NULL && scale->ne[axis] > 1) {
+                        scale_rows.ne[axis] = rows;
+                    }
+                    if (rows == 1 || ggml_ssd_node_fits(&dst)) {
+                        break;
+                    }
+                    rows /= 2;
+                }
+                if (!ggml_cpu_ssd_compute_bound(&reference, &dst)) {
+                    return false;
+                }
+                first += rows;
+            }
+        }
+    }
+    return true;
+}
+
+static bool ggml_cpu_ssd_conv(const struct ggml_compute_params * params, struct ggml_tensor * node) {
+    const struct ggml_tensor * weights = node->src[0];
+    const struct ggml_tensor * activations = node->src[1];
+    const bool conv3d = node->op == GGML_OP_CONV_3D;
+    const bool depthwise = node->op == GGML_OP_CONV_2D_DW;
+    // The 3d form packs input channels into kernel dimension 3 and packs
+    // output channels and batches into destination dimension 3.
+    const int64_t channels_in = conv3d ? node->op_params[9] : 1;
+    const int64_t batches = conv3d ? node->op_params[10] : (depthwise ? activations->ne[3] : 1);
+    const int64_t channels_out = conv3d ? node->op_params[11] : weights->ne[3];
+    const int channel_dim = conv3d ? 3 : 2;
+    const size_t channel_stride = weights->nb[3] * channels_in;
+    const size_t max_channels = MAX(1, ggml_ssd_payload_budget(node) / channel_stride);
+
+    struct ggml_tensor kernel = *weights;
+    struct ggml_tensor input = *activations;
+    struct ggml_tensor dst = *node;
+    dst.src[0] = &kernel;
+    dst.src[1] = &input;
+    if (conv3d) {
+        input.ne[3] = channels_in;
+        dst.op_params[10] = 1;
+    } else if (depthwise) {
+        input.ne[3] = 1;
+        dst.ne[3] = 1;
+    }
+
+    for (int64_t batch = 0; batch < batches; batch++) {
+        char * batch_input = (char *) activations->data + batch*channels_in*activations->nb[3];
+        input.data = batch_input;
+        for (int64_t first = 0; first < channels_out; ) {
+            size_t count = MIN(max_channels, (size_t) (channels_out - first));
+            kernel.data = (char *) weights->data + first*channel_stride;
+            dst.data = (char *) node->data + (batch*channels_out + first)*node->nb[channel_dim];
+            for (;;) {
+                kernel.ne[3] = count*channels_in;
+                dst.ne[channel_dim] = count;
+                if (conv3d) {
+                    dst.op_params[11] = count;
+                } else if (depthwise) {
+                    input.data = batch_input + first*activations->nb[2];
+                    input.ne[2] = count;
+                }
+                if (count == 1 || ggml_ssd_node_fits(&dst)) {
+                    break;
+                }
+                count /= 2;
+            }
+            if (!ggml_cpu_ssd_compute_bound(params, &dst)) {
+                return false;
+            }
+            first += count;
+        }
+    }
+    return true;
+}
+
+static bool ggml_cpu_ssd_conv_packed(const struct ggml_compute_params * params, struct ggml_tensor * node) {
+    const struct ggml_tensor * weights = node->src[0];
+    const struct ggml_tensor * activations = node->src[1];
+    if (ggml_ssd_tensor_is_weight(activations) || ggml_ssd_tensor_is_weight(node)) {
+        return false;
+    }
+    const bool depthwise = node->op == GGML_OP_CONV_2D_DW;
+    const int axis = node->op == GGML_OP_CONV_TRANSPOSE_1D ? 1 : 2;
+    const int pack_axis = depthwise ? 3 : axis;
+    const size_t channels = ggml_cpu_ssd_transpose_channels(node, weights, pack_axis);
+    const int64_t batches = node->ne[3];
+    struct ggml_tensor kernel;
+    struct ggml_tensor input = *activations;
+    struct ggml_tensor dst = *node;
+    input.ne[3] = 1;
+    dst.ne[3] = 1;
+    dst.src[0] = &kernel;
+    dst.src[1] = &input;
+    struct ggml_threadpool * tp = params->threadpool;
+
+    // Execute each output-channel tile with the original kernel. A single
+    // batch keeps its destination contiguous for the kernel's clearing pass.
+    for (int64_t batch = 0; batch < batches; batch++) {
+        char * batch_input = (char *) activations->data + batch*activations->nb[3];
+        input.data = batch_input;
+        for (int64_t first = 0; first < node->ne[axis]; ) {
+            const size_t count = MIN(channels, (size_t) (node->ne[axis] - first));
+            if (params->ith == 0) {
+                dst.ne[axis] = count;
+                dst.data = (char *) node->data + batch*node->nb[3] + first*node->nb[axis];
+                if (depthwise) {
+                    input.ne[2] = count;
+                    input.data = batch_input + first*activations->nb[2];
+                }
+                tp->ssd_tensor = ggml_ssd_node_pack_channels(tp->ssd_node, weights, &kernel, pack_axis, first, count) ? &dst : NULL;
+            }
+            ggml_barrier(tp);
+            if (tp->ssd_tensor == NULL) {
+                return false;
+            }
+            if (depthwise) {
+                ggml_compute_forward_conv_2d_dw_strided(params, tp->ssd_tensor);
+            } else {
+                struct ggml_compute_params execution = *params;
+                ggml_compute_forward(&execution, tp->ssd_tensor);
+            }
+            ggml_barrier(tp);
+            first += count;
+        }
+    }
+    return true;
+}
+
+static bool ggml_cpu_ssd_compute(const struct ggml_compute_params * params, struct ggml_tensor * node) {
+    if (node->op == GGML_OP_MUL_MAT) {
+        const int axis = ggml_cpu_ssd_mul_mat_axis(node);
+        if (axis >= 0) {
+            return ggml_cpu_ssd_mul_mat(params, node, axis);
+        }
+    } else if (node->op == GGML_OP_GET_ROWS && ggml_ssd_tensor_is_weight(node->src[0]) &&
+            !ggml_ssd_tensor_is_weight(node->src[1])) {
+        struct ggml_threadpool * tp = params->threadpool;
+        if (params->ith == 0) {
+            tp->ssd_tensor = ggml_cpu_ssd_get_rows(params, node) ? node : NULL;
+        }
+        ggml_barrier(tp);
+        return tp->ssd_tensor != NULL;
+    } else if ((node->op == GGML_OP_CONV_2D || node->op == GGML_OP_CONV_3D) &&
+            ggml_ssd_tensor_is_weight(node->src[0]) && !ggml_ssd_node_fits(node)) {
+        return ggml_cpu_ssd_conv(params, node);
+    } else if (node->op == GGML_OP_CONV_2D_DW && ggml_cpu_ssd_transpose_tiles(node)) {
+        if (ggml_is_contiguous(node->src[1]) && ggml_is_contiguous(node->src[0])) {
+            return ggml_cpu_ssd_conv(params, node);
+        }
+        if (ggml_is_contiguous_channels(node->src[1])) {
+            return ggml_cpu_ssd_conv_packed(params, node);
+        }
+    } else if ((node->op == GGML_OP_CONV_TRANSPOSE_1D || node->op == GGML_OP_CONV_TRANSPOSE_2D) &&
+            ggml_cpu_ssd_transpose_tiles(node)) {
+        return ggml_cpu_ssd_conv_packed(params, node);
+    }
+    return ggml_cpu_ssd_compute_node(params, node);
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3058,7 +3372,16 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             continue;
         }
 
-        ggml_compute_forward(&params, node);
+        bool complete = true;
+        if (tp->ssd_node) {
+            complete = ggml_cpu_ssd_compute(&params, node);
+        } else {
+            ggml_compute_forward(&params, node);
+        }
+        if (!complete && state->ith == 0) {
+            atomic_store_explicit(&tp->abort, node_n + 1, memory_order_relaxed);
+            tp->ec = GGML_STATUS_FAILED;
+        }
 
         if (state->ith == 0 && cplan->abort_callback &&
                 cplan->abort_callback(cplan->abort_callback_data)) {
@@ -3307,7 +3630,7 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
     return ggml_threadpool_new_impl(tpp, NULL, NULL);
 }
 
-enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
+enum ggml_status ggml_graph_compute_with_ssd_host(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan, void * host) {
     ggml_cpu_init();
 
     GGML_ASSERT(cplan);
@@ -3317,6 +3640,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     int n_threads                               = cplan->n_threads;
     struct ggml_threadpool * threadpool = cplan->threadpool;
 
+    struct ggml_ssd_node * ssd_node = ggml_ssd_node_create(cgraph, host);
+    if (!ssd_node && ggml_ssd_graph_has_weights(cgraph)) {
+        return GGML_STATUS_ALLOC_FAILED;
+    }
     bool disposable_threadpool = false;
 
     if (threadpool == NULL) {
@@ -3334,6 +3661,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         threadpool->abort            = -1;
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
+
+    threadpool->ssd_node = ssd_node;
+    threadpool->ssd_tensor = NULL;
 
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
@@ -3376,12 +3706,18 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     clear_numa_thread_affinity();
 
     enum ggml_status ret = threadpool->ec;
+    threadpool->ssd_node = NULL;
+    ggml_ssd_node_free(ssd_node);
 
     if (disposable_threadpool) {
         ggml_threadpool_free(threadpool);
     }
 
     return ret;
+}
+
+enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
+    return ggml_graph_compute_with_ssd_host(cgraph, cplan, NULL);
 }
 
 enum ggml_status ggml_graph_compute_with_ctx(struct ggml_context * ctx, struct ggml_cgraph * cgraph, int n_threads) {

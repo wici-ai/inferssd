@@ -30,6 +30,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -3167,7 +3168,7 @@ int elastic_phase_complete(void * p, int decode, char * e, size_t n) {
     try { t->phase_complete(decode != 0); return 0; }
     catch (const std::exception & x) { return fail_tier(t, e, n, x); }
 }
-int elastic_reserve_accumulate(void * p, int tokens, char * e, size_t n) {
+int elastic_reserve_accumulate(void * p, int tokens, int, char * e, size_t n) {
     auto * t = static_cast<vk_tier *>(p);
     try { t->reserve_prefill_engine(tokens); return 0; }
     catch (const std::exception & x) { return fail_tier(t, e, n, x); }
@@ -3195,8 +3196,9 @@ int elastic_preload(void * p, const ssd_vram_request * r, const void * up, const
         return 0;
     } catch (const std::exception & x) { return fail_tier(t, e, n, x); }
 }
-int elastic_reserve_pass(void * p, int tokens, char * e, size_t n) {
+int elastic_reserve_pass(void * p, int tokens, ssd_vram_grouped_pass_memory * outstanding, char * e, size_t n) {
     auto * t = static_cast<vk_tier *>(p);
+    if (outstanding) { *outstanding = {}; }
     try { t->reserve_prefill_pass(tokens); return 0; }
     catch (const std::exception & x) { return fail_tier(t, e, n, x); }
 }

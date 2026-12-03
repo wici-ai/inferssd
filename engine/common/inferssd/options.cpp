@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "options.h"
 #include "../common.h"
+#include "../../src/llama-ext.h"
 #include "llama-ssd.h"
 
 #include <algorithm>
@@ -12,6 +13,18 @@ std::string common_ssd_option_name(const char * key) {
     std::replace(option.begin(), option.end(), '.', '-');
     std::replace(option.begin(), option.end(), '_', '-');
     return option;
+}
+
+void common_ssd_enable_auto_host_limit(common_params & params) {
+    uint64_t available;
+    if (params.ssd_weight_budget || params.ssd_weight_auto_host_bytes || !llama_ssd_host_room(available)) {
+        return;
+    }
+    params.ssd_weight_auto_host_bytes = available;
+    params.ssd_enabled = true;
+    if (!params.ssd_options) {
+        common_ssd_prepare(params);
+    }
 }
 
 void common_ssd_prepare(common_params & params) {

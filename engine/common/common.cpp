@@ -4,6 +4,7 @@
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
+#include "inferssd/options.h"
 #include "log.h"
 #include "llama.h"
 #include "sampling.h"
@@ -1143,6 +1144,9 @@ struct common_init_result::impl {
 
 common_init_result::common_init_result(common_params & params) :
     pimpl(new impl{}) {
+    if (params.ssd_enabled && !params.model.path.empty()) {
+        common_ssd_enable_auto_host_limit(params);
+    }
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
@@ -1153,7 +1157,16 @@ common_init_result::common_init_result(common_params & params) :
             params.tensor_buft_overrides.data(),
             params.fit_params_target.data(),
             params.fit_params_min_ctx,
-            params.verbosity >= 4 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+            params.verbosity >= 4 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+            params.ssd_weight_auto_host_bytes);
+    }
+    if (params.ssd_weight_auto_host_bytes) {
+        try {
+            mparams.ssd_weight_budget = common_auto_weight_budget(params, mparams, cparams);
+        } catch (const std::runtime_error & error) {
+            LOG_ERR("%s: %s\n", __func__, error.what());
+            return;
+        }
     }
 
     llama_model * model = common_model_load(params.model.get_paths(), mparams);
@@ -1232,6 +1245,10 @@ common_init_result::common_init_result(common_params & params) :
         cparams.n_samplers = pimpl->samplers_seq_config.size();
     }
 
+    const auto ssd_context_options = params.ssd_context_options ? params.ssd_context_options(model) : nullptr;
+    if (ssd_context_options) {
+        cparams.ssd_options = ssd_context_options.get();
+    }
     llama_context * lctx = llama_init_from_model(model, cparams);
     if (lctx == NULL) {
         LOG_ERR("%s: failed to create context with model '%s'\n", __func__, params.model.path.c_str());
@@ -1503,6 +1520,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
     mparams.defer_experts   = params.defer_experts;
+    mparams.ssd_weight_budget = params.ssd_weight_budget;
     mparams.ssd_homes       = params.ssd_enabled;
     mparams.mtp             = params.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
 

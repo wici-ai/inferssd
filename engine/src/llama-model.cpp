@@ -1,7 +1,10 @@
 #include "llama-model.h"
 #include "ssd/model-adapter.h"
 #include "ssd/model-pages.h"
+#include "ssd/model-source.h"
 #include "ssd/dense-homes.h"
+#include "ggml-ssd/stream/cpu-weights.h"
+#include "llama-ext.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -677,6 +680,7 @@ struct llama_model::impl {
     // model memory mapped files
     llama_mmaps mappings;
     std::vector<std::vector<llama_file_range>> expert_mmap_ranges;
+    uint64_t ssd_deferred_bytes = 0;
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
@@ -701,6 +705,8 @@ struct llama_model::impl {
 
     // after ctxs_bufs: its device copies go before the host buffers its matrices return to
     std::unique_ptr<llama_dense_homes> dense_homes;
+    std::set<const ggml_tensor *> file_stream_matrices;
+    std::unique_ptr<ggml_ssd_weights, decltype(&ggml_ssd_weights_free)> ssd_weights{nullptr, ggml_ssd_weights_free};
 };
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
@@ -3617,20 +3623,20 @@ void llama_model::load_vocab(llama_model_loader & ml) {
 
 bool llama_model::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
-    const auto & use_mlock    = params.use_mlock;
+    const bool use_mlock      = !ml.ssd_weight_budget && params.use_mlock;
     const auto & tensor_split = params.tensor_split;
 
     const int n_layer      = hparams.n_layer;
     const int n_gpu_layers = this->n_gpu_layers();
     const llama_model_tensor_buft_override * original_tensor_buft_overrides = ml.tensor_buft_overrides;
 
-    const bool use_mmap_buffer = true;
+    const bool use_mmap_buffer = !ml.ssd_weight_budget;
 
     LLAMA_LOG_INFO("%s: loading model tensors, this can take a while... (mmap = %s, direct_io = %s)\n",
         __func__, ml.use_mmap ? "true" : "false", ml.use_direct_io ? "true" : "false");
 
     // build a list of buffer types for the CPU and GPU devices
-    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
+    pimpl->cpu_buft_list = make_cpu_buft_list(devices, !ml.ssd_weight_budget && params.use_extra_bufts, params.no_host);
     for (const auto & dev : devices) {
         buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
         // add CPU buffer types as a fallback
@@ -3672,12 +3678,15 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         split_sum += splits[i];
         splits[i] = split_sum;
     }
-    for (size_t i = 0; i < n_devices(); ++i) {
-        splits[i] /= split_sum;
+    if (split_sum > 0.0f) {
+        for (float & split : splits) {
+            split /= split_sum;
+        }
     }
 
     const int i_gpu_start = std::max(int(hparams.n_layer) + 1 - n_gpu_layers, 0);
-    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, int(n_layer) + 1);
+    // A device can be visible without any placement room. Leave the layers on the CPU in that case.
+    const int act_gpu_layers = split_sum > 0.0f ? std::min(n_gpu_layers, int(n_layer) + 1) : 0;
     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
         const bool is_swa = il < int(hparams.n_layer) && hparams.is_swa(il);
         if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
@@ -3728,7 +3737,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     // of every architecture the SSD expert adapter describes, which the SSD executor reads from the drive. A
     // repacked or device copy would hold every expert in memory.
     // The device fitter creates only tensor metadata and disables mmap during its probe.
-    ml.map_deferred_experts = (defer_expert_mmap || (ml.no_alloc && ml.defer_experts)) && (llama_should_map_kimi_experts(arch, name) ||
+    ml.map_deferred_experts = (defer_expert_mmap || ((ml.no_alloc || ml.ssd_weight_budget) && ml.defer_experts)) && (llama_should_map_kimi_experts(arch, name) ||
         llama_ssd::describe_experts(arch, hparams, -1).activation != llama_ssd::expert_activation::unsupported);
     if (ml.map_deferred_experts) {
         LLAMA_LOG_INFO("%s: keeping deferred expert tensors in mapped CPU buffers (arch=%s name='%s')\n",
@@ -9043,11 +9052,68 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     for (auto & [_, ctx_ptr] : ml.ctx_map) {
         for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
             tensors_by_name.emplace_back(ggml_get_name(cur), cur);
+            uint32_t expert_layer;
+            if (ml.map_deferred_experts && llama_is_expert_tensor_name(ggml_get_name(cur), expert_layer)) {
+                pimpl->ssd_deferred_bytes += ggml_nbytes(cur);
+            }
         }
     }
 
-    // homed layers are read where they go (into the GPU, a pinned copy, or from the drive): no file read ahead
-    ml.init_mappings(!defer_expert_mmap && ml.homed_matrices.empty(), use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    std::vector<ggml_backend_buffer_t> shard_buffers(ml.ssd_weight_budget ? ml.files.size() : 0);
+    if (ml.ssd_weight_budget) {
+        pimpl->ssd_weights.reset(ggml_ssd_weights_create(ml.ssd_weight_budget));
+        if (!pimpl->ssd_weights) {
+            throw std::runtime_error("unable to allocate SSD CPU weight placement");
+        }
+    }
+    auto bind_file_weights = [&](ggml_context_ptr & ctx_ptr) {
+        std::vector<uint8_t> validation;
+        std::vector<ggml_backend_buffer_ptr> bufs;
+        for (ggml_tensor * tensor = ggml_get_first_tensor(ctx_ptr.get()); tensor;
+                tensor = ggml_get_next_tensor(ctx_ptr.get(), tensor)) {
+            const auto * weight = ml.get_weight(ggml_get_name(tensor));
+            if (!weight) {
+                throw std::runtime_error(format("missing SSD extent for %s", tensor->name));
+            }
+            const uint32_t idx = weight->idx;
+            const size_t offset = weight->offs;
+            auto & buffer = shard_buffers.at(idx);
+            if (!buffer) {
+                const char * path = ml.paths.at(idx).c_str();
+                const auto & file = *ml.files.at(idx);
+                ggml_backend_buffer_ptr opened(ggml_ssd_buffer_open(pimpl->ssd_weights.get(), path, file.file_id(), 0, file.size()));
+                if (!opened) {
+                    throw std::runtime_error(format("cannot open SSD extent in %s", path));
+                }
+                buffer = opened.get();
+                bufs.push_back(std::move(opened));
+            }
+            auto * base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(buffer));
+            const size_t size = ggml_backend_buffer_get_size(buffer), bytes = ggml_nbytes(tensor);
+            if (offset > size || bytes > size - offset ||
+                    ggml_backend_tensor_alloc(buffer, tensor, base + offset) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error(format("cannot bind SSD extent for %s", tensor->name));
+            }
+            ml.size_done += bytes;
+            if (ml.check_tensors) {
+                const size_t element = ggml_type_size(tensor->type);
+                validation.resize(std::min(bytes, size_t(64 * 1024) / element * element));
+                for (size_t at = 0; at < bytes;) {
+                    const size_t count = std::min(validation.size(), bytes - at);
+                    ggml_backend_tensor_get(tensor, validation.data(), at, count);
+                    if (!ggml_validate_row_data(tensor->type, validation.data(), count)) {
+                        throw std::runtime_error(format("invalid SSD data in %s", tensor->name));
+                    }
+                    at += count;
+                }
+            }
+        }
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
+    };
+
+    // Weights are read at their home, without prefetching the rest of the GGUF.
+    ml.init_mappings(!ml.ssd_weight_budget && !defer_expert_mmap && ml.homed_matrices.empty(),
+        use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
     if (defer_expert_mmap) {
         pimpl->expert_mmap_ranges = ml.expert_tensor_index.file_ranges;
@@ -9058,7 +9124,8 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     // memory with system memory, succeeds and runs the weights across the bus.
     if (!ml.no_alloc) {
         std::map<ggml_backend_dev_t, size_t> gpu_weights;
-        for (auto & [buft, ctx_ptr] : ml.ctx_map) {
+        for (auto & [backing, ctx_ptr] : ml.ctx_map) {
+            const auto buft = backing.buft;
             ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
             if (dev == nullptr || ggml_backend_buft_is_host(buft) || ggml_get_first_tensor(ctx_ptr.get()) == nullptr) {
                 continue;
@@ -9093,11 +9160,16 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     pimpl->ctxs_bufs.reserve(n_max_backend_buffer);
     std::set<ggml_backend_buffer_t> mapped_bufs;   // the buffers over the mapping of the GGUF
 
-    for (auto & [buft, ctx_ptr] : ml.ctx_map) {
+    for (auto & [backing, ctx_ptr] : ml.ctx_map) {
+        const auto buft = backing.buft;
         ggml_context * ctx = ctx_ptr.get();
 
         // skip contexts without tensors
         if (ggml_get_first_tensor(ctx) == nullptr) {
+            continue;
+        }
+        if (pimpl->ssd_weights && !backing.ordinary_routed && ggml_backend_buft_is_host(buft)) {
+            bind_file_weights(ctx_ptr);
             continue;
         }
 
@@ -9118,24 +9190,41 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         bool buffer_from_host_ptr_supported = props.caps.buffer_from_host_ptr;
         bool is_default_buft = buft == ggml_backend_dev_buffer_type(dev);
 
-        // A mapped buffer spans the whole file range of its tensors. Where a GGUF interleaves
-        // the dense tensors with tensors that live outside this context unpinned, routed experts
-        // on the CPU or deferred to the SSD executor (as Muse's and the Qwen MoE GGUFs do) or a
-        // lazily mapped per-layer embedding table (as Gemma 4's), one enclosing Metal mmap would
-        // pin those too. Allocate the GPU tensors compactly instead; load_all_data copies only
-        // them, while the tensors outside keep their original mmap.
 #if defined(__APPLE__)
+        // Metal reports residency for the whole mapped file span, including tensors interleaved inside.
+        // The fitter sizes the tensors assigned to the GPU. Use its compact allocation if the mapped
+        // span would exceed the live working set or pin deferred experts or per-layer embedding tables.
         if (ml.use_mmap && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft &&
                 ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
-                std::strncmp(ggml_backend_dev_name(dev), "MTL", 3) == 0 &&
-                ml.mapping_range_encloses_unpinned(ctx)) {
-            buffer_from_host_ptr_supported = false;
-            LLAMA_LOG_INFO("%s: compact Metal allocation for %s: its mapped range would enclose tensors held elsewhere\n",
-                    __func__, ggml_backend_buft_name(buft));
+                std::strncmp(ggml_backend_dev_name(dev), "MTL", 3) == 0) {
+            size_t room = props.memory_free;
+            const size_t page = getpagesize();
+            const char * reason = nullptr;
+            for (uint32_t idx = 0; props.memory_total && idx < ml.files.size(); ++idx) {
+                size_t first, last;
+                void * addr;
+                ml.get_mapping_range(&first, &last, &addr, idx, ctx);
+                if (first >= last) { continue; }
+                const size_t span = ((last + page - 1) / page - first / page) * page;
+                if (span > room) {
+                    reason = "its page-aligned file spans exceed the available Metal working set";
+                    break;
+                }
+                room -= span;
+            }
+            if (!reason && ml.mapping_range_encloses_unpinned(ctx)) {
+                reason = "its mapped range would enclose tensors held elsewhere";
+            }
+            if (reason) {
+                buffer_from_host_ptr_supported = false;
+                LLAMA_LOG_INFO("%s: compact Metal allocation for %s: %s\n",
+                        __func__, ggml_backend_buft_name(buft), reason);
+            }
         }
 #endif
         std::vector<ggml_backend_buffer_ptr> bufs;
-        if (ml.use_mmap && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if (ml.use_mmap && (use_mmap_buffer || backing.ordinary_routed) &&
+                buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
                 // only the mmap region containing the tensors in the model is mapped to the backend buffer
@@ -9203,19 +9292,11 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     }
 
     if (llama_supports_gpu_offload()) {
-        const int n_gpu = std::min(n_gpu_layers, int(hparams.n_layer));
-
-        int n_repeating = n_gpu;
-        if (n_repeating > 0) {
+        if (act_gpu_layers > 0) {
             LLAMA_LOG_INFO("%s: offloading output layer to GPU\n", __func__);
-            n_repeating--;
         }
-        LLAMA_LOG_INFO("%s: offloading %d repeating layers to GPU\n", __func__, n_repeating);
-
-        const int max_backend_supported_layers = hparams.n_layer + 1;
-        const int max_offloadable_layers       = hparams.n_layer + 1;
-
-        LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, std::min(n_gpu_layers, max_offloadable_layers), max_backend_supported_layers);
+        LLAMA_LOG_INFO("%s: offloading %d repeating layers to GPU\n", __func__, std::max(act_gpu_layers - 1, 0));
+        LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, act_gpu_layers, n_layer + 1);
     }
 
     // print memory requirements per buffer type
@@ -9234,6 +9315,14 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     for (auto & [ctx, buf_map] : ctx_buf_maps) {
         if (!ml.load_all_data(ctx, buf_map, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
             ml.tensor_buft_overrides = original_tensor_buft_overrides;
+            return false;
+        }
+    }
+    if (pimpl->ssd_weights) {
+        LLAMA_LOG_INFO("InferSSD native SSD weights: gguf_bytes=%zu, weight_budget_bytes=%zu, architecture=%s\n",
+            size_t(ml.n_bytes), ml.ssd_weight_budget, llm_arch_name(arch));
+        if (ctx_buf_maps.empty() && params.progress_callback &&
+                !params.progress_callback(1.0f, params.progress_callback_user_data)) {
             return false;
         }
     }
@@ -9302,14 +9391,16 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
     ml.tensor_buft_overrides = original_tensor_buft_overrides;
 
-    if (use_mmap_buffer) {
+    if (use_mmap_buffer || !mapped_bufs.empty()) {
         for (auto & mapping : ml.mappings) {
             pimpl->mappings.emplace_back(std::move(mapping));
         }
     }
 
-    // the layers' matrices homed in host memory: the SSD context moves into the GPU what its memory holds
-    if (!ml.homed_matrices.empty() && !ml.no_alloc) {
+    const bool stream_moe_matrices = params.ssd_homes && hparams.n_expert > 0 && !ml.file_stream_matrices.empty() &&
+        n_devices() == 1 && llama_ssd_device_streams(devices.front().dev);
+    // Dense homes carry the original file extents even when the fitter has already placed the resident matrices.
+    if ((!ml.homed_matrices.empty() || stream_moe_matrices) && !ml.no_alloc) {
         auto homes = std::make_unique<llama_dense_homes>();
         size_t bytes = 0;
         for (const auto & [il, matrix] : ml.homed_matrices) {
@@ -9317,6 +9408,12 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             bytes += ggml_nbytes(matrix);
         }
         homes->finish();
+        for (size_t i = 0; i < shard_buffers.size(); ++i) {
+            if (auto * buffer = shard_buffers[i]) {
+                homes->add_file(ml.paths[i], ggml_backend_buffer_get_base(buffer),
+                    ggml_backend_buffer_get_size(buffer), ggml_ssd_weight_fd(buffer));
+            }
+        }
         for (size_t i = 0; i < pimpl->mappings.size() && i < ml.paths.size(); ++i) {
             if (pimpl->mappings[i]) {
                 homes->add_file(ml.paths[i], pimpl->mappings[i]->addr(), pimpl->mappings[i]->size());
@@ -9332,16 +9429,29 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 }
             }
         });
-        LLAMA_LOG_INFO("%s: %zu layer matrices (%.2f GiB) homed in host memory for the SSD context to place\n",
-                __func__, ml.homed_matrices.size(), bytes / 1024.0 / 1024.0 / 1024.0);
+        if (!ml.homed_matrices.empty()) {
+            LLAMA_LOG_INFO("%s: %zu layer matrices (%.2f GiB) homed in host memory for the SSD context to place\n",
+                    __func__, ml.homed_matrices.size(), bytes / 1024.0 / 1024.0 / 1024.0);
+        }
+        if (stream_moe_matrices) {
+            pimpl->file_stream_matrices = std::move(ml.file_stream_matrices);
+        }
         pimpl->dense_homes = std::move(homes);
     }
 
     return true;
 }
 
+ggml_ssd_weights * llama_model::ssd_weights() const {
+    return pimpl->ssd_weights.get();
+}
+
 llama_dense_homes * llama_model::dense_homes() const {
     return pimpl->dense_homes.get();
+}
+
+const std::set<const ggml_tensor *> & llama_model::file_stream_matrices() const {
+    return pimpl->file_stream_matrices;
 }
 
 std::string llama_model::arch_name() const {
@@ -9416,6 +9526,14 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
         }
     }
     return ret;
+}
+
+uint64_t llama_model::ssd_deferred_bytes() const {
+    return pimpl->ssd_deferred_bytes;
+}
+
+uint64_t llama_model_ssd_deferred_bytes(const llama_model * model) {
+    return model->ssd_deferred_bytes();
 }
 
 uint64_t llama_model::n_elements() const {
@@ -10451,6 +10569,7 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
+        /*.ssd_weight_budget           =*/ 0,
         /*.vocab_only                  =*/ false,
         /*.use_mmap                    =*/ true,
         /*.use_direct_io               =*/ false,

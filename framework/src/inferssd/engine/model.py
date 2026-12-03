@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """The facts of a model as the engine would load it: ``inferssd-server --ssd-model-facts``.
 
-The engine reads the model's GGUF headers the way its load does (the NextN blocks
-dropped, the routed experts laid out over their source index) and prints one JSON
-object (``llama_ssd_model_facts`` in engine/include/llama-ssd.h). Nothing in the
-framework reads a GGUF file or keeps a copy of ggml's types.
+The engine inspects the verified sources its loader uses and prints one JSON object
+(``llama_ssd_model_facts`` in engine/include/llama-ssd.h). GGUF facts cover the tensors
+loaded after NextN selection. Safetensors facts describe the selected checkpoint
+tensors in their physical shard order. Neither requires Python to reopen the source.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import subprocess
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any, Optional, Protocol, cast
 
 from inferssd.contracts import ContractError
@@ -21,6 +22,7 @@ from inferssd.machine.characteristics import (
     TEXT,
     Check,
     array,
+    constant,
     integer,
     mapping,
     nullable,
@@ -78,7 +80,8 @@ TENSOR = record(
         "file": COUNT,
         "offset": COUNT,
         "bytes": COUNT,
-    }
+    },
+    {"storage": constant("expert")},
 )
 MODEL: Check = record(
     {
@@ -92,7 +95,7 @@ MODEL: Check = record(
     },
     # how many of experts.layers are an MTP head's, loaded only to draft with (0 without; older
     # engines leave it out)
-    {"draft_layers": COUNT},
+    {"draft_layers": COUNT, "source_format": constant("safetensors")},
 )
 
 
@@ -103,9 +106,25 @@ def validate(value: object) -> dict[str, Any]:
     if model["version"] != VERSION:
         raise ContractError(f"model.version must be {VERSION}")
     files = len(model["files"])
+    safetensors = model.get("source_format") == "safetensors"
+    if safetensors:
+        paths = model["files"]
+        if len(set(paths)) != files or any(not Path(path).is_absolute() for path in paths):
+            raise ContractError("model.files must name distinct absolute paths to verified shards")
+    owned: set[int] = set()
     for index, tensor in enumerate(model["tensors"]):
         if tensor["file"] >= files:
             raise ContractError(f"model.tensors[{index}].file names no file")
+        if safetensors:
+            if tensor["offset"] < 8 or not tensor["bytes"]:
+                raise ContractError(f"model.tensors[{index}] lacks a Safetensors payload extent")
+            if "storage" in tensor and model["experts"] is None:
+                raise ContractError(f"model.tensors[{index}] has expert storage without a layout")
+            owned.add(tensor["file"])
+        elif "storage" in tensor:
+            raise ContractError(f"model.tensors[{index}].storage requires Safetensors facts")
+    if safetensors and len(owned) != files:
+        raise ContractError("model.files contains a shard with no verified tensors")
     experts = model["experts"]
     if experts is not None:
         for index, (_, format) in enumerate(experts["layers"]):
@@ -117,7 +136,7 @@ def validate(value: object) -> dict[str, Any]:
 def query(
     binary: str, path: str, run: Run, shards: Sequence[str] = (), head: Optional[str] = None
 ) -> dict[str, Any]:
-    """The facts of the model PATH (a GGUF file or a split model's first shard) from BINARY.
+    """The facts of the model PATH from BINARY, including its verified weight files.
 
     SHARDS are the model's --shard/--ple values, as the server takes them: the facts name
     the files the engine loads the model from, theirs among them. With HEAD, an MTP head

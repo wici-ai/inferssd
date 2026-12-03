@@ -130,6 +130,7 @@ using key = std::pair<std::string, int32_t>;
 struct fixture {
     int latent = 256, hidden = 256, experts = 20, fd = -1;
     ggml_type type = GGML_TYPE_Q3_K, down_type = GGML_TYPE_Q3_K; // up/gate and down payload types
+    uint32_t output_inner_roles = 0; // opt-in expert storage used by raw-BF16 grouped fixtures
     std::map<int, ggml_type> layer_down_types; // a layer's down type where it is not down_type (as Muse Q4_K_S's)
     std::map<int, ggml_type> layer_types;      // a layer's up/gate type where it is not type (as unsloth's UD quants)
     ggml_type gate_type = GGML_TYPE_COUNT;     // the gate's type where it is not up's (as Qwen3.8 UD-IQ1_S's layer 18)
@@ -296,7 +297,7 @@ std::shared_ptr<const ssd::store::expert_layout> fixture::layout(char * error, s
     for (int layer : ids) {
         metadata.push_back(std::make_unique<tensors>(*this, layer));
         const auto & m = *metadata.back();
-        routed.push_back({ layer, { m.role[0], m.role[1], m.role[2] } });
+        routed.push_back({ layer, { m.role[0], m.role[1], m.role[2] }, output_inner_roles });
     }
     try { return test_layout::build(routed, fixture::resolve, this); }
     catch (const std::exception & e) { if (error && size) { std::snprintf(error, size, "%s", e.what()); } return nullptr; }
@@ -1116,7 +1117,7 @@ static void cache_release_test(fixture_inputs & inputs, int threads, int depth) 
             empty.capacity_bytes == full.capacity_bytes, "prefill retained payload or lost capacity configuration");
     // Dedicated arena slots must actually release pages. Allow small allocator and
     // counter noise, but not an allocator retaining the whole payload.
-    require(before >= after && before - after >= bytes - test_resources::anonymous_noise_bytes,
+    require(before >= after && before - after >= bytes - test_resources::anonymous_noise_bytes(),
             "prefill zeroed accounting without releasing anonymous cache pages");
     std::printf("case=cache_prefill_physical_release payload=%llu anonymous_before=%llu anonymous_after=%llu status=PASS\n",
             (unsigned long long) bytes, (unsigned long long) before, (unsigned long long) after);

@@ -31,9 +31,10 @@ LLAMA_API bool llama_ssd_check_environment(char * error, size_t error_size);
 // buffer is left empty; callers can first query with (NULL, 0).
 LLAMA_API size_t llama_ssd_schema_json(char * output, size_t output_size);
 
-// The facts of the model the N_PATHS PATHS name, as the engine would load it, from its files' headers alone: no weight
-// is read and no backend starts. PATHS[0] is a GGUF file or a split model's first shard and the rest are its extra
-// shards, as llama_model_load_from_splits takes them (--shard/--ple). MTP is llama_model_params.mtp: the model as it
+// The facts of the model the N_PATHS PATHS name, as the engine would load it. No weight is read and no backend starts.
+// A verified Preview Safetensors index names the actual checkpoint shards and their physical tensor layouts. For GGUF,
+// PATHS[0] is a GGUF file or the first split shard, with extra shards as llama_model_load_from_splits takes them
+// (--shard/--ple). MTP is llama_model_params.mtp: the GGUF model as it
 // loads to draft with its MTP head (--spec-type draft-mtp), the head's file among the extra shards. One JSON object goes
 // to WRITE: its files, the metadata of the model and its architecture, every tensor it loads (type, shape, file, offset,
 // bytes), for a model with routed experts their layout, and draft_layers, the layers it loads only to draft with (the
@@ -58,7 +59,7 @@ LLAMA_API bool llama_ssd_preload(struct llama_context * ctx);
 LLAMA_API double llama_ssd_sink_time_us(const struct llama_context * ctx);
 
 // Keep this reservation alive until allocation and first touch finish. NULL
-// means refusal. A context without the Linux SSD executor returns a valid no-op
+// means refusal. A context without SSD host admission returns a valid no-op
 // handle. Finish exactly once before destroying the context; false cancels an
 // unmaterialized allocation.
 struct llama_ssd_host_reservation;
