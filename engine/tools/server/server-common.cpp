@@ -1868,18 +1868,21 @@ json oaicompat_chat_params_parse(
         if (n_system > 0 && n_system < inputs.messages.size()) {
             size_t n_chars = 0;
             size_t n_context_chars = 0;
+            size_t n_system_end = 0;
             if (user_context_system && n_system == 2) {
                 n_chars = prefix_chars(1);
                 if (n_chars == 0) {
                     n_chars = merged_prefix_chars(1);
                 }
-                n_context_chars = prefix_chars(n_system);
+                n_system_end = prefix_chars(n_system);
+                n_context_chars = n_system_end;
                 // the environment that opens the conversation, up to its date (SERVER_FIRST_USER_CONTEXT_CHARS)
                 if (first_user_context_chars > 0 && inputs.messages[n_system].role == "user") {
                     n_context_chars = std::max(n_context_chars, words_start_chars(n_system, first_user_context_chars));
                 }
             } else {
                 n_chars = prefix_chars(n_system);
+                n_system_end = n_chars;
                 if (first_user_context_chars > 0 && inputs.messages[n_system].role == "user") {
                     n_context_chars = words_start_chars(n_system, first_user_context_chars);
                 }
@@ -1974,6 +1977,14 @@ json oaicompat_chat_params_parse(
                         const std::string mode = context.substr(0, mode_end);
                         branch.push_back(part_end(render(2, inputs.tools, &mode), std::nullopt));
                         context_branch.push_back(branch.back());
+                    }
+                    // Where the user's system/developer context ends (after user skills, deferred tools, etc.) and
+                    // before the first user turn's <environment_context>. Keeping a branch point here avoids re-prefilling
+                    // large user-owned context (e.g. installed skills) when <cwd> or <workspace_roots> changes across
+                    // conversations on both SWA (Gemma) and hybrid/recurrent (Qwen) models.
+                    if (user_context_data_chars > 0 && n_system_end > n_chars && n_system_end < n_context_chars) {
+                        branch.push_back(n_system_end);
+                        context_branch.push_back(n_system_end);
                     }
                 }
                 // the points inside the prefixes, each once; those in the user's context are also reported apart

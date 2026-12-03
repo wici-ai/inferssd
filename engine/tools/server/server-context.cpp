@@ -7,6 +7,7 @@
 #include "server-queue.h"
 #include "server-ssd-reservation.h"
 #include "inferssd/app-versions.h"
+#include "inferssd/fast-title.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -5088,8 +5089,32 @@ void server_routes::init_routes() {
         auto res = create_response();
         // counted before the body is read, so a request that fails to parse still counts
         return counted(req, [&](const server_usage_request_ptr & usage) {
+        const json raw_body = json::parse(req.body);
+        if (auto fast = server_responses_fast_title(raw_body, meta->model_name)) {
+            res->usage = usage;
+            if (usage) {
+                usage->set_outcome(SERVER_USAGE_COMPLETED);
+            }
+            if (fast->stream) {
+                res->status       = 200;
+                res->content_type = "text/event-stream";
+                res->data         = format_oai_resp_sse(fast->payload);
+                res->next         = [res_this = res.get()](std::string & output) -> bool {
+                    if (!res_this->data.empty()) {
+                        output = std::move(res_this->data);
+                        res_this->data.clear();
+                    }
+                    return false;
+                };
+            } else {
+                res->ok(fast->payload);
+            }
+            SRV_INF("fast title response synthesized (stream = %d, title_bytes = %zu)\n",
+                    fast->stream ? 1 : 0, fast->title.size());
+            return std::move(res);
+        }
         std::vector<raw_buffer> files;
-        json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body), user_agent_of(req));
+        json body = server_chat_convert_responses_to_chatcmpl(raw_body, user_agent_of(req));
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         json body_parsed = oaicompat_chat_params_parse(
