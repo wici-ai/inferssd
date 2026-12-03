@@ -24,7 +24,7 @@ from inferssd.platform.host import (
     spawn_detached,
 )
 from inferssd.platform.policy import Policy
-from inferssd.platform.run_directory import Reservation, reserve
+from inferssd.platform.run_directory import COMMAND_STDOUT, Reservation, reserve
 from inferssd.platform.worker import cleanup_confirmed, save
 
 SERVER_LOG_TAIL_LINES = 10
@@ -123,6 +123,7 @@ class OwnedProcess:
         reservation: Reservation,
         inherited_lock_fd: Optional[int] = None,
         command_mode: bool = False,
+        capture_stdout: bool = False,
     ) -> None:
         if resolution.code != 0 or resolution.needed is not None or not resolution.argv:
             raise ValueError("native launch requires a complete successful resolution")
@@ -146,6 +147,10 @@ class OwnedProcess:
             "policy": asdict(policy),
             "command_mode": command_mode,
         }
+        if capture_stdout:
+            if not command_mode:
+                raise ValueError("separate stdout requires owned command mode")
+            specification["capture_stdout"] = True
         path = self.directory / "runtime.json"
         child_end: Optional[socket.socket] = None
         try:
@@ -255,7 +260,9 @@ class OwnedProcess:
             )
 
 
-def run_owned_command(resolution: Resolution, directory: Path, policy: Policy) -> None:
+def run_owned_command(
+    resolution: Resolution, directory: Path, policy: Policy, *, capture_stdout: bool = False
+) -> Optional[str]:
     """Run a finite command in the same owned resource envelope as a native server."""
     reservation = reserve(str(directory))
     offset = 0
@@ -274,7 +281,12 @@ def run_owned_command(resolution: Resolution, directory: Path, policy: Policy) -
         sys.stderr.flush()
 
     process = OwnedProcess(
-        resolution, str(directory), policy, reservation=reservation, command_mode=True
+        resolution,
+        str(directory),
+        policy,
+        reservation=reservation,
+        command_mode=True,
+        capture_stdout=capture_stdout,
     )
     try:
         while not process.cleanup_unconfirmed.is_set() and (status := process.poll()) is None:
@@ -293,3 +305,4 @@ def run_owned_command(resolution: Resolution, directory: Path, policy: Policy) -
             forward_output()
     if status != 0:
         raise RuntimeError(f"owned command exited with status {status}")
+    return (directory / COMMAND_STDOUT).read_text(encoding="utf-8") if capture_stdout else None

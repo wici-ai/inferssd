@@ -5,7 +5,6 @@ import json
 import sys
 from copy import deepcopy
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 from test_launch_strategy import X86_DRIVE, X86_FILE, X86_GPU
@@ -18,6 +17,7 @@ from inferssd.configuration.settings import parse
 from inferssd.launch.live import LiveArtifacts
 from inferssd.launch.types import Reply, Threads
 from inferssd.machine.characteristics import dumps, load
+from inferssd.platform.policy import Policy
 from inferssd.strategy.derive import Device, WholeGraph, place_graph
 from inferssd.strategy.inputs import read_runtime
 
@@ -103,8 +103,8 @@ def preview(monkeypatch, tmp_path, request):
         "checkpoint_format": "BF16",
     }
 
-    def inspect(argv, **kwargs):
-        assert argv == [
+    def inspect(resolution, directory, policy, *, capture_stdout):
+        assert list(resolution.argv) == [
             "native",
             "--model-facts",
             "--model",
@@ -116,16 +116,17 @@ def preview(monkeypatch, tmp_path, request):
             "--steps",
             "1",
         ]
-        return SimpleNamespace(stdout=json.dumps(native_facts), returncode=0)
+        assert capture_stdout and directory == tmp_path / "model-facts"
+        assert policy.memory_budget_bytes == 48 << 30 and policy.runtime_seconds == 120
+        assert policy.lock_path == str(tmp_path / "data" / "state" / "runtime.lock")
+        assert resolution.scope == ()
+        return json.dumps(native_facts)
 
     class Artifacts:
         strategy_host = None
 
-        def __init__(self, inputs, *, host, machine):
-            self.machine = machine
-            self.native = LiveArtifacts(
-                inputs, host=host, machine=machine, strategy_host=runtime_host
-            )
+        def __init__(self, inputs, *, host):
+            self.native = LiveArtifacts(inputs, host=host, strategy_host=runtime_host)
 
         def __call__(self, fact):
             if fact.name in ("cgroup_v2", "gpu_available"):
@@ -145,7 +146,9 @@ def preview(monkeypatch, tmp_path, request):
             return self.native(fact)
 
     monkeypatch.setattr(magi2, "host_platform", lambda: "linux")
-    monkeypatch.setattr(magi2, "run_captured", inspect)
+    monkeypatch.setattr(app_command, "host_platform", lambda: "linux")
+    monkeypatch.setattr(magi2, "data_directory", lambda: tmp_path / "data")
+    monkeypatch.setattr(magi2, "run_owned_command", inspect)
     monkeypatch.setattr(magi2, "characteristics", lambda *args: dumps(characteristics))
     monkeypatch.setattr(magi2, "LiveArtifacts", Artifacts)
     monkeypatch.setattr(magi2, "memory_limit_bytes", lambda host: 48 << 30)
@@ -291,6 +294,9 @@ def test_preview_rejects_inherited_swap_before_planning(preview, tmp_path, monke
         return read(self, fact)
 
     monkeypatch.setattr(magi2.LiveArtifacts, "__call__", with_swap)
+    monkeypatch.setattr(
+        magi2, "run_owned_command", lambda *_a, **_kw: pytest.fail("unbounded native facts probe")
+    )
     with pytest.raises(ValueError, match="allow no swap"):
         preview_arguments("native", model, 16, 16, 1, None, "CPU", None, tmp_path)
     assert receipts == []
@@ -298,7 +304,6 @@ def test_preview_rejects_inherited_swap_before_planning(preview, tmp_path, monke
 
 @pytest.mark.parametrize("platform", ("linux", "windows", "darwin"))
 def test_preview_uses_shared_owned_execution(platform, tmp_path, monkeypatch):
-    monkeypatch.setattr(magi2, "data_directory", lambda: tmp_path / "data")
     monkeypatch.setattr(app_command, "host_platform", lambda: platform)
     memory = 48 << 30
     scope = (
@@ -315,9 +320,13 @@ def test_preview_uses_shared_owned_execution(platform, tmp_path, monkeypatch):
         if platform == "linux"
         else ()
     )
-    planned = magi2.PreviewLaunch(("--threads", "2"), scope, memory)
+    policy = Policy.read(
+        app_command.default_policy(tmp_path / "data" / "state", memory_bytes=memory)
+    )
+    planned = magi2.PreviewLaunch(("--threads", "2"), scope, policy)
 
-    def owned(resolution, directory, policy):
+    def owned(resolution, directory, policy, *, capture_stdout):
+        assert not capture_stdout
         assert directory == tmp_path / "owner"
         assert resolution.argv == ("native", "--model", "model", "--threads", "2")
         assert resolution.scope == scope
@@ -477,8 +486,9 @@ def test_preview_passes_actual_prompt_files_to_staged_admission(preview, tmp_pat
     positive.write_text("word " * 1025, encoding="utf-8")
     negative.write_text("", encoding="utf-8")
 
-    def inspect(argv, **kwargs):
-        assert argv[10:] == [
+    def inspect(resolution, _directory, _policy, *, capture_stdout):
+        assert capture_stdout
+        assert list(resolution.argv[10:]) == [
             "--text-encoder",
             str(encoder),
             "--prompt-file",
@@ -488,9 +498,9 @@ def test_preview_passes_actual_prompt_files_to_staged_admission(preview, tmp_pat
         ]
         assert len(positive.read_text(encoding="utf-8").split()) == 1025
         assert negative.read_text(encoding="utf-8") == ""
-        return SimpleNamespace(stdout=json.dumps(found), returncode=0)
+        return json.dumps(found)
 
-    monkeypatch.setattr(magi2, "run_captured", inspect)
+    monkeypatch.setattr(magi2, "run_owned_command", inspect)
     found["devices"][1]["staged_working_bytes"] = 10 << 30
 
     def get_plan():

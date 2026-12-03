@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Optional, Protocol
 
@@ -36,6 +37,7 @@ from inferssd.platform.host import (
 from inferssd.platform.policy import Policy
 from inferssd.platform.process import Process
 from inferssd.platform.resources import scope_pids
+from inferssd.platform.run_directory import COMMAND_STDOUT
 from inferssd.platform.windows.process import JobScope
 
 # The memory samples a run keeps. A server is sampled twice a second for as long as it runs, which
@@ -318,12 +320,18 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
         if Path(policy.stop_path).exists() or (out / "STOP").exists():
             raise InterruptedError("STOP exists before native launch")
         save(out / "resources-before.json", runtime.prepare())
-        with (out / "server.log").open("ab") as log:
+        with ExitStack() as files:
+            log = files.enter_context((out / "server.log").open("ab"))
+            capture = (
+                specification.get("command_mode") is True
+                and specification.get("capture_stdout") is True
+            )
+            stdout = files.enter_context((out / COMMAND_STDOUT).open("xb")) if capture else log
             child = spawn_owned(
                 specification["argv"],
                 env=server_environment,
-                stdout=log,
-                stderr=subprocess.STDOUT,
+                stdout=stdout,
+                stderr=log if capture else subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
                 start_new_session=True,
                 pass_fds=(lease.fd,),

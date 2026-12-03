@@ -8,12 +8,15 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+COMMAND_STDOUT = "command.stdout"
+
 RESERVED = (
     "settings.ssd",
     "strategy.json",
     "native-events.jsonl",
     "server.log",
     "server.log.gz",
+    COMMAND_STDOUT,
     "runtime.json",
     "owner.log",
     "ownership.json",

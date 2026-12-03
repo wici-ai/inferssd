@@ -32,7 +32,6 @@ from inferssd.launch.typed import (
     validate_execution_settings,
 )
 from inferssd.launch.types import Fact, LaunchInput, Reply, Resolution, State, Threads
-from inferssd.platform.captured_command import run_captured
 from inferssd.platform.policy import Policy
 from inferssd.strategy.derive import Device, WholeGraph
 from inferssd.strategy.inputs import memory_limit_bytes, model_facts_from
@@ -54,7 +53,7 @@ class _LiveStrategy(State):
 class PreviewLaunch:
     arguments: tuple[str, ...]
     scope: tuple[str, ...]
-    memory_bytes: int
+    policy: Policy
 
 
 def plan_launch(
@@ -74,6 +73,21 @@ def plan_launch(
 ) -> PreviewLaunch:
     platform = host_platform()
     model = model.expanduser().resolve(strict=True)
+    inputs = LaunchInput("", tuple(os.environ.items()), profile="magi2-preview", mode="video")
+    artifacts = LiveArtifacts(inputs, host=NativeHost())
+    memory = memory_limit_bytes(artifacts.strategy_host) or physical_memory()
+    state = _LiveStrategy(inputs, artifacts)
+    reject_legacy_environment(state.env)
+    scope = execution_scope(state, platform, memory)
+    settings = parse(
+        settings_file.read_text(encoding="utf-8") if settings_file is not None else None,
+        str(settings_file) if settings_file is not None else "",
+        platform=platform,
+    )
+    state_directory = (data_directory() / "state").resolve()
+    state_directory.mkdir(parents=True, exist_ok=True)
+    policy = Policy.read(default_policy(state_directory, memory_bytes=memory))
+    launch = PreviewLaunch((), tuple(scope), policy)
     command = [
         native,
         "--model-facts",
@@ -90,11 +104,17 @@ def plan_launch(
         command.extend(("--text-encoder", str(text_encoder), "--prompt-file", str(prompt_file)))
         if negative_prompt_file is not None:
             command.extend(("--negative-prompt-file", str(negative_prompt_file)))
-    result = run_captured(command, timeout=120)
-    if result.returncode:
-        detail = result.stderr.strip().splitlines()
-        raise ValueError(detail[-1] if detail else "native Preview checkpoint inspection failed")
-    found = json.loads(result.stdout)
+    # Private/non-streaming backends measure by reserving real buffers. The owned probe
+    # must finish and release them before the generation process enters the same envelope.
+    result = run_native(
+        command,
+        replace(launch, policy=replace(policy, runtime_seconds=120)),
+        staging / "model-facts",
+        capture_stdout=True,
+    )
+    if result is None:
+        raise RuntimeError("native Preview checkpoint inspection did not capture its facts")
+    found = json.loads(result)
     facts = model_facts_from(found["model"])
     # The native reader validated the shards. Resolve their paths for the shared drive profile,
     # including models whose index and shard symlinks live on different storage.
@@ -110,18 +130,7 @@ def plan_launch(
     )
     gpu_backends = tuple(dict.fromkeys(candidate.backend for candidate in candidates))
     probes = probe_paths(platform, native, None, "", os.path.isfile)
-    machine = characteristics(MachineSource(), platform, paths, probes)
-    inputs = LaunchInput("", tuple(os.environ.items()), profile="magi2-preview", mode="video")
-    artifacts = LiveArtifacts(inputs, host=NativeHost(), machine=machine)
-    memory = memory_limit_bytes(artifacts.strategy_host) or physical_memory()
-    settings = parse(
-        settings_file.read_text(encoding="utf-8") if settings_file is not None else None,
-        str(settings_file) if settings_file is not None else "",
-        platform=platform,
-    )
-    state = _LiveStrategy(inputs, artifacts)
-    reject_legacy_environment(state.env)
-    scope = execution_scope(state, platform, memory)
+    artifacts.machine = characteristics(MachineSource(), platform, paths, probes)
     planned = plan(
         state,
         platform,
@@ -173,13 +182,12 @@ def plan_launch(
     for flag, ids in (("--cpu-mask", pools.cpus), ("--decode-cpu-mask", pools.decode_cpus)):
         if ids:
             arguments.extend((flag, hex(sum(1 << cpu for cpu in ids))))
-    return PreviewLaunch(tuple(arguments), tuple(scope), memory)
+    return replace(launch, arguments=tuple(arguments))
 
 
-def run_native(command: Sequence[str], planned: PreviewLaunch, directory: Path) -> None:
-    state = (data_directory() / "state").resolve()
-    state.mkdir(parents=True, exist_ok=True)
-    policy = Policy.read(default_policy(state, memory_bytes=planned.memory_bytes))
+def run_native(
+    command: Sequence[str], planned: PreviewLaunch, directory: Path, *, capture_stdout: bool = False
+) -> Optional[str]:
     resolution = Resolution(
         argv=tuple(command) + planned.arguments,
         assigned_environment=(),
@@ -190,7 +198,7 @@ def run_native(command: Sequence[str], planned: PreviewLaunch, directory: Path) 
         needed=None,
         code=0,
     )
-    run_owned_command(resolution, directory, policy)
+    return run_owned_command(resolution, directory, planned.policy, capture_stdout=capture_stdout)
 
 
 def launch(arguments: Sequence[str]) -> int:

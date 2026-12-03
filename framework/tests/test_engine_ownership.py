@@ -288,6 +288,41 @@ def test_finite_controller_returns_without_stopping_a_quarantined_guardian(
     assert calls == (["detach"] if outcome == "unconfirmed" else ["stop", "detach"])
 
 
+def test_owned_worker_keeps_command_stdout_separate_from_diagnostics(tmp_path, monkeypatch):
+    child = SimpleNamespace(pid=412, returncode=0, poll=lambda: 0)
+    machine = SimpleNamespace(baseline=None, scope=None, prepare=lambda: {})
+    lease = SimpleNamespace(fd=3, close=lambda: None)
+
+    def spawn(_arguments, *, stdout, stderr, **_kwargs):
+        assert stdout is not stderr
+        stdout.write(b'{"measured_workspace_bytes":17}\n')
+        stderr.write(b"probe diagnostic\n")
+        return child
+
+    monkeypatch.setenv("INFERSSD_INTERNAL_SERVER_ENV", "{}")
+    monkeypatch.setattr(worker, "Resources", lambda _policy: machine)
+    monkeypatch.setattr(worker, "Lease", lambda _socket, **_kwargs: lease)
+    monkeypatch.setattr(worker, "spawn_owned", spawn)
+    monkeypatch.setattr(
+        worker,
+        "stop_owned",
+        lambda *_args: {"group_gone": True, "forced_kill": False, "orphaned_descendants": False},
+    )
+    result = worker.run_worker(
+        argparse.Namespace(socket="probe", lock_dev=1, lock_ino=2),
+        {
+            "directory": str(tmp_path),
+            "argv": ["probe"],
+            "command_mode": True,
+            "capture_stdout": True,
+        },
+        policy(tmp_path),
+    )
+    assert result == 0 and worker.cleanup_confirmed(tmp_path / "ownership.json")
+    assert json.loads((tmp_path / "command.stdout").read_text()) == {"measured_workspace_bytes": 17}
+    assert (tmp_path / "server.log").read_text() == "probe diagnostic\n"
+
+
 @pytest.mark.parametrize(
     "reason", ["stop", "resource", "disconnect", "exited", "spawn", "environment"]
 )

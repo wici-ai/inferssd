@@ -104,8 +104,9 @@ def main():
         if staging is not None:
             from inferssd.platform.worker import cleanup_confirmed
 
-            owner = staging / "run"
-            if not (owner / "runtime.json").exists() or cleanup_confirmed(owner / "ownership.json"):
+            owners = (staging / "model-facts", staging / "run")
+            if all(not (owner / "runtime.json").exists() or cleanup_confirmed(owner / "ownership.json")
+                   for owner in owners):
                 shutil.rmtree(staging)
     return 0
 
