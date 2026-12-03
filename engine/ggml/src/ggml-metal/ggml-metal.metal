@@ -3147,6 +3147,317 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_t;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_t kernel_top_k_mask<float>;
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_t kernel_top_k_mask<half>;
 
+// GGML_OP_LIGHTNING_INDEXER
+// K_TYPE: 0=F32, 1=F16, 2=BF16, 3=Q8_0
+template<int K_TYPE>
+static inline float li_load_k1(device const char * k_row, int d) {
+    if (K_TYPE == 0) {
+        return ((device const float *) k_row)[d];
+    } else if (K_TYPE == 1) {
+        return float(((device const half *) k_row)[d]);
+    } else if (K_TYPE == 2) {
+        return as_type<float>(uint32_t(((device const uint16_t *) k_row)[d]) << 16);
+    } else {
+        device const block_q8_0 * blk = (device const block_q8_0 *) k_row + (d >> 5);
+        return float(blk->d) * float(blk->qs[d & 31]);
+    }
+}
+
+template<int K_TYPE>
+static inline float4 li_load_k4(device const char * k_row, int d) {
+    if (K_TYPE == 0) {
+        device const float * p = (device const float *) k_row + d;
+        return float4(p[0], p[1], p[2], p[3]);
+    } else if (K_TYPE == 1) {
+        device const half * p = (device const half *) k_row + d;
+        return float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));
+    } else if (K_TYPE == 2) {
+        device const uint16_t * p = (device const uint16_t *) k_row + d;
+        return float4(
+            as_type<float>(uint32_t(p[0]) << 16),
+            as_type<float>(uint32_t(p[1]) << 16),
+            as_type<float>(uint32_t(p[2]) << 16),
+            as_type<float>(uint32_t(p[3]) << 16));
+    } else {
+        device const block_q8_0 * blk = (device const block_q8_0 *) k_row + (d >> 5);
+        const int iq = d & 31;
+        const float sc = float(blk->d);
+        return float4(
+            float(blk->qs[iq + 0]),
+            float(blk->qs[iq + 1]),
+            float(blk->qs[iq + 2]),
+            float(blk->qs[iq + 3])) * sc;
+    }
+}
+
+template<int K_TYPE>
+static inline void li_load_k16(device const char * k_row, int d0, threadgroup float * dst) {
+    if (K_TYPE == 0) {
+        device const float * p = (device const float *) k_row + d0;
+        FOR_UNROLL (int i = 0; i < 16; ++i) {
+            dst[i] = p[i];
+        }
+    } else if (K_TYPE == 1) {
+        device const half * p = (device const half *) k_row + d0;
+        FOR_UNROLL (int i = 0; i < 16; ++i) {
+            dst[i] = float(p[i]);
+        }
+    } else if (K_TYPE == 2) {
+        device const uint16_t * p = (device const uint16_t *) k_row + d0;
+        FOR_UNROLL (int i = 0; i < 16; ++i) {
+            dst[i] = as_type<float>(uint32_t(p[i]) << 16);
+        }
+    } else {
+        device const block_q8_0 * blk = (device const block_q8_0 *) k_row + (d0 >> 5);
+        const int iq0 = d0 & 31;
+        const float sc = float(blk->d);
+        FOR_UNROLL (int i = 0; i < 16; ++i) {
+            dst[i] = float(blk->qs[iq0 + i]) * sc;
+        }
+    }
+}
+
+template<int K_TYPE>
+kernel void kernel_lightning_indexer_vec(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        uint   sgitg[[simdgroup_index_in_threadgroup]],
+        uint   tiisg[[thread_index_in_simdgroup]],
+        uint   nsg  [[simdgroups_per_threadgroup]]) {
+    const int ik = (int) tgpig.x;
+    const int t  = (int) tgpig.y;
+    const int s  = (int) tgpig.z;
+    if (ik >= args.n_kv || t >= args.n_tokens || s >= args.n_stream) {
+        return;
+    }
+
+    const int sm = s % args.nem3;
+    const float m_val = float(((device const half *) (m + (uint64_t) t * args.nbm1 + (uint64_t) sm * args.nbm3))[ik]);
+    if (m_val == -INFINITY) {
+        if (sgitg == 0 && tiisg == 0) {
+            ((device float *) (dst + (uint64_t) t * args.nbd1 + (uint64_t) s * args.nbd3))[ik] = -INFINITY;
+        }
+        return;
+    }
+
+    device const char  * k_row    = k + (uint64_t) ik * args.nbk2 + (uint64_t) s * args.nbk3;
+    device const char  * q_t_base = q + (uint64_t) t  * args.nbq2 + (uint64_t) s * args.nbq3;
+    device const float * w_row    = (device const float *) (w + (uint64_t) t * args.nbw1 + (uint64_t) s * args.nbw3);
+
+    float score = 0.0f;
+
+    if (args.n_embd == 128) {
+        const int d4 = (int) tiisg * 4;
+        const float4 k4 = li_load_k4<K_TYPE>(k_row, d4);
+        for (int h = (int) sgitg; h < args.n_head; h += (int) nsg) {
+            device const float * qf = (device const float *) (q_t_base + (uint64_t) h * args.nbq1) + d4;
+            const float4 q4 = float4(qf[0], qf[1], qf[2], qf[3]);
+            const float qk = simd_sum(dot(q4, k4));
+            if (tiisg == 0) {
+                score += MAX(qk, 0.0f) * w_row[h];
+            }
+        }
+    } else {
+        for (int h = (int) sgitg; h < args.n_head; h += (int) nsg) {
+            device const float * qf = (device const float *) (q_t_base + (uint64_t) h * args.nbq1);
+            float partial = 0.0f;
+            for (int d = (int) tiisg; d < args.n_embd; d += N_SIMDWIDTH) {
+                partial += qf[d] * li_load_k1<K_TYPE>(k_row, d);
+            }
+            const float qk = simd_sum(partial);
+            if (tiisg == 0) {
+                score += MAX(qk, 0.0f) * w_row[h];
+            }
+        }
+    }
+
+    if (nsg == 1) {
+        if (tiisg == 0) {
+            ((device float *) (dst + (uint64_t) t * args.nbd1 + (uint64_t) s * args.nbd3))[ik] = score + m_val;
+        }
+    } else {
+        threadgroup float s_sum[32];
+        if (tiisg == 0) {
+            s_sum[sgitg] = score;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg == 0 && tiisg == 0) {
+            float total = 0.0f;
+            for (uint i = 0; i < nsg; ++i) {
+                total += s_sum[i];
+            }
+            ((device float *) (dst + (uint64_t) t * args.nbd1 + (uint64_t) s * args.nbd3))[ik] = total + m_val;
+        }
+    }
+}
+
+template<int K_TYPE>
+kernel void kernel_lightning_indexer_mm(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        uint   tpitg[[thread_index_in_threadgroup]]) {
+    threadgroup float s_k[16 * 128];
+    threadgroup float s_q[4 * 8 * 32];
+    threadgroup float s_tmp[4 * 8 * 16];
+    threadgroup int   s_active[4];
+
+    const uint sgitg = tpitg >> 5;
+    const uint tiisg = tpitg & 31;
+
+    const int ik0 = (int) tgpig.x * 16;
+    const int t0  = (int) tgpig.y * 32;
+    const int s   = (int) tgpig.z;
+    const int sm  = s % args.nem3;
+
+    const int r   = (int) (tiisg >> 2);        // 0..7
+    const int c0  = (int) ((tiisg & 3) << 2);  // 0, 4, 8, 12
+    const int t_g = t0 + (int) sgitg * 8 + r;
+    const bool t_valid = (t_g < args.n_tokens);
+
+    float mv0 = -INFINITY;
+    float mv1 = -INFINITY;
+    float mv2 = -INFINITY;
+    float mv3 = -INFINITY;
+    if (t_valid) {
+        device const half * m_row = (device const half *) (m + (uint64_t) t_g * args.nbm1 + (uint64_t) sm * args.nbm3);
+        if (ik0 + c0 + 0 < args.n_kv) mv0 = float(m_row[ik0 + c0 + 0]);
+        if (ik0 + c0 + 1 < args.n_kv) mv1 = float(m_row[ik0 + c0 + 1]);
+        if (ik0 + c0 + 2 < args.n_kv) mv2 = float(m_row[ik0 + c0 + 2]);
+        if (ik0 + c0 + 3 < args.n_kv) mv3 = float(m_row[ik0 + c0 + 3]);
+    }
+
+    const bool sg_active = simd_any(mv0 != -INFINITY || mv1 != -INFINITY || mv2 != -INFINITY || mv3 != -INFINITY);
+    if (tiisg == 0) {
+        s_active[sgitg] = sg_active ? 1 : 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if ((s_active[0] | s_active[1] | s_active[2] | s_active[3]) == 0) {
+        if (t_valid) {
+            device float * d_row = (device float *) (dst + (uint64_t) t_g * args.nbd1 + (uint64_t) s * args.nbd3);
+            if (ik0 + c0 + 0 < args.n_kv) d_row[ik0 + c0 + 0] = -INFINITY;
+            if (ik0 + c0 + 1 < args.n_kv) d_row[ik0 + c0 + 1] = -INFINITY;
+            if (ik0 + c0 + 2 < args.n_kv) d_row[ik0 + c0 + 2] = -INFINITY;
+            if (ik0 + c0 + 3 < args.n_kv) d_row[ik0 + c0 + 3] = -INFINITY;
+        }
+        return;
+    }
+
+    // Cooperative load of K[16, 128] into threadgroup memory (reused across all heads and 32 tokens)
+    const int k_row_idx = (int) (tpitg >> 3);       // 0..15
+    const int k_d0      = (int) ((tpitg & 7) << 4); // 0, 16, ..., 112
+    threadgroup float * sk_dst = s_k + k_row_idx * 128 + k_d0;
+    if (ik0 + k_row_idx < args.n_kv) {
+        device const char * k_row = k + (uint64_t) (ik0 + k_row_idx) * args.nbk2 + (uint64_t) s * args.nbk3;
+        li_load_k16<K_TYPE>(k_row, k_d0, sk_dst);
+    } else {
+        FOR_UNROLL (int i = 0; i < 16; ++i) {
+            sk_dst[i] = 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!sg_active) {
+        if (t_valid) {
+            device float * d_row = (device float *) (dst + (uint64_t) t_g * args.nbd1 + (uint64_t) s * args.nbd3);
+            if (ik0 + c0 + 0 < args.n_kv) d_row[ik0 + c0 + 0] = -INFINITY;
+            if (ik0 + c0 + 1 < args.n_kv) d_row[ik0 + c0 + 1] = -INFINITY;
+            if (ik0 + c0 + 2 < args.n_kv) d_row[ik0 + c0 + 2] = -INFINITY;
+            if (ik0 + c0 + 3 < args.n_kv) d_row[ik0 + c0 + 3] = -INFINITY;
+        }
+        return;
+    }
+
+    threadgroup float * sq_sg = s_q   + sgitg * (8 * 32);
+    threadgroup float * st_sg = s_tmp + sgitg * (8 * 16);
+
+    const int q_c = (int) ((tiisg & 3) << 3); // 0, 8, 16, 24
+    device const char  * q_t_base = q + (uint64_t) t_g * args.nbq2 + (uint64_t) s * args.nbq3;
+    device const float * w_row    = (device const float *) (w + (uint64_t) t_g * args.nbw1 + (uint64_t) s * args.nbw3);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+
+    for (int h = 0; h < args.n_head; ++h) {
+        simdgroup_float8x8 mc0 = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        simdgroup_float8x8 mc1 = make_filled_simdgroup_matrix<float, 8>(0.0f);
+
+        device const float * qf_h = (device const float *) (q_t_base + (uint64_t) h * args.nbq1);
+
+        FOR_UNROLL (int d0 = 0; d0 < 128; d0 += 32) {
+            threadgroup float * sq_lane = sq_sg + r * 32 + q_c;
+            if (t_valid) {
+                device const float * qsrc = qf_h + d0 + q_c;
+                FOR_UNROLL (int i = 0; i < 8; ++i) {
+                    sq_lane[i] = qsrc[i];
+                }
+            } else {
+                FOR_UNROLL (int i = 0; i < 8; ++i) {
+                    sq_lane[i] = 0.0f;
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            FOR_UNROLL (int dd = 0; dd < 32; dd += 8) {
+                simdgroup_float8x8 ma;
+                simdgroup_float8x8 mb0;
+                simdgroup_float8x8 mb1;
+                simdgroup_load(ma,  sq_sg + dd,              32,  0, false);
+                simdgroup_load(mb0, s_k + 0 * 128 + d0 + dd, 128, 0, true);
+                simdgroup_load(mb1, s_k + 8 * 128 + d0 + dd, 128, 0, true);
+                simdgroup_multiply_accumulate(mc0, ma, mb0, mc0);
+                simdgroup_multiply_accumulate(mc1, ma, mb1, mc1);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        simdgroup_store(mc0, st_sg + 0, 16, 0, false);
+        simdgroup_store(mc1, st_sg + 8, 16, 0, false);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (t_valid) {
+            const float wh = w_row[h];
+            acc0 += MAX(st_sg[r * 16 + c0 + 0], 0.0f) * wh;
+            acc1 += MAX(st_sg[r * 16 + c0 + 1], 0.0f) * wh;
+            acc2 += MAX(st_sg[r * 16 + c0 + 2], 0.0f) * wh;
+            acc3 += MAX(st_sg[r * 16 + c0 + 3], 0.0f) * wh;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (t_valid) {
+        device float * d_row = (device float *) (dst + (uint64_t) t_g * args.nbd1 + (uint64_t) s * args.nbd3);
+        if (ik0 + c0 + 0 < args.n_kv) d_row[ik0 + c0 + 0] = (mv0 == -INFINITY) ? -INFINITY : (acc0 + mv0);
+        if (ik0 + c0 + 1 < args.n_kv) d_row[ik0 + c0 + 1] = (mv1 == -INFINITY) ? -INFINITY : (acc1 + mv1);
+        if (ik0 + c0 + 2 < args.n_kv) d_row[ik0 + c0 + 2] = (mv2 == -INFINITY) ? -INFINITY : (acc2 + mv2);
+        if (ik0 + c0 + 3 < args.n_kv) d_row[ik0 + c0 + 3] = (mv3 == -INFINITY) ? -INFINITY : (acc3 + mv3);
+    }
+}
+
+typedef decltype(kernel_lightning_indexer_vec<0>) kernel_lightning_indexer_vec_t;
+template [[host_name("kernel_lightning_indexer_vec_f32")]]  kernel kernel_lightning_indexer_vec_t kernel_lightning_indexer_vec<0>;
+template [[host_name("kernel_lightning_indexer_vec_f16")]]  kernel kernel_lightning_indexer_vec_t kernel_lightning_indexer_vec<1>;
+template [[host_name("kernel_lightning_indexer_vec_bf16")]] kernel kernel_lightning_indexer_vec_t kernel_lightning_indexer_vec<2>;
+template [[host_name("kernel_lightning_indexer_vec_q8_0")]] kernel kernel_lightning_indexer_vec_t kernel_lightning_indexer_vec<3>;
+
+typedef decltype(kernel_lightning_indexer_mm<0>) kernel_lightning_indexer_mm_t;
+template [[host_name("kernel_lightning_indexer_mm_f32")]]  kernel kernel_lightning_indexer_mm_t kernel_lightning_indexer_mm<0>;
+template [[host_name("kernel_lightning_indexer_mm_f16")]]  kernel kernel_lightning_indexer_mm_t kernel_lightning_indexer_mm<1>;
+template [[host_name("kernel_lightning_indexer_mm_bf16")]] kernel kernel_lightning_indexer_mm_t kernel_lightning_indexer_mm<2>;
+template [[host_name("kernel_lightning_indexer_mm_q8_0")]] kernel kernel_lightning_indexer_mm_t kernel_lightning_indexer_mm<3>;
+
 kernel void kernel_argmax_f32(
         constant ggml_metal_kargs_argmax & args,
         device   const char * src0,

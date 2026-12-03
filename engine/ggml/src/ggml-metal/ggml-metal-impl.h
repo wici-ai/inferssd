@@ -1221,6 +1221,26 @@ typedef struct {
 } ggml_metal_kargs_top_k_mask;
 
 typedef struct {
+     int32_t n_embd;
+     int32_t n_head;
+     int32_t n_tokens;
+     int32_t n_kv;
+     int32_t n_stream;
+     int32_t nem3;
+    uint64_t nbq1;
+    uint64_t nbq2;
+    uint64_t nbq3;
+    uint64_t nbk2;
+    uint64_t nbk3;
+    uint64_t nbw1;
+    uint64_t nbw3;
+    uint64_t nbm1;
+    uint64_t nbm3;
+    uint64_t nbd1;
+    uint64_t nbd3;
+} ggml_metal_kargs_lightning_indexer;
+
+typedef struct {
      int32_t n_tokens;
      int32_t n_iter;
        float eps;

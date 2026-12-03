@@ -481,6 +481,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_top_k_mask(ctx, idx);
             } break;
+        case GGML_OP_LIGHTNING_INDEXER:
+            {
+                n_fuse = ggml_metal_op_lightning_indexer(ctx, idx);
+            } break;
         case GGML_OP_DSV4_HC_COMB:
             {
                 n_fuse = ggml_metal_op_dsv4_hc_comb(ctx, idx);
@@ -4570,6 +4574,74 @@ int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),                    6);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, (int) nrows, 1, 1, nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * q = op->src[0];
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * w = op->src[2];
+    const ggml_tensor * m = op->src[3];
+
+    const int32_t n_embd   = (int32_t) q->ne[0];
+    const int32_t n_head   = (int32_t) q->ne[1];
+    const int32_t n_tokens = (int32_t) q->ne[2];
+    const int32_t n_stream = (int32_t) q->ne[3];
+    const int32_t n_kv     = (int32_t) k->ne[2];
+    const int32_t nem3     = (int32_t) m->ne[3];
+
+    if (n_tokens == 0 || n_kv == 0 || n_stream == 0) {
+        return 1;
+    }
+
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+    const bool use_mm = props_dev->has_simdgroup_mm && n_embd == 128 && n_tokens >= 8;
+
+    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(lib, op, use_mm);
+
+    ggml_metal_kargs_lightning_indexer args = {
+        /*.n_embd   =*/ n_embd,
+        /*.n_head   =*/ n_head,
+        /*.n_tokens =*/ n_tokens,
+        /*.n_kv     =*/ n_kv,
+        /*.n_stream =*/ n_stream,
+        /*.nem3     =*/ nem3,
+        /*.nbq1     =*/ q->nb[1],
+        /*.nbq2     =*/ q->nb[2],
+        /*.nbq3     =*/ q->nb[3],
+        /*.nbk2     =*/ k->nb[2],
+        /*.nbk3     =*/ k->nb[3],
+        /*.nbw1     =*/ w->nb[1],
+        /*.nbw3     =*/ w->nb[3],
+        /*.nbm1     =*/ m->nb[1],
+        /*.nbm3     =*/ m->nb[3],
+        /*.nbd1     =*/ op->nb[1],
+        /*.nbd3     =*/ op->nb[3],
+    };
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(q),  1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(k),  2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),  3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(m),  4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 5);
+
+    if (use_mm) {
+        const int gx = (n_kv + 15) / 16;
+        const int gy = (n_tokens + 31) / 32;
+        ggml_metal_encoder_dispatch_threadgroups(enc, gx, gy, n_stream, 128, 1, 1);
+    } else {
+        const int max_nsg = std::max(1, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) / 32);
+        const int nsg = std::min(max_nsg, n_head >= 16 ? 4 : 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_kv, n_tokens, n_stream, 32 * nsg, 1, 1);
+    }
 
     return 1;
 }

@@ -786,35 +786,71 @@ ggml_tensor * llm_build_deepseek41::build_indexer_mask(
                 (n_comp + DSV41_CANDIDATE_BLOCK_SIZE - 1)/DSV41_CANDIDATE_BLOCK_SIZE, nt);
     }
 
+    auto make_4d = [&](ggml_tensor * q_in, ggml_tensor * w_in) {
+        ggml_tensor * q4 = ggml_view_4d(ctx0, q_in,
+                q_in->ne[0], q_in->ne[1], q_in->ne[2]/n_stream, n_stream,
+                q_in->nb[1], q_in->nb[2], q_in->nb[3]/n_stream, 0);
+        ggml_tensor * w4 = ggml_view_4d(ctx0, w_in,
+                w_in->ne[0], w_in->ne[1]/n_stream, w_in->ne[2], n_stream,
+                w_in->nb[1], w_in->nb[2]/n_stream, w_in->nb[3]/n_stream, 0);
+        return std::pair<ggml_tensor *, ggml_tensor *>{ q4, w4 };
+    };
+
+    // Use fused lightning_indexer when supported by the layer's device; it avoids materializing
+    // the [n_comp, n_idx_head, nt] intermediate, so query tiling is unnecessary.
+    ggml_tensor * mask_f16_full = inp_comp.kq_mask->type == GGML_TYPE_F16
+            ? inp_comp.kq_mask
+            : ggml_cast(ctx0, inp_comp.kq_mask, GGML_TYPE_F16);
+    auto [probe_q, probe_w] = make_4d(idx_q, idx_w);
+    ggml_tensor * fused_probe = ggml_lightning_indexer(ctx0, probe_q, idx_k, probe_w, mask_f16_full);
+    const bool fused_indexer = ggml_backend_dev_supports_op(model.dev_layer(il), fused_probe);
+
     // the best n_top_k compressed positions for the queries in q (rows of w, mask)
     auto score_top_k = [&](ggml_tensor * q, ggml_tensor * w, ggml_tensor * mask, int64_t i0) {
-        q = ggml_view_4d(ctx0, q,
-                q->ne[0], q->ne[1], q->ne[2]/n_stream, n_stream,
-                q->nb[1], q->nb[2], q->nb[3]/n_stream, 0);
-        w = ggml_view_4d(ctx0, w,
-                w->ne[0], w->ne[1]/n_stream, w->ne[2], n_stream,
-                w->nb[1], w->nb[2]/n_stream, w->nb[3]/n_stream, 0);
+        auto [q4, w4] = make_4d(q, w);
+        q = q4;
+        w = w4;
 
-        q = ggml_permute(ctx0, q, 0, 2, 1, 3);
-        ggml_tensor * k = ggml_permute(ctx0, idx_k, 0, 2, 1, 3);
+        ggml_tensor * raw   = nullptr;
+        ggml_tensor * score = nullptr;
 
-        ggml_tensor * score = ggml_mul_mat(ctx0, k, q);
-        score = ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3));
+        if (fused_indexer) {
+            if (candidate && il == DSV41_CANDIDATE_SOURCE) {
+                ggml_tensor * mask_f16 = mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16);
+                raw = ggml_lightning_indexer(ctx0, q, idx_k, w, ggml_fill(ctx0, mask_f16, 0.0f));
+                if (mask->type != raw->type) {
+                    mask = ggml_cast(ctx0, mask, raw->type);
+                }
+                score = ggml_add(ctx0, raw, mask);
+            } else {
+                ggml_tensor * mask_f16 = mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16);
+                score = (i0 == 0 && mask == inp_comp.kq_mask)
+                        ? fused_probe
+                        : ggml_lightning_indexer(ctx0, q, idx_k, w, mask_f16);
+            }
+            cb(score, "idx_score", il);
+        } else {
+            q = ggml_permute(ctx0, q, 0, 2, 1, 3);
+            ggml_tensor * k = ggml_permute(ctx0, idx_k, 0, 2, 1, 3);
 
-        score = ggml_relu(ctx0, score);
-        score = ggml_mul(ctx0, score, w);
-        score = ggml_sum_rows(ctx0, score);
-        score = ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3));
+            score = ggml_mul_mat(ctx0, k, q);
+            score = ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3));
 
-        // the attention mask is F16 when flash attention is on, and this score is F32. the mask only
-        // ever holds 0 or -inf, so widening it is exact.
-        if (mask->type != score->type) {
-            mask = ggml_cast(ctx0, mask, score->type);
+            score = ggml_relu(ctx0, score);
+            score = ggml_mul(ctx0, score, w);
+            score = ggml_sum_rows(ctx0, score);
+            score = ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3));
+
+            // the attention mask is F16 when flash attention is on, and this score is F32. the mask only
+            // ever holds 0 or -inf, so widening it is exact.
+            if (mask->type != score->type) {
+                mask = ggml_cast(ctx0, mask, score->type);
+            }
+
+            raw = score;
+            score = ggml_add(ctx0, score, mask);
+            cb(score, "idx_score", il);
         }
-
-        ggml_tensor * raw = score;
-        score = ggml_add(ctx0, score, mask);
-        cb(score, "idx_score", il);
 
         if (candidate) {
             if (il == DSV41_CANDIDATE_SOURCE) {
@@ -840,7 +876,9 @@ ggml_tensor * llm_build_deepseek41::build_indexer_mask(
     const int64_t ratio = hparams.dsv4_compress_ratios[il];
     const int64_t max_comp = GGML_PAD((n_ctx_reserve + ratio - 1)/ratio, 256);
     const int64_t n_comp_tile = std::max<int64_t>(n_comp, std::min<int64_t>(n_comp_capacity, max_comp));
-    const int64_t n_tile = n_stream == 1 ? dsv41_indexer_tile_tokens(n_comp_tile, n_idx_head, nt) : nt;
+    const int64_t n_tile = (!fused_indexer && n_stream == 1)
+            ? dsv41_indexer_tile_tokens(n_comp_tile, n_idx_head, nt)
+            : nt;
     // the source's scores are complete once its last tile is scheduled; its readers take the candidates from here
     auto pick_candidates = [&]() {
         if (candidate && il == DSV41_CANDIDATE_SOURCE) {

@@ -427,6 +427,7 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             case GGML_OP_TOP_K:
             case GGML_OP_ROW_MASK:
             case GGML_OP_TOP_K_MASK:
+            case GGML_OP_LIGHTNING_INDEXER:
             case GGML_OP_DSV4_HC_COMB:
             case GGML_OP_DSV4_HC_PRE:
             case GGML_OP_DSV4_HC_POST:
