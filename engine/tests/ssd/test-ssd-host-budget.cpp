@@ -277,7 +277,18 @@ static void dense_wddm_commit() {
     require(empty.spare == 0 && empty.shortage == 0, "a fully paid larger ring and exact headroom need no reclaim");
 }
 
+static void placement_envelopes() {
+    envelopes limits;
+    limits.push({"budget", 6 * 1024 * MiB, 3 * 1024 * MiB});
+    limits.push({"job", 10 * 1024 * MiB, 3 * 1024 * MiB, true});
+    require(limits.placement_room(1024 * MiB) == 3 * 1024 * MiB,
+            "dedicated device allocations do not consume the explicit host envelope");
+    require(limits.placement_room(5 * 1024 * MiB) == 2 * 1024 * MiB,
+            "the fitted device charge consumes the WDDM job envelope");
+}
+
 int main() {
+    placement_envelopes();
     dense_wddm_commit();
     use_tracks_allocation();
     machine();

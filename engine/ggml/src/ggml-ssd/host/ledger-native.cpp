@@ -267,7 +267,7 @@ bool physical(uint64_t & bytes) {
     return true;
 }
 
-bool job_limits(envelopes & out, const gpu_set & gpus) {
+bool job_limits(envelopes & out, const gpu_set & gpus, bool reserve_claimable) {
     BOOL in_job = FALSE;
     if (!IsProcessInJob(GetCurrentProcess(), nullptr, &in_job)) { return false; }
     if (!in_job) { return true; }
@@ -280,14 +280,14 @@ bool job_limits(envelopes & out, const gpu_set & gpus) {
     // The kernel holds both limits against commit, the device memory WDDM charges included, so the video memory this
     // process may still allocate on its discrete adapters counts as used too.
     uint64_t claimable = 0;
-    if ((flags & (JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY)) &&
+    if (reserve_claimable && (flags & (JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY)) &&
             !device_claimable(claimable, gpus)) {
         return false;
     }
     if (flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY) {
         uint64_t used = 0;
         if (!commit_use(used)) { return false; }
-        out.push({"job process", uint64_t(limits.ProcessMemoryLimit), add(used, claimable)});
+        out.push({"job process", uint64_t(limits.ProcessMemoryLimit), add(used, claimable), true});
     }
     if (flags & JOB_OBJECT_LIMIT_JOB_MEMORY) {
         // JobMemory is the commit of every process in the job now; the extended limits carry only its peak.
@@ -295,7 +295,7 @@ bool job_limits(envelopes & out, const gpu_set & gpus) {
         if (!QueryInformationJobObject(nullptr, JobObjectLimitViolationInformation, &job, sizeof(job), nullptr)) {
             return false;
         }
-        out.push({"job", uint64_t(limits.JobMemoryLimit), add(uint64_t(job.JobMemory), claimable)});
+        out.push({"job", uint64_t(limits.JobMemoryLimit), add(uint64_t(job.JobMemory), claimable), true});
     }
     return true;
 }
@@ -361,7 +361,7 @@ bool physical(uint64_t & bytes) {
     return true;
 }
 
-bool job_limits(envelopes &, const gpu_set &) { return true; }
+bool job_limits(envelopes &, const gpu_set &, bool) { return true; }
 
 #endif
 

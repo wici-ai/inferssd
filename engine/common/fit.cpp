@@ -179,6 +179,7 @@ static void common_params_fit_impl(
     dmds_t dmds_full = common_get_device_memory_data(paths_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
     const size_t nd = devs.size(); // number of devices
     if (auto_host_limit) {
+        llama_ssd_bound_host_fit(cparams->ssd_options, 0, *auto_host_limit);
         uint64_t live;
         if (llama_ssd_host_room(live)) {
             *auto_host_limit = std::min(*auto_host_limit, live);
@@ -879,6 +880,7 @@ uint64_t common_auto_weight_budget(const common_params & params,
         }
     }
 
+    llama_ssd_bound_host_fit(cparams.ssd_options, device_commit, available);
     uint64_t live;
     if (llama_ssd_host_room_after_device_fit(live, device_commit)) {
         available = std::min(available, live);

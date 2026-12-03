@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "options.h"
+#include "../llama-ext.h"
+#if defined(__APPLE__) || defined(_WIN32)
+#include "ggml-ssd/host/ledger-native.h"
+#endif
 #include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/gpu/transport.h"
 #if defined(LLAMA_SSD_STORE)
@@ -106,6 +110,27 @@ void llama_ssd_options_free(llama_ssd_options * options) { delete options; }
 
 bool llama_ssd_options_has_experts(const llama_ssd_options * options) {
     return options && !options->settings.sources()->empty();
+}
+
+void llama_ssd_bound_host_fit(const llama_ssd_options * options, uint64_t planned_device_commit, uint64_t & available) {
+#if defined(__APPLE__) || defined(_WIN32)
+    if (!options) { return; }
+    ssd::host::native_ledger ledger;
+    if (const auto * budget = options->settings.integer("host.budget_mib")) {
+        ledger.budget = *budget << 20;
+    }
+    ssd::host::envelopes limits;
+    // The fitter measures the exact device plan. Do not pre-charge every byte
+    // WDDM could eventually claim as the cache's long-term envelope does.
+    if (!ledger.limits(limits, false)) {
+        throw std::runtime_error("cannot read the process envelope for automatic SSD weight placement");
+    }
+    available = std::min(available, limits.placement_room(planned_device_commit));
+#else
+    GGML_UNUSED(options);
+    GGML_UNUSED(planned_device_commit);
+    GGML_UNUSED(available);
+#endif
 }
 
 bool llama_ssd_check_environment(char * error, size_t size) {
