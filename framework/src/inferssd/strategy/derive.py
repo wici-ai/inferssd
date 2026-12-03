@@ -264,8 +264,10 @@ def place_graph(
         if not device.gpu_experts and budget not in (0, "auto"):
             continue
         staged_budget = None
-        if free < (device.resident_working_bytes or workload.working_bytes):
-            floor = device.staged_working_bytes
+        floor = device.staged_working_bytes
+        if (floor is not None and device.resident_working_bytes is None) or free < (
+            device.resident_working_bytes or workload.working_bytes
+        ):
             if floor is None or not 0 < floor <= free:
                 continue
             staged_budget = free

@@ -21,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -54,6 +55,27 @@ struct llama_ssd_prefill_pass {
     int slots = 0;
     bool swiglu = false;
     bool post_exp_norm = false;
+};
+
+template <typename Reserve>
+int llama_ssd_reserve_prefill_heads(uint32_t rows, int heads, const Reserve & reserve) {
+    if (reserve(rows * uint32_t(heads), 1)) { return 1; }
+    return heads > 1 && reserve(rows, heads) ? heads : 0;
+}
+
+struct llama_ssd_prefill_gather {
+    std::vector<float> input, output, weights;
+    std::vector<int32_t> ids;
+
+    static uint64_t bytes(size_t values, size_t slots) {
+        return 2 * uint64_t(values) * sizeof(float) + uint64_t(slots) * (sizeof(float) + sizeof(int32_t));
+    }
+    void resize(size_t values, size_t slots) {
+        input.resize(values);
+        output.resize(values);
+        weights.resize(slots);
+        ids.resize(slots);
+    }
 };
 
 struct llama_ssd_cpu_sink_runtime {
@@ -104,6 +126,7 @@ struct llama_ssd_cpu_sink_runtime {
     // The CPU workspace the last prompt graph reserved (reserve_workspace).
     uint64_t prefill_workspace = 0;
     bool prefill_headwise = false;
+    std::optional<llama_ssd_prefill_gather> prefill_gather;
 
     // routed: the model's routed layers in model order, each with its up, gate and down expert tensors.
     llama_ssd_cpu_sink_runtime(uint64_t context_epoch,
@@ -384,6 +407,40 @@ struct llama_ssd_cpu_sink_runtime {
         return true;
     }
 
+    void release_multihead_workspace() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (services.host) { (void) services.host->note_known_memory_change(); }
+        prefill_gather.reset();
+        prefill.reset();
+        prefill_workspace = 0;
+    }
+
+    // The scheduler already holds the graph. Keep both the CPU expert arena and the
+    // format-conversion buffers live so later dense placement sees their commitments.
+    bool reserve_multihead_workspace(uint32_t rows, int passes, const llama_ssd_prefill_pass & pass) {
+        GGML_ASSERT(!prefill_gather && services.host);
+        if (!reserve_pass(rows)) { return false; }
+        const size_t values = size_t(rows) * layout.abi()->latent;
+        const size_t slots = passes > 1 ? size_t(rows) * size_t(pass.slots) : 0;
+        auto room = take_room(llama_ssd_prefill_gather::bytes(values, slots));
+        if (!room) { return false; }
+        try {
+            llama_ssd_prefill_gather gather;
+            gather.resize(values, slots);
+            room.value.commit();
+            if (!reserve_workspace(rows, pass)) {
+                release_multihead_workspace();
+                return false;
+            }
+            prefill_gather.emplace(std::move(gather));
+            prefill_headwise = passes > 1;
+            return true;
+        } catch (const std::bad_alloc &) {
+            release_multihead_workspace();
+            return false;
+        }
+    }
+
     bool phase_complete(bool decode) {
         std::lock_guard<std::mutex> lock(mutex);
         if (decode) { prefill_open = false; }
@@ -593,37 +650,39 @@ inline bool llama_ssd_prefill_by_head(llama_ssd_cpu_sink_runtime & runtime, int3
         const bool reorder = heads > 1;
         const size_t value_count = size_t(rows) * latent;
         const size_t slot_count = reorder ? size_t(rows) * size_t(nslots) : 0;
-        const uint64_t gather_bytes = 2 * uint64_t(value_count) * sizeof(float) +
-            uint64_t(slot_count) * (sizeof(int32_t) + sizeof(float));
-        auto room = runtime.services.host->take(gather_bytes);
-        if (!room) { throw std::runtime_error(room.error); }
-        std::vector<float> gathered_input(value_count), gathered_output(value_count), gathered_weights(slot_count);
-        std::vector<int32_t> gathered_ids(slot_count);
-        room.value.commit();
+        const auto gather_bytes = llama_ssd_prefill_gather::bytes(value_count, slot_count);
+        llama_ssd_prefill_gather temporary;
+        auto & gather = runtime.prefill_gather ? *runtime.prefill_gather : temporary;
+        if (!runtime.prefill_gather) {
+            auto room = runtime.services.host->take(gather_bytes);
+            if (!room) { throw std::runtime_error(room.error); }
+            gather.resize(value_count, slot_count);
+            room.value.commit();
+        }
+        GGML_ASSERT(gather.input.size() >= value_count && gather.ids.size() >= slot_count);
         for (int head = 0; head < heads; ++head) {
             for (int row = 0; row < rows; ++row) {
                 const size_t token = size_t(row) * heads + head;
-                auto * incoming = gathered_input.data() + size_t(row) * latent;
+                auto * incoming = gather.input.data() + size_t(row) * latent;
                 if (bf16) {
                     ggml_bf16_to_fp32_row(static_cast<const ggml_bf16_t *>(input) + token * latent, incoming, latent);
                 } else {
                     std::copy_n(static_cast<const float *>(input) + token * latent, latent, incoming);
                 }
                 if (reorder) {
-                    std::copy_n(ids + token * nslots, nslots, gathered_ids.data() + size_t(row) * nslots);
-                    std::copy_n(weights + token * nslots, nslots, gathered_weights.data() + size_t(row) * nslots);
+                    std::copy_n(ids + token * nslots, nslots, gather.ids.data() + size_t(row) * nslots);
+                    std::copy_n(weights + token * nslots, nslots, gather.weights.data() + size_t(row) * nslots);
                 }
             }
             ssd_cpu_prefill_stats local = {};
             const bool ok = runtime.prefill.run_activation(runtime.prefill.context, layer,
-                gathered_input.data(), reorder ? gathered_ids.data() : ids, reorder ? gathered_weights.data() : weights,
-                nslots, rows,
-                &activation, gathered_output.data(), &local, error, error_size);
+                gather.input.data(), reorder ? gather.ids.data() : ids, reorder ? gather.weights.data() : weights,
+                nslots, rows, &activation, gather.output.data(), &local, error, error_size);
             llama_ssd_add_prefill_stats(stats, local);
             if (!ok) { return false; }
             for (int row = 0; row < rows; ++row) {
                 const size_t token = size_t(row) * heads + head;
-                const auto * outgoing = gathered_output.data() + size_t(row) * latent;
+                const auto * outgoing = gather.output.data() + size_t(row) * latent;
                 if (bf16) {
                     ggml_fp32_to_bf16_row(outgoing, static_cast<ggml_bf16_t *>(output) + token * latent, latent);
                 } else {
@@ -691,7 +750,7 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
             runtime.prefill_hint(runtime.sink, node.layer + 1, static_cast<const int32_t *>(hint->data), ntokens,
                 static_cast<int>(hint->ne[0]));
         }
-        if (node.heads > 1 && runtime.services.host && !runtime.prefill_headwise) {
+        if (node.heads > 1 && runtime.services.host && !runtime.prefill_headwise && !runtime.prefill_gather) {
             const auto room = runtime.services.host->measure(0, true);
             uint64_t available = room ? room.value.surplus() : UINT64_MAX;
 #if defined(_WIN32)

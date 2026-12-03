@@ -294,12 +294,12 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
     const auto available = host_room();
     const bool full_host_fit = !available ||
         ssd::host::add(llama_magi2_preview_resident_bytes(resident_type), request_bytes) <= *available;
-    if (!device_budget && full_host_fit) {
+    if (!can_stream && full_host_fit) {
         try {
             resident_.push_back(load(schema.resident));
             return;
         } catch (const llama_ssd_resident_allocation_error &) {
-            if (!host && (!can_stream || !request_bytes)) { throw; }
+            if (!host) { throw; }
         }
     }
 
@@ -409,7 +409,17 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
     retained_device_bytes_ = auxiliary_bytes;
 }
 
-void llama_magi2_preview_model::hold_dense(uint64_t workspace, uint64_t extra_room) {
+uint64_t llama_magi2_preview_model::dense_ring_requirement() const {
+    if (!dense_homes_ || !stream_) { return 0; }
+    const auto buft = ggml_backend_dev_buffer_type(dense_homes_->device());
+    const auto alignment = ggml_backend_buft_get_alignment(buft);
+    const auto matrix = (dense_homes_->largest() + alignment - 1) / alignment * alignment;
+    return std::min(llama_magi2_preview_tensor_schema().largest_block_bytes,
+        ssd::stream::runtime::ring_bytes_for(matrix, stream_->ring_weights()));
+}
+
+void llama_magi2_preview_model::hold_dense(uint64_t workspace, uint64_t pending_workspace,
+        const ssd::runtime_services & services) {
     if (!needs_dense_placement()) { return; }
     if (!device_workspace_fits(workspace)) {
         throw std::runtime_error("MAGI-2 graph cannot fit the configured device budget");
@@ -417,9 +427,12 @@ void llama_magi2_preview_model::hold_dense(uint64_t workspace, uint64_t extra_ro
     auto * dev = dense_homes_->device();
     size_t free = 0, total = 0;
     ggml_backend_dev_memory(dev, &free, &total);
-    uint64_t room = free > extra_room ? free - extra_room : 0;
+    const auto future_device = ssd::host::add(pending_workspace, services.gpu_reserve_bytes);
+    const auto commit = dense_homes_->commit_request(services.host, future_device,
+        dense_ring_requirement(), stream_ring_bytes());
+    uint64_t room = free > future_device ? free - future_device : 0;
     if (device_budget_) { room = std::min(room, device_budget_ - retained_device_bytes_ - workspace); }
-    retained_device_bytes_ += dense_homes_->hold(size_t(room), nullptr, shared_dense_room_);
+    retained_device_bytes_ += dense_homes_->hold(size_t(room), nullptr, shared_dense_room_, commit);
     dense_placed_ = true;
     LLAMA_LOG_INFO("MAGI-2 shared dense placement on %s: %.2f MiB resident, %.2f MiB streamed\n",
         ggml_backend_dev_name(dev), retained_device_bytes_ / 1048576.0, dense_homes_->streamed_bytes() / 1048576.0);
@@ -430,6 +443,16 @@ size_t llama_magi2_preview_model::give_back_dense(size_t bytes) {
     const size_t released = dense_homes_->give_back(bytes);
     retained_device_bytes_ -= released;
     return released;
+}
+
+llama_magi2_preview_model::commit_reclaim llama_magi2_preview_model::reclaim_dense_commit(
+        const ssd::runtime_services & services) {
+    if (!dense_homes_) { return {}; }
+    const auto request = dense_homes_->commit_request(services.host, services.gpu_reserve_bytes,
+        dense_ring_requirement(), stream_ring_bytes());
+    const auto room = dense_homes_->commit_room(request);
+    if (!room || !room->shortage) { return {}; }
+    return {room->shortage, give_back_dense(size_t(std::min<uint64_t>(room->shortage, SIZE_MAX)))};
 }
 
 bool llama_magi2_preview_model::materialized() const noexcept { return !resident_.empty(); }

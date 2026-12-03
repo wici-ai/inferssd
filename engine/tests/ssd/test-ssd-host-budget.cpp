@@ -257,6 +257,9 @@ static void job_limit() {
 #endif
 
 static void dense_wddm_commit() {
+    const auto pending = dense_device_commit_budget(1024 * MiB, 512 * MiB + 384 * MiB, 0, 32 * MiB, 32 * MiB);
+    require(pending.spare == 128 * MiB && pending.spare < 256 * MiB,
+        "a live optional dense copy cannot spend the host ledger's pending reservations");
     const uint64_t host_reserve = 640 * MiB; // the shared floor and an outstanding host allocation
     const uint64_t device_reserve = 1280 * MiB;
     const uint64_t full_ring = 768 * MiB;

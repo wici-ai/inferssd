@@ -331,6 +331,13 @@ def test_preview_metal_staging_uses_shared_host_allowance(preview):
     resident = placement(10 << 30)
     assert resident.device == "MTL0" and resident.dense_device_budget_bytes is None
 
+    # The current backend reserves the actual graph before deciding which optional copies to keep.
+    workload = replace(workload, devices=(replace(metal, resident_working_bytes=None),))
+    for room in ((9 << 30) - 1, 9 << 30, (9 << 30) + 1):
+        reserved = placement(room)
+        assert reserved.device == "MTL0" and reserved.dense_device_budget_bytes == room
+    assert placement((3 << 30) - 1).device == "CPU"
+
 
 @pytest.mark.parametrize("preview", ("CUDA",), indirect=True)
 def test_preview_uses_native_candidate_residency_at_aligned_request_boundary(preview, tmp_path):

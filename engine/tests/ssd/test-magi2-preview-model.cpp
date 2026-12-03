@@ -666,6 +666,17 @@ static native_smoke_conditioning read_native_conditioning(const char * manifest)
 int main(int argc, char ** argv) {
     try {
 #if defined(LLAMA_MAGI2_TEST_SCHEMA)
+        constexpr uint64_t mib = 1 << 20;
+        const auto select = [mib](uint64_t available) {
+            const auto room = ssd::host::dense_device_commit_budget(available, 512 * mib, 384 * mib, 32 * mib, 32 * mib);
+            const auto reserve = [&](uint32_t pass_rows, int) {
+                return uint64_t(pass_rows) * mib <= room.spare;
+            };
+            return llama_ssd_reserve_prefill_heads(16, 12, reserve);
+        };
+        require(select(1088 * mib) == 1 && select(1088 * mib - 1) == 12 &&
+                select(912 * mib) == 12 && select(912 * mib - 1) == 0,
+            "grouped and independent expert passes respect the commit remaining after graph and ring reservation");
         if (argc == 3 && std::string(argv[1]) == "--compare-routed-heads") {
             return compare_routed_heads(argv[2]);
         }

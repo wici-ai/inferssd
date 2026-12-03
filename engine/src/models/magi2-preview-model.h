@@ -17,7 +17,7 @@ struct llama_ssd_admitted_tensor_set;
 struct llama_ssd_cpu_sink_runtime;
 struct ggml_ssd_weights;
 class llama_dense_homes;
-namespace ssd { namespace stream { class runtime; } }
+namespace ssd { struct runtime_services; namespace stream { class runtime; } }
 namespace ssd { namespace gpu { struct stream_totals; } }
 namespace ssd { namespace host { class context_client; } }
 
@@ -82,9 +82,11 @@ public:
     }
     bool needs_dense_placement() const noexcept { return dense_homes_ && !dense_placed_; }
     void set_dense_reserve_only(bool enabled) noexcept;
-    void hold_dense(uint64_t workspace, uint64_t extra_room);
+    void hold_dense(uint64_t workspace, uint64_t pending_workspace, const ssd::runtime_services & services);
     // Between completed graphs, send optional device copies back to their verified file homes.
     size_t give_back_dense(size_t bytes);
+    struct commit_reclaim { uint64_t shortage; size_t released; };
+    commit_reclaim reclaim_dense_commit(const ssd::runtime_services & services);
     bool streams_block(int32_t layer) const noexcept;
     bool is_streamed_weight(const ggml_tensor * tensor) const noexcept;
     size_t pin_dense(ssd::host::context_client * host);
@@ -97,6 +99,7 @@ public:
 private:
     llama_magi2_preview_model();
     void bind_cpu_matrix_extents(size_t budget, ssd::host::context_client & host);
+    uint64_t dense_ring_requirement() const;
     std::string manifest_;
     std::shared_ptr<ssd::store::source_index> source_;
     std::unique_ptr<ggml_context, decltype(&ggml_free)> expert_ctx_;

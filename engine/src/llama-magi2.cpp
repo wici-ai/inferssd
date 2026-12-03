@@ -251,11 +251,13 @@ bool llama_magi2_preview_facts_for_request(const char * manifest, int32_t width,
             json candidate = {{"name", props.name}, {"backend", ggml_backend_reg_name(reg)},
                 {"free_bytes", props.memory_free}, {"gpu_experts", !bf16 || bf16(dev)},
                 {"pci_bus_id", props.device_id ? json(props.device_id) : json(nullptr)},
-                {"shared_memory", shared ? shared(dev) : type == GGML_BACKEND_DEVICE_TYPE_IGPU},
-                {"resident_working_bytes", llama_magi2_preview_resident_bytes(buft) + request_bytes}};
+                {"shared_memory", shared ? shared(dev) : type == GGML_BACKEND_DEVICE_TYPE_IGPU}};
             if (llama_ssd_device_streams(dev)) {
+                // The native scheduler establishes dense residency after reserving this request's graph.
                 candidate["staged_working_bytes"] = llama_magi2_preview_resident_bytes(buft, true) +
                     llama_magi2_preview_stream_workspace(request_bytes, 1);
+            } else {
+                candidate["resident_working_bytes"] = llama_magi2_preview_resident_bytes(buft) + request_bytes;
             }
             devices.push_back(std::move(candidate));
         }
@@ -385,20 +387,8 @@ llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
                     if (host_room) { room = std::min(room, host_room.value.surplus()); }
                 }
                 if (!room) { throw std::runtime_error("no MAGI-2 GPU placement room remains"); }
-                const auto resident = llama_magi2_preview_resident_bytes(resident_type);
-                if (workspace) {
-                    // Shared devices can keep the complete model without creating a second host home.
-                    // A staged request reserves its graph before keeping optional blocks.
-                    if (dense_budget || !shared || workspace > room || resident > room - workspace) {
-                        dense_budget = dense_budget ? std::min(dense_budget, room) : room;
-                    }
-                } else if (resident > room) {
-                    throw std::invalid_argument("MAGI-2 SSD staging requires the request dimensions and token counts");
-                }
+                dense_budget = dense_budget ? std::min(dense_budget, room) : room;
             }
-        }
-        if (dense_budget && !workspace) {
-            throw std::invalid_argument("MAGI-2 SSD staging requires the request dimensions and token counts");
         }
         result->model->materialize(*result->runtime, result->cpu.get(),
             resident_type, dense_budget, workspace);
