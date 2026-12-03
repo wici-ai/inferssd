@@ -219,8 +219,6 @@ def place_graph(
     reserve_mib: Optional[int],
     budget: Union[str, int],
     force_unified: bool,
-    *,
-    platform: str,
 ) -> GraphPlacement:
     """Choose the device before pricing its links and setting the expert cache."""
     readings = tier_gpus(runtime, characteristics) or ()
@@ -249,21 +247,20 @@ def place_graph(
         if workload.requested is not None and device.name != workload.requested:
             continue
         reading = live(device)
-        # Windows ROCm has no expert-tier reader. An already measured resident
-        # dense graph can use the native device's capacity and compute experts on CPU.
-        native_rocm_dense = (
-            platform == "windows"
-            and device.backend == "ROCm"
-            and not device.gpu_experts
-            and device.staged_working_bytes is None
-            and (device.resident_working_bytes or 0) > 0
-        )
-        if device.backend in TIER_BACKENDS and reading is None and not native_rocm_dense:
+        if not device.gpu_experts and budget not in (0, "auto"):
             continue
+        missing_tier_reading = device.backend in TIER_BACKENDS and reading is None
+        # The native allocation probe can admit a resident dense graph with CPU
+        # experts. GPU expert choices and dense staging still need a matched reading.
+        if missing_tier_reading and (
+            (device.gpu_experts and budget != 0) or (device.resident_working_bytes or 0) <= 0
+        ):
+            continue
+        reserve = 0
         if reading is not None:
             reserve = reserve_mib if reserve_mib is not None else gpu_reserve_mib((reading,))
-        else:
-            reserve = (reserve_mib or 0) if native_rocm_dense else 0
+        elif missing_tier_reading:
+            reserve = reserve_mib or 0
         shared = device.shared_memory or (force_unified and device.backend == "CUDA")
         free = gpu_room(
             device.free_bytes,
@@ -271,14 +268,12 @@ def place_graph(
             live=reading.free_bytes if reading else None,
             host=runtime.available_bytes if shared else None,
         )
-        if not device.gpu_experts and budget not in (0, "auto"):
-            continue
         staged_budget = None
         floor = device.staged_working_bytes
         if (floor is not None and device.resident_working_bytes is None) or free < (
             device.resident_working_bytes or workload.working_bytes
         ):
-            if floor is None or not 0 < floor <= free:
+            if missing_tier_reading or floor is None or not 0 < floor <= free:
                 continue
             staged_budget = free
         eligible.append((device, reading, free, reserve, staged_budget))
@@ -303,7 +298,8 @@ def place_graph(
     reason = f"{device.backend} has {free} free bytes for the graph's working set"
     if staged_budget is not None:
         reason += ", with dense blocks staged from SSD"
-    if not device.gpu_experts:
+    cpu_experts = not device.gpu_experts or budget == 0
+    if cpu_experts:
         reason += ", with SSD experts computed on the CPU"
     uuid = reading.uuid if reading is not None else None
     target = replace(
@@ -317,7 +313,7 @@ def place_graph(
         uuid,
         reason,
         target,
-        cpu_experts=not device.gpu_experts,
+        cpu_experts=cpu_experts,
         reserve_mib=reserve,
         dense_device_budget_bytes=staged_budget,
     )
@@ -935,13 +931,7 @@ def derive(
     graph = None
     if whole_graph is not None:
         graph = place_graph(
-            whole_graph,
-            characteristics,
-            runtime,
-            vram_reserve_mib,
-            vram_budget,
-            force_unified,
-            platform=platform,
+            whole_graph, characteristics, runtime, vram_reserve_mib, vram_budget, force_unified
         )
         runtime = graph.runtime
         notes.append(f"device: {graph.device}, {graph.reason}")

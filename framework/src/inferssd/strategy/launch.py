@@ -168,7 +168,6 @@ def plan(
             reserve_mib,
             vram_budget,
             force_unified,
-            platform=platform,
         )
         receipt.update(graph_receipt(graph))
         updates = {}
