@@ -680,8 +680,12 @@ static std::optional<int> run_audio_generator(common_params params) {
         if (!pockettts && !qwen3tts && !zonos3 && !fish && !chatterbox && !voxcpm2 && !params.vocoder.speaker_file.empty()) {
             throw std::runtime_error("select a built-in voice with --tts-voice");
         }
-        if (!params.vocoder.speaker_text.empty() && ((!qwen3tts && !fish && !voxcpm2) || params.vocoder.speaker_file.empty())) {
+        if (!params.vocoder.speaker_text.empty() && ((!fish && !voxcpm2) || params.vocoder.speaker_file.empty())) {
             throw std::runtime_error("--tts-speaker-text requires a reference-capable TTS model and --tts-speaker-file");
+        }
+
+        if (qwen3tts && (!params.vocoder.voice.empty() || !params.vocoder.speaker_file.empty())) {
+            throw std::runtime_error("this Qwen3-TTS workflow uses the checkpoint's default voice");
         }
 
         params.embedding = true;
@@ -721,16 +725,13 @@ static std::optional<int> run_audio_generator(common_params params) {
                     params.prompt, voice, params.vocoder.speaker_file, params.n_predict,
                     params.sampling.temp, params.sampling.seed);
         } else if (qwen3tts) {
-            if (!voice.empty()) {
-                throw std::runtime_error("Qwen3-TTS selects the speaker with --tts-speaker-file");
-            }
             auto * sampler = initialized->sampler(0);
             if (!sampler) {
                 throw std::runtime_error("failed to initialize the Qwen3-TTS talker sampler");
             }
             audio = mtmd_qwen3tts_speak(params.mmproj.path.c_str(), model, ctx, placement, params.mmproj_use_gpu,
                     params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED,
-                    params.prompt, params.vocoder.language, params.vocoder.speaker_file, params.vocoder.speaker_text, params.n_predict,
+                    params.prompt, params.vocoder.language, params.n_predict,
                     params.sampling.top_k, params.sampling.top_p, params.sampling.seed, [&] {
                         const auto sampled = common_sampler_sample(sampler, ctx, -1);
                         common_sampler_accept(sampler, sampled, true);

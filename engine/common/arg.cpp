@@ -4037,7 +4037,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
 
     add_opt(common_arg(
         {"--tts-speaker-text"}, "TEXT",
-        "transcript of the reference audio for Qwen3-TTS with a reference tokenizer",
+        "transcript attached to a reference audio clip for supported speech models",
         [](common_params & params, const std::string & value) {
             params.vocoder.speaker_text = value;
         }
