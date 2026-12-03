@@ -154,7 +154,7 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
 static void init_tensor_kq_mask(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f) {
     GGML_ASSERT(tensor->type == GGML_TYPE_F16);
 
-    GGML_TENSOR_LOCALS( int32_t, ne, tensor, ne);
+    GGML_TENSOR_LOCALS( int64_t, ne, tensor, ne); // a mask can hold more than 2^31 elements
 
     std::vector<float>       data_f32(ne0*ne1*ne2*ne3);
     std::vector<ggml_fp16_t> data_f16(ne0*ne1*ne2*ne3);
@@ -172,9 +172,9 @@ static void init_tensor_kq_mask(ggml_tensor * tensor, float min = -1.0f, float m
     const int blck1 = 64;
 
     // number of INF/zero blocks
-    const int n_inf_zero_blocks = 0.2*(ne0*ne1*ne2*ne3)/(blck0*blck1);
+    const int64_t n_inf_zero_blocks = 0.2*(ne0*ne1*ne2*ne3)/(blck0*blck1);
 
-    for (int b = 0; b < n_inf_zero_blocks; b++) {
+    for (int64_t b = 0; b < n_inf_zero_blocks; b++) {
         const int p3 = (rd() % ne3);
         const int p2 = (rd() % ne2);
         const int p1 = (rd() % ne1);
@@ -183,7 +183,7 @@ static void init_tensor_kq_mask(ggml_tensor * tensor, float min = -1.0f, float m
         bool inf = rd() & 1;
 
         for (int i1 = 0; i1 < blck1 && p1 + i1 < ne1; i1++) {
-            const int idx = p3*ne2*ne1*ne0 + p2*ne1*ne0 + (p1 + i1)*ne0 + p0;
+            const int64_t idx = p3*ne2*ne1*ne0 + p2*ne1*ne0 + (p1 + i1)*ne0 + p0;
 
             for (int i0 = 0; i0 < blck0 && p0 + i0 < ne0; i0++) {
                 data_f32[idx + i0] = inf ? -INFINITY : 0.0f;
@@ -9751,6 +9751,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+
+#if 0
+    // > 2^31-element mask (4.3 GB), about 12 GB peak memory. Too large to be enabled by default.
+    // One pass of 526336 rows over 4096 cells: the mask offset of rows 524288+ is past INT32_MAX.
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 1, {1, 1}, 4096, 526336, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16));
+#endif
 
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {   10, 5, 4, 3}));
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {30000, 1, 1, 1}));
