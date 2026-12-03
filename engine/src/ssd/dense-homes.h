@@ -2,7 +2,7 @@
 #pragma once
 
 #include "ggml-backend.h"
-#include "ggml-ssd/host/room.h"
+#include "../../ggml/src/ggml-ssd/host/room.h"
 
 #include <cstddef>
 #include <cstdint>
