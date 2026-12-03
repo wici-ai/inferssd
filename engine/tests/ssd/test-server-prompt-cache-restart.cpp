@@ -397,6 +397,29 @@ static void test_live_slot_text_reuse(common_params params) {
     }
 }
 
+static void test_vision_slot_disk_cache(common_params params, const fs::path & dir) {
+    params.cache_disk.clear();
+    server_context server;
+    require(server.load_model(params), "could not load disk-cache fixture");
+    auto * ctx = server.get_llama_context();
+    llama_tokens text = { base_token, base_token };
+    require(llama_decode(ctx, llama_batch_get_one(text.data(), text.size())) == 0, "could not decode text prefix");
+
+    server_prompt_cache cache(4, 0);
+    cache.use_dir(dir.string(), "vision-slot-test");
+    server_prompt prompt;
+    prompt.tokens = server_tokens(text, true);
+    cache.save(prompt, true, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+    require(has_prompt_file(dir) && cache.states.size() == 1 && !cache.states.front().tokens.has_mtmd,
+            "a vision slot must save its text prefix as a text-only disk entry");
+
+    llama_memory_clear(llama_get_memory(ctx), true);
+    prompt.tokens.clear();
+    require(cache.load(prompt, server_tokens(text, false), 0, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART) &&
+            prompt.tokens.get_text_tokens() == text && prompt.tokens.has_mtmd,
+            "restoring the text prefix must preserve the slot's ability to accept media");
+}
+
 static void test_restart(const fs::path & work) {
     const fs::path model = work / "model.gguf";
     const fs::path cache = work / "cache";
@@ -415,6 +438,7 @@ static void test_restart(const fs::path & work) {
     params.warmup = false;
     params.fit_params = false;
 
+    test_vision_slot_disk_cache(params, work / "vision-cache");
     save_completed_prefix(params);
     require_completion(first_token(params), prefix_tokens, base_token,
             "restart did not restore the exact shared prefix for a different suffix");

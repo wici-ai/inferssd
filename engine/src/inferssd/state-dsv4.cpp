@@ -210,7 +210,7 @@ static void dsv4_state_read_k_cache(
     }
 
     // the rows read, and the one past them a plan parks padding blocks in, where the cache grows as it is used
-    if (!kv->grow_cells(n_rows_ref + 1)) {
+    if (!kv->grow_cells(n_rows_ref + 1, true)) {
         throw std::runtime_error("DSV4 K-cache state: no memory for its rows");
     }
 

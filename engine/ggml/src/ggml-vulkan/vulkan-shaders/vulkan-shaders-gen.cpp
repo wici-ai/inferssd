@@ -929,6 +929,14 @@ void process_shaders() {
     string_to_spv("row_mask_f16", "row_mask.comp", {{"A_TYPE", "int"}, {"D_TYPE", "float16_t"}});
     string_to_spv("top_k_mask_f32", "top_k_mask.comp", {{"D_TYPE", "float"}});
     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"D_TYPE", "float16_t"}});
+    string_to_spv("lightning_indexer_vec_f32",  "lightning_indexer_vec.comp",  {{"DATA_K_F32",  "1"}});
+    string_to_spv("lightning_indexer_vec_f16",  "lightning_indexer_vec.comp",  {{"DATA_K_F16",  "1"}});
+    string_to_spv("lightning_indexer_vec_bf16", "lightning_indexer_vec.comp",  {{"DATA_K_BF16", "1"}});
+    string_to_spv("lightning_indexer_vec_q8_0", "lightning_indexer_vec.comp",  {{"DATA_K_Q8_0", "1"}});
+    string_to_spv("lightning_indexer_tile_f32",  "lightning_indexer_tile.comp", {{"DATA_K_F32",  "1"}});
+    string_to_spv("lightning_indexer_tile_f16",  "lightning_indexer_tile.comp", {{"DATA_K_F16",  "1"}});
+    string_to_spv("lightning_indexer_tile_bf16", "lightning_indexer_tile.comp", {{"DATA_K_BF16", "1"}});
+    string_to_spv("lightning_indexer_tile_q8_0", "lightning_indexer_tile.comp", {{"DATA_K_Q8_0", "1"}});
 
     string_to_spv("soft_max_f32", "soft_max.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("soft_max_f32_f16", "soft_max.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float16_t"}, {"D_TYPE", "float"}}));
