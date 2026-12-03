@@ -15,12 +15,11 @@ struct free_ggml { void operator()(ggml_context * ggml) const noexcept { ggml_fr
 // blk.<layer>.ffn_up_exps.weight, ffn_gate_exps or ffn_down_exps: a routed expert tensor
 bool routed_expert_tensor(const char * name) noexcept {
     unsigned layer = 0;
-    char role[8] = {};
     int end = 0;
-    if (std::sscanf(name, "blk.%u.ffn_%7[a-z]_exps.weight%n", &layer, role, &end) != 2 || end <= 0 || name[end] != '\0') {
-        return false;
-    }
-    return !std::strcmp(role, "up") || !std::strcmp(role, "gate") || !std::strcmp(role, "down");
+    if (std::sscanf(name, "blk.%u.ffn_%n", &layer, &end) != 1 || !end) { return false; }
+    const char * suffix = name + end;
+    return !std::strcmp(suffix, "up_exps.weight") || !std::strcmp(suffix, "gate_exps.weight") ||
+        !std::strcmp(suffix, "down_exps.weight") || !std::strcmp(suffix, "gate_up_exps.weight");
 }
 }
 

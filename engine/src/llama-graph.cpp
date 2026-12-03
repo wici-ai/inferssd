@@ -2099,7 +2099,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         auto descriptor = std::make_unique<llama_ssd_cpu_sink_node>();
         descriptor->cpu_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
-        descriptor->runtime = cpu_sink_runtime->by_layer.at(il);
+        const int physical_layer = arch == LLM_ARCH_INKLING2_LOOP ? int(hparams.inkling2_weight_layer(il)) : il;
+        descriptor->runtime = cpu_sink_runtime->by_layer.at(physical_layer);
         descriptor->situ_beta = hparams.situ_beta;
         descriptor->situ_linear_beta = hparams.situ_linear_beta;
         switch (execution.activation) {
@@ -2119,7 +2120,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
         descriptor->post_exp_norm = execution.post_norm;
         descriptor->post_exp_norm_eps = execution.post_norm_eps;
-        descriptor->layer = il;
+        descriptor->layer = physical_layer;
         descriptor->slots = int(ggml_nelements(selected_experts) / n_tokens);
         descriptor->prefill = cpu_sink_prefill;
         ggml_tensor * hint = cpu_sink_prefetch_hint;

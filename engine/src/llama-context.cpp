@@ -358,9 +358,13 @@ llama_context::llama_context(
                 using layers = std::vector<ssd::store::expert_layout::routed_layer>;
                 std::vector<std::pair<const ssd::runtime_services *, layers>> groups;
                 const auto epoch = ssd_cpu_sink_context_epoch.fetch_add(1, std::memory_order_relaxed);
-                for (uint32_t il = 0; il < model.hparams.n_layer_all(); ++il) {
+                const bool merged = llama_ssd::describe_experts(model.arch, model.hparams, -1).merged_gate_up;
+                const auto n_weights = model.hparams.n_weight_layers() + model.hparams.n_mtp;
+                for (uint32_t il = 0; il < n_weights; ++il) {
                     const auto & layer = model.layers[il];
-                    if (layer.ffn_up_exps && layer.ffn_gate_exps && layer.ffn_down_exps) {
+                    const auto * up = merged ? layer.ffn_gate_up_exps : layer.ffn_up_exps;
+                    const auto * gate = merged ? layer.ffn_gate_up_exps : layer.ffn_gate_exps;
+                    if (up && gate && layer.ffn_down_exps) {
                         const auto * target = &ssd_runtime->services_for(model.dev_layer(il));
                         auto group = std::find_if(groups.begin(), groups.end(),
                             [target](const auto & item) { return item.first == target; });
@@ -368,7 +372,7 @@ llama_context::llama_context(
                             groups.emplace_back(target, layers{});
                             group = std::prev(groups.end());
                         }
-                        group->second.push_back({ int32_t(il), { layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps } });
+                        group->second.push_back({ int32_t(il), { up, gate, layer.ffn_down_exps }, merged });
                     }
                 }
                 if (groups.empty()) { throw std::runtime_error("the model has no routed expert layers"); }

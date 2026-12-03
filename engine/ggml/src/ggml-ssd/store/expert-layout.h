@@ -99,7 +99,7 @@ inline const ssd_expert_layout & checked_layout(const ssd_expert_layout * layout
 // expert's every role is resolved in once.
 class expert_layout {
 public:
-    struct routed_layer { int32_t id; const ggml_tensor * role[SSD_EXPERT_ROLES]; };
+    struct routed_layer { int32_t id; const ggml_tensor * role[SSD_EXPERT_ROLES]; bool merged_gate_up = false; };
 
     // layers in model order. Throws, naming the layer, when one cannot be streamed: a role that is not contiguous or
     // whose rows are not whole blocks of its type, another geometry than the first layer's, or an expert the index
@@ -127,19 +127,23 @@ public:
                 ssd_expert_role & role = f.role[r];
                 role.type = int32_t(t->type);
                 role.columns = int32_t(t->ne[0]);
-                role.rows = int32_t(t->ne[1]);
+                const bool merged = in.merged_gate_up && r != SSD_EXPERT_DOWN;
+                if (merged && (t->ne[1] % 2 || in.role[SSD_EXPERT_UP] != in.role[SSD_EXPERT_GATE])) {
+                    throw std::runtime_error(where + ": invalid merged gate/up tensor");
+                }
+                role.rows = int32_t(t->ne[1] / (merged ? 2 : 1));
                 role.row_bytes = ggml_row_size(t->type, t->ne[0]);
-                role.bytes = role.row_bytes * uint64_t(t->ne[1]);
-                if (role.bytes != t->nb[2]) { throw std::runtime_error(where + ": an expert's bytes are not its rows"); }
+                role.bytes = role.row_bytes * uint64_t(role.rows);
+                if (role.bytes * (merged ? 2 : 1) != t->nb[2]) { throw std::runtime_error(where + ": an expert's bytes are not its rows"); }
             }
             const ggml_tensor * up = in.role[SSD_EXPERT_UP], * gate = in.role[SSD_EXPERT_GATE], * down = in.role[SSD_EXPERT_DOWN];
             if (gate->ne[0] != up->ne[0] || gate->ne[1] != up->ne[1] || gate->ne[2] != up->ne[2] ||
-                    down->ne[0] != up->ne[1] || down->ne[1] != up->ne[0] || down->ne[2] != up->ne[2]) {
+                    down->ne[0] != f.role[SSD_EXPERT_UP].rows || down->ne[1] != up->ne[0] || down->ne[2] != up->ne[2]) {
                 throw std::runtime_error(where + ": up, gate and down do not form one expert's shapes");
             }
             if (i == 0) {
-                out.c_.latent = int32_t(up->ne[0]); out.c_.hidden = int32_t(up->ne[1]); out.c_.experts = int32_t(up->ne[2]);
-            } else if (up->ne[0] != out.c_.latent || up->ne[1] != out.c_.hidden || up->ne[2] != out.c_.experts) {
+                out.c_.latent = int32_t(up->ne[0]); out.c_.hidden = f.role[SSD_EXPERT_UP].rows; out.c_.experts = int32_t(up->ne[2]);
+            } else if (up->ne[0] != out.c_.latent || f.role[SSD_EXPERT_UP].rows != out.c_.hidden || up->ne[2] != out.c_.experts) {
                 throw std::runtime_error(where + " has another latent, hidden or expert count than routed layer " +
                     std::to_string(layers[0].id));
             }
@@ -152,10 +156,16 @@ public:
                 for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
                     const uint64_t bytes = f.role[r].bytes;
                     int fd = -1; uint64_t offset = 0; size_t logical = 0;
-                    if (!source.resolve(source.userdata, in.role[r]->name, e, size_t(bytes), out.c_.experts,
-                            &fd, &offset, &logical) || logical != bytes || fd < 0) {
+                    const size_t extent_bytes = in.merged_gate_up && r != SSD_EXPERT_DOWN ? 2 * size_t(bytes) : size_t(bytes);
+                    if (!source.resolve(source.userdata, in.role[r]->name, e, extent_bytes, out.c_.experts,
+                            &fd, &offset, &logical) || logical != extent_bytes || fd < 0) {
                         throw std::runtime_error(where + ": the source index does not hold expert " + std::to_string(e) +
                             " of " + in.role[r]->name);
+                    }
+                    // One packed expert contains all gate rows followed by all up rows.
+                    if (in.merged_gate_up && r == SSD_EXPERT_UP) {
+                        if (offset > UINT64_MAX - bytes) { throw std::runtime_error(where + ": merged up offset overflow"); }
+                        offset += bytes;
                     }
                     const ssd_expert_read read = ssd_expert_read_of(offset, bytes);
                     if (read.bytes > uint64_t(std::numeric_limits<int>::max()) ||

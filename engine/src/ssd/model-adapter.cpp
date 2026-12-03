@@ -10,6 +10,9 @@ namespace llama_ssd {
 expert_requirements describe_experts(
         llm_arch architecture, const llama_hparams & hparams, int layer) noexcept {
     switch (architecture) {
+        case LLM_ARCH_INKLING2:
+        case LLM_ARCH_INKLING2_LOOP:
+            return {expert_quantization::executor_checked, expert_activation::situ, 0.0f, false, false, true};
         case LLM_ARCH_KIMI_K3:
             return {expert_quantization::executor_checked, expert_activation::situ};
         case LLM_ARCH_DEEPSEEK41:
@@ -50,7 +53,17 @@ expert_refusal first_refusal(const expert_requirements & requirements, const exp
         return expert_refusal::unsupported_model;
     }
     if (!in.backend_available || !in.runtime_available) { return expert_refusal::no_executor; }
-    if (!separate_contiguous_experts(in)) { return expert_refusal::layout; }
+    if (requirements.merged_gate_up) {
+        const auto * gu = in.gate_up;
+        const auto * down = in.down;
+        if (!gu || !down || in.up || in.gate || !ggml_is_contiguous(gu) || !ggml_is_contiguous(down) ||
+                gu->ne[3] != 1 || down->ne[3] != 1 || gu->ne[1] % 2 || gu->ne[1]/2 != down->ne[0] ||
+                gu->ne[0] != in.n_embd || down->ne[1] != in.n_embd || gu->ne[2] != down->ne[2]) {
+            return expert_refusal::layout;
+        }
+    } else if (!separate_contiguous_experts(in)) {
+        return expert_refusal::layout;
+    }
     if (has_extra_parameters(in)) { return expert_refusal::extra_parameters; }
     if (in.has_lora) { return expert_refusal::lora; }
     if (!in.gate_matches_model) { return expert_refusal::incompatible_gate; }
@@ -76,7 +89,7 @@ std::string describe_refusal(expert_refusal refusal) {
         case expert_refusal::unsupported_model: return "this model architecture has no SSD expert support";
         case expert_refusal::no_executor: return "the CPU backend or the SSD runtime is unavailable";
         case expert_refusal::layout:
-            return "routed experts must be contiguous, separate up, gate and down tensors with matching shapes";
+            return "routed expert tensors must be contiguous and match this architecture's up, gate and down shapes";
         case expert_refusal::extra_parameters:
             return "routed experts with biases, scales or weights applied before the layer are not supported";
         case expert_refusal::lora: return "LoRA adapters are not supported with SSD experts";

@@ -3,6 +3,7 @@
 // takes them before any weight is read or any backend starts. They come from the steps the load takes (the loader,
 // the architecture's hyperparameters, the NextN blocks dropped or the MTP head's kept, the routed experts' layout over
 // their source index), so nothing outside the engine reads a GGUF again or keeps a copy of ggml's types.
+#include "model-adapter.h"
 #include "llama-ssd.h"
 
 #include "llama-arch.h"
@@ -120,12 +121,15 @@ const char * const ROLE_NAMES[SSD_EXPERT_ROLES] = { "up", "gate", "down" };
 // The routed experts: every layer whose up, gate and down are routed expert tensors, the MTP head's block among them,
 // laid out as the engine lays them out at load (ssd::store::expert_layout), over the source index of the model's own
 // files.
-void experts(std::string & out, llama_model_loader & ml, const llama_hparams & hparams) {
+void experts(std::string & out, llama_model_loader & ml, const llama_model & model) {
+    const auto & hparams = model.hparams;
+    const bool merged = llama_ssd::describe_experts(model.arch, hparams, -1).merged_gate_up;
     std::vector<ssd::store::expert_layout::routed_layer> routed;
-    for (uint32_t il = 0; il < hparams.n_layer_all(); ++il) {
-        ssd::store::expert_layout::routed_layer layer = { int32_t(il), {} };
+    for (uint32_t il = 0; il < hparams.n_weight_layers() + hparams.n_mtp; ++il) {
+        ssd::store::expert_layout::routed_layer layer = { int32_t(il), {}, merged };
         for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
-            const std::string name = "blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_exps.weight";
+            const char * role = merged && r != SSD_EXPERT_DOWN ? "gate_up" : ROLE_NAMES[r];
+            const std::string name = "blk." + std::to_string(il) + ".ffn_" + role + "_exps.weight";
             const auto * weight = ml.get_weight(name.c_str());
             layer.role[r] = weight ? weight->tensor : nullptr;
         }
@@ -257,7 +261,7 @@ std::string model_facts(const char * const * paths, size_t n_paths, bool mtp) {
         out += '}';
     }
     out += "],\"experts\":";
-    experts(out, ml, model.hparams);
+    experts(out, ml, model);
     out += '}';
     return out;
 }
