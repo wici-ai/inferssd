@@ -700,7 +700,8 @@ static std::optional<int> run_audio_generator(common_params params) {
         }
         params.n_parallel = chatterbox && arch == "llama" ? 2 : 1;
         common_ssd_enable_auto_host_limit(params);
-        mtmd_configure_ssd_projector_fit(params, true);
+        mtmd_configure_ssd_projector_fit(params,
+            pockettts ? mtmd_ssd_projector_mode::pockettts : mtmd_ssd_projector_mode::generator);
         auto initialized = common_init_from_params(params);
         const auto * model = initialized->model();
         auto * ctx = initialized->context();

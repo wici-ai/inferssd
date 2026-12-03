@@ -4,6 +4,7 @@
 #include "clip-graph.h"
 #include "models/models.h"
 #include "tiny-voca.h"
+#include "mtmd-llama-weights.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -4385,7 +4386,7 @@ struct clip_model_loader {
         }
     }
 
-    void load_audio_generator_tensors(clip_ctx & clip, bool speaker_requested = false, bool metadata_only = false) {
+    size_t load_audio_generator_tensors(clip_ctx & clip, bool speaker_requested = false, bool metadata_only = false) {
         std::string generator, encoder;
         get_string("clip.gen.audio.projector_type", generator);
         get_string("clip.audio.projector_type", encoder, false);
@@ -4402,18 +4403,27 @@ struct clip_model_loader {
             throw std::runtime_error("failed to initialize audio generator tensor metadata");
         }
         std::vector<const tensor_location *> generator_tensors;
+        size_t companion_bytes = 0;
         for (const auto & location : tensors) {
             const std::string name = location.meta->name;
             if (generator == "tiny_voca" && (name.rfind("a.gen.prosody.", 0) == 0 || name.rfind("a.gen.acoustic.", 0) == 0)) {
-                // The model loader registers both frame stacks against their original extents.
+                const auto prefix = name.rfind("a.gen.prosody.", 0) == 0 ? "a.gen.prosody." : "a.gen.acoustic.";
+                if (mtmd_llama_weights::is_stack_tensor(name.substr(std::strlen(prefix)))) {
+                    companion_bytes += ggml_nbytes(location.meta);
+                }
                 continue;
             }
             if (generator == "yue2_gen" &&
                     (name.rfind("a.gen.nar.blk.", 0) == 0 || name.rfind("a.gen.nar.output_norm.", 0) == 0)) {
-                continue; // The Qwen3 NAR context registers these same physical tensors itself.
+                // The Qwen3 NAR context registers these tensors separately.
+                companion_bytes += ggml_nbytes(location.meta);
+                continue;
             }
             if (generator == "voxcpm2_gen" && name.rfind("a.gen.res.", 0) == 0) {
-                continue; // the separate llama context indexes these tensors
+                if (mtmd_llama_weights::is_stack_tensor(name.substr(sizeof("a.gen.res.") - 1))) {
+                    companion_bytes += ggml_nbytes(location.meta);
+                }
+                continue;
             }
             const bool moshi_table = generator == "moshi_gen" && name == "mm.a.code_embd.weight";
             if (!moshi_table && name.rfind(include_speaker ? "a." : "a.gen.", 0) != 0 && name.rfind("voice.", 0) != 0 &&
@@ -4425,6 +4435,7 @@ struct clip_model_loader {
             generator_tensors.push_back(&location);
         }
         if (!metadata_only) { load_tensor_data(clip, generator_tensors); }
+        return companion_bytes;
     }
 
     void load_moshi(clip_ctx & clip, int expected_width) {
@@ -5343,28 +5354,34 @@ struct clip_model_loader {
 
 bool mtmd_projector_fit(const char * fname, ggml_backend_dev_t device, size_t available,
         bool generation, bool speaker_requested, mtmd_projector_placement * result) {
-    if (!fname || !device || !result || ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU ||
-            ssd::gpu::shares_host_memory(device)) {
+    if (!fname || !result) {
         return false;
     }
+    const bool discrete = device && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+        !ssd::gpu::shares_host_memory(device);
     try {
         clip_model_loader loader(fname, nullptr);
         const clip_context_params params {};
-        const bool can_stream = ssd::gpu::dense_transport(ssd::gpu::provider_for_device(device));
+        const bool can_stream = discrete && ssd::gpu::dense_transport(ssd::gpu::provider_for_device(device));
         mtmd_projector_placement placement {};
         const auto count = [&](clip_ctx & clip) {
-            const auto plan = clip_plan_projector(clip.ctx_data.get(), device, available, can_stream);
-            for (size_t i = 0; i < plan.slots.size(); ++i) {
-                const size_t bytes = ggml_nbytes(plan.slots[i].tensor);
-                placement.tensor_bytes += bytes;
-                if (i < plan.count) { placement.resident_bytes += bytes; }
+            auto * tensors = clip.ctx_data.get();
+            for (auto * tensor = ggml_get_first_tensor(tensors); tensor; tensor = ggml_get_next_tensor(tensors, tensor)) {
+                placement.tensor_bytes += ggml_nbytes(tensor);
+            }
+            if (!discrete) {
+                return;
+            }
+            const auto plan = clip_plan_projector(tensors, device, available, can_stream);
+            for (size_t i = 0; i < plan.count; ++i) {
+                placement.resident_bytes += ggml_nbytes(plan.slots[i].tensor);
             }
             placement.allocation_bytes += plan.device_bytes;
             available -= plan.device_bytes;
         };
         if (generation) {
             clip_ctx clip(params, true);
-            loader.load_audio_generator_tensors(clip, speaker_requested, true);
+            placement.companion_bytes = loader.load_audio_generator_tensors(clip, speaker_requested, true);
             count(clip);
         } else {
             const auto encoder = [&](clip_modality modality) {
