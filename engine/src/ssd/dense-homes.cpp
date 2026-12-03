@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-ext.h"
 #if defined(_WIN32)
+#include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/host/ledger-native.h"
 #endif
 #include "ggml-ssd/gpu/provider.h"
