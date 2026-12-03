@@ -858,6 +858,7 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
     GGML_UNUSED(reg);
 }
 
+#include "ssd/inkling-resident.h"
 static const ssd::cpu::api_v2 * ggml_backend_cpu_ssd_api_v2() {
     static const ssd::cpu::api_v2 api = {
         12, sizeof(ssd::cpu::api_v2),
@@ -897,6 +898,15 @@ static const ssd::cpu::api_v2 * ggml_backend_cpu_ssd_api_v2() {
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_cpu_set_ssd_runtime_services") == 0) {
         return (void *) ggml_backend_cpu_set_ssd_runtime_services;
+    }
+    if (!strcmp(name, "ssd_inkling_resident_acquire")) {
+        return (void *) inkling_resident_acquire;
+    }
+    if (!strcmp(name, "ssd_inkling_resident_release")) {
+        return (void *) inkling_resident_release;
+    }
+    if (!strcmp(name, "ssd_inkling_resident_get_buffer")) {
+        return (void *) inkling_resident_get_buffer;
     }
     if (strcmp(name, "ggml_backend_cpu_ssd_api_v2") == 0) {
         return (void *) ggml_backend_cpu_ssd_api_v2;

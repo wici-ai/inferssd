@@ -999,13 +999,14 @@ void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t
 }
 
 // The weight types the mat-mul kernels read (ggml_metal_library_get_pipeline_mul_mv and the others pick a kernel by
-// type): Q2_0, TQ1_0, TQ2_0 and NVFP4 have no kernel here, and their products run elsewhere.
+// type): TQ1_0, TQ2_0 and NVFP4 have no kernel here, and their products run elsewhere.
 static bool ggml_metal_mul_mat_type_supported(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
         case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -1265,6 +1266,16 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_SOLVE_TRI:
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
+            if (op->src[0]->type == GGML_TYPE_IQ1_S && op->src[1]->type == GGML_TYPE_Q8_K) {
+                if(op->op==GGML_OP_MUL_MAT_ID) return op->op_params[8]==GGML_METAL_INKLING_RESIDENT_PROJECTION &&
+                    ggml_nrows(op->src[1])==1 && ggml_is_contiguous(op->src[1]) && has_simdgroup_reduction;
+                return op->op == GGML_OP_MUL_MAT && ggml_nrows(op->src[1]) == 1 &&
+                    ggml_is_contiguous(op->src[0]) && ggml_is_matrix(op->src[0]) &&
+                    ggml_is_contiguous(op->src[1]) && has_simdgroup_reduction;
+            }
+            if (op->src[0]->type == GGML_TYPE_Q2_0 && op->src[1]->type != GGML_TYPE_F32) {
+                return false;
+            }
             return has_simdgroup_reduction && ggml_metal_mul_mat_type_supported(op->src[0]->type);
         case GGML_OP_SET:
         case GGML_OP_CPY:
@@ -1277,6 +1288,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                            case GGML_TYPE_F32:
                            case GGML_TYPE_F16:
                            case GGML_TYPE_BF16:
+                           case GGML_TYPE_Q8_K:
                            case GGML_TYPE_Q8_0:
                            case GGML_TYPE_Q1_0:
                            case GGML_TYPE_Q4_0:
@@ -1305,7 +1317,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                             default:
                                 return false;
                         }
+                    case GGML_TYPE_Q8_K: return op->type==GGML_TYPE_F32;
                     case GGML_TYPE_Q1_0:
+                    case GGML_TYPE_Q2_0:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
                     case GGML_TYPE_Q5_0:
@@ -1614,7 +1628,8 @@ ggml_metal_buffer_t ggml_metal_buffer_map_ext(ggml_metal_device_t dev, void * pt
 
             if (res->buffers[res->n_buffers].metal == nil) {
                 GGML_LOG_ERROR("%s: error: failed to allocate buffer, size = %8.2f MiB\n", __func__, size_aligned / 1024.0 / 1024.0);
-                free(res);
+                for(int j=0;j<res->n_buffers;++j)[res->buffers[j].metal release];
+        free(res);
                 return NULL;
             }
         }
@@ -1641,7 +1656,8 @@ ggml_metal_buffer_t ggml_metal_buffer_map_ext(ggml_metal_device_t dev, void * pt
 
                 if (res->buffers[res->n_buffers].metal == nil) {
                     GGML_LOG_ERROR("%s: error: failed to allocate buffer, size = %8.2f MiB\n", __func__, size_step_aligned / 1024.0 / 1024.0);
-                    free(res);
+                    for(int j=0;j<res->n_buffers;++j)[res->buffers[j].metal release];
+        free(res);
                     return NULL;
                 }
             }
@@ -1660,6 +1676,7 @@ ggml_metal_buffer_t ggml_metal_buffer_map_ext(ggml_metal_device_t dev, void * pt
 
     if (!ggml_metal_buffer_rset_init(res)) {
         GGML_LOG_ERROR("%s: error: failed to initialize residency set\n", __func__);
+        for(int j=0;j<res->n_buffers;++j)[res->buffers[j].metal release];
         free(res);
         return NULL;
     }

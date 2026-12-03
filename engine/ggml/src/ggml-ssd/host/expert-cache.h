@@ -196,6 +196,14 @@ struct expert_cache {
     uint64_t generation = 0;
     void (*before_release)(void *) = nullptr;
     void * before_release_arg = nullptr;
+    void (*before_logical_evict)(void *) = nullptr;
+    void * evict_arg                     = nullptr;
+
+    void signal_logical_evict() {
+        if (before_logical_evict) {
+            before_logical_evict(evict_arg);
+        }
+    }
     void (*before_unmap)(void *) = nullptr; // waits for prefetch reads into the arena
     void * before_unmap_arg = nullptr;
     // The GPU tier, through the sink: which of a layer's experts it holds (none without a tier). A RAM copy of an
@@ -1003,7 +1011,10 @@ struct expert_cache {
             auto r = std::find_if(requests.begin(), requests.end(), [&](const expert_request & request) { return request.id == e.id; });
             if ((policy == window && !repeat && (!previous || r == requests.end())) ||
                     (r != requests.end() && !matches(e, *r))) {
-                e.valid = e.reserved = false; ++stats.evictions; stats.valid_bytes -= slot_bytes(i);
+                signal_logical_evict();
+                e.valid = e.reserved = false;
+                ++stats.evictions;
+                stats.valid_bytes -= slot_bytes(i);
             }
         }
         l.seen = true; l.token = token;
@@ -1087,6 +1098,7 @@ struct expert_cache {
                     free = entries.begin() + l.begin + l.count;
                 }
                 if (free != entries.begin() + l.begin + l.count) {
+                    signal_logical_evict();
                     free->valid = false;
                     ++stats.evictions; stats.valid_bytes -= slot_bytes(size_t(free - entries.begin()));
                     if (free->prefetched) { free->prefetched = false; ++prefetch_unused; }
@@ -1511,6 +1523,7 @@ struct expert_cache {
             for (int role = 0; role < 3; ++role) { prior->source[role] = e.source[role]; }
         }
         if (e.valid) {
+            signal_logical_evict();
             e.valid = false; stats.valid_bytes -= slot_bytes(index);
             if (!prior) { evicted(e.prefetched); }
         }
@@ -1632,7 +1645,11 @@ struct expert_cache {
             const size_t index = lent[k];
             auto & e = entries[index];
             if ((keep_layer >= 0 && layers[e.layer_index].id == keep_layer) || e.inflight || e.leases) { ++k; continue; }
-            if (e.valid) { e.valid = false; stats.valid_bytes -= slot_bytes(index); }
+            if (e.valid) {
+                signal_logical_evict();
+                e.valid = false;
+                stats.valid_bytes -= slot_bytes(index);
+            }
             e.id = -1; e.prefetched = false; e.lent = false;
             for (size_t l = 0; l < layers.size(); ++l) {
                 if (index >= layers[l].begin && index < layers[l].begin + layers[l].count) { e.layer_index = l; break; }
@@ -1648,7 +1665,13 @@ struct expert_cache {
         if (!e.inflight || e.generation != reserved_generation) { return; }
         e.inflight = false;
         if (e.valid) { // published early as a hit
-            if (!ok) { e.valid = false; e.prefetched = false; e.id = -1; stats.valid_bytes -= slot_bytes(size_t(index)); }
+            if (!ok) {
+                signal_logical_evict();
+                e.valid      = false;
+                e.prefetched = false;
+                e.id         = -1;
+                stats.valid_bytes -= slot_bytes(size_t(index));
+            }
             return;
         }
         if (ok && e.enabled && e.resident) {

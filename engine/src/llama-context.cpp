@@ -1,22 +1,23 @@
 #include "llama-context.h"
-#include "llama-node-name.h"
 
-#include "ggml.h"
-#include "llama-arch.h"
-#include "llama-impl.h"
-#include "llama-batch.h"
-#include "ssd/cpu-runtime.h"
-#include "ssd/model-adapter.h"
-#include "ssd/host-gather.h"
-#include "ssd/dense-homes.h"
 #include "ggml-ssd/gpu/shared-memory.h"
 #include "ggml-ssd/platform/file.h"
+#include "ggml.h"
+#include "llama-arch.h"
+#include "llama-batch.h"
+#include "llama-ext.h"
+#include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
-#include "llama-ext.h"
+#include "llama-node-name.h"
 #include "llama.h"
+#include "ssd/cpu-runtime.h"
+#include "ssd/dense-homes.h"
+#include "ssd/host-gather.h"
+#include "ssd/inkling-resident-window.h"
+#include "ssd/model-adapter.h"
 
 #include <algorithm>
 #include <atomic>
@@ -24,9 +25,9 @@
 #include <cerrno>
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <cstdio>
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
@@ -2176,6 +2177,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         !dense_gpu_phase_gate_enabled ||
             (!dense_gpu_prefill_phase_active && ubatch.n_seq_tokens == 1));
 
+    inkling_resident::window resident_window;
+    const bool               request_resident = cpu_sink_cache_batch_decode && cpu_sink_runtime &&
+                                  model.arch == LLM_ARCH_INKLING2_LOOP && cpu_sink_decode_active &&
+                                  ubatch.n_tokens == 1 && ubatch.n_seqs_unq == 1 && ubatch.n_seq_id[0] == 1 &&
+                                  ubatch.pos[0] >= 0 && (gtype == LLM_GRAPH_TYPE_DECODER) &&
+                                  (!loras || loras->empty()) && resident_window.find_metal(sched.get());
+    bool began_resident_phase = false;
+    if (request_resident) {
+        ggml_backend_sched_synchronize(sched.get());
+        auto * registry = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+        cpu_sink_runtime->begin(registry, ubatch.pos[0], true, ubatch.seq_id[0][0]);
+        began_resident_phase = true;
+        resident_window.begin(sched.get(), *cpu_sink_runtime);
+    }
+
     auto * res = gf_res_prev.get();
     auto * gf  = res->get_gf();
     // a sequence that advances by more than one token: a prompt pass (a simple split counts each token a sequence
@@ -2188,7 +2204,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (dense_stream.phase != nullptr) {
         dense_stream.add(ubatch.n_tokens);
     }
-    if (!graph_reuse_disable && res->can_reuse(gparams)) {
+retry_resident_graph:
+    const bool old_main =
+        model.arch == LLM_ARCH_INKLING2_LOOP && ggml_graph_get_tensor(gf, "inkling_resident_role_0_0") != nullptr;
+    const bool compatible_main = inkling_resident::active ? old_main : !old_main;
+    if (compatible_main && !graph_reuse_disable && res->can_reuse(gparams) &&
+        (!inkling_resident::active || resident_window.restore(gf))) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
         res->prefetch_inputs(&ubatch);
 
@@ -2233,6 +2254,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             allocated = ggml_backend_sched_alloc_graph(sched.get(), gf);
         }
         if (!allocated) {
+            if (inkling_resident::active) {
+                resident_window.finish();
+                ggml_backend_sched_synchronize(sched.get());
+                ggml_backend_sched_reset(sched.get());
+                res->reset();
+                gf = res->get_gf();
+                goto retry_resident_graph;
+            }
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             // A refused graph is still parameterized but has no valid storage.
             // Drain before dropping metadata and prevent same-shape reuse on a
@@ -2267,7 +2296,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // Phase/token tracking is also required by a VRAM-only tier and by
     // zero-cache profiling. The runtime skips this when all are disabled.
-    if (cpu_sink_cache_batch_decode && cpu_sink_runtime) {
+    if (!began_resident_phase && cpu_sink_cache_batch_decode && cpu_sink_runtime) {
         // One begin per decode ubatch, on new and reused graphs: a token, or the rows a draft verification adds to
         // one sequence, named by its first position. Rows of several sequences decode without the caches' sequence.
         ggml_backend_sched_synchronize(sched.get());
@@ -2279,10 +2308,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             cache_decode, cache_decode ? ubatch.seq_id[0][0] : 0);
     }
     // a decode ubatch of several rows runs on the decode pool, the threads the sink's decode is sized for
+    if (inkling_resident::active) {
+        GGML_ASSERT(res->cpu_sink_nodes.empty());
+        resident_window.submitted = true;
+    }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1 && !cpu_sink_decode_active, mctx);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
+        resident_window.finish();
         discard_failed_graph();
         return nullptr;
     }

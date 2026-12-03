@@ -2627,6 +2627,8 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
             /*.ne1  =*/ ne1,
             /*.nb1  =*/ nb1,
             /*.nr0  =*/ nr0,
+            op->op_params[8]==GGML_METAL_INKLING_RESIDENT_PROJECTION?uint32_t(op->op_params[9]):0u,
+            op->op_params[8]==GGML_METAL_INKLING_RESIDENT_PROJECTION?uint32_t(op->op_params[10]):0u,
         };
 
         if (ggml_is_quantized(op->src[0]->type)) {

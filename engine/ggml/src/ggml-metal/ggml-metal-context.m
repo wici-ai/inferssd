@@ -246,9 +246,8 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
 
     // check status of all command buffers
     {
-        const int n_cb = ctx->n_cb;
-
-        for (int cb_idx = 0; cb_idx <= n_cb; ++cb_idx) {
+        // A previous resident graph may have used more buffers than the current graph.
+        for (int cb_idx = 0; cb_idx <= GGML_METAL_MAX_COMMAND_BUFFERS; ++cb_idx) {
             id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[cb_idx].obj;
             if (!cmd_buf) {
                 continue;
@@ -453,6 +452,104 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
     }
 }
 
+static void ggml_metal_encode_range(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf, int idx_start, int idx_end) {
+    ggml_metal_op_t ctx_op = ggml_metal_op_init(
+        ctx->dev,
+        cmd_buf,
+        ctx->gf,
+        idx_start,
+        idx_end,
+        ctx->use_fusion,
+        ctx->use_concurrency,
+        ctx->capture_compute,
+        ctx->debug_graph,
+        ctx->debug_fusion);
+
+    for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
+        const int res = ggml_metal_op_encode(ctx_op, idx);
+        if (res == 0) {
+            break;
+        }
+
+        idx += res - 1;
+    }
+
+    ggml_metal_op_free(ctx_op);
+}
+
+// The decode graph can reuse the same physical experts on multiple visits. Cut at
+// a routed projection so that each worker encodes whole neighboring fusion chains.
+static bool ggml_metal_is_resident_projection(const struct ggml_tensor * node) {
+    return node->op == GGML_OP_MUL_MAT_ID && node->ne[2] == 1 &&
+           node->op_params[8] == GGML_METAL_INKLING_RESIDENT_PROJECTION &&
+           (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+}
+
+enum { GGML_METAL_RESIDENT_PARTS = 4 };
+
+static bool ggml_metal_resident_ranges(struct ggml_cgraph * gf, int prefix, int * boundaries) {
+    const int n = gf->n_nodes;
+    if (n < 1024) {
+        return false;
+    }
+
+    boundaries[0] = 0;
+    boundaries[1] = prefix;
+    boundaries[GGML_METAL_RESIDENT_PARTS] = n;
+    const int radius = n / 12;
+    for (int part = 2; part < GGML_METAL_RESIDENT_PARTS; ++part) {
+        const int target = prefix + (int64_t) (n - prefix) * (part - 1) / (GGML_METAL_RESIDENT_PARTS - 1);
+        int cut = -1;
+        for (int delta = 0; delta <= radius; ++delta) {
+            const int right = target + delta;
+            if (right < n && ggml_metal_is_resident_projection(ggml_graph_node(gf, right))) {
+                cut = right;
+                break;
+            }
+            const int left = target - delta;
+            if (delta && left > boundaries[part - 1] &&
+                    ggml_metal_is_resident_projection(ggml_graph_node(gf, left))) {
+                cut = left;
+                break;
+            }
+        }
+        if (cut < 0) {
+            return false;
+        }
+        boundaries[part] = cut;
+    }
+    return true;
+}
+
+static enum ggml_status ggml_metal_submit_resident_ranges(
+        ggml_metal_t ctx, id<MTLCommandQueue> queue, const int * boundaries) {
+    id<MTLCommandBuffer> buffers[GGML_METAL_RESIDENT_PARTS];
+    for (int i = 0; i < GGML_METAL_RESIDENT_PARTS; ++i) {
+        buffers[i] = [[queue commandBufferWithUnretainedReferences] retain];
+        if (!buffers[i]) {
+            for (int j = 0; j < i; ++j) {
+                [buffers[j] release];
+            }
+            // No buffer from this group has been enqueued. Keep the previous fence.
+            return GGML_STATUS_ALLOC_FAILED;
+        }
+    }
+
+    // Reserve the device order first. CPU workers may finish encoding out of order.
+    for (int i = 0; i < GGML_METAL_RESIDENT_PARTS; ++i) {
+        [ctx->cmd_bufs[i].obj release];
+        ctx->cmd_bufs[i].obj = buffers[i];
+        [buffers[i] enqueue];
+    }
+    ctx->cmd_buf_last = buffers[GGML_METAL_RESIDENT_PARTS - 1];
+    dispatch_apply(GGML_METAL_RESIDENT_PARTS, ctx->d_queue, ^(size_t i) {
+        id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[i].obj;
+        ggml_metal_encode_range(ctx, cmd_buf, boundaries[i], boundaries[i + 1]);
+        [cmd_buf commit];
+    });
+    return GGML_STATUS_SUCCESS;
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
@@ -525,6 +622,14 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
         // short-hand
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+
+        // Keep explicitly configured worker counts, capture, and abort handling on
+        // the regular submission path.
+        int resident_ranges[GGML_METAL_RESIDENT_PARTS + 1];
+        if (n_cb == 1 && !ctx->abort_callback && !use_capture && !ctx->capture_started &&
+                ggml_metal_resident_ranges(gf, ctx->n_nodes_0, resident_ranges)) {
+            return ggml_metal_submit_resident_ranges(ctx, queue, resident_ranges);
+        }
 
         // the main thread commits the first few commands immediately
         // cmd_buf[n_cb]
@@ -727,28 +832,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
 
         id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[cb_idx].obj;
 
-        ggml_metal_op_t ctx_op = ggml_metal_op_init(
-            ctx->dev,
-            cmd_buf,
-            ctx->gf,
-            idx_start,
-            idx_end,
-            ctx->use_fusion,
-            ctx->use_concurrency,
-            ctx->capture_compute,
-            ctx->debug_graph,
-            ctx->debug_fusion);
-
-        for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
-            const int res = ggml_metal_op_encode(ctx_op, idx);
-            if (res == 0) {
-                break;
-            }
-
-            idx += res - 1;
-        }
-
-        ggml_metal_op_free(ctx_op);
+        ggml_metal_encode_range(ctx, cmd_buf, idx_start, idx_end);
 
         if (cb_idx == n_cb_l || cb_idx < 2 || ctx->abort_callback == NULL) {
             [cmd_buf commit];
