@@ -40,10 +40,6 @@ int ggml_ssd_node_prepare(struct ggml_ssd_node * node, struct ggml_tensor * orig
 struct ggml_tensor * ggml_ssd_node_tensor(struct ggml_ssd_node * node);
 bool ggml_ssd_node_pack_channels(struct ggml_ssd_node * node, const struct ggml_tensor * source,
         struct ggml_tensor * packed, int axis, int64_t first, int64_t count);
-void ggml_ssd_expert_read(struct ggml_ssd_node * node, const struct ggml_tensor * tensor,
-        int64_t expert, int64_t first_row, int64_t rows);
-const void * ggml_ssd_expert_data(struct ggml_ssd_node * node);
-bool ggml_ssd_node_failed(struct ggml_ssd_node * node);
 
 #ifdef __cplusplus
 }

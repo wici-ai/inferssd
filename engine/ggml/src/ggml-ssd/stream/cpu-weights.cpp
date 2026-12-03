@@ -639,14 +639,12 @@ ggml_backend_buffer_t ggml_ssd_buffer_from_direct(ggml_ssd_weights * weights, in
 }
 
 struct ggml_ssd_node {
-    ggml_ssd_node(owned_weights & owner, ssd::host::context_client * host) : owner(owner), weights(owner, host), expert(owner, host) {}
+    ggml_ssd_node(owned_weights & owner, ssd::host::context_client * host) : owner(owner), weights(owner, host), channel_bounce(owner, host) {}
     owned_weights & owner;
     arena weights;
     ggml_tensor node{};
     std::array<ggml_tensor, GGML_MAX_SRC> sources{};
-    arena expert;
-    const void * expert_data = nullptr;
-    bool failed = false;
+    arena channel_bounce;
     uint64_t initial_reads = owner.state.read_calls.load(std::memory_order_relaxed);
     uint64_t initial_hits = owner.state.cache_hit_calls.load(std::memory_order_relaxed);
 };
@@ -683,7 +681,7 @@ static bool prepare_channel_tile(ggml_ssd_node * stage, size_t bytes) {
     const size_t limit = ((stage->owner.state.budget & ~(arena_alignment - 1)) - arena_alignment) / 2;
     const size_t mask = arena_alignment - 1;
     stage->weights.limit_size((limit + mask) & ~mask);
-    stage->expert.limit_size(io_block);
+    stage->channel_bounce.limit_size(io_block);
     return stage->weights.ensure((bytes + mask) & ~mask);
 }
 
@@ -704,7 +702,7 @@ static bool pack_depthwise_channels(ggml_ssd_node * stage, const weight_file & f
     for (int64_t y = 0; y < source->ne[1]; y++) {
         for (int64_t x = 0; x < source->ne[0]; x++) {
             const size_t at = x*source->nb[0] + y*source->nb[1] + first*source->nb[3];
-            if (!file.copy(out, file.file_offset(source, at, channel_bytes), channel_bytes, stage->expert)) {
+            if (!file.copy(out, file.file_offset(source, at, channel_bytes), channel_bytes, stage->channel_bounce)) {
                 return false;
             }
             out += channel_bytes;
@@ -761,14 +759,14 @@ bool ggml_ssd_node_pack_channels(ggml_ssd_node * stage, const ggml_tensor * sour
             const size_t begin = i3*source->nb[3] + i2*source->nb[2] + first*source->nb[axis];
             if (source->nb[axis] == channel) {
                 const size_t size = channel * count;
-                if (!file.copy(out, file.file_offset(source, begin, size), size, stage->expert)) {
+                if (!file.copy(out, file.file_offset(source, begin, size), size, stage->channel_bounce)) {
                     return false;
                 }
                 out += size;
             } else {
                 for (int64_t i = 0; i < count; i++) {
                     const size_t offset = begin + i*source->nb[axis];
-                    if (!file.copy(out, file.file_offset(source, offset, channel), channel, stage->expert)) {
+                    if (!file.copy(out, file.file_offset(source, offset, channel), channel, stage->channel_bounce)) {
                         return false;
                     }
                     out += channel;
@@ -796,10 +794,8 @@ bool layout_operands(const ggml_tensor * original, std::array<operand, GGML_MAX_
     if (!weights) { return true; }
     const auto budget = weights->state.budget;
     for (size_t i = 0; i < operands.size(); ++i) {
-        if (i == 0 && (original->op == GGML_OP_MUL_MAT_ID ||
-                       original->op == GGML_OP_IM2COL || original->op == GGML_OP_IM2COL_3D)) {
-            // The CPU MoE kernel reads only routed expert rows. IM2COL only
-            // uses the kernel dimensions; the following matmul reads its bytes.
+        if (i == 0 && (original->op == GGML_OP_IM2COL || original->op == GGML_OP_IM2COL_3D)) {
+            // IM2COL uses the kernel dimensions; the following matmul reads its bytes.
             continue;
         }
         if (i == 1 && original->op == GGML_OP_IM2COL_BACK) {
@@ -848,32 +844,6 @@ bool ggml_ssd_node_fits(const ggml_tensor * original) {
     return layout_operands(original, operands, used, false);
 }
 
-void ggml_ssd_expert_read(ggml_ssd_node * stage, const ggml_tensor * tensor, int64_t expert,
-        int64_t first_row, int64_t rows) {
-    stage->expert_data = nullptr;
-    const auto * file = static_cast<weight_file *>(source_buffer(tensor)->context);
-    const auto begin = size_t(expert) * tensor->nb[2] + size_t(first_row) * tensor->nb[1];
-    const auto bytes = size_t(rows - 1) * tensor->nb[1] + ggml_row_size(tensor->type, tensor->ne[0]);
-    const auto offset = file->file_offset(tensor, begin, bytes);
-    const auto prefix = size_t(offset % file->alignment);
-    const auto padded = (bytes + prefix + arena_alignment - 1) & ~(arena_alignment - 1);
-    if (!stage->expert.ensure(padded) || !file->read(stage->expert.data, offset - prefix, bytes + prefix, stage->expert.host)) {
-        GGML_LOG_ERROR("InferSSD could not stage rows %" PRId64 "+%" PRId64 " of expert %" PRId64 " in %s\n",
-                first_row, rows, expert, tensor->name);
-        stage->failed = true;
-        return;
-    }
-    stage->expert_data = stage->expert.data + prefix;
-}
-
-const void * ggml_ssd_expert_data(ggml_ssd_node * stage) {
-    return stage->expert_data;
-}
-
-bool ggml_ssd_node_failed(ggml_ssd_node * stage) {
-    return stage->failed;
-}
-
 int ggml_ssd_node_prepare(struct ggml_ssd_node * stage, struct ggml_tensor * original) {
     switch (original->op) {
         case GGML_OP_NONE:
@@ -892,13 +862,7 @@ int ggml_ssd_node_prepare(struct ggml_ssd_node * stage, struct ggml_tensor * ori
 
     std::array<operand, GGML_MAX_SRC> operands{};
     size_t used = 0;
-    stage->expert.release();
-    const bool stream_moe = original->op == GGML_OP_MUL_MAT_ID && ggml_ssd_tensor_is_weight(original->src[0]);
-    if (stream_moe) {
-        // Do not retain the previous node's arena while a separate read arena
-        // is active. This node may still have small staged scales.
-        stage->weights.release();
-    }
+    stage->channel_bounce.release();
     if (!layout_operands(original, operands, used, true)) {
         return -1;
     }
