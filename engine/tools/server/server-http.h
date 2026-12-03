@@ -81,6 +81,15 @@ struct server_http_context {
     // note: the handler should never throw exceptions
     using handler_t = std::function<server_http_res_ptr(const server_http_req & req)>;
 
+    struct ws_conn {
+        virtual ~ws_conn() = default;
+        virtual int read(std::string & message) = 0;
+        virtual bool send(const std::string & message) = 0;
+        virtual bool is_open() const = 0;
+    };
+    using ws_handler_t = std::function<void(const server_http_req &, ws_conn &)>;
+
+    void ws(const std::string & path, const ws_handler_t & handler) const;
     void get(const std::string & path, const handler_t & handler) const;
     void post(const std::string & path, const handler_t & handler) const;
 

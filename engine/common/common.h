@@ -9,6 +9,8 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <functional>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -168,6 +170,11 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,   // self-speculative decoding with 3-level n-gram cache
     COMMON_SPECULATIVE_TYPE_DRAFT_MTP,     // the draft head published with the model (MTP), in the target's context
+    COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT, // separate draft with read-only target KV
+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, // block diffusion from a separate draft KV cache
+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2, // block diffusion with a token-transition selector
+    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,  // block diffusion with a Markov head
+    COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, // block diffusion with a target-conditioned scorer
     COMMON_SPECULATIVE_TYPE_COUNT          // number of types, unknown type
 };
 
@@ -386,6 +393,10 @@ struct common_params_vocoder {
     struct common_params_model model;
 
     std::string speaker_file; // speaker file path
+    std::string speaker_text; // transcript of the reference audio
+    std::string voice;
+    std::string language;
+    bool prompt_is_phonemes = false;
 
     bool use_guide_tokens = false; // enable guide tokens to improve TTS accuracy
 };
@@ -434,6 +445,11 @@ struct lr_opt {
 };
 
 struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
+
+struct common_ssd_device_room {
+    ggml_backend_dev_t device;
+    uint64_t bytes;
+};
 
 struct common_params {
     bool ssd_enabled = false;
@@ -578,6 +594,10 @@ struct common_params {
     bool no_op_offload     = false; // globally disable offload host tensor operations to device
     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
+    uint64_t ssd_weight_budget = 0;
+    std::optional<uint64_t> ssd_weight_auto_host_bytes;
+    // Projector payload assigned to discrete GPU memory, or no discrete projector device.
+    std::function<std::optional<uint64_t>(const std::vector<common_ssd_device_room> &)> ssd_projector_gpu_bytes;
     bool defer_experts     = false; // defer expert mmap residency
 
     bool single_turn       = false; // single turn chat conversation
@@ -877,6 +897,7 @@ struct common_sampler;
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {
     common_init_result(common_params & params);
+    common_init_result(common_params & params, const llama_model * share_ssd_with, uint64_t companion_weight_bytes);
     ~common_init_result();
 
     llama_model * model();
@@ -895,6 +916,8 @@ private:
 using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
 common_init_result_ptr common_init_from_params(common_params & params);
+common_init_result_ptr common_init_from_params(common_params & params, const llama_model * share_ssd_with,
+        uint64_t companion_weight_bytes = 0);
 
 struct llama_model_params     common_model_params_to_llama  (      common_params & params);
 struct llama_context_params   common_context_params_to_llama(const common_params & params);
@@ -902,6 +925,8 @@ struct ggml_threadpool_params ggml_threadpool_params_from_cpu_params(const commo
 
 // loads the model from PATHS: the model, then its extra shards (common_params_model::get_paths)
 struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams);
+struct llama_model * common_fit_and_load_model(common_params & params, struct llama_context_params & cparams,
+        const struct llama_model * share_ssd_with = nullptr, uint64_t companion_weight_bytes = 0);
 
 // clear LoRA adapters from context, then apply new list of adapters
 void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adapter_lora_info> & lora);

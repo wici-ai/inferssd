@@ -16,10 +16,11 @@ from pathlib import Path
 import pytest
 from test_engine_runtime import Effects, Owner, policy
 from test_launch_platforms import golden
-from test_machine_identity import FakeHost, linux_tree, nvme_key, write
+from test_machine_identity import SMI, FakeHost, linux_tree, nvme_key, ok, write
 from test_machine_probes import PATHS, FakeRunner, replies
 from test_machine_profile import Clock, linux_machine
 from test_strategy_inputs import (
+    F32,
     Q8_0,
     SMI_APPS,
     SMI_GPUS,
@@ -31,7 +32,8 @@ from test_strategy_inputs import (
     muse_like,
     recorded_facts,
 )
-from test_typed_launch import session, setup
+from test_typed_launch import model_file, session, setup
+from test_windows_platform import FakeSystem, WindowsHost
 
 from inferssd.configuration.settings import parse
 from inferssd.contracts import ContractError
@@ -46,9 +48,10 @@ from inferssd.launch.resources import EngineResources, probe_paths
 from inferssd.launch.typed import LaunchSpec, resolve_typed
 from inferssd.launch.typed_command import main
 from inferssd.launch.types import Fact, LaunchInput, Reply, Threads
-from inferssd.machine.characteristics import dumps, load
+from inferssd.machine.characteristics import dumps, load, loads
 from inferssd.machine.identity import Command
 from inferssd.machine.store import LockBusy, default_path
+from inferssd.platform.windows.system import Volume
 from inferssd.strategy.weights import dense_weights
 
 MACHINES = Path(__file__).parent / "fixtures" / "machine"
@@ -94,6 +97,27 @@ def resolved(inputs, spec, adapter, out, platform="linux"):
 def native(out, spec):
     text = (out / "settings.ssd").read_text()
     return parse(text, "settings.ssd", overrides=spec.overrides, platform="linux")
+
+
+@pytest.mark.parametrize(
+    ("env_device", "extra", "reserve"),
+    [
+        ("none", (), 0),
+        ("CUDA0", ("-dev", "none"), 0),
+        ("none", ("--device", "CUDA0"), 1024),
+    ],
+)
+def test_busy_gpu_reserve_follows_selected_devices(tmp_path, env_device, extra, reserve):
+    inputs, spec, host, adapter, out = strategic(tmp_path, gpus=((X86_GPU, 30 << 30, 2),))
+    host["engine_gpu_backends"] = ["CUDA"]
+    inputs = replace(
+        inputs, environment=(*inputs.environment, ("LLAMA_ARG_DEVICE", env_device)), extra=extra
+    )
+    result, _, stderr = resolved(inputs, spec, adapter, out)
+    assert result.code == 0, stderr
+    setting = native(out, spec).at("vram.reserve_mib")
+    assert setting.value == reserve
+    assert (setting.origin == "default") == (reserve == 0)
 
 
 def test_recorded_strategy_fills_what_the_user_left_unset(tmp_path):
@@ -389,7 +413,7 @@ def render_golden(case, strategy):
         if name == "write_exclusive":
             written[arguments[0]] = arguments[1]
             return Reply()
-        if name in ("engine_gpu_backends", "machine_characteristics"):
+        if name in ("engine_gpu_backends", "machine_characteristics", "available_memory"):
             return Reply(case["host"].get(name))
         return Reply(case["host"][name])
 
@@ -578,9 +602,10 @@ def test_live_model_facts_are_the_engines(tmp_path):
 def profile_launch(tmp_path, source=MachineSource(), probes=None, runner=None, **options):
     lines = []
     host, files = options.pop("machine", None) or linux_machine(tmp_path)
+    platform = options.pop("platform", "linux")
     text = characteristics(
         source,
-        options.pop("platform", "linux"),
+        platform,
         files[0],
         dict(PATHS) if probes is None else probes,
         host=host,
@@ -589,8 +614,48 @@ def profile_launch(tmp_path, source=MachineSource(), probes=None, runner=None, *
         home=tmp_path / "home",
         clock=Clock(),
         progress=lines.append,
+        **options,
     )
-    return text, lines, default_path("linux", {}, tmp_path / "home")
+    return text, lines, default_path(platform, {}, tmp_path / "home")
+
+
+def test_facts_only_launch_preserves_windows_topology_and_adapter(tmp_path, monkeypatch):
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    volumes = {str(model.resolve()): Volume("C:\\", "NTFS", ())}
+    host = WindowsHost(
+        tmp_path, FakeSystem(volumes=volumes), {SMI: ok("GPU-1111, NVIDIA T4, 15360, 580.97\n")}
+    )
+    host.devices[str(model.resolve())] = (1, 2)
+    monkeypatch.setattr(
+        launch_machine.Probes, "run", lambda *a: pytest.fail("an optional probe ran")
+    )
+    text, lines, path = profile_launch(
+        tmp_path, machine=(host, [str(model)]), platform="windows", benchmark=False
+    )
+    assert text is not None, lines
+    value = loads(text)
+    assert value["memory"]["total_bytes"] == 32 << 30
+    assert value["cpu"]["clusters"][0]["cpus"] == [0, 1, 2, 3]
+    assert value["identity"]["hard"]["gpus"][0]["uuid"] == "GPU-1111"
+    assert value["memory"]["dram_read_Bps"] == value["compute"]["cpu"] == []
+    assert value["sections"]["gpus"]["status"] == "partial"
+    assert any("skipping optional benchmarks" in line for line in lines)
+    assert not path.parent.exists()
+
+
+def test_facts_only_reuses_a_measured_profile_and_allows_explicit_reprofile(tmp_path):
+    machine = linux_machine(tmp_path)
+    runner = FakeRunner(replies())
+    text, _, path = profile_launch(
+        tmp_path, MachineSource(reprofile=True), runner=runner, machine=machine, benchmark=False
+    )
+    assert text == path.read_text() and len(runner.calls) == 3
+    saved = path.stat().st_mtime_ns
+    unused = FakeRunner({})
+    again, quiet, _ = profile_launch(tmp_path, runner=unused, machine=machine, benchmark=False)
+    assert again == text and unused.calls == [] and quiet == []
+    assert path.stat().st_mtime_ns == saved
 
 
 def test_first_launch_profiles_and_later_launches_reuse_the_file(tmp_path):
@@ -709,7 +774,8 @@ def test_runtime_measures_once_before_the_run_directory(tmp_path, monkeypatch):
     effects, calls, adapters = Effects(), [], []
     owner = Owner(effects)
 
-    def measured(source, platform, model, probes):
+    def measured(source, platform, model, probes, *, benchmark):
+        assert benchmark
         calls.append((source, platform, model, probes, list(effects.events)))
         return dumps(load(X86_FILE))
 
@@ -745,6 +811,85 @@ def test_runtime_measures_once_before_the_run_directory(tmp_path, monkeypatch):
         inputs, policy(tmp_path, "linux"), host=object(), emit=lambda _: None, machine=source
     )
     assert plain.characteristics(replace(spec, strategy=False)) is None and len(calls) == 1
+
+
+@pytest.mark.parametrize("platform", ["darwin", "windows"])
+@pytest.mark.parametrize(
+    "architecture,copies,budget,benchmark",
+    [
+        ("ergo", 7, None, False),
+        ("ergo", 1, None, True),
+        ("ergo", 7, 300, True),
+        ("gemma4", 7, None, True),
+    ],
+)
+def test_runtime_profiles_after_auto_desktop_streaming_is_decided(
+    tmp_path, monkeypatch, platform, architecture, copies, budget, benchmark
+):
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
+    inputs = replace(inputs, profile="")
+    host.update(runtime_facts=runtime_record(), available_memory=640 << 20)
+    model_file(
+        Path(spec.model),
+        host,
+        [("blk.0.attn_q.weight", (4096, 4096, copies), F32)],
+        {"general.architecture": architecture},
+    )
+    asked, calls = [], []
+    live_call = LiveArtifacts.__call__
+
+    def observe(self, fact):
+        asked.append(fact.name)
+        return live_call(self, fact) if fact.name == "machine_characteristics" else adapter(fact)
+
+    def measured(source, system, model, probes, *, benchmark=True):
+        assert "model_facts" in asked and "available_memory" in asked
+        calls.append((source, system, model, benchmark))
+        return dumps(load(X86_FILE))
+
+    monkeypatch.setattr(LiveArtifacts, "__call__", observe)
+    monkeypatch.setattr(runtime, "machine_characteristics", measured)
+    spec = replace(spec, strategy=True, weight_budget_mib=budget)
+    source = MachineSource()
+    value = runtime.Runtime(
+        inputs,
+        policy(tmp_path, platform),
+        host=object(),
+        emit=lambda _: None,
+        configuration=spec,
+        machine=source,
+    )
+    result = value.resolve(dict(inputs.environment), (), directory=str(out))
+    assert ("--ssd-weight-budget-mib" in result.argv) == (budget is not None)
+    assert ("--ssd-weight-auto-host-bytes" in result.argv) == (budget is None)
+    assert calls == [(source, platform, spec.model, benchmark)]
+    assert "runtime_facts" in asked
+
+
+@pytest.mark.parametrize("platform", ["darwin", "windows"])
+def test_streaming_expert_plan_uses_the_live_host_envelope(tmp_path, platform):
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
+    inputs = replace(inputs, profile=None)
+    machine_file = "macos-m5.json" if platform == "darwin" else "windows-x64-igpu.json"
+    machine = json.loads(X86_FILE.with_name(machine_file).read_text())
+    host.update(
+        machine_characteristics=machine,
+        model_drive_key=machine["storage"][0]["drive_key"],
+        runtime_facts=runtime_record(),
+        available_memory=2 << 30,
+    )
+    model_file(
+        Path(spec.model),
+        host,
+        [("blk.0.attn_norm.weight", (4096,), F32)]
+        + [
+            (f"blk.0.ffn_{role}_exps.weight", (4096, 4096, 256), Q8_0)
+            for role in ("up", "gate", "down")
+        ],
+        {"general.architecture": "qwen3next"},
+    )
+    _, receipt, _ = resolved(inputs, replace(spec, strategy=True), adapter, out, platform)
+    assert receipt["effective"]["values"]["host.budget_mib"] == 2048
 
 
 def launch_arguments(tmp_path, *extra):

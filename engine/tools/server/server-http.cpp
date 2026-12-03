@@ -420,6 +420,28 @@ static void process_handler_response(server_http_req_ptr && request, server_http
     }
 }
 
+void server_http_context::ws(const std::string & path, const ws_handler_t & handler) const {
+    pimpl->srv->WebSocket(path_prefix + path, [handler](const httplib::Request & req, httplib::ws::WebSocket & sock) {
+        struct connection : ws_conn {
+            httplib::ws::WebSocket & socket;
+
+            explicit connection(httplib::ws::WebSocket & socket) : socket(socket) {}
+            int read(std::string & message) override { return socket.read(message); }
+            bool send(const std::string & message) override { return socket.send(message); }
+            bool is_open() const override { return socket.is_open(); }
+        };
+        connection conn(sock);
+        const std::function<bool()> should_stop = [&sock]() { return !sock.is_open(); };
+        server_http_req request {get_params(req), get_headers(req), req.path, build_query_string(req), {}, {}, should_stop};
+        try {
+            handler(request, conn);
+        } catch (const std::exception & e) {
+            LOG_ERR("%s: WebSocket handler failed: %s\n", __func__, e.what());
+        }
+        sock.close();
+    });
+}
+
 void server_http_context::get(const std::string & path, const server_http_context::handler_t & handler) const {
     pimpl->srv->Get(path_prefix + path, [handler](const httplib::Request & req, httplib::Response & res) {
         server_http_req_ptr request = std::make_unique<server_http_req>(server_http_req{

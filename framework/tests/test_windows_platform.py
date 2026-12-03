@@ -760,17 +760,14 @@ QWEN_FILES = [f"Q8_0/Qwen3.8-Flash-Next-Q8_0-{n:05}-of-00006.gguf" for n in rang
 
 
 def test_the_hub_takes_qwen_shards_without_its_prediction_head():
-    assert hub.selection("unsloth/Qwen3.6-35B-A3B-GGUF") == (
-        "unsloth/Qwen3.6-35B-A3B-GGUF",
-        "UD-Q4_K_XL",
-    )
+    assert hub.MODELS["unsloth/Qwen3.6-35B-A3B-GGUF"] == "UD-Q4_K_XL"
     listed = QWEN_FILES + [
         "MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf",
         "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
         "mmproj-Q8_0.gguf",
         "Q4_K_M/Qwen3.8-Flash-Next-Q4_K_M-00001-of-00004.gguf",
     ]
-    assert hub.select_files(listed, "Q8_0") == QWEN_FILES
+    assert hub.catalog_files(listed, "Q8_0") == QWEN_FILES
 
 
 def test_win32_is_only_called_on_windows():

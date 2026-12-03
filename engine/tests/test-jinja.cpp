@@ -383,6 +383,12 @@ static void test_expressions(testing & t) {
         "-1.0"
     );
 
+    test_template(t, "unary signs after else and before slices and filters",
+        "{{ 7 if false else -1 }} {{ items[:-n]|join('') }} {{ -n|abs }} {{ +n }}",
+        {{"n", 2}, {"items", json::array({1, 2, 3, 4})}},
+        "-1 12 2 2"
+    );
+
     test_template(t, "bracket notation",
         "{{ user['name'] }}",
         {{"user", {{"name", "Bob"}}}},

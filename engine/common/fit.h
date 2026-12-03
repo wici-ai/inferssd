@@ -1,7 +1,10 @@
 #pragma once
 
-#include "ggml.h"
+#include "ggml-backend.h"
 
+#include <algorithm>
+#include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -10,6 +13,45 @@ enum common_params_fit_status {
     COMMON_PARAMS_FIT_STATUS_FAILURE = 1, // could not find allocations that are projected to fit
     COMMON_PARAMS_FIT_STATUS_ERROR   = 2, // a hard error occurred, e.g. because no model could be found at the specified path
 };
+
+constexpr uint64_t COMMON_SSD_MIN_STAGING_BYTES = 2 << 20;
+
+struct common_ssd_staging_unavailable : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// Learn room separately for each device. If the measured ceiling was still
+// too high, refit once with that device excluded from weight placement.
+inline bool common_ssd_refit_device(std::map<ggml_backend_dev_t, uint64_t> & limits,
+        ggml_backend_dev_t device, uint64_t available) {
+    auto inserted = limits.emplace(device, available);
+    if (inserted.second) {
+        return true;
+    }
+    if (inserted.first->second == 0) {
+        return false;
+    }
+    inserted.first->second = 0;
+    return true;
+}
+
+inline uint32_t common_ssd_refit_ubatch(uint32_t batch, uint32_t ubatch) {
+    const auto effective = std::min(batch, ubatch);
+    if (effective > 128) {
+        return 128;
+    }
+    return effective > 32 ? 32 : 0;
+}
+
+inline uint64_t common_ssd_weight_room(uint64_t available, uint64_t working = 0, uint64_t shared = 0) {
+    const uint64_t reserve = std::max({uint64_t(256) << 20, available / 4, working});
+    const uint64_t weights = available - std::min(available, reserve);
+    return weights - std::min(weights, shared);
+}
+
+inline bool common_ssd_weights_spill(uint64_t room, uint64_t model, uint64_t projector) {
+    return model > room || projector > room - std::min(room, model);
+}
 
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
 //   - returns true if the parameters could be successfully modified to fit device memory
@@ -24,7 +66,14 @@ enum common_params_fit_status common_fit_params(
     struct llama_model_tensor_buft_override * tensor_buft_overrides, // writable buffer for overrides, needs at least llama_max_tensor_buft_overrides elements
                                      size_t * margins,               // margins of memory to leave per device in bytes
                                    uint32_t   n_ctx_min,             // minimum context size to set when trying to reduce memory use
-                        enum ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
+                        enum ggml_log_level   log_level,             // minimum log level to print during fitting, lower levels go to debug log
+                                  uint64_t   auto_host_limit = UINT64_MAX,
+        const std::map<ggml_backend_dev_t, uint64_t> & load_limits = {});
+
+// Size the file-backed staging cache for the already fitted params. No model data is read.
+uint64_t common_auto_weight_budget(const struct common_params & params,
+    const struct llama_model_params & mparams, const struct llama_context_params & cparams,
+    uint64_t companion_weight_bytes = 0);
 
 // print estimated memory to stdout
 void common_fit_print(

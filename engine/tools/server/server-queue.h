@@ -28,6 +28,7 @@ private:
     // callback functions
     std::function<void(server_task &&)> callback_new_task;
     std::function<void(void)>           callback_update_slots;
+    std::function<bool()>               callback_can_sleep;
     std::function<void(bool)>           callback_sleeping_state;
 
 public:
@@ -93,6 +94,11 @@ public:
     // Register the function to be called when all slots data is ready to be processed
     void on_update_slots(std::function<void(void)> callback) {
         callback_update_slots = std::move(callback);
+    }
+
+    // Runs on the worker while it holds the queue mutex. The callback must not access the queue.
+    void on_can_sleep(std::function<bool()> callback) {
+        callback_can_sleep = std::move(callback);
     }
 
     // Register callback for sleeping state change; multiple callbacks are allowed

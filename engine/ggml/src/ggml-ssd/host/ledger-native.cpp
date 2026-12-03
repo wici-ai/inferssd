@@ -11,9 +11,12 @@
 #include <winternl.h>
 
 #include <algorithm>
+#include <charconv>
+#include <cstring>
 #include <string>
 #include <vector>
 #elif defined(__APPLE__)
+#include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <mach/vm_page_size.h>
 #include <sys/sysctl.h>
@@ -99,6 +102,27 @@ struct discrete_adapters {
         }
     }
 };
+// D3DKMT reports only bus, device and function. A nonzero PCI domain cannot be matched.
+bool local_pci_address(const char * id, uint32_t & address) {
+    if (!id) { return false; }
+    const char * end = id + std::strlen(id);
+    const char separators[] = {':', ':', '.', '\0'};
+    unsigned parts[4]{};
+    for (size_t i = 0; i < 4; ++i) {
+        const auto parsed = std::from_chars(id, end, parts[i], 16);
+        if (parsed.ec != std::errc{} ||
+                (parsed.ptr == end ? separators[i] != '\0' : *parsed.ptr != separators[i])) {
+            return false;
+        }
+        id = parsed.ptr == end ? end : parsed.ptr + 1;
+    }
+    if (parts[0] != 0 || parts[1] > 0xff || parts[2] > 0x1f || parts[3] > 7) {
+        return false;
+    }
+    address = parts[1] << 16 | parts[2] << 8 | parts[3];
+    return true;
+}
+
 const discrete_adapters & discrete() {
     static const discrete_adapters adapters;
     return adapters;
@@ -107,9 +131,8 @@ const discrete_adapters & discrete() {
 // This process's video memory in the local segments of the discrete adapters among `gpus`: what it holds (`used`) and
 // what it may still allocate on the adapters it uses (`claimable`, the budget less the usage of each adapter it holds
 // memory on). An adapter whose address is unknown counts while any GPU is in use.
-bool discrete_memory(const gpu_set & gpus, uint64_t & used, uint64_t & claimable) {
+bool discrete_memory(const gpu_set & gpus, wddm_commit_sample & sample) {
     const discrete_adapters & adapters = discrete();
-    used = claimable = 0;
     if (gpus.empty()) { return true; }
     for (size_t i = 0; i < adapters.handles.size(); ++i) {
         if (adapters.addresses[i] != discrete_adapters::unknown && !gpus.has(adapters.addresses[i])) { continue; }
@@ -117,8 +140,11 @@ bool discrete_memory(const gpu_set & gpus, uint64_t & used, uint64_t & claimable
         local.adapter = adapters.handles[i];
         local.group = kmt_local;
         if (adapters.query(&local) != 0) { return false; }
-        used += local.current_usage;
-        if (local.current_usage && local.budget > local.current_usage) { claimable += local.budget - local.current_usage; }
+        sample.local_budget = add(sample.local_budget, local.budget);
+        sample.local_used = add(sample.local_used, local.current_usage);
+        if (local.current_usage && local.budget > local.current_usage) {
+            sample.local_claimable = add(sample.local_claimable, local.budget - local.current_usage);
+        }
     }
     return true;
 }
@@ -175,13 +201,48 @@ bool commit_use(uint64_t & bytes) {
 }
 
 bool device_commit(uint64_t & bytes, const gpu_set & gpus) {
-    uint64_t claimable = 0;
-    return discrete_memory(gpus, bytes, claimable);
+    wddm_commit_sample sample;
+    if (!discrete_memory(gpus, sample)) { return false; }
+    bytes = sample.local_used;
+    return true;
 }
 
 bool device_claimable(uint64_t & bytes, const gpu_set & gpus) {
-    uint64_t used = 0;
-    return discrete_memory(gpus, used, bytes);
+    wddm_commit_sample sample;
+    if (!discrete_memory(gpus, sample)) { return false; }
+    bytes = sample.local_claimable;
+    return true;
+}
+
+bool commit_available(uint64_t & bytes) {
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status)) { return false; }
+    bytes = status.ullAvailPageFile;
+    return true;
+}
+
+bool device_placement_room(uint64_t & bytes, const char * pci_bus_id) {
+    uint32_t pci = 0;
+    if (!local_pci_address(pci_bus_id, pci)) { return false; }
+
+    const discrete_adapters & adapters = discrete();
+    const auto match = std::find(adapters.addresses.begin(), adapters.addresses.end(), pci);
+    if (match == adapters.addresses.end() || std::find(match + 1, adapters.addresses.end(), pci) != adapters.addresses.end()) {
+        return false;
+    }
+
+    kmt_video_memory_info local{};
+    local.adapter = adapters.handles[match - adapters.addresses.begin()];
+    local.group = kmt_local;
+    if (adapters.query(&local) != 0) { return false; }
+
+    // A device-local WDDM allocation also consumes Windows commit. Use the current process's commit
+    // room to plan the allocation without counting on pagefile growth.
+    uint64_t commit = UINT64_MAX;
+    (void) commit_available(commit);
+    bytes = device_placement_room(local.budget, local.current_usage, commit);
+    return true;
 }
 
 bool process_use(uint64_t & bytes, const gpu_set & gpus) {
@@ -191,18 +252,34 @@ bool process_use(uint64_t & bytes, const gpu_set & gpus) {
     return true;
 }
 
-bool available(uint64_t & bytes, const gpu_set & gpus) {
+static bool read_commit(wddm_commit_sample & sample) {
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof(status);
     if (!GlobalMemoryStatusEx(&status)) { return false; }
-    uint64_t claimable = 0;
-    if (!device_claimable(claimable, gpus)) { return false; }
-    // Commit is a hard limit, so room is the smaller of the physical memory available and the commit a new host
-    // allocation can still get: what is free under the commit limit now plus what the paging files may grow by, less
-    // the video memory this process may still allocate on its discrete adapters, which WDDM will charge to commit.
-    const uint64_t commit = status.ullAvailPageFile + paging_growth();
-    bytes = std::min<uint64_t>(status.ullAvailPhys, commit > claimable ? commit - claimable : 0);
+    sample.physical_available = status.ullAvailPhys;
+    sample.commit_available = status.ullAvailPageFile;
+    sample.pagefile_growth = paging_growth();
     return true;
+}
+
+bool available_after_device_fit(uint64_t & bytes, uint64_t pending_commit) {
+    wddm_commit_sample sample;
+    if (!read_commit(sample)) { return false; }
+    bytes = host_placement_room(sample.physical_available, add(sample.commit_available, sample.pagefile_growth), pending_commit);
+    return true;
+}
+
+bool available(uint64_t & bytes, const gpu_set & gpus, wddm_commit_sample & sample) {
+    wddm_commit_sample observed;
+    if (!discrete_memory(gpus, observed) || !read_commit(observed)) { return false; }
+    bytes = host_placement_room(observed.physical_available, add(observed.commit_available, observed.pagefile_growth), observed.local_claimable);
+    sample = observed;
+    return true;
+}
+
+bool available(uint64_t & bytes, const gpu_set & gpus) {
+    wddm_commit_sample sample;
+    return available(bytes, gpus, sample);
 }
 
 bool physical(uint64_t & bytes) {
@@ -278,6 +355,13 @@ struct page_counter {
         return true;
     }
 };
+
+bool retention_pressure() {
+    // XNU exposes the dispatch pressure level, including early warnings before swap exhaustion.
+    static const page_counter pressure("kern.memorystatus_vm_pressure_level");
+    uint64_t level = 0;
+    return !pressure.read(level) || level != DISPATCH_MEMORYPRESSURE_NORMAL;
+}
 
 bool available(uint64_t & bytes, const gpu_set &) {
     // What a new allocation takes before the kernel compresses anyone's memory, by the kernel's own live

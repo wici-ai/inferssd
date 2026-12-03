@@ -240,6 +240,44 @@ add_test(NAME gallocr_shared_size COMMAND test-gallocr-shared-size)
 set_property(TEST gallocr_shared_size PROPERTY LABELS main)
 inferssd_ci_test(test-gallocr-shared-size gallocr_shared_size)
 
+llama_build_and_test(ssd/test-ssd-weight-budget.cpp)
+inferssd_ci_test(test-ssd-weight-budget test-ssd-weight-budget)
+
+if (TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
+    add_executable(test-ssd-dense-cache ssd/test-ssd-dense-cache.cpp)
+    target_compile_features(test-ssd-dense-cache PRIVATE cxx_std_17)
+    target_include_directories(test-ssd-dense-cache PRIVATE ../ggml/src)
+    target_link_libraries(test-ssd-dense-cache PRIVATE ggml ggml-cpu ggml-ssd-host ggml-ssd-stream)
+    add_test(NAME ssd_dense_cache_scan COMMAND test-ssd-dense-cache)
+    set_tests_properties(ssd_dense_cache_scan PROPERTIES LABELS main SKIP_RETURN_CODE 77 TIMEOUT 45 ENVIRONMENT "INFERSSD_DEBUG=profile")
+    inferssd_ci_test(test-ssd-dense-cache ssd_dense_cache_scan)
+
+    add_executable(test-ssd-staged-batch ssd/test-ssd-staged-batch.cpp)
+    target_compile_features(test-ssd-staged-batch PRIVATE cxx_std_17)
+    target_include_directories(test-ssd-staged-batch PRIVATE ../ggml/src)
+    target_link_libraries(test-ssd-staged-batch PRIVATE ggml ggml-cpu ggml-ssd-host ggml-ssd-stream)
+    add_test(NAME ssd_staged_batch_fallback COMMAND test-ssd-staged-batch)
+    set_tests_properties(ssd_staged_batch_fallback PROPERTIES LABELS main SKIP_RETURN_CODE 77 TIMEOUT 30)
+    inferssd_ci_test(test-ssd-staged-batch ssd_staged_batch_fallback)
+    if (TARGET ggml-metal)
+        target_compile_definitions(test-ssd-staged-batch PRIVATE INFERSSD_TEST_METAL)
+        target_link_libraries(test-ssd-staged-batch PRIVATE ggml-metal)
+        add_test(NAME ssd_staged_batch_metal_fallback COMMAND test-ssd-staged-batch --metal)
+        # This case requires a Metal device with shared buffers and BF16 matmul.
+        set_tests_properties(ssd_staged_batch_metal_fallback PROPERTIES LABELS "main;device" SKIP_RETURN_CODE 77 TIMEOUT 60)
+    endif()
+endif()
+
+if (TARGET ggml-blas AND NOT GGML_BACKEND_DL)
+    add_executable(test-ssd-blas ssd/test-ssd-blas.cpp)
+    target_compile_features(test-ssd-blas PRIVATE cxx_std_17)
+    target_include_directories(test-ssd-blas PRIVATE ../ggml/src)
+    target_link_libraries(test-ssd-blas PRIVATE ggml ggml-ssd-stream)
+    add_test(NAME ssd_blas COMMAND test-ssd-blas)
+    set_tests_properties(ssd_blas PROPERTIES LABELS main SKIP_RETURN_CODE 77)
+    inferssd_ci_test(test-ssd-blas ssd_blas)
+endif()
+
 add_executable(test-ssd-runtime-policy ssd/test-ssd-runtime-policy.cpp)
 target_compile_features(test-ssd-runtime-policy PRIVATE cxx_std_17)
 target_compile_options(test-ssd-runtime-policy PRIVATE -ffp-contract=off)
@@ -323,7 +361,7 @@ endif()
 if (APPLE OR WIN32)
     add_executable(test-ssd-host-budget ssd/test-ssd-host-budget.cpp)
     target_include_directories(test-ssd-host-budget PRIVATE ../ggml/src)
-    target_link_libraries(test-ssd-host-budget PRIVATE ggml-ssd-host)
+    target_link_libraries(test-ssd-host-budget PRIVATE ggml ggml-cpu ggml-ssd-host ggml-ssd-stream)
     add_test(NAME ssd_host_budget COMMAND test-ssd-host-budget)
     set_tests_properties(ssd_host_budget PROPERTIES LABELS main TIMEOUT 30)
     inferssd_ci_test(test-ssd-host-budget ssd_host_budget)
@@ -416,6 +454,13 @@ if (TARGET ggml-cpu)
         add_test(NAME ssd_precompute_memory COMMAND test-ssd-precompute-memory)
         inferssd_ci_test(test-ssd-precompute-memory ssd_precompute_memory)
 
+        add_executable(test-ssd-dsa-cache ssd/test-dsa-cache.cpp)
+        target_compile_features(test-ssd-dsa-cache PRIVATE cxx_std_17)
+        target_include_directories(test-ssd-dsa-cache PRIVATE ../src ../ggml/src)
+        target_link_libraries(test-ssd-dsa-cache PRIVATE llama)
+        add_test(NAME ssd_dsa_cache COMMAND test-ssd-dsa-cache)
+        inferssd_ci_test(test-ssd-dsa-cache ssd_dsa_cache)
+
         add_executable(test-ssd-kv-spill ssd/test-kv-spill.cpp)
         target_compile_features(test-ssd-kv-spill PRIVATE cxx_std_17)
         target_include_directories(test-ssd-kv-spill PRIVATE ../src ../ggml/src)
@@ -423,6 +468,16 @@ if (TARGET ggml-cpu)
         add_test(NAME ssd_kv_spill COMMAND test-ssd-kv-spill)
         inferssd_ci_test(test-ssd-kv-spill ssd_kv_spill)
     endif()
+
+    if (LLAMA_SSD_STORE)
+        add_executable(test-ssd-dsa-attention ssd/test-dsa-attention.cpp)
+        target_compile_features(test-ssd-dsa-attention PRIVATE cxx_std_17)
+        target_link_libraries(test-ssd-dsa-attention PRIVATE llama ggml-base)
+        add_test(NAME ssd_dsa_attention COMMAND test-ssd-dsa-attention)
+        set_tests_properties(ssd_dsa_attention PROPERTIES LABELS main TIMEOUT 30)
+        inferssd_ci_test(test-ssd-dsa-attention ssd_dsa_attention)
+    endif()
+
     add_executable(test-ssd-settings-telemetry ssd/test-settings-telemetry.cpp)
     target_compile_options(test-ssd-settings-telemetry PRIVATE -UNDEBUG)
     target_include_directories(test-ssd-settings-telemetry PRIVATE ../ggml/src)
@@ -712,6 +767,9 @@ if (TARGET ggml-cpu)
     add_test(NAME ssd_cpu_sink_work_reclaim COMMAND test-ssd-cpu-sink --work-reclaim-tests --threads 2 --ring-experts 2
                     --fixture read_fixed=0 --fixture profile=0)
     set_tests_properties(ssd_cpu_sink_work_reclaim PROPERTIES TIMEOUT 180)
+    if (APPLE)
+        add_test(NAME ssd_cpu_sink_retention_streaming COMMAND test-ssd-cpu-sink --cache-retention-streaming --threads 2 --ring-experts 2)
+    endif ()
     # the prefetch against the GPU tier's residency, with a stand-in tier the executable exports (no GPU)
     add_executable(test-ssd-prefetch-tier ssd/test-ssd-prefetch-tier.cpp)
     target_include_directories(test-ssd-prefetch-tier PRIVATE ../ggml/src ../ggml/src/ggml-cpu ../vendor)
@@ -891,6 +949,40 @@ if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SERVER AND NOT EMSCRIPTEN)
     inferssd_ci_test(test-server-anthropic-stream test-server-anthropic-stream)
 endif()
 
+# The architecture fixture uses private engine APIs. Build its CPU-only executable
+# statically for the Windows DLL test suite, using the parent compiler/toolchain.
+# The normal shared targets keep their package ABI and backend selection.
+if (WIN32 AND BUILD_SHARED_LIBS AND LLAMA_SSD_STORE)
+    include(ExternalProject)
+    set(file_ssd_build "${CMAKE_CURRENT_BINARY_DIR}/file-ssd-static")
+    set(file_ssd_toolchain)
+    if (CMAKE_TOOLCHAIN_FILE)
+        list(APPEND file_ssd_toolchain "-DCMAKE_TOOLCHAIN_FILE:FILEPATH=${CMAKE_TOOLCHAIN_FILE}")
+    endif()
+    ExternalProject_Add(inferssd-file-ssd-static
+        SOURCE_DIR "${CMAKE_SOURCE_DIR}"
+        BINARY_DIR "${file_ssd_build}"
+        EXCLUDE_FROM_ALL TRUE
+        CMAKE_ARGS
+            ${file_ssd_toolchain}
+            "-DCMAKE_SYSTEM_NAME:STRING=${CMAKE_SYSTEM_NAME}"
+            "-DCMAKE_SYSTEM_PROCESSOR:STRING=${CMAKE_SYSTEM_PROCESSOR}"
+            "-DCMAKE_C_COMPILER:FILEPATH=${CMAKE_C_COMPILER}"
+            "-DCMAKE_CXX_COMPILER:FILEPATH=${CMAKE_CXX_COMPILER}"
+            "-DCMAKE_BUILD_TYPE:STRING=${CMAKE_BUILD_TYPE}"
+            "-DGGML_NATIVE:BOOL=${GGML_NATIVE}"
+            "-DGGML_OPENMP:BOOL=${GGML_OPENMP}"
+            -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_SSD_STORE=ON
+            -DLLAMA_OPENSSL=OFF
+        BUILD_COMMAND "${CMAKE_COMMAND}" --build <BINARY_DIR> --config $<CONFIG> --target test-llama-archs
+        BUILD_ALWAYS TRUE
+        INSTALL_COMMAND "")
+    add_test(NAME test-llama-archs-file-ssd COMMAND "${CMAKE_CTEST_COMMAND}"
+        --test-dir "${file_ssd_build}" -C $<CONFIG> --no-tests=error --output-on-failure
+        -R "^test-llama-archs-file-ssd$")
+    inferssd_ci_test(inferssd-file-ssd-static test-llama-archs-file-ssd)
+endif()
+
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
     llama_build_and_test(test-sampling.cpp)
@@ -1044,9 +1136,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # NextN blocks: every architecture, on the CPU alone; with the expert store, the facts of a model with an MTP head
     if (LLAMA_SSD_STORE)
         target_compile_definitions(test-llama-archs PRIVATE LLAMA_SSD_STORE=1)
+        llama_test(test-llama-archs NAME test-llama-archs-file-ssd ARGS --file-ssd -s 42)
+        inferssd_ci_test(test-llama-archs test-llama-archs-file-ssd)
     endif()
     llama_test(test-llama-archs NAME test-llama-archs-nextn ARGS --nextn -s 42)
     inferssd_ci_test(test-llama-archs test-llama-archs-nextn)
+    llama_test(test-llama-archs NAME test-llama-archs-seq-rm-startup ARGS --seq-rm-startup -s 42)
+    inferssd_ci_test(test-llama-archs test-llama-archs-seq-rm-startup)
     # a recurrent state kept inside a ubatch, on the CPU alone
     llama_test(test-llama-archs NAME test-llama-archs-keep-at ARGS --keep-at -s 42)
     inferssd_ci_test(test-llama-archs test-llama-archs-keep-at)

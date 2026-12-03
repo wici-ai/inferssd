@@ -93,7 +93,7 @@ bool expert_pack_open_data_source(
     }
     source.fd_direct = -1;
     if (!page_cache_source && (g_expert_pack.io_backend == 1 || g_expert_pack.io_backend == 2)) {
-        source.fd_direct = ssd::platform::open_direct(path);
+        source.fd_direct = ssd::platform::open_direct_matching(path, ssd::platform::stream_fd(file));
         if (source.fd_direct < 0) {
             if (direct_required) {
                 std::fprintf(stderr, "[moe_stream_batch] %s: required direct open failed: %s\n", label, path);

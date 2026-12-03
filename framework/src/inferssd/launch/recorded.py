@@ -30,6 +30,8 @@ class RecordedArtifacts:
             return Reply(Path(args[0]).is_file())
         if name == "is_executable":
             return Reply(os.access(args[0], os.X_OK))
+        if name == "file_size":
+            return Reply(Path(args[0]).stat().st_size)
         if name == "draft_heads":
             # [path, bytes] of the MTP head files (mtp-*.gguf) in the directory ARGS[0]
             directory = Path(args[0])
@@ -47,11 +49,14 @@ class RecordedArtifacts:
         if name == "read_text":
             with open(args[0], encoding="utf-8", newline="") as stream:
                 return Reply(stream.read())
-        if name == "resolved_path":
+        if name in ("resolved_path", "absolute_path"):
             path = args[0]
             if path == "~" or path.startswith("~/"):
                 path = dict(self.inputs.environment).get("HOME", str(Path.home())) + path[1:]
-            return Reply(str(Path(path).expanduser().resolve()))
+            expanded = Path(path).expanduser()
+            return Reply(
+                str(expanded.resolve() if name == "resolved_path" else expanded.absolute())
+            )
         if name == "write_exclusive":
             with Path(args[0]).open("x", encoding="utf-8", newline="\n") as stream:
                 stream.write(args[1])
@@ -76,6 +81,11 @@ class RecordedArtifacts:
         if name == "systemd" and name not in self.host:
             # Recordings made before this fact existed came from systemd hosts.
             return Reply(True)
+        if name == "available_memory" and name not in self.host:
+            saved = self.host.get("runtime_facts")
+            if saved is None:
+                return Reply(None)
+            return Reply(strategy_inputs.runtime_facts_from(saved).available_bytes)
         if name not in self.host:
             raise ValueError(f"Missing recorded host fact: {name}")
         value = self.host[name]
@@ -133,6 +143,18 @@ class RecordedArtifacts:
         if name == "model_drive_key":
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"Recorded host fact {name}: expected text or null")
+            return Reply(value)
+        if name == "available_memory":
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(
+                    "Recorded host fact available_memory: expected a nonnegative integer or null"
+                )
+            return Reply(value)
+        if name == "projector_bytes":
+            if type(value) is not int or value < 0:
+                raise ValueError(
+                    "Recorded host fact projector_bytes: expected a nonnegative integer"
+                )
             return Reply(value)
         if name == "engine_gpu_backends":
             if value is not None and (

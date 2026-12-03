@@ -13,10 +13,10 @@ import os
 import platform
 import re
 import shutil
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Optional, Protocol
+from typing import Optional, Protocol, Union
 
 from inferssd.engine import decode_steps
 from inferssd.engine import model as engine_model
@@ -121,9 +121,9 @@ class NativeHost:
 HOST_FACTS = frozenset(
     "gpu_available ss_available systemd cgroup_v2 scope_memory user_manager memory_controller "
     "euid memory_kib filesystem gpu_memory gpu_processes port_busy scope_suffix "
-    "platform_system platform_machine default_threads physical_memory disk_free "
+    "platform_system platform_machine default_threads physical_memory available_memory disk_free "
     "runtime_facts model_drive_key engine_gpu_backends cpu_topology model_facts "
-    "draft_model_facts decode_steps decode_probe".split()
+    "draft_model_facts projector_bytes decode_steps decode_probe".split()
 )
 
 
@@ -133,11 +133,11 @@ class LiveArtifacts:
         inputs: LaunchInput,
         *,
         host: Host,
-        machine: Optional[str] = None,
+        machine: Optional[Union[str, Callable[[bool], Optional[str]]]] = None,
         strategy_host: Optional[strategy_inputs.Host] = None,
         measurements: Optional[Path] = None,
     ) -> None:
-        """MACHINE: the characteristics text the launch strategy derives from, if any.
+        """MACHINE: characteristics text, or a reader told whether benchmarks are needed.
 
         STRATEGY_HOST reads the strategy's runtime facts; by default this host,
         with the launch's environment. MEASUREMENTS is the file of the decode
@@ -151,6 +151,8 @@ class LiveArtifacts:
 
     def __call__(self, fact: Fact) -> Reply:
         if fact.name == "machine_characteristics":
+            if callable(self.machine):
+                return Reply(self.machine(fact.arguments != ("facts-only",)))
             return Reply(self.machine)
         if fact.name not in HOST_FACTS:
             return self.artifacts(fact)
@@ -235,6 +237,8 @@ class LiveArtifacts:
             return host.machine()
         if name == "physical_memory":
             return self.output(["sysctl", "-n", "hw.memsize"])
+        if name == "available_memory":
+            return strategy_inputs.available_memory(self.strategy_host)
         if name == "disk_free":
             return host.disk_free(args[0])
         if name == "runtime_facts":
@@ -257,6 +261,16 @@ class LiveArtifacts:
                 lambda argv: host.command(argv, timeout=engine_model.TIMEOUT_S),
                 args[2:],
             )
+        if name == "projector_bytes":
+            result = host.command(
+                [args[0], "--ssd-projector-bytes", args[1]], timeout=engine_model.TIMEOUT_S
+            )
+            if result.returncode != 0:
+                raise ValueError(result.stderr.strip() or f"cannot size the projector {args[1]}")
+            size = result.stdout.strip()
+            if not size.isdecimal():
+                raise ValueError(f"invalid projector byte count for {args[1]}")
+            return int(size)
         if name == "draft_model_facts":
             # The engine's facts of the model ARGS[1] with its shards ARGS[3:] and the MTP head
             # ARGS[2] loaded, as the server ARGS[0] would load them. Where the engine reads none,

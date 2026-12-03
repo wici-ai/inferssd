@@ -433,7 +433,8 @@ extern "C" {
         // 43 is MXFP8 as the DeepSeek-V4.1 GGUFs published by unsloth write their Engram tables (the
         // deepseek41 llama.cpp pull request 30817); upstream llama.cpp later gave 43 to F8_E4M3.
         GGML_TYPE_MXFP8   = 43, // MXFP8 (32 E4M3 values, one E8M0 scale), read by GET_ROWS only
-        GGML_TYPE_COUNT   = 44,
+        GGML_TYPE_F8_E4M3 = 44, // internal type; standard GGUF uses 43 on disk
+        GGML_TYPE_COUNT   = 45,
     };
 
     // precision
@@ -446,6 +447,7 @@ extern "C" {
     enum ggml_op_hint {
         GGML_HINT_NONE             = 0,
         GGML_HINT_SRC0_IS_HADAMARD = 1,
+        GGML_HINT_KEEP_SRC1_F32    = 2, // CPU MUL_MAT with F16 weights and F32 activations
     };
 
     // model file types
@@ -1509,7 +1511,6 @@ extern "C" {
             enum ggml_prec       prec);
 
     // change the hint of a matrix multiplication (op_params[1])
-    // note: currently informational only, the kernels do not read it
     GGML_API void ggml_mul_mat_set_hint(
             struct ggml_tensor * a,
             enum ggml_op_hint    hint);

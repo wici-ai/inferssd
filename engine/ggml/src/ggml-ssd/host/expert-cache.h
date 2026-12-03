@@ -5,6 +5,9 @@
 #include "arbiter.h"
 #include "cache-stats.h"
 #include "expert-request.h"
+#if defined(__APPLE__)
+#include "ledger-native.h"
+#endif
 #include "../gpu/vram-tier-api.h"
 #include "../platform/file.h"
 #include "../platform/memory.h"
@@ -33,6 +36,13 @@ namespace ssd { namespace host {
 struct expert_cache_options {
     context_client * host = nullptr;
     client_config budget;
+#if defined(__APPLE__)
+    std::function<bool()> retention_pressure = native::retention_pressure;
+#else
+    std::function<bool()> retention_pressure;
+#endif
+    // Synthetic live readings for tests. Production uses the worker's shared ledger.
+    std::function<ssd::result<room>(uint64_t, bool)> retention_measure;
     bool require_shared = true;
     // A GPU tier keeps experts in this DRAM (a unified-memory GPU with a nonzero vram.budget and a tier that keeps
     // experts across layers): an automatic RAM cache then keeps only the slots the next-layer prefetch lands in.
@@ -85,9 +95,6 @@ struct cache_client_view {
     }
     ssd::host::snapshot state() const { return detail::cache_host_value(client->state()); }
     ssd::host::room measure(uint64_t extra, bool full = false) const { return detail::cache_host_value(client->measure(extra, full)); }
-    ssd::host::room project_decode_capacity(uint64_t extra, bool full = false) const {
-        return detail::cache_host_value(client->project_decode_capacity(extra, full));
-    }
     uint64_t floor() const { return state().floor; }
     uint64_t dram_bytes(uint64_t host, uint64_t device) const { return detail::cache_host_value(client->dram_bytes(host, device)); }
     void set_prefill_pages(uint64_t pages) { detail::cache_host_value(client->set_prefill_pages(pages)); }
@@ -155,10 +162,13 @@ struct expert_cache {
     int quota = 8;
     uint64_t epoch = 0, token = 0;
     bool active = false, has_token = false, paused = false, elastic_prefill = false;
+    bool retention_blocked = false;
     enum policy_type { window, lru, lfu, decay, count_decay2 } policy = window;
     // Room for the cache comes from the host-memory ledger, which every other host allocation asks too. Its cgroup
     // reserve is CACHE_RESERVE_BYTES; opt-in CACHE_RECLAIMABLE_FILE counts file-backed pages as cgroup headroom.
     cache_client_view ledger;
+    const std::function<bool()> retention_pressure;
+    const std::function<ssd::result<room>(uint64_t, bool)> retention_measure;
     // The GPU tier keeps the cached experts in this DRAM (expert_cache_options::gpu_tier on unified memory).
     const bool tier_caches;
     // The last answer check_room got and the rejections per short term, for the receipts: on a discrete GPU the
@@ -269,12 +279,62 @@ struct expert_cache {
         stats.peak_guard_extra_bytes = std::max(stats.peak_guard_extra_bytes, extra);
         return check_room(extra, nullptr) == room_ok;
     }
+    void block_retention(const char * reason) {
+        if (retention_blocked) { return; }
+        retention_blocked = true;
+        ++stats.pressure_stops;
+        count_rejection();
+        GGML_LOG_INFO("[ssd_cpu_sink_cache] retention_blocked=1 reason=%s\n", reason);
+    }
+    void release_retention() {
+        if (!arena && entries.empty()) { return; }
+        const uint64_t released = stats.committed_bytes;
+        release();
+        std::vector<entry>().swap(entries);
+        drop_geometry();
+        stats.capacity_bytes = stats.enabled_bytes = 0;
+        stats.released_bytes += released;
+        ++stats.guard_reclaims;
+        GGML_LOG_INFO("[ssd_cpu_sink_cache] retention_reclaimed_bytes=%llu\n", (unsigned long long) released);
+    }
+    // A live check applies even if using retained pages would need zero new bytes. Only phase boundaries
+    // may unmap: an optional planner can be holding a reservation or building a list of read targets.
+    bool retention_available(bool quiescent = false) {
+        if (!retention_pressure) { return true; }
+        if (retention_blocked) {
+            if (!quiescent) { return false; }
+            release_retention();
+        }
+        if (retention_pressure()) {
+            last_room = {};
+            block_retention("host_pressure_signal");
+        } else {
+            const auto state = check_room(0, nullptr);
+            if (state == room_ok) {
+                retention_blocked = false;
+                return true;
+            }
+            block_retention(state == room_unreadable ? "host_retention_unreadable" : "host_retention_headroom");
+        }
+        if (quiescent) { release_retention(); }
+        return false;
+    }
     // The cache's own growth: the context's reclaimer gives back colder slots for it (requester::ram_cache).
     ssd::result<ssd::host::allocation_ticket> take_guard(uint64_t extra) {
         stats.last_guard_extra_bytes = extra;
         stats.peak_guard_extra_bytes = std::max(stats.peak_guard_extra_bytes, extra);
+        if (!retention_available()) { return {{}, ssd::status::io, "host cache retention blocked"}; }
         auto ticket = ledger.client->take(extra, 0, ssd::host::requester::ram_cache, true, ssd::host::allocation_class::tracked);
+        if (retention_pressure && !extra) { return ticket; }
         last_room = ticket.value.observation();
+        if (retention_pressure && !retention_room_readable(last_room)) {
+            block_retention("host_retention_unreadable");
+            return {{}, ssd::status::io, "host cache retention budget unreadable"};
+        }
+        if (retention_pressure && ticket && retention_pressure()) {
+            block_retention("host_pressure_signal");
+            return {{}, ssd::status::io, "host cache retention blocked"};
+        }
         return ticket;
     }
     // term: the ledger term that was short when the pause is a rejection for room ("none" otherwise).
@@ -313,7 +373,10 @@ struct expert_cache {
         return "unknown";
     }
 
-    explicit expert_cache(const expert_cache_options & configuration) : ledger(configuration.host, configuration.budget, configuration.require_shared), tier_caches(configuration.budget.unified && configuration.gpu_tier) {
+    explicit expert_cache(const expert_cache_options & configuration) :
+        ledger(configuration.host, configuration.budget, configuration.require_shared),
+        retention_pressure(configuration.retention_pressure), retention_measure(configuration.retention_measure),
+        tier_caches(configuration.budget.unified && configuration.gpu_tier) {
         if (page_size < 4096 || page_size > 65536 || (page_size & (page_size - 1))) {
             throw std::runtime_error("CPU sink cache requires a supported system page size");
         }
@@ -391,9 +454,14 @@ struct expert_cache {
         const size_t n_read = layer_reads ? size_t(std::max(n, 0)) * 3 : 3;
         if (budget > std::numeric_limits<size_t>::max() ||
             n < 0 || n > 256 || (n && !priority) ||
-            (budget && !n) || per_layer < 1 || per_layer > 896 || !read || experts <= 0 ||
-            std::any_of(read, read + n_read, [](uint64_t b) { return !b || b > std::numeric_limits<size_t>::max() / 4; })) {
+            (budget && !n) || per_layer < 1 || per_layer > 896 || !read || experts <= 0) {
             throw std::runtime_error("invalid CPU sink cache budget, layers, quota or slot geometry");
+        }
+        for (size_t i = 0; i < n_read; ++i) {
+            // An ungated expert has no middle projection in the up/gate/down slot.
+            if ((!read[i] && i % 3 != 1) || read[i] > std::numeric_limits<size_t>::max() / 4) {
+                throw std::runtime_error("invalid CPU sink expert role size");
+            }
         }
         std::vector<layer> next;
         next.reserve(size_t(n)); // at most 256 small configuration records
@@ -442,6 +510,13 @@ struct expert_cache {
         }
     }
     void begin(uint64_t next_epoch, uint64_t next_token, bool decode) {
+        if (decode && !has_token) { ledger.set_prefill_pages(0); }
+        if (stats.budget_bytes && !retention_available(true)) {
+            epoch = next_epoch; token = next_token;
+            active = has_token = decode;
+            if (!decode) { paused = false; }
+            return;
+        }
         if (!decode) {
             // No run can be in flight under run_mutex. The optional read-only
             // prefill path may lease retained valid entries, but never trains,
@@ -490,7 +565,6 @@ struct expert_cache {
         // The first decode token after a prefill: the ledger no longer holds the prefill's pages, and the slots the
         // prefill gave back come back as far as the room allows now.
         if (!has_token) {
-            ledger.set_prefill_pages(0);
             regrow(adopt ? "load" : "prefill");
         } else if (room_sized()) {
             // A later token: the room can grow at times nothing here can know (a GPU driver frees a prompt's buffers
@@ -513,12 +587,21 @@ struct expert_cache {
     }
     // Room for the cache's own admission: both terms (room.h), and only under a readable finite envelope. full_boost:
     // the system term at the kernel's full watermark boost, as the arbiter's take and make_room measure it.
+    bool retention_room_readable(const room & observed) const {
+        return observed.cgroup != room_unreadable && (!retention_pressure || observed.system);
+    }
     room_state check_room(uint64_t extra, uint64_t * shortage, uint64_t * surplus = nullptr, bool full_boost = false) const {
         if (shortage) { *shortage = 0; }
         if (surplus) { *surplus = 0; }
-        const auto r = decode_projection ? ledger.project_decode_capacity(extra, full_boost) : ledger.measure(extra, full_boost);
+        auto observation = retention_measure ? retention_measure(extra, full_boost) : decode_projection ?
+            ledger.client->project_decode_capacity(extra, full_boost) : ledger.client->measure(extra, full_boost);
+        if (retention_pressure && !observation) {
+            last_room = {};
+            return room_unreadable;
+        }
+        const auto r = detail::cache_host_value(std::move(observation));
         last_room = r;
-        if (r.cgroup == room_unreadable) { return room_unreadable; }
+        if (!retention_room_readable(r)) { return room_unreadable; }
         if (shortage) { *shortage = r.shortage(); }
         if (surplus) { *surplus = r.surplus(); }
         return r.fits() ? room_ok : room_pressure;
@@ -669,6 +752,7 @@ struct expert_cache {
         current.cache_hits = current.cache_hit_bytes = current.cache_new_slot_bytes = 0;
     }
     void reject_admission(std::vector<expert_request> & requests, ssd_cpu_sink_stats & current, const char * reason) {
+        if (retention_blocked) { drop_run(requests, current); return; }
         count_rejection();
         if (!partial_reclaim) { pause(requests, current, reason, binding_term(last_room)); return; }
         for (auto & r : requests) {
@@ -842,6 +926,16 @@ struct expert_cache {
                     (unsigned long long) r.available, (unsigned long long) r.floor,
                     state == room_unreadable ? "unreadable" : state == room_pressure ? binding_term(r) :
                     !r.system || r.cgroup_surplus <= r.system_surplus ? "cgroup" : "system");
+#if defined(_WIN32)
+            if (r.system) {
+                const auto & sample = r.wddm;
+                GGML_LOG_INFO("[ssd_cpu_sink_cache] windows_physical_available=%llu windows_commit_available=%llu windows_pagefile_growth=%llu wddm_local_budget=%llu wddm_local_used=%llu wddm_local_claimable=%llu pending_host=%llu\n",
+                        (unsigned long long) sample.physical_available, (unsigned long long) sample.commit_available,
+                        (unsigned long long) sample.pagefile_growth, (unsigned long long) sample.local_budget,
+                        (unsigned long long) sample.local_used, (unsigned long long) sample.local_claimable,
+                        (unsigned long long) sample.pending_host);
+            }
+#endif
         }
         // The slots the cache may ever hold: every expert of every layer up to the per-layer quota. A cache sized
         // from the room (room_sized) keeps that many slots' metadata and address space, holds `fits` of them now and
@@ -978,7 +1072,7 @@ struct expert_cache {
     // all of their lookups. What its earlier rows hit stays protected and what they admitted stays reserved, and a
     // reserved entry is a hit, as the rows' own runs found it once the earlier row had admitted it.
     void prepare(std::vector<expert_request> & requests, int32_t id, ssd_cpu_sink_stats & current, bool later = false) {
-        if (!active || paused || !stats.budget_bytes) { return; }
+        if (!active || paused || !stats.budget_bytes || !retention_available()) { return; }
         auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == id; });
         if (found == layers.end()) { return; }
         try {
@@ -1185,7 +1279,8 @@ struct expert_cache {
     // Returns the slots committed.
     size_t reserve_at_load(size_t max_requests, int threads, double & us) {
         us = 0;
-        if (!keep_across_requests || !gives_room_back() || paused || !stats.budget_bytes || arena || layers.empty()) {
+        if (!keep_across_requests || !gives_room_back() || paused || !stats.budget_bytes || arena || layers.empty() ||
+                !retention_available(true)) {
             return 0;
         }
         std::vector<std::thread> pool;
@@ -1247,12 +1342,24 @@ struct expert_cache {
         const auto start = detail::cache_clock::now();
         const size_t workers = size_t(std::max(1, std::min(threads, int(n))));
         std::atomic<bool> touched{false};
+        std::atomic<bool> stop_populate{false};
+        std::atomic<uint64_t> populated{0};
         // each worker pages in its share of every run
         auto populate = [&](size_t w) {
             for (const auto & run : runs) {
                 char * begin = arena + offsets[run.first + run.second * w / workers];
                 char * end = arena + offsets[run.first + run.second * (w + 1) / workers];
-                if (end > begin && !ssd::platform::arena_populate(begin, size_t(end - begin))) { touched = true; }
+                if (!retention_pressure) {
+                    if (end > begin && !ssd::platform::arena_populate(begin, size_t(end - begin))) { touched = true; }
+                    continue;
+                }
+                while (begin < end) {
+                    if (stop_populate || retention_pressure()) { stop_populate = true; return; }
+                    const size_t bytes = std::min<size_t>(8 * 1024 * 1024, size_t(end - begin));
+                    if (!ssd::platform::arena_populate(begin, bytes)) { touched = true; }
+                    populated += bytes;
+                    begin += bytes;
+                }
             }
         };
         // this thread takes part 0 and whatever no started thread took (the pool's storage is reserved, so only a
@@ -1264,6 +1371,13 @@ struct expert_cache {
         for (size_t w = started; w < workers; ++w) { populate(w); }
         populate(0);
         for (auto & t : pool) { t.join(); }
+        if (stop_populate) {
+            block_retention("host_pressure_signal");
+            stats.committed_bytes = populated;
+            stats.peak_bytes = std::max(stats.peak_bytes, stats.committed_bytes);
+            release_retention();
+            return 0;
+        }
         // Page-aligned production strides are fully populated by the workers;
         // also touch the tail for a valid nonaligned legacy/test geometry.
         for (const auto & run : runs) { touch_pages(arena + offsets[run.first + run.second] - 1, 1, size_t(page_size)); }
@@ -1335,7 +1449,7 @@ struct expert_cache {
     // what geometry() will size it to for this slot size. Without a unified GPU tier the automatic size depends on
     // the cgroup at that time, and only the GPU tier of a unified device asks.
     uint64_t pending_bytes() const {
-        if (!stats.budget_bytes || paused) { return 0; }
+        if (!stats.budget_bytes || paused || retention_blocked) { return 0; }
         if (arena) {
             const uint64_t usable = elastic ? stats.capacity_bytes : stats.enabled_bytes;
             return usable > stats.committed_bytes ? usable - stats.committed_bytes : 0;
@@ -1363,7 +1477,7 @@ struct expert_cache {
     // Whether the layer's slots hold the expert or a read of it is on its way. Changes nothing: the next-layer
     // prefetch's statistics ask it for every rank of a hint, read or not.
     bool holds(int32_t layer_id, int32_t expert) const {
-        if (!active || !arena) { return false; }
+        if (!active || !arena || retention_blocked) { return false; }
         const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
         if (found == layers.end()) { return false; }
         const size_t layer_index = size_t(found - layers.begin());
@@ -1376,7 +1490,7 @@ struct expert_cache {
     // Whether a grouped prefill's read of the layer's retained entries (prepare_prefill_read) could serve the expert, its
     // sources aside. holds() answers for decode: a prefill phase leaves the cache inactive, its retained entries readable.
     bool prefill_holds(int32_t layer_id, int32_t expert) const {
-        if (!prefill_read || !arena || !stride || !stats.valid_bytes) { return false; }
+        if (!prefill_read || !arena || !stride || !stats.valid_bytes || retention_blocked) { return false; }
         const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
         if (found == layers.end()) { return false; }
         const size_t layer_index = size_t(found - layers.begin());
@@ -1410,7 +1524,8 @@ struct expert_cache {
     // Returns -2 when the expert is already cached or on its way, -1 when there is no slot.
     int prefetch_reserve(int32_t layer_id, int32_t expert, const ssd_cpu_sink_source * roles,
             const std::vector<uint8_t> * keep = nullptr, prefetch_prior * prior = nullptr, bool fresh = false) {
-        if (!(active || prefill_read) || paused || !stats.budget_bytes || !(arena || fresh) || !stride) { return -1; }
+        if (!(active || prefill_read) || paused || !stats.budget_bytes || !(arena || fresh) || !stride ||
+                !retention_available()) { return -1; }
         return reserve_slot(layer_id, expert, roles, keep, false, prior, fresh);
     }
     // A grouped prefill's read-ahead into a cache no decode token has sized: on unified memory beside a GPU tier that
@@ -1420,7 +1535,7 @@ struct expert_cache {
     // which holds only the slots decode left it in a prefill, gets its slots from decode. False when it has no slots;
     // a cache that cannot size itself now (no room, a configuration decode refuses) is left as it was.
     bool readahead_geometry(size_t max_requests) {
-        if (!prefill_read || paused || !stats.budget_bytes || elastic) { return false; }
+        if (!prefill_read || paused || !stats.budget_bytes || elastic || !retention_available()) { return false; }
         try { return geometry(max_requests) && !entries.empty(); }
         catch (const std::exception &) { return false; }
     }
@@ -1459,7 +1574,7 @@ struct expert_cache {
     // At load (the sink's preload), before any request: an empty slot of the layer for an expert no request has named,
     // its read to follow as a prefetch's (prefetch_done publishes it). -1 when the layer has no empty slot.
     int preload_reserve(int32_t layer_id, int32_t expert, const ssd_cpu_sink_source * roles) {
-        if (active || paused || !stats.budget_bytes || !arena || !stride) { return -1; }
+        if (active || paused || !stats.budget_bytes || !arena || !stride || !retention_available()) { return -1; }
         return reserve_slot(layer_id, expert, roles, nullptr, true);
     }
     int reserve_slot(int32_t layer_id, int32_t expert, const ssd_cpu_sink_source * roles,
@@ -1611,7 +1726,8 @@ struct expert_cache {
     // Slot `index`, one lendable named, lent to a prefill read-ahead for `layer_id`; -1 when it is not idle any more.
     int prefetch_borrow(size_t index, int32_t layer_id, int32_t expert, const ssd_cpu_sink_source * roles,
             prefetch_prior * prior = nullptr) {
-        if (!prefill_read || paused || !stats.budget_bytes || !arena || !stride || index >= entries.size()) {
+        if (!prefill_read || paused || !stats.budget_bytes || !arena || !stride || index >= entries.size() ||
+                !retention_available()) {
             return -1;
         }
         const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
@@ -1667,7 +1783,8 @@ struct expert_cache {
         return true;
     }
     void prepare_prefill_read(std::vector<expert_request> & requests, int32_t layer_id, ssd_cpu_sink_stats & current) {
-        if (!prefill_read || !arena || !stride || !stats.valid_bytes || requests.empty()) { return; }
+        if (!prefill_read || !arena || !stride || !stats.valid_bytes || requests.empty() ||
+                !retention_available()) { return; }
         const auto found = std::find_if(layers.begin(), layers.end(),
             [&](const layer & l) { return l.id == layer_id; });
         if (found == layers.end() || !found->count) { return; }

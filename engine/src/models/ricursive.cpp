@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: MIT
+#include "models.h"
+
+llm_build_ricursive::llm_build_ricursive(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
+    ggml_tensor * cur;
+    ggml_tensor * inpL;
+
+    inpL = build_inp_embd(model.tok_embd);
+
+    // value residual: x0 = token embeddings * embedding_scale, the same tensor for all layers (modeling_ricursive.py:380-381,405)
+    ggml_tensor * inp_vres = inpL;
+
+    ggml_tensor * inp_pos = build_inp_pos();
+
+    auto * inp_attn = build_attn_inp_kv_iswa();
+
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+
+    for (int il = 0; il < n_layer; ++il) {
+        const auto & layer = model.layers[il];
+        const int64_t head = hparams.n_embd_head_k(il);
+        const int64_t heads = hparams.n_head(il);
+        const int64_t kv_heads = hparams.n_head_kv(il);
+        const float kq_scale = 1.0f / sqrtf(float(head));
+
+        res->t_layer_inp[il] = inpL;
+
+        ggml_tensor * inpSA = inpL;
+
+        cur = build_norm(inpL, layer.attn_norm, NULL, LLM_NORM_RMS, il);
+        cb(cur, "attn_norm", il);
+
+        ggml_tensor * attn_in = cur;
+
+        {
+            ggml_tensor * Qcur = build_lora_mm(layer.wq, attn_in);
+            ggml_tensor * Kcur = build_lora_mm(layer.wk, attn_in);
+
+            // v_in = lerp(x0, attn_norm(x), sigmoid(lambda)), lambda is learned per layer (modeling_ricursive.py:182-185)
+            ggml_tensor * v_in = attn_in;
+            if (layer.attn_vres_lambda) {
+                ggml_tensor * mix = ggml_sigmoid(ctx0, layer.attn_vres_lambda);
+                v_in = ggml_add(ctx0, inp_vres, ggml_mul(ctx0, ggml_sub(ctx0, attn_in, inp_vres), mix));
+                cb(v_in, "vres_in", il);
+            }
+            ggml_tensor * Vcur = build_lora_mm(layer.wv, v_in);
+
+            Qcur = ggml_reshape_3d(ctx0, Qcur, head, heads,    n_tokens);
+            Kcur = ggml_reshape_3d(ctx0, Kcur, head, kv_heads, n_tokens);
+            Vcur = ggml_reshape_3d(ctx0, Vcur, head, kv_heads, n_tokens);
+
+            Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
+            Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
+            cb(Qcur, "Qcur_normed", il);
+            cb(Kcur, "Kcur_normed", il);
+
+            // global layers use no RoPE (NoPE): the reference rotates only sliding_attention layers (modeling_ricursive.py:127-129,203-205)
+            if (hparams.is_swa(il)) {
+                const float base = model.get_rope_freq_base(cparams, il);
+                const float scale = model.get_rope_freq_scale(cparams, il);
+                auto * factors = model.get_rope_factors(cparams, il);
+                Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, factors, hparams.n_rot(il), rope_type,
+                                     n_ctx_orig, base, scale, ext_factor, attn_factor, beta_fast, beta_slow);
+                Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, factors, hparams.n_rot(il), rope_type,
+                                     n_ctx_orig, base, scale, ext_factor, attn_factor, beta_fast, beta_slow);
+            }
+            cb(Qcur, "Qcur", il);
+            cb(Kcur, "Kcur", il);
+            cb(Vcur, "Vcur", il);
+
+            cur = build_attn(inp_attn, nullptr, nullptr, nullptr, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+            cb(cur, "attn_out", il);
+
+            if (layer.wqkv_gate) {
+                ggml_tensor * gate = build_lora_mm(layer.wqkv_gate, attn_in);
+                gate = ggml_sigmoid(ctx0, gate);
+                cb(gate, "attn_gate", il);
+                cur = ggml_mul(ctx0, cur, gate);
+                cb(cur, "attn_gated", il);
+            }
+
+            cur = build_lora_mm(layer.wo, cur);
+        }
+
+        if (il == n_layer - 1 && inp_out_ids) {
+            cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
+            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+        }
+
+        cur = build_norm(cur, layer.attn_post_norm, NULL, LLM_NORM_RMS, il);
+        cb(cur, "attn_post_norm", il);
+
+        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+        cb(ffn_inp, "ffn_inp", il);
+
+        cur = build_norm(ffn_inp, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
+        cb(cur, "ffn_norm", il);
+
+        {
+            ggml_tensor * gate = build_lora_mm(layer.ffn_gate, cur);
+            ggml_tensor * up   = build_lora_mm(layer.ffn_up,   cur);
+            cur = hparams.swiglu_clamp_exp[il] > 0.0f
+                ? ggml_swiglu_clamp(ctx0, gate, up, hparams.swiglu_clamp_exp[il])
+                : ggml_swiglu_split(ctx0, gate, up);
+            cb(cur, "ffn_swiglu", il);
+            cur = build_lora_mm(layer.ffn_down, cur);
+            cb(cur, "ffn_out", il);
+        }
+
+        cur = build_norm(cur, layer.ffn_post_norm, NULL, LLM_NORM_RMS, il);
+        cb(cur, "ffn_post_norm", il);
+
+        cur = ggml_add(ctx0, cur, ffn_inp);
+        cur = build_cvec(cur, il);
+        cb(cur, "l_out", il);
+
+        inpL = cur;
+    }
+
+    cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, -1);
+    cb(cur, "result_norm", -1);
+    res->t_embd = cur;
+
+    cur = build_lora_mm(model.output, cur);
+    cb(cur, "result_output", -1);
+    res->t_logits = cur;
+    ggml_build_forward_expand(gf, cur);
+}

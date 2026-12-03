@@ -62,6 +62,7 @@ static std::initializer_list<enum llama_example> mmproj_examples = {
     LLAMA_EXAMPLE_MTMD,
     LLAMA_EXAMPLE_SERVER,
     LLAMA_EXAMPLE_CLI,
+    LLAMA_EXAMPLE_TTS,
 };
 
 static std::string read_file(const std::string & fname) {
@@ -343,7 +344,9 @@ struct handle_model_result {
 
 static handle_model_result common_params_handle_model(struct common_params_model & model,
                                                       const std::string          & bearer_token,
-                                                      bool                         offline) {
+                                                      bool                         offline,
+                                                      common_hf_file_role          role,
+                                                      bool                         auto_projector = false) {
     handle_model_result result;
 
     if (!model.docker_repo.empty()) {
@@ -358,7 +361,8 @@ static handle_model_result common_params_handle_model(struct common_params_model
         common_download_opts opts;
         opts.bearer_token = bearer_token;
         opts.offline = offline;
-        auto download_result = common_download_model(model, opts, true);
+        opts.hf_role = role;
+        auto download_result = common_download_model(model, opts, auto_projector);
 
         if (download_result.model_path.empty()) {
             LOG_ERR("error: failed to download model from Hugging Face\n");
@@ -600,22 +604,25 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // handle model and download
     if (!skip_model_download) {
-        auto res = common_params_handle_model(params.model, params.hf_token, params.offline);
+        const bool auto_projector = !params.no_mmproj && params.mmproj.path.empty() &&
+                params.mmproj.url.empty() && params.mmproj.hf_repo.empty();
+        auto res = common_params_handle_model(params.model, params.hf_token, params.offline,
+                common_hf_file_role::model, auto_projector);
         if (params.no_mmproj) {
             params.mmproj = {};
-        } else if (res.found_mmproj && params.mmproj.path.empty() && params.mmproj.url.empty()) {
+        } else if (res.found_mmproj && auto_projector) {
             // optionally, handle mmproj model when -hf is specified
             params.mmproj = res.mmproj;
         }
         // only download mmproj if the current example is using it
         for (const auto & ex : mmproj_examples) {
             if (ctx_arg.ex == ex) {
-                common_params_handle_model(params.mmproj,    params.hf_token, params.offline);
+                common_params_handle_model(params.mmproj, params.hf_token, params.offline, common_hf_file_role::projector);
                 break;
             }
         }
-        common_params_handle_model(params.speculative.draft.mparams, params.hf_token, params.offline);
-        common_params_handle_model(params.vocoder.model,             params.hf_token, params.offline);
+        common_params_handle_model(params.speculative.draft.mparams, params.hf_token, params.offline, common_hf_file_role::draft);
+        common_params_handle_model(params.vocoder.model, params.hf_token, params.offline, common_hf_file_role::vocoder);
     }
 
     // An MTP head is part of the model: a head file is one of the model's files (an extra shard), not a draft model.
@@ -625,6 +632,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     }
 
     // model is required (except for server)
+    if (params.ssd_weight_budget && params.ssd_weight_auto_host_bytes) {
+        throw std::invalid_argument("SSD weight budget cannot be both explicit and automatic");
+    }
+
     // TODO @ngxson : maybe show a list of available models in CLI in this case
     if (params.model.path.empty() && ctx_arg.ex != LLAMA_EXAMPLE_SERVER && !skip_model_download && !params.usage && !params.completion) {
         throw std::invalid_argument("error: --model is required\n");
@@ -938,6 +949,12 @@ static void common_params_answer_query(int argc, char ** argv) {
     if (argc == 2 && arg == "--ssd-schema") {
         common_ssd_print_schema();
         exit(0);
+    }
+    if (argc == 2 && arg == "--ssd-hub-plan") {
+        exit(common_print_hf_plan() ? 0 : 1);
+    }
+    if (argc == 3 && arg == "--ssd-projector-bytes") {
+        exit(common_ssd_print_projector_bytes(argv[2]) ? 0 : 1);
     }
     // the model's extra shards may come from LLAMA_ARG_SHARD, which the parser reads
     if (argc == 3 && arg == "--ssd-model-facts" && !getenv("LLAMA_ARG_SHARD")) {
@@ -1726,6 +1743,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("simplified sequence for samplers that will be used (default: %s)", sampler_type_chars.c_str()),
         [](common_params & params, const std::string & value) {
             params.sampling.samplers = common_sampler_types_from_chars(value);
+            params.sampling.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_SAMPLERS;
         }
     ).set_sampling());
     add_opt(common_arg(
@@ -2323,7 +2341,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.image.emplace_back(item);
             }
         }
-    ).set_examples({LLAMA_EXAMPLE_MTMD, LLAMA_EXAMPLE_CLI}));
+    ).set_examples({LLAMA_EXAMPLE_MTMD, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_TTS}));
     add_opt(common_arg(
         {"--image-min-tokens"}, "N",
         "minimum number of tokens each image can take, only used by vision models with dynamic resolution (default: read from model)",
@@ -2371,6 +2389,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.use_direct_io = value;
         }
     ).set_env("LLAMA_ARG_DIO"));
+    add_opt(common_arg(
+        {"--ssd-weight-budget-mib"}, "N",
+        "place GGUF weights on SSD with a CPU staging budget of at least 2 MiB",
+        [](common_params & params, int value) {
+            if (value < 2) {
+                throw std::invalid_argument("SSD weight budget must be at least 2 MiB");
+            }
+            params.ssd_weight_budget = uint64_t(value) << 20;
+            params.ssd_enabled = true;
+        }));
+    add_opt(common_arg(
+        {"--ssd-weight-auto-host-bytes"}, "N",
+        "size SSD staging after native model placement, with at most N available host bytes",
+        [](common_params & params, const std::string & value) {
+#if defined(__APPLE__) || defined(_WIN32)
+            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
+                throw std::invalid_argument("automatic SSD host limit must be a byte count");
+            }
+            params.ssd_weight_auto_host_bytes = std::stoull(value);
+            params.ssd_enabled = true;
+#else
+            GGML_UNUSED(params);
+            GGML_UNUSED(value);
+            throw std::invalid_argument("automatic SSD weight placement requires Windows or macOS");
+#endif
+        }));
     add_opt(common_arg(
         {"--defer-experts"},
         "defer expert mmap residency to reduce load-time host RSS",
@@ -3723,7 +3767,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
-        {"--spec-type"}, "[none|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|draft-mtp]",
+        {"--spec-type"}, "[none|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|draft-mtp|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-eagle3|draft-gemma4-assistant]",
         string_format("type of speculative decoding (default: %s)\n",
             common_speculative_type_to_str(params.speculative.type).c_str()),
         [](common_params & params, const std::string & value) {
@@ -3742,6 +3786,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             } else if (value == "draft-mtp") {
                 // the model's own draft head; a head published as a file of its own is given with --spec-draft-model
                 params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+            } else if (value == "draft-dflash") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+            } else if (value == "draft-dflash2") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+            } else if (value == "draft-dspark") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+            } else if (value == "draft-lilicorr") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+            } else if (value == "draft-gemma4-assistant") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT;
+            } else if (value == "draft-eagle3" || value == "eagle3") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_EAGLE3;
             } else {
                 throw std::invalid_argument("unknown speculative decoding type");
             }
@@ -3930,10 +3986,39 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_TTS, LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--tts-voice"}, "NAME",
+        "voice for the audio generator, e.g. af_heart for Kokoro or M2 for Tiny-Voca",
+        [](common_params & params, const std::string & value) {
+            params.vocoder.voice = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_TTS}));
+    add_opt(common_arg(
+        {"--tts-lang"}, "LANG",
+        "language for speech normalization, e.g. en-us or en-gb for Kokoro",
+        [](common_params & params, const std::string & value) {
+            params.vocoder.language = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_TTS}));
+    add_opt(common_arg(
+        {"--tts-phonemes"},
+        "pass a phoneme prompt directly to the audio generator",
+        [](common_params & params) {
+            params.vocoder.prompt_is_phonemes = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_TTS}));
+    add_opt(common_arg(
         {"--tts-speaker-file"}, "FNAME",
         "speaker file path for audio generation",
         [](common_params & params, const std::string & value) {
             params.vocoder.speaker_file = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_TTS}));
+
+    add_opt(common_arg(
+        {"--tts-speaker-text"}, "TEXT",
+        "transcript of the reference audio for Qwen3-TTS with a reference tokenizer",
+        [](common_params & params, const std::string & value) {
+            params.vocoder.speaker_text = value;
         }
     ).set_examples({LLAMA_EXAMPLE_TTS}));
 

@@ -34,7 +34,7 @@
 
 #ifdef LLAMA_SHARED
 #    if defined(_WIN32) && !defined(__MINGW32__)
-#        ifdef LLAMA_BUILD
+#        ifdef MTMD_BUILD
 #            define MTMD_API __declspec(dllexport)
 #        else
 #            define MTMD_API __declspec(dllimport)
@@ -96,6 +96,10 @@ struct mtmd_context_params {
     // callback function passed over to mtmd proper
     ggml_backend_sched_eval_callback cb_eval;
     void * cb_eval_user_data;
+
+    // Reuse the text inference context's SSD admission. Keep it alive during
+    // projector use and free the projector context first.
+    const struct llama_context * ssd_context;
 };
 
 MTMD_API const char * mtmd_default_marker(void);
@@ -110,6 +114,12 @@ MTMD_API mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
 
 MTMD_API void mtmd_free(mtmd_context * ctx);
 
+// The projector device chosen at load time. MTMD_BACKEND_DEVICE takes priority over the preferred model device.
+MTMD_API ggml_backend_dev_t mtmd_projector_device(ggml_backend_dev_t preferred);
+// Logical projector weight bytes that can reside on a discrete device given the remaining allocation budget in bytes.
+MTMD_API size_t mtmd_projector_gpu_bytes(const char * mmproj_fname, ggml_backend_dev_t device, size_t available);
+
+
 // whether we need to set non-causal mask before llama_decode
 // if chunk is nullptr, we assume the default case where chunk is an image chunk
 MTMD_API bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk * chunk);
@@ -122,6 +132,27 @@ MTMD_API bool mtmd_support_vision(const mtmd_context * ctx);
 
 // whether the current model supports audio input
 MTMD_API bool mtmd_support_audio(const mtmd_context * ctx);
+
+struct mtmd_audio_stream;
+typedef struct mtmd_audio_stream mtmd_audio_stream;
+
+struct mtmd_audio_stream_params {
+    int32_t step_ms;
+    const llama_token * prompt;
+    size_t n_prompt;
+};
+
+MTMD_API bool mtmd_support_audio_stream(const mtmd_context * ctx);
+MTMD_API struct mtmd_audio_stream_params mtmd_audio_stream_params_default(void);
+MTMD_API mtmd_audio_stream * mtmd_audio_stream_init(mtmd_context * ctx, struct mtmd_audio_stream_params params);
+MTMD_API void mtmd_audio_stream_free(mtmd_audio_stream * stream);
+// Submit mono float PCM at mtmd_get_audio_sample_rate(ctx). Calls within a stream must be serialized.
+MTMD_API int32_t mtmd_audio_stream_push(mtmd_audio_stream * stream, const float * samples, size_t n_samples);
+MTMD_API int32_t mtmd_audio_stream_flush(mtmd_audio_stream * stream, bool end);
+// Return the number of decoder embedding rows, 0 when more samples are needed, -1 after the end, or -2 on error.
+MTMD_API int32_t mtmd_audio_stream_step(mtmd_audio_stream * stream, llama_token last_token);
+// The rows remain valid until the next step on this stream.
+MTMD_API const float * mtmd_audio_stream_get_output_embd(const mtmd_audio_stream * stream);
 
 // get audio sample rate in Hz, for example 16000 for Whisper
 // return -1 if audio is not supported

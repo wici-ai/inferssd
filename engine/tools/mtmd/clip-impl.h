@@ -5,6 +5,7 @@
 #include "clip.h"
 
 #include <climits>
+#include <cmath>
 #include <cstdarg>
 #include <cinttypes>
 #include <string>
@@ -38,6 +39,9 @@
 #define KEY_IMAGE_SIZE          "clip.vision.image_size"
 #define KEY_IMAGE_MIN_PIXELS    "clip.vision.image_min_pixels"
 #define KEY_IMAGE_MAX_PIXELS    "clip.vision.image_max_pixels"
+#define KEY_PREPROC_TILE_SIZE       "clip.vision.preproc_tile_size"
+#define KEY_PREPROC_MAX_PIXELS_TOLERANCE "clip.vision.preproc_max_pixels_tolerance"
+#define KEY_IMAGE_RESIZE_ALGO       "clip.vision.image_resize_algo"
 #define KEY_PREPROC_MIN_TILES   "clip.vision.preproc_min_tiles"
 #define KEY_PREPROC_MAX_TILES   "clip.vision.preproc_max_tiles"
 #define KEY_PREPROC_IMAGE_SIZE  "clip.vision.preproc_image_size"
@@ -45,15 +49,70 @@
 #define KEY_IMAGE_MEAN          "clip.vision.image_mean"
 #define KEY_IMAGE_STD           "clip.vision.image_std"
 #define KEY_FEATURE_LAYER       "clip.vision.feature_layer"
+#define KEY_VISION_N_EXPERT_USED    "clip.vision.expert_used_count"
 #define KEY_PROJ_SCALE_FACTOR   "clip.vision.projector.scale_factor"
 #define KEY_SPATIAL_MERGE_SIZE  "clip.vision.spatial_merge_size"
 #define KEY_IS_DEEPSTACK_LAYERS "clip.vision.is_deepstack_layers"
 
 #define KEY_MM_PATCH_MERGE_TYPE    "clip.vision.mm_patch_merge_type"
 #define KEY_IMAGE_GRID_PINPOINTS   "clip.vision.image_grid_pinpoints"
+#define KEY_PROJ_SAMPLE_QUERY_SIDE  "clip.vision.projector.query_side"
+#define KEY_PROJ_SAMPLE_WINDOW_SIDE "clip.vision.projector.window_side"
+#define KEY_PROJ_SPATIAL_OFFSETS    "clip.vision.projector.spatial_offsets"
+#define TN_QF_PROJ_QUERY   "%s.proj_query"
+#define TN_QF_PROJ_NORM    "%s.proj_norm.%s"
+#define TN_QF_PROJ_LINEAR  "%s.proj_linear.%s"
+#define TN_QF_SELF_ATTN_Q  "%s.proj_blk.%d.self_attn_q.%s"
+#define TN_QF_SELF_ATTN_K  "%s.proj_blk.%d.self_attn_k.%s"
+#define TN_QF_SELF_ATTN_V  "%s.proj_blk.%d.self_attn_v.%s"
+#define TN_QF_SELF_ATTN_O  "%s.proj_blk.%d.self_attn_out.%s"
+#define TN_QF_SELF_ATTN_N  "%s.proj_blk.%d.self_attn_norm.%s"
+#define TN_QF_CROSS_ATTN_Q "%s.proj_blk.%d.cross_attn_q.%s"
+#define TN_QF_CROSS_ATTN_K "%s.proj_blk.%d.cross_attn_k.%s"
+#define TN_QF_CROSS_ATTN_V "%s.proj_blk.%d.cross_attn_v.%s"
+#define TN_QF_CROSS_ATTN_O "%s.proj_blk.%d.cross_attn_out.%s"
+#define TN_QF_CROSS_ATTN_N "%s.proj_blk.%d.cross_attn_norm.%s"
+#define TN_QF_FFN_UP       "%s.proj_blk.%d.ffn_up.%s"
+#define TN_QF_FFN_DOWN     "%s.proj_blk.%d.ffn_down.%s"
+#define TN_QF_FFN_NORM     "%s.proj_blk.%d.ffn_norm.%s"
+#define KEY_A_CHUNK_SIZE           "clip.audio.chunk_size"
+#define KEY_AUDIO_SUBSMPL_FACTOR  "clip.audio.subsampling_factor"
+#define KEY_A_ROPE_DIMS           "clip.audio.rope_dims"
+#define KEY_A_SPK_N_BLOCK         "clip.audio.spk.block_count"
+#define KEY_A_SPK_N_HEAD          "clip.audio.spk.head_count"
+#define KEY_A_CONV_KERNEL_SIZE     "clip.audio.conv_kernel_size"
+#define KEY_A_MAX_POS_EMB          "clip.audio.max_pos_emb"
+#define KEY_A_PROJ_WINDOW_SIZE     "clip.audio.projector.window_size"
+#define KEY_A_PROJ_DOWNSAMPLE_RATE "clip.audio.projector.downsample_rate"
+#define KEY_A_PROJ_HEAD_COUNT      "clip.audio.projector.head_count"
+#define TN_INP_PROJ        "a.input_projection.%s"
+#define TN_A_CNX_CONV        "a.cnx.%d.conv.%d.%s"
+#define TN_A_CNX_NORM        "a.cnx.%d.blk.%d.norm.%s"
+#define TN_A_CNX_DW          "a.cnx.%d.blk.%d.dw.%s"
+#define TN_A_CNX_LS1         "a.cnx.%d.blk.%d.ls1.%s"
+#define TN_A_CNX_FFN_NORM    "a.cnx.%d.blk.%d.ffn_norm.%s"
+#define TN_A_CNX_FFN_UP      "a.cnx.%d.blk.%d.ffn_up.%s"
+#define TN_A_CNX_FFN_DOWN    "a.cnx.%d.blk.%d.ffn_down.%s"
+#define TN_A_CNX_LS2         "a.cnx.%d.blk.%d.ls2.%s"
+#define TN_MM_AUDIO_MLP_NORM "mm.a.mlp_norm.%d.%s"
+#define KEY_A_HIDDEN_SIZES         "clip.audio.hidden_sizes"
+#define KEY_A_DEPTHS               "clip.audio.depths"
+#define KEY_A_PATCH_SIZES          "clip.audio.patch_sizes"
+#define TN_CTC_OUT         "a.enc_ctc_out.%s"
+#define TN_CTC_OUT_MID     "a.enc_ctc_out_mid.%s"
+#define TN_ATTN_REL_POS_EMB "%s.blk.%d.attn_rel_pos_emb"
+#define KEY_A_FEATURE_LAYERS "clip.audio.feature_layer"
+
+#define TN_MULTI_PROJ_IMG_POS   "v.proj_blk.%d.img_pos"
+#define TN_MULTI_PROJ_QUERY     "%s.proj_blk.%d.query"
+#define TN_MULTI_PROJ_LINEAR    "%s.proj_blk.%d.linear.%s"
+#define TN_MULTI_PROJ_NORM      "%s.proj_blk.%d.norm.%s"
+#define TN_MULTI_PROJ_POST_NORM "%s.proj_blk.%d.post_norm.%s"
+
 #define KEY_WIN_ATTN_PATTERN       "clip.vision.n_wa_pattern"
 #define KEY_WIN_ATTN_LAYER_INDEXES "clip.vision.wa_layer_indexes"
 #define KEY_ATTN_WINDOW_SIZE       "clip.vision.window_size"
+#define KEY_MAX_SLICE_NUMS         "clip.vision.max_slice_nums"
 #define KEY_MINICPMV_VERSION       "clip.minicpmv_version"
 #define KEY_MINICPMV_QUERY_NUM     "clip.minicpmv_query_num"
 #define KEY_SAM_N_HEAD             "clip.vision.sam.head_count"
@@ -84,6 +143,11 @@
 #define TN_ATTN_Q_NORM     "%s.blk.%d.attn_q_norm.%s"
 #define TN_FFN_DOWN        "%s.blk.%d.ffn_down.%s"
 #define TN_FFN_GATE        "%s.blk.%d.ffn_gate.%s"
+#define TN_FFN_GATE_INP    "%s.blk.%d.ffn_gate_inp.%s"    // MoE router (dots3note)
+#define TN_FFN_GATE_EXPS   "%s.blk.%d.ffn_gate_exps.%s"
+#define TN_FFN_UP_EXPS     "%s.blk.%d.ffn_up_exps.%s"
+#define TN_FFN_DOWN_EXPS   "%s.blk.%d.ffn_down_exps.%s"
+#define TN_FFN_EXP_PROBS_B "%s.blk.%d.exp_probs_b.%s"
 #define TN_FFN_UP          "%s.blk.%d.ffn_up.%s"
 #define TN_FFN_GATE        "%s.blk.%d.ffn_gate.%s"
 #define TN_LN_1            "%s.blk.%d.ln1.%s" // layer norm
@@ -96,6 +160,8 @@
 #define TN_LN_PRE          "%s.pre_ln.%s"
 #define TN_LN_POST         "%s.post_ln.%s"
 #define TN_LLAVA_PROJ      "mm.%d.%s"
+#define TN_MM_MERGER_FC1   "mm.merger.fc1.%s"
+#define TN_MM_MERGER_FC2   "mm.merger.fc2.%s"
 #define TN_MM_UP           "mm.up.%s"
 #define TN_MM_GATE         "mm.gate.%s"
 #define TN_MM_DOWN         "mm.down.%s"
@@ -105,12 +171,17 @@
 #define TN_MVLM_PROJ_PEG   "mm.model.peg.%d.%s"
 #define TN_IMAGE_NEWLINE   "v.image_newline"
 #define TN_IMAGE_SEPERATOR "v.view_seperator"
+#define TN_DEEPSEEK_RESAMPLE_QUERY "v.resample_query_%d.weight"
 #define TN_MM_INP_NORM     "mm.input_norm.weight"
 #define TN_MM_INP_NORM_B   "mm.input_norm.bias"
+#define TN_PATCH_NORM      "v.patch_norm.%d.%s"
 #define TN_MM_INP_PROJ     "mm.input_projection.weight" // gemma3
 #define TN_MM_SOFT_EMB_N   "mm.soft_emb_norm.weight"    // gemma3
 #define TN_MM_PROJECTOR    "mm.model.fc.%s"             // idefics3, deepseekocr
 #define TN_MM_PATCH_MERGER "mm.patch_merger.%s"         // mistral small 3.1, glm4v
+#define TN_DSV_IMG_START   "v.token_embd.img_start"
+#define TN_DSV_IMG_END     "v.token_embd.img_end"
+#define TN_DSV_IMG_PAD     "v.token_embd.img_pad"
 #define TN_TOK_IMG_BREAK   "v.token_embd.img_break"     // pixtral
 #define TN_TOK_GLM_BOI     "adapter.boi"                // glm-edge (these embeddings are not in text model)
 #define TN_TOK_GLM_EOI     "adapter.eoi"                // glm-edge (these embeddings are not in text model)
@@ -119,6 +190,16 @@
 #define TN_DEEPSTACK_FC2   "v.deepstack.%d.fc2.%s"      // qwen3vl deepstack
 
 // mimicpmv
+#define TN_MINICPM_TOK_EMBD_SEP "v.tok_embd_sep"
+#define TN_VIT_MERGER_LN1      "v.vit_merger.ln1.%s"
+#define TN_VIT_MERGER_ATTN_Q   "v.vit_merger.attn_q.%s"
+#define TN_VIT_MERGER_ATTN_K   "v.vit_merger.attn_k.%s"
+#define TN_VIT_MERGER_ATTN_V   "v.vit_merger.attn_v.%s"
+#define TN_VIT_MERGER_ATTN_O   "v.vit_merger.attn_out.%s"
+#define TN_VIT_MERGER_DS_LN    "v.vit_merger.ds_ln.%s"
+#define TN_VIT_MERGER_DS_UP    "v.vit_merger.ds_ffn_up.%s"
+#define TN_VIT_MERGER_DS_DOWN  "v.vit_merger.ds_ffn_down.%s"
+
 #define TN_MINICPMV_POS_EMBD_K "resampler.pos_embed_k"
 #define TN_MINICPMV_QUERY      "resampler.query"
 #define TN_MINICPMV_PROJ       "resampler.proj.weight"
@@ -135,6 +216,26 @@
 
 // ultravox
 #define TN_CONV1D       "a.conv1d.%d.%s"
+#define KEY_A_RVQ_NUM_QUANTIZERS   "clip.audio.rvq.num_quantizers"
+#define KEY_A_RVQ_CODEBOOK_SIZE    "clip.audio.rvq.codebook_size"
+#define KEY_A_WA_PATTERN_MODE      "clip.audio.wa_pattern_mode"
+#define KEY_A_ATTN_WINDOW_SIZE     "clip.audio.window_size"
+#define KEY_A_LOCAL_BLOCK_COUNT    "clip.audio.local_block_count"
+#define KEY_A_LOCAL_GROUP_SIZE     "clip.audio.local_group_size"
+#define TN_A_DOWNSAMPLE_NORM "a.downsample.norm.%s"
+#define TN_A_RVQ_CODEBOOK    "a.rvq.codebook.%s"
+#define TN_MM_A_CODE_EMBD    "mm.a.code_embd.%s"
+#define TN_MM_A_LOCAL_ATTN_Q   "mm.a.local_blk.%d.attn_q.%s"
+#define TN_MM_A_LOCAL_ATTN_K   "mm.a.local_blk.%d.attn_k.%s"
+#define TN_MM_A_LOCAL_ATTN_V   "mm.a.local_blk.%d.attn_v.%s"
+#define TN_MM_A_LOCAL_ATTN_OUT "mm.a.local_blk.%d.attn_out.%s"
+#define TN_MM_A_LOCAL_FFN_GATE "mm.a.local_blk.%d.ffn_gate.%s"
+#define TN_MM_A_LOCAL_FFN_UP   "mm.a.local_blk.%d.ffn_up.%s"
+#define TN_MM_A_LOCAL_FFN_DOWN "mm.a.local_blk.%d.ffn_down.%s"
+#define TN_MM_A_LOCAL_LN1      "mm.a.local_blk.%d.ln1.%s"
+#define TN_MM_A_LOCAL_LN2      "mm.a.local_blk.%d.ln2.%s"
+#define TN_MM_A_LOCAL_NORM     "mm.a.local_norm.%s"
+#define TN_A_DOWNSAMPLE_CONV "a.downsample.conv.%s"
 #define TN_CONV2D       "a.conv2d.%d.%s"
 #define TN_CONV_OUT     "a.conv_out.%s"
 #define TN_MM_AUDIO_MLP "mm.a.mlp.%d.%s"
@@ -170,6 +271,7 @@
 #define TN_SAM_NET        "v.sam.net_%d.%s"
 // (conformer) lfm2
 #define TN_PRE_ENCODE_OUT  "a.pre_encode.out.%s"
+#define KEY_A_ATTN_WINDOW_SIZE "clip.audio.window_size"
 #define TN_FFN_NORM        "%s.blk.%d.ffn_norm.%s"
 #define TN_FFN_NORM_1      "%s.blk.%d.ffn_norm_1.%s"
 #define TN_FFN_UP_1        "%s.blk.%d.ffn_up_1.%s"
@@ -179,6 +281,15 @@
 #define TN_NORM_CONV       "%s.blk.%d.norm_conv.%s"
 #define TN_LINEAR_POS      "%s.blk.%d.linear_pos.%s"
 #define TN_CONV_DW         "%s.blk.%d.conv_dw.%s"
+#define TN_CONV_NORM_MEAN  "%s.blk.%d.conv_norm_mean"
+#define TN_CONV_NORM_VAR   "%s.blk.%d.conv_norm_var"
+#define TN_PARAKEET_MEL_FILTERS "a.mel_filters"
+#define TN_PARAKEET_WINDOW      "a.window"
+#define TN_A_SPK_INP_PROJ       "a.spk.input_projection.%s"
+#define TN_A_SPK_HEAD           "a.spk.head.%s.%s"
+#define TN_A_SPK_SIL_EMB        "a.spk.head.sil_emb"
+#define TN_A_FUSION_NORM        "a.fusion.%s.%s"
+#define TN_A_FUSION_KERNEL      "a.fusion.spk_kernel"
 #define TN_CONV_NORM       "%s.blk.%d.conv_norm.%s"
 #define TN_CONV_PW1        "%s.blk.%d.conv_pw1.%s"
 #define TN_CONV_PW2        "%s.blk.%d.conv_pw2.%s"
@@ -188,6 +299,8 @@
 #define TN_A_MM_SOFT_EMB_N   "mm.a.soft_emb_norm.%s"
 #define TN_A_INP_PROJ        "a.input_projection.%s"
 #define TN_A_CONV1D          "a.conv1d.%d.%s"
+#define TN_A_PATCH           "a.patch.%d.%s"
+#define TN_A_PATCH_NORM      "a.patch.%d.norm.%s"
 #define TN_A_CONV1D_NORM     "a.conv1d.%d.norm.%s"
 #define TN_A_OUT_PROJ        "a.pre_encode.out.%s"
 #define TN_A_ATTN_PRE_NORM   "%s.blk.%d.attn_pre_norm.%s"
@@ -268,6 +381,8 @@ enum projector_type {
     PROJECTOR_TYPE_GLM_EDGE,
     PROJECTOR_TYPE_QWEN2VL,
     PROJECTOR_TYPE_QWEN3VL,
+    PROJECTOR_TYPE_EXAONE4_5,
+    PROJECTOR_TYPE_MINIMAX_M3,
     PROJECTOR_TYPE_STEP3VL,
     PROJECTOR_TYPE_GEMMA3,
     PROJECTOR_TYPE_GEMMA3NV,
@@ -294,28 +409,81 @@ enum projector_type {
     PROJECTOR_TYPE_LIGHTONOCR,
     PROJECTOR_TYPE_COGVLM,
     PROJECTOR_TYPE_JANUS_PRO,
+    PROJECTOR_TYPE_D1OMNI_V,
+    PROJECTOR_TYPE_D1OMNI_A,
+    PROJECTOR_TYPE_DOTS3NOTE_V,
+    PROJECTOR_TYPE_DOTS3NOTE_A,
     PROJECTOR_TYPE_DOTS_OCR,
     PROJECTOR_TYPE_DEEPSEEKOCR,
     PROJECTOR_TYPE_LFM2A,
     PROJECTOR_TYPE_GLM4V,
+    PROJECTOR_TYPE_GLM5V,
+    PROJECTOR_TYPE_SENSENOVA_U1,
+    PROJECTOR_TYPE_LING3VL,
     PROJECTOR_TYPE_YOUTUVL,
     PROJECTOR_TYPE_YASA2,
     PROJECTOR_TYPE_KIMIK25,
     PROJECTOR_TYPE_NEMOTRON_V2_VL,
+    PROJECTOR_TYPE_NEMOTRON_OMNI,
     PROJECTOR_TYPE_HUNYUANOCR,
     PROJECTOR_TYPE_HUNYUANVL,
+    PROJECTOR_TYPE_HY_V4_FLASH,
+    PROJECTOR_TYPE_POCKETTTS_GEN,
+    PROJECTOR_TYPE_MOSHI,
+    PROJECTOR_TYPE_MOSHI_GEN,
+    PROJECTOR_TYPE_QWEN3TTS_GEN,
+    PROJECTOR_TYPE_ZONOS3_GEN,
     PROJECTOR_TYPE_UNKNOWN,
+    PROJECTOR_TYPE_COHERE2V,
+    PROJECTOR_TYPE_MUSE_GLIMMER,
+    PROJECTOR_TYPE_MUSE_SPARK_AUDIO,
+    PROJECTOR_TYPE_KIMIK31,
+    PROJECTOR_TYPE_INKLING2V,
+    PROJECTOR_TYPE_LFM3VL,
+    PROJECTOR_TYPE_GRANITE4_VISION,
+    PROJECTOR_TYPE_DEEPSEEK4V,
+    PROJECTOR_TYPE_DEEPSEEK41V,
+    PROJECTOR_TYPE_DEEPSEEKOCR2,
+    PROJECTOR_TYPE_GRANITE_SPEECH,
+    PROJECTOR_TYPE_VIBEVOICE_ASR,
+    PROJECTOR_TYPE_MINICPMV4_6,
+    PROJECTOR_TYPE_MINICPMV4_7,
+    PROJECTOR_TYPE_MINICPM_OCR_1_0,
+    PROJECTOR_TYPE_GEMMA4UV,
+    PROJECTOR_TYPE_GEMMA4UA,
+    PROJECTOR_TYPE_MIMO_AUDIO,
+    PROJECTOR_TYPE_MIMOVL,
+    PROJECTOR_TYPE_MAGEVL,
+    PROJECTOR_TYPE_PARAKEET,
+    PROJECTOR_TYPE_HIGGS_AUDIO,
+    PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE,
+    PROJECTOR_TYPE_SOPRANO,
+    PROJECTOR_TYPE_LFM3A,
+    PROJECTOR_TYPE_LFM3A_GEN,
+    PROJECTOR_TYPE_VOXTRAL_RT,
+    PROJECTOR_TYPE_CHATTERBOX,
+    PROJECTOR_TYPE_CHATTERBOX_SPKENC,
+    PROJECTOR_TYPE_FISH_S2_GEN,
+    PROJECTOR_TYPE_DRAMA3_GEN,
+    PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN,
+    PROJECTOR_TYPE_YUE2_GEN,
+    PROJECTOR_TYPE_VOXCPM2_GEN,
 };
 
 static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_MLP,       "mlp" },
     { PROJECTOR_TYPE_LDP,       "ldp" },
     { PROJECTOR_TYPE_LDPV2,     "ldpv2"},
-    { PROJECTOR_TYPE_MINICPMV,  "resampler"},
+    { PROJECTOR_TYPE_MINICPMV,        "resampler"},
+    { PROJECTOR_TYPE_MINICPMV4_6,    "minicpmv4_6"},
+    { PROJECTOR_TYPE_MINICPMV4_7,    "minicpmv4_7"},
+    { PROJECTOR_TYPE_MINICPM_OCR_1_0, "minicpm_ocr_1_0"},
     { PROJECTOR_TYPE_GLM_EDGE,  "adapter"},
     { PROJECTOR_TYPE_QWEN2VL,   "qwen2vl_merger"},
     { PROJECTOR_TYPE_QWEN25VL,  "qwen2.5vl_merger"},
     { PROJECTOR_TYPE_QWEN3VL,   "qwen3vl_merger"},
+    { PROJECTOR_TYPE_EXAONE4_5, "exaone4_5"},
+    { PROJECTOR_TYPE_MINIMAX_M3, "minimax_m3"},
     { PROJECTOR_TYPE_STEP3VL,   "step3vl"},
     { PROJECTOR_TYPE_GEMMA3,    "gemma3"},
     { PROJECTOR_TYPE_GEMMA3NV,  "gemma3nv"},
@@ -324,6 +492,9 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_GEMMA4A,   "gemma4a"},
     { PROJECTOR_TYPE_PHI4,      "phi4"},
     { PROJECTOR_TYPE_IDEFICS3,  "idefics3"},
+    { PROJECTOR_TYPE_COHERE2V,   "cohere2v"},
+    { PROJECTOR_TYPE_MUSE_GLIMMER, "muse-glimmer"},
+    { PROJECTOR_TYPE_MUSE_SPARK_AUDIO, "muse-spark-audio"},
     { PROJECTOR_TYPE_PIXTRAL,   "pixtral"},
     { PROJECTOR_TYPE_ULTRAVOX,  "ultravox"},
     { PROJECTOR_TYPE_INTERNVL,  "internvl"},
@@ -333,6 +504,8 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_GLMA,      "glma"},
     { PROJECTOR_TYPE_QWEN25O,   "qwen2.5o"},
     { PROJECTOR_TYPE_VOXTRAL,   "voxtral"},
+    { PROJECTOR_TYPE_VOXTRAL_RT, "voxtral_rt"},
+    { PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN, "minimax_music3_gen"},
     { PROJECTOR_TYPE_MERALION,  "meralion"},
     { PROJECTOR_TYPE_MUSIC_FLAMINGO, "musicflamingo"},
     { PROJECTOR_TYPE_LFM2,      "lfm2"},
@@ -341,16 +514,56 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_LIGHTONOCR,"lightonocr"},
     { PROJECTOR_TYPE_COGVLM,    "cogvlm"},
     { PROJECTOR_TYPE_JANUS_PRO, "janus_pro"},
+    { PROJECTOR_TYPE_D1OMNI_V, "d1omni_v"},
+    { PROJECTOR_TYPE_D1OMNI_A, "d1omni_a"},
+    { PROJECTOR_TYPE_DOTS3NOTE_V, "dots3note_v"},
+    { PROJECTOR_TYPE_DOTS3NOTE_A, "dots3note_a"},
     { PROJECTOR_TYPE_DOTS_OCR,  "dots_ocr"},
     { PROJECTOR_TYPE_DEEPSEEKOCR,"deepseekocr"},
+    { PROJECTOR_TYPE_DEEPSEEK4V, "deepseek4v"},
+    { PROJECTOR_TYPE_DEEPSEEK41V, "deepseek41v"},
+    { PROJECTOR_TYPE_DEEPSEEKOCR2, "deepseekocr2"},
     { PROJECTOR_TYPE_LFM2A,     "lfm2a"},
     { PROJECTOR_TYPE_GLM4V,     "glm4v"},
+    { PROJECTOR_TYPE_GLM5V,     "glm5v"},
+    { PROJECTOR_TYPE_SENSENOVA_U1, "sensenova_u1"},
+    { PROJECTOR_TYPE_LING3VL, "ling3vl"},
     { PROJECTOR_TYPE_YOUTUVL,   "youtuvl"},
     { PROJECTOR_TYPE_YASA2,     "yasa2"},
     { PROJECTOR_TYPE_KIMIK25,   "kimik25"},
+    { PROJECTOR_TYPE_INKLING2V,  "inkling2v"},
+    { PROJECTOR_TYPE_LFM3VL,    "lfm3vl"},
+    { PROJECTOR_TYPE_LFM3A,     "lfm3a"},
+    { PROJECTOR_TYPE_LFM3A_GEN, "lfm3a_gen"},
+    { PROJECTOR_TYPE_VOXCPM2_GEN, "voxcpm2_gen"},
+    { PROJECTOR_TYPE_GRANITE4_VISION, "granite4_vision"},
+    { PROJECTOR_TYPE_GRANITE_SPEECH, "granite_speech"},
+    { PROJECTOR_TYPE_PARAKEET, "parakeet"},
+    { PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE, "nemotron_transcribe"},
+    { PROJECTOR_TYPE_MIMO_AUDIO, "mimo_audio"},
+    { PROJECTOR_TYPE_MIMOVL, "mimovl"},
+    { PROJECTOR_TYPE_SOPRANO, "soprano"},
+    { PROJECTOR_TYPE_YUE2_GEN, "yue2_gen"},
+    { PROJECTOR_TYPE_CHATTERBOX, "chatterbox"},
+    { PROJECTOR_TYPE_CHATTERBOX_SPKENC, "chatterbox_spkenc"},
+    { PROJECTOR_TYPE_MAGEVL,   "magevl"},
+    { PROJECTOR_TYPE_GEMMA4UV, "gemma4uv"},
+    { PROJECTOR_TYPE_GEMMA4UA, "gemma4ua"},
+    { PROJECTOR_TYPE_VIBEVOICE_ASR, "vibevoice_asr"},
+    { PROJECTOR_TYPE_HIGGS_AUDIO, "higgs_audio"},
+    { PROJECTOR_TYPE_KIMIK31,   "kimik31"},
     { PROJECTOR_TYPE_NEMOTRON_V2_VL, "nemotron_v2_vl"},
+    { PROJECTOR_TYPE_NEMOTRON_OMNI, "nemotron_omni"},
     { PROJECTOR_TYPE_HUNYUANOCR, "hunyuanocr"},
     { PROJECTOR_TYPE_HUNYUANVL,  "hunyuanvl"},
+    { PROJECTOR_TYPE_HY_V4_FLASH, "hy_v4_flash"},
+    { PROJECTOR_TYPE_POCKETTTS_GEN, "pockettts_gen"},
+    { PROJECTOR_TYPE_MOSHI, "moshi"},
+    { PROJECTOR_TYPE_MOSHI_GEN, "moshi_gen"},
+    { PROJECTOR_TYPE_QWEN3TTS_GEN, "qwen3tts_gen"},
+    { PROJECTOR_TYPE_ZONOS3_GEN,   "zonos3_gen"},
+    { PROJECTOR_TYPE_FISH_S2_GEN,  "fish_s2_gen"},
+    { PROJECTOR_TYPE_DRAMA3_GEN,   "drama3_gen"},
 };
 
 static projector_type clip_projector_type_from_string(const std::string & str) {
@@ -374,12 +587,92 @@ struct clip_image_u8 {
 //     Memory layout: RGBRGBRGB...
 // For audio, only one channel is used, buf.size() == nx*ny
 //     nx will be n_frames and ny will be n_mel
+// separators appended after the image tokens of one entry, as rows of v.tok_embd_sep
+enum clip_minicpm_suffix_type : int32_t {
+    CLIP_SUFFIX_NONE = 0,
+    // MiniCPM-V 4.7 tiles
+    CLIP_SUFFIX_MINICPMV_OV,       // </image>
+    CLIP_SUFFIX_MINICPMV_OV_SLICE, // </image><slice>
+    CLIP_SUFFIX_MINICPMV_SLICE,    // </slice><slice>
+    CLIP_SUFFIX_MINICPMV_ROW_END,  // </slice>\n<slice>
+    CLIP_SUFFIX_MINICPMV_LAST,     // </slice>
+};
+
+// rows of v.tok_embd_sep for each suffix type
+// MiniCPM-V 4.7 rows (set by the converter): 0 = </image>, 1 = <slice>, 2 = </slice>, 3 = \n
+static inline const std::vector<int> & clip_minicpm_suffix_rows(clip_minicpm_suffix_type type) {
+    static const std::vector<int> none;
+    static const std::vector<int> minicpmv_ov       = { 0 };
+    static const std::vector<int> minicpmv_ov_slice = { 0, 1 };
+    static const std::vector<int> minicpmv_slice    = { 2, 1 };
+    static const std::vector<int> minicpmv_row_end  = { 2, 3, 1 };
+    static const std::vector<int> minicpmv_last     = { 2 };
+    switch (type) {
+        case CLIP_SUFFIX_NONE:              return none;
+        case CLIP_SUFFIX_MINICPMV_OV:       return minicpmv_ov;
+        case CLIP_SUFFIX_MINICPMV_OV_SLICE: return minicpmv_ov_slice;
+        case CLIP_SUFFIX_MINICPMV_SLICE:    return minicpmv_slice;
+        case CLIP_SUFFIX_MINICPMV_ROW_END:  return minicpmv_row_end;
+        case CLIP_SUFFIX_MINICPMV_LAST:     return minicpmv_last;
+        default: GGML_ABORT("invalid suffix type");
+    }
+}
+
 struct clip_image_f32 {
     int nx;
     int ny;
 
     std::vector<float> buf;
+    int audio_n_ctx = 0;
+    bool add_viewsep = false;
+    struct anyres_info {
+        int grid_x = 0, grid_y = 0;
+        int orig_nx = 0, orig_ny = 0;
+        bool is_tiled() const { return grid_x > 0 && grid_y > 0; }
+    } anyres{};
+    clip_minicpm_suffix_type minicpm_suffix = CLIP_SUFFIX_NONE;
+    int32_t lead_pad = 0; // DeepSeek V4 image placement in the compressed sequence
 };
+
+// deepseek41v: [START] ([IMAGE]*n_llm_w [NEWLINE])*n_llm_h [END], ref: num_image_tokens() in image_processor.py
+static inline int dsv41_n_block_tokens(int n_llm_w, int n_llm_h) {
+    return n_llm_h * (n_llm_w + 1) + 2;
+}
+
+// deepseek4v: layout of the LLM token block built from the aligner grid
+struct dsv4_block_layout {
+    int rows;     // grid rows, padded to an even count
+    int row_len;  // grid width + 1 newline
+    int pad_last; // trailing pads
+    int n_out;    // total block size, including lead pads and the start/end sentinels
+};
+static inline dsv4_block_layout dsv4_get_block_layout(int n_llm_w, int n_llm_h, int lead_pad) {
+    dsv4_block_layout bl;
+    bl.rows     = n_llm_h + (n_llm_h % 2);
+    bl.row_len  = n_llm_w + 1;
+    bl.pad_last = (bl.rows / 2 * bl.row_len) % 2 * 2;
+    bl.n_out    = lead_pad + 1 + bl.rows * bl.row_len + bl.pad_last + 1;
+    return bl;
+}
+
+// token area kept after removing the padding added by the anyres resize
+// ref: https://github.com/huggingface/transformers/blob/v5.0.0/src/transformers/models/llava_next/modeling_llava_next.py#L109
+static inline void clip_anyres_unpad(int cur_w, int cur_h, int orig_w, int orig_h,
+                                     int & off_x, int & off_y, int & out_w, int & out_h) {
+    off_x = 0;
+    off_y = 0;
+    out_w = cur_w;
+    out_h = cur_h;
+    if ((float) orig_w / orig_h > (float) cur_w / cur_h) {
+        const int new_h = (int) std::floor((double) orig_h * cur_w / orig_w + 1e-7);
+        off_y = (cur_h - new_h) / 2;
+        out_h = cur_h - 2 * off_y;
+    } else {
+        const int new_w = (int) std::floor((double) orig_w * cur_h / orig_h + 1e-7);
+        off_x = (cur_w - new_w) / 2;
+        out_w = cur_w - 2 * off_x;
+    }
+}
 
 //
 // logging
@@ -466,6 +759,7 @@ struct clip_image_f32_batch {
     // note: entries.size() == grid_x * grid_y + 1 (one overview image)
     int grid_x = 0;
     int grid_y = 0;
+    bool is_video = false;
 
     clip_image_f32_batch clone() const {
         clip_image_f32_batch new_batch{
@@ -473,6 +767,7 @@ struct clip_image_f32_batch {
             /* is_audio */ is_audio,
             /* grid_x   */ grid_x,
             /* grid_y   */ grid_y,
+            /* is_video */ is_video,
         };
         new_batch.entries.reserve(entries.size());
         for (const auto & entry : entries) {

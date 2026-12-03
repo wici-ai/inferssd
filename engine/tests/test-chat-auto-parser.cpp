@@ -58,6 +58,8 @@ static void test_nemotron_analysis(testing & t);
 static void test_nemotron_reasoning_detection(testing & t);
 static void test_nemotron_tool_format(testing & t);
 
+static void test_laguna_analysis(testing & t);
+
 // CohereForAI template analysis tests
 static void test_cohere_reasoning_detection(testing & t);
 static void test_cohere_analysis(testing & t);
@@ -99,6 +101,7 @@ int main(int argc, char * argv[]) {
     t.test("seed_oss_diffs", test_seed_oss_tool_analysis);
     t.test("cohere", test_cohere_analysis);
     t.test("nemotron", test_nemotron_analysis);
+    t.test("laguna", test_laguna_analysis);
     t.test("smollm3", test_smollm3_analysis);
     t.test("standard_json_tools", test_standard_json_tools_formats);
     t.test("normalize_quotes_to_json", test_normalize_quotes_to_json);
@@ -1289,13 +1292,31 @@ static common_chat_template load_template(testing & t, const std::string & templ
     }
     std::string template_source = buf.str();
     common_chat_template tmpl(template_source, "", "");
-    t.assert_true("Nemotron template loaded successfully", template_source.length() > 0);
+    t.assert_true("template loaded successfully", !template_source.empty());
     return tmpl;
 }
 
 // ============================================================================
 // Nemotron Template Analysis Tests
 // ============================================================================
+static void test_laguna_analysis(testing & t) {
+    for (const auto * name : {"poolside-Laguna-XS-2.1.jinja", "poolside-Laguna-XS.2.jinja", "poolside-Laguna-S-2.1.jinja"}) {
+        const auto tmpl = load_template(t, std::string("models/templates/") + name);
+        struct autoparser analysis;
+        analysis.analyze_template(tmpl);
+
+        t.assert_equal("Laguna reasoning start", "<think>", analysis.reasoning.start);
+        t.assert_equal("Laguna reasoning end", "</think>", analysis.reasoning.end);
+        t.assert_equal("Laguna tool argument terminator", "</arg_value>", analysis.tools.arguments.value_suffix);
+        t.assert_true("Laguna tool closing tag allows whitespace", analysis.tools.arguments.tolerate_intertag_whitespace);
+
+        generation_params inputs;
+        inputs.messages = json::array({json{{"role", "user"}, {"content", "Hello"}}});
+        const auto parsed = peg_generator::generate_parser(tmpl, inputs, analysis);
+        t.assert_true("Laguna literal turn stops", parsed.additional_stops == std::vector<std::string>{"</assistant>"});
+    }
+}
+
 static common_chat_template load_nemotron_template(testing & t) {
     return load_template(t, "models/templates/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16.jinja");
 }

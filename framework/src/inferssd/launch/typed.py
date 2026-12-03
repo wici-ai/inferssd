@@ -9,6 +9,7 @@ import math
 import ntpath
 import posixpath
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import ModuleType
@@ -37,7 +38,16 @@ from inferssd.launch.types import (
 )
 from inferssd.machine.identity import TIER_BACKENDS
 from inferssd.strategy.inputs import ModelFacts, model_facts_from, runtime_facts_from
-from inferssd.strategy.launch import DraftHead, Planned, plan
+from inferssd.strategy.launch import (
+    SSD_WEIGHT_AUTO_OPTION,
+    SSD_WEIGHT_BUDGET_OPTION,
+    WEIGHT_STREAMING_PLATFORMS,
+    DraftHead,
+    Planned,
+    explicit_weight_budget,
+    host_weight_room,
+    plan,
+)
 
 # The architectures whose NextN block the engine drafts with (MTP), from a head file published
 # with the model.
@@ -83,22 +93,23 @@ MODEL_OPTIONS = frozenset(
 
 # Each model profile's chat template: a bundled template replaces the GGUF's,
 # and None keeps the template in the GGUF. The expert count comes from the model.
-# A model with routed experts needs a profile, for the engine executes routed experts
-# by architecture; a model without them runs without one.
+# Profiles supply optional templates and sampling defaults.
 PROFILES: dict[str, Optional[str]] = {
     "dsv": "deepseek-ai-DeepSeek-V4.1.jinja",
     "muse": "muse-spark.jinja",
     "kimi-k3": None,
     "qwen4exp": None,  # Qwen3.8-Flash-Next
+    "qwen3next": None,  # Qwen3-Next GGUFs that expose separate routed weights
     "qwen35moe": None,  # Qwen3.6-35B-A3B; its GGUF carries the model's sampling
     "gemma4": None,  # Gemma 4
 }
-# Architectures with a routed SSD executor in llama_ssd::describe_experts.
+# Profile mapping and capability fallback for older engine recordings.
 SSD_ARCHITECTURES = {
     "deepseek41": "dsv",
     "muse-spark": "muse",
     "kimi-k3": "kimi-k3",
     "qwen4exp": "qwen4exp",
+    "qwen3next": "qwen3next",
     "qwen35moe": "qwen35moe",
 }
 # The default launch profile also covers ordinary-graph models.
@@ -152,6 +163,9 @@ class LaunchSpec:
     main_gpu: Optional[int] = None
     split_mode: Optional[str] = None
     tensor_split: Optional[str] = None
+    mmproj: Optional[str] = None
+    no_ssd_experts: bool = False
+    weight_budget_mib: Optional[int] = None
 
 
 def gpu_arguments(spec: LaunchSpec) -> list[str]:
@@ -409,6 +423,8 @@ def _resolve(
         "--main-gpu",
     }
     protected.update(MODEL_OPTIONS)
+    if spec.mmproj:
+        protected.update(("-mm", "--mmproj", "--mmproj-url", "--no-mmproj", "--no-mmproj-auto"))
     glued = (
         "-m",
         "-hf",
@@ -424,8 +440,14 @@ def _resolve(
         "-ot",
         "-sm",
     )
-    for x in s.inputs.extra:
-        name = x.split("=", 1)[0]
+    selected_devices = s.env.get("LLAMA_ARG_DEVICE")
+    for index, x in enumerate(s.inputs.extra):
+        name, separator, argument = x.partition("=")
+        if name in ("-dev", "--device"):
+            if separator:
+                selected_devices = argument
+            elif index + 1 < len(s.inputs.extra):
+                selected_devices = s.inputs.extra[index + 1]
         if name.startswith("--"):
             name = name.replace("_", "-")  # the server's long option spelling
         if name in protected or name.startswith(("--ssd-",) + glued):
@@ -439,7 +461,8 @@ def _resolve(
         raise ValueError("launch platform differs from the observed host")
     # Host paths follow the launch platform's conventions, wherever this resolver runs.
     os_path = ntpath if platform == "windows" else posixpath
-    model = s.text("resolved_path", spec.model)
+    # Numbered shard names can be symlinks to content-addressed Hub blobs.
+    model = spec.model if os_path.isabs(spec.model) else s.text("absolute_path", spec.model)
     resources = spec.resources
     if resources is not None and resources.platform not in (None, platform):
         raise ValueError("engine resource platform differs from the selected platform")
@@ -459,20 +482,89 @@ def _resolve(
     for path in paths:
         if not s.value("is_file", path):
             raise ValueError("missing GGUF file: " + path)
-    experts = facts.experts is not None
     profile = s.inputs.profile or ARCHITECTURES.get(facts.architecture or "")
-    if not profile and experts:
-        raise ValueError(
-            f"no model profile for the GGUF architecture {facts.architecture}; choose one with "
-            "--profile " + ", ".join(PROFILES)
+    streams_weights = platform in WEIGHT_STREAMING_PLATFORMS
+    available = cast(Optional[int], s.value("available_memory")) if streams_weights else None
+    host_limit = memory if available is None else min(memory, available)
+    routed = facts.experts
+    legacy_experts = facts.architecture in SSD_ARCHITECTURES
+    grouped = routed.grouped_executor if routed is not None else None
+    experts = (
+        routed is not None
+        and not spec.no_ssd_experts
+        and (legacy_experts if grouped is None else grouped and (legacy_experts or streams_weights))
+    )
+    if (
+        experts
+        and (not legacy_experts or facts.architecture == "qwen3next")
+        and not s.inputs.profile
+    ):
+        experts = spec.weight_budget_mib is not None or facts.total_tensor_bytes > host_weight_room(
+            host_limit
+        )
+    mmproj = s.text("absolute_path", spec.mmproj) if spec.mmproj else None
+    if mmproj is not None and not s.value("is_file", mmproj):
+        raise ValueError("missing multimodal projector: " + mmproj)
+    automatic_host_limit = None
+    explicit_stream_mib = None
+    may_stream = False
+    stream_inputs: dict[str, object] = {}
+    if streams_weights:
+        # Host-only size selects preflight defaults. Only the native fitter decides
+        # whether the final text, draft and projector placement needs staging.
+        resident = facts.dense_bytes if experts else facts.total_tensor_bytes
+        if mmproj is not None:
+            if re.search(r"-[0-9]{5}-of-[0-9]{5}\.gguf$", mmproj):
+                resident += cast(int, s.value("projector_bytes", binary, mmproj))
+            else:
+                resident += cast(int, s.value("file_size", mmproj))
+        may_stream = resident > host_weight_room(host_limit)
+        stream_inputs = {
+            "resident_bytes": resident,
+            "available_memory_bytes": host_limit,
+        }
+        if spec.weight_budget_mib is None:
+            automatic_host_limit = host_limit
+            stream_inputs["mode"] = "auto"
+        else:
+            explicit_stream_mib = explicit_weight_budget(host_limit, spec.weight_budget_mib)
+            stream_inputs["budget_mib"] = explicit_stream_mib
+    elif spec.weight_budget_mib is not None:
+        raise ValueError(f"{SSD_WEIGHT_BUDGET_OPTION} requires the Windows or macOS SSD runtime")
+    if routed is not None and not experts:
+        formats = Counter(dict(facts.layer_format_bytes))
+        formats.update(dict(routed.format_bytes))
+        facts = replace(
+            facts,
+            experts=None,
+            dense_bytes=facts.dense_bytes + routed.routed_bytes,
+            dense_read_bytes=None,
+            layer_format_bytes=tuple(formats.most_common()),
+            cuda_layer_bytes=(),
         )
     # The engine's GPU backends: the descriptor's, else its build's; None when neither says.
     gpu_backends = resources.gpu_backends if resources is not None else None
     if gpu_backends is None:
         built = s.value("engine_gpu_backends", binary)
         gpu_backends = None if built is None else tuple(cast(list[str], built))
-    # K3 fits its non-expert weights before the SSD tier takes the remaining memory.
-    fit_layers = profile == "kimi-k3" and bool(gpu_backends)
+    # The native device list overrides discovery for this launch. A CPU-only
+    # context has no GPU tier, even if another process is using a visible GPU.
+    if selected_devices == "none":
+        gpu_backends = ()
+    # Fit oversized and ordinary weights. K3 also fits its dense weights
+    # before the SSD tier takes the remaining device memory.
+    draft_eligible = experts and facts.architecture in DRAFT_ARCHITECTURES
+    fit_layers = bool(gpu_backends) and (
+        may_stream
+        or mmproj is not None
+        and automatic_host_limit is not None
+        or explicit_stream_mib is not None
+        or profile in ("kimi-k3", "qwen3next")
+        or experts
+        and not legacy_experts
+        or not experts
+        and profile != "gemma4"
+    )
     bundled = PROFILES[profile] if profile else None
     template_path = spec.template
     if not template_path and profile and bundled:
@@ -603,7 +695,7 @@ def _resolve(
 
     def pass_sizes(planned: Optional[Planned]) -> tuple[int, int, int]:
         """The context, batch and micro-batch sizes of a launch with PLANNED."""
-        context = spec.context or AUTO_CONTEXT
+        context = spec.context or (2048 if may_stream or explicit_stream_mib else AUTO_CONTEXT)
         one_pass = planned is not None and planned.one_pass
         batch = spec.batch or ((context or ONE_PASS_BATCH) if one_pass else BATCH)
         ubatch = spec.ubatch or (batch if one_pass else BATCH)
@@ -615,9 +707,23 @@ def _resolve(
         """The server command of a launch with VALUE, THREADS and PLANNED that reads its settings
         from the file SETTINGS and writes its events to TELEMETRY."""
         context, batch, ubatch = pass_sizes(planned)
+        draft_uses_auto = (
+            automatic_host_limit is not None
+            and planned is not None
+            and planned.draft_head is not None
+        )
+        fit = fit_layers or bool(gpu_backends) and draft_uses_auto
         command = [binary, "-m", model, *placement]
         for shard in spec.shards:
             command += ["--shard", shard]
+        if mmproj is not None:
+            command += ["--mmproj", mmproj]
+        if explicit_stream_mib is not None:
+            command += [SSD_WEIGHT_BUDGET_OPTION, str(explicit_stream_mib)]
+        elif automatic_host_limit is not None and (
+            fit or may_stream or mmproj is not None or draft_uses_auto
+        ):
+            command += [SSD_WEIGHT_AUTO_OPTION, str(automatic_host_limit)]
         command += ["--ssd-settings", settings, "--ssd-telemetry", telemetry]
         if not spec.layer_events:
             command.append("--ssd-no-layer-events")
@@ -631,14 +737,14 @@ def _resolve(
             "--mmap",
             "--no-repack",
             "--fit",
-            "on" if fit_layers else "off",
+            "on" if fit else "off",
             "--no-warmup",
             # Each line starts with the local time and its level, so a log read later lines up
             # with the logs of the programs beside it (docs/server-log.md).
             "--log-prefix",
             "--log-timestamps",
             "-ngl",
-            "auto" if fit_layers else str(GPU_LAYERS),
+            "auto" if fit else str(GPU_LAYERS),
             "-c",
             str(context),
             "-b",
@@ -670,7 +776,8 @@ def _resolve(
         for option, number in zip(sampling[::2], sampling[1::2]):
             if option not in named:
                 command += [option, number]
-        if spec.prompt_cache is None:
+        # Durable cached state is keyed by the language model and does not identify the projector.
+        if spec.prompt_cache is None or mmproj is not None:
             command += ["--cache-ram", "0"]
         else:
             # One directory per model, named as its file is without the shard suffix.
@@ -779,22 +886,28 @@ def _resolve(
         # the MTP head published with the model, looked for once the strategy runs
         drafter = (
             DraftHead(lambda: draft_head(s, model, os_path), head_facts, measure)
-            if facts.architecture in DRAFT_ARCHITECTURES
+            if draft_eligible and explicit_stream_mib is None
             else None
         )
         # The strategy fills what the user left unset; the checks below see the result.
+        # Size optional expert retention against the same live host envelope used for
+        # dense SSD placement. Streaming file pages may become reclaimable during decode.
+        plan_memory = memory
+        if experts and streams_weights and facts.total_tensor_bytes > host_weight_room(host_limit):
+            plan_memory = max(1 << 20, host_limit)
         planned = plan(
             s,
             platform,
-            memory,
+            plan_memory,
             paths,
             lambda: facts,
             value,
             spec.threads,
             gpu_backends,
             placement,
-            fit_layers=fit_layers,
+            fit_layers=fit_layers or automatic_host_limit is not None and draft_eligible,
             draft_head=drafter,
+            benchmark=profile is not None or not may_stream or explicit_stream_mib is not None,
         )
     value, threads, planned = launched(planned)
     # The launch reads the VRAM tier's GPUs through their driver: nvidia-smi for CUDA, amdkfd for
@@ -815,7 +928,11 @@ def _resolve(
                 raise ValueError(
                     f"{item.key} ({item.location}) configures the expert tier of "
                     + " or ".join(backend.split(","))
-                    + ", which this engine was built without"
+                    + (
+                        ", disabled by the CPU-only device selection"
+                        if selected_devices == "none"
+                        else ", which this engine was built without"
+                    )
                 )
     # The sink's I/O thread keeps its own CPUs; decode runs on the first decode threads.
     if set(cast(tuple[int, ...], value.at("cpu.io_cpus").value)) & set(
@@ -871,6 +988,8 @@ def _resolve(
     }
     if planned is not None:
         output["strategy"] = planned.receipt
+    if SSD_WEIGHT_AUTO_OPTION in command or SSD_WEIGHT_BUDGET_OPTION in command:
+        output["ssd_weights"] = stream_inputs
     s.emit(json.dumps(output, ensure_ascii=False) + "\n")
 
 

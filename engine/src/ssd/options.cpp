@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "options.h"
+#include "../llama-ext.h"
 #include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/gpu/transport.h"
 #if defined(LLAMA_SSD_STORE)
@@ -104,6 +105,19 @@ void llama_ssd_options_set_layer_events(llama_ssd_options * options, bool enable
 
 void llama_ssd_options_free(llama_ssd_options * options) { delete options; }
 
+llama_ssd_options * llama_ssd_options_for_auxiliary_context(const llama_ssd_options * options) {
+    if (!options) {
+        return nullptr;
+    }
+    try {
+        auto debug = options->debug;
+        debug.trace = debug.profile = false;
+        return new llama_ssd_options{options->settings, std::move(debug), {}, false};
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
+}
+
 bool llama_ssd_options_has_experts(const llama_ssd_options * options) {
     return options && !options->settings.sources()->empty();
 }
@@ -201,10 +215,10 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
         throw std::runtime_error("GPU backend has no compatible SSD provider table");
     }
     const auto * transport = provider->transport;
-    if (transport && (transport->version != 3 || transport->size != sizeof(*transport) ||
+    if (transport && (transport->version != ssd::gpu::transport_version || transport->size != sizeof(*transport) ||
             transport->runtime_services_size != sizeof(services) || !transport->create ||
             !transport->quiesce || !transport->destroy || !transport->stream_plan || !transport->stream_use ||
-            !transport->stream_release || !transport->stream_files)) {
+            !transport->stream_release || !transport->stream_files || !transport->stream_wait_stats)) {
         throw std::runtime_error("GPU backend has no compatible context transport table");
     }
     // Without routed experts a GPU that has no transport adds nothing: the backend's own rules place the weights.
@@ -233,6 +247,17 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
     }
     bound->gpu = provider;
     bound->gpu_device = device;
+    using supports_ungated = bool (*)(ggml_backend_dev_t);
+    const auto ungated = reinterpret_cast<supports_ungated>(
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_ungated_relu_sqr"));
+    const auto ungated_prefill = reinterpret_cast<supports_ungated>(
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_ungated_relu_sqr_prefill"));
+    bound->gpu_ungated_relu_sqr = provider->residency
+        ? ungated_prefill && ungated_prefill(dev)
+        : provider->device_is_unified(device) && ungated && ungated(dev);
+    const auto ungated_decode = reinterpret_cast<supports_ungated>(
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_ungated_relu_sqr_decode"));
+    bound->gpu_ungated_relu_sqr_decode = provider->residency && ungated_decode && ungated_decode(dev);
     char error[512] {};
     // The transport streams the weights the context keeps in host memory to the GPU, with routed experts or without.
     if (transport) {

@@ -992,11 +992,10 @@ def test_a_dense_model_keeps_no_io_cpu_and_prices_no_expert(tmp_path):
     # No sink reads routed experts: prefill takes every CPU, and no CPU stays with I/O threads.
     assert s.threads.batch == 61
     assert s.settings["cpu.io_cpus"].value_text == '""'
-    assert "no routed experts to read" in s.settings["cpu.io_cpus"].reason
+    assert "the native model graph manages weight reads" in s.settings["cpu.io_cpus"].reason
     assert "place.costs" not in s.settings
-    assert "place.costs: omitted, the model has no routed experts to place" in s.notes
+    assert "place.costs: the native model graph manages weight placement" in s.notes
     assert not any(note.startswith("prefill: the SSD sink") for note in s.notes)
-    # A pass reads none of its weights: the launch keeps its batch sizes.
-    assert any(note.startswith("prefill: the launch's batch sizes") for note in s.notes)
+    assert "prefill: the native model graph uses the launch's batch sizes" in s.notes
     # Decode threads come from the layers' type, as an expert model's come from its experts'.
     assert any("Q8_0" in note for note in s.notes if note.startswith("threads: decode"))

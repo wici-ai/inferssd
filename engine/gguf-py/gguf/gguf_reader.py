@@ -318,7 +318,7 @@ class GGUFReader:
     def _build_tensors(self, start_offs: int, fields: list[ReaderField]) -> None:
         tensors = []
         tensor_names = set() # keep track of name to prevent duplicated tensors
-        for field in fields:
+        for index, field in enumerate(fields):
             _name_len, name_data, _n_dims, dims, raw_dtype, offset_tensor = field.parts
             # check if there's any tensor having same name already in the list
             tensor_name = str(bytes(name_data), encoding = 'utf-8')
@@ -328,6 +328,20 @@ class GGUFReader:
             ggml_type = GGMLQuantizationType(raw_dtype[0])
             n_elems = int(np.prod(dims))
             np_dims = tuple(reversed(dims.tolist()))
+            if ggml_type == GGMLQuantizationType.MXFP8:
+                raise ValueError("GGUF FP8 encoding must use type 43")
+            if ggml_type == GGMLQuantizationType.F8_E4M3 and np_dims and np_dims[-1] % 32 == 0:
+                has_next = index + 1 < len(fields)
+                end = int(fields[index + 1].parts[-1][0]) if has_next else len(self.data) - start_offs
+                span = end - int(offset_tensor[0])
+                packed_size = n_elems // 32 * 33
+                alignment = int(self.alignment)
+                raw_aligned = (n_elems + alignment - 1) & -alignment
+                packed_aligned = (packed_size + alignment - 1) & -alignment
+                # Both representations may require the same padding. Use the standard encoding on a tie.
+                has_legacy_extent = span == packed_aligned or (not has_next and span == packed_size)
+                if span != raw_aligned and has_legacy_extent:
+                    ggml_type = GGMLQuantizationType.MXFP8
             block_size, type_size = GGML_QUANT_SIZES[ggml_type]
             n_bytes = n_elems * type_size // block_size
             data_offs = int(start_offs + offset_tensor[0])

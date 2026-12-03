@@ -28,6 +28,7 @@ from inferssd.machine.characteristics import (
     TEXT,
     Characteristics,
     array,
+    flag,
     nullable,
     record,
 )
@@ -84,9 +85,13 @@ class Experts:
     # Ordered, distinct (up, gate, down) combinations when counts cannot recover the GPU result.
     # Only these models need an additional field in the existing recording format.
     layer_formats: tuple[tuple[str, str, str], ...] = ()
+    # None preserves recordings made before the engine reported its capability.
+    grouped_executor: Optional[bool] = None
 
     @property
-    def roles(self) -> tuple[Role, Role, Role]:
+    def roles(self) -> tuple[Role, ...]:
+        if self.gate.format == "NONE":
+            return self.up, self.down
         return self.gate, self.up, self.down
 
     @property
@@ -136,6 +141,11 @@ class ModelFacts:
         """The ggml type the CPU computes the most of in a token: the routed experts' dominant
         type, or the layers' for a model without routed experts."""
         return self.experts.dominant_format if self.experts else self.layer_format_bytes[0][0]
+
+    @property
+    def total_tensor_bytes(self) -> int:
+        """The bytes of the tensors the engine uses, including any priced routed experts."""
+        return self.dense_bytes + (self.experts.routed_bytes if self.experts is not None else 0)
 
 
 def _ranked(counts: Mapping[str, int]) -> tuple[tuple[str, int], ...]:
@@ -202,7 +212,8 @@ def facts_from_engine(model: Mapping[str, Any]) -> ModelFacts:
                 name, size = formats[index][role]["type"].upper(), formats[index][role]["bytes"]
                 counts[role][name] += 1
                 sizes[role][name] = size
-                per_format[name] += size * experts["count"]
+                if size:
+                    per_format[name] += size * experts["count"]
         shapes = {
             "gate": (experts["hidden"], experts["latent"]),
             "up": (experts["hidden"], experts["latent"]),
@@ -216,7 +227,12 @@ def facts_from_engine(model: Mapping[str, Any]) -> ModelFacts:
             )
             for role in ROLES
         }
-        routed = {routed_tensor(layer, role) for layer, _ in layers for role in ROLES}
+        routed = {
+            routed_tensor(layer, role)
+            for layer, index in layers
+            for role in ROLES
+            if formats[index][role]["bytes"] > 0
+        }
         found = Experts(
             layers=len(layers),
             count=experts["count"],
@@ -227,6 +243,7 @@ def facts_from_engine(model: Mapping[str, Any]) -> ModelFacts:
             expert_bytes=experts["expert_bytes"],
             expert_read_bytes=experts["expert_read_bytes"],
             format_bytes=_ranked(per_format),
+            grouped_executor=experts.get("grouped_executor"),
         )
         possible_retired = "IQ2_XXS" in counts["up"] and "Q2_K" in counts["down"]
         if len(formats) > 1 and (possible_retired or not GPU_EXPERT_TYPES.issuperset(per_format)):
@@ -291,18 +308,31 @@ def _type_bytes(value: object, field: str) -> None:
         POSITIVE(item[1], f"{field}[{index}][1]")
 
 
+def _gate_formats(value: object, field: str) -> None:
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], list):
+        item = value[0]
+        if len(item) == 3 and item[0] == "NONE" and item[2] == 0:
+            POSITIVE(item[1], f"{field}[0][1]")
+            return
+    _formats(value, field)
+
+
 ROLE_RECORD = record({"formats": _formats, "rows": POSITIVE, "cols": POSITIVE})
+GATE_RECORD = record({"formats": _gate_formats, "rows": POSITIVE, "cols": POSITIVE})
 EXPERTS_RECORD = record(
     {
         "layers": POSITIVE,
         "count": POSITIVE,
         "used": nullable(POSITIVE),
-        "roles": record({role: ROLE_RECORD for role in ROLES}),
+        "roles": record({"gate": GATE_RECORD, "up": ROLE_RECORD, "down": ROLE_RECORD}),
         "expert_bytes": POSITIVE,
         "expert_read_bytes": POSITIVE,
         "format_bytes": _type_bytes,
     },
-    optional={"layer_formats": array(record({role: TEXT for role in ROLES}), minimum=1)},
+    optional={
+        "layer_formats": array(record({role: TEXT for role in ROLES}), minimum=1),
+        "grouped_executor": flag,
+    },
 )
 MODEL_RECORD = record(
     {
@@ -357,11 +387,16 @@ def model_facts_json(facts: ModelFacts) -> dict[str, object]:
                     "rows": role.rows,
                     "cols": role.cols,
                 }
-                for role in experts.roles
+                for role in (experts.gate, experts.up, experts.down)
             },
             "expert_bytes": experts.expert_bytes,
             "expert_read_bytes": experts.expert_read_bytes,
             "format_bytes": [list(item) for item in experts.format_bytes],
+            **(
+                {"grouped_executor": experts.grouped_executor}
+                if experts.grouped_executor is not None
+                else {}
+            ),
         },
     }
 
@@ -400,6 +435,7 @@ def model_facts_from(value: object) -> ModelFacts:
                 (fmt["up"].upper(), fmt["gate"].upper(), fmt["down"].upper())
                 for fmt in experts.get("layer_formats", ())
             ),
+            grouped_executor=experts.get("grouped_executor"),
         )
     return ModelFacts(
         paths=tuple(item["paths"]),
@@ -793,6 +829,11 @@ def _available(host: Host, system: str) -> Optional[int]:
         except OSError:
             return None
     return None
+
+
+def available_memory(host: Host) -> Optional[int]:
+    """Read the current host budget using the same counters as the launch strategy."""
+    return _available(host, host.platform())
 
 
 def read_runtime(

@@ -1,5 +1,37 @@
 #include "models.h"
 
+namespace {
+
+// sinusoidal embedding of the output delay, constant for the whole session
+class voxtral_time_condition : public llm_graph_input_i {
+public:
+    voxtral_time_condition(uint32_t n_delay, int64_t n_embd) : data(n_embd) {
+        const int64_t half = n_embd / 2;
+        for (int64_t i = 0; i < half; i++) {
+            const double freq = exp(-log(10000.0) * i / half) * n_delay;
+            data[i]        = cos(freq);
+            data[half + i] = sin(freq);
+        }
+    }
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_UNUSED(ubatch);
+        ggml_backend_tensor_set(t_cond, data.data(), 0, ggml_nbytes(t_cond));
+    }
+
+    // the input does not depend on the batch
+    bool can_reuse(const llm_graph_params & params) override {
+        GGML_UNUSED(params);
+        return true;
+    }
+
+    ggml_tensor * t_cond = nullptr; // F32 [n_embd]
+
+    std::vector<float> data;
+};
+
+} // namespace
+
 llm_build_mistral3::llm_build_mistral3(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
@@ -21,6 +53,17 @@ llm_build_mistral3::llm_build_mistral3(const llama_model & model, const llm_grap
     }
 
     auto * inp_attn = build_attn_inp_kv();
+
+    // (optional) time conditioning of the ada rms norm
+    ggml_tensor * t_cond = nullptr;
+    if (model.layers[0].ffn_norm_ada_down) {
+        auto inp = std::make_unique<voxtral_time_condition>(hparams.n_tokens_delay, n_embd);
+        t_cond = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_embd);
+        ggml_set_input(t_cond);
+        cb(t_cond, "inp_t_cond", -1);
+        inp->t_cond = t_cond;
+        res->add_input(std::move(inp));
+    }
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f/sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
@@ -85,6 +128,15 @@ llm_build_mistral3::llm_build_mistral3(const llama_model & model, const llm_grap
                     model.layers[il].ffn_norm, NULL,
                     LLM_NORM_RMS, il);
             cb(cur, "ffn_norm", il);
+
+            if (t_cond && model.layers[il].ffn_norm_ada_down) {
+                // ada rms norm: scale the normalized input by (1 + mlp(t_cond))
+                ggml_tensor * ada = build_lora_mm(model.layers[il].ffn_norm_ada_down, t_cond);
+                ada = ggml_gelu_erf(ctx0, ada);
+                ada = build_lora_mm(model.layers[il].ffn_norm_ada_up, ada);
+                cur = ggml_add(ctx0, cur, ggml_mul(ctx0, cur, ada));
+                cb(cur, "ffn_norm_ada", il);
+            }
 
             cur = build_ffn(cur,
                     model.layers[il].ffn_up,   model.layers[il].ffn_up_b,   NULL,

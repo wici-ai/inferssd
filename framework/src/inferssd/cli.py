@@ -5,15 +5,40 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
+import subprocess
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Optional
 
 from inferssd.app.command import add_commands as add_app_commands
 from inferssd.app.command import run as run_app
+from inferssd.configuration.settings import host_platform
+from inferssd.launch.resources import executable, installed_resources, read_resources
 from inferssd.machine.command import add_command as add_profile_command
 from inferssd.machine.command import run as run_profile
 from inferssd.version import line, report
+
+NATIVE_LLAMA_TOOLS = (
+    "batched-bench",
+    "bench",
+    "cli",
+    "completion",
+    "cvector-generator",
+    "diffusion-cli",
+    "export-lora",
+    "fit-params",
+    "gguf-split",
+    "imatrix",
+    "mtmd-cli",
+    "mtmd-debug",
+    "perplexity",
+    "quantize",
+    "tokenize",
+    "tts",
+)
+NATIVE_LLAMA_ALIASES = {"client": "cli", "complete": "completion", "serve": "server"}
 
 
 def utf8_output() -> None:
@@ -22,6 +47,35 @@ def utf8_output() -> None:
         for stream in (sys.stdout, sys.stderr):
             if isinstance(stream, io.TextIOWrapper):
                 stream.reconfigure(encoding="utf-8")
+
+
+def run_llama(arguments: Sequence[str]) -> int:
+    """Run the named tool from the same engine build and preserve its arguments."""
+    if not arguments or list(arguments) in (["help"], ["-h"], ["--help"]):
+        print(
+            "usage: inferssd llama {"
+            + ",".join((*NATIVE_LLAMA_TOOLS, "server", "version"))
+            + "} ..."
+        )
+        return 0
+    tool = NATIVE_LLAMA_ALIASES.get(arguments[0], arguments[0])
+    options = list(arguments[1:])
+    if tool in ("version", "--version") and not options:
+        tool, options = "server", ["--version"]
+    if tool != "server" and tool not in NATIVE_LLAMA_TOOLS:
+        raise ValueError(f"unknown or unsupported llama.cpp command {tool!r}; use llama help")
+    descriptor = installed_resources()
+    if not descriptor.is_file():
+        raise ValueError("engine not installed; run the installer (see docs/quickstart.md)")
+    server = Path(read_resources(descriptor).binary)
+    platform = host_platform()
+    binary = server if tool == "server" else server.with_name(executable(platform, "llama-" + tool))
+    if not binary.is_file():
+        raise ValueError(f"installed engine has no {binary.name}; reinstall the InferSSD package")
+    argv = [str(binary), *options]
+    if platform != "windows":
+        os.execv(binary, argv)
+    return subprocess.run(argv, check=False).returncode
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -42,7 +96,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     add_app_commands(commands)
     add_profile_command(commands)
-    args = parser.parse_args(argv)
+    commands.add_parser(
+        "llama", help="run a tool from the bundled engine with its native arguments"
+    )
+    if arguments[:1] == ["llama"]:
+        try:
+            return run_llama(arguments[1:])
+        except KeyboardInterrupt:
+            return 130
+        except (OSError, ValueError, RuntimeError) as error:
+            parser.exit(2, f"inferssd: {error}\n")
+    args = parser.parse_args(arguments)
     if args.command == "profile":
         try:
             return run_profile(args)

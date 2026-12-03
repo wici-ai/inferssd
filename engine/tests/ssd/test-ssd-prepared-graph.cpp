@@ -6,6 +6,7 @@
 #include "ggml-backend-impl.h"
 
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -195,9 +196,44 @@ static void invalidation_and_failure() {
     }
 }
 
+static void opt_in_f16_weights_with_f32_activations() {
+    constexpr int width = 73;
+    constexpr float activation = 1.0002f; // rounds to 1.0 in F16
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> context(
+        ggml_init({ggml_graph_overhead() + 16 * ggml_tensor_overhead(), nullptr, true}), ggml_free);
+    std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> cpu(ggml_backend_cpu_init(), ggml_backend_free);
+    require(bool(context) && bool(cpu), "CPU mixed precision fixture setup failed");
+    ggml_backend_cpu_set_n_threads(cpu.get(), 2);
+    auto * w = ggml_new_tensor_2d(context.get(), GGML_TYPE_F16, width, 1);
+    auto * x = ggml_new_tensor_2d(context.get(), GGML_TYPE_F32, width, 1);
+    auto * normal = ggml_mul_mat(context.get(), w, x);
+    auto * mixed = ggml_mul_mat(context.get(), w, x);
+    ggml_mul_mat_set_hint(mixed, GGML_HINT_KEEP_SRC1_F32);
+    auto * graph = ggml_new_graph(context.get());
+    ggml_build_forward_expand(graph, normal);
+    ggml_build_forward_expand(graph, mixed);
+    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer(
+        ggml_backend_alloc_ctx_tensors(context.get(), cpu.get()), ggml_backend_buffer_free);
+    require(bool(buffer), "CPU mixed precision fixture allocation failed");
+
+    std::array<ggml_fp16_t, width> weights;
+    std::array<float, width> input;
+    weights.fill(ggml_fp32_to_fp16(1.0f));
+    input.fill(activation);
+    ggml_backend_tensor_set(w, weights.data(), 0, sizeof(weights));
+    ggml_backend_tensor_set(x, input.data(), 0, sizeof(input));
+    require(ggml_backend_graph_compute(cpu.get(), graph) == GGML_STATUS_SUCCESS, "CPU mixed precision fixture compute failed");
+    float a, b;
+    ggml_backend_tensor_get(normal, &a, 0, sizeof(a));
+    ggml_backend_tensor_get(mixed, &b, 0, sizeof(b));
+    require(a == width && std::abs(b - width * activation) < 2e-5f && b - a > 0.01f,
+        "opt-in F16 matmul lost its F32 activations or changed ordinary F16 math");
+}
+
 int main() {
     try {
         numerical(false); numerical(true); invalidation_and_failure(); incompatible_output();
+        opt_in_f16_weights_with_f32_activations();
         std::cout << "prepared graph: three real copy splits, CPU custom math, parallel copies, reset/storage/scratch refusal passed\n";
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }

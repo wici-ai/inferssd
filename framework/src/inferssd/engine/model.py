@@ -21,6 +21,7 @@ from inferssd.machine.characteristics import (
     TEXT,
     Check,
     array,
+    flag,
     integer,
     mapping,
     nullable,
@@ -57,18 +58,27 @@ def _pair(value: object, field: str) -> None:
 
 
 ROLE = record({"type": TEXT, "bytes": POSITIVE})
+
+
+def _gate_role(value: object, field: str) -> None:
+    if value == {"type": "none", "bytes": 0}:
+        return
+    ROLE(value, field)
+
+
 EXPERTS = record(
     {
         "count": POSITIVE,
         "used": COUNT,
         "latent": POSITIVE,
         "hidden": POSITIVE,
-        "formats": array(record({role: ROLE for role in ROLES}), minimum=1),
+        "formats": array(record({"up": ROLE, "gate": _gate_role, "down": ROLE}), minimum=1),
         "layers": array(_pair, minimum=1),
-        "read_bytes": record({role: POSITIVE for role in ROLES}),
+        "read_bytes": record({"up": POSITIVE, "gate": COUNT, "down": POSITIVE}),
         "expert_bytes": POSITIVE,
         "expert_read_bytes": POSITIVE,
-    }
+    },
+    optional={"grouped_executor": flag},
 )
 TENSOR = record(
     {

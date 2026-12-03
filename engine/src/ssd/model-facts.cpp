@@ -8,8 +8,10 @@
 #include "llama-arch.h"
 #include "llama-model-loader.h"
 #include "llama-model.h"
+#include "model-adapter.h"
 #include "ggml-ssd/store/expert-layout.h"
 #if defined(LLAMA_SSD_STORE)
+#include "ggml-cpu/ssd/runtime.h"
 #include "ggml-ssd/store/index.h"
 #endif
 
@@ -109,7 +111,7 @@ void metadata(std::string & out, const gguf_context * gguf, const std::string & 
 void role(std::string & out, const char * name, int32_t type, uint64_t bytes) {
     quote(out, name);
     out += ":{\"type\":";
-    quote(out, ggml_type_name(ggml_type(type)));
+    quote(out, bytes ? ggml_type_name(ggml_type(type)) : "none");
     out += ",\"bytes\":";
     number(out, bytes);
     out += '}';
@@ -122,23 +124,57 @@ const char * const ROLE_NAMES[SSD_EXPERT_ROLES] = { "up", "gate", "down" };
 // files.
 void experts(std::string & out, llama_model_loader & ml, const llama_hparams & hparams) {
     std::vector<ssd::store::expert_layout::routed_layer> routed;
+    bool has_scales = false;
     for (uint32_t il = 0; il < hparams.n_layer_all(); ++il) {
         ssd::store::expert_layout::routed_layer layer = { int32_t(il), {} };
         for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
-            const std::string name = "blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_exps.weight";
-            const auto * weight = ml.get_weight(name.c_str());
+            const std::string stem = "blk." + std::to_string(il) + ".ffn_" + ROLE_NAMES[r] + "_exps";
+            const auto * weight = ml.get_weight((stem + ".weight").c_str());
             layer.role[r] = weight ? weight->tensor : nullptr;
+            if (weight && !has_scales) {
+                has_scales = ml.get_weight((stem + ".scale").c_str()) ||
+                             ml.get_weight((stem + ".input_scale").c_str());
+            }
         }
-        if (layer.role[SSD_EXPERT_UP] && layer.role[SSD_EXPERT_GATE] && layer.role[SSD_EXPERT_DOWN]) {
+        layer.ungated = ml.get_arch() == LLM_ARCH_ERGO && !layer.role[SSD_EXPERT_GATE];
+        if (layer.role[SSD_EXPERT_UP] && (layer.role[SSD_EXPERT_GATE] || layer.ungated) && layer.role[SSD_EXPERT_DOWN]) {
             routed.push_back(layer);
         }
     }
     if (routed.empty()) { out += "null"; return; }
+    // Every Qwen3-Next block is routed. A file can pack gate/up together, so
+    // select the grouped executor only if every layer has its separate triple.
+    if (ml.get_arch() == LLM_ARCH_QWEN3NEXT && routed.size() != hparams.n_layer_all()) {
+        out += "null";
+        return;
+    }
 #if defined(LLAMA_SSD_STORE)
     auto opened = ssd::store::source_index::open(ml.paths);
-    if (!opened) { throw std::runtime_error(opened.error); }
-    const auto built = ssd::store::expert_layout::build(routed, opened.value->view());
+    if (!opened) { out += "null"; return; }
+    ssd::store::expert_layout built;
+    try {
+        built = ssd::store::expert_layout::build(routed, opened.value->view());
+    } catch (const std::runtime_error &) {
+        // A valid ordinary GGUF can have changing expert shapes or another layout the
+        // SSD store cannot stream. The ordinary loader still needs the model's tensor facts.
+        out += "null";
+        return;
+    }
     const ssd_expert_layout & layout = *built.abi();
+    const auto cpu = ggml_backend_reg_by_name("CPU");
+    const auto supports_format = cpu ? reinterpret_cast<ssd::cpu::supports_expert_format>(
+        ggml_backend_reg_get_proc_address(cpu, "ggml_backend_cpu_ssd_supports_expert_format")) : nullptr;
+    // The grouped executor does not apply per-expert or activation scales.
+    // Report the layout so the launcher can account for it and stream it with the ordinary operations.
+    const bool tuned = !has_scales && llama_ssd::describe_experts(ml.get_arch(), hparams, -1).activation !=
+        llama_ssd::expert_activation::unsupported;
+    if (tuned && (!supports_format || !std::all_of(layout.formats, layout.formats + layout.n_formats,
+            [&](const ssd_expert_format & format) { return supports_format(&format); }))) {
+        // The generic loader can stream tensor layouts that do not fit the
+        // tuned executor's quantized activation contract.
+        out += "null";
+        return;
+    }
     // The largest expert's bytes (its three roles) and the most one expert's three role reads come to.
     uint64_t expert_bytes = 0, expert_read_bytes = 0;
     for (int i = 0; i < layout.n_layers; ++i) {
@@ -192,9 +228,10 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
     number(out, expert_bytes);
     out += ",\"expert_read_bytes\":";
     number(out, expert_read_bytes);
+    out += tuned ? ",\"grouped_executor\":true" : ",\"grouped_executor\":false";
     out += '}';
 #else
-    throw std::runtime_error("the routed experts' layout needs the SSD expert store (LLAMA_SSD_STORE=ON)");
+    out += "null";
 #endif
 }
 

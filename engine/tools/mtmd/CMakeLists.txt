@@ -5,6 +5,31 @@ find_package(Threads REQUIRED)
 add_library(mtmd
             mtmd.cpp
             mtmd-audio.cpp
+            mtmd-llama-weights.cpp
+            voxcpm2-residual.cpp
+            voxcpm2.cpp
+            mtmd-audio-file.h
+            tiny-voca.cpp
+            soprano.cpp
+            soprano.h
+            chatterbox.cpp
+            chatterbox.h
+            kokoro.cpp
+            lfm3a.cpp
+            yue2.cpp yue2.h
+            music-vae.cpp
+            music3.cpp
+            moshi.cpp
+            pockettts.cpp
+            qwen3tts.cpp
+            qwen3tts.h
+            qwen3tts-graph.h
+            qwen3tts-speaker.h
+            zonos3.cpp
+            zonos3.h
+            qwen3tts-reference.h
+            pockettts.h
+            pockettts-graph.h
             mtmd-image.cpp
             mtmd.h
             mtmd-helper.cpp
@@ -15,12 +40,33 @@ add_library(mtmd
             clip-model.h
             clip-graph.h
             models/models.h
+            models/chatterbox-gen.cpp
+            models/chatterbox-spkenc.cpp
+            models/chatterbox.h
             models/cogvlm.cpp
+            models/parakeet.cpp
+            models/nemotron-transcribe.cpp
             models/conformer.cpp
+            models/dots3note.cpp
             models/dotsocr.cpp
+            models/exaone4_5.cpp
+            models/inkling2v.cpp
+            models/lfm3vl.cpp
+            models/lfm3a.cpp
+            models/lfm3a-gen.cpp
+            models/magevl.cpp
+            models/mimovl.cpp
+            models/mimo-audio.cpp
+            models/minimax-m3.cpp
             models/gemma4a.cpp
+            models/gemma4ua.cpp
+            models/gemma4uv.cpp
             models/gemma4v.cpp
             models/glm4v.cpp
+            models/sensenova-u1.cpp
+            models/granite4-vision.cpp
+    models/granite-speech.cpp
+    models/vibevoice-asr.cpp
             models/hunyuanocr.cpp
             models/internvl.cpp
             models/kimivl.cpp
@@ -35,12 +81,29 @@ add_library(mtmd
             models/qwen3vl.cpp
             models/qwen3a.cpp
             models/step3vl.cpp
+            models/muse-glimmer.cpp
+            models/muse-spark-audio.cpp
             models/siglip.cpp
             models/whisper-enc.cpp
+            models/voxtral-rt.cpp
             models/deepseekocr.cpp
+            models/deepseek4v.cpp
+            models/deepseekocr2.cpp
             models/mobilenetv5.cpp
             models/youtuvl.cpp
             models/yasa2.cpp
+            models/tiny-voca.cpp
+            models/kokoro.cpp
+            models/moshi.cpp
+            models/mtmd-audio-causal-graph.cpp
+            models/voxcpm2.cpp
+            models/pockettts.cpp
+            models/pockettts-codec.cpp
+            models/zonos3-codec.cpp
+            models/zonos3-speaker.cpp
+            models/qwen3tts.cpp
+            models/qwen3tts-speaker.cpp
+            models/qwen3tts-reference.cpp
             )
 
 set_target_properties(mtmd PROPERTIES
@@ -50,7 +113,7 @@ set_target_properties(mtmd PROPERTIES
 )
 
 target_link_libraries     (mtmd PUBLIC ggml llama)
-target_link_libraries     (mtmd PRIVATE Threads::Threads)
+target_link_libraries     (mtmd PRIVATE ggml-ssd-stream Threads::Threads)
 target_include_directories(mtmd PUBLIC  .)
 target_include_directories(mtmd PRIVATE ../..)
 target_include_directories(mtmd PRIVATE ../../vendor)
@@ -58,7 +121,7 @@ target_compile_features   (mtmd PRIVATE cxx_std_17)
 
 if (BUILD_SHARED_LIBS)
     set_target_properties     (mtmd PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    target_compile_definitions(mtmd PRIVATE LLAMA_BUILD)
+    target_compile_definitions(mtmd PRIVATE MTMD_BUILD)
     target_compile_definitions(mtmd PUBLIC  LLAMA_SHARED)
 endif()
 

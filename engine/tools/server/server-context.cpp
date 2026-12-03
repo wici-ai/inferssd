@@ -6,27 +6,36 @@
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-ssd-reservation.h"
+#include "base64.hpp"
 #include "inferssd/app-versions.h"
 #include "inferssd/fast-title.h"
 
 #include "build-info.h"
 #include "common.h"
+#include "ggml-cpp.h"
 #include "ggml-cpu.h"
+#include "gguf.h"
+#include "inferssd/options.h"
 #include "llama.h"
+#include "src/llama-ext.h"
+#include "src/llama-h2o-cygnet.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "mtmd-ssd-fit.h"
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <fstream>
 #include <iterator>
@@ -271,6 +280,7 @@ enum slot_state {
     SLOT_STATE_PROCESSING_PROMPT,
     SLOT_STATE_DONE_PROMPT,
     SLOT_STATE_GENERATING,
+    SLOT_STATE_TRANSCRIBING,
 };
 
 enum server_state {
@@ -285,6 +295,13 @@ struct server_task_lora {
     bool reuse_text = true;
 };
 
+struct server_audio_session {
+    std::unique_ptr<mtmd_audio_stream, decltype(&mtmd_audio_stream_free)> stream {nullptr, mtmd_audio_stream_free};
+    llama_pos pos = 0;
+    llama_token token = LLAMA_TOKEN_NULL;
+    std::string utf8_tail;
+};
+
 struct server_slot {
     int id;
 
@@ -297,6 +314,7 @@ struct server_slot {
 
     // multimodal
     mtmd_context * mctx = nullptr;
+    std::unique_ptr<server_audio_session> audio_session;
 
     // speculative decoding
     llama_tokens spec_draft;
@@ -726,6 +744,10 @@ struct server_slot {
     }
 
     void release() {
+        if (audio_session) {
+            audio_session.reset();
+            prompt_clear(true);
+        }
         end_request();
         prompt_batch.row_end = -1;
         prompt_batch.n_kept  = 0;
@@ -916,13 +938,16 @@ struct server_metrics {
         t_start = ggml_time_us();
     }
 
-    void on_prompt_eval(const server_slot & slot) {
-        n_prompt_tokens_processed_total += slot.n_prompt_tokens_processed;
-        n_prompt_tokens_processed       += slot.n_prompt_tokens_processed;
-        t_prompt_processing             += slot.t_prompt_processing;
-        t_prompt_processing_total       += slot.t_prompt_processing;
+    void on_prompt_eval(uint64_t n_processed, uint64_t prompt_tokens, double prompt_ms) {
+        n_prompt_tokens_processed_total += n_processed;
+        n_prompt_tokens_processed       += n_processed;
+        t_prompt_processing             += prompt_ms;
+        t_prompt_processing_total       += prompt_ms;
+        n_tokens_max = std::max(n_tokens_max, prompt_tokens);
+    }
 
-        n_tokens_max = std::max(n_tokens_max, (uint64_t) slot.prompt.n_tokens());
+    void on_prompt_eval(const server_slot & slot) {
+        on_prompt_eval(slot.n_prompt_tokens_processed, slot.prompt.n_tokens(), slot.t_prompt_processing);
     }
 
     void on_prediction(const server_slot & slot) {
@@ -965,6 +990,7 @@ public:
     llama_model * model = nullptr;
     mtmd_context * mctx = nullptr;
     const llama_vocab * vocab = nullptr;
+    server_decision2_context decision2;
 
     server_queue    queue_tasks;
     server_response queue_results;
@@ -1012,10 +1038,12 @@ private:
     common_init_result_ptr llama_init;
 
     llama_context * ctx = nullptr;
+    llama_context_ptr text_decision_ctx;
 
     llama_batch batch {};
 
     llama_model_ptr model_dft;
+    std::shared_ptr<llama_ssd_options> draft_ssd_options;
 
     bool add_bos_token = true;
 
@@ -1057,6 +1085,10 @@ private:
     bool sleeping = false;
 
     void destroy() {
+        mtmd_free(mctx);
+        mctx = nullptr;
+
+        text_decision_ctx.reset();
         llama_init.reset();
 
         threadpool.reset();
@@ -1064,9 +1096,6 @@ private:
 
         ctx = nullptr;
         model = nullptr;
-
-        mtmd_free(mctx);
-        mctx = nullptr;
 
         for (server_slot & slot : slots) {
             if (slot.can_speculate()) {
@@ -1201,6 +1230,108 @@ private:
         sleeping = new_state;
     }
 
+    bool load_separate_draft(std::optional<uint64_t> host_before_target) {
+        auto & draft = params_base.speculative.draft;
+        SRV_INF("loading draft model '%s'\n", draft.mparams.path.c_str());
+
+        const gguf_context_ptr header(gguf_init_from_file(draft.mparams.path.c_str(), {true, nullptr}));
+        if (!header) {
+            SRV_ERR("failed to read draft GGUF '%s'\n", draft.mparams.path.c_str());
+            return false;
+        }
+        const int64_t arch_key = gguf_find_key(header.get(), "general.architecture");
+        if (arch_key < 0 || gguf_get_kv_type(header.get(), arch_key) != GGUF_TYPE_STRING) {
+            SRV_ERR("missing architecture in draft model '%s'\n", draft.mparams.path.c_str());
+            return false;
+        }
+        const std::string_view arch = gguf_get_val_str(header.get(), arch_key);
+        if ((params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
+                params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) && arch != "dflash") {
+            SRV_ERR("%s requires a matching DFlash-family GGUF, got architecture '%s'\n",
+                    common_speculative_type_to_str(params_base.speculative.type).c_str(), arch.data());
+            return false;
+        }
+
+        auto params_dft = params_base;
+        params_dft.n_parallel   = 1;
+        params_dft.n_ctx        = draft.n_ctx == 0 ? llama_n_ctx_seq(ctx) : draft.n_ctx;
+        params_dft.n_batch      = llama_n_ctx_seq(ctx);
+        params_dft.devices      = draft.devices;
+        params_dft.model        = draft.mparams;
+        params_dft.n_gpu_layers = draft.n_gpu_layers;
+        params_dft.cache_type_k = draft.cache_type_k;
+        params_dft.cache_type_v = draft.cache_type_v;
+
+        if (draft.cpuparams.n_threads > 0) {
+            params_dft.cpuparams.n_threads       = draft.cpuparams.n_threads;
+            params_dft.cpuparams_batch.n_threads = draft.cpuparams_batch.n_threads;
+        }
+
+        params_dft.tensor_buft_overrides = draft.tensor_buft_overrides;
+        if (params_dft.tensor_buft_overrides.size() < llama_max_tensor_buft_overrides()) {
+            params_dft.tensor_buft_overrides.resize(llama_max_tensor_buft_overrides(), {nullptr, nullptr});
+        }
+
+        // The target and its projector are already loaded. Drafts use the same live
+        // host policy and never inherit the target's expert files or telemetry sink.
+        params_dft.mmproj = {};
+        params_dft.ssd_projector_gpu_bytes = {};
+        params_dft.defer_experts = false;
+        params_dft.ssd_settings_file.clear();
+        params_dft.ssd_telemetry_file.clear();
+        params_dft.ssd_overrides.clear();
+        params_dft.ssd_layer_events = false;
+        params_dft.ssd_options.reset();
+        params_dft.ssd_enabled = params_dft.ssd_weight_budget || params_dft.ssd_weight_auto_host_bytes;
+        common_ssd_enable_auto_host_limit(params_dft);
+        if (params_dft.ssd_enabled && !params_dft.ssd_options) {
+            common_ssd_prepare(params_dft);
+        }
+        if (host_before_target && params_dft.ssd_weight_auto_host_bytes && !llama_model_ssd_weights(model)) {
+            // Even a cold mmap can later make the target's resident model pages live.
+            // Limit against the pre-load observation as well as the live room at fit time.
+            uint64_t resident = 0;
+            for (const auto & [buft, bytes] : llama_get_memory_breakdown(ctx)) {
+                const auto device = ggml_backend_buft_get_device(buft);
+                uint64_t available;
+                if (ggml_backend_buft_is_host(buft) || (device && llama_ssd_shared_device_room(device, available))) {
+                    resident += bytes.model;
+                }
+            }
+            resident -= std::min(resident, llama_model_ssd_deferred_bytes(model));
+            const uint64_t remaining = *host_before_target - std::min(*host_before_target, resident);
+            params_dft.ssd_weight_auto_host_bytes = std::min(*params_dft.ssd_weight_auto_host_bytes, remaining);
+            SRV_INF("draft host room after reserving target weights: %" PRIu64 " bytes\n",
+                    *params_dft.ssd_weight_auto_host_bytes);
+        }
+
+        auto placement = common_speculative_paired_context(common_context_params_to_llama(params_dft),
+            ctx, arch == "gemma4-assistant");
+        model_dft.reset(common_fit_and_load_model(params_dft, placement, model));
+        if (!model_dft) {
+            SRV_ERR("failed to load draft model, '%s'\n", draft.mparams.path.c_str());
+            return false;
+        }
+
+        draft_ssd_options = std::move(params_dft.ssd_options);
+        draft.model = model_dft.get();
+        draft.cparams = placement;
+        if (arch == "dflash") {
+            if (params_base.speculative.type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 &&
+                    params_base.speculative.type != COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK &&
+                    params_base.speculative.type != COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) {
+                params_base.speculative.type = llama_model_dflash_lilicorr_top_k(model_dft.get())
+                        ? COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR : COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+            }
+        } else if (arch == "eagle3") {
+            params_base.speculative.type = COMMON_SPECULATIVE_TYPE_EAGLE3;
+        } else if (arch == "gemma4-assistant") {
+            params_base.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT;
+        }
+        return true;
+    }
+
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
@@ -1210,12 +1341,19 @@ private:
 
         params_base = params;
 
+        std::optional<uint64_t> host_before_target;
+        uint64_t available;
+        if (params_base.speculative.has_dft() && !params_base.ssd_weight_budget && llama_ssd_host_room(available)) {
+            host_before_target = std::min(available, params_base.ssd_weight_auto_host_bytes.value_or(available));
+        }
+
         adapter_identities.clear();
         if (!params_base.cache_disk.empty() || params_base.cache_ram_mib != 0 || !params_base.slot_save_path.empty()) {
             for (const auto & adapter : params_base.lora_adapters) {
                 adapter_identities.push_back(server_adapter_file_identity(adapter.path));
             }
         }
+        mtmd_configure_ssd_projector_fit(params_base);
         llama_init = common_init_from_params(params_base);
         // Do not label loaded weights with a file that changed while they were loading.
         for (size_t i = 0; i < adapter_identities.size(); ++i) {
@@ -1242,46 +1380,38 @@ private:
             return false;
         }
 
+        try {
+            decision2.init(model);
+            if (decision2.noncausal_labels()) {
+                llama_set_causal_attn(ctx, false);
+            }
+            if (decision2.cygnet_scorer()) {
+                llama_set_embeddings_layer_inp_masked(ctx, true);
+                for (const auto layer : llama_h2o_cygnet::residual_layers) {
+                    llama_set_embeddings_layer_inp(ctx, layer, true);
+                }
+            }
+            if (decision2.pooled_scorer()) {
+                if (llama_pooling_type(ctx) != LLAMA_POOLING_TYPE_LAST) {
+                    throw std::runtime_error("MiniCPM OCR JEV requires LAST pooling");
+                }
+                llama_set_embeddings(ctx, true);
+            }
+            if (decision2.pointer_scorer()) {
+                if (llama_pooling_type(ctx) != LLAMA_POOLING_TYPE_NONE) {
+                    throw std::runtime_error("Kev requires per-token embeddings");
+                }
+                llama_set_embeddings(ctx, true);
+            }
+        } catch (const std::exception & err) {
+            SRV_ERR("invalid decision model metadata: %s\n", err.what());
+            return false;
+        }
+
         vocab = llama_model_get_vocab(model);
         n_ctx = llama_n_ctx(ctx);
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
-
-        if (params_base.speculative.has_dft()) {
-            // TODO speculative: move to common/speculative.cpp?
-            const auto & params_spec = params_base.speculative.draft;
-
-            SRV_INF("loading draft model '%s'\n", params_spec.mparams.path.c_str());
-
-            auto params_dft = params_base;
-
-            params_dft.n_parallel   = 1;
-            params_dft.n_ctx        = params_spec.n_ctx == 0 ? llama_n_ctx_seq(ctx) : params_spec.n_ctx;
-            params_dft.n_batch      = llama_n_ctx_seq(ctx);
-            params_dft.devices      = params_spec.devices;
-            params_dft.model        = params_spec.mparams;
-            params_dft.n_gpu_layers = params_spec.n_gpu_layers;
-            params_dft.cache_type_k = params_spec.cache_type_k;
-            params_dft.cache_type_v = params_spec.cache_type_v;
-
-            if (params_spec.cpuparams.n_threads > 0) {
-                params_dft.cpuparams.n_threads       = params_spec.cpuparams.n_threads;
-                params_dft.cpuparams_batch.n_threads = params_spec.cpuparams_batch.n_threads;
-            }
-
-            params_dft.tensor_buft_overrides = params_spec.tensor_buft_overrides;
-
-            auto mparams_dft = common_model_params_to_llama(params_dft);
-
-            model_dft.reset(llama_model_load_from_file(params_dft.model.path.c_str(), mparams_dft));
-            if (model_dft == nullptr) {
-                SRV_ERR("failed to load draft model, '%s'\n", params_dft.model.path.c_str());
-                return false;
-            }
-
-            params_base.speculative.draft.model = model_dft.get();
-            params_base.speculative.draft.cparams = common_context_params_to_llama(params_dft);
-        }
 
         std::string & mmproj_path = params_base.mmproj.path;
         if (!mmproj_path.empty()) {
@@ -1299,6 +1429,7 @@ private:
             mparams.image_min_tokens = params_base.image_min_tokens;
             mparams.image_max_tokens = params_base.image_max_tokens;
             mparams.media_marker     = get_media_marker();
+            mparams.ssd_context      = ctx;
 
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model, mparams);
             if (mctx == nullptr) {
@@ -1316,6 +1447,10 @@ private:
                 params_base.n_cache_reuse = 0;
                 SRV_WRN("%s\n", "cache_reuse is not supported by multimodal, it will be disabled");
             }
+        }
+
+        if (params_base.speculative.has_dft() && !load_separate_draft(host_before_target)) {
+            return false;
         }
 
         if (!llama_memory_can_shift(llama_get_memory(ctx))) {
@@ -1394,6 +1529,16 @@ private:
                 if (slot.spec) {
                     SLT_INF(slot, "%s", "speculative decoding context initialized\n");
                 }
+            }
+            if (!slot.spec && (params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_EAGLE3 ||
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSISTANT)) {
+                SRV_ERR("failed to initialize the requested %s context\n",
+                        common_speculative_type_to_str(params_base.speculative.type).c_str());
+                return false;
             }
 
             SLT_INF(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
@@ -1507,6 +1652,11 @@ private:
         });
         queue_tasks.on_update_slots([this]() {
             update_slots();
+        });
+        queue_tasks.on_can_sleep([this]() {
+            return std::none_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+                return slot.state == SLOT_STATE_TRANSCRIBING;
+            });
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
@@ -2303,7 +2453,8 @@ private:
             }
 
             if (embd == nullptr) {
-                SLT_ERR(slot, "failed to get embeddings, token = %d, seq_id = %d\n", batch.token[i], batch.seq_id[i][0]);
+                SLT_ERR(slot, "failed to get embeddings, token = %d, seq_id = %d\n",
+                        batch.token ? batch.token[i] : LLAMA_TOKEN_NULL, batch.seq_id[i][0]);
 
                 res->embedding.push_back(std::vector<float>(n_embd_out, 0.0f));
                 continue;
@@ -2322,6 +2473,51 @@ private:
         SLT_DBG(slot, "%s", "sending embeddings\n");
 
         queue_results.send(std::move(res));
+    }
+
+    bool is_mixed_media_embedding(const server_slot & slot) const {
+        return mctx && !llama_get_memory(ctx) && llama_model_supports_mixed_input(model) &&
+            slot.task->type == SERVER_TASK_TYPE_EMBEDDING && slot.task->tokens.has_mtmd;
+    }
+
+    bool prepare_mixed_media_embedding(server_slot & slot, std::vector<float> & rows) {
+        const auto & input = slot.task->tokens;
+        const size_t count = input.size();
+        if (count > size_t(slot.n_ctx) || count > llama_n_ctx(ctx)) {
+            send_error(slot, "media embedding exceeds the context size", ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+            return false;
+        }
+        if (count > llama_n_batch(ctx) || count > llama_n_ubatch(ctx)) {
+            send_error(slot, "media embedding must fit in one physical batch", ERROR_TYPE_INVALID_REQUEST);
+            return false;
+        }
+
+        const size_t dim = llama_model_n_embd_inp(model);
+        rows.resize(count * dim);
+
+        for (size_t i = 0; i < count;) {
+            if (input[i] != LLAMA_TOKEN_NULL) {
+                ++i;
+                continue;
+            }
+
+            const auto * chunk = input.find_chunk(i).get();
+            if (!chunk) {
+                send_error(slot, "invalid media chunk", ERROR_TYPE_INVALID_REQUEST);
+                return false;
+            }
+            const size_t n = mtmd_input_chunk_get_n_tokens(chunk);
+            if (n == 0 || n > count - i || n != size_t(mtmd_input_chunk_get_n_pos(chunk)) || mtmd_encode_chunk(mctx, chunk) != 0) {
+                send_error(slot, "failed to encode media for the embedding", ERROR_TYPE_INVALID_REQUEST);
+                return false;
+            }
+            std::copy_n(mtmd_get_output_embd(mctx), n * dim, rows.data() + i * dim);
+            i += n;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            common_batch_add(batch, input[i], llama_pos(i), { slot.id }, true);
+        }
+        return true;
     }
 
     void send_rerank(const server_slot & slot, const llama_batch & batch) {
@@ -2744,14 +2940,613 @@ private:
         return true;
     }
 
+    void prepare_joint_decision_media(const server_tokens & input, std::vector<float> & rows,
+            std::vector<llama_pos> & positions) {
+        const size_t dim = llama_model_n_embd_inp(model);
+        const size_t count = input.size();
+        const size_t sections = mtmd_decode_use_mrope(mctx) ? 4 : 1;
+        rows.resize(count * dim);
+        positions.resize(count * sections);
+        llama_pos pos = 0;
+        for (size_t i = 0; i < count;) {
+            if (input[i] != LLAMA_TOKEN_NULL) {
+                for (size_t axis = 0; axis < sections; ++axis) {
+                    positions[i + count * axis] = pos;
+                }
+                ++i;
+                ++pos;
+                continue;
+            }
+            const auto * chunk = input.find_chunk(i).get();
+            if (!chunk) {
+                throw std::invalid_argument("missing decision media chunk");
+            }
+            const size_t n = mtmd_input_chunk_get_n_tokens(chunk);
+            const llama_pos advance = mtmd_input_chunk_get_n_pos(chunk);
+            if (!n || n > count - i || advance <= 0 || mtmd_encode_chunk(mctx, chunk) != 0) {
+                throw std::invalid_argument("failed to encode media for the decision");
+            }
+            std::copy_n(mtmd_get_output_embd(mctx), n * dim, rows.data() + i * dim);
+            const auto * image = sections > 1 && mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_IMAGE
+                    ? mtmd_input_chunk_get_tokens_image(chunk) : nullptr;
+            for (size_t j = 0; j < n; ++j) {
+                const llama_pos linear = pos + llama_pos(j);
+                if (image) {
+                    const auto p = mtmd_image_tokens_get_decoder_pos(image, pos, j);
+                    positions[i + j] = p.t;
+                    positions[i + j + count] = p.y;
+                    positions[i + j + 2 * count] = p.x;
+                    positions[i + j + 3 * count] = p.z;
+                } else {
+                    for (size_t axis = 0; axis < sections; ++axis) {
+                        positions[i + j + count * axis] = linear;
+                    }
+                }
+            }
+            i += n;
+            pos += advance;
+        }
+    }
+
+    void process_decision2_task(server_task & task) {
+        if (!decision2.supported()) {
+            send_error(task, "This endpoint requires a Decision2 model", ERROR_TYPE_NOT_SUPPORTED);
+            return;
+        }
+
+        const bool cygnet = decision2.cygnet_scorer();
+        const bool noncausal_cygnet = cygnet && !task.decisions.empty() && !task.decisions.front().cygnet_causal;
+        size_t max_tokens = 0;
+        for (const auto & item : task.decisions) {
+            if (decision2.label_head()) {
+                for (const auto & prompt : item.label_prompts) {
+                    max_tokens = std::max(max_tokens, prompt->size());
+                }
+            } else {
+                max_tokens = std::max(max_tokens, item.tokens.size());
+            }
+        }
+
+        auto * decision_ctx = ctx;
+        if (decision2.also_generates_text()) {
+            // The label scorer clears its scratch KV between prompts. Keep it apart
+            // from live completion slots while sharing the loaded model and weights.
+            if (!text_decision_ctx || llama_n_ctx_seq(text_decision_ctx.get()) < max_tokens) {
+                text_decision_ctx.reset();
+                auto cparams = common_context_params_to_llama(params_base);
+                std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> auxiliary_options(
+                        llama_ssd_options_for_auxiliary_context(cparams.ssd_options), llama_ssd_options_free);
+                if (cparams.ssd_options && !auxiliary_options) {
+                    send_error(task, "failed to copy the decision context SSD settings");
+                    return;
+                }
+                cparams.ssd_options = auxiliary_options.get();
+                cparams.n_ctx = static_cast<uint32_t>(max_tokens);
+                cparams.n_seq_max = 1;
+                cparams.n_rs_seq = 0;
+                cparams.embeddings = false;
+                cparams.pooling_type = LLAMA_POOLING_TYPE_NONE;
+                text_decision_ctx.reset(llama_init_from_model(model, cparams));
+                llama_ssd_host_note_memory_change(ctx);
+                if (!text_decision_ctx) {
+                    send_error(task, "failed to allocate the decision context");
+                    return;
+                }
+                if (threadpool) {
+                    llama_attach_threadpool(text_decision_ctx.get(), threadpool.get(), threadpool_batch.get());
+                }
+            }
+            decision_ctx = text_decision_ctx.get();
+        }
+
+        size_t planned_tokens = max_tokens;
+        if (cygnet) {
+            llama_set_causal_attn(decision_ctx, !noncausal_cygnet);
+            for (const auto & item : task.decisions) {
+                if (item.cygnet_reread && (!noncausal_cygnet || item.cygnet_reread->size() <= llama_n_ubatch(decision_ctx))) {
+                    planned_tokens = std::max(planned_tokens, item.cygnet_reread->size());
+                }
+            }
+        }
+        if (!server_moe_phase_report(decision_ctx, "request_begin", task.id, planned_tokens)) {
+            send_error(task, "failed to prepare model memory for decision processing");
+            return;
+        }
+
+        auto memory = llama_get_memory(decision_ctx);
+        try {
+            const auto request_started = ggml_time_us();
+            auto result = std::make_unique<server_task_result_decision2>();
+            result->id = task.id;
+            std::vector<std::vector<float>> scores;
+            scores.reserve(task.decisions.size());
+            const size_t ubatch = llama_n_ubatch(decision_ctx);
+            if (noncausal_cygnet && max_tokens > ubatch) {
+                throw std::invalid_argument("H2O Cygnet bidirectional read needs the complete prompt in one microbatch");
+            }
+            std::vector<std::vector<float>> residuals(cygnet ? task.decisions.size() : 0);
+
+            if (decision2.label_head()) {
+                const server_tokens * previous = nullptr;
+                for (const auto & item : task.decisions) {
+                    const int64_t started = ggml_time_us();
+                    auto & answer = scores.emplace_back();
+                    size_t processed_tokens = item.label_input_tokens;
+                    for (const auto & prompt : item.label_prompts) {
+                        if (decision2.pointer_scorer()) {
+                            evaluate_decision_pointer(*prompt, item.output, answer, ubatch);
+                            continue;
+                        }
+                        if (prompt.get() != previous || !item.label_prompt_groups) {
+                            std::vector<int8_t> outputs;
+                            if (item.label_prompt_groups) {
+                                outputs.resize(prompt->size(), 0);
+                                for (const auto & question : task.decisions) {
+                                    if (question.label_prompt_groups == item.label_prompt_groups) {
+                                        outputs.at(question.label_position) = 1;
+                                    }
+                                }
+                            }
+                            evaluate_decision_prompt(decision_ctx, *prompt, ubatch, item.label_prompt_groups.get(), outputs);
+                            previous = prompt.get();
+                        }
+                        if (decision2.pooled_scorer()) {
+                            const auto * pooled = llama_get_embeddings_seq(ctx, 0);
+                            if (!pooled) {
+                                throw std::runtime_error("failed to read the MiniCPM OCR JEV class scores");
+                            }
+                            answer.assign(pooled, pooled + 2);
+                        } else {
+                            append_decision_labels(decision_ctx, item.label_tokens, answer, item.label_position);
+                            if (cygnet && item.cygnet_calibrate) {
+                                auto & features = residuals[scores.size() - 1];
+                                features.reserve(llama_h2o_cygnet::residual_width);
+                                for (const auto layer : llama_h2o_cygnet::residual_layers) {
+                                    const float * row = llama_get_embeddings_layer_inp(decision_ctx, layer);
+                                    features.insert(features.end(), row, row + llama_h2o_cygnet::hidden);
+                                }
+                            }
+                        }
+                    }
+                    if (cygnet && item.cygnet_reread && (!noncausal_cygnet || item.cygnet_reread->size() <= ubatch) &&
+                            decision2.cygnet_needs_reread(item, answer)) {
+                        try {
+                            std::vector<int8_t> outputs;
+                            evaluate_decision_prompt(decision_ctx, *item.cygnet_reread, ubatch, nullptr, outputs);
+                            std::vector<float> reread;
+                            append_decision_labels(decision_ctx, item.label_tokens, reread, -1);
+                            answer.insert(answer.end(), reread.begin(), reread.end());
+                            processed_tokens += item.cygnet_reread->size();
+                        } catch (const std::exception & error) {
+                            SRV_WRN("optional H2O Cygnet re-read failed: %s\n", error.what());
+                        }
+                    }
+                    const double elapsed_ms = (ggml_time_us() - started) / 1000.0;
+                    if (processed_tokens) {
+                        metrics.on_prompt_eval(processed_tokens, processed_tokens, elapsed_ms);
+                        if (task.usage) {
+                            task.usage->add(processed_tokens, 0);
+                            task.usage->add_work(0, elapsed_ms, 0);
+                        }
+                    }
+                }
+            } else if (decision2.lfm2_d1_omni() || decision2.encoder_scorer()) {
+                std::vector<float> media_rows;
+                std::vector<llama_pos> media_positions;
+                if (task.tokens.has_mtmd) {
+                    prepare_joint_decision_media(task.tokens, media_rows, media_positions);
+                }
+                const size_t n_media = task.tokens.size();
+                for (auto & item : task.decisions) {
+                    if (item.tokens.size() > ubatch) {
+                        throw std::invalid_argument("the complete decision must fit in one microbatch");
+                    }
+                    const int64_t started = ggml_time_us();
+                    llama_batch batch = llama_batch_get_one(item.tokens.data(), item.tokens.size());
+                    if (task.tokens.has_mtmd) {
+                        media_rows.resize(item.tokens.size() * llama_model_n_embd_inp(model), 0.0f);
+                        media_positions.resize(item.tokens.size());
+                        const llama_pos first_text = task.tokens.pos_next();
+                        for (size_t i = n_media; i < item.tokens.size(); ++i) {
+                            media_positions[i] = first_text + (i - n_media);
+                        }
+                        batch.embd = media_rows.data();
+                        batch.pos = media_positions.data();
+                    }
+                    if (llama_encode(ctx, batch) != 0) {
+                        throw std::runtime_error("failed to evaluate the encoder decision");
+                    }
+                    const float * values = llama_get_embeddings(ctx);
+                    if (!values) {
+                        throw std::runtime_error("failed to read the encoder decision scores");
+                    }
+                    const size_t type = static_cast<size_t>(item.type);
+                    auto & result_scores = scores.emplace_back();
+                    for (size_t i = 0; i < item.output.size(); ++i) {
+                        if (item.output[i]) {
+                            const float score = values[3 * i + type];
+                            if (!std::isfinite(score)) {
+                                throw std::runtime_error("failed to read a finite encoder decision score");
+                            }
+                            result_scores.push_back(score);
+                        }
+                    }
+                    const double elapsed_ms = (ggml_time_us() - started) / 1000.0;
+                    metrics.on_decoded(slots);
+                    metrics.on_prompt_eval(item.tokens.size(), item.tokens.size(), elapsed_ms);
+                    if (task.usage) {
+                        task.usage->add(item.tokens.size(), 0);
+                        task.usage->add_work(0, elapsed_ms, 0);
+                    }
+                }
+            } else if (decision2.joint_head()) {
+                const int64_t started = ggml_time_us();
+                auto & prompt = task.decisions.front();
+                if (prompt.tokens.size() > ubatch) {
+                    throw std::invalid_argument("the complete decision must fit in one microbatch");
+                }
+                llama_batch batch = llama_batch_get_one(prompt.tokens.data(), prompt.tokens.size());
+                std::vector<float> media_rows;
+                std::vector<llama_pos> media_positions;
+                if (task.tokens.has_mtmd) {
+                    prepare_joint_decision_media(task.tokens, media_rows, media_positions);
+                    batch.embd = media_rows.data();
+                    batch.pos = media_positions.data();
+                }
+                if (llama_decode_with_decision_order(ctx, batch, prompt.order.data()) != 0) {
+                    throw std::runtime_error("failed to evaluate the joint decision");
+                }
+                const float * values = llama_get_embeddings(ctx);
+                if (!values) {
+                    throw std::runtime_error("failed to read the joint decision scores");
+                }
+                for (const auto & item : task.decisions) {
+                    const float * end = values + item.options.size();
+                    if (!std::all_of(values, end, [](float score) { return std::isfinite(score); })) {
+                        throw std::runtime_error("failed to read a finite joint decision score");
+                    }
+                    scores.emplace_back(values, end);
+                    values = end;
+                }
+                const double elapsed_ms = (ggml_time_us() - started) / 1000.0;
+                metrics.on_decoded(slots);
+                metrics.on_prompt_eval(prompt.tokens.size(), prompt.tokens.size(), elapsed_ms);
+                if (task.usage) {
+                    task.usage->add(prompt.tokens.size(), 0);
+                    task.usage->add_work(0, elapsed_ms, 0);
+                }
+            } else for (auto & item : task.decisions) {
+                const int64_t started = ggml_time_us();
+                llama_memory_clear(memory, false);
+
+                // The state prefix can be split. The selected query and option endpoints
+                // must be evaluated together, as the graph combines their hidden states.
+                const auto first_marked = std::find_if(item.order.begin(), item.order.end(), [](int32_t order) {
+                    return order != LLAMA_DECISION_ORDER_NONE;
+                });
+                const size_t prefix = first_marked - item.order.begin();
+                if (prefix == item.tokens.size() || item.tokens.size() - prefix > ubatch) {
+                    throw std::invalid_argument("the question and its options must fit in one microbatch");
+                }
+
+                for (size_t i = 0; i < prefix; i += ubatch) {
+                    llama_batch batch = llama_batch_get_one(item.tokens.data() + i, std::min(ubatch, prefix - i));
+                    if (llama_decode(ctx, batch) != 0) {
+                        throw std::runtime_error("failed to evaluate the decision state");
+                    }
+                    metrics.on_decoded(slots);
+                }
+
+                llama_batch batch = llama_batch_get_one(item.tokens.data() + prefix, item.tokens.size() - prefix);
+                batch.logits = item.output.data() + prefix;
+                if (llama_decode_with_decision_order(ctx, batch, item.order.data() + prefix) != 0) {
+                    throw std::runtime_error("failed to evaluate the decision question");
+                }
+                metrics.on_decoded(slots);
+
+                const float * values = llama_get_embeddings(ctx);
+                if (!values || !std::all_of(values, values + item.options.size(), [](float score) {
+                        return std::isfinite(score);
+                    })) {
+                    throw std::runtime_error("failed to read a finite decision score");
+                }
+                scores.emplace_back(values, values + item.options.size());
+
+                const double elapsed_ms = (ggml_time_us() - started) / 1000.0;
+                metrics.on_prompt_eval(item.tokens.size(), item.tokens.size(), elapsed_ms);
+                if (task.usage) {
+                    task.usage->add(item.tokens.size(), 0);
+                    task.usage->add_work(0, elapsed_ms, 0);
+                }
+            }
+
+            result->response = decision2.format_response(model_name, task.decisions, scores, residuals,
+                    (ggml_time_us() - request_started) / 1000.0);
+            queue_results.send(std::move(result));
+        } catch (const std::invalid_argument & err) {
+            send_error(task, err.what(), ERROR_TYPE_INVALID_REQUEST);
+        } catch (const std::exception & err) {
+            send_error(task, err.what());
+        }
+
+        llama_memory_clear(memory, false);
+        server_moe_phase_report(decision_ctx, "request_end", task.id);
+    }
+
+    void evaluate_decision_prompt(llama_context * decision_ctx, const server_tokens & prompt, size_t ubatch,
+            const std::vector<int32_t> * groups, std::vector<int8_t> & outputs, size_t final_batch_offset = 0) {
+        const size_t count = prompt.size();
+        if (decision2.noncausal_labels() && count > ubatch) {
+            throw std::invalid_argument("the complete decision prompt must fit in one microbatch");
+        }
+        llama_memory_clear(llama_get_memory(decision_ctx), false);
+        const size_t width = llama_model_n_embd_inp(model);
+        std::vector<float> rows;
+        std::vector<llama_pos> positions;
+        if (prompt.has_mtmd) {
+            prepare_joint_decision_media(prompt, rows, positions);
+            // With a bidirectional prompt, text and media must share one graph.
+            // Read text rows through the model's resident or file-backed embeddings.
+            for (size_t i = 0; i < count; ++i) {
+                if (prompt[i] != LLAMA_TOKEN_NULL && !llama_model_read_token_embedding(model, prompt[i], rows.data() + i * width)) {
+                    throw std::runtime_error("failed to read a decision prompt token embedding");
+                }
+            }
+        }
+        std::vector<llama_token> tokens;
+        if (rows.empty()) {
+            tokens = prompt.get_tokens();
+        }
+        const size_t sections = positions.empty() ? 0 : positions.size() / count;
+        for (size_t offset = 0; offset < count;) {
+            const size_t remaining = offset < final_batch_offset ? final_batch_offset - offset : count - offset;
+            const size_t n = std::min(ubatch, remaining);
+            auto batch = llama_batch_get_one(tokens.empty() ? nullptr : tokens.data() + offset, n);
+            if (!outputs.empty()) {
+                batch.logits = outputs.data() + offset;
+            }
+            std::vector<llama_pos> batch_positions;
+            if (sections > 0) {
+                batch_positions.resize(n * sections);
+                for (size_t axis = 0; axis < sections; ++axis) {
+                    std::copy_n(positions.begin() + count * axis + offset, n, batch_positions.begin() + n * axis);
+                }
+                batch.pos = batch_positions.data();
+                batch.embd = rows.data() + offset * width;
+            }
+            if (llama_decode_with_decision_order(decision_ctx, batch, groups ? groups->data() + offset : nullptr) != 0) {
+                throw std::runtime_error("failed to evaluate the decision prompt");
+            }
+            metrics.on_decoded(slots);
+            offset += n;
+        }
+    }
+
+    void evaluate_decision_pointer(const server_tokens & prompt, const std::vector<int8_t> & options,
+            std::vector<float> & scores, size_t ubatch) {
+        const size_t count = prompt.size();
+        const size_t tail = count - std::min(count, ubatch);
+        if (std::any_of(options.begin(), options.begin() + tail, [](int8_t marker) { return marker != 0; })) {
+            throw std::invalid_argument("Kev needs every option and the query in the final microbatch");
+        }
+        auto outputs = options;
+        outputs.back() = 1;
+        evaluate_decision_prompt(ctx, prompt, ubatch, nullptr, outputs, tail);
+
+        const auto * query = llama_get_embeddings_ith(ctx, -1);
+        const size_t width = llama_model_n_embd_out(model) / 2;
+        const float scale = std::sqrt(float(width));
+        if (!query) {
+            throw std::runtime_error("failed to read the Kev query embedding");
+        }
+        for (size_t i = tail; i < count; ++i) {
+            if (!options[i]) {
+                continue;
+            }
+            const auto * key = llama_get_embeddings_ith(ctx, static_cast<int32_t>(i - tail));
+            if (!key) {
+                throw std::runtime_error("failed to read a Kev option embedding");
+            }
+            float dot = 0.0f;
+            for (size_t dim = 0; dim < width; ++dim) {
+                dot += query[dim] * key[width + dim];
+            }
+            scores.push_back(dot / scale);
+        }
+    }
+
+    void append_decision_labels(llama_context * decision_ctx, const std::vector<std::vector<llama_token>> & labels,
+            std::vector<float> & scores, int32_t position) {
+        const float * logits = llama_get_logits_ith(decision_ctx, position);
+        if (!logits) {
+            throw std::runtime_error("failed to read the decision labels");
+        }
+        for (const auto & group : labels) {
+            // Each group represents alternative one-token spellings of one label.
+            float maximum = -INFINITY;
+            for (const auto id : group) {
+                maximum = std::max(maximum, logits[id]);
+            }
+            double mass = 0.0;
+            if (std::isfinite(maximum)) {
+                for (const auto id : group) {
+                    mass += std::exp(double(logits[id]) - maximum);
+                }
+            }
+            scores.push_back(maximum + std::log(mass));
+        }
+    }
+
+    void process_transcribe_rt_task(server_task & task) {
+        auto result = std::make_unique<server_task_result_transcribe_rt>();
+        result->id = task.id;
+        if (task.audio_action == server_audio_action::start) {
+            if (!mctx || !mtmd_support_audio_stream(mctx) || !llama_get_memory(ctx)) {
+                send_error(task, "The current model does not support realtime transcription", ERROR_TYPE_NOT_SUPPORTED);
+                return;
+            }
+            auto free_slots = get_free_slots(1, -1);
+            if (free_slots.empty()) {
+                send_error(task, "No slot is available for realtime transcription", ERROR_TYPE_UNAVAILABLE);
+                return;
+            }
+            auto & slot = *free_slots.front();
+            auto session = std::make_unique<server_audio_session>();
+            session->stream.reset(mtmd_audio_stream_init(mctx, mtmd_audio_stream_params_default()));
+            if (!session->stream) {
+                send_error(task, "Failed to initialize the audio stream", ERROR_TYPE_SERVER);
+                return;
+            }
+            auto sampling = params_base.sampling;
+            sampling.backend_sampling = false;
+            try {
+                slot.smpl.reset(common_sampler_init(model, sampling));
+            } catch (const std::exception & e) {
+                send_error(task, e.what(), ERROR_TYPE_INVALID_REQUEST);
+                return;
+            }
+            if (!server_moe_phase_report(ctx, "request_begin", task.id, llama_n_batch(ctx))) {
+                send_error(task, "Failed to prepare memory for realtime transcription", ERROR_TYPE_SERVER);
+                return;
+            }
+
+            slot.prompt_clear(false);
+            slot.prompt.checkpoints.clear();
+            slot.i_batch = -1;
+            slot.lora = params_base.lora_adapters;
+            slot.request_open = true;
+            slot.request_task_id = task.id;
+            slot.n_decoded = 0;
+            slot.t_start_generation = ggml_time_us();
+            slot.audio_session = std::move(session);
+            slot.task = std::make_unique<const server_task>(std::move(task));
+            slot.state = SLOT_STATE_TRANSCRIBING;
+            queue_results.send(std::move(result));
+            return;
+        }
+
+        auto found = std::find_if(slots.begin(), slots.end(), [&](const server_slot & slot) {
+            return slot.audio_session && slot.task->id == task.id_target;
+        });
+        if (found == slots.end()) {
+            send_error(task, "The realtime transcription session has ended", ERROR_TYPE_INVALID_REQUEST);
+            return;
+        }
+        auto & slot = *found;
+        auto & session = *slot.audio_session;
+        auto fail = [&](const char * message, error_type type) {
+            send_error(task, message, type);
+            slot.release();
+        };
+        const bool finish = task.audio_action == server_audio_action::finish;
+        const int status = task.audio_action == server_audio_action::append
+            ? mtmd_audio_stream_push(session.stream.get(), task.audio_samples.data(), task.audio_samples.size())
+            : mtmd_audio_stream_flush(session.stream.get(), finish);
+        if (status != 0) {
+            fail("Failed to submit audio to the realtime stream", ERROR_TYPE_SERVER);
+            return;
+        }
+
+        struct embedding_batch {
+            llama_batch batch;
+            ~embedding_batch() { llama_batch_free(batch); }
+        };
+        const int32_t batch_size = llama_n_batch(ctx);
+        const int n_embd = llama_model_n_embd_inp(model);
+        std::unique_ptr<embedding_batch> storage;
+        for (;;) {
+            const int32_t n_rows = mtmd_audio_stream_step(session.stream.get(), session.token);
+            if (n_rows == 0) {
+                break;
+            }
+            if (n_rows == -1) {
+                result->ended = true;
+                break;
+            }
+            if (n_rows < -1) {
+                fail("Failed to encode the realtime audio", ERROR_TYPE_SERVER);
+                return;
+            }
+            if (session.pos > slot.n_ctx - n_rows) {
+                fail("The realtime transcription exceeded the available context", ERROR_TYPE_INVALID_REQUEST);
+                return;
+            }
+
+            if (!storage) {
+                storage.reset(new embedding_batch {llama_batch_init(batch_size, n_embd, 1)});
+                common_set_adapter_lora(ctx, slot.lora);
+                llama_set_sampler(ctx, slot.id, nullptr);
+                llama_set_embeddings(ctx, false);
+            }
+            const auto * rows = mtmd_audio_stream_get_output_embd(session.stream.get());
+            auto & input = storage->batch;
+            const bool prefill = session.pos == 0;
+            for (int32_t off = 0; off < n_rows; off += batch_size) {
+                input.n_tokens = std::min(batch_size, n_rows - off);
+                std::memcpy(input.embd, rows + size_t(off) * n_embd, size_t(input.n_tokens) * n_embd * sizeof(float));
+                for (int32_t i = 0; i < input.n_tokens; ++i) {
+                    input.pos[i] = session.pos++;
+                    input.n_seq_id[i] = 1;
+                    input.seq_id[i][0] = slot.id;
+                    input.logits[i] = off + i == n_rows - 1;
+                }
+                if (llama_decode(ctx, input) != 0) {
+                    fail("Failed to decode realtime audio embeddings", ERROR_TYPE_SERVER);
+                    return;
+                }
+            }
+            if (prefill && !server_moe_phase_report(ctx, "prefill_done", slot.task->id)) {
+                fail("Failed to prepare realtime decode memory", ERROR_TYPE_SERVER);
+                return;
+            }
+            session.token = common_sampler_sample(slot.smpl.get(), ctx, -1);
+            common_sampler_accept(slot.smpl.get(), session.token, true);
+            ++slot.n_decoded;
+            if (llama_vocab_is_eog(vocab, session.token)) {
+                result->ended = true;
+                break;
+            }
+            if (!llama_vocab_is_control(vocab, session.token)) {
+                session.utf8_tail += common_token_to_piece(ctx, session.token);
+                const size_t end = validate_utf8(session.utf8_tail);
+                if (end > 0) {
+                    result->deltas.push_back(session.utf8_tail.substr(0, end));
+                    session.utf8_tail.erase(0, end);
+                }
+                if (session.utf8_tail.size() > 4) {
+                    session.utf8_tail.clear();
+                }
+            }
+            if (params_base.n_predict >= 0 && slot.n_decoded >= params_base.n_predict) {
+                result->ended = true;
+                break;
+            }
+        }
+
+        if (finish || result->ended) {
+            result->ended = true;
+            slot.release();
+        }
+        queue_results.send(std::move(result));
+    }
+
     void process_single_task(server_task && task) {
         switch (task.type) {
+            case SERVER_TASK_TYPE_TRANSCRIBE_RT:
+                process_transcribe_rt_task(task);
+                break;
+            case SERVER_TASK_TYPE_DECISION2:
+                process_decision2_task(task);
+                break;
             case SERVER_TASK_TYPE_COMPLETION:
             case SERVER_TASK_TYPE_INFILL:
             case SERVER_TASK_TYPE_EMBEDDING:
             case SERVER_TASK_TYPE_RERANK:
                 {
-
+                    if (decision2.supported() && !decision2.also_generates_text()) {
+                        send_error(task, "This decision model uses /v1/systemone", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
 
                     // special case: if input is provided via CLI, tokenize it first
                     // otherwise, no need to tokenize as it's already done inside the HTTP thread
@@ -3073,7 +3868,7 @@ private:
             bool all_idle = true;
 
             for (auto & slot : slots) {
-                if (slot.is_processing()) {
+                if (slot.is_processing() && slot.state != SLOT_STATE_TRANSCRIBING) {
                     all_idle = false;
                     break;
                 }
@@ -3199,6 +3994,8 @@ private:
 
         float  alora_scale       = -1.0f;
         size_t alora_disabled_id = 0;
+        std::vector<float> media_rows;
+        bool rejected_media = false;
 
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.n_tokens == 0) {
@@ -3215,6 +4012,11 @@ private:
                 // check if this is a child slot
                 if (slot.state == SLOT_STATE_WAIT_OTHER) {
                     SLT_DBG(slot, "%s", "waiting for parent slot to complete\n");
+                    continue;
+                }
+
+                const bool mixed_media = is_mixed_media_embedding(slot);
+                if (mixed_media && batch.n_tokens != 0) {
                     continue;
                 }
 
@@ -3259,6 +4061,27 @@ private:
                             send_final_response(slot);
                             slot.release();
 
+                            continue;
+                        }
+
+                        if (mixed_media) {
+                            try {
+                                if (prepare_mixed_media_embedding(slot, media_rows)) {
+                                    slot.prompt_clear(true);
+                                    slot.n_prompt_tokens_processed = batch.n_tokens;
+                                    slot.n_decoded = 0;
+                                    slot.i_batch = batch.n_tokens - 1;
+                                    slot.state = SLOT_STATE_DONE_PROMPT;
+                                    slot_batched = &slot;
+                                    break;
+                                }
+                            } catch (const std::exception & e) {
+                                send_error(slot, e.what(), ERROR_TYPE_SERVER);
+                            }
+                            common_batch_clear(batch);
+                            media_rows.clear();
+                            slot.release();
+                            rejected_media = true;
                             continue;
                         }
 
@@ -3838,6 +4661,10 @@ private:
         }
 
         if (batch.n_tokens == 0) {
+            if (rejected_media) {
+                n_empty_consecutive = 0;
+                return;
+            }
             SRV_WRN("%s", "no tokens to decode\n");
 
             if (++n_empty_consecutive > 3) {
@@ -3856,7 +4683,7 @@ private:
             llama_batch batch_view = {
                 n_tokens,
                 batch.token    + i,
-                nullptr,
+                media_rows.empty() ? nullptr : media_rows.data() + size_t(i) * llama_model_n_embd_inp(model),
                 batch.pos      + i,
                 batch.n_seq_id + i,
                 batch.seq_id   + i,
@@ -4320,6 +5147,9 @@ server_context_meta server_context::get_meta() const {
         /* has_mtmd               */ impl->mctx != nullptr,
         /* has_inp_image          */ impl->chat_params.allow_image,
         /* has_inp_audio          */ impl->chat_params.allow_audio,
+        /* has_audio_stream       */ impl->mctx && mtmd_support_audio_stream(impl->mctx),
+        /* has_decision2          */ impl->decision2.supported(),
+        /* decisions_with_text     */ impl->decision2.also_generates_text(),
         /* json_webui_settings    */ impl->json_webui_settings,
         /* slot_n_ctx             */ impl->get_slot_n_ctx(),
         /* pooling_type           */ llama_pooling_type(impl->ctx),
@@ -4920,6 +5750,7 @@ void server_routes::init_routes() {
             { "modalities",                  json {
                 {"vision", meta->has_inp_image},
                 {"audio",  meta->has_inp_audio},
+                {"audio_stream", meta->has_audio_stream},
             } },
             { "media_marker",                get_media_marker() },
             { "endpoint_slots",              params.endpoint_slots },
@@ -5159,6 +5990,194 @@ void server_routes::init_routes() {
             TASK_RESPONSE_TYPE_OAI_ASR);
     };
 
+    this->ws_realtime = [this](const server_http_req & req, server_http_context::ws_conn & conn) {
+        auto res = create_response();
+
+        auto send = [&](json event) {
+            event["event_id"] = "event_" + random_string();
+            return conn.send(safe_json_to_str(event));
+        };
+        auto error = [&](const std::string & message, const char * type) {
+            return send({{"type", "error"}, {"error", {
+                {"type", type}, {"code", nullptr}, {"message", message}, {"param", nullptr},
+            }}});
+        };
+        if (!meta->has_audio_stream) {
+            error("The current model does not support realtime transcription", "invalid_request_error");
+            return;
+        }
+
+        server_task begin(SERVER_TASK_TYPE_TRANSCRIBE_RT);
+        begin.id = res->rd.get_new_id();
+        struct cancel_session {
+            server_queue & queue;
+            int id;
+            ~cancel_session() {
+                server_task cancel(SERVER_TASK_TYPE_CANCEL);
+                cancel.id = queue.get_new_id();
+                cancel.id_target = id;
+                queue.post(std::move(cancel), true);
+            }
+        } session_guard {queue_tasks, begin.id};
+        res->rd.post_task(std::move(begin));
+        auto started = res->rd.next(req.should_stop);
+        if (!started || started->is_error()) {
+            if (started) {
+                error(json_value(started->to_json(), "message", std::string("Failed to start transcription")), "server_error");
+            }
+            return;
+        }
+
+        const int model_rate = mtmd_get_audio_sample_rate(ctx_server.mctx);
+        int input_rate = model_rate;
+        std::unique_ptr<mtmd_helper_resampler, decltype(&mtmd_helper_resampler_free)> resampler(
+            mtmd_helper_resampler_init(input_rate, model_rate), mtmd_helper_resampler_free);
+        if (!resampler) {
+            error("Could not initialize audio resampling", "server_error");
+            return;
+        }
+        json session = {
+            {"id", "sess_" + random_string()},
+            {"object", "realtime.transcription_session"},
+            {"type", "transcription"},
+            {"audio", {{"input", {
+                {"format", {{"type", "audio/pcm"}, {"rate", input_rate}}},
+                {"transcription", {{"model", meta->model_name}}},
+                {"turn_detection", nullptr},
+                {"noise_reduction", nullptr},
+            }}}},
+        };
+        if (!send({{"type", "session.created"}, {"session", session}})) {
+            return;
+        }
+
+        std::string item = "item_" + random_string();
+        std::string previous;
+        std::string transcript;
+        std::string message;
+        int frame;
+        while ((frame = conn.read(message)) != 0) {
+            if (frame != 1 || message.size() > 1024 * 1024) {
+                error("Expected a JSON text event of up to 1 MiB", "invalid_request_error");
+                continue;
+            }
+            const json body = json::parse(message, nullptr, false);
+            if (!body.is_object()) {
+                error("Invalid JSON event", "invalid_request_error");
+                continue;
+            }
+
+            auto event = json_value(body, "type", std::string());
+            if (event == "session.update" || event == "transcription_session.update") {
+                const json settings = json_value(body, "session", json::object());
+                const json audio = json_value(settings, "audio", json::object());
+                const json input = json_value(audio, "input", json::object());
+                const json format = json_value(input, "format", json::object());
+                const int rate = json_value(format, "rate", input_rate);
+                if (rate < 8000 || rate > 192000 || json_value(format, "type", std::string("audio/pcm")) != "audio/pcm") {
+                    error("Input audio must be mono PCM16 at 8000 to 192000 Hz", "invalid_request_error");
+                    continue;
+                }
+                if (rate != input_rate) {
+                    resampler.reset(mtmd_helper_resampler_init(rate, model_rate));
+                    if (!resampler) {
+                        error("Could not initialize audio resampling", "server_error");
+                        return;
+                    }
+                    input_rate = rate;
+                    session["audio"]["input"]["format"]["rate"] = rate;
+                }
+                if (!send({{"type", "session.updated"}, {"session", session}})) {
+                    return;
+                }
+                continue;
+            }
+
+            if (event == "input_audio_buffer.clear") {
+                if (!send({{"type", "input_audio_buffer.cleared"}})) {
+                    return;
+                }
+                continue;
+            }
+
+            server_task task(SERVER_TASK_TYPE_TRANSCRIBE_RT);
+            task.id_target = session_guard.id;
+            if (event == "input_audio_buffer.append") {
+                std::string pcm;
+                try {
+                    pcm = base64::decode(json_value(body, "audio", std::string()));
+                } catch (const std::exception &) {
+                    error("Invalid base64 audio", "invalid_request_error");
+                    continue;
+                }
+                if (pcm.empty() || pcm.size() % 2 || pcm.size() > size_t(input_rate) * 4) {
+                    error("Append events require between one PCM16 sample and two seconds of audio", "invalid_request_error");
+                    continue;
+                }
+                std::vector<float> samples(pcm.size() / 2);
+                for (size_t i = 0; i < samples.size(); ++i) {
+                    const unsigned value = uint8_t(pcm[2 * i]) | unsigned(uint8_t(pcm[2 * i + 1])) << 8;
+                    const int32_t sample = value < 32768 ? value : int32_t(value) - 65536;
+                    samples[i] = sample / 32768.0f;
+                }
+                const float * audio = nullptr;
+                const auto count = mtmd_helper_resampler_process(resampler.get(), samples.data(), samples.size(), &audio);
+                if (count < 0) {
+                    error("Could not resample input audio", "server_error");
+                    return;
+                }
+                if (count == 0) {
+                    continue;
+                }
+                task.audio_action = server_audio_action::append;
+                task.audio_samples.assign(audio, audio + count);
+            } else if (event == "input_audio_buffer.commit") {
+                task.audio_action = json_value(body, "final", false) ? server_audio_action::finish : server_audio_action::commit;
+            } else {
+                error("Unknown realtime event type: " + event, "invalid_request_error");
+                continue;
+            }
+
+            const bool commit = task.audio_action == server_audio_action::commit;
+            server_response_reader action(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
+            task.id = action.get_new_id();
+            action.post_task(std::move(task));
+            auto result = action.next(req.should_stop);
+            if (!result || result->is_error()) {
+                if (result) {
+                    error(json_value(result->to_json(), "message", std::string("Realtime transcription failed")), "server_error");
+                }
+                return;
+            }
+
+            if (commit && !send({{"type", "input_audio_buffer.committed"},
+                    {"previous_item_id", previous.empty() ? json(nullptr) : json(previous)}, {"item_id", item}})) {
+                return;
+            }
+            auto & output = static_cast<server_task_result_transcribe_rt &>(*result);
+            for (const auto & piece : output.deltas) {
+                transcript += piece;
+                if (!send({{"type", "conversation.item.input_audio_transcription.delta"}, {"item_id", item},
+                            {"content_index", 0}, {"delta", piece}})) {
+                    return;
+                }
+            }
+
+            if (commit || output.ended) {
+                if (!send({{"type", "conversation.item.input_audio_transcription.completed"}, {"item_id", item},
+                            {"content_index", 0}, {"transcript", transcript}})) {
+                    return;
+                }
+                if (output.ended) {
+                    return;
+                }
+                previous = std::move(item);
+                item = "item_" + random_string();
+                transcript.clear();
+            }
+        }
+    };
+
     this->post_anthropic_messages = [this](const server_http_req & req) {
         auto res = create_response();
         // counted before the body is read, so a request that fails to parse still counts
@@ -5234,7 +6253,9 @@ void server_routes::init_routes() {
                     {"type", "model"},
                     {"description", ""},
                     {"tags", {""}},
-                    {"capabilities", meta->has_mtmd ? json({"completion","multimodal"}) : json({"completion"})},
+                    {"capabilities", meta->decisions_with_text ? json({"completion", "decisions"}) :
+                        meta->has_decision2 ? json({"decisions"}) :
+                        (meta->has_mtmd ? json({"completion", "multimodal"}) : json({"completion"}))},
                     {"parameters", ""},
                     {"details", {
                         {"parent_model", ""},
@@ -5266,6 +6287,13 @@ void server_routes::init_routes() {
                 },
             }}
         };
+
+        if (meta->has_decision2) {
+            models["data"][0]["architecture"] = {
+                {"input_modalities", json::array({"text"})},
+                {"output_modalities", meta->decisions_with_text ? json::array({"text", "decisions"}) : json::array({"decisions"})},
+            };
+        }
 
         res->ok(models);
         return res;
@@ -5332,6 +6360,54 @@ void server_routes::init_routes() {
 
     this->post_embeddings_oai = [this](const server_http_req & req) {
         return handle_embeddings_impl(req, TASK_RESPONSE_TYPE_OAI_EMBD);
+    };
+
+    this->post_systemone = [this](const server_http_req & req) {
+        auto res = create_response();
+        return counted(req, [&](const server_usage_request_ptr & usage) {
+            res->usage = usage;
+            if (!ctx_server.decision2.supported()) {
+                res->error(format_error_response("This endpoint requires a Decision2 model", ERROR_TYPE_NOT_SUPPORTED));
+                return std::move(res);
+            }
+
+            auto & rd = res->rd;
+            server_task task(SERVER_TASK_TYPE_DECISION2);
+            task.id = rd.get_new_id();
+            task.usage = usage;
+            try {
+                task.decisions = ctx_server.decision2.prepare(json::parse(req.body), meta->slot_n_ctx,
+                        ctx_server.mctx, &task.tokens);
+            } catch (const server_decision2_media_unsupported & err) {
+                if (usage) {
+                    usage->set_error(err.what());
+                }
+                res->error(format_error_response(err.what(), ERROR_TYPE_NOT_SUPPORTED));
+                return std::move(res);
+            } catch (const json::parse_error & err) {
+                throw std::invalid_argument(err.what());
+            }
+
+            rd.post_task(std::move(task));
+            auto result = rd.next(req.should_stop);
+            if (!result) {
+                if (usage) {
+                    usage->set_outcome(SERVER_USAGE_CANCELLED);
+                }
+            } else if (result->is_error()) {
+                const auto error = result->to_json();
+                if (usage) {
+                    usage->set_error(json_value(error, "message", std::string{}));
+                }
+                res->error(error);
+            } else {
+                if (usage) {
+                    usage->set_outcome(SERVER_USAGE_COMPLETED);
+                }
+                res->ok(result->to_json());
+            }
+            return std::move(res);
+        });
     };
 
     this->post_rerank = [this](const server_http_req & req) {
@@ -5614,7 +6690,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         }
     }
 
-    auto tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true);
+    auto tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, &meta->chat_params);
     for (const auto & tokens : tokenized_prompts) {
         // this check is necessary for models that do not add BOS token to the input
         if (tokens.empty()) {

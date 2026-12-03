@@ -32,7 +32,9 @@ enum resize_algo {
     RESIZE_ALGO_BILINEAR, // stretch to target resolution
     RESIZE_ALGO_BICUBIC, // center-crop when aspect ratio doesn't match
     RESIZE_ALGO_BICUBIC_PILLOW,
-    // RESIZE_ALGO_LANCZOS, // TODO
+    RESIZE_ALGO_BICUBIC_TORCH,
+    RESIZE_ALGO_LANCZOS,
+    RESIZE_ALGO_BILINEAR_TORCH,
 };
 
 struct clip_hparams {
@@ -42,22 +44,31 @@ struct clip_hparams {
     int32_t n_ff = 0;
     int32_t projection_dim = 0;
     int32_t n_head = 0;
+    int32_t n_head_kv = 0;
+    int32_t n_embd_head = 0;
     int32_t n_layer = 0;
     // idefics3
+    int32_t n_expert_used = 0;
     int32_t n_merge = 0; // number of patch merges **per-side**
 
     // for preprocessor
     int32_t image_longest_edge = 0;
+    int32_t dsv4_max_n_token = 0;
+    int32_t dsv4_max_wh_ratio = 0;
     int32_t image_min_pixels = -1;
     int32_t image_max_pixels = -1;
     resize_algo image_resize_algo = RESIZE_ALGO_BICUBIC;
     bool image_resize_pad = true; // if false, center-crop will be applied when resizing
+    bool image_round_half_even = false;
     std::array<uint8_t, 3> image_pad_color = {0, 0, 0};
 
     // (preprocessor) for llava-uhd style models
     std::vector<clip_image_size> image_res_candidates;
+    int32_t preproc_tile_size = 512;
+    float preproc_max_pixels_tolerance = 2.0f;
     int32_t preproc_min_tiles = 0;
     int32_t preproc_max_tiles = 0;
+    int32_t max_slice_nums = 9;
     resize_algo image_resize_algo_rf = RESIZE_ALGO_BICUBIC;
     resize_algo image_resize_algo_ov = RESIZE_ALGO_BILINEAR;
     bool image_pad_rf = true;  // if true, refined image will be padded (e.g. llava-1.6)
@@ -79,10 +90,19 @@ struct clip_hparams {
 
     float eps = 1e-6;
     float rope_theta = 0.0;
+    float swiglu_clamp = 0.0f;
     std::unordered_set<int32_t> vision_feature_layer;
     int32_t attn_window_size = 0;
+    std::vector<int> wa_pattern_mode;
     int32_t n_wa_pattern = 0;
+    int32_t minicpmv_merger_layer = 0;
     std::unordered_set<int32_t> wa_layer_indexes; // explicit layer indexes that use full attention (for irregular patterns like YoutuVL)
+
+    // Granite4 keeps the converter's projector order, including repeated feature layers.
+    std::vector<int> granite4_vision_layers;
+    std::vector<int> proj_spatial_offsets;
+    int32_t downsample_query_side = 0;
+    int32_t downsample_window_side = 0;
 
     // deepseek-ocr (sam)
     int32_t sam_n_layer = 0;
@@ -97,6 +117,24 @@ struct clip_hparams {
     int32_t audio_chunk_len   = -1; // in seconds
     int32_t audio_sample_rate = -1;
     int32_t audio_n_fft       = -1;
+
+    // Granite Speech local Conformer blocks and Q-Former window.
+    int32_t audio_chunk_size           = 0;
+    int32_t audio_conv_kernel_size     = 0;
+    int32_t audio_n_ctx = 0;
+    int32_t audio_samples_per_token = 0;
+    std::vector<int> audio_hidden_sizes;
+    int32_t rvq_num_quantizers = 0;
+    std::vector<int> rvq_codebook_size;
+    int32_t audio_local_n_layer = 0;
+    int32_t audio_local_group_size = 0;
+    std::vector<int> audio_patch_sizes;
+    std::vector<int> audio_depths;
+    int32_t audio_max_pos_emb          = 0;
+    int32_t audio_proj_window_size     = 0;
+    int32_t audio_proj_downsample_rate = 0;
+    int32_t audio_proj_head_count      = 0;
+    std::vector<int> granite_speech_feature_layers;
     int32_t audio_window_len  = -1;
     int32_t audio_hop_len     = -1;
 
@@ -106,6 +144,14 @@ struct clip_hparams {
     int32_t minicpmv_query_num = 0;         // MiniCPM-V query number
 
     // custom value provided by user, can be undefined if not set
+    int32_t audio_subsampling_factor = 0;
+    int32_t audio_rope_dims = 0;
+    int32_t spk_n_layer = 0;
+    int32_t spk_n_head = 0;
+    int32_t spk_n_embd = 0;
+    std::vector<float> audio_mel_filters;
+    std::vector<float> audio_window;
+
     int32_t custom_image_min_tokens = -1;
     int32_t custom_image_max_tokens = -1;
 
@@ -142,6 +188,9 @@ struct clip_hparams {
 };
 
 struct clip_layer {
+    ggml_tensor * conv2d_in_proj_w = nullptr;
+    ggml_tensor * conv2d_spatial_w = nullptr;
+    ggml_tensor * conv2d_out_proj_w = nullptr;
     // layernorm 1 (or layer input norm, or pre-attention norm)
     ggml_tensor * ln_1_w = nullptr;
     ggml_tensor * ln_1_b = nullptr;
@@ -161,11 +210,19 @@ struct clip_layer {
 
     ggml_tensor * k_norm = nullptr;
     ggml_tensor * q_norm = nullptr;
+    ggml_tensor * k_norm_b = nullptr;
+    ggml_tensor * q_norm_b = nullptr;
 
+    ggml_tensor * attn_sinks = nullptr;
     ggml_tensor * attn_post_norm_w = nullptr;
 
     ggml_tensor * ff_up_w = nullptr;
     ggml_tensor * ff_up_b = nullptr;
+    ggml_tensor * ff_gate_inp_w = nullptr;
+    ggml_tensor * ff_gate_exps_w = nullptr;
+    ggml_tensor * ff_up_exps_w = nullptr;
+    ggml_tensor * ff_down_exps_w = nullptr;
+    ggml_tensor * ff_exp_probs_b = nullptr;
     ggml_tensor * ff_gate_w = nullptr;
     ggml_tensor * ff_gate_b = nullptr;
     ggml_tensor * ff_down_w = nullptr;
@@ -208,6 +265,7 @@ struct clip_layer {
     ggml_tensor * norm_conv_b   = nullptr;
     ggml_tensor * linear_pos_w  = nullptr;
 
+    ggml_tensor * attn_rel_pos_emb = nullptr;
     ggml_tensor * conv_norm_w   = nullptr;
     ggml_tensor * conv_norm_b   = nullptr;
     ggml_tensor * conv_dw_w     = nullptr;
@@ -223,6 +281,9 @@ struct clip_layer {
     ggml_tensor * per_dim_scale_w   = nullptr;
     ggml_tensor * per_dim_k_scale_w = nullptr;
     ggml_tensor * ff_post_norm_1_w  = nullptr;
+
+    ggml_tensor * conv_norm_mean = nullptr;
+    ggml_tensor * conv_norm_var  = nullptr;
 
     bool has_deepstack() const {
         return deepstack_fc1_w != nullptr;
@@ -289,12 +350,285 @@ struct yasa2_stage {
     std::vector<yasa2_block> blocks;
 };
 
+struct granite4_qformer : clip_layer {
+    ggml_tensor * cross_attn_q_w = nullptr;
+    ggml_tensor * cross_attn_q_b = nullptr;
+    ggml_tensor * cross_attn_k_w = nullptr;
+    ggml_tensor * cross_attn_k_b = nullptr;
+    ggml_tensor * cross_attn_v_w = nullptr;
+    ggml_tensor * cross_attn_v_b = nullptr;
+    ggml_tensor * cross_attn_o_w = nullptr;
+    ggml_tensor * cross_attn_o_b = nullptr;
+    ggml_tensor * cross_attn_norm_w = nullptr;
+    ggml_tensor * cross_attn_norm_b = nullptr;
+};
+
+struct granite4_projector {
+    ggml_tensor * qf_proj_query       = nullptr;
+    ggml_tensor * qf_proj_norm_w      = nullptr;
+    ggml_tensor * qf_proj_norm_b      = nullptr;
+    ggml_tensor * qf_proj_linear_w    = nullptr;
+    ggml_tensor * qf_proj_linear_b    = nullptr;
+    ggml_tensor * qf_proj_post_norm_w = nullptr;
+    ggml_tensor * qf_proj_post_norm_b = nullptr;
+    ggml_tensor * qf_proj_img_pos     = nullptr;
+    granite4_qformer qformer;
+};
+
+struct vibevoice_convnext_block : clip_layer {
+    ggml_tensor * conv_w = nullptr;
+    ggml_tensor * conv_b = nullptr;
+};
+
+struct clip_audio_patch {
+    ggml_tensor * proj_w;
+    ggml_tensor * proj_b;
+    ggml_tensor * norm_w;
+};
+
+struct vibevoice_convnext {
+    std::vector<ggml_tensor *> conv_w;
+    std::vector<ggml_tensor *> conv_b;
+    std::vector<vibevoice_convnext_block> blocks;
+};
+
+struct clip_chatterbox {
+    // espnet rel-pos conformer layer of the flow encoder
+    struct enc_layer {
+        ggml_tensor * norm_mha_w = nullptr;
+        ggml_tensor * norm_mha_b = nullptr;
+        ggml_tensor * attn_q_w = nullptr;
+        ggml_tensor * attn_q_b = nullptr;
+        ggml_tensor * attn_k_w = nullptr;
+        ggml_tensor * attn_k_b = nullptr;
+        ggml_tensor * attn_v_w = nullptr;
+        ggml_tensor * attn_v_b = nullptr;
+        ggml_tensor * attn_pos_w = nullptr;      // linear_pos, no bias
+        ggml_tensor * attn_pos_bias_u = nullptr;
+        ggml_tensor * attn_pos_bias_v = nullptr;
+        ggml_tensor * attn_out_w = nullptr;
+        ggml_tensor * attn_out_b = nullptr;
+        ggml_tensor * norm_ff_w = nullptr;
+        ggml_tensor * norm_ff_b = nullptr;
+        ggml_tensor * ffn_1_w = nullptr;
+        ggml_tensor * ffn_1_b = nullptr;
+        ggml_tensor * ffn_2_w = nullptr;
+        ggml_tensor * ffn_2_b = nullptr;
+    };
+
+    // causal conv block of the estimator (conv k3 left padded + layer norm)
+    struct causal_block {
+        ggml_tensor * conv_w = nullptr;
+        ggml_tensor * conv_b = nullptr;
+        ggml_tensor * norm_w = nullptr;
+        ggml_tensor * norm_b = nullptr;
+    };
+
+    // time conditioned resnet of the estimator
+    struct resnet {
+        causal_block block1;
+        causal_block block2;
+        ggml_tensor * mlp_w = nullptr;      // time projection (mlp.1)
+        ggml_tensor * mlp_b = nullptr;
+        ggml_tensor * res_conv_w = nullptr;
+        ggml_tensor * res_conv_b = nullptr;
+    };
+
+    // diffusers style transformer block of the estimator
+    struct tfm_block {
+        ggml_tensor * norm1_w = nullptr;
+        ggml_tensor * norm1_b = nullptr;
+        ggml_tensor * attn_q_w = nullptr;   // no bias on qkv
+        ggml_tensor * attn_k_w = nullptr;
+        ggml_tensor * attn_v_w = nullptr;
+        ggml_tensor * attn_out_w = nullptr; // to_out.0
+        ggml_tensor * attn_out_b = nullptr;
+        ggml_tensor * norm3_w = nullptr;
+        ggml_tensor * norm3_b = nullptr;
+        ggml_tensor * ff_in_w = nullptr;    // ff.net.0.proj
+        ggml_tensor * ff_in_b = nullptr;
+        ggml_tensor * ff_out_w = nullptr;   // ff.net.2
+        ggml_tensor * ff_out_b = nullptr;
+    };
+
+    // one estimator stage: resnet, transformer stack, boundary causal conv (null on mid stages)
+    struct est_stage {
+        resnet res;
+        std::vector<tfm_block> tfm;
+        ggml_tensor * conv_w = nullptr;
+        ggml_tensor * conv_b = nullptr;
+    };
+
+    // snake resblock unit of the hift vocoder
+    struct hift_res_unit {
+        ggml_tensor * act1_alpha = nullptr;
+        ggml_tensor * act2_alpha = nullptr;
+        ggml_tensor * conv1_w = nullptr;
+        ggml_tensor * conv1_b = nullptr;
+        ggml_tensor * conv2_w = nullptr;
+        ggml_tensor * conv2_b = nullptr;
+    };
+    struct hift_res {
+        std::vector<hift_res_unit> units;   // dilations 1/3/5 on conv1
+    };
+
+    // one hift upsample stage: conv transpose, source injection, 3 resblocks
+    struct hift_up {
+        ggml_tensor * up_w = nullptr;
+        ggml_tensor * up_b = nullptr;
+        ggml_tensor * source_down_w = nullptr;
+        ggml_tensor * source_down_b = nullptr;
+        hift_res source_res;
+        hift_res res_0;
+        hift_res res_1;
+        hift_res res_2;
+    };
+
+    // f0 predictor conv of the hift vocoder
+    struct f0_conv {
+        ggml_tensor * w = nullptr;
+        ggml_tensor * b = nullptr;
+    };
+
+    // s3 tokenizer attention block (neox rope on q/k, fsmn memory on v)
+    struct s3tok_block {
+        ggml_tensor * attn_ln_w = nullptr;
+        ggml_tensor * attn_ln_b = nullptr;
+        ggml_tensor * attn_q_w = nullptr;
+        ggml_tensor * attn_q_b = nullptr;
+        ggml_tensor * attn_k_w = nullptr;   // no bias
+        ggml_tensor * attn_v_w = nullptr;
+        ggml_tensor * attn_v_b = nullptr;
+        ggml_tensor * fsmn_w = nullptr;
+        ggml_tensor * attn_out_w = nullptr;
+        ggml_tensor * attn_out_b = nullptr;
+        ggml_tensor * mlp_ln_w = nullptr;
+        ggml_tensor * mlp_ln_b = nullptr;
+        ggml_tensor * mlp_in_w = nullptr;
+        ggml_tensor * mlp_in_b = nullptr;
+        ggml_tensor * mlp_out_w = nullptr;
+        ggml_tensor * mlp_out_b = nullptr;
+    };
+
+    // folded batchnorm (w/b stay null on the affine free variant)
+    struct bn {
+        ggml_tensor * mean = nullptr;
+        ggml_tensor * var  = nullptr;
+        ggml_tensor * w    = nullptr;
+        ggml_tensor * b    = nullptr;
+    };
+
+    // fcm residual 2d block of the speaker encoder, the shortcut is null on stride 1 blocks
+    struct spk_res2d {
+        ggml_tensor * conv1_w = nullptr;
+        bn bn1;
+        ggml_tensor * conv2_w = nullptr;
+        bn bn2;
+        ggml_tensor * shortcut_w = nullptr;
+        bn shortcut_bn;
+    };
+
+    // cam dense tdnn layer of the speaker encoder
+    struct spk_cam_layer {
+        bn nl1_bn;
+        ggml_tensor * linear1_w = nullptr;
+        bn nl2_bn;
+        ggml_tensor * local_w = nullptr;    // cam_layer.linear_local
+        ggml_tensor * ctx1_w = nullptr;     // cam_layer.linear1
+        ggml_tensor * ctx1_b = nullptr;
+        ggml_tensor * ctx2_w = nullptr;     // cam_layer.linear2
+        ggml_tensor * ctx2_b = nullptr;
+    };
+    struct spk_cam_block {
+        std::vector<spk_cam_layer> layers;
+        bn transit_bn;
+        ggml_tensor * transit_w = nullptr;
+    };
+
+    // flow encoder
+    ggml_tensor * input_embedding_w = nullptr;  // flow.input_embedding
+    ggml_tensor * embed_linear_w = nullptr;     // fenc.embed.out.0
+    ggml_tensor * embed_linear_b = nullptr;
+    ggml_tensor * embed_norm_w = nullptr;       // fenc.embed.out.1
+    ggml_tensor * embed_norm_b = nullptr;
+    ggml_tensor * pre_conv1_w = nullptr;        // pre_lookahead_layer
+    ggml_tensor * pre_conv1_b = nullptr;
+    ggml_tensor * pre_conv2_w = nullptr;
+    ggml_tensor * pre_conv2_b = nullptr;
+    std::vector<enc_layer> enc;
+    ggml_tensor * up_conv_w = nullptr;          // fenc.up_layer.conv
+    ggml_tensor * up_conv_b = nullptr;
+    ggml_tensor * up_embed_linear_w = nullptr;  // fenc.up_embed.out.0
+    ggml_tensor * up_embed_linear_b = nullptr;
+    ggml_tensor * up_embed_norm_w = nullptr;    // fenc.up_embed.out.1
+    ggml_tensor * up_embed_norm_b = nullptr;
+    std::vector<enc_layer> up_enc;
+    ggml_tensor * after_norm_w = nullptr;
+    ggml_tensor * after_norm_b = nullptr;
+    ggml_tensor * encoder_proj_w = nullptr;     // flow.encoder_proj
+    ggml_tensor * encoder_proj_b = nullptr;
+
+    // cfm estimator
+    ggml_tensor * time_mlp_1_w = nullptr;
+    ggml_tensor * time_mlp_1_b = nullptr;
+    ggml_tensor * time_mlp_2_w = nullptr;
+    ggml_tensor * time_mlp_2_b = nullptr;
+    ggml_tensor * time_embed_mixer_w = nullptr; // meanflow variant only
+    est_stage est_down;
+    std::vector<est_stage> est_mid;
+    est_stage est_up;
+    causal_block est_final_block;
+    ggml_tensor * est_final_proj_w = nullptr;
+    ggml_tensor * est_final_proj_b = nullptr;
+
+    // hift vocoder
+    ggml_tensor * hift_pre_w = nullptr;
+    ggml_tensor * hift_pre_b = nullptr;
+    std::vector<hift_up> hift_ups;
+    ggml_tensor * hift_post_w = nullptr;
+    ggml_tensor * hift_post_b = nullptr;
+    std::vector<f0_conv> f0_condnet;
+    ggml_tensor * f0_classifier_w = nullptr;
+    ggml_tensor * f0_classifier_b = nullptr;
+
+    // s3 tokenizer
+    ggml_tensor * s3tok_conv1_w = nullptr;
+    ggml_tensor * s3tok_conv1_b = nullptr;
+    ggml_tensor * s3tok_conv2_w = nullptr;
+    ggml_tensor * s3tok_conv2_b = nullptr;
+    std::vector<s3tok_block> s3tok_blocks;
+    ggml_tensor * s3tok_down_w = nullptr;       // quantizer._codebook.project_down
+    ggml_tensor * s3tok_down_b = nullptr;
+
+    // CAMPPlus speaker encoder
+    ggml_tensor * spk_conv1_w = nullptr;
+    bn spk_bn1;
+    spk_res2d spk_layer1_0;
+    spk_res2d spk_layer1_1;
+    spk_res2d spk_layer2_0;
+    spk_res2d spk_layer2_1;
+    ggml_tensor * spk_conv2_w = nullptr;
+    bn spk_bn2;
+    ggml_tensor * spk_tdnn_w = nullptr;
+    bn spk_tdnn_bn;
+    spk_cam_block spk_block1;
+    spk_cam_block spk_block2;
+    spk_cam_block spk_block3;
+    bn spk_out_bn;
+    ggml_tensor * spk_dense_w = nullptr;
+    bn spk_dense_bn;
+    ggml_tensor * spk_affine_w = nullptr;
+    ggml_tensor * spk_affine_b = nullptr;
+};
+
 struct clip_model {
     clip_modality modality = CLIP_MODALITY_VISION;
     projector_type proj_type = PROJECTOR_TYPE_MLP;
     clip_hparams hparams;
+    clip_chatterbox cbx;
 
     // embeddings
+    ggml_tensor * class_position_embedding = nullptr;
     ggml_tensor * class_embedding = nullptr;
     ggml_tensor * patch_embeddings_0 = nullptr;
     ggml_tensor * patch_embeddings_1 = nullptr;  // second Conv2D kernel when we decouple Conv3D along temporal dimension (Qwen2VL)
@@ -307,6 +641,28 @@ struct clip_model {
     ggml_tensor * pre_ln_b = nullptr;
 
     std::vector<clip_layer> layers;
+
+    // Nemotron Transcribe speaker encoder, Sortformer head, and ASR fusion.
+    std::vector<clip_layer> spk_layers;
+    std::vector<float> spk_sil_emb;
+    ggml_tensor * spk_inp_proj_w   = nullptr;
+    ggml_tensor * spk_pre_ln_w     = nullptr;
+    ggml_tensor * spk_pre_ln_b     = nullptr;
+    ggml_tensor * spk_post_ln_w    = nullptr;
+    ggml_tensor * spk_post_ln_b    = nullptr;
+    ggml_tensor * spk_head_proj_w  = nullptr;
+    ggml_tensor * spk_head_proj_b  = nullptr;
+    ggml_tensor * spk_head_up_w    = nullptr;
+    ggml_tensor * spk_head_up_b    = nullptr;
+    ggml_tensor * spk_head_fc1_w   = nullptr;
+    ggml_tensor * spk_head_fc1_b   = nullptr;
+    ggml_tensor * spk_head_fc2_w   = nullptr;
+    ggml_tensor * spk_head_fc2_b   = nullptr;
+    ggml_tensor * fusion_asr_norm_w = nullptr;
+    ggml_tensor * fusion_asr_norm_b = nullptr;
+    ggml_tensor * fusion_spk_norm_w = nullptr;
+    ggml_tensor * fusion_spk_norm_b = nullptr;
+    ggml_tensor * fusion_spk_kernel = nullptr;
 
     int32_t n_deepstack_layers = 0; // used by Qwen3-VL, calculated from clip_layer
 
@@ -325,6 +681,7 @@ struct clip_model {
     ggml_tensor * mm_post_norm_b = nullptr;
 
     // LLaVA projection
+    ggml_tensor * lfm3vl_embedding_norm_w = nullptr;
     ggml_tensor * mm_input_norm_w = nullptr;
     ggml_tensor * mm_input_norm_b = nullptr;
     ggml_tensor * mm_0_w = nullptr;
@@ -333,7 +690,13 @@ struct clip_model {
     ggml_tensor * mm_2_b = nullptr;
 
     ggml_tensor * image_newline = nullptr;
+    std::vector<granite4_projector> qf_proj_blocks;
+    std::array<granite4_qformer, 2> granite_speech_qformer;
+    std::vector<clip_audio_patch> a_patches;
+    std::array<vibevoice_convnext, 2> cnx_enc;
     ggml_tensor * view_seperator = nullptr;
+    ggml_tensor * resample_query_768 = nullptr;
+    ggml_tensor * resample_query_1024 = nullptr;
 
 
     // Yi type models with mlp+normalization projection
@@ -341,6 +704,10 @@ struct clip_model {
     ggml_tensor * mm_1_b = nullptr;
     ggml_tensor * mm_3_w = nullptr;
     ggml_tensor * mm_3_b = nullptr;
+    ggml_tensor * mm_5_w = nullptr;
+    ggml_tensor * mm_5_b = nullptr;
+    ggml_tensor * mm_6_w = nullptr;
+    ggml_tensor * mm_6_b = nullptr;
     ggml_tensor * mm_4_w = nullptr;
     ggml_tensor * mm_4_b = nullptr;
 
@@ -381,6 +748,26 @@ struct clip_model {
     ggml_tensor * mm_model_mlp_2_b = nullptr;
     ggml_tensor * mm_model_peg_0_w = nullptr;
     ggml_tensor * mm_model_peg_0_b = nullptr;
+
+    ggml_tensor * minicpm_sep_embd = nullptr;
+
+    // MiniCPM-V 4.6 intermediate attention and downsample merger.
+    ggml_tensor * vit_merger_ln1_w = nullptr;
+    ggml_tensor * vit_merger_ln1_b = nullptr;
+    ggml_tensor * vit_merger_attn_q_w = nullptr;
+    ggml_tensor * vit_merger_attn_q_b = nullptr;
+    ggml_tensor * vit_merger_attn_k_w = nullptr;
+    ggml_tensor * vit_merger_attn_k_b = nullptr;
+    ggml_tensor * vit_merger_attn_v_w = nullptr;
+    ggml_tensor * vit_merger_attn_v_b = nullptr;
+    ggml_tensor * vit_merger_attn_o_w = nullptr;
+    ggml_tensor * vit_merger_attn_o_b = nullptr;
+    ggml_tensor * vit_merger_ds_ln_w = nullptr;
+    ggml_tensor * vit_merger_ds_ln_b = nullptr;
+    ggml_tensor * vit_merger_ds_up_w = nullptr;
+    ggml_tensor * vit_merger_ds_up_b = nullptr;
+    ggml_tensor * vit_merger_ds_down_w = nullptr;
+    ggml_tensor * vit_merger_ds_down_b = nullptr;
 
     // MINICPMV projection
     ggml_tensor * mm_model_pos_embed_k = nullptr;
@@ -434,6 +821,9 @@ struct clip_model {
     std::vector<yasa2_stage> yasa_stages;
 
     // pixtral, glm4v
+    ggml_tensor * token_embd_img_start = nullptr;
+    ggml_tensor * token_embd_img_end = nullptr;
+    ggml_tensor * token_embd_img_pad = nullptr;
     ggml_tensor * token_embd_img_break = nullptr;
     ggml_tensor * mm_patch_merger_w = nullptr;
     ggml_tensor * mm_patch_merger_b = nullptr;
@@ -443,6 +833,14 @@ struct clip_model {
     ggml_tensor * conv1d_1_b = nullptr;
     ggml_tensor * conv1d_2_w = nullptr;
     ggml_tensor * conv1d_2_b = nullptr;
+    ggml_tensor * downsample_conv_w = nullptr;
+    ggml_tensor * downsample_norm_w = nullptr;
+    ggml_tensor * downsample_norm_b = nullptr;
+    ggml_tensor * rvq_codebook = nullptr;
+    ggml_tensor * mm_a_code_embd = nullptr;
+    std::vector<clip_layer> mm_a_local_layers;
+    ggml_tensor * mm_a_local_norm_w = nullptr;
+    ggml_tensor * downsample_conv_b = nullptr;
     ggml_tensor * conv_out_w = nullptr;
     ggml_tensor * conv_out_b = nullptr;
     ggml_tensor * mm_norm_pre_w = nullptr;
@@ -467,6 +865,11 @@ struct clip_model {
     ggml_tensor * mm_eoi = nullptr;
 
     // hunyuanocr perceiver
+    ggml_tensor * mm_merger_fc1_w = nullptr;
+    ggml_tensor * mm_merger_fc1_b = nullptr;
+    ggml_tensor * mm_merger_fc2_w = nullptr;
+    ggml_tensor * mm_merger_fc2_b = nullptr;
+
     ggml_tensor * mm_pre_norm_w  = nullptr;
     ggml_tensor * mm_img_begin   = nullptr;
     ggml_tensor * mm_img_end     = nullptr;
@@ -510,13 +913,31 @@ struct clip_model {
     std::array<ggml_tensor *, 2> sscp_conv_w = {nullptr};
     std::array<ggml_tensor *, 2> sscp_conv_b = {nullptr};
     std::array<ggml_tensor *, 2> sscp_norm_w = {nullptr};
+    ggml_tensor * inp_proj_w    = nullptr;
+    ggml_tensor * inp_proj_b    = nullptr;
+    ggml_tensor * ctc_out_w     = nullptr;
+    ggml_tensor * ctc_out_b     = nullptr;
+    ggml_tensor * ctc_out_mid_w = nullptr;
+    ggml_tensor * ctc_out_mid_b = nullptr;
+
     ggml_tensor * sscp_inp_proj_w = nullptr;
     ggml_tensor * sscp_inp_proj_b = nullptr;
     ggml_tensor * audio_out_proj_w = nullptr;
     ggml_tensor * audio_out_proj_b = nullptr;
 
+    // Gemma 4 Unified vision.
+    ggml_tensor * patch_norm_1_w = nullptr;
+    ggml_tensor * patch_norm_1_b = nullptr;
+    ggml_tensor * patch_norm_2_w = nullptr;
+    ggml_tensor * patch_norm_2_b = nullptr;
+    ggml_tensor * patch_norm_3_w = nullptr;
+    ggml_tensor * patch_norm_3_b = nullptr;
+
+    ggml_tensor * magevl_rope_freqs = nullptr;
+
     bool audio_has_avgpool() const {
         return proj_type == PROJECTOR_TYPE_QWEN2A
+            || proj_type == PROJECTOR_TYPE_HIGGS_AUDIO
             || proj_type == PROJECTOR_TYPE_VOXTRAL
             || proj_type == PROJECTOR_TYPE_MUSIC_FLAMINGO;
     }
@@ -529,3 +950,4 @@ struct clip_model {
 };
 
 const clip_hparams * clip_get_hparams(const struct clip_ctx * ctx);
+int32_t clip_get_n_deepstack_layers(const struct clip_ctx * ctx);

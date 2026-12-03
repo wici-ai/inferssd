@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "options.h"
 #include "../common.h"
+#include "../../src/llama-ext.h"
+#include "../../src/llama-gguf-shards.h"
 #include "llama-ssd.h"
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstdio>
 #include <stdexcept>
 
@@ -12,6 +15,18 @@ std::string common_ssd_option_name(const char * key) {
     std::replace(option.begin(), option.end(), '.', '-');
     std::replace(option.begin(), option.end(), '_', '-');
     return option;
+}
+
+void common_ssd_enable_auto_host_limit(common_params & params) {
+    uint64_t available;
+    if (params.ssd_weight_budget || params.ssd_weight_auto_host_bytes || !llama_ssd_host_room(available)) {
+        return;
+    }
+    params.ssd_weight_auto_host_bytes = available;
+    params.ssd_enabled = true;
+    if (!params.ssd_options) {
+        common_ssd_prepare(params);
+    }
 }
 
 void common_ssd_prepare(common_params & params) {
@@ -37,6 +52,15 @@ void common_ssd_print_schema() {
         throw std::runtime_error("SSD settings schema changed while serializing");
     }
     std::puts(output.data());
+}
+
+bool common_ssd_print_projector_bytes(const char * path) {
+    try {
+        return std::printf("%" PRIu64 "\n", llama_gguf_weight_bytes(path)) > 0 && std::fflush(stdout) == 0;
+    } catch (const std::exception & error) {
+        std::fprintf(stderr, "error: %s\n", error.what());
+        return false;
+    }
 }
 
 bool common_ssd_print_model_facts(const std::string & path, const std::vector<std::string> & shards, bool mtp) {
