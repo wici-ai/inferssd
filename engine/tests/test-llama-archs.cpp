@@ -1240,7 +1240,7 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
             bool grant = false;
             int calls = 0;
             size_t charged = 0;
-            mem->set_commit([&](size_t host, size_t device, const std::function<bool()> & allocate) {
+            mem->set_commit([&](size_t host, size_t device, bool, const std::function<bool()> & allocate) {
                 ++calls;
                 charged = host + device;
                 return grant && allocate();
@@ -2138,11 +2138,24 @@ static int test_kv_grow(const llm_arch target_arch, const size_t seed, const ggm
         llama_context_ptr grown = make_ctx(1);
         decode_range(grown.get(), tokens, 0, n0);
         const std::vector<uint8_t> state_n0 = seq_state(grown.get());
+        int decode_commits = 0;
+        int decode_restore_commits = 0;
+        llama_get_memory(grown.get())->set_commit([&](size_t, size_t, bool restoring, const std::function<bool()> & allocate) {
+            ++decode_commits;
+            decode_restore_commits += restoring ? 1 : 0;
+            return allocate();
+        });
         ud.grows = 0;
         decode_range(grown.get(), tokens, n0, n1);
-        LOG_INF("%s: %s: grew: %s (%s)\n", __func__, name, ud.grows > 0 ? "yes" : "no", grows ? "growable" : "not growable");
-        ok = ok && (ud.grows > 0) == grows;
+        llama_get_memory(grown.get())->set_commit({});
+        LOG_INF("%s: %s: grew: %s (%s, commits=%d, restore=%d)\n", __func__, name, ud.grows > 0 ? "yes" : "no",
+                grows ? "growable" : "not growable", decode_commits, decode_restore_commits);
+        ok = ok && (ud.grows > 0) == grows && (decode_commits > 0) == grows && decode_restore_commits == 0;
         const std::vector<uint8_t> state_n1 = seq_state(grown.get());
+        std::vector<uint8_t> whole_state(llama_state_get_size(grown.get()));
+        if (llama_state_get_data(grown.get(), whole_state.data(), whole_state.size()) != whole_state.size()) {
+            throw std::runtime_error("failed to save the whole state");
+        }
         const std::vector<float> logits_grown = decode_range(grown.get(), tokens, n1, n1 + 1);
 
         // every cell from the start: a sequence in a stream of its own
@@ -2160,8 +2173,23 @@ static int test_kv_grow(const llm_arch target_arch, const size_t seed, const ggm
         for (uint32_t i = 0; i < 2; i++) {
             llama_context_ptr restored = make_ctx(i + 1);
             const std::vector<uint8_t> & state = i == 0 ? state_n1 : state_full;
+            int restore_commits = 0;
+            int restore_non_restore = 0;
+            if (i == 0) {
+                llama_get_memory(restored.get())->set_commit([&](size_t, size_t, bool restoring, const std::function<bool()> & allocate) {
+                    ++restore_commits;
+                    restore_non_restore += restoring ? 0 : 1;
+                    return allocate();
+                });
+            }
             if (llama_state_seq_set_data(restored.get(), state.data(), state.size(), 0) != state.size()) {
                 throw std::runtime_error("failed to restore the sequence state");
+            }
+            if (i == 0) {
+                llama_get_memory(restored.get())->set_commit({});
+                LOG_INF("%s: %s: seq restore commits=%d, non_restore=%d\n", __func__, name,
+                        restore_commits, restore_non_restore);
+                ok = ok && (restore_commits > 0) == grows && restore_non_restore == 0;
             }
             logits_restored[i] = decode_range(restored.get(), tokens, n1, n1 + 1);
         }
@@ -2169,6 +2197,30 @@ static int test_kv_grow(const llm_arch target_arch, const size_t seed, const ggm
                 logits_restored[0] == logits_restored[1] ? "identical" : "DIFFERENT",
                 nmse(logits_restored[0], logits_restored[1]));
         ok = ok && logits_restored[0] == logits_restored[1];
+
+        // whole-cache restore into a cache of 8192 cells also marks every growth commit as restoring
+        {
+            llama_context_ptr restored_whole = make_ctx(1);
+            int whole_commits = 0;
+            int whole_non_restore = 0;
+            llama_get_memory(restored_whole.get())->set_commit([&](size_t, size_t, bool restoring, const std::function<bool()> & allocate) {
+                ++whole_commits;
+                whole_non_restore += restoring ? 0 : 1;
+                return allocate();
+            });
+            if (llama_state_set_data(restored_whole.get(), whole_state.data(), whole_state.size()) != whole_state.size()) {
+                throw std::runtime_error("failed to restore the whole state");
+            }
+            llama_get_memory(restored_whole.get())->set_commit({});
+            const std::vector<float> logits_whole = decode_range(restored_whole.get(), tokens, n1, n1 + 1);
+            const auto & whole_ref = arch == LLM_ARCH_DEEPSEEK41 ? logits_grown : logits_restored[0];
+            const double whole_nmse = nmse(logits_whole, whole_ref);
+            // Whole-cache restore compacts wrapped SWA cells from index 0, so DeepSeek-V4.1 FA tiling can differ by ~1 ULP.
+            const bool whole_ok = arch == LLM_ARCH_DEEPSEEK41 ? whole_nmse < 1e-10 : logits_whole == whole_ref;
+            LOG_INF("%s: %s: whole restore commits=%d, non_restore=%d, logits=%s (nmse %.3g)\n", __func__, name,
+                    whole_commits, whole_non_restore, whole_ok ? "identical" : "DIFFERENT", whole_nmse);
+            ok = ok && (whole_commits > 0) == grows && whole_non_restore == 0 && whole_ok;
+        }
 
         // the first n0 cells after the growth, where the cache can drop the later ones; then a request of one token
         // gives back the cells past 8192, and the cache decodes as one that never grew

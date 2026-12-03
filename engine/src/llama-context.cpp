@@ -490,7 +490,7 @@ llama_context::llama_context(
         // allocation); where they have none left, the layers the GPU holds give theirs; a refusal fails the batch that
         // needed them.
         if (memory) {
-            memory->set_commit([this](size_t host_bytes, size_t device_bytes, const std::function<bool()> & allocate) {
+            memory->set_commit([this](size_t host_bytes, size_t device_bytes, bool restoring, const std::function<bool()> & allocate) {
                 const auto grow = [&] {
                     return allocate() || (device_bytes && give_dense_layers(device_bytes) && allocate());
                 };
@@ -502,12 +502,29 @@ llama_context::llama_context(
                     LLAMA_LOG_ERROR("%s: no room for more KV cache: %s\n", __func__, granted.error.c_str());
                     return false;
                 }
-                if (!grow()) {
+                // A saved sequence is read before the request opens its prefill phase. Give its KV rows
+                // the same access to reclaimable VRAM that a cold prefill gets, without closing an open phase.
+                const bool reserve_restore = restoring && device_bytes &&
+                                             cpu_sink_runtime->uses_gpu_residency_tier() &&
+                                             !cpu_prefill_reserve_pending;
+                if (reserve_restore) {
+                    if (sched) { synchronize(); }
+                    cpu_sink_runtime->begin_request();
+                }
+                bool allocated = false;
+                try {
+                    allocated = grow();
+                } catch (...) {
+                    if (reserve_restore) { cpu_sink_runtime->phase_complete(false); }
+                    throw;
+                }
+                const bool phase_ok = !reserve_restore || cpu_sink_runtime->phase_complete(false);
+                if (!allocated) {
                     granted.value.cancel();
                     return false;
                 }
                 granted.value.commit();
-                return true;
+                return phase_ok;
             });
         }
     }

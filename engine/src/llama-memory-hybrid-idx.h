@@ -134,7 +134,7 @@ public:
 private:
     // the indexer cache's cells set to the attention cache's; false (the attention cache back to the indexer's) when
     // there is no memory for them
-    bool idx_follow();
+    bool idx_follow(bool restoring = false);
 
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
