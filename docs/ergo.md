@@ -56,6 +56,10 @@ inferssd cli -m /ssd/Ergo-00001-of-00045.gguf --context 256 --no-mmproj \
   -p "What is the capital of France?" -n 4
 ```
 
+## Speculative decoding
+
+The native Ergo target can verify proposals from a compatible DSpark draft GGUF. The draft needs the matching tokenizer, hidden width and layer indices. A four-block Ergo test target reproduced ordinary greedy output with a reduced draft under resident and SSD execution. Full-checkpoint acceptance rates and throughput remain unmeasured. The Magnitude draft published at `ff901c44` omits the tokenizer vocabulary required by the standard loader. [Amazon Ergo draft model](https://huggingface.co/Amazon-FMR/Ergo-dspark)
+
 ## Validate on Windows or macOS
 
 The synthetic fixture covers four layers with local and global attention, a dense feed-forward block, shared experts, and MXFP4 routed experts. Generate and convert it with the bundled tools. Use the `.exe` binaries on Windows.
