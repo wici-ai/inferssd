@@ -416,9 +416,7 @@ llama_context::llama_context(
             auto * cpu_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
             auto set_batch = reinterpret_cast<ggml_ssd_set_batch_fn>(
                     ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_set_ssd_batch"));
-            // Keep the CPU matmul arithmetic on routed models. Rounding differences in these
-            // projections can change near-tied expert selections in later layers.
-            if (set_batch && ssd_runtime && hparams.n_expert == 0 && model.n_devices() == 1 && model.n_gpu_layers() > 0) {
+            if (set_batch && ssd_runtime && model.n_devices() == 1 && model.n_gpu_layers() > 0) {
                 for (const auto & backend : backends) {
                     auto * dev = ggml_backend_get_device(backend.get());
                     if (dev != model.devices.front().dev) { continue; }
@@ -1708,7 +1706,9 @@ void llama_context::make_scheduler(size_t max_nodes) {
 
 void llama_context::attach_scheduler_ssd() {
     if (ssd_runtime) { ssd_runtime->stream.attach(sched.get()); }
-    ggml_backend_sched_set_ssd_staged_backends(sched.get(), ssd_staged_device, ssd_staged_blas);
+    // Rounding changes in streamed projections can affect near-tied expert
+    // selections. Tell staged providers which arithmetic the graph needs.
+    ggml_backend_sched_set_ssd_staged_backends(sched.get(), ssd_staged_device, ssd_staged_blas, model.hparams.n_expert != 0);
     if (cpu_sink_runtime && cpu_sink_runtime->uses_gpu_residency_tier()) {
         ggml_backend_sched_set_cpu_gpu_overlap(sched.get(), false);
     }
@@ -4121,19 +4121,13 @@ ggml_status llama_context::graph_compute(
     }
     const bool graph_profile = ssd_runtime && ssd_runtime->diagnostics.profile_enabled();
     const int64_t t_submit_start_us = graph_profile ? ggml_time_us() : 0;
-    ggml_ssd_batch_phase_fn batch_phase = nullptr;
-    // Multiple decode sequences or draft rows can also fill a batch. Only the
-    // launcher's explicit native prefill phase may select the staged GPU op.
-    if (ssd_runtime && backend_cpu && batched && dense_stream.phase && std::strcmp(dense_stream.phase, "prefill") == 0) {
-        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
-        batch_phase = reinterpret_cast<ggml_ssd_batch_phase_fn>(
-                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_ssd_batch_phase"));
-        if (batch_phase) { batch_phase(backend_cpu, true); }
-    }
+    // Multiple decode sequences or draft rows can fill a batch as well.
+    const bool staged_prefill = batched && dense_stream.phase && std::strcmp(dense_stream.phase, "prefill") == 0;
+    ggml_backend_sched_set_ssd_staged_prefill(sched.get(), staged_prefill);
     ggml_backend_sched_ssd_set_profile_phase(sched.get(), batched ? 1 : 2);
     if (mctx) { mctx->submit_precompute(); }
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
-    if (batch_phase) { batch_phase(backend_cpu, false); }
+    ggml_backend_sched_set_ssd_staged_prefill(sched.get(), false);
     ggml_backend_sched_ssd_set_profile_phase(sched.get(), 0);
     if (graph_profile) {
         const auto published = ssd_runtime->diagnostics.graph(true,

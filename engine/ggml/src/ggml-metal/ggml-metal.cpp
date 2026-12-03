@@ -804,36 +804,59 @@ static ggml_backend_buffer_t ggml_backend_metal_device_buffer_mapped_transient(g
         ggml_backend_metal_buffer_shared_i, res, size);
 }
 
-// The CPU executor already owns the file read and its admission. Borrow only
-// the staged rows, and keep the output in the original CPU graph's buffer.
-static bool ggml_backend_metal_staged_batch_matmul(ggml_backend_t backend, ggml_tensor * op,
-        const void * arena, size_t arena_bytes, void * host, uint64_t device_reserve) {
-    constexpr size_t min_matrix = 1 << 20;
-    constexpr int64_t min_inner_width = 2048;
-    constexpr int64_t min_tokens = 32;
-    constexpr size_t min_tile_rows = 32;
-    constexpr size_t tile_limit = 16 << 20;
-    constexpr size_t scratch_limit = 32 << 20;
-    constexpr size_t graph_nodes = 16;
+static constexpr size_t staged_tile_limit = 16 << 20;
+static constexpr size_t staged_scratch_limit = 32 << 20;
 
+static size_t ggml_backend_metal_staged_tile_rows(ggml_backend_t backend, const ggml_tensor * op) {
     auto * device = ggml_backend_get_device(backend);
     auto * metal = static_cast<ggml_metal_device_t>(device->context);
     const auto * props = ggml_metal_device_get_props(metal);
-    if (!props->has_unified_memory || !props->use_shared_buffers) { return false; }
+    if (!props->has_unified_memory || !props->use_shared_buffers || op->op != GGML_OP_MUL_MAT) { return 0; }
 
     const auto * weight = op->src[0];
     const auto * activation = op->src[1];
-    if (weight->type != GGML_TYPE_BF16 || weight->ne[0] < min_inner_width || ggml_nbytes(weight) < min_matrix ||
-            activation->type != GGML_TYPE_F32 || activation->ne[1] < min_tokens || op->type != GGML_TYPE_F32 ||
+    if (weight->type != GGML_TYPE_BF16 || weight->ne[0] < 2048 || ggml_nbytes(weight) < (1 << 20) ||
+            activation->type != GGML_TYPE_F32 || activation->ne[1] < 32 || op->type != GGML_TYPE_F32 ||
             op->src[2] || ggml_n_dims(weight) != 2 || ggml_n_dims(activation) != 2 || ggml_n_dims(op) != 2 ||
             !ggml_is_contiguous(weight) || !ggml_is_contiguous(activation) ||
-            op->nb[0] != sizeof(float) || op->nb[1] < size_t(op->ne[0]) * sizeof(float) ||
-            !activation->data || !op->data) {
-        return false;
+            op->nb[0] != sizeof(float) || op->nb[1] < size_t(op->ne[0]) * sizeof(float)) {
+        return 0;
     }
+    const auto buft = ggml_backend_get_default_buffer_type(backend);
+    const auto alignment = ggml_backend_buft_get_alignment(buft);
+    const size_t row_bytes = weight->nb[1];
+    const size_t tokens = activation->ne[1];
+    const size_t input_bytes = ggml_nbytes(activation);
+    if (!row_bytes || row_bytes > staged_tile_limit || row_bytes % alignment ||
+            tokens > staged_scratch_limit / sizeof(float) || !input_bytes || input_bytes >= staged_scratch_limit) {
+        return 0;
+    }
+    const size_t tile_rows = std::min({size_t(weight->ne[1]), staged_tile_limit / row_bytes,
+        (staged_scratch_limit - input_bytes) / (tokens * sizeof(float))});
+    return tile_rows >= 32 ? tile_rows : 0;
+}
+
+static bool ggml_backend_metal_staged_batch_supports(ggml_backend_t backend, const ggml_tensor * op,
+        bool prefill, bool cpu_arithmetic) {
+    // This kernel uses Metal's BF16/F32 accumulation rather than the CPU's
+    // dot-product arithmetic. Routed graphs can request the CPU numerics.
+    return prefill && !cpu_arithmetic && ggml_backend_metal_staged_tile_rows(backend, op) != 0;
+}
+
+// The CPU split owns the file read and its admission. Borrow the staged rows
+// while the selected Metal kernel runs, then publish into the CPU graph buffer.
+static bool ggml_backend_metal_staged_batch_matmul(ggml_backend_t backend, ggml_tensor * op,
+        const void * arena, size_t arena_bytes, void * host, uint64_t device_reserve) {
+    constexpr size_t graph_nodes = 16;
+    const size_t max_rows = ggml_backend_metal_staged_tile_rows(backend, op);
+    if (!max_rows) { return false; }
+    auto * device = ggml_backend_get_device(backend);
+    const auto * weight = op->src[0];
+    const auto * activation = op->src[1];
     const size_t row_bytes = weight->nb[1];
     const size_t tokens = activation->ne[1];
     const size_t rows = weight->ne[1];
+    const size_t input_bytes = ggml_nbytes(activation);
     const auto base = reinterpret_cast<uintptr_t>(arena);
     const auto first = reinterpret_cast<uintptr_t>(weight->data);
     const auto page_size = sysconf(_SC_PAGESIZE);
@@ -843,21 +866,15 @@ static bool ggml_backend_metal_staged_batch_matmul(ggml_backend_t backend, ggml_
     const auto alignment = ggml_backend_buft_get_alignment(buft);
     if (!arena || base % page || arena_bytes % page || first < base || first - base > arena_bytes ||
             ggml_nbytes(weight) > arena_bytes - (first - base) || first % alignment ||
-            !row_bytes || row_bytes > tile_limit || row_bytes % alignment ||
-            tokens > scratch_limit / sizeof(float)) {
+            !activation->data || !op->data) {
         return false;
     }
-    const size_t input_bytes = ggml_nbytes(activation);
-    if (!input_bytes || input_bytes >= scratch_limit) { return false; }
-    const size_t max_rows = std::min({rows, tile_limit / row_bytes,
-        (scratch_limit - input_bytes) / (tokens * sizeof(float))});
-    if (max_rows < min_tile_rows) { return false; }
     const size_t output_offset = GGML_PAD(input_bytes, alignment);
     const size_t scratch_bytes = GGML_PAD(output_offset + max_rows * tokens * sizeof(float), page);
     const size_t max_mapped_bytes = GGML_PAD(max_rows * row_bytes + page - 1, page);
     size_t free = 0, total = 0;
     ggml_backend_dev_memory(device, &free, &total);
-    if (scratch_bytes > scratch_limit || max_mapped_bytes > ggml_backend_buft_get_max_size(buft) ||
+    if (scratch_bytes > staged_scratch_limit || max_mapped_bytes > ggml_backend_buft_get_max_size(buft) ||
             device_reserve > free || scratch_bytes + max_mapped_bytes > free - device_reserve) {
         return false;
     }
@@ -1117,6 +1134,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_ssd_dev_buffer_from_host_ptr") == 0) {
         return (void *)ggml_backend_metal_device_buffer_mapped_transient;
+    }
+    if (strcmp(name, "ggml_backend_ssd_staged_batch_supports") == 0) {
+        return (void *)ggml_backend_metal_staged_batch_supports;
     }
     if (strcmp(name, "ggml_backend_ssd_staged_batch_matmul") == 0) {
         return (void *)ggml_backend_metal_staged_batch_matmul;

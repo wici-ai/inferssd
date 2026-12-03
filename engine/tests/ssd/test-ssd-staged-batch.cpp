@@ -68,6 +68,14 @@ void record(enum ggml_log_level, const char * line, void * payload) {
 ggml_ssd_batch_fn native_metal_compute = nullptr;
 bool first_tile_completed = false;
 int attempts = 0;
+int blas_attempts = 0;
+
+size_t count_blas(const ggml_tensor *) {
+    ++blas_attempts;
+    return SIZE_MAX;
+}
+
+void unused_blas(ggml_backend_t, ggml_tensor *, void *) {}
 
 bool reject_after_first_tile(ggml_backend_t backend, ggml_tensor * output, const void * arena, size_t bytes,
         void * host, uint64_t device_reserve) {
@@ -97,7 +105,8 @@ bool reject_after_first_tile(ggml_backend_t backend, ggml_tensor * output, const
 }
 
 std::vector<float> run(ggml_backend_t cpu, const fixture & source, int64_t width, int64_t rows, int64_t tokens,
-        observation & io, ggml_backend_t device = nullptr, bool plan_tile = false, bool op_offload = true) {
+        observation & io, ggml_backend_t device = nullptr, bool plan_tile = false, bool op_offload = true,
+        bool prefill = true, bool cpu_arithmetic = false, ggml_backend_t blas = nullptr) {
     context_ptr context(ggml_init({4 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true}), ggml_free);
     auto * weight = ggml_new_tensor_2d(context.get(), GGML_TYPE_BF16, width, rows);
     auto * input = ggml_new_tensor_2d(context.get(), GGML_TYPE_F32, width, tokens);
@@ -122,7 +131,8 @@ std::vector<float> run(ggml_backend_t cpu, const fixture & source, int64_t width
         device ? ggml_backend_sched_new(backends, nullptr, 2, 16, false, op_offload) : nullptr,
         ggml_backend_sched_free);
     if (sched) {
-        ggml_backend_sched_set_ssd_staged_backends(sched.get(), device, nullptr);
+        ggml_backend_sched_set_ssd_staged_backends(sched.get(), device, blas, cpu_arithmetic);
+        ggml_backend_sched_set_ssd_staged_prefill(sched.get(), prefill);
     } else if (plan_tile) {
         output->flags |= GGML_SSD_STAGED_DEVICE; // Inject a scheduler plan for portable fallback coverage.
     }
@@ -131,6 +141,9 @@ std::vector<float> run(ggml_backend_t cpu, const fixture & source, int64_t width
         ggml_backend_graph_compute(cpu, graph);
     ggml_log_set(nullptr, nullptr);
     require(bool(output->flags & GGML_SSD_STAGED_DEVICE) == plan_tile, "scheduler tile placement follows policy");
+    if (plan_tile) {
+        require(!(output->flags & GGML_SSD_STAGED_BLAS), "scheduler selects one executor for each staged multiply");
+    }
     require(result == GGML_STATUS_SUCCESS, "native SSD graph executes after optional accelerator refusal");
     std::vector<float> saved(rows * tokens);
     ggml_backend_tensor_get(output, saved.data(), 0, ggml_nbytes(output));
@@ -183,15 +196,18 @@ void verify(bool on_metal) {
     using bind_fn = bool (*)(ggml_backend_t, const ssd::runtime_services *);
     const auto bind = reinterpret_cast<bind_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_ssd_runtime_services"));
     const auto set_batch = reinterpret_cast<ggml_ssd_set_batch_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_ssd_batch"));
-    const auto phase = reinterpret_cast<ggml_ssd_batch_phase_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_ssd_batch_phase"));
-    require(bind && set_batch && phase && bind(cpu.get(), &services), "bind ordinary CPU staged runtime callbacks");
+    const auto set_blas = reinterpret_cast<ggml_ssd_set_blas_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_ssd_blas"));
+    require(bind && set_batch && set_blas && bind(cpu.get(), &services), "bind ordinary CPU staged runtime callbacks");
 
-    observation baseline, late_refusal, decode, disabled;
+    observation baseline, late_refusal, decode, disabled, cpu_precision;
     const auto reference = run(cpu.get(), file, width, rows, tokens, baseline);
     const ggml_ssd_batch injection{metal.get(), reject_after_first_tile, 0};
     set_batch(cpu.get(), &injection);
-    phase(cpu.get(), true);
-    const auto recovered = run(cpu.get(), file, width, rows, tokens, late_refusal, metal.get(), true);
+    const ggml_ssd_blas competing_blas{cpu.get(), count_blas, unused_blas};
+    set_blas(cpu.get(), &competing_blas);
+    const auto recovered = run(cpu.get(), file, width, rows, tokens, late_refusal, metal.get(), true, true, true,
+        false, metal ? cpu.get() : nullptr);
+    require(blas_attempts == 0, "a late device refusal must use the original CPU executor");
     require(attempts == 1 && first_tile_completed, "optional first tile completed before simulated late refusal");
     require(std::memcmp(reference.data(), recovered.data(), reference.size() * sizeof(float)) == 0,
         "the CPU overwrites every output with its original result");
@@ -201,9 +217,12 @@ void verify(bool on_metal) {
         const auto cpu_control = run(cpu.get(), file, width, rows, tokens, disabled, metal.get(), false, false);
         require(attempts == 1 && cpu_control == reference && disabled.bytes == baseline.bytes,
             "the scheduler's host operation policy disables staged device work");
+        const auto precision = run(cpu.get(), file, width, rows, tokens, cpu_precision, metal.get(), false,
+            true, true, true);
+        require(attempts == 1 && precision == reference && cpu_precision.bytes == baseline.bytes,
+            "an operation requiring the CPU arithmetic does not run the Metal approximation");
     }
-    phase(cpu.get(), false);
-    const auto decode_control = run(cpu.get(), file, width, rows, tokens, decode, metal.get(), true);
+    const auto decode_control = run(cpu.get(), file, width, rows, tokens, decode, metal.get(), false, true, false);
     require(attempts == 1 && decode_control == reference && decode.calls == baseline.calls && decode.bytes == baseline.bytes,
         "decode keeps the CPU path even when the batch callback is bound");
     std::printf("staged GPU fallback: %s, %zu output values and %" PRIu64 " direct bytes\n",

@@ -3137,8 +3137,7 @@ static enum ggml_ssd_node_status ggml_cpu_ssd_compute_node(const struct ggml_com
             ggml_ssd_tensor_is_weight(node->src[0]) && !ggml_ssd_tensor_is_weight(node->src[1]);
         if ((node->flags & GGML_SSD_STAGED_DEVICE) && tp->ssd_batch != NULL && staged_matmul && !tp->cplan->use_ref) {
             tp->ssd_accel_done = ggml_ssd_node_try_batch(tp->ssd_node, tp->ssd_tensor, tp->ssd_batch);
-        }
-        if ((node->flags & GGML_SSD_STAGED_BLAS) && tp->ssd_blas != NULL && staged_matmul && !params->use_ref && !tp->ssd_accel_done) {
+        } else if ((node->flags & GGML_SSD_STAGED_BLAS) && tp->ssd_blas != NULL && staged_matmul && !params->use_ref) {
             const size_t bytes = tp->ssd_blas->workspace(tp->ssd_tensor);
             if (bytes != SIZE_MAX) {
                 void * work = bytes == 0 ? NULL : ggml_ssd_node_blas_workspace(tp->ssd_node, bytes);

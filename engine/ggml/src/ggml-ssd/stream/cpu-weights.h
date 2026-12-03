@@ -33,10 +33,12 @@ enum {
     GGML_SSD_STAGED_DEVICE = 1 << 12,
     GGML_SSD_STAGED_BLAS   = 1 << 13,
 };
-// The scheduler may select a device that borrows staged rows and an optional BLAS
-// fallback. The CPU split still owns the file buffer and can complete the whole op.
+// Select one staged provider for each file-backed matmul. On refusal the CPU
+// split still owns the staged rows and can complete the entire operation.
+typedef bool (*ggml_ssd_staged_supports_fn)(ggml_backend_t, const struct ggml_tensor *, bool prefill, bool cpu_arithmetic);
 GGML_API void ggml_backend_sched_set_ssd_staged_backends(ggml_backend_sched_t sched,
-        ggml_backend_t device, ggml_backend_t blas);
+        ggml_backend_t device, ggml_backend_t blas, bool cpu_arithmetic);
+GGML_API void ggml_backend_sched_set_ssd_staged_prefill(ggml_backend_sched_t sched, bool prefill);
 struct ggml_ssd_blas {
     ggml_backend_t backend;
     // SIZE_MAX means the resident BLAS provider does not accept these dimensions/types.
@@ -56,7 +58,6 @@ struct ggml_ssd_batch {
     uint64_t device_reserve;
 };
 typedef void (*ggml_ssd_set_batch_fn)(ggml_backend_t cpu, const struct ggml_ssd_batch * batch);
-typedef void (*ggml_ssd_batch_phase_fn)(ggml_backend_t cpu, bool prefill);
 
 struct ggml_ssd_node * ggml_ssd_node_create(const struct ggml_cgraph * graph, void * host);
 GGML_BACKEND_API enum ggml_status ggml_graph_compute_with_ssd_host(

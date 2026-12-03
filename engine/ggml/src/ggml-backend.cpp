@@ -857,6 +857,9 @@ struct ggml_backend_sched {
     bool cpu_gpu_overlap;
     ggml_backend_t ssd_staged_device;
     ggml_backend_t ssd_staged_blas;
+    ggml_ssd_staged_supports_fn ssd_staged_supports;
+    bool ssd_staged_prefill;
+    bool ssd_cpu_arithmetic;
     const struct ggml_backend_sched_ssd_hooks * ssd_hooks;
     void * ssd_userdata;
 
@@ -1297,25 +1300,26 @@ static void ggml_backend_sched_stream_read(ggml_backend_sched_t sched, struct gg
     sched->n_stream++;
 }
 
-static void ggml_backend_sched_plan_staged_op(ggml_backend_sched_t sched, ggml_tensor * node) {
-    node->flags &= ~(GGML_SSD_STAGED_DEVICE | GGML_SSD_STAGED_BLAS);
-    if (!sched->op_offload || tensor_backend_id(node) != sched->n_backends - 1 ||
-            node->op != GGML_OP_MUL_MAT) {
-        return;
+static int32_t ggml_backend_sched_staged_executor(ggml_backend_sched_t sched, const ggml_tensor * node, bool prefill) {
+    if (!sched->op_offload || node->op != GGML_OP_MUL_MAT) {
+        return 0;
     }
     const auto * weight = node->src[0]->view_src ? node->src[0]->view_src : node->src[0];
     const auto * input = node->src[1]->view_src ? node->src[1]->view_src : node->src[1];
     if (!weight->buffer || weight->buffer->usage != GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT ||
             (input->buffer && input->buffer->usage == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT)) {
-        return;
+        return 0;
     }
-    if (sched->ssd_staged_device && ggml_backend_supports_op(sched->ssd_staged_device, node) &&
+    if (sched->ssd_staged_supports &&
+            sched->ssd_staged_supports(sched->ssd_staged_device, node, prefill, sched->ssd_cpu_arithmetic) &&
+            ggml_backend_supports_op(sched->ssd_staged_device, node) &&
             ggml_backend_offload_op(sched->ssd_staged_device, node)) {
-        node->flags |= GGML_SSD_STAGED_DEVICE;
+        return GGML_SSD_STAGED_DEVICE;
     }
     if (sched->ssd_staged_blas && ggml_backend_supports_op(sched->ssd_staged_blas, node)) {
-        node->flags |= GGML_SSD_STAGED_BLAS;
+        return GGML_SSD_STAGED_BLAS;
     }
+    return 0;
 }
 
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend; stops after
@@ -1616,12 +1620,6 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
         }
     }
 
-    // A staged matmul borrows operands from its CPU split. The scheduler chooses
-    // eligible providers without allocating a full device copy of the weights.
-    for (int i = 0; i < graph->n_nodes; ++i) {
-        ggml_backend_sched_plan_staged_op(sched, graph->nodes[i]);
-    }
-
     // pass 5: split graph, find tensors that need to be copied
     {
         int i_split = 0;
@@ -1740,7 +1738,9 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
                 split->has_compute = true;
             }
 
-            split->uses_staged_device |= (node->flags & GGML_SSD_STAGED_DEVICE) != 0;
+            if (node_backend_id == sched->n_backends - 1 && !split->uses_staged_device) {
+                split->uses_staged_device = ggml_backend_sched_staged_executor(sched, node, true) == GGML_SSD_STAGED_DEVICE;
+            }
             // find inputs that are not on the same backend
             for (int j = 0; j < GGML_MAX_SRC; j++) {
                 struct ggml_tensor * src = node->src[j];
@@ -2055,10 +2055,21 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 }
 
 void ggml_backend_sched_set_ssd_staged_backends(ggml_backend_sched_t sched,
-        ggml_backend_t device, ggml_backend_t blas) {
+        ggml_backend_t device, ggml_backend_t blas, bool cpu_arithmetic) {
     GGML_ASSERT(sched && !sched->is_alloc);
     sched->ssd_staged_device = device;
     sched->ssd_staged_blas = blas;
+    sched->ssd_cpu_arithmetic = cpu_arithmetic;
+    sched->ssd_staged_supports = nullptr;
+    if (device) {
+        auto * registry = ggml_backend_dev_backend_reg(ggml_backend_get_device(device));
+        sched->ssd_staged_supports = reinterpret_cast<ggml_ssd_staged_supports_fn>(
+            ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_staged_batch_supports"));
+    }
+}
+
+void ggml_backend_sched_set_ssd_staged_prefill(ggml_backend_sched_t sched, bool prefill) {
+    sched->ssd_staged_prefill = prefill;
 }
 
 void ggml_backend_sched_set_ssd_runtime(ggml_backend_sched_t sched,
@@ -2268,6 +2279,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         for (int i = 0; i < n_queued_reads; i++) {
             ggml_backend_synchronize(queued_reads[i]);
+        }
+
+        if (split_backend_id == sched->n_backends - 1) {
+            // Select one executor in the actual request phase. The staged
+            // weights stay with the CPU split; a device borrows them in tiles.
+            for (int i = 0; i < split->graph.n_nodes; ++i) {
+                auto * node = split->graph.nodes[i];
+                node->flags &= ~(GGML_SSD_STAGED_DEVICE | GGML_SSD_STAGED_BLAS);
+                node->flags |= ggml_backend_sched_staged_executor(sched, node, sched->ssd_staged_prefill);
+            }
         }
 
         if (!sched->callback_eval) {
