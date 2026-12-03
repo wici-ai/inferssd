@@ -652,6 +652,7 @@ struct llm_build_dflash : public llm_graph_context {
     llm_build_dflash(const llama_model & model, const llm_graph_params & params);
 
 private:
+    ggml_tensor * build_dspark_input(const llama_model & model, ggml_tensor * tokens, ggml_tensor * embeddings);
     void build_dspark_output(const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden, ggml_tensor * base);
     void build_lilicorr_scores(const llama_model & model, ggml_tensor * tok_embd, ggml_tensor * anchors);
 };

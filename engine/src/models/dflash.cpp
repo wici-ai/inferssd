@@ -240,10 +240,14 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
         ggml_set_input(tokens->embd);
         lilicorr_anchor = tokens->embd;
     }
-    auto * x = ggml_get_rows(ctx0, embeddings, tokens->tokens);
+    auto * x = model.dspark_mask_embd ? build_dspark_input(model, tokens->tokens, embeddings) :
+        ggml_get_rows(ctx0, embeddings, tokens->tokens);
     res->add_input(std::move(tokens));
-    if (model.tok_norm) {
+    if (model.tok_norm && !model.dspark_mask_embd) {
         x = build_norm(x, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
+    }
+    if (attn_swa && model.dspark_mask_embd) {
+        attn_swa->share_swa_mask = true;
     }
     if (hparams.f_embedding_scale != 0.0f) {
         x = ggml_scale(ctx0, x, hparams.f_embedding_scale);

@@ -963,6 +963,7 @@ enum llm_tensor {
     LLM_TENSOR_FFN_RESID_SCALE,
     LLM_TENSOR_FFN_POST_NORM_SHEXP,
     LLM_TENSOR_SSM_RDA,             // Raon: correction from erase to write gate
+    LLM_TENSOR_DSPARK_MASK_EMBD,
 };
 
 // These historic tensor IDs keep the retired range 102-108 unassigned.

@@ -1,5 +1,29 @@
 #include "models.h"
 
+ggml_tensor * llm_build_dflash::build_dspark_input(
+        const llama_model & model, ggml_tensor * tokens, ggml_tensor * embeddings) {
+    const int64_t blocks = ubatch.n_seqs_unq;
+    const int64_t block_size = blocks > 0 ? n_tokens / blocks : 0;
+    if (block_size == 0 || n_tokens % blocks != 0 || block_size > hparams.dflash_block_size) {
+        // Graph reservation can present a full ubatch outside the trained block.
+        return ggml_get_rows(ctx0, embeddings, tokens);
+    }
+
+    auto * anchors = ggml_view_2d(ctx0, tokens, 1, blocks, tokens->nb[0] * block_size, 0);
+    anchors = ggml_get_rows(ctx0, embeddings, ggml_cont_1d(ctx0, anchors, blocks));
+    if (model.tok_norm) {
+        anchors = build_norm(anchors, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
+    }
+    auto * input = ggml_reshape_3d(ctx0, anchors, n_embd, 1, blocks);
+    if (block_size > 1) {
+        auto * learned = model.dspark_mask_embd;
+        learned = ggml_view_3d(ctx0, learned, n_embd, block_size - 1, 1, learned->nb[1], learned->nb[2], 0);
+        learned = ggml_repeat_4d(ctx0, ggml_cast(ctx0, learned, GGML_TYPE_F32), n_embd, block_size - 1, blocks, 1);
+        input = ggml_concat(ctx0, input, learned, 1);
+    }
+    return ggml_reshape_2d(ctx0, input, n_embd, n_tokens);
+}
+
 void llm_build_dflash::build_dspark_output(
         const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden, ggml_tensor * base) {
     const int64_t blocks = ubatch.n_seqs_unq;

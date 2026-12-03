@@ -470,6 +470,8 @@ public:
     ggml_tensor * self_k_rot_swa = nullptr;
     ggml_tensor * self_v_rot_swa = nullptr;
 
+    bool share_swa_mask = false;
+
     const llama_hparams hparams;
     const llama_cparams cparams;
 

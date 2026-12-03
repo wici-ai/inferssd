@@ -5329,8 +5329,8 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     }
                 }
                 uint32_t specialized = 0;
-                if (ml.get_tensor_meta("blk.0.ctx_mix.weight") || ml.get_tensor_meta("mask_embd.weight") ||
-                        ml.get_tensor_meta("joint_proj.weight") || (!dspark && ml.get_tensor_meta("d2t")) ||
+                if (ml.get_tensor_meta("blk.0.ctx_mix.weight") || ml.get_tensor_meta("joint_proj.weight") ||
+                        (!dspark && (ml.get_tensor_meta("d2t") || ml.get_tensor_meta("mask_embd.weight"))) ||
                         ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK, specialized, false) ||
                         (ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, specialized, false) && specialized > 0)) {
                     throw std::runtime_error("this DFlash draft requires a specialized draft graph");
@@ -12265,6 +12265,8 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         dspark_markov_w2_b = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "bias"), {n_draft_vocab}, TENSOR_NOT_REQUIRED);
                         dspark_conf_proj = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "weight"), {n_embd + rank, 1}, TENSOR_NOT_REQUIRED);
                         dspark_conf_proj_b = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "bias"), {1}, TENSOR_NOT_REQUIRED);
+                        dspark_mask_embd = create_tensor(tn(LLM_TENSOR_DSPARK_MASK_EMBD, "weight"),
+                                {n_embd, hparams.dflash_block_size - 1}, TENSOR_NOT_REQUIRED);
                     }
                     fc = create_tensor(tn(LLM_TENSOR_FC, "weight"), {hparams.n_embd_inp_enc(), n_embd}, 0);
                     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), {n_embd}, 0);
