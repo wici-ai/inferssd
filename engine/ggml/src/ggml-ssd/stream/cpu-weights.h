@@ -38,7 +38,8 @@ typedef const struct ggml_ssd_blas * (*ggml_ssd_get_blas_fn)(ggml_backend_t back
 typedef void (*ggml_ssd_set_blas_fn)(ggml_backend_t cpu, const struct ggml_ssd_blas * blas);
 
 struct ggml_ssd_node * ggml_ssd_node_create(const struct ggml_cgraph * graph, void * host);
-enum ggml_status ggml_graph_compute_with_ssd_host(struct ggml_cgraph * graph, struct ggml_cplan * plan, void * host);
+GGML_BACKEND_API enum ggml_status ggml_graph_compute_with_ssd_host(
+        struct ggml_cgraph * graph, struct ggml_cplan * plan, void * host);
 enum ggml_status ggml_graph_compute_with_ssd_blas(struct ggml_cgraph * graph, struct ggml_cplan * plan,
         void * host, const struct ggml_ssd_blas * blas);
 void ggml_ssd_node_free(struct ggml_ssd_node * node);
