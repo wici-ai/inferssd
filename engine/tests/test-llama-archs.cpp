@@ -84,7 +84,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--kv-grow] [--nextn] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--gemma4-shared-kv] [--kv-grow] [--nextn] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -2053,6 +2053,63 @@ static int test_keep_random(const ggml_log_level log_level) {
     return failures == 0 ? 0 : 1;
 }
 
+// Compare sparse output rows with the same prompt requesting every row (the full graph).
+// The first ubatch has no requested output; later ones cross the sliding window.
+static int test_gemma4_shared_kv(size_t seed) {
+    auto gguf = get_gguf_ctx(LLM_ARCH_GEMMA4, false);
+    const LLM_KV kv(LLM_ARCH_GEMMA4);
+    const bool pattern[] = {true, true, false, true, false};
+    gguf_set_arr_data(gguf.get(), kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(),
+                      GGUF_TYPE_BOOL, pattern, 5);
+    gguf_set_val_u32(gguf.get(), kv(LLM_KV_ATTENTION_SHARED_KV_LAYERS).c_str(), 2);
+    auto mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data, &seed, mp));
+    if (!model) {
+        throw std::runtime_error("failed to create shared-KV Gemma 4 fixture");
+    }
+    const int vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const auto tokens = get_tokens(53, vocab, seed);
+    const std::vector<int> positions = {17, 29, 48, 52};
+    for (auto flash : {LLAMA_FLASH_ATTN_TYPE_DISABLED, LLAMA_FLASH_ATTN_TYPE_ENABLED}) {
+        auto cp = llama_context_default_params();
+        cp.n_ctx = 128;
+        cp.n_ubatch = 16;
+        cp.n_threads = cp.n_threads_batch = 1;
+        cp.flash_attn_type = flash;
+        cp.op_offload = cp.offload_kqv = false;
+        const auto run = [&](bool all) {
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+            if (!ctx) {
+                throw std::runtime_error("failed to create shared-KV Gemma 4 context");
+            }
+            llama_batch batch = llama_batch_init(tokens.size(), 0, 1);
+            for (int i = 0; i < (int) tokens.size(); ++i) {
+                common_batch_add(batch, tokens[i], i, {0}, all || std::binary_search(positions.begin(), positions.end(), i));
+            }
+            const int rc = llama_decode(ctx.get(), batch);
+            llama_batch_free(batch);
+            if (rc != 0) {
+                throw std::runtime_error("shared-KV Gemma 4 decode failed");
+            }
+            std::vector<float> result;
+            for (const int pos : positions) {
+                const float * row = llama_get_logits_ith(ctx.get(), pos);
+                result.insert(result.end(), row, row + vocab);
+            }
+            return result;
+        };
+        const auto reference = run(true);
+        const auto sparse = run(false);
+        const double error = nmse(reference, sparse);
+        if (!(error < 1e-6)) {
+            fprintf(stderr, "shared-KV sparse outputs: NMSE %g (flash attention %d)\n", error, int(flash));
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // A KV cache allocates its cells as they are used, 8192 at a time (llama_kv_cache::n_grow_default). A context that
 // grows its cache past them while decoding gives the logits of one whose cache holds every cell from the start (two
 // sequences in streams of their own); the cells it held keep what they held as it grows; and a sequence's state
@@ -3337,6 +3394,7 @@ int main(int argc, char ** argv) {
     size_t seed = rd();
     ggml_log_level log_level = GGML_LOG_LEVEL_ERROR;
     std::string out;
+    bool gemma4_shared_kv = false;
     bool kv_grow = false;
     bool nextn = false;
     bool engram_layouts = false;
@@ -3347,6 +3405,10 @@ int main(int argc, char ** argv) {
     bool dump_ops = false;
 
     for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--gemma4-shared-kv") == 0) {
+            gemma4_shared_kv = true;
+            continue;
+        }
         if (strcmp(argv[i], "--kv-grow") == 0) {
             kv_grow = true;
             continue;
@@ -3418,6 +3480,9 @@ int main(int argc, char ** argv) {
     try {
         if (!out.empty()) {
             return save_models(arch, seed, log_level, out);
+        }
+        if (gemma4_shared_kv) {
+            return test_gemma4_shared_kv(seed);
         }
         if (kv_grow) {
             return test_kv_grow(arch, seed, log_level);
