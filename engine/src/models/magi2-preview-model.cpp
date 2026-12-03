@@ -411,6 +411,9 @@ void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_ba
 
 uint64_t llama_magi2_preview_model::dense_ring_requirement() const {
     if (!dense_homes_ || !stream_) { return 0; }
+    // The measured graph templates have established the largest live ring.
+    // If it was released during a retry, price the selected width until its next reservation.
+    if (const auto allocated = stream_->ring_bytes()) { return allocated; }
     const auto buft = ggml_backend_dev_buffer_type(dense_homes_->device());
     const auto alignment = ggml_backend_buft_get_alignment(buft);
     const auto matrix = (dense_homes_->largest() + alignment - 1) / alignment * alignment;

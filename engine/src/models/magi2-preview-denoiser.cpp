@@ -240,7 +240,7 @@ preview_denoise_stats run_preview_denoiser(
     auto t = declare_request_tensors(s, layout, steps);
     const auto persist_bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(s, buft);
     const bool is_host = ggml_backend_buft_is_host(buft);
-    bool budget_lazy_gpu = runtime.vram_budget &&
+    bool budget_lazy_gpu = runtime.vram_budget && !runtime.calls &&
         llama_ssd_device_charges_host_commit(ggml_backend_get_device(target));
     uint64_t pending_expert_commit = 0;
     const auto keep_device_room = [&](int32_t layer) {
