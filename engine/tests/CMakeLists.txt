@@ -1065,6 +1065,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # NextN blocks: every architecture, on the CPU alone; with the expert store, the facts of a model with an MTP head
     if (LLAMA_SSD_STORE)
         target_compile_definitions(test-llama-archs PRIVATE LLAMA_SSD_STORE=1)
+        llama_test(test-llama-archs NAME test-llama-archs-file-ssd ARGS --file-ssd -s 42)
+        inferssd_ci_test(test-llama-archs test-llama-archs-file-ssd)
     endif()
     llama_test(test-llama-archs NAME test-llama-archs-nextn ARGS --nextn -s 42)
     inferssd_ci_test(test-llama-archs test-llama-archs-nextn)

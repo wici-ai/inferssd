@@ -86,7 +86,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 
 static void usage(char ** argv) {
     printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--kv-grow] [--nextn] "
-           "[--engram-layouts] [--dense-ssd] [--seq-rm-startup] [--keep-at] [--keep-random] "
+           "[--engram-layouts] [--dense-ssd] [--file-ssd] [--seq-rm-startup] [--keep-at] [--keep-random] "
            "[--gpu-splits] [--dump-ops]\n", argv[0]);
 }
 
@@ -113,6 +113,26 @@ static const std::vector<uint64_t>   DSV41_ENGRAM_PRIMES     = { 101, 103, 107, 
 static const std::vector<uint64_t>   DSV41_ENGRAM_OFFSETS    = {   0, 101, 204, 311,     0, 113, 240, 371 };
 // the tokens the compressed token map marks -1; the pad token is 2, compressed 2
 static const std::array<llama_token, 2> DSV41_ENGRAM_DEAD_TOKENS = { 5, 70 };
+
+static bool encoder_fixture(const llm_arch arch) {
+    switch (arch) {
+        case LLM_ARCH_BERT:
+        case LLM_ARCH_MODERN_BERT:
+        case LLM_ARCH_EUROBERT:
+        case LLM_ARCH_NEO_BERT:
+        case LLM_ARCH_JINA_BERT_V2:
+        case LLM_ARCH_JINA_BERT_V3:
+        case LLM_ARCH_NOMIC_BERT:
+        case LLM_ARCH_NOMIC_BERT_MOE:
+        case LLM_ARCH_LLAMA_EMBED:
+        case LLM_ARCH_GEMMA_EMBEDDING:
+        case LLM_ARCH_T5ENCODER:
+        case LLM_ARCH_WAVTOKENIZER_DEC:
+            return true;
+        default:
+            return false;
+    }
+}
 
 // n_nextn NextN blocks follow the model's blocks in the file, which counts them in block_count and
 // sizes its per-block metadata for them too.
@@ -735,7 +755,26 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        n_head);
     ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : arch == LLM_ARCH_CLOVER_MOE ? uint32_t(1) : uint32_t(2));
     ms.add_kv(LLM_KV_KDA_HEAD_DIM,              uint32_t(128));
-    ms.add_kv(LLM_KV_WKV_HEAD_SIZE,             n_embd/n_head);
+    if (arch == LLM_ARCH_RWKV6QWEN2 || arch == LLM_ARCH_RWKV7 || arch == LLM_ARCH_ARWKV7) {
+        const uint32_t head_size = 64;
+        ms.add_kv(LLM_KV_WKV_HEAD_SIZE, head_size);
+        ms.add_kv(LLM_KV_TOKEN_SHIFT_COUNT, arch == LLM_ARCH_RWKV7 ? uint32_t(2) : uint32_t(1));
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, arch == LLM_ARCH_RWKV6QWEN2 ? uint32_t(0) : n_embd / head_size);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_embd / head_size);
+        for (const auto key : {LLM_KV_ATTENTION_DECAY_LORA_RANK, LLM_KV_ATTENTION_ICLR_LORA_RANK,
+                               LLM_KV_ATTENTION_VALUE_RESIDUAL_MIX_LORA_RANK, LLM_KV_ATTENTION_GATE_LORA_RANK}) {
+            ms.add_kv(key, uint32_t(16));
+        }
+    } else {
+        ms.add_kv(LLM_KV_WKV_HEAD_SIZE, n_embd/n_head);
+    }
+    if (encoder_fixture(arch)) {
+        ms.add_kv(LLM_KV_TOKENIZER_TOKEN_TYPE_COUNT, uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_CAUSAL, false);
+        if (arch == LLM_ARCH_NOMIC_BERT_MOE) {
+            ms.add_kv(LLM_KV_MOE_EVERY_N_LAYERS, uint32_t(2));
+        }
+    }
     ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,         uint32_t(3));
 
     if (llm_arch_uses_clef_head(arch)) {
@@ -774,13 +813,13 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
     return true;
 }
 
+static bool test_returns_embeddings(const llama_model & model) {
+    return encoder_fixture(model.arch) || model.arch == LLM_ARCH_GEMMA_EMBEDDING2 || model.arch == LLM_ARCH_TINY_VOCA || llm_arch_uses_clef_head(model.arch);
+}
+
 // One CPU thread: the models are tiny, a second thread does not make them faster, and on a machine with fewer cores
 // than threads the spinning threads slow everything down (4 of them made --nextn 25 times slower on 3 cores, the
 // hosted macOS runner's).
-static bool test_returns_embeddings(const llama_model & model) {
-    return model.arch == LLM_ARCH_GEMMA_EMBEDDING2 || model.arch == LLM_ARCH_TINY_VOCA || llm_arch_uses_clef_head(model.arch);
-}
-
 static llama_context_params get_ctx_params(const llama_model & model, bool encode) {
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -853,13 +892,11 @@ static std::vector<float> get_test_outputs(
         common_batch_add(batch, tokens[pos], pos, {0}, true);
     }
     batch.n_tokens = n_tokens;
-    if (encode) {
-        if (llama_encode(lctx, batch)) {
-            llama_batch_free(batch);
-            throw std::runtime_error("failed to encode batch");
-        }
+    if ((encode || model->arch == LLM_ARCH_T5ENCODER) && llama_encode(lctx, batch)) {
+        llama_batch_free(batch);
+        throw std::runtime_error("failed to encode batch");
     }
-    if (llama_decode(lctx, batch)) {
+    if (model->arch != LLM_ARCH_T5ENCODER && llama_decode(lctx, batch)) {
         llama_batch_free(batch);
         throw std::runtime_error("failed to decode batch");
     }
@@ -880,6 +917,7 @@ static std::vector<float> get_test_outputs(
 
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
+        case LLM_ARCH_NOMIC_BERT_MOE:
         case LLM_ARCH_LLAMA4:
         case LLM_ARCH_GROK:
         case LLM_ARCH_QWEN2MOE:
@@ -1239,6 +1277,10 @@ static void save_model_file(const llama_model * model, const gguf_context * kv, 
     gguf_context_ptr out(gguf_init_empty());
     gguf_set_kv(out.get(), kv);
     for (const auto & named : model->tensors_by_name) {
+        // The Qwen2 variant omits the optional RWKV6 first-mix tensor.
+        if (model->arch == LLM_ARCH_RWKV6QWEN2 && named.first.find(".time_mix_first.") != std::string::npos) {
+            continue;
+        }
         if (gguf_find_tensor(out.get(), named.first.c_str()) < 0) {
             gguf_add_tensor(out.get(), named.second);
         }
@@ -1410,6 +1452,116 @@ static bool test_head_facts(const size_t seed) {
         drafting["experts"]["formats"] == own["experts"]["formats"];
 }
 #endif
+
+struct test_temp_directory {
+    std::filesystem::path directory;
+
+    explicit test_temp_directory(const char * prefix) {
+        std::random_device entropy;
+        do {
+            directory = std::filesystem::temp_directory_path() / (prefix + std::to_string(entropy()));
+        } while (!std::filesystem::create_directory(directory));
+    }
+
+    ~test_temp_directory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(directory, ignored);
+    }
+};
+
+// Read the same GGUF resident and from disk. An architecture only passes if the graph
+// reads file-backed weights, stays within budget and produces matching outputs.
+static int test_file_ssd(llm_arch target, size_t seed) {
+    struct io_log {
+        ggml_log_callback previous;
+        void * previous_data;
+        nlohmann::json counters;
+
+        io_log() {
+            llama_log_get(&previous, &previous_data);
+            llama_log_set([](ggml_log_level level, const char * text, void * data) {
+                auto & log = *static_cast<io_log *>(data);
+                const char prefix[] = "InferSSD SSD I/O ";
+                if (std::strncmp(text, prefix, sizeof(prefix) - 1) == 0) {
+                    log.counters = nlohmann::json::parse(text + sizeof(prefix) - 1, nullptr, false);
+                } else if (level >= GGML_LOG_LEVEL_ERROR) {
+                    log.previous(level, text, log.previous_data);
+                }
+            }, this);
+        }
+
+        ~io_log() { llama_log_set(previous, previous_data); }
+    } log;
+    test_temp_directory files("test-file-ssd-");
+    const auto path = (files.directory / "model.gguf").string();
+    const auto tokens = get_tokens(12, 128, seed);
+    const uint64_t budget = 2u << 20;
+    int tested = 0;
+    bool passed = true;
+    for (const auto arch : llm_arch_all()) {
+        if (target != LLM_ARCH_UNKNOWN && arch != target) {
+            continue;
+        }
+        if (!arch_supported(arch) && !encoder_fixture(arch) &&
+                arch != LLM_ARCH_RWKV6 && arch != LLM_ARCH_RWKV6QWEN2 && arch != LLM_ARCH_RWKV7 &&
+                arch != LLM_ARCH_ARWKV7 && arch != LLM_ARCH_CHAMELEON && arch != LLM_ARCH_GEMMA4) {
+            continue;
+        }
+        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA ||
+                            arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1 || arch == LLM_ARCH_T5ENCODER;
+        for (const bool moe : {false, true}) {
+            if ((moe && !moe_implemented(arch)) || (!moe && moe_mandatory(arch))) {
+                continue;
+            }
+            ++tested;
+            ggml_backend_dev_t devices[] = {nullptr};
+            auto params = llama_model_default_params();
+            params.devices = devices;
+            params.n_gpu_layers = 0;
+            params.use_extra_bufts = false;
+            params.progress_callback = silent_model_load_progress;
+            try {
+                {
+                    auto meta = get_gguf_ctx(arch, moe);
+                    size_t state = seed;
+                    llama_model_ptr model(llama_model_init_from_user(meta.get(), set_tensor_data, &state, params));
+                    if (!model) {
+                        throw std::runtime_error("could not construct GGUF fixture");
+                    }
+                    save_model_file(model.get(), meta.get(), path, false);
+                }
+                const auto evaluate = [&](uint64_t weight_budget) {
+                    params.ssd_weight_budget = weight_budget;
+                    llama_model_ptr model(llama_model_load_from_file(path.c_str(), params));
+                    if (!model) {
+                        throw std::runtime_error("GGUF load failed");
+                    }
+                    llama_context_ptr ctx(llama_init_from_model(model.get(), get_ctx_params(*model, encode)));
+                    if (!ctx) {
+                        throw std::runtime_error("context creation failed");
+                    }
+                    return get_test_outputs(model.get(), ctx.get(), tokens, encode);
+                };
+                const auto resident = evaluate(0);
+                log.counters = nullptr;
+                const auto direct = evaluate(budget);
+                const double error = nmse(resident, direct);
+                const auto & io = log.counters;
+                const bool ok = !direct.empty() && std::isfinite(error) && error <= 1e-4 && io.is_object() &&
+                    io.at("direct_read_calls") > 0 && io.at("direct_read_bytes") > 0 &&
+                    io.at("peak_weight_bytes") > 0 && io.at("peak_weight_bytes") <= budget &&
+                    io.at("weight_budget_bytes") == budget;
+                printf("%s %s: %s, %zu values, NMSE %.3g, I/O %s\n", llm_arch_name(arch),
+                       moe ? "MoE" : "dense", ok ? "OK" : "FAIL", direct.size(), error, io.dump().c_str());
+                passed = passed && ok;
+            } catch (const std::exception & e) {
+                fprintf(stderr, "%s %s: %s\n", llm_arch_name(arch), moe ? "MoE" : "dense", e.what());
+                passed = false;
+            }
+        }
+    }
+    return passed && tested > 0 ? 0 : 1;
+}
 
 // A file's NextN blocks are not part of the model. A model whose metadata counts one after its blocks
 // has the same blocks and logits, bit for bit, as the model without it; loaded from a file that also
@@ -2991,19 +3143,7 @@ static void test_engram_files(const llama_model * model, const gguf_context * kv
                               llama_model_params model_params, llama_context_params ctx_params,
                               const std::vector<llama_token> & tokens, const std::vector<float> & logits) {
     namespace fs = std::filesystem;
-    struct files_t {
-        fs::path directory;
-        files_t() {
-            std::random_device entropy;
-            do {
-                directory = fs::temp_directory_path() / ("test-dsv41-ple-" + std::to_string(entropy()));
-            } while (!fs::create_directory(directory));
-        }
-        ~files_t() {
-            std::error_code ignored;
-            fs::remove_all(directory, ignored);
-        }
-    } files;
+    test_temp_directory files("test-dsv41-ple-");
     fs::create_directory(files.directory / "tables");
     fs::create_directory(files.directory / "elsewhere");
 
@@ -3839,6 +3979,7 @@ int main(int argc, char ** argv) {
     bool nextn = false;
     bool engram_layouts = false;
     bool dense_ssd = false;
+    bool file_ssd = false;
     bool seq_rm_startup = false;
     bool keep_at = false;
     bool keep_random = false;
@@ -3856,6 +3997,10 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--engram-layouts") == 0) {
             engram_layouts = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--file-ssd") == 0) {
+            file_ssd = true;
             continue;
         }
         if (strcmp(argv[i], "--dense-ssd") == 0) {
@@ -3930,6 +4075,9 @@ int main(int argc, char ** argv) {
         }
         if (engram_layouts) {
             return test_engram_layouts(seed, log_level);
+        }
+        if (file_ssd) {
+            return test_file_ssd(arch, seed);
         }
         if (dense_ssd) {
             return test_dense_ssd(seed, log_level);
