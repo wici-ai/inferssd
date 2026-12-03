@@ -241,11 +241,10 @@ std::vector<float> mtmd_voxcpm2_speak(const char * path, const llama_model * mod
     auto * arena = llama_model_ssd_weights(model);
     clip_context_params clip_args{};
     clip_args.ssd_services = arena ? llama_ssd_context_services(ctx) : nullptr;
-    clip_args.use_gpu = use_gpu && llama_model_n_devices(model) > 0 && (!arena || clip_args.ssd_services);
     clip_args.flash_attn_type = static_cast<clip_flash_attn_type>(flash_attn);
-    if (llama_model_n_devices(model) > 0) {
-        clip_args.preferred_device = llama_model_get_device(model, 0);
-    }
+    clip_set_generator_device(clip_args, use_gpu && (!arena || clip_args.ssd_services), placement.n_gpu_layers,
+        llama_model_n_devices(model) > 0 ? llama_model_get_device(model, 0) : nullptr, nullptr,
+        mtmd_ssd_projector_mode::model_device_generator);
     const int width = llama_model_n_embd_inp(model);
     const int threads = llama_n_threads(ctx);
     const bool clone = !reference.empty();

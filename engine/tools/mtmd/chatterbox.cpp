@@ -618,13 +618,7 @@ std::vector<float> mtmd_chatterbox_speak(
     clip_context_params params {};
     params.ssd_services = llama_ssd_context_services(ctx);
     params.flash_attn_type = flash_attn ? CLIP_FLASH_ATTN_TYPE_AUTO : CLIP_FLASH_ATTN_TYPE_DISABLED;
-    params.use_gpu = use_gpu && placement.n_gpu_layers != 0 && llama_model_n_devices(model) > 0;
-    if (params.use_gpu) {
-        params.preferred_device = llama_model_get_device(model, 0);
-        if (ggml_backend_dev_type(params.preferred_device) == GGML_BACKEND_DEVICE_TYPE_META) {
-            params.preferred_device = placement.devices ? placement.devices[0] : nullptr;
-        }
-    }
+    clip_set_generator_device(params, use_gpu, model, placement);
     std::unique_ptr<clip_ctx, decltype(&clip_free)> projector(
             clip_init_chatterbox(path, params, llama_model_ssd_weights(model), width), clip_free);
     const bool multilingual = clip_audio_generator_tensor(projector.get(), "a.gen.t3.text_pos_emb") != nullptr;

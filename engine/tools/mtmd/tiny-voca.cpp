@@ -203,13 +203,7 @@ mtmd_tiny_voca_context * mtmd_tiny_voca_init(const char * path, const llama_mode
     result->threads = threads;
     clip_context_params clip{};
     clip.ssd_services = llama_ssd_context_services(ctx);
-    clip.use_gpu = projector_use_gpu && placement.n_gpu_layers != 0 && llama_model_n_devices(model) > 0;
-    if (clip.use_gpu) {
-        clip.preferred_device = llama_model_get_device(model, 0);
-        if (ggml_backend_dev_type(clip.preferred_device) == GGML_BACKEND_DEVICE_TYPE_META) {
-            clip.preferred_device = placement.devices ? placement.devices[0] : nullptr;
-        }
-    }
+    clip_set_generator_device(clip, projector_use_gpu, model, placement);
     auto * weights = llama_model_ssd_weights(model);
     result->projector.reset(clip_init_tiny_voca(path, clip, weights));
     mtmd_llama_weights indexed(path);

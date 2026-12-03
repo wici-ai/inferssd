@@ -62,18 +62,12 @@ std::vector<float> mtmd_lfm3a_speak(const char * path, const llama_model * model
         bool use_gpu, llama_flash_attn_type flash_attention, const std::string & prompt,
         int max_frames, float temperature, int top_k, float repetition, int repetition_window, uint32_t seed) {
     clip_context_params pp = {};
-    pp.use_gpu = use_gpu;
     pp.flash_attn_type = static_cast<clip_flash_attn_type>(flash_attention);
     auto * weights = llama_model_ssd_weights(model);
-    if (weights) {
-        pp.ssd_services = llama_ssd_context_services(ctx);
-        if (!pp.ssd_services) {
-            pp.use_gpu = false;
-        }
-    }
-    if (llama_model_n_devices(model) > 0) {
-        pp.preferred_device = llama_model_get_device(model, 0);
-    }
+    pp.ssd_services = weights ? llama_ssd_context_services(ctx) : nullptr;
+    clip_set_generator_device(pp, use_gpu && (!weights || pp.ssd_services), 0,
+        llama_model_n_devices(model) > 0 ? llama_model_get_device(model, 0) : nullptr, nullptr,
+        mtmd_ssd_projector_mode::independent_generator);
     clip_lfm3a_generation cfg;
     std::unique_ptr<clip_ctx, decltype(&clip_free)> clip(
         clip_init_lfm3a_generator(path, pp, weights, llama_model_n_embd_inp(model), cfg), clip_free);

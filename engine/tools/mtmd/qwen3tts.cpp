@@ -245,13 +245,7 @@ std::vector<float> mtmd_qwen3tts_speak(const char * projector_path, const llama_
     clip_context_params params{};
     params.ssd_services = llama_ssd_context_services(ctx);
     params.flash_attn_type = flash_attention ? CLIP_FLASH_ATTN_TYPE_ENABLED : CLIP_FLASH_ATTN_TYPE_DISABLED;
-    params.use_gpu = use_gpu && placement.n_gpu_layers != 0 && llama_model_n_devices(model) > 0;
-    if (params.use_gpu) {
-        params.preferred_device = llama_model_get_device(model, 0);
-        if (ggml_backend_dev_type(params.preferred_device) == GGML_BACKEND_DEVICE_TYPE_META) {
-            params.preferred_device = placement.devices ? placement.devices[0] : nullptr;
-        }
-    }
+    clip_set_generator_device(params, use_gpu, model, placement);
     bool has_speaker = false;
     const int width = llama_model_n_embd(model);
     std::unique_ptr<clip_ctx, decltype(&clip_free)> clip(
@@ -618,13 +612,7 @@ std::vector<float> mtmd_fish_tts_speak(const char * projector_path, const llama_
     clip_context_params params{};
     params.ssd_services = llama_ssd_context_services(ctx);
     params.flash_attn_type = flash_attention ? CLIP_FLASH_ATTN_TYPE_ENABLED : CLIP_FLASH_ATTN_TYPE_DISABLED;
-    params.use_gpu = use_gpu && placement.n_gpu_layers != 0 && llama_model_n_devices(model) > 0;
-    if (params.use_gpu) {
-        params.preferred_device = llama_model_get_device(model, 0);
-        if (ggml_backend_dev_type(params.preferred_device) == GGML_BACKEND_DEVICE_TYPE_META) {
-            params.preferred_device = placement.devices ? placement.devices[0] : nullptr;
-        }
-    }
+    clip_set_generator_device(params, use_gpu, model, placement);
     const int width = llama_model_n_embd(model);
     std::unique_ptr<clip_ctx, decltype(&clip_free)> clip(
             clip_init_fish_tts(projector_path, params, llama_model_ssd_weights(model), width, drama, !speaker_file.empty()), clip_free);

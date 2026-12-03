@@ -250,9 +250,7 @@ std::vector<float> mtmd_pockettts_speak(const char * projector_path, const llama
     clip_context_params params{};
     params.ssd_services = llama_ssd_context_services(ctx);
     params.flash_attn_type = CLIP_FLASH_ATTN_TYPE_DISABLED;
-    clip_set_generator_device(params, use_gpu, placement.n_gpu_layers,
-        llama_model_n_devices(model) > 0 ? llama_model_get_device(model, 0) : nullptr,
-        placement.devices ? placement.devices[0] : nullptr);
+    clip_set_generator_device(params, use_gpu, model, placement);
     const int width = llama_model_n_embd(model);
     audio_clip_ptr clip(clip_init_pockettts(projector_path, params, llama_model_ssd_weights(model), width, info), clip_free);
     pockettts_weights weights(clip.get(), info);

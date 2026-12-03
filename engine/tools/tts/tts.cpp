@@ -700,8 +700,13 @@ static std::optional<int> run_audio_generator(common_params params) {
         }
         params.n_parallel = chatterbox && arch == "llama" ? 2 : 1;
         common_ssd_enable_auto_host_limit(params);
-        mtmd_configure_ssd_projector_fit(params,
-            pockettts ? mtmd_ssd_projector_mode::pockettts : mtmd_ssd_projector_mode::generator);
+        auto projector_mode = mtmd_ssd_projector_mode::generator;
+        if (lfm3a) {
+            projector_mode = mtmd_ssd_projector_mode::independent_generator;
+        } else if (voxcpm2) {
+            projector_mode = mtmd_ssd_projector_mode::model_device_generator;
+        }
+        mtmd_configure_ssd_projector_fit(params, projector_mode);
         auto initialized = common_init_from_params(params);
         const auto * model = initialized->model();
         auto * ctx = initialized->context();
