@@ -900,6 +900,10 @@ struct llm_graph_qkv {
 };
 
 struct llm_graph_context {
+    ggml_tensor * draft_output_rows(ggml_tensor * hidden);
+    void build_dspark_output(const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden, ggml_tensor * base,
+            ggml_tensor * confidence_hidden = nullptr);
+
     const llm_arch arch;
 
     const llama_hparams & hparams;

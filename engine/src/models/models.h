@@ -397,11 +397,13 @@ private:
         ggml_tensor * kv;
     };
     attention_inputs build_attention_inputs(ggml_tensor * cur, ggml_tensor * inp_pos, int il, bool normalize_query) const;
+    ggml_tensor * build_raw_kv(ggml_tensor * cur, ggml_tensor * inp_pos, int il) const;
     ggml_tensor * build_attention_pools(llm_graph_input_dsv4_raw * inp_attn, const llama_kv_cache_dsv4_comp_context * cache,
             ggml_tensor * compressed_mask, ggml_tensor * top_k_mask, ggml_tensor * q, ggml_tensor * kv,
             ggml_tensor * sinks, float kq_scale, int64_t n_top_k, int il) const;
 
     void build_v4();
+    void build_draft();
     ggml_tensor * build_attention_v4(llm_graph_input_dsv4 * input, ggml_tensor * x, ggml_tensor * pos, int il) const;
     ggml_tensor * build_overlap_compressed_kv_from_state(
             ggml_tensor * kv_state, ggml_tensor * score_state, ggml_tensor * state_read_idxs, ggml_tensor * comp_pos,
@@ -653,9 +655,7 @@ struct llm_build_dflash : public llm_graph_context {
 
 private:
     ggml_tensor * build_dspark_input(const llama_model & model, ggml_tensor * tokens, ggml_tensor * embeddings);
-    ggml_tensor * draft_output_rows(ggml_tensor * hidden);
     void build_dspark_mla(const llama_model & model);
-    void build_dspark_output(const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden, ggml_tensor * base);
     void build_lilicorr_scores(const llama_model & model, ggml_tensor * tok_embd, ggml_tensor * anchors);
 };
 

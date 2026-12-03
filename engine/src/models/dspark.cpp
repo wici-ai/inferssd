@@ -121,8 +121,8 @@ void llm_build_dflash::build_dspark_mla(const llama_model & model) {
     build_dspark_output(model, res->t_inp_tokens, hidden, logits);
 }
 
-void llm_build_dflash::build_dspark_output(
-        const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden, ggml_tensor * base) {
+void llm_graph_context::build_dspark_output(
+        const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden, ggml_tensor * base, ggml_tensor * confidence_hidden) {
     const int64_t blocks = ubatch.n_seqs_unq;
     GGML_ASSERT(blocks > 0 && base->ne[1] % blocks == 0 && n_tokens % blocks == 0);
     const int64_t block_size = base->ne[1] / blocks;
@@ -178,7 +178,8 @@ void llm_build_dflash::build_dspark_output(
 
         ggml_tensor * confidence = nullptr;
         if (model.dspark_conf_proj) {
-            auto * features = ggml_concat(ctx0, ggml_cont(ctx0, block_rows(hidden, pos)), markov, 0);
+            auto * features = ggml_concat(ctx0, ggml_cont(ctx0, block_rows(confidence_hidden ? confidence_hidden : hidden, pos)),
+                    markov, 0);
             confidence = build_lora_mm(model.dspark_conf_proj, features);
             if (model.dspark_conf_proj_b) {
                 confidence = ggml_add(ctx0, confidence, model.dspark_conf_proj_b);

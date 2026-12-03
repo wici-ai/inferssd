@@ -3616,7 +3616,8 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_CLOVER_MOE || model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_ZONOS3) {
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
-    if (model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41) {
+    if (model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41 ||
+            (model.arch == LLM_ARCH_DFLASH && model.hparams.dsv4_hc_mult > 0)) {
         // Bound both V4 graph layouts, including their compression and hyper-connection nodes.
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }

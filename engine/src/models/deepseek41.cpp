@@ -989,16 +989,23 @@ llm_build_deepseek4_family::attention_inputs llm_build_deepseek4_family::build_a
     q = ggml_rope_set_offset(q, n_embd_head - n_embd_head_rope);
     cb(q, "q", il);
 
-    // the sliding window KV, which every layer keeps for itself
+    return {qr, q, build_raw_kv(cur, inp_pos, il)};
+}
+
+ggml_tensor * llm_build_deepseek4_family::build_raw_kv(ggml_tensor * cur, ggml_tensor * inp_pos, int il) const {
+    const auto & layer = model.layers[il];
+    const int64_t n_embd_head = hparams.n_embd_head_k();
+    const int64_t n_embd_head_rope = hparams.n_rot();
+    const rope_cfg rc = layer_rope_cfg(il);
     ggml_tensor * kv = build_lora_mm(layer.wkv, cur);
     kv = build_norm(kv, layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
-    kv = ggml_reshape_3d(ctx0, kv, n_embd_head, 1, nt);
+    kv = ggml_reshape_3d(ctx0, kv, n_embd_head, 1, cur->ne[1]);
     kv = ggml_rope_ext(ctx0, kv, inp_pos, nullptr, n_embd_head_rope, rope_type, rc.n_ctx_orig,
             rc.base, rc.scale, rc.ext_factor, rc.attn_factor, rc.beta_fast, rc.beta_slow);
     kv = ggml_rope_set_offset(kv, n_embd_head - n_embd_head_rope);
     cb(kv, "kv", il);
 
-    return {qr, q, kv};
+    return kv;
 }
 
 ggml_tensor * llm_build_deepseek4_family::build_attention_v41(
@@ -1372,8 +1379,92 @@ void llm_build_deepseek4_family::build_v4() {
     ggml_build_forward_expand(gf, res->t_logits);
 }
 
+void llm_build_deepseek4_family::build_draft() {
+    auto * positions = build_inp_pos();
+    auto * attention = build_attn_inp_k_swa();
+    const bool single_pass = hparams.dsv4_hc_single_pass;
+
+    if (ubatch.embd && !ubatch.token) {
+        const int64_t width = hparams.n_embd_inp_enc();
+        auto features = std::make_unique<llm_graph_input_embd>(width);
+        features->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, width, n_tokens);
+        ggml_set_input(features->embd);
+        auto * fused = build_norm(build_lora_mm(model.fc, features->embd), model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
+        res->add_input(std::move(features));
+
+        for (int il = 0; il < n_layer; ++il) {
+            auto * cached = build_raw_kv(fused, positions, il);
+            if (attention->self_k_rot) {
+                cached = ggml_mul_mat_aux(ctx0, cached, attention->self_k_rot);
+            }
+            ggml_build_forward_expand(gf, attention->mctx->cpy_k(ctx0, cached, attention->get_k_idxs(), il));
+        }
+        res->t_embd = fused;
+        return;
+    }
+
+    attention->block_uniform = single_pass;
+    const auto * target = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
+    auto * embeddings = model.tok_embd ? model.tok_embd : target->tok_embd;
+    auto * output = model.output ? model.output : target->output;
+    auto input = std::make_unique<llm_graph_input_embd>(n_embd);
+    input->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    ggml_set_input(input->tokens);
+    res->t_inp_tokens = input->tokens;
+    auto * noise = ggml_get_rows(ctx0, embeddings, input->tokens);
+    res->add_input(std::move(input));
+
+    const int64_t hc = hparams.dsv4_hc_mult;
+    const float scale = 1.0f/sqrtf((float) hparams.n_embd_head_k());
+    auto * state = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, noise, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
+    ggml_tensor * previous_mix = nullptr;
+    for (int il = 0; il < n_layer; ++il) {
+        const auto & layer = model.layers[il];
+        ggml_tensor * attn_mix;
+        ggml_tensor * post;
+        ggml_tensor * comb;
+        build_hc_mixes(state, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, &attn_mix, &post, &comb, il);
+        auto * mix = single_pass ? previous_mix : attn_mix;
+        auto * attn_hidden = mix ? build_hc_pre(state, mix, il) :
+                ggml_cont(ctx0, ggml_view_2d(ctx0, state, n_embd, n_tokens, state->nb[2], 0));
+        attn_hidden = build_norm(attn_hidden, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+        auto tensors = build_attention_inputs(attn_hidden, positions, il, !single_pass);
+        auto * attended = build_attn(attention, nullptr, nullptr, nullptr, tensors.q, tensors.kv, tensors.kv,
+                nullptr, layer.attn_sinks, nullptr, scale, il);
+        attended = build_attention_tail(attended, positions, n_tokens, il);
+        state = build_hc_post(attended, state, post, comb, il);
+
+        build_hc_mixes(state, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, &previous_mix, &post, &comb, il);
+        auto * ffn_hidden = build_hc_pre(state, single_pass ? attn_mix : previous_mix, il);
+        ffn_hidden = build_norm(ffn_hidden, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+        auto * experts = build_moe_ffn(ffn_hidden, layer.ffn_gate_inp, layer.ffn_up_exps, layer.ffn_gate_exps,
+                layer.ffn_down_exps, layer.ffn_exp_probs_b, n_expert, n_expert_used, LLM_FFN_SILU,
+                hparams.expert_weights_norm, hparams.expert_weights_scale, (llama_expert_gating_func_type) hparams.expert_gating_func, il);
+        auto * shared = build_ffn(ffn_hidden, layer.ffn_up_shexp, nullptr, nullptr, layer.ffn_gate_shexp, nullptr,
+                nullptr, layer.ffn_down_shexp, nullptr, nullptr, nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+        state = build_hc_post(ggml_add(ctx0, experts, shared), state, post, comb, il);
+    }
+
+    if (!single_pass) {
+        auto * flat = ggml_reshape_2d(ctx0, state, n_embd*hc, n_tokens);
+        auto * mixes = build_lora_mm(model.hc_head_fn, ggml_rms_norm(ctx0, flat, norm_rms_eps));
+        auto * head = dsv41_hc_affine(ctx0, mixes, model.hc_head_scale, model.hc_head_base);
+        previous_mix = ggml_scale_bias(ctx0, ggml_sigmoid(ctx0, head), 1.0f, hparams.dsv4_hc_eps);
+    }
+    res->t_embd = build_hc_pre(state, previous_mix, -1);
+    auto * hidden = draft_output_rows(build_norm(res->t_embd, model.output_norm, nullptr, LLM_NORM_RMS, -1));
+    auto * logits = build_lora_mm(output, hidden);
+    cb(logits, "result_output", -1);
+    build_dspark_output(model, res->t_inp_tokens, hidden, logits,
+            model.dspark_conf_proj ? draft_output_rows(res->t_embd) : nullptr);
+}
+
 llm_build_deepseek4_family::llm_build_deepseek4_family(const llama_model & model, const llm_graph_params & params) :
     llm_graph_context(params), model(model) {
+    if (arch == LLM_ARCH_DFLASH) {
+        build_draft();
+        return;
+    }
     if (arch == LLM_ARCH_DEEPSEEK4) {
         build_v4();
         return;
@@ -1405,6 +1496,11 @@ llm_build_deepseek4_family::llm_build_deepseek4_family(const llama_model & model
         if (model.engram_index(il) >= 0 && ubatch.token) {
             inpL = build_engram(inpL, build_inp_engram(il), il);
             cb(inpL, "engram_out", il);
+        }
+
+        if (size_t(il) < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            res->t_layer_inp[il] = dsv41_hc_mean(ctx0, inpL);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
         }
 
         ggml_tensor * residual = inpL;

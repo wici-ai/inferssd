@@ -167,7 +167,7 @@ static void build_dflash2_selector(
     ggml_build_forward_expand(g.gf, packed);
 }
 
-ggml_tensor * llm_build_dflash::draft_output_rows(ggml_tensor * hidden) {
+ggml_tensor * llm_graph_context::draft_output_rows(ggml_tensor * hidden) {
     // During graph reservation only the trained block needs vocabulary projection.
     const int64_t blocks = ubatch.n_seqs_unq;
     GGML_ASSERT(blocks > 0 && n_tokens % blocks == 0);
