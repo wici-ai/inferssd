@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+namespace ssd { namespace host { class context_client; } }
+
 // Whether a GPU's backend streams the weights a context keeps in host memory to it (the SSD provider's transport):
 // a discrete GPU of such a backend can run every layer while its memory holds only some of them.
 bool llama_ssd_device_streams(ggml_backend_dev_t dev);
@@ -39,12 +41,17 @@ public:
         std::string path;
         const void * base;
         size_t bytes;
+        int indexed_fd;
     };
-    void add_file(std::string path, const void * base, size_t bytes) { files_.push_back({std::move(path), base, bytes}); }
+    void add_file(std::string path, const void * base, size_t bytes, int indexed_fd = -1) {
+        files_.push_back({std::move(path), base, bytes, indexed_fd});
+    }
     const std::vector<file> & files() const { return files_; }
     // drops the file pages behind host bytes of the model's mapping (nothing for other memory): a layer's mapped pages
     // go once a device or pinned copy holds its matrices, read from the file again if it streams from them later
     void set_drop_pages(std::function<void(const void *, size_t)> drop) { drop_pages = std::move(drop); }
+    // A verified source can fill a new CPU-addressable device buffer without touching its file mapping.
+    void set_resident_loader(std::function<bool(ggml_tensor *)> load) { load_resident = std::move(load); }
     // the order the layers are held in, once every matrix is added
     void finish();
 
@@ -65,10 +72,14 @@ public:
 
     // holds the next layers in order while their copies fit in `budget` bytes of the device's memory: the bytes held
     // anew; a layer held gives up its pinned copy. The work queued on the device must not read the matrices meanwhile.
-    size_t hold(size_t budget);
+    // An optional device admission can recheck other live limits before each copy.
+    size_t hold(size_t budget, void * host, ssd::host::context_client * shared_room = nullptr,
+            const std::function<bool(size_t)> & admit_device = {});
     // a pinned copy of the next streamed layer without one, the last in order first (the last to be held again): false
     // when there is none or it cannot be had
     bool pin_next();
+    // Admit copies through the same host cache ledger used for model pages and experts.
+    size_t pin_available(ssd::host::context_client & host);
     // gives back held layers, the last held first, until `bytes` of device memory are free again: the bytes given
     // back. The work queued on the device must be complete.
     size_t give_back(size_t bytes);
@@ -88,6 +99,7 @@ private:
     };
     ggml_backend_dev_t dev = nullptr;
     std::vector<layer> layers;     // by layer index
+    std::function<bool(ggml_tensor *)> load_resident;
     std::vector<size_t> order;     // indices into layers, the order they are held in
     size_t n_held = 0;             // a prefix of order
     std::function<void(const void *, size_t)> drop_pages;

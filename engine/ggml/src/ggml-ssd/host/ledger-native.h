@@ -69,6 +69,8 @@ bool process_use(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 #if defined(_WIN32)
 // The process's commit (PrivateUsage), which the kernel holds against a job's memory limits.
 bool commit_use(uint64_t & bytes);
+// The OS currently available commit without assuming pagefile growth.
+bool commit_available(uint64_t & bytes);
 // The video memory the process holds in the local segments of discrete adapters, which WDDM charges to its
 // commit. An adapter is discrete when it also has a non-local segment group and is not an indirect display adapter,
 // which reports the memory of the adapter it renders on; 0 without one.
@@ -76,6 +78,21 @@ bool device_commit(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 // The video memory the process may still allocate in the local segments of the discrete adapters it holds memory on
 // (each one's budget less its usage), which WDDM will charge to its commit when it does; 0 without one.
 bool device_claimable(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
+// Placement room on one matched discrete WDDM device, including a selected device with no local usage yet.
+// False means the PCI identity or WDDM query was unavailable. True with 0 bytes means a budget is exhausted.
+bool device_placement_room(uint64_t & bytes, const char * pci_bus_id);
+// Host room after charging an exact, additional device allocation plan to WDDM commit.
+bool available_after_device_fit(uint64_t & bytes, uint64_t pending_commit);
+
+constexpr uint64_t device_placement_room(uint64_t budget, uint64_t usage, uint64_t commit_room) noexcept {
+    return std::min(budget > usage ? budget - usage : uint64_t{0}, commit_room);
+}
+
+constexpr uint64_t host_placement_room(uint64_t physical_room, uint64_t commit_room,
+        uint64_t pending_device_commit) noexcept {
+    return std::min(physical_room, commit_room > pending_device_commit ? commit_room - pending_device_commit : 0);
+}
+
 #endif
 // Memory available to a new allocation (the system term before the floor).
 bool available(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());

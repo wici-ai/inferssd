@@ -505,7 +505,7 @@ def test_recorded_model_runtime_and_drive_facts(tmp_path):
 def test_live_strategy_facts(tmp_path):
     root = tmp_path / "root"
     commands = {
-        SMI_GPUS: Command(0, "0, GPU-aaaa, 30000\n"),
+        SMI_GPUS: Command(0, "0, GPU-aaaa, 30000, [N/A]\n"),
         SMI_APPS: Command(0, ""),
     }
     commands.update(linux_tree(root, gpu=False))

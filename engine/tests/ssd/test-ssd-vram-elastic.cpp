@@ -262,6 +262,35 @@ int main() {
             std::printf("case=engine_pass_exact status=PASS device_bytes=%zu->%zu\n",large,small);
         }
     }
+    // An exhausted device allocation in a cold grouped layer is optional. No lease or GPU jobs can be exposed
+    // for this layer, and the next pass must be able to reserve the same engine again.
+    {
+        tier t(20*stride, inputs.tier_policy());int slot=-1;
+        t.begin(21,1,true);lifecycle_prepare(t,&key,1,&slot);t.finish(output.data(),256);
+        if(unified)t.begin(21,2,true);
+        if(t.group){
+            t.begin(21,0,false);
+            t.reserve_prefill_engine(64);
+            require(t.group_rows==64,"could not prime the grouped engine with its fixed scratch");
+            require(ggml_cuda_oom_reclaimer_inject_failures(t.device,256),"could not arm grouped OOM injection");
+            t.reserve_prefill_engine(128);
+            require(ggml_cuda_oom_reclaimer_inject_failures(t.device,0),"could not reset grouped OOM injection");
+            ssd_vram_prefill_lane lane{};
+            t.prepare_prefill(&key,1,&slot);
+            t.lane(lane);
+            require(t.group_reserve_refused && t.group_rows==0 && t.group_api->device_bytes(t.group)==0 &&
+                    t.engine_held==t.decode_engine_device.load(),"declined grouped prefill retained its partial allocation");
+            require(slot==-1 && !t.prefill_live && !t.prefill_generation && !t.transient_prefill_available() &&
+                    lane.engine==SSD_VRAM_PREFILL_ENGINE_NONE,"declined grouped prefill advertised a GPU lease or lane");
+            t.reserve_prefill_engine(64);
+            t.prepare_prefill(&key,1,&slot);
+            t.lane(lane);
+            require(!t.group_reserve_refused && t.group_rows==64 && lane.engine==SSD_VRAM_PREFILL_ENGINE_BATCHED,
+                    "a new grouped pass could not recover after memory pressure");
+            t.cancel_prefill();
+            std::printf("case=engine_optional_oom_recovery status=PASS\n");
+        }
+    }
     inputs.set("tier.demand_reclaim", "0");
     inputs.set("tier.max_slots", "53");
 

@@ -399,7 +399,7 @@ int main() {
     //              4 SSD transients (11..14, forcing 3 ping-pong bank swaps) + host seed (15) + post_norm ----
     if (provider->api->begin(tier, 1, 0, 0, err, sizeof(err))) { fail(err); }
     if (provider->elastic->reserve_pass(tier, tokens, err, sizeof(err))) { fail(err); }
-    if (provider->elastic->reserve_accumulate(tier, tokens, err, sizeof(err))) { fail(err); }
+    if (provider->elastic->reserve_accumulate(tier, tokens, tokens, err, sizeof(err))) { fail(err); }
     if (!provider->prefill->transient_available(tier)) { fail("prefill transient scratch unavailable"); }
 
     std::vector<ssd_vram_request> pre_reqs(experts);

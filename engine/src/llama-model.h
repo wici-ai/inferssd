@@ -9,6 +9,7 @@
 
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -710,8 +711,10 @@ struct llama_model {
     // whether a weight's bytes are the model's file mapping (mmap): reading them brings file pages into the page cache
     bool file_mapped(const ggml_tensor * t) const;
 
-    // the layers' matrices an SSD context homes (llama_model_params::ssd_homes), nullptr when there are none
+    // Incrementally placed matrices and model file ranges used by the GPU transport.
     llama_dense_homes * dense_homes() const;
+    const std::set<const ggml_tensor *> & file_stream_matrices() const;
+    struct ggml_ssd_weights * ssd_weights() const;
 
     std::string arch_name() const;
     std::string type_name() const;
@@ -727,6 +730,7 @@ struct llama_model {
     llama_split_mode split_mode() const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+    uint64_t ssd_deferred_bytes() const;
 
     // total number of parameters in the model
     uint64_t n_elements() const;

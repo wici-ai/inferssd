@@ -185,11 +185,35 @@ int main(int argc, char ** argv) {
     CHECK(pread_some(-1, buffer.data, 4096, 0) == -EBADF);
     CHECK(!identity(-1, unused) && !file_size(-1, bytes) && !is_direct(-1));
 
+    errno = 0;
+    CHECK(duplicate_fd(-1, &error) < 0 && errno == EBADF && !error.empty());
+    CHECK(map_readonly(-1, 1) == nullptr && errno == EBADF);
+    CHECK(map_readonly(fd_a, 0) == nullptr && errno == EINVAL);
+    CHECK(map_readonly(fd_a, size + 1) == nullptr && errno == EINVAL);
+
+    const int direct_copy = duplicate_fd(fd, &error);
+    const int buffered_copy = duplicate_fd(fd_a, &error);
+    CHECK(direct_copy >= 0 && direct_copy != fd);
+    CHECK(buffered_copy >= 0 && buffered_copy != fd_a);
+    void * view = map_readonly(fd_a, size);
+    CHECK(view != nullptr);
+
     close_fd(fd);
     CHECK(!is_direct(fd));
     CHECK(pread_some(fd, buffer.data, 4096, 0) == -EBADF);
     close_fd(fd_a);
     close_fd(fd_b);
+
+    CHECK(is_direct(direct_copy) && direct_alignment(direct_copy) == alignment);
+    CHECK(!is_direct(buffered_copy));
+    CHECK(identity(direct_copy, again) && again == direct_id);
+    CHECK(identity(buffered_copy, again) && again == buffered_id);
+    CHECK(pread_exact(direct_copy, buffer.data, unit, unit) && matches(buffer.data, unit, unit, 1));
+    CHECK(pread_exact(buffered_copy, raw.data(), 31, size - 31) && matches(raw.data(), 31, size - 31, 1));
+    close_fd(direct_copy);
+    close_fd(buffered_copy);
+    CHECK(view && matches(static_cast<const unsigned char *>(view), size, 0, 1));
+    CHECK(unmap_view(view, size));
 
     std::error_code ignored;
     fs::remove_all(dir, ignored);
