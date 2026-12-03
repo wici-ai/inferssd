@@ -865,14 +865,17 @@ common_ssd_weight_plan common_auto_weight_plan(const common_params & params,
     uint64_t projector = 0;
     bool partial_projector = false;
     if (!params.mmproj.path.empty()) {
-        projector = llama_gguf_weight_bytes(params.mmproj.path);
-        if (params.mmproj_use_gpu && params.ssd_projector_fit) {
-            if (const auto placed = params.ssd_projector_fit(room)) {
-                projector -= std::min(projector, placed->resident_bytes);
-                device_commit += placed->device_commit_bytes;
-                // Incremental GPU/host placement uses the projector's file-backed buffers.
-                partial_projector = placed->resident_bytes < placed->tensor_bytes;
+        const auto placed = params.ssd_projector_fit ? params.ssd_projector_fit(room) : std::nullopt;
+        if (placed) {
+            projector = placed->host_bytes;
+            device_commit += placed->device_commit_bytes;
+            partial_projector = placed->requires_streaming;
+            if (placed->companion_bytes > UINT64_MAX - companion_weight_bytes) {
+                throw std::runtime_error("companion weights exceed the supported size range");
             }
+            companion_weight_bytes += placed->companion_bytes;
+        } else {
+            projector = llama_gguf_weight_bytes(params.mmproj.path);
         }
     }
 
