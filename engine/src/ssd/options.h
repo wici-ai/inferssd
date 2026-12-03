@@ -12,6 +12,7 @@
 
 #include <memory>
 #include <map>
+#include <unordered_set>
 
 struct llama_ssd_options {
     ssd::settings::snapshot settings;
@@ -43,7 +44,8 @@ struct llama_ssd_context {
     std::unique_ptr<void, llama_ssd_source_delete> gpu_transport;
     ssd::stream::runtime stream;
 
-    explicit llama_ssd_context(const llama_ssd_options & options);
+    explicit llama_ssd_context(const llama_ssd_options & options,
+        const std::unordered_set<std::string> & gguf_routed_tensors = {});
     struct device_binding {
         std::unique_ptr<ssd::host::context_client> host;
         ssd::runtime_services services;

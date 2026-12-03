@@ -211,7 +211,8 @@ size_t llama_ssd_schema_json(char * output, size_t size) {
     return required;
 }
 
-llama_ssd_context::llama_ssd_context(const llama_ssd_options & options)
+llama_ssd_context::llama_ssd_context(const llama_ssd_options & options,
+        const std::unordered_set<std::string> & gguf_routed_tensors)
     : settings(options.settings), debug(options.debug), stream(services) {
     // Every SSD context measures host memory, with routed experts or without: the context size
     // the engine fits (llama_context::fit_context) and the expert caches both take its reading.
@@ -221,12 +222,14 @@ llama_ssd_context::llama_ssd_context(const llama_ssd_options & options)
     host = std::move(registered.value);
     if (!settings.sources()->empty()) {
 #if defined(LLAMA_SSD_STORE)
-        auto opened = ssd::store::source_index::open(*settings.sources());
+        const auto * selected = gguf_routed_tensors.empty() ? nullptr : &gguf_routed_tensors;
+        auto opened = ssd::store::source_index::open(*settings.sources(), selected);
         if (!opened) { throw std::runtime_error(opened.error); }
         sources = opened.value->view();
         source_owner = std::unique_ptr<void, llama_ssd_source_delete>(opened.value.release(),
             llama_ssd_source_delete{[](void * value) noexcept { delete static_cast<ssd::store::source_index *>(value); }});
 #else
+        GGML_UNUSED(gguf_routed_tensors);
         throw std::runtime_error("SSD experts require LLAMA_SSD_STORE=ON");
 #endif
     }

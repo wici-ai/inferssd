@@ -1,22 +1,25 @@
 #include "ssd/cpu-sink.h"
-#include "ssd/cpu-sink-internal.h"
-#include "ssd/runtime.h"
-#include "ssd/testing.h"
-#include "ggml-ssd/gpu/provider.h"
-#include "ggml-ssd/settings/settings.h"
+
+#include "../../ggml-impl.h"
 #include "ggml-ssd/gpu-tier-settings.h"
-#include "ggml-ssd/telemetry/telemetry.h"
-#include "ggml-ssd/place/runtime-policy.h"
-#include "ggml-ssd/host/page-lock.h"
+#include "ggml-ssd/gpu/provider.h"
+#include "ggml-ssd/gpu/vram-tier-api.h"
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/host/expert-cache.h"
-#include "ggml-ssd/gpu/vram-tier-api.h"
+#include "ggml-ssd/host/page-lock.h"
 #include "ggml-ssd/io/read-ring.h"
+#include "ggml-ssd/place/runtime-policy.h"
 #include "ggml-ssd/platform/file.h"
 #include "ggml-ssd/platform/memory.h"
 #include "ggml-ssd/platform/threads.h"
+#include "ggml-ssd/settings/settings.h"
+#include "ggml-ssd/telemetry/telemetry.h"
+#include "inkling-buffer-pool.h"
+#include "inkling-resident.h"
+#include "ssd/cpu-sink-internal.h"
+#include "ssd/runtime.h"
+#include "ssd/testing.h"
 #include "vec.h"
-#include "../../ggml-impl.h"
 
 #include <algorithm>
 #include <array>
@@ -27,26 +30,25 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdarg>
-#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <functional>
+#include <iomanip>
 #include <limits>
+#include <locale>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 #include <string>
-#include <sstream>
-#include <iomanip>
-#include <locale>
 #include <thread>
 #include <vector>
-
 
 static void sink_error(char * dst, size_t size, const char * message) {
     if (dst && size) {
@@ -916,6 +918,8 @@ struct ssd_cpu_sink {
         double register_us = 0, release_us = 0;
     } slot_imports;
     // A diagnostic switch for A/B runs; on by default.
+    std::atomic<bool>                 inkling_resident_locked{ false };
+    inkling_buffer_pool               resident_buffers;
     const bool host_gpu_enabled = true;
     std::vector<uint8_t> staged_quant_hidden;
     const bool profile_enabled;
@@ -1096,7 +1100,11 @@ struct ssd_cpu_sink {
             cache.before_release = [](void * p) { static_cast<sink_vram *>(p)->wait_deferred(); };
             cache.before_release_arg = &vram;
         }
-        cache.before_discard = [](void * p, size_t first, size_t count) { static_cast<ssd_cpu_sink *>(p)->host_unlock(first, count); };
+        cache.before_discard = [](void * p, size_t first, size_t count) {
+            auto * sink = static_cast<ssd_cpu_sink *>(p);
+            sink->resident_buffers.clear();
+            sink->host_unlock(first, count);
+        };
         cache.before_discard_arg = this;
         vram.ram_slot_locked = [this](int entry) { return entry >= 0 && host_lock.is_locked(size_t(entry)); };
         lookahead.enabled = configuration.policy.prefill_lookahead;
@@ -1106,6 +1114,7 @@ struct ssd_cpu_sink {
             auto * sink = static_cast<ssd_cpu_sink *>(p);
             sink->prefetch_wait_reads();
             sink->lookahead_unmap();
+            sink->resident_buffers.clear();
         };
         cache.before_unmap_arg = this;
         if (role_major && !early_up_gate) {
@@ -1172,6 +1181,9 @@ struct ssd_cpu_sink {
     // Runs a reclaimer's step with the caches safe to change: as it is on the thread in a run of this sink, and on any
     // other thread under the run lock with the prefetch drained, as every entry runs.
     template<class F> bool quiescent(F && step) {
+        if (inkling_resident_locked.load()) {
+            return false;
+        }
         if (run_mutex.held()) { return step(); }
         std::lock_guard<sink_run_mutex> serial(run_mutex); prefetch_drain();
         return step();
@@ -1632,6 +1644,12 @@ struct ssd_cpu_sink {
                     (unsigned long long) ledger_refusals, (unsigned long long) cache.cgroup_rejections,
                     (unsigned long long) cache.system_rejections, (unsigned long long) l.margin_updates);
         }
+        if (resident_buffers.imports) {
+            GGML_LOG_INFO("[ssd_inkling_resident] imported=%llu reused=%llu\n",
+                          (unsigned long long) resident_buffers.imports, (unsigned long long) resident_buffers.hits);
+        }
+        resident_buffers.clear();
+        cache.before_logical_evict = nullptr;
         cache.before_unmap = nullptr;
         cache.before_release = nullptr; // vram is destroyed before cache
         cache.tier_held = nullptr;
@@ -4892,6 +4910,7 @@ extern "C" bool ssd_cpu_sink_vram_reserve(struct ssd_cpu_sink * sink, int expert
     catch (const std::exception & e) { sink_error(error, error_size, e.what()); return false; }
 }
 
+#include "inkling-resident.inc"
 extern "C" bool ssd_cpu_sink_preload(struct ssd_cpu_sink * sink, char * error, size_t error_size) {
     sink_error(error, error_size, "");
     if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }
@@ -4969,6 +4988,9 @@ result<host::allocation_ticket> take_room_configured(ssd_cpu_sink * sink, const 
         if (sink) {
             if (sink->cache.ledger.client != value.host) {
                 return {{}, status::invalid, "host client does not own executor"};
+            }
+            if (sink->run_mutex.held() && sink->inkling_resident_locked.load() && pages == UINT64_MAX) {
+                return value.host->take(host_bytes, device_bytes);
             }
             std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
             if (pages != UINT64_MAX) { sink->cache.ledger.set_prefill_pages(pages); }

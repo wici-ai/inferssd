@@ -1,26 +1,27 @@
 #include "llama-context.h"
-#include "llama-node-name.h"
 
-#include "ggml.h"
-#include "llama-arch.h"
-#include "llama-impl.h"
-#include "llama-batch.h"
-#include "ssd/cpu-runtime.h"
-#include "ssd/model-adapter.h"
-#include "ssd/host-gather.h"
-#include "ssd/dense-homes.h"
 #include "ggml-ssd/gpu/shared-memory.h"
 #include "ggml-ssd/host/ledger-native.h"
 #include "ggml-ssd/platform/file.h"
 #include "ggml-ssd/stream/cpu-weights.h"
+#include "ggml.h"
+#include "llama-arch.h"
+#include "llama-batch.h"
+#include "llama-ext.h"
+#include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
-#include "llama-ext.h"
+#include "llama-node-name.h"
 #include "llama.h"
+#include "ssd/cpu-runtime.h"
+#include "ssd/dense-homes.h"
+#include "ssd/host-gather.h"
+#include "ssd/inkling-resident-window.h"
+#include "ssd/model-adapter.h"
 
 #include <algorithm>
 #include <atomic>
@@ -28,9 +29,9 @@
 #include <cerrno>
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <cstdio>
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
@@ -45,6 +46,23 @@ namespace {
 
 static std::atomic<uint64_t> ssd_cpu_sink_context_epoch { 1 };
 
+std::unordered_set<std::string> packed_expert_names(const llama_model & model, const llama_ssd_options * options) {
+    std::unordered_set<std::string> names;
+    if (!llama_ssd_options_has_experts(options) ||
+            !llama_ssd::describe_experts(model.arch, model.hparams, -1).merged_gate_up) {
+        return names;
+    }
+    const auto n_weights = model.hparams.n_weight_layers() + model.hparams.n_mtp;
+    for (uint32_t il = 0; il < n_weights; ++il) {
+        const auto & layer = model.layers[il];
+        if (layer.ffn_gate_up_exps && layer.ffn_down_exps) {
+            names.emplace(layer.ffn_gate_up_exps->name);
+            names.emplace(layer.ffn_down_exps->name);
+        }
+    }
+    return names;
+}
+
 }
 
 llama_context::llama_context(
@@ -52,7 +70,7 @@ llama_context::llama_context(
               llama_context_params params) :
     model(model),
     ssd_runtime(params.ssd_options && !model.hparams.no_alloc ?
-        std::make_unique<llama_ssd_context>(*params.ssd_options) : nullptr),
+        std::make_unique<llama_ssd_context>(*params.ssd_options, packed_expert_names(model, params.ssd_options)) : nullptr),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd())) {
@@ -494,10 +512,14 @@ llama_context::llama_context(
                 using layers = std::vector<ssd::store::expert_layout::routed_layer>;
                 std::vector<std::pair<const ssd::runtime_services *, layers>> groups;
                 const auto epoch = ssd_cpu_sink_context_epoch.fetch_add(1, std::memory_order_relaxed);
-                for (uint32_t il = 0; il < model.hparams.n_layer_all(); ++il) {
+                const bool merged = llama_ssd::describe_experts(model.arch, model.hparams, -1).merged_gate_up;
+                const auto n_weights = merged ? model.hparams.n_weight_layers() + model.hparams.n_mtp : model.hparams.n_layer_all();
+                for (uint32_t il = 0; il < n_weights; ++il) {
                     const auto & layer = model.layers[il];
                     const bool ungated = model.arch == LLM_ARCH_ERGO && !layer.ffn_gate_exps;
-                    if (layer.ffn_up_exps && (layer.ffn_gate_exps || ungated) && layer.ffn_down_exps) {
+                    const auto * up = merged ? layer.ffn_gate_up_exps : layer.ffn_up_exps;
+                    const auto * gate = merged ? layer.ffn_gate_up_exps : layer.ffn_gate_exps;
+                    if (up && (gate || ungated) && layer.ffn_down_exps) {
                         const auto * target = &ssd_runtime->services_for(model.dev_layer(il));
                         auto group = std::find_if(groups.begin(), groups.end(),
                             [target](const auto & item) { return item.first == target; });
@@ -505,7 +527,7 @@ llama_context::llama_context(
                             groups.emplace_back(target, layers{});
                             group = std::prev(groups.end());
                         }
-                        group->second.push_back({ int32_t(il), { layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps }, ungated });
+                        group->second.push_back({ int32_t(il), { up, gate, layer.ffn_down_exps }, ungated, merged });
                     }
                 }
                 if (groups.empty()) { throw std::runtime_error("the model has no routed expert layers"); }
@@ -2438,6 +2460,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         !dense_gpu_phase_gate_enabled ||
             (!dense_gpu_prefill_phase_active && ubatch.n_seq_tokens == 1));
 
+    inkling_resident::window resident_window;
+    const bool               request_resident = cpu_sink_cache_batch_decode && cpu_sink_runtime &&
+                                  model.arch == LLM_ARCH_INKLING2_LOOP && cpu_sink_decode_active &&
+                                  ubatch.n_tokens == 1 && ubatch.n_seqs_unq == 1 && ubatch.n_seq_id[0] == 1 &&
+                                  ubatch.pos[0] >= 0 && (gtype == LLM_GRAPH_TYPE_DECODER) &&
+                                  (!loras || loras->empty()) && resident_window.find_metal(sched.get());
+    bool began_resident_phase = false;
+    if (request_resident) {
+        ggml_backend_sched_synchronize(sched.get());
+        auto * registry = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+        cpu_sink_runtime->begin(registry, ubatch.pos[0], true, ubatch.seq_id[0][0]);
+        began_resident_phase = true;
+        resident_window.begin(sched.get(), *cpu_sink_runtime);
+    }
+
     auto * res = gf_res_prev.get();
     auto * gf  = res->get_gf();
     // a sequence that advances by more than one token: a prompt pass (a simple split counts each token a sequence
@@ -2450,7 +2487,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (dense_stream.phase != nullptr) {
         dense_stream.add(ubatch.n_tokens);
     }
-    if (!graph_reuse_disable && res->can_reuse(gparams)) {
+retry_resident_graph:
+    const bool old_main =
+        model.arch == LLM_ARCH_INKLING2_LOOP && ggml_graph_get_tensor(gf, "inkling_resident_role_0_0") != nullptr;
+    const bool compatible_main = inkling_resident::active ? old_main : !old_main;
+    if (compatible_main && !graph_reuse_disable && res->can_reuse(gparams) &&
+        (!inkling_resident::active || resident_window.restore(gf))) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
         res->prefetch_inputs(&ubatch);
 
@@ -2495,6 +2537,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             allocated = ggml_backend_sched_alloc_graph(sched.get(), gf);
         }
         if (!allocated) {
+            if (inkling_resident::active) {
+                resident_window.finish();
+                ggml_backend_sched_synchronize(sched.get());
+                ggml_backend_sched_reset(sched.get());
+                res->reset();
+                gf = res->get_gf();
+                goto retry_resident_graph;
+            }
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             // A refused graph is still parameterized but has no valid storage.
             // Drain before dropping metadata and prevent same-shape reuse on a
@@ -2529,7 +2579,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // Phase/token tracking is also required by a VRAM-only tier and by
     // zero-cache profiling. The runtime skips this when all are disabled.
-    if (cpu_sink_cache_batch_decode && cpu_sink_runtime) {
+    if (!began_resident_phase && cpu_sink_cache_batch_decode && cpu_sink_runtime) {
         // One begin per decode ubatch, on new and reused graphs: a token, or the rows a draft verification adds to
         // one sequence, named by its first position. Rows of several sequences decode without the caches' sequence.
         ggml_backend_sched_synchronize(sched.get());
@@ -2541,10 +2591,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             cache_decode, cache_decode ? ubatch.seq_id[0][0] : 0);
     }
     // a decode ubatch of several rows runs on the decode pool, the threads the sink's decode is sized for
+    if (inkling_resident::active) {
+        GGML_ASSERT(res->cpu_sink_nodes.empty());
+        resident_window.submitted = true;
+    }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1 && !cpu_sink_decode_active, mctx);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
+        resident_window.finish();
         discard_failed_graph();
         return nullptr;
     }
