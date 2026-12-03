@@ -6103,7 +6103,8 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         std::unordered_map<std::string, ggml_tensor *> scales_by_name;
         auto create_with_scale = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
                 const buft_list_t * buft_list_layer) -> ggml_tensor * {
-            const bool is_scale = tn.suffix && std::strcmp(tn.suffix, "scale") == 0;
+            const bool is_scale = tn.suffix &&
+                (std::strcmp(tn.suffix, "scale") == 0 || std::strcmp(tn.suffix, "input_scale") == 0);
             if (is_scale) {
                 const auto found = scales_by_name.find(tn.str());
                 if (found != scales_by_name.end()) { return found->second; }
@@ -6120,15 +6121,19 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             const auto op = llm_tensor_info_for(tn.tensor).op;
             if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID) { return tensor; }
 
-            const LLM_TN_IMPL factor(tn.arch, tn.tensor, "scale", tn.bid, tn.xid);
-            const auto name = factor.str();
-            if (!ml.get_tensor_meta(name.c_str()) && gguf_find_tensor(ml.metadata, name.c_str()) < 0) { return tensor; }
-            auto & scale = scales_by_name[name];
-            if (!scale) {
-                scale = ml.create_tensor(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list,
-                    buft_list_layer, factor, {1}, TENSOR_NOT_REQUIRED);
+            for (const char * suffix : {"scale", "input_scale"}) {
+                const LLM_TN_IMPL factor(tn.arch, tn.tensor, suffix, tn.bid, tn.xid);
+                const auto name = factor.str();
+                if (!ml.get_tensor_meta(name.c_str()) && gguf_find_tensor(ml.metadata, name.c_str()) < 0) { continue; }
+                auto & scale = scales_by_name[name];
+                if (!scale) {
+                    scale = ml.create_tensor(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list,
+                        buft_list_layer, factor, {1}, TENSOR_NOT_REQUIRED);
+                }
+                // input_scale calibrates quantization of the activation. The native
+                // mixed-precision matmul only applies the weight factor to its result.
+                if (scale && std::strcmp(suffix, "scale") == 0) { pimpl->weight_scales.emplace(tensor, scale); }
             }
-            if (scale) { pimpl->weight_scales.emplace(tensor, scale); }
             return tensor;
         };
         auto create_tensor = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) -> ggml_tensor * {

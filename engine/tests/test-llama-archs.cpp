@@ -1485,13 +1485,15 @@ static void save_row_scaled_weight(const llama_model & model, const gguf_context
         const ggml_tensor * w, bool fold) {
     GGML_ASSERT(w && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w));
     const size_t n_rows = size_t(w->ne[1] * w->ne[2]);
-    const size_t bytes = ggml_nbytes(w) + n_rows * sizeof(float) + 3 * (ggml_tensor_overhead() + GGML_MEM_ALIGN);
+    const size_t bytes = ggml_nbytes(w) + (n_rows + w->ne[2]) * sizeof(float) + 3 * (ggml_tensor_overhead() + GGML_MEM_ALIGN);
     ggml_context_ptr ctx(ggml_init({bytes, nullptr, false}));
     gguf_context_ptr file(gguf_init_empty());
     gguf_set_kv(file.get(), kv);
     auto * scale = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, w->ne[1], w->ne[2]);
     const std::string name = ggml_get_name(w);
-    const std::string scale_name = name.substr(0, name.rfind('.')) + ".scale";
+    const std::string stem = name.substr(0, name.rfind('.'));
+    const std::string scale_name = stem + ".scale";
+    const std::string input_scale_name = stem + ".input_scale";
     ggml_set_name(scale, scale_name.c_str());
     auto * weight = ggml_dup_tensor(ctx.get(), w);
     ggml_set_name(weight, name.c_str());
@@ -1507,12 +1509,16 @@ static void save_row_scaled_weight(const llama_model & model, const gguf_context
         }
     }
     for (const auto & [key, tensor] : model.tensors_by_name) {
-        if (key != scale_name && gguf_find_tensor(file.get(), key.c_str()) < 0) {
+        if (key != scale_name && key != input_scale_name && gguf_find_tensor(file.get(), key.c_str()) < 0) {
             gguf_add_tensor(file.get(), key == name ? weight : tensor);
         }
     }
     if (!fold) {
         gguf_add_tensor(file.get(), scale);
+        auto * input_scale = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, w->ne[2]);
+        ggml_set_name(input_scale, input_scale_name.c_str());
+        std::fill_n(static_cast<float *>(input_scale->data), w->ne[2], 0.625f);
+        gguf_add_tensor(file.get(), input_scale);
     }
     if (!gguf_write_to_file(file.get(), path.c_str(), false)) {
         throw std::runtime_error("failed to write " + path);
