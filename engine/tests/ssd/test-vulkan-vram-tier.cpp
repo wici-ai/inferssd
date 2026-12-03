@@ -649,6 +649,76 @@ int main() {
         provider->api->destroy(dtier);
     }
 
+    // ---- Test 7: Unfused up/gate fallback (mismatched up/gate quant types) with multi-expert breadth-first decode ----
+    {
+        const size_t mix_up_bytes   = ggml_row_size(GGML_TYPE_Q4_K, latent) * hidden;
+        const size_t mix_gate_bytes = ggml_row_size(GGML_TYPE_Q8_0, latent) * hidden;
+        const size_t mix_down_bytes = ggml_row_size(GGML_TYPE_Q8_0, hidden) * latent;
+        const size_t mix_exp_bytes  = mix_up_bytes + mix_gate_bytes + mix_down_bytes;
+        std::vector<uint8_t> mix_weights(2 * mix_exp_bytes);
+        for (int e = 0; e < 2; ++e) {
+            uint8_t * base = mix_weights.data() + size_t(e) * mix_exp_bytes;
+            std::memcpy(base, weights1.data() + size_t(e) * exp1_bytes, mix_up_bytes);
+            std::memcpy(base + mix_up_bytes, weights0.data() + size_t(e) * exp0_bytes + up0_bytes, mix_gate_bytes);
+            std::memcpy(base + mix_up_bytes + mix_gate_bytes, weights0.data() + size_t(e) * exp0_bytes + up0_bytes + gate0_bytes, mix_down_bytes);
+        }
+        const declared_layout mix_layout(latent, hidden, 2, {
+            { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
+        });
+
+        ssd::gpu::testing::tier_options mix_opts = opts;
+        mix_opts.max_slots = 4;
+        void * mtier = provider->testing->create(64ull << 20, &mix_opts, err, sizeof(err));
+        if (!mtier) { fail(err); }
+        if (provider->api->declare(mtier, &mix_layout.c, err, sizeof(err))) { fail(err); }
+
+        std::vector<ssd_vram_request> mreqs = {
+            make_request(0, 0, 0.7f, mix_up_bytes, mix_gate_bytes, mix_down_bytes),
+            make_request(0, 1, 0.3f, mix_up_bytes, mix_gate_bytes, mix_down_bytes),
+        };
+        if (provider->api->begin(mtier, 1, 1, 1, err, sizeof(err))) { fail(err); }
+        std::vector<int> mslots(2, -1);
+        if (provider->format->prepare(mtier, mreqs.data(), 2, mslots.data(), err, sizeof(err))) { fail(err); }
+        if (provider->format->launch(mtier, x_input.data(), size_t(latent) * sizeof(float), &act_swiglu, err, sizeof(err))) {
+            fail(err);
+        }
+        for (int e = 0; e < 2; ++e) {
+            const uint8_t * base = mix_weights.data() + size_t(e) * mix_exp_bytes;
+            int queued = 0;
+            if (provider->deferred->admit(mtier, &mreqs[size_t(e)], base, base + mix_up_bytes, base + mix_up_bytes + mix_gate_bytes, &queued, err, sizeof(err))) {
+                fail(err);
+            }
+            if (!queued) { fail("mixed-quant deferred admit did not queue expert"); }
+        }
+        std::vector<float> mout(2 * size_t(latent), 0.0f);
+        if (provider->api->finish(mtier, mout.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        ssd_vram_request mcomp[4] = {};
+        int32_t mabort[4] = {};
+        int mcol = 0;
+        if (provider->deferred->collect(mtier, SSD_VRAM_COLLECT_ALL, mcomp, mabort, 4, &mcol, err, sizeof(err))) { fail(err); }
+        if (mcol != 2 || mabort[0] || mabort[1]) { fail("mixed-quant deferred collect mismatch"); }
+
+        // Both experts are now resident; run 2-expert breadth-first decode with unfused up/gate.
+        if (provider->api->begin(mtier, 1, 2, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(mtier, mreqs.data(), 2, mslots.data(), err, sizeof(err))) { fail(err); }
+        if (mslots[0] < 0 || mslots[1] < 0) { fail("expected resident slots for mixed-quant unfused decode"); }
+        if (provider->format->launch(mtier, x_input.data(), size_t(latent) * sizeof(float), &act_swiglu, err, sizeof(err))) {
+            fail(err);
+        }
+        if (provider->api->finish(mtier, mout.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        for (int e = 0; e < 2; ++e) {
+            std::vector<float> ref;
+            expert_ref(up1[e], gate0[e], down0[e], x_input.data(), SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, nullptr, 0, ref);
+            for (auto & v : ref) { v *= mreqs[size_t(e)].weight; }
+            const double me = rel_l2(mout.data() + size_t(e) * latent, ref.data(), size_t(latent));
+            if (me > 5e-3) {
+                std::fprintf(stderr, "unfused mixed-quant decode expert=%d rel_l2=%g\n", e, me);
+                fail("unfused mixed-quant decode numerical mismatch");
+            }
+        }
+        provider->api->destroy(mtier);
+    }
+
     std::printf("VULKAN_VRAM_TIER_PASS prefill_rel_l2=%.6f copy_gbps=%.2f\n",
         pre_err, costs.pageable_us_per_mb > 0.0 ? 1e3 / costs.pageable_us_per_mb : 0.0);
     return 0;

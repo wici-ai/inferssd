@@ -15985,7 +15985,23 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     int submit_count = 0;
     uint64_t mul_mat_bytes = 0;
     uint64_t total_mul_mat_bytes = 0;
-    uint64_t mul_mat_bytes_per_submit = std::min(uint64_t(100*1000*1000), ctx->last_total_mul_mat_bytes / 40u);
+    // Small graphs (< 64 nodes and < 256 MB of matmul weights, e.g. per-layer MoE decode)
+    // record in microseconds and finish in sub-millisecond GPU time; avoid splitting them
+    // into many tiny vkQueueSubmits or sleeping on almost_ready_fence.
+    bool small_graph = false;
+    if (cgraph->n_nodes < 64) {
+        uint64_t graph_mul_mat_bytes = 0;
+        for (int k = 0; k < cgraph->n_nodes; ++k) {
+            const ggml_tensor * node = cgraph->nodes[k];
+            if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
+                graph_mul_mat_bytes += ggml_nbytes(node->src[0]);
+            }
+        }
+        small_graph = graph_mul_mat_bytes < uint64_t(256*1000*1000);
+    }
+    uint64_t mul_mat_bytes_per_submit = small_graph
+        ? 0
+        : std::min(uint64_t(100*1000*1000), ctx->last_total_mul_mat_bytes / 40u);
     uint64_t submit_flops = 0;
     const uint64_t max_flops_per_submit = ctx->device->max_flops_per_submit;
     for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -16203,7 +16219,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
 
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
-        bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
+        bool almost_ready = !small_graph && (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
         bool flops_submit = !vk_perf_logger_enabled && submit_flops >= max_flops_per_submit;
         bool submit = (submitted_nodes >= nodes_per_submit) ||
                       (mul_mat_bytes_per_submit != 0 && mul_mat_bytes >= mul_mat_bytes_per_submit) ||
