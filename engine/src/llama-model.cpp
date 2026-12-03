@@ -9124,7 +9124,8 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     // memory with system memory, succeeds and runs the weights across the bus.
     if (!ml.no_alloc) {
         std::map<ggml_backend_dev_t, size_t> gpu_weights;
-        for (auto & [buft, ctx_ptr] : ml.ctx_map) {
+        for (auto & [backing, ctx_ptr] : ml.ctx_map) {
+            const auto buft = backing.buft;
             ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
             if (dev == nullptr || ggml_backend_buft_is_host(buft) || ggml_get_first_tensor(ctx_ptr.get()) == nullptr) {
                 continue;
@@ -9159,14 +9160,15 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     pimpl->ctxs_bufs.reserve(n_max_backend_buffer);
     std::set<ggml_backend_buffer_t> mapped_bufs;   // the buffers over the mapping of the GGUF
 
-    for (auto & [buft, ctx_ptr] : ml.ctx_map) {
+    for (auto & [backing, ctx_ptr] : ml.ctx_map) {
+        const auto buft = backing.buft;
         ggml_context * ctx = ctx_ptr.get();
 
         // skip contexts without tensors
         if (ggml_get_first_tensor(ctx) == nullptr) {
             continue;
         }
-        if (pimpl->ssd_weights && ggml_backend_buft_is_host(buft)) {
+        if (pimpl->ssd_weights && !backing.ordinary_routed && ggml_backend_buft_is_host(buft)) {
             bind_file_weights(ctx_ptr);
             continue;
         }
@@ -9221,7 +9223,8 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
 #endif
         std::vector<ggml_backend_buffer_ptr> bufs;
-        if (ml.use_mmap && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if (ml.use_mmap && (use_mmap_buffer || backing.ordinary_routed) &&
+                buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
                 // only the mmap region containing the tensors in the model is mapped to the backend buffer
