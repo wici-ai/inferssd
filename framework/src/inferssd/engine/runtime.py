@@ -27,6 +27,7 @@ from inferssd.launch.typed import (
 )
 from inferssd.launch.types import LaunchInput, Output, Resolution
 from inferssd.platform.policy import Policy
+from inferssd.strategy.launch import WEIGHT_STREAMING_PLATFORMS
 
 
 class Runtime:
@@ -44,24 +45,32 @@ class Runtime:
         self.inputs, self.policy, self.host, self.emit = inputs, policy, host, emit
         self.configuration = configuration
         self.machine = machine
-        self.characteristics_text: Optional[tuple[Optional[str]]] = None
+        self.characteristics_text: dict[bool, Optional[str]] = {}
+        self.defer_profile = (
+            policy.platform in WEIGHT_STREAMING_PLATFORMS
+            and machine is not None
+            and machine.path is None
+            and not machine.reprofile
+        )
 
-    def characteristics(self, specification: Optional[LaunchSpec]) -> Optional[str]:
-        """The machine characteristics for SPECIFICATION's strategy, measured first if needed.
-
-        Measured once per runtime, before the first server is prepared.
-        """
+    def characteristics(
+        self, specification: Optional[LaunchSpec], *, benchmark: bool = True
+    ) -> Optional[str]:
+        """The machine characteristics for SPECIFICATION's strategy, cached within the runtime."""
         if self.machine is None or specification is None or not specification.strategy:
             return None
-        if self.characteristics_text is None:
+        if True in self.characteristics_text:
+            return self.characteristics_text[True]
+        if benchmark not in self.characteristics_text:
             platform, repo = self.policy.platform, self.inputs.repo
             resources = specification.resources
             binary = server_binary(platform, specification.binary, resources, repo, os.path.isfile)
             binary = os.path.realpath(binary) if binary else None
             probes = probe_paths(platform, binary, resources, repo, os.path.isfile)
-            text = machine_characteristics(self.machine, platform, specification.model, probes)
-            self.characteristics_text = (text,)
-        return self.characteristics_text[0]
+            self.characteristics_text[benchmark] = machine_characteristics(
+                self.machine, platform, specification.model, probes, benchmark=benchmark
+            )
+        return self.characteristics_text[benchmark]
 
     def resolve(
         self,
@@ -85,7 +94,9 @@ class Runtime:
         adapter = LiveArtifacts(
             inputs,
             host=self.host,
-            machine=self.characteristics(specification),
+            machine=(lambda benchmark: self.characteristics(specification, benchmark=benchmark))
+            if self.defer_profile
+            else self.characteristics(specification),
         )
         value = prepare(
             inputs,
@@ -148,8 +159,9 @@ class Runtime:
                 raise ValueError("owned Engine requires its exact health host and port")
             return value
 
-        # Measure the machine, if it must be, before the run directory exists.
-        self.characteristics(launch)
+        # Automatic desktop planning needs the model facts to know if it needs benchmarks.
+        if not self.defer_profile:
+            self.characteristics(launch)
         effects = NativeEffects(connect_host(host))
 
         def own(result: Resolution, path: str) -> OwnedProcess:

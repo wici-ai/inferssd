@@ -62,6 +62,7 @@ static std::initializer_list<enum llama_example> mmproj_examples = {
     LLAMA_EXAMPLE_MTMD,
     LLAMA_EXAMPLE_SERVER,
     LLAMA_EXAMPLE_CLI,
+    LLAMA_EXAMPLE_TTS,
 };
 
 static std::string read_file(const std::string & fname) {
@@ -343,7 +344,9 @@ struct handle_model_result {
 
 static handle_model_result common_params_handle_model(struct common_params_model & model,
                                                       const std::string          & bearer_token,
-                                                      bool                         offline) {
+                                                      bool                         offline,
+                                                      common_hf_file_role          role,
+                                                      bool                         auto_projector = false) {
     handle_model_result result;
 
     if (!model.docker_repo.empty()) {
@@ -358,7 +361,8 @@ static handle_model_result common_params_handle_model(struct common_params_model
         common_download_opts opts;
         opts.bearer_token = bearer_token;
         opts.offline = offline;
-        auto download_result = common_download_model(model, opts, true);
+        opts.hf_role = role;
+        auto download_result = common_download_model(model, opts, auto_projector);
 
         if (download_result.model_path.empty()) {
             LOG_ERR("error: failed to download model from Hugging Face\n");
@@ -555,7 +559,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         if (mtp && !params.speculative.draft.mparams.path.empty()) {
             shards.push_back(params.speculative.draft.mparams.path);
         }
-        exit(common_ssd_print_model_facts(params.ssd_model_facts, shards, mtp) ? 0 : 1);
+        exit(common_ssd_print_model_facts(params.ssd_model_facts, shards, mtp, params.mmproj.path) ? 0 : 1);
     }
 
     // TODO: Remove later
@@ -600,22 +604,25 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // handle model and download
     if (!skip_model_download) {
-        auto res = common_params_handle_model(params.model, params.hf_token, params.offline);
+        const bool auto_projector = !params.no_mmproj && params.mmproj.path.empty() &&
+                params.mmproj.url.empty() && params.mmproj.hf_repo.empty();
+        auto res = common_params_handle_model(params.model, params.hf_token, params.offline,
+                common_hf_file_role::model, auto_projector);
         if (params.no_mmproj) {
             params.mmproj = {};
-        } else if (res.found_mmproj && params.mmproj.path.empty() && params.mmproj.url.empty()) {
+        } else if (res.found_mmproj && auto_projector) {
             // optionally, handle mmproj model when -hf is specified
             params.mmproj = res.mmproj;
         }
         // only download mmproj if the current example is using it
         for (const auto & ex : mmproj_examples) {
             if (ctx_arg.ex == ex) {
-                common_params_handle_model(params.mmproj,    params.hf_token, params.offline);
+                common_params_handle_model(params.mmproj, params.hf_token, params.offline, common_hf_file_role::projector);
                 break;
             }
         }
-        common_params_handle_model(params.speculative.draft.mparams, params.hf_token, params.offline);
-        common_params_handle_model(params.vocoder.model,             params.hf_token, params.offline);
+        common_params_handle_model(params.speculative.draft.mparams, params.hf_token, params.offline, common_hf_file_role::draft);
+        common_params_handle_model(params.vocoder.model, params.hf_token, params.offline, common_hf_file_role::vocoder);
     }
 
     // An MTP head is part of the model: a head file is one of the model's files (an extra shard), not a draft model.
@@ -625,6 +632,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     }
 
     // model is required (except for server)
+    if (params.ssd_weight_budget && params.ssd_weight_auto_host_bytes) {
+        throw std::invalid_argument("SSD weight budget cannot be both explicit and automatic");
+    }
+
     // TODO @ngxson : maybe show a list of available models in CLI in this case
     if (params.model.path.empty() && ctx_arg.ex != LLAMA_EXAMPLE_SERVER && !skip_model_download && !params.usage && !params.completion) {
         throw std::invalid_argument("error: --model is required\n");
@@ -928,7 +939,7 @@ static void common_print_version() {
 // the version) need no compute backend. Given alone they are answered here, before the parser loads every backend, which
 // starts each GPU's driver; given with other arguments they are parsed as usual, where one can be another option's value.
 static void common_params_answer_query(int argc, char ** argv) {
-    if (argc < 2 || argc > 3) {
+    if (argc < 2) {
         return;
     }
     std::string arg = argv[1];
@@ -939,9 +950,20 @@ static void common_params_answer_query(int argc, char ** argv) {
         common_ssd_print_schema();
         exit(0);
     }
+    if (argc == 2 && arg == "--ssd-hub-plan") {
+        exit(common_print_hf_plan() ? 0 : 1);
+    }
+    if (argc == 3 && arg == "--ssd-projector-bytes") {
+        exit(common_ssd_print_projector_bytes(argv[2]) ? 0 : 1);
+    }
     // the model's extra shards may come from LLAMA_ARG_SHARD, which the parser reads
-    if (argc == 3 && arg == "--ssd-model-facts" && !getenv("LLAMA_ARG_SHARD")) {
-        exit(common_ssd_print_model_facts(argv[2]) ? 0 : 1);
+    if (arg == "--ssd-model-facts" && !getenv("LLAMA_ARG_SHARD")) {
+        if (argc == 3 && !getenv("LLAMA_ARG_MMPROJ")) {
+            exit(common_ssd_print_model_facts(argv[2]) ? 0 : 1);
+        }
+        if (argc == 5 && (std::strcmp(argv[3], "--mmproj") == 0 || std::strcmp(argv[3], "-mm") == 0)) {
+            exit(common_ssd_print_model_facts(argv[2], {}, false, argv[4]) ? 0 : 1);
+        }
     }
     if (argc == 2 && arg == "--version") {
         common_print_version();
@@ -1109,7 +1131,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         exit(0);
     }));
     add_opt(common_arg({"--ssd-model-facts"}, "FNAME",
-        "print the facts of the GGUF model FNAME, with its --shard/--ple files and, with --spec-type draft-mtp, the MTP head it drafts with (--spec-draft-model), as the engine would load it, as JSON, and exit: no weight is read, and given alone no backend starts",
+        "print the facts of the GGUF model FNAME, with its --shard/--ple files and, with --spec-type draft-mtp, the MTP head it drafts with (--spec-draft-model), including the tensor bytes and resolved files of an optional --mmproj, as JSON, and exit without reading weights",
         [](common_params & p, const std::string & value) { p.ssd_model_facts = value; }));
     add_opt(common_arg({"--ssd-decode-probe"},
         "load the model and context as for serving, but with every routed expert run by the CPU expert sink (vram.budget=0, prefetch.depth=0), then measure and exit without serving: "
@@ -1726,6 +1748,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("simplified sequence for samplers that will be used (default: %s)", sampler_type_chars.c_str()),
         [](common_params & params, const std::string & value) {
             params.sampling.samplers = common_sampler_types_from_chars(value);
+            params.sampling.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_SAMPLERS;
         }
     ).set_sampling());
     add_opt(common_arg(
@@ -2372,6 +2395,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_DIO"));
     add_opt(common_arg(
+        {"--ssd-weight-budget-mib"}, "N",
+        "place GGUF weights on SSD with a CPU staging budget of at least 2 MiB",
+        [](common_params & params, int value) {
+            if (value < 2) {
+                throw std::invalid_argument("SSD weight budget must be at least 2 MiB");
+            }
+            params.ssd_weight_budget = uint64_t(value) << 20;
+            params.ssd_enabled = true;
+        }));
+    add_opt(common_arg(
+        {"--ssd-weight-auto-host-bytes"}, "N",
+        "size SSD staging after native model placement, with at most N available host bytes",
+        [](common_params & params, const std::string & value) {
+#if defined(__APPLE__) || defined(_WIN32)
+            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
+                throw std::invalid_argument("automatic SSD host limit must be a byte count");
+            }
+            params.ssd_weight_auto_host_bytes = std::stoull(value);
+            params.ssd_enabled = true;
+#else
+            GGML_UNUSED(params);
+            GGML_UNUSED(value);
+            throw std::invalid_argument("automatic SSD weight placement requires Windows or macOS");
+#endif
+        }));
+    add_opt(common_arg(
         {"--defer-experts"},
         "defer expert mmap residency to reduce load-time host RSS",
         [](common_params & params) {
@@ -2379,6 +2428,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.warmup = false;
         }
     ).set_env("LLAMA_ARG_DEFER_EXPERTS"));
+    add_opt(common_arg(
+        {"--ssd-expert-fit-defaults"}, "JSON",
+        "optional launch defaults applied when native fitting selects grouped SSD experts",
+        [](common_params & params, const std::string & value) {
+            const auto defaults = json::parse(value, nullptr, false);
+            if (!defaults.is_object()) {
+                throw std::invalid_argument("SSD expert fit defaults must be a JSON object");
+            }
+            for (const auto & item : defaults.items()) {
+                if (item.key() == "place.costs" && item.value().is_string()) {
+                    params.ssd_expert_place_costs = item.value().get<std::string>();
+                } else if ((item.key() == "batch" || item.key() == "ubatch") &&
+                        item.value().is_number_unsigned() && item.value().get<uint64_t>() <= INT32_MAX) {
+                    auto & size = item.key() == "batch" ? params.ssd_expert_batch_default : params.ssd_expert_ubatch_default;
+                    size = item.value().get<uint32_t>();
+                } else {
+                    throw std::invalid_argument("invalid SSD expert fit default: " + item.key());
+                }
+            }
+        }
+    ));
+    add_opt(common_arg(
+        {"--no-ssd-experts"},
+        "disable automatic grouped SSD experts",
+        [](common_params & params) {
+            params.ssd_auto_experts = false;
+        }
+    ));
     add_opt(common_arg(
         {"--numa"}, "TYPE",
         "attempt optimizations that help on some NUMA systems\n"

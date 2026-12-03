@@ -36,10 +36,16 @@ struct llama_dense_stream_meter {
     const char * phase = nullptr;       // nullptr: between requests
     uint64_t tokens = 0;
     ggml_backend_sched_ssd_copy_stats start = {};
+    ssd::gpu::stream_wait_profile wait_start;
 
-    void begin(const char * p, const ggml_backend_sched_ssd_copy_stats & now) { phase = p; tokens = 0; start = now; }
+    void begin(const char * p, const ggml_backend_sched_ssd_copy_stats & now, const ssd::gpu::stream_wait_profile & waits) {
+        phase = p;
+        tokens = 0;
+        start = now;
+        wait_start = waits;
+    }
     void add(uint32_t n_tokens) { tokens += n_tokens; }
-    std::string end(const ggml_backend_sched_ssd_copy_stats & now);
+    std::string end(const ggml_backend_sched_ssd_copy_stats & now, const ssd::gpu::stream_wait_profile & waits);
 };
 
 // The ubatch of a request's prefill graph when a graph of the request's own size, target, does not fit (graphs sized
@@ -68,6 +74,7 @@ struct llama_context {
     void drop_scheduler();
     // A new scheduler and graph results holding graphs of up to `max_nodes` nodes, nothing reserved yet.
     void make_scheduler(size_t max_nodes);
+    void attach_scheduler_ssd();
     // A stand-in graph of `ubatch` tokens over `horizon` positions reserved in a new scheduler: false, and none, when it
     // does not fit.
     bool reserve_graph_ubatch(uint32_t ubatch, uint32_t horizon);
@@ -93,6 +100,8 @@ struct llama_context {
     bool host_reserve(size_t bytes);
     ssd::result<ssd::host::allocation_ticket> host_take(size_t bytes);
     void host_note_memory_change() noexcept;
+    // Give optional device copies back when Windows needs their shared commit.
+    void trim_dense_layers_for_host_commit();
 
 
     const llama_model   & get_model()   const;
@@ -151,6 +160,7 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp_masked(bool enable);
     void set_causal_attn(bool value);
     void set_warmup(bool value);
 
@@ -175,8 +185,8 @@ struct llama_context {
             llama_memory_context_i * mctx,
                        ggml_status & ret);
 
-    int encode(const llama_batch & batch_inp);
-    int decode(const llama_batch & batch_inp);
+    int encode(const llama_batch & batch_inp, const int32_t * decision_order = nullptr);
+    int decode(const llama_batch & batch_inp, const int32_t * decision_order = nullptr, bool paired_embeddings = false);
     int decode_mtp(const llama_batch & batch_inp, const float * h);
 
     //
@@ -281,6 +291,7 @@ private:
 
 public:
     uint32_t graph_max_nodes(uint32_t n_tokens) const;
+    const ssd::runtime_services * ssd_services() const { return ssd_runtime ? &ssd_runtime->services : nullptr; }
 
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;
@@ -302,7 +313,7 @@ public:
 
 private:
     // Async-copy enabled target layer inputs into the paired-drafter staging buffers.
-    void extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
+    void extract_layer_inputs(const llm_graph_result * res, const std::vector<int32_t> & rows);
 
     void dense_graph_cache_begin_phase(int phase);
     void dense_pool_hold(bool hold);
@@ -324,7 +335,7 @@ private:
     // streams: the GPU holds those its memory has room for once the graph is reserved, ahead of the expert caches, and
     // gives layers back when the KV cache grows past what the expert caches can give (they stream from then on).
     void hold_dense_layers();
-    bool give_dense_layers(size_t bytes);
+    bool give_dense_layers(size_t bytes, bool host_commit_pressure = false);
     // the streamed layers' pinned host copies, as far as the context's host budget has room
     void pin_dense_layers();
     // the memory's generation the reserved graphs were sized for (llama_memory_i::get_generation)
@@ -456,6 +467,8 @@ private:
     bool sched_need_reserve = true;
 
     ggml_backend_t backend_cpu = nullptr;
+    ggml_backend_t ssd_staged_device = nullptr;
+    ggml_backend_t ssd_staged_blas = nullptr;
     std::vector<ggml_backend_ptr> backends;
 
     // training

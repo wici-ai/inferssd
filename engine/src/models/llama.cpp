@@ -28,7 +28,11 @@ llm_build_llama<embed>::llm_build_llama(const llama_model & model, const llm_gra
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    const bool capture_final = cparams.embeddings_layer_inp.size() > size_t(n_layer) &&
+            cparams.embeddings_layer_inp[n_layer];
+
     for (int il = 0; il < n_layer; ++il) {
+        res->t_layer_inp[il] = inpL;
         ggml_tensor * inpSA = inpL;
 
         // norm
@@ -74,7 +78,7 @@ llm_build_llama<embed>::llm_build_llama(const llama_model & model, const llm_gra
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(cur, "attn_out", il);
         }
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (il == n_layer - 1 && inp_out_ids && !capture_final) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -128,8 +132,14 @@ llm_build_llama<embed>::llm_build_llama(const llama_model & model, const llm_gra
 
         // input for next layer
         inpL = cur;
+        if (hparams.num_loops > 1 && !hparams.skip_loop_final_norm && il + 1 < n_layer &&
+                (il + 1) % hparams.n_weight_layers() == 0) {
+            inpL = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, il);
+            cb(inpL, "loop_norm", il);
+        }
     }
-    cur = inpL;
+    res->t_layer_inp[n_layer] = inpL;
+    cur = capture_final && inp_out_ids ? ggml_get_rows(ctx0, inpL, inp_out_ids) : inpL;
 
     cur = build_norm(cur,
             model.output_norm, NULL,
@@ -141,6 +151,13 @@ llm_build_llama<embed>::llm_build_llama(const llama_model & model, const llm_gra
     if constexpr (!embed) {
         // lm_head
         cur = build_lora_mm(model.output, cur);
+
+        if (model.arch == LLM_ARCH_MOSHI && model.output->ne[1] < model.tok_embd->ne[1]) {
+            // Input-only text stream control tokens must never be sampled.
+            const int64_t pad = model.tok_embd->ne[1] - model.output->ne[1];
+            ggml_tensor * tail = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, pad, cur->ne[1]);
+            cur = ggml_concat(ctx0, cur, ggml_fill(ctx0, tail, -INFINITY), 0);
+        }
 
         cb(cur, "result_output", -1);
         res->t_logits = cur;

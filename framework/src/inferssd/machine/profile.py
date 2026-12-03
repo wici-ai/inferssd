@@ -333,7 +333,13 @@ def models_drive(drives: dict[str, ModelDrive]) -> Optional[str]:
 
 
 def measure_cpu(
-    host: Host, identity: Identity, probes: Probes, clock: Clock, progress: Progress
+    host: Host,
+    identity: Identity,
+    probes: Probes,
+    clock: Clock,
+    progress: Progress,
+    *,
+    benchmark: bool = True,
 ) -> tuple[CPU, Memory, Compute, dict[str, Section]]:
     system = identity["hard"]["platform"]
     source, topology = TOPOLOGY[system]
@@ -369,6 +375,25 @@ def measure_cpu(
         "dram_read_Bps": [],
     }
     read_end = clock()
+    if not benchmark:
+        return (
+            cpu,
+            memory,
+            {"cpu": []},
+            {
+                "cpu": section(
+                    start,
+                    read_end,
+                    f"{source} topology",
+                    "partial" if topology_error else "ok",
+                    topology_error,
+                ),
+                "memory": section(
+                    start, read_end, f"{source} memory size", "partial", "DRAM read not measured"
+                ),
+                "compute": section(read_end, read_end, "none", "partial", "benchmark skipped"),
+            },
+        )
     if system == "windows" and not cpu["affinity_supported"]:
         # An older Windows release or a restricted process may only use part of the machine.
         available = host.windows().process_cpus()
@@ -451,7 +476,13 @@ def measure_cpu(
 
 
 def measure_gpus(
-    identity: Identity, probes: Probes, clock: Clock, progress: Progress, failure: str = ""
+    identity: Identity,
+    probes: Probes,
+    clock: Clock,
+    progress: Progress,
+    failure: str = "",
+    *,
+    benchmark: bool = True,
 ) -> tuple[list[GPU], Section]:
     """GPU rows; a GPU of the identity that the probe did not measure makes the section partial."""
     start = clock()
@@ -464,6 +495,8 @@ def measure_gpus(
             else "no GPU on CUDA (nvidia-smi) or ROCm (amdkfd) found"
         )
         return [], section(start, clock(), "none", "ok", why)
+    if not benchmark:
+        return [], section(start, clock(), "none", "partial", "transfer rates not measured")
     progress("GPU probe: VRAM size and transfer rates")
     method = PROBE_SCHEMAS["memory"]
     try:
@@ -657,10 +690,13 @@ def profile(
     clock: Clock = time.time,
     progress: Progress = stderr_progress,
     surveyed: Optional[Survey] = None,
+    *,
+    benchmark: bool = True,
 ) -> Characteristics:
     """New characteristics; PREVIOUS itself when nothing needs measuring.
 
     SURVEYED, when given, is the survey of these same arguments made just before.
+    With BENCHMARK disabled, read OS facts and reuse current measurements only.
     """
     if surveyed is None:
         progress("reading machine identity")
@@ -674,17 +710,22 @@ def profile(
     if previous is not None and surveyed.current:
         progress("the saved profile is up to date")
         return previous
-    for name, reason in refresh.sections:
-        progress(f"will measure {name}: {reason}")
+    if benchmark:
+        for name, reason in refresh.sections:
+            progress(f"will measure {name}: {reason}")
     base = None if refresh.full else previous
     sections = dict(base["sections"]) if base is not None else {}
     if base is None or any(name in refresh for name in CPU_GROUP):
-        cpu, memory, compute, measured = measure_cpu(host, identity, probes, clock, progress)
+        cpu, memory, compute, measured = measure_cpu(
+            host, identity, probes, clock, progress, benchmark=benchmark
+        )
         sections.update(measured)
     else:
         cpu, memory, compute = base["cpu"], base["memory"].copy(), base["compute"]
     if base is None or "gpus" in refresh:
-        gpus, sections["gpus"] = measure_gpus(identity, probes, clock, progress, gpu_failure)
+        gpus, sections["gpus"] = measure_gpus(
+            identity, probes, clock, progress, gpu_failure, benchmark=benchmark
+        )
     else:
         gpus = base["gpus"]
     storage: list[Storage] = []
@@ -699,13 +740,14 @@ def profile(
                 for entry in base["storage"]
                 if STORAGE_PREFIX + entry["drive_key"] not in refresh
             ]
-    for key, place in drives.items():
-        if STORAGE_PREFIX + key in refresh:
-            entry, sections[STORAGE_PREFIX + key] = measure_drive(
-                host, place, probes, clock, progress
-            )
-            if entry is not None:
-                storage.append(entry)
+    if benchmark:
+        for key, place in drives.items():
+            if STORAGE_PREFIX + key in refresh:
+                entry, sections[STORAGE_PREFIX + key] = measure_drive(
+                    host, place, probes, clock, progress
+                )
+                if entry is not None:
+                    storage.append(entry)
     memory["unified"] = (
         (identity["hard"]["platform"] == "darwin" and identity["hard"]["arch"] == "arm64")
         or any(gpu["integrated"] for gpu in gpus)

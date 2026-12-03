@@ -9,8 +9,9 @@ import os
 import sys
 import uuid
 from pathlib import Path
+from typing import Optional
 
-from inferssd.app.hub import download, selection
+from inferssd.app.hub import Download, download
 from inferssd.configuration.settings import host_platform, schema
 from inferssd.launch import typed_command
 from inferssd.launch.resources import data_directory, installed_resources, read_resources
@@ -25,15 +26,29 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
     for mode in ("cli", "serve"):
         parser = commands.add_parser(
             mode,
-            help="download a tested GGUF and "
+            help="load a GGUF and "
             + ("chat in the terminal" if mode == "cli" else "start the OpenAI-compatible API"),
             epilog=f"Typed settings for --set: {setting_names}.",
         )
         source = parser.add_mutually_exclusive_group(required=True)
         source.add_argument(
-            "-hf", "--hf-repo", help="README Hugging Face repository[:quantization]"
+            "-hf", "-hfr", "--hf-repo", help="Hugging Face repository[:quantization]"
         )
         source.add_argument("-m", "--model", type=Path, help="local first GGUF shard (no download)")
+        typed_command.weight_budget_option(parser)
+        parser.add_argument(
+            "-hff", "--hf-file", help="exact GGUF path inside the Hugging Face repo"
+        )
+        projector = parser.add_mutually_exclusive_group()
+        projector.add_argument("-mm", "--mmproj", type=Path, help="local multimodal projector GGUF")
+        projector.add_argument(
+            "--no-mmproj", action="store_true", help="skip automatic projector download"
+        )
+        parser.add_argument(
+            "--no-ssd-experts",
+            action="store_true",
+            help="load all experts with the standard model loader",
+        )
         parser.add_argument(
             "--ple",
             "--shard",
@@ -44,8 +59,8 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
             help="extra GGUF shards of the model, comma separated, repeatable: a per-layer "
             "embedding table kept apart from the model, say",
         )
-        parser.add_argument("--revision", default="main", help="Hugging Face revision")
-        parser.add_argument("--model-dir", type=Path, default=data_directory() / "models")
+        parser.add_argument("--revision", help="Hugging Face revision (default: main)")
+        parser.add_argument("--model-dir", type=Path, help="model download directory")
         parser.add_argument(
             "--resources",
             type=Path,
@@ -53,14 +68,28 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
         )
         if mode == "serve":
             parser.add_argument(
+                "--model-draft",
+                "--spec-draft-model",
+                type=Path,
+                help="compatible local draft or assistant GGUF for speculative decoding",
+            )
+            parser.add_argument(
                 "--host",
                 default=LOOPBACK,
                 help="IPv4 address to listen on: 127.0.0.1 (default) is this machine only; "
                 "0.0.0.0 also accepts other devices on your network",
             )
+            task = parser.add_mutually_exclusive_group()
+            task.add_argument(
+                "--embedding", "--embeddings", action="store_true", help="serve the embeddings API"
+            )
+            task.add_argument(
+                "--rerank", "--reranking", action="store_true", help="serve the reranking API"
+            )
         typed_command.gpu_options(parser)
         parser.add_argument("--port", type=int, default=8080)
         parser.add_argument(
+            "-c",
             "--context",
             type=int,
             help="context in tokens (default: the largest multiple of 8192, up to the model's "
@@ -140,6 +169,25 @@ def default_policy(state: Path) -> dict[str, object]:
     }
 
 
+def _resolved_model(args: argparse.Namespace, projector: Optional[Path], binary: str) -> Download:
+    if args.hf_repo:
+        fetched = download(
+            args.hf_repo,
+            args.revision or "main",
+            (args.model_dir or data_directory() / "models").expanduser().resolve(),
+            binary=binary,
+            filename=args.hf_file or "",
+            auto_projector=projector is None and not args.no_mmproj,
+        )
+        return Download(fetched.model, projector or fetched.projector)
+    # Hugging Face snapshot symlinks point to content-addressed blobs. Keep
+    # the supplied filename so the loader can find its numbered siblings.
+    model = args.model.expanduser().absolute()
+    if not model.is_file():
+        raise ValueError(f"model file does not exist: {model}")
+    return Download(model, projector)
+
+
 def run(args: argparse.Namespace) -> int:
     from inferssd.app.chat import chat
     from inferssd.engine.command import run_native
@@ -152,6 +200,16 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError("max-tokens must be positive")
     if args.machine and args.reprofile:
         raise ValueError("choose --machine or --reprofile")
+    if args.hf_file is not None and not args.hf_repo:
+        raise ValueError("--hf-file requires --hf-repo")
+    projector = args.mmproj.expanduser().absolute() if args.mmproj else None
+    if projector is not None and not projector.is_file():
+        raise ValueError(f"projector file does not exist: {projector}")
+    draft_model = None
+    if args.command == "serve" and args.model_draft:
+        draft_model = args.model_draft.expanduser().absolute()
+        if not draft_model.is_file():
+            raise ValueError(f"draft model file does not exist: {draft_model}")
     resources = args.resources or installed_resources()
     if not resources.is_file():
         raise ValueError(
@@ -169,11 +227,8 @@ def run(args: argparse.Namespace) -> int:
     state = (data_directory() / "state").resolve()
     state.mkdir(parents=True, exist_ok=True)
     policy_path = state / ("policy-" + uuid.uuid4().hex + ".json")
-    if args.hf_repo:
-        selection(args.hf_repo)
-        model = download(args.hf_repo, args.revision, args.model_dir.expanduser().resolve())
-    else:
-        model = args.model.expanduser().resolve(strict=True)
+    resolved = _resolved_model(args, projector, deployment.binary)
+    model, projector = resolved.model, resolved.projector
     policy = default_policy(state)
     # Keep the policy alongside launch receipts for reproducibility.
     policy_path.write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")
@@ -201,6 +256,12 @@ def run(args: argparse.Namespace) -> int:
             command.extend(["--" + name.replace("_", "-"), str(option)])
     for shard in args.shards:
         command.extend(["--shard", shard])
+    if projector is not None:
+        command.extend(["--mmproj", str(projector)])
+    if args.no_ssd_experts:
+        command.append("--no-ssd-experts")
+    if args.ssd_weight_budget_mib is not None:
+        command.extend(["--ssd-weight-budget-mib", str(args.ssd_weight_budget_mib)])
     if args.context is not None:
         command.extend(["--context", str(args.context)])
     for name in ("settings", "machine"):
@@ -215,6 +276,16 @@ def run(args: argparse.Namespace) -> int:
     # serve and cli run for a person, for as long as they like: without the per-layer events.
     if not args.layer_events:
         command.append("--no-layer-events")
+    if args.command == "serve":
+        server_flags: list[str] = []
+        if draft_model is not None:
+            server_flags.extend(["--spec-draft-model", str(draft_model)])
+        if args.embedding:
+            server_flags.append("--embedding")
+        elif args.rerank:
+            server_flags.append("--reranking")
+        if server_flags:
+            command.extend(["--", *server_flags])
     launch = parser.parse_args(command)
     if args.command == "serve":
         print(f"Starting API at http://{connect_host(host)}:{args.port}/v1", file=sys.stderr)

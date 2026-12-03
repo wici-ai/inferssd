@@ -46,6 +46,7 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
     data.prompt           = common_chat_template_direct_apply(tmpl, inputs, &data.prompt_input_spans);
     data.format           = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.preserved_tokens = autoparser.preserved_tokens;
+    data.additional_stops = autoparser.additional_stops;
 
     auto parser = autoparser.build_parser(inputs);
     data.parser = parser.save();
@@ -265,7 +266,11 @@ common_peg_parser analyze_tools::build_func_parser(common_chat_peg_builder & p, 
         // we only emit tool_close when we can actually see the closing marker. This prevents
         // premature closing during partial parsing when we've seen e.g. "</" which could be
         // either "</tool_call>" (end) or "<arg_key>" prefix that failed to match.
-        func_parser = func_parser + p.tool_close(p.peek(p.literal(format.per_call_end)));
+        auto close = p.literal(format.per_call_end);
+        if (arguments.tolerate_intertag_whitespace) {
+            close = p.space() + close;
+        }
+        func_parser = func_parser + p.tool_close(p.peek(close));
     } else {
         func_parser = func_parser + p.tool_close(p.space());  // force this to process tool closing callbacks in mapper
     }

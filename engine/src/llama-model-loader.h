@@ -86,14 +86,15 @@ struct llama_model_loader {
     static const int TENSOR_DUPLICATED      = 1 << 1;
     static const int TENSOR_SKIP            = 1 << 2;
     static const int TENSOR_SKIP_IF_VIRTUAL = 1 << 3;
+    static const int TENSOR_NO_SCALE        = 1 << 4; // this weight has no matmul dequantization scale
 
     int n_kv      = 0;
     int n_tensors = 0;
     int n_created = 0;
     std::set<std::string> created_tensor_names;
-    // the weights created for a matrix product (the tensor table's op, GGML_OP_MUL_MAT): what a weight homed on the
-    // drive can be (the load receipt of the dense homes)
-    std::set<const ggml_tensor *> mul_mat_weights;
+    // File-backed matrix products eligible for the dense transport. Explicit buffer overrides and routed weights
+    // keep their own placements.
+    std::set<const ggml_tensor *> file_stream_matrices;
 
     uint64_t n_elements = 0;
     size_t   n_bytes    = 0;
@@ -111,6 +112,9 @@ struct llama_model_loader {
     bool home_layer_matrices = false;
     std::vector<std::pair<int, ggml_tensor *>> homed_matrices;
     bool no_alloc;
+    size_t ssd_weight_budget = 0;
+    const struct llama_model_ssd_index * user_ssd_index = nullptr;
+    const struct ggml_ssd_weights * shared_ssd_weights = nullptr;
 
     llama_files files;
     std::vector<std::string> paths; // files[i]'s path: load_all_data opens its own handles under mmap
@@ -208,6 +212,8 @@ struct llama_model_loader {
     const llama_tensor_weight & require_weight(const char * name) const;
 
     struct ggml_tensor * get_tensor_meta(const char * name) const;
+
+    const int64_t * get_tensor_shape(const std::string & name) const;
 
     struct ggml_tensor * require_tensor_meta(const std::string & name) const;
 

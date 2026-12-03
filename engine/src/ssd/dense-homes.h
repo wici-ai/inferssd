@@ -2,12 +2,24 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include "../../ggml/src/ggml-ssd/host/room.h"
+#include "llama.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
+
+namespace ssd { namespace host { class context_client; } }
+
+struct llama_dense_commit_request {
+    ssd::host::context_client * host = nullptr;
+    uint64_t future_device = 0;
+    uint64_t required_ring = 0;
+    uint64_t allocated_ring = 0;
+};
 
 // Whether a GPU's backend streams the weights a context keeps in host memory to it (the SSD provider's transport):
 // a discrete GPU of such a backend can run every layer while its memory holds only some of them.
@@ -27,26 +39,29 @@ bool llama_ssd_device_streams(ggml_backend_dev_t dev);
 class llama_dense_homes {
 public:
     llama_dense_homes() = default;
-    ~llama_dense_homes();
+    LLAMA_API ~llama_dense_homes();
     llama_dense_homes(const llama_dense_homes &) = delete;
     llama_dense_homes & operator=(const llama_dense_homes &) = delete;
 
     // a matrix of layer il in host memory, whose layer runs on dev
-    void add(int il, ggml_backend_dev_t dev, ggml_tensor * matrix);
+    LLAMA_API void add(int il, ggml_backend_dev_t dev, ggml_tensor * matrix);
     // a model file and where the model maps it: a streamed layer without a pinned copy is read from it, around the
     // page cache
     struct file {
         std::string path;
         const void * base;
         size_t bytes;
+        int indexed_fd;
     };
-    void add_file(std::string path, const void * base, size_t bytes) { files_.push_back({std::move(path), base, bytes}); }
+    void add_file(std::string path, const void * base, size_t bytes, int indexed_fd = -1) {
+        files_.push_back({std::move(path), base, bytes, indexed_fd});
+    }
     const std::vector<file> & files() const { return files_; }
     // drops the file pages behind host bytes of the model's mapping (nothing for other memory): a layer's mapped pages
     // go once a device or pinned copy holds its matrices, read from the file again if it streams from them later
     void set_drop_pages(std::function<void(const void *, size_t)> drop) { drop_pages = std::move(drop); }
     // the order the layers are held in, once every matrix is added
-    void finish();
+    LLAMA_API void finish();
 
     bool empty() const { return layers.empty(); }
     ggml_backend_dev_t device() const { return dev; }
@@ -65,7 +80,14 @@ public:
 
     // holds the next layers in order while their copies fit in `budget` bytes of the device's memory: the bytes held
     // anew; a layer held gives up its pinned copy. The work queued on the device must not read the matrices meanwhile.
-    size_t hold(size_t budget);
+    LLAMA_API size_t hold(size_t budget, void * host);
+    LLAMA_API llama_dense_commit_request commit_request(ssd::host::context_client * host, uint64_t future_device,
+            uint64_t required_ring, uint64_t allocated_ring) const;
+    static std::optional<ssd::host::optional_device_commit> commit_room(const llama_dense_commit_request & request);
+    LLAMA_API static bool commit_fits(const llama_dense_commit_request & request, size_t bytes);
+    LLAMA_API size_t hold(size_t budget, void * host, const llama_dense_commit_request & commit);
+    size_t hold(size_t budget, void * host, ssd::host::context_client * shared_room,
+            const llama_dense_commit_request & commit);
     // a pinned copy of the next streamed layer without one, the last in order first (the last to be held again): false
     // when there is none or it cannot be had
     bool pin_next();
@@ -78,6 +100,7 @@ private:
         ggml_tensor * tensor;
         ggml_backend_buffer_t host_buffer;
         void * host_data;
+        void * host_extra;
     };
     struct layer {
         int il = -1;

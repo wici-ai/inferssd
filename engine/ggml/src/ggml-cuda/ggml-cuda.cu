@@ -1,6 +1,9 @@
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "../ggml-ssd/host/budget-linux.h"
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "../ggml-ssd/host/ledger-native.h"
+#endif
 #include "ggml-backend-impl.h"
 #ifdef GGML_SSD_CUDA_EXECUTOR
 #include "../ggml-ssd/gpu/provider.h"
@@ -6291,6 +6294,9 @@ struct ggml_backend_cuda_device_context {
     std::string name;
     std::string description;
     std::string pci_bus_id;
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    std::string wddm_pci_bus_id;
+#endif
     int op_offload_min_batch_size;
 };
 
@@ -6456,7 +6462,16 @@ static cudaError_t ggml_cuda_memory_info(int device, size_t * free, size_t * tot
 
 static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
-    ggml_cuda_memory_info(ctx->device, free, total);
+    if (ggml_cuda_memory_info(ctx->device, free, total) != cudaSuccess) {
+        return;
+    }
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    uint64_t room = 0;
+    if (!ctx->wddm_pci_bus_id.empty() &&
+            ssd::host::native::device_placement_room(room, ctx->wddm_pci_bus_id.c_str())) {
+        *free = size_t(std::min<uint64_t>(*free, room));
+    }
+#endif
 }
 
 static enum ggml_backend_dev_type ggml_backend_cuda_device_get_type(ggml_backend_dev_t dev) {
@@ -6589,6 +6604,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             {
                 struct ggml_tensor * a = op->src[0];
                 struct ggml_tensor * b = op->src[1];
+                // The expert kernels require F32 activations.
+                if (op->op == GGML_OP_MUL_MAT_ID && b->type != GGML_TYPE_F32) {
+                    return false;
+                }
                 if (a->buffer && ggml_backend_buft_is_cuda_split(a->buffer->buft)) {
                     if (a->ne[2] > 1 || a->ne[3] > 1) {
                         return false;
@@ -6636,7 +6655,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q4_K:
                     case GGML_TYPE_Q5_K:
                     case GGML_TYPE_Q6_K:
-                    case GGML_TYPE_Q8_K:
                     case GGML_TYPE_IQ1_M:
                     case GGML_TYPE_IQ1_S:
                     case GGML_TYPE_IQ2_S:
@@ -7105,6 +7123,15 @@ static bool ggml_backend_cuda_device_shares_host_memory(ggml_backend_dev_t dev) 
     return ggml_cuda_memory_is_unified(((ggml_backend_cuda_device_context *) dev->context)->device);
 }
 
+#ifdef GGML_SSD_CUDA_EXECUTOR
+static bool ggml_backend_cuda_device_ungated_relu_sqr(ggml_backend_dev_t dev) {
+    if (!dev) { return false; }
+    const int device = static_cast<const ggml_backend_cuda_device_context *>(dev->context)->device;
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_TURING;
+}
+#endif
+
 // ggml_backend_dev_buffer_type_growable: the device's growable buffer type, null without VMM
 static ggml_backend_buffer_type_t ggml_backend_cuda_device_buffer_type_growable(ggml_backend_dev_t dev) {
     return ggml_backend_cuda_buffer_type_growable(((ggml_backend_cuda_device_context *) dev->context)->device);
@@ -7146,6 +7173,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
 #ifdef GGML_SSD_CUDA_EXECUTOR
     if (strcmp(name, "ggml_backend_ssd_provider_v1") == 0) {
         return (void *) ggml_backend_cuda_ssd_api_v1;
+    }
+    if (strcmp(name, "ggml_backend_ssd_dev_ungated_relu_sqr_prefill") == 0 ||
+            strcmp(name, "ggml_backend_ssd_dev_ungated_relu_sqr_decode") == 0) {
+        return (void *) ggml_backend_cuda_device_ungated_relu_sqr;
     }
 #endif
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -7223,6 +7254,17 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
                 char pci_bus_id[16] = {};
                 snprintf(pci_bus_id, sizeof(pci_bus_id), "%04x:%02x:%02x.0", prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
                 dev_ctx->pci_bus_id = pci_bus_id;
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                // The PCI runtime query includes the actual function number, unlike cudaDeviceProp.
+                if (!prop.tccDriver && !prop.integrated) {
+                    char wddm_pci_id[32] = {};
+                    if (cudaDeviceGetPCIBusId(wddm_pci_id, sizeof(wddm_pci_id), i) == cudaSuccess) {
+                        dev_ctx->wddm_pci_bus_id = wddm_pci_id;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+#endif
                 dev_ctx->op_offload_min_batch_size = min_batch_size;
 
                 ggml_backend_dev_t dev = new ggml_backend_device {

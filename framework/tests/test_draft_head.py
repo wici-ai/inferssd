@@ -162,6 +162,31 @@ def test_the_strategy_drafts_with_the_head_and_reads_its_experts(tmp_path):
 
 
 @linux_launch
+def test_desktop_with_oversized_weights_still_prices_the_mtp_candidate(tmp_path):
+    inputs, spec, adapter, out, head = flash_launch(tmp_path)
+    host = adapter.host
+    host["platform_system"] = "Windows"
+    host["available_memory"] = 256 << 20
+    characteristic = host["machine_characteristics"]
+    host["machine_characteristics"] = {
+        **characteristic,
+        "identity": {
+            **characteristic["identity"],
+            "hard": {**characteristic["identity"]["hard"], "platform": "windows"},
+        },
+    }
+
+    result, receipt, _ = resolved(inputs, spec, adapter, out, "windows")
+
+    assert result.code == 0 and receipt["ssd_weights"]["mode"] == "auto"
+    assert result.argv[result.argv.index("--spec-draft-model") + 1] == head
+    assert result.argv[result.argv.index("--ssd-weight-auto-host-bytes") + 1] == str(256 << 20)
+    (fact,) = asked(result, "decode_probe")
+    request = decode_steps.Request.parse(fact.arguments)
+    assert request.argv[request.argv.index("--ssd-weight-auto-host-bytes") + 1] == str(256 << 20)
+
+
+@linux_launch
 def test_a_head_that_cannot_pay_is_left_out(tmp_path):
     inputs, spec, adapter, out, head = flash_launch(tmp_path, measured=NEVER)
     result, line, _ = resolved(inputs, spec, adapter, out)
@@ -256,7 +281,8 @@ def test_the_hub_fetches_the_catalog_head(tmp_path, monkeypatch):
         SimpleNamespace(HfApi=lambda: api, snapshot_download=snapshot),
     )
     monkeypatch.setattr(hub.shutil, "disk_usage", lambda _: SimpleNamespace(free=10 * 1024**3))
-    first = hub.download(repo, "main", tmp_path)
+    monkeypatch.setattr(hub, "native_plan", lambda *args: (shards.copy(), []))
+    first = hub.download(repo, "main", tmp_path, binary="engine").model
     assert first.name == shards[0].split("/")[1]
     assert snapshot.call_args.kwargs["allow_patterns"] == shards + [hub.HEADS[repo]]
     assert (tmp_path / repo.replace("/", "--") / hub.HEADS[repo]).is_file()

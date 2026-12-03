@@ -88,12 +88,7 @@ static ggml_tensor * get_rel_pos(ggml_context * ctx0,
     return cur;  // [C, k_size, q_size]
 }
 
-ggml_cgraph * clip_graph_deepseekocr::build() {
-    // patch embedding
-    ggml_tensor * inp_raw = build_inp_raw();
-
-    ggml_tensor * sam_out;
-    // Building SAM
+ggml_tensor * clip_graph_deepseekocr::build_sam(ggml_tensor * inp_raw) {
     {
         const int n_embd  = hparams.sam_n_embd;
         const int n_layer = hparams.sam_n_layer;
@@ -196,7 +191,9 @@ ggml_cgraph * clip_graph_deepseekocr::build() {
                 rh   = ggml_reshape_4d(ctx0, rh, 1, H, W * H, n_heads * B);
                 mask = ggml_add(ctx0, rw, rh);      // [B*n_heads, H*W, H, W]
                 mask = ggml_reshape_4d(ctx0, mask, W * H, W * H, n_heads, B);
-                mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
+                if (flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED || model.proj_type == PROJECTOR_TYPE_DEEPSEEKOCR) {
+                    mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
+                }
 
                 const float scale = 1.0f / sqrtf(static_cast<float>(d_heads));
 
@@ -244,9 +241,12 @@ ggml_cgraph * clip_graph_deepseekocr::build() {
         cb(cur, "sam_output", -1);
 
         ggml_build_forward_expand(gf, cur);
-        sam_out = cur;
+        return cur;
     }
+}
 
+ggml_cgraph * clip_graph_deepseekocr::build() {
+    ggml_tensor * sam_out = build_sam(build_inp_raw());
     ggml_tensor * clip_out;
     // Building DS-OCR CLIP
     {

@@ -71,6 +71,9 @@ uint32_t llama_hparams::n_rot(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_embd_inp() const {
+    if (n_embd_inp_impl) {
+        return n_embd_inp_impl;
+    }
     uint32_t n_embd_inp = n_embd;
 
     if (n_deepstack_layers > 0) {
@@ -157,14 +160,17 @@ uint32_t llama_hparams::n_embd_v_gqa_max() const {
 }
 
 uint32_t llama_hparams::n_embd_r() const {
+    if (n_cca_qk != 0) {
+        return 2 * (ssm_d_conv - 1) * n_cca_qk;
+    }
+
     if (wkv_head_size != 0) {
         // for RWKV models
         return token_shift_count * n_embd;
     }
 
     if (n_shortconv_l_cache != 0) {
-        // for LFM2 models
-        return n_embd * (n_shortconv_l_cache - 1);
+        return (n_sconv_channels ? n_sconv_channels : n_embd) * (n_shortconv_l_cache - 1);
     }
 
     if (n_embd_head_kda != 0) {
@@ -181,6 +187,10 @@ uint32_t llama_hparams::n_embd_r() const {
 }
 
 uint32_t llama_hparams::n_embd_s() const {
+    if (n_cca_qk != 0) {
+        return n_embd_v_gqa() / 2;
+    }
+
     if (wkv_head_size != 0) {
         // corresponds to RWKV's wkv_states size
         return n_embd * wkv_head_size;
@@ -191,6 +201,10 @@ uint32_t llama_hparams::n_embd_s() const {
         // Full recurrent state: head_dim * head_dim * n_head
         // h tensor shape for delta attention: [head_dim, head_dim, n_head]
         return n_embd_head_kda * n_embd_head_kda * n_head();  // 128 * 128 * 32 = 524288
+    }
+
+    if (n_embd_head_la != 0) {
+        return n_embd_head_la * n_embd_head_la * n_head();
     }
 
     // corresponds to Mamba's ssm_states size
@@ -246,7 +260,18 @@ bool llama_hparams::has_kv(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_block() const {
-    return n_layer + nextn_predict_layers;
+    return (n_hrm_layers_per_stack || n_inkling2_phys || metis_n_pass ? n_layer : n_weight_layers()) + nextn_predict_layers;
+}
+
+uint32_t llama_hparams::inkling2_weight_layer(uint32_t slot) const {
+    return slot < n_inkling2_phys ? slot
+        : inkling2_loop_start + (slot - n_inkling2_phys) % (inkling2_loop_end - inkling2_loop_start);
+}
+
+uint32_t llama_hparams::hrm_weight_layer(uint32_t slot) const {
+    const uint32_t pass = slot / n_hrm_layers_per_stack;
+    const bool high = pass % (n_hrm_l_cycles + 1) == n_hrm_l_cycles;
+    return slot % n_hrm_layers_per_stack + (high ? n_hrm_layers_per_stack : 0);
 }
 
 uint32_t llama_hparams::n_layer_kv() const {

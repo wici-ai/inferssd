@@ -54,6 +54,8 @@ add_library(${TARGET}
     chat-peg-parser.cpp
     chat-peg-parser.h
     chat.cpp
+    chat-tts-norm.cpp
+    chat-tts-norm.h
     chat.h
     common.cpp
     common.h

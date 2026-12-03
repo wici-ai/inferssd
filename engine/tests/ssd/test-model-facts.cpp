@@ -3,6 +3,8 @@
 // usage: test-ssd-model-facts FIXTURE   (FIXTURE: the split toy model's facts, which the framework's tests read too;
 //        INFERSSD_UPDATE_FIXTURES=1 rewrites it)
 #include "llama-ssd.h"
+#include "../../src/llama-ext.h"
+#include "../../src/llama-gguf-shards.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "ggml-ssd/store/expert-layout.h"
@@ -30,32 +32,35 @@ struct tensor { const char * name; ggml_type type; int64_t ne[3]; };
 
 // One file of the toy model: KV (with the split's keys when SPLIT counts more than one file) and TENSORS.
 static std::string write(const std::filesystem::path & path, const std::vector<tensor> & tensors, bool head,
-        uint16_t split, uint16_t splits, int32_t total) {
+        uint16_t split, uint16_t splits, int32_t total, const char * arch = "qwen3moe") {
     ggml_init_params params = { 1u << 20, nullptr, false };
     std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init(params), ggml_free);
     std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf(gguf_init_empty(), gguf_free);
     if (head) {
-        gguf_set_val_str(gguf.get(), "general.architecture", "qwen3moe");
+        const auto key = [arch](const char * name) { return std::string(arch) + "." + name; };
+        gguf_set_val_str(gguf.get(), "general.architecture", arch);
         gguf_set_val_str(gguf.get(), "general.name", "toy \"quoted\"");
-        gguf_set_val_u32(gguf.get(), "qwen3moe.block_count", 3);
-        gguf_set_val_u32(gguf.get(), "qwen3moe.nextn_predict_layers", 1);
-        gguf_set_val_u32(gguf.get(), "qwen3moe.context_length", 64);
-        gguf_set_val_u32(gguf.get(), "qwen3moe.embedding_length", 64);
-        gguf_set_val_u32(gguf.get(), "qwen3moe.feed_forward_length", 32);
-        gguf_set_val_u32(gguf.get(), "qwen3moe.expert_feed_forward_length", 32);
-        gguf_set_val_u32(gguf.get(), "qwen3moe.attention.head_count", 2);
-        gguf_set_val_u32(gguf.get(), "qwen3moe.attention.head_count_kv", 1);
-        gguf_set_val_u32(gguf.get(), "qwen3moe.expert_count", 4);
-        gguf_set_val_u32(gguf.get(), "qwen3moe.expert_used_count", 2);
-        gguf_set_val_f32(gguf.get(), "qwen3moe.attention.layer_norm_rms_epsilon", 0.5f);
+        gguf_set_val_u32(gguf.get(), key("block_count").c_str(), 3);
+        gguf_set_val_u32(gguf.get(), key("nextn_predict_layers").c_str(), 1);
+        gguf_set_val_u32(gguf.get(), key("context_length").c_str(), 64);
+        gguf_set_val_u32(gguf.get(), key("embedding_length").c_str(), 64);
+        gguf_set_val_u32(gguf.get(), key("feed_forward_length").c_str(), 32);
+        gguf_set_val_u32(gguf.get(), key("expert_feed_forward_length").c_str(), 32);
+        gguf_set_val_u32(gguf.get(), key("attention.head_count").c_str(), 2);
+        gguf_set_val_u32(gguf.get(), key("attention.head_count_kv").c_str(), 1);
+        gguf_set_val_u32(gguf.get(), key("expert_count").c_str(), 4);
+        gguf_set_val_u32(gguf.get(), key("expert_used_count").c_str(), 2);
+        gguf_set_val_f32(gguf.get(), key("attention.layer_norm_rms_epsilon").c_str(), 0.5f);
         const bool pattern[3] = { true, false, true };
-        gguf_set_arr_data(gguf.get(), "qwen3moe.test_pattern", GGUF_TYPE_BOOL, pattern, 3);
+        gguf_set_arr_data(gguf.get(), key("test_pattern").c_str(), GGUF_TYPE_BOOL, pattern, 3);
         gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "gpt2");
     }
     if (splits > 1) {
         gguf_set_val_u16(gguf.get(), "split.no", split);
         gguf_set_val_u16(gguf.get(), "split.count", splits);
-        gguf_set_val_i32(gguf.get(), "split.tensors.count", total);
+        if (total >= 0) {
+            gguf_set_val_i32(gguf.get(), "split.tensors.count", total);
+        }
     }
     for (const auto & in : tensors) {
         ggml_tensor * t = in.ne[2] > 1 ? ggml_new_tensor_3d(ctx.get(), in.type, in.ne[0], in.ne[1], in.ne[2])
@@ -91,6 +96,32 @@ static json facts(const std::string & path, std::string * error = nullptr, const
         return nullptr;
     }
     return json::parse(text);
+}
+
+static void scaled_expert_facts(const std::filesystem::path & directory) {
+    std::vector<tensor> weights = {
+        { "blk.0.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 64, 32, 4 } },
+        { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
+    };
+    const auto path = write(directory / "mellum-unscaled.gguf", weights, true, 0, 1, 3, "mellum");
+    const json plain = facts(path);
+    require(plain["experts"].is_object() && plain["experts"]["grouped_executor"] == true,
+            "unscaled Mellum should use the grouped executor");
+    const auto params = llama_model_default_params();
+    require(llama_ssd_grouped_expert_sources({ path }, params) == std::vector<std::string>{ path },
+            "automatic fit should resolve the grouped Mellum's model shard");
+    for (const char * sidecar : { "blk.0.ffn_up_exps.scale", "blk.0.ffn_up_exps.input_scale" }) {
+        weights.push_back({ sidecar, GGML_TYPE_F32, { 4, 1, 1 } });
+        const auto scaled_path = write(directory / "mellum-scaled.gguf", weights, true, 0, 1, 4, "mellum");
+        const json scaled = facts(scaled_path);
+        require(llama_ssd_grouped_expert_sources({ scaled_path }, params).empty(),
+                "automatic fit must retain the ordinary route for scaled experts");
+        require(scaled["experts"].is_object() && scaled["experts"]["grouped_executor"] == false &&
+                scaled["experts"]["count"] == 4 && scaled["tensors"].size() == 4,
+                std::string(sidecar) + " must use ordinary file-backed weights and retain expert facts");
+        weights.pop_back();
+    }
 }
 
 // The largest read of ROLE's experts (each read whole 4 KiB units) and the most one expert's three roles read.
@@ -189,6 +220,14 @@ static void split_model(const std::filesystem::path & directory, const std::stri
     require(experts["expert_bytes"] == 3 * 2176 && experts["expert_read_bytes"] == most,
         "largest expert: " + experts.dump());
     contract(model, fixture);
+
+    const auto relocated = directory / "relocated" / std::filesystem::path(b).filename();
+    std::filesystem::create_directories(relocated.parent_path());
+    write(relocated, second, false, 1, 2, -1);
+    std::filesystem::remove(b);
+    const auto resolved = facts(a, nullptr, {relocated.string()});
+    require(resolved["files"] == json::array({a, relocated.string()}) && resolved["experts"] == experts,
+            "relocated backbone shard needs only the first shard's declared tensor total");
 }
 
 // A split model whose last shard holds only the per-layer embedding table, kept elsewhere under another name (as
@@ -231,6 +270,47 @@ static void ple_table_elsewhere(const std::filesystem::path & directory) {
         "the missing table shard without the table: " + error);
 }
 
+static void projector_shards(const std::filesystem::path & directory) {
+    const std::vector<tensor> first = {{ "mm.0.weight", GGML_TYPE_F32, { 8, 4, 1 } }};
+    const std::vector<tensor> second = {{ "mm.1.weight", GGML_TYPE_F16, { 8, 4, 1 } }};
+    const auto folder = directory / "projector";
+    std::filesystem::create_directories(folder);
+    const auto a = folder / "mmproj-00001-of-00002.gguf";
+    const auto b = folder / "mmproj-00002-of-00002.gguf";
+    const auto single = write(folder / "mmproj.gguf", first, true, 0, 1, 1, "clip");
+    const auto scratch = llama_gguf_weight_facts(single);
+    require(scratch.files == std::vector<std::string>{single} && scratch.tensor_bytes == 128,
+            "single projector counts tensor bytes, excluding headers and padding");
+
+    write(a, first, true, 0, 2, 2, "clip");
+    write(b, second, false, 1, 2, -1);
+    for (const auto & path : { a, b }) {
+        const auto split = llama_gguf_weight_facts(path.string());
+        require(split.files == std::vector<std::string>{a.string(), b.string()} && split.tensor_bytes == 192,
+                "split projector finds both files even when only the first has a tensor total");
+    }
+
+    const auto reject = [&](const std::filesystem::path & path, const std::string & expected) {
+        try {
+            llama_gguf_weight_facts(path.string());
+        } catch (const std::runtime_error & error) {
+            require(std::string(error.what()).find(expected) != std::string::npos, error.what());
+            return;
+        }
+        throw std::runtime_error("accepted malformed projector: " + expected);
+    };
+    write(b, second, false, 0, 2, -1);
+    reject(a, "inconsistent GGUF shard metadata");
+    write(b, second, false, 1, 2, -1);
+    write(a, first, true, 0, 2, 3, "clip");
+    reject(b, "wrong GGUF shard tensor count");
+    write(a, first, true, 0, 2, 2, "clip");
+    std::filesystem::resize_file(b, std::filesystem::file_size(b) - 1);
+    reject(a, "invalid GGUF tensor extent");
+    std::filesystem::remove(b);
+    reject(a, "cannot read GGUF header");
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         std::fprintf(stderr, "usage: %s FIXTURE\n", argv[0]);
@@ -242,13 +322,27 @@ int main(int argc, char ** argv) {
     std::filesystem::create_directories(directory);
     int status = 0;
     try {
+        ggml_backend_load_all();
         split_model(directory, argv[1]);
         ple_table_elsewhere(directory);
+        projector_shards(directory);
+        scaled_expert_facts(directory);
 
         // Without routed experts the layout is null; a file that is not there says so.
         const std::string dense = write(directory / "dense.gguf", { { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } } },
             true, 0, 1, 1);
         require(facts(dense)["experts"].is_null(), "a model without routed experts has a layout");
+        const std::string ordinary = write(directory / "ordinary-moe.gguf", {
+            { "blk.0.ffn_up_exps.weight", GGML_TYPE_F32, { 64, 32, 4 } },
+            { "blk.0.ffn_gate_exps.weight", GGML_TYPE_F32, { 64, 32, 4 } },
+            { "blk.0.ffn_down_exps.weight", GGML_TYPE_F32, { 32, 64, 4 } },
+            { "blk.1.ffn_up_exps.weight", GGML_TYPE_F32, { 64, 64, 4 } },
+            { "blk.1.ffn_gate_exps.weight", GGML_TYPE_F32, { 64, 64, 4 } },
+            { "blk.1.ffn_down_exps.weight", GGML_TYPE_F32, { 64, 64, 4 } },
+        }, true, 0, 1, 6);
+        const json ordinary_facts = facts(ordinary);
+        require(ordinary_facts["experts"].is_null() && ordinary_facts["tensors"].size() == 6,
+            "a model with different expert widths still reports its ordinary tensor facts");
         std::string error;
         require(facts((directory / "missing.gguf").string(), &error).is_null() && error.find("missing.gguf") != std::string::npos,
             "a missing model: " + error);

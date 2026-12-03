@@ -40,6 +40,7 @@
 #include "test-ssd-cpu-sink.cpp"
 #undef main
 #include "vram-compute-api.h"
+#include "ergo-iq2s-fixture.h"
 
 #include "gpu-runtime.h"
 #include <strings.h>
@@ -53,7 +54,7 @@ void cuda(cudaError_t rc, const char * what) {
 
 const vram_group_compute_api * engine_api() {
     const auto * api = ssd_vram_group_compute_get_api();
-    require(api && api->version == 4 && api->size == sizeof(vram_group_compute_api), "grouped engine API version");
+    require(api && api->version == 5 && api->size == sizeof(vram_group_compute_api), "grouped engine API version");
     return api;
 }
 
@@ -63,7 +64,7 @@ struct engine_ptr {
     engine_ptr(const vram_group_compute_api * a, int latent, int hidden, ggml_type up, ggml_type down) : api(a) {
         char error[512] = {};
         const int32_t up_type = up, gate_type = up, down_type = down;
-        p = api->create(0, latent, hidden, 1, &up_type, &gate_type, &down_type, error, sizeof(error));
+        p = api->create(0, latent, hidden, 1, 1, &up_type, &gate_type, &down_type, error, sizeof(error));
         require(p, std::string("grouped engine create: ") + error);
     }
     ~engine_ptr() { api->destroy(p); }
@@ -943,6 +944,70 @@ void run_reserve_reclaim(size_t & checks) {
     checks += 2;
 }
 
+void run_ergo_ungated() {
+    constexpr int width = ergo_width, hidden = ergo_width, tokens = 3, experts = 2;
+    constexpr size_t matrix = ergo_elements;
+    const auto dequantize = ggml_get_type_traits(GGML_TYPE_IQ2_S)->to_float;
+    require(dequantize != nullptr, "IQ2_S CPU reference unavailable");
+    constexpr float eps = 1e-5f;
+    std::vector<float> weights(experts * 2 * matrix), norms(size_t(experts) * width), input(size_t(tokens) * width);
+    std::vector<block_iq2_s> quantized(experts * 2 * width);
+    for (int role = 0; role < experts * 2; ++role) {
+        ergo_iq2s_matrix(quantized.data() + size_t(role) * width, weights.data() + size_t(role) * matrix, role, dequantize);
+    }
+    for (size_t i = 0; i < norms.size(); ++i) { norms[i] = 0.5f + std::cos(float(i + 3) * 0.19f); }
+    for (size_t i = 0; i < input.size(); ++i) { input[i] = std::cos(float(i + 7) * 0.17f); }
+
+    block_iq2_s * device_weights = nullptr;
+    cuda(cudaMalloc(reinterpret_cast<void **>(&device_weights), quantized.size() * sizeof(block_iq2_s)), "Ergo weights reserve");
+    const std::unique_ptr<block_iq2_s, decltype(&cudaFree)> allocation(device_weights, cudaFree);
+    cuda(cudaMemcpy(device_weights, quantized.data(), quantized.size() * sizeof(block_iq2_s), cudaMemcpyHostToDevice), "Ergo weights copy");
+    const auto * api = engine_api();
+    char error[512] = {};
+    const int32_t type = GGML_TYPE_IQ2_S, missing = GGML_TYPE_COUNT;
+    const std::unique_ptr<void, decltype(api->destroy)> engine(
+        api->create(0, width, hidden, experts, 1, &type, &missing, &type, error, sizeof(error)), api->destroy);
+    require(bool(engine), error);
+    constexpr vram_group_route routes[] = {{0, 0.8f}, {2, 0.35f}, {0, 0.2f}, {1, 1.0f}, {2, 0.65f}};
+    constexpr int32_t first[] = {0, 2, 5};
+    constexpr int route_count = first[experts];
+    const vram_group_activation activation = {{SSD_VRAM_ACTIVATION_RELU_SQR, 0, 0, 0}, norms.data(), eps};
+    require(!api->reserve(engine.get(), tokens, route_count, error, sizeof(error)), error);
+    std::copy(input.begin(), input.end(), api->input_rows(engine.get()));
+    require(!api->begin_layer(engine.get(), 0, tokens, routes, first, experts, &activation, error, sizeof(error)), error);
+    std::vector<float> expected(input.size());
+    for (int e = 0; e < experts; ++e) {
+        const size_t offset = size_t(e) * 2 * matrix;
+        const vram_compute_expert roles = {device_weights + size_t(e) * 2 * width, nullptr, device_weights + (size_t(e) * 2 + 1) * width};
+        const float * norm = norms.data() + size_t(e) * width;
+        require(!api->compute(engine.get(), e, &roles, nullptr, nullptr, error, sizeof(error)), error);
+        const float * up = weights.data() + offset, * down = up + matrix;
+        for (int r = first[e]; r < first[e + 1]; ++r) {
+            const float * x = input.data() + size_t(routes[r].row) * width;
+            std::array<float, width> output = {};
+            ergo_raw_output(up, down, x, output.data());
+            double squares = 0;
+            for (const float value : output) { squares += double(value * value); }
+            const float scale = 1.f / std::sqrt(float(squares / width) + eps);
+            for (int i = 0; i < width; ++i) {
+                expected[size_t(routes[r].row) * width + i] += (output[i] * scale) * norm[i] * routes[r].weight;
+            }
+        }
+    }
+    const float * output = nullptr;
+    vram_group_layer_stats statistics = {};
+    require(!api->finish_layer(engine.get(), &output, &statistics, nullptr, error, sizeof(error)), error);
+    double worst = 0;
+    for (int i = 0; i < tokens; ++i) {
+        worst = std::max(worst, ergo_output_nmse(output + i * width, expected.data() + i * width));
+    }
+    require(worst < 0.001 && statistics.h2d_bytes == (input.size() + norms.size()) * sizeof(float) +
+        route_count * (sizeof(int32_t) + sizeof(float)), "Ergo ungated output or per-expert norm transport differs");
+    require(!api->release(engine.get(), error, sizeof(error)) && api->device_bytes(engine.get()) == 0,
+        "Ergo ungated scratch leaked");
+    std::printf("SSD_VRAM_GROUP_ERGO_UNGATED_PASS type=iq2_s nmse=%.9g routes=%d\n", worst, route_count);
+}
+
 int main(int argc, char ** argv) {
     fixture_inputs inputs; inputs.set_runtime_services(test_gpu_services());
     try {
@@ -955,6 +1020,7 @@ int main(int argc, char ** argv) {
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             auto next = [&]() -> std::string { require(i + 1 < argc, "missing value for " + a); return argv[++i]; };
+            if (a == "--ergo-ungated") { run_ergo_ungated(); return 0; }
             if (a == "--time") { timing = true; }
             else if (a == "--latent") { o.latent = std::stoi(next()); }
             else if (a == "--hidden") { o.hidden = std::stoi(next()); }

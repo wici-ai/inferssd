@@ -80,6 +80,8 @@ struct ggml_metal {
     // error state - set when a command buffer fails during synchronize
     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
     bool has_error;
+    ggml_metal_t staged_matmul;
+    bool staged_matmul_unavailable;
 };
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
@@ -96,6 +98,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
     // init context
     ggml_metal_t res = calloc(1, sizeof(struct ggml_metal));
+    if (!res) { return NULL; }
 
     id<MTLDevice> device = ggml_metal_device_get_obj(dev);
 
@@ -107,6 +110,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
     id<MTLCommandQueue> queue = ggml_metal_device_get_queue(dev);
     if (queue == nil) {
         GGML_LOG_ERROR("%s: error: failed to create command queue\n", __func__);
+        free(res);
         return NULL;
     }
 
@@ -190,6 +194,8 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 void ggml_metal_free(ggml_metal_t ctx) {
     GGML_LOG_INFO("%s: deallocating\n", __func__);
 
+    if (ctx->staged_matmul) { ggml_metal_free(ctx->staged_matmul); }
+
     for (int i = 0; i <= GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
         if (ctx->cmd_bufs[i].obj) {
             [ctx->cmd_bufs[i].obj release];
@@ -231,6 +237,25 @@ void ggml_metal_free(ggml_metal_t ctx) {
     ggml_metal_device_event_free(ctx->dev, ctx->ev_cpy);
 
     free(ctx);
+}
+
+bool ggml_metal_compute_staged_matmul(ggml_metal_t ctx, struct ggml_cgraph * graph) {
+    if (ctx->staged_matmul_unavailable) { return false; }
+    if (!ctx->staged_matmul) {
+        ctx->staged_matmul = ggml_metal_init(ctx->dev);
+        if (!ctx->staged_matmul) {
+            ctx->staged_matmul_unavailable = true;
+            return false;
+        }
+        ggml_metal_set_n_cb(ctx->staged_matmul, 0);
+    }
+    // The optional op shares the device and library, but owns its command
+    // buffers and error state separately from the scheduler's Metal graphs.
+    ggml_metal_t staged = ctx->staged_matmul;
+    const enum ggml_status submitted = ggml_metal_graph_compute(staged, graph);
+    ggml_metal_synchronize(staged);
+    ctx->staged_matmul_unavailable = staged->has_error;
+    return submitted == GGML_STATUS_SUCCESS && !staged->has_error;
 }
 
 const char * ggml_metal_get_name(ggml_metal_t ctx) {
@@ -530,6 +555,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // cmd_buf[n_cb]
         {
             id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+            if (!cmd_buf) { return GGML_STATUS_ALLOC_FAILED; }
             [cmd_buf retain];
 
             if (ctx->cmd_bufs[n_cb].obj) {

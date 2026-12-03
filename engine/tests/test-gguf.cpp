@@ -397,7 +397,8 @@ static FILE * get_handcrafted_file(const unsigned int seed, const enum handcraft
         {
             const int32_t type32 = hft == HANDCRAFTED_TENSORS_BAD_TYPE ? GGML_TYPE_COUNT :
                 hft == HANDCRAFTED_TENSORS_REMOVED_TYPE ? 42 :
-                hft == HANDCRAFTED_TENSORS_RESERVED_TYPE ? 4 : int32_t(type);
+                hft == HANDCRAFTED_TENSORS_RESERVED_TYPE ? 4 :
+                type == GGML_TYPE_F8_E4M3 ? GGML_TYPE_MXFP8 : int32_t(type);
             helper_write(file, type32);
         }
 
@@ -1321,6 +1322,55 @@ static std::pair<int, int> test_gguf_set_kv(ggml_backend_dev_t dev, const unsign
     return std::make_pair(npass, ntest);
 }
 
+static bool test_wire_fp8_type(ggml_type type, uint32_t alignment, bool last, bool unpadded = false) {
+    FILE * file = std::tmpfile();
+    GGML_ASSERT(file != nullptr);
+
+    auto write_string = [file](const std::string & value) {
+        helper_write(file, uint64_t(value.size()));
+        helper_write(file, value.data(), value.size());
+    };
+    auto write_tensor = [&](const char * name, int64_t width, int64_t rows, uint32_t wire_type, uint64_t offset) {
+        write_string(name);
+        helper_write(file, uint32_t(2));
+        helper_write(file, width);
+        helper_write(file, rows);
+        helper_write(file, wire_type);
+        helper_write(file, offset);
+    };
+
+    helper_write(file, GGUF_MAGIC, 4);
+    helper_write(file, uint32_t(GGUF_VERSION));
+    helper_write(file, uint64_t(2));
+    helper_write(file, uint64_t(1));
+    write_string(GGUF_KEY_GENERAL_ALIGNMENT);
+    helper_write(file, uint32_t(GGUF_TYPE_UINT32));
+    helper_write(file, alignment);
+
+    const uint64_t bytes = ggml_row_size(type, 32) * 2;
+    const uint64_t extent = unpadded ? bytes : GGML_PAD(bytes, alignment);
+    if (last) {
+        write_tensor("marker", 1, 1, GGML_TYPE_F32, 0);
+    }
+    write_tensor("weights", 32, 2, 43, last ? alignment : 0);
+    if (!last) {
+        write_tensor("marker", 1, 1, GGML_TYPE_F32, extent);
+    }
+    const std::vector<char> zeros(extent + 2 * alignment, 0);
+    const size_t header_size = size_t(std::ftell(file));
+    helper_write(file, zeros.data(), GGML_PAD(header_size, alignment) - header_size + extent + alignment);
+    std::rewind(file);
+
+    ggml_context * weights = nullptr;
+    gguf_context * data = gguf_init_from_file_ptr(file, {unpadded, &weights});
+    const int tensor = last ? 1 : 0;
+    const bool ok = data && gguf_get_tensor_type(data, tensor) == type && gguf_get_tensor_size(data, tensor) == bytes;
+    ggml_free(weights);
+    gguf_free(data);
+    std::fclose(file);
+    return ok;
+}
+
 static void print_usage() {
     printf("usage: test-gguf [seed]\n");
     printf("  if no seed is unspecified then a random seed is used\n");
@@ -1346,6 +1396,14 @@ int main(int argc, char ** argv) {
         npass += result.first;
         ntest += result.second;
     }
+    for (bool last : {false, true}) {
+        npass += test_wire_fp8_type(GGML_TYPE_F8_E4M3, 4096, last);
+        npass += test_wire_fp8_type(GGML_TYPE_MXFP8, 32, last);
+        ntest += 2;
+    }
+    // Released Engram sidecars can end immediately after the packed payload.
+    npass += test_wire_fp8_type(GGML_TYPE_MXFP8, 32, true, true);
+    ++ntest;
 
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);

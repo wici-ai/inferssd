@@ -81,6 +81,7 @@ private:
 // Its field names are private test data, not supported product settings.
 struct fixture_inputs {
     std::map<std::string, std::string> values;
+    std::function<bool()> cache_retention_pressure;
     ssd::telemetry::writer * events = nullptr;
     ssd::runtime_services runtime;
     void set_runtime_services(const ssd::runtime_services & value) { runtime = value; }
@@ -193,6 +194,7 @@ struct fixture_inputs {
     }
     ssd::cpu::testing::execution_policy policy() const {
         ssd::cpu::testing::execution_policy out;
+        out.cache_retention_pressure = cache_retention_pressure;
 #define FIXTURE_BOOL(field) out.field = boolean(#field, out.field)
 #define FIXTURE_INT(field) out.field = integer(#field, out.field)
         FIXTURE_BOOL(ready_first); FIXTURE_BOOL(early_up_gate); FIXTURE_BOOL(role_major);

@@ -1,5 +1,7 @@
 #include "models.h"
 
+#include <limits>
+
 llm_build_apertus::llm_build_apertus(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
@@ -105,6 +107,12 @@ llm_build_apertus::llm_build_apertus(const llama_model & model, const llm_graph_
 
     // lm_head
     cur = build_lora_mm(model.output, cur);
+    const int64_t padding = model.vocab.n_tokens() - cur->ne[0];
+    if (padding > 0) {
+        auto * tail = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, padding, cur->ne[1]),
+                -std::numeric_limits<float>::max());
+        cur = ggml_concat(ctx0, cur, tail, 0);
+    }
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;

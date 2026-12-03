@@ -4,11 +4,12 @@ param(
   [ValidateSet('vulkan', 'cuda')][string]$Backend = 'vulkan',
   [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\dist'),
   [string]$BuildDirectory = '',
+  # Optional directory with exact pinned archives from an earlier build.
+  [string]$ArchiveCache = '',
   [int]$Jobs = 2,
-  # ggml-cuda's default for a CUDA 12.8+ toolkit (engine/ggml/src/ggml-cuda/CMakeLists.txt): PTX for
-  # Maxwell, Pascal, Volta, Turing and Ampere, compiled by the driver on first use, and real code for
-  # Ampere, Ada and Blackwell. Its 121a-real is left out: only the GB10, which runs no x64 Windows, has it.
-  [string]$CudaArchitectures = '50-virtual;61-virtual;70-virtual;75-virtual;80-virtual;86-real;89-real;120a-real',
+  # Ship native Turing and Ampere kernels so their first SSD prefill can run without compiling PTX.
+  # Keep ggml-cuda's other architectures except 121a, which is for GB10.
+  [string]$CudaArchitectures = '50-virtual;61-virtual;70-virtual;75-real;75-virtual;80-real;80-virtual;86-real;89-real;120a-real',
   # The driver of the CUDA toolkit this package is built with (12.9 Update 1): the oldest that runs its
   # runtime and compiles its PTX.
   [string]$MinimumNvidiaDriver = '576.57',
@@ -31,8 +32,16 @@ function Native([string]$Command, [string[]]$Arguments) {
   & $Command @Arguments
   if ($LASTEXITCODE -ne 0) { throw "$Command failed ($LASTEXITCODE)." }
 }
+function CachedArchive([string]$Name) {
+  if ($ArchiveCache) {
+    $local = Join-Path $ArchiveCache $Name
+    if (Test-Path -LiteralPath $local -PathType Leaf) { return (Resolve-Path -LiteralPath $local).Path }
+  }
+}
 function Download([string]$Url, [string]$Path, [string]$Sha256) {
-  Invoke-WebRequest -UseBasicParsing -UserAgent 'inferssd-build' -Uri $Url -OutFile $Path
+  $cached = CachedArchive ([IO.Path]::GetFileName($Path))
+  if ($cached) { Copy-Item -LiteralPath $cached -Destination $Path }
+  else { Invoke-WebRequest -UseBasicParsing -UserAgent 'inferssd-build' -Uri $Url -OutFile $Path }
   if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Sha256) { throw "Download checksum mismatch: $Url" }
 }
 $temporary = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
@@ -49,7 +58,10 @@ function Remove-StagedDirectory([string]$Path) {
 try {
   $configure = @('-S', $root, '-B', $build, '-DGGML_NATIVE=OFF', '-DGGML_BACKEND_DL=OFF',
     '-DGGML_CPU_ALL_VARIANTS=OFF', '-DGGML_OPENMP=OFF', '-DLLAMA_OPENSSL=OFF', '-DLLAMA_BUILD_TESTS=OFF')
-  $targets = @('inferssd-server', 'inferssd-cpuprobe', 'inferssd-ssdprobe')
+  $targets = @('inferssd-server', 'inferssd-cpuprobe', 'inferssd-ssdprobe',
+    'llama-batched-bench', 'llama-bench', 'llama-cli', 'llama-completion', 'llama-cvector-generator', 'llama-diffusion-cli',
+    'llama-export-lora', 'llama-fit-params', 'llama-gguf-split', 'llama-imatrix', 'llama-mtmd-cli',
+    'llama-mtmd-debug', 'llama-perplexity', 'llama-quantize', 'llama-tokenize', 'llama-tts')
   if ($Backend -eq 'cuda') {
     $cuda = $env:CUDA_PATH.Replace('\', '/')
     # The package runs on every GPU its toolkit compiles for: its first architecture is the toolkit's
@@ -136,6 +148,7 @@ try {
     $version = (& $command --version --json | ConvertFrom-Json)
     if ($LASTEXITCODE -ne 0 -or !$version.label) { throw 'The packaged command has no valid build label.' }
     Native $command @('serve', '--help')
+    Native $command @('llama', 'version')
   } finally { $env:INFERSSD_RESOURCES = $previousResources }
   if ($version.version -notmatch '^[0-9]{6}\.[1-9][0-9]*$') { throw 'The packaged command has no <yymmdd>.<build> version.' }
   $name = 'inferssd-' + $version.version + '-' + $suffix

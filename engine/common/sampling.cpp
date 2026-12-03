@@ -304,8 +304,21 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
             prefill_tokens);
     }
 
-    if (params.has_logit_bias()) {
-        samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), params.logit_bias.size(), params.logit_bias.data()));
+    {
+        int32_t n_suppress = 0;
+        const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+        auto biases = params.logit_bias;
+        if (n_suppress > 0) {
+            biases.erase(std::remove_if(biases.begin(), biases.end(), [&](const llama_logit_bias & bias) {
+                return std::binary_search(suppress, suppress + n_suppress, bias.token);
+            }), biases.end());
+            for (int32_t i = 0; i < n_suppress; ++i) {
+                biases.push_back({ suppress[i], -INFINITY });
+            }
+        }
+        if (!biases.empty()) {
+            samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), biases.size(), biases.data()));
+        }
     }
 
     if (params.mirostat == 0) {

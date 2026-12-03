@@ -2,6 +2,7 @@
 
 llm_build_qwen3vlmoe::llm_build_qwen3vlmoe(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
     const size_t n_deepstack_layers = hparams.n_deepstack_layers;
+    const bool joint_decision = model.arch == LLM_ARCH_CLEF_OMNI;
 
     const int64_t n_embd      = hparams.n_embd;
     const int64_t n_embd_head = hparams.n_embd_head_v();
@@ -20,9 +21,10 @@ llm_build_qwen3vlmoe::llm_build_qwen3vlmoe(const llama_model & model, const llm_
     // inp_pos - contains the positions
     ggml_tensor * inp_pos = build_inp_pos();
 
-    auto * inp_attn = build_attn_inp_kv();
+    auto * inp_attn = joint_decision ? nullptr : build_attn_inp_kv();
+    auto * inp_attn_causal = joint_decision ? llama_clef_head::build_attn_inp_causal(*this) : nullptr;
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = joint_decision ? nullptr : build_inp_out_ids();
 
     for (int il = 0; il < n_layer; ++il) {
         ggml_tensor * inpSA = inpL;
@@ -61,9 +63,13 @@ llm_build_qwen3vlmoe::llm_build_qwen3vlmoe(const llama_model & model, const llm_
             cb(Kcur, "Kcur", il);
             cb(Vcur, "Vcur", il);
 
-            cur = build_attn(inp_attn,
-                    model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s,
-                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
+            const auto & layer = model.layers[il];
+            const float scale = 1.0f / sqrtf(float(n_embd_head));
+            cur = joint_decision
+                ? build_attn(inp_attn_causal, layer.wo, layer.wo_b, layer.wo_s, Qcur, Kcur, Vcur,
+                        nullptr, nullptr, nullptr, scale, il)
+                : build_attn(inp_attn, layer.wo, layer.wo_b, layer.wo_s, Qcur, Kcur, Vcur,
+                        nullptr, nullptr, nullptr, scale, il);
         }
 
         if (il == n_layer - 1 && inp_out_ids) {
@@ -97,7 +103,9 @@ llm_build_qwen3vlmoe::llm_build_qwen3vlmoe(const llama_model & model, const llm_
 
         cur = ggml_add(ctx0, cur, ffn_inp);
 
-        cur = build_cvec(cur, il);
+        if (!joint_decision) {
+            cur = build_cvec(cur, il);
+        }
         cb(cur, "l_out", il);
 
         if (il < (int) n_deepstack_layers) {
@@ -117,6 +125,12 @@ llm_build_qwen3vlmoe::llm_build_qwen3vlmoe(const llama_model & model, const llm_
             LLM_NORM_RMS, -1);
 
     cb(cur, "result_norm", -1);
+    if (joint_decision) {
+        cur = model.clef.build(*this, cur);
+        res->t_embd = cur;
+        ggml_build_forward_expand(gf, cur);
+        return;
+    }
     res->t_embd = cur;
 
     // lm_head

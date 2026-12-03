@@ -327,7 +327,7 @@ def decode_estimate(
         raise ValueError("VRAM hit and two-tier miss fractions each require [0, 1] and sum <= 1")
     experts = model.experts
     if experts is None:
-        return Estimate(None, "the model has no routed experts")
+        return Estimate(None, "grouped SSD expert metadata is unavailable")
     if not experts.used or not experts.routed_bytes:
         return Estimate(None, "the model names no routed experts per token")
     # A visible CUDA/ROCm tier initializes the executors for the declared layer formats,

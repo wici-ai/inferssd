@@ -59,6 +59,30 @@ enum llama_vocab_pre_type {
     LLAMA_VOCAB_PRE_TYPE_JOYAI_LLM       = 48,
     LLAMA_VOCAB_PRE_TYPE_JAIS2           = 49,
     LLAMA_VOCAB_PRE_TYPE_GEMMA4          = 50,
+    LLAMA_VOCAB_PRE_TYPE_SARVAM_MOE      = 51,
+    LLAMA_VOCAB_PRE_TYPE_MINICPM5        = 52,
+    LLAMA_VOCAB_PRE_TYPE_MELLUM2         = 55,
+    LLAMA_VOCAB_PRE_TYPE_LAGUNA          = 56,
+    LLAMA_VOCAB_PRE_TYPE_HY_V4           = 57,
+    LLAMA_VOCAB_PRE_TYPE_K2_HORIZON      = 61,
+    LLAMA_VOCAB_PRE_TYPE_FLINT           = 62,
+    LLAMA_VOCAB_PRE_TYPE_NEMOTRON_3_5_EMBD = 64,
+    LLAMA_VOCAB_PRE_TYPE_SOPRANO         = 65,
+    LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3     = 66,
+    LLAMA_VOCAB_PRE_TYPE_ZONOS3          = 67,
+    LLAMA_VOCAB_PRE_TYPE_RAON           = 68,
+    LLAMA_VOCAB_PRE_TYPE_SPARK2_5        = 58,
+    LLAMA_VOCAB_PRE_TYPE_WHITESPACE      = 53,
+    LLAMA_VOCAB_PRE_TYPE_GRANITE_EMB_MULTI = 54,
+    LLAMA_VOCAB_PRE_TYPE_UFAKZEKA         = 59,
+    LLAMA_VOCAB_PRE_TYPE_MMBERT          = 60,
+    LLAMA_VOCAB_PRE_TYPE_DOMYN_SMALL     = 63,
+};
+
+enum llama_metaspace_prepend_scheme {
+    LLAMA_METASPACE_PREPEND_SCHEME_NEVER,
+    LLAMA_METASPACE_PREPEND_SCHEME_FIRST,
+    LLAMA_METASPACE_PREPEND_SCHEME_ALWAYS,
 };
 
 struct LLM_KV;
@@ -128,13 +152,17 @@ struct llama_vocab {
     llama_token token_fim_sep() const;
 
     bool get_add_space_prefix          () const;
+    const std::vector<llama_token> & get_suppress_tokens() const;
+
     bool get_add_bos                   () const;
     bool get_add_eos                   () const;
     bool get_add_sep                   () const;
+    bool get_dna_auto_tags             () const;
     bool get_ignore_merges             () const;
     bool get_clean_spaces              () const;
     bool get_remove_extra_whitespaces  () const;
     bool get_escape_whitespaces        () const;
+    llama_metaspace_prepend_scheme get_metaspace_prepend_scheme() const;
     bool get_treat_whitespace_as_suffix() const;
 
     int max_token_len() const;

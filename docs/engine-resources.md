@@ -79,5 +79,5 @@ source files or requiring a separate GGUF Python installation.
 
 `--resources /deployment/engine.json` works from any current directory; see the
 [settings](configuration.md) for what a launch can be given. The optional `probes`
-map names `io`, `memory`, `ssd` and `cpu` executable resources, which
-`inferssd profile` and the first launch run to measure the machine.
+map names `io`, `memory`, `ssd` and `cpu` executable resources used by
+[`inferssd profile` and launch profiling](machine-profile.md#launches).

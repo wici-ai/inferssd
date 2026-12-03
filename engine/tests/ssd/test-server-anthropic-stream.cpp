@@ -286,7 +286,7 @@ static void test_wire(const fs::path & model) {
             probe.send_result(channel.queue_results, task);
         }
     });
-    channel.queue_tasks.on_update_slots([] {});
+    channel.queue_tasks.on_update_slots([] { return false; });
 
     server_routes routes(params, context);
     routes.init_routes();

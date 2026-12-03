@@ -2,6 +2,7 @@
 #include "runtime.h"
 #include "../gpu/provider.h"
 #include "../platform/file.h"
+#include "../telemetry/telemetry.h"
 #include <algorithm>
 
 namespace ssd { namespace stream {
@@ -18,7 +19,7 @@ const ggml_backend_sched_ssd_hooks runtime::hooks_{
         std::lock_guard<std::mutex> lock(r.mutex_); r.phase_ = phase >= 0 && phase <= 2 ? phase : 0; },
     [](void * p, ggml_backend_sched_ssd_copy_stats * out) { auto & r = *static_cast<runtime *>(p);
         std::lock_guard<std::mutex> lock(r.mutex_); *out = r.stats_; },
-    [](void *) {} // The placed copies stay valid across graph replacement; counters survive it.
+    [](void * p) { static_cast<runtime *>(p)->refresh_file_room(); }
 };
 
 runtime::~runtime() {
@@ -41,6 +42,31 @@ bool runtime::stream_files(const gpu::stream_file * files, size_t n) noexcept {
     return services_.gpu->transport->stream_files(services_.gpu_transport, files, n);
 }
 
+void runtime::use_spilled_matrices(ggml_backend_dev_t device, const std::set<const ggml_tensor *> & matrices) noexcept {
+    file_device_ = device;
+    file_matrices_ = &matrices;
+    refresh_file_room();
+}
+
+void runtime::refresh_file_room() noexcept {
+    if (!file_device_) {
+        return;
+    }
+    size_t available = 0, total = 0;
+    ggml_backend_dev_memory(file_device_, &available, &total);
+    // The device can reuse its existing ring, but new allocations also need the provider's workspace reserve.
+    const uint64_t room = available + ring_bytes();
+    file_room_ = room > services_.gpu_reserve_bytes ? room - services_.gpu_reserve_bytes : 0;
+}
+
+gpu::stream_wait_profile runtime::wait_profile() const noexcept {
+    gpu::stream_wait_profile result;
+    if (services_.debug && services_.debug->profile && services_.gpu && services_.gpu_transport) {
+        services_.gpu->transport->stream_wait_stats(services_.gpu_transport, result);
+    }
+    return result;
+}
+
 void runtime::release_ring() noexcept {
     if (!ring_) { return; }
     if (services_.gpu && services_.gpu_transport) {
@@ -53,7 +79,22 @@ void runtime::release_ring() noexcept {
 }
 
 bool runtime::stream_home(const ggml_tensor * tensor) const noexcept {
-    return streaming_ && tensor && services_.gpu && services_.gpu_transport;
+    if (!tensor || !services_.gpu || !services_.gpu_transport) {
+        return false;
+    }
+    const auto usage = ggml_backend_buffer_get_usage(tensor->buffer);
+    if (file_matrices_ && usage == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT) {
+        if (file_matrices_->count(tensor) == 0) {
+            return false;
+        }
+        const auto buft = ggml_backend_dev_buffer_type(file_device_);
+        const auto size = ggml_backend_buft_get_alloc_size(buft, tensor);
+        const auto align = ggml_backend_buft_get_alignment(buft);
+        const uint64_t aligned = (size + align - 1) / align * align;
+        const uint64_t workspace = sizeof(uint16_t) * uint64_t(ggml_nelements(tensor));
+        return workspace <= file_room_ && aligned <= (file_room_ - workspace) / ring_weights;
+    }
+    return streaming_ && (usage != GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT || file_weights_);
 }
 
 // The copies in a ring of a few of the largest weights, each at the same place in every graph: a graph's copies follow
@@ -98,7 +139,8 @@ bool runtime::stream_place(ggml_backend_t backend, const ggml_tensor * const * w
             const uint64_t size = bytes[size_t(k)];
             if (at % ring + size > ring) { at = (at / ring + 1) * ring; }
             if (ggml_backend_tensor_alloc(ring_, copies[k], base + at % ring) != GGML_STATUS_SUCCESS) { return false; }
-            items[size_t(k)] = {weights[k]->name, weights[k]->data, ggml_nbytes(weights[k]), base + at % ring, at};
+            const bool require_file = ggml_backend_buffer_get_usage(weights[k]->buffer) == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT;
+            items[size_t(k)] = {weights[k]->name, weights[k]->data, ggml_nbytes(weights[k]), base + at % ring, at, require_file};
             at += size;
         }
         const uint64_t pass = (at + ring - 1) / ring * ring;

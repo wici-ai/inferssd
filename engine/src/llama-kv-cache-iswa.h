@@ -64,6 +64,7 @@ public:
 
     void clear(bool data) override;
 
+    llama_seq_rm_tail get_seq_rm_tail() const override { return llama_seq_rm_tail::partial; }
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
@@ -137,6 +138,33 @@ private:
     std::unique_ptr<llama_kv_cache> kv_swa;
 };
 
+// A draft context borrows committed KV from a target without admitting,
+// modifying, or accounting for a second copy of those cells.
+class llama_kv_cache_iswa_readonly : public llama_memory_i {
+public:
+    explicit llama_kv_cache_iswa_readonly(llama_kv_cache_iswa & target) : target(target) {}
+
+    llama_memory_context_ptr init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) override;
+    llama_memory_context_ptr init_full() override;
+    llama_memory_context_ptr init_update(llama_context *, bool) override;
+    bool get_can_shift() const override { return false; }
+    void clear(bool) override {}
+    bool seq_rm(llama_seq_id, llama_pos, llama_pos) override { return false; }
+    void seq_cp(llama_seq_id, llama_seq_id, llama_pos, llama_pos) override {}
+    void seq_keep(llama_seq_id) override {}
+    void seq_add(llama_seq_id, llama_pos, llama_pos, llama_pos) override {}
+    void seq_div(llama_seq_id, llama_pos, llama_pos, int) override {}
+    llama_pos seq_pos_min(llama_seq_id seq_id) const override { return target.seq_pos_min(seq_id); }
+    llama_pos seq_pos_max(llama_seq_id seq_id) const override { return target.seq_pos_max(seq_id); }
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override { return {}; }
+    uint32_t get_generation() const override { return target.get_generation(); }
+    void state_write(llama_io_write_i &, llama_seq_id, llama_state_seq_flags) const override {}
+    void state_read(llama_io_read_i &, llama_seq_id, llama_state_seq_flags) override {}
+
+private:
+    llama_kv_cache_iswa & target;
+};
+
 class llama_kv_cache_iswa_context : public llama_memory_context_i {
 public:
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
@@ -147,6 +175,9 @@ public:
     // used to create a full-cache context
     llama_kv_cache_iswa_context(
             llama_kv_cache_iswa * kv);
+
+    // reserve a read-only view of one source stream
+    llama_kv_cache_iswa_context(llama_kv_cache_iswa * kv, llama_seq_id seq_id);
 
     // used to create an update context
     llama_kv_cache_iswa_context(
@@ -159,7 +190,8 @@ public:
             llama_kv_cache_iswa * kv,
             slot_info_vec_t sinfos_base,
             slot_info_vec_t sinfos_swa,
-            std::vector<llama_ubatch> ubatches);
+            std::vector<llama_ubatch> ubatches,
+            bool read_only = false);
 
     virtual ~llama_kv_cache_iswa_context();
 

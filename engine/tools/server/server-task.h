@@ -23,7 +23,6 @@ enum server_task_type {
     SERVER_TASK_TYPE_RERANK,
     SERVER_TASK_TYPE_INFILL,
     SERVER_TASK_TYPE_CANCEL,
-    SERVER_TASK_TYPE_NEXT_RESPONSE,
     SERVER_TASK_TYPE_METRICS,
     SERVER_TASK_TYPE_SLOT_SAVE,
     SERVER_TASK_TYPE_SLOT_RESTORE,
@@ -194,6 +193,7 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_CANCEL
     int id_target = -1;
+
     int id_slot   = -1;
 
     // used by parallel sampling (multiple completions from same prompt)

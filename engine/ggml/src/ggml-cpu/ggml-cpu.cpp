@@ -1,6 +1,7 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
+#include "ggml-ssd/stream/cpu-weights.h"
 #include "ssd/cpu-sink.h"
 #include "ssd/cpu-prefill.h"
 #include "ssd/api.h"
@@ -118,6 +119,8 @@ struct ggml_backend_cpu_context {
 
     bool                use_ref;  // use reference implementation
     const ssd::runtime_services * ssd_services;
+    const ggml_ssd_blas * ssd_blas;
+    ggml_ssd_batch       ssd_batch;
     size_t              ssd_plans;
 };
 
@@ -206,10 +209,10 @@ static void ggml_backend_cpu_graph_plan_free(ggml_backend_t backend, ggml_backen
 
 static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backend, ggml_backend_graph_plan_t plan) {
     struct ggml_backend_plan_cpu * cpu_plan = (struct ggml_backend_plan_cpu *)plan;
-
-    return ggml_graph_compute(&cpu_plan->cgraph, &cpu_plan->cplan);
-
-    GGML_UNUSED(backend);
+    const auto * cpu_ctx = static_cast<const ggml_backend_cpu_context *>(backend->context);
+    return ggml_graph_compute_with_ssd_accel(&cpu_plan->cgraph, &cpu_plan->cplan,
+        cpu_ctx->ssd_services ? cpu_ctx->ssd_services->host : nullptr, cpu_ctx->ssd_blas,
+        cpu_ctx->ssd_batch.compute ? &cpu_ctx->ssd_batch : nullptr);
 }
 
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
@@ -237,7 +240,9 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
     cplan.abort_callback_data = cpu_ctx->abort_callback_data;
     cplan.use_ref             = cpu_ctx->use_ref;
 
-    return ggml_graph_compute(cgraph, &cplan);
+    return ggml_graph_compute_with_ssd_accel(cgraph, &cplan,
+        cpu_ctx->ssd_services ? cpu_ctx->ssd_services->host : nullptr, cpu_ctx->ssd_blas,
+        cpu_ctx->ssd_batch.compute ? &cpu_ctx->ssd_batch : nullptr);
 }
 
 static const struct ggml_backend_i ggml_backend_cpu_i = {
@@ -282,6 +287,8 @@ ggml_backend_t ggml_backend_cpu_init(void) {
     ctx->abort_callback_data = NULL;
     ctx->use_ref             = false;
     ctx->ssd_services        = nullptr;
+    ctx->ssd_blas            = nullptr;
+    ctx->ssd_batch           = {};
     ctx->ssd_plans           = 0;
 
     ggml_backend_t cpu_backend = new ggml_backend {
@@ -311,6 +318,31 @@ static bool ggml_backend_cpu_set_ssd_runtime_services(
     if (context->work_size || context->ssd_plans || (services && context->ssd_services)) { return false; }
     context->ssd_services = services;
     return true;
+}
+
+static bool ggml_backend_cpu_staged_eligible(ggml_backend_t cpu, const ggml_tensor * op,
+        ggml_backend_t backend, int32_t executor) {
+    const auto * ctx = static_cast<const ggml_backend_cpu_context *>(cpu->context);
+    size_t workspace_room = 0;
+    // Bounded row views use the reference dot product and strided output.
+    if (ctx->use_ref || !ggml_ssd_node_staging_room(op, &workspace_room)) {
+        return false;
+    }
+    if (executor == GGML_SSD_STAGED_DEVICE) {
+        return ctx->ssd_batch.backend == backend && ctx->ssd_batch.compute;
+    }
+    const auto * blas = ctx->ssd_blas;
+    return executor == GGML_SSD_STAGED_BLAS && blas && blas->backend == backend && blas->workspace(op) <= workspace_room;
+}
+
+static void ggml_backend_cpu_set_ssd_blas(ggml_backend_t backend, const ggml_ssd_blas * blas) {
+    GGML_ASSERT(ggml_backend_is_cpu(backend));
+    static_cast<ggml_backend_cpu_context *>(backend->context)->ssd_blas = blas;
+}
+
+static void ggml_backend_cpu_set_ssd_batch(ggml_backend_t backend, const ggml_ssd_batch * batch) {
+    GGML_ASSERT(ggml_backend_is_cpu(backend));
+    static_cast<ggml_backend_cpu_context *>(backend->context)->ssd_batch = *batch;
 }
 
 void ggml_backend_cpu_set_n_threads(ggml_backend_t backend_cpu, int n_threads) {
@@ -637,12 +669,19 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
-    // MXFP8 tables are only read by GET_ROWS: nothing computes with them or writes them
-    if (op->type == GGML_TYPE_MXFP8) {
+    // Legacy packed MXFP8 is a lookup format. Raw E4M3 also supports weight matmuls.
+    const auto fp8 = [](ggml_type type) { return type == GGML_TYPE_MXFP8 || type == GGML_TYPE_F8_E4M3; };
+    if (fp8(op->type)) {
         return false;
     }
     for (int i = 0; i < GGML_MAX_SRC; i++) {
-        if (op->src[i] && op->src[i]->type == GGML_TYPE_MXFP8 && !(op->op == GGML_OP_GET_ROWS && i == 0)) {
+        const ggml_tensor * src = op->src[i];
+        if (!src || !fp8(src->type)) {
+            continue;
+        }
+        const bool weight_op = op->op == GGML_OP_GET_ROWS || (src->type == GGML_TYPE_F8_E4M3 &&
+                (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID));
+        if (i != 0 || !weight_op) {
             return false;
         }
     }
@@ -898,8 +937,20 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     if (strcmp(name, "ggml_backend_cpu_set_ssd_runtime_services") == 0) {
         return (void *) ggml_backend_cpu_set_ssd_runtime_services;
     }
+    if (strcmp(name, "ggml_backend_cpu_ssd_staged_eligible") == 0) {
+        return (void *) ggml_backend_cpu_staged_eligible;
+    }
+    if (strcmp(name, "ggml_backend_cpu_set_ssd_blas") == 0) {
+        return (void *) ggml_backend_cpu_set_ssd_blas;
+    }
+    if (strcmp(name, "ggml_backend_cpu_set_ssd_batch") == 0) {
+        return (void *) ggml_backend_cpu_set_ssd_batch;
+    }
     if (strcmp(name, "ggml_backend_cpu_ssd_api_v2") == 0) {
         return (void *) ggml_backend_cpu_ssd_api_v2;
+    }
+    if (strcmp(name, "ggml_backend_cpu_ssd_supports_expert_format") == 0) {
+        return (void *) ssd::cpu::expert_format_supported;
     }
     if (strcmp(name, "ssd_cpu_prefill_create") == 0) {
         return (void *) ssd_cpu_prefill_create;
