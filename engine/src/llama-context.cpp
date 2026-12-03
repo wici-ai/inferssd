@@ -416,7 +416,9 @@ llama_context::llama_context(
             auto * cpu_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
             auto set_batch = reinterpret_cast<ggml_ssd_set_batch_fn>(
                     ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_set_ssd_batch"));
-            if (set_batch && ssd_runtime && model.n_devices() == 1 && model.n_gpu_layers() > 0) {
+            // Keep the CPU matmul arithmetic on routed models. Rounding differences in these
+            // projections can change near-tied expert selections in later layers.
+            if (set_batch && ssd_runtime && hparams.n_expert == 0 && model.n_devices() == 1 && model.n_gpu_layers() > 0) {
                 for (const auto & backend : backends) {
                     auto * dev = ggml_backend_get_device(backend.get());
                     if (dev != model.devices.front().dev) { continue; }
