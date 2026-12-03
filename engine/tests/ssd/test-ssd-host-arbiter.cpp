@@ -743,6 +743,9 @@ static void placement_room() {
         text = it->second;
         return true;
     };
+    ssd::host::room terms;
+    require(ssd_host_ledger::placement_terms(terms, read) && terms.available == 16*GiB && terms.cgroup_surplus == 6*GiB,
+        "placement must keep raw system and cgroup room separate for the configured floor");
     uint64_t room = 0;
     require(ssd_host_ledger::placement_available(room, read) && room == 6*GiB,
         "placement must use the tightest cgroup room with reusable file cache");

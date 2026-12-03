@@ -1,19 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fit.h"
+#include "../../ggml/src/ggml-ssd/host/room.h"
 
 int main() {
     constexpr uint64_t mib = 1 << 20;
-    const uint64_t room = common_ssd_weight_room(640 * mib, 96 * mib);
-    GGML_ASSERT(room == 384 * mib);
-    // 448 MiB of model weights, no discrete GPU room.
-    GGML_ASSERT(common_ssd_weights_spill(room, 448 * mib, 0));
-    // The same model fits once the 8 GiB discrete GPU takes the 416 MiB it can run.
-    GGML_ASSERT(!common_ssd_weights_spill(room, 32 * mib, 0));
-    // An MTP candidate and a projector are priced as additional resident bytes.
-    GGML_ASSERT(common_ssd_weights_spill(room, (32 + 300) * mib, 80 * mib));
-    GGML_ASSERT(!common_ssd_weights_spill(room, (32 + 300) * mib, 32 * mib));
-    // A GPU allocation in unified memory consumes the same host allowance as CPU weights.
-    GGML_ASSERT(common_ssd_weight_room(640 * mib, 96 * mib, 320 * mib) == 64 * mib);
-    GGML_ASSERT(common_ssd_weights_spill(64 * mib, 80 * mib, 0));
-    GGML_ASSERT(common_ssd_weight_room(640 * mib, 576 * mib) == 64 * mib);
+    constexpr uint64_t gib = 1024 * mib;
+    ssd::host::ledger_terms ledger;
+    ledger.margin = 8 * gib;
+
+    const auto host = ledger.fit_room(16 * gib, UINT64_MAX, UINT64_MAX);
+    GGML_ASSERT(host.preferred == 8 * gib && host.hard == 16 * gib);
+    GGML_ASSERT(common_ssd_weights_spill(host.preferred, 10 * gib, 0));
+    GGML_ASSERT(!common_ssd_weights_spill(host.preferred, 3 * gib, 1 * gib));
+
+    // Work buffers and unified-device allocations are due in both budgets.
+    GGML_ASSERT(common_ssd_weight_room(host.preferred, 2 * gib, 1 * gib) == 5 * gib);
+    GGML_ASSERT(common_ssd_weight_room(host.hard, 2 * gib, 1 * gib) == 13 * gib);
+    GGML_ASSERT(common_ssd_weights_spill(5 * gib, 4 * gib, 2 * gib));
+    GGML_ASSERT(!common_ssd_weights_spill(5 * gib, 4 * gib, 1 * gib));
+
+    // A configured system floor does not shrink the separately bounded envelope or caller cap.
+    const auto envelope = ledger.fit_room(16 * gib, 6 * gib, UINT64_MAX);
+    GGML_ASSERT(envelope.preferred == 6 * gib - ledger.reserve && envelope.hard == 6 * gib);
+    const auto capped = ledger.fit_room(16 * gib, 10 * gib, 4 * gib);
+    GGML_ASSERT(capped.preferred == 4 * gib && capped.hard == 4 * gib);
+
+    // Leave the system floor intact when possible, but admit the indispensable ring within the hard room.
+    const auto tight = ledger.fit_room(2 * gib + 3 * mib, UINT64_MAX, UINT64_MAX);
+    const auto ring_room = common_ssd_weight_room(tight.hard, 2 * gib, 0);
+    GGML_ASSERT(tight.preferred == 0 && ring_room == 3 * mib);
+    GGML_ASSERT(common_ssd_staging_bytes(tight.preferred, ring_room) == COMMON_SSD_MIN_STAGING_BYTES);
+    GGML_ASSERT(common_ssd_staging_bytes(0, COMMON_SSD_MIN_STAGING_BYTES - 1) == 0);
+    GGML_ASSERT(common_ssd_staging_bytes(3 * mib, 4 * mib) == 3 * mib);
 }

@@ -179,27 +179,22 @@ static void common_params_fit_impl(
     dmds_t dmds_full = common_get_device_memory_data(paths_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
     const size_t nd = devs.size(); // number of devices
     if (auto_host_limit) {
-        llama_ssd_bound_host_fit(cparams->ssd_options, 0, *auto_host_limit);
-        uint64_t live;
-        if (llama_ssd_host_room(live)) {
-            *auto_host_limit = std::min(*auto_host_limit, live);
-        }
+        *auto_host_limit = llama_ssd_host_fit(cparams->ssd_options, 0, *auto_host_limit).preferred;
     }
     if (mparams->ssd_weight_budget != 0 || auto_host_limit) {
         std::vector<size_t> shared_devices;
-        uint64_t host_free = UINT64_MAX;
         for (size_t id = 0; id < nd; ++id) {
             uint64_t available;
             if (llama_ssd_shared_device_room(devs[id], available)) {
                 shared_devices.push_back(id);
-                host_free = std::min(host_free, available);
             }
         }
         if (!shared_devices.empty()) {
-            host_free = std::min(host_free, auto_host_limit.value_or(UINT64_MAX));
-            const uint64_t shared_room = mparams->ssd_weight_budget
-                ? host_free - std::min(host_free, mparams->ssd_weight_budget)
-                : common_ssd_weight_room(host_free, 0, COMMON_SSD_MIN_STAGING_BYTES);
+            const uint64_t host_free = auto_host_limit ? *auto_host_limit :
+                llama_ssd_host_fit(cparams->ssd_options, 0, UINT64_MAX).preferred;
+            const auto & host = dmds_full.back().mb;
+            const uint64_t staging = mparams->ssd_weight_budget ? mparams->ssd_weight_budget : COMMON_SSD_MIN_STAGING_BYTES;
+            const uint64_t shared_room = common_ssd_weight_room(host_free, uint64_t(host.context) + host.compute, staging);
             const uint64_t per_device = shared_room / shared_devices.size();
             for (size_t id : shared_devices) {
                 dmds_full[id].free = std::min<int64_t>(std::max<int64_t>(0, dmds_full[id].free), per_device);
@@ -832,7 +827,7 @@ enum common_params_fit_status common_fit_params(
 uint64_t common_auto_weight_budget(const common_params & params,
         const llama_model_params & mparams, const llama_context_params & cparams) {
     constexpr uint64_t MiB = 1024 * 1024;
-    uint64_t available = params.ssd_weight_auto_host_bytes.value();
+    const uint64_t host_cap = params.ssd_weight_auto_host_bytes.value();
 
     uint32_t layers, context, experts;
     uint64_t deferred = 0;
@@ -880,28 +875,20 @@ uint64_t common_auto_weight_budget(const common_params & params,
         }
     }
 
-    llama_ssd_bound_host_fit(cparams.ssd_options, device_commit, available);
-    uint64_t live;
-    if (llama_ssd_host_room_after_device_fit(live, device_commit)) {
-        available = std::min(available, live);
-#if defined(__linux__)
-    } else {
-#else
-    } else if (available == UINT64_MAX) {
-#endif
-        throw std::runtime_error("cannot read live host memory for automatic SSD weight placement");
-    }
-    const uint64_t remaining = common_ssd_weight_room(available, working, shared);
+    const auto available = llama_ssd_host_fit(cparams.ssd_options, device_commit, host_cap);
+    const uint64_t remaining = common_ssd_weight_room(available.preferred, working, shared);
+    const uint64_t hard_remaining = common_ssd_weight_room(available.hard, working, shared);
     const bool stream = partial_projector || common_ssd_weights_spill(remaining, text, projector);
+    const uint64_t staging = stream ? common_ssd_staging_bytes(remaining, hard_remaining) : 0;
     LOG_INF("%s: SSD placement [MiB]: available=%" PRIu64 ", working=%" PRIu64
             ", shared-device=%" PRIu64 ", device-commit=%" PRIu64 ", host-model=%" PRIu64 ", host-projector=%" PRIu64
             ", staging=%" PRIu64 "\n",
-            __func__, available/MiB, working/MiB, shared/MiB, device_commit/MiB, text/MiB, projector/MiB,
-            stream ? remaining/MiB : 0);
-    if (stream && remaining < COMMON_SSD_MIN_STAGING_BYTES) {
+            __func__, available.preferred/MiB, working/MiB, shared/MiB, device_commit/MiB, text/MiB, projector/MiB,
+            staging/MiB);
+    if (stream && !staging) {
         throw std::runtime_error("insufficient available host memory for the native SSD weight buffers after placement");
     }
-    return stream ? remaining : 0;
+    return staging;
 }
 
 void common_memory_breakdown_print(const struct llama_context * ctx) {

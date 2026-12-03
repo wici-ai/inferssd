@@ -243,13 +243,12 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
         return r;
     }
 
-    // Return the live allowance before the fitter charges its workspace and reserve.
-    static bool placement_available(uint64_t & bytes, reader read = {}) {
+    // Observe the system and hard cgroup room independently, before the fitter's charges.
+    static bool placement_terms(room & measured, reader read = {}) {
         ssd_host_ledger ledger;
         ledger.read = std::move(read);
         ledger.reclaimable_file = true;
         ledger.reserve = ledger.margin = 0;
-        bytes = 0;
         if (!ledger.locate()) { return false; }
         // A parent that has not enabled memory for its children still limits those children.
         // Ascend only when the kernel confirms that the leaf has no memory controller.
@@ -264,10 +263,14 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
             }
             ledger.cgroup.resize(ledger.cgroup.find_last_of('/'));
         }
-        const room measured = ledger.measure(0);
-        if (!measured.system || (!ledger.cgroup.empty() && measured.limits == ssd::host::room_unreadable)) {
-            return false;
-        }
+        measured = ledger.measure(0);
+        return measured.system && (ledger.cgroup.empty() || measured.limits != ssd::host::room_unreadable);
+    }
+
+    static bool placement_available(uint64_t & bytes, reader read = {}) {
+        room measured;
+        bytes = 0;
+        if (!placement_terms(measured, std::move(read))) { return false; }
         bytes = measured.surplus();
         return true;
     }

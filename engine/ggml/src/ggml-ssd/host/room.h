@@ -102,6 +102,11 @@ struct gpu_set {
     }
 };
 
+struct placement_limits {
+    uint64_t preferred;
+    uint64_t hard;
+};
+
 // What both ledgers hold and compute; each adds only where its numbers come from.
 struct ledger_terms {
     bool unified = false;            // the GPU allocates out of this DRAM
@@ -149,6 +154,18 @@ struct ledger_terms {
         const uint64_t need = add(add(r.floor, prefill_pages), extra);
         r.system_shortage = need > available ? need - available : 0;
         r.system_surplus = available > need ? available - need : 0;
+    }
+
+    // The configured floor binds only the system observation. The envelope has
+    // its own reserve, and a caller's cap already specifies its entire allowance.
+    [[nodiscard]] placement_limits fit_room(uint64_t system_available, uint64_t envelope_available,
+            uint64_t caller_cap) const noexcept {
+        room system;
+        system_term(system_available, 0, 0, system);
+        const uint64_t envelope_preferred = envelope_available == UINT64_MAX ? UINT64_MAX :
+            envelope_available - std::min(envelope_available, reserve);
+        return {std::min({caller_cap, envelope_preferred, system.system_surplus}),
+                std::min({caller_cap, envelope_available, system_available})};
     }
 };
 

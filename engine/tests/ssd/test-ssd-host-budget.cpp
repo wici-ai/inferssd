@@ -285,6 +285,11 @@ static void placement_envelopes() {
             "dedicated device allocations do not consume the explicit host envelope");
     require(limits.placement_room(5 * 1024 * MiB) == 2 * 1024 * MiB,
             "the fitted device charge consumes the WDDM job envelope");
+    ledger_terms terms;
+    terms.margin = 8 * 1024 * MiB;
+    const auto fit = terms.fit_room(16 * 1024 * MiB, limits.placement_room(1024 * MiB), UINT64_MAX);
+    require(fit.hard == 3 * 1024 * MiB && fit.preferred == 3 * 1024 * MiB - terms.reserve,
+            "device commit and the budget's own reserve bind independently of the system floor");
 }
 
 int main() {

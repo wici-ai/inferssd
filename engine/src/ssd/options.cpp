@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "options.h"
 #include "../llama-ext.h"
+#include "ggml-ssd/host/room.h"
 #if defined(__APPLE__) || defined(_WIN32)
 #include "ggml-ssd/host/ledger-native.h"
+#elif defined(__linux__)
+#include "ggml-ssd/host/ledger.h"
 #endif
 #include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/gpu/transport.h"
@@ -131,6 +134,37 @@ void llama_ssd_bound_host_fit(const llama_ssd_options * options, uint64_t planne
     GGML_UNUSED(planned_device_commit);
     GGML_UNUSED(available);
 #endif
+}
+
+llama_ssd_host_fit_limits llama_ssd_host_fit(const llama_ssd_options * options,
+        uint64_t planned_device_commit, uint64_t caller_cap) {
+    uint64_t envelope = UINT64_MAX;
+    uint64_t system = UINT64_MAX;
+#if defined(__linux__)
+    GGML_UNUSED(planned_device_commit);
+    ssd::host::room measured;
+    if (!ssd_host_ledger::placement_terms(measured)) {
+        throw std::runtime_error("cannot read live host memory for automatic SSD weight placement");
+    }
+    system = measured.available;
+    if (measured.cgroup != ssd::host::room_unreadable) { envelope = measured.cgroup_surplus; }
+#else
+    llama_ssd_bound_host_fit(options, planned_device_commit, envelope);
+    if (!llama_ssd_host_room_after_device_fit(system, planned_device_commit)) {
+        system = UINT64_MAX;
+        if (std::min(caller_cap, envelope) == UINT64_MAX) {
+            throw std::runtime_error("cannot read live host memory for automatic SSD weight placement");
+        }
+    }
+#endif
+    ssd::host::ledger_terms ledger;
+    if (options) {
+        if (const auto * headroom = options->settings.integer("host.headroom_mib")) {
+            ledger.margin = std::max(ledger.reserve, uint64_t(*headroom) << 20);
+        }
+    }
+    const auto limits = ledger.fit_room(system, envelope, caller_cap);
+    return {limits.preferred, limits.hard};
 }
 
 bool llama_ssd_check_environment(char * error, size_t size) {

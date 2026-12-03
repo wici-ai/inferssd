@@ -16,9 +16,12 @@ enum common_params_fit_status {
 constexpr uint64_t COMMON_SSD_MIN_STAGING_BYTES = 2 << 20;
 
 inline uint64_t common_ssd_weight_room(uint64_t available, uint64_t working = 0, uint64_t shared = 0) {
-    const uint64_t reserve = std::max({uint64_t(256) << 20, available / 4, working});
-    const uint64_t weights = available - std::min(available, reserve);
-    return weights - std::min(weights, shared);
+    available -= std::min(available, working);
+    return available - std::min(available, shared);
+}
+
+inline uint64_t common_ssd_staging_bytes(uint64_t preferred, uint64_t hard) {
+    return hard < COMMON_SSD_MIN_STAGING_BYTES ? 0 : std::max(preferred, COMMON_SSD_MIN_STAGING_BYTES);
 }
 
 inline bool common_ssd_weights_spill(uint64_t room, uint64_t model, uint64_t projector) {
