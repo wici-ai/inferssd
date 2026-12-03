@@ -29,8 +29,6 @@ add_library(${TARGET} STATIC
     server-common.h
     server-context.cpp
     server-context.h
-    server-decision2.cpp
-    server-decision2.h
     server-ssd-reservation.h
     server-tools.cpp
     server-tools.h

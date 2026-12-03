@@ -169,25 +169,28 @@ void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && pos) {
         const int64_t n_tokens = ubatch->n_tokens;
 
-        const bool reorder_media = rope_section_order == LLAMA_ROPE_SECTION_ORDER_ZYXT;
-        if (n_pos_per_embd == 4 && (ubatch->token || reorder_media)) {
-            // The first position tracks KV progression even when RoPE wants z,y,x,t.
-            static constexpr std::array<int, 4> zyxt = { 3, 1, 2, 0 };
+        if (rope_section_order == LLAMA_ROPE_SECTION_ORDER_ZYXT && !ubatch->token) {
+            GGML_ASSERT(n_pos_per_embd == 4);
+            // Batch position 0 still tracks KV progression. Only RoPE sees z,y,x,t.
+            static constexpr std::array<int, 4> slot_of_section = { 3, 1, 2, 0 };
             std::vector<llama_pos> pos_data(n_tokens * n_pos_per_embd);
-            for (int64_t i = 0; i < n_tokens; ++i) {
-                if (ubatch->token && ubatch->token[i] != LLAMA_TOKEN_NULL) {
-                    for (size_t section = 0; section < 3; ++section) {
-                        pos_data[section * n_tokens + i] = ubatch->pos[i];
-                    }
-                    pos_data[3 * n_tokens + i] = 0;
-                } else {
-                    for (size_t section = 0; section < zyxt.size(); ++section) {
-                        const size_t src = reorder_media ? zyxt[section] : section;
-                        pos_data[section * n_tokens + i] = ubatch->pos[src * n_tokens + i];
-                    }
-                }
+            for (size_t section = 0; section < slot_of_section.size(); ++section) {
+                std::copy_n(ubatch->pos + slot_of_section[section] * n_tokens,
+                            n_tokens, pos_data.data() + section * n_tokens);
             }
             ggml_backend_tensor_set(pos, pos_data.data(), 0, pos_data.size() * sizeof(llama_pos));
+        } else if (ubatch->token && n_pos_per_embd == 4) {
+            // in case we're using M-RoPE with text tokens, convert the 1D positions to 4D
+            // the 3 first dims are the same, and 4th dim is all 0
+            std::vector<llama_pos> pos_data(n_tokens*n_pos_per_embd);
+            // copy the first dimension
+            for (int i = 0; i < n_tokens; ++i) {
+                pos_data[               i] = ubatch->pos[i];
+                pos_data[    n_tokens + i] = ubatch->pos[i];
+                pos_data[2 * n_tokens + i] = ubatch->pos[i];
+                pos_data[3 * n_tokens + i] = 0; // 4th dim is 0
+            }
+            ggml_backend_tensor_set(pos, pos_data.data(), 0, pos_data.size()*ggml_element_size(pos));
         } else {
             ggml_backend_tensor_set(pos, ubatch->pos, 0, n_tokens*n_pos_per_embd*ggml_element_size(pos));
         }
@@ -1474,15 +1477,10 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         const float adapter_scale = lora.second;
         const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
 
-        ggml_tensor * a = lw->a;
-        ggml_tensor * b = lw->b;
-        if (std::strcmp(w->name, "token_embd.weight") == 0) {
-            // Embedding LoRA factors are stored for row lookup. A tied vocabulary
-            // projection uses the same delta with the factors in multiply order.
-            a = ggml_cont(ctx0, ggml_transpose(ctx0, lw->b));
-            b = lw->a;
-        }
-        ggml_tensor * ab_cur = ggml_mul_mat(ctx0, b, ggml_mul_mat(ctx0, a, cur));
+        ggml_tensor * ab_cur = ggml_mul_mat(
+                ctx0, lw->b,
+                ggml_mul_mat(ctx0, lw->a, cur)
+                );
 
         ab_cur = ggml_scale(ctx0, ab_cur, scale);
         res = ggml_add(ctx0, res, ab_cur);

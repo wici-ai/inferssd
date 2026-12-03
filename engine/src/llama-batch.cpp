@@ -31,15 +31,13 @@ bool llama_batch_allocr::init(
         bool output_all,
         const int32_t * decision_order,
         bool paired_embeddings,
-        bool record_rows,
-        bool mixed_positions) {
+        bool record_rows) {
     clear();
 
     batch = batch_inp;
     this->decision_order = decision_order;
     this->paired_embeddings = paired_embeddings;
     this->record_rows = record_rows;
-    this->mixed_positions = mixed_positions;
 
     this->vocab = &vocab;
 
@@ -264,37 +262,37 @@ bool llama_batch_allocr::init(
     //
 
     if (n_pos_per_embd > 1) {
-        // A new media tile can begin at the previous tile's M-RoPE position.
-        // Text at a sequence's first position still requires strict advancement.
-        seq_set_t starts_with_text;
-        if (batch.token && batch.embd && !paired_embeddings) {
-            for (int32_t i = 0; i < batch.n_tokens; ++i) {
-                if (batch.token[i] == LLAMA_TOKEN_NULL) {
-                    continue;
-                }
-                for (int32_t j = 0; j < batch.n_seq_id[i]; ++j) {
-                    const llama_seq_id seq = batch.seq_id[i][j];
-                    if (batch.pos[i] == seq_pos_min(seq)) {
-                        starts_with_text.set(seq);
-                    }
-                }
-            }
-        } else if (batch.token) {
-            starts_with_text.set();
-        }
-
+        // M-RoPE case: allow position to "jump" forward only (non-continuous positions are allowed)
         for (uint32_t s = 0; s < n_seq_max; ++s) {
             if (seq_pos[s].empty()) {
                 continue;
             }
 
-            const llama_pos previous = memory ? memory->seq_pos_max(s) : -1;
-            const llama_pos next = seq_pos_min(s);
-            if (previous >= 0 && (previous > next || (previous == next && starts_with_text.test(s)))) {
-                LLAMA_LOG_ERROR(
-                        "%s: M-RoPE sequence %d starts at %d after position %d (requires previous %s start)\n",
-                        __func__, s, next, previous, starts_with_text.test(s) ? "<" : "<=");
-                return false;
+            const llama_pos p0 = memory ? memory->seq_pos_max(s) : -1;
+
+            if (batch.token) {
+                if (p0 >= 0 && p0 >= seq_pos_min(s)) {
+                    LLAMA_LOG_ERROR(
+                            "%s: the tokens of sequence %d in the input batch have inconsistent sequence positions:\n"
+                            " - the last position stored in the memory module of the context (i.e. the KV cache) for sequence %d is X = %d\n"
+                            " - the tokens for sequence %d in the input batch have a starting position of Y = %d\n"
+                            " for M-RoPE, it is required that the position satisfies: X < Y\n",
+                            __func__, s, s, p0, s, seq_pos_min(s));
+
+                    return false;
+                }
+            } else {
+                // embedding inputs can have overlapping positions
+                if (p0 >= 0 && p0 > seq_pos_min(s)) {
+                    LLAMA_LOG_ERROR(
+                            "%s: the tokens of sequence %d in the input batch have inconsistent sequence positions:\n"
+                            " - the last position stored in the memory module of the context (i.e. the KV cache) for sequence %d is X = %d\n"
+                            " - the tokens for sequence %d in the input batch have a starting position of Y = %d\n"
+                            " for M-RoPE, it is required that the position satisfies: X <= Y\n",
+                            __func__, s, s, p0, s, seq_pos_min(s));
+
+                    return false;
+                }
             }
         }
     } else {
@@ -697,13 +695,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
 
     auto udata = std::make_shared<llama_ubatch::data_t>();
 
-    const bool mixed = batch.token && batch.embd && !paired_embeddings;
-    const size_t n_media = mixed ? std::count_if(idxs.begin(), idxs.end(), [&](int32_t idx) {
-        return batch.token[idx] == LLAMA_TOKEN_NULL;
-    }) : 0;
-    const bool has_tokens = batch.token && (!mixed || n_media < n_tokens);
-    const bool has_embeddings = batch.embd && (!mixed || n_media > 0);
-    const int64_t n_embd_all = has_embeddings ? (int64_t) n_tokens*n_embd : 0;
+    const int64_t n_embd_all = batch.embd ? (int64_t) n_tokens*n_embd : 0;
     const int64_t n_pos_all  =              (int64_t) n_tokens*n_pos_per_embd;
 
     udata->token     .resize(n_tokens);
@@ -725,14 +717,12 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
 
     seq_set_t seq_set_unq;
 
-    const bool packed_positions = batch.pos != pos.data() &&
-            (!batch.token || (batch.embd && (mixed_positions || decision_order)));
     for (size_t i = 0; i < idxs.size(); ++i) {
-        if (has_tokens) {
+        if (batch.token) {
             udata->token[i] = batch.token[idxs[i]];
         }
 
-        if (has_embeddings && (!mixed || batch.token[idxs[i]] == LLAMA_TOKEN_NULL)) {
+        if (batch.embd && (paired_embeddings || !batch.token || batch.token[idxs[i]] == LLAMA_TOKEN_NULL)) {
             memcpy(udata->embd.data() + i*n_embd, batch.embd + (int64_t) idxs[i]*n_embd, n_embd*sizeof(float));
         }
 
@@ -741,7 +731,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
             //     if the current batch is text, we need to broadcast the same position across all RoPE sections
             //     otherwise, the input batch is image embeddings, we copy the positions as-is
             // if we are not using M-RoPE, there is only one position per token (this loop runs only once)
-            const size_t src_off = packed_positions ? j * batch.n_tokens : 0;
+            const bool packed_decision_positions = decision_order && batch.embd && batch.pos != pos.data();
+            size_t src_off = batch.token && !packed_decision_positions ? 0 : j * batch.n_tokens;
             udata->pos[j*n_tokens + i] = batch.pos[src_off + idxs[i]];
         }
 
@@ -785,8 +776,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.n_seqs_unq   =*/ (uint32_t) udata->seq_id_unq.size(),
         /*.n_pos        =*/ n_pos_per_embd,
 
-        /*.token        =*/ has_tokens ? udata->token.data() : nullptr,
-        /*.embd         =*/ has_embeddings ? udata->embd.data() : nullptr,
+        /*.token        =*/ batch.token ? udata->token.data() : nullptr,
+        /*.embd         =*/ batch.embd ? udata->embd.data() : nullptr,
         /*.pos          =*/ udata->pos.data(),
         /*.n_seq_id     =*/ udata->n_seq_id.data(),
         /*.seq_id       =*/ udata->seq_id.data(),

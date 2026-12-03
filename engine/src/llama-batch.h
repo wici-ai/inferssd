@@ -98,8 +98,7 @@ public:
             bool output_all,
             const int32_t * decision_order = nullptr,
             bool paired_embeddings = false,
-            bool record_rows = false,
-            bool mixed_positions = false);
+            bool record_rows = false);
 
     const llama_batch & get_batch() const;
 
@@ -145,7 +144,6 @@ private:
     const int32_t * decision_order = nullptr;
     bool paired_embeddings = false;
     bool record_rows = false;
-    bool mixed_positions = false;
 
     // only for debugging purposes
     const llama_vocab * vocab;

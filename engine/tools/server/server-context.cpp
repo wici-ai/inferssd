@@ -16,7 +16,6 @@
 #include "inferssd/options.h"
 #include "llama.h"
 #include "src/llama-ext.h"
-#include "src/llama-h2o-cygnet.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -278,7 +277,6 @@ enum slot_state {
     SLOT_STATE_PROCESSING_PROMPT,
     SLOT_STATE_DONE_PROMPT,
     SLOT_STATE_GENERATING,
-    SLOT_STATE_DECIDING,
 };
 
 enum server_state {
@@ -293,35 +291,6 @@ struct server_task_lora {
     bool reuse_text = true;
 };
 
-struct server_decision_session {
-    size_t question = 0;
-    size_t prompt = 0;
-    size_t offset = 0;
-    size_t extra_tokens = 0;
-    uint32_t planned_tokens = 0;
-    int64_t work_us = 0;
-    bool rereading = false;
-    bool noncausal_cygnet = false;
-    std::vector<std::vector<float>> scores;
-    std::vector<std::vector<float>> residuals;
-    llama_tokens tokens;
-    std::vector<int8_t> outputs;
-    std::vector<float> media_rows;
-    std::vector<llama_pos> media_positions;
-    size_t media_offset = 0;
-    llama_pos media_pos = 0;
-
-    void clear_prompt() {
-        offset = 0;
-        tokens.clear();
-        outputs.clear();
-        media_rows.clear();
-        media_positions.clear();
-        media_offset = 0;
-        media_pos = 0;
-    }
-};
-
 struct server_slot {
     int id;
 
@@ -334,7 +303,6 @@ struct server_slot {
 
     // multimodal
     mtmd_context * mctx = nullptr;
-    std::unique_ptr<server_decision_session> decision_session;
 
     // speculative decoding
     llama_tokens spec_draft;
@@ -591,14 +559,6 @@ struct server_slot {
         return state != SLOT_STATE_IDLE;
     }
 
-    bool has_regular_work() const {
-        return is_processing() && state != SLOT_STATE_DECIDING;
-    }
-
-    bool has_scheduled_work() const {
-        return has_regular_work() || decision_session;
-    }
-
     bool can_speculate() const {
         return !!spec;
     }
@@ -772,10 +732,6 @@ struct server_slot {
     }
 
     void release() {
-        if (decision_session) {
-            decision_session.reset();
-            prompt_clear(true);
-        }
         end_request();
         prompt_batch.row_end = -1;
         prompt_batch.n_kept  = 0;
@@ -1018,7 +974,6 @@ public:
     llama_model * model = nullptr;
     mtmd_context * mctx = nullptr;
     const llama_vocab * vocab = nullptr;
-    server_decision2_context decision2;
 
     server_queue    queue_tasks;
     server_response queue_results;
@@ -1066,7 +1021,6 @@ private:
     common_init_result_ptr llama_init;
 
     llama_context * ctx = nullptr;
-    size_t next_special_slot = 0;
 
     llama_batch batch {};
 
@@ -1390,34 +1344,6 @@ private:
         }
 
         if (!init_threadpools()) {
-            return false;
-        }
-
-        try {
-            decision2.init(model);
-            if (decision2.noncausal_labels()) {
-                llama_set_causal_attn(ctx, false);
-            }
-            if (decision2.cygnet_scorer()) {
-                llama_set_embeddings_layer_inp_masked(ctx, true);
-                for (const auto layer : llama_h2o_cygnet::residual_layers) {
-                    llama_set_embeddings_layer_inp(ctx, layer, true);
-                }
-            }
-            if (decision2.pooled_scorer()) {
-                if (llama_pooling_type(ctx) != LLAMA_POOLING_TYPE_LAST) {
-                    throw std::runtime_error("MiniCPM OCR JEV requires LAST pooling");
-                }
-                llama_set_embeddings(ctx, true);
-            }
-            if (decision2.pointer_scorer()) {
-                if (llama_pooling_type(ctx) != LLAMA_POOLING_TYPE_NONE) {
-                    throw std::runtime_error("Kev requires per-token embeddings");
-                }
-                llama_set_embeddings(ctx, true);
-            }
-        } catch (const std::exception & err) {
-            SRV_ERR("invalid decision model metadata: %s\n", err.what());
             return false;
         }
 
@@ -2937,474 +2863,13 @@ private:
         return true;
     }
 
-    bool step_decision_media(const server_tokens & input, server_decision_session & state) {
-        auto & rows = state.media_rows;
-        auto & positions = state.media_positions;
-        const size_t dim = llama_model_n_embd_inp(model);
-        const size_t count = input.size();
-        const size_t sections = mtmd_decode_use_mrope(mctx) ? 4 : 1;
-        if (state.media_offset == 0) {
-            rows.resize(count * dim);
-            positions.resize(count * sections);
-        }
-        auto & pos = state.media_pos;
-        auto & i = state.media_offset;
-        for (; i < count;) {
-            if (input[i] != LLAMA_TOKEN_NULL) {
-                for (size_t axis = 0; axis < sections; ++axis) {
-                    positions[i + count * axis] = pos;
-                }
-                ++i;
-                ++pos;
-                continue;
-            }
-            const auto * chunk = input.find_chunk(i).get();
-            if (!chunk) {
-                throw std::invalid_argument("missing decision media chunk");
-            }
-            const size_t n = mtmd_input_chunk_get_n_tokens(chunk);
-            const llama_pos advance = mtmd_input_chunk_get_n_pos(chunk);
-            if (!n || n > count - i || advance <= 0 || mtmd_encode_chunk(mctx, chunk) != 0) {
-                throw std::invalid_argument("failed to encode media for the decision");
-            }
-            std::copy_n(mtmd_get_output_embd(mctx), n * dim, rows.data() + i * dim);
-            const auto * image = sections > 1 && mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_IMAGE
-                    ? mtmd_input_chunk_get_tokens_image(chunk) : nullptr;
-            for (size_t j = 0; j < n; ++j) {
-                const llama_pos linear = pos + llama_pos(j);
-                if (image) {
-                    const auto p = mtmd_image_tokens_get_decoder_pos(image, pos, j);
-                    positions[i + j] = p.t;
-                    positions[i + j + count] = p.y;
-                    positions[i + j + 2 * count] = p.x;
-                    positions[i + j + 3 * count] = p.z;
-                } else {
-                    for (size_t axis = 0; axis < sections; ++axis) {
-                        positions[i + j + count * axis] = linear;
-                    }
-                }
-            }
-            i += n;
-            pos += advance;
-            return false;
-        }
-        return true;
-    }
-
-    void process_decision2_task(server_task & task) {
-        if (!decision2.supported()) {
-            send_error(task, "This endpoint requires a Decision2 model", ERROR_TYPE_NOT_SUPPORTED);
-            return;
-        }
-        auto free_slots = get_free_slots(1, -1);
-        if (free_slots.empty()) {
-            queue_tasks.defer(std::move(task));
-            return;
-        }
-        auto & slot = *free_slots.front();
-        auto decision = std::make_unique<server_decision_session>();
-        decision->scores.resize(task.decisions.size());
-        decision->noncausal_cygnet = decision2.cygnet_scorer() && !task.decisions.front().cygnet_causal;
-        if (decision2.cygnet_scorer()) {
-            decision->residuals.resize(task.decisions.size());
-        }
-        for (const auto & item : task.decisions) {
-            decision->planned_tokens = std::max(decision->planned_tokens, static_cast<uint32_t>(item.tokens.size()));
-            for (const auto & prompt : item.label_prompts) {
-                decision->planned_tokens = std::max(decision->planned_tokens, static_cast<uint32_t>(prompt->size()));
-            }
-            if (item.cygnet_reread) {
-                decision->planned_tokens = std::max(decision->planned_tokens,
-                        static_cast<uint32_t>(item.cygnet_reread->size()));
-            }
-        }
-
-        if (prompt_cache && slot.prompt.n_tokens() != 0) {
-            slot_save_and_clear(slot);
-        } else {
-            slot.prompt_clear(false);
-        }
-        slot.prompt.checkpoints.clear();
-        slot.i_batch = -1;
-        slot.lora = params_base.lora_adapters;
-        slot.n_decoded = 0;
-        slot.t_start_generation = ggml_time_us();
-        slot.decision_session = std::move(decision);
-        slot.task = std::make_unique<const server_task>(std::move(task));
-        slot.state = SLOT_STATE_DECIDING;
-    }
-
-    // Keep all decoder state under the assigned slot's sequence ID. The output
-    // rows belong to the context and must be consumed before the next decode.
-    struct decision_batch {
-        llama_batch batch;
-        std::vector<int32_t> n_seq_ids;
-        std::vector<llama_seq_id *> seq_ids;
-
-        decision_batch(server_slot & slot, const llama_token * tokens, size_t count)
-            : batch(llama_batch_get_one(const_cast<llama_token *>(tokens), count)),
-              n_seq_ids(count, 1), seq_ids(count, &slot.id) {
-            batch.n_seq_id = n_seq_ids.data();
-            batch.seq_id = seq_ids.data();
-        }
-    };
-
-    bool step_decision_prompt(server_slot & slot, const server_tokens & prompt, size_t ubatch,
-            const std::vector<int32_t> * groups, size_t final_batch_offset = 0) {
-        auto & state = *slot.decision_session;
-        const size_t count = prompt.size();
-        if ((decision2.noncausal_labels() || state.noncausal_cygnet) && count > ubatch) {
-            throw std::invalid_argument("the complete decision prompt must fit in one microbatch");
-        }
-        const size_t width = llama_model_n_embd_inp(model);
-        if (state.offset == 0) {
-            llama_memory_seq_rm(llama_get_memory(ctx), slot.id, -1, -1);
-            if (prompt.has_mtmd) {
-                if (!step_decision_media(prompt, state)) {
-                    return false;
-                }
-                state.tokens.resize(count);
-                for (size_t i = 0; i < count; ++i) {
-                    state.tokens[i] = prompt[i];
-                }
-            } else {
-                state.tokens = prompt.get_tokens();
-            }
-        }
-
-        const size_t offset = state.offset;
-        const size_t remaining = offset < final_batch_offset ? final_batch_offset - offset : count - offset;
-        const size_t n = std::min(ubatch, remaining);
-        decision_batch input(slot, state.tokens.empty() ? nullptr : state.tokens.data() + offset, n);
-        auto & batch = input.batch;
-        if (!state.outputs.empty()) {
-            batch.logits = state.outputs.data() + offset;
-        }
-        std::vector<llama_pos> positions;
-        if (!state.media_positions.empty()) {
-            const size_t sections = state.media_positions.size() / count;
-            positions.resize(n * sections);
-            for (size_t axis = 0; axis < sections; ++axis) {
-                std::copy_n(state.media_positions.begin() + count * axis + offset, n, positions.begin() + n * axis);
-            }
-            batch.pos = positions.data();
-            batch.embd = state.media_rows.data() + offset * width;
-        }
-        if (llama_decode_with_decision_order(ctx, batch, groups ? groups->data() + offset : nullptr) != 0) {
-            throw std::runtime_error("failed to evaluate the decision prompt");
-        }
-        metrics.on_decoded(slots);
-        state.offset += n;
-        return state.offset == count;
-    }
-
-    void append_decision_pointer(const server_tokens & prompt, const std::vector<int8_t> & options,
-            std::vector<float> & scores, size_t tail) {
-        const auto * query = llama_get_embeddings_ith(ctx, -1);
-        const size_t width = llama_model_n_embd_out(model) / 2;
-        const float scale = std::sqrt(float(width));
-        if (!query) {
-            throw std::runtime_error("failed to read the Kev query embedding");
-        }
-        for (size_t i = tail; i < prompt.size(); ++i) {
-            if (!options[i]) {
-                continue;
-            }
-            const auto * key = llama_get_embeddings_ith(ctx, static_cast<int32_t>(i - tail));
-            if (!key) {
-                throw std::runtime_error("failed to read a Kev option embedding");
-            }
-            float dot = 0.0f;
-            for (size_t dim = 0; dim < width; ++dim) {
-                dot += query[dim] * key[width + dim];
-            }
-            scores.push_back(dot / scale);
-        }
-    }
-
-    // Return the number of finished questions. A shared label prompt can finish a
-    // group together, since its scores must be read before any other slot decodes.
-    size_t step_decision_labels(server_slot & slot, size_t ubatch) {
-        auto & state = *slot.decision_session;
-        const auto & items = slot.task->decisions;
-        const auto & item = items[state.question];
-        auto & answer = state.scores[state.question];
-
-        if (state.rereading) {
-            try {
-                if (!step_decision_prompt(slot, *item.cygnet_reread, ubatch, nullptr)) {
-                    return 0;
-                }
-                std::vector<float> reread;
-                append_decision_labels(ctx, item.label_tokens, reread, -1);
-                answer.insert(answer.end(), reread.begin(), reread.end());
-                state.extra_tokens = item.cygnet_reread->size();
-            } catch (const std::exception & error) {
-                SRV_WRN("optional H2O Cygnet re-read failed: %s\n", error.what());
-            }
-            return 1;
-        }
-
-        const auto & prompt = *item.label_prompts.at(state.prompt);
-        const auto * groups = item.label_prompt_groups.get();
-        size_t end = state.question + 1;
-        size_t tail = 0;
-        if (decision2.pointer_scorer()) {
-            tail = prompt.size() - std::min(prompt.size(), ubatch);
-            if (state.outputs.empty()) {
-                if (std::any_of(item.output.begin(), item.output.begin() + tail, [](int8_t marker) {
-                    return marker != 0;
-                })) {
-                    throw std::invalid_argument("Kev needs every option and the query in the final microbatch");
-                }
-                state.outputs = item.output;
-                state.outputs.back() = 1;
-            }
-        } else if (groups) {
-            while (end < items.size() && items[end].label_prompt_groups.get() == groups) {
-                ++end;
-            }
-            if (state.outputs.empty()) {
-                state.outputs.resize(prompt.size(), 0);
-                for (size_t q = state.question; q < end; ++q) {
-                    state.outputs.at(items[q].label_position) = 1;
-                }
-            }
-        }
-
-        if (!step_decision_prompt(slot, prompt, ubatch, groups, tail)) {
-            return 0;
-        }
-        if (decision2.pointer_scorer()) {
-            append_decision_pointer(prompt, item.output, answer, tail);
-        } else if (decision2.pooled_scorer()) {
-            const auto * pooled = llama_get_embeddings_seq(ctx, slot.id);
-            if (!pooled) {
-                throw std::runtime_error("failed to read the MiniCPM OCR JEV class scores");
-            }
-            answer.assign(pooled, pooled + 2);
-        } else {
-            for (size_t q = state.question; q < end; ++q) {
-                append_decision_labels(ctx, items[q].label_tokens, state.scores[q], items[q].label_position);
-            }
-            if (decision2.cygnet_scorer() && item.cygnet_calibrate) {
-                auto & features = state.residuals[state.question];
-                features.reserve(llama_h2o_cygnet::residual_width);
-                for (const auto layer : llama_h2o_cygnet::residual_layers) {
-                    const float * row = llama_get_embeddings_layer_inp(ctx, layer);
-                    features.insert(features.end(), row, row + llama_h2o_cygnet::hidden);
-                }
-            }
-        }
-        state.clear_prompt();
-        if (++state.prompt < item.label_prompts.size()) {
-            return 0;
-        }
-        if (item.cygnet_reread && (!state.noncausal_cygnet || item.cygnet_reread->size() <= ubatch) &&
-                decision2.cygnet_needs_reread(item, answer)) {
-            state.rereading = true;
-            return 0;
-        }
-        return end - state.question;
-    }
-
-    size_t step_decision_head(server_slot & slot, size_t ubatch) {
-        const auto & task = *slot.task;
-        auto & state = *slot.decision_session;
-        const auto & item = task.decisions[state.question];
-        const bool encoding = decision2.lfm2_d1_omni() || decision2.encoder_scorer();
-        const bool joint = decision2.joint_head();
-        if (encoding || joint) {
-            if (item.tokens.size() > ubatch) {
-                throw std::invalid_argument("the complete decision must fit in one microbatch");
-            }
-            decision_batch input(slot, item.tokens.data(), item.tokens.size());
-            if (task.tokens.has_mtmd) {
-                if (!step_decision_media(task.tokens, state)) {
-                    return 0;
-                }
-                if (encoding) {
-                    state.media_rows.resize(item.tokens.size() * llama_model_n_embd_inp(model), 0.0f);
-                    state.media_positions.resize(item.tokens.size());
-                    const llama_pos first_text = task.tokens.pos_next();
-                    for (size_t i = task.tokens.size(); i < item.tokens.size(); ++i) {
-                        state.media_positions[i] = first_text + (i - task.tokens.size());
-                    }
-                }
-                input.batch.embd = state.media_rows.data();
-                input.batch.pos = state.media_positions.data();
-            }
-            if (encoding) {
-                if (llama_encode(ctx, input.batch) != 0) {
-                    throw std::runtime_error("failed to evaluate the encoder decision");
-                }
-            } else if (llama_decode_with_decision_order(ctx, input.batch, item.order.data()) != 0) {
-                throw std::runtime_error("failed to evaluate the joint decision");
-            }
-            metrics.on_decoded(slots);
-        } else {
-            // The option and question endpoints must be evaluated together; the
-            // causal state prefix can advance one microbatch at a time.
-            const auto first_marked = std::find_if(item.order.begin(), item.order.end(), [](int32_t order) {
-                return order != LLAMA_DECISION_ORDER_NONE;
-            });
-            const size_t prefix = first_marked - item.order.begin();
-            if (prefix == item.tokens.size() || item.tokens.size() - prefix > ubatch) {
-                throw std::invalid_argument("the question and its options must fit in one microbatch");
-            }
-            if (state.offset < prefix) {
-                const size_t n = std::min(ubatch, prefix - state.offset);
-                decision_batch input(slot, item.tokens.data() + state.offset, n);
-                if (llama_decode(ctx, input.batch) != 0) {
-                    throw std::runtime_error("failed to evaluate the decision state");
-                }
-                metrics.on_decoded(slots);
-                state.offset += n;
-                return 0;
-            }
-            decision_batch input(slot, item.tokens.data() + prefix, item.tokens.size() - prefix);
-            input.batch.logits = const_cast<int8_t *>(item.output.data() + prefix);
-            if (llama_decode_with_decision_order(ctx, input.batch, item.order.data() + prefix) != 0) {
-                throw std::runtime_error("failed to evaluate the decision question");
-            }
-            metrics.on_decoded(slots);
-        }
-
-        const float * values = llama_get_embeddings(ctx);
-        if (!values) {
-            throw std::runtime_error("failed to read the decision scores");
-        }
-        if (encoding) {
-            auto & answer = state.scores[state.question];
-            for (size_t i = 0; i < item.output.size(); ++i) {
-                if (item.output[i]) {
-                    const auto score = values[3 * i + static_cast<size_t>(item.type)];
-                    if (!std::isfinite(score)) {
-                        throw std::runtime_error("failed to read a finite encoder decision score");
-                    }
-                    answer.push_back(score);
-                }
-            }
-            return 1;
-        }
-        const size_t end = joint ? task.decisions.size() : state.question + 1;
-        for (size_t q = state.question; q < end; ++q) {
-            const float * next = values + task.decisions[q].options.size();
-            if (!std::all_of(values, next, [](float score) { return std::isfinite(score); })) {
-                throw std::runtime_error("failed to read a finite decision score");
-            }
-            state.scores[q].assign(values, next);
-            values = next;
-        }
-        return end - state.question;
-    }
-
-    void step_decision2_slot(server_slot & slot) {
-        const auto & task = *slot.task;
-        auto & state = *slot.decision_session;
-        const int64_t started = ggml_time_us();
-        try {
-            common_set_adapter_lora(ctx, slot.lora);
-            if (decision2.label_head()) {
-                llama_set_embeddings(ctx, decision2.pooled_scorer() || decision2.pointer_scorer());
-            }
-            if (decision2.cygnet_scorer()) {
-                llama_set_causal_attn(ctx, !state.noncausal_cygnet);
-            }
-            if (!server_moe_phase_report(ctx, "request_begin", task.id, state.planned_tokens)) {
-                throw std::runtime_error("failed to prepare model memory for decision processing");
-            }
-            slot.request_open = true;
-            slot.request_task_id = task.id;
-            const size_t ubatch = std::min(llama_n_ubatch(ctx), llama_n_batch(ctx));
-            const size_t completed = decision2.label_head() ? step_decision_labels(slot, ubatch) : step_decision_head(slot, ubatch);
-            slot.end_request();
-            state.work_us += ggml_time_us() - started;
-            if (!completed) {
-                return;
-            }
-
-            const auto & item = task.decisions[state.question];
-            size_t tokens = state.extra_tokens;
-            if (decision2.label_head()) {
-                for (size_t q = state.question; q < state.question + completed; ++q) {
-                    tokens += task.decisions[q].label_input_tokens;
-                }
-            } else {
-                tokens += item.tokens.size();
-            }
-            const double elapsed_ms = state.work_us / 1000.0;
-            if (tokens) {
-                metrics.on_prompt_eval(tokens, tokens, elapsed_ms);
-                if (task.usage) {
-                    task.usage->add(tokens, 0);
-                    task.usage->add_work(0, elapsed_ms, 0);
-                }
-            }
-            state.question += completed;
-            if (state.question == task.decisions.size()) {
-                auto result = std::make_unique<server_task_result_decision2>();
-                result->id = task.id;
-                result->response = decision2.format_response(model_name, task.decisions, state.scores, state.residuals,
-                        (ggml_time_us() - slot.t_start_generation) / 1000.0);
-                slot.release();
-                queue_results.send(std::move(result));
-                return;
-            }
-            state.work_us = 0;
-            state.extra_tokens = 0;
-            state.prompt = 0;
-            state.rereading = false;
-            if (decision2.label_head() || (!decision2.lfm2_d1_omni() && !decision2.encoder_scorer())) {
-                state.clear_prompt();
-            }
-            llama_memory_seq_rm(llama_get_memory(ctx), slot.id, -1, -1);
-        } catch (const std::invalid_argument & err) {
-            send_error(task, err.what(), ERROR_TYPE_INVALID_REQUEST);
-            slot.release();
-        } catch (const std::exception & err) {
-            send_error(task, err.what());
-            slot.release();
-        }
-    }
-
-    void append_decision_labels(llama_context * decision_ctx, const std::vector<std::vector<llama_token>> & labels,
-            std::vector<float> & scores, int32_t position) {
-        const float * logits = llama_get_logits_ith(decision_ctx, position);
-        if (!logits) {
-            throw std::runtime_error("failed to read the decision labels");
-        }
-        for (const auto & group : labels) {
-            // Each group represents alternative one-token spellings of one label.
-            float maximum = -INFINITY;
-            for (const auto id : group) {
-                maximum = std::max(maximum, logits[id]);
-            }
-            double mass = 0.0;
-            if (std::isfinite(maximum)) {
-                for (const auto id : group) {
-                    mass += std::exp(double(logits[id]) - maximum);
-                }
-            }
-            scores.push_back(maximum + std::log(mass));
-        }
-    }
-
     void process_single_task(server_task && task) {
         switch (task.type) {
-            case SERVER_TASK_TYPE_DECISION2:
-                process_decision2_task(task);
-                break;
             case SERVER_TASK_TYPE_COMPLETION:
             case SERVER_TASK_TYPE_INFILL:
             case SERVER_TASK_TYPE_EMBEDDING:
             case SERVER_TASK_TYPE_RERANK:
                 {
-                    if (decision2.supported() && !decision2.also_generates_text()) {
-                        send_error(task, "This decision model uses /v1/systemone", ERROR_TYPE_NOT_SUPPORTED);
-                        break;
-                    }
-
                     // special case: if input is provided via CLI, tokenize it first
                     // otherwise, no need to tokenize as it's already done inside the HTTP thread
                     if (task.cli) {
@@ -3716,31 +3181,12 @@ private:
     }
 
     bool update_slots() {
-        // Run one bounded unit of special work, in slot order, before the
-        // regular completion batch. Rotate even if the slot is released.
-        for (size_t i = 0; i < slots.size(); ++i) {
-            const size_t index = (next_special_slot + i) % slots.size();
-            auto & slot = slots[index];
-            if (slot.decision_session) {
-                step_decision2_slot(slot);
-            } else {
-                continue;
-            }
-            next_special_slot = (index + 1) % slots.size();
-            break;
-        }
-
-        if (std::none_of(slots.begin(), slots.end(), [](const server_slot & slot) { return slot.has_regular_work(); })) {
-            const bool pending = std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
-                return slot.has_scheduled_work();
-            });
-            if (!pending) {
-                release_state_spares();
-            }
+        if (std::none_of(slots.begin(), slots.end(), [](const server_slot & slot) { return slot.is_processing(); })) {
+            release_state_spares();
             if (prompt_cache) {
-                prompt_cache->set_idle(!pending);
+                prompt_cache->set_idle(true);
             }
-            return pending;
+            return false;
         }
 
         // apply context-shift if needed
@@ -3850,7 +3296,7 @@ private:
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.n_tokens == 0) {
             for (auto & slot : slots) {
-                if (!slot.has_regular_work()) {
+                if (!slot.is_processing()) {
                     continue;
                 }
 
@@ -4570,7 +4016,7 @@ private:
                         SRV_ERR("%s i = %d, n_batch = %d, ret = %d\n", err.c_str(), i, n_batch, ret);
 
                         for (auto & slot : slots) {
-                            if (slot.has_regular_work()) {
+                            if (slot.is_processing()) {
                                 send_error(slot, err);
                                 slot.release();
 
@@ -4922,7 +4368,7 @@ private:
         // the files of the requests done that wait for a state the memory kept (server_prompt_cache::fill_kept)
         bool processing = false;
         for (const auto & slot : slots) {
-            processing = processing || slot.has_scheduled_work();
+            processing = processing || slot.is_processing();
             if (prompt_cache && !slot.is_processing()) {
                 prompt_cache->fill_kept(ctx, slot.id);
             }
@@ -4998,8 +4444,6 @@ server_context_meta server_context::get_meta() const {
         /* has_mtmd               */ impl->mctx != nullptr,
         /* has_inp_image          */ impl->chat_params.allow_image,
         /* has_inp_audio          */ impl->chat_params.allow_audio,
-        /* has_decision2          */ impl->decision2.supported(),
-        /* decisions_with_text     */ impl->decision2.also_generates_text(),
         /* json_webui_settings    */ impl->json_webui_settings,
         /* slot_n_ctx             */ impl->get_slot_n_ctx(),
         /* slot_count             */ impl->params_base.n_parallel,
@@ -5891,9 +5335,7 @@ void server_routes::init_routes() {
                     {"type", "model"},
                     {"description", ""},
                     {"tags", {""}},
-                    {"capabilities", meta->decisions_with_text ? json({"completion", "decisions"}) :
-                        meta->has_decision2 ? json({"decisions"}) :
-                        (meta->has_mtmd ? json({"completion", "multimodal"}) : json({"completion"}))},
+                    {"capabilities", meta->has_mtmd ? json({"completion", "multimodal"}) : json({"completion"})},
                     {"parameters", ""},
                     {"details", {
                         {"parent_model", ""},
@@ -5925,13 +5367,6 @@ void server_routes::init_routes() {
                 },
             }}
         };
-
-        if (meta->has_decision2) {
-            models["data"][0]["architecture"] = {
-                {"input_modalities", json::array({"text"})},
-                {"output_modalities", meta->decisions_with_text ? json::array({"text", "decisions"}) : json::array({"decisions"})},
-            };
-        }
 
         res->ok(models);
         return res;
@@ -5998,54 +5433,6 @@ void server_routes::init_routes() {
 
     this->post_embeddings_oai = [this](const server_http_req & req) {
         return handle_embeddings_impl(req, TASK_RESPONSE_TYPE_OAI_EMBD);
-    };
-
-    this->post_systemone = [this](const server_http_req & req) {
-        auto res = create_response();
-        return counted(req, [&](const server_usage_request_ptr & usage) {
-            res->usage = usage;
-            if (!ctx_server.decision2.supported()) {
-                res->error(format_error_response("This endpoint requires a Decision2 model", ERROR_TYPE_NOT_SUPPORTED));
-                return std::move(res);
-            }
-
-            auto & rd = res->rd;
-            server_task task(SERVER_TASK_TYPE_DECISION2);
-            task.id = rd.get_new_id();
-            task.usage = usage;
-            try {
-                task.decisions = ctx_server.decision2.prepare(json::parse(req.body), meta->slot_n_ctx,
-                        ctx_server.mctx, &task.tokens);
-            } catch (const server_decision2_media_unsupported & err) {
-                if (usage) {
-                    usage->set_error(err.what());
-                }
-                res->error(format_error_response(err.what(), ERROR_TYPE_NOT_SUPPORTED));
-                return std::move(res);
-            } catch (const json::parse_error & err) {
-                throw std::invalid_argument(err.what());
-            }
-
-            rd.post_task(std::move(task));
-            auto result = rd.next(req.should_stop);
-            if (!result) {
-                if (usage) {
-                    usage->set_outcome(SERVER_USAGE_CANCELLED);
-                }
-            } else if (result->is_error()) {
-                const auto error = result->to_json();
-                if (usage) {
-                    usage->set_error(json_value(error, "message", std::string{}));
-                }
-                res->error(error);
-            } else {
-                if (usage) {
-                    usage->set_outcome(SERVER_USAGE_COMPLETED);
-                }
-                res->ok(result->to_json());
-            }
-            return std::move(res);
-        });
     };
 
     this->post_rerank = [this](const server_http_req & req) {
