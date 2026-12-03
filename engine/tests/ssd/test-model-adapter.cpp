@@ -352,6 +352,25 @@ int main() {
     qwen_experts(LLM_ARCH_QWEN4EXP, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2560, 640, 512);
     qwen_experts(LLM_ARCH_QWEN35MOE, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, 2048, 512, 256);
     kimi_k3_quantized_experts();
+    for (auto arch : {LLM_ARCH_INKLING2, LLM_ARCH_INKLING2_LOOP}) {
+        const auto requirements = llama_ssd::describe_experts(arch, llama_hparams{}, -1);
+        fixture f;
+        auto fused = tensor(GGML_TYPE_IQ2_XXS, 2304, 2304, 128);
+        f.down = tensor(GGML_TYPE_Q2_0, 1152, 2304, 128);
+        auto input = f.inputs();
+        input.up = input.gate = input.post_norm = nullptr;
+        input.gate_up = &fused;
+        input.n_embd = 2304;
+        CHECK(llama_ssd::validate_experts(requirements, input).accepted());
+        input.n_tokens = 32;
+        input.prefill = true;
+        CHECK(llama_ssd::validate_experts(requirements, input).accepted());
+        input.up_scale = &f.norm;
+        CHECK(!llama_ssd::validate_experts(requirements, input).accepted());
+        input.up_scale = nullptr;
+        fused = tensor(GGML_TYPE_IQ2_XXS, 2304, 2303, 128);
+        CHECK(!llama_ssd::validate_experts(requirements, input).accepted());
+    }
     layout_refusals();
     quantization_contract();
     refusal_reasons();

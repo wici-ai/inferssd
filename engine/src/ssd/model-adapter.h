@@ -22,6 +22,7 @@ struct expert_requirements {
     float clamp = 0.0f;
     bool finite_clamp = false;
     bool require_post_norm = false;
+    bool merged_gate_up = false;
 };
 
 [[nodiscard]] expert_requirements describe_experts(

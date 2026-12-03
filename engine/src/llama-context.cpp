@@ -45,6 +45,23 @@ namespace {
 
 static std::atomic<uint64_t> ssd_cpu_sink_context_epoch { 1 };
 
+std::unordered_set<std::string> packed_expert_names(const llama_model & model, const llama_ssd_options * options) {
+    std::unordered_set<std::string> names;
+    if (!llama_ssd_options_has_experts(options) ||
+            !llama_ssd::describe_experts(model.arch, model.hparams, -1).merged_gate_up) {
+        return names;
+    }
+    const auto n_weights = model.hparams.n_weight_layers() + model.hparams.n_mtp;
+    for (uint32_t il = 0; il < n_weights; ++il) {
+        const auto & layer = model.layers[il];
+        if (layer.ffn_gate_up_exps && layer.ffn_down_exps) {
+            names.emplace(layer.ffn_gate_up_exps->name);
+            names.emplace(layer.ffn_down_exps->name);
+        }
+    }
+    return names;
+}
+
 }
 
 llama_context::llama_context(
@@ -52,7 +69,7 @@ llama_context::llama_context(
               llama_context_params params) :
     model(model),
     ssd_runtime(params.ssd_options && !model.hparams.no_alloc ?
-        std::make_unique<llama_ssd_context>(*params.ssd_options) : nullptr),
+        std::make_unique<llama_ssd_context>(*params.ssd_options, packed_expert_names(model, params.ssd_options)) : nullptr),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd())) {
@@ -494,10 +511,14 @@ llama_context::llama_context(
                 using layers = std::vector<ssd::store::expert_layout::routed_layer>;
                 std::vector<std::pair<const ssd::runtime_services *, layers>> groups;
                 const auto epoch = ssd_cpu_sink_context_epoch.fetch_add(1, std::memory_order_relaxed);
-                for (uint32_t il = 0; il < model.hparams.n_layer_all(); ++il) {
+                const bool merged = llama_ssd::describe_experts(model.arch, model.hparams, -1).merged_gate_up;
+                const auto n_weights = merged ? model.hparams.n_weight_layers() + model.hparams.n_mtp : model.hparams.n_layer_all();
+                for (uint32_t il = 0; il < n_weights; ++il) {
                     const auto & layer = model.layers[il];
                     const bool ungated = model.arch == LLM_ARCH_ERGO && !layer.ffn_gate_exps;
-                    if (layer.ffn_up_exps && (layer.ffn_gate_exps || ungated) && layer.ffn_down_exps) {
+                    const auto * up = merged ? layer.ffn_gate_up_exps : layer.ffn_up_exps;
+                    const auto * gate = merged ? layer.ffn_gate_up_exps : layer.ffn_gate_exps;
+                    if (up && (gate || ungated) && layer.ffn_down_exps) {
                         const auto * target = &ssd_runtime->services_for(model.dev_layer(il));
                         auto group = std::find_if(groups.begin(), groups.end(),
                             [target](const auto & item) { return item.first == target; });
@@ -505,7 +526,7 @@ llama_context::llama_context(
                             groups.emplace_back(target, layers{});
                             group = std::prev(groups.end());
                         }
-                        group->second.push_back({ int32_t(il), { layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps }, ungated });
+                        group->second.push_back({ int32_t(il), { up, gate, layer.ffn_down_exps }, ungated, merged });
                     }
                 }
                 if (groups.empty()) { throw std::runtime_error("the model has no routed expert layers"); }

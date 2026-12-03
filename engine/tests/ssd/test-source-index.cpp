@@ -35,7 +35,11 @@ static std::string write_gguf(const std::filesystem::path & path, const std::vec
                                        : ggml_new_tensor_2d(ctx.get(), in.type, in.ne[0], in.ne[1]);
         ggml_set_name(t, in.name);
         for (int64_t e = 0; e < (in.ne[2] > 1 ? in.ne[2] : 1); ++e) {
-            std::memset(static_cast<char *>(t->data) + e * t->nb[2], int(16 * k + e + 1), t->nb[2]);
+            auto * body = static_cast<unsigned char *>(t->data) + e * t->nb[2];
+            std::memset(body, int(16 * k + e + 1), t->nb[2]);
+            if (std::strstr(in.name, "gate_up_exps.weight")) {
+                std::memset(body + t->nb[2]/2, int(64 + 16*k + e + 1), t->nb[2]/2);
+            }
         }
         gguf_add_tensor(gguf.get(), t);
     }
@@ -56,7 +60,7 @@ static void gguf_sources(const std::filesystem::path & directory) {
     });
     const std::string second = write_gguf(directory / "model-00002-of-00002.gguf", {
         { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 64, 4 } },
-        { "blk.0.ffn_gate_up_exps.weight", GGML_TYPE_Q8_0, { 64, 6, 4 } },
+        { "blk.0.ffn_gate_up_exps.weight", GGML_TYPE_Q8_0, { 64, 64, 4 } },
     });
     auto opened = ssd::store::source_index::open({first, second});
     require(bool(opened), "GGUF source creation failed");
@@ -85,22 +89,42 @@ static void gguf_sources(const std::filesystem::path & directory) {
             view.resolve(view.userdata, "blk.0.ffn_down_exps.weight", 0, 64 * 34, 4, &fd, &offset, &bytes) && fd != up,
             "the shards shared a descriptor");
     require(!view.resolve(view.userdata, "blk.0.attn_q.weight", 0, 64 * 64 * 4, 1, &fd, &offset, &bytes) &&
-            !view.resolve(view.userdata, "blk.0.ffn_gate_up_exps.weight", 0, 6 * 68, 4, &fd, &offset, &bytes),
-            "a tensor that is not a routed expert role was indexed");
+            !view.resolve(view.userdata, "blk.0.ffn_gate_up_exps.weight", 0, 64 * 68, 4, &fd, &offset, &bytes),
+            "a tensor that is not a default routed expert role was indexed");
     // a routed expert name on a tensor that is not experts after experts refuses the file
     const std::string flat = write_gguf(directory / "flat.gguf", { { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 64, 3, 1 } } });
     require(!ssd::store::source_index::open({flat}), "a two-dimensional expert tensor was indexed");
 
-    const std::unordered_set<std::string> selected = { "blk.0.ffn_gate_up_exps.weight", "blk.1.ffn_up_exps.weight" };
+    const std::unordered_set<std::string> selected = {
+        "blk.0.ffn_gate_up_exps.weight", "blk.0.ffn_down_exps.weight", "blk.1.ffn_up_exps.weight",
+    };
     auto ordinary = ssd::store::source_index::open({first, second, flat}, &selected);
     require(bool(ordinary), "could not index GGUF routed operands selected by the model loader");
     const auto routed = ordinary.value->view();
-    require(routed.resolve(routed.userdata, "blk.0.ffn_gate_up_exps.weight", 3, 6 * 68, 4, &fd, &offset, &bytes) &&
-            bytes == 6 * 68 && ssd::platform::is_direct(fd), "could not resolve a fused expert on the second shard");
+    require(routed.resolve(routed.userdata, "blk.0.ffn_gate_up_exps.weight", 3, 64 * 68, 4, &fd, &offset, &bytes) &&
+            bytes == 64 * 68 && ssd::platform::is_direct(fd), "could not resolve a fused expert on the second shard");
     require(routed.resolve(routed.userdata, "blk.1.ffn_up_exps.weight", 0, 3 * 68, 1, &fd, &offset, &bytes) &&
             bytes == 3 * 68 && ssd::platform::is_direct(fd), "could not resolve an explicitly routed single expert");
     require(!routed.resolve(routed.userdata, "blk.0.ffn_gate_exps.weight", 0, 3 * 144, 4, &fd, &offset, &bytes),
             "an unselected weight was indexed");
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> meta(ggml_init({1u << 16, nullptr, true}), ggml_free);
+    auto * gu = ggml_new_tensor_3d(meta.get(), GGML_TYPE_Q8_0, 64, 64, 4);
+    auto * down = ggml_new_tensor_3d(meta.get(), GGML_TYPE_Q8_0, 32, 64, 4);
+    ggml_set_name(gu, "blk.0.ffn_gate_up_exps.weight");
+    ggml_set_name(down, "blk.0.ffn_down_exps.weight");
+    const auto layout = ssd::store::expert_layout::build({{0, {gu, gu, down}, false, true}}, routed);
+    require(layout.abi()->latent == 64 && layout.abi()->hidden == 32, "merged layout shape");
+    for (int expert = 0; expert < 4; ++expert) {
+        for (int role = 0; role < SSD_EXPERT_ROLES; ++role) {
+            const auto & extent = layout.abi()->layers[0].extents[expert * SSD_EXPERT_ROLES + role];
+            const size_t logical = layout.abi()->formats[0].role[role].bytes;
+            const auto read = ssd_expert_read_of(extent.offset, logical);
+            require(ssd::platform::pread_exact(extent.fd, buffer, size_t(read.bytes), read.offset), "merged expert read failed");
+            const auto * payload = static_cast<const unsigned char *>(buffer) + read.data_offset;
+            const int expected = expert + (role == SSD_EXPERT_GATE ? 17 : role == SSD_EXPERT_UP ? 81 : 1);
+            for (size_t j = 0; j < logical; ++j) { require(payload[j] == expected, "wrong packed expert half or expert index"); }
+        }
+    }
 }
 
 int main() {

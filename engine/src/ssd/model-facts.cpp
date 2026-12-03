@@ -3,13 +3,13 @@
 // takes them before any weight is read or any backend starts. They come from the steps the load takes (the loader,
 // the architecture's hyperparameters, the NextN blocks dropped or the MTP head's kept, the routed experts' layout over
 // their source index), so nothing outside the engine reads a GGUF again or keeps a copy of ggml's types.
+#include "model-adapter.h"
 #include "llama-ssd.h"
 #include "llama-ext.h"
 
 #include "llama-arch.h"
 #include "llama-model-loader.h"
 #include "llama-model.h"
-#include "model-adapter.h"
 #include "ggml-ssd/store/expert-layout.h"
 #if defined(LLAMA_SSD_STORE)
 #include "ggml-cpu/ssd/runtime.h"
@@ -125,13 +125,17 @@ const char * const ROLE_NAMES[SSD_EXPERT_ROLES] = { "up", "gate", "down" };
 // files.
 bool experts(std::string * facts, llama_model_loader & ml, const llama_hparams & hparams,
         std::vector<std::string> * grouped_sources = nullptr) {
+    const auto requirements = llama_ssd::describe_experts(ml.get_arch(), hparams, -1);
+    const bool merged = requirements.merged_gate_up;
+    const auto n_weights = merged ? hparams.n_weight_layers() + hparams.n_mtp : hparams.n_layer_all();
     std::vector<ssd::store::expert_layout::routed_layer> routed;
     bool needs_ordinary_graph = false;
-    for (uint32_t il = 0; il < hparams.n_layer_all(); ++il) {
-        ssd::store::expert_layout::routed_layer layer = { int32_t(il), {} };
+    for (uint32_t il = 0; il < n_weights; ++il) {
+        ssd::store::expert_layout::routed_layer layer = { int32_t(il), {}, false, merged };
         const std::string prefix = "blk." + std::to_string(il) + ".";
         for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
-            const std::string role = prefix + "ffn_" + ROLE_NAMES[r];
+            const char * name = merged && r != SSD_EXPERT_DOWN ? "gate_up" : ROLE_NAMES[r];
+            const std::string role = prefix + "ffn_" + name;
             const std::string stem = role + "_exps";
             const auto * weight = ml.get_weight((stem + ".weight").c_str());
             layer.role[r] = weight ? weight->tensor : nullptr;
@@ -148,7 +152,7 @@ bool experts(std::string * facts, llama_model_loader & ml, const llama_hparams &
             needs_ordinary_graph = true;
         }
         if (!needs_ordinary_graph) {
-            needs_ordinary_graph = ml.get_weight((prefix + "ffn_gate_up_exps.weight").c_str()) ||
+            needs_ordinary_graph = (!merged && ml.get_weight((prefix + "ffn_gate_up_exps.weight").c_str())) ||
                 ml.get_weight((prefix + "ffn_gate_inp.bias").c_str()) ||
                 ml.get_weight((prefix + "attn_v_exps.weight").c_str());
         }
@@ -160,7 +164,14 @@ bool experts(std::string * facts, llama_model_loader & ml, const llama_hparams &
         return false;
     }
 #if defined(LLAMA_SSD_STORE)
-    auto opened = ssd::store::source_index::open(ml.paths);
+    std::unordered_set<std::string> packed_names;
+    if (merged) {
+        for (const auto & layer : routed) {
+            packed_names.emplace(layer.role[SSD_EXPERT_GATE]->name);
+            packed_names.emplace(layer.role[SSD_EXPERT_DOWN]->name);
+        }
+    }
+    auto opened = ssd::store::source_index::open(ml.paths, merged ? &packed_names : nullptr);
     if (!opened) { return false; }
     ssd::store::expert_layout built;
     try {
@@ -174,9 +185,9 @@ bool experts(std::string * facts, llama_model_loader & ml, const llama_hparams &
     const auto cpu = ggml_backend_reg_by_name("CPU");
     const auto supports_format = cpu ? reinterpret_cast<ssd::cpu::supports_expert_format>(
         ggml_backend_reg_get_proc_address(cpu, "ggml_backend_cpu_ssd_supports_expert_format")) : nullptr;
-    // The grouped executor accepts only the model's verified separate routed roles.
+    // The grouped executor requires a verified extent for each logical routed role.
     // Report the layout so the launcher can account for it and stream it with the ordinary operations.
-    const bool tuned = !needs_ordinary_graph && llama_ssd::describe_experts(ml.get_arch(), hparams, -1).activation !=
+    const bool tuned = !needs_ordinary_graph && requirements.activation !=
         llama_ssd::expert_activation::unsupported;
     if (tuned && (!supports_format || !std::all_of(layout.formats, layout.formats + layout.n_formats,
             [&](const ssd_expert_format & format) { return supports_format(&format); }))) {
