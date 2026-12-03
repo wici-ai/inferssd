@@ -8,18 +8,32 @@ import os
 import subprocess
 import sys
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
 
-from inferssd.app.command import physical_memory
+from inferssd.app.command import default_policy, physical_memory
 from inferssd.configuration.settings import host_platform, parse
+from inferssd.engine.owned import run_owned_command
 from inferssd.launch.live import LiveArtifacts, NativeHost
 from inferssd.launch.machine import MachineSource, characteristics
-from inferssd.launch.resources import executable, installed_resources, probe_paths, read_resources
-from inferssd.launch.typed import materialized_settings, threadpools
-from inferssd.launch.types import Fact, LaunchInput, Reply, State, Threads
+from inferssd.launch.resources import (
+    data_directory,
+    executable,
+    installed_resources,
+    probe_paths,
+    read_resources,
+)
+from inferssd.launch.typed import (
+    execution_scope,
+    materialized_settings,
+    reject_legacy_environment,
+    threadpools,
+    validate_execution_settings,
+)
+from inferssd.launch.types import Fact, LaunchInput, Reply, Resolution, State, Threads
 from inferssd.platform.captured_command import run_captured
+from inferssd.platform.policy import Policy
 from inferssd.strategy.derive import Device, WholeGraph
 from inferssd.strategy.inputs import memory_limit_bytes, model_facts_from
 from inferssd.strategy.launch import plan
@@ -36,7 +50,14 @@ class _LiveStrategy(State):
         return self.artifacts(Fact(name, arguments))
 
 
-def planned_arguments(
+@dataclass(frozen=True)
+class PreviewLaunch:
+    arguments: tuple[str, ...]
+    scope: tuple[str, ...]
+    memory_bytes: int
+
+
+def plan_launch(
     native: str,
     model: Path,
     width: int,
@@ -50,7 +71,7 @@ def planned_arguments(
     text_encoder: Optional[Path] = None,
     prompt_file: Optional[Path] = None,
     negative_prompt_file: Optional[Path] = None,
-) -> tuple[str, ...]:
+) -> PreviewLaunch:
     platform = host_platform()
     model = model.expanduser().resolve(strict=True)
     command = [
@@ -99,6 +120,8 @@ def planned_arguments(
         platform=platform,
     )
     state = _LiveStrategy(inputs, artifacts)
+    reject_legacy_environment(state.env)
+    scope = execution_scope(state, platform, memory)
     planned = plan(
         state,
         platform,
@@ -114,13 +137,6 @@ def planned_arguments(
         print(message.text, end="", file=sys.stderr)
     pools = threadpools(planned.threads, platform)
     assert planned.device is not None
-    print(
-        f"inferssd launch: MAGI-2 {found['checkpoint_format']} on {planned.device}, "
-        f"decode threads {pools.decode or 'native default'}, batch threads {pools.batch or 'native default'} "
-        f"({planned.receipt['device_reason']})",
-        file=sys.stderr,
-        flush=True,
-    )
 
     rendered = staging / "preview.ssd"
     denoiser_settings = planned.settings
@@ -131,7 +147,15 @@ def planned_arguments(
                 entry for entry in denoiser_settings.entries if entry.key != "vram.reserve_mib"
             ),
         )
+    validate_execution_settings(state, denoiser_settings, pools, gpu_backends)
     rendered.write_text(materialized_settings(denoiser_settings), encoding="utf-8")
+    print(
+        f"inferssd launch: MAGI-2 {found['checkpoint_format']} on {planned.device}, "
+        f"decode threads {pools.decode or 'native default'}, "
+        f"batch threads {pools.batch or 'native default'} ({planned.receipt['device_reason']})",
+        file=sys.stderr,
+        flush=True,
+    )
     reserve = settings.at("vram.reserve_mib")
     arguments = [
         "--device",
@@ -149,7 +173,24 @@ def planned_arguments(
     for flag, ids in (("--cpu-mask", pools.cpus), ("--decode-cpu-mask", pools.decode_cpus)):
         if ids:
             arguments.extend((flag, hex(sum(1 << cpu for cpu in ids))))
-    return tuple(arguments)
+    return PreviewLaunch(tuple(arguments), tuple(scope), memory)
+
+
+def run_native(command: Sequence[str], planned: PreviewLaunch, directory: Path) -> None:
+    state = (data_directory() / "state").resolve()
+    state.mkdir(parents=True, exist_ok=True)
+    policy = Policy.read(default_policy(state, memory_bytes=planned.memory_bytes))
+    resolution = Resolution(
+        argv=tuple(command) + planned.arguments,
+        assigned_environment=(),
+        effective_environment=tuple(os.environ.items()),
+        scope=planned.scope,
+        outputs=(),
+        observations=(),
+        needed=None,
+        code=0,
+    )
+    run_owned_command(resolution, directory, policy)
 
 
 def launch(arguments: Sequence[str]) -> int:

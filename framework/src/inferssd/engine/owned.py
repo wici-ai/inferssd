@@ -7,6 +7,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import asdict
@@ -23,7 +24,7 @@ from inferssd.platform.host import (
     spawn_detached,
 )
 from inferssd.platform.policy import Policy
-from inferssd.platform.run_directory import Reservation
+from inferssd.platform.run_directory import Reservation, reserve
 from inferssd.platform.worker import cleanup_confirmed, save
 
 SERVER_LOG_TAIL_LINES = 10
@@ -234,3 +235,37 @@ class OwnedProcess:
                 f"owned native execution failed: {reason}; see {self.directory}"
                 + server_log_tail(self.directory)
             )
+
+
+def run_owned_command(resolution: Resolution, directory: Path, policy: Policy) -> None:
+    """Run a finite command in the same owned resource envelope as a native server."""
+    reservation = reserve(str(directory))
+    offset = 0
+
+    def forward_output() -> None:
+        nonlocal offset
+        try:
+            log = (directory / "server.log").open("rb")
+        except FileNotFoundError:
+            return
+        with log:
+            log.seek(offset)
+            while chunk := log.read(64 * 1024):
+                sys.stderr.buffer.write(chunk)
+                offset += len(chunk)
+        sys.stderr.flush()
+
+    process = OwnedProcess(
+        resolution, str(directory), policy, reservation=reservation, command_mode=True
+    )
+    try:
+        while (status := process.poll()) is None:
+            forward_output()
+            time.sleep(0.25)
+    finally:
+        try:
+            process.stop()
+        finally:
+            forward_output()
+    if status != 0:
+        raise RuntimeError(f"owned command exited with status {status}")

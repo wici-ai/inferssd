@@ -317,6 +317,90 @@ def cpu_defaults(raw: object, allowed: Sequence[int], given: Threads) -> Threads
     return Threads(decode, batch)
 
 
+def execution_scope(s: State, platform: str, memory: int) -> list[str]:
+    """Validate the shared Linux worker envelope before strategy measurements."""
+    if platform != "linux":
+        return []
+    guide = "; see docs/quickstart.md#linux-requirements"
+    if not s.value("cgroup_v2"):
+        raise ValueError(
+            "cgroup v2 is required for owned Linux execution: "
+            "/sys/fs/cgroup/cgroup.controllers is missing" + guide
+        )
+    if not s.value("systemd"):
+        # Without systemd, the worker verifies the inherited cgroup as its scope.
+        limit, swap = cast(list[str], s.value("scope_memory"))
+        if limit != str(memory) or swap != "0":
+            raise ValueError(
+                "systemd is not the init system here, so the launch runs in the cgroup it "
+                f"starts in, which must limit memory to the budget ({memory} bytes) and allow "
+                f"no swap; its memory.max is {limit or 'unreadable'} and its memory.swap.max "
+                f"{swap or 'unreadable'}. In a Docker container, set --memory and "
+                "--memory-swap to the same size (see docs/docker.md); elsewhere, boot with "
+                "systemd" + guide
+            )
+        return []
+    uid = s.value("euid")
+    if uid != 0:
+        if not s.value("user_manager"):
+            raise ValueError(
+                "no systemd user manager is available: start a login session, "
+                "run `loginctl enable-linger`, or launch as root" + guide
+            )
+        if not s.value("memory_controller", str(uid)):
+            raise ValueError(
+                "the memory controller is not delegated to your systemd user manager: "
+                "add Delegate=memory to a user@.service drop-in, or launch as root" + guide
+            )
+    return (
+        ["systemd-run"]
+        + (["--user"] if uid != 0 else [])
+        + [
+            "--scope",
+            "--quiet",
+            "--unit=inferssd-pending.scope",
+            "-p",
+            "MemoryMax=" + str(memory),
+            "-p",
+            "MemorySwapMax=0",
+        ]
+    )
+
+
+def validate_execution_settings(
+    s: State, value: Snapshot, threads: Threads, gpu_backends: Optional[Sequence[str]]
+) -> None:
+    """Validate the effective settings and CPU pools before launching a native executable."""
+    # The launch reads the VRAM tier's GPUs through their driver: nvidia-smi for CUDA, amdkfd for
+    # ROCm. With the engine's backends unknown, the engine itself refuses a budget it has no tier
+    # for.
+    tier = set(TIER_BACKENDS) & set(gpu_backends or ())
+    if value.at("vram.budget").value != 0 and tier:
+        if not s.value("gpu_available"):
+            raise ValueError(
+                "typed GPU execution requires the GPUs' driver: "
+                "nvidia-smi for CUDA, amdkfd for ROCm"
+            )
+    # A setting of the expert tier needs an engine built with a backend that carries it.
+    for item in value.entries:
+        backend = schema()["properties"][item.key].get("backend")
+        if backend and item.origin != "default" and gpu_backends is not None:
+            if not set(backend.split(",")) & set(gpu_backends):
+                raise ValueError(
+                    f"{item.key} ({item.location}) configures the expert tier of "
+                    + " or ".join(backend.split(","))
+                    + ", which this engine was built without"
+                )
+    # The sink's I/O thread keeps its own CPUs; decode runs on the first decode threads.
+    if set(cast(tuple[int, ...], value.at("cpu.io_cpus").value)) & set(
+        threads.cpus + threads.decode_cpus
+    ):
+        raise ValueError("cpu.io_cpus overlaps the strict compute CPUs")
+    participants = cast(int, value.at("cpu.decode_participants").value)
+    if threads.decode is not None and participants > threads.decode:
+        raise ValueError("cpu.decode_participants exceeds the decode thread count")
+
+
 def _resolve(
     s: State,
     spec: LaunchSpec,
@@ -737,43 +821,7 @@ def _resolve(
         )
         return cast(Union[Mapping[str, Any], str], s.value("decode_probe", *request))
 
-    # The scope the server runs in, checked before the strategy measures anything with the engine.
-    # Without systemd, as in a container, the launch runs in the cgroup it starts in.
-    contained = False
-    if platform == "linux":
-        guide = "; see docs/quickstart.md#linux-requirements"
-        if not s.value("cgroup_v2"):
-            raise ValueError(
-                "cgroup v2 is required for owned Linux execution: "
-                "/sys/fs/cgroup/cgroup.controllers is missing" + guide
-            )
-        contained = not s.value("systemd")
-        if contained:
-            # That cgroup is the scope: the container bounds it, as MemoryMax and MemorySwapMax
-            # bound a systemd scope, and the worker checks the same contract in it.
-            limit, swap = cast(list[str], s.value("scope_memory"))
-            if limit != str(memory) or swap != "0":
-                raise ValueError(
-                    "systemd is not the init system here, so the launch runs in the cgroup it "
-                    f"starts in, which must limit memory to the budget ({memory} bytes) and allow "
-                    f"no swap; its memory.max is {limit or 'unreadable'} and its memory.swap.max "
-                    f"{swap or 'unreadable'}. In a Docker container, set --memory and "
-                    "--memory-swap to the same size (see docs/docker.md); elsewhere, boot with "
-                    "systemd" + guide
-                )
-        else:
-            uid = s.value("euid")
-            if uid != 0:
-                if not s.value("user_manager"):
-                    raise ValueError(
-                        "no systemd user manager is available: start a login session, "
-                        "run `loginctl enable-linger`, or launch as root" + guide
-                    )
-                if not s.value("memory_controller", str(uid)):
-                    raise ValueError(
-                        "the memory controller is not delegated to your systemd user manager: "
-                        "add Delegate=memory to a user@.service drop-in, or launch as root" + guide
-                    )
+    scope = execution_scope(s, platform, memory)
     planned: Optional[Planned] = None
     if spec.strategy:
         # the MTP head published with the model, looked for once the strategy runs
@@ -797,34 +845,7 @@ def _resolve(
             draft_head=drafter,
         )
     value, threads, planned = launched(planned)
-    # The launch reads the VRAM tier's GPUs through their driver: nvidia-smi for CUDA, amdkfd for
-    # ROCm. With the engine's backends unknown, the engine itself refuses a budget it has no tier
-    # for.
-    tier = set(TIER_BACKENDS) & set(gpu_backends or ())
-    if value.at("vram.budget").value != 0 and tier:
-        if not s.value("gpu_available"):
-            raise ValueError(
-                "typed GPU execution requires the GPUs' driver: "
-                "nvidia-smi for CUDA, amdkfd for ROCm"
-            )
-    # A setting of the expert tier needs an engine built with a backend that carries it.
-    for item in value.entries:
-        backend = schema()["properties"][item.key].get("backend")
-        if backend and item.origin != "default" and gpu_backends is not None:
-            if not set(backend.split(",")) & set(gpu_backends):
-                raise ValueError(
-                    f"{item.key} ({item.location}) configures the expert tier of "
-                    + " or ".join(backend.split(","))
-                    + ", which this engine was built without"
-                )
-    # The sink's I/O thread keeps its own CPUs; decode runs on the first decode threads.
-    if set(cast(tuple[int, ...], value.at("cpu.io_cpus").value)) & set(
-        threads.cpus + threads.decode_cpus
-    ):
-        raise ValueError("cpu.io_cpus overlaps the strict compute CPUs")
-    participants = cast(int, value.at("cpu.decode_participants").value)
-    if threads.decode is not None and participants > threads.decode:
-        raise ValueError("cpu.decode_participants exceeds the decode thread count")
+    validate_execution_settings(s, value, threads, gpu_backends)
     settings = os_path.join(directory, "settings.ssd")
     telemetry = os_path.join(directory, "native-events.jsonl")
     s.ask("write_exclusive", settings, materialized_settings(value))
@@ -836,20 +857,7 @@ def _resolve(
         given_sizes = [name for name, size in (("-b", spec.batch), ("-ub", spec.ubatch)) if size]
         cast(list[str], planned.receipt["kept"]).extend("server " + name for name in given_sizes)
     command = server(value, threads, planned, settings, telemetry)
-    if platform == "linux" and not contained:
-        s.scope = (
-            ["systemd-run"]
-            + (["--user"] if uid != 0 else [])
-            + [
-                "--scope",
-                "--quiet",
-                "--unit=inferssd-pending.scope",
-                "-p",
-                "MemoryMax=" + str(memory),
-                "-p",
-                "MemorySwapMax=0",
-            ]
-        )
+    s.scope = scope
     # Elsewhere Flash Attention keeps the server's auto choice, on for each layer
     # whose device runs it (every CPU layer), and the settings' host.budget_mib,
     # passed as given, bounds the process in place of a scope.

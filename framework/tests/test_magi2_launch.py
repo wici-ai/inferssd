@@ -8,10 +8,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from test_launch_strategy import X86_DRIVE, X86_FILE, X86_GPU
-from test_machine_identity import ROCMINFO, amd_card, kfd, ok, write
-from test_strategy_inputs import RuntimeHost, linux_runtime, muse_like, recorded_facts
-
+from inferssd.app import command as app_command
 from inferssd.app import magi2
 from inferssd.configuration.settings import parse
 from inferssd.launch.live import LiveArtifacts
@@ -19,8 +16,15 @@ from inferssd.launch.types import Reply, Threads
 from inferssd.machine.characteristics import dumps, load
 from inferssd.strategy.derive import Device, WholeGraph, place_graph
 from inferssd.strategy.inputs import read_runtime
+from test_launch_strategy import X86_DRIVE, X86_FILE, X86_GPU
+from test_machine_identity import ROCMINFO, amd_card, kfd, ok, write
+from test_strategy_inputs import RuntimeHost, linux_runtime, muse_like, recorded_facts
 
 SECOND_GPU = "GPU-00000000-0000-4000-8000-000000000017"
+
+
+def preview_arguments(*args, **kwargs):
+    return magi2.plan_launch(*args, **kwargs).arguments
 
 
 @pytest.fixture(
@@ -123,6 +127,12 @@ def preview(monkeypatch, tmp_path, request):
             )
 
         def __call__(self, fact):
+            if fact.name in ("cgroup_v2", "gpu_available"):
+                return Reply(True)
+            if fact.name == "systemd":
+                return Reply(False)
+            if fact.name == "scope_memory":
+                return Reply([str(48 << 30), "0"])
             if fact.name == "machine_characteristics":
                 return Reply(self.machine)
             if fact.name == "model_drive_key":
@@ -156,7 +166,7 @@ def test_preview_uses_planned_device_pools_and_settings(preview, tmp_path, monke
     if not profile:
         monkeypatch.setattr(magi2, "characteristics", lambda *args: None)
     found["minimum_workspace_bytes"] = (10 << 30) - found["model"]["dense_bytes"]
-    args = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+    args = preview_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
     native = dict(zip(args[::2], args[1::2]))
     assert native["--device"] == f"{backend}1"
     assert native["--encoder-vram-reserve-mib"] == "auto"
@@ -177,11 +187,11 @@ def test_preview_uses_planned_device_pools_and_settings(preview, tmp_path, monke
     assert settings.at("vram.reserve_mib").value == 1024
     # The second GPU still shows 16 GiB free, but is already working for another process.
     found["minimum_workspace_bytes"] = (31 << 29) - found["model"]["dense_bytes"]
-    rejected = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+    rejected = preview_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
     assert dict(zip(rejected[::2], rejected[1::2]))["--device"] == "CPU"
     path = tmp_path / "input.ssd"
     path.write_text("inferssd-settings 1\nvram.reserve_mib = 512\n")
-    retained = magi2.planned_arguments("native", model, 16, 16, 1, path, None, None, tmp_path)
+    retained = preview_arguments("native", model, 16, 16, 1, path, None, None, tmp_path)
     assert dict(zip(retained[::2], retained[1::2]))["--device"] == f"{backend}1"
     assert parse((tmp_path / "preview.ssd").read_text()).at("vram.reserve_mib").value == 512
 
@@ -198,7 +208,7 @@ def test_preview_reconciles_cuda_pci_when_the_ordinal_probe_fails(preview, tmp_p
         found["devices"] = [dict(found["devices"][1], name="CUDA0")]
         selected = "CUDA0"
     found["minimum_workspace_bytes"] = (10 << 30) - found["model"]["dense_bytes"]
-    with_pci = magi2.planned_arguments(
+    with_pci = preview_arguments(
         "native", model, 16, 16, 1, None, selected if mask else None, None, tmp_path
     )
     assert dict(zip(with_pci[::2], with_pci[1::2]))["--device"] == selected
@@ -207,12 +217,12 @@ def test_preview_reconciles_cuda_pci_when_the_ordinal_probe_fails(preview, tmp_p
     costs = dict(settings.at("place.costs").value)
     assert (costs["link_gbps"], costs["pageable_gbps"]) == (3.3, 2.1)
     assert settings.at("vram.reserve_mib").value == 1024
-    automatic = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+    automatic = preview_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
     assert dict(zip(automatic[::2], automatic[1::2]))["--device"] == selected
 
     for candidate in found["devices"]:
         del candidate["pci_bus_id"]
-    unidentified = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+    unidentified = preview_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
     assert dict(zip(unidentified[::2], unidentified[1::2]))["--device"] == "CPU"
     assert receipts[-1]["device_uuid"] is None
     settings = parse((tmp_path / "preview.ssd").read_text())
@@ -226,7 +236,7 @@ def test_text_reserve_preserves_explicit_values_with_cpu_denoiser(preview, tmp_p
     _, model, _, _, _, _ = preview
     path = tmp_path / "input.ssd"
     path.write_text(f"inferssd-settings 1\nvram.reserve_mib = {reserve_mib}\n")
-    args = magi2.planned_arguments("native", model, 16, 16, 1, path, "CPU", 2, tmp_path)
+    args = preview_arguments("native", model, 16, 16, 1, path, "CPU", 2, tmp_path)
     native = dict(zip(args[::2], args[1::2]))
     assert native["--encoder-vram-reserve-mib"] == str(reserve_mib)
     assert parse((tmp_path / "preview.ssd").read_text()).at("vram.reserve_mib").origin == "default"
@@ -241,7 +251,7 @@ def test_preview_preserves_native_thread_defaults(preview, tmp_path, monkeypatch
         return replace(plan(*args, **kwargs), threads=Threads(None, batch_threads))
 
     monkeypatch.setattr(magi2, "plan", implied_threads)
-    args = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+    args = preview_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
     native = dict(zip(args[::2], args[1::2]))
     assert "--threads" not in native
     assert native.get("--batch-threads") == (None if batch_threads is None else str(batch_threads))
@@ -252,20 +262,76 @@ def test_preview_respects_explicit_threads_and_ssd_settings(preview, tmp_path):
     found["minimum_workspace_bytes"] = (10 << 30) - found["model"]["dense_bytes"]
     path = tmp_path / "input.ssd"
     path.write_text("inferssd-settings 1\nvram.budget = 0\n")
-    args = magi2.planned_arguments("native", model, 16, 16, 1, path, "CPU", 2, tmp_path)
+    args = preview_arguments("native", model, 16, 16, 1, path, "CPU", 2, tmp_path)
     native = dict(zip(args[::2], args[1::2]))
     assert native["--device"] == "CPU"
     assert native["--threads"] == native["--batch-threads"] == "2"
     assert parse((tmp_path / "preview.ssd").read_text()).at("vram.budget").value == 0
     with pytest.raises(ValueError, match=f"device {backend}0 cannot run this graph"):
-        magi2.planned_arguments("native", model, 16, 16, 1, None, f"{backend}0", None, tmp_path)
+        preview_arguments("native", model, 16, 16, 1, None, f"{backend}0", None, tmp_path)
+
+
+def test_preview_rejects_more_participants_than_decode_threads(preview, tmp_path):
+    _, model, _, _, _, _ = preview
+    path = tmp_path / "input.ssd"
+    path.write_text("inferssd-settings 1\ncpu.decode_participants = 2\n")
+    with pytest.raises(ValueError, match="cpu.decode_participants exceeds the decode thread count"):
+        preview_arguments("native", model, 16, 16, 1, path, "CPU", 1, tmp_path)
+    assert not (tmp_path / "preview.ssd").exists()
+
+
+def test_preview_rejects_inherited_swap_before_planning(preview, tmp_path, monkeypatch):
+    _, model, _, receipts, _, _ = preview
+    read = magi2.LiveArtifacts.__call__
+
+    def with_swap(self, fact):
+        if fact.name == "scope_memory":
+            return Reply([str(48 << 30), "1048576"])
+        return read(self, fact)
+
+    monkeypatch.setattr(magi2.LiveArtifacts, "__call__", with_swap)
+    with pytest.raises(ValueError, match="allow no swap"):
+        preview_arguments("native", model, 16, 16, 1, None, "CPU", None, tmp_path)
+    assert receipts == []
+
+
+@pytest.mark.parametrize("platform", ("linux", "windows", "darwin"))
+def test_preview_uses_shared_owned_execution(platform, tmp_path, monkeypatch):
+    monkeypatch.setattr(magi2, "data_directory", lambda: tmp_path / "data")
+    monkeypatch.setattr(app_command, "host_platform", lambda: platform)
+    memory = 48 << 30
+    scope = (
+        (
+            "systemd-run",
+            "--scope",
+            "--quiet",
+            "--unit=inferssd-pending.scope",
+            "-p",
+            "MemoryMax=" + str(memory),
+            "-p",
+            "MemorySwapMax=0",
+        )
+        if platform == "linux"
+        else ()
+    )
+    planned = magi2.PreviewLaunch(("--threads", "2"), scope, memory)
+
+    def owned(resolution, directory, policy):
+        assert directory == tmp_path / "owner"
+        assert resolution.argv == ("native", "--model", "model", "--threads", "2")
+        assert resolution.scope == scope
+        assert policy.platform == platform and policy.memory_budget_bytes == memory
+        assert policy.lock_path == str(tmp_path / "data" / "state" / "runtime.lock")
+
+    monkeypatch.setattr(magi2, "run_owned_command", owned)
+    magi2.run_native(("native", "--model", "model"), planned, tmp_path / "owner")
 
 
 def test_preview_keeps_dense_gpu_graph_when_experts_need_cpu(preview, tmp_path):
     backend, model, found, _, _, _ = preview
     found["devices"][1]["gpu_experts"] = False
     found["minimum_workspace_bytes"] = (10 << 30) - found["model"]["dense_bytes"]
-    args = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+    args = preview_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
     native = dict(zip(args[::2], args[1::2]))
     assert native["--device"] == f"{backend}1"
     assert parse((tmp_path / "preview.ssd").read_text()).at("vram.budget").value == 0
@@ -283,7 +349,7 @@ def test_preview_uses_effective_cuda_room_for_staged_dense_blocks(
     busy = found["devices"][1]
     # Management reports 16 GiB free; native WDDM allocation has a lower ceiling.
     busy.update(free_bytes=11 << 30, staged_working_bytes=10 << 30, gpu_experts=False)
-    args = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+    args = preview_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
     native = dict(zip(args[::2], args[1::2]))
     assert native["--device"] == "CUDA1"
     assert int(native["--dense-device-budget"]) == 10 << 30
@@ -294,15 +360,15 @@ def test_preview_uses_effective_cuda_room_for_staged_dense_blocks(
     assert settings.at("vram.budget").value == 0
 
     busy["staged_working_bytes"] += 1
-    rejected = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+    rejected = preview_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
     assert dict(zip(rejected[::2], rejected[1::2]))["--device"] == "CPU"
     assert "--dense-device-budget" not in rejected
     with pytest.raises(ValueError, match="device CUDA1 cannot run this graph"):
-        magi2.planned_arguments("native", model, 16, 16, 1, None, "CUDA1", None, tmp_path)
+        preview_arguments("native", model, 16, 16, 1, None, "CUDA1", None, tmp_path)
 
     reserve = tmp_path / "reserve.ssd"
     reserve.write_text("inferssd-settings 1\nvram.reserve_mib = 512\n")
-    staged = magi2.planned_arguments("native", model, 16, 16, 1, reserve, "CUDA1", None, tmp_path)
+    staged = preview_arguments("native", model, 16, 16, 1, reserve, "CUDA1", None, tmp_path)
     native = dict(zip(staged[::2], staged[1::2]))
     assert native["--device"] == "CUDA1"
     assert int(native["--dense-device-budget"]) == (21 << 29)
@@ -316,7 +382,7 @@ def test_preview_prefers_full_gpu_residency_when_available(preview, tmp_path):
     resident, staged = found["devices"]
     resident["gpu_experts"] = False
     staged.update(free_bytes=6 << 30, staged_working_bytes=4 << 30)
-    args = magi2.planned_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
+    args = preview_arguments("native", model, 16, 16, 1, None, None, None, tmp_path)
     assert dict(zip(args[::2], args[1::2]))["--device"] == "CUDA0"
     assert "--dense-device-budget" not in args
     assert "dense_device_budget_bytes" not in receipts[-1]
@@ -390,12 +456,12 @@ def test_preview_uses_native_candidate_residency_at_aligned_request_boundary(pre
     reserve = tmp_path / "reserve.ssd"
     reserve.write_text("inferssd-settings 1\nvram.reserve_mib = 0\n")
 
-    staged = magi2.planned_arguments("native", model, 16, 16, 1, reserve, "CUDA1", None, tmp_path)
+    staged = preview_arguments("native", model, 16, 16, 1, reserve, "CUDA1", None, tmp_path)
     args = dict(zip(staged[::2], staged[1::2]))
     assert int(args["--dense-device-budget"]) == available
 
     found["devices"][1]["resident_working_bytes"] = available
-    resident = magi2.planned_arguments("native", model, 16, 16, 1, reserve, "CUDA1", None, tmp_path)
+    resident = preview_arguments("native", model, 16, 16, 1, reserve, "CUDA1", None, tmp_path)
     assert "--dense-device-budget" not in resident
 
 
@@ -427,7 +493,7 @@ def test_preview_passes_actual_prompt_files_to_staged_admission(preview, tmp_pat
     found["devices"][1]["staged_working_bytes"] = 10 << 30
 
     def get_plan():
-        return magi2.planned_arguments(
+        return preview_arguments(
             "native",
             model,
             16,

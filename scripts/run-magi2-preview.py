@@ -42,6 +42,7 @@ def main():
     parser.add_argument("--ffprobe")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    staging = None
     try:
         if args.width < 16 or args.height < 16 or args.width % 16 or args.height % 16:
             raise ValueError("width and height must be positive multiples of 16")
@@ -63,43 +64,49 @@ def main():
         if not prompt or len(prompt) > 1 << 20:
             raise ValueError("prompt must be nonempty and at most 1 MiB in UTF-8")
 
-        with tempfile.TemporaryDirectory(prefix=".magi2-preview-", dir=args.output.parent) as temp:
-            staging = Path(temp)
-            raw = staging / "raw"
-            raw.mkdir()
-            prompt_file = staging / "prompt.txt"
-            prompt_file.write_bytes(prompt)
-            command = [native, "--prompt-file", str(prompt_file), "--output-dir", str(raw)]
-            for flag in ("model", "text_encoder", "turbo", "audio", "width", "height",
-                         "steps", "seed", "telemetry"):
-                value = getattr(args, flag)
-                if value is not None:
-                    command.extend(("--" + flag.replace("_", "-"), str(value)))
-            negative_file = None
-            if args.negative_prompt is not None or args.negative_prompt_file is not None:
-                negative_file = staging / "negative.txt"
-                negative_file.write_bytes(normalize_prompt(args.negative_prompt, args.negative_prompt_file))
-                command.extend(("--negative-prompt-file", str(negative_file)))
-            from inferssd.app.magi2 import planned_arguments
+        staging = Path(tempfile.mkdtemp(prefix=".magi2-preview-", dir=args.output.parent)).resolve()
+        raw = staging / "raw"
+        raw.mkdir()
+        prompt_file = staging / "prompt.txt"
+        prompt_file.write_bytes(prompt)
+        command = [native, "--prompt-file", str(prompt_file), "--output-dir", str(raw)]
+        for flag in ("model", "text_encoder", "turbo", "audio", "width", "height",
+                     "steps", "seed", "telemetry"):
+            value = getattr(args, flag)
+            if value is not None:
+                command.extend(("--" + flag.replace("_", "-"), str(value)))
+        negative_file = None
+        if args.negative_prompt is not None or args.negative_prompt_file is not None:
+            negative_file = staging / "negative.txt"
+            negative_file.write_bytes(normalize_prompt(args.negative_prompt, args.negative_prompt_file))
+            command.extend(("--negative-prompt-file", str(negative_file)))
+        from inferssd.app.magi2 import plan_launch, run_native
 
-            command.extend(planned_arguments(native, args.model, args.width, args.height, args.steps,
-                                             args.ssd_settings, args.device, args.threads, staging,
-                                             text_encoder=args.text_encoder, prompt_file=prompt_file,
-                                             negative_prompt_file=negative_file))
-            subprocess.run(command, stdin=subprocess.DEVNULL, check=True)
+        planned = plan_launch(native, args.model, args.width, args.height, args.steps,
+                              args.ssd_settings, args.device, args.threads, staging,
+                              text_encoder=args.text_encoder, prompt_file=prompt_file,
+                              negative_prompt_file=negative_file)
+        run_native(command, planned, staging / "run")
 
-            media = Path(__file__).with_name("encode-magi2-preview-media.py")
-            command = [sys.executable, str(media), "--rgb", str(raw / "video.rgb"),
-                       "--pcm", str(raw / "audio.f32le"), "--width", str(args.width),
-                       "--height", str(args.height), "--ffmpeg", ffmpeg, "--output", str(args.output)]
-            if ffprobe is not None:
-                command.extend(("--ffprobe", ffprobe))
-            subprocess.run(command, stdin=subprocess.DEVNULL, check=True)
+        media = Path(__file__).with_name("encode-magi2-preview-media.py")
+        command = [sys.executable, str(media), "--rgb", str(raw / "video.rgb"),
+                   "--pcm", str(raw / "audio.f32le"), "--width", str(args.width),
+                   "--height", str(args.height), "--ffmpeg", ffmpeg, "--output", str(args.output)]
+        if ffprobe is not None:
+            command.extend(("--ffprobe", ffprobe))
+        subprocess.run(command, stdin=subprocess.DEVNULL, check=True)
     except KeyboardInterrupt:
         return 130
-    except (ValueError, OSError, subprocess.SubprocessError) as error:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"MAGI-2 Preview: {error}", file=sys.stderr)
         return 1
+    finally:
+        if staging is not None:
+            from inferssd.platform.worker import cleanup_confirmed
+
+            owner = staging / "run"
+            if not (owner / "runtime.json").exists() or cleanup_confirmed(owner / "ownership.json"):
+                shutil.rmtree(staging)
     return 0
 
 
