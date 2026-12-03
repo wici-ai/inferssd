@@ -1455,6 +1455,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         if (flags & TENSOR_SKIP_IF_VIRTUAL) {
             return nullptr;
         }
+        // Keep absent quantization factors absent when a virtual model is saved to GGUF.
+        if (matmul_scale && !scale_shape) {
+            return nullptr;
+        }
         ggml_type type = GGML_TYPE_F32;
         const int64_t tid = gguf_find_tensor(metadata, tn.str().c_str());
         if (tid != -1) {
