@@ -995,22 +995,6 @@ void llama_context::hold_dense_layers() {
     sched_reserve();
 }
 
-void llama_context::trim_dense_layers_for_host_commit() {
-#if defined(_WIN32)
-    llama_dense_homes * homes = model.dense_homes();
-    if (!homes || !homes->held_bytes() || !ssd_runtime) { return; }
-    // The preceding synchronized graph already committed its working buffers.
-    const auto ring = ssd::stream::runtime::ring_bytes_for(homes->largest(), ssd_runtime->stream.ring_weights());
-    const auto request = homes->commit_request(ssd_runtime->host.get(), ssd_runtime->services.gpu_reserve_bytes,
-        ring, ssd_runtime->stream.ring_bytes());
-    const auto room = homes->commit_room(request);
-    if (room && room->shortage && give_dense_layers(size_t(std::min<uint64_t>(room->shortage, SIZE_MAX)), true)) {
-        LLAMA_LOG_INFO("%s: reclaimed optional dense residency at a WDDM commit shortage of %.2f MiB\n",
-                __func__, room->shortage / 1048576.0);
-    }
-#endif
-}
-
 bool llama_context::give_dense_layers(size_t bytes, bool host_commit_pressure) {
     llama_dense_homes * homes = model.dense_homes();
     if (!homes || homes->held_bytes() == 0 || !ssd_runtime) {
@@ -1396,8 +1380,34 @@ bool llama_context::host_reserve(size_t bytes) {
 }
 
 ssd::result<ssd::host::allocation_ticket> llama_context::host_take(size_t bytes) {
-    if (!cpu_sink_runtime) { return {}; }
-    return cpu_sink_runtime->primary().take_room(bytes);
+    auto * host = ssd_runtime ? ssd_runtime->host.get() : nullptr;
+    auto * homes = model.dense_homes();
+    const auto dev = bytes && host && ssd_runtime->services.gpu_transport && homes ? homes->device() : nullptr;
+    const bool unified = dev && ssd::gpu::shares_host_memory(dev);
+    const bool wddm = dev && llama_ssd_device_charges_host_commit(dev);
+    const auto take = [&]() -> ssd::result<ssd::host::allocation_ticket> {
+        if (cpu_sink_runtime) { return cpu_sink_runtime->primary().take_room(bytes); }
+        return unified || wddm ? host->take(bytes) : ssd::result<ssd::host::allocation_ticket>{};
+    };
+    if (!unified && !wddm) { return take(); }
+
+    return ssd::host::take_with_dense_giveback(unified, take, [&](const auto & grant) -> uint64_t {
+#if defined(_WIN32)
+        // A successful ticket has already charged the requested bytes.
+        if (wddm) {
+            return host->wddm_commit_room(grant ? 0 : bytes, 0, 0, ssd::host::requester::outside).shortage;
+        }
+#else
+        (void) grant;
+#endif
+        return 0;
+    }, [&](uint64_t shortage) {
+        // Replacing a resident layer requires a streaming ring. Preserve the
+        // portion already committed; giveback will not repin the released copy.
+        const uint64_t ring = ssd::stream::runtime::ring_bytes_for(homes->largest(), ssd_runtime->stream.ring_weights());
+        const uint64_t pending_ring = ring - std::min(ring, ssd_runtime->stream.ring_bytes());
+        return give_dense_layers(size_t(std::min<uint64_t>(ssd::host::add(shortage, pending_ring), SIZE_MAX)), true);
+    });
 }
 
 void llama_context::host_note_memory_change() noexcept {

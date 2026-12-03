@@ -63,7 +63,6 @@ bool llama_magi2_preview_text_encode(llama_context * ctx,
             }
         }
         llama_synchronize(ctx);
-        ctx->trim_dense_layers_for_host_commit();
         // Qwen3.5 is causal, not a bidirectional llama_encode model. The
         // native token batch broadcasts positions into all M-RoPE sections.
         // One last-output logit avoids N*vocab output; layer-input exports all rows.

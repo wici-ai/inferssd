@@ -94,7 +94,6 @@ struct llama_context {
     ssd::result<ssd::host::allocation_ticket> host_take(size_t bytes);
     void host_note_memory_change() noexcept;
     // At a quiescent boundary before another prompt graph needs shared commit.
-    void trim_dense_layers_for_host_commit();
     ggml_backend_sched_ssd_copy_stats dense_copy_stats() const;
 
 

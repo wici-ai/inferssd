@@ -21,11 +21,12 @@ namespace ssd { namespace host { using host_ledger = native_ledger; } }
 namespace ssd { namespace host {
 #if defined(_WIN32)
 optional_device_commit context_client::wddm_commit_room(uint64_t future_device, uint64_t required_ring,
-        uint64_t allocated_ring) const noexcept {
+        uint64_t allocated_ring, requester who) const noexcept {
     const auto host = state();
     uint64_t available = 0;
     if (!host || !native::commit_available(available)) { return {0, 0}; }
-    return dense_device_commit_budget(available, add(host.value.floor, host.value.pending_bytes),
+    const uint64_t floor = who == requester::outside ? 0 : host.value.floor;
+    return dense_device_commit_budget(available, add(floor, host.value.pending_bytes),
         future_device, required_ring, allocated_ring);
 }
 #endif
