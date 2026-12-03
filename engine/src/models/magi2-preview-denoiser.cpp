@@ -242,7 +242,7 @@ preview_denoise_stats run_preview_denoiser(
     const bool is_host = ggml_backend_buft_is_host(buft);
     bool budget_lazy_gpu = runtime.vram_budget && !runtime.calls &&
         llama_ssd_device_charges_host_commit(ggml_backend_get_device(target));
-    uint64_t pending_expert_commit = 0;
+    ssd_vram_grouped_pass_memory pending_experts;
     const auto keep_device_room = [&](int32_t layer) {
 #if defined(_WIN32)
         const auto reclaim = model.reclaim_dense_commit(runtime.services);
@@ -625,15 +625,15 @@ preview_denoise_stats run_preview_denoiser(
                         // A cold CUDA provider can defer its variable accumulator until it sees a
                         // format. Check that commitment alongside the graph and actual CPU scratch.
                         if (budget_lazy_gpu) {
-                            const auto pending = ssd_vram_grouped_pass_bytes(pass_rows, layout_abi->latent);
+                            const auto pending = ssd_vram_grouped_pass_size(pass_rows, layout_abi->latent);
                             const llama_dense_commit_request commit{runtime.services.host,
                                 runtime.services.gpu_reserve_bytes, 0, 0};
                             const auto live = llama_dense_homes::commit_room(commit);
-                            if (!live || pending > live->spare) {
+                            if (!live || pending.commit() > live->spare) {
                                 runtime.release_multihead_workspace();
                                 return false;
                             }
-                            pending_expert_commit = pending;
+                            pending_experts = pending;
                         }
                         return true;
                     });
@@ -673,9 +673,10 @@ preview_denoise_stats run_preview_denoiser(
         if (place_dense) {
             LLAMA_LOG_INFO("MAGI-2 dense SSD ring: %u slots, %llu allocated bytes\n",
                 model.stream_ring_weights(), (unsigned long long) model.stream_ring_bytes());
-            model.hold_dense(peak_device_workspace, ssd::host::add(peak_device_workspace - target_workspace(),
-                pending_expert_commit), runtime.services);
-            const auto pinned = pending_expert_commit ? 0 : model.pin_dense(runtime.services.host);
+            const auto outstanding_graph = peak_device_workspace - target_workspace();
+            model.hold_dense(peak_device_workspace, ssd::host::add(outstanding_graph, pending_experts.device),
+                pending_experts.host, runtime.services);
+            const auto pinned = pending_experts.commit() ? 0 : model.pin_dense(runtime.services.host);
             if (pinned && runtime.services.events) {
                 const auto recorded = runtime.services.events->event("ssd.magi2.dense.pin",
                     "{\"bytes\":" + std::to_string(pinned) + "}");

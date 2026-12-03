@@ -1157,8 +1157,8 @@ struct tier {
         vram_group_geometry g={};group_api->geometry(group,&g);
         const size_t fixed=held?size_t(g.fixed_bytes):group_fixed_bytes;
         const size_t freed=held>fixed?held-fixed:0;
-        const size_t pass_known=size_t(ssd_vram_grouped_pass_bytes(rows,latent));
-        const size_t need=pass_known/2+(held?0:fixed);
+        const auto pass=ssd_vram_grouped_pass_size(rows,latent);
+        const size_t need=size_t(pass.device)+(held?0:fixed);
         if(elastic_active){
             std::lock_guard<std::mutex> lock(lifecycle_mutex);
             if(!quiescent())throw std::runtime_error("grouped prefill engine reserve requires a quiescent VRAM tier");
@@ -1177,7 +1177,7 @@ struct tier {
             return false;
         };
         ssd::host::allocation_ticket ticket;
-        try { ticket=take_unified(pass_known+(held?0:fixed),ssd::host::requester::pass); }
+        try { ticket=take_unified(pass.commit()+(held?0:fixed),ssd::host::requester::pass); }
         catch (const host_budget_refused & e) { return declined(e.what()); }
         char error[512]={};
         bool armed=false;

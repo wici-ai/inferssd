@@ -82,7 +82,8 @@ public:
     }
     bool needs_dense_placement() const noexcept { return dense_homes_ && !dense_placed_; }
     void set_dense_reserve_only(bool enabled) noexcept;
-    void hold_dense(uint64_t workspace, uint64_t pending_workspace, const ssd::runtime_services & services);
+    void hold_dense(uint64_t workspace, uint64_t pending_device, uint64_t pending_host,
+            const ssd::runtime_services & services);
     // Between completed graphs, send optional device copies back to their verified file homes.
     size_t give_back_dense(size_t bytes);
     struct commit_reclaim { uint64_t shortage; size_t released; };

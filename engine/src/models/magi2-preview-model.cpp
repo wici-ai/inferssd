@@ -421,7 +421,7 @@ uint64_t llama_magi2_preview_model::dense_ring_requirement() const {
         ssd::stream::runtime::ring_bytes_for(matrix, stream_->ring_weights()));
 }
 
-void llama_magi2_preview_model::hold_dense(uint64_t workspace, uint64_t pending_workspace,
+void llama_magi2_preview_model::hold_dense(uint64_t workspace, uint64_t pending_device, uint64_t pending_host,
         const ssd::runtime_services & services) {
     if (!needs_dense_placement()) { return; }
     if (!device_workspace_fits(workspace)) {
@@ -430,8 +430,9 @@ void llama_magi2_preview_model::hold_dense(uint64_t workspace, uint64_t pending_
     auto * dev = dense_homes_->device();
     size_t free = 0, total = 0;
     ggml_backend_dev_memory(dev, &free, &total);
-    const auto future_device = ssd::host::add(pending_workspace, services.gpu_reserve_bytes);
-    const auto commit = dense_homes_->commit_request(services.host, future_device,
+    const auto future_device = ssd::host::add(pending_device, services.gpu_reserve_bytes);
+    const auto future_commit = ssd::host::add(future_device, pending_host);
+    const auto commit = dense_homes_->commit_request(services.host, future_commit,
         dense_ring_requirement(), stream_ring_bytes());
     uint64_t room = free > future_device ? free - future_device : 0;
     if (device_budget_) { room = std::min(room, device_budget_ - retained_device_bytes_ - workspace); }

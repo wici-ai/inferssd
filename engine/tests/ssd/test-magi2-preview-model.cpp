@@ -677,6 +677,13 @@ int main(int argc, char ** argv) {
         require(select(1088 * mib) == 1 && select(1088 * mib - 1) == 12 &&
                 select(912 * mib) == 12 && select(912 * mib - 1) == 0,
             "grouped and independent expert passes respect the commit remaining after graph and ring reservation");
+        constexpr auto full_pass = ssd_vram_grouped_pass_size(29189, 3248);
+        constexpr uint64_t free_vram = 1024 * mib;
+        const auto commit_only = ssd::host::dense_device_commit_budget(3 * 1024 * mib, 0, full_pass.commit(), 0, 0);
+        require(full_pass.device == 762183168 && full_pass.host == 762183168 &&
+                full_pass.commit() == 1524366336 && full_pass.device < free_vram &&
+                full_pass.commit() > free_vram && commit_only.spare > free_vram - full_pass.device,
+                "ample commit and tight VRAM must leave room for dense weights beside the device portion of the pass");
         if (argc == 3 && std::string(argv[1]) == "--compare-routed-heads") {
             return compare_routed_heads(argv[2]);
         }
