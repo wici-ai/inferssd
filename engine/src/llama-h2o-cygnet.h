@@ -19,6 +19,7 @@ struct llama_h2o_cygnet {
     std::vector<int32_t> token_ids;
     std::array<double, 5> temperatures{}; // choice 2, choice 3–5, choice 6+, noul, score
     double noul_floor = 0;
+    double idk_cutoff = 0;
     double zlo = 0;
     double zhi = 0;
     std::string manifest_md5;

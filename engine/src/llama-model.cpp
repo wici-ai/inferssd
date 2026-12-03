@@ -895,11 +895,13 @@ static std::unique_ptr<const llama_h2o_cygnet> load_h2o_cygnet(const gguf_contex
     }
     values(result->temperatures, "temperatures", GGUF_TYPE_FLOAT64);
     result->noul_floor = scalar("noul_floor");
+    result->idk_cutoff = scalar("idk_cutoff");
     result->zlo = scalar("zlo");
     result->zhi = scalar("zhi");
     result->manifest_md5 = gguf_get_val_str(ctx, key("manifest_md5", GGUF_TYPE_STRING));
     if (!std::all_of(result->temperatures.begin(), result->temperatures.end(), [](double t) { return 0.05 <= t && t <= 20; }) ||
-            result->noul_floor <= 0.5 || result->noul_floor >= 1 || result->zlo >= result->zhi ||
+            result->noul_floor <= 0.5 || result->noul_floor >= 1 || result->idk_cutoff <= 0.5 || result->idk_cutoff >= 1 ||
+            result->zlo >= result->zhi ||
             result->zlo < -3 || result->zhi > 3 || result->manifest_md5.size() != 32) {
         throw std::runtime_error("invalid H2O Cygnet calibration bounds");
     }

@@ -43,8 +43,10 @@ struct server_decision2_item {
     int32_t label_position = -1;
     bool cygnet_causal = false;
     bool cygnet_calibrate = true;
+    std::string cygnet_mode;
     size_t cygnet_positive = 0;
     std::optional<double> cygnet_threshold;
+    std::shared_ptr<server_tokens> cygnet_reread;
 };
 
 struct server_decision2_media_unsupported : std::runtime_error {
@@ -64,6 +66,7 @@ public:
     bool pooled_scorer() const { return label_family == label_type::ocr_jev; }
     bool pointer_scorer() const { return label_family == label_type::kev; }
     bool cygnet_scorer() const { return cygnet != nullptr; }
+    bool cygnet_needs_reread(const server_decision2_item & item, const std::vector<float> & scores) const;
 
     // Prepare one complete sequence per question. Every option and question span has one output endpoint.
     // Invalid client input throws std::invalid_argument, with a separate error for unsupported media.
@@ -103,7 +106,7 @@ private:
 
     void init_labels();
     std::string quote_h2o(const std::string & text) const;
-    std::string cut_h2o_state(const std::string & text) const;
+    std::string cut_h2o_state(const std::string & text, size_t limit) const;
     nlohmann::ordered_json render_h2o(const nlohmann::ordered_json & state,
             const nlohmann::ordered_json & instructions, const server_decision2_item & item) const;
     std::vector<std::string> liquid_label_codes(server_decision2_item & item) const;

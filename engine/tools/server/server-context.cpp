@@ -2995,7 +2995,6 @@ private:
 
         const bool cygnet = decision2.cygnet_scorer();
         const bool noncausal_cygnet = cygnet && !task.decisions.empty() && !task.decisions.front().cygnet_causal;
-        if (cygnet) { llama_set_causal_attn(ctx, !noncausal_cygnet); }
         size_t max_tokens = 0;
         for (const auto & item : task.decisions) {
             if (decision2.label_head()) {
@@ -3039,7 +3038,16 @@ private:
             decision_ctx = text_decision_ctx.get();
         }
 
-        if (!server_moe_phase_report(decision_ctx, "request_begin", task.id, max_tokens)) {
+        size_t planned_tokens = max_tokens;
+        if (cygnet) {
+            llama_set_causal_attn(decision_ctx, !noncausal_cygnet);
+            for (const auto & item : task.decisions) {
+                if (item.cygnet_reread && (!noncausal_cygnet || item.cygnet_reread->size() <= llama_n_ubatch(decision_ctx))) {
+                    planned_tokens = std::max(planned_tokens, item.cygnet_reread->size());
+                }
+            }
+        }
+        if (!server_moe_phase_report(decision_ctx, "request_begin", task.id, planned_tokens)) {
             send_error(task, "failed to prepare model memory for decision processing");
             return;
         }
@@ -3062,6 +3070,7 @@ private:
                 for (const auto & item : task.decisions) {
                     const int64_t started = ggml_time_us();
                     auto & answer = scores.emplace_back();
+                    size_t processed_tokens = item.label_input_tokens;
                     for (const auto & prompt : item.label_prompts) {
                         if (decision2.pointer_scorer()) {
                             evaluate_decision_pointer(*prompt, item.output, answer, ubatch);
@@ -3098,11 +3107,24 @@ private:
                             }
                         }
                     }
+                    if (cygnet && item.cygnet_reread && (!noncausal_cygnet || item.cygnet_reread->size() <= ubatch) &&
+                            decision2.cygnet_needs_reread(item, answer)) {
+                        try {
+                            std::vector<int8_t> outputs;
+                            evaluate_decision_prompt(decision_ctx, *item.cygnet_reread, ubatch, nullptr, outputs);
+                            std::vector<float> reread;
+                            append_decision_labels(decision_ctx, item.label_tokens, reread, -1);
+                            answer.insert(answer.end(), reread.begin(), reread.end());
+                            processed_tokens += item.cygnet_reread->size();
+                        } catch (const std::exception & error) {
+                            SRV_WRN("optional H2O Cygnet re-read failed: %s\n", error.what());
+                        }
+                    }
                     const double elapsed_ms = (ggml_time_us() - started) / 1000.0;
-                    if (item.label_input_tokens) {
-                        metrics.on_prompt_eval(item.label_input_tokens, item.label_input_tokens, elapsed_ms);
+                    if (processed_tokens) {
+                        metrics.on_prompt_eval(processed_tokens, processed_tokens, elapsed_ms);
                         if (task.usage) {
-                            task.usage->add(item.label_input_tokens, 0);
+                            task.usage->add(processed_tokens, 0);
                             task.usage->add_work(0, elapsed_ms, 0);
                         }
                     }

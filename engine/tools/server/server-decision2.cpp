@@ -853,17 +853,17 @@ std::vector<std::string> server_decision2_context::liquid_label_codes(server_dec
 }
 
 // a state longer than max_state_tokens keeps its head and its tail around a "..." line
-std::string server_decision2_context::cut_h2o_state(const std::string & text) const {
+std::string server_decision2_context::cut_h2o_state(const std::string & text, size_t limit) const {
     // a byte-level BPE never has more tokens than bytes
-    if (text.size() <= max_state_tokens) {
+    if (text.size() <= limit) {
         return text;
     }
     const llama_tokens tokens = common_tokenize(vocab, text, false, true);
-    if (tokens.size() <= max_state_tokens) {
+    if (tokens.size() <= limit) {
         return text;
     }
     // each half is the text of its token pieces, a cut inside a character gives U+FFFD as in a JSON response of the server
-    const size_t half = max_state_tokens / 2;
+    const size_t half = limit / 2;
     auto text_of = [&](llama_tokens::const_iterator begin, llama_tokens::const_iterator end) {
         std::string out;
         for (auto it = begin; it != end; ++it) {
@@ -1002,7 +1002,7 @@ std::vector<server_decision2_item> server_decision2_context::prepare_labels(cons
     const bool h2o = label_family == label_type::h2o;
     if (h2o) {
         const auto text = state.is_string() ? state.get<std::string>() : decision_py_dumps(state, -1, ",", ":", false);
-        state = quote_h2o(cut_h2o_state(text));
+        state = quote_h2o(cut_h2o_state(text, max_state_tokens));
     }
     std::vector<server_decision2_item> items;
     std::map<std::string, std::vector<std::string>> liquid_codes;
@@ -1223,6 +1223,19 @@ std::vector<server_decision2_item> server_decision2_context::prepare_labels(cons
     return items;
 }
 
+static size_t cygnet_billed_tokens(const std::vector<server_decision2_item> & items) {
+    const auto & first = *items.front().label_prompts.front();
+    size_t input_tokens = 0, common = first.size();
+    for (const auto & item : items) {
+        const auto & prompt = *item.label_prompts.front();
+        size_t matching = 0;
+        while (matching < std::min(common, prompt.size()) && first[matching] == prompt[matching]) { ++matching; }
+        common = matching;
+        input_tokens += item.label_input_tokens;
+    }
+    return input_tokens - common * (items.size() - 1);
+}
+
 std::vector<server_decision2_item> server_decision2_context::prepare_cygnet(const json & body, size_t max_input_tokens) const {
     if (!body.is_object() || !body.contains("state") || !body.contains("questions") || !body.at("questions").is_object() ||
             body.at("questions").empty()) {
@@ -1241,10 +1254,19 @@ std::vector<server_decision2_item> server_decision2_context::prepare_cygnet(cons
     const auto request_field = [](const json & object, const char * field) {
         return object.contains(field) ? object.at(field) : json();
     };
-    const auto mode = [](const json & value) -> std::optional<bool> {
+    const auto lower = [](std::string value) {
+        std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) { return std::tolower(ch); });
+        return value;
+    };
+    const auto canonical = [&](const json & value) {
+        if (!value.is_string()) { throw std::invalid_argument("H2O Cygnet mode names must be text"); }
+        return lower(decision_py_lstrip(decision_py_rstrip(value.get<std::string>())));
+    };
+    const auto mode = [&](const json & value) -> std::optional<bool> {
         if (value.is_null()) { return {}; }
-        if (value == "bidirectional" || value == "two-way") { return false; }
-        if (value == "causal" || value == "one-way") { return true; }
+        const auto name = canonical(value);
+        if (name == "bidirectional" || name == "two-way") { return false; }
+        if (name == "causal" || name == "one-way") { return true; }
         throw std::invalid_argument("invalid H2O Cygnet attention_mode");
     };
     const auto top_mode = mode(request_field(body, "attention_mode"));
@@ -1253,6 +1275,17 @@ std::vector<server_decision2_item> server_decision2_context::prepare_cygnet(cons
         throw std::invalid_argument("attention_mode and kwargs.attention_mode disagree");
     }
     const bool causal = top_mode.value_or(kwargs_mode.value_or(false));
+    const auto explicit_mode = request_field(body, "mode");
+    const auto kw_mode = request_field(kwargs, "mode");
+    if (!explicit_mode.is_null() && !kw_mode.is_null() && explicit_mode != kw_mode) {
+        throw std::invalid_argument("mode and kwargs.mode disagree");
+    }
+    const auto named = explicit_mode.is_null() ? kw_mode : explicit_mode;
+    auto profile = named.is_null() ? "aa" : canonical(named);
+    if (profile == "auto") { profile = "aa"; }
+    if (profile != "aa" && profile != "jevbench" && profile != "decision_index") {
+        throw std::invalid_argument("H2O Cygnet modes are aa, decision_index and jevbench");
+    }
     const auto calibrator = request_field(kwargs, "calibrator");
     if (!calibrator.is_null() && calibrator != "residual" && calibrator != "temperature") {
         throw std::invalid_argument("H2O Cygnet supports residual and temperature calibrators");
@@ -1269,12 +1302,9 @@ std::vector<server_decision2_item> server_decision2_context::prepare_cygnet(cons
     }
     const auto & state = body.at("state");
     const auto state_text = state.is_string() ? state.get<std::string>() : decision_py_dumps(state, -1, ",", ":", false);
-    const auto record = decision_py_lstrip(decision_py_rstrip(cut_h2o_state(state_text)));
-
-    const auto lower = [](std::string value) {
-        std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) { return std::tolower(ch); });
-        return value;
-    };
+    const size_t state_cap = profile == "jevbench" ? max_state_tokens : 126976;
+    const auto record = decision_py_lstrip(decision_py_rstrip(cut_h2o_state(state_text,
+            std::min(state_cap, max_input_tokens > 4096 ? max_input_tokens - 4096 : max_input_tokens))));
     const auto description = [](const std::string & name, const json & text) {
         if (!text.is_null() && !text.is_string()) {
             throw std::invalid_argument("H2O Cygnet option descriptions must be text or null");
@@ -1287,6 +1317,7 @@ std::vector<server_decision2_item> server_decision2_context::prepare_cygnet(cons
         auto & item = items.emplace_back();
         item.id = id;
         item.cygnet_causal = causal;
+        item.cygnet_mode = profile;
         const auto type = q.value("type", json("choice"));
         auto criteria = request_field(q, "criteria");
         if (type == "noul") {
@@ -1357,13 +1388,23 @@ std::vector<server_decision2_item> server_decision2_context::prepare_cygnet(cons
         if (record.empty()) { text = decision_py_lstrip(text); }
         autoparser::generation_params params;
         params.mark_input = false;
-        params.extra_context = {{"state", record}, {"instructions", text}, {"options", options}};
+        params.extra_context = {{"state", record}, {"instructions", text}, {"options", options}, {"reread", false}};
         auto tokens = common_tokenize(vocab, common_chat_template_direct_apply(*tmpl, params), false, true);
         if (tokens.empty() || tokens.size() > max_input_tokens) {
             throw std::invalid_argument("H2O Cygnet prompt exceeds the context limit or is empty");
         }
         item.label_input_tokens = tokens.size();
         item.label_prompts.push_back(std::make_shared<server_tokens>(std::move(tokens), false));
+        if (profile != "jevbench" && item.type != server_decision2_question_type::score && item.label_input_tokens <= 2000) {
+            params.extra_context["reread"] = true;
+            auto reread = common_tokenize(vocab, common_chat_template_direct_apply(*tmpl, params), false, true);
+            if (reread.size() <= max_input_tokens) {
+                item.cygnet_reread = std::make_shared<server_tokens>(std::move(reread), false);
+            }
+        }
+    }
+    if (cygnet_billed_tokens(items) > 2000) {
+        for (auto & item : items) { item.cygnet_reread.reset(); }
     }
     return items;
 }
@@ -1925,8 +1966,32 @@ static std::vector<double> cygnet_power(std::vector<double> p, double exponent) 
     return p;
 }
 
+static double cygnet_temperature(const llama_h2o_cygnet & head, const server_decision2_item & item) {
+    const size_t n = item.options.size();
+    const size_t bucket = item.type == server_decision2_question_type::noul ? 3 :
+        item.type == server_decision2_question_type::score ? 4 : n <= 2 ? 0 : n <= 5 ? 1 : 2;
+    return head.temperatures[bucket];
+}
+
+static std::vector<double> cygnet_probabilities(const float * scores, size_t n, double temperature) {
+    const double largest = *std::max_element(scores, scores + n);
+    std::vector<double> values;
+    values.reserve(n);
+    for (size_t i = 0; i < n; ++i) { values.push_back(std::exp(double(scores[i]) - largest)); }
+    auto p = cygnet_power(std::move(values), 1);
+    for (double & value : p) { value = std::max(value, 1e-12); }
+    return cygnet_power(std::move(p), 1 / temperature);
+}
+
+bool server_decision2_context::cygnet_needs_reread(const server_decision2_item & item,
+        const std::vector<float> & scores) const {
+    if (!item.cygnet_reread) { return false; }
+    const auto p = cygnet_probabilities(scores.data(), scores.size(), cygnet_temperature(*cygnet, item));
+    return *std::max_element(p.begin(), p.end()) < 0.9;
+}
+
 static double cygnet_exponent(const llama_h2o_cygnet & head, const std::vector<double> & p1,
-        const std::vector<float> & residuals, bool noul, size_t prompt_tokens) {
+        const std::vector<float> & residuals, bool noul, size_t prompt_tokens, std::array<double, 4> reread) {
     if (residuals.size() != head.residual_width) {
         throw std::runtime_error("H2O Cygnet did not capture all residual features");
     }
@@ -1944,7 +2009,8 @@ static double cygnet_exponent(const llama_h2o_cygnet & head, const std::vector<d
     for (const double value : p1) { entropy -= value * std::log(std::max(value, 1e-300)); }
     // The model's learned schema excludes the four unused two-way comparison features.
     const std::array<double, 16> all_features = {std::log(sorted[0]), sorted[0] - sorted[1], entropy,
-        entropy / log_count, log_count, double(noul), 0, std::log1p(prompt_tokens), 0, 0, 1, 0, 0, 0, 0, 0};
+        entropy / log_count, log_count, double(noul), 0, std::log1p(prompt_tokens), 0, 0, 1, 0,
+        reread[0], reread[1], reread[2], reread[3]};
     std::vector<double> inputs;
     inputs.reserve(head.inputs);
     for (const size_t feature : head.features) { inputs.push_back(all_features[feature]); }
@@ -1959,47 +2025,88 @@ static double cygnet_exponent(const llama_h2o_cygnet & head, const std::vector<d
     return std::exp(std::clamp(base, head.zlo, head.zhi));
 }
 
+static std::optional<size_t> cygnet_idk_option(const std::vector<server_decision2_option> & options) {
+    using namespace std::string_view_literals;
+    constexpr std::array spellings = {"i don't know"sv, "i do not know"sv, "don't know"sv, "do not know"sv, "dont know"sv,
+        "idk"sv, "not sure"sv, "i'm not sure"sv, "i am not sure"sv, "unsure"sv, "no idea"sv};
+    const auto is_idk = [&](std::string text) {
+        string_replace_all(text, "’", "'");
+        std::string normalized;
+        bool space = false;
+        for (size_t i = 0; i < text.size();) {
+            const size_t start = i;
+            const auto cp = decision_utf8_next(text, i);
+            if (decision_py_isspace(cp)) {
+                space = !normalized.empty();
+            } else {
+                if (space) { normalized += ' '; space = false; }
+                if (cp < 128) { normalized += char(std::tolower(int(cp))); }
+                else { normalized.append(text, start, i - start); }
+            }
+        }
+        constexpr auto endings = " .!?\"'()[]";
+        const auto first = normalized.find_first_not_of(endings);
+        if (first == std::string::npos) { return false; }
+        const auto last = normalized.find_last_not_of(endings);
+        return std::find(spellings.begin(), spellings.end(), std::string_view(normalized).substr(first, last - first + 1)) != spellings.end();
+    };
+    std::optional<size_t> result;
+    for (size_t i = 0; i < options.size(); ++i) {
+        if (is_idk(options[i].key) || is_idk(options[i].description.get<std::string>())) {
+            if (result) { return std::nullopt; }
+            result = i;
+        }
+    }
+    return result;
+}
+
 json server_decision2_context::format_cygnet(const std::string & model_name, const std::vector<server_decision2_item> & items,
         const std::vector<std::vector<float>> & scores, const std::vector<std::vector<float>> & residuals, double elapsed_ms) const {
     if (items.empty() || residuals.size() != items.size()) {
         throw std::runtime_error("H2O Cygnet result does not match the number of questions");
     }
-    size_t input_tokens = 0;
-    const auto & first = *items.front().label_prompts.front();
-    size_t common = first.size();
-    for (const auto & item : items) {
-        const auto & prompt = *item.label_prompts.front();
-        size_t matching = 0;
-        while (matching < std::min(common, prompt.size()) && first[matching] == prompt[matching]) { ++matching; }
-        common = matching;
-        input_tokens += item.label_input_tokens;
-    }
-    input_tokens -= common * (items.size() - 1);
-    size_t n_calibrated = 0;
+    const size_t input_tokens = cygnet_billed_tokens(items);
+    size_t processed_tokens = input_tokens, n_calibrated = 0, n_reread = 0, n_offered = 0, n_abstained = 0;
     json answers = json::object();
     for (size_t i = 0; i < items.size(); ++i) {
         const auto & item = items[i];
         const bool noul = item.type == server_decision2_question_type::noul;
         const bool score = item.type == server_decision2_question_type::score;
         const size_t n = item.options.size();
-        if (scores[i].size() != n || !std::all_of(scores[i].begin(), scores[i].end(), [](float x) { return std::isfinite(x); })) {
+        const bool reread = item.cygnet_reread && scores[i].size() == 2 * n;
+        if ((!reread && scores[i].size() != n) || !std::all_of(scores[i].begin(), scores[i].end(), [](float x) { return std::isfinite(x); })) {
             throw std::runtime_error("H2O Cygnet needs a finite score for each option");
         }
-        const size_t bucket = noul ? 3 : score ? 4 : n <= 2 ? 0 : n <= 5 ? 1 : 2;
-        const double t = cygnet->temperatures[bucket];
-        const double largest = *std::max_element(scores[i].begin(), scores[i].end());
-        std::vector<double> data;
-        for (double value : scores[i]) { data.push_back(std::exp(value - largest)); }
-        auto p = cygnet_power(std::move(data), 1);
-        for (double & value : p) { value = std::max(value, 1e-12); }
-        p = cygnet_power(std::move(p), 1 / t);
+        const double t = cygnet_temperature(*cygnet, item);
+        auto p = cygnet_probabilities(scores[i].data(), n, t);
+        std::array<double, 4> reread_features{};
+        if (reread) {
+            const auto again = cygnet_probabilities(scores[i].data() + n, n, t);
+            const auto first1 = cygnet_power(p, t);
+            const auto second1 = cygnet_power(again, t);
+            const auto top = [&](const std::vector<double> & values) -> size_t {
+                if (noul && values[0] == values[1]) { return item.cygnet_positive; }
+                return std::distance(values.begin(), std::max_element(values.begin(), values.end()));
+            };
+            double variation = 0;
+            for (size_t j = 0; j < n; ++j) {
+                p[j] = (p[j] + again[j]) / 2;
+                variation += std::abs(first1[j] - second1[j]);
+            }
+            const auto top_merged = top(p);
+            reread_features = {std::abs(first1[top_merged] - second1[top_merged]), variation / 2,
+                double(top(first1) != top(second1)), 1};
+            processed_tokens += item.cygnet_reread->size();
+            ++n_reread;
+        }
         if (item.cygnet_calibrate) {
             auto p1 = cygnet_power(std::move(p), t);
-            const double exponent = cygnet_exponent(*cygnet, p1, residuals[i], noul, input_tokens);
+            const double exponent = cygnet_exponent(*cygnet, p1, residuals[i], noul, input_tokens, reread_features);
             p = cygnet_power(std::move(p1), exponent);
             ++n_calibrated;
         }
         json answer = {{"type", question_type_name(item.type)}};
+        if (reread) { answer["reread"] = 2; }
         if (noul) {
             double probability = p.at(item.cygnet_positive);
             if (std::max(probability, 1 - probability) < cygnet->noul_floor) {
@@ -2011,6 +2118,30 @@ json server_decision2_context::format_cygnet(const std::string & model_name, con
                 answer["decision"] = probability >= *item.cygnet_threshold;
             }
         } else {
+            if (!score && n > 1 && item.cygnet_mode == "aa") {
+                if (const auto idk = cygnet_idk_option(item.options)) {
+                    ++n_offered;
+                    double real_sum = 0;
+                    for (size_t j = 0; j < n; ++j) { if (j != *idk) { real_sum += p[j]; } }
+                    double top_real = 0;
+                    json real = json::object();
+                    for (size_t j = 0; j < n; ++j) {
+                        if (j == *idk) { continue; }
+                        const double value = real_sum > 0 ? p[j] / real_sum : 1.0 / (n - 1);
+                        top_real = std::max(top_real, value);
+                        real[item.options[j].key] = value;
+                    }
+                    const bool abstained = top_real < cygnet->idk_cutoff;
+                    answer["idk"] = {{"option", item.options[*idk].key}, {"below", cygnet->idk_cutoff}, {"top_real", top_real},
+                        {"real", real}, {"abstained", abstained}};
+                    if (abstained) {
+                        ++n_abstained;
+                        for (size_t j = 0; j < n; ++j) {
+                            p[j] = j == *idk ? cygnet->idk_cutoff : (1 - cygnet->idk_cutoff) * real.at(item.options[j].key).get<double>();
+                        }
+                    }
+                }
+            }
             const auto top = std::max_element(p.begin(), p.end());
             json probabilities = json::object(), legend = json::object();
             double expected = 0;
@@ -2032,10 +2163,18 @@ json server_decision2_context::format_cygnet(const std::string & model_name, con
     }
     const json used = n_calibrated ? json{{"calibrator", "Y_FR"}, {"md5", cygnet->manifest_md5}, {"questions", n_calibrated}} :
         json{{"calibrator", "temperature"}};
+    json effort = {{"tier", "fast"}, {"passes_per_decision", n_reread ? 2 : 1}, {"calhead", used}};
+    if (n_reread) {
+        effort["reread"] = n_reread;
+        effort["reread_layout"] = json::array({"trained"});
+    }
+    if (items.front().cygnet_mode == "aa") {
+        effort["idk"] = {{"below", cygnet->idk_cutoff}, {"offered", n_offered}, {"questions", n_abstained}};
+    }
     return {{"model", model_name}, {"answers", answers},
         {"attention_mode", items.front().cygnet_causal ? "causal" : "bidirectional"}, {"probability_source", "native"},
-        {"effort_used", {{"tier", "fast"}, {"passes_per_decision", 1}, {"calhead", used}}},
-        {"usage", {{"input_tokens", input_tokens}, {"processed_input_tokens", input_tokens}, {"output_tokens", 0},
+        {"mode", items.front().cygnet_mode}, {"effort_used", effort},
+        {"usage", {{"input_tokens", input_tokens}, {"processed_input_tokens", processed_tokens}, {"output_tokens", 0},
         {"latency_ms", std::round(elapsed_ms * 10) / 10}}}};
 }
 

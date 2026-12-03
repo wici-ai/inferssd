@@ -29492,7 +29492,7 @@ class H2OLightningModel(Qwen3_5TextModel):
         pre = super().get_vocab_base_pre(tokenizer)
         if pre != "qwen35":
             raise ValueError(f"expected the Qwen3.5 tokenizer, got pre-tokenizer {pre!r}")
-        return "qwen2"
+        return pre if self._cygnet else "qwen2"
 
     def set_vocab(self):
         super().set_vocab()
@@ -29510,7 +29510,8 @@ class H2OLightningModel(Qwen3_5TextModel):
                 + "{% for o in options %}{{ o.label }}. {{ o.description }}" + nl + "{% endfor %}"
                 + nl + "{{ " + ask + " }}{% endset %}"
                 + "<|im_start|>system" + nl + "{{ " + system + " }}<|im_end|>" + nl
-                + "<|im_start|>user" + nl + "{{ user | trim }}<|im_end|>" + nl
+                + "<|im_start|>user" + nl + "{{ user | trim }}"
+                + "{% if reread %}{{ '\\n\\nRead the same input again before answering:\\n' }}{{ user | trim }}{% endif %}<|im_end|>" + nl
                 + "<|im_start|>assistant" + nl + "<think>{{ '\\n\\n' }}</think>{{ '\\n\\n' }}"
             )
         description = (
@@ -29571,6 +29572,7 @@ class H2OLightningModel(Qwen3_5TextModel):
         fp64 = gguf.GGUFValueType.FLOAT64
         array("temperatures", [choice["2"], choice["3"], choice[">=6"], temperature["noul"], temperature["score"]], fp64)
         writer.add_float64(prefix + "noul_floor", cfg["noul_floor"])
+        writer.add_float64(prefix + "idk_cutoff", cfg["idk"]["cutoff"])
 
         spec = cfg["calibrators"]["residual"]
         if spec.get("file") != "calhead_4b_yfr.json":
