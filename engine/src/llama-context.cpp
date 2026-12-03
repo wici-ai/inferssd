@@ -10,6 +10,7 @@
 #include "ssd/host-gather.h"
 #include "ssd/dense-homes.h"
 #include "ggml-ssd/gpu/shared-memory.h"
+#include "ggml-ssd/host/ledger-native.h"
 #include "ggml-ssd/platform/file.h"
 #include "ggml-ssd/stream/cpu-weights.h"
 #include "llama-io.h"
@@ -1051,6 +1052,18 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
     return n;
 }
 
+#if defined(_WIN32)
+static ssd::host::optional_device_commit dense_commit_room(const llama_dense_homes & homes,
+        llama_ssd_context & runtime, uint64_t future_device) {
+    const auto host = runtime.host->state();
+    uint64_t commit = 0;
+    if (!host || !ssd::host::native::commit_available(commit)) { return {0, 0}; }
+    const uint64_t host_keep = ssd::host::add(host.value.floor, host.value.pending_bytes);
+    return ssd::host::dense_device_commit_budget(commit, host_keep, future_device,
+            ssd::stream::runtime::ring_bytes_for(homes.largest()), runtime.stream.ring_bytes());
+}
+#endif
+
 void llama_context::hold_dense_layers() {
     llama_dense_homes * homes = model.dense_homes();
     if (!homes || homes->empty() || !homes->next_bytes() || !ssd_runtime || !ssd_runtime->services.gpu_transport) {
@@ -1059,20 +1072,35 @@ void llama_context::hold_dense_layers() {
     // what the GPU keeps free beside them: the settings' reserve, the ring the streamed matrices land in, and the
     // backend's work memory for a product of the largest matrix (a copy of it at 16 bits where it runs through BLAS);
     // the ring now is part of what is free for them
-    const size_t keep = ssd_runtime->services.gpu_reserve_bytes +
-        ssd::stream::runtime::ring_bytes_for(homes->largest()) + homes->largest_f16();
+    const uint64_t future_device = ssd::host::add(ssd_runtime->services.gpu_reserve_bytes, homes->largest_f16());
+    const uint64_t keep = ssd::host::add(future_device, ssd::stream::runtime::ring_bytes_for(homes->largest()));
     size_t free = 0, total = 0;
     ggml_backend_dev_memory(homes->device(), &free, &total);
     free += ssd_runtime->stream.ring_bytes();
     if (free < keep || free - keep < homes->next_bytes()) {
         return;
     }
+    std::function<bool(size_t)> admit_device;
+#if defined(_WIN32)
+    if (ssd_runtime->host && llama_ssd_device_charges_host_commit(homes->device())) {
+        admit_device = [this, homes, future_device](size_t bytes) {
+            // Each successfully placed layer is included in the next OS sample.
+            // A host-side copy ticket already open is still pending.
+            const auto room = dense_commit_room(*homes, *ssd_runtime, future_device);
+            if (bytes <= room.spare) { return true; }
+            LLAMA_LOG_INFO("hold_dense_layers: WDDM shared commit keeps the next %.2f MiB layer on SSD (%.2f MiB available for optional residency)\n",
+                    bytes / 1048576.0, room.spare / 1048576.0);
+            return false;
+        };
+        if (!admit_device(homes->next_bytes())) { return; }
+    }
+#endif
     if (sched) { ggml_backend_sched_synchronize(sched.get()); }
     // the ring was cut for every matrix streamed: a new one for those that still stream
     ssd_runtime->stream.release_ring();
     ggml_backend_dev_memory(homes->device(), &free, &total);
     const size_t pinned_before = homes->pinned_bytes();
-    homes->hold(free > keep ? free - keep : 0, ssd_runtime->host.get());
+    homes->hold(free > keep ? size_t(free - keep) : 0, ssd_runtime->host.get(), admit_device);
     if (homes->pinned_bytes() != pinned_before && ssd_runtime->host) {
         (void) ssd_runtime->host->note_known_memory_change(); // the held layers' pinned copies went
     }
@@ -1087,7 +1115,22 @@ void llama_context::hold_dense_layers() {
     sched_reserve();
 }
 
-bool llama_context::give_dense_layers(size_t bytes) {
+void llama_context::trim_dense_layers_for_host_commit() {
+#if defined(_WIN32)
+    llama_dense_homes * homes = model.dense_homes();
+    if (!homes || !homes->held_bytes() || !ssd_runtime || !ssd_runtime->host ||
+            !llama_ssd_device_charges_host_commit(homes->device())) { return; }
+    // The preceding synchronized graph already committed its working buffers.
+    // Preserve the configured device reserve for new work and any pending ring.
+    const auto room = dense_commit_room(*homes, *ssd_runtime, ssd_runtime->services.gpu_reserve_bytes);
+    if (room.shortage && give_dense_layers(size_t(std::min<uint64_t>(room.shortage, SIZE_MAX)), true)) {
+        LLAMA_LOG_INFO("%s: reclaimed optional dense residency at a WDDM commit shortage of %.2f MiB\n",
+                __func__, room.shortage / 1048576.0);
+    }
+#endif
+}
+
+bool llama_context::give_dense_layers(size_t bytes, bool host_commit_pressure) {
     llama_dense_homes * homes = model.dense_homes();
     if (!homes || homes->held_bytes() == 0 || !ssd_runtime) {
         return false;
@@ -1096,11 +1139,15 @@ bool llama_context::give_dense_layers(size_t bytes) {
     if (sched) { ggml_backend_sched_synchronize(sched.get()); }
     const uint64_t ring = ssd::stream::runtime::ring_bytes_for(homes->largest());
     const uint64_t ring_now = ssd_runtime->stream.ring_bytes();
-    const size_t given = homes->give_back(bytes + size_t(ring > ring_now ? ring - ring_now : 0));
+    const uint64_t pending_ring = !host_commit_pressure && ring > ring_now ? ring - ring_now : 0;
+    const size_t given = homes->give_back(size_t(std::min<uint64_t>(ssd::host::add(bytes, pending_ring), SIZE_MAX)));
     if (!given) {
         return false;
     }
-    pin_dense_layers();
+    // A shared-commit giveback already priced the ring. Keep the released
+    // capacity available to the host instead of replacing it with pinned copies.
+    if (host_commit_pressure) { host_note_memory_change(); }
+    else { pin_dense_layers(); }
     LLAMA_LOG_INFO("%s: %s gave back %.2f GiB of the layers' matrices for %.2f MiB: %.2f GiB held, %.2f GiB stream "
             "(%.2f GiB of them pinned)\n", __func__, ggml_backend_dev_name(homes->device()), given / 1073741824.0,
             bytes / 1048576.0, homes->held_bytes() / 1073741824.0, homes->streamed_bytes() / 1073741824.0,

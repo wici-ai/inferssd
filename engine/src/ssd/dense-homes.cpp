@@ -192,6 +192,10 @@ size_t llama_dense_homes::device_bytes(const layer & l) const {
 }
 
 size_t llama_dense_homes::hold(size_t budget, void * host) {
+    return hold(budget, host, {});
+}
+
+size_t llama_dense_homes::hold(size_t budget, void * host, const std::function<bool(size_t)> & admit_device) {
     if (!dev) {
         return 0;
     }
@@ -201,7 +205,7 @@ size_t llama_dense_homes::hold(size_t budget, void * host) {
     while (n_held < order.size()) {
         layer & l = layers[order[n_held]];
         const size_t bytes = device_bytes(l);
-        if (bytes > budget - held) {
+        if (bytes > budget - held || (admit_device && !admit_device(bytes))) {
             break;
         }
         ggml_backend_buffer_t copy = ggml_backend_buft_alloc_buffer(buft, bytes);

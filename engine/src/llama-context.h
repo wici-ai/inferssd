@@ -99,6 +99,8 @@ struct llama_context {
     bool host_reserve(size_t bytes);
     ssd::result<ssd::host::allocation_ticket> host_take(size_t bytes);
     void host_note_memory_change() noexcept;
+    // Give optional device copies back when Windows needs their shared commit.
+    void trim_dense_layers_for_host_commit();
 
 
     const llama_model   & get_model()   const;
@@ -332,7 +334,7 @@ private:
     // streams: the GPU holds those its memory has room for once the graph is reserved, ahead of the expert caches, and
     // gives layers back when the KV cache grows past what the expert caches can give (they stream from then on).
     void hold_dense_layers();
-    bool give_dense_layers(size_t bytes);
+    bool give_dense_layers(size_t bytes, bool host_commit_pressure = false);
     // the streamed layers' pinned host copies, as far as the context's host budget has room
     void pin_dense_layers();
     // the memory's generation the reserved graphs were sized for (llama_memory_i::get_generation)
