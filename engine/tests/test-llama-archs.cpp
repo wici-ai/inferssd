@@ -1479,6 +1479,46 @@ struct test_temp_directory {
     }
 };
 
+// Compare an explicit GGUF scale table with the same powers of two folded into
+// each row of a dense weight or each row of each expert.
+static void save_row_scaled_llama(const llama_model & model, const gguf_context * kv, const std::string & path, bool moe, bool fold) {
+    const auto * w = moe ? model.layers[0].ffn_down_exps : model.layers[0].ffn_down;
+    GGML_ASSERT(w && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w));
+    const size_t n_rows = size_t(w->ne[1] * w->ne[2]);
+    const size_t bytes = ggml_nbytes(w) + n_rows * sizeof(float) + 3 * (ggml_tensor_overhead() + GGML_MEM_ALIGN);
+    ggml_context_ptr ctx(ggml_init({bytes, nullptr, false}));
+    gguf_context_ptr file(gguf_init_empty());
+    gguf_set_kv(file.get(), kv);
+    auto * scale = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, w->ne[1], w->ne[2]);
+    const std::string name = ggml_get_name(w);
+    const std::string scale_name = name.substr(0, name.rfind('.')) + ".scale";
+    ggml_set_name(scale, scale_name.c_str());
+    auto * weight = ggml_dup_tensor(ctx.get(), w);
+    ggml_set_name(weight, name.c_str());
+    ggml_backend_tensor_get(w, weight->data, 0, ggml_nbytes(w));
+    for (size_t row = 0; row < n_rows; ++row) {
+        const float factor = std::ldexp(1.0f, int(row % 5) - 2);
+        static_cast<float *>(scale->data)[row] = factor;
+        if (fold) {
+            auto * values = static_cast<float *>(weight->data) + row * w->ne[0];
+            for (int64_t i = 0; i < w->ne[0]; ++i) {
+                values[i] *= factor;
+            }
+        }
+    }
+    for (const auto & [key, tensor] : model.tensors_by_name) {
+        if (key != scale_name && gguf_find_tensor(file.get(), key.c_str()) < 0) {
+            gguf_add_tensor(file.get(), key == name ? weight : tensor);
+        }
+    }
+    if (!fold) {
+        gguf_add_tensor(file.get(), scale);
+    }
+    if (!gguf_write_to_file(file.get(), path.c_str(), false)) {
+        throw std::runtime_error("failed to write " + path);
+    }
+}
+
 // Read the same GGUF resident and from disk. An architecture only passes if the graph
 // reads file-backed weights, stays within budget and produces matching outputs.
 static int test_file_ssd(llm_arch target, size_t seed) {
@@ -1543,6 +1583,10 @@ static int test_file_ssd(llm_arch target, size_t seed) {
                     if (arch == LLM_ARCH_ERGO) {
                         save_model_file(model.get(), meta.get(), path + ".legacy", false, true);
                     }
+                    if (arch == LLM_ARCH_LLAMA) {
+                        save_row_scaled_llama(*model, meta.get(), path + ".scaled", moe, false);
+                        save_row_scaled_llama(*model, meta.get(), path + ".folded", moe, true);
+                    }
                 }
                 const auto evaluate = [&](const std::string & input, uint64_t weight_budget) {
                     params.ssd_weight_budget = weight_budget;
@@ -1556,6 +1600,17 @@ static int test_file_ssd(llm_arch target, size_t seed) {
                     }
                     return get_test_outputs(model.get(), ctx.get(), tokens, encode);
                 };
+                if (arch == LLM_ARCH_LLAMA) {
+                    const auto folded = evaluate(path + ".folded", 0);
+                    const auto scaled = evaluate(path + ".scaled", 0);
+                    log.counters = nullptr;
+                    const auto direct_scaled = evaluate(path + ".scaled", budget);
+                    if (scaled.empty() || !(nmse(folded, scaled) < 1e-8) || scaled != direct_scaled ||
+                            !log.counters.is_object() || log.counters.at("direct_read_bytes") == 0 ||
+                            log.counters.at("peak_weight_bytes") > budget) {
+                        throw std::runtime_error("GGUF output-channel scales disagree with their folded weights");
+                    }
+                }
                 const auto resident = evaluate(path, 0);
                 log.counters = nullptr;
                 const auto direct = evaluate(path, budget);
