@@ -274,6 +274,8 @@ inline bool server_prompt_save_before_switch(float f_keep, common_context_seq_rm
     return f_keep < 0.5f || (seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL && n_common < n_state);
 }
 
+constexpr int64_t server_prompt_min_checkpoint_tokens = 64;
+
 // For a memory that is checkpointed only between batches: whether a prompt batch stops after n_done of the prompt's
 // n_prompt tokens, so that a checkpoint can be taken there. It stops at the end of the shared and of the context prefix
 // and 4 tokens before the end of the prompt (the generation prompt may be rendered differently in the next turn). It
@@ -284,9 +286,13 @@ inline bool server_prompt_save_before_switch(float f_keep, common_context_seq_rm
 // server_prompt_points::context_branch_in).
 inline bool server_prompt_batch_stops(int64_t n_done, int64_t n_prompt, const server_prompt_points & points,
                                       int64_t n_batch, bool at_branch = false) {
+    if (n_prompt < server_prompt_min_checkpoint_tokens) {
+        return false;
+    }
     const int64_t n_end = n_prompt - std::min<int64_t>(n_batch, 4);
     return n_done == n_end ||
-           (n_done >= 64 && n_done < n_end && (at_branch ? points.has(n_done) : points.kept(n_done)));
+           (n_done >= server_prompt_min_checkpoint_tokens && n_done < n_end &&
+            (at_branch ? points.has(n_done) : points.kept(n_done)));
 }
 
 // For a memory that saves an earlier state after the batch that went past it (llama_state_seq_at_align): whether the
