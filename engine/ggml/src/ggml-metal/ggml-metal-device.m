@@ -999,9 +999,8 @@ void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t
     }
 }
 
-// The weight types the mat-mul kernels read (ggml_metal_library_get_pipeline_mul_mv and the others pick a kernel by
-// type): Q2_0, TQ1_0, TQ2_0 and NVFP4 have no kernel here, and their products run elsewhere.
-static bool ggml_metal_mul_mat_type_supported(enum ggml_type type) {
+// The floating-point and quantized weight types with compiled matrix and row-gather kernels.
+static bool ggml_metal_weight_type_supported(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
         case GGML_TYPE_F16:
@@ -1266,7 +1265,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_SOLVE_TRI:
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
-            return has_simdgroup_reduction && ggml_metal_mul_mat_type_supported(op->src[0]->type);
+            return has_simdgroup_reduction && ggml_metal_weight_type_supported(op->src[0]->type);
         case GGML_OP_SET:
         case GGML_OP_CPY:
         case GGML_OP_DUP:
@@ -1326,8 +1325,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 };
             }
         case GGML_OP_GET_ROWS:
-            return op->src[0]->type != GGML_TYPE_NVFP4 && op->src[0]->type != GGML_TYPE_MXFP8 &&
-                   op->src[0]->type != GGML_TYPE_F8_E4M3;
+            return op->src[0]->type == GGML_TYPE_I32 || ggml_metal_weight_type_supported(op->src[0]->type);
         case GGML_OP_SET_ROWS:
             {
                 if (op->src[0]->type != GGML_TYPE_F32) {
