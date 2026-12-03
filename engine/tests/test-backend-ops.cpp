@@ -3721,7 +3721,10 @@ struct test_unary_mul : public test_case {
     bool run_whole_graph() override { return true; }
 
     double max_nmse_err() override {
-        return type == GGML_TYPE_F16 ? 1e-5 : 1e-7;
+        if (type == GGML_TYPE_F16) {
+            return 1e-5;
+        }
+        return (op == GGML_UNARY_OP_GELU || op == GGML_UNARY_OP_GELU_QUICK) ? 5e-7 : 1e-7;
     }
 
     std::string vars() override {
@@ -8922,7 +8925,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_unary_mul(uop, type, {64, 8, 2, 1}, {64, 8, 2, 1}, true,  true));
             test_cases.emplace_back(new test_unary_mul(uop, type, {64, 8, 2, 1}, {64, 1, 1, 1}, false, false));
             test_cases.emplace_back(new test_unary_mul(uop, type, {64, 8, 2, 1}, {1,  8, 2, 1}, false, false));
+            test_cases.emplace_back(new test_unary_mul(uop, type, {1,  8, 2, 1}, {64, 8, 2, 1}, true,  false));
+            test_cases.emplace_back(new test_unary_mul(uop, type, {1,  8, 2, 1}, {64, 8, 2, 1}, true,  true));
             test_cases.emplace_back(new test_unary_mul(uop, type, {63, 8, 2, 1}, {63, 8, 2, 1}, false, false));
+        }
+        for (ggml_unary_op uop : {GGML_UNARY_OP_GELU, GGML_UNARY_OP_GELU_ERF, GGML_UNARY_OP_GELU_QUICK,
+                                  GGML_UNARY_OP_TANH, GGML_UNARY_OP_EXP, GGML_UNARY_OP_NEG}) {
+            test_cases.emplace_back(new test_unary_mul(uop, type, {64, 8, 2, 1}, {64, 8, 2, 1}, false, false));
+            test_cases.emplace_back(new test_unary_mul(uop, type, {64, 8, 2, 1}, {64, 8, 2, 1}, true,  false));
         }
         // large (> 32768 elements) exercises non-cnt 4D strided path
         test_cases.emplace_back(new test_unary_mul(GGML_UNARY_OP_SILU, type, {256, 128, 2, 1}, {256, 128, 2, 1}, true, false));

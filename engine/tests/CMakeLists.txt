@@ -287,6 +287,14 @@ target_include_directories(test-vulkan-vram-tier PRIVATE ../ggml/src ../ggml/src
 target_link_libraries(test-vulkan-vram-tier PRIVATE ggml ggml-ssd)
 add_test(NAME vulkan_vram_tier COMMAND test-vulkan-vram-tier)
 
+add_executable(test-vulkan-large-ubatch ssd/test-vulkan-large-ubatch.cpp)
+target_compile_features(test-vulkan-large-ubatch PRIVATE cxx_std_17)
+target_include_directories(test-vulkan-large-ubatch PRIVATE ../ggml/src)
+target_link_libraries(test-vulkan-large-ubatch PRIVATE ggml)
+add_test(NAME vulkan_large_ubatch COMMAND test-vulkan-large-ubatch)
+set_property(TEST vulkan_large_ubatch PROPERTY LABELS main)
+inferssd_ci_test(test-vulkan-large-ubatch vulkan_large_ubatch)
+
 add_executable(test-ssd-gpu-contract ssd/test-ssd-gpu-contract.cpp)
 target_compile_features(test-ssd-gpu-contract PRIVATE cxx_std_17)
 target_include_directories(test-ssd-gpu-contract PRIVATE ../ggml/src ../ggml/include)
