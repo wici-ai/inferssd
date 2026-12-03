@@ -161,6 +161,7 @@ public:
     void clear(bool data) override;
 
     llama_seq_rm_tail get_seq_rm_tail() const override { return llama_seq_rm_tail::partial; }
+
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
@@ -279,19 +280,15 @@ public:
     ggml_tensor * build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
 
     ggml_tensor * build_input_k_rot(ggml_context * ctx) const;
-    void enable_indexer_rotation();
     ggml_tensor * build_input_v_rot(ggml_context * ctx) const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
-    void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
-            const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
 
     void set_input_k_shift(ggml_tensor * dst) const;
 
-    void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, bool block_uniform = false) const;
+    void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
-    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
     void set_input_k_rot(ggml_tensor * dst) const;
     void set_input_v_rot(ggml_tensor * dst) const;
@@ -365,7 +362,6 @@ private:
 
     // pre-computed hadamard martrices
     std::unordered_map<int64_t, std::vector<float>> attn_rot_hadamard;
-    void prepare_hadamard(int64_t n);
 
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
@@ -465,9 +461,6 @@ public:
     llama_kv_cache_context(
             llama_kv_cache * kv);
 
-    // Reserve a read-only view of one target sequence's stream.
-    llama_kv_cache_context(llama_kv_cache * kv, llama_seq_id seq_id);
-
     // used to create an update context
     llama_kv_cache_context(
             llama_kv_cache * kv,
@@ -479,8 +472,7 @@ public:
     llama_kv_cache_context(
             llama_kv_cache * kv,
             slot_info_vec_t sinfos,
-            std::vector<llama_ubatch> ubatches,
-            bool read_only = false);
+            std::vector<llama_ubatch> ubatches);
 
     virtual ~llama_kv_cache_context();
 
@@ -502,7 +494,6 @@ public:
     //
 
     uint32_t get_n_kv() const;
-    const llama_kv_cache & cache() const { return *kv; }
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -530,14 +521,11 @@ public:
     ggml_tensor * build_input_v_rot(ggml_context * ctx) const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
-    void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
-            const llama_ubatch * ubatch, uint32_t kpool) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     void set_input_k_shift   (ggml_tensor * dst) const;
-    void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, bool block_uniform = false) const;
+    void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
-    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
     void set_input_k_rot(ggml_tensor * dst) const;
     void set_input_v_rot(ggml_tensor * dst) const;
@@ -557,7 +545,6 @@ private:
     //
 
     bool do_shift = false;
-    bool read_only = false;
 
     stream_copy_info sc_info;
 

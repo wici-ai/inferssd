@@ -63,8 +63,6 @@ mkdir -p "$HOME"
 echo "== Unpacked"
 "$package/bin/inferssd" --version
 "$package/bin/inferssd" serve --help >/dev/null
-"$package/bin/inferssd" llama version
-"$package/bin/inferssd" llama completion --help >/dev/null
 "$package/bin/inferssd-server" --list-devices 2>&1 | grep -A3 '^Available devices'
 
 echo "== Installed by scripts/install.sh from a package list"

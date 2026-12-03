@@ -397,8 +397,7 @@ static FILE * get_handcrafted_file(const unsigned int seed, const enum handcraft
         {
             const int32_t type32 = hft == HANDCRAFTED_TENSORS_BAD_TYPE ? GGML_TYPE_COUNT :
                 hft == HANDCRAFTED_TENSORS_REMOVED_TYPE ? 42 :
-                hft == HANDCRAFTED_TENSORS_RESERVED_TYPE ? 4 :
-                type == GGML_TYPE_F8_E4M3 ? GGML_TYPE_MXFP8 : int32_t(type);
+                hft == HANDCRAFTED_TENSORS_RESERVED_TYPE ? 4 : int32_t(type);
             helper_write(file, type32);
         }
 
@@ -1322,7 +1321,7 @@ static std::pair<int, int> test_gguf_set_kv(ggml_backend_dev_t dev, const unsign
     return std::make_pair(npass, ntest);
 }
 
-static bool test_wire_fp8_type(ggml_type type, uint32_t alignment, bool last, bool unpadded = false) {
+static bool test_wire_mxfp8(uint32_t alignment, bool last, bool unpadded = false) {
     FILE * file = std::tmpfile();
     GGML_ASSERT(file != nullptr);
 
@@ -1347,7 +1346,8 @@ static bool test_wire_fp8_type(ggml_type type, uint32_t alignment, bool last, bo
     helper_write(file, uint32_t(GGUF_TYPE_UINT32));
     helper_write(file, alignment);
 
-    const uint64_t bytes = ggml_row_size(type, 32) * 2;
+    // GGUF wire type 43 in InferSSD stores one scale and 32 codes per block.
+    constexpr uint64_t bytes = 2 * 33;
     const uint64_t extent = unpadded ? bytes : GGML_PAD(bytes, alignment);
     if (last) {
         write_tensor("marker", 1, 1, GGML_TYPE_F32, 0);
@@ -1364,7 +1364,8 @@ static bool test_wire_fp8_type(ggml_type type, uint32_t alignment, bool last, bo
     ggml_context * weights = nullptr;
     gguf_context * data = gguf_init_from_file_ptr(file, {unpadded, &weights});
     const int tensor = last ? 1 : 0;
-    const bool ok = data && gguf_get_tensor_type(data, tensor) == type && gguf_get_tensor_size(data, tensor) == bytes;
+    const bool ok = data && gguf_get_tensor_type(data, tensor) == GGML_TYPE_MXFP8 &&
+        gguf_get_tensor_size(data, tensor) == bytes;
     ggml_free(weights);
     gguf_free(data);
     std::fclose(file);
@@ -1397,12 +1398,13 @@ int main(int argc, char ** argv) {
         ntest += result.second;
     }
     for (bool last : {false, true}) {
-        npass += test_wire_fp8_type(GGML_TYPE_F8_E4M3, 4096, last);
-        npass += test_wire_fp8_type(GGML_TYPE_MXFP8, 32, last);
+        // With 4096-byte padding, offsets alone can't identify the scalar type.
+        npass += test_wire_mxfp8(4096, last);
+        npass += test_wire_mxfp8(32, last);
         ntest += 2;
     }
     // Released Engram sidecars can end immediately after the packed payload.
-    npass += test_wire_fp8_type(GGML_TYPE_MXFP8, 32, true, true);
+    npass += test_wire_mxfp8(32, true, true);
     ++ntest;
 
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {

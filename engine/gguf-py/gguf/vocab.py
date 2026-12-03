@@ -52,15 +52,11 @@ class SpecialVocab:
     add_special_token: dict[str, bool]
     special_token_ids: dict[str, int]
     chat_template: str | Sequence[Mapping[str, str]] | None
-    clean_spaces: bool | None
-    normalizer_nfc: bool
 
     def __init__(
         self, path: str | os.PathLike[str], load_merges: bool = False,
         special_token_types: Iterable[str] | None = None,
         n_vocab: int | None = None,
-        *,
-        prefer_post_processor: bool = False,
     ):
         self.special_token_ids = {}
         self.add_special_token = {}
@@ -68,11 +64,6 @@ class SpecialVocab:
         self.load_merges = load_merges
         self.merges = []
         self.chat_template = None
-        self.clean_spaces = None
-        self.normalizer_nfc = False
-        self.tokenizer_normalization: dict[str, bool] = {}
-        self.metaspace_prepend_scheme: str | None = None
-        self.prefer_post_processor = prefer_post_processor
         if special_token_types is not None:
             self.special_token_types = special_token_types
         else:
@@ -111,42 +102,6 @@ class SpecialVocab:
             if not quiet:
                 logger.info(f'Setting chat_template to {self.chat_template}')
             gw.add_chat_template(self.chat_template)
-
-    def add_tokenizer_options_to_gguf(self, gw: GGUFWriter) -> None:
-        if self.clean_spaces is not None:
-            gw.add_clean_spaces(self.clean_spaces)
-        if "nfc" in self.tokenizer_normalization:
-            gw.add_normalizer_nfc(self.tokenizer_normalization["nfc"])
-        if "lowercase" in self.tokenizer_normalization:
-            gw.add_normalizer_lowercase(self.tokenizer_normalization["lowercase"])
-        if "strip_accents" in self.tokenizer_normalization:
-            gw.add_normalizer_strip_accents(self.tokenizer_normalization["strip_accents"])
-        if self.metaspace_prepend_scheme is not None:
-            gw.add_metaspace_prepend_scheme(self.metaspace_prepend_scheme)
-
-    def _parse_normalizer(self, normalizer: dict) -> None:
-        normalizer_type = normalizer.get("type")
-        if normalizer_type == "NFC":
-            self.tokenizer_normalization["nfc"] = True
-        elif normalizer_type == "Lowercase":
-            self.tokenizer_normalization["lowercase"] = True
-        elif normalizer_type == "StripAccents":
-            self.tokenizer_normalization["strip_accents"] = True
-        elif normalizer_type == "BertNormalizer":
-            for key in ("lowercase", "strip_accents"):
-                if isinstance(normalizer.get(key), bool):
-                    self.tokenizer_normalization[key] = normalizer[key]
-        elif normalizer_type == "Sequence":
-            for step in normalizer.get("normalizers", []):
-                self._parse_normalizer(step)
-
-    def _parse_pre_tokenizer(self, pre_tokenizer: dict) -> None:
-        pre_tokenizer_type = pre_tokenizer.get("type")
-        if pre_tokenizer_type == "Metaspace" and isinstance(pre_tokenizer.get("prepend_scheme"), str):
-            self.metaspace_prepend_scheme = pre_tokenizer["prepend_scheme"]
-        elif pre_tokenizer_type == "Sequence":
-            for step in pre_tokenizer.get("pretokenizers", []):
-                self._parse_pre_tokenizer(step)
 
     def _load(self, path: Path) -> None:
         self._try_load_from_tokenizer_json(path)
@@ -197,12 +152,6 @@ class SpecialVocab:
         if tokenizer_file.is_file():
             with open(tokenizer_file, encoding = 'utf-8') as f:
                 tokenizer = json.load(f)
-            normalizer = tokenizer.get('normalizer')
-            self.normalizer_nfc = isinstance(normalizer, dict) and normalizer.get('type') == 'NFC'
-            if isinstance(normalizer, dict):
-                self._parse_normalizer(normalizer)
-            if isinstance(pre_tokenizer := tokenizer.get('pre_tokenizer'), dict):
-                self._parse_pre_tokenizer(pre_tokenizer)
             if self.load_merges:
                 merges = tokenizer.get('model', {}).get('merges')
                 if isinstance(merges, list) and merges:
@@ -248,9 +197,6 @@ class SpecialVocab:
                 tokenizer_config['eos_token'] = special_eos = special_sep
             if post_processor := tokenizer.get('post_processor'):
                 for processor in post_processor.get('processors', [post_processor]):
-                    if self.prefer_post_processor and processor.get('type') == 'ByteLevel':
-                        self.add_special_token.setdefault('bos', False)
-                        self.add_special_token.setdefault('eos', False)
                     if processor.get('type') == 'RobertaProcessing':
                         self.add_special_token['bos'] = True
                         self.add_special_token['eos'] = True
@@ -273,11 +219,6 @@ class SpecialVocab:
                             if special_first := tmpl_single[0].get('SpecialToken', {}).get('id'):
                                 if not tokenizer_config:
                                     special_bos = special_first
-                                elif self.prefer_post_processor and special_first not in (special_bos, special_cls):
-                                    if not special_bos:
-                                        tokenizer_config['bos_token'] = special_bos = special_first
-                                    if not special_cls:
-                                        tokenizer_config['cls_token'] = special_cls = special_first
                                 self.add_special_token['bos'] = True if special_first in (special_bos, special_cls) else False
                                 if special_first not in (special_bos, special_cls):
                                     logger.warning(f'Unknown leading special token {special_first!r} in TemplateProcessing<single>')
@@ -350,16 +291,10 @@ class SpecialVocab:
             self.chat_template = chat_template
         else:
             logger.warning(f'Bad type for chat_template field in {tokenizer_config_file!r} - ignoring')
-        clean_spaces = tokenizer_config.get('clean_up_tokenization_spaces')
-        if isinstance(clean_spaces, bool):
-            self.clean_spaces = clean_spaces
         for typ in self.special_token_types:
             add_entry = tokenizer_config.get(f'add_{typ}_token')
             if isinstance(add_entry, bool):
-                if self.prefer_post_processor:
-                    self.add_special_token.setdefault(typ, add_entry)
-                else:
-                    self.add_special_token[typ] = add_entry
+                self.add_special_token[typ] = add_entry
             entry = tokenizer_config.get(f'{typ}_token')
             if isinstance(entry, str):
                 tc_content = entry

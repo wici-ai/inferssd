@@ -115,15 +115,6 @@ llm_build_qwen3vl::llm_build_qwen3vl(const llama_model & model, const llm_graph_
     // lm_head
     cur = build_lora_mm(model.output, cur);
 
-    // The Qwen3-TTS head covers the tail of the joint text and codec vocabulary.
-    const int64_t codec_offset = model.tok_embd->ne[1] - model.output->ne[1];
-    if (codec_offset > 0) {
-        auto * mask = ggml_view_1d(ctx0, model.output_norm, 1, 0);
-        mask = ggml_scale_bias(ctx0, mask, 0.0f, -INFINITY);
-        mask = ggml_repeat_4d(ctx0, mask, codec_offset, cur->ne[1], 1, 1);
-        cur = ggml_concat(ctx0, mask, cur, 0);
-    }
-
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 

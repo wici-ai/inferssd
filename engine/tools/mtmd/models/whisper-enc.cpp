@@ -2,8 +2,7 @@
 
 ggml_cgraph * clip_graph_whisper_enc::build() {
     const int n_frames = img.nx;
-    // Higgs emits partial chunks, including an odd number of mel frames.
-    const int n_pos    = n_frames / 2 + (proj_type == PROJECTOR_TYPE_HIGGS_AUDIO ? n_frames % 2 : 0);
+    const int n_pos    = n_frames / 2;
     GGML_ASSERT(model.position_embeddings->ne[1] >= n_pos);
 
     ggml_tensor * inp = build_inp_raw(1);
@@ -77,18 +76,6 @@ ggml_cgraph * clip_graph_whisper_enc::build() {
         // projector
         cur = build_mm(model.mm_fc_w, cur);
         cur = ggml_add(ctx0, cur, model.mm_fc_b);
-
-    } else if (proj_type == PROJECTOR_TYPE_HIGGS_AUDIO) {
-        cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
-        cur = ggml_conv_1d_dw(ctx0, model.downsample_conv_w, cur, 2, 1, 1);
-        cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
-        cur = ggml_add(ctx0, cur, model.downsample_conv_b);
-
-        cur = build_mm(model.mm_1_w, cur);
-        cur = ggml_add(ctx0, cur, model.mm_1_b);
-        cur = ggml_relu(ctx0, cur);
-        cur = build_mm(model.mm_2_w, cur);
-        cur = ggml_add(ctx0, cur, model.mm_2_b);
 
     } else if (proj_type == PROJECTOR_TYPE_VOXTRAL) {
         // projector

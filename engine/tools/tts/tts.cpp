@@ -5,8 +5,6 @@
 #include "sampling.h"
 #include "log.h"
 #include "llama.h"
-#include "inferssd/options.h"
-#include "../../src/llama-gguf-shards.h"
 
 #define JSON_ASSERT GGML_ASSERT
 #include <nlohmann/json.hpp>
@@ -550,6 +548,9 @@ int main(int argc, char ** argv) {
     params.n_batch   = 8192;
     params.n_ctx     = 8192;
 
+    params.sampling.top_k = 4;
+    params.sampling.samplers = { COMMON_SAMPLER_TYPE_TOP_K, };
+
     common_init();
 
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_TTS, print_usage)) {
@@ -564,35 +565,13 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     llama_numa_init(params.numa);
 
-    if (params.vocoder.model.path.empty()) {
-        LOG_ERR("%s: speech synthesis requires --model-vocoder\n", __func__);
-        return ENOENT;
-    }
-    common_ssd_enable_auto_host_limit(params);
-    uint64_t vocoder_weight_bytes = 0;
-    if (params.ssd_weight_auto_host_bytes) {
-        try {
-            vocoder_weight_bytes = llama_gguf_weight_bytes(params.vocoder.model.path);
-        } catch (const std::runtime_error & error) {
-            LOG_ERR("%s: %s\n", __func__, error.what());
-            return ENOENT;
-        }
-    }
-
-    if (!(params.sampling.user_sampling_config & COMMON_PARAMS_SAMPLING_CONFIG_TOP_K)) {
-        params.sampling.top_k = 4;
-    }
-    if (!(params.sampling.user_sampling_config & COMMON_PARAMS_SAMPLING_CONFIG_SAMPLERS)) {
-        params.sampling.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
-    }
-
     llama_model * model_ttc = NULL; // text-to-codes
     llama_model * model_cts = NULL; // codes-to-speech
 
     llama_context * ctx_ttc = NULL;
     llama_context * ctx_cts = NULL;
 
-    auto llama_init_ttc = common_init_from_params(params, nullptr, vocoder_weight_bytes);
+    auto llama_init_ttc = common_init_from_params(params);
 
     model_ttc = llama_init_ttc->model();
     ctx_ttc   = llama_init_ttc->context();
@@ -607,7 +586,7 @@ int main(int argc, char ** argv) {
     params.embedding = true;
     params.n_ubatch = params.n_batch;
 
-    auto llama_init_cts = common_init_from_params(params, model_ttc);
+    auto llama_init_cts = common_init_from_params(params);
 
     model_cts = llama_init_cts->model();
     ctx_cts   = llama_init_cts->context();
@@ -848,30 +827,27 @@ lovely<|t_0.56|><|code_start|><|634|><|596|><|1766|><|1556|><|1306|><|1285|><|14
 
         LOG("\n");
 
-        const size_t batch_size = llama_n_batch(ctx_ttc);
-        if (prompt_inp.empty() || prompt_inp.size() >= llama_n_ctx_seq(ctx_ttc) || size_t(n_parallel) > batch_size) {
-            LOG_ERR("%s: the speech prompt or number of sequences exceeds the fitted decoder context\n", __func__);
-            return 1;
-        }
-        llama_batch batch = llama_batch_init(std::max(std::min(prompt_inp.size(), batch_size), size_t(n_parallel)), 0, n_parallel);
+        // create a llama_batch
+        // we use this object to submit token data for decoding
+        llama_batch batch = llama_batch_init(std::max(prompt_inp.size(), (size_t) n_parallel), 0, n_parallel);
 
         std::vector<llama_seq_id> seq_ids(n_parallel, 0);
         for (int32_t i = 0; i < n_parallel; ++i) {
             seq_ids[i] = i;
         }
 
-        // Automatic fitting may leave less room than the complete speaker prompt.
-        for (size_t first = 0; first < prompt_inp.size(); first += batch_size) {
-            common_batch_clear(batch);
-            const size_t end = std::min(first + batch_size, prompt_inp.size());
-            for (size_t i = first; i < end; ++i) {
-                common_batch_add(batch, prompt_inp[i], i, seq_ids, i + 1 == prompt_inp.size());
-            }
-            if (llama_decode(ctx_ttc, batch) != 0) {
-                LOG_ERR("%s: decoding the speech prompt failed\n", __func__);
-                llama_batch_free(batch);
-                return 1;
-            }
+        // evaluate the initial prompt
+        for (size_t i = 0; i < prompt_inp.size(); ++i) {
+            common_batch_add(batch, prompt_inp[i], i, seq_ids, false);
+        }
+        GGML_ASSERT(batch.n_tokens == (int) prompt_inp.size());
+
+        // llama_decode will output logits only for the last token of the prompt
+        batch.logits[batch.n_tokens - 1] = true;
+
+        if (llama_decode(ctx_ttc, batch) != 0) {
+            LOG_ERR("%s: llama_decode() failed\n", __func__);
+            return 1;
         }
 
         if (n_parallel > 1) {
@@ -890,7 +866,7 @@ lovely<|t_0.56|><|code_start|><|634|><|596|><|1766|><|1556|><|1306|><|1285|><|14
         // we need this to determine which logits to sample from
         std::vector<int32_t> i_batch(n_parallel, batch.n_tokens - 1);
 
-        int n_past   = prompt_inp.size();
+        int n_past   = batch.n_tokens;
         int n_decode = 0;
 
         bool next_token_uses_guide_token = true;
@@ -1043,10 +1019,6 @@ lovely<|t_0.56|><|code_start|><|634|><|596|><|1766|><|1556|><|1306|><|1285|><|14
 
     const int n_codes = codes.size();
 
-    if (n_codes == 0 || codes.size() > llama_n_ubatch(ctx_cts)) {
-        LOG_ERR("%s: the generated audio codes are empty or exceed the fitted vocoder batch\n", __func__);
-        return 1;
-    }
     llama_batch batch = llama_batch_init(n_codes, 0, 1);
 
     for (size_t i = 0; i < codes.size(); ++i) {

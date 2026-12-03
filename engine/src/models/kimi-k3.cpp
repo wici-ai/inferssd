@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "models.h"
 #include "llama-impl.h"
-#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
 
@@ -17,6 +16,22 @@
 //   4. MLA output gate                 (sigmoid gate before o_proj)
 //   5. full-rank KDA gate              (single ssm_g instead of ssm_g_a/ssm_g_b)
 //
+
+//
+// situ activation:
+//   situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * linear_beta*tanh(up/linear_beta)
+// linear_beta <= 0 disables the transform on the up branch.
+//
+static ggml_tensor * kimi_k3_situ(ggml_context * ctx0, ggml_tensor * gate, ggml_tensor * up,
+                                  float beta, float linear_beta) {
+    ggml_tensor * a = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, gate, 1.0f/beta)), beta);
+    a = ggml_mul(ctx0, a, ggml_sigmoid(ctx0, gate));
+
+    if (linear_beta > 0.0f) {
+        up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/linear_beta)), linear_beta);
+    }
+    return ggml_mul(ctx0, a, up);
+}
 
 //
 // cross-layer residual attention
@@ -145,10 +160,10 @@ llm_build_kimi_k3::llm_build_kimi_k3(const llama_model & model, const llm_graph_
         cb(cur, "ffn_norm", il);
 
         if ((uint32_t) il < hparams.n_layer_dense_lead) {
-            ggml_tensor * g = build_weight_mm(layer.ffn_gate, cur);
-            ggml_tensor * u = build_weight_mm(layer.ffn_up,   cur);
-            cur = build_situ_glu(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
-            cur = build_weight_mm(layer.ffn_down, cur);
+            ggml_tensor * g = ggml_mul_mat(ctx0, layer.ffn_gate, cur);
+            ggml_tensor * u = ggml_mul_mat(ctx0, layer.ffn_up,   cur);
+            cur = kimi_k3_situ(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
+            cur = ggml_mul_mat(ctx0, layer.ffn_down, cur);
             cb(cur, "ffn_out", il);
         } else {
             cur = build_latent_moe(cur, layer, il);
@@ -175,7 +190,7 @@ llm_build_kimi_k3::llm_build_kimi_k3(const llama_model & model, const llm_graph_
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_weight_mm(model.output, cur);
+    cur = ggml_mul_mat(ctx0, model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 
@@ -185,6 +200,43 @@ llm_build_kimi_k3::llm_build_kimi_k3(const llama_model & model, const llm_graph_
 //
 // KDA layer
 //
+
+// Causal conv1d over one of Q/K/V. `qkv` selects which third of the conv state to use.
+static ggml_tensor * kimi_k3_conv1d(ggml_cgraph * gf, ggml_context * ctx0,
+                                    ggml_tensor * conv_states_all, ggml_tensor * conv_state_all,
+                                    int64_t qkv, ggml_tensor * projected, ggml_tensor * conv_w,
+                                    int64_t d_conv, int64_t head_dim, int64_t n_head,
+                                    int64_t n_seq_tokens, int64_t n_seqs, int64_t n_tokens, int64_t kv_head) {
+    const int64_t d_inner         = head_dim * n_head;
+    const int64_t conv_state_size = (d_conv - 1) * d_inner;
+    const int64_t n_embd_r_total  = 3 * conv_state_size;
+
+    ggml_tensor * conv_state_x = ggml_view_3d(ctx0, conv_state_all, d_conv - 1, d_inner, n_seqs,
+        (d_conv - 1)   * ggml_element_size(conv_state_all),
+        n_embd_r_total * ggml_element_size(conv_state_all),
+        qkv * conv_state_size * ggml_element_size(conv_state_all));
+
+    ggml_tensor * x_3d = ggml_is_contiguous(projected) ?
+        ggml_reshape_3d(ctx0, projected, d_inner, n_seq_tokens, n_seqs) :
+        ggml_cont_3d(ctx0, projected, d_inner, n_seq_tokens, n_seqs);
+    ggml_tensor * conv_x = ggml_concat(ctx0, conv_state_x, ggml_transpose(ctx0, x_3d), 0);
+
+    ggml_tensor * last_conv_x = ggml_view_3d(ctx0, conv_x, d_conv - 1, d_inner, n_seqs,
+        conv_x->nb[1], conv_x->nb[2], n_seq_tokens * conv_x->nb[0]);
+    ggml_build_forward_expand(gf,
+        ggml_cpy(ctx0, last_conv_x,
+            ggml_view_3d(ctx0, conv_states_all, d_conv - 1, d_inner, n_seqs,
+                (d_conv - 1)   * ggml_element_size(conv_states_all),
+                n_embd_r_total * ggml_element_size(conv_states_all),
+                (kv_head * n_embd_r_total + qkv * conv_state_size) * ggml_element_size(conv_states_all))));
+
+    ggml_tensor * conv_weight = ggml_reshape_2d(ctx0, conv_w, d_conv, d_inner);
+    ggml_tensor * Xcur = ggml_ssm_conv(ctx0, conv_x, conv_weight);
+    Xcur = ggml_reshape_2d(ctx0, Xcur, d_inner, n_tokens);
+    Xcur = ggml_silu(ctx0, Xcur);
+
+    return ggml_reshape_4d(ctx0, Xcur, head_dim, n_head, n_seq_tokens, n_seqs);
+}
 
 ggml_tensor * llm_build_kimi_k3::build_kda_layer(
         ggml_tensor * cur, const llama_layer & layer, llm_graph_input_rs * inp_rs,
@@ -198,9 +250,9 @@ ggml_tensor * llm_build_kimi_k3::build_kda_layer(
     ggml_tensor * conv_state_all  = build_rs(inp_rs, conv_states_all, hparams.n_embd_r(), n_seqs);
 
     const auto qkv = build_qkv(layer, cur, head_dim, n_head_kda, n_head_kda, il);
-    ggml_tensor * Qcur = build_kda_conv1d(conv_states_all, conv_state_all, 0, qkv.q, layer.ssm_q_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, kv_head);
-    ggml_tensor * Kcur = build_kda_conv1d(conv_states_all, conv_state_all, 1, qkv.k, layer.ssm_k_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, kv_head);
-    ggml_tensor * Vcur = build_kda_conv1d(conv_states_all, conv_state_all, 2, qkv.v, layer.ssm_v_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, kv_head);
+    ggml_tensor * Qcur = kimi_k3_conv1d(gf, ctx0, conv_states_all, conv_state_all, 0, qkv.q, layer.ssm_q_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, n_tokens, kv_head);
+    ggml_tensor * Kcur = kimi_k3_conv1d(gf, ctx0, conv_states_all, conv_state_all, 1, qkv.k, layer.ssm_k_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, n_tokens, kv_head);
+    ggml_tensor * Vcur = kimi_k3_conv1d(gf, ctx0, conv_states_all, conv_state_all, 2, qkv.v, layer.ssm_v_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, n_tokens, kv_head);
     cb(Qcur, "kda_q_conv", il);
     cb(Kcur, "kda_k_conv", il);
     cb(Vcur, "kda_v_conv", il);
@@ -213,8 +265,8 @@ ggml_tensor * llm_build_kimi_k3::build_kda_layer(
     //   set   (K3, -5.0):     g = lower_bound * sigmoid(exp(A_log) * (f_b(f_a(x)) + dt_bias))
     //
     // ssm_a holds -exp(A_log) (folded at conversion time), so exp(A_log) == -ssm_a.
-    ggml_tensor * f_a = build_weight_mm(layer.ssm_f_a, cur);
-    ggml_tensor * g1  = build_weight_mm(layer.ssm_f_b, f_a);
+    ggml_tensor * f_a = ggml_mul_mat(ctx0, layer.ssm_f_a, cur);
+    ggml_tensor * g1  = ggml_mul_mat(ctx0, layer.ssm_f_b, f_a);
     g1 = ggml_add(ctx0, g1, layer.ssm_dt_b);
 
     ggml_tensor * A = ggml_reshape_3d(ctx0, layer.ssm_a, 1, n_head_kda, 1);
@@ -233,7 +285,7 @@ ggml_tensor * llm_build_kimi_k3::build_kda_layer(
 
     g1 = ggml_reshape_4d(ctx0, g1, head_dim, n_head_kda, n_seq_tokens, n_seqs);
 
-    ggml_tensor * beta = build_weight_mm(layer.ssm_beta, cur);
+    ggml_tensor * beta = ggml_mul_mat(ctx0, layer.ssm_beta, cur);
     beta = ggml_reshape_4d(ctx0, beta, 1, n_head_kda, n_seq_tokens, n_seqs);
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "kda_beta", il);
@@ -263,7 +315,7 @@ ggml_tensor * llm_build_kimi_k3::build_kda_layer(
 
     // K3: single full-rank gate (kimi-linear factors this as g_b(g_a(x)))
     ggml_tensor * cur_2d = ggml_reshape_2d(ctx0, cur_3d, cur_3d->ne[0], n_seq_tokens * n_seqs);
-    ggml_tensor * g2     = build_weight_mm(layer.ssm_g, cur_2d);
+    ggml_tensor * g2     = ggml_mul_mat(ctx0, layer.ssm_g, cur_2d);
     g2 = ggml_reshape_3d(ctx0, g2, head_dim, n_head_kda, n_seq_tokens * n_seqs);
 
     ggml_tensor * o      = ggml_reshape_3d(ctx0, output, head_dim, n_head_kda, n_seq_tokens * n_seqs);
@@ -273,7 +325,7 @@ ggml_tensor * llm_build_kimi_k3::build_kda_layer(
     ggml_tensor * gated  = ggml_mul(ctx0, normed, ggml_sigmoid(ctx0, g2));
 
     gated = ggml_cont_2d(ctx0, gated, d_inner, n_tokens);
-    cur   = build_weight_mm(layer.wo, gated);
+    cur   = ggml_mul_mat(ctx0, layer.wo, gated);
     cb(cur, "kda_out", il);
 
     return cur;
@@ -291,16 +343,16 @@ ggml_tensor * llm_build_kimi_k3::build_mla_layer(
 
     ggml_tensor * inp_gate = cur; // the output gate reads the *normed* layer input
 
-    ggml_tensor * qr = nullptr;
     ggml_tensor * Qcur;
     if (layer.wq_a) {
-        qr = build_norm(build_weight_mm(layer.wq_a, cur), layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
-        Qcur = build_weight_mm(layer.wq_b, qr);
+        Qcur = ggml_mul_mat(ctx0, layer.wq_a, cur);
+        Qcur = build_norm(Qcur, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
+        Qcur = ggml_mul_mat(ctx0, layer.wq_b, Qcur);
     } else {
-        Qcur = build_weight_mm(layer.wq, cur);
+        Qcur = ggml_mul_mat(ctx0, layer.wq, cur);
     }
 
-    ggml_tensor * kv_cmpr_pe = build_weight_mm(layer.wkv_a_mqa, cur);
+    ggml_tensor * kv_cmpr_pe = ggml_mul_mat(ctx0, layer.wkv_a_mqa, cur);
 
     ggml_tensor * kv_cmpr = ggml_view_2d(ctx0, kv_cmpr_pe, kv_lora_rank, n_tokens,
         ggml_row_size(kv_cmpr_pe->type, kv_lora_rank + n_embd_head_qk_rope), 0);
@@ -323,7 +375,7 @@ ggml_tensor * llm_build_kimi_k3::build_mla_layer(
             ggml_row_size(Qcur->type, n_embd_head_qk_nope));
 
         q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3);
-        ggml_tensor * q_nope_absorbed = build_weight_mm(layer.wk_b, q_nope);
+        ggml_tensor * q_nope_absorbed = ggml_mul_mat(ctx0, layer.wk_b, q_nope);
         q_nope_absorbed = ggml_permute(ctx0, q_nope_absorbed, 0, 2, 1, 3);
 
         ggml_tensor * Q = ggml_concat(ctx0, q_nope_absorbed, q_pe, 0);
@@ -331,27 +383,11 @@ ggml_tensor * llm_build_kimi_k3::build_mla_layer(
         ggml_tensor * K = ggml_concat(ctx0, kv_cmpr_3d, k_pe, 0);
         ggml_tensor * V = kv_cmpr_3d;
 
-        if (arch == LLM_ARCH_KIMI_K31) {
-            if (hparams.indexer_full[il]) {
-                const auto * memory = static_cast<const llama_memory_hybrid_idx_context *>(mctx);
-                const auto width = hparams.indexer_head_size;
-                const auto heads = hparams.indexer_n_head;
-                auto * q = ggml_reshape_3d(ctx0, build_lora_mm(layer.indexer_attn_q_b, qr), width, heads, n_tokens);
-                auto * k = build_norm(build_lora_mm(layer.indexer_attn_k, cur),
-                        layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, il);
-                k = ggml_reshape_3d(ctx0, k, width, 1, n_tokens);
-                sparse_top_k = build_dsa_top_k(memory->get_idx(), inp_attn_k->get_k_idxs(),
-                        inp_attn_k->get_kq_mask(), q, k, build_lora_mm(layer.indexer_proj, cur), il);
-            }
-            GGML_ASSERT(sparse_top_k);
-        }
-
-        // The output projection follows the gate below.
-        out = build_attn(inp_attn_k, nullptr, nullptr, nullptr, Q, K, V, nullptr, nullptr,
-                layer.wv_b, sparse_top_k, kq_scale, il);
+        // wo == NULL: the output projection is applied after the gate below
+        out = build_attn(inp_attn_k, nullptr, NULL, nullptr, Q, K, V, nullptr, nullptr, layer.wv_b, kq_scale, il);
     } else {
         ggml_tensor * Q = ggml_reshape_3d(ctx0, Qcur, n_embd_head_k_mla, n_head, n_tokens);
-        ggml_tensor * kv = build_weight_mm(layer.wkv_b, kv_cmpr);
+        ggml_tensor * kv = ggml_mul_mat(ctx0, layer.wkv_b, kv_cmpr);
         const int64_t kv_per_head = n_embd_head_qk_nope + n_embd_head_v_mla;
 
         ggml_tensor * k_nope = ggml_view_3d(ctx0, kv, n_embd_head_qk_nope, n_head, n_tokens,
@@ -368,12 +404,12 @@ ggml_tensor * llm_build_kimi_k3::build_mla_layer(
 
     // K3: attn_output *= sigmoid(g_proj(x)), then o_proj
     if (layer.wqkv_gate) {
-        ggml_tensor * g = ggml_sigmoid(ctx0, build_weight_mm(layer.wqkv_gate, inp_gate));
+        ggml_tensor * g = ggml_sigmoid(ctx0, ggml_mul_mat(ctx0, layer.wqkv_gate, inp_gate));
         out = ggml_mul(ctx0, out, g);
         cb(out, "mla_gated", il);
     }
 
-    out = build_weight_mm(layer.wo, out);
+    out = ggml_mul_mat(ctx0, layer.wo, out);
     cb(out, "mla_out", il);
 
     return out;
@@ -390,13 +426,13 @@ ggml_tensor * llm_build_kimi_k3::build_latent_moe(
     ggml_tensor * identity = cur;
 
     ggml_tensor * routed_in = layer.ffn_routed_down
-        ? build_weight_mm(layer.ffn_routed_down, cur)
+        ? ggml_mul_mat(ctx0, layer.ffn_routed_down, cur)
         : cur;
 
     // The router scores the FULL-WIDTH input while the experts consume the latent
     // one, so the logits are computed here and handed to build_moe_ffn via
     // `probs_in` (which substitutes for the gate_inp matmul).
-    ggml_tensor * logits = build_weight_mm(layer.ffn_gate_inp, identity);
+    ggml_tensor * logits = ggml_mul_mat(ctx0, layer.ffn_gate_inp, identity);
     cb(logits, "ffn_moe_logits", il);
 
     ggml_tensor * moe_out = build_moe_ffn(routed_in,
@@ -418,14 +454,14 @@ ggml_tensor * llm_build_kimi_k3::build_latent_moe(
         moe_out = build_norm(moe_out, layer.ffn_routed_norm, NULL, LLM_NORM_RMS, il);
     }
     if (layer.ffn_routed_up) {
-        moe_out = build_weight_mm(layer.ffn_routed_up, moe_out);
+        moe_out = ggml_mul_mat(ctx0, layer.ffn_routed_up, moe_out);
     }
 
     if (layer.ffn_gate_shexp) {
-        ggml_tensor * g = build_weight_mm(layer.ffn_gate_shexp, identity);
-        ggml_tensor * u = build_weight_mm(layer.ffn_up_shexp,   identity);
-        ggml_tensor * sh = build_situ_glu(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
-        sh = build_weight_mm(layer.ffn_down_shexp, sh);
+        ggml_tensor * g = ggml_mul_mat(ctx0, layer.ffn_gate_shexp, identity);
+        ggml_tensor * u = ggml_mul_mat(ctx0, layer.ffn_up_shexp,   identity);
+        ggml_tensor * sh = kimi_k3_situ(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
+        sh = ggml_mul_mat(ctx0, layer.ffn_down_shexp, sh);
         cb(sh, "ffn_shexp", il);
         moe_out = ggml_add(ctx0, moe_out, sh);
     }

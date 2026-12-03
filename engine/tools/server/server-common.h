@@ -95,7 +95,6 @@ std::string gen_tool_call_id();
 
 // get a random marker; note: each time the server restarts, the marker will be different
 const char * get_media_marker();
-raw_buffer server_decode_inline_media(const std::string & data);
 
 //
 // lora utils
@@ -284,14 +283,12 @@ server_tokens process_mtmd_prompt(mtmd_context * mctx, std::string prompt, std::
  * - "prompt": [[12, 34, 56], [78, 90, 12]]
  * - "prompt": [[12, 34, "string", 56, 78], [12, 34, 56], { "prompt_string": "string", "multimodal_data": [ "base64" ]}]
  */
-struct server_chat_params;
 std::vector<server_tokens> tokenize_input_prompts(
                                         const llama_vocab * vocab,
                                         mtmd_context * mctx,
                                         const json & json_prompt,
                                         bool add_special,
-                                        bool parse_special,
-                                        const server_chat_params * media_options = nullptr);
+                                        bool parse_special);
 
 //
 // OAI utils

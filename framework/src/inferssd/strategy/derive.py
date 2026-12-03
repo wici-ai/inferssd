@@ -693,7 +693,6 @@ def cuda_placement(
     runtime: RuntimeFacts,
     reserve_mib: int,
     force_unified: bool,
-    fit_layers: bool,
 ) -> tuple[str, ...]:
     devices = tier_gpus(runtime, characteristics)
     if model.experts is None or not devices or len(devices) < 2:
@@ -719,9 +718,6 @@ def cuda_placement(
     if not unified and room[best] < model.dense_bytes + model.experts.routed_bytes:
         counts = _cuda_layer_counts(model.cuda_layer_bytes, room, reserve_mib << 20)
         if sum(count > 0 for count in counts) > 1:
-            if fit_layers:
-                # A fixed tensor split prevents the native fitter from adjusting the layers.
-                return ("--split-mode", "layer")
             return ("--split-mode", "layer", "--tensor-split", ",".join(map(str, counts)))
     return ("--split-mode", "none", "--main-gpu", str(best))
 
@@ -735,7 +731,7 @@ def derive(
     model_drive_key: Optional[str],
     vram_reserve_mib: Optional[int] = None,
     force_unified: bool = False,
-    fit_layers: bool = False,
+    native_fit: bool = False,
 ) -> Strategy:
     """The strategy for one launch of MODEL on this machine; see the module docstring."""
     if platform not in PLATFORMS:
@@ -829,13 +825,10 @@ def derive(
                 "stress with the automatic VRAM tier",
             )
             notes.append(f"host.headroom_mib: {UNIFIED_HEADROOM_MIB}, the GPU shares host memory")
-        # Every pass takes the SSD sink. It reads each expert a pass routes to once, from the VRAM
-        # tier, the RAM cache or the drive, places it on the CPU or the GPU by place.costs, and
-        # seeds the VRAM tier for decode.
         if experts is not None:
             notes.append(
-                "prefill: the SSD sink for every pass; it reads only what the VRAM tier and the "
-                "RAM cache do not hold"
+                "prefill with grouped SSD experts: read the routed weights absent from the "
+                "VRAM and RAM caches"
             )
     # A prompt in one pass, on every platform: a pass reads every expert it routes to once, whatever
     # computes it. The engine reserves each prompt's own graph, a smaller one where that does not
@@ -843,8 +836,7 @@ def derive(
     # launch's batch sizes and handle any file-backed weights through their own operators.
     if experts is not None:
         notes.append(
-            "prefill: one pass a prompt, -b and -ub as large as the context; a pass reads every "
-            "expert it routes to once"
+            "prefill with grouped SSD experts: request one pass per prompt, bounded by native fit"
         )
     else:
         notes.append("prefill: the native model graph uses the launch's batch sizes")
@@ -856,8 +848,10 @@ def derive(
                 f"the memory budget of {runtime.memory_budget_bytes} bytes",
             )
             notes.append(f"host.budget_mib: {mib} from the memory budget")
-    arguments = SERVER_ARGS + cuda_placement(
-        characteristics, model, runtime, vram_reserve_mib or 0, force_unified, fit_layers
+    arguments = SERVER_ARGS + (
+        ()
+        if native_fit
+        else cuda_placement(characteristics, model, runtime, vram_reserve_mib or 0, force_unified)
     )
     notes.append("server: " + " ".join(arguments))
     return Strategy(

@@ -15,9 +15,7 @@ llm_build_nemotron_h::llm_build_nemotron_h(const llama_model & model, const llm_
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    const bool capture_final = (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer];
     for (int il = 0; il < n_layer; ++il) {
-        res->t_layer_inp[il] = inpL;
         struct ggml_tensor * inpSA = inpL;
 
         // norm
@@ -34,7 +32,7 @@ llm_build_nemotron_h::llm_build_nemotron_h(const llama_model & model, const llm_
             cur = build_ffn_layer(cur, model, il);
         }
 
-        if (il == n_layer - 1 && inp_out_ids && !capture_final) {
+        if (il == n_layer - 1 && inp_out_ids) {
             cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -48,12 +46,6 @@ llm_build_nemotron_h::llm_build_nemotron_h(const llama_model & model, const llm_
     }
 
     cur = inpL;
-    if (capture_final) {
-        res->t_layer_inp[n_layer] = cur;
-        if (inp_out_ids) {
-            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
-        }
-    }
 
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
 
@@ -98,7 +90,7 @@ ggml_tensor * llm_build_nemotron_h::build_ffn_layer(ggml_tensor * cur, const lla
         ggml_tensor * inp_latent = cur;
 
         if (model.layers[il].ffn_latent_down) {
-            inp_latent = build_weight_mm(model.layers[il].ffn_latent_down, cur);
+            inp_latent = ggml_mul_mat(ctx0, model.layers[il].ffn_latent_down, cur);
         }
 
         ggml_tensor * router_logits = build_lora_mm(model.layers[il].ffn_gate_inp, cur);
@@ -111,7 +103,7 @@ ggml_tensor * llm_build_nemotron_h::build_ffn_layer(ggml_tensor * cur, const lla
                     nullptr, // no gate
                     model.layers[il].ffn_down_exps,
                     model.layers[il].ffn_exp_probs_b,
-                    model.layers[il].ffn_up_exps->ne[2], hparams.n_expert_used_by_layer[il],
+                    n_expert, n_expert_used,
                     LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
                     hparams.expert_weights_scale,
                     LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
@@ -123,7 +115,7 @@ ggml_tensor * llm_build_nemotron_h::build_ffn_layer(ggml_tensor * cur, const lla
         cb(moe_out, "ffn_moe_out", il);
 
         if (model.layers[il].ffn_latent_up) {
-            moe_out = build_weight_mm(model.layers[il].ffn_latent_up, moe_out);
+            moe_out = ggml_mul_mat(ctx0, model.layers[il].ffn_latent_up, moe_out);
         }
 
         ggml_tensor * ffn_shexp = build_ffn(inp_emb,

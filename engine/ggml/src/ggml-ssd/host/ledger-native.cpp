@@ -262,10 +262,12 @@ static bool read_commit(wddm_commit_sample & sample) {
     return true;
 }
 
-bool available_after_device_fit(uint64_t & bytes, uint64_t pending_commit) {
+bool available_after_device_fit(uint64_t & bytes, uint64_t pending_commit, uint64_t * device_shortage) {
     wddm_commit_sample sample;
     if (!read_commit(sample)) { return false; }
-    bytes = host_placement_room(sample.physical_available, add(sample.commit_available, sample.pagefile_growth), pending_commit);
+    const auto commit_room = add(sample.commit_available, sample.pagefile_growth);
+    bytes = host_placement_room(sample.physical_available, commit_room, pending_commit);
+    if (device_shortage) { *device_shortage = pending_commit - std::min(commit_room, pending_commit); }
     return true;
 }
 

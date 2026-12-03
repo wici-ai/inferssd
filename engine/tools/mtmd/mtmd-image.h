@@ -3,7 +3,6 @@
 #include "ggml.h"
 #include "clip-model.h"
 
-#include <cmath>
 #include <vector>
 #include <string>
 
@@ -63,14 +62,11 @@ struct mtmd_image_preprocessor_llava_uhd : mtmd_image_preprocessor {
 
     std::vector<clip_image_u8_ptr> slice_image(const clip_image_u8 & img, const slice_instructions & inst, bool overview_first = true);
 
-protected:
-    virtual int get_slice_align() const { return hparams.patch_size; }
-    virtual int align_round(double v) const { return static_cast<int>(std::round(static_cast<float>(v))); }
+private:
     clip_image_size get_best_resize(const clip_image_size & original_size, int scale_resolution, int patch_size, bool allow_upscale = false);
 
     clip_image_size resize_maintain_aspect_ratio(const clip_image_size & orig, const clip_image_size & target_max);
 
-protected:
     /**
      * Selects the best resolution from a list of possible resolutions based on the original size.
      *
@@ -87,30 +83,9 @@ protected:
      * @return The best fit resolution
      */
     clip_image_size select_best_resolution(const clip_image_size & original_size, const std::vector<clip_image_size> & possible_resolutions);
-
-private:
     int ensure_divide(int length, int patch_size);
     clip_image_size get_refine_size(const clip_image_size & original_size, const clip_image_size & grid, int scale_resolution, int patch_size, bool allow_upscale = false);
     clip_image_size get_best_grid(const int max_slice_nums, const int multiple, const float log_ratio);
-};
-
-struct mtmd_image_preprocessor_minicpmv : mtmd_image_preprocessor_llava_uhd {
-    mtmd_image_preprocessor_minicpmv(const clip_ctx * ctx, bool is_ocr) :
-        mtmd_image_preprocessor_llava_uhd(ctx), is_ocr(is_ocr) {}
-
-    slice_instructions get_slice_instructions(const clip_image_size & original_size) override;
-
-protected:
-    int get_slice_align() const override;
-    int align_round(double value) const override;
-
-private:
-    const bool is_ocr;
-};
-
-struct mtmd_image_preprocessor_granite4 : mtmd_image_preprocessor_llava_uhd {
-    using mtmd_image_preprocessor_llava_uhd::mtmd_image_preprocessor_llava_uhd;
-    bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
 };
 
 // downscale or upscale the input image to fixed size
@@ -122,28 +97,8 @@ struct mtmd_image_preprocessor_fixed_size : mtmd_image_preprocessor {
 // resize image to multiple of patch_size*n_merge, while preserving aspect ratio
 // if image_resize_pad is true, the resized image will be padded, otherwise it will be either stretched or center-cropped depending on image_resize_pad
 // this is used by models with native support for dynamic image size, for example: Qwen-VL, Pixtral, Kimi-VL, etc
-struct mtmd_image_preprocessor_glm5v : mtmd_image_preprocessor {
-    using mtmd_image_preprocessor::mtmd_image_preprocessor;
-    bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
-};
-
-struct mtmd_image_preprocessor_inkling2v : mtmd_image_preprocessor {
-    using mtmd_image_preprocessor::mtmd_image_preprocessor;
-    bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
-};
-
-struct mtmd_image_preprocessor_muse_glimmer : mtmd_image_preprocessor {
-    using mtmd_image_preprocessor::mtmd_image_preprocessor;
-    bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
-};
-
 struct mtmd_image_preprocessor_dyn_size : mtmd_image_preprocessor {
     mtmd_image_preprocessor_dyn_size(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}
-    bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
-};
-
-struct mtmd_image_preprocessor_kimik31 : mtmd_image_preprocessor {
-    using mtmd_image_preprocessor::mtmd_image_preprocessor;
     bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
 };
 
@@ -156,12 +111,16 @@ struct mtmd_image_preprocessor_longest_edge : mtmd_image_preprocessor {
 // custom llava-uhd slicing logic for LFM2
 // ref: https://github.com/huggingface/transformers/blob/v5.1.0/src/transformers/models/lfm2_vl/image_processing_lfm2_vl_fast.py
 struct mtmd_image_preprocessor_lfm2 : mtmd_image_preprocessor_llava_uhd {
+    // ref: https://huggingface.co/LiquidAI/LFM2.5-VL-1.6B/blob/main/processor_config.json
+    static constexpr int   min_tiles            = 2;
+    static constexpr int   max_tiles            = 10;
+    static constexpr float max_pixels_tolerance = 2.0f;
+    static constexpr int   tile_size            = 512;
+
     using mtmd_image_preprocessor_llava_uhd::mtmd_image_preprocessor_llava_uhd;
     slice_instructions get_slice_instructions(const clip_image_size & original_size) override;
 
 private:
-    bool should_tile(const clip_image_size & original_size) const;
-    clip_image_size smart_resize(const clip_image_size & original_size) const;
     clip_image_size find_closest_aspect_ratio(
             float aspect_ratio,
             const std::vector<clip_image_size> & target_ratios,
@@ -180,42 +139,8 @@ struct mtmd_image_preprocessor_internvl : mtmd_image_preprocessor_llava_uhd {
     bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
 };
 
-struct mtmd_image_preprocessor_cohere2v : mtmd_image_preprocessor_llava_uhd {
-    mtmd_image_preprocessor_cohere2v(const clip_ctx * ctx) : mtmd_image_preprocessor_llava_uhd(ctx) {}
-    slice_instructions get_slice_instructions(const clip_image_size & original_size) override;
-};
-
 struct mtmd_image_preprocessor_deepseekocr : mtmd_image_preprocessor {
     mtmd_image_preprocessor_deepseekocr(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}
-    bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
-};
-
-struct mtmd_image_preprocessor_deepseek4v : mtmd_image_preprocessor {
-    using mtmd_image_preprocessor::mtmd_image_preprocessor;
-    bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
-
-private:
-    struct grid_info {
-        int n_llm_h;
-        int n_llm_w;
-        int n_tokens; // token count of the block (incl. newline/pad rows and start/end, excl. lead pads)
-    };
-    static grid_info grid_tokens(int best_height, int best_width, int patch_size, int r);
-    static void solve_resize_ratio(int height, int width, int p, int r, int max_n_token, int & best_height, int & best_width);
-    static void safe_resize(int height, int width, int & best_height, int & best_width, int p, int r, int max_n_token);
-};
-
-// ref: inference/image_processor.py in the HF repo (DeepSeek-V4.1-Flash): plan_image_grid / load_image
-struct mtmd_image_preprocessor_deepseek41v : mtmd_image_preprocessor {
-    using mtmd_image_preprocessor::mtmd_image_preprocessor;
-    bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
-    // target pixel size (multiples of patch_size) for an image of the given size, exposed for tests
-    static void plan_grid(int width, int height, int p, int r, int max_n_token, int min_pixels,
-                          int & best_width, int & best_height);
-};
-
-struct mtmd_image_preprocessor_deepseekocr2 : mtmd_image_preprocessor {
-    using mtmd_image_preprocessor::mtmd_image_preprocessor;
     bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
 };
 

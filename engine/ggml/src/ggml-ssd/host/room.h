@@ -117,6 +117,7 @@ struct gpu_set {
 struct placement_limits {
     uint64_t preferred;
     uint64_t hard;
+    uint64_t preferred_shortage;
 };
 
 // What both ledgers hold and compute; each adds only where its numbers come from.
@@ -170,14 +171,20 @@ struct ledger_terms {
 
     // The configured floor binds only the system observation. The envelope has
     // its own reserve, and a caller's cap already specifies its entire allowance.
+    // A pending allocation can exhaust an observation before work is counted.
+    // Keep that overrun for the shortage calculation even though room is zero.
     [[nodiscard]] placement_limits fit_room(uint64_t system_available, uint64_t envelope_available,
-            uint64_t caller_cap) const noexcept {
+            uint64_t caller_cap, uint64_t work = 0, uint64_t system_overrun = 0,
+            uint64_t envelope_overrun = 0) const noexcept {
         room system;
         system_term(system_available, 0, 0, system);
         const uint64_t envelope_preferred = envelope_available == UINT64_MAX ? UINT64_MAX :
             envelope_available - std::min(envelope_available, reserve);
         return {std::min({caller_cap, envelope_preferred, system.system_surplus}),
-                std::min({caller_cap, envelope_available, system_available})};
+                std::min({caller_cap, envelope_available, system_available}),
+                std::max({lack(system_available, add(add(floor(), prefill_pages), system_overrun), work),
+                    envelope_available == UINT64_MAX ? 0 : lack(envelope_available, add(reserve, envelope_overrun), work),
+                    lack(caller_cap, 0, work)})};
     }
 };
 

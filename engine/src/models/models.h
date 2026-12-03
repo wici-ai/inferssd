@@ -17,22 +17,6 @@ static inline ggml_tensor * build_gdn_l2_norm(ggml_context * ctx, ggml_tensor * 
 }
 
 //
-// situ activation:
-//   situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * linear_beta*tanh(up/linear_beta)
-// linear_beta <= 0 disables the transform on the up branch.
-//
-static inline ggml_tensor * build_situ_glu(ggml_context * ctx0, ggml_tensor * gate, ggml_tensor * up,
-                                  float beta, float linear_beta) {
-    ggml_tensor * a = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, gate, 1.0f/beta)), beta);
-    a = ggml_mul(ctx0, a, ggml_sigmoid(ctx0, gate));
-
-    if (linear_beta > 0.0f) {
-        up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/linear_beta)), linear_beta);
-    }
-    return ggml_mul(ctx0, a, up);
-}
-
-//
 // base classes
 //
 
@@ -50,19 +34,6 @@ struct llm_build_delta_net_base : public llm_graph_context {
     llm_build_delta_net_base(const llm_graph_params & params);
 
     virtual ~llm_build_delta_net_base() = default;
-
-    std::pair<ggml_tensor *, ggml_tensor *> build_gdn_qkv_z(
-            const llama_layer & layer, ggml_tensor * input, int il);
-
-    std::pair<ggml_tensor *, ggml_tensor *> build_gdn_beta_alpha(
-            const llama_layer & layer, ggml_tensor * input, int il);
-
-    ggml_tensor * build_gdn_layer(const llama_layer & weights, llm_graph_input_rs * input,
-            ggml_tensor * hidden, int layer, float l2_epsilon);
-
-    ggml_tensor * build_kda_conv1d(ggml_tensor * states, ggml_tensor * sequence_states,
-            int64_t qkv, ggml_tensor * projected, ggml_tensor * weight, int64_t kernel,
-            int64_t head_dim, int64_t heads, int64_t sequence_tokens, int64_t sequences, int64_t cache_head) const;
 
     // returns pair of output and new state
     std::pair<ggml_tensor *, ggml_tensor *> build_delta_net_chunking(
@@ -202,38 +173,6 @@ struct llm_build_rwkv7_base : public llm_graph_context {
 // models
 //
 
-struct llm_build_ergo : public llm_graph_context {
-    llm_build_ergo(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_maple : public llm_graph_context {
-    llm_build_maple(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_spark2_5 : public llm_graph_context {
-    llm_build_spark2_5(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_maion_coder : public llm_graph_context {
-    llm_build_maion_coder(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_kolibri1 : public llm_graph_context {
-    llm_build_kolibri1(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_domyn_edge : public llm_graph_context {
-    llm_build_domyn_edge(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_flint : public llm_graph_context {
-    llm_build_flint(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_talkie : public llm_graph_context {
-    llm_build_talkie(const llama_model & model, const llm_graph_params & params);
-};
-
 struct llm_build_afmoe : public llm_graph_context {
     llm_build_afmoe(const llama_model & model, const llm_graph_params & params);
 };
@@ -264,18 +203,6 @@ struct llm_build_bailingmoe2 : public llm_graph_context {
 
 struct llm_build_bailingmoe : public llm_graph_context {
     llm_build_bailingmoe(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_pockettts : public llm_graph_context {
-    llm_build_pockettts(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_kokoro : public llm_graph_context {
-    llm_build_kokoro(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_tiny_voca : public llm_graph_context {
-    llm_build_tiny_voca(const llama_model & model, const llm_graph_params & params);
 };
 
 struct llm_build_bert : public llm_graph_context {
@@ -310,14 +237,6 @@ struct llm_build_cohere2_iswa : public llm_graph_context {
     llm_build_cohere2_iswa(const llama_model & model, const llm_graph_params & params);
 };
 
-struct llm_build_cohere2moe : public llm_graph_context {
-    llm_build_cohere2moe(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_limite : public llm_graph_context {
-    llm_build_limite(const llama_model & model, const llm_graph_params & params);
-};
-
 struct llm_build_command_r : public llm_graph_context {
     llm_build_command_r(const llama_model & model, const llm_graph_params & params);
 };
@@ -330,29 +249,13 @@ struct llm_build_deci : public llm_graph_context {
     llm_build_deci(const llama_model & model, const llm_graph_params & params);
 };
 
-struct llm_build_mistral_large4 : public llm_graph_context {
-    llm_build_mistral_large4(const llama_model & model, const llm_graph_params & params);
-};
-
 struct llm_build_deepseek2 : public llm_graph_context {
     llm_build_deepseek2(const llama_model & model, const llm_graph_params & params);
 };
 
-struct llm_build_xing4_0 : public llm_graph_context {
-    llm_build_xing4_0(const llama_model & model, const llm_graph_params & params);
-
-private:
-    ggml_tensor * build_hc_pre(ggml_tensor * x, ggml_tensor * hc_fn, ggml_tensor * hc_scale, ggml_tensor * hc_base,
-                               ggml_tensor ** post, ggml_tensor ** comb, int il) const;
-    ggml_tensor * build_hc_sinkhorn(ggml_tensor * comb) const;
-};
-
-class llama_kv_cache_dsv4_comp_context;
-class llama_dsv4_comp_state;
-
-// DeepSeek V4 and V4.1 use the same native compressed cache and hyper-connection primitives.
-struct llm_build_deepseek4_family : public llm_graph_context {
-    llm_build_deepseek4_family(const llama_model & model, const llm_graph_params & params);
+// DeepSeek-V4.1, ported from upstream; see src/models/deepseek41.cpp
+struct llm_build_deepseek41 : public llm_graph_context {
+    llm_build_deepseek41(const llama_model & model, const llm_graph_params & params);
 private:
     struct rope_cfg {
         float   base;
@@ -390,27 +293,6 @@ private:
                                      ggml_tensor * qr, ggml_tensor * cur, ggml_tensor * inp_pos, int64_t * n_top_k,
                                      int il) const;
     ggml_tensor * build_attention_v41(llm_graph_input_dsv4 * inp_dsv4, ggml_tensor * cur, ggml_tensor * inp_pos, int il) const;
-
-    struct attention_inputs {
-        ggml_tensor * qr;
-        ggml_tensor * q;
-        ggml_tensor * kv;
-    };
-    attention_inputs build_attention_inputs(ggml_tensor * cur, ggml_tensor * inp_pos, int il, bool normalize_query) const;
-    ggml_tensor * build_raw_kv(ggml_tensor * cur, ggml_tensor * inp_pos, int il) const;
-    ggml_tensor * build_attention_pools(llm_graph_input_dsv4_raw * inp_attn, const llama_kv_cache_dsv4_comp_context * cache,
-            ggml_tensor * compressed_mask, ggml_tensor * top_k_mask, ggml_tensor * q, ggml_tensor * kv,
-            ggml_tensor * sinks, float kq_scale, int64_t n_top_k, int il) const;
-
-    void build_v4();
-    void build_draft();
-    ggml_tensor * build_attention_v4(llm_graph_input_dsv4 * input, ggml_tensor * x, ggml_tensor * pos, int il) const;
-    ggml_tensor * build_overlap_compressed_kv_from_state(
-            ggml_tensor * kv_state, ggml_tensor * score_state, ggml_tensor * state_read_idxs, ggml_tensor * comp_pos,
-            ggml_tensor * norm, int64_t ratio, int64_t width, const char * name, int il) const;
-    void write_v4_compressed(const llm_graph_input_dsv4::comp_input & input, const llama_dsv4_comp_state * state,
-            const llama_kv_cache_dsv4_comp_context * cache, ggml_tensor * x, ggml_tensor * value, ggml_tensor * gate,
-            ggml_tensor * position, ggml_tensor * norm, int64_t ratio, int64_t width, int il) const;
 
     // top-k masks published by the index sources of this graph, for the layers that read them
     mutable std::array<ggml_tensor *, LLAMA_MAX_LAYERS> top_k_masks = {};
@@ -500,10 +382,6 @@ struct llm_build_gemma3n_iswa : public llm_graph_context {
     ggml_tensor * altup_correct(ggml_tensor * predictions, ggml_tensor * activated, int il);
 };
 
-struct llm_build_gemma4_assistant : llm_graph_context {
-    llm_build_gemma4_assistant(const llama_model & model, const llm_graph_params & params);
-};
-
 struct llm_build_gemma4_iswa : public llm_graph_context {
     const llama_model & model;
 
@@ -518,13 +396,6 @@ struct llm_build_gemma4_iswa : public llm_graph_context {
 
 struct llm_build_gemma_embedding : public llm_graph_context {
     llm_build_gemma_embedding(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_gemma_embedding2 : public llm_graph_context {
-    llm_build_gemma_embedding2(const llama_model & model, const llm_graph_params & params);
-
-private:
-    ggml_tensor * build_inp_per_layer(const llama_model & model, ggml_tensor * inp);
 };
 
 struct llm_build_gemma : public llm_graph_context {
@@ -547,40 +418,6 @@ struct llm_build_gptneox : public llm_graph_context {
     llm_build_gptneox(const llama_model & model, const llm_graph_params & params);
 };
 
-struct llm_build_granite_switch : public llm_graph_context {
-    llm_build_granite_switch(const llama_model & model, const llm_graph_params & params);
-
-private:
-    const llama_model & model;
-
-    ggml_tensor * build_switched_lora_delta(
-              ggml_tensor * lora_a,
-              ggml_tensor * lora_b,
-              ggml_tensor * cur,
-              ggml_tensor * ids);
-
-    ggml_tensor * build_switched_lora_mm(
-              ggml_tensor * w,
-              ggml_tensor * lora_a,
-              ggml_tensor * lora_b,
-              ggml_tensor * cur,
-              ggml_tensor * ids);
-
-    ggml_tensor * build_attention_layer(
-              ggml_tensor             * cur,
-              ggml_tensor             * inp_pos,
-              ggml_tensor             * adapter_ids,
-              llm_graph_input_attn_kv * inp_attn,
-        const int64_t                 n_embd_head,
-        const int                     il);
-
-    ggml_tensor * build_layer_ffn(
-              ggml_tensor       * cur,
-              ggml_tensor       * inpSA,
-              ggml_tensor       * adapter_ids,
-        const int                 il);
-};
-
 struct llm_build_granite : public llm_graph_context {
     llm_build_granite(const llama_model & model, const llm_graph_params & params);
 
@@ -589,7 +426,6 @@ private:
               ggml_tensor             * cur,
               ggml_tensor             * inp_pos,
               llm_graph_input_attn_kv * inp_attn,
-         llm_graph_input_attn_kv_iswa * inp_attn_swa,
         const llama_model             & model,
         const int64_t                 n_embd_head,
         const int                     il);
@@ -640,49 +476,12 @@ struct llm_build_jamba : public llm_build_mamba_base {
     llm_build_jamba(const llama_model & model, const llm_graph_params & params);
 };
 
-struct llm_build_k2_horizon : public llm_graph_context {
-    llm_build_k2_horizon(const llama_model & model, const llm_graph_params & params);
-
-    ggml_tensor * build_routed_value(const llama_layer & layer, ggml_tensor * cur, int il) const;
-};
-
-struct llm_build_eagle3 : public llm_graph_context {
-    llm_build_eagle3(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_dflash : public llm_graph_context {
-    llm_build_dflash(const llama_model & model, const llm_graph_params & params);
-
-private:
-    ggml_tensor * build_dspark_input(const llama_model & model, ggml_tensor * tokens, ggml_tensor * embeddings);
-    void build_dspark_mla(const llama_model & model);
-    void build_lilicorr_scores(const llama_model & model, ggml_tensor * tok_embd, ggml_tensor * anchors);
-};
-
-struct llm_build_raon1 : public llm_build_delta_net_base {
-    llm_build_raon1(const llama_model & model, const llm_graph_params & params);
-
-private:
-    ggml_tensor * helmert = nullptr;
-    ggml_tensor * identity = nullptr;
-    ggml_tensor * chart_base = nullptr;
-
-    ggml_tensor * build_rda_gate(ggml_tensor * x, ggml_tensor * ssm_a);
-    ggml_tensor * build_rda_layer(ggml_tensor * cur, const llama_layer & layer, llm_graph_input_rs * input, int il);
-    ggml_tensor * build_hc_pre(ggml_tensor * x, ggml_tensor * fn, ggml_tensor * scale, ggml_tensor * base,
-            ggml_tensor ** post, ggml_tensor ** comb, int il);
-    ggml_tensor * build_hc_post(ggml_tensor * x, ggml_tensor * branch, ggml_tensor * post, ggml_tensor * comb);
-    ggml_tensor * build_mla_layer(ggml_tensor * cur, const llama_layer & layer, llm_graph_input_attn_k * input, int il);
-    ggml_tensor * build_situ_ffn(ggml_tensor * cur, ggml_tensor * up, ggml_tensor * gate, ggml_tensor * down, int il);
-};
-
 struct llm_build_kimi_k3 : public llm_build_delta_net_base {
     llm_build_kimi_k3(const llama_model & model, const llm_graph_params & params);
 
     const llama_model & model;
 
     ggml_tensor * resi_stack = nullptr;
-    ggml_tensor * sparse_top_k = nullptr;
 
     void res_push(ggml_tensor * cur, int64_t n_embd, int64_t n_tokens);
     ggml_tensor * res_mix(ggml_tensor * cur, ggml_tensor * score_w, int64_t n_tokens, int il);
@@ -745,12 +544,6 @@ struct llm_build_kimi_linear : public llm_build_delta_net_base {
     const llama_model & model;
 };
 
-struct llm_build_lfm2_d1_omni : public llm_graph_context {
-    llm_build_lfm2_d1_omni(const llama_model & model, const llm_graph_params & params);
-    ggml_tensor * build_decision_head(const llama_model & model, ggml_tensor * inp,
-            llm_graph_input_attn_no_cache * inp_attn, ggml_tensor * inp_out_ids);
-};
-
 template <bool iswa>
 struct llm_build_lfm2 : public llm_graph_context {
     llm_build_lfm2(const llama_model & model, const llm_graph_params & params);
@@ -788,32 +581,6 @@ struct llm_build_mimo2_iswa : public llm_graph_context {
 
 struct llm_build_minicpm3 : public llm_graph_context {
     llm_build_minicpm3(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_zaya1 : public llm_graph_context {
-    llm_build_zaya1(const llama_model & model, const llm_graph_params & params);
-    ggml_tensor * build_cca_block(const llama_model & model, ggml_tensor * cur,
-            ggml_tensor * inp_pos, llm_graph_input_mem_hybrid * inp, int il);
-    ggml_tensor * build_router_moe(const llama_model & model, ggml_tensor * cur,
-            ggml_tensor *& router_state, int il);
-};
-
-struct llm_build_hrm_text : public llm_graph_context {
-    llm_build_hrm_text(const llama_model & model, const llm_graph_params & params);
-
-    ggml_tensor * build_stack(const llama_model & model, llm_graph_input_attn_kv * inp_attn,
-            ggml_tensor * inp_pos, ggml_tensor * cur, int slot_base) const;
-};
-
-struct llm_build_minimax_01 : public llm_graph_context {
-    llm_build_minimax_01(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_minimax_m3 : public llm_graph_context {
-    llm_build_minimax_m3(const llama_model & model, const llm_graph_params & params);
-
-    ggml_tensor * build_attn_msa_fa(ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
-            ggml_tensor * mask, int64_t groups, float scale, int il) const;
 };
 
 struct llm_build_minimax_m2 : public llm_graph_context {
@@ -854,31 +621,6 @@ struct llm_build_eurobert : public llm_graph_context {
 template <bool iswa>
 struct llm_build_olmo2 : public llm_graph_context {
     llm_build_olmo2(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_laguna : public llm_graph_context {
-    llm_build_laguna(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_ricursive : public llm_graph_context {
-    llm_build_ricursive(const llama_model & model, const llm_graph_params & params);
-};
-
-template<bool iswa>
-struct llm_build_mellum : public llm_graph_context {
-    llm_build_mellum(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_bailingmoe3 : public llm_build_delta_net_base {
-    llm_build_bailingmoe3(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_minicpm5_moe : public llm_graph_context {
-    llm_build_minicpm5_moe(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_muse_glimmer : public llm_graph_context {
-    llm_build_muse_glimmer(const llama_model & model, const llm_graph_params & params);
 };
 
 struct llm_build_muse_spark : public llm_graph_context {
@@ -947,97 +689,16 @@ struct llm_build_qwen2moe : public llm_graph_context {
     llm_build_qwen2moe(const llama_model & model, const llm_graph_params & params);
 };
 
-struct llm_build_metis16 : public llm_build_mamba_base {
-    llm_build_metis16(const llama_model & model, const llm_graph_params & params);
-
-private:
-    ggml_tensor * bank_k  = nullptr;
-    ggml_tensor * bank_vt = nullptr;
-    ggml_tensor * stream_mean(ggml_tensor * x) const;
-    ggml_tensor * hc_read(ggml_tensor * x, ggml_tensor * mix, ggml_tensor * read, ggml_tensor * norm, int p, ggml_tensor ** mixed, int il) const;
-    ggml_tensor * hc_write(ggml_tensor * mixed, ggml_tensor * write, ggml_tensor * update, int p) const;
-    ggml_tensor * mem_read(const llama_metis16_weights & model, ggml_tensor ** x) const;
-    void          mem_write(const llama_metis16_weights & model, ggml_tensor * x, ggml_tensor * summary,
-                            ggml_tensor * entropy, ggml_tensor * confidence, ggml_tensor * cont, int entry);
-    ggml_tensor * route_features(const llama_metis16_weights & model, ggml_tensor * state, ggml_tensor * summary,
-                                 ggml_tensor * diff, ggml_tensor * history) const;
-};
-
-struct llm_build_beam : public llm_graph_context {
-    llm_build_beam(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_inkling2 : public llm_graph_context {
-    llm_build_inkling2(const llama_model & model, const llm_graph_params & params);
-    ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
-    ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
-    ggml_tensor * convolve(
-            ggml_tensor * cur,
-            ggml_tensor * weight,
-            ggml_tensor * dynamic,
-            ggml_tensor * state,
-            ggml_tensor * history,
-            llm_graph_input_rs * inp,
-            int64_t offset);
-    ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const llama_inkling2_loop_layer & loop, int ctrl);
-
-protected:
-    // the helpers alone, a derived graph builds its own body
-    struct no_build {};
-    llm_build_inkling2(const llama_model & model, const llm_graph_params & params, no_build) :
-        llm_graph_context(params), model(model) {}
-
-    // the inputs and the token embeddings
-    ggml_tensor * build_inputs();
-    // cache slot il of physical layer ip; messages [LOOP_CTRL_COUNT, n_embd, n_tokens] are mixed into its inputs
-    ggml_tensor * build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
-            ggml_tensor * messages = nullptr, const llama_inkling2_loop_layer * loop = nullptr);
-    void build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks);
-
-    const llama_model & model;
-    llm_graph_input_mem_hybrid_iswa * inp = nullptr;
-    llm_graph_input_rs * recr = nullptr;
-
-    ggml_tensor * inp_out_ids = nullptr;
-    ggml_tensor * tau         = nullptr; // log-scaled positions
-
-    // the normalized state stacks of mix(), keyed by their tensors
-    ggml_tensor * mix_stack(const std::vector<ggml_tensor *> & list);
-    std::map<std::vector<ggml_tensor *>, ggml_tensor *> mix_stacks;
-
-    std::map<int64_t, ggml_tensor *> zero_sinks; // by head count
-};
-
-struct llm_build_inkling2_loop : public llm_build_inkling2 {
-    llm_build_inkling2_loop(const llama_model & model, const llm_graph_params & params);
-};
-
 struct llm_build_qwen2vl : public llm_graph_context {
     llm_build_qwen2vl(const llama_model & model, const llm_graph_params & params);
 };
 
 struct llm_build_qwen3 : public llm_graph_context {
     llm_build_qwen3(const llama_model & model, const llm_graph_params & params);
-
-protected:
-    explicit llm_build_qwen3(const llm_graph_params & params) : llm_graph_context(params) {}
-    ggml_tensor * build_backbone(const llama_model & model);
-};
-
-struct llm_build_vllm_decision2 : public llm_build_qwen3 {
-    llm_build_vllm_decision2(const llama_model & model, const llm_graph_params & params);
-
-private:
-    class input_decision;
-    ggml_tensor * build_head(const llama_model::decision2_head & head, ggml_tensor * hidden, input_decision * inp);
 };
 
 struct llm_build_qwen3moe : public llm_graph_context {
     llm_build_qwen3moe(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_sensenova_u1 : public llm_graph_context {
-    llm_build_sensenova_u1(const llama_model & model, const llm_graph_params & params);
 };
 
 struct llm_build_qwen3vl : public llm_graph_context {
@@ -1080,29 +741,6 @@ private:
     const llama_model & model;
 };
 
-struct llm_build_zonos3 : public llm_build_delta_net_base {
-    llm_build_zonos3(const llama_model & model, const llm_graph_params & params);
-
-private:
-    const llama_model & model;
-    ggml_tensor * bank = nullptr;
-
-    void attn_res_push(ggml_tensor * hidden);
-    ggml_tensor * attn_res_route(ggml_tensor * query, int layer);
-    ggml_tensor * build_layer_attn(llm_graph_input_attn_kv * input, ggml_tensor * hidden, ggml_tensor * position, int layer);
-    ggml_tensor * build_layer_ffn(ggml_tensor * hidden, int layer);
-};
-
-struct llm_build_clef : public llm_build_delta_net_base {
-    llm_build_clef(const llama_model & model, const llm_graph_params & params);
-private:
-    const llama_model & model;
-
-    ggml_tensor * build_layer_attn(llm_graph_input_attn_no_cache * inp,
-                                  ggml_tensor * cur, ggml_tensor * inp_pos, int il);
-    ggml_tensor * build_layer_attn_linear(ggml_tensor * cur, int il);
-};
-
 struct llm_build_qwen35 : public llm_build_delta_net_base {
     llm_build_qwen35(const llama_model & model, const llm_graph_params & params);
 private:
@@ -1113,8 +751,24 @@ private:
                         int * sections,
                         int   il);
 
+    ggml_tensor * build_layer_attn_linear(
+         llm_graph_input_rs * inp,
+                ggml_tensor * cur,
+                        int   il);
+
     ggml_tensor * build_layer_ffn(
                 ggml_tensor * cur,
+                        int   il);
+
+    ggml_tensor * build_norm_gated(
+                ggml_tensor * input,
+                ggml_tensor * weights,
+                ggml_tensor * gate,
+                        int   layer);
+
+    // returns pair of qkv, z
+    std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(
+                ggml_tensor * input,
                         int   il);
 
     const llama_model & model;
@@ -1203,53 +857,6 @@ struct llm_build_starcoder : public llm_graph_context {
     llm_build_starcoder(const llama_model & model, const llm_graph_params & params);
 };
 
-struct llm_build_dots3note : public llm_graph_context {
-    llm_build_dots3note(const llama_model & model, const llm_graph_params & params);
-};
-
-struct llm_build_hy_v4_hc : public llm_graph_context {
-protected:
-    using llm_graph_context::llm_graph_context;
-    struct hc_pre {
-        ggml_tensor * cur;
-        ggml_tensor * post;
-    };
-
-    hc_pre build_hc_pre(ggml_tensor * x, ggml_tensor * hc_fn, ggml_tensor * hc_scale,
-                       ggml_tensor * hc_base, int il) const;
-    ggml_tensor * build_hc_head(ggml_tensor * x, ggml_tensor * hc_fn, ggml_tensor * hc_scale,
-                               ggml_tensor * hc_base) const;
-};
-
-struct llm_build_hy_v4 : public llm_build_hy_v4_hc {
-    llm_build_hy_v4(const llama_model & model, const llm_graph_params & params);
-
-private:
-    ggml_tensor * build_attention(const llama_layer & layer, llm_graph_input_attn_k * inp_attn,
-                                 llm_graph_input_attn_k_dsa * inp_dsa, ggml_tensor * cur, ggml_tensor * inp_pos,
-                                 ggml_tensor *& top_k, float kq_scale, int il) const;
-};
-
-struct llm_build_hy_v4_flash : public llm_build_hy_v4_hc {
-    llm_build_hy_v4_flash(const llama_model & model, const llm_graph_params & params);
-
-private:
-    class llm_graph_input_pool;
-    llm_graph_input_pool * build_inp_pool(llm_graph_input_attn_k_dsa * inp_attn);
-    ggml_tensor * build_indexer_rope(ggml_tensor * x, ggml_tensor * pos, int64_t n_idx, float freq_base, int il) const;
-    ggml_tensor * build_pool_select(ggml_tensor * cur, ggml_tensor * qr, ggml_tensor * inp_pos, float freq_base,
-                                   const llama_layer & layer, llm_graph_input_attn_k_dsa * inp_attn,
-                                   llm_graph_input_pool * inp_pool, ggml_tensor * kq_mask, int il);
-    ggml_tensor * build_attention(const llama_model & model, llm_graph_input_attn_k_dsa * inp_attn,
-                                  llm_graph_input_pool * inp_pool, ggml_tensor * cur, ggml_tensor * inp_pos, int il);
-    ggml_tensor * build_engram(const llama_model & model, ggml_tensor * x, ggml_tensor * rows, ggml_tensor * valid, int il) const;
-    ggml_tensor * build_latent_moe(const llama_model & model, ggml_tensor * cur, int il) const;
-};
-
-struct llm_build_hy_v3 : public llm_graph_context {
-    llm_build_hy_v3(const llama_model & model, const llm_graph_params & params);
-};
-
 struct llm_build_step35_iswa : public llm_graph_context {
     llm_build_step35_iswa(const llama_model & model, const llm_graph_params & params);
 };
@@ -1289,8 +896,7 @@ struct llm_build_qwen4exp : public llm_build_delta_net_base {
                     ggml_tensor * w_up,
                     ggml_tensor * w_inject,
                     ggml_tensor ** inject,
-                            int   il,
-                    ggml_tensor * w_down_inject = nullptr);
+                            int   il);
 
         ggml_tensor * build_hc_combine(
                     ggml_tensor * residual,
@@ -1389,66 +995,14 @@ struct llm_build_qwen4exp : public llm_build_delta_net_base {
                             int * sections);
 
         // returns pair of qkv, z
+        std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(
+                    ggml_tensor * input,
+                            int   il);
+
         const llama_model & model;
 
 };
 
-struct llm_build_glm5_next : llm_build_delta_net_base {
-    llm_build_glm5_next(const llama_model & model, const llm_graph_params & params);
-    const llama_model & model;
-    class llm_graph_input_kpool;
-
-    // collapse the hc streams with per-stream weights
-    ggml_tensor * build_hc_pre(
-            ggml_tensor * x,
-            ggml_tensor * weights,
-            int il) const;
-
-    // mean over the hyper-connection streams: [n_embd, hc, n_tokens] -> [n_embd, n_tokens]
-    ggml_tensor * build_hc_mean(ggml_tensor * x) const;
-
-    // all outputs of the hc mix builder: cur is the collapsed input, post / comb feed build_hc_post
-    struct hc_pre {
-        ggml_tensor * cur;
-        ggml_tensor * post;
-        ggml_tensor * comb;
-    };
-
-    hc_pre build_hc_pre(
-            ggml_tensor * x,
-            ggml_tensor * hc_fn,
-            ggml_tensor * hc_scale,
-            ggml_tensor * hc_base,
-            int il) const;
-
-    ggml_tensor * build_hc_post(
-            ggml_tensor * x,
-            ggml_tensor * residual,
-            ggml_tensor * post,
-            ggml_tensor * comb) const;
-
-    ggml_tensor * build_hc_sinkhorn(
-            ggml_tensor * comb,
-            int il) const;
-
-    llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
-
-    ggml_tensor * build_kda_layer(ggml_tensor * cur, const llama_layer & layer,
-                                  llm_graph_input_rs * inp_rs,
-                                  int64_t d_conv, int64_t head_dim, int64_t n_head_kda,
-                                  int64_t d_inner, int64_t n_seq_tokens, int64_t n_seqs, int il);
-
-    ggml_tensor * build_kpool_select(ggml_tensor * cur, ggml_tensor * qr, const llama_layer & layer,
-                                     const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_kpool * inp_kpool, int il);
-
-    // attention output (cur) and the selection to carry to the next shared layer (sel)
-    struct dsa_out {
-        ggml_tensor * cur;
-        ggml_tensor * sel;
-    };
-
-    dsa_out build_dsa_layer(ggml_tensor * cur, const llama_layer & layer,
-                            const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_attn_k * inp_attn,
-                            llm_graph_input_kpool * inp_kpool, ggml_tensor * prev_sel, int il);
-
+struct llm_build_ergo : public llm_graph_context {
+    llm_build_ergo(const llama_model & model, const llm_graph_params & params);
 };

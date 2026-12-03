@@ -223,7 +223,6 @@ extern "C" {
     //
     // - token  : the token ids of the input (used when embd is NULL)
     // - embd   : token embeddings (i.e. float vector of size n_embd) (used when token is NULL)
-    //   Models reporting llama_model_supports_mixed_input() accept both arrays in llama_encode(). A row with
     //   token[i] == LLAMA_TOKEN_NULL uses embd[i]; all other rows use their token id and ignore the embedding row.
     // - pos    : the positions of the respective token in the sequence
     //            (if set to NULL, the token position will be tracked automatically by llama_encode/llama_decode)
@@ -631,7 +630,6 @@ extern "C" {
     LLAMA_API bool llama_model_has_decoder(const struct llama_model * model);
 
     // Whether the encoder accepts a batch of interleaved token IDs and externally prepared embeddings.
-    LLAMA_API bool llama_model_supports_mixed_input(const struct llama_model * model);
 
     // For encoder-decoder models, this function returns id of the token that must be provided
     // to the decoder to start generating output sequence. For other models, it returns -1.
@@ -1157,7 +1155,6 @@ extern "C" {
     LLAMA_API llama_token llama_vocab_mask(const struct llama_vocab * vocab); // mask
 
     // Model-specific tokens excluded from sampling. The returned pointer belongs to the vocabulary.
-    LLAMA_API const llama_token * llama_vocab_get_suppress_tokens(const struct llama_vocab * vocab, int32_t * n_suppress_tokens);
 
     LLAMA_API bool llama_vocab_get_add_bos(const struct llama_vocab * vocab);
     LLAMA_API bool llama_vocab_get_add_eos(const struct llama_vocab * vocab);

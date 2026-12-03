@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "options.h"
+#include "dense-homes.h"
 #include "../llama-ext.h"
 #include "ggml-ssd/host/room.h"
 #if defined(__APPLE__) || defined(_WIN32)
@@ -118,7 +119,9 @@ llama_ssd_options * llama_ssd_options_for_auxiliary_context(const llama_ssd_opti
     try {
         auto debug = options->debug;
         debug.trace = debug.profile = false;
-        return new llama_ssd_options{options->settings, std::move(debug), {}, false};
+        auto settings = options->settings;
+        settings.clear_model_expert_sources();
+        return new llama_ssd_options{std::move(settings), std::move(debug), {}, false};
     } catch (const std::bad_alloc &) {
         return nullptr;
     }
@@ -146,9 +149,11 @@ llama_ssd_options * llama_ssd_options_with_expert_sources(const llama_ssd_option
 }
 
 llama_ssd_host_fit_limits llama_ssd_host_fit(const llama_ssd_options * options,
-        uint64_t planned_device_commit, uint64_t caller_cap) {
+        uint64_t planned_device_commit, uint64_t caller_cap, uint64_t host_work) {
     uint64_t envelope = UINT64_MAX;
     uint64_t system = UINT64_MAX;
+    uint64_t system_shortage = 0;
+    uint64_t envelope_shortage = 0;
 #if defined(__linux__)
     GGML_UNUSED(planned_device_commit);
     ssd::host::room measured;
@@ -169,9 +174,9 @@ llama_ssd_host_fit_limits llama_ssd_host_fit(const llama_ssd_options * options,
     if (!native.limits(process_limits, false)) {
         throw std::runtime_error("cannot read the process envelope for automatic SSD weight placement");
     }
-    envelope = process_limits.placement_room(planned_device_commit);
+    envelope = process_limits.placement_room(planned_device_commit, &envelope_shortage);
 #endif
-    if (!llama_ssd_host_room_after_device_fit(system, planned_device_commit)) {
+    if (!llama_ssd_host_room_after_device_fit(system, planned_device_commit, &system_shortage)) {
         system = UINT64_MAX;
         if (std::min(caller_cap, envelope) == UINT64_MAX) {
             throw std::runtime_error("cannot read live host memory for automatic SSD weight placement");
@@ -184,8 +189,27 @@ llama_ssd_host_fit_limits llama_ssd_host_fit(const llama_ssd_options * options,
             ledger.margin = std::max(ledger.reserve, uint64_t(*headroom) << 20);
         }
     }
-    const auto limits = ledger.fit_room(system, envelope, caller_cap);
-    return {limits.preferred, limits.hard};
+    const auto limits = ledger.fit_room(system, envelope, caller_cap, host_work, system_shortage, envelope_shortage);
+    return {limits.preferred, limits.hard, limits.preferred_shortage};
+}
+
+uint64_t llama_ssd_device_commit_room(const llama_ssd_options * options, uint64_t pending_bytes) {
+#if defined(_WIN32)
+    const auto owner = host_owner();
+    const auto client = owner->make_client();
+    if (!client) {
+        return 0;
+    }
+    const auto * reserve = options ? options->settings.integer("vram.reserve_mib") : nullptr;
+    const auto * headroom = options ? options->settings.integer("host.headroom_mib") : nullptr;
+    const auto room = llama_dense_homes::commit_room({client.value.get(),
+            ssd::host::add(pending_bytes, (reserve ? *reserve : 0) << 20), 0, 0, (headroom ? *headroom : 0) << 20});
+    return room ? room->spare : 0;
+#else
+    GGML_UNUSED(options);
+    GGML_UNUSED(pending_bytes);
+    return UINT64_MAX;
+#endif
 }
 
 bool llama_ssd_check_environment(char * error, size_t size) {

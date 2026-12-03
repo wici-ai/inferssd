@@ -53,16 +53,10 @@ def test_a_dense_model_takes_the_ssd_launch(tmp_path, platform, backends):
     argv = list(result.argv)
     # The engine maps the model and puts its layers on the GPU; nothing locks or copies it.
     assert "--mmap" in argv and "--no-mmap" not in argv and "--mlock" not in argv
-    if platform == "linux":
-        assert argv[argv.index("-ngl") + 1] == "99"
-        assert argv[argv.index("-c") + 1] == "0"
-        assert argv[argv.index("--fit") + 1] == "off"
-    else:
-        assert argv[argv.index("-ngl") + 1] == "auto"
-        assert "-c" not in argv
-        assert argv[argv.index("--fit") + 1] == "on"
-    # A pass reads none of the model's weights: no prompt in one pass.
-    assert argv[argv.index("-b") + 1] == argv[argv.index("-ub") + 1] == "512"
+    assert argv[argv.index("-ngl") + 1] == "auto"
+    assert argv[argv.index("--fit") + 1] == "on"
+    assert argv[argv.index("--ssd-weight-auto-host-bytes") + 1] == str(8 << 30)
+    assert not {"-c", "-b", "-ub", "--ssd-expert-fit-defaults"} & set(argv)
     settings = Path(argv[argv.index("--ssd-settings") + 1])
     assert settings.name.endswith("settings.ssd") and "--ssd-telemetry" in argv
     # No routed experts: no expert source, and no mapped experts to leave unread.
@@ -97,6 +91,6 @@ def test_a_dense_model_keeps_its_batch_sizes_with_a_strategy(tmp_path):
     result = resolved(inputs, spec, adapter, out, "linux")
     assert result.code == 0
     argv = list(result.argv)
-    # The strategy ran (its server arguments are there) and kept the batch sizes.
+    # The strategy ran and leaves batch sizes to the native dense fitter.
     assert argv[-2:] == ["--ctx-checkpoints", "1"]
-    assert argv[argv.index("-b") + 1] == argv[argv.index("-ub") + 1] == "512"
+    assert not {"-b", "-ub", "--ssd-expert-fit-defaults"} & set(argv)

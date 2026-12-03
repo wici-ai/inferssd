@@ -32,8 +32,6 @@ try {
   $python = Join-Path $package 'python\python.exe'
   & $python -I -X utf8 (Join-Path $PSScriptRoot 'check-package-windows.py') $package $work
   if ($LASTEXITCODE -ne 0) { throw 'Relocated package checks failed.' }
-  & (Join-Path $package 'bin\inferssd.exe') llama completion --help | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw 'Relocated completion tool failed.' }
   $listing = $manifest | Select-Object *
   $listing | Add-Member -Force -NotePropertyName url -NotePropertyValue ([Uri]$archivePath).AbsoluteUri
   $listPath = Join-Path $work 'latest.json'
@@ -47,8 +45,6 @@ try {
   if ($LASTEXITCODE -ne 0 -or $version.label -ne $manifest.label) { throw 'Installed package version mismatch.' }
   & $installed serve --help | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'Installed command failed.' }
-  & $installed llama version
-  if ($LASTEXITCODE -ne 0) { throw 'Installed llama.cpp runtime failed.' }
   if (Test-Path -LiteralPath (Join-Path $work 'developer-tools-called')) { throw 'Installation or runtime called a developer tool.' }
   Write-Output 'Precompiled package relocated, installed and ran without developer tools.'
 } finally {

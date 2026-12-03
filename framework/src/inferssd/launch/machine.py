@@ -2,10 +2,9 @@
 """The machine characteristics an executed launch derives its strategy from.
 
 An executed launch checks that the per-user characteristics describe this
-machine and the model drive. Automatic generic SSD streaming can use the
-live OS facts and current saved measurements. Other launches measure what
-is missing or stale and save it for later. A file named with ``--machine``
-is used as it is and never measured.
+machine and the model drive. It measures what is missing or stale and
+saves the measurements for later. A file named with ``--machine`` is used
+as it is and never measured.
 
 Profiling never stops a launch: a probe that is missing or fails is reported
 and its section recorded as failed, and the strategy leaves out what it cannot

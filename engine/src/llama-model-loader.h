@@ -87,7 +87,6 @@ struct llama_model_loader {
     static const int TENSOR_DUPLICATED      = 1 << 1;
     static const int TENSOR_SKIP            = 1 << 2;
     static const int TENSOR_SKIP_IF_VIRTUAL = 1 << 3;
-    static const int TENSOR_NO_SCALE        = 1 << 4; // this weight has no matmul dequantization scale
 
     int n_kv      = 0;
     int n_tensors = 0;
@@ -116,7 +115,6 @@ struct llama_model_loader {
     bool no_alloc;
     bool ssd_weights_dense_only = false;
     size_t ssd_weight_budget = 0;
-    const struct llama_model_ssd_index * user_ssd_index = nullptr;
     const struct ggml_ssd_weights * shared_ssd_weights = nullptr;
 
     llama_files files;
@@ -219,8 +217,6 @@ struct llama_model_loader {
     const llama_tensor_weight & require_weight(const char * name) const;
 
     struct ggml_tensor * get_tensor_meta(const char * name) const;
-
-    const int64_t * get_tensor_shape(const std::string & name) const;
 
     struct ggml_tensor * require_tensor_meta(const std::string & name) const;
 

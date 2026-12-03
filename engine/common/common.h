@@ -460,8 +460,12 @@ struct common_params {
     std::shared_ptr<llama_ssd_options> ssd_options;
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
-    int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
-    int32_t n_ubatch              =   512; // physical batch size for prompt processing (must be >=32 to use BLAS)
+    static constexpr int32_t default_batch = 2048;
+    static constexpr int32_t default_ubatch = 512;
+    int32_t n_batch               = default_batch;  // logical batch size for prompt processing (must be >=32 to use BLAS)
+    int32_t n_ubatch              = default_ubatch; // physical batch size for prompt processing (must be >=32 to use BLAS)
+    bool batch_explicit           = false;
+    bool ubatch_explicit          = false;
     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
     int32_t n_parallel            =     1; // number of parallel sequences to decode
@@ -490,6 +494,7 @@ struct common_params {
     // margin per device in bytes for fitting parameters to free memory:
     std::vector<size_t> fit_params_target = std::vector<size_t>(llama_max_devices(), 1024 * 1024*1024);
 
+    bool main_gpu_explicit = false;
     bool split_mode_explicit = false;
     enum llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER; // how to split the model across GPUs
 
@@ -600,7 +605,8 @@ struct common_params {
     uint32_t ssd_expert_ubatch_default = 0;
     std::string ssd_expert_place_costs;
     // Selected projector and embedded companion weights for the actual load path.
-    std::function<std::optional<common_ssd_projector_placement>(const std::vector<common_ssd_device_room> &)> ssd_projector_fit;
+    std::function<std::optional<common_ssd_projector_placement>(
+        const std::vector<common_ssd_device_room> &, uint64_t device_commit_room)> ssd_projector_fit;
     bool defer_experts     = false; // defer expert mmap residency
 
     bool single_turn       = false; // single turn chat conversation

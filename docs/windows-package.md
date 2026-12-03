@@ -39,7 +39,6 @@ containing:
   handles and exit status to the package's own Python.
 - `bin/inferssd-server.exe`, CPU/SSD probes (and the GPU memory probe with CUDA), engine DLLs,
   the Vulkan loader or the CUDA runtime, and Visual C++ runtimes.
-- `bin/llama-*.exe`: inference and utility tools from the same engine build.
 - `python/`: pinned python-build-standalone CPython3.12 with the framework and hash-pinned Hub
   client dependencies. No package installation happens on the user's machine.
 - `engine-resources.json`: paths relative to the package, including templates and probes.

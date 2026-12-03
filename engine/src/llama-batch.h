@@ -17,17 +17,6 @@ struct llama_ubatch {
         return b_equal_seqs != 0;
     }
 
-    uint32_t n_text_tokens() const {
-        if (!token || !embd) {
-            return token ? n_tokens : 0;
-        }
-        uint32_t count = 0;
-        for (uint32_t i = 0; i < n_tokens; ++i) {
-            count += token[i] != LLAMA_TOKEN_NULL;
-        }
-        return count;
-    }
-
     // typical for M-RoPE cases:
     //   0 - sequential position of the tokens/embeddings in the sequence
     //   1 - y position in the image
@@ -71,15 +60,12 @@ struct llama_ubatch {
         std::vector<llama_seq_id>   seq_id_unq;
         std::vector<int32_t>        seq_idx;
         std::vector<int8_t>         output;
-        std::vector<int32_t>        decision_order;
-        std::vector<int32_t>        batch_rows;
 
         std::vector<llama_seq_id> seq_id_data;
     };
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
-    const int32_t * decision_order = nullptr; // optional per-token decision order
 };
 
 // a helper for sanitizing, fulfilling and splitting a batch
@@ -95,10 +81,7 @@ public:
             const llama_memory_i * memory,
             uint32_t n_embd,
             uint32_t n_seq_max,
-            bool output_all,
-            const int32_t * decision_order = nullptr,
-            bool paired_embeddings = false,
-            bool record_rows = false);
+            bool output_all);
 
     const llama_batch & get_batch() const;
 
@@ -141,9 +124,6 @@ private:
     void ubatch_print(const llama_ubatch & ubatch, int debug);
 
     llama_batch batch;
-    const int32_t * decision_order = nullptr;
-    bool paired_embeddings = false;
-    bool record_rows = false;
 
     // only for debugging purposes
     const llama_vocab * vocab;

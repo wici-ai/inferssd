@@ -1145,32 +1145,61 @@ struct common_init_result::impl {
 
 llama_model * common_fit_and_load_model(common_params & params, llama_context_params & cparams,
         const llama_model * share_ssd_with, uint64_t companion_weight_bytes) {
-    auto initial_context = cparams;
+    auto requested_context = cparams;
     const auto split = std::vector<float>(std::begin(params.tensor_split), std::end(params.tensor_split));
     const auto overrides = params.tensor_buft_overrides;
     const auto paths = params.model.get_paths();
     const auto * shared_weights = llama_model_ssd_weights(share_ssd_with);
+    const bool batch_explicit = params.batch_explicit || params.n_batch != common_params::default_batch ||
+        cparams.n_batch != uint32_t(params.n_batch);
+    const bool ubatch_explicit = params.ubatch_explicit || params.n_ubatch != common_params::default_ubatch ||
+        cparams.n_ubatch != uint32_t(params.n_ubatch);
+    const bool automatic_device = params.n_gpu_layers == llama_model_default_params().n_gpu_layers &&
+        std::all_of(split.begin(), split.end(), [](float value) { return value == 0; }) &&
+        (overrides.empty() || (!overrides[0].pattern && !overrides[0].buft));
+    auto apply_expert_batch_defaults = [&] {
+        if (!batch_explicit && params.ssd_expert_batch_default) {
+            const auto effective_physical = requested_context.n_ubatch ?
+                std::min(requested_context.n_batch, requested_context.n_ubatch) : requested_context.n_batch;
+            requested_context.n_batch = std::max(params.ssd_expert_batch_default, ubatch_explicit ? effective_physical : 0u);
+        }
+        if (!ubatch_explicit && params.ssd_expert_ubatch_default) {
+            requested_context.n_ubatch = std::min(requested_context.n_batch, params.ssd_expert_ubatch_default);
+        }
+    };
+    if (llama_ssd_options_has_experts(requested_context.ssd_options)) {
+        apply_expert_batch_defaults();
+    }
     std::map<ggml_backend_dev_t, uint64_t> load_limits;
-    bool may_infer_experts = params.ssd_auto_experts && llama_ssd_options_can_infer_experts(params.ssd_options.get()) &&
-        params.use_mmap && !params.use_mlock && !params.check_tensors && params.lora_adapters.empty() &&
-        (params.n_parallel == 1 || params.ssd_auto_parallel) &&
-        params.split_mode != LLAMA_SPLIT_MODE_ROW && params.split_mode != LLAMA_SPLIT_MODE_TENSOR;
-    for (;;) {
-        auto mparams = common_model_params_to_llama(params);
-        bool fitted = false;
+    auto mparams = llama_model_default_params();
+    bool fitted = false;
+    auto measure = [&](const llama_context_params & requested) -> common_ssd_weight_plan {
+        cparams = requested;
+        std::copy(split.begin(), split.end(), params.tensor_split);
+        params.tensor_buft_overrides = overrides;
+        mparams = common_model_params_to_llama(params);
+        fitted = false;
         if (params.fit_params) {
             fitted = common_fit_params(paths, &mparams, &cparams,
                 params.tensor_split, params.tensor_buft_overrides.data(), params.fit_params_target.data(),
                 params.fit_params_min_ctx, params.verbosity >= 4 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
                 params.ssd_weight_auto_host_bytes, load_limits) == COMMON_PARAMS_FIT_STATUS_SUCCESS;
         }
-        uint32_t next_batch = cparams.n_batch;
-        uint32_t next_ubatch = cparams.n_ubatch;
-        try {
-            common_ssd_weight_plan weight_plan{};
-            if (params.ssd_weight_auto_host_bytes) {
-                weight_plan = common_auto_weight_plan(params, mparams, cparams, companion_weight_bytes);
-            }
+        return params.ssd_weight_auto_host_bytes ? common_auto_weight_plan(params, mparams, cparams, companion_weight_bytes) :
+            common_ssd_weight_plan{};
+    };
+    bool may_infer_experts = params.ssd_auto_experts && llama_ssd_options_can_infer_experts(params.ssd_options.get()) &&
+        params.use_mmap && !params.use_mlock && !params.check_tensors && params.lora_adapters.empty() &&
+        (params.n_parallel == 1 || params.ssd_auto_parallel) &&
+        params.split_mode != LLAMA_SPLIT_MODE_ROW && params.split_mode != LLAMA_SPLIT_MODE_TENSOR;
+    auto can_stage = [&](const common_ssd_weight_plan & plan) {
+        return (load_limits.empty() || fitted) && (!plan.stream || plan.staging_bytes >= COMMON_SSD_MIN_STAGING_BYTES);
+    };
+    constexpr unsigned max_device_refits = 8;
+    unsigned device_refits = 0;
+    try {
+        for (;;) {
+            auto weight_plan = measure(requested_context);
             if (may_infer_experts && (params.defer_experts || params.ssd_weight_budget || weight_plan.expert_pressure)) {
                 may_infer_experts = false;
                 const auto sources = llama_ssd_grouped_expert_sources(paths, mparams);
@@ -1181,74 +1210,69 @@ llama_model * common_fit_and_load_model(common_params & params, llama_context_pa
                     params.defer_experts = true;
                     params.warmup = false;
                     params.n_parallel = 1;
-                    initial_context.n_seq_max = 1;
-                    initial_context.ssd_options = selected;
-                    if (params.ssd_expert_batch_default) {
-                        initial_context.n_batch = params.n_batch = params.ssd_expert_batch_default;
-                    }
-                    if (params.ssd_expert_ubatch_default) {
-                        initial_context.n_ubatch = params.n_ubatch = std::min(initial_context.n_batch,
-                            params.ssd_expert_ubatch_default);
-                    }
-                    cparams = initial_context;
-                    std::copy(split.begin(), split.end(), params.tensor_split);
-                    params.tensor_buft_overrides = overrides;
+                    requested_context.n_seq_max = 1;
+                    requested_context.ssd_options = selected;
+                    apply_expert_batch_defaults();
                     LOG_INF("%s: using grouped SSD experts from %zu model shard(s) with one sequence\n", __func__, sources.size());
                     continue;
                 }
             }
-            if (params.ssd_weight_auto_host_bytes) {
-                if (weight_plan.stream && weight_plan.staging_bytes < COMMON_SSD_MIN_STAGING_BYTES) {
-                    throw common_ssd_staging_unavailable(
-                        "insufficient available host memory for the native SSD weight buffers after placement");
+            if (!can_stage(weight_plan)) {
+                auto fit_batch = [&](common_ssd_batch batch) {
+                    auto candidate = requested_context;
+                    candidate.n_batch = batch.logical;
+                    candidate.n_ubatch = batch.physical;
+                    weight_plan = measure(candidate);
+                    return can_stage(weight_plan);
+                };
+                if (!params.fit_params || !common_ssd_refit_batch({requested_context.n_batch, requested_context.n_ubatch},
+                        batch_explicit, ubatch_explicit, llama_prefill_ubatch_search, fit_batch)) {
+                    LOG_ERR("%s: insufficient available host memory for the native SSD weight buffers after placement\n", __func__);
+                    return nullptr;
                 }
+                requested_context.n_batch = cparams.n_batch;
+                requested_context.n_ubatch = cparams.n_ubatch;
+                LOG_INF("%s: fitted automatic SSD prompt batch to %u logical, %u physical tokens\n",
+                    __func__, cparams.n_batch, cparams.n_ubatch);
+            }
+            if (params.ssd_weight_auto_host_bytes) {
                 mparams.ssd_weight_budget = weight_plan.staging_bytes;
-                params.n_batch = cparams.n_batch;
-                params.n_ubatch = cparams.n_ubatch;
             }
             llama_ssd_device_shortfall shortfall;
             llama_model_ptr model(llama_model_load_paths_shared_weights(paths, mparams, &shortfall, shared_weights));
-            const bool may_refit_device = fitted && params.ssd_weight_auto_host_bytes &&
-                params.n_gpu_layers == llama_model_default_params().n_gpu_layers;
+            const bool may_refit_device = fitted && params.ssd_weight_auto_host_bytes && automatic_device;
             const auto & startup = weight_plan.wddm_startup;
             if (model && may_refit_device && weight_plan.stream && startup.device) {
-                // The driver and loader have now charged the resident weights. Recheck only the
-                // outstanding context and staging work before handing an unreclaimable model to the context.
+                // Resident weights have been charged. Recheck the outstanding context work and minimum staging ring.
                 const auto live = llama_ssd_host_fit(cparams.ssd_options, startup.device_work_bytes,
-                    *params.ssd_weight_auto_host_bytes);
-                if (!startup.fits(live.preferred)) {
-                    LOG_WRN("%s: WDDM commit leaves %" PRIu64 " MiB for %" PRIu64 " MiB of host work and SSD staging after device work\n",
-                        __func__, live.preferred >> 20, startup.host_work_bytes >> 20);
-                    shortfall.device = startup.device;
-                    shortfall.free_bytes = startup.device_fit_bytes - 1;
+                    *params.ssd_weight_auto_host_bytes, startup.host_work_bytes + COMMON_SSD_MIN_STAGING_BYTES);
+                if (live.preferred_shortage) {
+                    LOG_WRN("%s: WDDM commit is short by %" PRIu64 " bytes for outstanding host and device work\n",
+                        __func__, live.preferred_shortage);
+                    shortfall = {startup.device, startup.device_room_after_shortage(live.preferred_shortage)};
                     model.reset();
                 }
             }
-            auto dev = shortfall.device;
-            if (model || !dev || !may_refit_device) {
+            if (model) {
+                params.n_batch = cparams.n_batch;
+                params.n_ubatch = cparams.n_ubatch;
                 return model.release();
             }
-            if (!common_ssd_refit_device(load_limits, dev, shortfall.free_bytes)) {
+            const auto dev = shortfall.device;
+            if (!dev || !may_refit_device) {
                 return nullptr;
             }
+            if (device_refits == max_device_refits || !common_ssd_refit_device(load_limits, dev, shortfall.free_bytes)) {
+                LOG_ERR("%s: automatic SSD device placement could not fit within the measured room\n", __func__);
+                return nullptr;
+            }
+            ++device_refits;
             LOG_WRN("%s: retrying automatic SSD placement with %s capped at %" PRIu64 " MiB after a live device shortfall\n",
                     __func__, ggml_backend_dev_name(dev), load_limits.at(dev) >> 20);
-        } catch (const common_ssd_staging_unavailable & error) {
-            next_batch = next_ubatch = params.fit_params ? common_ssd_refit_ubatch(cparams.n_batch, cparams.n_ubatch) : 0;
-            if (!next_batch) {
-                LOG_ERR("%s: %s\n", __func__, error.what());
-                return nullptr;
-            }
-            LOG_WRN("%s: %s; retrying with prompt batch and micro-batch of %u tokens\n", __func__, error.what(), next_batch);
-        } catch (const std::runtime_error & error) {
-            LOG_ERR("%s: %s\n", __func__, error.what());
-            return nullptr;
         }
-        std::copy(split.begin(), split.end(), params.tensor_split);
-        params.tensor_buft_overrides = overrides;
-        cparams = initial_context;
-        cparams.n_batch = next_batch;
-        cparams.n_ubatch = next_ubatch;
+    } catch (const std::runtime_error & error) {
+        LOG_ERR("%s: %s\n", __func__, error.what());
+        return nullptr;
     }
 }
 
@@ -1598,11 +1622,11 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.split_mode      = params.split_mode;
     mparams.tensor_split    = params.tensor_split;
     mparams.check_tensor_split = llama_ssd_options_has_experts(params.ssd_options.get());
-    // A default SSD launch uses one visible GPU of the backend its GPU tier runs on, with routed experts or
-    // without: a model without them homes its layers' matrices for one GPU (llama_dense_homes). That backend
-    // is built from the CUDA sources and registers as CUDA, or as ROCm when HIP builds it (GGML_CUDA_NAME).
-    // Explicit layer placement is opt-in.
-    if (params.ssd_enabled && !params.split_mode_explicit &&
+    // Keep eligible devices available when native fitting chooses the SSD
+    // placement. Unfitted SSD launches keep their single-device default.
+    const bool fit_ssd_devices = params.fit_params && (params.ssd_weight_auto_host_bytes || params.ssd_weight_budget) &&
+        !params.main_gpu_explicit && params.main_gpu == llama_model_default_params().main_gpu;
+    if (params.ssd_enabled && !fit_ssd_devices && !params.split_mode_explicit &&
             params.devices.empty() && params.split_mode == LLAMA_SPLIT_MODE_LAYER &&
             std::none_of(std::begin(params.tensor_split), std::end(params.tensor_split), [](float w) { return w != 0; })) {
         for (const char * name : { "CUDA", "ROCm" }) {

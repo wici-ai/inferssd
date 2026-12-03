@@ -330,7 +330,6 @@ static std::vector<size_t> unicode_regex_split_custom_gpt2(const std::string & t
 }
 
 // LLAMA3 system regex: "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
-template<bool k2_horizon = false>
 static std::vector<size_t> unicode_regex_split_custom_llama3(const std::string & text, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets; // store the offset of each word
     bpe_offsets.reserve(offsets.size()); // Reserve memory for the approximate size
@@ -351,15 +350,6 @@ static std::vector<size_t> unicode_regex_split_custom_llama3(const std::string &
 
         auto _get_flags = [&] (const size_t pos) -> unicode_cpt_flags {
             return (offset_ini <= pos && pos < offset_end) ? unicode_cpt_flags_from_cpt(cpts[pos]) : unicode_cpt_flags{};
-        };
-
-        auto is_letter = [&](const size_t pos) {
-            const auto flags = _get_flags(pos);
-            if constexpr (k2_horizon) {
-                const uint32_t cpt = _get_cpt(pos);
-                return flags.is_letter || flags.is_accent_mark || cpt == 0x200C || cpt == 0x200D;
-            }
-            return bool(flags.is_letter);
         };
 
         size_t _prev_end = offset_ini;
@@ -386,11 +376,6 @@ static std::vector<size_t> unicode_regex_split_custom_llama3(const std::string &
             // regex: (?i:'s|'t|'re|'ve|'m|'ll|'d) // case insensitive
             if (cpt == '\'' && pos+1 < offset_end) {
                 uint32_t cpt_next = unicode_tolower(_get_cpt(pos+1));
-                if constexpr (k2_horizon) {
-                    if (cpt_next == 0x017F) {
-                        cpt_next = 's';
-                    }
-                }
                 if (cpt_next == 's' || cpt_next == 't' || cpt_next == 'm' || cpt_next == 'd') {
                     pos += _add_token(pos+2);
                     continue;
@@ -406,11 +391,11 @@ static std::vector<size_t> unicode_regex_split_custom_llama3(const std::string &
                 }
             }
 
-            // K2 Horizon additionally includes marks and joiners in letter runs.
+            // regex: [^\r\n\p{L}\p{N}]?\p{L}+
             if (!(cpt == '\r' || cpt == '\n' || flags.is_number)) {
-                if (is_letter(pos) || is_letter(pos+1)) {
+                if (flags.is_letter || _get_flags(pos+1).is_letter) {  // one or more letters
                     pos++;
-                    while (is_letter(pos)) {
+                    while (_get_flags(pos).is_letter) {
                         pos++;
                     }
                     _add_token(pos);
@@ -932,178 +917,6 @@ static std::vector<size_t> unicode_regex_split_custom_newlines(const std::string
     return bpe_offsets;
 }
 
-// regex:  ?[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+| ?(?:(?:(?![\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff])\p{L})\p{M}*)+(?: (?:(?:(?![\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff])\p{L})\p{M}*)+)*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
-// Raon-1 mini: CJK runs are split from other letters, letter runs keep marks and can span one space, digits are grouped by 3 from the right
-static std::vector<size_t> unicode_regex_split_custom_raon(const std::string & text, const std::vector<size_t> & offsets) {
-    std::vector<size_t> bpe_offsets;
-    bpe_offsets.reserve(offsets.size());
-
-    const auto cpts = unicode_cpts_from_utf8(text);
-
-    size_t start = 0;
-    for (auto offset : offsets) {
-        const size_t offset_ini = start;
-        const size_t offset_end = start + offset;
-        assert(offset_end <= cpts.size());
-        start = offset_end;
-
-        static const uint32_t OUT_OF_RANGE = 0xFFFFFFFF;
-        auto _get_cpt = [&] (const size_t pos) -> uint32_t {
-            return (offset_ini <= pos && pos < offset_end) ? cpts[pos] : OUT_OF_RANGE;
-        };
-
-        auto _get_flags = [&] (const size_t pos) -> unicode_cpt_flags {
-            return (offset_ini <= pos && pos < offset_end) ? unicode_cpt_flags_from_cpt(cpts[pos]) : unicode_cpt_flags{};
-        };
-
-        // [\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]
-        auto _is_cjk = [&] (const size_t pos) -> bool {
-            const uint32_t cpt = _get_cpt(pos);
-            return (0x4e00 <= cpt && cpt <= 0x9fa5) || (0x3040 <= cpt && cpt <= 0x30ff);
-        };
-
-        // (?![CJK])\p{L}
-        auto _is_letter = [&] (const size_t pos) -> bool {
-            return _get_flags(pos).is_letter && !_is_cjk(pos);
-        };
-
-        // [^\s\p{L}\p{N}]
-        auto _is_punct = [&] (const size_t pos) -> bool {
-            if (pos < offset_ini || offset_end <= pos) {
-                return false;
-            }
-            const auto flags = _get_flags(pos);
-            return !flags.is_whitespace && !flags.is_letter && !flags.is_number;
-        };
-
-        size_t _prev_end = offset_ini;
-        auto _add_token = [&] (const size_t end) -> size_t {
-            assert(_prev_end <= end && end <= offset_end);
-            size_t len = end - _prev_end;
-            if (len > 0) {
-                bpe_offsets.push_back(len);
-            }
-            _prev_end = end;
-            return len;
-        };
-
-        for (size_t pos = offset_ini; pos < offset_end; ) {
-            const uint32_t cpt = _get_cpt(pos);
-            const auto flags = _get_flags(pos);
-
-            // the CJK, letter and punctuation alternatives accept one optional leading space
-            size_t pos2 = pos + (cpt == ' ');
-
-            // regex: ' ?[CJK]+'
-            if (_is_cjk(pos2)) {
-                do {
-                    pos2++;
-                } while (_is_cjk(pos2));
-                pos += _add_token(pos2);
-                continue;
-            }
-
-            // regex: ' ?(?:(?:(?![CJK])\p{L})\p{M}*)+(?: (?:(?:(?![CJK])\p{L})\p{M}*)+)*'
-            if (_is_letter(pos2)) {
-                while (true) {
-                    pos2++;
-                    while (_get_flags(pos2).is_accent_mark) {
-                        pos2++;
-                    }
-                    if (_is_letter(pos2)) {
-                        continue;
-                    }
-                    // a single space joins two letter runs
-                    if (_get_cpt(pos2) == ' ' && _is_letter(pos2 + 1)) {
-                        pos2++;
-                        continue;
-                    }
-                    break;
-                }
-                pos += _add_token(pos2);
-                continue;
-            }
-
-            // regex: '\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))' - groups of three from the right
-            if (flags.is_number) {
-                size_t digit_start = pos;
-                size_t digit_count = 0;
-
-                // Count consecutive digits
-                while (_get_flags(pos).is_number && pos < offset_end) {
-                    digit_count++;
-                    pos++;
-                }
-
-                // Split based on total length modulo 3
-                size_t remainder = digit_count % 3;
-                size_t current = digit_start;
-
-                // Emit leading 1-2 digits if needed
-                if (remainder > 0) {
-                    _add_token(current + remainder);
-                    current += remainder;
-                }
-
-                // Emit groups of 3
-                while (current < digit_start + digit_count) {
-                    _add_token(current + 3);
-                    current += 3;
-                }
-                continue;
-            }
-
-            // regex: ' ?[^\s\p{L}\p{N}]+[\r\n/]*'
-            if (_is_punct(pos2)) {
-                do {
-                    pos2++;
-                } while (_is_punct(pos2));
-                uint32_t cpt2 = _get_cpt(pos2);
-                while (cpt2 == '\r' || cpt2 == '\n' || cpt2 == '/') {
-                    cpt2 = _get_cpt(++pos2);
-                }
-                pos += _add_token(pos2);
-                continue;
-            }
-
-            // regex: '\s*[\r\n]+'
-            size_t num_whitespaces = 0;
-            size_t last_end_r_or_n = 0;
-            while (_get_flags(pos + num_whitespaces).is_whitespace) {
-                const uint32_t cpt2 = _get_cpt(pos + num_whitespaces);
-                if (cpt2 == '\r' || cpt2 == '\n') {
-                    last_end_r_or_n = pos + num_whitespaces + 1;
-                }
-                num_whitespaces++;
-            }
-            if (last_end_r_or_n > 0) {
-                pos = last_end_r_or_n;
-                _add_token(pos);
-                continue;
-            }
-
-            // regex: '\s+(?!\S)'
-            if (num_whitespaces > 1 && _get_cpt(pos + num_whitespaces) != OUT_OF_RANGE) {
-                pos += num_whitespaces - 1;
-                _add_token(pos);
-                continue;
-            }
-
-            // regex: '\s+'
-            if (num_whitespaces > 0) {
-                pos += num_whitespaces;
-                _add_token(pos);
-                continue;
-            }
-
-            // no matches
-            _add_token(++pos);
-        }
-    }
-
-    return bpe_offsets;
-}
-
 static std::vector<size_t> unicode_regex_split_custom(const std::string & text, const std::string & regex_expr, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
 
@@ -1113,8 +926,6 @@ static std::vector<size_t> unicode_regex_split_custom(const std::string & text, 
             regex_expr == "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" ||
             regex_expr == "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
         bpe_offsets = unicode_regex_split_custom_llama3(text, offsets);
-    } else if (regex_expr == unicode_k2_horizon_pattern) {
-        bpe_offsets = unicode_regex_split_custom_llama3<true>(text, offsets);
     } else if (
            regex_expr == "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
         bpe_offsets = unicode_regex_split_custom_qwen2(text, offsets);
@@ -1132,9 +943,6 @@ static std::vector<size_t> unicode_regex_split_custom(const std::string & text, 
         // Splits digits into groups of 3 from the right (e.g., 1234567 -> 1, 234, 567)
         // TODO: Revisit this regex, in case there are any subtle tokenization differences with the original regex.
         bpe_offsets = unicode_regex_split_custom_afmoe(text, offsets);
-    } else if (regex_expr == " ?[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+| ?(?:(?:(?![\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff])\\p{L})\\p{M}*)+(?: (?:(?:(?![\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff])\\p{L})\\p{M}*)+)*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
-        // Raon-1 mini: must match the LLAMA_VOCAB_PRE_TYPE_RAON regex in llama-vocab.cpp byte for byte
-        bpe_offsets = unicode_regex_split_custom_raon(text, offsets);
     }
 
     return bpe_offsets;
@@ -1182,92 +990,6 @@ std::vector<uint32_t> unicode_cpts_normalize_nfd(const std::vector<uint32_t> & c
         const uint32_t cpt = cpts[i];
         auto it = std::upper_bound(unicode_ranges_nfd.begin(), unicode_ranges_nfd.end(), cpt, comp) - 1;
         result[i] = (it->first <= cpt && cpt <= it->last) ? it->nfd : cpt;
-    }
-    return result;
-}
-
-static uint8_t unicode_canonical_class(uint32_t cpt) {
-    const auto it = unicode_combining_class.find(cpt);
-    return it == unicode_combining_class.end() ? 0 : it->second;
-}
-
-static void unicode_canonical_decompose(uint32_t cpt, std::vector<uint32_t> & result, std::vector<uint32_t> & pending) {
-    pending.push_back(cpt);
-    while (!pending.empty()) {
-        cpt = pending.back();
-        pending.pop_back();
-        // Hangul syllables use algorithmic decomposition (UAX #15).
-        if (cpt >= 0xAC00 && cpt < 0xAC00 + 11172) {
-            const uint32_t index = cpt - 0xAC00;
-            result.push_back(0x1100 + index / 588);
-            result.push_back(0x1161 + (index % 588) / 28);
-            if (index % 28) {
-                result.push_back(0x11A7 + index % 28);
-            }
-            continue;
-        }
-        const auto it = unicode_decomposition.find(cpt);
-        if (it == unicode_decomposition.end()) {
-            result.push_back(cpt);
-            continue;
-        }
-        if (it->second.second) {
-            pending.push_back(it->second.second);
-        }
-        pending.push_back(it->second.first);
-    }
-}
-
-static uint32_t unicode_canonical_compose(uint32_t first, uint32_t second) {
-    if (first >= 0x1100 && first < 0x1100 + 19 && second >= 0x1161 && second < 0x1161 + 21) {
-        return 0xAC00 + ((first - 0x1100) * 21 + second - 0x1161) * 28;
-    }
-    if (first >= 0xAC00 && first < 0xAC00 + 11172 && (first - 0xAC00) % 28 == 0 && second > 0x11A7 && second < 0x11A7 + 28) {
-        return first + second - 0x11A7;
-    }
-    const auto it = unicode_composition.find((uint64_t(first) << 32) | second);
-    return it == unicode_composition.end() ? 0 : it->second;
-}
-
-std::vector<uint32_t> unicode_cpts_normalize_nfc(const std::vector<uint32_t> & cpts) {
-    std::vector<uint32_t> decomposed;
-    decomposed.reserve(cpts.size());
-    std::vector<uint32_t> pending;
-    for (const uint32_t cpt : cpts) {
-        unicode_canonical_decompose(cpt, decomposed, pending);
-    }
-
-    // Sort each run of combining marks; equal classes retain their order.
-    for (size_t i = 0; i < decomposed.size();) {
-        if (unicode_canonical_class(decomposed[i]) == 0) {
-            ++i;
-        }
-        const size_t begin = i;
-        while (i < decomposed.size() && unicode_canonical_class(decomposed[i]) != 0) {
-            ++i;
-        }
-        std::stable_sort(decomposed.begin() + begin, decomposed.begin() + i, [](uint32_t a, uint32_t b) {
-            return unicode_canonical_class(a) < unicode_canonical_class(b);
-        });
-    }
-
-    std::vector<uint32_t> result;
-    result.reserve(decomposed.size());
-    size_t starter = 0;
-    uint8_t previous_class = 0;
-    for (const uint32_t cpt : decomposed) {
-        const uint8_t current_class = unicode_canonical_class(cpt);
-        const uint32_t composite = !result.empty() && (previous_class == 0 || previous_class < current_class)
-            ? unicode_canonical_compose(result[starter], cpt) : 0;
-        if (composite) {
-            result[starter] = composite;
-        } else {
-            if (current_class == 0) {
-                starter = result.size();
-            }
-            result.push_back(cpt);
-            previous_class = current_class;
-        }
     }
     return result;
 }
@@ -1359,10 +1081,6 @@ bool unicode_cpt_is_han(uint32_t cpt) {
 }
 
 std::vector<std::string> unicode_regex_split(const std::string & text, const std::vector<std::string> & regex_exprs, bool byte_encode) {
-    if (text.empty()) {
-        return {};
-    }
-
     // unicode categories
     static const std::map<std::string, int> k_ucat_enum = {
         { "\\p{N}", unicode_cpt_flags::NUMBER },

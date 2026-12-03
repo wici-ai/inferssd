@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "runtime.h"
+#include "cpu-weights.h"
 #include "../gpu/provider.h"
 #include "../platform/file.h"
 #include "../telemetry/telemetry.h"
@@ -8,7 +9,7 @@
 namespace ssd { namespace stream {
 
 const ggml_backend_sched_ssd_hooks runtime::hooks_{
-    2, sizeof(ggml_backend_sched_ssd_hooks),
+    3, sizeof(ggml_backend_sched_ssd_hooks),
     [](void * p, const ggml_tensor * t) { return static_cast<runtime *>(p)->stream_home(t); },
     [](void * p, ggml_backend_t b, const ggml_tensor * const * weights, ggml_tensor * const * copies, int n) {
         return static_cast<runtime *>(p)->stream_place(b, weights, copies, n);
@@ -19,7 +20,15 @@ const ggml_backend_sched_ssd_hooks runtime::hooks_{
         std::lock_guard<std::mutex> lock(r.mutex_); r.phase_ = phase >= 0 && phase <= 2 ? phase : 0; },
     [](void * p, ggml_backend_sched_ssd_copy_stats * out) { auto & r = *static_cast<runtime *>(p);
         std::lock_guard<std::mutex> lock(r.mutex_); *out = r.stats_; },
-    [](void * p) { static_cast<runtime *>(p)->refresh_file_room(); }
+    [](void * p) { static_cast<runtime *>(p)->refresh_file_room(); },
+    [](void * p, ggml_backend_t backend, ggml_backend_t cpu, ggml_tensor * op,
+            const ggml_ssd_matmul_backend * provider, size_t rows, ggml_status * status) {
+        const auto & services = static_cast<runtime *>(p)->services_;
+        const auto result = ggml_ssd_matmul_stream(backend, cpu, op, provider, rows, services.host,
+                                                   services.gpu_reserve_bytes);
+        *status = result.status;
+        return result.completed;
+    }
 };
 
 runtime::~runtime() {

@@ -4,7 +4,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 #include "ggml-ssd/host/arbiter.h"
-#include "ggml-ssd/io/read-ring.h"
+#include "ggml-ssd/io/expert-reads.h"
 #include "ggml-ssd/platform/file.h"
 #include "ggml-ssd/platform/memory.h"
 #include "ggml-ssd/store/source.h"
@@ -88,7 +88,6 @@ struct weight_state {
     std::atomic<uint64_t> cache_hit_bytes{0};
     std::atomic<uint64_t> indexed_expert_read_calls{0};
     std::atomic<uint64_t> indexed_expert_read_bytes{0};
-    std::atomic<uint64_t> routed_weight_cache_calls{0};
 };
 
 struct weight_read {
@@ -102,7 +101,7 @@ struct weight_read {
 // owns the ring; every batch has relinquished its destination before return.
 class weight_reader {
 public:
-    bool read(weight_state & state, int fd, const weight_read * ranges, size_t count, bool indexed_expert = false) {
+    bool read(weight_state & state, int fd, const weight_read * ranges, size_t count) {
         profile_timer serialization(state.profile_enabled ? &state.profile.reader_serialization_wait_ns : nullptr);
         std::lock_guard<std::mutex> lock(mutex);
         serialization.stop();
@@ -115,7 +114,7 @@ public:
             }
             ring = std::move(native);
         }
-        if (!read_batches(*ring, state, fd, ranges, count, indexed_expert)) {
+        if (!read_batches(*ring, state, fd, ranges, count)) {
             ring.reset();
             return false;
         }
@@ -125,8 +124,7 @@ public:
 private:
     static constexpr unsigned depth = 4;
 
-    static bool read_batches(ssd::io::read_ring & ring, weight_state & state, int fd, const weight_read * ranges, size_t count,
-            bool indexed_expert) {
+    static bool read_batches(ssd::io::read_ring & ring, weight_state & state, int fd, const weight_read * ranges, size_t count) {
         // The lock serializes this interval across batches sharing the reader. It
         // includes queue, submission and reaping time, plus any completion waits.
         profile_timer service(state.profile_enabled ? &state.profile.reader_service_ns : nullptr);
@@ -181,10 +179,6 @@ private:
                 }
                 state.read_bytes.fetch_add(uint64_t(completion.res), std::memory_order_relaxed);
                 state.read_calls.fetch_add(1, std::memory_order_relaxed);
-                if (indexed_expert) {
-                    state.indexed_expert_read_calls.fetch_add(1, std::memory_order_relaxed);
-                    state.indexed_expert_read_bytes.fetch_add(uint64_t(completion.res), std::memory_order_relaxed);
-                }
                 ++completed;
             }
         }
@@ -457,6 +451,10 @@ struct owned_weights {
     weight_state state;
     weight_read_cache cache;
     weight_reader reader;
+    // The ordinary GGML routed op owns its verified expert reads through the
+    // grouped expert I/O implementation. Dense operands keep their own cache.
+    std::mutex expert_io_mutex;
+    ssd::io::expert_ring expert_io;
 };
 
 class arena {
@@ -877,13 +875,12 @@ void ggml_ssd_node_free(struct ggml_ssd_node * node) {
             GGML_LOG_INFO("InferSSD SSD I/O {\"direct_read_calls\":%" PRIu64 ",\"direct_read_bytes\":%" PRIu64
                 ",\"cache_hit_calls\":%" PRIu64 ",\"cache_hit_bytes\":%" PRIu64
                 ",\"indexed_expert_read_calls\":%" PRIu64 ",\"indexed_expert_read_bytes\":%" PRIu64
-                ",\"routed_weight_cache_calls\":%" PRIu64
+                ",\"routed_weight_cache_calls\":0"
                 ",\"peak_weight_bytes\":%zu,\"peak_staging_weight_bytes\":%zu,\"peak_cached_weight_bytes\":%zu"
                 ",\"weight_budget_bytes\":%zu,\"staged_gpu_matmuls\":%" PRIu64 ",\"staged_gpu_weight_bytes\":%" PRIu64 "%s}\n", calls,
                 state.read_bytes.load(std::memory_order_relaxed), hits, state.cache_hit_bytes.load(std::memory_order_relaxed),
                 state.indexed_expert_read_calls.load(std::memory_order_relaxed),
                 state.indexed_expert_read_bytes.load(std::memory_order_relaxed),
-                state.routed_weight_cache_calls.load(std::memory_order_relaxed),
                 state.peak_weights.load(std::memory_order_relaxed), state.peak_staging_weights.load(std::memory_order_relaxed),
                 state.peak_cached_weights.load(std::memory_order_relaxed),
                 state.budget, node->batch_matmuls, node->batch_weight_bytes, profile_json);
@@ -894,25 +891,6 @@ void ggml_ssd_node_free(struct ggml_ssd_node * node) {
 
 struct ggml_tensor * ggml_ssd_node_tensor(struct ggml_ssd_node * stage) {
     return &stage->node;
-}
-
-bool ggml_ssd_node_try_batch(ggml_ssd_node * stage, ggml_tensor * bound, const ggml_ssd_batch * batch) {
-    if (!stage->weights.host || bound != &stage->node || bound->src[0] != &stage->sources[0] ||
-            !batch->compute(batch->backend, bound, stage->weights.data, stage->weights.size(),
-                stage->weights.host, batch->device_reserve)) {
-        return false;
-    }
-    ++stage->batch_matmuls;
-    stage->batch_weight_bytes += ggml_nbytes(bound->src[0]);
-    return true;
-}
-
-void * ggml_ssd_node_blas_workspace(struct ggml_ssd_node * stage, size_t bytes) {
-    const size_t mask = arena_alignment - 1;
-    if (bytes > SIZE_MAX - mask || !stage->expert.ensure((bytes + mask) & ~mask, false)) {
-        return nullptr;
-    }
-    return stage->expert.data;
 }
 
 static bool prepare_channel_tile(ggml_ssd_node * stage, size_t bytes) {
@@ -1120,32 +1098,37 @@ void ggml_ssd_experts_read(ggml_ssd_node * stage, const ggml_tensor * tensor,
         return;
     }
     const auto base_offset = source.resolve ? file->file_offset(base, 0, ggml_nbytes(base)) : 0;
-    std::array<weight_read, GGML_SSD_EXPERT_BATCH_SIZE> ranges{};
-    std::array<size_t, GGML_SSD_EXPERT_BATCH_SIZE> prefixes{}, positions{}, ends{};
+    std::array<ssd::io::expert_read, GGML_SSD_EXPERT_BATCH_SIZE> ranges{};
+    std::array<size_t, GGML_SSD_EXPERT_BATCH_SIZE> positions{}, ends{};
     size_t total = 0;
     for (int i = 0; i < count; ++i) {
         const size_t begin = size_t(experts[i]) * tensor->nb[2] + size_t(first_row) * tensor->nb[1];
         const uint64_t offset = file->file_offset(tensor, begin, bytes);
+        uint64_t resolved = offset, skip = 0;
+        size_t block = bytes;
+        int fd = file->fd;
         if (source.resolve) {
-            const uint64_t relative = offset - base_offset;
-            const size_t skip = relative % base->nb[2];
+            // A GGML expert view can start partway through the indexed
+            // matrix. Resolve the original expert, then bound the row tile.
+            const uint64_t relative = offset >= base_offset ? offset - base_offset : UINT64_MAX;
             const uint64_t expert = relative / base->nb[2];
-            uint64_t resolved = 0;
-            size_t block = 0;
-            int fd = -1;
-            if (offset < base_offset || expert >= uint64_t(base->ne[2]) || bytes > base->nb[2] - skip ||
+            skip = relative % base->nb[2];
+            if (offset < base_offset || expert >= uint64_t(base->ne[2]) ||
                     !source.resolve(source.userdata, base->name, int(expert), base->nb[2], base->ne[2], &fd, &resolved, &block) ||
                     fd != file->expert_fd || block != base->nb[2] || resolved != offset - skip) {
-                GGML_LOG_ERROR("InferSSD routed rows are outside the verified expert extent for %s\n", base->name);
+                GGML_LOG_ERROR("InferSSD could not resolve the verified expert extent for %s\n", base->name);
                 stage->failed = true;
                 return;
             }
         }
-        prefixes[i] = size_t(offset % file->alignment);
+        const size_t alignment = std::max(file->alignment, size_t(SSD_EXPERT_READ_UNIT));
+        if (!ssd::io::expert_subrange(fd, resolved, block, skip, bytes, ranges[i], alignment)) {
+            GGML_LOG_ERROR("InferSSD routed rows are outside the verified expert extent for %s\n", base->name);
+            stage->failed = true;
+            return;
+        }
         positions[i] = total;
-        const size_t logical = bytes + prefixes[i];
-        ranges[i] = {nullptr, offset - prefixes[i], logical, GGML_PAD(logical, file->alignment)};
-        total += GGML_PAD(logical, arena_alignment);
+        total += GGML_PAD(ranges[i].range.nbytes, arena_alignment);
         ends[i] = total;
     }
     while (count > 0 && !stage->expert.ensure(ends[count - 1])) {
@@ -1157,21 +1140,40 @@ void ggml_ssd_experts_read(ggml_ssd_node * stage, const ggml_tensor * tensor,
         stage->failed = true;
         return;
     }
-    for (int i = 0; i < count; ++i) {
-        ranges[i].dest = stage->expert.data + positions[i];
-    }
-    // The ordinary CPU op batches only selected rows from the same immutable
-    // source and ring as other expert consumers. The dense cache owns no expert rows.
-    auto & state = file->weights->state;
-    if (!source.resolve) { state.routed_weight_cache_calls.fetch_add(count, std::memory_order_relaxed); }
-    const bool read = source.resolve ? file->weights->reader.read(state, file->expert_fd, ranges.data(), count, true) :
-        file->read_ranges(ranges.data(), count, stage->expert.host);
-    if (!read) {
+
+    auto & owner = *file->weights;
+    auto & state = owner.state;
+    auto & ring = owner.expert_io;
+    std::lock_guard<std::mutex> lock(owner.expert_io_mutex);
+    try {
+        if (!ring.initialized()) {
+            const auto initialized = ring.init(ssd::io::expert_ring_depth, false);
+            if (!initialized) { throw std::runtime_error(initialized.error); }
+        }
+        ring.read_batch(count, [&](size_t i) {
+            return std::make_pair(ranges[i], stage->expert.data + positions[i]);
+        }, [&](size_t i, int32_t completed) {
+            if (!ranges[i].complete(completed)) {
+                GGML_LOG_ERROR("InferSSD expert read at %" PRIu64 " was incomplete (%d bytes)\n",
+                    ranges[i].range.offset, completed);
+                stage->failed = true;
+                return;
+            }
+            state.read_calls.fetch_add(1, std::memory_order_relaxed);
+            state.read_bytes.fetch_add(uint64_t(completed), std::memory_order_relaxed);
+            if (source.resolve) {
+                state.indexed_expert_read_calls.fetch_add(1, std::memory_order_relaxed);
+                state.indexed_expert_read_bytes.fetch_add(uint64_t(completed), std::memory_order_relaxed);
+            }
+        });
+    } catch (const std::exception & error) {
+        GGML_LOG_ERROR("InferSSD expert I/O: %s\n", error.what());
         stage->failed = true;
-        return;
     }
-    for (int i = 0; i < count; ++i) {
-        stage->expert_data[i] = ranges[i].dest + prefixes[i];
+    if (!stage->failed) {
+        for (int i = 0; i < count; ++i) {
+            stage->expert_data[i] = stage->expert.data + positions[i] + ranges[i].data_offset;
+        }
     }
 }
 
@@ -1241,4 +1243,86 @@ ggml_ssd_node_status ggml_ssd_node_prepare(struct ggml_ssd_node * stage, struct 
         stage->node.src[i] = &src;
     }
     return GGML_SSD_NODE_READY;
+}
+
+ggml_ssd_matmul_result ggml_ssd_matmul_stream(ggml_backend_t backend, ggml_backend_t cpu,
+        ggml_tensor * op, const ggml_ssd_matmul_backend * provider, size_t max_rows, void * host,
+        uint64_t device_reserve) {
+    const ggml_ssd_matmul_result refused{false, GGML_STATUS_SUCCESS};
+    auto * owner = weights_for(op);
+    if (!owner || !host || !max_rows || !provider || !provider->compute ||
+            !op->src[0] || !op->src[1] || !op->src[1]->data || !op->data) {
+        return refused;
+    }
+    using stage_ptr = std::unique_ptr<ggml_ssd_node, decltype(&ggml_ssd_node_free)>;
+    stage_ptr stage(new (std::nothrow) ggml_ssd_node(*owner, static_cast<ssd::host::context_client *>(host)),
+                    ggml_ssd_node_free);
+    if (!stage) {
+        return refused;
+    }
+    auto weight = *op->src[0];
+    auto output = *op;
+    output.src[0] = &weight;
+    const size_t rows = op->ne[0];
+    const size_t row_bytes = weight.nb[1];
+    if (row_bytes == 0) {
+        return refused;
+    }
+    max_rows = std::min(max_rows, ggml_ssd_payload_budget(op) / row_bytes);
+    if (max_rows == 0) {
+        return refused;
+    }
+
+    for (size_t first = 0; first < rows; ) {
+        size_t count = std::min(max_rows, rows - first);
+        weight.data = static_cast<char *>(op->src[0]->data) + first * row_bytes;
+        output.data = static_cast<char *>(op->data) + first * op->nb[0];
+        size_t workspace = 0;
+        for (;;) {
+            weight.ne[1] = output.ne[0] = count;
+            const size_t needed = provider->workspace ? provider->workspace(&output) : 0;
+            const size_t mask = arena_alignment - 1;
+            size_t room = 0;
+            if (needed <= SIZE_MAX - mask && ggml_ssd_node_staging_room(&output, &room)) {
+                workspace = (needed + mask) & ~mask;
+                if (workspace <= room) {
+                    const auto bound = ggml_ssd_node_prepare(stage.get(), &output);
+                    if (bound == GGML_SSD_NODE_FAILED) {
+                        return {true, GGML_STATUS_FAILED};
+                    }
+                    if (bound == GGML_SSD_NODE_READY) {
+                        break;
+                    }
+                }
+            }
+            if (count == 1) {
+                return refused;
+            }
+            count /= 2;
+            max_rows = count;
+        }
+
+        auto * ready = ggml_ssd_node_tensor(stage.get());
+        const bool scratch_ready = workspace == 0 || stage->expert.ensure(workspace, false);
+        const ggml_ssd_matmul_tile tile{stage->weights.data, stage->weights.size(),
+            workspace && scratch_ready ? stage->expert.data : nullptr, host, device_reserve};
+        if (!scratch_ready || !provider->compute(backend, ready, &tile)) {
+            // A complete resident operand can be replayed without I/O. After
+            // a partial accelerated multiply, replay the whole original op so
+            // every output uses the same CPU arithmetic.
+            if (first != 0 || count != rows) {
+                return refused;
+            }
+            ggml_cgraph resident{};
+            resident.size = resident.n_nodes = 1;
+            resident.nodes = &ready;
+            return {true, ggml_backend_graph_compute(cpu, &resident)};
+        }
+        first += count;
+    }
+    if (ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+        ++stage->batch_matmuls;
+        stage->batch_weight_bytes += rows * row_bytes;
+    }
+    return {true, GGML_STATUS_SUCCESS};
 }

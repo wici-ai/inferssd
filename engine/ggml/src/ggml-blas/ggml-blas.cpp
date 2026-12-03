@@ -23,7 +23,6 @@ struct ggml_backend_blas_context {
     int n_threads = GGML_DEFAULT_N_THREADS;
     std::unique_ptr<char[]> work_data;
     size_t work_size = 0;
-    ggml_ssd_blas ssd_provider{};
 #ifndef GGML_USE_OPENMP
     std::vector<std::future<void>> tasks;
 #endif
@@ -78,8 +77,7 @@ static void ggml_backend_blas_mul_mat(ggml_backend_blas_context * ctx, struct gg
 
                 const int min_cols_per_thread = 4096;
                 const int min_rows_per_thread = std::max((int)(min_cols_per_thread/ne00), 1);
-                // The caller already owns a CPU threadpool and its other threads
-                // are at a barrier. Convert in place without starting new tasks.
+                // The shared stream already admitted this bounded workspace.
                 const int n_threads = caller_workspace ? 1 :
                     std::max(std::min(ctx->n_threads, (int)(ne01/min_rows_per_thread)), 1);
 
@@ -148,7 +146,7 @@ static void ggml_backend_blas_mul_mat(ggml_backend_blas_context * ctx, struct gg
                         ne1, ne01, ne10,
                         1.0f,   y, ne10,
                                 x, ne00,
-                        0.0f,   d, ne01);
+                        0.0f,   d, nb1/sizeof(float));
         }
     }
 }
@@ -446,11 +444,14 @@ static bool ggml_backend_blas_device_supports_op(ggml_backend_dev_t dev, const s
     GGML_UNUSED(dev);
 }
 
+static size_t ggml_backend_blas_ssd_rows(ggml_backend_t backend, const ggml_tensor * op, bool) {
+    return op->op == GGML_OP_MUL_MAT && !op->src[2] &&
+        ggml_is_matrix(op) && ggml_is_matrix(op->src[0]) && ggml_is_matrix(op->src[1]) &&
+        op->nb[0] == sizeof(float) && op->nb[1] % sizeof(float) == 0 &&
+        ggml_backend_supports_op(backend, op) ? op->ne[0] : 0;
+}
+
 static size_t ggml_backend_blas_ssd_workspace(const ggml_tensor * op) {
-    if (op->op != GGML_OP_MUL_MAT || op->src[2] || !ggml_is_contiguous(op) ||
-            !ggml_backend_blas_device_supports_op(nullptr, op)) {
-        return SIZE_MAX;
-    }
     if (op->src[0]->type == GGML_TYPE_F32) {
         return 0;
     }
@@ -458,17 +459,16 @@ static size_t ggml_backend_blas_ssd_workspace(const ggml_tensor * op) {
     return elements <= SIZE_MAX / sizeof(float) ? size_t(elements) * sizeof(float) : SIZE_MAX;
 }
 
-static void ggml_backend_blas_ssd_compute(ggml_backend_t backend, ggml_tensor * op, void * workspace) {
-    ggml_backend_blas_mul_mat(static_cast<ggml_backend_blas_context *>(backend->context), op, workspace);
+static bool ggml_backend_blas_ssd_compute(ggml_backend_t backend, ggml_tensor * op,
+        const ggml_ssd_matmul_tile * tile) {
+    ggml_backend_blas_mul_mat(static_cast<ggml_backend_blas_context *>(backend->context), op, tile->workspace);
+    return true;
 }
 
-static const ggml_ssd_blas * ggml_backend_blas_ssd_provider(ggml_backend_t backend) {
-    if (!ggml_backend_is_blas(backend)) {
-        return nullptr;
-    }
-    auto * ctx = static_cast<ggml_backend_blas_context *>(backend->context);
-    ctx->ssd_provider = {backend, ggml_backend_blas_ssd_workspace, ggml_backend_blas_ssd_compute};
-    return &ctx->ssd_provider;
+static const ggml_ssd_matmul_backend * ggml_backend_blas_ssd_provider() {
+    static const ggml_ssd_matmul_backend provider{
+        false, ggml_backend_blas_ssd_rows, ggml_backend_blas_ssd_workspace, ggml_backend_blas_ssd_compute, nullptr};
+    return &provider;
 }
 
 static bool ggml_backend_blas_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
@@ -528,7 +528,7 @@ static void * ggml_backend_blas_get_proc_address(ggml_backend_reg_t reg, const c
     if (std::strcmp(name, "ggml_backend_set_n_threads") == 0) {
         return (void *)ggml_backend_blas_set_n_threads;
     }
-    if (std::strcmp(name, "ggml_backend_blas_ssd_provider") == 0) {
+    if (std::strcmp(name, "ggml_backend_ssd_matmul_provider") == 0) {
         return (void *)ggml_backend_blas_ssd_provider;
     }
     return NULL;

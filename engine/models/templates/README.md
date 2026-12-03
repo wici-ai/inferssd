@@ -6,28 +6,9 @@ keep that model's license. Each is listed below with its source and revision; ad
 | File | Source | Revision | License |
 | --- | --- | --- | --- |
 | `deepseek-ai-DeepSeek-V4.jinja` | `models/templates/deepseek-ai-DeepSeek-V4.jinja` in [nisparks/llama.cpp](https://github.com/nisparks/llama.cpp) | `95dba05e650b` | MIT (NOTICE entry 2) |
-| `deepseek-ai-DeepSeek-V4-Flash.jinja` | [DeepSeek V4 template in ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/models/templates/deepseek-ai-DeepSeek-V4.jinja) | `441d0459869d` | MIT |
-| `deepseek-ai-DeepSeek-V4-Flash-0731.jinja` | [DeepSeek V4 Flash 0731 template in ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/models/templates/deepseek-ai-DeepSeek-V4-Flash-0731.jinja) | `441d0459869d` | MIT |
 | `deepseek-ai-DeepSeek-V4.1.jinja` | `chat_template.jinja` in [deepseek-ai/DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | `314113f8a7da` | MIT, Copyright (c) 2023 DeepSeek |
 | `muse-spark.jinja` | `chat_template.jinja` in [meta-models/Muse-Spark-Open-816B-A42B](https://huggingface.co/meta-models/Muse-Spark-Open-816B-A42B) | `0fb02478b025` | Muse model license |
 | `unsloth-Qwen3.6-35B-A3B.jinja` | The chat template in [unsloth/Qwen3.6-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) | `a483e9e6cbd5` | Apache-2.0 |
 | `Qwen-Qwen3.8-Flash-Next.jinja` | `chat_template.jinja` in [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | `812d96e10a0d` | qwen-community-1.0 |
 | `unsloth-Qwen3.8-Flash-Next.jinja` | The chat template in the GGUF files of [unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) | Not recorded | qwen-community-1.0 |
 | `bartowski-Qwen3.8-Flash-Next.jinja` | The chat template in the GGUF files of [bartowski/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF) | Not recorded | qwen-community-1.0 |
-| `Zyphra-ZONOS3-Mini-tts.jinja` | [Zonos3 TTS template in ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/models/templates/Zyphra-ZONOS3-Mini-tts.jinja) | `441d0459869d` | MIT |
-
-## Templates imported from llama.cpp
-
-The links identify the checked upstream source at `441d0459869d`. See the
-llama.cpp entry in [NOTICE](../../../NOTICE) for upstream distribution terms.
-
-| File | Upstream source |
-| --- | --- |
-| `Kimi-K3.jinja` | [Kimi-K3.jinja](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/models/templates/Kimi-K3.jinja), with the final blank line omitted |
-| `MiniMax-M1.jinja` | [MiniMax-M1.jinja](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/models/templates/MiniMax-M1.jinja) |
-| `MiniMaxAI-MiniMax-Music3-tts.jinja` | [MiniMaxAI-MiniMax-Music3-tts.jinja](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/models/templates/MiniMaxAI-MiniMax-Music3-tts.jinja) |
-| `hexgrad-Kokoro-82M-tts.jinja` | [hexgrad-Kokoro-82M-tts.jinja](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/models/templates/hexgrad-Kokoro-82M-tts.jinja) |
-| `n4ze3m-tiny-voca-tts.jinja` | [n4ze3m-tiny-voca-tts.jinja](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/models/templates/n4ze3m-tiny-voca-tts.jinja) |
-| `poolside-Laguna-S-2.1.jinja` | [poolside-Laguna-S-2.1.jinja](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/models/templates/poolside-Laguna-S-2.1.jinja) |
-| `poolside-Laguna-XS-2.1.jinja` | [poolside-Laguna-XS-2.1.jinja](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/models/templates/poolside-Laguna-XS-2.1.jinja) |
-| `poolside-Laguna-XS.2.jinja` | [poolside-Laguna-XS.2.jinja](https://github.com/ggml-org/llama.cpp/blob/441d0459869d534e94919e61c2193b4b7e8ef4a4/models/templates/poolside-Laguna-XS.2.jinja) |

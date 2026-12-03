@@ -306,27 +306,6 @@ def test_serve_passes_the_hub_file_and_projector_to_the_owned_launch(ready_app, 
     assert launch.call_args.args[0].no_ssd_experts
 
 
-@pytest.mark.parametrize("flag", ["--embedding", "--reranking"])
-def test_serve_forwards_the_requested_api_mode(ready_app, monkeypatch, flag):
-    launch = Mock(return_value=0)
-    monkeypatch.setattr(command.typed_command, "run", launch)
-    assert main(["serve", "-m", str(ready_app), flag]) == 0
-    assert command.typed_command.inputs(launch.call_args.args[0]).extra == (flag,)
-
-
-@pytest.mark.parametrize("flag", ["--model-draft", "--spec-draft-model"])
-def test_serve_forwards_a_local_draft_model(ready_app, monkeypatch, flag):
-    draft = ready_app.with_name("draft model.gguf")
-    draft.write_bytes(b"GGUF")
-    launch = Mock(return_value=0)
-    monkeypatch.setattr(command.typed_command, "run", launch)
-    assert main(["serve", "-m", str(ready_app), flag, str(draft)]) == 0
-    assert command.typed_command.inputs(launch.call_args.args[0]).extra == (
-        "--spec-draft-model",
-        str(draft),
-    )
-
-
 def test_generic_hf_model_reuses_the_native_owned_launch(ready_app, monkeypatch):
     launch = Mock(return_value=0)
     download = Mock(return_value=hub.Download(ready_app))
@@ -340,7 +319,6 @@ def test_generic_hf_model_reuses_the_native_owned_launch(ready_app, monkeypatch)
                 "owner/model:q8_0",
                 "-hff",
                 "sub dir/model.gguf",
-                "--embedding",
                 "--no-mmproj",
                 "--context",
                 "512",
@@ -358,7 +336,6 @@ def test_generic_hf_model_reuses_the_native_owned_launch(ready_app, monkeypatch)
     args = launch.call_args.args[0]
     assert args.model == ready_app and args.context == 512
     assert args.mmproj is None
-    assert command.typed_command.inputs(args).extra == ("--embedding",)
 
 
 def test_explicit_weight_cap_reaches_the_owned_launch(ready_app, monkeypatch):

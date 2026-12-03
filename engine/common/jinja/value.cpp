@@ -322,7 +322,6 @@ const func_builtins & global_builtins() {
         }},
         {"namespace", [](const func_args & args) -> value {
             auto out = mk_val<value_object>();
-            out->has_builtins = false;
             for (const auto & arg : args.get_args()) {
                 if (!is_val<value_kwarg>(arg)) {
                     throw raised_exception("namespace() arguments must be kwargs");
@@ -917,28 +916,9 @@ const func_builtins & value_bool_t::get_builtins() const {
     throw not_implemented_exception("Array unique builtin not implemented");
 }
 
-template<value_compare_op op>
-static value array_extreme(const func_args & args) {
-    args.ensure_count(1, 1);
-    args.ensure_vals<value_array>();
-    const auto & values = args.get_pos(0)->as_array();
-    if (values.empty()) {
-        return mk_val<value_undefined>();
-    }
-    value result = values.front();
-    for (const auto & item : values) {
-        if (value_compare(item, result, op)) {
-            result = item;
-        }
-    }
-    return result;
-}
-
 const func_builtins & value_array_t::get_builtins() const {
     static const func_builtins builtins = {
         {"default", default_value},
-        {"min", array_extreme<value_compare_op::lt>},
-        {"max", array_extreme<value_compare_op::gt>},
         {"list", [](const func_args & args) -> value {
             args.ensure_vals<value_array>();
             const auto & arr = args.get_pos(0)->as_array();

@@ -46,7 +46,6 @@ struct llama_cparams {
     bool ssd_engram_prefetch = false;
     bool ssd_hc_fused = true;
     bool ssd_measure_experts = false;
-    bool embeddings_layer_inp_masked = false;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer + 1], extract layer input embeddings
 
@@ -56,7 +55,5 @@ struct llama_cparams {
     void * cb_eval_user_data;
 
     // Latest physical target KV layer for each attention kind.
-    int32_t assistant_kv_full = -1;
-    int32_t assistant_kv_swa = -1;
     llama_context * ctx_other;
 };

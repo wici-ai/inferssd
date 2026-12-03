@@ -53,7 +53,6 @@ struct llama_dense_stream_meter {
 // size that fits: binary, in steps of the granularity, at least 256 tokens and at most half the target, and ending
 // with one token.  reserve(n): reserve the graph of n tokens.  Returns the selected ubatch, 0 if none fits.  Each
 // reserve replaces the graph the previous one left, so on return the graph reserved is the one of the size returned.
-uint32_t llama_prefill_ubatch_search(uint32_t target, uint32_t granularity, const std::function<bool(uint32_t)> & reserve);
 
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
@@ -160,7 +159,6 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
-    void set_embeddings_layer_inp_masked(bool enable);
     void set_causal_attn(bool value);
     void set_warmup(bool value);
 
@@ -185,8 +183,8 @@ struct llama_context {
             llama_memory_context_i * mctx,
                        ggml_status & ret);
 
-    int encode(const llama_batch & batch_inp, const int32_t * decision_order = nullptr);
-    int decode(const llama_batch & batch_inp, const int32_t * decision_order = nullptr, bool paired_embeddings = false);
+    int encode(const llama_batch & batch_inp);
+    int decode(const llama_batch & batch_inp);
     int decode_mtp(const llama_batch & batch_inp, const float * h);
 
     //
@@ -313,7 +311,7 @@ public:
 
 private:
     // Async-copy enabled target layer inputs into the paired-drafter staging buffers.
-    void extract_layer_inputs(const llm_graph_result * res, const std::vector<int32_t> & rows);
+    void extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
 
     void dense_graph_cache_begin_phase(int phase);
     void dense_pool_hold(bool hold);

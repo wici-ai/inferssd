@@ -14,7 +14,7 @@ def save_json(path, data):
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
-def make_fixture(output):
+def make_fixture(output, shards=1):
     output.mkdir(parents=True, exist_ok=True)
     hidden, groups, heads, experts, ffn, shared, dense = 256, 2, 4, 8, 256, 256, 384
     head = hidden // heads
@@ -163,14 +163,31 @@ def make_fixture(output):
                 }
             )
         tensors.update({f"layers.{i}.{name}": tensor for name, tensor in layer.items()})
-    save_file(tensors, output / "model.safetensors", metadata={"format": "pt"})
-    print(f"{len(tensors)} synthetic Ergo tensors, {vocabulary} tokens")
+    if not 1 <= shards <= len(tensors):
+        raise ValueError(f"expected 1 to {len(tensors)} fixture shards, got {shards}")
+    if shards == 1:
+        save_file(tensors, output / "model.safetensors", metadata={"format": "pt"})
+    else:
+        weight_map = {}
+        names = sorted(tensors)
+        for i in range(shards):
+            filename = f"model-{i + 1:05}-of-{shards:05}.safetensors"
+            part = {name: tensors[name] for name in names[i::shards]}
+            save_file(part, output / filename, metadata={"format": "pt"})
+            weight_map.update(dict.fromkeys(part, filename))
+        save_json(output / "model.safetensors.index.json", {
+            "metadata": {"total_size": sum(tensor.nbytes for tensor in tensors.values())},
+            "weight_map": weight_map,
+        })
+    print(f"{len(tensors)} synthetic Ergo tensors, {vocabulary} tokens, {shards} Safetensors files")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    make_fixture(parser.parse_args().directory)
+    parser.add_argument("--shards", type=int, default=1)
+    args = parser.parse_args()
+    make_fixture(args.directory, args.shards)
 
 
 if __name__ == "__main__":

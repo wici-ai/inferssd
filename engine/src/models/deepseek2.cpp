@@ -8,7 +8,6 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
     bool is_ocr = model.arch == LLM_ARCH_DEEPSEEK2OCR;
 
     const bool is_mla = hparams.is_mla();
-    const bool is_dsa = model.arch == LLM_ARCH_DEEPSEEK32;
 
     // note: these are the actual head sizes you get when treating as MHA or after "decompression" using wv_b for MLA
     const int64_t n_embd_head_k = hparams.n_embd_head_k_mla();
@@ -30,8 +29,7 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
     // Use the original attn_factor to pre-scale the kq_scale.
     // Kimi K2 GGUFs report deepseek2 but use the stored yarn multiplier as-is;
     // DeepSeek2 keeps the upstream fix that re-applies the convert factor here.
-    const float yarn_log_mul = is_dsa ? 0.1f * hparams.rope_yarn_log_mul :
-        llama_deepseek2_yarn_log_mul_for_graph(model.arch, hparams);
+    const float yarn_log_mul = llama_deepseek2_yarn_log_mul_for_graph(model.arch, hparams);
     const float mscale   = attn_factor_org * (1.0f + yarn_log_mul * logf(1.0f / freq_scale));
     const float kq_scale = 1.0f * mscale * mscale / sqrtf(float(n_embd_head_k));
 
@@ -51,8 +49,7 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
     ggml_tensor * inp_pos = build_inp_pos();
 
     auto * inp_attn_kv = !is_mla ? build_attn_inp_kv() : nullptr;
-    auto * inp_attn_dsa = is_dsa ? build_attn_inp_k_dsa() : nullptr;
-    auto * inp_attn_k = is_dsa ? inp_attn_dsa->mla.get() : is_mla ? build_attn_inp_k() : nullptr;
+    auto * inp_attn_k  =  is_mla ? build_attn_inp_k()  : nullptr;
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
@@ -73,9 +70,9 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
             ggml_tensor * Kcur = NULL;
             ggml_tensor * Vcur = NULL;
 
-            Qcur = build_weight_mm(model.layers[il].wq, cur);
-            Kcur = build_weight_mm(model.layers[il].wk, cur);
-            Vcur = build_weight_mm(model.layers[il].wv, cur);
+            Qcur = ggml_mul_mat(ctx0, model.layers[il].wq, cur);
+            Kcur = ggml_mul_mat(ctx0, model.layers[il].wk, cur);
+            Vcur = ggml_mul_mat(ctx0, model.layers[il].wv, cur);
             cb(Qcur, "q", il);
             cb(Kcur, "k", il);
             cb(Vcur, "v", il);
@@ -96,26 +93,21 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
             cb(cur, "attn_out", il);
         }
         else {
-            const auto & layer = model.layers[il];
             ggml_tensor * q = NULL;
-            ggml_tensor * top_k = nullptr;
 
-            const bool is_lite = layer.wq;
+            const bool is_lite = model.layers[il].wq;
 
             if (!is_lite) {
-                q = is_dsa ? build_lora_mm(layer.wq_a, cur) : build_weight_mm(layer.wq_a, cur);
+                q = ggml_mul_mat(ctx0, model.layers[il].wq_a, cur);
                 cb(q, "q", il);
 
-                q = build_norm(q, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
+                q = build_norm(q, model.layers[il].attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
                 cb(q, "q", il);
 
-                if (is_dsa) {
-                    top_k = build_dsa_top_k(inp_attn_dsa, layer, cur, q, inp_pos, il);
-                }
-                q = is_dsa ? build_lora_mm(layer.wq_b, q) : build_weight_mm(layer.wq_b, q);
+                q = ggml_mul_mat(ctx0, model.layers[il].wq_b, q);
                 cb(q, "q", il);
             } else {
-                q = build_weight_mm(model.layers[il].wq, cur);
+                q = ggml_mul_mat(ctx0, model.layers[il].wq, cur);
                 cb(q, "q", il);
             }
             // split into {n_embd_head_qk_nope, n_head, n_tokens}
@@ -130,8 +122,7 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
                 ggml_row_size(q->type, n_embd_head_k) * n_head, ggml_row_size(q->type, n_embd_head_qk_nope));
             cb(q_pe, "q_pe", il);
 
-            ggml_tensor * kv_cmpr_pe = is_dsa ? build_lora_mm(layer.wkv_a_mqa, cur) :
-                build_weight_mm(layer.wkv_a_mqa, cur);
+            ggml_tensor * kv_cmpr_pe = ggml_mul_mat(ctx0, model.layers[il].wkv_a_mqa, cur);
             cb(kv_cmpr_pe, "kv_cmpr_pe", il);
 
             // split into {kv_lora_rank, n_tokens}
@@ -164,8 +155,7 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
                 cb(q_nope, "q_nope_perm", il);
 
                 // {n_embd_head_qk_nope, kv_lora_rank, n_head} x {n_embd_head_qk_nope, n_tokens, n_head}
-                ggml_tensor * q_nope_absorbed = is_dsa ? build_lora_mm(layer.wk_b, q_nope) :
-                    build_weight_mm(layer.wk_b, q_nope);
+                ggml_tensor * q_nope_absorbed = ggml_mul_mat(ctx0, model.layers[il].wk_b, q_nope);
                 cb(q_nope_absorbed, "q_nope_absorbed", il);
 
                 // {kv_lora_rank, n_head, n_tokens}
@@ -196,10 +186,10 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
 
                 // note: MLA with the absorption optimization converts into MQA (ie: GQA with 1 group)
                 cur = build_attn(inp_attn_k,
-                        layer.wo, nullptr, layer.wo_s,
-                        Qcur, Kcur, Vcur, nullptr, nullptr, layer.wv_b, top_k, kq_scale, il);
+                        model.layers[il].wo, NULL, model.layers[il].wo_s,
+                        Qcur, Kcur, Vcur, nullptr, nullptr, model.layers[il].wv_b, kq_scale, il);
             } else {
-                ggml_tensor * kv = build_weight_mm(model.layers[il].wkv_b, kv_cmpr);
+                ggml_tensor * kv = ggml_mul_mat(ctx0, model.layers[il].wkv_b, kv_cmpr);
                 cb(kv, "kv", il);
 
                 // split into {n_embd_head_qk_nope, n_head, n_tokens}
@@ -301,7 +291,7 @@ llm_build_deepseek2::llm_build_deepseek2(const llama_model & model, const llm_gr
     res->t_embd = cur;
 
     // lm_head
-    cur = is_dsa ? build_lora_mm(model.output, cur) : build_weight_mm(model.output, cur);
+    cur = ggml_mul_mat(ctx0, model.output, cur);
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;

@@ -25,9 +25,6 @@ llm_build_qwen35moe::llm_build_qwen35moe(const llama_model & model, const llm_gr
 
     for (int il = 0; il < n_layer; ++il) {
         ggml_tensor * inpSA = inpL;
-        if (model.arch == LLM_ARCH_CLOVER_MOE) {
-            res->t_layer_inp[il] = inpL;
-        }
 
         cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
@@ -128,75 +125,51 @@ ggml_tensor * llm_build_qwen35moe ::build_layer_attn(
 
     // Order: joint QG projection, QG split, Q norm, KV projection, K norm, RoPE, attention
 
-    const auto & layer = model.layers[il];
-    const bool clover = model.arch == LLM_ARCH_CLOVER_MOE;
-    const auto project = [&](ggml_tensor * weight, ggml_tensor * scales, ggml_tensor * bias) {
-        auto * result = build_lora_mm(weight, cur, scales);
-        if (clover && bias) {
-            result = ggml_add(ctx0, result, bias);
-        }
-        if (clover && hparams.f_clamp_kqv > 0.0f) {
-            result = ggml_clamp(ctx0, result, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
-        }
-        return result;
-    };
-
-    ggml_tensor * Qcur_full;
-    ggml_tensor * Kcur;
-    ggml_tensor * Vcur;
-    if (layer.wqkv) {
-        auto * qkv = project(layer.wqkv, layer.wqkv_s, layer.wqkv_b);
-        cb(qkv, "wqkv", il);
-        const int64_t q_rows = 2 * n_embd_head * n_head;
-        const int64_t kv_rows = n_embd_head * n_head_kv;
-        const size_t element_size = ggml_element_size(qkv);
-        Qcur_full = ggml_view_2d(ctx0, qkv, q_rows, n_tokens, qkv->nb[1], 0);
-        Kcur = ggml_view_3d(ctx0, qkv, n_embd_head, n_head_kv, n_tokens,
-                n_embd_head * element_size, qkv->nb[1], q_rows * element_size);
-        Vcur = ggml_view_3d(ctx0, qkv, n_embd_head, n_head_kv, n_tokens,
-                n_embd_head * element_size, qkv->nb[1], (q_rows + kv_rows) * element_size);
-    } else {
-        Qcur_full = project(layer.wq, layer.wq_s, layer.wq_b);
-        Kcur = project(layer.wk, layer.wk_s, layer.wk_b);
-        Vcur = project(layer.wv, layer.wv_s, layer.wv_b);
-    }
+    // Qwen3Next uses a single Q projection that outputs query + gate
+    ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s); // [ (n_embd_head * 2) * n_head, n_tokens ]
     cb(Qcur_full, "Qcur_full", il);
 
     ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
-        ggml_element_size(Qcur_full) * n_embd_head * 2, Qcur_full->nb[1], 0);
+        ggml_element_size(Qcur_full) * n_embd_head * 2,
+        ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head, 0);
     cb(Qcur, "Qcur_reshaped", il);
 
     // Apply Q normalization
     Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
     cb(Qcur, "Qcur_normed", il);
 
+    ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s);
     cb(Kcur, "Kcur", il);
+
+    ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s);
     cb(Vcur, "Vcur", il);
 
     // Apply K normalization
-    if (!layer.wqkv) {
-        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
-        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
-    }
+    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
     Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
     cb(Kcur, "Kcur_normed", il);
 
     ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
-        ggml_element_size(Qcur_full) * n_embd_head * 2, Qcur_full->nb[1],
+        ggml_element_size(Qcur_full) * n_embd_head * 2,
+        ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
         ggml_element_size(Qcur_full) * n_embd_head);
     gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
     cb(gate, "gate_reshaped", il);
 
-    const auto rotate = [&](ggml_tensor * tensor) {
-        if (clover) {
-            return ggml_rope_ext(ctx0, tensor, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig,
-                    freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
-        }
-        return ggml_rope_multi(ctx0, tensor, inp_pos, nullptr, n_rot, sections, rope_type, n_ctx_orig,
-                freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
-    };
-    Qcur = rotate(Qcur);
-    Kcur = rotate(Kcur);
+    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+
+    // Apply IMRoPE
+    Qcur = ggml_rope_multi(
+            ctx0, Qcur, inp_pos, nullptr,
+            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+            ext_factor, attn_factor, beta_fast, beta_slow
+            );
+
+    Kcur = ggml_rope_multi(
+            ctx0, Kcur, inp_pos, nullptr,
+            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+            ext_factor, attn_factor, beta_fast, beta_slow
+            );
 
     cb(Qcur, "Qcur", il);
     cb(Kcur, "Kcur", il);
@@ -346,7 +319,7 @@ ggml_tensor * llm_build_qwen35moe ::build_layer_attn_linear(
     cb(k_conv, "k_conv", il);
     cb(v_conv, "v_conv", il);
 
-    const float eps_norm = model.arch == LLM_ARCH_CLOVER_MOE ? 1e-6f : hparams.f_norm_rms_eps;
+    const float eps_norm = hparams.f_norm_rms_eps;
 
     q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
     k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);

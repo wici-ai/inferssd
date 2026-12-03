@@ -23,7 +23,6 @@ from inferssd.launch.prepare import prepare
 from inferssd.launch.recorded import RecordedArtifacts
 from inferssd.launch.resources import cache_directory, read_resources
 from inferssd.launch.typed import (
-    BATCH,
     LOOPBACK,
     PROFILES,
     PROMPT_CACHE_MIB,
@@ -110,12 +109,12 @@ def add_arguments(launch: argparse.ArgumentParser) -> None:
     launch.add_argument(
         "--batch",
         type=int,
-        help=f"-b (default: the context with the launch strategy, else {BATCH})",
+        help="logical batch size (default: selected by the native engine)",
     )
     launch.add_argument(
         "--ubatch",
         type=int,
-        help=f"-ub (default: --batch with the launch strategy, else {BATCH})",
+        help="physical batch size (default: selected by the native engine)",
     )
     launch.add_argument(
         "--threads", type=int, help="decode ggml threads, -t (1..256; default: the server's)"

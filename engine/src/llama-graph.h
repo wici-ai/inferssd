@@ -21,7 +21,6 @@ struct ggml_tensor;
 
 struct llama_cparams;
 struct llama_layer;
-struct llama_model;
 struct llama_ssd_cpu_sink_node;
 struct llama_ssd_executor_group;
 
@@ -34,8 +33,6 @@ class llama_memory_hybrid_context;
 class llama_memory_hybrid_iswa_context;
 class llama_kv_cache_dsv4_raw_context;
 class llama_kv_cache_dsv4_context;
-
-ggml_tensor * ggml_mul_mat_aux(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * rot);
 
 // certain models (typically multi-modal) can produce different types of graphs
 enum llm_graph_type {
@@ -56,7 +53,6 @@ enum llm_ffn_op_type {
     LLM_FFN_REGLU,
     LLM_FFN_SWIGLU_OAI_MOE,
     LLM_FFN_SITU,           // kimi-k3 (appended: do not renumber existing values)
-    LLM_FFN_GEGLU_ERF,
 };
 
 enum llm_ffn_gate_type {
@@ -70,11 +66,12 @@ enum llm_norm_type {
     LLM_NORM_GROUP,
 };
 
-// These routers use an additive epsilon even when selected scores are below the F16 floor.
+// The selected expert scores can be much smaller than the F16 floor in
+// DeepSeek-V4.1. Preserve its Gate.forward denominator without changing the
+// historical zero guard used by other architectures.
 inline ggml_tensor * llm_moe_weights_denominator(
         ggml_context * ctx, ggml_tensor * weights_sum, llm_arch arch) {
-    if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP ||
-            arch == LLM_ARCH_RAON1_MINI) {
+    if (arch == LLM_ARCH_DEEPSEEK41) {
         return ggml_scale_bias(ctx, weights_sum, 1.0f, 1e-20f);
     }
     return ggml_clamp(ctx, weights_sum, 6.103515625e-5f, std::numeric_limits<float>::infinity());
@@ -145,7 +142,6 @@ public:
 
     ggml_tensor * tokens = nullptr; // I32 [n_batch]
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
-    ggml_tensor * row_order = nullptr; // restores request order after compact text and media gathers
 
     // the token embedding where it is host memory: a batch's rows are prefetched (llama_prefetch_rows)
     const ggml_tensor * table = nullptr;
@@ -170,8 +166,7 @@ public:
 
 class llm_graph_input_pos : public llm_graph_input_i {
 public:
-    llm_graph_input_pos(uint32_t n_pos_per_embd, llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ) :
-        n_pos_per_embd(n_pos_per_embd), rope_section_order(rope_section_order) {}
+    llm_graph_input_pos(uint32_t n_pos_per_embd) : n_pos_per_embd(n_pos_per_embd) {}
     virtual ~llm_graph_input_pos() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -181,15 +176,13 @@ public:
     ggml_tensor * pos = nullptr; // I32 [n_batch]
 
     const uint32_t n_pos_per_embd = 1;
-    const llama_rope_section_order rope_section_order;
 };
 
-// Position-dependent attention temperature.
+// temperature tuning, used by llama4
 class llm_graph_input_attn_temp : public llm_graph_input_i {
 public:
-    llm_graph_input_attn_temp(uint32_t n_attn_temp_floor_scale, float f_attn_temp_scale, float f_attn_temp_offset, bool attn_temp_pow)
-        : n_attn_temp_floor_scale(n_attn_temp_floor_scale), f_attn_temp_scale(f_attn_temp_scale),
-          f_attn_temp_offset(f_attn_temp_offset), attn_temp_pow(attn_temp_pow) {}
+    llm_graph_input_attn_temp(uint32_t n_attn_temp_floor_scale, float f_attn_temp_scale, float f_attn_temp_offset)
+        : n_attn_temp_floor_scale(n_attn_temp_floor_scale), f_attn_temp_scale(f_attn_temp_scale), f_attn_temp_offset(f_attn_temp_offset) {}
     virtual ~llm_graph_input_attn_temp() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -199,9 +192,6 @@ public:
     const uint32_t n_attn_temp_floor_scale;
     const float    f_attn_temp_scale;
     const float    f_attn_temp_offset;
-    const bool     attn_temp_pow;
-
-    bool can_reuse(const llm_graph_params & params) override;
 };
 
 class llm_graph_input_pos_bucket : public llm_graph_input_i {
@@ -266,8 +256,7 @@ public:
 
 class llm_graph_input_cls : public llm_graph_input_i {
 public:
-    llm_graph_input_cls(const llama_cparams & cparams, const llm_arch arch, bool classifier_last) :
-        cparams(cparams), arch(arch), classifier_last(classifier_last) {}
+    llm_graph_input_cls(const llama_cparams & cparams, const llm_arch arch) : cparams(cparams), arch(arch) {}
     virtual ~llm_graph_input_cls() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -276,7 +265,6 @@ public:
 
     const llama_cparams cparams;
     const llm_arch arch;
-    const bool classifier_last;
 };
 
 class llm_graph_input_rs : public llm_graph_input_i {
@@ -338,9 +326,6 @@ public:
 
     const llama_hparams hparams;
     const llama_cparams cparams;
-
-protected:
-    void set_input_mask(const llama_ubatch * ubatch, bool decision_groups);
 };
 
 class llm_graph_input_attn_kv : public llm_graph_input_i {
@@ -381,9 +366,6 @@ public:
     const llama_cparams cparams;
 
     const llama_kv_cache_context * mctx;
-
-protected:
-    bool can_reuse_kv(const llm_graph_params & params, const llama_kv_cache_context * cache);
 };
 
 // V-less input for the KV cache
@@ -412,24 +394,11 @@ public:
 
     ggml_tensor * self_kq_mask     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_cnv = nullptr; //     [n_kv, n_batch/n_stream, 1, n_stream]
-    ggml_tensor * self_k_rot = nullptr;
-
-    bool swa_only = false;
-    bool block_uniform = false;
 
     const llama_hparams hparams;
     const llama_cparams cparams;
 
     const llama_kv_cache_context * mctx;
-};
-
-class llm_graph_input_attn_k_dsa : public llm_graph_input_i {
-public:
-    std::unique_ptr<llm_graph_input_attn_k> mla, indexer, swa;
-    ggml_tensor * indexer_rotation = nullptr;
-
-    void set_input(const llama_ubatch * ubatch) override;
-    bool can_reuse(const llm_graph_params & params) override;
 };
 
 class llm_graph_input_attn_kv_iswa : public llm_graph_input_i {
@@ -466,16 +435,11 @@ public:
     ggml_tensor * self_kq_mask_swa     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_swa_cnv = nullptr; //     [n_kv, n_batch/n_stream, 1, n_stream]
 
-    ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv, n_tokens]
-    ggml_tensor * self_rel_pos_swa = nullptr;
-
     ggml_tensor * self_k_rot = nullptr;
     ggml_tensor * self_v_rot = nullptr;
 
     ggml_tensor * self_k_rot_swa = nullptr;
     ggml_tensor * self_v_rot_swa = nullptr;
-
-    bool share_swa_mask = false;
 
     const llama_hparams hparams;
     const llama_cparams cparams;
@@ -750,8 +714,10 @@ struct llm_graph_params {
             ubatch.n_seq_tokens == other.ubatch.n_seq_tokens &&
             ubatch.n_seqs       == other.ubatch.n_seqs &&
             ubatch.n_seqs_unq   == other.ubatch.n_seqs_unq &&
-            bool(ubatch.token) == bool(other.ubatch.token) &&
-            bool(ubatch.embd)  == bool(other.ubatch.embd);
+            (
+                (!ubatch.token && !other.ubatch.token) ||
+                (!ubatch.embd  && !other.ubatch.embd)
+            );
 
         // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
         //   the reason is because the set of attention streams would be different for different sequences
@@ -803,7 +769,6 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.embeddings_layer_inp    == other.cparams.embeddings_layer_inp    &&
-            cparams.embeddings_layer_inp_masked == other.cparams.embeddings_layer_inp_masked &&
             cparams.causal_attn == other.cparams.causal_attn &&
             arch  == other.arch  &&
             gtype == other.gtype &&
@@ -847,8 +812,6 @@ public:
     llm_graph_input_i * add_input(llm_graph_input_ptr input);
 
     void set_params(const llm_graph_params & params);
-    void set_weight_model(const llama_model * model) { weight_model = model; }
-    const llama_model * get_weight_model() const { return weight_model; }
 
     // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;
@@ -886,7 +849,6 @@ private:
 
     // env: LLAMA_GRAPH_RESULT_DEBUG
     int debug = 0;
-    const llama_model * weight_model = nullptr;
 };
 
 using llm_graph_result_ptr = std::unique_ptr<llm_graph_result>;
@@ -905,10 +867,6 @@ struct llm_graph_qkv {
 };
 
 struct llm_graph_context {
-    ggml_tensor * draft_output_rows(ggml_tensor * hidden);
-    void build_dspark_output(const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden, ggml_tensor * base,
-            ggml_tensor * confidence_hidden = nullptr, ggml_tensor * markov_context = nullptr);
-
     const llm_arch arch;
 
     const llama_hparams & hparams;
@@ -984,26 +942,17 @@ struct llm_graph_context {
              ggml_tensor * cur,
                      int   il) const;
 
-    ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
-
-    // Base projection with the GGUF scale. Callers of a plain projection keep
-    // their existing adapter policy; LoRA is added separately when requested.
-    ggml_tensor * build_weight_mm(ggml_tensor * w, ggml_tensor * cur, ggml_tensor * w_s = nullptr,
-                                  ggml_prec prec = GGML_PREC_DEFAULT) const;
-
     // do mat_mul, while optionally apply lora and per-tensor scale
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,
               ggml_tensor * cur,
-              ggml_tensor * w_s = nullptr,
-              ggml_prec prec = GGML_PREC_DEFAULT) const;
+              ggml_tensor * w_s = nullptr) const;
 
     // do mat_mul_id, while optionally apply lora
     ggml_tensor * build_lora_mm_id(
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b
-              ggml_tensor * ids,
-              ggml_tensor * w_s = nullptr) const;
+              ggml_tensor * ids) const;
 
     ggml_tensor * build_norm(
              ggml_tensor * cur,
@@ -1076,8 +1025,7 @@ struct llm_graph_context {
                    float   expert_mass_threshold = 0.0f,
                  int64_t   expert_mass_min = 0,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f,
-             ggml_tensor * selected_experts_override = nullptr) const;
+                   float   post_exp_norm_eps = 1e-5f) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1107,21 +1055,19 @@ struct llm_graph_context {
                    float   expert_mass_threshold = 0.0f,
                  int64_t   expert_mass_min = 0,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f,
-             ggml_tensor * selected_experts_override = nullptr) const;
+                   float   post_exp_norm_eps = 1e-5f) const;
 
     //
     // inputs
     //
 
-    ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float text_scale = 1.0f) const;
+    ggml_tensor * build_inp_embd(ggml_tensor * tok_embd) const;
     ggml_tensor * build_inp_mtp_h() const; // [n_embd_h, n_tokens]: an MTP draft step's hidden states
     ggml_tensor * build_inp_pos() const;
     ggml_tensor * build_inp_attn_scale() const;
     ggml_tensor * build_inp_out_ids() const;
     ggml_tensor * build_inp_mean() const;
     ggml_tensor * build_inp_cls() const;
-    ggml_tensor * build_inp_cls(bool classifier_last) const;
 
     ggml_tensor * build_inp_cross_embd() const;
     ggml_tensor * build_inp_pos_bucket_enc() const;
@@ -1155,11 +1101,9 @@ struct llm_graph_context {
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                 int64_t   n_kv_max,
                   float   kq_scale,
-                    int   il,
-            ggml_tensor * bias_idxs = nullptr) const;
+                    int   il) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
-    llm_graph_input_attn_no_cache * build_attn_inp_no_cache(bool decision_groups) const;
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_no_cache * inp,
@@ -1176,7 +1120,6 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
-    llm_graph_input_attn_kv * build_attn_inp_kv_indexed() const;
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,
@@ -1193,32 +1136,6 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
-    llm_graph_input_attn_k  * build_attn_inp_k_swa() const;
-    llm_graph_input_attn_k_dsa * build_attn_inp_k_dsa() const;
-
-    ggml_tensor * build_dsa_top_k(
-            llm_graph_input_attn_k_dsa * inp,
-                  const llama_layer & layer,
-                        ggml_tensor * cur,
-                        ggml_tensor * qr,
-                        ggml_tensor * pos,
-                                int   il) const;
-
-    ggml_tensor * build_dsa_top_k(
-            llm_graph_input_attn_k_dsa * inp,
-                        ggml_tensor * q,
-                        ggml_tensor * k,
-                        ggml_tensor * weights,
-                                int   il) const;
-
-    ggml_tensor * build_dsa_top_k(
-            const llama_kv_cache_context * cache,
-                            ggml_tensor * cells,
-                            ggml_tensor * mask,
-                            ggml_tensor * q,
-                            ggml_tensor * k,
-                            ggml_tensor * weights,
-                                    int   il) const;
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_k * inp,
@@ -1231,21 +1148,6 @@ struct llm_graph_context {
             ggml_tensor * kq_b,
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
-                  float   kq_scale,
-                    int   il) const;
-
-    ggml_tensor * build_attn(
-            llm_graph_input_attn_k * inp,
-            ggml_tensor * wo,
-            ggml_tensor * wo_b,
-            ggml_tensor * wo_s,
-            ggml_tensor * q_cur,
-            ggml_tensor * k_cur,
-            ggml_tensor * v_cur,
-            ggml_tensor * kq_b,
-            ggml_tensor * sinks,
-            ggml_tensor * v_mla,
-            ggml_tensor * top_k,
                   float   kq_scale,
                     int   il) const;
 
@@ -1267,8 +1169,7 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                   float   kq_scale,
-                    int   il,
-                    int   cache_layer = -1) const;
+                    int   il) const;
 
     llm_graph_input_attn_cross * build_attn_inp_cross() const;
 
@@ -1343,9 +1244,7 @@ struct llm_graph_context {
             ggml_tensor * cls_b,
             ggml_tensor * cls_out,
             ggml_tensor * cls_out_b,
-            ggml_tensor * cls_norm,
-            enum llama_pooling_type classifier_pooling,
-            ggml_unary_op classifier_activation) const;
+            ggml_tensor * cls_norm) const;
 
     //
     // sampling (backend sampling)

@@ -199,7 +199,6 @@ struct tool_arguments_analysis {
     std::string value_prefix;  // e.g., "", "<arg_value>", ""
     std::string value_suffix;  // e.g., "</param>", "</arg_value>", ""
     std::string separator;     // e.g., "", "\n", ","
-    bool tolerate_intertag_whitespace = false;
 };
 
 struct tool_id_analysis {
@@ -380,7 +379,6 @@ struct autoparser {
 
     // Preserved tokens for tokenizer (union of all non-empty markers)
     std::vector<std::string> preserved_tokens;
-    std::vector<std::string> additional_stops;
 
     autoparser() = default;
 
