@@ -780,6 +780,17 @@ static void dsv4_build_comp_inputs(
     }
 }
 
+static uint32_t dsv4_sparse_decode_key_bound(
+        const llama_cparams & cparams, const llama_kv_cache_dsv4_raw_context * raw, const llama_ubatch & ubatch) {
+    // Keep the original prompt graph (including its cache warming and
+    // reduction order). Gather the finite K/V set for one decode query.
+    if (!cparams.finite_mask_sparse_fa || !cparams.flash_attn || !cparams.causal_attn ||
+            cparams.warmup || cparams.embeddings || ubatch.n_tokens != 1 || !ubatch.pos || ubatch.pos[0] <= 0) {
+        return 0;
+    }
+    return raw->causal_swa_key_bound(ubatch);
+}
+
 void llm_graph_input_dsv4_raw::set_input(const llama_ubatch * ubatch) {
     if (self_k_idxs && self_k_idxs->buffer) {
         mctx->set_input_k_idxs(self_k_idxs);
@@ -836,6 +847,8 @@ bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
 
     const auto * raw_ctx = mctx->get_raw();
     inp_raw->mctx = raw_ctx;
+    const uint32_t raw_bound = dsv4_sparse_decode_key_bound(params.cparams, raw_ctx, params.ubatch);
+    res &= inp_raw->sparse_raw_key_bound == raw_bound;
 
     if (inp_raw->self_k_idxs && inp_raw->self_k_idxs->buffer) {
         res &= inp_raw->self_k_idxs->ne[0] == raw_ctx->get_n_write();
@@ -2705,7 +2718,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
-        if (n_kv_max > 0) {
+        if (cparams.finite_mask_sparse_fa && n_kv_max > 0) {
             // the mask keeps at most n_kv_max finite entries per query (sparse K/V set)
             ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         }
@@ -3257,6 +3270,7 @@ llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4() const {
     const auto * raw_ctx  = mctx_cur->get_raw();
 
     auto inp_raw = std::make_unique<llm_graph_input_dsv4_raw>(cparams, raw_ctx);
+    inp_raw->sparse_raw_key_bound = dsv4_sparse_decode_key_bound(cparams, raw_ctx, ubatch);
 
     const int64_t n_stream = mctx_cur->get_csa_plan(ubatch).n_stream;
 
