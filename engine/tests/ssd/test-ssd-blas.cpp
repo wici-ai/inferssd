@@ -6,6 +6,8 @@
 #include "ggml-ssd/stream/cpu-weights.h"
 
 #include <chrono>
+#include <cinttypes>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -36,8 +38,21 @@ struct temporary_weights {
     }
 };
 
+struct direct_reads {
+    uint64_t calls = 0;
+    uint64_t bytes = 0;
+};
+
+void record_reads(enum ggml_log_level, const char * message, void * user_data) {
+    auto & reads = *static_cast<direct_reads *>(user_data);
+    std::sscanf(message, "InferSSD SSD I/O {\"direct_read_calls\":%" SCNu64 ",\"direct_read_bytes\":%" SCNu64,
+        &reads.calls, &reads.bytes);
+    std::fputs(message, stderr);
+}
+
 std::vector<float> run(ggml_backend_t backend, const std::vector<float> & inputs,
-        const temporary_weights & source, const std::vector<uint8_t> & weights, size_t budget) {
+        const temporary_weights & source, const std::vector<uint8_t> & weights, size_t budget,
+        ggml_backend_sched_t sched = nullptr, int expected_executor = 0) {
     auto * weights_ctx = ggml_init({ggml_tensor_overhead(), nullptr, true});
     auto * matrix = ggml_new_tensor_2d(weights_ctx, GGML_TYPE_Q8_0, width, rows);
     auto * store = budget ? ggml_ssd_weights_create(budget) : nullptr;
@@ -59,7 +74,16 @@ std::vector<float> run(ggml_backend_t backend, const std::vector<float> & inputs
     auto * allocator = ggml_gallocr_new(type);
     GGML_ASSERT(ggml_gallocr_alloc_graph(allocator, graph));
     ggml_backend_tensor_set(x, inputs.data(), 0, inputs.size() * sizeof(float));
-    GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    direct_reads reads;
+    ggml_log_set(record_reads, &reads);
+    const auto status = sched ? ggml_backend_sched_graph_compute(sched, graph) :
+        ggml_backend_graph_compute(backend, graph);
+    ggml_log_set(nullptr, nullptr);
+    GGML_ASSERT(status == GGML_STATUS_SUCCESS);
+    GGML_ASSERT((y->flags & GGML_SSD_STAGED_MASK) == expected_executor);
+    if (store) {
+        GGML_ASSERT(reads.calls == 1 && reads.bytes == weights.size());
+    }
     std::vector<float> output(rows * tokens);
     ggml_backend_tensor_get(y, output.data(), 0, output.size() * sizeof(float));
     ggml_gallocr_free(allocator);
@@ -107,6 +131,18 @@ int main() {
     GGML_ASSERT(admitted == resident);
     GGML_ASSERT(refused == ordinary_cpu);
     GGML_ASSERT(admitted != refused);
+
+    ggml_backend_t backends[] = {cpu};
+    auto * scheduled = ggml_backend_sched_new(backends, nullptr, 1, 16, false, true);
+    ggml_backend_sched_set_ssd_staged_backends(scheduled, nullptr, blas, false);
+    GGML_ASSERT(run(cpu, input, file, quantized, large, scheduled, GGML_SSD_STAGED_BLAS) == resident);
+    ggml_backend_sched_free(scheduled);
+
+    auto * cpu_only = ggml_backend_sched_new(backends, nullptr, 1, 16, false, false);
+    ggml_backend_sched_set_ssd_staged_backends(cpu_only, nullptr, blas, false);
+    GGML_ASSERT(run(cpu, input, file, quantized, large, cpu_only, GGML_SSD_STAGED_CPU) == ordinary_cpu);
+    ggml_backend_sched_free(cpu_only);
+
     ggml_backend_free(cpu);
     ggml_backend_free(blas);
 }
