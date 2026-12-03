@@ -1449,7 +1449,7 @@ struct expert_cache {
     // what geometry() will size it to for this slot size. Without a unified GPU tier the automatic size depends on
     // the cgroup at that time, and only the GPU tier of a unified device asks.
     uint64_t pending_bytes() const {
-        if (!stats.budget_bytes || paused) { return 0; }
+        if (!stats.budget_bytes || paused || retention_blocked) { return 0; }
         if (arena) {
             const uint64_t usable = elastic ? stats.capacity_bytes : stats.enabled_bytes;
             return usable > stats.committed_bytes ? usable - stats.committed_bytes : 0;

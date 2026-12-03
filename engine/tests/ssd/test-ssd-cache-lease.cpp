@@ -34,9 +34,12 @@ static void test_retention_pressure(int fd, Require require) {
     sink_cache::layer layer;
     layer.id = 1;
     layer.count = 1;
+    std::fill(layer.read, layer.read + 3, 4096);
     cache.layers.push_back(layer);
     const size_t slot_size = std::max<size_t>(12288, cache.page_size);
     cache.stats.budget_bytes = slot_size;
+    const auto pending = cache.pending_bytes();
+    require(pending == 12288);
     sink_request expert;
     expert.id = 5;
     for (int role = 0; role < 3; ++role) { expert.role[role] = {fd, uint64_t(role) * 4096, 4096}; }
@@ -70,10 +73,11 @@ static void test_retention_pressure(int fd, Require require) {
     require(cache.stats.committed_bytes == slot_size);
     cache.begin(0, 1, true);
     require(!cache.arena && !cache.stats.committed_bytes && cache.stats.released_bytes == slot_size);
+    require(cache.pending_bytes() == 0);
 
     pressure = false;
     cache.begin(0, 2, true);
-    require(!cache.retention_blocked);
+    require(!cache.retention_blocked && cache.pending_bytes() == pending);
     warm();
     cache.begin(0, 2, false);
     cache.prepare_prefill_read(requests, 1, current);
@@ -89,10 +93,10 @@ static void test_retention_pressure(int fd, Require require) {
     have_system = true;
     have_envelope = false;
     cache.begin(0, 3, true);
-    require(cache.retention_blocked && !cache.take_guard(0));
+    require(cache.retention_blocked && cache.pending_bytes() == 0 && !cache.take_guard(0));
     have_envelope = true;
     cache.begin(0, 4, true);
-    require(!cache.retention_blocked && bool(cache.take_guard(0)));
+    require(!cache.retention_blocked && cache.pending_bytes() == pending && bool(cache.take_guard(0)));
 }
 
 int main() {
