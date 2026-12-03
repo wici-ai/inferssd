@@ -261,11 +261,16 @@ inline uint64_t anonymous_bytes() {
 }
 // What else moves anonymous_bytes() while a fixture releases its cache: allocator and counter noise, and on
 // Windows the heap the call itself commits, which a free does not decommit.
+inline uint64_t anonymous_noise_bytes() {
 #if defined(_WIN32)
-constexpr uint64_t anonymous_noise_bytes = 2ull << 20;
+    return 2ull << 20;
+#elif defined(__APPLE__)
+    // phys_footprint includes allocator charges as well as whole VM pages.
+    return (256ull << 10) + uint64_t(ssd::platform::page_size());
 #else
-constexpr uint64_t anonymous_noise_bytes = 256ull << 10;
+    return 256ull << 10;
 #endif
+}
 // Thread CPU clocks advance in scheduler ticks on Windows (platform/threads.h): a run shorter than a tick can read
 // zero there. Elsewhere a thread that did work reads a positive time.
 #if defined(_WIN32)

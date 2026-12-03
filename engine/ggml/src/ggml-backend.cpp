@@ -503,7 +503,8 @@ void ggml_backend_tensor_copy(const struct ggml_tensor * src, struct ggml_tensor
         return;
     }
 
-    if (ggml_backend_buffer_is_host(src->buffer)) {
+    if (ggml_backend_buffer_is_host(src->buffer) &&
+            ggml_backend_buffer_get_usage(src->buffer) != GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT) {
         ggml_backend_tensor_set(dst, src->data, 0, ggml_nbytes(src));
     } else if (ggml_backend_buffer_is_host(dst->buffer)) {
         ggml_backend_tensor_get(src, dst->data, 0, ggml_nbytes(src));
@@ -856,10 +857,10 @@ struct ggml_backend_sched {
     void * ssd_userdata;
 
     // the streamed weights of the split graph (ggml_backend_sched_ssd_hooks) in the order the splits copy them: the
-    // weights, their copies, the last split that reads each copy, and whether the runtime placed the copies
+    // weights, their copies, their consumer lifetimes, and whether the runtime placed the copies
     const struct ggml_tensor ** stream_weights;
     struct ggml_tensor ** stream_copies;
-    int * stream_last_split;
+    ggml_backend_sched_ssd_stream_lifetime * stream_lifetimes;
     int n_stream;
     int stream_capacity;
     bool stream_placed;
@@ -891,9 +892,9 @@ static int ggml_backend_sched_backend_id(ggml_backend_sched_t sched, ggml_backen
 }
 
 static bool ggml_backend_sched_buffer_eligible(ggml_backend_t backend, ggml_backend_buffer_t buffer) {
-    // Even a shared-memory GPU stages these views in its normal device buffers.
-    return buffer->usage != GGML_BACKEND_BUFFER_USAGE_SSD_KV ||
-        ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
+    const bool cpu_only = buffer->usage == GGML_BACKEND_BUFFER_USAGE_SSD_KV ||
+        buffer->usage == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT;
+    return !cpu_only || ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
 }
 
 static int ggml_backend_sched_backend_from_buffer(ggml_backend_sched_t sched, const struct ggml_tensor * tensor, const struct ggml_tensor * op) {
@@ -933,19 +934,47 @@ static int ggml_backend_sched_backend_from_non_weight_src(
 
 // A streamed weight (ggml_backend_sched_ssd_hooks): a matrix in host memory (a mapped, plain or pinned host buffer)
 // that the runtime streams to the GPU, whose matrix products run there at any batch size, its bytes copied in for each
-// graph. t is the weight or a view of all of it (a reshape); the weight when it is streamed, else nullptr.
+// graph. A contiguous view supplies its own byte range within the same storage.
 static const struct ggml_tensor * ggml_backend_sched_stream_home(ggml_backend_sched_t sched, const struct ggml_tensor * t) {
     if (sched->ssd_hooks == NULL) {
         return nullptr;
     }
     const struct ggml_tensor * w = t->view_src ? t->view_src : t;
+    const auto usage = w->buffer ? ggml_backend_buffer_get_usage(w->buffer) : GGML_BACKEND_BUFFER_USAGE_ANY;
     if (w->buffer == NULL || ggml_n_dims(w) > 2 ||
-            ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
-            !ggml_backend_buffer_is_host(w->buffer) ||
-            (t != w && (t->view_offs != 0 || ggml_nbytes(t) != ggml_nbytes(w) || !ggml_is_contiguous(t)))) {
+            (usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS && usage != GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT) ||
+            !ggml_backend_buffer_is_host(w->buffer)) {
         return nullptr;
     }
-    return sched->ssd_hooks->stream_home(sched->ssd_userdata, w) ? w : nullptr;
+    if (t != w && (!ggml_is_contiguous(t) || t->type != w->type || t->view_offs % ggml_type_size(w->type) ||
+            t->view_offs > ggml_nbytes(w) || ggml_nbytes(t) > ggml_nbytes(w) - t->view_offs)) {
+        return nullptr;
+    }
+    return sched->ssd_hooks->stream_home(sched->ssd_userdata, w) ? t : nullptr;
+}
+
+static int ggml_backend_sched_stream_backend(ggml_backend_sched_t sched, ggml_tensor * node) {
+    if (node->op != GGML_OP_MUL_MAT || !ggml_backend_sched_stream_home(sched, node->src[0])) {
+        return -1;
+    }
+    auto * x = node->src[1];
+    int backend = x ? tensor_backend_id(x) : -1;
+    if (backend == -1 && x && x->view_src) {
+        backend = tensor_backend_id(x->view_src);
+    }
+    const int cpu = sched->n_backends - 1;
+    if (backend >= 0 && backend < cpu &&
+            ggml_backend_dev_type(ggml_backend_get_device(sched->backends[backend])) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+            ggml_backend_supports_op(sched->backends[backend], node)) {
+        return backend;
+    }
+    for (backend = 0; backend < cpu; ++backend) {
+        if (ggml_backend_dev_type(ggml_backend_get_device(sched->backends[backend])) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                ggml_backend_supports_op(sched->backends[backend], node)) {
+            return backend;
+        }
+    }
+    return -1;
 }
 
 // the item of a placed copy of a streamed weight, -1 for any other tensor; the splits copy the items in order
@@ -965,6 +994,31 @@ static int ggml_backend_sched_stream_item(ggml_backend_sched_t sched, const stru
 
 // returns the backend that should be used for the node based on the current locations
 static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, struct ggml_tensor * tensor) {
+    // Direct file operands are materialized by the CPU executor. A backend
+    // with the same host buffer type (such as BLAS) cannot dereference them.
+    int streamed = -1;
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        const auto * src = tensor->src[i];
+        if (!src) { continue; }
+        const auto buffer = src->view_src ? src->view_src->buffer : src->buffer;
+        if (buffer && buffer->usage == GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT) {
+            if (i == 0 && (streamed = ggml_backend_sched_stream_backend(sched, tensor)) >= 0) {
+                continue;
+            }
+            const int cpu = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
+            if (cpu >= 0) {
+                SET_CAUSE(tensor, "1.ssd");
+                return cpu;
+            }
+            if (!sched->unplaceable) { sched->unplaceable = tensor; }
+            return -1;
+        }
+    }
+    if (streamed >= 0) {
+        SET_CAUSE(tensor, "1.drv");
+        return streamed;
+    }
+
     // assign pre-allocated nodes to their backend
     int cur_backend_id = ggml_backend_sched_backend_from_buffer(sched, tensor, tensor);
     if (cur_backend_id != -1) {
@@ -1006,22 +1060,11 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
         }
         // a streamed weight (or a reshape of one): its matrix product runs on a GPU at any batch size, the one its
         // activations are on (the layer's) when that one supports it, else the first that does
-        if (tensor->op == GGML_OP_MUL_MAT && i == 0 && ggml_backend_sched_stream_home(sched, src) != nullptr) {
-            ggml_tensor * x = tensor->src[1];
-            int b = x ? tensor_backend_id(x) : -1;
-            if (b == -1 && x && x->view_src) {
-                b = tensor_backend_id(x->view_src);
-            }
-            if (b < 0 || b >= sched->n_backends - 1 || !ggml_backend_supports_op(sched->backends[b], tensor)) {
-                for (b = 0; b < sched->n_backends - 1; b++) {
-                    if (ggml_backend_supports_op(sched->backends[b], tensor)) {
-                        break;
-                    }
-                }
-            }
-            if (b < sched->n_backends - 1) {
+        if (i == 0) {
+            const int backend = ggml_backend_sched_stream_backend(sched, tensor);
+            if (backend >= 0) {
                 SET_CAUSE(tensor, "1.drv");
-                return b;
+                return backend;
             }
         }
         // skip ROPE since the rope freqs tensor is too small to choose a backend based on it
@@ -1233,7 +1276,7 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
 static void ggml_backend_sched_stream_read(ggml_backend_sched_t sched, struct ggml_tensor * copy, int split_id) {
     for (int k = sched->n_stream - 1; k >= 0; k--) {
         if (sched->stream_copies[k] == copy) {
-            sched->stream_last_split[k] = split_id;
+            sched->stream_lifetimes[k].last_split = split_id;
             return;
         }
     }
@@ -1243,13 +1286,13 @@ static void ggml_backend_sched_stream_read(ggml_backend_sched_t sched, struct gg
             sched->stream_capacity * sizeof(sched->stream_weights[0]));
         sched->stream_copies = (struct ggml_tensor **) realloc(sched->stream_copies,
             sched->stream_capacity * sizeof(sched->stream_copies[0]));
-        sched->stream_last_split = (int *) realloc(sched->stream_last_split,
-            sched->stream_capacity * sizeof(sched->stream_last_split[0]));
-        GGML_ASSERT(sched->stream_weights && sched->stream_copies && sched->stream_last_split);
+        sched->stream_lifetimes = (ggml_backend_sched_ssd_stream_lifetime *) realloc(sched->stream_lifetimes,
+            sched->stream_capacity * sizeof(sched->stream_lifetimes[0]));
+        GGML_ASSERT(sched->stream_weights && sched->stream_copies && sched->stream_lifetimes);
     }
     sched->stream_weights[sched->n_stream] = nullptr; // set once the splits are known
     sched->stream_copies[sched->n_stream] = copy;
-    sched->stream_last_split[sched->n_stream] = split_id;
+    sched->stream_lifetimes[sched->n_stream] = {split_id, split_id};
     sched->n_stream++;
 }
 
@@ -1894,7 +1937,8 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
         // the items in copy order (a copy is read first by the split that copies it, so the reads list them so)
         if (found == sched->n_stream && stream_backend_id >= 0 && sched->n_copies == 1) {
             sched->stream_placed = sched->ssd_hooks->stream_place(sched->ssd_userdata,
-                sched->backends[stream_backend_id], sched->stream_weights, sched->stream_copies, sched->n_stream);
+                sched->backends[stream_backend_id], sched->stream_weights, sched->stream_copies,
+                sched->stream_lifetimes, sched->n_stream);
         }
     }
 }
@@ -1982,7 +2026,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 void ggml_backend_sched_set_ssd_runtime(ggml_backend_sched_t sched,
         const struct ggml_backend_sched_ssd_hooks * hooks, void * userdata) {
     GGML_ASSERT(sched && !sched->is_alloc);
-    GGML_ASSERT(!hooks || (hooks->version == 2 && hooks->size == sizeof(*hooks) && hooks->stream_home &&
+    GGML_ASSERT(!hooks || (hooks->version == 3 && hooks->size == sizeof(*hooks) && hooks->stream_home &&
         hooks->stream_place && hooks->stream_copy && hooks->stream_release && hooks->phase && hooks->stats &&
         hooks->reset));
     sched->ssd_hooks = hooks;
@@ -2002,6 +2046,10 @@ void ggml_backend_sched_ssd_copy_stats_get(ggml_backend_sched_t sched,
     if (!stats) { return; }
     *stats = {};
     if (sched && sched->ssd_hooks) { sched->ssd_hooks->stats(sched->ssd_userdata, stats); }
+}
+
+int ggml_backend_sched_ssd_prepared_streams(ggml_backend_sched_t sched) {
+    return sched && sched->stream_placed ? sched->n_stream : 0;
 }
 
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
@@ -2202,7 +2250,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
                 if (sched->stream_placed) {
                     for (int k = 0; k < sched->n_stream; k++) {
-                        if (sched->stream_last_split[k] == split_id + 1) {
+                        if (sched->stream_lifetimes[k].last_split == split_id + 1) {
                             sched->ssd_hooks->stream_release(sched->ssd_userdata, next_backend, k);
                         }
                     }
@@ -2218,7 +2266,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
                 if (sched->stream_placed) {
                     for (int k = 0; k < sched->n_stream; k++) {
-                        if (sched->stream_last_split[k] == split_id) {
+                        if (sched->stream_lifetimes[k].last_split == split_id) {
                             sched->ssd_hooks->stream_release(sched->ssd_userdata, split_backend, k);
                         }
                     }
@@ -2273,7 +2321,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // the work that reads these streamed copies is all queued
         if (sched->stream_placed) {
             for (int k = 0; k < sched->n_stream; k++) {
-                if (sched->stream_last_split[k] == split_id) {
+                if (sched->stream_lifetimes[k].last_split == split_id) {
                     sched->ssd_hooks->stream_release(sched->ssd_userdata, split_backend, k);
                 }
             }
@@ -2388,7 +2436,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->graph.leafs);
     free(sched->stream_weights);
     free(sched->stream_copies);
-    free(sched->stream_last_split);
+    free(sched->stream_lifetimes);
     free(sched);
 }
 
@@ -2410,6 +2458,20 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
         sched->is_reset = true;
     }
     sched->is_alloc = false;
+}
+
+size_t ggml_backend_sched_release_compute_buffers(ggml_backend_sched_t sched) {
+    ggml_backend_sched_synchronize(sched);
+    ggml_backend_sched_reset(sched);
+    size_t bytes = 0;
+    for (int b = 0; b < sched->n_backends; ++b) {
+        bytes += ggml_gallocr_get_buffer_size(sched->galloc, b);
+    }
+    if (bytes) {
+        ggml_gallocr_free(sched->galloc);
+        sched->galloc = ggml_gallocr_new_n(sched->bufts, sched->n_backends);
+    }
+    return bytes;
 }
 
 void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {
@@ -2731,6 +2793,8 @@ static struct ggml_tensor * graph_copy_dup_tensor(struct ggml_hash_set hash_set,
     }
 
     struct ggml_tensor * dst = ggml_dup_tensor_layout(src->data && !src->view_src ? ctx_allocated : ctx_unallocated, src);
+    // Record the clone before walking its edges: ggml_cast intentionally uses itself as the copy destination.
+    node_copies[id] = dst;
     if (src->view_src != NULL) {
         dst->view_src = graph_copy_dup_tensor(hash_set, node_copies, ctx_allocated, ctx_unallocated, src->view_src);
         dst->view_offs = src->view_offs;
@@ -2749,7 +2813,6 @@ static struct ggml_tensor * graph_copy_dup_tensor(struct ggml_hash_set hash_set,
         dst->src[i] = graph_copy_dup_tensor(hash_set, node_copies, ctx_allocated, ctx_unallocated, s);
     }
 
-    node_copies[id] = dst;
     return dst;
 }
 

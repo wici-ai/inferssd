@@ -20,6 +20,22 @@ namespace ssd { namespace host {
 
 inline uint64_t add(uint64_t a, uint64_t b) noexcept { return b > UINT64_MAX - a ? UINT64_MAX : a + b; }
 
+struct optional_device_commit {
+    uint64_t spare;
+    uint64_t shortage;
+};
+
+// Windows counts discrete-device allocations against system commit. The
+// observation already charges allocated weights and the current streaming
+// ring. Reserve only future workspace and any as-yet unallocated ring bytes.
+inline optional_device_commit dense_device_commit_budget(uint64_t available, uint64_t host_reserve,
+        uint64_t device_reserve, uint64_t ring_bytes, uint64_t allocated_ring_bytes) noexcept {
+    const uint64_t pending_ring = ring_bytes > allocated_ring_bytes ? ring_bytes - allocated_ring_bytes : 0;
+    const uint64_t needed = add(add(host_reserve, device_reserve), pending_ring);
+    if (available >= needed) { return {available - needed, 0}; }
+    return {0, needed - available};
+}
+
 enum room_state { room_ok, room_pressure, room_unreadable };
 
 struct room {

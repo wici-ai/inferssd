@@ -991,7 +991,8 @@ void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_eve
 void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t * total) {
     if (@available(macOS 10.12, iOS 16.0, *)) {
         *total = dev->mtl_device.recommendedMaxWorkingSetSize;
-        *free  = *total - dev->mtl_device.currentAllocatedSize;
+        const size_t allocated = dev->mtl_device.currentAllocatedSize;
+        *free = *total > allocated ? *total - allocated : 0;
     } else {
         *free = 0;
         *total = 0;

@@ -2,6 +2,7 @@
 #include "arbiter.h"
 #include <algorithm>
 #include <condition_variable>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <new>
@@ -18,6 +19,17 @@ namespace ssd { namespace host { using host_ledger = native_ledger; } }
 #endif
 
 namespace ssd { namespace host {
+#if defined(_WIN32)
+optional_device_commit context_client::wddm_commit_room(uint64_t future_device, uint64_t required_ring,
+        uint64_t allocated_ring) const noexcept {
+    const auto host = state();
+    uint64_t available = 0;
+    if (!host || !native::commit_available(available)) { return {0, 0}; }
+    return dense_device_commit_budget(available, add(host.value.floor, host.value.pending_bytes),
+        future_device, required_ring, allocated_ring);
+}
+#endif
+
 namespace {
 template<class T> result<T> passed(T value) { return {std::move(value), status::ok, {}}; }
 template<class T> result<T> failed(status code, const char * message) { return {T{}, code, message}; }
@@ -50,6 +62,7 @@ struct client_state {
     bool interval_open = false, interval_overlap = false;
     uint64_t interval_available = 0, interval_known = 0, overlap_skips = 0;
     std::shared_ptr<const actions> reclaimer; // set_reclaimer
+    std::shared_ptr<const std::function<void(uint64_t)>> reclaim_file_weights;
     size_t reclaims = 0;                      // reclaimer runs in progress, outside the mutex
 };
 }
@@ -158,37 +171,52 @@ struct process_arbiter::impl {
     result<bool> reclaim(uint64_t extra, room observed, const std::shared_ptr<detail::client_state> & state, requester who) {
         // clear_reclaimer waits for the count; the callbacks go before it drops
         struct running {
-            impl & owner; detail::client_state & state; std::shared_ptr<const actions> callbacks;
+            impl & owner;
+            detail::client_state & state;
+            std::shared_ptr<const actions> callbacks;
+            std::shared_ptr<const std::function<void(uint64_t)>> file_weights;
             ~running() {
                 callbacks.reset();
+                file_weights.reset();
                 std::lock_guard<std::mutex> lock(owner.mutex);
                 --state.reclaims; owner.changed.notify_all();
             }
         };
         std::shared_ptr<const actions> registered;
+        std::shared_ptr<const std::function<void(uint64_t)>> file_weights;
         bool unified = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
-            if (who == requester::gpu_tier || !state->reclaimer) { return passed(false); }
-            registered = state->reclaimer; ++state->reclaims; unified = budget.unified;
+            if (who == requester::gpu_tier || (!state->reclaimer && !state->reclaim_file_weights)) { return passed(false); }
+            registered = state->reclaimer;
+            file_weights = state->reclaim_file_weights;
+            ++state->reclaims;
+            unified = budget.unified;
         }
-        const running done{ *this, *state, std::move(registered) };
-        const actions & callbacks = *done.callbacks;
-        if (unified && (who == requester::outside || who == requester::pass) && callbacks.reclaim_tier) {
-            if (callbacks.collect_deferred) { callbacks.collect_deferred(); }
+        const running done{ *this, *state, std::move(registered), std::move(file_weights) };
+        const auto * callbacks = done.callbacks.get();
+        if (unified && (who == requester::outside || who == requester::pass) && callbacks && callbacks->reclaim_tier) {
+            if (callbacks->collect_deferred) { callbacks->collect_deferred(); }
             uint64_t need;
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
                 need = add(add(extra, pages()), pending);
             }
-            callbacks.reclaim_tier(need);
+            callbacks->reclaim_tier(need);
             std::lock_guard<std::mutex> lock(mutex);
             if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
             observed = measure(extra, true);
         }
-        if (!observed.fits() && callbacks.reclaim_cache) { callbacks.reclaim_cache(extra); }
+        if (!observed.fits() && done.file_weights) {
+            const auto deficit = std::max({observed.limits_shortage, observed.cgroup_shortage, observed.system_shortage});
+            (*done.file_weights)(deficit ? deficit : extra);
+            std::lock_guard<std::mutex> lock(mutex);
+            if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
+            observed = measure(extra, true);
+        }
+        if (!observed.fits() && callbacks && callbacks->reclaim_cache) { callbacks->reclaim_cache(extra); }
         return passed(true);
     }
 };
@@ -330,6 +358,17 @@ void context_client::clear_reclaimer() noexcept {
     auto & owner = *owner_->impl_; std::unique_lock<std::mutex> lock(owner.mutex);
     state_->reclaimer.reset();
     owner.changed.wait(lock, [&] { return !state_->reclaims; });
+}
+result<void> context_client::set_file_weight_reclaimer(const std::function<void(uint64_t)> & callback) noexcept {
+    return guarded<void>([&]() -> result<void> {
+        auto registered = std::make_shared<const std::function<void(uint64_t)>>(callback);
+        auto & owner = *owner_->impl_;
+        std::lock_guard<std::mutex> lock(owner.mutex);
+        if (const auto * error = owner.invalid(*state_, false)) { return {status::invalid, error}; }
+        if (!*registered || state_->reclaim_file_weights) { return {status::invalid, "invalid file weight reclaimer"}; }
+        state_->reclaim_file_weights = std::move(registered);
+        return {};
+    });
 }
 result<room> context_client::make_room(uint64_t extra) noexcept {
     return guarded<room>([&]() -> result<room> {
@@ -483,6 +522,7 @@ void context_client::close() noexcept {
     state_->closing = true;
     owner.changed.wait(lock, [&] { return !state_->operations && !state_->tickets; });
     state_->interval_open = false; state_->prefill_pages = 0; state_->device_held = 0; state_->reclaimer.reset();
+    state_->reclaim_file_weights.reset();
     state_->closed = true;
     owner.invalidate_peers(state_->id); owner.clients.erase(state_->id); owner.refresh_config();
 }

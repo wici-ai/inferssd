@@ -183,6 +183,14 @@ static void explicit_budget() {
 // within the physical memory available however far the paging files may grow, leaving the commit the process's
 // discrete-GPU allocations may still take.
 static void host_use_and_commit() {
+    static_assert(native::host_placement_room(12 * GiB, 11 * GiB, 0) == 11 * GiB,
+                  "the initial fit sees host commit before any device plan");
+    static_assert(native::host_placement_room(12 * GiB, 11 * GiB, 9 * GiB) == 2 * GiB,
+                  "only the fitted GPU commitment is charged to host staging");
+    static_assert(native::host_placement_room(512 * MiB, 11 * GiB, 9 * GiB) == 512 * MiB,
+                  "physical room bounds the remaining host stage");
+    static_assert(native::host_placement_room(12 * GiB, 4 * GiB, 9 * GiB) == 0,
+                  "an exhausted commitment cannot admit host staging");
     uint64_t commit = 0, device = 0, host = 0, claimable = 0;
     require(native::commit_use(commit) && native::device_commit(device) && native::process_use(host) &&
             native::device_claimable(claimable), "commit, device, host use and claimable video memory read");
@@ -248,7 +256,40 @@ static void job_limit() {
 }
 #endif
 
+static void dense_wddm_commit() {
+    const auto pending = dense_device_commit_budget(1024 * MiB, 512 * MiB + 384 * MiB, 0, 32 * MiB, 32 * MiB);
+    require(pending.spare == 128 * MiB && pending.spare < 256 * MiB,
+        "a live optional dense copy cannot spend the host ledger's pending reservations");
+    const uint64_t host_reserve = 640 * MiB; // the shared floor and an outstanding host allocation
+    const uint64_t device_reserve = 1280 * MiB;
+    const uint64_t full_ring = 768 * MiB;
+    const uint64_t held_ring = 512 * MiB;
+    const auto before = dense_device_commit_budget(6000 * MiB, host_reserve, device_reserve, full_ring, held_ring);
+    const auto after = dense_device_commit_budget(6512 * MiB, host_reserve, device_reserve, full_ring, 0);
+    require(before.spare == 3824 * MiB && before.shortage == 0, "live room subtracts only pending streaming workspace");
+    require(after.spare == before.spare, "giving back the paid-for ring preserves the optional layer budget");
+    const auto refreshed = dense_device_commit_budget(3600 * MiB, host_reserve, device_reserve, full_ring, 0);
+    require(refreshed.spare == 912 * MiB && refreshed.spare < 1024 * MiB,
+            "later layers see current commit instead of the earlier placement snapshot");
+    const auto deficit = dense_device_commit_budget(1081 * MiB, 512 * MiB, 1024 * MiB, full_ring, full_ring);
+    require(deficit.spare == 0 && deficit.shortage == 455 * MiB, "a warm ring already counts toward observed commit");
+    const auto empty = dense_device_commit_budget(1536 * MiB, 512 * MiB, 1024 * MiB, full_ring, full_ring + MiB);
+    require(empty.spare == 0 && empty.shortage == 0, "a fully paid larger ring and exact headroom need no reclaim");
+}
+
+static void placement_envelopes() {
+    envelopes limits;
+    limits.push({"budget", 6 * 1024 * MiB, 3 * 1024 * MiB});
+    limits.push({"job", 10 * 1024 * MiB, 3 * 1024 * MiB, true});
+    require(limits.placement_room(1024 * MiB) == 3 * 1024 * MiB,
+            "dedicated device allocations do not consume the explicit host envelope");
+    require(limits.placement_room(5 * 1024 * MiB) == 2 * 1024 * MiB,
+            "the fitted device charge consumes the WDDM job envelope");
+}
+
 int main() {
+    placement_envelopes();
+    dense_wddm_commit();
     use_tracks_allocation();
     machine();
     explicit_budget();

@@ -1,7 +1,8 @@
 // Included after sink_cache. Private, default-off GPU tier adapter.
 static_assert(int(SSD_VRAM_ACTIVATION_SITU) == int(SSD_CPU_SINK_ACTIVATION_SITU) &&
     int(SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) == int(SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP) &&
-    int(SSD_VRAM_ACTIVATION_SWIGLU) == int(SSD_CPU_SINK_ACTIVATION_SWIGLU),
+    int(SSD_VRAM_ACTIVATION_SWIGLU) == int(SSD_CPU_SINK_ACTIVATION_SWIGLU) &&
+    int(SSD_VRAM_ACTIVATION_SWIGLU_OAI_BF16) == int(SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16),
     "VRAM tier and CPU sink activation kinds must match");
 struct sink_vram {
     const ssd_vram_tier_api * api = nullptr;
@@ -125,7 +126,7 @@ struct sink_vram {
         }
         if (prefill_enabled) {
             prefill_api = configuration.gpu.prefill;
-            if (!prefill_api || prefill_api->version != 12 || prefill_api->size != sizeof(*prefill_api) ||
+            if (!prefill_api || prefill_api->version != SSD_VRAM_PREFILL_API_VERSION || prefill_api->size != sizeof(*prefill_api) ||
                     !prefill_api->prepare || !prefill_api->transient_available || !prefill_api->launch ||
                     !prefill_api->finish || !prefill_api->cancel || !prefill_api->cold_admission_active ||
                     !prefill_api->admit_cold || !prefill_api->lane || !prefill_api->seed_routes ||
@@ -136,7 +137,7 @@ struct sink_vram {
         }
         if (configuration.gpu.elastic) {
             elastic = configuration.gpu.elastic;
-            if (!elastic || elastic->version != 8 || elastic->size != sizeof(*elastic) ||
+            if (!elastic || elastic->version != SSD_VRAM_ELASTIC_API_VERSION || elastic->size != sizeof(*elastic) ||
                     !elastic->phase_complete || !elastic->reserve_accumulate || !elastic->reserve ||
                     !elastic->preload_slots || !elastic->preload || !elastic->reserve_pass) {
                 throw std::runtime_error("GPU tier elastic lifecycle ABI mismatch");
@@ -264,17 +265,23 @@ struct sink_vram {
         have_token = decode;
     }
     // A pass's engine buffers, announced before its reads (none without the GPU's grouped prefill).
-    void reserve_accumulate(int tokens) {
+    void reserve_accumulate(int tokens, int max_graph_rows) {
         if (!context || !elastic || !prefill_enabled) { return; }
         char error[512] = {};
-        check(elastic->reserve_accumulate(context, tokens, error, sizeof(error)), error);
+        check(elastic->reserve_accumulate(context, tokens, max_graph_rows, error, sizeof(error)), error);
+    }
+    void retry_prefill_accumulate(int tokens, int graph_rows) {
+        // Smaller shared graphs still fit every expert. The format is now known and no layer reads have started.
+        if (graph_rows > 0 && prefill_batched && !has_residency && !prefill_api->transient_available(context)) {
+            reserve_accumulate(tokens, graph_rows);
+        }
     }
     // The working memory a pass of `tokens` tokens cannot run without, held at that size while its prompt graph is
     // reserved (ssd_vram_elastic_api reserve_pass).
-    void reserve_pass(int tokens) {
+    void reserve_pass(int tokens, ssd_vram_grouped_pass_memory * outstanding) {
         if (!context || !elastic || !prefill_enabled) { return; }
         char error[512] = {};
-        check(elastic->reserve_pass(context, tokens, error, sizeof(error)), error);
+        check(elastic->reserve_pass(context, tokens, outstanding, error, sizeof(error)), error);
     }
     // At load (unified memory): the tier's storage before any request, for the declared layout's experts.
     void reserve() {
@@ -481,7 +488,7 @@ struct sink_vram {
     }
     // The layer's grouped prefill on the tier: every format the tier has a lane for (its decode arena may wait for the
     // first decode token).
-    int prepare_prefill(std::vector<sink_request> & source, int32_t layer, bool post_norm) {
+    int prepare_prefill(std::vector<sink_request> & source, int32_t layer, const ssd_cpu_sink_activation & activation) {
         hits = 0;
         prefill_plan.valid = false;
         learning.cpu_fit = {};
@@ -513,9 +520,12 @@ struct sink_vram {
         check(prefill_api->prepare(context, requests.data(), int(requests.size()), slots.data(), error, sizeof(error)), error);
         prefill_lane = {};
         prefill_api->lane(context, &prefill_lane);
-        if (prefill_lane.engine == SSD_VRAM_PREFILL_ENGINE_NONE || (post_norm && !prefill_lane.post_norm)) {
+        const bool unsupported_activation = activation.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16 &&
+            !(prefill_lane.activation_caps & (1u << SSD_VRAM_ACTIVATION_SWIGLU_OAI_BF16));
+        if (prefill_lane.engine == SSD_VRAM_PREFILL_ENGINE_NONE || (activation.post_exp_norm && !prefill_lane.post_norm) ||
+                unsupported_activation) {
             // the tier pinned the layer's residents only where it has a lane: give them back
-            if (std::any_of(slots.begin(), slots.end(), [](int slot) { return slot >= 0; })) {
+            if (unsupported_activation || std::any_of(slots.begin(), slots.end(), [](int slot) { return slot >= 0; })) {
                 check(prefill_api->cancel(context, error, sizeof(error)), error);
             }
             std::fill(slots.begin(), slots.end(), -1);
@@ -541,8 +551,8 @@ struct sink_vram {
             const auto & r = source[i];
             auto & x = items[i];
             x.routes = routes(i);
-            x.mb = double(r.role[0].nbytes + r.role[1].nbytes + r.role[2].nbytes) / 1e6;
-            x.mb_early = double(r.role[0].nbytes + r.role[1].nbytes) / 1e6;
+            x.mb = double(r.role[0].disk_bytes() + r.role[1].disk_bytes() + r.role[2].disk_bytes()) / 1e6;
+            x.mb_early = double(r.role[0].disk_bytes() + r.role[1].disk_bytes()) / 1e6;
             x.resident = r.vram_slot >= 0;
             if (x.resident || x.routes <= 0) { continue; }
             x.read = r.cache_hit < 0;
@@ -709,12 +719,12 @@ struct sink_vram {
     // if any (ssd_vram_prefill_api v10). seed_wait returns once the copy is done, before the payload's ring slot or
     // RAM cache lease goes back.
     void seed_host(size_t request, const void * const * data) {
-        if (!context || !prefill_api) { return; }
+        if (!context || !prefill_api || prefill_lane.engine == SSD_VRAM_PREFILL_ENGINE_NONE) { return; }
         char error[512] = {};
         check(prefill_api->seed_host(context, int32_t(request), data[0], data[1], data[2], error, sizeof(error)), error);
     }
     void seed_wait(size_t request) {
-        if (!context || !prefill_api) { return; }
+        if (!context || !prefill_api || prefill_lane.engine == SSD_VRAM_PREFILL_ENGINE_NONE) { return; }
         char error[512] = {};
         check(prefill_api->seed_wait(context, int32_t(request), error, sizeof(error)), error);
     }

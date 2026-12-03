@@ -8,6 +8,20 @@
 #include <cstdint>
 #include <map>
 
+namespace ssd { struct runtime_services; }
+
+// Borrowed by the native projector. Its context must be freed before this one.
+LLAMA_API const ssd::runtime_services * llama_ssd_context_services(const llama_context * ctx);
+
+// The live host allocation room for a device that shares DRAM on a native SSD platform.
+LLAMA_API bool llama_ssd_shared_device_room(ggml_backend_dev_t device, uint64_t & available);
+LLAMA_API bool llama_ssd_host_room(uint64_t & available);
+LLAMA_API bool llama_ssd_host_room_after_device_fit(uint64_t & available, uint64_t planned_device_commit);
+// Bound an automatic fit by the caller's host budget and live process/job use, before planner margins.
+LLAMA_API void llama_ssd_bound_host_fit(const llama_ssd_options * options, uint64_t planned_device_commit, uint64_t & available);
+LLAMA_API bool llama_ssd_device_charges_host_commit(ggml_backend_dev_t device);
+LLAMA_API uint64_t llama_model_ssd_deferred_bytes(const llama_model * model);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,
@@ -115,3 +129,24 @@ LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
 LLAMA_API const int32_t * llama_model_target_layer_ids(const struct llama_model * model);
 LLAMA_API uint32_t llama_model_target_layer_ids_n(const struct llama_model * model);
+
+// The CPU weight pool shared by the text model and its associated projector.
+LLAMA_API struct ggml_ssd_weights * llama_model_ssd_weights(const struct llama_model * model);
+
+struct llama_model_ssd_file {
+    const char * path;
+    size_t bytes;
+    // Resolve the byte offset for a named tensor, or return false for generated data.
+    bool (*offset)(const struct ggml_tensor * tensor, void * data, size_t * offset);
+    const struct ggml_ssd_weights * weights;
+};
+
+// Load a graph with caller-supplied metadata and file offsets into an existing
+// SSD budget. Only synthetic tensors call set_tensor_data. The callbacks and
+// their userdata are needed during loading only.
+LLAMA_API struct llama_model * llama_model_init_from_user_ssd(
+        struct gguf_context * metadata,
+        llama_model_set_tensor_data_t set_tensor_data,
+        void * set_tensor_data_ud,
+        struct llama_model_params params,
+        const struct llama_model_ssd_file & source);

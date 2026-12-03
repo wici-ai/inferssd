@@ -688,8 +688,70 @@ static void cache_load_at_full_boost() {
     require(loaded * cache.stride <= 32*MiB, "load step: the slots took the boost's headroom");
 }
 
+static void placement_room() {
+    std::map<std::string, std::string> data {
+        {"/proc/self/cgroup", "0::/slice/leaf\n"},
+        {"/proc/meminfo", "MemAvailable: " + std::to_string(16*GiB/1024) + " kB\n"},
+        {"/sys/fs/cgroup/slice/leaf/memory.max", std::to_string(15*GiB)},
+        {"/sys/fs/cgroup/slice/leaf/memory.current", std::to_string(4*GiB)},
+        {"/sys/fs/cgroup/slice/leaf/memory.stat", "active_file 0\ninactive_file 0\n"},
+        {"/sys/fs/cgroup/slice/memory.max", std::to_string(12*GiB)},
+        {"/sys/fs/cgroup/slice/memory.current", std::to_string(10*GiB)},
+        {"/sys/fs/cgroup/slice/memory.stat", "active_file " + std::to_string(GiB) +
+                                         "\ninactive_file " + std::to_string(3*GiB) + "\n"},
+    };
+    const auto read = [&](const std::string & path, std::string & text) {
+        const auto it = data.find(path);
+        if (it == data.end()) { return false; }
+        text = it->second;
+        return true;
+    };
+    uint64_t room = 0;
+    require(ssd_host_ledger::placement_available(room, read) && room == 6*GiB,
+        "placement must use the tightest cgroup room with reusable file cache");
+    data.erase("/sys/fs/cgroup/slice/leaf/memory.max");
+    data["/sys/fs/cgroup/slice/leaf/cgroup.controllers"] = "cpu io\n";
+    require(ssd_host_ledger::placement_available(room, read) && room == 6*GiB,
+        "a leaf without the memory controller inherits its parent's limit");
+    data["/sys/fs/cgroup/slice/leaf/cgroup.controllers"] = "cpu io memory\n";
+    require(!ssd_host_ledger::placement_available(room, read) && room == 0,
+        "a live memory controller with an unreadable maximum must fail closed");
+    data["/sys/fs/cgroup/slice/leaf/memory.max"] = std::to_string(15*GiB);
+    data["/proc/meminfo"] = "MemAvailable: " + std::to_string(5*GiB/1024) + " kB\n";
+    require(ssd_host_ledger::placement_available(room, read) && room == 5*GiB,
+        "placement must also honor lower system room");
+
+    data["/sys/fs/cgroup/slice/leaf/memory.max"] = "max";
+    data["/sys/fs/cgroup/slice/memory.max"] = "max";
+    require(ssd_host_ledger::placement_available(room, read) && room == 5*GiB,
+        "unbounded cgroup must still use system room");
+
+    data["/sys/fs/cgroup/slice/memory.max"] = std::to_string(4*GiB);
+    require(ssd_host_ledger::placement_available(room, read) && room == 0,
+        "a known exhausted cgroup has zero room");
+    data.erase("/sys/fs/cgroup/slice/memory.current");
+    room = UINT64_MAX;
+    require(!ssd_host_ledger::placement_available(room, read) && room == 0,
+        "an unreadable bounded cgroup cannot be treated as unbounded");
+    data["/proc/self/cgroup"] = "5:memory:/fixture\n";
+    require(!ssd_host_ledger::placement_available(room, read) && room == 0,
+        "legacy memory cgroup must not use only system-wide room");
+    data["/proc/self/cgroup"] = "0::/\n5:freezer,memory:/fixture\n";
+    require(!ssd_host_ledger::placement_available(room, read) && room == 0,
+        "hybrid membership must not ignore a legacy memory controller");
+    data.erase("/proc/self/cgroup");
+    require(!ssd_host_ledger::placement_available(room, read) && room == 0,
+        "missing membership gives no placement reading");
+    data["/proc/self/cgroup"] = "5:freezer:/\n";
+    require(ssd_host_ledger::placement_available(room, read) && room == 5*GiB,
+        "a legacy non-memory controller does not limit system room");
+    data.erase("/proc/meminfo");
+    require(!ssd_host_ledger::placement_available(room, read), "missing MemAvailable gives no placement reading");
+}
+
 int main() {
     try {
+        placement_room();
         serial_equivalence(); holds_and_pending(); races_and_reclaim(); process_reserves_and_rollback();
         interval_isolation_and_close(); close_waits_for_reclaimer();
         result_errors_and_tracked_allocations(); unified_device_held(); reclaim_order(); needed_allocations();

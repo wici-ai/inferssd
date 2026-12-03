@@ -63,6 +63,13 @@ int main(int argc, char ** args) {
     if (argc == 2 && std::string(args[1]) == "--ple-only") {
         return 0;
     }
+#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
+    common_params auto_stage;
+    std::vector<std::string> ssd_args = {"binary_name", "-m", "model.gguf", "--ssd-weight-auto-host-bytes",
+                                        std::to_string(UINT64_MAX)};
+    assert(common_params_parse(ssd_args.size(), list_str_to_char(ssd_args).data(), auto_stage, LLAMA_EXAMPLE_COMMON));
+    assert(auto_stage.ssd_enabled && auto_stage.ssd_weight_auto_host_bytes == UINT64_MAX);
+#endif
     common_params params;
 
     printf("test-arg-parser: make sure there is no duplicated arguments in any examples\n\n");

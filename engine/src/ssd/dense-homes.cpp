@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "dense-homes.h"
 #include "llama-impl.h"
+#include "llama-ext.h"
 #include "ggml-ssd/gpu/provider.h"
+#include "ggml-ssd/host/arbiter.h"
+#include "ggml-ssd/stream/cpu-weights.h"
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 
 bool llama_ssd_device_streams(ggml_backend_dev_t dev) {
@@ -158,7 +162,8 @@ bool llama_dense_homes::pin_next() {
         return false;
     }
     ggml_backend_buffer_t pinned = ggml_backend_buft_alloc_buffer(buft, bytes);
-    if (!pinned) {
+    if (!pinned || ggml_backend_buffer_get_type(pinned) != buft) {
+        if (pinned) { ggml_backend_buffer_free(pinned); }
         return false;
     }
     ggml_backend_buffer_set_usage(pinned, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -166,7 +171,11 @@ bool llama_dense_homes::pin_next() {
     char * base = static_cast<char *>(ggml_backend_buffer_get_base(pinned));
     size_t offset = 0;
     for (auto & m : l->matrices) {
-        std::memcpy(base + offset, m.tensor->data, ggml_nbytes(m.tensor));
+        if (ggml_ssd_tensor_is_weight(m.tensor)) {
+            ggml_backend_tensor_get(m.tensor, base + offset, 0, ggml_nbytes(m.tensor));
+        } else {
+            std::memcpy(base + offset, m.tensor->data, ggml_nbytes(m.tensor));
+        }
         m.tensor->buffer = pinned;
         m.tensor->data = base + offset;
         offset += GGML_PAD(ggml_nbytes(m.tensor), align);
@@ -176,6 +185,21 @@ bool llama_dense_homes::pin_next() {
     }
     l->pinned = pinned;
     return true;
+}
+
+size_t llama_dense_homes::pin_available(ssd::host::context_client & host) {
+    size_t pinned = 0;
+    for (size_t bytes = next_pin_bytes(); bytes; bytes = next_pin_bytes()) {
+        auto ticket = host.take(bytes, 0, ssd::host::requester::ram_cache);
+        if (!ticket) { break; }
+        if (!pin_next()) {
+            ticket.value.cancel();
+            break;
+        }
+        ticket.value.commit();
+        pinned += bytes;
+    }
+    return pinned;
 }
 
 size_t llama_dense_homes::next_bytes() const {
@@ -192,7 +216,33 @@ size_t llama_dense_homes::device_bytes(const layer & l) const {
     return bytes;
 }
 
-size_t llama_dense_homes::hold(size_t budget) {
+llama_dense_commit_request llama_dense_homes::commit_request(ssd::host::context_client * host, uint64_t future_device,
+        uint64_t required_ring, uint64_t allocated_ring) const {
+    return {host && dev && llama_ssd_device_charges_host_commit(dev) ? host : nullptr,
+        future_device, required_ring, allocated_ring};
+}
+
+std::optional<ssd::host::optional_device_commit> llama_dense_homes::commit_room(const llama_dense_commit_request & request) {
+#if defined(_WIN32)
+    if (request.host) {
+        return request.host->wddm_commit_room(request.future_device, request.required_ring, request.allocated_ring);
+    }
+#else
+    (void) request;
+#endif
+    return std::nullopt;
+}
+
+bool llama_dense_homes::commit_fits(const llama_dense_commit_request & request, size_t bytes) {
+    const auto room = commit_room(request);
+    if (!room || bytes <= room->spare) { return true; }
+    LLAMA_LOG_INFO("dense SSD placement: WDDM shared commit keeps the next %.2f MiB layer on SSD "
+            "(%.2f MiB available for optional residency)\n", bytes / 1048576.0, room->spare / 1048576.0);
+    return false;
+}
+
+size_t llama_dense_homes::hold(size_t budget, void * host, ssd::host::context_client * shared_room,
+        const llama_dense_commit_request & commit) {
     if (!dev) {
         return 0;
     }
@@ -202,8 +252,14 @@ size_t llama_dense_homes::hold(size_t budget) {
     while (n_held < order.size()) {
         layer & l = layers[order[n_held]];
         const size_t bytes = device_bytes(l);
-        if (bytes > budget - held) {
+        if (bytes > budget - held || !commit_fits(commit, bytes)) {
             break;
+        }
+        std::optional<ssd::host::allocation_ticket> ticket;
+        if (shared_room) {
+            auto room = shared_room->take(bytes, 0, ssd::host::requester::ram_cache);
+            if (!room) { break; }
+            ticket.emplace(std::move(room.value));
         }
         ggml_backend_buffer_t copy = ggml_backend_buft_alloc_buffer(buft, bytes);
         if (!copy) {
@@ -216,14 +272,26 @@ size_t llama_dense_homes::hold(size_t budget) {
         bool placed = true;
         for (auto & m : l.matrices) {
             ggml_tensor * t = m.tensor;
-            const void * from = t->data; // the pinned copy where there is one: it crosses the bus faster
+            const ggml_tensor from = *t; // the pinned copy where there is one
             t->buffer = copy;
             t->data = base + offset;
             if (ggml_backend_buffer_init_tensor(copy, t) != GGML_STATUS_SUCCESS) {
                 placed = false;
                 break;
             }
-            ggml_backend_tensor_set(t, from, 0, ggml_nbytes(t));
+            if (load_resident) {
+                if (!load_resident(t)) {
+                    placed = false;
+                    break;
+                }
+            } else if (ggml_ssd_tensor_is_weight(&from)) {
+                if (!ggml_ssd_tensor_upload(&from, t, host)) {
+                    placed = false;
+                    break;
+                }
+            } else {
+                ggml_backend_tensor_set(t, from.data, 0, ggml_nbytes(t));
+            }
             offset += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), align);
         }
         if (!placed) {
@@ -249,6 +317,10 @@ size_t llama_dense_homes::hold(size_t budget) {
             }
         }
         l.copy = copy;
+        if (ticket) {
+            ticket->commit();
+            (void) shared_room->note_known_memory_change();
+        }
         held += bytes;
         ++n_held;
     }

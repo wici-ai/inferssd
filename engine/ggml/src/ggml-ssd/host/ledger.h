@@ -39,7 +39,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
+#include <utility>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -121,18 +123,32 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
         return false;
     }
 
-    // This process's cgroup v2 directory (from /proc/self/cgroup) and the page size. The arbiter calls it once.
-    void locate() {
+    // Find the process's cgroup v2 directory and page size. Placement needs readable membership and must
+    // avoid using system-wide room alone when the memory controller is on a legacy cgroup v1 hierarchy.
+    bool locate() {
         const long page = sysconf(_SC_PAGESIZE);
         page_size = page > 0 ? uint64_t(page) : 4096;
         std::string groups;
         cgroup.clear();
-        if (!get("/proc/self/cgroup", groups)) { return; }
+        if (!get("/proc/self/cgroup", groups)) { return false; }
+        bool legacy_memory = false;
         for (size_t at = 0; at < groups.size();) {
             const size_t end = std::min(groups.find('\n', at), groups.size());
-            if (!groups.compare(at, 3, "0::")) { cgroup = "/sys/fs/cgroup" + groups.substr(at + 3, end - at - 3); return; }
+            if (!groups.compare(at, 3, "0::")) {
+                cgroup = "/sys/fs/cgroup" + groups.substr(at + 3, end - at - 3);
+            } else {
+                const size_t first = groups.find(':', at);
+                if (first < end) {
+                    const size_t second = groups.find(':', first + 1);
+                    if (second < end) {
+                        const std::string controllers = "," + groups.substr(first + 1, second - first - 1) + ",";
+                        legacy_memory |= controllers.find(",memory,") != std::string::npos;
+                    }
+                }
+            }
             at = end + 1;
         }
+        return !legacy_memory;
     }
     // Whether no ancestor of this process's cgroup has a finite memory.max: an unreadable envelope is then no limit,
     // not a missing one. False when the cgroup is unknown or a memory.max below the root cannot be read.
@@ -225,6 +241,35 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
             system_term(available, headroom, extra, r);
         }
         return r;
+    }
+
+    // Return the live allowance before the fitter charges its workspace and reserve.
+    static bool placement_available(uint64_t & bytes, reader read = {}) {
+        ssd_host_ledger ledger;
+        ledger.read = std::move(read);
+        ledger.reclaimable_file = true;
+        ledger.reserve = ledger.margin = 0;
+        bytes = 0;
+        if (!ledger.locate()) { return false; }
+        // A parent that has not enabled memory for its children still limits those children.
+        // Ascend only when the kernel confirms that the leaf has no memory controller.
+        const std::string root = "/sys/fs/cgroup";
+        std::string text;
+        while (ledger.cgroup.size() > root.size() && ledger.cgroup != root + "/" &&
+                !ledger.get(ledger.cgroup + "/memory.max", text)) {
+            if (!ledger.get(ledger.cgroup + "/cgroup.controllers", text)) { return false; }
+            std::istringstream controllers(text);
+            for (std::string controller; controllers >> controller;) {
+                if (controller == "memory") { return false; }
+            }
+            ledger.cgroup.resize(ledger.cgroup.find_last_of('/'));
+        }
+        const room measured = ledger.measure(0);
+        if (!measured.system || (!ledger.cgroup.empty() && measured.limits == ssd::host::room_unreadable)) {
+            return false;
+        }
+        bytes = measured.surplus();
+        return true;
     }
 
     // The server's file pages and refault count: its cgroup's memory.stat, else the system's counters.

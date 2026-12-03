@@ -51,6 +51,7 @@ extern "C" {
         GGML_BACKEND_BUFFER_USAGE_WEIGHTS = 1,
         GGML_BACKEND_BUFFER_USAGE_COMPUTE = 2,
         GGML_BACKEND_BUFFER_USAGE_SSD_KV = 3, // CPU-mapped KV that accelerators must stage
+        GGML_BACKEND_BUFFER_USAGE_SSD_WEIGHT = 4, // file extents materialized by the CPU executor
     };
 
     GGML_API const char *                   ggml_backend_buffer_name          (ggml_backend_buffer_t buffer);
@@ -373,6 +374,7 @@ extern "C" {
         uint64_t dense_readahead;
     };
     GGML_API void                 ggml_backend_sched_ssd_copy_stats_get(ggml_backend_sched_t sched, struct ggml_backend_sched_ssd_copy_stats * stats);
+    GGML_API int                  ggml_backend_sched_ssd_prepared_streams(ggml_backend_sched_t sched);
 
     // Same-build extension: borrowed from the owning context until the scheduler
     // is destroyed. ggml-base has no dependency on any SSD implementation/backend.
@@ -382,14 +384,18 @@ extern "C" {
     // input copies of the graph's streamed weights, in the order the splits copy them, placed by the runtime (it
     // allocates each one in memory of its own, which ggml-alloc then leaves alone); false leaves them to ggml-alloc and
     // stream_copy is not called for them. stream_copy: the weight's bytes in its copy (item: its index in that order)
-    // before the work the backend queues next. stream_release: the work queued on the backend that reads the item's
-    // copy is all queued.
+    // before the work the backend queues next. The first and last consumer splits bound each copy's lifetime.
+    // stream_release: the work that reads the item's copy is all queued.
+    struct ggml_backend_sched_ssd_stream_lifetime {
+        int first_split;
+        int last_split;
+    };
     struct ggml_backend_sched_ssd_hooks {
         uint32_t version;
         size_t size;
         bool (*stream_home)(void *, const struct ggml_tensor *);
         bool (*stream_place)(void *, ggml_backend_t, const struct ggml_tensor * const *, struct ggml_tensor * const *,
-                             int);
+                             const struct ggml_backend_sched_ssd_stream_lifetime *, int);
         bool (*stream_copy)(void *, ggml_backend_t, int);
         void (*stream_release)(void *, ggml_backend_t, int);
         void (*phase)(void *, int);
@@ -403,6 +409,8 @@ extern "C" {
     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.
     // The correct way to use this API is to discard the deallocated tensors and create new ones.
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
+    // Synchronize and reset the scheduler, then release its retained compute arenas. The next graph must be rebuilt.
+    GGML_API size_t               ggml_backend_sched_release_compute_buffers(ggml_backend_sched_t sched);
 
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);

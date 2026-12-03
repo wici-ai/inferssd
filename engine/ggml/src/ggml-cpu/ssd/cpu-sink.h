@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 struct ssd_cpu_sink;
+struct ssd_vram_grouped_pass_memory;
 
 // The routed experts are the layout's (store/expert-layout.h), borrowed with its
 // direct-read descriptors (platform::open_direct) until the sink is destroyed;
@@ -101,6 +102,10 @@ GGML_BACKEND_API bool ssd_cpu_sink_vram_reserve_accumulator(
 // that many tokens cannot run without, held at that size. False refuses the graph (a smaller ubatch is tried).
 GGML_BACKEND_API bool ssd_cpu_sink_vram_reserve_pass(
         struct ssd_cpu_sink * sink, int tokens, char * error, size_t error_size);
+// As above, with the provider's still-outstanding pass allocation on success.
+GGML_BACKEND_API bool ssd_cpu_sink_vram_reserve_pass_with_memory(
+        struct ssd_cpu_sink * sink, int tokens, struct ssd_vram_grouped_pass_memory * outstanding,
+        char * error, size_t error_size);
 // At load, after the context reserved its worst-case graph: on unified memory the GPU tier takes its storage for the
 // routed experts (slots of the largest format) and grows into what the host-memory ledger leaves, after the RAM
 // cache's demand; elsewhere (with a GPU tier or without) a RAM cache kept across requests that can give room back
@@ -162,13 +167,16 @@ enum ssd_cpu_sink_activation_kind {
     SSD_CPU_SINK_ACTIVATION_SITU         = 0,
     SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP = 1,
     SSD_CPU_SINK_ACTIVATION_SWIGLU       = 2,
+    // Grouped prefill only. OAI SwiGLU with alpha 1.702, configured limit, BF16 hidden and separately weighted
+    // route results. Transport output is the F32 sum, the model owns the final cast.
+    SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16 = 3,
 };
 
 struct ssd_cpu_sink_activation {
     int32_t kind; // enum ssd_cpu_sink_activation_kind
     float   situ_beta;
     float   situ_linear_beta;
-    float   swiglu_limit; // SWIGLU_CLAMP only
+    float   swiglu_limit; // SWIGLU_CLAMP or SWIGLU_OAI_BF16
     const float * post_exp_norm; // optional latent-length weight, borrowed for run
     float post_exp_norm_eps;
 };

@@ -239,7 +239,14 @@ class LiveArtifacts:
             return host.disk_free(args[0])
         if name == "runtime_facts":
             facts = strategy_inputs.read_runtime(
-                host=self.strategy_host, native_cuda="CUDA" in args
+                host=self.strategy_host,
+                native_cuda="CUDA" in args,
+                cuda_pci=tuple(
+                    arg.removeprefix("CUDA@") for arg in args if arg.startswith("CUDA@")
+                ),
+                rocm_pci=tuple(
+                    arg.removeprefix("ROCm@") for arg in args if arg.startswith("ROCm@")
+                ),
             )
             return strategy_inputs.runtime_facts_json(facts)
         if name == "cpu_topology":

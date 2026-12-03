@@ -93,6 +93,9 @@ struct llama_context {
     bool host_reserve(size_t bytes);
     ssd::result<ssd::host::allocation_ticket> host_take(size_t bytes);
     void host_note_memory_change() noexcept;
+    // At a quiescent boundary before another prompt graph needs shared commit.
+    void trim_dense_layers_for_host_commit();
+    ggml_backend_sched_ssd_copy_stats dense_copy_stats() const;
 
 
     const llama_model   & get_model()   const;
@@ -281,6 +284,7 @@ private:
 
 public:
     uint32_t graph_max_nodes(uint32_t n_tokens) const;
+    const ssd::runtime_services * ssd_services() const { return ssd_runtime ? &ssd_runtime->services : nullptr; }
 
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;
@@ -324,7 +328,7 @@ private:
     // streams: the GPU holds those its memory has room for once the graph is reserved, ahead of the expert caches, and
     // gives layers back when the KV cache grows past what the expert caches can give (they stream from then on).
     void hold_dense_layers();
-    bool give_dense_layers(size_t bytes);
+    bool give_dense_layers(size_t bytes, bool host_commit_pressure = false);
     // the streamed layers' pinned host copies, as far as the context's host budget has room
     void pin_dense_layers();
     // the memory's generation the reserved graphs were sized for (llama_memory_i::get_generation)
