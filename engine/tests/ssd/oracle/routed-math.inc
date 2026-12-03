@@ -174,7 +174,7 @@ static void ggml_compute_forward_mul_mat_id_reference(
             ggml_compute_forward_mul_mat_id_one_chunk(
                 dst, src0, src1, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, 0, cpu_matrix_rows, row_size, src1_cont, wdata
+                src0_cur, cpu_matrix_rows, row_size, src1_cont, wdata
             );
 
             if (nth >= nchunk0 * nchunk1) {
