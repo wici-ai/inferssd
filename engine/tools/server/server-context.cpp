@@ -1319,7 +1319,7 @@ private:
         // The target and its projector are already loaded. Drafts use the same live
         // host policy and never inherit the target's expert files or telemetry sink.
         params_dft.mmproj = {};
-        params_dft.ssd_projector_gpu_bytes = {};
+        params_dft.ssd_projector_fit = {};
         params_dft.defer_experts = false;
         params_dft.ssd_settings_file.clear();
         params_dft.ssd_telemetry_file.clear();
