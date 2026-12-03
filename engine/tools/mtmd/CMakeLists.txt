@@ -7,10 +7,24 @@ add_library(mtmd
             mtmd-audio.cpp
             mtmd-llama-weights.cpp
             voxcpm2-residual.cpp
+            voxcpm2.cpp
             mtmd-audio-file.h
+            tiny-voca.cpp
+            soprano.cpp
+            soprano.h
+            chatterbox.cpp
+            chatterbox.h
+            kokoro.cpp
+            lfm3a.cpp
+            pockettts.cpp
+            qwen3tts.cpp
+            qwen3tts.h
             qwen3tts-graph.h
             qwen3tts-speaker.h
+            zonos3.cpp
+            zonos3.h
             qwen3tts-reference.h
+            pockettts.h
             pockettts-graph.h
             mtmd-image.cpp
             mtmd.h
