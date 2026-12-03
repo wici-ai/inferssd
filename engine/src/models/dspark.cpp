@@ -1,5 +1,9 @@
 #include "models.h"
 
+#include "llama-kv-cache.h"
+
+#include <cmath>
+
 ggml_tensor * llm_build_dflash::build_dspark_input(
         const llama_model & model, ggml_tensor * tokens, ggml_tensor * embeddings) {
     const int64_t blocks = ubatch.n_seqs_unq;
@@ -24,6 +28,99 @@ ggml_tensor * llm_build_dflash::build_dspark_input(
     return ggml_reshape_2d(ctx0, input, n_embd, n_tokens);
 }
 
+void llm_build_dflash::build_dspark_mla(const llama_model & model) {
+    const int64_t latent = hparams.n_lora_kv;
+    const int64_t key = hparams.n_embd_head_k_mla();
+    const int64_t value = hparams.n_embd_head_v_mla();
+    const int64_t key_nope = key - n_rot;
+    const float scale = 1.0f/std::sqrt((float) key);
+
+    auto * input_pos = build_inp_pos();
+    auto * attention = build_attn_inp_k_swa();
+    const auto rope = [&](ggml_tensor * tensor) {
+        return ggml_rope_ext(ctx0, tensor, input_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
+                ext_factor, attn_factor, beta_fast, beta_slow);
+    };
+    const auto build_kv = [&](ggml_tensor * features, int il) {
+        const auto & layer = model.layers[il];
+        auto * projected = build_lora_mm(layer.wkv_a_mqa, features);
+        auto * kv = ggml_view_2d(ctx0, projected, latent, n_tokens, projected->nb[1], 0);
+        kv = ggml_reshape_3d(ctx0, build_norm(kv, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il), latent, 1, n_tokens);
+        auto * k_rope = ggml_view_3d(ctx0, projected, n_rot, 1, n_tokens, projected->nb[1], projected->nb[1],
+                ggml_row_size(projected->type, latent));
+        return std::make_pair(ggml_concat(ctx0, kv, rope(k_rope), 0), kv);
+    };
+
+    if (ubatch.embd && !ubatch.token) {
+        const int64_t width = hparams.n_embd_inp_enc();
+        auto features = std::make_unique<llm_graph_input_embd>(width);
+        features->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, width, n_tokens);
+        ggml_set_input(features->embd);
+        auto * fused = build_norm(build_lora_mm(model.fc, features->embd), model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
+        res->add_input(std::move(features));
+
+        for (int il = 0; il < n_layer; ++il) {
+            auto * cached = build_kv(fused, il).first;
+            if (attention->self_k_rot) {
+                cached = ggml_mul_mat_aux(ctx0, cached, attention->self_k_rot);
+            }
+            ggml_build_forward_expand(gf, attention->mctx->cpy_k(ctx0, cached, attention->get_k_idxs(), il));
+        }
+        res->t_embd = fused;
+        return;
+    }
+
+    const auto * target = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
+    auto * embeddings = model.tok_embd ? model.tok_embd : target->tok_embd;
+    auto * output = model.output ? model.output : target->output;
+    auto input = std::make_unique<llm_graph_input_embd>(n_embd);
+    input->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    ggml_set_input(input->tokens);
+    res->t_inp_tokens = input->tokens;
+    auto * x = build_dspark_input(model, input->tokens, embeddings);
+    res->add_input(std::move(input));
+    attention->block_uniform = true;
+
+    for (int il = 0; il < n_layer; ++il) {
+        const auto & layer = model.layers[il];
+        const int64_t heads = hparams.n_head(il);
+        auto * normalized = build_norm(x, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+        auto * q = build_lora_mm(layer.wq, normalized);
+        const size_t q_head_stride = ggml_row_size(q->type, key);
+        auto * q_nope = ggml_view_3d(ctx0, q, key_nope, heads, n_tokens, q_head_stride, q->nb[1], 0);
+        q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3);
+        q_nope = ggml_permute(ctx0, build_lora_mm(layer.wk_b, q_nope), 0, 2, 1, 3);
+        auto * q_rope = ggml_view_3d(ctx0, q, n_rot, heads, n_tokens, q_head_stride, q->nb[1],
+                ggml_row_size(q->type, key_nope));
+        auto * q_cur = ggml_concat(ctx0, q_nope, rope(q_rope), 0);
+        auto [k_cur, v_cur] = build_kv(normalized, il);
+        auto * attended = build_attn(attention, nullptr, nullptr, nullptr, q_cur, k_cur, v_cur,
+                nullptr, nullptr, nullptr, scale, il);
+        attended = ggml_reshape_3d(ctx0, attended, latent, heads, n_tokens);
+        attended = build_lora_mm(layer.wv_b, ggml_permute(ctx0, attended, 0, 2, 1, 3));
+        attended = ggml_cont_2d(ctx0, ggml_permute(ctx0, attended, 0, 2, 1, 3), value * heads, n_tokens);
+        attended = build_lora_mm(layer.wo, attended);
+
+        auto * residual = ggml_add(ctx0, x, attended);
+        normalized = build_norm(residual, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+        auto * ffn = build_ffn(normalized, layer.ffn_up, nullptr, nullptr, layer.ffn_gate, nullptr, nullptr,
+                layer.ffn_down, nullptr, nullptr, nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+        x = ggml_add(ctx0, residual, ffn);
+    }
+
+    x = build_norm(x, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+    cb(x, "result_norm", -1);
+    res->t_embd = x;
+    auto * hidden = draft_output_rows(x);
+    auto * logits = build_lora_mm(output, hidden);
+    if (hparams.f_final_logit_softcapping > 0.0f) {
+        const float cap = hparams.f_final_logit_softcapping;
+        logits = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, logits, 1.0f/cap)), cap);
+    }
+    cb(logits, "result_output", -1);
+    build_dspark_output(model, res->t_inp_tokens, hidden, logits);
+}
+
 void llm_build_dflash::build_dspark_output(
         const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden, ggml_tensor * base) {
     const int64_t blocks = ubatch.n_seqs_unq;
@@ -42,8 +139,25 @@ void llm_build_dflash::build_dspark_output(
         packed = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, blocks), 0.0f);
     }
 
+    ggml_tensor * state = nullptr;
     for (int64_t pos = first; pos < block_size; ++pos) {
         auto * markov = ggml_get_rows(ctx0, model.dspark_markov_w1, prev);
+        if (model.dspark_joint_proj) {
+            const int64_t rank = markov->ne[0];
+            if (!state) {
+                state = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, rank, blocks), 0.0f);
+            }
+            auto * joint = ggml_concat(ctx0, ggml_concat(ctx0, state, markov, 0),
+                    ggml_cont(ctx0, block_rows(hidden, pos)), 0);
+            joint = ggml_add(ctx0, build_lora_mm(model.dspark_joint_proj, joint), model.dspark_joint_proj_b);
+            const auto chunk = [&](int64_t step) {
+                return ggml_cont(ctx0, ggml_view_2d(ctx0, joint, rank, blocks, joint->nb[1], step*rank*joint->nb[0]));
+            };
+            auto * gate = ggml_sigmoid(ctx0, chunk(0));
+            auto * candidate = ggml_tanh(ctx0, chunk(1));
+            state = ggml_add(ctx0, candidate, ggml_mul(ctx0, gate, ggml_sub(ctx0, state, candidate)));
+            markov = ggml_tanh(ctx0, chunk(2));
+        }
         auto * bias = build_lora_mm(model.dspark_markov_w2, markov);
         if (model.dspark_markov_w2_b) {
             bias = ggml_add(ctx0, bias, model.dspark_markov_w2_b);
@@ -58,6 +172,7 @@ void llm_build_dflash::build_dspark_output(
                     ggml_reshape_3d(ctx0, model.d2t, draft_vocab, 1, 1));
             logits = ggml_reshape_2d(ctx0, logits, target_vocab, blocks);
         }
+        cb(logits, "dspark_markov_logits", -1);
         prev = ggml_argmax(ctx0, logits);
         auto * id = ggml_reshape_2d(ctx0, ggml_cast(ctx0, prev, GGML_TYPE_F32), 1, blocks);
 

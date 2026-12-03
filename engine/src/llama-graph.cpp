@@ -578,12 +578,16 @@ bool llm_graph_input_attn_kv::can_reuse_kv(const llm_graph_params & params, cons
 void llm_graph_input_attn_k::set_input(const llama_ubatch * ubatch) {
     mctx->set_input_k_idxs(self_k_idxs, ubatch);
     if (self_kq_mask->buffer) {
-        mctx->set_input_kq_mask(self_kq_mask, ubatch, cparams.causal_attn);
+        mctx->set_input_kq_mask(self_kq_mask, ubatch, cparams.causal_attn, block_uniform);
+    }
+    if (self_k_rot && self_k_rot->buffer) {
+        mctx->set_input_k_rot(self_k_rot);
     }
 }
 
 bool llm_graph_input_attn_k::can_reuse(const llm_graph_params & params) {
-    const auto * mctx = static_cast<const llama_kv_cache_context *>(params.mctx);
+    const auto * mctx = swa_only ? static_cast<const llama_kv_cache_iswa_context *>(params.mctx)->get_swa() :
+        static_cast<const llama_kv_cache_context *>(params.mctx);
 
     this->mctx = mctx;
 
@@ -3261,6 +3265,14 @@ llm_graph_input_attn_k * llm_graph_context::build_attn_inp_k() const {
     return (llm_graph_input_attn_k *) res->add_input(std::move(inp));
 }
 
+llm_graph_input_attn_k * llm_graph_context::build_attn_inp_k_swa() const {
+    const auto * memory = static_cast<const llama_kv_cache_iswa_context *>(mctx);
+    auto inp = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, memory->get_swa());
+    inp->swa_only = true;
+    inp->self_k_rot = inp->mctx->build_input_k_rot(ctx0);
+    return static_cast<llm_graph_input_attn_k *>(res->add_input(std::move(inp)));
+}
+
 llm_graph_input_attn_k_dsa * llm_graph_context::build_attn_inp_k_dsa() const {
     const auto * memory = static_cast<const llama_kv_cache_dsa_context *>(mctx);
     auto inp = std::make_unique<llm_graph_input_attn_k_dsa>();
@@ -3382,6 +3394,12 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * top_k,
             float     kq_scale,
             int       il) const {
+    if (inp->self_k_rot) {
+        q_cur = ggml_mul_mat_aux(ctx0, q_cur, inp->self_k_rot);
+        if (k_cur) {
+            k_cur = ggml_mul_mat_aux(ctx0, k_cur, inp->self_k_rot);
+        }
+    }
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
     // expand k later to enable rope fusion which directly writes into k-v cache
@@ -3408,6 +3426,10 @@ ggml_tensor * llm_graph_context::build_attn(
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, top_k ? top_k->ne[0] : 0, kq_scale, il);
     cb(cur, "kqv_out", il);
+
+    if (inp->self_k_rot) {
+        cur = ggml_mul_mat_aux(ctx0, cur, inp->self_k_rot);
+    }
 
     if (wo) {
         if (arch == LLM_ARCH_GLM4 || arch == LLM_ARCH_GLM4_MOE) {

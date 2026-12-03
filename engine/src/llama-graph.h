@@ -411,6 +411,10 @@ public:
 
     ggml_tensor * self_kq_mask     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_cnv = nullptr; //     [n_kv, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_k_rot = nullptr;
+
+    bool swa_only = false;
+    bool block_uniform = false;
 
     const llama_hparams hparams;
     const llama_cparams cparams;
@@ -1171,6 +1175,7 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
+    llm_graph_input_attn_k  * build_attn_inp_k_swa() const;
     llm_graph_input_attn_k_dsa * build_attn_inp_k_dsa() const;
 
     ggml_tensor * build_dsa_top_k(

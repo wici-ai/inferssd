@@ -955,6 +955,8 @@ struct llama_model {
     struct ggml_tensor * dspark_conf_proj   = nullptr;
     struct ggml_tensor * dspark_conf_proj_b = nullptr;
     struct ggml_tensor * dspark_mask_embd = nullptr;
+    struct ggml_tensor * dspark_joint_proj = nullptr;
+    struct ggml_tensor * dspark_joint_proj_b = nullptr;
 
     // Target-model hidden-state indices consumed by a paired draft model.
     std::vector<int32_t> target_layer_ids;

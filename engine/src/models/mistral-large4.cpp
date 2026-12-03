@@ -15,6 +15,7 @@ llm_build_mistral_large4::llm_build_mistral_large4(const llama_model & model, co
     auto * position_scale = ggml_scale_bias(ctx0, build_inp_attn_scale(), 1.0f, -1.0f);
     auto * attention = build_attn_inp_k_dsa();
     auto * output_ids = build_inp_out_ids();
+    const bool extract_last = (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer];
     ggml_tensor * top_k = nullptr;
 
     // SSMax multiplies each query head by s * log(pos + 1) + b.
@@ -29,6 +30,7 @@ llm_build_mistral_large4::llm_build_mistral_large4(const llama_model & model, co
     };
 
     for (int il = 0; il < n_layer; ++il) {
+        res->t_layer_inp[il] = cur;
         const auto & layer = model.layers[il];
         const auto & extra = model.get_mistral_large4_layer(il);
         const auto rope = [&](ggml_tensor * value) {
@@ -91,7 +93,7 @@ llm_build_mistral_large4::llm_build_mistral_large4(const llama_model & model, co
         }
         cur = build_attn(attention->mla.get(), layer.wo, nullptr, layer.wo_s,
             query, key, value, nullptr, nullptr, layer.wv_b, top_k, attention_scale, il);
-        if (il == n_layer - 1 && output_ids) {
+        if (il == n_layer - 1 && output_ids && !extract_last) {
             cur = ggml_get_rows(ctx0, cur, output_ids);
             residual = ggml_get_rows(ctx0, residual, output_ids);
         }
@@ -117,6 +119,12 @@ llm_build_mistral_large4::llm_build_mistral_large4(const llama_model & model, co
         cb(cur, "l_out", il);
     }
 
+    if (extract_last) {
+        res->t_layer_inp[n_layer] = cur;
+        if (output_ids) {
+            cur = ggml_get_rows(ctx0, cur, output_ids);
+        }
+    }
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
     res->t_embd = cur;

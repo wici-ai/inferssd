@@ -167,7 +167,26 @@ static void build_dflash2_selector(
     ggml_build_forward_expand(g.gf, packed);
 }
 
+ggml_tensor * llm_build_dflash::draft_output_rows(ggml_tensor * hidden) {
+    // During graph reservation only the trained block needs vocabulary projection.
+    const int64_t blocks = ubatch.n_seqs_unq;
+    GGML_ASSERT(blocks > 0 && n_tokens % blocks == 0);
+    const int64_t input_block_size = n_tokens / blocks;
+    const int64_t block_size = hparams.dflash_block_size;
+    if (input_block_size > block_size) {
+        auto * rows = ggml_reshape_3d(ctx0, hidden, n_embd, input_block_size, blocks);
+        rows = ggml_view_3d(ctx0, rows, n_embd, block_size, blocks, rows->nb[1], rows->nb[2], 0);
+        return ggml_cont_2d(ctx0, rows, n_embd, block_size * blocks);
+    }
+    return hidden;
+}
+
 llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
+    if (hparams.is_mla()) {
+        build_dspark_mla(model);
+        return;
+    }
+
     auto * inp_pos = build_inp_pos();
     const bool swa = hparams.swa_type != LLAMA_SWA_TYPE_NONE;
     auto * attn = swa ? nullptr : build_attn_inp_kv();
@@ -314,18 +333,8 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
     x = build_norm(x, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     res->t_embd = x;
 
-    // Context reservation can use a much larger ubatch than the trained noise block.
-    // Only the block's positions require a full vocabulary projection.
     if (has_aux_head) {
-        const int64_t blocks = ubatch.n_seqs_unq;
-        GGML_ASSERT(blocks > 0 && n_tokens % blocks == 0);
-        const int64_t input_block_size = n_tokens / blocks;
-        const int64_t block_size = hparams.dflash_block_size;
-        if (input_block_size > block_size) {
-            auto * rows = ggml_reshape_3d(ctx0, x, n_embd, input_block_size, blocks);
-            rows = ggml_view_3d(ctx0, rows, n_embd, block_size, blocks, rows->nb[1], rows->nb[2], 0);
-            x = ggml_cont_2d(ctx0, rows, n_embd, block_size * blocks);
-        }
+        x = draft_output_rows(x);
     }
     auto * head_hidden = x;
     x = build_lora_mm(output, x);
