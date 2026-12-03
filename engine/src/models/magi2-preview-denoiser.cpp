@@ -215,12 +215,18 @@ ssd::result<ssd::host::allocation_ticket> preview_admit_workspace(
     return room;
 }
 
-preview_denoise_stats run_preview_denoiser(
+struct resident_probe {
+    llama_ssd_admitted_tensor_set weights;
+    uint64_t weights_bytes = 0;
+    uint64_t working_bytes = 0;
+};
+
+static preview_denoise_stats run_preview_denoiser_impl(
         llama_magi2_preview_model & model, llama_ssd_cpu_sink_runtime & runtime,
         ggml_backend_sched_t sched, ggml_backend_t cpu, ggml_backend_t target,
         const preview_t2v_layout & layout, int32_t steps,
         const preview_replay_inputs & input, const preview_denoise_outputs & output,
-        const preview_block_progress & progress) {
+        const preview_block_progress & progress, resident_probe * probe) {
     const auto started = ggml_time_us();
     const int64_t rows = layout.packed_rows();
     const int64_t nv = layout.video_rows(), na = layout.audio_rows();
@@ -229,11 +235,10 @@ preview_denoise_stats run_preview_denoiser(
     const int64_t nu = segments[1].end - segments[1].text_begin;
     const size_t n_v = size_t(nv * preview_video_channels), n_a = size_t(na * preview_audio_channels);
     const size_t n_c = size_t(nc * preview_text_channels), n_u = size_t(nu * preview_text_channels);
-    if (!model.materialized() || !sched || !cpu || !target ||
-            rows <= 0 || rows > INT32_MAX / preview_routed_heads ||
-            !input.video || input.video_elements != n_v || !input.audio || input.audio_elements != n_a ||
+    if (!sched || !cpu || !target || rows <= 0 || rows > INT32_MAX / preview_routed_heads ||
+            (!probe && (!model.materialized() || !input.video || input.video_elements != n_v || !input.audio || input.audio_elements != n_a ||
             !input.cond_text || input.cond_elements != n_c || (n_u && !input.uncond_text) || input.uncond_elements != n_u ||
-            !output.video || output.video_elements != n_v || !output.audio || output.audio_elements != n_a) {
+            !output.video || output.video_elements != n_v || !output.audio || output.audio_elements != n_a))) {
         throw std::invalid_argument("invalid materialized model or MAGI-2 Preview request tensor spans");
     }
     const auto * layout_abi = runtime.layout.abi();
@@ -250,7 +255,7 @@ preview_denoise_stats run_preview_denoiser(
         if (runtime.services.host) { (void) runtime.services.host->note_known_memory_change(); }
     };
     const auto parameter = [&](const std::string & name) {
-        auto * t = model.resident(name.c_str());
+        auto * t = probe ? probe->weights.get(name.c_str()) : model.resident(name.c_str());
         if (!t) { throw std::runtime_error("missing MAGI-2 Preview resident parameter: " + name); }
         return t;
     };
@@ -356,39 +361,48 @@ preview_denoise_stats run_preview_denoiser(
     ggml_backend_buffer_clear(buffer.get(), 0); // materialize all pages before releasing shared admission
     room.value.commit();
 
-    // Host-side positions, rotary phases and permutations are mandatory, even
-    // when the device graph was admitted. On shared memory, older dense copies
-    // can be what prevents staging this request.
-    auto init_room = take_required_room(uint64_t(rows) *
-        ((preview_coordinate_width + 2 * phase_count) * sizeof(float) + 3 * sizeof(int32_t)), 0);
-    if (!init_room) { throw std::runtime_error("MAGI-2 Preview request staging admission: " + init_room.error); }
-    {
-        std::vector<float> coords(size_t(rows * preview_coordinate_width)), sin(size_t(rows * phase_count)), cos(sin.size());
-        std::vector<int32_t> mod(static_cast<size_t>(rows)), g2o(mod.size()), o2g(mod.size());
-        init_room.value.commit();
-        fill_preview_row_metadata(layout, coords.data(), coords.size(), mod.data(), mod.size());
-        std::array<float, weight_bands> bands;
-        auto * rope = parameter("pre_adapter.rope.bands");
-        if (rope->type != GGML_TYPE_F32 || ggml_nbytes(rope) != sizeof(bands)) {
-            throw std::runtime_error("invalid MAGI-2 Preview rotary frequency bands");
+    const uint64_t init_bytes = uint64_t(rows) *
+        ((preview_coordinate_width + 2 * phase_count) * sizeof(float) + 3 * sizeof(int32_t));
+    // Graph building uses only the grouped modality counts. Position data and
+    // source weights are needed only by the real request.
+    if (probe) {
+        t.order.counts[0] = 2 * nv;
+        t.order.counts[1] = 2 * na;
+        t.order.counts[2] = nc + nu;
+    } else {
+        // Host-side positions, rotary phases and permutations are mandatory, even
+        // when the device graph was admitted. On shared memory, older dense copies
+        // can be what prevents staging this request.
+        auto init_room = take_required_room(init_bytes, 0);
+        if (!init_room) { throw std::runtime_error("MAGI-2 Preview request staging admission: " + init_room.error); }
+        {
+            std::vector<float> coords(size_t(rows * preview_coordinate_width)), sin(size_t(rows * phase_count)), cos(sin.size());
+            std::vector<int32_t> mod(static_cast<size_t>(rows)), g2o(mod.size()), o2g(mod.size());
+            init_room.value.commit();
+            fill_preview_row_metadata(layout, coords.data(), coords.size(), mod.data(), mod.size());
+            std::array<float, weight_bands> bands;
+            auto * rope = parameter("pre_adapter.rope.bands");
+            if (rope->type != GGML_TYPE_F32 || ggml_nbytes(rope) != sizeof(bands)) {
+                throw std::runtime_error("invalid MAGI-2 Preview rotary frequency bands");
+            }
+            ggml_backend_tensor_get(rope, bands.data(), 0, sizeof(bands));
+            if (!llama_magi2_prepare_rotary(preview_head_dim, rows, coords.data(), sin.data(), cos.data(), bands.data()) ||
+                    !llama_magi2_prepare_row_order(rows, mod.data(), g2o.data(), o2g.data(), t.order.counts)) {
+                throw std::runtime_error("invalid MAGI-2 Preview row coordinates");
+            }
+            ggml_backend_tensor_set(t.sin, sin.data(), 0, sin.size() * sizeof(float));
+            ggml_backend_tensor_set(t.cos, cos.data(), 0, cos.size() * sizeof(float));
+            ggml_backend_tensor_set(t.order.grouped_to_original, g2o.data(), 0, g2o.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(t.order.original_to_grouped, o2g.data(), 0, o2g.size() * sizeof(int32_t));
         }
-        ggml_backend_tensor_get(rope, bands.data(), 0, sizeof(bands));
-        if (!llama_magi2_prepare_rotary(preview_head_dim, rows, coords.data(), sin.data(), cos.data(), bands.data()) ||
-                !llama_magi2_prepare_row_order(rows, mod.data(), g2o.data(), o2g.data(), t.order.counts)) {
-            throw std::runtime_error("invalid MAGI-2 Preview row coordinates");
-        }
-        ggml_backend_tensor_set(t.sin, sin.data(), 0, sin.size() * sizeof(float));
-        ggml_backend_tensor_set(t.cos, cos.data(), 0, cos.size() * sizeof(float));
-        ggml_backend_tensor_set(t.order.grouped_to_original, g2o.data(), 0, g2o.size() * sizeof(int32_t));
-        ggml_backend_tensor_set(t.order.original_to_grouped, o2g.data(), 0, o2g.size() * sizeof(int32_t));
+        note_memory_change();
+        ggml_backend_tensor_set(t.video.sample[0], input.video, 0, n_v * sizeof(float));
+        ggml_backend_tensor_set(t.audio.sample[0], input.audio, 0, n_a * sizeof(float));
+        ggml_backend_tensor_set(t.cond, input.cond_text, 0, n_c * sizeof(float));
+        if (nu) { ggml_backend_tensor_set(t.uncond, input.uncond_text, 0, n_u * sizeof(float)); }
+        const auto clean = preview_time_embedding(0.0f);
+        ggml_backend_tensor_set(t.clean_time, clean.data(), 0, sizeof(clean));
     }
-    note_memory_change();
-    ggml_backend_tensor_set(t.video.sample[0], input.video, 0, n_v * sizeof(float));
-    ggml_backend_tensor_set(t.audio.sample[0], input.audio, 0, n_a * sizeof(float));
-    ggml_backend_tensor_set(t.cond, input.cond_text, 0, n_c * sizeof(float));
-    if (nu) { ggml_backend_tensor_set(t.uncond, input.uncond_text, 0, n_u * sizeof(float)); }
-    const auto clean = preview_time_embedding(0.0f);
-    ggml_backend_tensor_set(t.clean_time, clean.data(), 0, sizeof(clean));
 
     llm_graph_result graph(preview_graph_nodes);
     scheduler_scope guard{sched};
@@ -638,6 +652,7 @@ preview_denoise_stats run_preview_denoiser(
         int32_t sizing_attention = -1;
         bool require_pending_commit = true;
         bool pending_commit_refused = false;
+        uint64_t expert_host_workspace = 0;
         const auto templates = [&](graph_mode mode) {
             sizing_block = false;
             sizing_dense_mlp = false;
@@ -701,6 +716,12 @@ preview_denoise_stats run_preview_denoiser(
                             }
                         }
                         pending_experts = pending;
+                        if (probe) {
+                            const size_t values = size_t(pass_rows) * layout_abi->latent;
+                            const size_t slots = passes > 1 ? size_t(pass_rows) * size_t(pass.slots) : 0;
+                            expert_host_workspace = ssd::host::add(runtime.prefill_workspace,
+                                llama_ssd_prefill_gather::bytes(values, slots));
+                        }
                         return true;
                     });
                 if (!selected) {
@@ -736,6 +757,22 @@ preview_denoise_stats run_preview_denoiser(
                 }
                 throw;
             }
+        }
+        if (probe) {
+            const auto host_graph = ggml_backend_sched_get_buffer_size(sched, cpu);
+            const auto live_host_work = ssd::host::add(host_graph, expert_host_workspace);
+            const auto host_work = std::max(init_bytes, ssd::host::add(live_host_work, pending_experts.host));
+            const auto resident_device = ssd::host::add(probe->weights_bytes, pending_experts.device);
+            // The graph and expert host allocations are already live. Test the
+            // yet-unallocated weights, pending provider scratch and startup
+            // metadata against the same shared arbiter before offering the GPU.
+            auto resident_room = runtime.take_room(host_work - live_host_work, resident_device);
+            if (!resident_room) {
+                throw preview_workspace_error("MAGI-2 resident request admission: " + resident_room.error);
+            }
+            const auto device_work = ssd::host::add(resident_device, peak_device_workspace);
+            probe->working_bytes = shared_device_memory ? ssd::host::add(device_work, host_work) : device_work;
+            return {};
         }
         if (place_dense) {
             LLAMA_LOG_INFO("MAGI-2 dense SSD ring: %u slots, %llu allocated bytes\n",
@@ -852,6 +889,41 @@ preview_denoise_stats run_preview_denoiser(
     return {runtime.calls - calls_start, runtime.read_requests - read_start, runtime.read_bytes - bytes_start,
         uint64_t(denoise_start - started), uint64_t(denoise_end - denoise_start),
         peak_device_workspace};
+}
+uint64_t preview_resident_working_bytes(
+        llama_magi2_preview_model & model, llama_ssd_cpu_sink_runtime & runtime,
+        ggml_backend_sched_t sched, ggml_backend_t cpu, ggml_backend_t target,
+        const preview_t2v_layout & layout, int32_t steps) {
+    const auto & schema = llama_magi2_preview_tensor_schema();
+    const auto buft = ggml_backend_sched_get_buffer_type(sched, target);
+    resident_probe probe;
+    probe.weights.ctx.reset(ggml_init({(schema.resident.size() + 1) * ggml_tensor_overhead(), nullptr, true}));
+    probe.weights.buffer.reset(ggml_backend_buft_alloc_buffer(buft, 0));
+    if (!probe.weights.ctx || !probe.weights.buffer) {
+        throw std::runtime_error("cannot declare MAGI-2 resident workspace measurement");
+    }
+    ggml_backend_buffer_set_usage(probe.weights.buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    for (const auto & spec : schema.resident) {
+        llama_ssd_resident_tensor_metadata(probe.weights.ctx.get(), spec);
+    }
+    probe.weights_bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(probe.weights.ctx.get(), buft);
+    // As in the ordinary no-allocation GGUF fit, the dummy buffer selects a
+    // backend without allocating or touching weight payloads.
+    for (auto * weight = ggml_get_first_tensor(probe.weights.ctx.get()); weight;
+            weight = ggml_get_next_tensor(probe.weights.ctx.get(), weight)) {
+        weight->buffer = probe.weights.buffer.get();
+    }
+    (void) run_preview_denoiser_impl(model, runtime, sched, cpu, target, layout, steps, {}, {}, {}, &probe);
+    return probe.working_bytes;
+}
+
+preview_denoise_stats run_preview_denoiser(
+        llama_magi2_preview_model & model, llama_ssd_cpu_sink_runtime & runtime,
+        ggml_backend_sched_t sched, ggml_backend_t cpu, ggml_backend_t target,
+        const preview_t2v_layout & layout, int32_t steps,
+        const preview_replay_inputs & input, const preview_denoise_outputs & output,
+        const preview_block_progress & progress) {
+    return run_preview_denoiser_impl(model, runtime, sched, cpu, target, layout, steps, input, output, progress, nullptr);
 }
 } // namespace llama_magi2
 #endif // LLAMA_SSD_STORE

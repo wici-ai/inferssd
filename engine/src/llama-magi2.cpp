@@ -59,6 +59,12 @@ struct llama_magi2_preview_session {
         }
     }
 
+    void bind_graph(llama_magi2_preview_model & source) {
+        source.bind_experts(*runtime, experts, llama_ssd_next_context_epoch());
+        create_scheduler();
+        runtime->stream.attach(sched.get());
+    }
+
     void create_scheduler() {
         ggml_backend_t backends[] = {target, cpu.get()};
         ggml_backend_buffer_type_t bufts[] = {ggml_backend_get_default_buffer_type(target),
@@ -77,6 +83,25 @@ void error_to(char * error, size_t n, const char * msg) noexcept {
 struct request_cancelled {};
 
 #if defined(LLAMA_SSD_STORE)
+uint64_t resident_device_working_bytes(llama_magi2_preview_model & model, ggml_backend_dev_t cpu,
+        ggml_backend_dev_t device, const llama_magi2::preview_t2v_layout & layout, int32_t steps) {
+    llama_magi2_preview_session probe;
+    char error[256]{};
+    const std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(
+        llama_ssd_options_create(nullptr, nullptr, 0, nullptr, error, sizeof(error)), llama_ssd_options_free);
+    if (!options) { throw std::runtime_error(error); }
+    probe.cpu.reset(ggml_backend_dev_init(cpu, nullptr));
+    probe.gpu.reset(ggml_backend_dev_init(device, nullptr));
+    if (!probe.cpu || !probe.gpu) { throw std::runtime_error("cannot initialize the MAGI-2 workspace probe"); }
+    probe.target = probe.gpu.get();
+    probe.runtime = model.make_runtime(*options);
+    probe.runtime->attach_backend(probe.target, LLAMA_SPLIT_MODE_NONE);
+    if (!probe.runtime->services.gpu) { throw std::runtime_error("cannot attach the MAGI-2 workspace probe"); }
+    probe.bind_graph(model);
+    return llama_magi2::preview_resident_working_bytes(model, probe.experts.primary(),
+        probe.sched.get(), probe.cpu.get(), probe.target, layout, steps);
+}
+
 bool supports_preview_graph(ggml_backend_dev_t device) {
     using namespace llama_magi2;
     std::unique_ptr<ggml_context, decltype(&ggml_free)> context(
@@ -257,7 +282,17 @@ bool llama_magi2_preview_facts_for_request(const char * manifest, int32_t width,
                 candidate["staged_working_bytes"] = llama_magi2_preview_resident_bytes(buft, true) +
                     llama_magi2_preview_stream_workspace(request_bytes, 1);
             } else {
-                candidate["resident_working_bytes"] = llama_magi2_preview_resident_bytes(buft) + request_bytes;
+                // Skip the scratch probe if even resident payloads and
+                // persistent tensors cannot fit this advertised device.
+                if (ssd::host::add(llama_magi2_preview_resident_bytes(buft), request_bytes) > props.memory_free) {
+                    continue;
+                }
+                try {
+                    candidate["resident_working_bytes"] = resident_device_working_bytes(*model, cpu, dev, request, steps);
+                } catch (const std::exception & e) {
+                    std::fprintf(stderr, "MAGI-2 resident workspace on %s is unavailable: %s\n", props.name, e.what());
+                    continue;
+                }
             }
             devices.push_back(std::move(candidate));
         }
@@ -390,11 +425,28 @@ llama_magi2_preview_session * llama_magi2_preview_open_budgeted(
                 dense_budget = dense_budget ? std::min(dense_budget, room) : room;
             }
         }
+        if (result->gpu && !llama_ssd_device_streams(target_device) && budget) {
+            // Text encoding or another process may have changed the room
+            // since planning. Recheck the exact graph before reading weights.
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(target_device, &free, &total);
+            const auto reserve = result->runtime->services.gpu_reserve_bytes;
+            const uint64_t available = free - std::min<uint64_t>(free, reserve);
+            const auto resident = llama_magi2_preview_resident_bytes(resident_type);
+            if (ssd::host::add(resident, workspace) > available) {
+                throw std::runtime_error("MAGI-2 resident weights and request do not fit this device");
+            }
+            result->bind_graph(*result->model);
+            const auto working = llama_magi2::preview_resident_working_bytes(*result->model, result->experts.primary(),
+                result->sched.get(), result->cpu.get(), result->target, llama_magi2::preview_t2v_layout(
+                    budget->width, budget->height, budget->cond_rows, budget->uncond_rows), budget->steps);
+            if (working > available) {
+                throw std::runtime_error("MAGI-2 resident weights and graph workspace do not fit this device");
+            }
+        }
         result->model->materialize(*result->runtime, result->cpu.get(),
             resident_type, dense_budget, workspace);
-        result->model->bind_experts(*result->runtime, result->experts, llama_ssd_next_context_epoch());
-        result->create_scheduler();
-        result->runtime->stream.attach(result->sched.get());
+        if (!result->sched) { result->bind_graph(*result->model); }
         return result.release();
     } catch (const std::exception & e) {
         error_to(error, error_size, e.what());

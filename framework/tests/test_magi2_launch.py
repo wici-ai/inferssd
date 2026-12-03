@@ -356,6 +356,26 @@ def test_preview_metal_staging_uses_shared_host_allowance(preview):
 
 
 @pytest.mark.parametrize("preview", ("CUDA",), indirect=True)
+def test_preview_private_metal_prices_the_measured_workspace(preview):
+    _, _, _, _, _, runtime_host = preview
+    resident_and_persistent = 12 << 30
+    measured = resident_and_persistent + (192 << 20)
+    metal = Device(
+        "MTL0", "MTL", resident_and_persistent, shared_memory=True, resident_working_bytes=measured
+    )
+    workload = WholeGraph("CPU", (metal,), resident_and_persistent)
+    runtime = replace(read_runtime(host=runtime_host), available_bytes=measured)
+
+    def placement(room):
+        candidates = replace(workload, devices=(replace(metal, free_bytes=room),))
+        return place_graph(candidates, None, runtime, None, "auto", False)
+
+    assert placement(resident_and_persistent).device == "CPU"
+    assert placement(measured - 1).device == "CPU"
+    assert placement(measured).device == "MTL0"
+
+
+@pytest.mark.parametrize("preview", ("CUDA",), indirect=True)
 def test_preview_uses_native_candidate_residency_at_aligned_request_boundary(preview, tmp_path):
     _, model, found, _, _, _ = preview
     available = 10263 << 20
