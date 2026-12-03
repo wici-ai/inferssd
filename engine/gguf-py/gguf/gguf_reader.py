@@ -335,9 +335,12 @@ class GGUFReader:
                 end = int(fields[index + 1].parts[-1][0]) if has_next else len(self.data) - start_offs
                 span = end - int(offset_tensor[0])
                 packed_size = n_elems // 32 * 33
-                aligned = (packed_size + self.alignment - 1) & -self.alignment
-                has_legacy_extent = span == aligned if has_next else span >= packed_size or span < n_elems
-                if has_legacy_extent:
+                alignment = int(self.alignment)
+                raw_aligned = (n_elems + alignment - 1) & -alignment
+                packed_aligned = (packed_size + alignment - 1) & -alignment
+                # Both representations may require the same padding. Use the standard encoding on a tie.
+                has_legacy_extent = span == packed_aligned or (not has_next and span == packed_size)
+                if span != raw_aligned and has_legacy_extent:
                     ggml_type = GGMLQuantizationType.MXFP8
             block_size, type_size = GGML_QUANT_SIZES[ggml_type]
             n_bytes = n_elems * type_size // block_size

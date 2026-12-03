@@ -739,8 +739,11 @@ struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_para
                 const size_t packed_block = ggml_type_size(GGML_TYPE_MXFP8);
                 const uint64_t packed = uint64_t(ggml_nelements(&ti.t)) / ggml_blck_size(GGML_TYPE_MXFP8) * packed_block;
                 const uint64_t raw = ggml_nbytes(&ti.t);
+                // Padding can give both encodings the same extent. The standard raw encoding wins unless the
+                // offsets distinguish the legacy format. The last tensor can also have an unpadded EOF.
                 if (packed <= SIZE_MAX - ctx->alignment &&
-                        (has_next ? span == GGML_PAD(packed, ctx->alignment) : span >= packed || span < raw)) {
+                        span != GGML_PAD(raw, ctx->alignment) &&
+                        (span == GGML_PAD(packed, ctx->alignment) || (!has_next && span == packed))) {
                     ti.t.type = GGML_TYPE_MXFP8;
                     ti.t.nb[0] = packed_block;
                     ti.t.nb[1] = packed_block * (ti.t.ne[0] / ggml_blck_size(GGML_TYPE_MXFP8));
