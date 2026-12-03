@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -33,18 +35,28 @@ static void require(bool condition, const char * message) {
 
 // Uniform attention makes the first output depend on values stored during prefill.
 // The logits choose A for the base model and B with the active value adapter.
-static void write_model(const fs::path & path) {
+static void write_model(const fs::path & path, bool long_rope = false, bool gemma2_swa = false) {
+    const int n_layer = gemma2_swa ? 2 : 1;
+    const std::string arch = gemma2_swa ? "gemma2" : "llama";
+    const auto key = [&](const char * name) { return arch + "." + name; };
     std::unique_ptr<ggml_context, decltype(&ggml_free)> weights(ggml_init({1u << 20, nullptr, false}), ggml_free);
     std::unique_ptr<gguf_context, decltype(&gguf_free)> model(gguf_init_empty(), gguf_free);
     require(weights && model, "could not create prompt-cache model fixture");
-    gguf_set_val_str(model.get(), "general.architecture", "llama");
+    gguf_set_val_str(model.get(), "general.architecture", arch.c_str());
     gguf_set_val_str(model.get(), "tokenizer.ggml.model", "llama");
-    gguf_set_val_u32(model.get(), "llama.context_length", 512);
-    gguf_set_val_u32(model.get(), "llama.embedding_length", width);
-    gguf_set_val_u32(model.get(), "llama.block_count", 1);
-    gguf_set_val_u32(model.get(), "llama.feed_forward_length", width);
-    gguf_set_val_u32(model.get(), "llama.attention.head_count", 1);
-    gguf_set_val_f32(model.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_u32(model.get(), key("context_length").c_str(), long_rope ? 1024 : 512);
+    gguf_set_val_u32(model.get(), key("embedding_length").c_str(), width);
+    gguf_set_val_u32(model.get(), key("block_count").c_str(), n_layer);
+    gguf_set_val_u32(model.get(), key("feed_forward_length").c_str(), width);
+    gguf_set_val_u32(model.get(), key("attention.head_count").c_str(), 1);
+    gguf_set_val_f32(model.get(), key("attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
+    if (gemma2_swa) {
+        gguf_set_val_u32(model.get(), "gemma2.attention.sliding_window", 16);
+    }
+    if (long_rope) {
+        gguf_set_val_str(model.get(), "llama.rope.scaling.type", "longrope");
+        gguf_set_val_u32(model.get(), "llama.rope.scaling.original_context_length", 256);
+    }
     gguf_set_val_u32(model.get(), "tokenizer.ggml.unknown_token_id", 0);
     gguf_set_val_u32(model.get(), "tokenizer.ggml.bos_token_id", 1);
     gguf_set_val_u32(model.get(), "tokenizer.ggml.eos_token_id", 2);
@@ -69,10 +81,10 @@ static void write_model(const fs::path & path) {
     gguf_set_arr_data(model.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
     gguf_set_arr_data(model.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
 
-    const auto add = [&](const char * name, int rows = 0, float value = 0.0f) {
+    const auto add = [&](const std::string & name, int rows = 0, float value = 0.0f) {
         auto * tensor = rows ? ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, width, rows) :
                                ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, width);
-        ggml_set_name(tensor, name);
+        ggml_set_name(tensor, name.c_str());
         auto * values = static_cast<float *>(tensor->data);
         std::fill(values, values + ggml_nelements(tensor), value);
         gguf_add_tensor(model.get(), tensor);
@@ -83,18 +95,54 @@ static void write_model(const fs::path & path) {
         embeddings[i * width] = 1.0f;
     }
     add("output_norm.weight", 0, 1.0f);
-    auto * output = add("output.weight", vocab_size);
-    output[base_token * width] = 1.0f;
-    output[adapted_token * width + 1] = 1.0f;
-    add("blk.0.attn_norm.weight", 0, 1.0f);
-    add("blk.0.attn_q.weight", width);
-    add("blk.0.attn_k.weight", width);
-    add("blk.0.attn_v.weight", width);
-    add("blk.0.attn_output.weight", width)[width + 1] = 1.0f;
-    add("blk.0.ffn_norm.weight", 0, 1.0f);
-    add("blk.0.ffn_gate.weight", width);
-    add("blk.0.ffn_down.weight", width);
-    add("blk.0.ffn_up.weight", width);
+    if (gemma2_swa) {
+        // Gemma 2 ties output weights to input embeddings.
+        embeddings[base_token * width] = 2.0f;
+        embeddings[adapted_token * width + 1] = 2.0f;
+        embeddings[merged_token * width + 2] = 10.0f;
+    } else {
+        auto * output = add("output.weight", vocab_size);
+        output[base_token * width] = 1.0f;
+        output[adapted_token * width + 1] = 1.0f;
+        if (long_rope) {
+            for (int i = 0; i < vocab_size * width; ++i) {
+                embeddings[i] = std::sin(0.7f * (i / width) + 1.3f * (i % width));
+                const int token = i / width;
+                const bool printable = token >= 3 + ' ' && token <= 3 + '~';
+                output[i] = printable ? std::cos(0.9f * token + 0.5f * (i % width)) : 0.0f;
+            }
+            for (const auto & [name, factor] : { std::pair<const char *, float>{ "rope_factors_long.weight", 32.0f },
+                                                 std::pair<const char *, float>{ "rope_factors_short.weight", 1.0f } }) {
+                auto * factors = ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, width / 2);
+                ggml_set_name(factors, name);
+                std::fill_n(static_cast<float *>(factors->data), width / 2, factor);
+                gguf_add_tensor(model.get(), factors);
+            }
+        }
+    }
+    for (int layer = 0; layer < n_layer; ++layer) {
+        const auto block = "blk." + std::to_string(layer) + ".";
+        add(block + "attn_norm.weight", 0, 1.0f);
+        auto * queries = add(block + "attn_q.weight", width);
+        auto * keys    = add(block + "attn_k.weight", width);
+        auto * values  = add(block + "attn_v.weight", width);
+        auto * attn_o  = add(block + "attn_output.weight", width);
+        attn_o[width + 1] = 1.0f;
+        if (long_rope) {
+            for (int i = 0; i < width; ++i) {
+                queries[i * width + i] = keys[i * width + i] = values[i * width + i] = attn_o[i * width + i] = 1.0f;
+            }
+        }
+        if (gemma2_swa) {
+            values[width + 1] = 1.0f;
+            add(block + "post_attention_norm.weight", 0, 1.0f);
+            add(block + "post_ffw_norm.weight", 0, 1.0f);
+        }
+        add(block + "ffn_norm.weight", 0, 1.0f);
+        add(block + "ffn_gate.weight", width);
+        add(block + "ffn_down.weight", width);
+        add(block + "ffn_up.weight", width);
+    }
     require(gguf_write_to_file(model.get(), path.string().c_str(), false), "could not write prompt-cache model fixture");
 }
 
@@ -163,7 +211,7 @@ static server_task_result_ptr receive(server_response_reader & reader) {
 
 static llama_tokens make_prompt(llama_token suffix, int count = prompt_tokens) {
     llama_tokens prompt(count, suffix);
-    std::fill_n(prompt.begin(), prefix_tokens, base_token);
+    std::fill_n(prompt.begin(), std::min(count, prefix_tokens), base_token);
     return prompt;
 }
 
@@ -610,6 +658,273 @@ static void test_vision_slot_disk_cache(common_params params, const fs::path & d
             "restoring the text prefix must preserve the slot's ability to accept media");
 }
 
+static void test_non_causal_disables_cache(common_params params, const fs::path & work) {
+    const fs::path cache = work / "non-causal-cache";
+    fs::create_directory(cache);
+    params.attention_type = LLAMA_ATTENTION_TYPE_NON_CAUSAL;
+    params.cache_disk = cache.string();
+    params.n_ctx_checkpoints = 4;
+    server_run run(params);
+    require(!llama_get_causal_attn(run.server.get_llama_context()),
+            "non-causal attention must be reported by llama_get_causal_attn");
+    const llama_tokens p = make_prompt(3 + 'y', 64);
+    const auto first = first_token(run.server, p, {}, 0, 0, 32);
+    const auto second = first_token(run.server, p, {}, 0, 0, 32);
+    require(first.cached == 0 && second.cached == 0,
+            "non-causal attention must never reuse cached tokens across requests");
+    run.stop();
+    require(!has_prompt_file(cache), "non-causal attention must never write prompt cache files");
+}
+
+static void test_context_shift_and_cache_reuse_moved_rows(common_params params, const fs::path & work) {
+    // 1. Context shift: moved rows must not be reused past n_keep or saved to disk.
+    {
+        const fs::path cache = work / "shift-cache";
+        const fs::path slots = work / "shift-slots";
+        fs::create_directory(cache);
+        fs::create_directory(slots);
+        common_params p = params;
+        p.n_ctx = 256;
+        p.n_batch = p.n_ubatch = 128;
+        p.ctx_shift = true;
+        p.cache_disk = cache.string();
+        p.slot_save_path = slots.string();
+        p.n_ctx_checkpoints = 4;
+
+        server_run run(p);
+        auto reader = run.server.get_response_reader();
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.id = reader.get_new_id();
+        task.id_slot = 0;
+        llama_tokens prompt(248, base_token);
+        for (int i = 33; i < 248; ++i) {
+            prompt[i] = 3 + 'C' + (i % 10);
+        }
+        task.tokens = server_tokens(prompt, false);
+        task.params.n_keep = 32;
+        task.params.n_predict = 16; // 248 + 16 > 256 -> triggers context shift
+        task.params.stream = false;
+        task.params.return_tokens = true;
+        task.params.sampling.temp = 0;
+        reader.post_task(std::move(task));
+        const auto res = receive(reader);
+        const auto * done = dynamic_cast<const server_task_result_cmpl_final *>(res.get());
+        require(done && done->truncated, "context shift must trigger on prompt + generation > n_ctx");
+
+        // Explicit slot save of shifted state must mark rows-moved so a restore reuses 0 tokens.
+        {
+            auto save_reader = run.server.get_response_reader();
+            server_task save_task(SERVER_TASK_TYPE_SLOT_SAVE);
+            save_task.id = save_reader.get_new_id();
+            save_task.slot_action.id_slot = 0;
+            save_task.slot_action.filename = "shifted.bin";
+            save_task.slot_action.filepath = (slots / "shifted.bin").string();
+            save_reader.post_task(std::move(save_task));
+            receive(save_reader);
+        }
+
+        // Next request matching the shifted slot tokens past n_keep (+1 for BOS) must reuse at most 33 tokens.
+        const int n_keep_eff = 33;
+        const int n_discard = (256 - n_keep_eff) / 2;
+        llama_tokens after_shift(n_keep_eff, base_token);
+        for (int i = n_keep_eff + n_discard; i < 248; ++i) {
+            after_shift.push_back(prompt[i]);
+        }
+        const auto next = first_token(run.server, after_shift, {}, 0, 0, 0);
+        require(next.cached <= n_keep_eff, "a follow-up after context shift must not reuse moved rows past n_keep");
+        require(!has_prompt_file(cache), "a shifted state must never be saved to disk prompt cache");
+
+        // Restore the explicit shifted slot save and verify reuse is 0.
+        {
+            auto restore_reader = run.server.get_response_reader();
+            server_task restore_task(SERVER_TASK_TYPE_SLOT_RESTORE);
+            restore_task.id = restore_reader.get_new_id();
+            restore_task.slot_action.id_slot = 0;
+            restore_task.slot_action.filename = "shifted.bin";
+            restore_task.slot_action.filepath = (slots / "shifted.bin").string();
+            restore_reader.post_task(std::move(restore_task));
+            receive(restore_reader);
+        }
+        const auto after_restore = first_token(run.server, after_shift, {}, 0, 0, 0);
+        require(after_restore.cached == 0, "restoring a shifted slot save must not reuse moved rows");
+    }
+
+    // 2. --cache-reuse chunk shift: moved tail rows must not be reused or saved to disk.
+    {
+        const fs::path cache = work / "reuse-shift-cache";
+        fs::create_directory(cache);
+        common_params p = params;
+        p.cache_disk = cache.string();
+        p.n_cache_reuse = 16;
+        server_run run(p);
+
+        llama_tokens p1;
+        p1.insert(p1.end(), 24, base_token);
+        p1.insert(p1.end(), 24, 3 + 'x');
+        p1.insert(p1.end(), 24, 3 + 'z');
+        first_token(run.server, p1, {}, 0, 0, 0, 16);
+
+        llama_tokens p2;
+        p2.insert(p2.end(), 24, base_token);
+        p2.insert(p2.end(), 24, 3 + 'z');
+        p2.push_back(3 + 'w');
+        const auto shifted = first_token(run.server, p2, {}, 0, 0, 0, 16);
+        require(shifted.cached == 48, "--cache-reuse should shift and reuse the matching tail chunk");
+
+        // A third prompt matching p2 up through its shifted tail must reuse at most the unmoved prefix (24).
+        llama_tokens p3 = p2;
+        p3.push_back(3 + 'v');
+        const auto after = first_token(run.server, p3, {}, 0, 0, 0, 0);
+        require(after.cached <= 24, "rows shifted by --cache-reuse must not be reused by later prompts");
+        require(!has_prompt_file(cache), "a state with chunks moved by --cache-reuse must not be saved to disk");
+    }
+}
+
+static void test_swa_full_restores_compact_swa_cache(const fs::path & work) {
+    const fs::path swa_model = work / "gemma2-swa.gguf";
+    const fs::path swa_cache = work / "gemma2-swa-cache";
+    write_model(swa_model, false, true);
+    fs::create_directory(swa_cache);
+
+    common_params compact;
+    compact.model.path = swa_model.string();
+    compact.n_ctx = 512;
+    compact.n_batch = compact.n_ubatch = 64;
+    compact.n_parallel = 1;
+    compact.n_gpu_layers = 0;
+    compact.devices = { nullptr };
+    compact.cpuparams.n_threads = compact.cpuparams_batch.n_threads = 1;
+    compact.n_ctx_checkpoints = 4;
+    compact.swa_full = false;
+    compact.cache_disk = swa_cache.string();
+    compact.cache_disk_mib = 4;
+    compact.warmup = false;
+    compact.fit_params = false;
+
+    // 320 tokens with sliding_window=16 (> 256-cell SWA buffer) -> compact writer evicts early SWA rows (pos_min > 40).
+    llama_tokens long_prompt(320, base_token);
+    long_prompt[10] = merged_token;
+    {
+        server_run writer(compact);
+        const llama_model * m = llama_get_model(writer.server.get_llama_context());
+        require(llama_model_n_swa(m) == 16, "gemma2 fixture must report n_swa=16");
+        require(llama_model_swa_covers(m, 0, 20), "pos_min=0 must cover any next position");
+        require(llama_model_swa_covers(m, 80, 96), "pos_min=80 must cover next=96 for n_swa=16");
+        require(llama_model_swa_covers(m, 80, 95), "pos_min=80 must cover next=95 for n_swa=16 (95-79=16 is masked)");
+        require(!llama_model_swa_covers(m, 80, 94), "pos_min=80 must not cover next=94 for n_swa=16 (94-79=15 is visible)");
+        require(!llama_model_swa_covers(m, -1, 10), "negative first must not cover");
+        first_token(writer.server, long_prompt, {}, -1, 0, 0);
+        // Trigger save to disk on slot switch.
+        first_token(writer.server, llama_tokens(32, 3 + 'q'), {}, -1, 0, 0);
+    }
+    require(has_prompt_file(swa_cache), "compact SWA writer must save its prompt to disk");
+
+    // Cold baseline on --swa-full for a 40-token prefix (truncates into evicted sliding rows).
+    common_params full = compact;
+    full.swa_full = true;
+    full.cache_disk.clear();
+    full.cache_ram_mib = 0;
+    llama_tokens short_prefix(long_prompt.begin(), long_prompt.begin() + 40);
+    short_prefix.push_back(3 + 'y');
+    completion cold_short {};
+    completion cold_exact {};
+    {
+        server_run cold(full);
+        cold_short = first_token(cold.server, short_prefix, {}, -1, 0, 0);
+        cold_exact = first_token(cold.server, long_prompt, {}, -1, 0, 0);
+    }
+
+    // --swa-full reader importing the compact cache as read-only prefix cache.
+    full.cache_ram_mib = 4;
+    full.prefix_cache = swa_cache.string();
+    {
+        server_run reader(full);
+        const auto got_short = first_token(reader.server, short_prefix, {}, -1, 0, 0);
+        require(got_short.cached < 40 && got_short.token == cold_short.token,
+                "swa-full must not reuse uncovered compact sliding-window rows for a truncated prefix");
+    }
+    {
+        server_run reader(full);
+        const auto got_exact = first_token(reader.server, long_prompt, {}, -1, 0, 0);
+        require(got_exact.cached == 319 && got_exact.token == cold_exact.token,
+                "swa-full must still reuse a compact cache when retained rows cover the replay position");
+    }
+}
+
+static void test_settings_binding_and_writable_replacement(common_params params, const fs::path & work) {
+    // 1. Runtime RoPE setting must isolate cached prefixes.
+    const fs::path rope_cache = work / "rope-cache";
+    common_params rope_params = params;
+    rope_params.rope_freq_base = 20000.0f;
+    rope_params.cache_disk = rope_cache.string();
+    save_completed_prefix(rope_params);
+
+    require_completion(first_token(rope_params), prefix_tokens, base_token,
+            "matching non-default rope_freq_base must restore its cached prefix");
+
+    common_params default_from_rope = params;
+    default_from_rope.cache_disk.clear();
+    default_from_rope.cache_ram_mib = 4;
+    default_from_rope.prefix_cache = rope_cache.string();
+    require_completion(first_token(default_from_rope), 0, base_token,
+            "default settings must not reuse a prefix saved with non-default rope_freq_base");
+
+    // 2. LongRoPE short vs long factor selection must isolate cached prefixes.
+    const fs::path lr_model = work / "longrope.gguf";
+    const fs::path lr_cache = work / "longrope-cache";
+    write_model(lr_model, true, false);
+    common_params lr_short = params;
+    lr_short.model.path = lr_model.string();
+    lr_short.n_ctx = 128; // <= 256 -> short factors
+    lr_short.n_batch = lr_short.n_ubatch = 64;
+    lr_short.cache_disk.clear();
+    {
+        server_context check;
+        require(check.load_model(lr_short), "could not load LongRoPE short-factor model");
+        require(llama_rope_factors_long(check.get_llama_context()) == 0,
+                "LongRoPE context <= orig_ctx must report short factors (0)");
+    }
+    lr_short.cache_disk = lr_cache.string();
+    save_completed_prefix(lr_short);
+
+    common_params lr_long = lr_short;
+    lr_long.n_ctx = 512; // > 256 -> long factors
+    lr_long.cache_disk.clear();
+    lr_long.cache_ram_mib = 4;
+    lr_long.prefix_cache = lr_cache.string();
+    {
+        server_run run(lr_long);
+        require(llama_rope_factors_long(run.server.get_llama_context()) == 1,
+                "LongRoPE context > orig_ctx must report long factors (1)");
+        const auto res = first_token(run.server);
+        require(res.cached == 0, "LongRoPE long-factor context must not reuse short-factor prefix cache");
+    }
+
+    // 3. Writable disk cache file replaced externally with mismatched fingerprint must be rejected cleanly on take().
+    const fs::path repl_dir = work / "writable-repl-cache";
+    common_params repl = params;
+    repl.cache_disk = repl_dir.string();
+    save_completed_prefix(repl);
+    fs::path prompt_file;
+    for (const auto & item : fs::directory_iterator(repl_dir)) {
+        if (item.path().extension() == ".prompt") {
+            prompt_file = item.path();
+            break;
+        }
+    }
+    require(!prompt_file.empty(), "expected a saved writable prompt file");
+    {
+        server_run run(repl);
+        // Overwrite the indexed writable file with a corrupt/foreign header after server startup.
+        std::ofstream out(prompt_file, std::ios::binary | std::ios::trunc);
+        out << "NOT_A_VALID_PROMPT_FILE";
+        out.close();
+        const auto res = first_token(run.server);
+        require(res.cached == 0 && res.token == base_token,
+                "a writable disk cache file replaced externally must be treated as a cache miss");
+    }
+}
+
 static void test_restart(const fs::path & work) {
     const fs::path model = work / "model.gguf";
     const fs::path cache = work / "cache";
@@ -631,6 +946,10 @@ static void test_restart(const fs::path & work) {
     test_vision_slot_disk_cache(params, work / "vision-cache");
     test_full_shared_cache_retry(params, work);
     test_damaged_checkpoint_fallback(params, work);
+    test_non_causal_disables_cache(params, work);
+    test_context_shift_and_cache_reuse_moved_rows(params, work);
+    test_swa_full_restores_compact_swa_cache(work);
+    test_settings_binding_and_writable_replacement(params, work);
     save_completed_prefix(params);
     require_completion(first_token(params), prefix_tokens, base_token,
             "restart did not restore the exact shared prefix for a different suffix");

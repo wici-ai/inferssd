@@ -59,6 +59,7 @@ constexpr int HTTP_POLLING_SECONDS = 1;
 // native reader leaves trailing bytes unread, so its state format stays intact.
 static constexpr char SLOT_STATE_MAGIC[] = "LSSLOT01";
 static constexpr size_t SLOT_STATE_TRAILER_SIZE = sizeof(uint32_t) + sizeof(SLOT_STATE_MAGIC) - 1;
+static constexpr char SLOT_STATE_ROWS_MOVED[] = "|rows-moved=1";
 
 struct slot_state_metadata {
     std::string adapter_key;
@@ -372,11 +373,14 @@ struct server_slot {
     // how many tokens of `tokens` the slot's own state lets it skip (a state that cannot be rolled back is reused up
     // to its end or one of its checkpoints)
     int64_t prompt_reuse(const server_tokens & tokens) const {
+        int64_t n_reuse = 0;
         if (cache_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
-            return prompt.tokens.get_common_prefix(tokens);
+            n_reuse = prompt.tokens.get_common_prefix(tokens);
+        } else {
+            const server_prompt_checkpoint * checkpoint = nullptr;
+            n_reuse = std::max<int64_t>(0, server_prompt_reuse_full(prompt, tokens, &checkpoint));
         }
-        const server_prompt_checkpoint * checkpoint = nullptr;
-        return std::max<int64_t>(0, server_prompt_reuse_full(prompt, tokens, &checkpoint));
+        return prompt.rows_in_place() ? n_reuse : std::min(n_reuse, prompt.n_in_place);
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens) {
@@ -398,6 +402,7 @@ struct server_slot {
 
         llama_memory_seq_rm(llama_get_memory(ctx), id, -1, -1);
         prompt.tokens.clear();
+        prompt.n_in_place = -1;
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -1024,6 +1029,8 @@ private:
     // set to llama_model_n_swa(model)
     // if swa_full is enabled, this is set to 0 to simulate a non-SWA model
     int32_t n_swa;
+    // the model's sliding window size regardless of swa_full, used to validate compact SWA restores
+    int32_t n_swa_model = 0;
 
     // slots / clients
     std::vector<server_slot> slots;
@@ -1118,8 +1125,13 @@ private:
         return true;
     }
 
-    // What a cached state on disk depends on besides its tokens: the model and the build that computed it. A file of
-    // the cache is a prefix cache for another build (prefix_cache_fingerprint is the start of its fingerprint).
+    std::string prompt_cache_settings() const {
+        const std::string settings = server_prompt_settings_identity(params_base, llama_rope_factors_long(ctx));
+        return settings.empty() ? "" : "settings=" + settings + "|";
+    }
+
+    // What a cached state on disk depends on besides its tokens: the model, settings, and the build that computed it.
+    // A file of the cache is a prefix cache for another build (prefix_cache_fingerprint is the start of its fingerprint).
     std::string prompt_cache_fingerprint(const std::string & model_fp) const {
         // Legacy writable states did not identify their adapters, including
         // states from a binary with an unknown build revision.
@@ -1128,7 +1140,7 @@ private:
             return model_fp + "|" + llama_build_info() + cache_revision;
         }
         // the model files cannot be read as GGUF files: by the first file's path, size and time
-        std::string fp = std::string(llama_build_info()) + "|" + params_base.model.path;
+        std::string fp = prompt_cache_settings() + std::string(llama_build_info()) + "|" + params_base.model.path;
         std::error_code ec;
         const auto size  = std::filesystem::file_size(params_base.model.path, ec);
         const auto mtime = std::filesystem::last_write_time(params_base.model.path, ec);
@@ -1139,9 +1151,8 @@ private:
     }
 
     // What a prefix cache that another server made depends on besides its tokens: the model, by the sizes and
-    // headers of its files, not where they are or when they were written. Not the build: a prefix cache is published
-    // for the builds that compute it the same, up to rounding (docs/prefix-cache.md). A prefix cache is a file of a
-    // server's prompt cache on disk, whose fingerprint is this and the build.
+    // headers of its files, not where they are or when they were written, plus any non-default runtime settings.
+    // Not the build: a prefix cache is published for the builds that compute it the same, up to rounding.
     std::string prefix_cache_fingerprint() const {
         const std::string files = server_model_files_identity(params_base.model.get_paths());
         if (files.empty()) {
@@ -1149,7 +1160,7 @@ private:
         }
         char desc[256];
         llama_model_desc(model, desc, sizeof(desc));
-        return "prefix-cache 1|" + files + "|" + desc;
+        return "prefix-cache 1|" + prompt_cache_settings() + files + "|" + desc;
     }
 
     void slot_save_and_clear(server_slot & slot) {
@@ -1337,7 +1348,8 @@ private:
             }
         }
 
-        n_swa = params_base.swa_full ? 0 : llama_model_n_swa(model);
+        n_swa_model = llama_model_n_swa(model);
+        n_swa = params_base.swa_full ? 0 : n_swa_model;
 
         // Necessary similarity of prompt for slot selection
         slot_prompt_similarity = params_base.slot_prompt_similarity;
@@ -1430,15 +1442,26 @@ private:
                 n_swa == 0) {
             checkpoint_at_align = 0;
         }
+        // Without causal attention each row depends on tokens after it in the batch, so saved states
+        // cannot be reused by other requests.
+        const bool causal_attn = llama_get_causal_attn(ctx);
+        if (!causal_attn) {
+            SRV_WRN("%s", "prompt caching and context checkpoints are disabled: the attention is not causal\n");
+            params_base.n_ctx_checkpoints = 0;
+            checkpoint_at_align = 0;
+        }
         if (checkpoint_at_align > 0) {
             SRV_INF("context checkpoints are taken after each prompt batch, at multiples of %" PRId64 " tokens\n", checkpoint_at_align);
         }
 
+        prompt_cache.reset();
         const std::string model_fp = !params_base.cache_disk.empty() || !params_base.prefix_cache.empty() ||
                 !params_base.slot_save_path.empty() ?
                 prefix_cache_fingerprint() : "";
         slot_state_fingerprint = params_base.slot_save_path.empty() ? "" : prompt_cache_fingerprint(model_fp);
-        if (!params_base.cache_disk.empty()) {
+        if (!causal_attn) {
+            // no prompt cache without causal attention
+        } else if (!params_base.cache_disk.empty()) {
             SRV_WRN("prompt cache is on disk in %s, size limit: %d MiB\n", params_base.cache_disk.c_str(), params_base.cache_disk_mib);
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_disk_mib, 0);
@@ -1464,12 +1487,29 @@ private:
             server_app_profiles_use_dir(params_base.prefix_cache);
             if (!prompt_cache || model_fp.empty()) {
                 SRV_WRN("prefix caches in %s are not used: %s\n", params_base.prefix_cache.c_str(),
-                        prompt_cache ? "the model files cannot be read" : "the prompt cache is disabled");
+                        prompt_cache ? "the model files cannot be read" :
+                        causal_attn  ? "the prompt cache is disabled" : "the attention is not causal");
             } else {
                 prompt_cache->use_prefix_dir(params_base.prefix_cache, model_fp);
             }
         }
         SRV_WRN("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
+
+        if (params_base.cache_idle_slots) {
+            if (!params_base.kv_unified) {
+                SRV_WRN("%s: --cache-idle-slots requires --kv-unified, disabling\n", __func__);
+                params_base.cache_idle_slots = false;
+            } else if (params_base.cache_ram_mib == 0) {
+                SRV_WRN("%s: --cache-idle-slots requires --cache-ram, disabling\n", __func__);
+                params_base.cache_idle_slots = false;
+            } else if (!prompt_cache) {
+                SRV_WRN("%s: --cache-idle-slots requires the prompt cache, disabling\n", __func__);
+                params_base.cache_idle_slots = false;
+            } else {
+                SRV_INF("%s: idle slots will be saved to prompt cache and cleared upon starting a new task\n", __func__);
+                SRV_DBG("%s", "__TEST_TAG_CACHE_IDLE_SLOTS_ENABLED__\n");
+            }
+        }
 
         if (!params_base.model_alias.empty()) {
             // backward compat: use first alias as model name
@@ -1513,19 +1553,6 @@ private:
         });
 
         metrics.init();
-
-        if (params_base.cache_idle_slots) {
-            if (!params_base.kv_unified) {
-                SRV_WRN("%s: --cache-idle-slots requires --kv-unified, disabling\n", __func__);
-                params_base.cache_idle_slots = false;
-            } else if (params_base.cache_ram_mib == 0) {
-                SRV_WRN("%s: --cache-idle-slots requires --cache-ram, disabling\n", __func__);
-                params_base.cache_idle_slots = false;
-            } else {
-                SRV_INF("%s: idle slots will be saved to prompt cache and cleared upon starting a new task\n", __func__);
-                SRV_DBG("%s", "__TEST_TAG_CACHE_IDLE_SLOTS_ENABLED__\n");
-            }
-        }
 
         // populate webui settings
         {
@@ -1610,7 +1637,8 @@ private:
     // instead of parting from it inside the reply and prefilling the reply again.
     void reuse_cached_text(const server_slot & slot, server_task & task) {
         if (task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.tokens.has_mtmd ||
-                slot.prompt.tokens.has_mtmd || slot.prompt.tokens.empty()) {
+                slot.prompt.tokens.has_mtmd || slot.prompt.tokens.empty() || !llama_get_causal_attn(ctx) ||
+                !slot.prompt.rows_in_place()) {
             return;
         }
         const size_t n_before = slot.prompt.tokens.get_common_prefix(task.tokens);
@@ -1649,7 +1677,7 @@ private:
         bool update_cache = false;
 
         // find the slot that has at least n% prompt similarity
-        if (ret == nullptr && slot_prompt_similarity != 0.0f) {
+        if (ret == nullptr && slot_prompt_similarity != 0.0f && llama_get_causal_attn(ctx)) {
             float sim_best = 0;
 
             for (server_slot & slot : slots) {
@@ -1665,8 +1693,12 @@ private:
                     continue;
                 }
 
-                // fraction of the Longest Common Prefix length with respect to the input prompt length
-                const float sim_cur = float(tokens.get_common_prefix(task.tokens)) / task.tokens.size();
+                // fraction of the reusable Longest Common Prefix length with respect to the input prompt length
+                int64_t lcp = tokens.get_common_prefix(task.tokens);
+                if (!slot.prompt.rows_in_place()) {
+                    lcp = std::min(lcp, slot.prompt.n_in_place);
+                }
+                const float sim_cur = float(lcp) / task.tokens.size();
 
                 // select the current slot if the criteria match
                 if (sim_cur > sim_best && sim_cur > slot_prompt_similarity) {
@@ -2604,6 +2636,7 @@ private:
         prefix.adapter_key = slot.prompt.adapter_key;
         prefix.tokens = slot.prompt.tokens.clone();
         prefix.tokens.keep_first(n);
+        prefix.n_in_place = slot.prompt.n_in_place;
         // the checkpoints before n, which come first (the slot takes them in order), lent for the save
         auto & checkpoints = slot.prompt.checkpoints;
         const auto lent_end = std::find_if(checkpoints.begin(), checkpoints.end(),
@@ -2912,7 +2945,9 @@ private:
                         break;
                     }
                     const size_t nwrite = save_slot_state(ctx, filepath, slot->id, slot->prompt.tokens.get_tokens(),
-                            slot_state_fingerprint, *slot->prompt.adapter_key);
+                            slot->prompt.rows_in_place() ? slot_state_fingerprint
+                                                         : slot_state_fingerprint + SLOT_STATE_ROWS_MOVED,
+                            *slot->prompt.adapter_key);
                     if (nwrite == 0) {
                         send_error(task, "Unable to save slot state", ERROR_TYPE_SERVER);
                         break;
@@ -2954,7 +2989,12 @@ private:
                     std::string filepath = task.slot_action.filepath;
 
                     std::unique_ptr<FILE, decltype(&std::fclose)> file(ggml_fopen(filepath.c_str(), "rb"), std::fclose);
-                    const auto metadata = read_slot_state_metadata(file.get(), slot_state_fingerprint);
+                    auto metadata = read_slot_state_metadata(file.get(), slot_state_fingerprint);
+                    bool rows_moved = false;
+                    if (!metadata) {
+                        metadata = read_slot_state_metadata(file.get(), slot_state_fingerprint + SLOT_STATE_ROWS_MOVED);
+                        rows_moved = metadata.has_value();
+                    }
                     if (!metadata) {
                         send_error(task, "Unable to restore slot: incompatible model or missing adapter provenance",
                                 ERROR_TYPE_INVALID_REQUEST);
@@ -2971,6 +3011,7 @@ private:
                     }
                     slot->prompt.tokens.clear();
                     slot->prompt.tokens.insert(tokens);
+                    slot->prompt.n_in_place = rows_moved ? 0 : -1;
                     slot->prompt.adapter_key = metadata->adapter_key;
                     slot->prompt_alora_invocation_start = -1;
                     slot->prompt.checkpoints.clear();
@@ -3139,6 +3180,14 @@ private:
                 llama_memory_seq_rm (llama_get_memory(ctx), slot.id, n_keep            , n_keep + n_discard);
                 llama_memory_seq_add(llama_get_memory(ctx), slot.id, n_keep + n_discard, slot.prompt.n_tokens(), -n_discard);
 
+                // Shifted rows still depend on the discarded tokens, and earlier checkpoints
+                // hold rows at positions now occupied by shifted tokens.
+                slot.prompt.n_in_place = slot.prompt.rows_in_place() ? n_keep : std::min<int64_t>(slot.prompt.n_in_place, n_keep);
+                if (!slot.prompt.checkpoints.empty()) {
+                    slot.prompt.checkpoints.clear();
+                    llama_ssd_host_note_memory_change(ctx);
+                }
+
                 // add generated tokens to cache
                 // ref: https://github.com/ggml-org/llama.cpp/pull/16818#discussion_r2473269481
                 {
@@ -3302,9 +3351,12 @@ private:
                                 continue;
                             }
 
-                            if (slot.task->params.cache_prompt) {
+                            if (slot.task->params.cache_prompt && llama_get_causal_attn(ctx)) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+                                if (!slot.prompt.rows_in_place()) {
+                                    n_past = std::min<int>(n_past, slot.prompt.n_in_place);
+                                }
 
                                 // An aLoRA can only reuse tokens before both the old and new invocations.
                                 if (slot.alora_invocation_start >= 0) {
@@ -3320,7 +3372,8 @@ private:
                                 const bool can_cache_reuse =
                                     llama_memory_can_shift(llama_get_memory(ctx)) &&
                                     slot.alora_invocation_start < 0 &&
-                                    !slot.prompt.tokens.has_mtmd;
+                                    !slot.prompt.tokens.has_mtmd &&
+                                    slot.prompt.rows_in_place();
 
                                 if (!can_cache_reuse && n_cache_reuse > 0) {
                                     SLT_WRN(slot, "cache reuse is not supported - ignoring n_cache_reuse = %d\n", n_cache_reuse);
@@ -3332,6 +3385,7 @@ private:
 
                                     size_t head_c = n_past; // cache
                                     size_t head_p = n_past; // current prompt
+                                    const int n_past_common = n_past;
 
                                     if (mctx) {
                                         // we should never reach this
@@ -3373,6 +3427,9 @@ private:
                                         }
                                     }
 
+                                    if (n_past > n_past_common) {
+                                        slot.prompt.n_in_place = n_past_common;
+                                    }
                                     SLT_DBG(slot, "after context reuse, new n_past = %d\n", n_past);
                                 }
                             } else {
@@ -3385,7 +3442,10 @@ private:
                             // the largest pos_min required for a checkpoint to be useful
                             const auto pos_min_thold = std::max(0, pos_next - n_swa);
 
-                            if (n_past > 0 && n_past < slot.prompt.n_tokens()) {
+                            const bool full_window = n_swa == 0 && n_swa_model > 0 &&
+                                                     slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+                            if (n_past > 0 && (n_past < slot.prompt.n_tokens() ||
+                                               (full_window && n_past == slot.task->n_tokens()))) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx), slot.id);
                                 if (pos_min == -1) {
                                     SLT_WRN(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d - forcing full prompt re-evaluation (non-standard attention architecture cache mismatch)\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
@@ -3437,7 +3497,20 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                if (pos_min >= pos_min_thold) {
+                                // A full-size SWA reader may have restored a compact SWA writer's cache.
+                                // Check whether the retained sliding rows cover the first evaluated position
+                                // (including a 1-token replay when n_past == task->n_tokens()).
+                                const auto covers = [&](llama_pos first, int cached) {
+                                    const int eval = cached == slot.task->n_tokens() ? cached - 1 : cached;
+                                    return llama_model_swa_covers(model, first, slot.prompt.tokens.pos_next(eval));
+                                };
+                                if (full_window ? !covers(pos_min, n_past) : pos_min >= pos_min_thold) {
+                                    const auto resume_pos = [&](const server_prompt_checkpoint & cp) {
+                                        return std::min(pos_next, std::max(cp.pos_min + 1, cp.pos_max));
+                                    };
+                                    const auto resume_tokens = [&](const server_prompt_checkpoint & cp) {
+                                        return std::min(slot.prompt.tokens.size_up_to_pos(resume_pos(cp)), (size_t) cp.n_tokens);
+                                    };
                                     SLT_WRN(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d, n_swa = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min, n_swa);
 
                                     // search for a context checkpoint
@@ -3446,6 +3519,9 @@ private:
                                             // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
                                             LOG_INF("slot %12.*s: id %2d | task %d | Checking checkpoint with [%d, %d] against %d...\n", 12,
                                                 func_name, (slot).id, ((slot).task ? (slot).task->id : -1), cur.pos_min, cur.pos_max, pos_min_thold);
+                                            if (full_window && !covers(cur.pos_min, resume_tokens(cur))) {
+                                                return false;
+                                            }
                                             if (slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                                                     slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
                                                 // a state that cannot be rolled back resumes exactly where it was saved, so the
@@ -3453,7 +3529,7 @@ private:
                                                 // the window margin below is for sliding-window states that are truncated after loading
                                                 return cur.pos_max < pos_next && cur.n_tokens < (int64_t) slot.task->n_tokens();
                                             }
-                                            return cur.pos_min < pos_min_thold || cur.pos_min == 0;
+                                            return full_window || cur.pos_min < pos_min_thold || cur.pos_min == 0;
                                         }
                                     );
 
@@ -3469,8 +3545,8 @@ private:
                                             do_reset = true;
                                             //printf("[DEBUG] `do_reset` was set to `true` after failing to restore a checkpoint");
                                         } else {
-                                            pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
-                                            n_past = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
+                                            n_past = resume_tokens(*it);
+                                            pos_next = resume_pos(*it);
                                             SLT_WRN(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) checkpoint_size / 1024 / 1024);
                                         }
                                     }
@@ -3510,6 +3586,9 @@ private:
                         slot.n_prompt_tokens_processed = 0;
 
                         slot.prompt.tokens.keep_first(n_past);
+                        if (slot.prompt.rows_in_place()) {
+                            slot.prompt.n_in_place = -1;
+                        }
                         slot.prompt.adapter_key = server_prompt_adapter_key(adapter_identities, slot.lora);
                         slot.prompt_alora_invocation_start = slot.alora_invocation_start;
 
@@ -3554,6 +3633,9 @@ private:
 
                                 if (n == checkpoint_size) {
                                     slot.prompt.tokens.keep_first(checkpoint->n_tokens);
+                                    if (slot.prompt.rows_in_place()) {
+                                        slot.prompt.n_in_place = -1;
+                                    }
                                     slot.n_prompt_tokens_cache = checkpoint->n_tokens;
                                     restored = true;
                                     SLT_WRN(slot, "restored context checkpoint after failed memory_seq_rm (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",

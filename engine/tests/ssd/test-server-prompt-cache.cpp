@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <initializer_list>
 #include <list>
+#include <optional>
 #include <tuple>
 #include <string>
 #include <utility>
@@ -893,6 +894,96 @@ static void test_kept_checkpoint_counts_against_the_limit() {
     std::filesystem::remove_all(dir);
 }
 
+struct scoped_env_var {
+    std::string name;
+    std::optional<std::string> prev;
+
+    scoped_env_var(const char * key, const char * val) : name(key) {
+        if (const char * old = std::getenv(key)) {
+            prev = old;
+        }
+        set(val);
+    }
+
+    ~scoped_env_var() {
+        set(prev ? prev->c_str() : nullptr);
+    }
+
+    void set(const char * val) const {
+#if defined(_WIN32)
+        _putenv_s(name.c_str(), val ? val : "");
+#else
+        if (val) {
+            setenv(name.c_str(), val, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+#endif
+    }
+};
+
+static void test_settings_identity() {
+    scoped_env_var clear_rot("LLAMA_ATTN_ROT_DISABLE", nullptr);
+    common_params base;
+    require(server_prompt_settings_identity(base, -1).empty(),
+            "default settings with context-independent RoPE must keep an empty settings identity");
+
+    common_params with_rope = base;
+    with_rope.rope_freq_base = 20000.0f;
+    const std::string rope_id = server_prompt_settings_identity(with_rope, -1);
+    require(rope_id.size() == 16, "non-default rope_freq_base must produce a 16-hex settings hash");
+
+    common_params with_yarn = base;
+    with_yarn.yarn_orig_ctx = 8192;
+    const std::string yarn_id = server_prompt_settings_identity(with_yarn, -1);
+    require(yarn_id.size() == 16 && yarn_id != rope_id, "different runtime settings must produce distinct hashes");
+
+    common_params with_kv = base;
+    llama_model_kv_override ov {};
+    std::snprintf(ov.key, sizeof(ov.key), "llama.rope.freq_base");
+    ov.tag = LLAMA_KV_OVERRIDE_TYPE_FLOAT;
+    ov.val_f64 = 500000.0;
+    with_kv.kv_overrides.push_back(ov);
+    with_kv.kv_overrides.push_back({});
+    require(server_prompt_settings_identity(with_kv, -1).size() == 16, "kv_overrides must alter settings identity");
+
+    const std::string lr_short = server_prompt_settings_identity(base, 0);
+    const std::string lr_long  = server_prompt_settings_identity(base, 1);
+    require(lr_short.size() == 16 && lr_long.size() == 16 && lr_short != lr_long,
+            "LongRoPE short and long factor selections must produce distinct settings hashes");
+
+    common_params with_cvec = base;
+    with_cvec.control_vectors.push_back({ 1.0f, "vec.gguf" });
+    with_cvec.control_vector_identity = "0123456789abcdef";
+    const std::string cvec_a = server_prompt_settings_identity(with_cvec, -1);
+    with_cvec.control_vector_identity = "fedcba9876543210";
+    const std::string cvec_b = server_prompt_settings_identity(with_cvec, -1);
+    require(cvec_a.size() == 16 && cvec_b.size() == 16 && cvec_a != cvec_b,
+            "distinct applied control vectors must produce distinct settings hashes");
+
+    {
+        scoped_env_var rot_off("LLAMA_ATTN_ROT_DISABLE", "1");
+        require(server_prompt_settings_identity(base, -1).empty(),
+                "LLAMA_ATTN_ROT_DISABLE must not affect unquantized F16 KV settings identity");
+        common_params q8 = base;
+        q8.cache_type_k = GGML_TYPE_Q8_0;
+        require(server_prompt_settings_identity(q8, -1).size() == 16,
+                "LLAMA_ATTN_ROT_DISABLE must alter settings identity for quantized KV caches");
+    }
+}
+
+static void test_moved_rows_are_not_saved() {
+    server_prompt moved = make_prompt({ 1, 2, 3, 4 });
+    moved.n_in_place = 2;
+    require(!moved.rows_in_place(), "n_in_place < n_tokens marks rows as moved");
+    server_prompt_cache cache(4, 0);
+    cache.save(moved, true, nullptr, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+    require(cache.states.empty(), "states with moved rows must never be saved to the prompt cache");
+
+    moved.n_in_place = 4;
+    require(moved.rows_in_place(), "n_in_place >= n_tokens means all rows are in place");
+}
+
 int main() {
     for (bool multimodal : { false, true }) {
         const llama_tokens text = { 1, 2, 3 };
@@ -930,6 +1021,8 @@ int main() {
     test_memory_refusal_is_local_to_the_request();
     test_full_removal_reuses_longer_checkpoint_for_shorter_prompt();
     test_full_removal_only_removes_obsolete_shorter_with_checkpoint();
+    test_settings_identity();
+    test_moved_rows_are_not_saved();
 
     return 0;
 }

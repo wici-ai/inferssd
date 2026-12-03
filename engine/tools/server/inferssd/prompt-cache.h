@@ -146,6 +146,15 @@ struct server_prompt {
     // file and never written, removed or counted against the cache's limits
     bool read_only = false;
 
+    // After a context shift or --cache-reuse moves rows, the number of leading tokens whose rows
+    // remain in place (-1 when no rows have moved). Moved rows depend on discarded or earlier
+    // tokens, so the state is never saved and later prompts reuse at most n_in_place tokens.
+    int64_t n_in_place = -1;
+
+    bool rows_in_place() const {
+        return n_in_place < 0 || n_in_place >= n_tokens();
+    }
+
     // Empty for the base model. No key means the slot's state cannot be shared.
     std::optional<std::string> adapter_key = std::string();
     std::optional<ssd::platform::file_identity> prefix_identity;
@@ -181,6 +190,7 @@ struct server_prompt {
             file_data_size,
             n_conversation,
             read_only,
+            n_in_place,
             adapter_key,
             prefix_identity,
             {},
@@ -489,6 +499,11 @@ private:
 // The model's identity in a prefix cache's fingerprint: the size and the header (metadata and tensor list) of each
 // file it loads from, the files of a split model included. Neither the path nor the time of a file is in it.
 std::string server_model_files_identity(const std::vector<std::string> & paths);
+
+// Hash of runtime settings that alter computed state values (GGUF metadata overrides, RoPE/YaRN
+// settings, attention type, control vectors, quantized KV rotation disable, and LongRoPE
+// short/long factor selection). Empty when all settings are at model defaults.
+std::string server_prompt_settings_identity(const common_params & params, int32_t rope_factors_long = -1);
 
 std::string server_adapter_file_identity(const std::string & path);
 std::optional<std::string> server_prompt_adapter_key(const std::vector<std::string> & identities,

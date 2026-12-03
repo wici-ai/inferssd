@@ -22,6 +22,7 @@ extern "C" {
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -30,6 +31,7 @@ extern "C" {
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <random>
 
 #if defined(__linux__)
 #include <fcntl.h>
@@ -482,6 +484,7 @@ static bool server_prompt_read_header(FILE * f, const std::string & fingerprint,
 // checkpoints, so its state cannot be restored using the previous match.
 static bool server_prompt_same_layout(const server_prompt & indexed, const server_prompt & opened) {
     return indexed.tokens.get_tokens() == opened.tokens.get_tokens() &&
+           indexed.adapter_key == opened.adapter_key &&
            indexed.file_data_offset == opened.file_data_offset &&
            indexed.file_data_size == opened.file_data_size &&
            std::equal(indexed.checkpoints.begin(), indexed.checkpoints.end(),
@@ -764,6 +767,10 @@ void server_prompt_cache::save(
     if (!prompt.adapter_key) {
         return;
     }
+    if (!prompt.rows_in_place()) {
+        SRV_WRN("%s", " - not saving a state whose rows were moved by context shift or cache reuse\n");
+        return;
+    }
     std::lock_guard<std::recursive_mutex> index(index_mutex);
     server_ssd_memory_change budget_changes(ctx);
     const int32_t n_state = current ? -1 : prompt.n_tokens();
@@ -865,6 +872,7 @@ void server_prompt_cache::save(
         server_fnv1a(hash, prompt.adapter_key->data(), prompt.adapter_key->size());
         file_fingerprint += SERVER_PROMPT_ADAPTER_TAG + *prompt.adapter_key;
     }
+    server_fnv1a(hash, fingerprint.data(), fingerprint.size());
     char name[32];
     std::snprintf(name, sizeof(name), "%016" PRIx64 ".prompt", hash);
     const std::string path = (std::filesystem::path(dir) / name).string();
@@ -1181,6 +1189,7 @@ bool server_prompt_cache::load(
         llama_memory_seq_rm(llama_get_memory(ctx), id_slot, -1, -1);
         prompt.tokens.clear();
         prompt.checkpoints.clear();
+        prompt.n_in_place = -1;
         n_reuse_slot = 0;
     }
 }
@@ -1197,14 +1206,18 @@ server_prompt_cache::take_result server_prompt_cache::take(
         file.reset(ssd::platform::open_stream(it_best->file.c_str()));
     }
     server_prompt opened;
-    if (it_best->read_only) {
+    if (!it_best->file.empty()) {
         // Bind validation and every read to this handle. The directory index can
-        // be stale even after a scan if the pathname is replaced concurrently.
-        if (!file || !server_prompt_read_header(file.get(), prefix_fingerprint, opened, true) ||
-            !server_prompt_same_layout(*it_best, opened)) {
-            SRV_WRN(" - prefix cache changed since indexing: %s\n", it_best->file.c_str());
+        // be stale if a file was replaced concurrently.
+        const bool valid = file && (it_best->read_only
+            ? server_prompt_read_header(file.get(), prefix_fingerprint, opened, true)
+            : server_prompt_read_header(file.get(), fingerprint, opened));
+        if (!valid || !server_prompt_same_layout(*it_best, opened)) {
+            SRV_WRN(" - cached prompt changed since indexing: %s\n", it_best->file.c_str());
+            if (it_best->read_only) {
+                prefix_dir_time = -1;
+            }
             states.erase(it_best);
-            prefix_dir_time = -1;
             return take_result::stale_index;
         }
         opened.file = it_best->file;
@@ -1217,7 +1230,7 @@ server_prompt_cache::take_result server_prompt_cache::take(
         states.erase(it_best);
         return take_result::stale_index;
     }
-    const server_prompt & entry = it_best->read_only ? opened : *it_best;
+    const server_prompt & entry = it_best->file.empty() ? *it_best : opened;
 
     SRV_WRN(" - found a better prompt%s%s: reuses %" PRId64 " tokens\n", checkpoint_best ? " checkpoint" : "",
             it_best->read_only ? " (prefix cache)" : "", n_tokens_best);
@@ -1625,6 +1638,76 @@ static void server_fnv1a(uint64_t & hash, const char * data, size_t size) {
     for (size_t i = 0; i < size; ++i) {
         hash = (hash ^ (uint8_t) data[i])*1099511628211ull;
     }
+}
+
+std::string server_prompt_settings_identity(const common_params & params, int32_t rope_factors_long) {
+    const common_params unset {};
+    std::string settings;
+    const auto add = [&](const std::string & setting) {
+        settings += setting + "\n";
+    };
+    const auto integer = [&](const char * name, int64_t value, int64_t value_unset) {
+        if (value != value_unset) {
+            add(string_format("%s %" PRId64, name, value));
+        }
+    };
+    const auto bits = [](float value) {
+        uint32_t out;
+        std::memcpy(&out, &value, sizeof(out));
+        return out;
+    };
+    const auto real = [&](const char * name, float value, float value_unset) {
+        if (bits(value) != bits(value_unset)) {
+            add(string_format("%s %08" PRIx32, name, bits(value)));
+        }
+    };
+    for (const auto & kv : params.kv_overrides) {
+        if (!kv.key[0]) {
+            break;
+        }
+        uint64_t f64 = 0;
+        switch (kv.tag) {
+            case LLAMA_KV_OVERRIDE_TYPE_INT:   add(string_format("kv %s int %" PRId64, kv.key, kv.val_i64)); break;
+            case LLAMA_KV_OVERRIDE_TYPE_FLOAT:
+                std::memcpy(&f64, &kv.val_f64, sizeof(f64));
+                add(string_format("kv %s float %016" PRIx64, kv.key, f64));
+                break;
+            case LLAMA_KV_OVERRIDE_TYPE_BOOL:  add(string_format("kv %s bool %d", kv.key, kv.val_bool ? 1 : 0)); break;
+            case LLAMA_KV_OVERRIDE_TYPE_STR:   add(string_format("kv %s str %s", kv.key, kv.val_str)); break;
+        }
+    }
+    integer("rope-scaling", params.rope_scaling_type, unset.rope_scaling_type);
+    real("rope-freq-base", params.rope_freq_base, unset.rope_freq_base);
+    real("rope-freq-scale", params.rope_freq_scale, unset.rope_freq_scale);
+    real("yarn-ext-factor", params.yarn_ext_factor, unset.yarn_ext_factor);
+    real("yarn-attn-factor", params.yarn_attn_factor, unset.yarn_attn_factor);
+    real("yarn-beta-fast", params.yarn_beta_fast, unset.yarn_beta_fast);
+    real("yarn-beta-slow", params.yarn_beta_slow, unset.yarn_beta_slow);
+    integer("yarn-orig-ctx", params.yarn_orig_ctx, unset.yarn_orig_ctx);
+    integer("attention", params.attention_type, unset.attention_type);
+    if (rope_factors_long >= 0) {
+        add(rope_factors_long ? "rope-factors long" : "rope-factors short");
+    }
+    const char * rot_disable = std::getenv("LLAMA_ATTN_ROT_DISABLE");
+    if (rot_disable && std::atoi(rot_disable) != 0 &&
+            (ggml_is_quantized(params.cache_type_k) || ggml_is_quantized(params.cache_type_v))) {
+        add("kv-rotation off");
+    }
+    if (!params.control_vectors.empty()) {
+        static const std::string unknown = [] {
+            std::random_device rd;
+            return string_format("unknown %08x%08x", rd(), rd());
+        }();
+        add("control-vector " + (params.control_vector_identity.empty() ? unknown : params.control_vector_identity));
+    }
+    if (settings.empty()) {
+        return "";
+    }
+    uint64_t hash = 1469598103934665603ull;
+    server_fnv1a(hash, settings.data(), settings.size());
+    char out[17];
+    std::snprintf(out, sizeof(out), "%016" PRIx64, hash);
+    return out;
 }
 
 std::string server_adapter_file_identity(const std::string & path) {
