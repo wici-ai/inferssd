@@ -706,6 +706,9 @@ int main(int argc, char ** argv) {
                 if (path == "/proc/self/cgroup") { out = "0::/magi2-pressure\n"; }
                 else if (path == "/sys/fs/cgroup/magi2-pressure/memory.max") { out = std::to_string(128 * mib); }
                 else if (path == "/sys/fs/cgroup/magi2-pressure/memory.current") { out = "0"; }
+                else if (path == "/sys/fs/cgroup/magi2-pressure/memory.stat") {
+                    out = "active_file 0\ninactive_file 0\nfile 0\nworkingset_refault_file 0\n";
+                }
                 else if (path == "/proc/meminfo") { out = "MemAvailable: 4194304 kB\n"; }
                 else { return false; }
                 return true;
@@ -756,6 +759,40 @@ int main(int argc, char ** argv) {
                 full_pass.commit() == 1524366336 && full_pass.device < free_vram &&
                 full_pass.commit() > free_vram && commit_only.spare > free_vram - full_pass.device,
                 "ample commit and tight VRAM must leave room for dense weights beside the device portion of the pass");
+        constexpr uint64_t shared_room = 2048 * mib, first_dense_layer = 679919616;
+        require(first_dense_layer <= shared_room - full_pass.device &&
+                first_dense_layer > shared_room - full_pass.commit(),
+                "the same cold pass should admit this layer on discrete VRAM and stream it on shared memory");
+#if defined(__linux__)
+        {
+            auto owner = std::make_shared<ssd::host::process_arbiter>([](const std::string & path, std::string & out) {
+                if (path == "/proc/self/cgroup") { out = "0::/magi2-pass\n"; }
+                else if (path == "/sys/fs/cgroup/magi2-pass/memory.max") { out = "2684354560"; }
+                else if (path == "/sys/fs/cgroup/magi2-pass/memory.current") { out = "0"; }
+                else if (path == "/sys/fs/cgroup/magi2-pass/memory.stat") {
+                    out = "active_file 0\ninactive_file 0\nfile 0\nworkingset_refault_file 0\n";
+                }
+                else if (path == "/proc/meminfo") { out = "MemAvailable: 2621440 kB\n"; }
+                else { return false; }
+                return true;
+            });
+            auto context = owner->make_client();
+            ssd::host::client_config config;
+            config.unified = true;
+            require(bool(context) && bool(context.value->configure(config)), "cannot configure the unified pass ledger");
+            auto & client = *context.value;
+            auto device_only = client.take(0, full_pass.device, ssd::host::requester::pass);
+            require(bool(device_only) && bool(client.take(first_dense_layer, 0, ssd::host::requester::ram_cache)),
+                "the fixture must expose the mistaken device-only placement");
+            device_only.value.cancel();
+            auto both = client.take(full_pass.host, full_pass.device, ssd::host::requester::pass);
+            require(bool(both) && !client.take(first_dense_layer, 0, ssd::host::requester::ram_cache),
+                "both outstanding pass allocations must stay charged through optional admission");
+            both.value.cancel();
+            require(bool(client.take(first_dense_layer, 0, ssd::host::requester::ram_cache)),
+                "returning the forecast ticket must restore its host budget");
+        }
+#endif
         if (argc == 3 && std::string(argv[1]) == "--compare-routed-heads") {
             return compare_routed_heads(argv[2]);
         }

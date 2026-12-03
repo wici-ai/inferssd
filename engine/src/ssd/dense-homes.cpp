@@ -2,9 +2,6 @@
 #include "dense-homes.h"
 #include "llama-impl.h"
 #include "llama-ext.h"
-#if defined(_WIN32)
-#include "ggml-ssd/host/ledger-native.h"
-#endif
 #include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/stream/cpu-weights.h"
@@ -228,15 +225,7 @@ llama_dense_commit_request llama_dense_homes::commit_request(ssd::host::context_
 std::optional<ssd::host::optional_device_commit> llama_dense_homes::commit_room(const llama_dense_commit_request & request) {
 #if defined(_WIN32)
     if (request.host) {
-        const auto host = request.host->state();
-        uint64_t available = 0;
-        if (!host || !ssd::host::native::commit_available(available)) {
-            // Without a live reading, no optional layer has proven available commit.
-            return ssd::host::optional_device_commit{0, 0};
-        }
-        const auto keep = ssd::host::add(host.value.floor, host.value.pending_bytes);
-        return ssd::host::dense_device_commit_budget(available, keep, request.future_device,
-            request.required_ring, request.allocated_ring);
+        return request.host->wddm_commit_room(request.future_device, request.required_ring, request.allocated_ring);
     }
 #else
     (void) request;

@@ -7,6 +7,7 @@
 #include "magi2-preview-model.h"
 #include "magi2-transformer.h"
 #include "ggml-alloc.h"
+#include "ggml-ssd/gpu/shared-memory.h"
 #include "ggml-ssd/gpu/transport.h"
 #include "ggml-ssd/gpu/vram-tier-api.h"
 #include "llama-ext.h"
@@ -275,25 +276,25 @@ preview_denoise_stats run_preview_denoiser(
     const bool is_host = ggml_backend_buft_is_host(buft);
     auto * target_device = ggml_backend_get_device(target);
     const bool charges_host_commit = llama_ssd_device_charges_host_commit(target_device);
+    const bool shared_device_memory = ssd::gpu::shares_host_memory(target_device);
     ssd_vram_grouped_pass_memory pending_experts;
     const auto keep_device_room = [&](int32_t layer) {
-#if defined(_WIN32)
-        const auto reclaim = model.reclaim_dense_commit(runtime.services);
-        if (reclaim.released) {
-            note_memory_change();
-            LLAMA_LOG_INFO("MAGI-2 WDDM reclaim before layer %d: %zu bytes released at a shared commit shortage of %" PRIu64 "\n",
-                layer, reclaim.released, reclaim.shortage);
-        }
-        if (reclaim.released < reclaim.shortage && model.stream_ring_bytes() && model.shrink_stream_ring()) {
-            note_memory_change();
-            LLAMA_LOG_INFO("MAGI-2 WDDM reclaim before layer %d: shrinking the dense ring to %u slots\n",
-                layer, model.stream_ring_weights());
-        }
-#elif defined(__APPLE__)
-        if (model.stream_ring_bytes() && runtime.services.host) {
+        if (charges_host_commit) {
+            const auto reclaim = model.reclaim_dense_commit(runtime.services);
+            if (reclaim.released) {
+                note_memory_change();
+                LLAMA_LOG_INFO("MAGI-2 WDDM reclaim before layer %d: %zu bytes released at a shared commit shortage of %" PRIu64 "\n",
+                    layer, reclaim.released, reclaim.shortage);
+            }
+            if (reclaim.released < reclaim.shortage && model.stream_ring_bytes() && model.shrink_stream_ring()) {
+                note_memory_change();
+                LLAMA_LOG_INFO("MAGI-2 WDDM reclaim before layer %d: shrinking the dense ring to %u slots\n",
+                    layer, model.stream_ring_weights());
+            }
+        } else if (shared_device_memory && model.stream_ring_bytes() && runtime.services.host) {
             const auto room = runtime.services.host->measure(0);
             if (room && room.value.shortage()) {
-                const auto released = model.give_back_dense(size_t(room.value.shortage()));
+                const auto released = model.give_back_dense(size_t(std::min<uint64_t>(room.value.shortage(), SIZE_MAX)));
                 if (released) {
                     note_memory_change();
                     LLAMA_LOG_INFO("MAGI-2 shared memory reclaim before layer %d: %zu bytes released\n", layer, released);
@@ -305,9 +306,6 @@ preview_denoise_stats run_preview_denoiser(
                 }
             }
         }
-#else
-        (void) layer;
-#endif
     };
     const auto release_previous_workspace = [&] {
         const auto released = ggml_backend_sched_release_compute_buffers(sched);
@@ -343,8 +341,7 @@ preview_denoise_stats run_preview_denoiser(
     if (!is_host && !preview_reclaim_workspace(device_shortfall, release_previous_workspace, return_dense)) {
         throw std::runtime_error("MAGI-2 request buffers exceed the available device workspace");
     }
-    const bool dense_shares_host = target != cpu &&
-        (runtime.services.gpu->device_is_unified(runtime.services.gpu_device) || charges_host_commit);
+    const bool dense_shares_host = target != cpu && (shared_device_memory || charges_host_commit);
     const auto take_required_room = [&](uint64_t host_bytes, uint64_t device_bytes) {
         const auto acquire = [&] { return runtime.take_room(host_bytes, device_bytes); };
         return preview_admit_workspace(acquire, release_previous_workspace, [&](uint64_t bytes) {

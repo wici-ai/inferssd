@@ -1181,6 +1181,20 @@ struct tier {
             std::fprintf(stderr,"[ssd_vram_prefill_engine] status=unavailable rows=%d reason=%s fallback=cpu\n",rows,reason);
             return false;
         };
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if(host_client && !unified){
+            cudaDeviceProp properties{};
+            cuda_check(cudaGetDeviceProperties(&properties,device));
+            if(!properties.tccDriver && !properties.integrated){
+                // A growing group returns its old variable buffers before writing
+                // new ones. Actual held commit is already in the Windows reading.
+                const auto previous=ssd_vram_grouped_pass_size(group_rows,latent).commit();
+                const auto growth=ssd::host::add(pass.commit()-std::min(pass.commit(),previous),held?0:fixed);
+                const auto live=host_client->wddm_commit_room(uint64_t(watermark_low_mib)<<20);
+                if(growth>live.spare)return declined("WDDM shared commit refused the grouped expert pass");
+            }
+        }
+#endif
         ssd::host::allocation_ticket ticket;
         try { ticket=take_unified(pass.commit()+(held?0:fixed),ssd::host::requester::pass); }
         catch (const host_budget_refused & e) { return declined(e.what()); }

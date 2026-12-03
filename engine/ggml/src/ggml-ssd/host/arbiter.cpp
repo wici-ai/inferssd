@@ -2,6 +2,7 @@
 #include "arbiter.h"
 #include <algorithm>
 #include <condition_variable>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <new>
@@ -18,6 +19,17 @@ namespace ssd { namespace host { using host_ledger = native_ledger; } }
 #endif
 
 namespace ssd { namespace host {
+#if defined(_WIN32)
+optional_device_commit context_client::wddm_commit_room(uint64_t future_device, uint64_t required_ring,
+        uint64_t allocated_ring) const noexcept {
+    const auto host = state();
+    uint64_t available = 0;
+    if (!host || !native::commit_available(available)) { return {0, 0}; }
+    return dense_device_commit_budget(available, add(host.value.floor, host.value.pending_bytes),
+        future_device, required_ring, allocated_ring);
+}
+#endif
+
 namespace {
 template<class T> result<T> passed(T value) { return {std::move(value), status::ok, {}}; }
 template<class T> result<T> failed(status code, const char * message) { return {T{}, code, message}; }

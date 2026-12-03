@@ -431,6 +431,15 @@ void llama_magi2_preview_model::hold_dense(uint64_t workspace, uint64_t pending_
         dense_ring_requirement(), stream_ring_bytes());
     uint64_t room = free > future_device ? free - future_device : 0;
     if (device_budget_) { room = std::min(room, device_budget_ - retained_device_bytes_ - workspace); }
+    ssd::host::allocation_ticket deferred_pass;
+    if (shared_dense_room_ && (pending_device || pending_host)) {
+        // Hold both parts of the future pass in the shared host ledger while
+        // every optional layer asks for room. The provider will obtain its own
+        // ticket when the buffers are actually allocated.
+        auto reservation = shared_dense_room_->take(pending_host, pending_device, ssd::host::requester::pass);
+        if (reservation) { deferred_pass = std::move(reservation.value); }
+        else { room = 0; }
+    }
     retained_device_bytes_ += dense_homes_->hold(size_t(room), nullptr, shared_dense_room_, commit);
     dense_placed_ = true;
     LLAMA_LOG_INFO("MAGI-2 shared dense placement on %s: %.2f MiB resident, %.2f MiB streamed\n",

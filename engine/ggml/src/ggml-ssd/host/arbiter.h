@@ -142,6 +142,11 @@ class context_client {
     [[nodiscard]] result<void> clear_prefill_pages() noexcept { return set_prefill_pages(0); }
     [[nodiscard]] result<uint64_t> dram_bytes(uint64_t host, uint64_t device) const noexcept;
     [[nodiscard]] result<room> measure(uint64_t extra, bool full_boost = false) const noexcept;
+#if defined(_WIN32)
+    // Live shared WDDM system-commit allowance after the process floor, pending tickets and future device work.
+    [[nodiscard]] optional_device_commit wddm_commit_room(uint64_t future_device, uint64_t required_ring = 0,
+            uint64_t allocated_ring = 0) const noexcept;
+#endif
     [[nodiscard]] result<room> project_decode_capacity(uint64_t extra = 0, bool full_boost = false) const noexcept;
     // The reclaimer every admission of this context runs before it refuses. One
     // per context, registered by the executor that owns the caches once it can
