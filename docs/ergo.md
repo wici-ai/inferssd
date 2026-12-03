@@ -58,7 +58,16 @@ inferssd cli -m /ssd/Ergo-00001-of-00045.gguf --context 256 --no-mmproj \
 
 ## Speculative decoding
 
-The native Ergo target can verify proposals from a compatible DSpark draft GGUF. The draft needs the matching tokenizer, hidden width and layer indices. A four-block Ergo test target reproduced ordinary greedy output with a reduced draft under resident and SSD execution. Full-checkpoint acceptance rates and throughput remain unmeasured. The Magnitude draft published at `ff901c44` omits the tokenizer vocabulary required by the standard loader. [Amazon Ergo draft model](https://huggingface.co/Amazon-FMR/Ergo-dspark)
+Amazon publishes the DSpark draft as a separate 6.48 GB safetensors file. It uses the target model's tokenizer. From the InferSSD checkout, use the converter environment prepared above and download the base tokenizer files plus the draft. The same commands work in PowerShell and a POSIX shell. [Amazon draft weights](https://huggingface.co/Amazon-FMR/Ergo-dspark/tree/dd6ea892381880c614a3b6167efb37ebd6dc781f) · [Amazon base tokenizer](https://huggingface.co/Amazon-FMR/Ergo/tree/5700ec7df58ec686f71aff5705e640c03aa530f9)
+
+```sh
+hf download Amazon-FMR/Ergo config.json tokenizer.model tokenizer.json tokenizer_config.json chat_template.jinja --revision 5700ec7df58ec686f71aff5705e640c03aa530f9 --local-dir ergo-tokenizer
+hf download Amazon-FMR/Ergo-dspark config.json model.safetensors --revision dd6ea892381880c614a3b6167efb37ebd6dc781f --local-dir ergo-draft
+python engine/convert_hf_to_gguf.py ergo-draft --target-model-dir ergo-tokenizer --outtype bf16 --outfile Ergo-DSpark-BF16.gguf
+inferssd serve -m ergo-mxfp4/Ergo-MXFP4-00001-of-00007.gguf --model-draft Ergo-DSpark-BF16.gguf --context 2048 --no-mmproj
+```
+
+Pass the first shard of your local target GGUF to `-m`. The managed launcher selects DSpark from the draft metadata. Keep `tokenizer.json` with the other base files so the converter records the trained end-of-sequence ID 248. A reduced draft converted with the original vocabulary reproduced all 262,144 tokenizer entries. Native resident and SSD verification produced the same greedy tokens as ordinary generation on a four-block test target. Full-model draft acceptance and throughput remain unmeasured. The Magnitude draft at `ff901c44` omits the vocabulary required by the loader.
 
 ## Validate on Windows or macOS
 
