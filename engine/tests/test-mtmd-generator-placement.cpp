@@ -48,21 +48,26 @@ int main() {
     check(false, 8192, 1792, 1792);
     check(false, 256, 1792, 256);
     check(false, 0, 1792, 0);
-    const auto check_pockettts_fit = [&](bool use_gpu, int32_t layers, uint64_t room, uint64_t host, bool stream) {
+    const auto check_fit = [&](mtmd_ssd_projector_mode mode, bool use_gpu, bool speaker, int32_t layers,
+            uint64_t room, uint64_t host, uint64_t companion, bool stream) {
         common_params params;
         params.mmproj.path = path.string();
         params.mmproj_use_gpu = use_gpu;
         params.n_gpu_layers = layers;
         params.ssd_weight_auto_host_bytes = 8192;
-        mtmd_configure_ssd_projector_fit(params, mtmd_ssd_projector_mode::pockettts);
+        if (speaker) {
+            params.vocoder.speaker_file = "reference.wav";
+        }
+        mtmd_configure_ssd_projector_fit(params, mode);
         const auto result = params.ssd_projector_fit({{&device, room}});
         GGML_ASSERT(result && result->host_bytes == host && result->requires_streaming == stream);
-        GGML_ASSERT(result->companion_bytes == 0 && result->device_commit_bytes == 0);
+        GGML_ASSERT(result->companion_bytes == companion && result->device_commit_bytes == 0);
     };
-    check_pockettts_fit(true, 1, 8192, 0, false);
-    check_pockettts_fit(true, 1, 256, 1536, true);
-    check_pockettts_fit(true, 0, 8192, 1792, false);
-    check_pockettts_fit(false, 1, 8192, 1792, false);
+    constexpr auto generator = mtmd_ssd_projector_mode::generator;
+    check_fit(generator, true, false, 1, 8192, 0, 0, false);
+    check_fit(generator, true, false, 1, 256, 1536, 0, true);
+    check_fit(generator, true, false, 0, 8192, 1792, 0, false);
+    check_fit(generator, false, false, 1, 8192, 1792, 0, false);
 
     ggml_backend_device meta{};
     meta.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_META; };
@@ -70,15 +75,20 @@ int main() {
     meta_params.mmproj.path = path.string();
     meta_params.devices = {&device, nullptr};
     meta_params.ssd_weight_auto_host_bytes = 8192;
-    mtmd_configure_ssd_projector_fit(meta_params, mtmd_ssd_projector_mode::pockettts);
+    mtmd_configure_ssd_projector_fit(meta_params, generator);
     const auto meta_fit = meta_params.ssd_projector_fit({{&meta, 8192}});
     GGML_ASSERT(meta_fit && meta_fit->host_bytes == 1792 && meta_fit->requires_streaming);
 
     write("pockettts_gen", "");
     check(true, 8192, 1280, 1280);
-    write("fish_s2_gen", "fish_s2_enc");
+    write("fish_s2_gen", "fish_s2_spkenc");
+    GGML_ASSERT(llama_gguf_weight_bytes(path.string()) == 3840);
     check(false, 8192, 1280, 1280);
     check(true, 8192, 1792, 1792);
+    check_fit(generator, true, false, 1, 8192, 0, 0, false);
+    check_fit(generator, true, false, 1, 256, 1024, 0, true);
+    check_fit(generator, true, false, 0, 8192, 1280, 0, false);
+    check_fit(generator, true, true, 0, 8192, 1792, 0, false);
 
     const auto check_companion = [&](size_t selected, size_t companion) {
         mtmd_projector_placement result{};
@@ -90,9 +100,24 @@ int main() {
     add("a.gen.prosody.unused.weight", 32);
     write("tiny_voca", "");
     check_companion(1280, 64);
+    check_fit(generator, true, false, 1, 8192, 0, 64, false);
+    check_fit(generator, true, false, 0, 8192, 1280, 64, false);
 
     add("a.gen.res.output_norm.weight", 32);
     write("voxcpm2_gen", "");
     check_companion(1472, 128);
+    constexpr auto model_device_generator = mtmd_ssd_projector_mode::model_device_generator;
+    check_fit(model_device_generator, true, false, 0, 8192, 0, 128, false);
+    check_fit(model_device_generator, false, false, 0, 8192, 1472, 128, false);
+
+    write("lfm3a_gen", "");
+    constexpr auto independent_generator = mtmd_ssd_projector_mode::independent_generator;
+    check_fit(independent_generator, true, false, 0, 8192, 0, 0, false);
+    clip_context_params no_backbone{};
+    clip_set_generator_device(no_backbone, true, 0, nullptr, nullptr, independent_generator);
+    GGML_ASSERT(no_backbone.use_gpu && !no_backbone.preferred_device);
+    clip_set_generator_device(no_backbone, true, 0, nullptr, nullptr, model_device_generator);
+    GGML_ASSERT(!no_backbone.use_gpu && !no_backbone.preferred_device);
+
     std::filesystem::remove(path);
 }

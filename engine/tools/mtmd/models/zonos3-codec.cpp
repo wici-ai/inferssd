@@ -528,13 +528,7 @@ mtmd_zonos3_codec * mtmd_zonos3_codec_init(const char * path, const llama_model 
     clip_context_params params{};
     params.ssd_services = llama_ssd_context_services(ctx);
     params.flash_attn_type = flash_attention ? CLIP_FLASH_ATTN_TYPE_ENABLED : CLIP_FLASH_ATTN_TYPE_DISABLED;
-    params.use_gpu = use_gpu && placement.n_gpu_layers != 0 && llama_model_n_devices(model) > 0;
-    if (params.use_gpu) {
-        params.preferred_device = llama_model_get_device(model, 0);
-        if (ggml_backend_dev_type(params.preferred_device) == GGML_BACKEND_DEVICE_TYPE_META) {
-            params.preferred_device = placement.devices ? placement.devices[0] : nullptr;
-        }
-    }
+    clip_set_generator_device(params, use_gpu, model, placement);
     const int width = llama_model_n_embd(model);
     const int threads = llama_n_threads(ctx);
     std::vector<std::string> voices;
