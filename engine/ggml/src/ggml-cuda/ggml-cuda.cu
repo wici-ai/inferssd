@@ -7307,11 +7307,11 @@ static void ggml_cuda_kv_stream_ensure_copy_bounce(ggml_cuda_kv_stream * s) {
         }
         for (uint32_t i = 0; i < ggml_cuda_kv_stream::kCopyBounceSlots; ++i) {
             if (s->copy_bounce_ev[i]) {
-                cudaEventDestroy(s->copy_bounce_ev[i]);
+                (void) cudaEventDestroy(s->copy_bounce_ev[i]);
                 s->copy_bounce_ev[i] = nullptr;
             }
             if (s->copy_bounce[i]) {
-                cudaFreeHost(s->copy_bounce[i]);
+                (void) cudaFreeHost(s->copy_bounce[i]);
                 s->copy_bounce[i] = nullptr;
             }
         }
@@ -7343,11 +7343,11 @@ static void ggml_cuda_kv_stream_ensure_patch_bounce(ggml_cuda_kv_stream * s) {
         }
         for (uint32_t i = 0; i < ggml_cuda_kv_stream::kPatchChunks; ++i) {
             if (s->patch_chunk_ev[i]) {
-                cudaEventDestroy(s->patch_chunk_ev[i]);
+                (void) cudaEventDestroy(s->patch_chunk_ev[i]);
                 s->patch_chunk_ev[i] = nullptr;
             }
         }
-        cudaFreeHost(base);
+        (void) cudaFreeHost(base);
     }
 }
 
@@ -7484,18 +7484,17 @@ static bool ggml_backend_cuda_kv_stream_copy_h2d(void * stream_ctx, struct ggml_
     // (e.g., registered Tier-2 host KV buffers): eliminates 3x host DRAM bounce amplification.
     {
         cudaPointerAttributes attr_lo{};
-        cudaPointerAttributes attr_hi{};
-        const cudaError_t e_lo = cudaPointerGetAttributes(&attr_lo, src_base);
-        const cudaError_t e_hi = (e_lo == cudaSuccess && attr_lo.type == cudaMemoryTypeHost)
-            ? cudaPointerGetAttributes(&attr_hi, src_base + nbytes - 1)
-            : cudaErrorInvalidValue;
-        if (e_lo == cudaSuccess && e_hi == cudaSuccess &&
-            attr_lo.type == cudaMemoryTypeHost && attr_hi.type == cudaMemoryTypeHost) {
-            if (cudaMemcpyAsync(dst_base, src_base, nbytes, cudaMemcpyHostToDevice, s->copy_stream) != cudaSuccess) {
-                return false;
+        if (cudaPointerGetAttributes(&attr_lo, src_base) == cudaSuccess &&
+            attr_lo.type == cudaMemoryTypeHost) {
+            cudaPointerAttributes attr_hi{};
+            if (cudaPointerGetAttributes(&attr_hi, src_base + nbytes - 1) == cudaSuccess &&
+                attr_hi.type == cudaMemoryTypeHost) {
+                if (cudaMemcpyAsync(dst_base, src_base, nbytes, cudaMemcpyHostToDevice, s->copy_stream) != cudaSuccess) {
+                    return false;
+                }
+                s->pending_zero_copy_in_batch = true;
+                return true;
             }
-            s->pending_zero_copy_in_batch = true;
-            return true;
         }
         (void) cudaGetLastError();
     }
