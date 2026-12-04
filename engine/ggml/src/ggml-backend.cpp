@@ -662,6 +662,9 @@ ggml_backend_buffer_type_t ggml_backend_dev_host_buffer_type(ggml_backend_dev_t 
 
 ggml_backend_buffer_t ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t device, void * ptr, size_t size, size_t max_tensor_size) {
     GGML_ASSERT(device);
+    if (device->iface.buffer_from_host_ptr == NULL) {
+        return NULL;
+    }
     return device->iface.buffer_from_host_ptr(device, ptr, size, max_tensor_size);
 }
 

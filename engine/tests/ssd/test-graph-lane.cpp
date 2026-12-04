@@ -4,18 +4,26 @@
 // Then layers of different formats in one pass, each declared: a larger one after a smaller one, a supported one after
 // one the device cannot run.
 #include "ggml-backend.h"
+#include "ggml-backend-impl.h"
+#include "ggml-cpu.h"
 #include "ggml-quants.h"
+#ifdef SSD_TEST_GRAPH_LANE_DIRECT
+#include "gpu/graph-lane.h"
+#endif
 #include "gpu/provider.h"
 #include "platform/memory.h"
 #include "runtime-services.h"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <array>
+#include <functional>
 #include <random>
+#include <thread>
 #include <vector>
 #include "declared-layout.h"
 
@@ -58,6 +66,275 @@ struct stage_state {
     }
 };
 
+// Simulates a bounded SSD read ring (capacity `depth` credits): phase 2 (poll) grants a credit only while
+// active < depth; phase 0 (blocking wait) fails immediately if active >= depth (would deadlock on real I/O);
+// phase 1 releases a credit and records release order.
+struct bounded_ring_state {
+    int depth = 4;
+    int failing = -1;
+    int active = 0;
+    int max_active = 0;
+    int released = 0;
+    int blocking_waits = 0;
+    int poll_ready_after_launches = 0;
+    const int * launches = nullptr;
+    std::vector<int32_t> release_order;
+    std::vector<uint8_t> acquired;
+
+    explicit bounded_ring_state(int total, int d = 4, int fail_req = -1,
+            int ready_after = 0, const int * launch_counter = nullptr)
+        : depth(d), failing(fail_req), poll_ready_after_launches(ready_after), launches(launch_counter),
+          acquired(size_t(total), 0) {}
+
+    static int call(void * context, int32_t request, int phase) {
+        auto & self = *static_cast<bounded_ring_state *>(context);
+        if (request < 0 || size_t(request) >= self.acquired.size()) { fail("bounded ring request out of range"); }
+        if (phase == 1) {
+            if (!self.acquired[size_t(request)]) { fail("bounded ring released an unacquired credit"); }
+            self.acquired[size_t(request)] = 0;
+            --self.active;
+            ++self.released;
+            self.release_order.push_back(request);
+            return 1;
+        }
+        if (phase == 0) { ++self.blocking_waits; }
+        if (self.acquired[size_t(request)]) { return 1; }
+        if (request == self.failing) { return 0; }
+        if (phase == 2 && self.launches && *self.launches < self.poll_ready_after_launches) { return 0; }
+        if (self.active >= self.depth) {
+            if (phase == 0) { fail("blocking wait while bounded ring is full (deadlock hazard)"); }
+            return 0;
+        }
+        self.acquired[size_t(request)] = 1;
+        ++self.active;
+        self.max_active = std::max(self.max_active, self.active);
+        return 1;
+    }
+};
+
+// ---- Synthetic host-accessible UMA iGPU backend for testing fallback, async ping-pong, and decode cost fit ----
+struct fake_uma_device {
+    ggml_backend_reg         reg{};
+    ggml_backend_device      device{};
+    ggml_backend_buffer_type buft{};
+    bool                     allow_no_res_import = false;
+    int                      extra_row_delay_us  = 0;
+    int                      buft_allocs         = 0;
+    int                      graph_launches      = 0;
+};
+
+struct fake_uma_backend_ctx {
+    fake_uma_device * dev = nullptr;
+    ggml_backend_t    cpu = nullptr;
+    std::vector<std::function<void()>> queued;
+};
+
+const char * fake_uma_reg_name(ggml_backend_reg_t) { return "fake_uma_reg"; }
+size_t fake_uma_reg_dev_count(ggml_backend_reg_t) { return 1; }
+ggml_backend_dev_t fake_uma_reg_dev_get(ggml_backend_reg_t reg, size_t) {
+    return &static_cast<fake_uma_device *>(reg->context)->device;
+}
+bool fake_uma_buft_is_host_accessible(ggml_backend_buffer_type_t buft) {
+    if (!buft || !buft->device) { return false; }
+    auto * st = static_cast<fake_uma_device *>(buft->device->context);
+    return st && buft == &st->buft;
+}
+void fake_uma_buf_free_owned(ggml_backend_buffer_t buffer) {
+    ssd::platform::aligned_free(buffer->context);
+}
+void fake_uma_buf_free_borrowed(ggml_backend_buffer_t) {}
+void * fake_uma_buf_get_base(ggml_backend_buffer_t buffer) { return buffer->context; }
+void fake_uma_buf_memset(ggml_backend_buffer_t, ggml_tensor * t, uint8_t v, size_t offs, size_t size) {
+    std::memset(static_cast<char *>(t->data) + offs, v, size);
+}
+void fake_uma_buf_set(ggml_backend_buffer_t, ggml_tensor * t, const void * data, size_t offs, size_t size) {
+    std::memcpy(static_cast<char *>(t->data) + offs, data, size);
+}
+void fake_uma_buf_get(ggml_backend_buffer_t, const ggml_tensor * t, void * data, size_t offs, size_t size) {
+    std::memcpy(data, static_cast<const char *>(t->data) + offs, size);
+}
+void fake_uma_buf_clear(ggml_backend_buffer_t buffer, uint8_t v) {
+    std::memset(buffer->context, v, buffer->size);
+}
+ggml_backend_buffer_t fake_uma_buft_alloc(ggml_backend_buffer_type_t buft, size_t size) {
+    auto * st = static_cast<fake_uma_device *>(buft->context);
+    const size_t alloc_size = (std::max<size_t>(size, 4096) + 4095) & ~size_t(4095);
+    void * data = ssd::platform::aligned_alloc_bytes(4096, alloc_size);
+    if (!data) { return nullptr; }
+    ++st->buft_allocs;
+    static const ggml_backend_buffer_i iface = {
+        /* .free_buffer   = */ fake_uma_buf_free_owned,
+        /* .get_base      = */ fake_uma_buf_get_base,
+        /* .init_tensor   = */ nullptr,
+        /* .memset_tensor = */ fake_uma_buf_memset,
+        /* .set_tensor    = */ fake_uma_buf_set,
+        /* .get_tensor    = */ fake_uma_buf_get,
+        /* .set_tensor_2d = */ nullptr,
+        /* .get_tensor_2d = */ nullptr,
+        /* .cpy_tensor    = */ nullptr,
+        /* .clear         = */ fake_uma_buf_clear,
+        /* .reset         = */ nullptr,
+    };
+    return ggml_backend_buffer_init(buft, iface, data, size);
+}
+ggml_backend_buffer_t fake_uma_import_no_res(ggml_backend_dev_t dev, void * ptr, size_t size, size_t) {
+    auto * st = static_cast<fake_uma_device *>(dev->context);
+    static const ggml_backend_buffer_i iface = {
+        /* .free_buffer   = */ fake_uma_buf_free_borrowed,
+        /* .get_base      = */ fake_uma_buf_get_base,
+        /* .init_tensor   = */ nullptr,
+        /* .memset_tensor = */ fake_uma_buf_memset,
+        /* .set_tensor    = */ fake_uma_buf_set,
+        /* .get_tensor    = */ fake_uma_buf_get,
+        /* .set_tensor_2d = */ nullptr,
+        /* .get_tensor_2d = */ nullptr,
+        /* .cpy_tensor    = */ nullptr,
+        /* .clear         = */ fake_uma_buf_clear,
+        /* .reset         = */ nullptr,
+    };
+    return ggml_backend_buffer_init(&st->buft, iface, ptr, size);
+}
+void * fake_uma_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    auto * st = static_cast<fake_uma_device *>(reg->context);
+    if (std::strcmp(name, "ggml_backend_buft_is_host_accessible") == 0) {
+        return reinterpret_cast<void *>(fake_uma_buft_is_host_accessible);
+    }
+    if (st->allow_no_res_import && std::strcmp(name, "ggml_backend_ssd_dev_buffer_from_host_ptr") == 0) {
+        return reinterpret_cast<void *>(fake_uma_import_no_res);
+    }
+    return nullptr;
+}
+const char * fake_uma_buft_name(ggml_backend_buffer_type_t) { return "fake_UMA"; }
+size_t fake_uma_buft_alignment(ggml_backend_buffer_type_t) { return 32; }
+bool fake_uma_buft_is_host(ggml_backend_buffer_type_t) { return false; }
+
+const char * fake_uma_dev_name(ggml_backend_dev_t) { return "fake_UMA0"; }
+const char * fake_uma_dev_desc(ggml_backend_dev_t) { return "Fake UMA iGPU"; }
+void fake_uma_dev_mem(ggml_backend_dev_t, size_t * free, size_t * total) {
+    *free = size_t(4) << 30;
+    *total = size_t(4) << 30;
+}
+enum ggml_backend_dev_type fake_uma_dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_IGPU; }
+void fake_uma_dev_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
+    *props = {};
+    props->name = fake_uma_dev_name(dev);
+    props->description = fake_uma_dev_desc(dev);
+    props->type = GGML_BACKEND_DEVICE_TYPE_IGPU;
+    fake_uma_dev_mem(dev, &props->memory_free, &props->memory_total);
+    props->caps.async = true;
+    props->caps.buffer_from_host_ptr = false;
+}
+ggml_backend_buffer_type_t fake_uma_dev_buft(ggml_backend_dev_t dev) {
+    return &static_cast<fake_uma_device *>(dev->context)->buft;
+}
+bool fake_uma_dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
+    if (op->op == GGML_OP_MUL_MAT) {
+        const ggml_type t = op->src[0]->type;
+        if (t == GGML_TYPE_I32 || t == GGML_TYPE_I16 || t == GGML_TYPE_I8 || t == GGML_TYPE_I64 || t == GGML_TYPE_F64) {
+            return false;
+        }
+    }
+    return op->op != GGML_OP_CUSTOM;
+}
+bool fake_uma_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+    return buft == &static_cast<fake_uma_device *>(dev->context)->buft;
+}
+const char * fake_uma_backend_name(ggml_backend_t) { return "fake_UMA"; }
+void fake_uma_backend_free(ggml_backend_t backend) {
+    auto * ctx = static_cast<fake_uma_backend_ctx *>(backend->context);
+    if (ctx->cpu) { ggml_backend_free(ctx->cpu); }
+    delete ctx;
+    delete backend;
+}
+void fake_uma_backend_sync(ggml_backend_t backend) {
+    auto * ctx = static_cast<fake_uma_backend_ctx *>(backend->context);
+    auto work = std::move(ctx->queued);
+    ctx->queued.clear();
+    for (auto & fn : work) { fn(); }
+}
+enum ggml_status fake_uma_backend_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
+    auto * ctx = static_cast<fake_uma_backend_ctx *>(backend->context);
+    ++ctx->dev->graph_launches;
+    const int delay_us = ctx->dev->extra_row_delay_us;
+    // Defer graph execution until synchronize() so ping-pong double-buffering truly prepares the next batch
+    // in slot 1 while this batch's inputs/weights still reside unread in slot 0.
+    ctx->queued.push_back([ctx, graph, delay_us] {
+        if (delay_us > 0) {
+            int64_t total_rows = 0;
+            for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+                const ggml_tensor * n = ggml_graph_node(graph, i);
+                if (n->op == GGML_OP_MUL_MAT && n->ne[0] == latent) { total_rows += n->ne[1]; }
+            }
+            // Busy-wait rather than sleep_for so delay resolution is accurate on Windows (15.6 ms default timer tick).
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(delay_us * total_rows);
+            while (std::chrono::steady_clock::now() < until) {}
+        }
+        if (ggml_backend_graph_compute(ctx->cpu, graph) != GGML_STATUS_SUCCESS) {
+            fail("fake UMA CPU execution failed");
+        }
+    });
+    return GGML_STATUS_SUCCESS;
+}
+ggml_backend_t fake_uma_dev_init(ggml_backend_dev_t dev, const char *) {
+    auto * st = static_cast<fake_uma_device *>(dev->context);
+    auto * ctx = new fake_uma_backend_ctx();
+    ctx->dev = st;
+    ctx->cpu = ggml_backend_cpu_init();
+    if (!ctx->cpu) { fail("cannot create CPU backend for fake UMA device"); }
+    static const ggml_backend_i iface = {
+        /* .get_name           = */ fake_uma_backend_name,
+        /* .free               = */ fake_uma_backend_free,
+        /* .set_tensor_async   = */ nullptr,
+        /* .get_tensor_async   = */ nullptr,
+        /* .get_tensor_2d_async = */ nullptr,
+        /* .set_tensor_2d_async = */ nullptr,
+        /* .cpy_tensor_async   = */ nullptr,
+        /* .synchronize        = */ fake_uma_backend_sync,
+        /* .graph_plan_create  = */ nullptr,
+        /* .graph_plan_free    = */ nullptr,
+        /* .graph_plan_update  = */ nullptr,
+        /* .graph_plan_compute = */ nullptr,
+        /* .graph_compute      = */ fake_uma_backend_graph_compute,
+        /* .event_record       = */ nullptr,
+        /* .event_wait         = */ nullptr,
+        /* .graph_optimize     = */ nullptr,
+        /* .graph_reserve      = */ nullptr,
+    };
+    static ggml_guid guid = { 0x47, 0x4c, 0x55, 0x4d, 0x41, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x01 };
+    return new ggml_backend{ &guid, iface, dev, ctx };
+}
+void init_fake_uma_device(fake_uma_device & st, bool allow_no_res, int extra_row_delay_us = 0) {
+    st = {};
+    st.allow_no_res_import = allow_no_res;
+    st.extra_row_delay_us = extra_row_delay_us;
+    st.reg.api_version = GGML_BACKEND_API_VERSION;
+    st.reg.iface.get_name = fake_uma_reg_name;
+    st.reg.iface.get_device_count = fake_uma_reg_dev_count;
+    st.reg.iface.get_device = fake_uma_reg_dev_get;
+    st.reg.iface.get_proc_address = fake_uma_reg_get_proc_address;
+    st.reg.context = &st;
+
+    st.buft.iface.get_name = fake_uma_buft_name;
+    st.buft.iface.alloc_buffer = fake_uma_buft_alloc;
+    st.buft.iface.get_alignment = fake_uma_buft_alignment;
+    st.buft.iface.is_host = fake_uma_buft_is_host;
+    st.buft.device = &st.device;
+    st.buft.context = &st;
+
+    st.device.reg = &st.reg;
+    st.device.context = &st;
+    st.device.iface.get_name = fake_uma_dev_name;
+    st.device.iface.get_description = fake_uma_dev_desc;
+    st.device.iface.get_memory = fake_uma_dev_mem;
+    st.device.iface.get_type = fake_uma_dev_type;
+    st.device.iface.get_props = fake_uma_dev_props;
+    st.device.iface.init_backend = fake_uma_dev_init;
+    st.device.iface.get_buffer_type = fake_uma_dev_buft;
+    st.device.iface.buffer_from_host_ptr = nullptr;
+    st.device.iface.supports_op = fake_uma_dev_supports_op;
+    st.device.iface.supports_buft = fake_uma_dev_supports_buft;
+}
+
 double multiply(ggml_type weight_type, const float * weights, int rows, int columns, const float * x,
         std::vector<float> & out, bool quantize_activations = false) {
     std::vector<float> quantized_x;
@@ -96,17 +373,347 @@ std::vector<float> swiglu_rows(const std::vector<std::vector<float>> & up, const
     }
     return rows;
 }
+
+void compare_outputs(const std::vector<float> & output, const std::vector<float> & wanted,
+        const std::vector<float> & wanted_q8, const char * what) {
+    const auto relative_to = [&](const std::vector<float> & reference) {
+        double difference = 0, norm = 0;
+        for (size_t i = 0; i < reference.size(); ++i) {
+            const double delta = double(output[i]) - reference[i];
+            difference += delta * delta;
+            norm += double(reference[i]) * reference[i];
+        }
+        return std::sqrt(difference / norm);
+    };
+    const double floating = relative_to(wanted), quantized = relative_to(wanted_q8);
+    std::printf("%s: relative L2 floating %.3g, Q8 activations %.3g\n", what, floating, quantized);
+    if (!(std::min(floating, quantized) < 5e-3)) { fail("the lane's rows differ from the chain by hand"); }
+}
+
+// Exercises graph-lane enhancements on any platform (including Linux CPU) via synthetic UMA iGPU backends:
+// 1. Host-accessible UMA buffer fallback when buffer_from_host_ptr is unavailable.
+// 2. Async double-buffering (ping-pong slots) + relaxed row_limit over 16 experts (> tokens routes).
+// 3. Bounded SSD read ring (depth 4) credit release order & deadlock freedom, mixed RAM+SSD, and mid-pipeline failure.
+// 4. GPU-side get_rows (partial + full-pass zero-gather fast path), small-pass fallback, GPU post_norm, and
+//    untouched-token sentinel preservation.
+// 5. Multi-row decode 3-parameter cost fit (separating per-expert cost from marginal multi-row cost).
+void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
+    if (!provider) { return; }
+    constexpr int big_experts = 16;
+    const size_t up_bytes = ggml_row_size(GGML_TYPE_Q8_0, latent) * hidden;
+    const size_t down_bytes = ggml_row_size(GGML_TYPE_Q8_0, hidden) * latent;
+    const size_t expert_bytes = 2 * up_bytes + down_bytes;
+    memory weights(big_experts * expert_bytes);
+    std::vector<std::vector<float>> up(big_experts), gate(big_experts), down(big_experts);
+    for (int e = 0; e < big_experts; ++e) {
+        up[e] = normal(size_t(latent) * hidden, 500 + e);
+        gate[e] = normal(size_t(latent) * hidden, 600 + e);
+        down[e] = normal(size_t(latent) * hidden, 700 + e);
+        char * base = weights.at(size_t(e) * expert_bytes);
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, up[e].data(), base, 0, hidden, latent, nullptr);
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, gate[e].data(), base + up_bytes, 0, hidden, latent, nullptr);
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, down[e].data(), base + 2 * up_bytes, 0, latent, hidden, nullptr);
+        const auto decoded = [&](const char * q, std::vector<float> & out, int rows, int columns) {
+            for (int row = 0; row < rows; ++row) {
+                dequantize_row_q8_0(reinterpret_cast<const block_q8_0 *>(q + size_t(row) * ggml_row_size(GGML_TYPE_Q8_0, columns)),
+                    out.data() + size_t(row) * columns, columns);
+            }
+        };
+        decoded(base, up[e], hidden, latent);
+        decoded(base + up_bytes, gate[e], hidden, latent);
+        decoded(base + 2 * up_bytes, down[e], latent, hidden);
+    }
+    const auto input = normal(size_t(tokens) * latent, 19);
+    const auto norm_weights = normal(latent, 23);
+    const float norm_eps = 1e-5f;
+
+    // 4 routes per token across 16 experts = 384 routes (> 96 tokens), exercising relaxed row_limit & ping-pong.
+    constexpr int big_slots = 4;
+    std::vector<int32_t> routes(size_t(tokens) * big_slots);
+    std::vector<float> rweights(routes.size());
+    {
+        std::mt19937 engine(29);
+        for (size_t i = 0; i < routes.size(); ++i) {
+            const unsigned d = engine();
+            routes[i] = int32_t(d % big_experts);
+            rweights[i] = 0.1f + float(d % 90) / 100.0f;
+        }
+    }
+    const auto ref_pass = [&](const std::vector<int32_t> & rt, const std::vector<float> & rw, int ns,
+            bool use_norm, bool quantize_act) {
+        std::vector<float> rows(size_t(tokens) * latent, 0.0f), u, g, d, h(hidden);
+        for (int token = 0; token < tokens; ++token) {
+            const float * x = input.data() + size_t(token) * latent;
+            for (int slot = 0; slot < ns; ++slot) {
+                const size_t route = size_t(token) * size_t(ns) + size_t(slot);
+                if (rt[route] < 0) { continue; }
+                const int e = rt[route];
+                multiply(GGML_TYPE_Q8_0, up[size_t(e)].data(), hidden, latent, x, u, quantize_act);
+                multiply(GGML_TYPE_Q8_0, gate[size_t(e)].data(), hidden, latent, x, g, quantize_act);
+                for (int i = 0; i < hidden; ++i) { h[i] = g[i] / (1.0f + std::exp(-g[i])) * u[i]; }
+                multiply(GGML_TYPE_Q8_0, down[size_t(e)].data(), latent, hidden, h.data(), d, quantize_act);
+                if (use_norm) {
+                    double sum = 0.0;
+                    for (int i = 0; i < latent; ++i) { d[i] *= norm_weights[size_t(i)]; sum += double(d[i]) * d[i]; }
+                    const float scale = 1.0f / std::sqrt(float(sum / latent) + norm_eps);
+                    for (int i = 0; i < latent; ++i) { d[i] *= scale; }
+                }
+                for (int i = 0; i < latent; ++i) { rows[size_t(token) * latent + i] += d[i] * rw[route]; }
+            }
+        }
+        return rows;
+    };
+
+    // 1. Host-accessible UMA fallback (buffer_from_host_ptr == nullptr) + async ping-pong + bounded SSD ring.
+    {
+        fake_uma_device dev;
+        init_fake_uma_device(dev, /*allow_no_res=*/false);
+        ggml_backend_t probe = ggml_backend_dev_init(&dev.device, nullptr);
+        const int ord = provider->device_ordinal(probe);
+        ggml_backend_free(probe);
+        if (ord < 0) { fail("graph lane must accept host-accessible UMA device without buffer_from_host_ptr"); }
+
+        ssd::runtime_services services;
+        services.gpu = provider;
+        services.gpu_device = ord;
+        char error[512] = {};
+        void * lane = provider->settings->create(nullptr, &services, error, sizeof(error));
+        if (!lane) { fail(error); }
+
+        const declared_layout lay(latent, hidden, big_experts, { { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 } });
+        if (provider->api->declare(lane, &lay.c, error, sizeof(error))) { fail(error); }
+        std::vector<ssd_vram_request> reqs(big_experts);
+        std::vector<int> sl(big_experts, 0);
+        if (provider->prefill->prepare(lane, reqs.data(), big_experts, sl.data(), error, sizeof(error))) { fail(error); }
+        if (provider->elastic->reserve_accumulate(lane, tokens, error, sizeof(error))) { fail(error); }
+        if (!provider->prefill->transient_available(lane)) { fail("UMA fallback reserve_accumulate did not ready pass"); }
+        if (dev.buft_allocs < 3) { fail("expected ping-pong slots + shared buffer allocated via host-accessible buft"); }
+
+        const auto exp_f32 = ref_pass(routes, rweights, big_slots, false, false);
+        const auto exp_q8  = ref_pass(routes, rweights, big_slots, false, true);
+        const auto exp_norm_f32 = ref_pass(routes, rweights, big_slots, true, false);
+        const auto exp_norm_q8  = ref_pass(routes, rweights, big_slots, true, true);
+
+        auto run_big = [&](const std::vector<int32_t> & rt, const std::vector<float> & rw, int ns,
+                const std::vector<ssd_vram_prefill_transient> & tr, const ssd_vram_prefill_launch & opt,
+                std::vector<float> & out, ssd_vram_prefill_stats & st, float init_val = 0.0f) {
+            out.assign(size_t(tokens) * latent, init_val);
+            if (provider->prefill->launch(lane, input.data(), size_t(latent) * sizeof(float), rt.data(), rw.data(),
+                    ns, tokens, tr.data(), int(tr.size()), &opt, error, sizeof(error))) { fail(error); }
+            return provider->prefill->finish(lane, out.data(), latent, &st, error, sizeof(error));
+        };
+
+        // 1a. 16-expert RAM pass (exercises async ping-pong + get_rows + tiled accumulation).
+        std::vector<ssd_vram_prefill_transient> tr_ram(big_experts);
+        for (int e = 0; e < big_experts; ++e) {
+            const char * base = weights.at(size_t(e) * expert_bytes);
+            tr_ram[size_t(e)] = { e, SSD_VRAM_PREFILL_TRANSIENT_RAM, { base, base + up_bytes, base + 2 * up_bytes }, nullptr, nullptr };
+        }
+        ssd_vram_prefill_launch opt = { { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f }, nullptr, 0.0f, 1 };
+        std::vector<float> out;
+        ssd_vram_prefill_stats st = {};
+        if (run_big(routes, rweights, big_slots, tr_ram, opt, out, st)) { fail(error); }
+        compare_outputs(out, exp_f32, exp_q8, "uma-fallback 16-expert async ping-pong");
+        if (st.ssd_transient_experts != big_experts) { fail("uma-fallback missed experts"); }
+
+        // 1b. Bounded SSD ring (depth 4) across 16 experts: verifies no deadlock and strict FIFO credit release.
+        bounded_ring_state ring(big_experts, 4);
+        std::vector<ssd_vram_prefill_transient> tr_ssd(big_experts);
+        for (int e = 0; e < big_experts; ++e) {
+            const char * base = weights.at(size_t(e) * expert_bytes);
+            tr_ssd[size_t(e)] = { e, SSD_VRAM_PREFILL_TRANSIENT_SSD, { base, base + up_bytes, base + 2 * up_bytes },
+                bounded_ring_state::call, &ring };
+        }
+        if (run_big(routes, rweights, big_slots, tr_ssd, opt, out, st)) { fail(error); }
+        compare_outputs(out, exp_f32, exp_q8, "uma-fallback bounded-ring-4 16-expert");
+        if (ring.released != big_experts || ring.active != 0 || ring.max_active > 4) {
+            fail("bounded ring credits violated depth or release count");
+        }
+        for (int e = 0; e < big_experts; ++e) {
+            if (ring.release_order[size_t(e)] != e) { fail("bounded ring credits released out of order"); }
+        }
+
+        // 1c. Mixed RAM + delayed SSD ring in one pass: even with expert 0 as an unready SSD read, ready RAM
+        //     experts run immediately without blocking on SSD, and SSD credits still drain in strict FIFO order.
+        const int launches_before_mix = dev.graph_launches;
+        bounded_ring_state mix_ring(big_experts, 3, -1, launches_before_mix + 1, &dev.graph_launches);
+        std::vector<ssd_vram_prefill_transient> tr_mix(big_experts);
+        for (int e = 0; e < big_experts; ++e) {
+            const char * base = weights.at(size_t(e) * expert_bytes);
+            const bool is_ssd = (e % 2) == 0;
+            tr_mix[size_t(e)] = { e, is_ssd ? SSD_VRAM_PREFILL_TRANSIENT_SSD : SSD_VRAM_PREFILL_TRANSIENT_RAM,
+                { base, base + up_bytes, base + 2 * up_bytes },
+                is_ssd ? bounded_ring_state::call : nullptr, is_ssd ? &mix_ring : nullptr };
+        }
+        if (run_big(routes, rweights, big_slots, tr_mix, opt, out, st)) { fail(error); }
+        compare_outputs(out, exp_f32, exp_q8, "uma-fallback mixed RAM+SSD ready-first");
+        if (mix_ring.released != big_experts / 2 || mix_ring.active != 0) {
+            fail("mixed RAM+SSD ring credits mismatch");
+        }
+        for (size_t i = 0; i < mix_ring.release_order.size(); ++i) {
+            if (mix_ring.release_order[i] != int32_t(i * 2)) {
+                fail("mixed RAM+SSD released SSD credits out of FIFO order");
+            }
+        }
+        if (mix_ring.blocking_waits > 0) {
+            fail("ready-first scheduling should have overlapped RAM work while SSD polled ready");
+        }
+
+        // 1d. Mid-pipeline read failure (expert 10 of 16 fails after earlier batches already ran & overlapped).
+        bounded_ring_state fail_ring(big_experts, 4, /*fail_req=*/10);
+        for (int e = 0; e < big_experts; ++e) { tr_ssd[size_t(e)].stage_context = &fail_ring; }
+        if (!run_big(routes, rweights, big_slots, tr_ssd, opt, out, st)) {
+            fail("mid-pipeline failed read must fail the pass");
+        }
+        if (fail_ring.released != big_experts - 1 || fail_ring.active != 0) {
+            fail("mid-pipeline failed read leaked a ring credit");
+        }
+
+        // 1e. GPU post_norm parity over 16 experts + untouched-token sentinel preservation (odd tokens unrouted).
+        {
+            std::vector<int32_t> even_routes(size_t(tokens) * big_slots, -1);
+            for (int t = 0; t < tokens; t += 2) {
+                for (int s = 0; s < big_slots; ++s) {
+                    even_routes[size_t(t) * big_slots + s] = routes[size_t(t) * big_slots + s];
+                }
+            }
+            const float sentinel = 13.75f;
+            ssd_vram_prefill_launch opt_norm = { { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f }, norm_weights.data(), norm_eps, 1 };
+            if (run_big(even_routes, rweights, big_slots, tr_ram, opt_norm, out, st, sentinel)) { fail(error); }
+            auto even_f32 = ref_pass(even_routes, rweights, big_slots, true, false);
+            auto even_q8  = ref_pass(even_routes, rweights, big_slots, true, true);
+            for (int t = 0; t < tokens; ++t) {
+                if (t % 2 == 1) {
+                    for (int c = 0; c < latent; ++c) {
+                        if (out[size_t(t) * latent + c] != sentinel) { fail("untouched token overwritten in finish"); }
+                    }
+                    for (int c = 0; c < latent; ++c) { even_f32[size_t(t) * latent + c] = sentinel; even_q8[size_t(t) * latent + c] = sentinel; }
+                } else {
+                    for (int c = 0; c < latent; ++c) { even_f32[size_t(t) * latent + c] += sentinel; even_q8[size_t(t) * latent + c] += sentinel; }
+                }
+            }
+            compare_outputs(out, even_f32, even_q8, "uma-fallback 16-expert GPU post_norm + sentinel");
+        }
+
+        // 1f. Full-pass zero-gather fast path (expert 0 gets every token; expert 1 gets every token -> 2*tokens routes)
+        //     and small-pass direct-copy fallback (total_routes <= tokens).
+        {
+            std::vector<int32_t> full_rt(size_t(tokens) * 2);
+            std::vector<float> full_rw(size_t(tokens) * 2, 0.5f);
+            for (int t = 0; t < tokens; ++t) { full_rt[size_t(t) * 2] = 0; full_rt[size_t(t) * 2 + 1] = 1; }
+            std::vector<ssd_vram_prefill_transient> tr2(tr_ram.begin(), tr_ram.begin() + 2);
+            if (run_big(full_rt, full_rw, 2, tr2, opt, out, st)) { fail(error); }
+            compare_outputs(out, ref_pass(full_rt, full_rw, 2, false, false), ref_pass(full_rt, full_rw, 2, false, true),
+                "uma-fallback full-tokens zero-gather");
+
+            std::vector<int32_t> tiny_rt(size_t(tokens), -1);
+            std::vector<float> tiny_rw(size_t(tokens), 0.75f);
+            for (int t = 0; t < 8; ++t) { tiny_rt[size_t(t)] = t % 2; }
+            if (run_big(tiny_rt, tiny_rw, 1, tr2, opt, out, st)) { fail(error); }
+            compare_outputs(out, ref_pass(tiny_rt, tiny_rw, 1, false, false), ref_pass(tiny_rt, tiny_rw, 1, false, true),
+                "uma-fallback small-pass direct-copy");
+        }
+
+        if (provider->elastic->phase_complete(lane, 1, error, sizeof(error))) { fail(error); }
+        provider->api->destroy(lane);
+        std::printf("UMA_FALLBACK_PIPELINE_PASS buft_allocs=%d launches=%d\n", dev.buft_allocs, dev.graph_launches);
+    }
+
+    // 2. Decode 3-parameter multi-row cost fit (separates per-expert cost from marginal multi-row cost).
+    {
+        fake_uma_device dev;
+        init_fake_uma_device(dev, /*allow_no_res=*/true, /*extra_row_delay_us=*/400);
+        ggml_backend_t probe = ggml_backend_dev_init(&dev.device, nullptr);
+        const int ord = provider->device_ordinal(probe);
+        ggml_backend_free(probe);
+        if (ord < 0) { fail("synthetic zero-residency UMA device rejected"); }
+
+        ssd::runtime_services services;
+        services.gpu = provider;
+        services.gpu_device = ord;
+        char error[512] = {};
+        void * lane = provider->settings->create(nullptr, &services, error, sizeof(error));
+        if (!lane) { fail(error); }
+        const declared_layout lay(latent, hidden, 4, { { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 } });
+        if (provider->api->declare(lane, &lay.c, error, sizeof(error))) { fail(error); }
+        if (provider->host->register_host(lane, weights.data, 4 * expert_bytes, error, sizeof(error))) { fail(error); }
+
+        std::vector<ssd_vram_request> reqs(4);
+        std::vector<int> sl(4, -1);
+        const ssd_vram_activation act = { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f };
+        std::vector<float> contrib(size_t(16) * latent, 0.0f);
+
+        // Warm shapes (1-row and 4-row), then gather samples across varying counts (1..4) and row counts (1 vs 4).
+        for (int iter = 0; iter < 5; ++iter) {
+            for (int cnt : { 1, 2, 4 }) {
+                if (provider->format->prepare(lane, reqs.data(), 4, sl.data(), error, sizeof(error))) { fail(error); }
+                if (provider->format->launch(lane, input.data(), size_t(latent) * sizeof(float), &act, error, sizeof(error))) { fail(error); }
+                std::vector<ssd_vram_host_job> jobs;
+                for (int e = 0; e < cnt; ++e) {
+                    const char * base = weights.at(size_t(e) * expert_bytes);
+                    jobs.push_back({ e, 1.0f, { base, base + up_bytes, base + 2 * up_bytes } });
+                }
+                int acc = 0;
+                if (provider->host->launch(lane, jobs.data(), int(jobs.size()), &acc, error, sizeof(error)) || !acc) { fail("1-row synthetic decode launch failed"); }
+                if (provider->api->finish(lane, contrib.data(), latent, error, sizeof(error))) { fail(error); }
+            }
+            const std::vector<int32_t> m_req = { 0, 1, 2, 3,  0, 1, 2, 3,  0, 1, 2, 3,  0, 1, 2, 3 };
+            const std::vector<int32_t> m_row = { 0, 0, 0, 0,  1, 1, 1, 1,  2, 2, 2, 2,  3, 3, 3, 3 };
+            const std::vector<float>   m_w(16, 0.25f);
+            for (int cnt : { 1, 2, 4 }) {
+                if (provider->format->prepare_rows(lane, reqs.data(), 4, 4, sl.data(), error, sizeof(error))) { fail(error); }
+                if (provider->format->launch_rows(lane, input.data(), size_t(latent) * sizeof(float),
+                        m_req.data(), m_row.data(), m_w.data(), int(m_req.size()), &act, error, sizeof(error))) { fail(error); }
+                std::vector<ssd_vram_host_job> jobs;
+                for (int e = 0; e < cnt; ++e) {
+                    const char * base = weights.at(size_t(e) * expert_bytes);
+                    jobs.push_back({ e, 1.0f, { base, base + up_bytes, base + 2 * up_bytes } });
+                }
+                int acc = 0;
+                if (provider->host->launch(lane, jobs.data(), int(jobs.size()), &acc, error, sizeof(error)) || !acc) { fail("4-row synthetic decode launch failed"); }
+                if (provider->api->finish(lane, contrib.data(), latent, error, sizeof(error))) { fail(error); }
+            }
+        }
+        // Query costs2 inside a live 1-row layer vs a live 4-row layer.
+        if (provider->format->prepare(lane, reqs.data(), 4, sl.data(), error, sizeof(error))) { fail(error); }
+        if (provider->format->launch(lane, input.data(), size_t(latent) * sizeof(float), &act, error, sizeof(error))) { fail(error); }
+        ssd_vram_host_costs c1 = {};
+        provider->host->costs2(lane, &c1);
+        if (provider->api->finish(lane, contrib.data(), latent, error, sizeof(error))) { fail(error); }
+
+        const std::vector<int32_t> m_req = { 0, 1, 2, 3,  0, 1, 2, 3,  0, 1, 2, 3,  0, 1, 2, 3 };
+        const std::vector<int32_t> m_row = { 0, 0, 0, 0,  1, 1, 1, 1,  2, 2, 2, 2,  3, 3, 3, 3 };
+        const std::vector<float>   m_w(16, 0.25f);
+        if (provider->format->prepare_rows(lane, reqs.data(), 4, 4, sl.data(), error, sizeof(error))) { fail(error); }
+        if (provider->format->launch_rows(lane, input.data(), size_t(latent) * sizeof(float),
+                m_req.data(), m_row.data(), m_w.data(), int(m_req.size()), &act, error, sizeof(error))) { fail(error); }
+        ssd_vram_host_costs c4 = {};
+        provider->host->costs2(lane, &c4);
+        if (provider->api->finish(lane, contrib.data(), latent, error, sizeof(error))) { fail(error); }
+
+        std::printf("DECODE_COST_FIT_PASS 1row=(call=%.1f,expert=%.1f) 4row=(call=%.1f,expert=%.1f)\n",
+            c1.host_call_us, c1.host_expert_us, c4.host_call_us, c4.host_expert_us);
+        if (!(c1.host_expert_us > 0.0) || !(c4.host_expert_us > c1.host_expert_us + 200.0)) {
+            fail("multi-row decode cost fit must distinguish 4-row cost from 1-row cost");
+        }
+        if (provider->host->unregister_host(lane, weights.data, error, sizeof(error))) { fail(error); }
+        provider->api->destroy(lane);
+    }
+}
 } // namespace
 
 int main() {
     ggml_backend_load_all();
     const ssd::gpu::provider_v1 * provider = nullptr;
+    const ssd::gpu::provider_v1 * synthetic_provider = nullptr;
     ggml_backend_dev_t device = nullptr;
     int ordinal = -1;
-    for (size_t r = 0; r < ggml_backend_reg_count() && !provider; ++r) {
+    for (size_t r = 0; r < ggml_backend_reg_count(); ++r) {
         ggml_backend_reg_t reg = ggml_backend_reg_get(r);
         const auto get = reinterpret_cast<ssd::gpu::get_provider_v1>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_provider_v1"));
         if (!get || get()->transport) { continue; }  // the CUDA tier has its own tests
+        if (!synthetic_provider) { synthetic_provider = get(); }
+        if (provider) { continue; }
         for (size_t d = 0; d < ggml_backend_reg_dev_count(reg); ++d) {
             ggml_backend_dev_t candidate = ggml_backend_reg_dev_get(reg, d);
             ggml_backend_t backend = ggml_backend_dev_init(candidate, nullptr);
@@ -115,6 +722,12 @@ int main() {
             ggml_backend_free(backend);
             if (number >= 0) { provider = get(); device = candidate; ordinal = number; break; }
         }
+    }
+#ifdef SSD_TEST_GRAPH_LANE_DIRECT
+    if (!synthetic_provider) { synthetic_provider = ssd::gpu::graph_lane_provider(); }
+#endif
+    if (synthetic_provider) {
+        run_synthetic_uma_tests(synthetic_provider);
     }
     if (!provider) {
         std::printf("GRAPH_LANE_SKIP no device the lane serves\n");
@@ -330,6 +943,42 @@ int main() {
         if (!run(&failing, output, stats)) { fail("a failed read must fail the pass"); }
         if (failing.released != experts - 1) { fail("a failed read must leave every other credit returned"); }
         if (provider->host->unregister_host(lane, weights.data, error, sizeof(error))) { fail(error); }
+    }
+
+    // Real-hardware bounded SSD ring (depth 3) + mid-pipeline failure + untouched-token sentinel check.
+    {
+        bounded_ring_state ring(experts, 3);
+        std::vector<ssd_vram_prefill_transient> tr(experts);
+        for (int e = 0; e < experts; ++e) {
+            const char * base = weights.at(size_t(e) * expert_bytes);
+            tr[size_t(e)] = { e, SSD_VRAM_PREFILL_TRANSIENT_SSD, { base, base + up_bytes, base + 2 * up_bytes },
+                bounded_ring_state::call, &ring };
+        }
+        options = { { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f }, norm_weights.data(), norm_eps, 1 };
+        output.assign(size_t(tokens) * latent, 0.0f);
+        if (provider->prefill->launch(lane, input.data(), size_t(latent) * sizeof(float), routes.data(), route_weights.data(),
+                nslots, tokens, tr.data(), experts, &options, error, sizeof(error))) { fail(error); }
+        if (provider->prefill->finish(lane, output.data(), latent, &stats, error, sizeof(error))) { fail(error); }
+        compare_with(output, by_hand(SSD_VRAM_ACTIVATION_SWIGLU, true), by_hand(SSD_VRAM_ACTIVATION_SWIGLU, true, true),
+            "hw bounded-ring-3 gpu post_norm");
+        if (ring.released != experts || ring.active != 0 || ring.max_active > 3) {
+            fail("hw bounded ring violated depth or release count");
+        }
+        for (int e = 0; e < experts; ++e) {
+            if (ring.release_order[size_t(e)] != e) { fail("hw bounded ring credits released out of order"); }
+        }
+        bounded_ring_state fail_ring(experts, 3, /*fail_req=*/5);
+        for (int e = 0; e < experts; ++e) { tr[size_t(e)].stage_context = &fail_ring; }
+        output.assign(size_t(tokens) * latent, 0.0f);
+        if (provider->prefill->launch(lane, input.data(), size_t(latent) * sizeof(float), routes.data(), route_weights.data(),
+                nslots, tokens, tr.data(), experts, &options, error, sizeof(error))) { fail(error); }
+        if (!provider->prefill->finish(lane, output.data(), latent, &stats, error, sizeof(error))) {
+            fail("hw mid-pipeline failed read must fail the pass");
+        }
+        if (fail_ring.released != experts - 1 || fail_ring.active != 0) {
+            fail("hw mid-pipeline failed read leaked a ring credit");
+        }
+        options.post_norm = nullptr;
     }
 
     if (provider->elastic->phase_complete(lane, 1, error, sizeof(error))) { fail(error); }
