@@ -1035,6 +1035,68 @@ static void test_responses_environment_date_at_end() {
         ++common;
     }
     require(common > context_end && common < at, "another folder parts inside the environment");
+
+    // When the user's developer context also carries user-owned data (e.g. installed skills, deferred tools) AND the
+    // first user message carries <environment_context>, a branch point is also emitted right at the system/user
+    // boundary (after user data, before <environment_context>). Changing <cwd> then keeps the entire user-data prefix
+    // on both ChatML/Qwen-like and Gemma-like templates instead of falling back before the user's skills.
+    const std::string skills =
+        "<skills_instructions>\n## Skills\nA skill is a set of local instructions.\n### Skill roots\n"
+        "- `r0` = `/Users/infer/.codex/skills/.system`\n"
+        "- `r1` = `/Users/infer/.agents/skills`\n"
+        "### Available skills\n"
+        "- skill-creator: Create skills. (file: r0/skill-creator/SKILL.md)\n"
+        "- custom-skill: Custom user skill with long instructions. (file: r1/custom-skill/SKILL.md)\n"
+        "</skills_instructions>";
+    const auto convert_with_skills = [&](const std::string & cwd) {
+        return server_chat_convert_responses_to_chatcmpl({
+            {"model", "m"},
+            {"input", json::array({
+                {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", "You are Codex."}}})}},
+                {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", skills}}})}},
+                {{"role", "user"},      {"content", json::array({{{"type", "input_text"}, {"text", env(cwd, "2026-12-01", "Asia/Shanghai")}}})}},
+                {{"role", "user"},      {"content", "hi"}},
+            })},
+        });
+    };
+    for (const std::pair<std::string, std::string> & tmpl_case : {
+             std::make_pair(
+                 std::string("{% for message in messages %}<|im_start|>{{ message.role }}\n"
+                             "{% if message.content is string %}{{ message.content }}{% else %}{% for part in message.content %}{{ part.text }}{% endfor %}{% endif %}"
+                             "<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"),
+                 std::string("<|im_start|>user\n")),
+             std::make_pair(
+                 std::string("{% for message in messages %}<|turn>{{ message.role }}\n"
+                             "{% if message.content is string %}{{ message.content }}{% else %}{% for part in message.content %}{{ part.text }}{% endfor %}{% endif %}"
+                             "<turn|>\n{% endfor %}{% if add_generation_prompt %}<|turn>model\n{% endif %}"),
+                 std::string("<|turn>user\n")),
+         }) {
+        server_chat_params t_opt{};
+        t_opt.use_jinja          = true;
+        t_opt.prefill_assistant  = true;
+        t_opt.reasoning_format   = COMMON_REASONING_FORMAT_DEEPSEEK;
+        t_opt.force_pure_content = true;
+        t_opt.tmpls = common_chat_templates_init(/* model= */ nullptr, tmpl_case.first);
+        std::vector<raw_buffer> f1, f2;
+        json c1 = convert_with_skills("/work/proj-a");
+        json c2 = convert_with_skills("/work/proj-b");
+        const json p1 = oaicompat_chat_params_parse(c1, t_opt, f1);
+        const json p2 = oaicompat_chat_params_parse(c2, t_opt, f2);
+        const std::string s1 = p1.at("prompt").get<std::string>();
+        const std::string s2 = p2.at("prompt").get<std::string>();
+        const size_t user_turn = s1.find(tmpl_case.second);
+        const size_t custom_skill_pos = s1.find("custom-skill");
+        require(user_turn != std::string::npos && custom_skill_pos != std::string::npos && custom_skill_pos < user_turn,
+                "user skill appears before user turn");
+        const json cb = json_value(p1, "context_branch_points_chars", json::array());
+        const json br = json_value(p1, "branch_points_chars", json::array());
+        require(cb.size() >= 2 && cb.back().get<size_t>() == user_turn,
+                "system-end boundary is emitted as a context branch point after user skills: " + p1.dump());
+        require(std::find(br.begin(), br.end(), json(user_turn)) != br.end(),
+                "system-end boundary is also in branch_points_chars: " + p1.dump());
+        require(s1.compare(0, user_turn, s2, 0, user_turn) == 0,
+                "conversations in different folders share the full prompt up to the system-end branch point");
+    }
 }
 
 // A ChatGPT chat in a project and one outside a project, trimmed from what the app sends: the one outside has the

@@ -6,6 +6,7 @@ layout (push_constant) uniform parameter
     uint hc;
     uint flag;
     float param;
+    uint n_tok;
     uint offs0; uint offs1; uint offs2; uint offs3; uint offs4;
     uint nb00; uint nb01; uint nb02;
     uint nb10; uint nb11; uint nb12;

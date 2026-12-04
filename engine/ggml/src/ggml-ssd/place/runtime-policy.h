@@ -94,6 +94,25 @@ template <class T> struct prefill_line_window {
         next = (next + 1) % window;
     }
 };
+inline bool prefill_fit_has_spread(const ssd_prefill_fit & s) {
+    if (s.n < 2.0) { return false; }
+    const double mean = s.x / s.n;
+    return s.xx / s.n - mean * mean >= 1.0;
+}
+inline void push_prefill_fit(prefill_line_window<ssd_prefill_fit> & w, const ssd_prefill_fit & item, size_t window) {
+    if (item.n <= 0.0) { return; }
+    const bool wide = prefill_fit_has_spread(item);
+    bool has_wide = false;
+    for (const auto & existing : w.items) {
+        if (prefill_fit_has_spread(existing)) { has_wide = true; break; }
+    }
+    if (!wide && has_wide) { return; }
+    if (wide && !has_wide && !w.items.empty()) {
+        w.items.clear();
+        w.next = 0;
+    }
+    w.push(item, window);
+}
 struct prefill_overhead_sample { double tokens, us; };
 struct prefill_read_sample { double bytes = 0, us = 0; };
 struct prefill_learning {
@@ -276,10 +295,10 @@ inline prefill_fit_result observe_prefill_lines(prefill_learning & learning, cos
     const double gpu_lane_us = f.gpu.t + f.host.t + (engine ? f.transient_wait_us : upload_us);
     const double gpu_overhead_us = !gpu_work ? 0.0 : f.output_add_us + (engine ? f.engine_overhead_us :
         std::max(0.0, f.total_worker_us - f.read_wait_us - gpu_lane_us));
-    // each line from the last layers that measured it
-    if (learning.cpu_fit.n > 0.0) { learning.cpu.push(learning.cpu_fit, learning.window); }
-    if (f.gpu.n > 0.0) { learning.gpu.push(f.gpu, learning.window); }
-    if (f.host.n > 0.0) { learning.gpu_host.push(f.host, learning.window); }
+    // each line from the last layers that measured it; narrow-spread tail passes cannot evict wide passes
+    push_prefill_fit(learning.cpu, learning.cpu_fit, learning.window);
+    push_prefill_fit(learning.gpu, f.gpu, learning.window);
+    push_prefill_fit(learning.gpu_host, f.host, learning.window);
     if (gpu_work) { learning.overhead.push({ double(f.ntokens), gpu_overhead_us }, learning.window); }
     if (f.read_bytes > 0 && f.read_us > 0.0) { learning.reads = { double(f.read_bytes), f.read_us }; }
     ssd_prefill_fit cpu, gpu, gpu_host;

@@ -518,6 +518,80 @@ void learn_identifiers(const std::string & text, const server_identifier_env & e
         }
         found(8, text.substr(at, end - at), stand_in);
     }
+
+    // In newer ChatGPT desktop releases (e.g. unrestricted filesystem / permission_profile="disabled"), the
+    // conversation folder and visualization writable root can appear only inside the app-emitted
+    // <environment_context> block of a user message rather than in a developer message. Match them there too, while
+    // leaving ordinary user prose outside <environment_context> untouched.
+    const auto in_app_or_env_context = [&](size_t at, size_t end) {
+        if (app_message) {
+            return true;
+        }
+        static const std::string open  = "<environment_context>";
+        static const std::string close = "</environment_context>";
+        const size_t open_at = text.rfind(open, at);
+        if (open_at == std::string::npos || at < open_at + open.size()) {
+            return false;
+        }
+        const size_t close_at = text.find(close, open_at + open.size());
+        return close_at != std::string::npos && end <= close_at;
+    };
+
+    // the folder of a ChatGPT desktop app conversation: ~/Documents/Codex/<date>/<name>
+    for (size_t at = text.find("Documents"); at != std::string::npos; at = text.find("Documents", at + 1)) {
+        const size_t date = literal_end(text, at, "Documents/Codex/");
+        if (date == std::string::npos || date + 10 >= text.size()) {
+            continue;
+        }
+        bool is_date = true;
+        for (size_t k = 0; k < 10; ++k) {
+            const unsigned char c = text[date + k];
+            is_date = is_date && ((k == 4 || k == 7) ? c == '-' : std::isdigit(c) != 0);
+        }
+        if (!is_date || !sep_at(date + 10)) {
+            continue;
+        }
+        const size_t begin = date + 11;
+        size_t       end   = run_end(text, begin, is_folder_byte);
+        while (end > begin && std::string_view(".,;:)]}").find(text[end - 1]) != std::string_view::npos) {
+            --end;
+        }
+        if (end == begin || !in_app_or_env_context(at, end)) {
+            continue;
+        }
+        std::string stand_in = text.substr(at, date - at) + "0000-00-00" + text[date + 10] + "task";
+        found(4, text.substr(at, end - at), stand_in);
+    }
+
+    // the folder of a ChatGPT desktop app conversation's visualizations, one of its writable roots:
+    // ~/.codex/visualizations/<yyyy>/<mm>/<dd>/<uuid>
+    for (size_t at = text.find(".codex"); at != std::string::npos; at = text.find(".codex", at + 1)) {
+        size_t i = literal_end(text, at, ".codex/visualizations");
+        if (i == std::string::npos) {
+            continue;
+        }
+        std::string stand_in = text.substr(at, i - at);
+        bool        ok       = true;
+        for (const size_t digits : {4, 2, 2}) {
+            ok = ok && sep_at(i) && i + 1 + digits <= text.size();
+            for (size_t k = 1; ok && k <= digits; ++k) {
+                ok = std::isdigit((unsigned char) text[i + k]) != 0;
+            }
+            if (ok) {
+                stand_in += text[i] + std::string(digits, '0');
+                i += 1 + digits;
+            }
+        }
+        const size_t end = ok && sep_at(i) ? run_end(text, i + 1, is_hex_or_dash) : i;
+        if (!ok || end != i + 37 || (end < text.size() && is_name_byte(text[end])) || !in_app_or_env_context(at, end)) {
+            continue;
+        }
+        stand_in += text[i];
+        for (size_t j = i + 1; j < end; ++j) {
+            stand_in += text[j] == '-' ? '-' : '0';
+        }
+        found(6, text.substr(at, end - at), stand_in);
+    }
     if (!app_message) {
         return;
     }
@@ -593,62 +667,6 @@ void learn_identifiers(const std::string & text, const server_identifier_env & e
         if (ok) {
             found(3, text.substr(at, i - at), stand_in);
         }
-    }
-
-    // the folder of a ChatGPT desktop app conversation: ~/Documents/Codex/<date>/<name>
-    for (size_t at = text.find("Documents"); at != std::string::npos; at = text.find("Documents", at + 1)) {
-        const size_t date = literal_end(text, at, "Documents/Codex/");
-        if (date == std::string::npos || date + 10 >= text.size()) {
-            continue;
-        }
-        bool is_date = true;
-        for (size_t k = 0; k < 10; ++k) {
-            const unsigned char c = text[date + k];
-            is_date = is_date && ((k == 4 || k == 7) ? c == '-' : std::isdigit(c) != 0);
-        }
-        if (!is_date || !sep_at(date + 10)) {
-            continue;
-        }
-        const size_t begin = date + 11;
-        size_t       end   = run_end(text, begin, is_folder_byte);
-        while (end > begin && std::string_view(".,;:)]}").find(text[end - 1]) != std::string_view::npos) {
-            --end;
-        }
-        if (end == begin) {
-            continue;
-        }
-        std::string stand_in = text.substr(at, date - at) + "0000-00-00" + text[date + 10] + "task";
-        found(4, text.substr(at, end - at), stand_in);
-    }
-
-    // the folder of a ChatGPT desktop app conversation's visualizations, one of its writable roots:
-    // ~/.codex/visualizations/<yyyy>/<mm>/<dd>/<uuid>
-    for (size_t at = text.find(".codex"); at != std::string::npos; at = text.find(".codex", at + 1)) {
-        size_t i = literal_end(text, at, ".codex/visualizations");
-        if (i == std::string::npos) {
-            continue;
-        }
-        std::string stand_in = text.substr(at, i - at);
-        bool        ok       = true;
-        for (const size_t digits : {4, 2, 2}) {
-            ok = ok && sep_at(i) && i + 1 + digits <= text.size();
-            for (size_t k = 1; ok && k <= digits; ++k) {
-                ok = std::isdigit((unsigned char) text[i + k]) != 0;
-            }
-            if (ok) {
-                stand_in += text[i] + std::string(digits, '0');
-                i += 1 + digits;
-            }
-        }
-        const size_t end = ok && sep_at(i) ? run_end(text, i + 1, is_hex_or_dash) : i;
-        if (!ok || end != i + 37 || (end < text.size() && is_name_byte(text[end]))) {
-            continue;
-        }
-        stand_in += text[i];
-        for (size_t j = i + 1; j < end; ++j) {
-            stand_in += text[j] == '-' ? '-' : '0';
-        }
-        found(6, text.substr(at, end - at), stand_in);
     }
 
     // the folder of a version of a plugin in an app's plugin cache: .../plugins/cache/<source>/<plugin>/<version>

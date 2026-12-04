@@ -604,6 +604,89 @@ static void test_chatgpt_visualizations_share_their_context() {
             "other folders under visualizations stay: " + text_of(o["messages"][0]));
 }
 
+// Newer ChatGPT desktop versions (e.g. unrestricted filesystem) only emit the conversation folder and
+// visualization writable root inside the user message's <environment_context> block, never in developer messages.
+// They must still be normalized (on both macOS and Windows) while leaving ordinary user prose outside
+// <environment_context> untouched.
+static void test_chatgpt_env_context_folders_in_user_message() {
+    const server_identifier_env mac = mac_env(users("alice"), "");
+    const auto mac_req = [&](const std::string & date, const std::string & task,
+                             const std::string & vis_date, const std::string & vis_id,
+                             const std::string & prose = "") {
+        const std::string env_block =
+            "<environment_context>\n"
+            "  <cwd>" + mac.home + "/Documents/Codex/" + date + "/" + task + "</cwd>\n"
+            "  <filesystem>\n"
+            "    <workspace_roots>\n"
+            "      <root>" + mac.home + "/.codex/visualizations/" + vis_date + "/" + vis_id + "</root>\n"
+            "    </workspace_roots>\n"
+            "  </filesystem>\n"
+            "</environment_context>";
+        return json{{"messages", json::array({
+            {{"role", "developer"}, {"content", "You are Codex."}},
+            {{"role", "user"}, {"content", prose.empty() ? env_block : env_block + "\n\n" + prose}},
+        })}};
+    };
+
+    json a = mac_req("2026-12-03", "chat-a", "2026/12/03", "68a4d50f-cc98-4012-90ef-94303e2df3f7");
+    json b = mac_req("2026-12-04", "chat-b", "2026/12/04", "019d5584-f727-79f3-86dc-2f3e8c91a4b2");
+    const std::string original_a = text_of(a["messages"][1]);
+    const server_identifier_map mac_map = server_identifiers_apply(a, mac);
+    server_identifiers_apply(b, mac);
+    require(a["messages"][1] == b["messages"][1],
+            "macOS user <environment_context> folders share stand-ins: " +
+                text_of(a["messages"][1]) + " | " + text_of(b["messages"][1]));
+    require(text_of(a["messages"][1]).find("<cwd>" + STAND_IN + "/Documents/Codex/0000-00-00/task</cwd>") != std::string::npos &&
+                text_of(a["messages"][1]).find("<root>" + STAND_IN + "/.codex/visualizations/0000/00/00/00000000-0000-0000-0000-000000000000</root>") != std::string::npos,
+            "macOS stand-ins applied inside <environment_context>: " + text_of(a["messages"][1]));
+    require(mac_map.to_identifiers(text_of(a["messages"][1]), false) == original_a,
+            "macOS <environment_context> paths restore exactly");
+
+    // Windows backslash spelling inside user <environment_context>
+    server_identifier_env win;
+    win.home          = "C:\\Users\\bob";
+    win.home_stand_in = "C:\\Users\\infer";
+    win.windows       = true;
+    const auto win_req = [&](const std::string & vis_id) {
+        const std::string env_block =
+            "<environment_context>\n"
+            "  <cwd>C:\\Users\\bob\\Documents\\Codex\\2026-12-03\\demo</cwd>\n"
+            "  <filesystem>\n"
+            "    <workspace_roots>\n"
+            "      <root>C:\\Users\\bob\\.codex\\visualizations\\2026\\12\\03\\" + vis_id + "</root>\n"
+            "    </workspace_roots>\n"
+            "  </filesystem>\n"
+            "</environment_context>";
+        return json{{"messages", json::array({
+            {{"role", "developer"}, {"content", "You are Codex."}},
+            {{"role", "user"}, {"content", env_block}},
+        })}};
+    };
+    json wa = win_req("68a4d50f-cc98-4012-90ef-94303e2df3f7");
+    json wb = win_req("019d5584-f727-79f3-86dc-2f3e8c91a4b2");
+    const std::string original_wa = text_of(wa["messages"][1]);
+    const server_identifier_map win_map = server_identifiers_apply(wa, win);
+    server_identifiers_apply(wb, win);
+    require(wa["messages"][1] == wb["messages"][1],
+            "Windows user <environment_context> folders share stand-ins: " +
+                text_of(wa["messages"][1]) + " | " + text_of(wb["messages"][1]));
+    require(text_of(wa["messages"][1]).find("<root>C:\\Users\\infer\\.codex\\visualizations\\0000\\00\\00\\00000000-0000-0000-0000-000000000000</root>") != std::string::npos,
+            "Windows visualization stand-in applied: " + text_of(wa["messages"][1]));
+    require(win_map.to_identifiers(text_of(wa["messages"][1]), false) == original_wa,
+            "Windows <environment_context> paths restore exactly");
+
+    // Ordinary user prose outside <environment_context> must NOT teach new visualization or Codex task identifiers.
+    const std::string prose_vis = mac.home + "/.codex/visualizations/2026/12/03/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    json prose_only = {{"messages", json::array({
+        {{"role", "developer"}, {"content", "You are Codex."}},
+        {{"role", "user"}, {"content", "Inspect " + prose_vis + " and " + mac.home + "/Documents/Codex/2026-12-03/keep-me"}},
+    })}};
+    server_identifiers_apply(prose_only, mac);
+    require(text_of(prose_only["messages"][1]).find("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee") != std::string::npos &&
+                text_of(prose_only["messages"][1]).find("2026-12-03/keep-me") != std::string::npos,
+            "paths outside <environment_context> stay untouched: " + text_of(prose_only["messages"][1]));
+}
+
 // Codex and the ChatGPT desktop app list the skill folders of each plugin under its version's folder in the plugin
 // cache. An update of one plugin, or another plugin installed beside it, leaves the other plugins' stand-ins as they
 // were, and the model's paths come back with the real versions.
@@ -1076,6 +1159,7 @@ int main() {
     test_claude_os_version();
     test_chatgpt_conversations_share_their_context();
     test_chatgpt_visualizations_share_their_context();
+    test_chatgpt_env_context_folders_in_user_message();
     test_plugin_versions_share_their_context();
     test_desktop_skill_alias_versions();
     test_skill_versions_across_roots();

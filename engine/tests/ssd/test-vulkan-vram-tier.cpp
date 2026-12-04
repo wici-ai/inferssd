@@ -15,10 +15,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <random>
 #include <vector>
 
@@ -559,6 +562,161 @@ int main() {
             }
         }
         provider->api->destroy(ptier);
+    }
+
+    // ---- Test 6: Regression for 3-way deadlock between streaming SSD stage(0) and CPU seed_host/seed_wait ----
+    // Reproduces the ring-credit dependency in cpu-sink grouped prefill:
+    //   1. upload_thread blocks in item.stage(..., 0) waiting for an SSD ring read.
+    //   2. CPU thread calls seed_host() + seed_wait() BEFORE releasing its SSD ring slot.
+    //   3. The SSD ring read for item.stage(..., 0) can only complete AFTER seed_wait() returns.
+    {
+        struct blocking_stage {
+            std::mutex m;
+            std::condition_variable cv;
+            bool entered = false;
+            bool cpu_released = false;
+            bool timed_out = false;
+            int released = 0;
+
+            static int call(void * p, int32_t, int phase) {
+                auto * s = static_cast<blocking_stage *>(p);
+                std::unique_lock<std::mutex> lock(s->m);
+                if (phase == 0) {
+                    s->entered = true;
+                    s->cv.notify_all();
+                    const bool ok = s->cv.wait_for(lock, std::chrono::seconds(10), [&] { return s->cpu_released; });
+                    if (!ok) { s->timed_out = true; }
+                    return ok ? 1 : 0;
+                }
+                if (phase == 2) { return s->cpu_released ? 1 : 0; }
+                if (phase == 1) { ++s->released; return 1; }
+                return 0;
+            }
+        } bstage;
+
+        ssd::gpu::testing::tier_options auto_opts = opts;
+        auto_opts.max_slots = 16;
+        void * dtier = provider->testing->create(UINT64_MAX, &auto_opts, err, sizeof(err));
+        if (!dtier) { fail(err); }
+        if (provider->api->declare(dtier, &layout.c, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->reserve(dtier, err, sizeof(err))) { fail(err); }
+        if (provider->api->begin(dtier, 1, 0, 0, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->reserve_pass(dtier, tokens, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->reserve_accumulate(dtier, tokens, err, sizeof(err))) { fail(err); }
+
+        int32_t dcounts[experts] = {};
+        for (int e = 0; e < experts; ++e) { dcounts[e] = 1 + e; }
+        dcounts[15] = 100;
+        if (provider->prefill->seed_routes(dtier, dcounts, experts, err, sizeof(err))) { fail(err); }
+        std::vector<int> dslots(experts, -1);
+        if (provider->prefill->prepare(dtier, pre_reqs.data(), experts, dslots.data(), err, sizeof(err))) { fail(err); }
+
+        ssd_vram_prefill_transient one_ssd = {
+            11, SSD_VRAM_PREFILL_TRANSIENT_SSD, { role0(11, 0), role0(11, 1), role0(11, 2) },
+            blocking_stage::call, &bstage
+        };
+        if (provider->prefill->launch(dtier, x_input.data(), size_t(latent) * sizeof(float),
+                pre_routes.data(), pre_weights.data(), nslots, tokens, &one_ssd, 1, &pre_opts, err, sizeof(err))) {
+            fail(err);
+        }
+        {
+            std::unique_lock<std::mutex> lock(bstage.m);
+            if (!bstage.cv.wait_for(lock, std::chrono::seconds(10), [&] { return bstage.entered; })) {
+                fail("timed out waiting for upload_thread to enter blocking SSD stage(0)");
+            }
+        }
+        // Now upload_thread is blocked inside stage(0). seed_host + seed_wait MUST complete
+        // independently so the CPU consumer can release its ring credit.
+        if (provider->prefill->seed_host(dtier, 15, role0(15, 0), role0(15, 1), role0(15, 2), err, sizeof(err))) { fail(err); }
+        if (provider->prefill->seed_wait(dtier, 15, err, sizeof(err))) { fail(err); }
+        {
+            std::lock_guard<std::mutex> lock(bstage.m);
+            bstage.cpu_released = true;
+        }
+        bstage.cv.notify_all();
+
+        std::vector<float> dout(size_t(tokens) * latent, 0.0f);
+        ssd_vram_prefill_stats dstats = {};
+        if (provider->prefill->finish(dtier, dout.data(), size_t(latent), &dstats, err, sizeof(err))) { fail(err); }
+        if (bstage.timed_out || bstage.released != 1) {
+            fail("streaming SSD stage deadlocked or failed to release ring credit");
+        }
+        if (provider->elastic->phase_complete(dtier, 1, err, sizeof(err))) { fail(err); }
+        const int32_t id15 = 15;
+        uint8_t held15 = 0;
+        provider->residency->held(dtier, 0, &id15, 1, &held15);
+        if (!held15) { fail("expected host-seeded expert 15 to be published after concurrent SSD stage"); }
+        provider->api->destroy(dtier);
+    }
+
+    // ---- Test 7: Unfused up/gate fallback (mismatched up/gate quant types) with multi-expert breadth-first decode ----
+    {
+        const size_t mix_up_bytes   = ggml_row_size(GGML_TYPE_Q4_K, latent) * hidden;
+        const size_t mix_gate_bytes = ggml_row_size(GGML_TYPE_Q8_0, latent) * hidden;
+        const size_t mix_down_bytes = ggml_row_size(GGML_TYPE_Q8_0, hidden) * latent;
+        const size_t mix_exp_bytes  = mix_up_bytes + mix_gate_bytes + mix_down_bytes;
+        std::vector<uint8_t> mix_weights(2 * mix_exp_bytes);
+        for (int e = 0; e < 2; ++e) {
+            uint8_t * base = mix_weights.data() + size_t(e) * mix_exp_bytes;
+            std::memcpy(base, weights1.data() + size_t(e) * exp1_bytes, mix_up_bytes);
+            std::memcpy(base + mix_up_bytes, weights0.data() + size_t(e) * exp0_bytes + up0_bytes, mix_gate_bytes);
+            std::memcpy(base + mix_up_bytes + mix_gate_bytes, weights0.data() + size_t(e) * exp0_bytes + up0_bytes + gate0_bytes, mix_down_bytes);
+        }
+        const declared_layout mix_layout(latent, hidden, 2, {
+            { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
+        });
+
+        ssd::gpu::testing::tier_options mix_opts = opts;
+        mix_opts.max_slots = 4;
+        void * mtier = provider->testing->create(64ull << 20, &mix_opts, err, sizeof(err));
+        if (!mtier) { fail(err); }
+        if (provider->api->declare(mtier, &mix_layout.c, err, sizeof(err))) { fail(err); }
+
+        std::vector<ssd_vram_request> mreqs = {
+            make_request(0, 0, 0.7f, mix_up_bytes, mix_gate_bytes, mix_down_bytes),
+            make_request(0, 1, 0.3f, mix_up_bytes, mix_gate_bytes, mix_down_bytes),
+        };
+        if (provider->api->begin(mtier, 1, 1, 1, err, sizeof(err))) { fail(err); }
+        std::vector<int> mslots(2, -1);
+        if (provider->format->prepare(mtier, mreqs.data(), 2, mslots.data(), err, sizeof(err))) { fail(err); }
+        if (provider->format->launch(mtier, x_input.data(), size_t(latent) * sizeof(float), &act_swiglu, err, sizeof(err))) {
+            fail(err);
+        }
+        for (int e = 0; e < 2; ++e) {
+            const uint8_t * base = mix_weights.data() + size_t(e) * mix_exp_bytes;
+            int queued = 0;
+            if (provider->deferred->admit(mtier, &mreqs[size_t(e)], base, base + mix_up_bytes, base + mix_up_bytes + mix_gate_bytes, &queued, err, sizeof(err))) {
+                fail(err);
+            }
+            if (!queued) { fail("mixed-quant deferred admit did not queue expert"); }
+        }
+        std::vector<float> mout(2 * size_t(latent), 0.0f);
+        if (provider->api->finish(mtier, mout.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        ssd_vram_request mcomp[4] = {};
+        int32_t mabort[4] = {};
+        int mcol = 0;
+        if (provider->deferred->collect(mtier, SSD_VRAM_COLLECT_ALL, mcomp, mabort, 4, &mcol, err, sizeof(err))) { fail(err); }
+        if (mcol != 2 || mabort[0] || mabort[1]) { fail("mixed-quant deferred collect mismatch"); }
+
+        // Both experts are now resident; run 2-expert breadth-first decode with unfused up/gate.
+        if (provider->api->begin(mtier, 1, 2, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(mtier, mreqs.data(), 2, mslots.data(), err, sizeof(err))) { fail(err); }
+        if (mslots[0] < 0 || mslots[1] < 0) { fail("expected resident slots for mixed-quant unfused decode"); }
+        if (provider->format->launch(mtier, x_input.data(), size_t(latent) * sizeof(float), &act_swiglu, err, sizeof(err))) {
+            fail(err);
+        }
+        if (provider->api->finish(mtier, mout.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        for (int e = 0; e < 2; ++e) {
+            std::vector<float> ref;
+            expert_ref(up1[e], gate0[e], down0[e], x_input.data(), SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, nullptr, 0, ref);
+            for (auto & v : ref) { v *= mreqs[size_t(e)].weight; }
+            const double me = rel_l2(mout.data() + size_t(e) * latent, ref.data(), size_t(latent));
+            if (me > 5e-3) {
+                std::fprintf(stderr, "unfused mixed-quant decode expert=%d rel_l2=%g\n", e, me);
+                fail("unfused mixed-quant decode numerical mismatch");
+            }
+        }
+        provider->api->destroy(mtier);
     }
 
     std::printf("VULKAN_VRAM_TIER_PASS prefill_rel_l2=%.6f copy_gbps=%.2f\n",

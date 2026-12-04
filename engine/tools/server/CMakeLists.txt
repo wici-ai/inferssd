@@ -18,6 +18,8 @@ add_library(${TARGET} STATIC
     inferssd/checkpoint.h
     inferssd/decode-probe.cpp
     inferssd/decode-probe.h
+    inferssd/fast-title.cpp
+    inferssd/fast-title.h
     inferssd/identifiers.cpp
     inferssd/identifiers.h
     inferssd/runtime.h

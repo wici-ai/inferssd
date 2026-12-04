@@ -27,25 +27,41 @@ struct ssd_prefill_fit {
     void add(const ssd_prefill_fit & o) { n += o.n; x += o.x; xx += o.xx; t += o.t; xt += o.xt; }
 };
 
-// The least-squares line through the samples, pulled by one pseudo-sample at their mean x toward the prior line scaled
-// to the samples' mean: a window of one x value stays solvable and keeps the prior's shape on this machine's level, and
-// against the hundreds of experts of a layer the pseudo-sample does not move the fit. Both terms stay >= 0. Without
-// samples the terms are left as they are.
+// The least-squares line y = fixed + slope * x through the samples, regularized toward a prior slope when
+// x has little or no spread (such as 1-4 token tail batches). When prior_fixed > 0, the prior slope is
+// never scaled upward by a single small-x observation's high fixed latency: it is kept unscaled (capped at
+// mean_y / mean_x so the intercept stays nonnegative), and the centered ridge weight
+// lambda = max(1, s.n / (1 + var_x^2)) damps noise across narrow x spreads (e.g. x in {1, 2}) while
+// vanishing smoothly once x spans real multi-route or multi-expert variance. When prior_fixed == 0
+// (throughput lines such as drive reads), the single-x prior passes through the origin with
+// slope = mean_y / mean_x and scale-invariant weight mean^2. Both terms stay >= 0. Without samples the
+// terms are left as they are.
 inline void ssd_prefill_fit_line(const ssd_prefill_fit & s, double prior_fixed, double prior_slope,
         double & fixed, double & slope) {
     if (s.n < 1.0) { return; }
     const double mean = s.x / s.n;
-    const double prior_mean = prior_fixed + prior_slope * mean;
-    if (prior_mean > 0.0 && s.t > 0.0) {
-        const double scale = s.t / s.n / prior_mean;
-        prior_fixed *= scale; prior_slope *= scale;
+    const double mean_y = s.t / s.n;
+    const double sxx = std::max(0.0, s.xx - s.x * mean);
+    const double sxy = s.xt - s.x * mean_y;
+    const double var_x = sxx / s.n;
+    const double r_prior = mean > 0.0
+        ? (prior_fixed > 0.0
+            ? std::min(std::max(0.0, prior_slope), std::max(0.0, mean_y) / mean)
+            : std::max(0.0, mean_y) / mean)
+        : 0.0;
+    const double lambda = prior_fixed > 0.0
+        ? std::max(1.0, s.n / (1.0 + var_x * var_x))
+        : mean * mean;
+    const double denom = sxx + lambda;
+    double r = denom > 0.0 ? (sxy + lambda * r_prior) / denom : r_prior;
+    double f = mean_y - r * mean;
+    if (f < 0.0) {
+        f = 0.0;
+        r = s.xx > 0.0 ? std::max(0.0, s.xt / s.xx) : 0.0;
+    } else if (r < 0.0) {
+        r = 0.0;
+        f = std::max(0.0, mean_y);
     }
-    const double a = s.n + 1.0, b = s.x, d = s.xx + mean * mean;
-    const double y0 = s.t + prior_fixed, y1 = s.xt + mean * mean * prior_slope;
-    const double det = a * d - b * b;
-    double f = det > 0 ? (y0 * d - b * y1) / det : -1.0, r = det > 0 ? (a * y1 - b * y0) / det : -1.0;
-    if (f < 0) { f = 0; r = y1 / d; }
-    else if (r < 0) { r = 0; f = y0 / a; }
     fixed = f; slope = r;
 }
 

@@ -313,6 +313,20 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
     return mb;
 }
 
+void llama_memory_hybrid_idx::state_admit(const llama_state_rows & rows, llama_seq_id dest) {
+    llama_memory_hybrid::state_admit(rows, dest);
+    if (rows.count(mem_idx.get()) && !idx_follow(true)) {
+        throw llama_state_capacity_error("no memory for the indexer cache's cells");
+    }
+}
+
+void llama_memory_hybrid_idx::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
+    llama_memory_hybrid::state_check(io, flags);
+    if (mem_idx && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
+        mem_idx->state_check(io, flags);
+    }
+}
+
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     llama_memory_hybrid::state_write(io, seq_id, flags);
 
@@ -355,7 +369,7 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
             if (mem_idx) {
                 // the attention restore may have grown its cells, which the mirrored layout points into
                 if (!idx_follow(true)) {
-                    throw std::runtime_error("no memory for the indexer cache's cells");
+                    throw llama_state_capacity_error("no memory for the indexer cache's cells");
                 }
                 mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn);
                 // a restore that rewrites cells does it behind the pool layout's back

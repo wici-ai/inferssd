@@ -783,6 +783,36 @@ struct vk_keep_awake {
 };
 #endif
 
+static uint32_t vk_unary_mul_op_from_ggml(ggml_unary_op uop) {
+    switch (uop) {
+        case GGML_UNARY_OP_SILU:       return 1;
+        case GGML_UNARY_OP_SIGMOID:    return 2;
+        case GGML_UNARY_OP_RELU:       return 3;
+        case GGML_UNARY_OP_SOFTPLUS:   return 4;
+        case GGML_UNARY_OP_GELU:       return 5;
+        case GGML_UNARY_OP_GELU_ERF:   return 6;
+        case GGML_UNARY_OP_GELU_QUICK: return 7;
+        case GGML_UNARY_OP_TANH:       return 8;
+        case GGML_UNARY_OP_EXP:        return 9;
+        case GGML_UNARY_OP_NEG:        return 10;
+        default:                       return 0;
+    }
+}
+
+struct vk_unary_mul_pipeline_state {
+    uint32_t uop;
+    uint32_t rhs;
+    uint32_t norepeat;
+    uint32_t s0_f16;
+    uint32_t s1_f16;
+    uint32_t d_f16;
+
+    bool operator<(const vk_unary_mul_pipeline_state & o) const {
+        return std::tie(uop, rhs, norepeat, s0_f16, s1_f16, d_f16) <
+               std::tie(o.uop, o.rhs, o.norepeat, o.s0_f16, o.s1_f16, o.d_f16);
+    }
+};
+
 struct vk_device_struct {
     std::recursive_mutex mutex;
 
@@ -918,6 +948,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_sub_norepeat[2][2][2];
     vk_pipeline pipeline_mul[2][2][2];
     vk_pipeline pipeline_mul_norepeat[2][2][2];
+    std::map<vk_unary_mul_pipeline_state, vk_pipeline> pipeline_unary_mul;
     vk_pipeline pipeline_div[2][2][2];
     vk_pipeline pipeline_div_norepeat[2][2][2];
     vk_pipeline pipeline_add_rms[2][2][2];
@@ -930,6 +961,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_add_id_f32;
 
     vk_pipeline pipeline_concat_f32, pipeline_concat_f16, pipeline_concat_i32;
+    vk_pipeline pipeline_concat_transpose_16, pipeline_concat_transpose_32;
     vk_pipeline pipeline_upscale_nearest_f32, pipeline_upscale_bilinear_f32, pipeline_upscale_bicubic_f32, pipeline_upscale_bilinear_antialias_f32;
     vk_pipeline pipeline_scale_f32;
     vk_pipeline pipeline_sqr_f32;
@@ -1049,7 +1081,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_gated_delta_net_misalign[3][2];
     vk_pipeline pipeline_ssm_scan_f32_d128;
     vk_pipeline pipeline_ssm_scan_f32_d256;
-    vk_pipeline pipeline_ssm_conv_f32;
+    // [0] = plain ssm_conv, [1] = fused ssm_conv + silu
+    vk_pipeline pipeline_ssm_conv_f32[2];
+    vk_pipeline pipeline_ssm_conv_tiled_f32[2];
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
@@ -1062,6 +1096,7 @@ struct vk_device_struct {
     std::map<vk_fa_pipeline_state, vk_pipeline> pipeline_flash_attn_f32_f16[GGML_TYPE_COUNT];
 
     std::map<std::pair<uint32_t, uint32_t>, vk_pipeline> pipeline_fa_mask_opt;
+    vk_pipeline pipeline_fa_sparse_idx;
 
     vk_pipeline pipeline_flash_attn_split_k_reduce;
     vk_pipeline pipeline_count_experts;
@@ -1083,6 +1118,10 @@ struct vk_device_struct {
     bool disable_host_visible_vidmem;
     bool allow_sysmem_fallback;
     bool disable_graph_optimize;
+
+    // Work budget per Vulkan queue submission to prevent OS GPU watchdog resets (e.g. Windows WDDM TDR)
+    // during long-prompt prefill.
+    uint64_t max_flops_per_submit {};
 
     std::unique_ptr<vk_memory_logger> memory_logger;
 
@@ -1508,6 +1547,7 @@ struct vk_op_dsv4_hc_push_constants {
     uint32_t hc;
     uint32_t flag;
     float param;
+    uint32_t n_tok;
     // src0 to src3, then dst, in floats
     uint32_t offsets[5];
     uint32_t nb[5][3];
@@ -1542,6 +1582,7 @@ struct vk_op_topk_moe_push_constants {
 struct vk_op_add_id_push_constants {
     uint32_t ne0;
     uint32_t ne1;
+    uint32_t ne2;
     uint32_t s01;
     uint32_t s02;
     uint32_t s11;
@@ -1552,6 +1593,7 @@ struct vk_op_diag_mask_push_constants {
     uint32_t ncols;
     uint32_t rows_per_channel;
     int32_t n_past;
+    uint32_t nrows;
 };
 
 struct vk_op_rope_push_constants {
@@ -1811,6 +1853,7 @@ struct vk_op_ssm_scan_push_constants {
     uint32_t nb42, nb43, nb52, nb53;
     uint32_t s_off;
     uint32_t n_head, d_head, n_group, n_tok;
+    uint32_t t_begin, t_end;
 };
 struct vk_op_ssm_conv_push_constants {
     uint32_t nb01, nb02;
@@ -1936,6 +1979,17 @@ struct vk_op_flash_attn_mask_opt_push_constants {
     uint32_t nbd1;
     uint32_t nbd2;
     uint32_t nbd3;
+};
+
+struct vk_op_flash_attn_sparse_idx_push_constants {
+    uint32_t kv_len;
+    uint32_t n_rows;
+    uint32_t nem2;
+    uint32_t nbm1;
+    uint32_t nbm2;
+    uint32_t nbm3;
+    uint32_t n_kv_max;
+    uint32_t sp_stride;
 };
 
 // Allow pre-recording command buffers
@@ -2203,9 +2257,13 @@ struct ggml_backend_vk_context {
     ggml_vk_garbage_collector gc;
     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
+    static constexpr size_t VK_PACE_FENCES = 2;
     vk::Fence fence, almost_ready_fence;
+    vk::Fence pace_fences[VK_PACE_FENCES];
     bool submit_pending {};
     bool almost_ready_fence_pending {};
+    bool pace_fence_pending[VK_PACE_FENCES] {};
+    size_t pace_fence_idx {};
     // Set before op_add and unset after op_rms_norm to indicate that the add should
     // write partial sums to accumulate the square of the vector components
     bool do_add_rms_partials_offset_calculation;
@@ -2250,6 +2308,8 @@ struct ggml_backend_vk_context {
     int fused_ops_write_mask {};
     topk_moe_mode fused_topk_moe_mode {};
     bool fused_topk_moe_scale {};
+    uint32_t fused_unary_mul_op {};
+    bool fused_unary_mul_rhs {};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;
@@ -2412,6 +2472,14 @@ static VkDeviceSize ggml_vk_get_max_buffer_range(const ggml_backend_vk_context *
 
 // Wait for ctx->fence to be signaled.
 static void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
+    for (size_t i = 0; i < ggml_backend_vk_context::VK_PACE_FENCES; ++i) {
+        if (ctx->pace_fence_pending[i]) {
+            VK_CHECK(ctx->device->device.waitForFences({ ctx->pace_fences[i] }, true, UINT64_MAX), "pace_fence");
+            ctx->device->device.resetFences({ ctx->pace_fences[i] });
+            ctx->pace_fence_pending[i] = false;
+        }
+    }
+
     // Use waitForFences while most of the graph executes. Hopefully the CPU can sleep
     // during this wait.
     if (ctx->almost_ready_fence_pending) {
@@ -3044,6 +3112,10 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         } catch (const vk::SystemError& e) {
         }
     } else {
+        const bool requests_device_local = std::any_of(req_flags_list.begin(), req_flags_list.end(),
+            [](const vk::MemoryPropertyFlags & flags) {
+                return bool(flags & vk::MemoryPropertyFlagBits::eDeviceLocal);
+            });
         for (;;) {
             bool done = false;
             std::exception_ptr last_err;
@@ -3077,7 +3149,7 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
             }
             if (last_err) {
                 size_t freed = 0;
-                if (ggml_vk_oom_reclaimer_invoke(device->idx, mem_req.size, &freed) > 0 && freed > 0) {
+                if (requests_device_local && ggml_vk_oom_reclaimer_invoke(device->idx, mem_req.size, &freed) > 0 && freed > 0) {
                     GGML_LOG_WARN("ggml_vulkan: device %zu allocation of %.2f MiB OOM; reclaimer freed %.2f MiB, retrying\n",
                                   device->idx, mem_req.size / 1048576.0, freed / 1048576.0);
                     continue;
@@ -3416,10 +3488,10 @@ struct vk_fa_tuning_params {
     }
 };
 
-static bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, ggml_type kv_type);
-static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc);
+static bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, ggml_type kv_type, bool sparse = false);
+static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, bool sparse = false);
 
-static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type kv_type, bool f32acc) {
+static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type kv_type, bool f32acc, bool sparse = false) {
 
     vk_fa_tuning_params result{};
     result.path = FA_SCALAR;
@@ -3471,7 +3543,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
 
     result.shmem_staging = (device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) ? 1 : 0;
 
-    if (!reduce_block_rows && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, kv_type)) {
+    if (!reduce_block_rows && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, kv_type, sparse)) {
         result.block_rows /= 2;
     }
 
@@ -3552,8 +3624,9 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat2(const vk_device& device
     return result;
 }
 
-static vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type kv_type, bool f32acc) {
-    FaCodePath path = device->coopmat2 ? FA_COOPMAT2 :
+static vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type kv_type, bool f32acc, bool sparse = false) {
+    // coopmat2 loads contiguous 2D K/V tiles via tensor addressing and cannot gather sparse KV rows.
+    FaCodePath path = (!sparse && device->coopmat2) ? FA_COOPMAT2 :
                       device->coopmat1_fa_support ? FA_COOPMAT1 : FA_SCALAR;
 
     if (path == FA_COOPMAT1 && device->architecture == vk_device_architecture::NVIDIA_TURING) {
@@ -3565,7 +3638,7 @@ static vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_
         bool shape_ok = (f32acc && device->coopmat_support_16x16x16_f32acc) ||
                         (!f32acc && device->coopmat_support_16x16x16_f16acc);
         const vk_fa_tuning_params params = get_fa_tuning_params_coopmat1(device, hsk, hsv, n_rows, n_kv, kv_type, f32acc);
-        bool shmem_ok = ggml_vk_flash_attn_coopmat_shmem_support(device, params, hsk, hsv, f32acc);
+        bool shmem_ok = ggml_vk_flash_attn_coopmat_shmem_support(device, params, hsk, hsv, f32acc, sparse);
 
         if (!shape_ok || !shmem_ok) {
             path = FA_SCALAR;
@@ -3579,7 +3652,7 @@ static vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_
 
     switch (path) {
     case FA_SCALAR:
-        return get_fa_tuning_params_scalar(device, hsk, hsv, n_rows, n_kv, kv_type, f32acc);
+        return get_fa_tuning_params_scalar(device, hsk, hsv, n_rows, n_kv, kv_type, f32acc, sparse);
     case FA_COOPMAT1:
         return get_fa_tuning_params_coopmat1(device, hsk, hsv, n_rows, n_kv, kv_type, f32acc);
     case FA_COOPMAT2:
@@ -3590,14 +3663,15 @@ static vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_
 }
 
 static vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
-                                                  bool use_mask, bool use_mask_opt, bool use_logit_softcap) {
+                                                  bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse = false) {
     const bool old_amd_windows = device->vendor_id == VK_VENDOR_ID_AMD && device->driver_id == vk::DriverId::eAmdProprietary &&
                                  (device->architecture == AMD_GCN || device->architecture == AMD_RDNA1 || device->architecture == AMD_RDNA2);
 
-    uint32_t flags = (use_mask_opt      ? 1 : 0) |
-                     (use_mask          ? 2 : 0) |
-                     (use_logit_softcap ? 4 : 0) |
-                     (old_amd_windows   ? 8 : 0);
+    uint32_t flags = (use_mask_opt      ?  1 : 0) |
+                     (use_mask          ?  2 : 0) |
+                     (use_logit_softcap ?  4 : 0) |
+                     (old_amd_windows   ?  8 : 0) |
+                     (use_sparse        ? 16 : 0);
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 
@@ -4879,6 +4953,12 @@ static void ggml_vk_load_shaders(vk_device& device) {
         ggml_vk_create_pipeline(device, it.second, "fa_mask_opt", fa_mask_opt_len, fa_mask_opt_data, "main", 2, sizeof(vk_op_flash_attn_mask_opt_push_constants), {1, 1, 1}, {128, 128 / device->subgroup_size, BrBc.first, BrBc.second}, 1, true, true, device->subgroup_size);
     }
 
+    if (device->subgroup_arithmetic && device->subgroup_require_full_support && device->subgroup_size >= 8 && device->subgroup_size <= 256) {
+        const uint32_t sp_block_size = std::min(256u, device->subgroup_size * device->subgroup_size);
+        const uint32_t sp_num_subgroups = sp_block_size / device->subgroup_size;
+        ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_idx, "fa_sparse_idx", fa_sparse_idx_len, fa_sparse_idx_data, "main", 2, sizeof(vk_op_flash_attn_sparse_idx_push_constants), {1, 1, 1}, {sp_block_size, sp_num_subgroups}, 1, true, true, device->subgroup_size);
+    }
+
     if (device->subgroup_clustered && device->subgroup_require_full_support) {
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_subgroup_len, quantize_q8_1_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
     } else {
@@ -4985,13 +5065,25 @@ static void ggml_vk_load_shaders(vk_device& device) {
     CREATE_BINARY(add, _norepeat, {1}, 4)
     CREATE_BINARY(sub, , {0}, 3)
     CREATE_BINARY(sub, _norepeat, {1}, 3)
-    CREATE_BINARY(mul, , {0}, 3)
-    CREATE_BINARY(mul, _norepeat, {1}, 3)
+    CREATE_BINARY(mul, , (std::vector<uint32_t>{0, 0, 0}), 3)
+    CREATE_BINARY(mul, _norepeat, (std::vector<uint32_t>{1, 0, 0}), 3)
     CREATE_BINARY(div, , {0}, 3)
     CREATE_BINARY(div, _norepeat, {1}, 3)
     CREATE_BINARY(add_rms, , {0}, 4)
     CREATE_BINARY(add_rms, _norepeat, {1}, 4)
 #undef CREATE_BINARY
+
+    for (auto & it : device->pipeline_unary_mul) {
+        const vk_unary_mul_pipeline_state & s = it.first;
+        const std::string name = "unary_mul_" + std::to_string(s.uop) +
+                                 (s.rhs ? "_rhs" : "_lhs") +
+                                 get_suffix(s.s0_f16 != 0, s.s1_f16 != 0, s.d_f16 != 0) +
+                                 (s.norepeat ? "_norepeat" : "");
+        ggml_vk_create_pipeline2(device, it.second, name,
+                                 mul_len[s.s0_f16][s.s1_f16][s.d_f16], mul_data[s.s0_f16][s.s1_f16][s.d_f16],
+                                 "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1},
+                                 { s.norepeat, s.uop, s.rhs }, 1);
+    }
 
     if (device->multi_add) {
         for (uint32_t i = 0; i < MAX_FUSED_ADDS; ++i) {
@@ -5008,6 +5100,8 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_concat_f32, "concat_f32", concat_f32_len, concat_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_concat_f16, "concat_f16", concat_f16_len, concat_f16_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_concat_i32, "concat_i32", concat_i32_len, concat_i32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_concat_transpose_32, "concat_transpose_32", concat_transpose_32_len, concat_transpose_32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_concat_transpose_16, "concat_transpose_16", concat_transpose_16_len, concat_transpose_16_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_upscale_nearest_f32, "upscale_f32", upscale_f32_len, upscale_f32_data, "main", 2, sizeof(vk_op_upscale_push_constants), {512, 1, 1}, {GGML_SCALE_MODE_NEAREST}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_upscale_bilinear_f32, "upscale_f32", upscale_f32_len, upscale_f32_data, "main", 2, sizeof(vk_op_upscale_push_constants), {512, 1, 1}, {GGML_SCALE_MODE_BILINEAR}, 1);
@@ -5302,7 +5396,10 @@ static void ggml_vk_load_shaders(vk_device& device) {
         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d256, "ssm_scan_256_f32", ssm_scan_f32_len, ssm_scan_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {256, device->subgroup_size, 16}, 1, true, true);
     }
 
-    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_f32, "ssm_conv_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 3, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_f32[0],       "ssm_conv_f32",            ssm_conv_f32_len,       ssm_conv_f32_data,       "main", 3, sizeof(vk_op_ssm_conv_push_constants), {256, 1, 1},  {256, 1, 0}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_f32[1],       "ssm_conv_silu_f32",       ssm_conv_f32_len,       ssm_conv_f32_data,       "main", 3, sizeof(vk_op_ssm_conv_push_constants), {256, 1, 1},  {256, 1, 1}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_tiled_f32[0], "ssm_conv_tiled_f32",      ssm_conv_tiled_f32_len, ssm_conv_tiled_f32_data, "main", 3, sizeof(vk_op_ssm_conv_push_constants), {32, 32, 1},  {0},         1);
+    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_tiled_f32[1], "ssm_conv_tiled_silu_f32", ssm_conv_tiled_f32_len, ssm_conv_tiled_f32_data, "main", 3, sizeof(vk_op_ssm_conv_push_constants), {32, 32, 1},  {1},         1);
 
     ggml_vk_create_pipeline(device, device->pipeline_opt_step_adamw_f32, "opt_step_adamw_f32", opt_step_adamw_f32_len, opt_step_adamw_f32_data, "main", 5, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
 
@@ -6265,6 +6362,18 @@ static vk_device ggml_vk_get_device(size_t idx) {
             device->mmvq_mode = 1;
         }
 
+        // Cap per-submit work so each queue submission finishes well under OS GPU watchdog timeouts
+        // (e.g. 2 s WDDM TDR on Windows) while keeping double-buffered execution saturated.
+        device->max_flops_per_submit = device->uma
+            ? (64ULL   * 1000ULL * 1000ULL * 1000ULL)
+            : (2048ULL * 1000ULL * 1000ULL * 1000ULL);
+        if (const char * max_flops_env = getenv("GGML_VK_MAX_FLOPS_PER_SUBMIT")) {
+            const unsigned long long parsed = strtoull(max_flops_env, nullptr, 10);
+            if (parsed > 0) {
+                device->max_flops_per_submit = (uint64_t) parsed;
+            }
+        }
+
         return device;
     }
 
@@ -6710,6 +6819,11 @@ static void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
 
     ctx->fence = ctx->device->device.createFence({});
     ctx->almost_ready_fence = ctx->device->device.createFence({});
+    for (size_t i = 0; i < ggml_backend_vk_context::VK_PACE_FENCES; ++i) {
+        ctx->pace_fences[i] = ctx->device->device.createFence({});
+        ctx->pace_fence_pending[i] = false;
+    }
+    ctx->pace_fence_idx = 0;
 
     ctx->compute_cmd_pool.init(ctx->device, &ctx->device->compute_queue);
     if (ctx->device->async_use_transfer_queue) {
@@ -7291,6 +7405,85 @@ static void ggml_vk_ctx_begin(vk_device& device, vk_context& subctx) {
     subctx->s = subctx->seqs[subctx->seqs.size() - 1].data();
 }
 
+// Submit the commands recorded in subctx with a double-buffered pacing fence and reopen
+// subctx on a fresh command buffer. Keeping at most VK_PACE_FENCES submissions in flight
+// prevents GPU pipeline bubbles while ensuring periodic fence completions under OS watchdogs.
+static void ggml_vk_flush_compute_paced(ggml_backend_vk_context * ctx, vk_context & subctx) {
+    if (vk_perf_logger_enabled || !subctx || subctx->seqs.empty()) {
+        return;
+    }
+
+    ggml_vk_ctx_end(subctx);
+
+    for (auto & cpy : subctx->in_memcpys) {
+        memcpy(cpy.dst, cpy.src, cpy.n);
+    }
+    subctx->in_memcpys.clear();
+    for (auto & mset : subctx->memsets) {
+        memset(mset.dst, mset.val, mset.n);
+    }
+    subctx->memsets.clear();
+
+    const size_t slot = ctx->pace_fence_idx;
+    if (ctx->pace_fence_pending[slot]) {
+        VK_CHECK(ctx->device->device.waitForFences({ ctx->pace_fences[slot] }, true, UINT64_MAX), "pace_fence");
+        ctx->device->device.resetFences({ ctx->pace_fences[slot] });
+        ctx->pace_fence_pending[slot] = false;
+    }
+
+    ggml_vk_submit(subctx, ctx->pace_fences[slot]);
+    ctx->pace_fence_pending[slot] = true;
+    ctx->pace_fence_idx = (slot + 1) % ggml_backend_vk_context::VK_PACE_FENCES;
+    ctx->submit_pending = true;
+
+    ggml_vk_ctx_begin(ctx->device, subctx);
+}
+
+// rows [r0, r0 + rows) of t along dim, as a tensor at the same place in the same buffer
+static ggml_tensor ggml_vk_row_range(const ggml_tensor * t, int dim, int64_t r0, int64_t rows) {
+    ggml_tensor range = *t;
+    const size_t offset = (size_t) r0 * t->nb[dim];
+    range.ne[dim] = rows;
+    range.data = (char *) t->data + offset;
+    if (t->view_src) {
+        range.view_offs += offset;
+    }
+    return range;
+}
+
+static uint64_t ggml_vk_node_flops(const ggml_tensor * node) {
+    switch (node->op) {
+    case GGML_OP_MUL_MAT:
+        return 2ULL * (uint64_t) node->src[0]->ne[0] * (uint64_t) node->src[0]->ne[1] *
+                      (uint64_t) node->src[1]->ne[1] * (uint64_t) node->src[1]->ne[2] * (uint64_t) node->src[1]->ne[3];
+    case GGML_OP_MUL_MAT_ID:
+        return 2ULL * (uint64_t) node->src[0]->ne[0] * (uint64_t) node->src[0]->ne[1] *
+                      (uint64_t) node->src[2]->ne[0] * (uint64_t) node->src[2]->ne[1];
+    case GGML_OP_FLASH_ATTN_EXT: {
+        const int64_t kv = node->src[1]->ne[1];
+        const int32_t n_kv_max = ggml_get_op_params_i32(node, 4);
+        const uint64_t eff_kv = (node->src[3] && n_kv_max > 0 && kv >= 64 && (int64_t) n_kv_max * 2 <= kv)
+            ? (uint64_t) n_kv_max
+            : (uint64_t) kv;
+        return 2ULL * (uint64_t) node->src[0]->ne[1] * eff_kv *
+                      (uint64_t) node->src[0]->ne[2] * (uint64_t) node->src[0]->ne[3] *
+                      (uint64_t) (node->src[1]->ne[0] + node->src[2]->ne[0]);
+    }
+    case GGML_OP_LIGHTNING_INDEXER:
+        return 2ULL * (uint64_t) node->src[0]->ne[0] * (uint64_t) node->src[0]->ne[1] *
+                      (uint64_t) node->src[0]->ne[2] * (uint64_t) node->src[0]->ne[3] *
+                      (uint64_t) node->src[1]->ne[2];
+    case GGML_OP_GATED_DELTA_NET:
+        return 6ULL * (uint64_t) node->src[2]->ne[0] * (uint64_t) node->src[2]->ne[0] *
+                      (uint64_t) node->src[2]->ne[1] * (uint64_t) node->src[2]->ne[2] * (uint64_t) node->src[2]->ne[3];
+    case GGML_OP_SSM_SCAN:
+        return 4ULL * (uint64_t) node->src[0]->ne[0] * (uint64_t) node->src[0]->ne[1] *
+                      (uint64_t) node->src[1]->ne[1] * (uint64_t) node->src[1]->ne[2] * (uint64_t) node->src[1]->ne[3];
+    default:
+        return 0;
+    }
+}
+
 static vk_context ggml_vk_get_compute_ctx(ggml_backend_vk_context * ctx) {
     vk_context result;
     if (!ctx->compute_ctx.expired()) {
@@ -7358,6 +7551,7 @@ static void ggml_vk_ensure_sync_staging_buffer(vk_device& device, size_t size) {
     if (device->sync_staging == nullptr || device->sync_staging->size < size) {
         VK_LOG_MEMORY("ggml_vk_ensure_sync_staging_buffer(" << size << ")");
         ggml_vk_destroy_buffer(device->sync_staging);
+        ssd::gpu::vk_oom_reclaimer_suppress suppress;
         device->sync_staging = ggml_vk_create_buffer_check(device, size,
             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
@@ -7368,6 +7562,7 @@ static void ggml_vk_ensure_sync_staging_buffer(ggml_backend_vk_context * ctx, si
     if (ctx->sync_staging == nullptr || ctx->sync_staging->size < size) {
         VK_LOG_MEMORY("ggml_vk_ensure_sync_staging_buffer(" << size << ")");
         ggml_vk_destroy_buffer(ctx->sync_staging);
+        ssd::gpu::vk_oom_reclaimer_suppress suppress;
         ctx->sync_staging = ggml_vk_create_buffer_check(ctx->device, size,
             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
@@ -8933,7 +9128,46 @@ static void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, c
                (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || ggml_is_quantized(src0->type))) {
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
     } else {
-        ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, false);
+        static constexpr int64_t VK_MM_N_GRANULE = 128;
+        const uint64_t flops_per_col = 2ULL * (uint64_t) src0->ne[0] * (uint64_t) src0->ne[1];
+        const uint64_t max_gemm_flops = 2ULL * ctx->device->max_flops_per_submit;
+        const uint64_t align = ctx->device->properties.limits.minStorageBufferOffsetAlignment;
+        const bool can_slice_n = !vk_perf_logger_enabled &&
+            ctx->num_additional_fused_ops == 0 &&
+            dst->ne[2] == 1 && dst->ne[3] == 1 &&
+            src0->ne[2] == 1 && src0->ne[3] == 1 &&
+            src1->ne[2] == 1 && src1->ne[3] == 1 &&
+            dst->ne[1] >= 2 * VK_MM_N_GRANULE &&
+            ggml_vk_dim01_contiguous(src1) && ggml_vk_dim01_contiguous(dst) &&
+            (VK_MM_N_GRANULE * src1->nb[1]) % align == 0 &&
+            (VK_MM_N_GRANULE * dst->nb[1]) % align == 0 &&
+            flops_per_col > 0 &&
+            (uint64_t) dst->ne[1] > max_gemm_flops / flops_per_col;
+
+        if (can_slice_n) {
+            const int64_t N = dst->ne[1];
+            const int64_t max_cols = std::max<int64_t>(VK_MM_N_GRANULE,
+                (int64_t) (max_gemm_flops / flops_per_col) / VK_MM_N_GRANULE * VK_MM_N_GRANULE);
+            const int64_t slices = (N + max_cols - 1) / max_cols;
+            const int64_t cols = ((N + slices - 1) / slices + VK_MM_N_GRANULE - 1) / VK_MM_N_GRANULE * VK_MM_N_GRANULE;
+            for (int64_t c0 = 0; c0 < N; c0 += cols) {
+                const int64_t c1 = std::min(N, c0 + cols);
+                if (c0 > 0) {
+                    ggml_vk_flush_compute_paced(ctx, subctx);
+                    ggml_vk_sync_buffers(ctx, subctx);
+                }
+                // Stack views reuse the same pointer across iterations; invalidate prealloc_y cache.
+                ctx->prealloc_y_last_tensor_used = nullptr;
+                ctx->prealloc_y_last_pipeline_used = nullptr;
+                ggml_tensor src1_slice = ggml_vk_row_range(src1, 1, c0, c1 - c0);
+                ggml_tensor dst_slice = ggml_vk_row_range(dst, 1, c0, c1 - c0);
+                ggml_vk_mul_mat_q_f16(ctx, subctx, src0, &src1_slice, &dst_slice, false);
+            }
+            ctx->prealloc_y_last_tensor_used = nullptr;
+            ctx->prealloc_y_last_pipeline_used = nullptr;
+        } else {
+            ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, false);
+        }
     }
 }
 
@@ -9481,7 +9715,7 @@ static void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx
     }
 }
 
-static bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, ggml_type kv_type) {
+static bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, ggml_type kv_type, bool sparse) {
     GGML_UNUSED(f32acc);
     // Needs to be kept up to date on shader changes
     const uint32_t wg_size = params.workgroup_size;
@@ -9531,7 +9765,8 @@ static bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, con
         kblocksh_size = 0;
     }
 
-    const uint32_t total_size = tmpsh + tmpshv4 + masksh + Qf + kvsh + kblocksh_size;
+    const uint32_t sp_idx_sh = sparse ? Bc * (uint32_t) sizeof(uint32_t) : (uint32_t) sizeof(uint32_t);
+    const uint32_t total_size = tmpsh + tmpshv4 + masksh + Qf + kvsh + kblocksh_size + sp_idx_sh;
     const bool supported = total_size <= device->properties.limits.maxComputeSharedMemorySize;
 
     VK_LOG_DEBUG("ggml_vk_flash_attn_scalar_shmem_support(HSK=" << hsk << ", HSV=" << hsv << ", mmq=" << mmq << ", total_size=" << total_size << ", supported=" << supported);
@@ -9539,7 +9774,7 @@ static bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, con
     return supported;
 }
 
-static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc) {
+static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, bool sparse) {
     // Needs to be kept up to date on shader changes
     const uint32_t Br = params.block_rows;
     const uint32_t Bc = params.block_cols;
@@ -9559,27 +9794,47 @@ static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, co
     const uint32_t qstride = hsk_pad / 4 + 2;
     const uint32_t Qf = Br * qstride * f16vec4;
 
-    const uint32_t psh_stride = Br / 4 + 2;
+    const uint32_t psh_stride = (hsk > 256) ? (Br / 4) : (Br / 4 + 2);
     const uint32_t Psh = Bc * psh_stride * f16vec4;
 
     const uint32_t sfshstride = (hsk <= 128) ? (Br + 8) : Br;
     const uint32_t sfsh = Bc * sfshstride * acctype;
 
     const uint32_t kvshstride = (params.shmem_staging ? std::max(hsk_pad, hsv_pad) : MatBr) / 4 + 2;
-    const uint32_t vsh_stride = MatBc / 4 * row_split;
-    const uint32_t ksh = ((kvshstride >= vsh_stride) ? (Bc * kvshstride) : (Bc * vsh_stride)) * f16vec4;
-
+    const uint32_t vsh_stride = MatBc / 4 * row_split + 2;
     const uint32_t osh_stride = params.row_split * MatBr / 4;
     const uint32_t pvsh = MatBc * osh_stride * f16vec4;
+    const uint32_t k_or_v_bytes = (params.shmem_staging ? (Bc * kvshstride) : (Bc * vsh_stride)) * f16vec4;
+    const uint32_t ksh = std::max(k_or_v_bytes, sfsh);
 
     const uint32_t slope = Br * acctype;
+    const uint32_t sp_idx_sh = sparse ? Bc * (uint32_t) sizeof(uint32_t) : (uint32_t) sizeof(uint32_t);
+    const uint32_t sp_mask_sh = sparse ? Bc * (uint32_t) sizeof(ggml_fp16_t) : (uint32_t) sizeof(ggml_fp16_t);
 
-    const uint32_t total_size = tmpsh + Qf + Psh + sfsh + ksh + pvsh + slope;
+    const uint32_t total_size = tmpsh + Qf + Psh + ksh + pvsh + slope + sp_idx_sh + sp_mask_sh;
     const bool supported = total_size <= device->properties.limits.maxComputeSharedMemorySize;
 
     VK_LOG_DEBUG("ggml_vk_flash_attn_coopmat_shmem_support(HSK=" << hsk << ", HSV=" << hsv << ", f32acc=" << f32acc << ", total_size=" << total_size << ", supported=" << supported);
 
     return supported;
+}
+
+static constexpr uint64_t VK_FA_SPARSE_MAX_BYTES = 256ULL * 1024 * 1024;
+
+static uint32_t ggml_vk_flash_attn_sparse_n_kv_max(const vk_device & device, const ggml_tensor * k, const ggml_tensor * mask, const ggml_tensor * dst) {
+    if (!mask || !device->pipeline_fa_sparse_idx ||
+        !device->subgroup_arithmetic || !device->subgroup_shuffle || !device->subgroup_vote || !device->subgroup_require_full_support) {
+        return 0;
+    }
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+    const int64_t kv = k->ne[1];
+    if (n_kv_max <= 0 || kv < 64 || (int64_t) n_kv_max * 2 > kv) {
+        return 0;
+    }
+    if (mask->ne[0] != kv || !ggml_is_contiguous(mask)) {
+        return 0;
+    }
+    return (uint32_t) n_kv_max;
 }
 
 // One dispatch of a flash attention over the query rows that q, mask and dst hold. n_rows_all is the row count of the
@@ -9646,13 +9901,39 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
 
     const bool f32acc = !ctx->device->fp16 || dst->op_params[3] == GGML_PREC_F32;
 
-    // For scalar/coopmat1 FA, we can use the "large" size to accommodate qga.
+    const uint32_t sparse_n_kv_max = ggml_vk_flash_attn_sparse_n_kv_max(ctx->device, k, mask, dst);
+    const uint64_t sp_stride = sparse_n_kv_max > 0 ? ROUNDUP_POW2((uint64_t) sparse_n_kv_max + 4, 4) : 0;
+    const uint64_t sparse_buf_size = sparse_n_kv_max > 0
+        ? (4ULL + (uint64_t) neq1 * nem2 * nem3 * sp_stride) * sizeof(uint32_t)
+        : 0;
+    const uint64_t max_sparse_bytes = std::min<uint64_t>(VK_FA_SPARSE_MAX_BYTES, ctx->device->properties.limits.maxStorageBufferRange);
+    const bool use_sparse = sparse_n_kv_max > 0 && sparse_buf_size <= max_sparse_bytes;
+    const uint32_t effective_kv = use_sparse ? sparse_n_kv_max : KV;
+
+    // For scalar/coopmat1 FA, we can use the "large" size to accommodate gqa.
     // For coopmat2 FA, we always use the small size (which is still pretty large for gqa).
-    vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 512, KV, k->type, f32acc);
+    vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 512, effective_kv, k->type, f32acc, use_sparse);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
-    if (N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
-        qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
+    if (use_sparse) {
+        if (qk_ratio > 1 && qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
+            // Group up to max_gqa heads sharing the same KV head and query token so all
+            // Br rows in a workgroup share one compacted KV index list.
+            uint32_t best_gqa = 1;
+            for (uint32_t g = std::min(qk_ratio, max_gqa); g > 1; --g) {
+                if (qk_ratio % g == 0) {
+                    best_gqa = g;
+                    break;
+                }
+            }
+            if (best_gqa > 1) {
+                gqa_ratio = best_gqa;
+                N = gqa_ratio;
+                workgroups_y /= gqa_ratio;
+            }
+        }
+    } else if (N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
+               qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
         // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
         // and change addressing calculations to index Q's dimension 2.
@@ -9661,9 +9942,32 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
         workgroups_y /= gqa_ratio;
     }
     // the rows the pipeline, its tiles and the KV split are chosen for (ggml_vk_flash_attn_rows)
-    const uint32_t N_all = gqa_ratio > 1 ? N : n_rows_all;
+    // In sparse mode without GQA head grouping, each query row has its own compacted KV list,
+    // so force Br=1 (scalar) by passing N_all=1 to get_fa_tuning_params.
+    uint32_t N_all = gqa_ratio > 1 ? N : (use_sparse ? 1u : n_rows_all);
 
-    tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N_all, KV, k->type, f32acc);
+    tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N_all, effective_kv, k->type, f32acc, use_sparse);
+    if (use_sparse && gqa_ratio > tuning_params.block_rows) {
+        workgroups_y = (uint32_t) neq2;
+        gqa_ratio = 1;
+        for (uint32_t g = std::min(qk_ratio, tuning_params.block_rows); g > 1; --g) {
+            if (qk_ratio % g == 0) {
+                gqa_ratio = g;
+                break;
+            }
+        }
+        if (gqa_ratio > 1) {
+            N = gqa_ratio;
+            workgroups_y /= gqa_ratio;
+            N_all = gqa_ratio;
+        } else {
+            N = (uint32_t) neq1;
+            N_all = 1u;
+        }
+        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N_all, effective_kv, k->type, f32acc, use_sparse);
+    }
+    GGML_ASSERT(gqa_ratio == 1 || gqa_ratio <= tuning_params.block_rows);
+    GGML_ASSERT(!use_sparse || gqa_ratio > 1 || tuning_params.block_rows == 1);
 
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
     uint32_t k_stride = (uint32_t)(nbk1 / ggml_type_size(k->type));
@@ -9678,7 +9982,9 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     }
 
     const uint32_t alignment = tuning_params.block_cols;
-    bool aligned = (KV % alignment) == 0 &&
+    // Sparse compaction has runtime per-row sp_nkv counts that may not divide Bc, so always bounds-check KV.
+    bool aligned = !use_sparse &&
+                   (KV % alignment) == 0 &&
                    // the "aligned" shader variant will forcibly align strides, for performance
                    (q_stride & 7) == 0 && (k_stride & 7) == 0 && (v_stride & 7) == 0;
 
@@ -9700,9 +10006,9 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     }
 
     // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
-    bool use_mask_opt = mask && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16;
+    bool use_mask_opt = !use_sparse && mask && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16;
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
-                                                                   mask != nullptr, use_mask_opt, logit_softcap != 0);
+                                                                   mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse);
 
     vk_pipeline pipeline = nullptr;
 
@@ -9721,7 +10027,7 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     // Compile early to initialize wg_denoms.
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
-    uint32_t split_kv = KV;
+    uint32_t split_kv = effective_kv;
     uint32_t split_k = 1;
 
     // Intel Alchemist prefers more workgroups
@@ -9735,11 +10041,11 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
 
     GGML_ASSERT(Br == pipeline->wg_denoms[0]);
     const uint32_t Tr = CEIL_DIV(N, Br);
-    const uint32_t Tr_all = CEIL_DIV(N_all, Br);
+    const uint32_t Tr_all = CEIL_DIV(gqa_ratio > 1 ? N : n_rows_all, Br);
 
     // Try to use split_k when KV is large enough to be worth the overhead.
-    if (gqa_ratio > 1 && workgroups_x <= Br) {
-        split_k = shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z);
+    if (gqa_ratio > 1 && n_rows_all <= Br) {
+        split_k = shader_core_count * 2 / (n_rows_all * workgroups_y * workgroups_z);
     } else if (gqa_ratio <= 1) {
         uint32_t total_wgs_no_split = Tr_all * workgroups_y * workgroups_z;
         if (total_wgs_no_split < shader_core_count * 2) {
@@ -9750,8 +10056,8 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     if (split_k > 1) {
         // Try to evenly split KV into split_k chunks, but it needs to be a multiple
         // of "align", so recompute split_k based on that.
-        split_kv = ROUNDUP_POW2(std::max(1u, KV / split_k), alignment);
-        split_k = CEIL_DIV(KV, split_kv);
+        split_kv = ROUNDUP_POW2(std::max(1u, effective_kv / split_k), alignment);
+        split_k = CEIL_DIV(effective_kv, split_kv);
     }
 
     // Reserve space for split_k temporaries. For each split x batch, we need to store the O matrix (D x ne1)
@@ -9771,7 +10077,17 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     const uint64_t mask_opt_size = sizeof(uint32_t) * mask_opt_num_dwords * CEIL_DIV(nem1, Br) * nem2 * nem3;
 
     vk_pipeline pipeline_fa_mask_opt = nullptr;
-    if (use_mask_opt) {
+    if (use_sparse) {
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_fa_sparse_idx, 1);
+
+        if (ctx->prealloc_size_y < sparse_buf_size) {
+            ctx->prealloc_size_y = sparse_buf_size;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        if (ctx->prealloc_y_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+    } else if (use_mask_opt) {
         std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
         auto &pipelines = ctx->device->pipeline_fa_mask_opt;
         auto it = pipelines.find({Br, Bc});
@@ -9803,11 +10119,29 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
     vk_subbuffer mask_buf = mask ? ggml_vk_tensor_subbuffer(ctx, mask) : q_buf;
     vk_subbuffer sinks_buf = sinks ? ggml_vk_tensor_subbuffer(ctx, sinks) : q_buf;
-    vk_subbuffer mask_opt_buf = use_mask_opt ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
+    vk_subbuffer mask_opt_buf = (use_mask_opt || use_sparse) ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
 
     uint32_t mask_n_head_log2 = ((sinks != nullptr) << 24) | n_head_log2;
 
-    if (use_mask_opt)
+    if (use_sparse)
+    {
+        const vk_op_flash_attn_sparse_idx_push_constants sp_pc = {
+            KV,
+            (uint32_t) neq1,
+            nem2,
+            (uint32_t) (mask->nb[1] / sizeof(ggml_fp16_t)),
+            (uint32_t) (mask->nb[2] / sizeof(ggml_fp16_t)),
+            (uint32_t) (mask->nb[3] / sizeof(ggml_fp16_t)),
+            sparse_n_kv_max,
+            (uint32_t) sp_stride,
+        };
+
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_sparse_idx,
+                                  { mask_buf, mask_opt_buf }, sp_pc,
+                                  { (uint32_t) neq1, nem2, nem3 });
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+    else if (use_mask_opt)
     {
         const vk_op_flash_attn_mask_opt_push_constants opt_pc = {
             nem0,
@@ -9858,9 +10192,16 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
         }
 
         vk_subbuffer split_k_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-                                    {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf},
-                                    pc, { dispatch_x, workgroups_y, workgroups_z });
+        if (use_sparse && gqa_ratio > 1 && qk_ratio > gqa_ratio) {
+            // Schedule all head-groups sharing the same KV head and query token along X for L2/L3 locality.
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                        {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf},
+                                        pc, { workgroups_y * pipeline->wg_denoms[0], split_k * (uint32_t) neq1, workgroups_z });
+        } else {
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                        {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf},
+                                        pc, { dispatch_x, workgroups_y, workgroups_z });
+        }
 
         ggml_vk_sync_buffers(ctx, subctx);
         const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3, split_k, (sinks != nullptr) };
@@ -9869,13 +10210,25 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
                                     pc2, { (uint32_t)ne1, HSV, (uint32_t)(ne2 * ne3) });
         ctx->prealloc_split_k_need_sync = true;
     } else {
-        if (gqa_ratio > 1) {
-            // When using gqa, we want one actual workgroup per batch, so cancel out wg_denoms
-            workgroups_x *= pipeline->wg_denoms[0];
+        if (use_sparse && gqa_ratio > 1 && qk_ratio > gqa_ratio) {
+            // Schedule all head-groups sharing the same KV head and query token along X for L2/L3 locality.
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                        {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf},
+                                        pc, { workgroups_y * pipeline->wg_denoms[0], workgroups_x, workgroups_z });
+        } else {
+            if (gqa_ratio > 1) {
+                // When using gqa, we want one actual workgroup per batch, so cancel out wg_denoms
+                workgroups_x *= pipeline->wg_denoms[0];
+            }
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                        {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf},
+                                        pc, { workgroups_x, workgroups_y, workgroups_z });
         }
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-                                    {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf},
-                                    pc, { workgroups_x, workgroups_y, workgroups_z });
+    }
+    if (use_mask_opt || use_sparse) {
+        ctx->prealloc_y_need_sync = true;
+        ctx->prealloc_y_last_tensor_used = nullptr;
+        ctx->prealloc_y_last_pipeline_used = nullptr;
     }
 }
 
@@ -9915,18 +10268,6 @@ static int64_t ggml_vk_rows_in_binding(const vk_device & device, const ggml_tens
     return one > range ? 0 : 1 + (int64_t) ((range - one) / t->nb[dim]);
 }
 
-// rows [r0, r0 + rows) of t along dim, as a tensor at the same place in the same buffer
-static ggml_tensor ggml_vk_row_range(const ggml_tensor * t, int dim, int64_t r0, int64_t rows) {
-    ggml_tensor range = *t;
-    const size_t offset = (size_t) r0 * t->nb[dim];
-    range.ne[dim] = rows;
-    range.data = (char *) t->data + offset;
-    if (t->view_src) {
-        range.view_offs += offset;
-    }
-    return range;
-}
-
 static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
     const int64_t N = q->ne[1];
     if (ggml_vk_flash_attn_row_ranges(ctx->device, q, mask, dst)) {
@@ -9936,13 +10277,34 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         if (mask) {
             fit = std::min(fit, ggml_vk_rows_in_binding(ctx->device, mask, 1) - mask_pad);
         }
-        if (fit < N) {
-            const int64_t max_rows = fit / VK_FA_ROW_GRANULE * VK_FA_ROW_GRANULE; // at least two granules (supports_op)
+        const uint32_t sparse_n_kv_max = ggml_vk_flash_attn_sparse_n_kv_max(ctx->device, k, mask, dst);
+        if (sparse_n_kv_max > 0) {
+            const uint64_t sp_stride = ROUNDUP_POW2((uint64_t) sparse_n_kv_max + 4, 4);
+            const uint64_t max_sp_bytes = std::min<uint64_t>(VK_FA_SPARSE_MAX_BYTES, ctx->device->properties.limits.maxStorageBufferRange);
+            const int64_t sp_fit = (max_sp_bytes > 16) ? (int64_t) ((max_sp_bytes / sizeof(uint32_t) - 4) / sp_stride) : 0;
+            if (sp_fit >= VK_FA_ROW_GRANULE) {
+                fit = std::min(fit, sp_fit);
+            }
+        }
+        // Upper bound on FLOPs per query row; sparse attention bounds KV by n_kv_max.
+        int64_t work_fit = N;
+        const uint64_t eff_kv = sparse_n_kv_max > 0 ? (uint64_t) sparse_n_kv_max : (uint64_t) k->ne[1];
+        const uint64_t flops_per_row = 2ULL * eff_kv * (uint64_t) q->ne[2] * (uint64_t) (k->ne[0] + v->ne[0]);
+        if (!vk_perf_logger_enabled && flops_per_row > 0) {
+            const uint64_t max_flops = ctx->device->max_flops_per_submit;
+            if ((uint64_t) N > max_flops / flops_per_row) {
+                work_fit = std::max<int64_t>(VK_FA_ROW_GRANULE, (int64_t) (max_flops / flops_per_row));
+            }
+        }
+        const int64_t limit = std::min(fit, work_fit);
+        if (limit < N) {
+            const int64_t max_rows = limit / VK_FA_ROW_GRANULE * VK_FA_ROW_GRANULE; // at least one granule
             const int64_t ranges = (N + max_rows - 1) / max_rows;
             const int64_t rows = ((N + ranges - 1) / ranges + VK_FA_ROW_GRANULE - 1) / VK_FA_ROW_GRANULE * VK_FA_ROW_GRANULE;
             for (int64_t r0 = 0; r0 < N; r0 += rows) {
                 const int64_t r1 = std::min(N, r0 + rows);
                 if (r0 > 0) {
+                    ggml_vk_flush_compute_paced(ctx, subctx);
                     // the range before reads what this range's mask_opt pass rewrites
                     ggml_vk_sync_buffers(ctx, subctx);
                 }
@@ -10052,7 +10414,27 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         }
         case GGML_OP_MUL:
         {
-            auto pipelines = ggml_are_same_shape(src0, src1) ? ctx->device->pipeline_mul_norepeat : ctx->device->pipeline_mul;
+            const bool norepeat = ggml_are_same_shape(src0, src1);
+            if (ctx->fused_unary_mul_op != 0) {
+                vk_unary_mul_pipeline_state state {
+                    ctx->fused_unary_mul_op,
+                    ctx->fused_unary_mul_rhs ? 1u : 0u,
+                    norepeat ? 1u : 0u,
+                    src0->type == GGML_TYPE_F16 ? 1u : 0u,
+                    src1->type == GGML_TYPE_F16 ? 1u : 0u,
+                    dst->type == GGML_TYPE_F16 ? 1u : 0u,
+                };
+                std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
+                auto & pipelines = ctx->device->pipeline_unary_mul;
+                auto it = pipelines.find(state);
+                if (it != pipelines.end()) {
+                    return it->second;
+                }
+                vk_pipeline pipeline = std::make_shared<vk_pipeline_struct>();
+                pipelines[state] = pipeline;
+                return pipeline;
+            }
+            auto pipelines = norepeat ? ctx->device->pipeline_mul_norepeat : ctx->device->pipeline_mul;
             return pipelines[src0->type == GGML_TYPE_F16][src1->type == GGML_TYPE_F16][dst->type == GGML_TYPE_F16];
         }
         case GGML_OP_DIV:
@@ -10070,14 +10452,32 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         }
         return nullptr;
     case GGML_OP_CONCAT:
-        if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-            return ctx->device->pipeline_concat_f32;
-        }
-        if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
-            return ctx->device->pipeline_concat_f16;
-        }
-        if (src0->type == GGML_TYPE_I32 && src1->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_I32) {
-            return ctx->device->pipeline_concat_i32;
+        if (src0->type == src1->type && src0->type == dst->type) {
+            const size_t elem_size = ggml_type_size(dst->type);
+            const int dim = ggml_get_op_params_i32(dst, 0);
+            const bool transpose_src1 = dim == 0 &&
+                dst->nb[0] == elem_size &&
+                src1->nb[1] == elem_size &&
+                src1->nb[0] > elem_size &&
+                src1->ne[0] >= 16 &&
+                src1->ne[1] >= 16;
+            if (transpose_src1) {
+                if (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_I32) {
+                    return ctx->device->pipeline_concat_transpose_32;
+                }
+                if (dst->type == GGML_TYPE_F16) {
+                    return ctx->device->pipeline_concat_transpose_16;
+                }
+            }
+            if (dst->type == GGML_TYPE_F32) {
+                return ctx->device->pipeline_concat_f32;
+            }
+            if (dst->type == GGML_TYPE_F16) {
+                return ctx->device->pipeline_concat_f16;
+            }
+            if (dst->type == GGML_TYPE_I32) {
+                return ctx->device->pipeline_concat_i32;
+            }
         }
         return nullptr;
     case GGML_OP_UPSCALE:
@@ -10503,8 +10903,18 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         }
         return nullptr;
     case GGML_OP_SSM_CONV:
-        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-            return ctx->device->pipeline_ssm_conv_f32;
+        if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            const int silu = ctx->num_additional_fused_ops > 0 ? 1 : 0;
+            const uint32_t nc = (uint32_t)src1->ne[0];
+            const uint32_t nr = (uint32_t)src0->ne[1];
+            const uint32_t n_t = (uint32_t)dst->ne[1];
+            if (n_t >= 8 && nc >= 1 && nc <= 8 &&
+                src0->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+                CEIL_DIV(nr, 32u) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
+                CEIL_DIV(n_t, 32u) <= ctx->device->properties.limits.maxComputeWorkGroupCount[1]) {
+                return ctx->device->pipeline_ssm_conv_tiled_f32[silu];
+            }
+            return ctx->device->pipeline_ssm_conv_f32[silu];
         }
         return nullptr;
     case GGML_OP_OPT_STEP_ADAMW:
@@ -10785,7 +11195,11 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
             // Run one element per thread, 128 threads per workgroup
             elements = { (uint32_t)CEIL_DIV(ne00, 128), 1, 1 };
         } else {
-            elements = { (uint32_t)ne01, (uint32_t)ne02, (uint32_t)ne03 };
+            elements = {
+                std::min((uint32_t)ne01, ctx->device->properties.limits.maxComputeWorkGroupCount[0]),
+                std::min((uint32_t)ne02, ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
+                std::min((uint32_t)ne03, ctx->device->properties.limits.maxComputeWorkGroupCount[2]),
+            };
         }
         break;
 
@@ -10799,7 +11213,11 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
             elements = { num_groups * (uint32_t)src0->ne[3], 1, 1 };
         } break;
     case GGML_OP_DIAG_MASK_INF:
-        elements = { (uint32_t)ggml_nrows(src0), (uint32_t)ne00, 1 };
+        elements = {
+            std::min((uint32_t)ggml_nrows(src0), ctx->device->properties.limits.maxComputeWorkGroupCount[0]),
+            (uint32_t)ne00,
+            1,
+        };
         break;
     case GGML_OP_ROPE:
     case GGML_OP_ROPE_BACK:
@@ -10952,7 +11370,9 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
             }
 
             if (pipeline == ctx->device->pipeline_cpy_transpose_32 ||
-                pipeline == ctx->device->pipeline_cpy_transpose_16) {
+                pipeline == ctx->device->pipeline_cpy_transpose_16 ||
+                pipeline == ctx->device->pipeline_concat_transpose_32 ||
+                pipeline == ctx->device->pipeline_concat_transpose_16) {
                 // 32x32 tiles
                 elements[0] = (uint32_t)CEIL_DIV(dst->ne[0], 32);
                 elements[1] = (uint32_t)CEIL_DIV(dst->ne[1], 32);
@@ -10964,7 +11384,11 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
         } break;
     case GGML_OP_ADD_ID:
         {
-            elements = { (uint32_t)ne01, (uint32_t)ne02, 1 };
+            elements = {
+                std::min((uint32_t)ne01, ctx->device->properties.limits.maxComputeWorkGroupCount[0]),
+                std::min((uint32_t)ne02, ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
+                1,
+            };
         } break;
     case GGML_OP_SET_ROWS:
         {
@@ -10989,10 +11413,18 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
         elements = { (uint32_t)dst->ne[2], 1, 1 };
         break;
     case GGML_OP_DSV4_HC_PRE:
-        elements = { (uint32_t)dst->ne[0], (uint32_t)dst->ne[1], 1 };
+        elements = {
+            (uint32_t)dst->ne[0],
+            std::min((uint32_t)dst->ne[1], ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
+            1,
+        };
         break;
     case GGML_OP_DSV4_HC_POST:
-        elements = { (uint32_t)dst->ne[0], (uint32_t)dst->ne[1], (uint32_t)dst->ne[2] };
+        elements = {
+            (uint32_t)dst->ne[0],
+            (uint32_t)dst->ne[1],
+            std::min((uint32_t)dst->ne[2], ctx->device->properties.limits.maxComputeWorkGroupCount[2]),
+        };
         break;
     case GGML_OP_SSM_CONV:
         {
@@ -11000,6 +11432,10 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
             const uint32_t n_t = dst->ne[1];
             const uint32_t n_s = dst->ne[2];
             elements = { nr, n_t, n_s };
+            if (pipeline == ctx->device->pipeline_ssm_conv_f32[0] ||
+                pipeline == ctx->device->pipeline_ssm_conv_f32[1]) {
+                elements[1] = std::min(elements[1], ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
+            }
         }
         break;
     default:
@@ -11245,6 +11681,19 @@ static void ggml_vk_mul(ggml_backend_vk_context * ctx, vk_context& subctx, const
     });
 }
 
+static void ggml_vk_unary_mul(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * unary = cgraph->nodes[node_idx];
+    ggml_tensor * mul = cgraph->nodes[node_idx + 1];
+    const bool unary_rhs = (mul->src[1] == unary);
+    const ggml_tensor * src0 = unary_rhs ? mul->src[0] : unary->src[0];
+    const ggml_tensor * src1 = unary_rhs ? unary->src[0] : mul->src[1];
+    ctx->fused_unary_mul_op = vk_unary_mul_op_from_ggml(ggml_get_unary_op(unary));
+    ctx->fused_unary_mul_rhs = unary_rhs;
+    ggml_vk_mul(ctx, subctx, src0, src1, mul);
+    ctx->fused_unary_mul_op = 0;
+    ctx->fused_unary_mul_rhs = false;
+}
+
 static void ggml_vk_div(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const uint32_t src0_type_size = ggml_type_size(src0->type);
     const uint32_t src1_type_size = ggml_type_size(src1->type);
@@ -11268,6 +11717,7 @@ static void ggml_vk_add_id(ggml_backend_vk_context * ctx, vk_context& subctx, co
     ggml_vk_op_f32<vk_op_add_id_push_constants>(ctx, subctx, src0, src1, src2, nullptr, dst, GGML_OP_ADD_ID, {
         (uint32_t)dst->ne[0],
         (uint32_t)dst->ne[1],
+        (uint32_t)dst->ne[2],
         (uint32_t)src0->nb[1] / src0_type_size,
         (uint32_t)src0->nb[2] / src0_type_size,
         (uint32_t)src1->nb[1] / src1_type_size,
@@ -11408,8 +11858,20 @@ static void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& s
         scale
     };
 
+    const uint32_t base_tokens_per_submit = ctx->device->uma ? 2048u : 8192u;
+    const uint64_t gdn_flops_per_tok = 6ULL * (uint64_t) S_v * (uint64_t) S_v * (uint64_t) H * (uint64_t) n_seqs;
+    uint32_t tokens_per_submit = base_tokens_per_submit;
+    if (gdn_flops_per_tok > 0) {
+        const uint64_t budget_toks = ctx->device->max_flops_per_submit / gdn_flops_per_tok;
+        const uint32_t aligned_toks = (uint32_t) std::min<uint64_t>(base_tokens_per_submit, std::max<uint64_t>(chunk, (budget_toks / chunk) * chunk));
+        tokens_per_submit = aligned_toks;
+    }
+
     for (uint32_t t0 = 0; t0 < n_tokens; t0 += chunk) {
         if (t0 > 0) {
+            if ((t0 % tokens_per_submit) == 0) {
+                ggml_vk_flush_compute_paced(ctx, subctx);
+            }
             // this dispatch reads the state the one before wrote
             ggml_vk_sync_buffers(ctx, subctx);
         }
@@ -11459,11 +11921,21 @@ static void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, 
     vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, src0, src1, src2, dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
 
-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    const uint32_t base_tokens_per_submit = ctx->device->uma ? 2048u : 8192u;
+    const uint32_t d_state = src0->ne[0];
+    const uint64_t scan_flops_per_tok = 4ULL * (uint64_t) d_state * (uint64_t) head_dim * (uint64_t) n_head * (uint64_t) n_seq;
+    uint32_t tokens_per_submit = base_tokens_per_submit;
+    if (!vk_perf_logger_enabled && scan_flops_per_tok > 0) {
+        const uint64_t budget_toks = ctx->device->max_flops_per_submit / scan_flops_per_tok;
+        tokens_per_submit = (uint32_t) std::min<uint64_t>(base_tokens_per_submit, std::max<uint64_t>(16u, budget_toks));
+    }
+
+    const uint32_t n_chunks = n_tok > 0 ? CEIL_DIV(n_tok, tokens_per_submit) : 1u;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, n_chunks);
 
     const int64_t s_off = ggml_nelements(src1) * sizeof(float);
 
-    const vk_op_ssm_scan_push_constants pc = {
+    vk_op_ssm_scan_push_constants pc = {
         (uint32_t)src0->nb[2], (uint32_t)src0->nb[3],
         (uint32_t)src1->nb[2], (uint32_t)src1->nb[3],
         (uint32_t)src2->nb[1], (uint32_t)src2->nb[2],
@@ -11471,7 +11943,8 @@ static void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, 
         (uint32_t)src4->nb[2], (uint32_t)src4->nb[3],
         (uint32_t)src5->nb[2], (uint32_t)src5->nb[3],
         (uint32_t)s_off,
-        n_head, head_dim, n_group, n_tok
+        n_head, head_dim, n_group, n_tok,
+        0, n_tok
     };
 
     vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
@@ -11482,20 +11955,36 @@ static void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, 
 
     std::array<uint32_t, 3> elements;
 
-    const uint32_t d_state = src0->ne[0];
     uint32_t num_subgroups = d_state / ctx->device->subgroup_size;
     const uint32_t num_workgroups_x = CEIL_DIV(n_head * head_dim, num_subgroups);
     const uint32_t num_workgroups_y = n_seq;
     elements = { num_workgroups_x, num_workgroups_y, 1 };
 
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-        {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], src_buf[6], dst_buf},
-        pc, elements);
+    if (n_tok == 0) {
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+            {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], src_buf[6], dst_buf},
+            pc, elements);
+        return;
+    }
+
+    for (uint32_t t0 = 0; t0 < n_tok; t0 += tokens_per_submit) {
+        if (t0 > 0) {
+            ggml_vk_flush_compute_paced(ctx, subctx);
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        pc.t_begin = t0;
+        pc.t_end = std::min(n_tok, t0 + tokens_per_submit);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+            {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], src_buf[6], dst_buf},
+            pc, elements);
+    }
 }
 
-static void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
-    const ggml_tensor * src0 = dst->src[0];
-    const ggml_tensor * src1 = dst->src[1];
+static void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * conv = cgraph->nodes[node_idx];
+    ggml_tensor * dst = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+    const ggml_tensor * src0 = conv->src[0];
+    const ggml_tensor * src1 = conv->src[1];
 
     ggml_vk_op_f32<vk_op_ssm_conv_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_SSM_CONV, {
         (uint32_t)src0->nb[1], (uint32_t)src0->nb[2],
@@ -11740,11 +12229,13 @@ static void ggml_vk_dsv4_hc(ggml_backend_vk_context * ctx, vk_context& subctx, g
             p.hc = (uint32_t)src0->ne[1];
             p.flag = (uint32_t)ggml_get_op_params_i32(dst, 1);
             p.param = ggml_get_op_params_f32(dst, 0);
+            p.n_tok = (uint32_t)dst->ne[1];
             break;
         default:
             p.ne0 = (uint32_t)dst->ne[0];
             p.hc = (uint32_t)src1->ne[1];
             p.flag = src3 != nullptr;
+            p.n_tok = (uint32_t)dst->ne[2];
             break;
     }
     const ggml_tensor * tensors[5] = { src0, src1, src2, src3, dst };
@@ -11992,7 +12483,11 @@ static void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, 
         }
 
         std::array<uint32_t, 3> elements;
-        elements = { (uint32_t)rms->src[0]->ne[1], (uint32_t)rms->src[0]->ne[2], (uint32_t)rms->src[0]->ne[3] };
+        elements = {
+            std::min((uint32_t)rms->src[0]->ne[1], ctx->device->properties.limits.maxComputeWorkGroupCount[0]),
+            std::min((uint32_t)rms->src[0]->ne[2], ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
+            std::min((uint32_t)rms->src[0]->ne[3], ctx->device->properties.limits.maxComputeWorkGroupCount[2]),
+        };
 
         static_assert(max_tensors == 7);
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
@@ -12083,7 +12578,9 @@ static void ggml_vk_glu(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
 static void ggml_vk_diag_mask_inf(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     int32_t * op_params = (int32_t *)dst->op_params;
-    ggml_vk_op_f32<vk_op_diag_mask_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_DIAG_MASK_INF, { (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], op_params[0] });
+    ggml_vk_op_f32<vk_op_diag_mask_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_DIAG_MASK_INF, {
+        (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], op_params[0], (uint32_t)ggml_nrows(src0)
+    });
 }
 
 static void ggml_vk_row_mask(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
@@ -12164,12 +12661,7 @@ static void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { mask_buf, top_k_buf, score_buf, blocks_buf, extra_buf, dst_buf }, pc, elements);
 }
 
-static void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
-    const ggml_tensor * q = dst->src[0];
-    const ggml_tensor * k = dst->src[1];
-    const ggml_tensor * w = dst->src[2];
-    const ggml_tensor * m = dst->src[3];
-
+static void ggml_vk_lightning_indexer_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * w, const ggml_tensor * m, ggml_tensor * dst) {
     const uint32_t n_embd   = (uint32_t)q->ne[0];
     const uint32_t n_head   = (uint32_t)q->ne[1];
     const uint32_t n_tokens = (uint32_t)q->ne[2];
@@ -12254,6 +12746,44 @@ static void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context&
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { q_buf, k_buf, w_buf, m_buf, d_buf }, pc, elements);
+}
+
+static void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * w = dst->src[2];
+    const ggml_tensor * m = dst->src[3];
+
+    static constexpr int64_t VK_LI_TOK_GRANULE = 32;
+    const int64_t n_tokens = q->ne[2];
+    const uint64_t flops_per_tok = 2ULL * (uint64_t) k->ne[2] * (uint64_t) q->ne[1] * (uint64_t) q->ne[0];
+    const uint64_t max_flops = ctx->device->max_flops_per_submit;
+
+    if (!vk_perf_logger_enabled &&
+        q->ne[3] == 1 && dst->ne[3] == 1 &&
+        n_tokens >= 2 * VK_LI_TOK_GRANULE &&
+        w->ne[1] == n_tokens && m->ne[1] >= n_tokens &&
+        flops_per_tok > 0 &&
+        (uint64_t) n_tokens > max_flops / flops_per_tok) {
+        const int64_t max_toks = std::max<int64_t>(VK_LI_TOK_GRANULE,
+            (int64_t) (max_flops / flops_per_tok) / VK_LI_TOK_GRANULE * VK_LI_TOK_GRANULE);
+        const int64_t chunks = (n_tokens + max_toks - 1) / max_toks;
+        const int64_t toks = ((n_tokens + chunks - 1) / chunks + VK_LI_TOK_GRANULE - 1) / VK_LI_TOK_GRANULE * VK_LI_TOK_GRANULE;
+        for (int64_t t0 = 0; t0 < n_tokens; t0 += toks) {
+            const int64_t t1 = std::min(n_tokens, t0 + toks);
+            if (t0 > 0) {
+                ggml_vk_flush_compute_paced(ctx, subctx);
+            }
+            ggml_tensor q_r = ggml_vk_row_range(q, 2, t0, t1 - t0);
+            ggml_tensor w_r = ggml_vk_row_range(w, 1, t0, t1 - t0);
+            ggml_tensor m_r = ggml_vk_row_range(m, 1, t0, t1 - t0);
+            ggml_tensor d_r = ggml_vk_row_range(dst, 1, t0, t1 - t0);
+            ggml_vk_lightning_indexer_rows(ctx, subctx, &q_r, k, &w_r, &m_r, &d_r);
+        }
+        return;
+    }
+
+    ggml_vk_lightning_indexer_rows(ctx, subctx, q, k, w, m, dst);
 }
 
 static void ggml_vk_soft_max(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, ggml_tensor * dst) {
@@ -13934,7 +14464,7 @@ static void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_contex
     }
 }
 
-static void ggml_vk_compute_forward(ggml_backend_vk_context* ctx, ggml_cgraph * cgraph, ggml_tensor* tensor, int tensor_idx, bool almost_ready);
+static void ggml_vk_compute_forward(ggml_backend_vk_context* ctx, ggml_cgraph * cgraph, ggml_tensor* tensor, int tensor_idx, bool almost_ready, bool pace_submit = false);
 
 // a source the op writes in place: the planes of ggml_gated_delta_net_planes
 static bool ggml_vk_src_written(const ggml_tensor * node, uint32_t i) {
@@ -13943,7 +14473,7 @@ static bool ggml_vk_src_written(const ggml_tensor * node, uint32_t i) {
 
 // Returns true if node has enqueued work into the queue, false otherwise
 // If submit is true the current all operations queued so far are being submitted to Vulkan to overlap cmdlist creation and GPU execution.
-static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit){
+static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit, bool pre_flush = false, bool pace_submit = false){
     ggml_tensor * node = cgraph->nodes[node_idx];
     if (ggml_is_empty(node) || ggml_op_is_empty(node->op) || !node->buffer) {
         return false;
@@ -13976,6 +14506,10 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
     }
 
     vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+
+    if (pre_flush) {
+        ggml_vk_flush_compute_paced(ctx, compute_ctx);
+    }
 
     {
         // This logic detects dependencies between modes in the graph and calls ggml_vk_sync_buffers
@@ -14237,6 +14771,10 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
             ggml_vk_topk_moe(ctx, compute_ctx, cgraph, node_idx);
             break;
         }
+        if (ctx->num_additional_fused_ops > 0) {
+            ggml_vk_unary_mul(ctx, compute_ctx, cgraph, node_idx);
+            break;
+        }
 
         switch (ggml_get_unary_op(node)) {
         case GGML_UNARY_OP_ELU:
@@ -14427,7 +14965,7 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
         break;
 
     case GGML_OP_SSM_CONV:
-        ggml_vk_ssm_conv(ctx, compute_ctx, node);
+        ggml_vk_ssm_conv(ctx, compute_ctx, cgraph, node_idx);
 
         break;
 
@@ -14468,12 +15006,12 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
 
         ctx->compute_ctx.reset();
 
-        ggml_vk_compute_forward(ctx, cgraph, node_begin, node_idx_begin, almost_ready);
+        ggml_vk_compute_forward(ctx, cgraph, node_begin, node_idx_begin, almost_ready, pace_submit);
     }
     return true;
 }
 
-static void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, ggml_tensor * tensor, int tensor_idx, bool almost_ready = false) {
+static void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, ggml_tensor * tensor, int tensor_idx, bool almost_ready, bool pace_submit) {
     GGML_UNUSED(cgraph);
     GGML_UNUSED(tensor);
 
@@ -14499,6 +15037,16 @@ static void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph *
         if (almost_ready && !ctx->almost_ready_fence_pending) {
             ggml_vk_submit(subctx, ctx->almost_ready_fence);
             ctx->almost_ready_fence_pending = true;
+        } else if (pace_submit && !vk_perf_logger_enabled) {
+            const size_t slot = ctx->pace_fence_idx;
+            if (ctx->pace_fence_pending[slot]) {
+                VK_CHECK(ctx->device->device.waitForFences({ ctx->pace_fences[slot] }, true, UINT64_MAX), "pace_fence");
+                ctx->device->device.resetFences({ ctx->pace_fences[slot] });
+                ctx->pace_fence_pending[slot] = false;
+            }
+            ggml_vk_submit(subctx, ctx->pace_fences[slot]);
+            ctx->pace_fence_pending[slot] = true;
+            ctx->pace_fence_idx = (slot + 1) % ggml_backend_vk_context::VK_PACE_FENCES;
         } else {
             ggml_vk_submit(subctx, {});
         }
@@ -14634,6 +15182,9 @@ static void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
 
     ctx->device->device.destroyFence(ctx->fence);
     ctx->device->device.destroyFence(ctx->almost_ready_fence);
+    for (size_t i = 0; i < ggml_backend_vk_context::VK_PACE_FENCES; ++i) {
+        ctx->device->device.destroyFence(ctx->pace_fences[i]);
+    }
 
     for (auto& pool : ctx->descriptor_pools) {
         ctx->device->device.destroyDescriptorPool(pool);
@@ -15335,6 +15886,41 @@ static bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct g
         }
     }
 
+    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_SSM_CONV && ops.begin()[1] == GGML_OP_UNARY) {
+        const ggml_tensor * conv = cgraph->nodes[node_idx];
+        const ggml_tensor * unary = cgraph->nodes[node_idx + 1];
+        if (ggml_get_unary_op(unary) != GGML_UNARY_OP_SILU ||
+            unary->src[0] != conv ||
+            conv->type != GGML_TYPE_F32 ||
+            unary->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(conv, unary) ||
+            !ggml_is_contiguous(unary) ||
+            get_misalign_bytes(ctx, unary) != 0) {
+            return false;
+        }
+    }
+
+    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL) {
+        const ggml_tensor * unary = cgraph->nodes[node_idx];
+        const ggml_tensor * mul   = cgraph->nodes[node_idx + 1];
+        if (vk_unary_mul_op_from_ggml(ggml_get_unary_op(unary)) == 0 ||
+            mul->src[0] == mul->src[1] ||
+            (mul->src[0] != unary && mul->src[1] != unary)) {
+            return false;
+        }
+        if ((unary->src[0]->type != GGML_TYPE_F32 && unary->src[0]->type != GGML_TYPE_F16) ||
+            unary->type != unary->src[0]->type ||
+            (mul->src[0]->type != GGML_TYPE_F32 && mul->src[0]->type != GGML_TYPE_F16) ||
+            (mul->src[1]->type != GGML_TYPE_F32 && mul->src[1]->type != GGML_TYPE_F16) ||
+            (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_F16)) {
+            return false;
+        }
+        const ggml_tensor * actual_src0 = (mul->src[1] == unary) ? mul->src[0] : unary->src[0];
+        if (!ggml_are_same_shape(actual_src0, mul)) {
+            return false;
+        }
+    }
+
     return true;
 }
 
@@ -15684,7 +16270,25 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     int submit_count = 0;
     uint64_t mul_mat_bytes = 0;
     uint64_t total_mul_mat_bytes = 0;
-    uint64_t mul_mat_bytes_per_submit = std::min(uint64_t(100*1000*1000), ctx->last_total_mul_mat_bytes / 40u);
+    // Small graphs (< 64 nodes and < 256 MB of matmul weights, e.g. per-layer MoE decode)
+    // record in microseconds and finish in sub-millisecond GPU time; avoid splitting them
+    // into many tiny vkQueueSubmits or sleeping on almost_ready_fence.
+    bool small_graph = false;
+    if (cgraph->n_nodes < 64) {
+        uint64_t graph_mul_mat_bytes = 0;
+        for (int k = 0; k < cgraph->n_nodes; ++k) {
+            const ggml_tensor * node = cgraph->nodes[k];
+            if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
+                graph_mul_mat_bytes += ggml_nbytes(node->src[0]);
+            }
+        }
+        small_graph = graph_mul_mat_bytes < uint64_t(256*1000*1000);
+    }
+    uint64_t mul_mat_bytes_per_submit = small_graph
+        ? 0
+        : std::min(uint64_t(100*1000*1000), ctx->last_total_mul_mat_bytes / 40u);
+    uint64_t submit_flops = 0;
+    const uint64_t max_flops_per_submit = ctx->device->max_flops_per_submit;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         if (first_node_in_batch) {
             submit_node_idx = i;
@@ -15694,6 +16298,18 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             auto bytes = ggml_nbytes(cgraph->nodes[i]->src[0]);
             mul_mat_bytes += bytes;
             total_mul_mat_bytes += bytes;
+        }
+        const bool is_compute_node = !ggml_is_empty(cgraph->nodes[i]) &&
+                                     !ggml_op_is_empty(cgraph->nodes[i]->op) &&
+                                     cgraph->nodes[i]->buffer != nullptr &&
+                                     (cgraph->nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+        const uint64_t node_flops = is_compute_node ? ggml_vk_node_flops(cgraph->nodes[i]) : 0;
+        const bool pre_flush = !vk_perf_logger_enabled && submitted_nodes > 0 && node_flops > 0 &&
+                               (submit_flops + node_flops > max_flops_per_submit);
+        if (pre_flush) {
+            submit_flops = node_flops;
+        } else {
+            submit_flops += node_flops;
         }
 
         // op_srcs_fused_elementwise indicates whether an op's srcs all contribute to
@@ -15764,6 +16380,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 // they are overwritten, and one workgroup per row. So close enough.
                 op_srcs_fused_elementwise[0] = true;
                 op_srcs_fused_elementwise[1] = true;
+            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_UNARY })) {
+                ctx->num_additional_fused_ops = 1;
+                fusion_string = "SSM_CONV_SILU";
+                op_srcs_fused_elementwise[0] = false;
+                op_srcs_fused_elementwise[1] = true;
             } else if (ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, { i + 2 }) &&
                        ggml_check_edges(cgraph, i, rope_view_set_rows_edges) &&
                        ggml_vk_can_fuse_rope_set_rows(ctx, cgraph, i)) {
@@ -15808,6 +16429,17 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_mode = TOPK_MOE_LATE_SOFTMAX;
                 fusion_string = "TOPK_MOE_LATE_SOFTMAX";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL })) {
+                const ggml_tensor * unary = cgraph->nodes[i];
+                const ggml_tensor * mul   = cgraph->nodes[i + 1];
+                const ggml_tensor * other = mul->src[0] == unary ? mul->src[1] : mul->src[0];
+                auto same_layout = [](const ggml_tensor * a, const ggml_tensor * b) {
+                    return a->type == b->type && ggml_are_same_shape(a, b) && ggml_are_same_stride(a, b);
+                };
+                ctx->num_additional_fused_ops = 1;
+                fusion_string = "UNARY_MUL";
+                op_srcs_fused_elementwise[0] = same_layout(unary->src[0], mul);
+                op_srcs_fused_elementwise[1] = same_layout(other, mul);
             }
             if (ctx->fused_topk_moe_mode != TOPK_MOE_COUNT) {
                 // Look for an additional scale op to fuse - occurs in deepseek2 and nemotron3 nano.
@@ -15883,13 +16515,15 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
 
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
-        bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
+        bool almost_ready = !small_graph && (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
+        bool flops_submit = !vk_perf_logger_enabled && submit_flops >= max_flops_per_submit;
         bool submit = (submitted_nodes >= nodes_per_submit) ||
                       (mul_mat_bytes_per_submit != 0 && mul_mat_bytes >= mul_mat_bytes_per_submit) ||
+                      flops_submit ||
                       (i + ctx->num_additional_fused_ops >= last_node) ||
                       (almost_ready && !ctx->almost_ready_fence_pending);
 
-        bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit);
+        bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit, pre_flush, flops_submit);
 
         if (vk_perf_logger_enabled && enqueued) {
             compute_ctx = ggml_vk_get_compute_ctx(ctx);
@@ -15920,6 +16554,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             first_node_in_batch = true;
             submitted_nodes = 0;
             mul_mat_bytes = 0;
+            submit_flops = 0;
             if (submit_count < 3) {
                 mul_mat_bytes_per_submit *= 2;
             }
@@ -16095,7 +16730,9 @@ static void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * 
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT && graph->nodes[j]->op == GGML_OP_ADD) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_ADD_ID) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_MUL) &&
-                    !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_ADD && graph->nodes[j]->op == GGML_OP_ADD)) {
+                    !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_ADD && graph->nodes[j]->op == GGML_OP_ADD) &&
+                    !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_SSM_CONV && graph->nodes[j]->op == GGML_OP_UNARY && ggml_get_unary_op(graph->nodes[j]) == GGML_UNARY_OP_SILU) &&
+                    !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_UNARY && graph->nodes[j]->op == GGML_OP_MUL)) {
                     ok = false;
                     break;
                 }
