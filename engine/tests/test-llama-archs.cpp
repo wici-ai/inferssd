@@ -1098,16 +1098,37 @@ static int test_hy4_ssd(size_t seed, bool cuda) {
         }
         return state;
     };
+    const auto restore = [&](const std::vector<uint8_t> & state, llama_state_seq_flags flags) {
+        if (llama_ssd_state_admit(reference_ctx.get(), 0, nullptr, state.data(), state.size(), flags) !=
+                    LLAMA_SSD_STATE_ADMITTED ||
+                llama_state_seq_set_data_ext(reference_ctx.get(), state.data(), state.size(), 0, flags) != state.size()) {
+            throw std::runtime_error("failed to admit or restore Hy4 prefix");
+        }
+    };
     const auto full = save(0);
     const auto partial = save(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
     const auto expected_decode = get_logits(reference.get(), reference_ctx.get(), suffix, false, prompt.size());
+    const auto advanced_swa = save(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 
     llama_memory_clear(llama_get_memory(reference_ctx.get()), true);
-    if (llama_state_seq_set_data_ext(reference_ctx.get(), full.data(), full.size(), 0, 0) != full.size() ||
-            llama_state_seq_set_data_ext(reference_ctx.get(), partial.data(), partial.size(), 0,
-                LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != partial.size() ||
-            get_logits(reference.get(), reference_ctx.get(), suffix, false, prompt.size()) != expected_decode) {
-        throw std::runtime_error("Hy4 continuation changed after restoring the prefix");
+    restore(full, 0);
+    if (save(0) != full || get_logits(reference.get(), reference_ctx.get(), suffix, false, prompt.size()) != expected_decode) {
+        throw std::runtime_error("full Hy4 restore changed the prefix or continuation");
+    }
+    llama_memory_clear(llama_get_memory(reference_ctx.get()), true);
+    restore(full, 0);
+    restore(advanced_swa, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    if (save(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != advanced_swa || advanced_swa == partial) {
+        throw std::runtime_error("Hy4 partial restore did not replace the SWA state");
+    }
+    restore(partial, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    if (save(0) != full) {
+        throw std::runtime_error("Hy4 partial restore changed the base or indexer, or lost SWA rows");
+    }
+    // Replacing live SWA rows can put them in different physical slots and change attention's summation order.
+    const auto continued = get_logits(reference.get(), reference_ctx.get(), suffix, false, prompt.size());
+    if (!(nmse(expected_decode, continued) < 1e-9)) {
+        throw std::runtime_error("partial Hy4 restore changed continuation logits");
     }
 
     if (cuda) {
