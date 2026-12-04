@@ -607,11 +607,7 @@ struct server_slot {
     }
 
     void update_batch(llama_batch & batch) {
-        int n_draft_max = get_n_draft_max();
-        if (n_draft_max > 0 && spec_adaptive && spec_draft.empty()) {
-            n_draft_max = spec_adapt.choose(common_speculative_n_min(spec.get(), task->params.speculative), n_draft_max);
-        }
-        spec_draft_len = n_draft_max;
+        const int n_draft_max = get_n_draft_max();
         if (n_draft_max > 0) {
             GGML_ASSERT(can_speculate());
 
@@ -631,19 +627,20 @@ struct server_slot {
                 GGML_ASSERT(spec_i_batch.empty());
 
                 // generate a new draft
+                spec_draft_len = n_draft_max;
                 t_spec_step_start_us = ggml_time_us();
                 if (spec_adaptive) {
-                    // the head drafts no more than the length chosen
-                    auto params_len = params_spec;
-                    params_len.draft.n_max = n_draft_max;
-                    spec_draft = common_speculative_draft(spec.get(), params_len, tokens, sampled);
+                    int chosen_len = -1;
+                    spec_draft = common_speculative_draft(
+                            spec.get(), params_spec, tokens, sampled,
+                            &spec_adapt, n_draft_max, &chosen_len);
+                    spec_draft_len = chosen_len >= 0 ? chosen_len : (int) spec_draft.size();
                 } else {
-                    spec_draft = common_speculative_draft(spec.get(), params_spec, tokens, sampled);
+                    spec_draft = common_speculative_draft(
+                            spec.get(), params_spec, tokens, sampled,
+                            nullptr, n_draft_max);
                 }
                 t_spec_draft_ms = (ggml_time_us() - t_spec_step_start_us) / 1e3;
-                if (spec_adaptive && spec_draft.empty()) {
-                    spec_adapt.on_empty(n_draft_max, t_spec_draft_ms);
-                }
 
                 if (spec_draft.size() > (size_t) n_draft_max) {
                     SLT_WRN(*this, "draft size %d exceeds max %d, truncating\n", (int) spec_draft.size(), n_draft_max);
@@ -666,6 +663,8 @@ struct server_slot {
             }
 
             GGML_ASSERT(spec_draft.size() <= (size_t) n_draft_max);
+        } else {
+            spec_draft_len = 0;
         }
 
         if (spec_draft.empty()) {
@@ -1299,7 +1298,7 @@ private:
             params_dft.n_batch      = llama_n_ctx_seq(ctx);
             params_dft.devices      = params_spec.devices;
             params_dft.model        = params_spec.mparams;
-            params_dft.n_gpu_layers = params_spec.n_gpu_layers < 0 ? params_base.n_gpu_layers : params_spec.n_gpu_layers;
+            params_dft.n_gpu_layers = params_spec.n_gpu_layers;
             params_dft.cache_type_k = params_spec.cache_type_k;
             params_dft.cache_type_v = params_spec.cache_type_v;
 
@@ -1437,8 +1436,6 @@ private:
             slot.n_ctx = n_ctx_slot;
 
             slot.ctx_seq_rm_type   = ctx_seq_rm_type;
-            slot.spec_adaptive     = params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
-                    common_speculative_is_paired(params_base.speculative.type);
             // a state that rolls back only a draft's rows caches prompts as one that removes no tail does
             slot.cache_seq_rm_type = (ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa > 0) ||
                 ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ? COMMON_CONTEXT_SEQ_RM_TYPE_FULL : ctx_seq_rm_type;
@@ -1464,6 +1461,7 @@ private:
                         common_speculative_type_to_str(params_base.speculative.type).c_str());
                 return false;
             }
+            slot.spec_adaptive = common_speculative_has_adaptive(slot.spec.get());
 
             SLT_INF(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
@@ -4314,7 +4312,7 @@ private:
                 slot.n_spec_blocks++;
                 const double spec_step_ms = slot.t_spec_step_start_us > 0 ?
                     (t_current - slot.t_spec_step_start_us) / 1e3 : 0.0;
-                if (slot.spec_adaptive) {
+                if (slot.spec_adaptive && common_speculative_curr_is_adaptive(slot.spec.get())) {
                     slot.spec_adapt.on_block(slot.spec_draft_len, (int) ids.size() - 1, spec_step_ms - spec_recompute_ms);
                     if (slot.n_spec_blocks % 16 == 0) {
                         std::string rates;
@@ -4447,6 +4445,14 @@ common_speculative * server_context::get_speculative(int slot_id) const {
         return nullptr;
     }
     return impl->slots[slot_id].spec.get();
+}
+
+const common_speculative_adapt * server_context::get_speculative_adapt(int slot_id) const {
+    if (slot_id < 0 || slot_id >= (int) impl->slots.size()) {
+        return nullptr;
+    }
+    const auto & slot = impl->slots[slot_id];
+    return slot.spec_adaptive ? &slot.spec_adapt : nullptr;
 }
 
 server_response_reader server_context::get_response_reader() {

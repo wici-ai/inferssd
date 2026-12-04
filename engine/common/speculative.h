@@ -4,6 +4,7 @@
 #include "common.h"
 
 struct common_speculative;
+struct common_speculative_adapt;
 
 // comma separated list of all types
 std::string common_speculative_type_name_str();
@@ -28,6 +29,12 @@ bool common_speculative_is_paired(enum common_speculative_type type);
 // True if SPEC has an active paired draft implementation (DFlash / DFlash2 / DSpark).
 bool common_speculative_has_paired(const common_speculative * spec);
 
+// True if SPEC has any adaptive draft implementation (MTP or paired DFlash / DFlash2 / DSpark).
+bool common_speculative_has_adaptive(const common_speculative * spec);
+
+// True if SPEC's most recent draft was produced by an adaptive implementation.
+bool common_speculative_curr_is_adaptive(const common_speculative * spec);
+
 // Context parameters for a paired draft model (DFlash / DFlash2 / DSpark) tied to target.
 llama_context_params common_speculative_paired_context(
         llama_context_params cparams,
@@ -44,12 +51,19 @@ bool common_speculative_process(
         const llama_batch & batch,
         llama_seq_id target_seq_id);
 
-// sample up to n_draft tokens and add them to the batch using the draft model
+// sample up to n_draft tokens and add them to the batch using the draft model.
+// When adapt is non-null, adaptive implementations (MTP and paired DFlash/DFlash2/DSpark)
+// consult adapt->choose() within [n_min, min(impl_n_max, n_draft_cap)], record empty drafts
+// via adapt->on_empty(), write the chosen length to *adapt_len, and mark adapt interrupted
+// when an earlier non-adaptive implementation (e.g. n-gram) handles the step.
 llama_tokens common_speculative_draft(
                      common_speculative * spec,
         const common_params_speculative & params,
                      const llama_tokens & prompt,
-                            llama_token   id_last);
+                            llama_token   id_last,
+               common_speculative_adapt * adapt       = nullptr,
+                                int32_t   n_draft_cap = -1,
+                                  int *   adapt_len   = nullptr);
 
 // informs the speculative decoder that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, uint16_t n_accepted);

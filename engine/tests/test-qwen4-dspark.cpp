@@ -7,9 +7,14 @@
 #include "gguf.h"
 #include "llama.h"
 #include "llama-ext.h"
+#include "llama-model.h"
 #include "speculative.h"
+#ifdef INFERSD_TEST_WITH_SERVER
+#include "server-context.h"
+#endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -17,6 +22,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -786,8 +792,7 @@ bool test_ngram_and_paired_dispatch(
 bool test_draft_device_selection(
         const char * label,
         llama_model * tgt_model,
-        const std::filesystem::path & dft_path,
-        bool expect_reject_cpu_only_draft) {
+        const std::filesystem::path & dft_path) {
     // Emulate --spec-draft-device none: empty device list (null-terminated) with no GPU offload.
     ggml_backend_dev_t no_gpu[1] = { nullptr };
     llama_model_params mparams_dft = llama_model_default_params();
@@ -816,6 +821,17 @@ bool test_draft_device_selection(
         return false;
     }
 
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    auto borrowed_needs_non_cpu = [&](const ggml_tensor * t) {
+        if (!t || !t->buffer) {
+            return false;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+        return !cpu_dev || !ggml_backend_dev_supports_buft(cpu_dev, buft);
+    };
+    const bool expect_reject_cpu_only_draft =
+            borrowed_needs_non_cpu(tgt_model->tok_embd) || borrowed_needs_non_cpu(tgt_model->output);
+
     common_params_speculative sparams;
     sparams.type = COMMON_SPECULATIVE_TYPE_NONE;
     sparams.draft.mparams.path = dft_path.string();
@@ -831,11 +847,11 @@ bool test_draft_device_selection(
     common_speculative * spec = common_speculative_init(sparams, tgt_ctx);
     const bool ok = expect_reject_cpu_only_draft ? (spec == nullptr) : (spec != nullptr);
     if (!ok) {
-        std::fprintf(stderr, "[%s] unexpected result for CPU-only draft with %s target\n",
-                label, expect_reject_cpu_only_draft ? "GPU" : "CPU");
+        std::fprintf(stderr, "[%s] unexpected result for CPU-only draft with %s borrowed weights\n",
+                label, expect_reject_cpu_only_draft ? "non-CPU" : "CPU-accessible");
     } else {
         std::printf("[PASS] %s (cpu-only draft %s)\n",
-                label, expect_reject_cpu_only_draft ? "rejected for GPU borrowed weight" : "accepted for CPU borrowed weight");
+                label, expect_reject_cpu_only_draft ? "rejected for non-CPU borrowed weight" : "accepted for CPU-accessible borrowed weight");
     }
 
     common_speculative_free(spec);
@@ -843,6 +859,252 @@ bool test_draft_device_selection(
     llama_model_free(dft_model);
     return ok;
 }
+
+#ifdef INFERSD_TEST_WITH_SERVER
+struct server_runner {
+    server_context server;
+    std::thread    worker;
+    bool           loaded = false;
+
+    explicit server_runner(common_params & params) {
+        loaded = server.load_model(params);
+        if (loaded) {
+            worker = std::thread([this] { server.start_loop(); });
+        }
+    }
+
+    ~server_runner() {
+        if (worker.joinable()) {
+            server.terminate();
+            worker.join();
+        }
+    }
+};
+
+struct server_completion {
+    bool         ok = false;
+    llama_tokens tokens;
+    int32_t      draft_n = 0;
+    int32_t      draft_n_accepted = 0;
+};
+
+server_completion run_server_completion(
+        server_context & server,
+        const common_params_speculative & spec_params,
+        const llama_tokens & prompt,
+        int n_predict) {
+    server_completion out;
+    auto reader = server.get_response_reader();
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.id = reader.get_new_id();
+    task.tokens = server_tokens(prompt, false);
+    task.params.n_predict = n_predict;
+    task.params.stream = false;
+    task.params.return_tokens = true;
+    task.params.sampling.temp = 0.0f;
+    task.params.sampling.ignore_eos = true;
+    task.params.speculative = spec_params;
+    reader.post_task(std::move(task));
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    const auto result = reader.next([&] { return std::chrono::steady_clock::now() >= deadline; });
+    if (!result || result->is_error()) {
+        return out;
+    }
+    const auto * done = dynamic_cast<const server_task_result_cmpl_final *>(result.get());
+    if (!done) {
+        return out;
+    }
+    out.ok = true;
+    out.tokens = done->tokens;
+    out.draft_n = done->timings.draft_n;
+    out.draft_n_accepted = done->timings.draft_n_accepted;
+    return out;
+}
+
+common_params make_server_params(const std::filesystem::path & tgt_path, int32_t ngl) {
+    common_params params;
+    params.model.path = tgt_path.string();
+    params.n_ctx = 256;
+    params.n_batch = 64;
+    params.n_ubatch = 64;
+    params.n_parallel = 1;
+    params.n_gpu_layers = ngl;
+    params.cpuparams.n_threads = 2;
+    params.cpuparams_batch.n_threads = 2;
+    params.n_ctx_checkpoints = 0;
+    params.cache_ram_mib = 0;
+    params.warmup = false;
+    params.fit_params = false;
+    return params;
+}
+
+bool test_server_slot_ngram_paired_adapt(
+        const char * label,
+        const std::filesystem::path & tgt_path,
+        const std::filesystem::path & dft_path,
+        int32_t ngl) {
+    const llama_tokens prompt_miss = { 1, 5, 11, 17, 23, 29 };
+    const int n_predict_adapt = 48;
+
+    // Plain server reference for greedy parity.
+    common_params plain_params = make_server_params(tgt_path, ngl);
+    plain_params.speculative.type = COMMON_SPECULATIVE_TYPE_NONE;
+    server_runner plain(plain_params);
+    if (!plain.loaded) {
+        std::fprintf(stderr, "[%s] failed to load plain server\n", label);
+        return false;
+    }
+    const server_completion base = run_server_completion(plain.server, plain_params.speculative, prompt_miss, n_predict_adapt);
+    if (!base.ok || (int) base.tokens.size() != n_predict_adapt) {
+        std::fprintf(stderr, "[%s] plain server completion failed (got %zu tokens)\n", label, base.tokens.size());
+        return false;
+    }
+
+    // 1. Combined ngram-simple + DFlash2: n-gram misses on a large size_n, so paired fallback runs
+    // through server_slot's adaptive policy (choose, on_plain, on_block across lengths 0..block_limit).
+    common_params combined_params = make_server_params(tgt_path, ngl);
+    combined_params.speculative.type = COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
+    combined_params.speculative.ngram_simple.size_n = 16;
+    combined_params.speculative.ngram_simple.size_m = 4;
+    combined_params.speculative.draft.mparams.path = dft_path.string();
+    combined_params.speculative.draft.n_gpu_layers = ngl;
+    combined_params.speculative.draft.n_max = 8; // exceeds DFlash2 block_limit (3)
+    combined_params.speculative.draft.n_min = 0;
+    combined_params.speculative.draft.p_min = 0.0f;
+
+    server_runner combined(combined_params);
+    if (!combined.loaded) {
+        std::fprintf(stderr, "[%s] failed to load combined ngram+paired server\n", label);
+        return false;
+    }
+    const common_speculative_adapt * adapt = combined.server.get_speculative_adapt(0);
+    if (!adapt || !common_speculative_has_paired(combined.server.get_speculative(0))) {
+        std::fprintf(stderr, "[%s] server slot did not enable adaptive policy for ngram+paired\n", label);
+        return false;
+    }
+
+    const server_completion got = run_server_completion(combined.server, combined_params.speculative, prompt_miss, n_predict_adapt);
+    if (!got.ok || got.tokens != base.tokens) {
+        std::fprintf(stderr, "[%s] ngram+paired adaptive completion mismatch (ok=%d got=%zu want=%zu)\n",
+                label, got.ok ? 1 : 0, got.tokens.size(), base.tokens.size());
+        return false;
+    }
+    // DFlash2 block_limit is 3 -> adaptive bursts cover lengths 0, 1, 2, 3 (4 buckets, bounded at 3).
+    if (adapt->c_len.size() != 4 ||
+            adapt->c_len[0] <= 0 || adapt->c_len[1] <= 0 || adapt->c_len[2] <= 0 || adapt->c_len[3] <= 0) {
+        std::fprintf(stderr, "[%s] expected server slot spec_adapt to measure lengths 0..3 (size=%zu)\n",
+                label, adapt->c_len.size());
+        return false;
+    }
+
+    // 2. N-gram priority preserved over paired fallback in server_slot, and n-gram hits do not record
+    // into spec_adapt: a prompt containing every vocab token 0..63 at indices 1..64 guarantees a
+    // size_n=1, size_m=4 ngram-simple hit (4 tokens > DFlash2 block_limit=3) on the first decode step
+    // (n_predict=6 leaves n_remaining=5 -> n_draft_max=4 after prefill).
+    llama_tokens prompt_hit;
+    prompt_hit.reserve(69);
+    prompt_hit.push_back(kMaskToken);
+    for (int32_t tok = 0; tok < kVocab; ++tok) {
+        prompt_hit.push_back(tok);
+    }
+    prompt_hit.push_back(1);
+    prompt_hit.push_back(2);
+    prompt_hit.push_back(3);
+    prompt_hit.push_back(4);
+
+    const server_completion base_hit = run_server_completion(plain.server, plain_params.speculative, prompt_hit, 6);
+    if (!base_hit.ok || base_hit.tokens.size() != 6) {
+        std::fprintf(stderr, "[%s] plain server hit-prompt completion failed\n", label);
+        return false;
+    }
+
+    common_params prio_params = make_server_params(tgt_path, ngl);
+    prio_params.speculative.type = COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
+    prio_params.speculative.ngram_simple.size_n = 1;
+    prio_params.speculative.ngram_simple.size_m = 4;
+    prio_params.speculative.draft.mparams.path = dft_path.string();
+    prio_params.speculative.draft.n_gpu_layers = ngl;
+    prio_params.speculative.draft.n_max = 8;
+    prio_params.speculative.draft.n_min = 0;
+
+    server_runner prio(prio_params);
+    if (!prio.loaded) {
+        std::fprintf(stderr, "[%s] failed to load ngram-priority server\n", label);
+        return false;
+    }
+    const common_speculative_adapt * prio_adapt = prio.server.get_speculative_adapt(0);
+    if (!prio_adapt) {
+        std::fprintf(stderr, "[%s] ngram-priority server slot missing spec_adapt\n", label);
+        return false;
+    }
+    const server_completion got_hit = run_server_completion(prio.server, prio_params.speculative, prompt_hit, 6);
+    if (!got_hit.ok || got_hit.tokens != base_hit.tokens) {
+        std::fprintf(stderr, "[%s] ngram-priority completion mismatch\n", label);
+        return false;
+    }
+    // On step 1 (n_remaining=5 -> cap=4), ngram-simple runs before spec_adapt (whose first warm-up
+    // length is 0) and drafts 4 tokens (> DFlash2's block_limit=3). N-gram blocks must never populate
+    // paired draft length buckets (c_len[1..]).
+    if (got_hit.draft_n != 4) {
+        std::fprintf(stderr, "[%s] expected ngram-simple priority to draft 4 tokens, got draft_n=%d\n",
+                label, got_hit.draft_n);
+        return false;
+    }
+    for (size_t i = 1; i < prio_adapt->c_len.size(); ++i) {
+        if (prio_adapt->c_len[i] != 0) {
+            std::fprintf(stderr, "[%s] n-gram hits unexpectedly recorded into spec_adapt[%zu]=%d\n",
+                    label, i, prio_adapt->c_len[i]);
+            return false;
+        }
+    }
+
+    std::printf("[PASS] %s (server slot ngram priority + paired adaptive lengths 0..3: %d/%d/%d/%d)\n",
+            label, adapt->c_len[0], adapt->c_len[1], adapt->c_len[2], adapt->c_len[3]);
+    return true;
+}
+
+bool test_server_slot_draft_ngl(
+        const char * label,
+        const std::filesystem::path & tgt_path,
+        const std::filesystem::path & dft_path) {
+    // Regression for F6: --gpu-layers 0 --spec-draft-ngl all (-2) must pass -2 to the draft loader
+    // rather than substituting the target's n_gpu_layers (0).
+    common_params params = make_server_params(tgt_path, /*ngl=*/0);
+    params.speculative.type = COMMON_SPECULATIVE_TYPE_NONE;
+    params.speculative.draft.mparams.path = dft_path.string();
+    params.speculative.draft.n_gpu_layers = -2; // "all"
+    params.speculative.draft.n_max = 3;
+
+    server_runner run(params);
+    if (!run.loaded) {
+        std::fprintf(stderr, "[%s] failed to load server with target ngl=0 and draft ngl=all (-2)\n", label);
+        return false;
+    }
+    const llama_model * dft = params.speculative.draft.model;
+    if (!dft || dft->layers.empty()) {
+        std::fprintf(stderr, "[%s] draft model missing layers after load\n", label);
+        return false;
+    }
+    const bool has_gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != nullptr;
+    const ggml_backend_dev_t dft_dev = dft->dev_layer(0);
+    const bool dft_assigned_gpu = dft->n_gpu_layers() > 0 && dft_dev != nullptr &&
+            ggml_backend_dev_type(dft_dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
+    if (has_gpu && !dft_assigned_gpu) {
+        std::fprintf(stderr, "[%s] expected draft ngl=all (-2) to assign draft layer 0 to GPU even with target ngl=0\n",
+                label);
+        return false;
+    }
+    const server_completion got = run_server_completion(run.server, params.speculative, { 1, 5, 11, 17, 23, 29 }, 8);
+    if (!got.ok || got.tokens.size() != 8) {
+        std::fprintf(stderr, "[%s] completion failed with target ngl=0 and draft ngl=all (-2)\n", label);
+        return false;
+    }
+    std::printf("[PASS] %s (target ngl=0, draft ngl=-2 -> draft_ngl=%u, dev_layer0_gpu=%d)\n",
+            label, dft->n_gpu_layers(), dft_assigned_gpu ? 1 : 0);
+    return true;
+}
+#endif
 
 } // namespace
 
@@ -936,10 +1198,20 @@ int main() {
 
         ok = ok && test_draft_device_selection(
                 ("draft-device-check-" + tag).c_str(),
-                tgt_model, dflash2_path, /*expect_reject_cpu_only_draft=*/ngl > 0);
+                tgt_model, dflash2_path);
 
         llama_model_free(tgt_model);
+
+#ifdef INFERSD_TEST_WITH_SERVER
+        ok = ok && test_server_slot_ngram_paired_adapt(
+                ("server-slot-ngram-paired-adapt-" + tag).c_str(),
+                tgt_path, dflash2_path, ngl);
+#endif
     }
+
+#ifdef INFERSD_TEST_WITH_SERVER
+    ok = ok && test_server_slot_draft_ngl("server-slot-draft-ngl", tgt_path, dflash2_path);
+#endif
 
     std::error_code ec;
     std::filesystem::remove_all(tmp, ec);

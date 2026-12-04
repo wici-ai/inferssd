@@ -1447,6 +1447,26 @@ bool common_speculative_has_paired(const common_speculative * spec) {
     return false;
 }
 
+static bool common_speculative_type_is_adaptive(enum common_speculative_type type) {
+    return type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || common_speculative_is_paired(type);
+}
+
+bool common_speculative_has_adaptive(const common_speculative * spec) {
+    if (!spec) {
+        return false;
+    }
+    for (const auto & impl : spec->impls) {
+        if (common_speculative_type_is_adaptive(impl->type)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool common_speculative_curr_is_adaptive(const common_speculative * spec) {
+    return spec && spec->curr_impl && common_speculative_type_is_adaptive(spec->curr_impl->type);
+}
+
 llama_context_params common_speculative_paired_context(
         llama_context_params cparams,
         llama_context      * target) {
@@ -1716,20 +1736,50 @@ llama_tokens common_speculative_draft(
         common_speculative * spec,
         const common_params_speculative & params,
         const llama_tokens & prompt_tgt, // specified in target model vocab
-        llama_token id_last) {
+        llama_token id_last,
+        common_speculative_adapt * adapt,
+        int32_t n_draft_cap,
+        int * adapt_len) {
     llama_tokens result;
 
     spec->curr_impl = nullptr; // reset current implementation
+    if (adapt_len) {
+        *adapt_len = -1;
+    }
 
     for (auto & impl : spec->impls) {
-        {
-            common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
-            impl->draft(params, prompt_tgt, id_last, result);
-            impl->n_call_draft++;
+        common_params_speculative impl_params = params;
+        const bool is_adaptive = adapt != nullptr && common_speculative_type_is_adaptive(impl->type);
+        int chosen_len = -1;
+
+        if (is_adaptive) {
+            int32_t impl_max = impl->n_max(params);
+            if (n_draft_cap >= 0) {
+                impl_max = std::min(impl_max, n_draft_cap);
+            }
+            const int32_t impl_min = std::min(impl->n_min(params), impl_max);
+            chosen_len = impl_max > 0 ? adapt->choose(impl_min, impl_max) : 0;
+            if (adapt_len) {
+                *adapt_len = chosen_len;
+            }
+            if (chosen_len <= 0) {
+                continue;
+            }
+            impl_params.draft.n_max = chosen_len;
+        } else if (n_draft_cap >= 0 && impl->n_min(impl_params) > n_draft_cap) {
+            continue;
         }
 
+        const int64_t t_start_us = ggml_time_us();
         {
-            const int n_min = impl->n_min(params);
+            common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
+            impl->draft(impl_params, prompt_tgt, id_last, result);
+            impl->n_call_draft++;
+        }
+        const double impl_draft_ms = (ggml_time_us() - t_start_us) / 1e3;
+
+        {
+            const int n_min = impl->n_min(impl_params);
 
             if (!result.empty() && (int) result.size() < n_min) {
                 LOG_DBG("%s: ignoring small draft: %d < %d\n", __func__, (int) result.size(), n_min);
@@ -1745,8 +1795,15 @@ llama_tokens common_speculative_draft(
             spec->curr_impl = impl.get(); // set current implementation for stats
             impl->n_gen_drafts++;
             impl->n_gen_tokens += result.size();
+            if (adapt && !is_adaptive) {
+                adapt->interrupt();
+            }
 
             break; // we have a draft, so break out of the loop and return it.
+        }
+
+        if (is_adaptive && chosen_len > 0) {
+            adapt->on_empty(chosen_len, impl_draft_ms);
         }
     }
 
@@ -1788,13 +1845,13 @@ int32_t common_speculative_n_max(const common_speculative * spec, const common_p
 }
 
 int32_t common_speculative_n_min(const common_speculative * spec, const common_params_speculative & params) {
-    if (spec == nullptr) {
+    if (spec == nullptr || spec->impls.empty()) {
         return 0;
     }
 
-    int32_t n_min = 0;
-    for (const auto & impl : spec->impls) {
-        n_min = std::max(n_min, impl->n_min(params));
+    int32_t n_min = spec->impls.front()->n_min(params);
+    for (size_t i = 1; i < spec->impls.size(); ++i) {
+        n_min = std::min(n_min, spec->impls[i]->n_min(params));
     }
 
     return n_min;
