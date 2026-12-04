@@ -36,6 +36,11 @@
 #include <utility>
 #include <vector>
 
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #ifdef __APPLE__
 #include <dlfcn.h>
 #include <sys/types.h>
@@ -896,6 +901,8 @@ struct ggml_backend_sched {
     bool stream_placed;
     int stream_cursor; // the item the next copy is expected to be
 
+    struct ggml_backend_sched_kv_state * kv_stream;
+
     int debug;
     char (* debug_causes)[64];
 
@@ -1344,6 +1351,1186 @@ static void ggml_backend_sched_stream_read(ggml_backend_sched_t sched, struct gg
     sched->n_stream++;
 }
 
+//
+// Cross-backend async layer-ahead spilled KV cache streaming
+//
+
+struct ggml_sched_kv_writer_ref {
+    struct ggml_tensor * node = nullptr;
+    int split_id = -1;
+    bool is_set_rows = false;
+};
+
+struct ggml_sched_kv_item {
+    struct ggml_tensor * input     = nullptr;
+    struct ggml_tensor * input_cpy = nullptr;
+    struct ggml_tensor * root_base = nullptr;
+    size_t slot_offset = 0;
+    size_t nbytes      = 0;
+    std::vector<ggml_sched_kv_writer_ref> all_writers;
+    std::vector<struct ggml_tensor *> patch_writers;
+    std::vector<std::pair<size_t, size_t>> pending_patches;
+};
+
+struct ggml_sched_kv_group {
+    int copy_split          = -1;
+    int last_split          = -1;
+    int slot                = 0;
+    int ready_after_split   = -1;
+    int latest_writer_split = -1;
+    size_t total_bytes      = 0;
+    std::vector<ggml_sched_kv_item> items;
+
+    // Per-pass runtime state protected by ggml_sched_kv_backend::mtx.
+    bool host_read_done = false;
+    bool submitted      = false;
+    bool skipped_reuse  = false;
+    uint64_t ready_token = 0;
+};
+
+struct ggml_sched_kv_resident {
+    const void * src_ptr            = nullptr;
+    size_t slot_offset              = 0;
+    size_t nbytes                   = 0;
+    const struct ggml_tensor * root_base = nullptr;
+};
+
+struct ggml_sched_kv_slot {
+    uint64_t release_token        = 0;
+    uint64_t release_seq          = 0;
+    uint64_t consumed_release_seq = 0;
+    int owner_group               = -1;
+    int resident_through_split    = -1;
+    std::vector<ggml_sched_kv_resident> resident;
+};
+
+struct ggml_sched_kv_patch_capture {
+    int group_idx = -1;
+    int item_idx  = -1;
+    struct ggml_tensor * writer = nullptr;
+};
+
+struct ggml_sched_kv_backend {
+    const struct ggml_backend_kv_stream_i * api = nullptr;
+    void * stream_ctx = nullptr;
+    bool probed       = false;
+
+    ggml_backend_buffer_t ring_buf = nullptr;
+    size_t ring_size               = 0;
+    int n_slots                    = 0;
+    size_t slot_stride             = 0;
+    int prev_bound_n_slots         = 0;
+    size_t prev_bound_slot_stride  = 0;
+    size_t needed_ring_size        = 0;
+    bool ring_bound                = false;
+    bool has_ready_after           = false;
+
+    std::vector<ggml_sched_kv_group> groups;
+    std::unordered_map<const struct ggml_tensor *, std::pair<int, int>> cpy_map;
+    std::unordered_map<int, std::vector<int>> split_patch_wait;
+    std::unordered_map<int, std::vector<ggml_sched_kv_patch_capture>> split_patch_capture;
+    std::unordered_map<int, std::vector<int>> split_release_groups;
+    std::vector<ggml_sched_kv_slot> slots;
+
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::thread worker;
+    bool worker_started = false;
+    bool shutdown       = false;
+    bool pass_active    = false;
+    bool abort_pass     = false;
+    bool pass_failed    = false;
+    uint64_t pass_gen   = 0;
+    int completed_split = -1;
+};
+
+struct ggml_backend_sched_kv_state {
+    int env_slots = -1; // -1 = auto, 0 = disabled, 1 or 2 = fixed slot count
+    ggml_sched_kv_backend backends[GGML_SCHED_MAX_BACKENDS];
+};
+
+static size_t ggml_sched_kv_align_up(size_t v, size_t align) {
+    return align > 1 ? ((v + align - 1) / align) * align : v;
+}
+
+static struct ggml_tensor * ggml_sched_kv_root(struct ggml_tensor * t) {
+    while (t != NULL && t->view_src != NULL) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+static void ggml_sched_kv_madvise_willneed(const void * ptr, size_t len) {
+#if defined(__linux__) || defined(__APPLE__)
+    if (!ptr || len == 0) {
+        return;
+    }
+    static const size_t page_size = []() -> size_t {
+        const long ps = sysconf(_SC_PAGESIZE);
+        return ps > 0 ? static_cast<size_t>(ps) : 4096u;
+    }();
+    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t end   = start + len;
+    if (end < start) {
+        return;
+    }
+    const uintptr_t aligned_start = (start + page_size - 1) & ~(page_size - 1);
+    const uintptr_t aligned_end   = end & ~(page_size - 1);
+    if (aligned_end > aligned_start) {
+        (void) madvise(reinterpret_cast<void *>(aligned_start), aligned_end - aligned_start, MADV_WILLNEED);
+    }
+#else
+    GGML_UNUSED(ptr);
+    GGML_UNUSED(len);
+#endif
+}
+
+static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
+    uint64_t seen_gen = 0;
+    for (;;) {
+        std::unique_lock<std::mutex> lock(kv_b->mtx);
+        kv_b->cv.wait(lock, [&]() {
+            return kv_b->shutdown || (kv_b->pass_active && kv_b->pass_gen != seen_gen);
+        });
+        if (kv_b->shutdown) {
+            return;
+        }
+        seen_gen = kv_b->pass_gen;
+
+        const int n_groups = static_cast<int>(kv_b->groups.size());
+        for (int g = 0; g < n_groups; ++g) {
+            if (kv_b->abort_pass || kv_b->shutdown) {
+                break;
+            }
+            auto & grp = kv_b->groups[g];
+            auto & sl  = kv_b->slots[static_cast<size_t>(grp.slot)];
+
+            if (grp.ready_after_split >= 0) {
+                kv_b->cv.wait(lock, [&]() {
+                    return kv_b->shutdown || kv_b->abort_pass ||
+                           kv_b->completed_split >= grp.ready_after_split;
+                });
+                if (kv_b->abort_pass || kv_b->shutdown) {
+                    break;
+                }
+            }
+
+            kv_b->cv.wait(lock, [&]() {
+                return kv_b->shutdown || kv_b->abort_pass || sl.owner_group == -1;
+            });
+            if (kv_b->abort_pass || kv_b->shutdown) {
+                break;
+            }
+
+            bool can_reuse = !sl.resident.empty() &&
+                             sl.resident.size() == grp.items.size() &&
+                             grp.latest_writer_split <= sl.resident_through_split;
+            if (can_reuse) {
+                for (size_t i = 0; i < grp.items.size(); ++i) {
+                    const auto & item = grp.items[i];
+                    const auto & res  = sl.resident[i];
+                    if (res.src_ptr != item.input->data ||
+                        res.slot_offset != item.slot_offset ||
+                        res.nbytes != item.nbytes ||
+                        res.root_base != item.root_base) {
+                        can_reuse = false;
+                        break;
+                    }
+                }
+            }
+
+            sl.owner_group = g;
+            uint64_t rel_tok = 0;
+            if (!can_reuse) {
+                if (sl.consumed_release_seq != sl.release_seq) {
+                    rel_tok = sl.release_token;
+                    sl.consumed_release_seq = sl.release_seq;
+                }
+                sl.resident.clear();
+                sl.resident_through_split = -1;
+            }
+
+            lock.unlock();
+
+            bool ok = true;
+            uint64_t ready_tok = 0;
+            if (!can_reuse) {
+                if (rel_tok != 0) {
+                    ok = kv_b->api->wait_release(kv_b->stream_ctx, rel_tok);
+                }
+                if (ok) {
+                    if (g + 1 < n_groups) {
+                        const auto & next_grp = kv_b->groups[g + 1];
+                        if (next_grp.ready_after_split < 0) {
+                            for (const auto & ni : next_grp.items) {
+                                ggml_sched_kv_madvise_willneed(ni.input->data, std::min<size_t>(ni.nbytes, 32ULL << 20));
+                            }
+                        }
+                    }
+                    for (const auto & item : grp.items) {
+                        if (!kv_b->api->copy_h2d(kv_b->stream_ctx, item.input_cpy, 0, item.input->data, item.nbytes)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (ok) {
+                    ready_tok = kv_b->api->record_ready(kv_b->stream_ctx);
+                    if (ready_tok == 0) {
+                        ok = false;
+                    }
+                }
+            }
+
+            lock.lock();
+            if (!ok) {
+                kv_b->pass_failed  = true;
+                sl.owner_group     = -1;
+                grp.host_read_done = true;
+                grp.submitted      = true;
+                kv_b->cv.notify_all();
+                break;
+            }
+            if (!can_reuse) {
+                sl.resident.resize(grp.items.size());
+                for (size_t i = 0; i < grp.items.size(); ++i) {
+                    sl.resident[i] = {
+                        grp.items[i].input->data,
+                        grp.items[i].slot_offset,
+                        grp.items[i].nbytes,
+                        grp.items[i].root_base,
+                    };
+                }
+                sl.resident_through_split = grp.copy_split;
+            }
+            grp.skipped_reuse  = can_reuse;
+            grp.ready_token    = ready_tok;
+            grp.host_read_done = true;
+            grp.submitted      = true;
+            kv_b->cv.notify_all();
+        }
+
+        kv_b->pass_active = false;
+        kv_b->cv.notify_all();
+    }
+}
+
+static bool ggml_backend_sched_kv_ensure_backend(ggml_backend_sched_t sched, int b) {
+    if (!sched->kv_stream || sched->kv_stream->env_slots == 0) {
+        return false;
+    }
+    if (b < 0 || b >= sched->n_backends - 1) {
+        return false;
+    }
+    auto & kv_b = sched->kv_stream->backends[b];
+    if (kv_b.probed) {
+        return kv_b.api != nullptr && kv_b.stream_ctx != nullptr;
+    }
+    kv_b.probed = true;
+    ggml_backend_t backend = sched->backends[b];
+    ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : NULL;
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : NULL;
+    if (!reg) {
+        return false;
+    }
+    auto get_api = reinterpret_cast<ggml_backend_kv_stream_get_fn>(
+        ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_KV_STREAM_PROC_NAME));
+    if (!get_api) {
+        return false;
+    }
+    const struct ggml_backend_kv_stream_i * api = get_api();
+    if (!api || api->version != GGML_BACKEND_KV_STREAM_VERSION || api->size < sizeof(*api) ||
+        !api->create || !api->destroy || !api->record_release || !api->wait_release ||
+        !api->copy_h2d || !api->record_ready || !api->wait_ready || !api->patch_h2d || !api->synchronize) {
+        return false;
+    }
+    void * ctx = api->create(backend, sched->bufts[b]);
+    if (!ctx) {
+        return false;
+    }
+    kv_b.api        = api;
+    kv_b.stream_ctx = ctx;
+    return true;
+}
+
+static void ggml_backend_sched_kv_quiesce(ggml_backend_sched_t sched, bool abort_running) {
+    if (!sched || !sched->kv_stream) {
+        return;
+    }
+    for (int b = 0; b < sched->n_backends; ++b) {
+        auto & kv_b = sched->kv_stream->backends[b];
+        if (!kv_b.worker_started) {
+            continue;
+        }
+        std::unique_lock<std::mutex> lock(kv_b.mtx);
+        if (abort_running && kv_b.pass_active) {
+            kv_b.abort_pass = true;
+            kv_b.cv.notify_all();
+        }
+        kv_b.cv.wait(lock, [&]() { return !kv_b.pass_active; });
+        kv_b.abort_pass = false;
+        for (auto & sl : kv_b.slots) {
+            sl.owner_group = -1;
+        }
+    }
+}
+
+static void ggml_backend_sched_kv_sync_streams(ggml_backend_sched_t sched) {
+    if (!sched || !sched->kv_stream) {
+        return;
+    }
+    for (int b = 0; b < sched->n_backends; ++b) {
+        auto & kv_b = sched->kv_stream->backends[b];
+        if (kv_b.api && kv_b.stream_ctx) {
+            kv_b.api->synchronize(kv_b.stream_ctx);
+        }
+        for (auto & sl : kv_b.slots) {
+            sl.release_token        = 0;
+            sl.release_seq          = 0;
+            sl.consumed_release_seq = 0;
+            sl.owner_group          = -1;
+            sl.resident.clear();
+            sl.resident_through_split = -1;
+        }
+    }
+}
+
+static void ggml_backend_sched_kv_clear_plan(ggml_backend_sched_t sched) {
+    if (!sched || !sched->kv_stream) {
+        return;
+    }
+    ggml_backend_sched_kv_quiesce(sched, true);
+    for (int b = 0; b < sched->n_backends; ++b) {
+        auto & kv_b = sched->kv_stream->backends[b];
+        kv_b.groups.clear();
+        kv_b.cpy_map.clear();
+        kv_b.split_patch_wait.clear();
+        kv_b.split_patch_capture.clear();
+        kv_b.split_release_groups.clear();
+        kv_b.n_slots          = 0;
+        kv_b.slot_stride      = 0;
+        kv_b.needed_ring_size = 0;
+        kv_b.ring_bound       = false;
+        kv_b.has_ready_after  = false;
+    }
+}
+
+static void ggml_backend_sched_kv_free(ggml_backend_sched_t sched) {
+    if (!sched || !sched->kv_stream) {
+        return;
+    }
+    ggml_backend_sched_kv_quiesce(sched, true);
+    for (int b = 0; b < sched->n_backends; ++b) {
+        auto & kv_b = sched->kv_stream->backends[b];
+        if (kv_b.worker_started) {
+            {
+                std::lock_guard<std::mutex> lock(kv_b.mtx);
+                kv_b.shutdown = true;
+                kv_b.abort_pass = true;
+            }
+            kv_b.cv.notify_all();
+            if (kv_b.worker.joinable()) {
+                kv_b.worker.join();
+            }
+            kv_b.worker_started = false;
+        }
+        if (kv_b.api && kv_b.stream_ctx) {
+            kv_b.api->synchronize(kv_b.stream_ctx);
+            kv_b.api->destroy(kv_b.stream_ctx);
+            kv_b.stream_ctx = nullptr;
+        }
+        if (kv_b.ring_buf) {
+            ggml_backend_buffer_free(kv_b.ring_buf);
+            kv_b.ring_buf  = nullptr;
+            kv_b.ring_size = 0;
+        }
+    }
+    delete sched->kv_stream;
+    sched->kv_stream = nullptr;
+}
+
+static size_t ggml_backend_sched_kv_ring_size(ggml_backend_sched_t sched, int b) {
+    if (!sched || !sched->kv_stream || b < 0 || b >= sched->n_backends) {
+        return 0;
+    }
+    return sched->kv_stream->backends[b].ring_size;
+}
+
+static bool ggml_sched_kv_assign_slots_and_deps(ggml_sched_kv_backend & kv_b, int desired_slots) {
+    if (kv_b.groups.empty() || desired_slots <= 0) {
+        return false;
+    }
+    const int n_slots = std::min<int>(desired_slots, static_cast<int>(kv_b.groups.size()));
+    std::vector<int> slot_busy_until(static_cast<size_t>(n_slots), -1);
+    std::vector<int> slot_last_group(static_cast<size_t>(n_slots), -1);
+
+    for (int g = 0; g < static_cast<int>(kv_b.groups.size()); ++g) {
+        auto & grp = kv_b.groups[g];
+        int latest_w = -1;
+        for (const auto & item : grp.items) {
+            for (const auto & w : item.all_writers) {
+                latest_w = std::max(latest_w, w.split_id);
+            }
+        }
+
+        // Prefer a free slot that already holds the exact same shared KV inputs with no intervening
+        // writes (e.g., Gemma 4 shared full-attention KV layers), avoiding redundant PCIe transfers.
+        int best_slot = -1;
+        for (int s = 0; s < n_slots; ++s) {
+            const int prev_g = slot_last_group[static_cast<size_t>(s)];
+            if (prev_g < 0 || slot_busy_until[static_cast<size_t>(s)] >= grp.copy_split) {
+                continue;
+            }
+            const auto & prev = kv_b.groups[prev_g];
+            if (prev.items.size() != grp.items.size() || latest_w > prev.copy_split) {
+                continue;
+            }
+            bool same = true;
+            for (size_t i = 0; i < grp.items.size(); ++i) {
+                if (prev.items[i].input->data != grp.items[i].input->data ||
+                    prev.items[i].slot_offset != grp.items[i].slot_offset ||
+                    prev.items[i].nbytes != grp.items[i].nbytes ||
+                    prev.items[i].root_base != grp.items[i].root_base) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                best_slot = s;
+                break;
+            }
+        }
+
+        if (best_slot < 0) {
+            int best_end = INT_MAX;
+            for (int s = 0; s < n_slots; ++s) {
+                if (slot_busy_until[static_cast<size_t>(s)] < grp.copy_split &&
+                    slot_busy_until[static_cast<size_t>(s)] < best_end) {
+                    best_end  = slot_busy_until[static_cast<size_t>(s)];
+                    best_slot = s;
+                }
+            }
+        }
+        if (best_slot < 0) {
+            return false;
+        }
+        grp.slot = best_slot;
+        slot_busy_until[static_cast<size_t>(best_slot)] = grp.last_split;
+        slot_last_group[static_cast<size_t>(best_slot)] = g;
+    }
+
+    kv_b.n_slots          = n_slots;
+    kv_b.needed_ring_size = kv_b.slot_stride * static_cast<size_t>(n_slots);
+    kv_b.split_patch_wait.clear();
+    kv_b.split_patch_capture.clear();
+    kv_b.split_release_groups.clear();
+    kv_b.has_ready_after = false;
+
+    std::vector<int> slot_last_split(static_cast<size_t>(n_slots), -1);
+    int prev_worker_blocked = -1;
+
+    for (int g = 0; g < static_cast<int>(kv_b.groups.size()); ++g) {
+        auto & grp = kv_b.groups[g];
+        grp.ready_after_split   = -1;
+        grp.latest_writer_split = -1;
+
+        for (auto & item : grp.items) {
+            item.patch_writers.clear();
+            for (const auto & w : item.all_writers) {
+                grp.latest_writer_split = std::max(grp.latest_writer_split, w.split_id);
+                if (!w.is_set_rows) {
+                    grp.ready_after_split = std::max(grp.ready_after_split, w.split_id);
+                }
+            }
+        }
+
+        // Fixed-point deadlock-freedom check: a SET_ROWS writer at split S_w may only wait
+        // on group g's host_read_done if S_w > worker_blocked_until[g]. Any earlier writer
+        // runs before the worker can even reach group g, so it folds into ready_after_split.
+        int blocked_until = std::max(prev_worker_blocked, slot_last_split[static_cast<size_t>(grp.slot)]);
+        blocked_until     = std::max(blocked_until, grp.ready_after_split);
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const auto & item : grp.items) {
+                for (const auto & w : item.all_writers) {
+                    if (w.is_set_rows && w.split_id <= blocked_until && w.split_id > grp.ready_after_split) {
+                        grp.ready_after_split = w.split_id;
+                        blocked_until = std::max(blocked_until, grp.ready_after_split);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < static_cast<int>(grp.items.size()); ++i) {
+            auto & item = grp.items[i];
+            for (const auto & w : item.all_writers) {
+                if (w.is_set_rows && w.split_id > blocked_until) {
+                    item.patch_writers.push_back(w.node);
+                    auto & wait_vec = kv_b.split_patch_wait[w.split_id];
+                    if (std::find(wait_vec.begin(), wait_vec.end(), g) == wait_vec.end()) {
+                        wait_vec.push_back(g);
+                    }
+                    kv_b.split_patch_capture[w.split_id].push_back({g, i, w.node});
+                }
+            }
+        }
+
+        if (grp.ready_after_split >= 0) {
+            kv_b.has_ready_after = true;
+        }
+        kv_b.split_release_groups[grp.last_split].push_back(g);
+        slot_last_split[static_cast<size_t>(grp.slot)] = grp.last_split;
+        prev_worker_blocked = blocked_until;
+    }
+
+    if (kv_b.slots.size() < static_cast<size_t>(n_slots)) {
+        kv_b.slots.resize(static_cast<size_t>(n_slots));
+    }
+    return true;
+}
+
+static bool ggml_sched_kv_bind_ring_tensors(ggml_backend_sched_t sched, int b, ggml_sched_kv_backend & kv_b) {
+    if (!kv_b.ring_buf || kv_b.ring_size < kv_b.needed_ring_size || kv_b.groups.empty()) {
+        return false;
+    }
+    if (kv_b.prev_bound_n_slots != kv_b.n_slots || kv_b.prev_bound_slot_stride != kv_b.slot_stride) {
+        bool any_unconsumed = false;
+        for (const auto & sl : kv_b.slots) {
+            if (sl.consumed_release_seq != sl.release_seq) {
+                any_unconsumed = true;
+                break;
+            }
+        }
+        if (any_unconsumed) {
+            ggml_backend_synchronize(sched->backends[b]);
+            if (kv_b.api && kv_b.stream_ctx) {
+                kv_b.api->synchronize(kv_b.stream_ctx);
+            }
+            for (auto & sl : kv_b.slots) {
+                sl.release_token        = 0;
+                sl.release_seq          = 0;
+                sl.consumed_release_seq = 0;
+                sl.owner_group          = -1;
+                sl.resident.clear();
+                sl.resident_through_split = -1;
+            }
+        }
+    }
+    char * base = static_cast<char *>(ggml_backend_buffer_get_base(kv_b.ring_buf));
+    if (!base) {
+        return false;
+    }
+    for (auto & grp : kv_b.groups) {
+        const size_t slot_base = static_cast<size_t>(grp.slot) * kv_b.slot_stride;
+        for (auto & item : grp.items) {
+            if (ggml_backend_tensor_alloc(kv_b.ring_buf, item.input_cpy, base + slot_base + item.slot_offset) != GGML_STATUS_SUCCESS) {
+                for (auto & g2 : kv_b.groups) {
+                    for (auto & i2 : g2.items) {
+                        i2.input_cpy->buffer = NULL;
+                        i2.input_cpy->data   = NULL;
+                    }
+                }
+                kv_b.ring_bound = false;
+                return false;
+            }
+        }
+    }
+    kv_b.prev_bound_n_slots     = kv_b.n_slots;
+    kv_b.prev_bound_slot_stride = kv_b.slot_stride;
+    kv_b.ring_bound = true;
+    return true;
+}
+
+static void ggml_backend_sched_kv_plan(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    if (!sched->kv_stream || sched->kv_stream->env_slots == 0 || sched->n_copies != 1) {
+        return;
+    }
+
+    // Track last split reading every input_cpy across all splits.
+    std::unordered_map<const struct ggml_tensor *, int> cpy_last_split;
+    for (int s = 0; s < sched->n_splits; ++s) {
+        const auto & split = sched->splits[s];
+        for (int n = split.i_start; n < split.i_end; ++n) {
+            const struct ggml_tensor * node = graph->nodes[n];
+            if (ggml_is_view_op(node->op)) {
+                continue;
+            }
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                if (node->src[j] != NULL) {
+                    cpy_last_split[node->src[j]] = s;
+                }
+            }
+        }
+    }
+
+    // Collect candidate SSD_KV groups per GPU backend.
+    for (int s = 0; s < sched->n_splits; ++s) {
+        const auto & split = sched->splits[s];
+        const int b = split.backend_id;
+        if (b < 0 || b >= sched->n_backends - 1 || split.n_inputs == 0) {
+            continue;
+        }
+        if (!ggml_backend_sched_kv_ensure_backend(sched, b)) {
+            continue;
+        }
+        auto & kv_b = sched->kv_stream->backends[b];
+        ggml_backend_buffer_type_t buft = sched->bufts[b];
+        const size_t align = std::max<size_t>(ggml_backend_buft_get_alignment(buft), 256u);
+
+        ggml_sched_kv_group grp;
+        grp.copy_split = s;
+        grp.last_split = s;
+        size_t offset  = 0;
+
+        for (int j = 0; j < split.n_inputs; ++j) {
+            struct ggml_tensor * input = split.inputs[j];
+            if (!input || (input->flags & GGML_TENSOR_FLAG_INPUT) || !ggml_backend_tensor_is_ssd_kv(input)) {
+                continue;
+            }
+            struct ggml_tensor * root_base = ggml_sched_kv_root(input);
+            if (!root_base || !root_base->buffer || !ggml_backend_buffer_is_host(root_base->buffer) || !input->data) {
+                continue;
+            }
+            struct ggml_tensor * input_cpy = tensor_id_copy(hash_id(input), b, sched->cur_copy);
+            if (!input_cpy || input_cpy->buffer != NULL || !ggml_are_same_layout(input, input_cpy)) {
+                continue;
+            }
+            const size_t nbytes = ggml_nbytes(input);
+            if (nbytes == 0) {
+                continue;
+            }
+            const size_t alloc_sz = ggml_sched_kv_align_up(ggml_backend_buft_get_alloc_size(buft, input_cpy), align);
+            auto it_last = cpy_last_split.find(input_cpy);
+            const int item_last = it_last != cpy_last_split.end() ? std::max(s, it_last->second) : s;
+            grp.last_split = std::max(grp.last_split, item_last);
+
+            ggml_sched_kv_item item;
+            item.input       = input;
+            item.input_cpy   = input_cpy;
+            item.root_base   = root_base;
+            item.slot_offset = offset;
+            item.nbytes      = nbytes;
+            offset += alloc_sz;
+            grp.items.push_back(std::move(item));
+        }
+
+        if (!grp.items.empty()) {
+            grp.total_bytes = offset;
+            kv_b.slot_stride = std::max(kv_b.slot_stride, offset);
+            kv_b.groups.push_back(std::move(grp));
+        }
+    }
+
+    // Collect all earlier writers to SSD_KV buffers across the graph once.
+    bool any_groups = false;
+    for (int b = 0; b < sched->n_backends - 1; ++b) {
+        if (!sched->kv_stream->backends[b].groups.empty()) {
+            any_groups = true;
+            break;
+        }
+    }
+    if (!any_groups) {
+        return;
+    }
+
+    struct writer_entry {
+        struct ggml_tensor * node      = nullptr;
+        struct ggml_tensor * root_base = nullptr;
+        ggml_backend_buffer_t buffer   = nullptr;
+        int split_id                   = -1;
+        bool is_patchable_set_rows     = false;
+    };
+    std::vector<writer_entry> writers;
+    const int cpu_backend_id = sched->n_backends - 1;
+
+    for (int s = 0; s < sched->n_splits; ++s) {
+        const auto & split = sched->splits[s];
+        for (int n = split.i_start; n < split.i_end; ++n) {
+            struct ggml_tensor * node = graph->nodes[n];
+            if (ggml_is_view_op(node->op) || node->op == GGML_OP_NONE) {
+                continue;
+            }
+            struct ggml_tensor * mutated = NULL;
+            if (node->view_src != NULL) {
+                mutated = ggml_sched_kv_root(node);
+            } else if (node->buffer != NULL) {
+                mutated = node;
+            } else if (node->op == GGML_OP_GATED_DELTA_NET && node->src[6] != NULL) {
+                mutated = ggml_sched_kv_root(node->src[6]);
+            } else if ((node->op == GGML_OP_OPT_STEP_ADAMW || node->op == GGML_OP_OPT_STEP_SGD) && node->src[0] != NULL) {
+                mutated = ggml_sched_kv_root(node->src[0]);
+            }
+            if (!mutated || !mutated->buffer || mutated->buffer->usage != GGML_BACKEND_BUFFER_USAGE_SSD_KV) {
+                continue;
+            }
+            bool patchable = false;
+            if (node->op == GGML_OP_SET_ROWS &&
+                split.backend_id == cpu_backend_id &&
+                node->src[0] != NULL && node->src[1] != NULL &&
+                (node->src[1]->type == GGML_TYPE_I64 || node->src[1]->type == GGML_TYPE_I32) &&
+                ggml_is_contiguous_rows(node) &&
+                node->data != NULL &&
+                node->ne[1] > 0) {
+                const int64_t total_rows = node->src[0]->ne[1] * node->src[0]->ne[2] * node->src[0]->ne[3];
+                if (total_rows > 0 && total_rows <= 4096) {
+                    patchable = true;
+                }
+            }
+            writers.push_back({node, mutated, mutated->buffer, s, patchable});
+        }
+    }
+
+    for (int b = 0; b < sched->n_backends - 1; ++b) {
+        auto & kv_b = sched->kv_stream->backends[b];
+        if (kv_b.groups.empty()) {
+            continue;
+        }
+        // Attach writers to items.
+        for (auto & grp : kv_b.groups) {
+            for (auto & item : grp.items) {
+                const uint8_t * i_lo = static_cast<const uint8_t *>(item.input->data);
+                const uint8_t * i_hi = i_lo + item.nbytes;
+                for (const auto & w : writers) {
+                    if (w.split_id >= grp.copy_split) {
+                        break;
+                    }
+                    bool aliases = (w.root_base == item.root_base);
+                    if (!aliases && w.buffer == item.root_base->buffer && w.root_base->data) {
+                        const uint8_t * w_lo = static_cast<const uint8_t *>(w.root_base->data);
+                        const uint8_t * w_hi = w_lo + ggml_nbytes(w.root_base);
+                        aliases = (w_hi > i_lo && w_lo < i_hi);
+                    }
+                    if (aliases) {
+                        item.all_writers.push_back({w.node, w.split_id, w.is_patchable_set_rows});
+                    }
+                }
+            }
+        }
+
+        // Choose slot count (default 1 = minimal VRAM so extra staging never evicts a resident KV
+        // layer; 2 when explicitly requested or when ample free headroom remains).
+        int desired_slots = 1;
+        if (kv_b.groups.size() >= 2) {
+            if (sched->kv_stream->env_slots > 0) {
+                desired_slots = std::min<int>(sched->kv_stream->env_slots, 2);
+            } else if (kv_b.ring_buf && kv_b.ring_size >= 2 * kv_b.slot_stride) {
+                desired_slots = 2;
+            } else if (sched->auto_reserve) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(sched->backends[b]);
+                size_t dev_free = 0, dev_total = 0;
+                if (dev) {
+                    ggml_backend_dev_memory(dev, &dev_free, &dev_total);
+                }
+                const size_t two_slots = 2 * kv_b.slot_stride;
+                const size_t reserve   = std::max<size_t>(2048ULL << 20, dev_total / 8);
+                if (dev_total > 0 && two_slots <= dev_total / 4 &&
+                    dev_free + kv_b.ring_size >= two_slots + reserve) {
+                    desired_slots = 2;
+                }
+            }
+        }
+
+        if (!ggml_sched_kv_assign_slots_and_deps(kv_b, desired_slots)) {
+            if (desired_slots == 1 || !ggml_sched_kv_assign_slots_and_deps(kv_b, 1)) {
+                kv_b.groups.clear();
+                kv_b.slot_stride      = 0;
+                kv_b.needed_ring_size = 0;
+                continue;
+            }
+        }
+
+        kv_b.cpy_map.clear();
+        for (int g = 0; g < static_cast<int>(kv_b.groups.size()); ++g) {
+            for (int i = 0; i < static_cast<int>(kv_b.groups[g].items.size()); ++i) {
+                kv_b.cpy_map[kv_b.groups[g].items[i].input_cpy] = {g, i};
+            }
+        }
+
+        // Bind immediately only when an existing ring buffer already fits (zero new allocation
+        // during prepare_graph / reserve_size).
+        if (kv_b.ring_buf && kv_b.ring_size >= kv_b.needed_ring_size) {
+            (void) ggml_sched_kv_bind_ring_tensors(sched, b, kv_b);
+        }
+    }
+}
+
+static void ggml_backend_sched_kv_adjust_sizes(ggml_backend_sched_t sched, size_t * sizes) {
+    if (!sched->kv_stream || !sizes) {
+        return;
+    }
+    for (int b = 0; b < sched->n_backends - 1; ++b) {
+        const auto & kv_b = sched->kv_stream->backends[b];
+        if (kv_b.ring_bound || kv_b.groups.empty()) {
+            sizes[b] += kv_b.ring_size;
+        } else if (kv_b.n_slots > 1) {
+            // Unbound dry-run in galloc already included ~1 slot_stride for input_cpy.
+            sizes[b] += static_cast<size_t>(kv_b.n_slots - 1) * kv_b.slot_stride;
+        }
+    }
+}
+
+static void ggml_backend_sched_kv_alloc_and_bind(ggml_backend_sched_t sched) {
+    if (!sched->kv_stream) {
+        return;
+    }
+    for (int b = 0; b < sched->n_backends - 1; ++b) {
+        auto & kv_b = sched->kv_stream->backends[b];
+        if (kv_b.groups.empty() || kv_b.ring_bound) {
+            continue;
+        }
+        if (!kv_b.ring_buf || kv_b.ring_size < kv_b.needed_ring_size) {
+            if (kv_b.n_slots > 1) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(sched->backends[b]);
+                size_t dev_free = 0, dev_total = 0;
+                if (dev) {
+                    ggml_backend_dev_memory(dev, &dev_free, &dev_total);
+                }
+                if (dev_total > 0 && dev_free + kv_b.ring_size < kv_b.needed_ring_size + (64ULL << 20)) {
+                    (void) ggml_sched_kv_assign_slots_and_deps(kv_b, 1);
+                }
+            }
+        }
+        if (!kv_b.ring_buf || kv_b.ring_size < kv_b.needed_ring_size) {
+            ggml_backend_sched_kv_quiesce(sched, true);
+            ggml_backend_synchronize(sched->backends[b]);
+            if (kv_b.api && kv_b.stream_ctx) {
+                kv_b.api->synchronize(kv_b.stream_ctx);
+            }
+            if (kv_b.ring_buf) {
+                ggml_backend_buffer_free(kv_b.ring_buf);
+                kv_b.ring_buf  = nullptr;
+                kv_b.ring_size = 0;
+            }
+            for (auto & sl : kv_b.slots) {
+                sl.release_token        = 0;
+                sl.release_seq          = 0;
+                sl.consumed_release_seq = 0;
+                sl.owner_group          = -1;
+                sl.resident.clear();
+                sl.resident_through_split = -1;
+            }
+
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(sched->bufts[b], kv_b.needed_ring_size);
+            if (!buf && kv_b.n_slots > 1) {
+                // Gracefully fall back from 2-slot double buffering to 1-slot (+0 MiB VRAM).
+                if (ggml_sched_kv_assign_slots_and_deps(kv_b, 1)) {
+                    buf = ggml_backend_buft_alloc_buffer(sched->bufts[b], kv_b.needed_ring_size);
+                }
+            }
+            if (!buf) {
+                kv_b.groups.clear();
+                kv_b.cpy_map.clear();
+                kv_b.split_patch_wait.clear();
+                kv_b.split_patch_capture.clear();
+                kv_b.split_release_groups.clear();
+                kv_b.n_slots          = 0;
+                kv_b.slot_stride      = 0;
+                kv_b.needed_ring_size = 0;
+                kv_b.has_ready_after  = false;
+                continue;
+            }
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+            kv_b.ring_buf  = buf;
+            kv_b.ring_size = ggml_backend_buffer_get_size(buf);
+        }
+
+        if (!ggml_sched_kv_bind_ring_tensors(sched, b, kv_b)) {
+            kv_b.groups.clear();
+            kv_b.cpy_map.clear();
+            kv_b.split_patch_wait.clear();
+            kv_b.split_patch_capture.clear();
+            kv_b.split_release_groups.clear();
+            kv_b.n_slots          = 0;
+            kv_b.slot_stride      = 0;
+            kv_b.needed_ring_size = 0;
+            kv_b.has_ready_after  = false;
+        }
+    }
+}
+
+static void ggml_sched_kv_capture_set_rows(ggml_sched_kv_item & item, const struct ggml_tensor * W) {
+    if (!W || !W->data || !W->src[0] || !W->src[1] || !W->src[1]->data || !item.input || !item.input->data) {
+        return;
+    }
+    const struct ggml_tensor * src0 = W->src[0];
+    const struct ggml_tensor * src1 = W->src[1];
+    const size_t row_bytes   = ggml_row_size(W->type, W->ne[0]);
+    const uint8_t * w_base   = static_cast<const uint8_t *>(W->data);
+    const uint8_t * in_start = static_cast<const uint8_t *>(item.input->data);
+    const uint8_t * in_end   = in_start + item.nbytes;
+
+    for (int64_t i03 = 0; i03 < src0->ne[3]; ++i03) {
+        const int64_t i12 = i03 % src1->ne[2];
+        for (int64_t i02 = 0; i02 < src0->ne[2]; ++i02) {
+            const int64_t i11 = i02 % src1->ne[1];
+            for (int64_t i = 0; i < src0->ne[1]; ++i) {
+                const uint8_t * idx_ptr = static_cast<const uint8_t *>(src1->data) +
+                    static_cast<size_t>(i) * src1->nb[0] +
+                    static_cast<size_t>(i11) * src1->nb[1] +
+                    static_cast<size_t>(i12) * src1->nb[2];
+                int64_t row_idx = 0;
+                if (src1->type == GGML_TYPE_I64) {
+                    memcpy(&row_idx, idx_ptr, sizeof(int64_t));
+                } else if (src1->type == GGML_TYPE_I32) {
+                    int32_t tmp = 0;
+                    memcpy(&tmp, idx_ptr, sizeof(int32_t));
+                    row_idx = tmp;
+                } else {
+                    continue;
+                }
+                if (row_idx < 0 || row_idx >= W->ne[1]) {
+                    continue;
+                }
+                const uint8_t * row_start = w_base +
+                    static_cast<size_t>(row_idx) * W->nb[1] +
+                    static_cast<size_t>(i02) * W->nb[2] +
+                    static_cast<size_t>(i03) * W->nb[3];
+                const uint8_t * row_end = row_start + row_bytes;
+                if (row_end > in_start && row_start < in_end) {
+                    const size_t lo = static_cast<size_t>(std::max(row_start, in_start) - in_start);
+                    const size_t hi = static_cast<size_t>(std::min(row_end,   in_end)   - in_start);
+                    item.pending_patches.emplace_back(lo, hi);
+                }
+            }
+        }
+    }
+}
+
+static bool ggml_sched_kv_apply_patches(ggml_sched_kv_backend & kv_b, ggml_backend_t compute_backend, ggml_sched_kv_item & item) {
+    if (item.pending_patches.empty()) {
+        return true;
+    }
+    auto & ranges = item.pending_patches;
+    std::sort(ranges.begin(), ranges.end());
+    const uint8_t * in_start = static_cast<const uint8_t *>(item.input->data);
+
+    size_t cur_lo = ranges[0].first;
+    size_t cur_hi = ranges[0].second;
+    constexpr size_t kCoalesceGap = 4096;
+
+    for (size_t i = 1; i < ranges.size(); ++i) {
+        if (ranges[i].first <= cur_hi + kCoalesceGap) {
+            cur_hi = std::max(cur_hi, ranges[i].second);
+        } else {
+            if (!kv_b.api->patch_h2d(kv_b.stream_ctx, compute_backend, item.input_cpy, cur_lo, in_start + cur_lo, cur_hi - cur_lo)) {
+                ranges.clear();
+                return false;
+            }
+            cur_lo = ranges[i].first;
+            cur_hi = ranges[i].second;
+        }
+    }
+    const bool ok = kv_b.api->patch_h2d(kv_b.stream_ctx, compute_backend, item.input_cpy, cur_lo, in_start + cur_lo, cur_hi - cur_lo);
+    ranges.clear();
+    return ok;
+}
+
+static bool ggml_sched_kv_begin_pass(ggml_backend_sched_t sched) {
+    if (!sched->kv_stream) {
+        return false;
+    }
+    bool any_active = false;
+    for (int b = 0; b < sched->n_backends - 1; ++b) {
+        auto & kv_b = sched->kv_stream->backends[b];
+        if (!kv_b.ring_bound || kv_b.groups.empty()) {
+            continue;
+        }
+        if (!kv_b.worker_started) {
+            kv_b.shutdown = false;
+            kv_b.worker = std::thread(ggml_sched_kv_worker_loop, &kv_b);
+            kv_b.worker_started = true;
+        }
+        {
+            std::unique_lock<std::mutex> lock(kv_b.mtx);
+            kv_b.cv.wait(lock, [&]() { return !kv_b.pass_active; });
+            kv_b.abort_pass      = false;
+            kv_b.pass_failed     = false;
+            kv_b.completed_split = -1;
+            for (auto & sl : kv_b.slots) {
+                sl.owner_group = -1;
+                // Residency reuse is strictly intra-pass so prior tokens or cache edits are never stale.
+                sl.resident.clear();
+                sl.resident_through_split = -1;
+            }
+            for (auto & grp : kv_b.groups) {
+                grp.host_read_done = false;
+                grp.submitted      = false;
+                grp.skipped_reuse  = false;
+                grp.ready_token    = 0;
+                for (auto & item : grp.items) {
+                    item.pending_patches.clear();
+                }
+            }
+            kv_b.pass_gen++;
+            kv_b.pass_active = true;
+        }
+        kv_b.cv.notify_all();
+        any_active = true;
+    }
+    return any_active;
+}
+
+static bool ggml_backend_sched_kv_unbind_and_free_rings(ggml_backend_sched_t sched) {
+    if (!sched || !sched->kv_stream) {
+        return false;
+    }
+    bool freed_any = false;
+    ggml_backend_sched_kv_quiesce(sched, true);
+    for (int b = 0; b < sched->n_backends - 1; ++b) {
+        auto & kv_b = sched->kv_stream->backends[b];
+        if (!kv_b.ring_bound && !kv_b.ring_buf) {
+            continue;
+        }
+        if (kv_b.ring_bound) {
+            for (auto & grp : kv_b.groups) {
+                for (auto & item : grp.items) {
+                    item.input_cpy->buffer = NULL;
+                    item.input_cpy->data   = NULL;
+                }
+            }
+            kv_b.ring_bound = false;
+        }
+        if (kv_b.ring_buf) {
+            ggml_backend_synchronize(sched->backends[b]);
+            if (kv_b.api && kv_b.stream_ctx) {
+                kv_b.api->synchronize(kv_b.stream_ctx);
+            }
+            ggml_backend_buffer_free(kv_b.ring_buf);
+            kv_b.ring_buf  = nullptr;
+            kv_b.ring_size = 0;
+            freed_any = true;
+        }
+        for (auto & sl : kv_b.slots) {
+            sl.release_token        = 0;
+            sl.release_seq          = 0;
+            sl.consumed_release_seq = 0;
+            sl.owner_group          = -1;
+            sl.resident.clear();
+            sl.resident_through_split = -1;
+        }
+        kv_b.groups.clear();
+        kv_b.cpy_map.clear();
+        kv_b.split_patch_wait.clear();
+        kv_b.split_patch_capture.clear();
+        kv_b.split_release_groups.clear();
+        kv_b.n_slots                = 0;
+        kv_b.slot_stride            = 0;
+        kv_b.prev_bound_n_slots     = 0;
+        kv_b.prev_bound_slot_stride = 0;
+        kv_b.needed_ring_size       = 0;
+        kv_b.has_ready_after        = false;
+    }
+    return freed_any;
+}
+
+static bool ggml_sched_kv_wait_patch_writers(ggml_backend_sched_t sched, int split_id) {
+    if (!sched->kv_stream) {
+        return true;
+    }
+    for (int b = 0; b < sched->n_backends - 1; ++b) {
+        auto & kv_b = sched->kv_stream->backends[b];
+        if (!kv_b.ring_bound || kv_b.split_patch_wait.empty()) {
+            continue;
+        }
+        auto it = kv_b.split_patch_wait.find(split_id);
+        if (it == kv_b.split_patch_wait.end()) {
+            continue;
+        }
+        std::vector<uint64_t> tokens_to_sync;
+        {
+            std::unique_lock<std::mutex> lock(kv_b.mtx);
+            for (int g : it->second) {
+                kv_b.cv.wait(lock, [&]() {
+                    return kv_b.groups[g].submitted || kv_b.pass_failed || kv_b.abort_pass;
+                });
+                if (kv_b.pass_failed) {
+                    return false;
+                }
+                if (!kv_b.groups[g].skipped_reuse && kv_b.groups[g].ready_token != 0 && kv_b.api->wait_host_read) {
+                    tokens_to_sync.push_back(kv_b.groups[g].ready_token);
+                }
+            }
+        }
+        for (uint64_t tok : tokens_to_sync) {
+            if (!kv_b.api->wait_host_read(kv_b.stream_ctx, tok)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void ggml_sched_kv_capture_split_patches(ggml_backend_sched_t sched, int split_id) {
+    if (!sched->kv_stream) {
+        return;
+    }
+    for (int b = 0; b < sched->n_backends - 1; ++b) {
+        auto & kv_b = sched->kv_stream->backends[b];
+        if (!kv_b.ring_bound || kv_b.split_patch_capture.empty()) {
+            continue;
+        }
+        auto it = kv_b.split_patch_capture.find(split_id);
+        if (it == kv_b.split_patch_capture.end()) {
+            continue;
+        }
+        for (const auto & cap : it->second) {
+            ggml_sched_kv_capture_set_rows(kv_b.groups[cap.group_idx].items[cap.item_idx], cap.writer);
+        }
+    }
+}
+
+static bool ggml_sched_kv_release_split(ggml_backend_sched_t sched, int split_backend_id, int split_id) {
+    if (!sched->kv_stream || split_backend_id < 0 || split_backend_id >= sched->n_backends - 1) {
+        return true;
+    }
+    auto & kv_b = sched->kv_stream->backends[split_backend_id];
+    if (!kv_b.ring_bound || kv_b.split_release_groups.empty()) {
+        return true;
+    }
+    auto it = kv_b.split_release_groups.find(split_id);
+    if (it == kv_b.split_release_groups.end()) {
+        return true;
+    }
+    const uint64_t tok = kv_b.api->record_release(kv_b.stream_ctx, sched->backends[split_backend_id]);
+    if (tok == 0) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(kv_b.mtx);
+        for (int g : it->second) {
+            auto & sl = kv_b.slots[static_cast<size_t>(kv_b.groups[g].slot)];
+            sl.release_token = tok;
+            sl.release_seq++;
+            if (sl.owner_group == g) {
+                sl.owner_group = -1;
+            }
+        }
+    }
+    kv_b.cv.notify_all();
+    return true;
+}
+
+static void ggml_sched_kv_notify_split_done(ggml_backend_sched_t sched, int split_id) {
+    if (!sched->kv_stream) {
+        return;
+    }
+    for (int b = 0; b < sched->n_backends - 1; ++b) {
+        auto & kv_b = sched->kv_stream->backends[b];
+        if (!kv_b.ring_bound || !kv_b.has_ready_after) {
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lock(kv_b.mtx);
+            if (split_id > kv_b.completed_split) {
+                kv_b.completed_split = split_id;
+            }
+        }
+        kv_b.cv.notify_all();
+    }
+}
+
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend; stops after
 // the first pass when a pre-allocated tensor cannot be placed (sched->unplaceable)
 static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
@@ -1351,6 +2538,7 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
     sched->prepared_reserved = false;
     sched->unplaceable = NULL;
     // reset splits
+    ggml_backend_sched_kv_clear_plan(sched);
     sched->n_splits = 0;
     sched->n_graph_inputs = 0;
     sched->n_stream = 0;
@@ -2161,6 +3349,8 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
                 sched->backends[stream_backend_id], sched->stream_weights, sched->stream_copies, sched->n_stream);
         }
     }
+
+    ggml_backend_sched_kv_plan(sched, graph);
 }
 
 // Whether the last split placed every tensor; when it did not, the graph is refused: the scheduler is reset and the
@@ -2233,7 +3423,11 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             ggml_backend_synchronize(sched->backends[i]);
         }
 
-        ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+        if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+            if (ggml_backend_sched_kv_unbind_and_free_rings(sched)) {
+                ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+            }
+        }
         if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             return false;
@@ -2272,6 +3466,17 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
+    const bool kv_pass_active = ggml_sched_kv_begin_pass(sched);
+    struct kv_pass_guard {
+        ggml_backend_sched_t sched;
+        bool active;
+        ~kv_pass_guard() {
+            if (active) {
+                ggml_backend_sched_kv_quiesce(sched, true);
+            }
+        }
+    } kv_guard{sched, kv_pass_active};
+
     ggml_tensor * prev_ids_tensor = nullptr;
     std::vector<int32_t> ids;
     std::vector<ggml_bitset_t> used_ids;
@@ -2307,6 +3512,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // the backends whose reads of this split's inputs are queued, synchronized once each before the split runs
         ggml_backend_t queued_reads[GGML_SCHED_MAX_BACKENDS];
         int n_queued_reads = 0;
+        int waited_kv_group = -1;
 
         // copy the input tensors to the split backend
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
@@ -2332,6 +3538,89 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     }
                     continue;
                 }
+
+                // Async layer-ahead streamed spilled KV input placed in the backend's KV ring.
+                if (kv_pass_active && split_backend_id < sched->n_backends - 1) {
+                    auto & kv_b = sched->kv_stream->backends[split_backend_id];
+                    if (kv_b.ring_bound && !kv_b.cpy_map.empty()) {
+                        auto it_kv = kv_b.cpy_map.find(input_cpy);
+                        if (it_kv != kv_b.cpy_map.end()) {
+                            const int g_idx = it_kv->second.first;
+                            const int i_idx = it_kv->second.second;
+                            auto & grp = kv_b.groups[g_idx];
+                            if (waited_kv_group != g_idx) {
+                                uint64_t ready_tok = 0;
+                                bool reused = false;
+                                {
+                                    std::unique_lock<std::mutex> lock(kv_b.mtx);
+                                    kv_b.cv.wait(lock, [&]() {
+                                        return grp.submitted || kv_b.pass_failed || kv_b.abort_pass;
+                                    });
+                                    if (kv_b.pass_failed) {
+                                        return GGML_STATUS_FAILED;
+                                    }
+                                    ready_tok = grp.ready_token;
+                                    reused    = grp.skipped_reuse;
+                                }
+                                if (!reused && ready_tok != 0) {
+                                    if (!kv_b.api->wait_ready(kv_b.stream_ctx, split_backend, ready_tok)) {
+                                        return GGML_STATUS_FAILED;
+                                    }
+                                }
+                                waited_kv_group = g_idx;
+                            }
+                            if (!grp.skipped_reuse) {
+                                if (!ggml_sched_kv_apply_patches(kv_b, split_backend, grp.items[i_idx])) {
+                                    return GGML_STATUS_FAILED;
+                                }
+                            } else {
+                                grp.items[i_idx].pending_patches.clear();
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                // Check whether this input uses the MoE sparse expert-subset copy path.
+                ggml_tensor * node = split->graph.n_nodes > 0 ? split->graph.nodes[0] : nullptr;
+                const bool is_moe_expert_copy =
+                    node != nullptr &&
+                    input->buffer != NULL &&
+                    ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                    ggml_backend_buffer_is_host(input->buffer) &&
+                    node->src[0] == input_cpy && node->op == GGML_OP_MUL_MAT_ID;
+
+                // Non-ring fast H2D copy for discrete GPU backends (e.g., packed sparse KV rows):
+                // uses compute-stream pinned-bounce DMA without draining the GPU.
+                if (!is_moe_expert_copy &&
+                    sched->kv_stream && sched->kv_stream->env_slots != 0 &&
+                    split_backend_id < sched->n_backends - 1) {
+                    ggml_backend_buffer_t in_buf = input->view_src ? input->view_src->buffer : input->buffer;
+                    const size_t nbytes = ggml_nbytes(input);
+                    auto & kv_b_probe = sched->kv_stream->backends[split_backend_id];
+                    // Non-ring patch_h2d uses a compact pinned bump-ring suited for small/medium
+                    // packed transfers (<= 8 MiB); larger fallback copies use direct tensor_copy.
+                    const bool worth_stream = nbytes <= (8ULL << 20) &&
+                        (kv_b_probe.stream_ctx != nullptr || nbytes >= (256ULL << 10));
+                    if (worth_stream && in_buf && ggml_backend_buffer_is_host(in_buf) &&
+                        input->data && input_cpy->buffer &&
+                        ggml_backend_buffer_get_type(input_cpy->buffer) == sched->bufts[split_backend_id] &&
+                        ggml_are_same_layout(input, input_cpy) &&
+                        ggml_backend_sched_kv_ensure_backend(sched, split_backend_id)) {
+                        auto & kv_b = sched->kv_stream->backends[split_backend_id];
+                        const bool is_host_direct = (kv_b.api->flags & GGML_BACKEND_KV_STREAM_FLAG_HOST_DIRECT) != 0;
+                        if (!is_host_direct) {
+                            ggml_backend_synchronize(input_backend);
+                            if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                                ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+                            }
+                            if (kv_b.api->patch_h2d(kv_b.stream_ctx, split_backend, input_cpy, 0, input->data, nbytes)) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+
                 // wait for the split backend to finish using the input before overwriting it
                 if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
                     ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
@@ -2340,13 +3629,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
 
                 // when offloading MoE weights, we can reduce the amount of data copied by copying only the experts that are used
-                ggml_tensor * node = split->graph.nodes[0];
-                if (split->graph.n_nodes > 0 &&
-                    ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-                    ggml_backend_buffer_is_host(input->buffer) && (
-                    (node->src[0] == input_cpy && node->op == GGML_OP_MUL_MAT_ID)
-                    //|| (node->src[1] == input_cpy && node->op == GGML_OP_ADD_ID) /* GGML_OP_ADD_ID weights are small and not worth splitting */
-                    )) {
+                if (is_moe_expert_copy) {
 
                     const int64_t n_expert   = node->op == GGML_OP_MUL_MAT_ID ? input->ne[2] : input->ne[1];
                     const size_t expert_size = node->op == GGML_OP_MUL_MAT_ID ? input->nb[2] : input->nb[1];
@@ -2463,6 +3746,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_backend_synchronize(queued_reads[i]);
         }
 
+        // Before a CPU split mutates a prefetched SSD_KV buffer via SET_ROWS, wait until the KV
+        // worker has finished reading host memory for the affected group(s).
+        if (kv_pass_active && !ggml_sched_kv_wait_patch_writers(sched, split_id)) {
+            return GGML_STATUS_FAILED;
+        }
+
         if (!sched->callback_eval) {
             if (split->overlap_next && split_id + 1 < sched->n_splits) {
                 struct ggml_backend_sched_split * next = &splits[split_id + 1];
@@ -2482,6 +3771,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         }
                     }
                 }
+                if (kv_pass_active && !ggml_sched_kv_release_split(sched, next->backend_id, split_id + 1)) {
+                    return GGML_STATUS_FAILED;
+                }
                 if (sched->events[next->backend_id][sched->cur_copy] != NULL) {
                     ggml_backend_event_record(sched->events[next->backend_id][sched->cur_copy], next_backend);
                 }
@@ -2491,12 +3783,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     ggml_backend_synchronize(next_backend);
                     return ec;
                 }
+                if (kv_pass_active) {
+                    ggml_sched_kv_capture_split_patches(sched, split_id);
+                }
                 if (sched->stream_placed) {
                     for (int k = 0; k < sched->n_stream; k++) {
                         if (sched->stream_last_split[k] == split_id) {
                             sched->ssd_hooks->stream_release(sched->ssd_userdata, split_backend, k);
                         }
                     }
+                }
+                if (kv_pass_active) {
+                    ggml_sched_kv_notify_split_done(sched, split_id + 1);
                 }
                 if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
                     ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
@@ -2545,6 +3843,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        if (kv_pass_active) {
+            ggml_sched_kv_capture_split_patches(sched, split_id);
+        }
+
         // the work that reads these streamed copies is all queued
         if (sched->stream_placed) {
             for (int k = 0; k < sched->n_stream; k++) {
@@ -2553,6 +3855,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
             }
         }
+        if (kv_pass_active) {
+            if (!ggml_sched_kv_release_split(sched, split_backend_id, split_id)) {
+                return GGML_STATUS_FAILED;
+            }
+            ggml_sched_kv_notify_split_done(sched, split_id);
+        }
 
         // record the event of this split
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
@@ -2560,6 +3868,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         prev_backend_id = split_backend_id;
+    }
+
+    if (kv_pass_active) {
+        ggml_backend_sched_kv_quiesce(sched, false);
+        kv_guard.active = false;
     }
 
     return GGML_STATUS_SUCCESS;
@@ -2633,6 +3946,10 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
     sched->op_offload = op_offload;
+    sched->kv_stream = new ggml_backend_sched_kv_state();
+    if (const char * kv_slots_env = getenv("GGML_SCHED_KV_STREAM_SLOTS")) {
+        sched->kv_stream->env_slots = atoi(kv_slots_env);
+    }
     ggml_backend_sched_reset(sched);
 
     return sched;
@@ -2642,6 +3959,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
     }
+    ggml_backend_sched_kv_free(sched);
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
@@ -2671,6 +3989,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
 
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    ggml_backend_sched_kv_clear_plan(sched);
     sched->prepared_graph = nullptr;
     sched->prepared_reserved = false;
     sched->is_split = false;
@@ -2702,6 +4021,7 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
     ggml_backend_sched_split_graph(sched, measure_graph);
 
     ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
+    ggml_backend_sched_kv_adjust_sizes(sched, sizes);
 }
 
 static bool ggml_backend_sched_reserve_backend_scratch(ggml_backend_sched_t sched) {
@@ -2733,8 +4053,14 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     if (!ggml_backend_sched_placed(sched)) {
         return false;
     }
-    const bool ok = ggml_gallocr_reserve_n(sched->galloc, &sched->graph,
-        sched->node_backend_ids, sched->leaf_backend_ids) && ggml_backend_sched_reserve_backend_scratch(sched);
+    ggml_backend_sched_kv_alloc_and_bind(sched);
+    bool galloc_ok = ggml_gallocr_reserve_n(sched->galloc, &sched->graph,
+        sched->node_backend_ids, sched->leaf_backend_ids);
+    if (!galloc_ok && ggml_backend_sched_kv_unbind_and_free_rings(sched)) {
+        galloc_ok = ggml_gallocr_reserve_n(sched->galloc, &sched->graph,
+            sched->node_backend_ids, sched->leaf_backend_ids);
+    }
+    const bool ok = galloc_ok && ggml_backend_sched_reserve_backend_scratch(sched);
     ggml_backend_sched_reset(sched);
     return ok;
 }
@@ -2758,6 +4084,7 @@ bool ggml_backend_sched_prepare_graph(ggml_backend_sched_t sched, struct ggml_cg
     }
     ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph,
         sched->node_backend_ids, sched->leaf_backend_ids, sizes);
+    ggml_backend_sched_kv_adjust_sizes(sched, sizes);
     sched->prepared_graph = graph;
     sched->prepared_uid = graph->uid;
     return true;
@@ -2773,8 +4100,12 @@ bool ggml_backend_sched_reserve_prepared(ggml_backend_sched_t sched, struct ggml
         if (sched->prepared_graph) { ggml_backend_sched_reset(sched); }
         return false;
     }
-    if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids) ||
-            !ggml_backend_sched_reserve_backend_scratch(sched)) {
+    ggml_backend_sched_kv_alloc_and_bind(sched);
+    bool galloc_ok = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+    if (!galloc_ok && ggml_backend_sched_kv_unbind_and_free_rings(sched)) {
+        galloc_ok = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+    }
+    if (!galloc_ok || !ggml_backend_sched_reserve_backend_scratch(sched)) {
         ggml_backend_sched_reset(sched);
         return false;
     }
@@ -2841,6 +4172,8 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
         return false;
     }
 
+    ggml_backend_sched_kv_alloc_and_bind(sched);
+
     if (!ggml_backend_sched_alloc_splits(sched)) {
         return false;
     }
@@ -2880,9 +4213,11 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
 
+    ggml_backend_sched_kv_quiesce(sched, false);
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
     }
+    ggml_backend_sched_kv_sync_streams(sched);
     if (!sched->is_alloc) {
         // if the graph is not already allocated, always use copy 0 after a synchronization
         // this ensures that during generation the same copy is used every time,
@@ -2941,7 +4276,8 @@ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backe
     int backend_index = ggml_backend_sched_backend_id(sched, backend);
     GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
 
-    return ggml_gallocr_get_buffer_size(sched->galloc, backend_index);
+    return ggml_gallocr_get_buffer_size(sched->galloc, backend_index) +
+           ggml_backend_sched_kv_ring_size(sched, backend_index);
 }
 
 void ggml_backend_sched_set_host_prefault(ggml_backend_sched_t sched, size_t page_size) {

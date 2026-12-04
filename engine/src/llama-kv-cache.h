@@ -7,6 +7,7 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -321,6 +322,80 @@ private:
     const llama_model & model;
     const llama_hparams & hparams;
 
+    // Optional page-locked DMA registration for a host-spilled KV store targeting a discrete GPU.
+    // Unpins automatically before the owning buffer is unmapped or resized.
+    struct kv_host_pin {
+        ggml_backend_dev_t target_dev = nullptr;
+        void * pinned_ptr             = nullptr;
+        void (*unpin_fn)(ggml_backend_dev_t, void *) = nullptr;
+
+        kv_host_pin() = default;
+        kv_host_pin(const kv_host_pin &) = delete;
+        kv_host_pin & operator=(const kv_host_pin &) = delete;
+
+        kv_host_pin(kv_host_pin && other) noexcept
+            : target_dev(other.target_dev), pinned_ptr(other.pinned_ptr), unpin_fn(other.unpin_fn) {
+            other.target_dev = nullptr;
+            other.pinned_ptr = nullptr;
+            other.unpin_fn   = nullptr;
+        }
+
+        kv_host_pin & operator=(kv_host_pin && other) noexcept {
+            if (this != &other) {
+                clear();
+                target_dev       = other.target_dev;
+                pinned_ptr       = other.pinned_ptr;
+                unpin_fn         = other.unpin_fn;
+                other.target_dev = nullptr;
+                other.pinned_ptr = nullptr;
+                other.unpin_fn   = nullptr;
+            }
+            return *this;
+        }
+
+        ~kv_host_pin() {
+            clear();
+        }
+
+        void unpin_keep_target() noexcept {
+            if (pinned_ptr && unpin_fn) {
+                unpin_fn(target_dev, pinned_ptr);
+            }
+            pinned_ptr = nullptr;
+            unpin_fn   = nullptr;
+        }
+
+        void clear() noexcept {
+            unpin_keep_target();
+            target_dev = nullptr;
+        }
+
+        void pin(ggml_backend_dev_t dev, void * ptr, size_t nbytes) noexcept {
+            clear();
+            target_dev = dev;
+            if (!dev || !ptr || nbytes == 0) {
+                return;
+            }
+            if (const char * env = std::getenv("GGML_SCHED_KV_STREAM_SLOTS")) {
+                if (std::atoi(env) == 0) {
+                    return;
+                }
+            }
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            if (!reg) {
+                return;
+            }
+            auto * pin_fn = (bool (*)(ggml_backend_dev_t, void *, size_t))
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_kv_pin_host_rw");
+            auto * ufn = (void (*)(ggml_backend_dev_t, void *))
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_kv_unpin_host_rw");
+            if (pin_fn && ufn && pin_fn(dev, ptr, nbytes)) {
+                pinned_ptr = ptr;
+                unpin_fn   = ufn;
+            }
+        }
+    };
+
     // A K or V tensor in a context and buffer of its own. The tensor holds every cell; in a cache that grows, its
     // buffer holds memory for the cells allocated, a prefix that grows and shrinks at its end
     // (ggml_backend_dev_buffer_type_growable), so nothing in it moves.
@@ -332,9 +407,34 @@ private:
 
         ggml_context_ptr ctx;
         ggml_backend_buffer_ptr buf;
+        // Declared after buf so ~kv_store() unpins host memory before buf unmaps it.
+        kv_host_pin pin;
 
         ggml_tensor * t = nullptr;
         std::vector<ggml_tensor *> streams;
+
+        kv_store() = default;
+        kv_store(const kv_store &) = delete;
+        kv_store & operator=(const kv_store &) = delete;
+        kv_store(kv_store &&) noexcept = default;
+
+        kv_store & operator=(kv_store && other) noexcept {
+            if (this != &other) {
+                // Unpin the current buffer before replacing buf (which frees/unmaps it).
+                pin.clear();
+                buft    = other.buft;
+                type    = other.type;
+                ne0     = other.ne0;
+                name    = std::move(other.name);
+                ctx     = std::move(other.ctx);
+                buf     = std::move(other.buf);
+                pin     = std::move(other.pin);
+                t       = other.t;
+                streams = std::move(other.streams);
+                other.t = nullptr;
+            }
+            return *this;
+        }
     };
 
     struct kv_layer {

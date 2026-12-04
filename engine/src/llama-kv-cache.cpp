@@ -418,7 +418,14 @@ void llama_kv_cache::clear(bool data) {
 bool llama_kv_cache::commit_cells(kv_store & store, uint32_t n_old, uint32_t n, bool is_ssd) const {
     // a cache that grows has one stream: its first n cells are the tensor's first bytes
     const size_t row = ggml_row_size(store.type, store.ne0);
+    ggml_backend_dev_t pin_dev = (!is_ssd && store.pin.target_dev) ? store.pin.target_dev : nullptr;
+    if (pin_dev) {
+        store.pin.unpin_keep_target();
+    }
     if (!is_ssd && !llama_kv_set_committed(store.buf.get(), row*n)) {
+        if (pin_dev && store.buf) {
+            store.pin.pin(pin_dev, ggml_backend_buffer_get_base(store.buf.get()), llama_kv_committed(store.buf.get()));
+        }
         return false;
     }
     // zeroed, which avoids NaNs in the cells graphs read before they are written. An SSD-backed layer's file is
@@ -426,6 +433,9 @@ bool llama_kv_cache::commit_cells(kv_store & store, uint32_t n_old, uint32_t n, 
     // there would only dirty the mapping's pages, which count as the process's memory until they are written back.
     if (n > n_old && !is_ssd) {
         ggml_backend_tensor_memset(store.t, 0, row*n_old, row*(n - n_old));
+    }
+    if (pin_dev && store.buf && n > 0) {
+        store.pin.pin(pin_dev, ggml_backend_buffer_get_base(store.buf.get()), llama_kv_committed(store.buf.get()));
     }
     return true;
 }
@@ -765,6 +775,10 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
                     }
                     if (to_host) {
                         ggml_backend_buffer_set_usage(dst.buf.get(), GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+                        if (layer_is_discrete(layer)) {
+                            dst.pin.pin(layer.home_dev, ggml_backend_buffer_get_base(dst.buf.get()),
+                                        llama_kv_committed(dst.buf.get()));
+                        }
                     }
                     return true;
                 };
@@ -861,6 +875,7 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
                     view->extra  = nullptr;
                     GGML_ASSERT(ggml_backend_view_init(view) == GGML_STATUS_SUCCESS);
                 }
+                store.pin.clear();
                 store.buf = std::move(ssd_buf);
             };
             rebind_ssd(layer.k_store, layer.ssd_k_offset, entry.ssd_k_buf);
