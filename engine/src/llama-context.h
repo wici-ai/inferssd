@@ -27,6 +27,7 @@ class llama_io_write_i;
 struct llama_memory_i;
 struct llama_memory_context_i;
 struct llama_memory_params;
+struct llama_kv_spill_budget;
 
 // The copies of the streamed weights in one phase of a request (the [dense_stream] line): the prefill from
 // the request's start to its end, the decode from there to the request's end.  begin when the phase starts, add the
@@ -184,6 +185,7 @@ struct llama_context {
     //
 
     uint64_t state_resource_refusals() const { return n_state_resource_refusals; }
+    void     set_state_resource_refusals(uint64_t count) { n_state_resource_refusals = count; }
     size_t state_get_size();
     size_t state_get_data(      uint8_t * dst, size_t size);
     size_t state_set_data(const uint8_t * src, size_t size);
@@ -314,11 +316,13 @@ private:
     // positions currently held by the memory module (max over sequences of pos_max + 1)
     uint32_t memory_n_pos() const;
 
-    // The context, a multiple of 8192 up to the trained one, whose KV cache memory still fits when full (n_ctx 0 with
-    // SSD experts, whose KV cache allocates its cells as they are used).
+    // The context, a multiple of 8192 up to the trained one, whose KV cache fits memory (resident, plus
+    // layer-wise host RAM spill on discrete GPUs and optional SSD spill via kv.spill_directory).
     uint32_t fit_context(const llama_memory_params & params_mem, const std::string & spill_directory,
-                         uint32_t & resident_cells) const;
-    uint32_t kv_spilled_caches = 0;
+                         std::shared_ptr<llama_kv_spill_budget> & spill_budget) const;
+    std::shared_ptr<llama_kv_spill_budget> kv_spill_budget;
+    std::map<ggml_backend_dev_t, size_t> kv_base_compute_bytes;
+    uint32_t kv_spilled_layers = 0;
     bool kv_default_pipeline = false;
 
     // The layers' matrices the model homes in host memory (llama_dense_homes) with an SSD context on a GPU that

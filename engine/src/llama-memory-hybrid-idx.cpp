@@ -81,10 +81,9 @@ void llama_memory_hybrid_idx::set_commit(const commit_cb & commit) {
     }
 }
 
-bool llama_memory_hybrid_idx::set_kv_spill(const std::string & directory, uint32_t resident,
-                                          const std::function<void(bool)> & synchronize) {
-    return llama_memory_hybrid::set_kv_spill(directory, resident, synchronize) &&
-           (!mem_idx || mem_idx->set_kv_spill(directory, resident, synchronize));
+bool llama_memory_hybrid_idx::set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) {
+    return llama_memory_hybrid::set_kv_spill(budget) &&
+           (!mem_idx || mem_idx->set_kv_spill(std::move(budget)));
 }
 
 std::map<ggml_backend_dev_t, size_t> llama_memory_hybrid_idx::kv_stage_bytes() const {
@@ -102,13 +101,40 @@ bool llama_memory_hybrid_idx::cells_short(uint32_t n_tokens) const {
 }
 
 bool llama_memory_hybrid_idx::reserve_cells(uint32_t n_tokens) {
-    const bool attn = llama_memory_hybrid::reserve_cells(n_tokens);
-    return idx_follow() && attn;
+    if (!mem_idx) {
+        return llama_memory_hybrid::reserve_cells(n_tokens);
+    }
+    // Grow the smaller hot indexer cache first so shared VRAM stays preferentially with it
+    // before bulky attention layers spill, rolling back if attention growth fails.
+    const uint32_t needed = std::max(get_mem_attn()->max_stream_used(), mem_idx->max_stream_used()) + n_tokens;
+    if (!mem_idx->grow_cells(needed)) {
+        return false;
+    }
+    if (!get_mem_attn()->grow_cells(needed)) {
+        mem_idx->trim_cells(get_mem_attn()->get_size());
+        return false;
+    }
+    return idx_follow();
 }
 
 bool llama_memory_hybrid_idx::fit_cells(uint32_t n_tokens) {
-    const bool attn = llama_memory_hybrid::fit_cells(n_tokens);
-    return idx_follow() && attn;
+    if (!mem_idx) {
+        return llama_memory_hybrid::fit_cells(n_tokens);
+    }
+    const uint32_t needed = std::max(get_mem_attn()->max_stream_used(), mem_idx->max_stream_used()) + n_tokens;
+    // Trim both caches before growing so freed memory is available to the shared spill budget.
+    mem_idx->trim_cells(needed);
+    get_mem_attn()->trim_cells(needed);
+    // Re-check promotion of the hot indexer cache after attention trim freed room.
+    mem_idx->trim_cells(needed);
+    if (!mem_idx->grow_cells(needed)) {
+        return false;
+    }
+    if (!get_mem_attn()->grow_cells(needed)) {
+        mem_idx->trim_cells(get_mem_attn()->get_size());
+        return false;
+    }
+    return idx_follow();
 }
 
 bool llama_memory_hybrid_idx::get_can_grow() const {

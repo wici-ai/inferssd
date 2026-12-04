@@ -77,11 +77,14 @@ public:
 
     // the attention cache's cells, and the indexer's with them (idx_follow)
     void set_commit(const commit_cb & commit) override;
-    bool set_kv_spill(const std::string & directory, uint32_t resident,
-                      const std::function<void(bool)> & synchronize) override;
+    bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override;
     std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override;
     bool can_spill() const override {
         return llama_memory_hybrid::can_spill() && (!mem_idx || mem_idx->can_spill());
+    }
+    bool spill_one_device_layer() override {
+        // Evict bulky attention layers before touching the smaller hot indexer cache.
+        return llama_memory_hybrid::spill_one_device_layer() || (mem_idx && mem_idx->spill_one_device_layer());
     }
     bool cells_short(uint32_t n_tokens) const override;
     bool reserve_cells(uint32_t n_tokens) override;

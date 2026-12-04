@@ -118,7 +118,8 @@ public:
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
               const char * name_tag = "",
-                 uint32_t   n_grow = n_grow_default);
+                 uint32_t   n_grow = n_grow_default,
+       ggml_backend_dev_t   dev_override = nullptr);
 
     // same as above, but with explicit hparams instead of model.hparams
     // note: the cache keeps a reference to hparams, so it must outlive the cache
@@ -139,9 +140,10 @@ public:
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
               const char * name_tag = "",
-                 uint32_t   n_grow = n_grow_default);
+                 uint32_t   n_grow = n_grow_default,
+       ggml_backend_dev_t   dev_override = nullptr);
 
-    ~llama_kv_cache() = default;
+    ~llama_kv_cache();
 
     //
     // llama_memory_i
@@ -171,17 +173,28 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    enum class kv_tier : uint8_t {
+        RESIDENT, // layer's original home growable buffer (VRAM / UMA / CPU)
+        HOST,     // spilled from discrete GPU to growable Host RAM buffer
+        SSD,      // spilled to private mmap backing file in spill_directory
+    };
+
     void set_commit(const commit_cb & commit) override;
-    bool set_kv_spill(const std::string & directory, uint32_t resident_cells,
-                      const std::function<void(bool)> & synchronize) override;
+    bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override;
     std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override;
-    // a cache that grows (or would, sized with no_alloc) spills as it grows past its resident cells
+    // a cache that grows (or would, sized with no_alloc) can spill layers as it grows past memory
     bool can_spill() const override { return get_can_grow(); }
+    bool spill_one_device_layer() override;
     bool get_can_grow() const override;
     bool cells_short(uint32_t n_tokens) const override;
     bool reserve_cells(uint32_t n_tokens) override;
     bool fit_cells(uint32_t n_tokens) override;
     uint32_t get_generation() const override;
+
+    // layer residency inspection (for telemetry and tests)
+    kv_tier  get_layer_tier(int32_t il) const;
+    uint32_t get_n_layers_in_tier(kv_tier tier) const;
+    bool     has_ssd_backing() const;
 
     // whether every stream holding n cells needs more than it has allocated
     bool needs_cells(uint32_t n) const;
@@ -335,9 +348,21 @@ private:
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
 
-        // the storage of k and v (v's holds no tensor when the layer has none)
+        // the storage of k and v (v's holds no tensor when the layer has none);
+        // k_store.buft and v_store.buft always retain the layer's home growable buffer type.
         kv_store k_store;
         kv_store v_store;
+
+        kv_tier tier = kv_tier::RESIDENT;
+        uint32_t n_committed = 0; // committed cells in RAM/VRAM (0 while in SSD tier)
+        uint32_t reuse_count = 1; // model layers referencing this storage (1 = unshared)
+        ggml_backend_dev_t home_dev = nullptr;
+        bool home_is_host = false;
+        size_t row_bytes = 0;
+        size_t ssd_k_offset = 0;
+        size_t ssd_k_size = 0;
+        size_t ssd_v_offset = 0;
+        size_t ssd_v_size = 0;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -382,21 +407,47 @@ private:
     bool can_grow = false;
 
     commit_cb commit;
-    std::string spill_directory;
-    uint32_t resident_cells = 0;
-    std::function<void(bool)> synchronize_spill;
+    std::shared_ptr<llama_kv_spill_budget> spill_budget;
     std::unique_ptr<ssd::kv_backing> spill;
+    size_t ssd_total_bytes = 0;
 
-    bool spill_cells(uint32_t n_old);
-    bool restore_cells(uint32_t n);
+    bool layer_is_shared(const kv_layer & layer) const;
+    bool layer_is_discrete(const kv_layer & layer) const;
+    bool layer_can_host_spill(const kv_layer & layer) const;
+    bool can_ssd_spill() const;
+    size_t layer_device_bytes(const kv_layer & layer, kv_tier tier, uint32_t cells) const;
+    size_t layer_host_bytes(const kv_layer & layer, kv_tier tier, uint32_t cells) const;
+    size_t device_stage_reserve(ggml_backend_dev_t dev, uint32_t n) const;
+    size_t host_stage_reserve(uint32_t n, ggml_backend_dev_t extra_spilled_dev = nullptr) const;
+    void budget_account(const kv_layer & layer, kv_tier old_tier, uint32_t old_cells,
+                        kv_tier new_tier, uint32_t new_cells);
+    void rebind_layer_views(kv_layer & layer);
+    bool ensure_ssd_backing();
+    void maybe_release_ssd_backing();
+
+    struct layer_move {
+        size_t idx;
+        kv_tier target;
+    };
+    // Moves the requested layers to their target tiers, preserving min(n_old, n_target) cells.
+    // Returns true if every requested layer transitioned (HOST moves may fall back to SSD if
+    // allow_ssd_fallback is true and host allocation is refused).
+    bool apply_layer_moves(const std::vector<layer_move> & moves, uint32_t n_old, uint32_t n_target,
+                           bool restoring, bool allow_ssd_fallback);
+    // Proactive tier adjustment before growing to n cells.
+    void plan_and_apply_spills(uint32_t n_old, uint32_t n, bool restoring);
+    // Reactive fallback when commit() refuses growth: demotes one layer to free room.
+    bool spill_one_reactive(uint32_t n_old, uint32_t n, bool restoring, bool prefer_device);
+    // Promotes spilled layers back toward HOST/RESIDENT after cells shrink to cur_n.
+    void promote_layers(uint32_t cur_n);
 
     // the tensor of `store`, of every cell, in a buffer of its own; false when there is no memory for it
-    bool alloc_tensor(kv_store & store) const;
+    bool alloc_tensor(kv_store & store, ggml_backend_buffer_type_t alloc_buft = nullptr) const;
     // a growing cache's store holds memory for its first n cells, the ones past n_old zeroed; false when the device
     // has no room for them
-    bool commit_cells(kv_store & store, uint32_t n_old, uint32_t n) const;
+    bool commit_cells(kv_store & store, uint32_t n_old, uint32_t n, bool is_ssd = false) const;
     // the memory a store holds
-    size_t store_bytes(const kv_store & store) const;
+    size_t store_bytes(const kv_layer & layer, const kv_store & store) const;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method

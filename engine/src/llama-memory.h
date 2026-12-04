@@ -21,6 +21,40 @@ struct llama_state_capacity_error : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// Shared memory budgets and live accounting across all growable KV caches of one context
+// (e.g. attention + indexer caches in hybrid-idx models, or base + SWA caches in iSWA models).
+// Layers start resident on their home device and spill layer-by-layer only as needed:
+//   discrete GPU VRAM (RESIDENT) -> growable Host RAM (HOST) -> private SSD file mapping (SSD)
+//   unified memory / CPU (RESIDENT) -> private SSD file mapping (SSD)
+struct llama_kv_spill_budget {
+    std::string spill_directory;
+    bool host_spill = false;
+    ggml_backend_buffer_type_t host_buft = nullptr;
+    uint32_t resident_cells = 0;
+
+    // Available bytes for growable KV caches, net of fixed non-spillable state.
+    size_t host_limit = 0;
+    std::map<ggml_backend_dev_t, size_t> device_limit;
+    // Whether each GPU device shares host RAM (Apple Silicon, GB10, UMA).
+    std::map<ggml_backend_dev_t, bool> device_shared;
+    // Max single-layer K+V staging bytes per cell on each GPU device.
+    std::map<ggml_backend_dev_t, size_t> stage_row_bytes;
+    // Current cell count of the active growable caches sharing this budget.
+    uint32_t active_cells = 0;
+
+    // Live bytes currently committed in memory by all registered growable KV caches.
+    size_t host_used = 0;
+    std::map<ggml_backend_dev_t, size_t> device_used;
+    // Count of layers currently spilled off their home device (HOST or SSD).
+    std::map<ggml_backend_dev_t, uint32_t> device_spilled_layers;
+    uint32_t total_spilled_layers = 0;
+
+    // Called before rebinding any layer's backing storage.
+    // spilled_delta is the net change in off-home spilled layers (+k on RESIDENT->HOST/SSD,
+    // 0 on HOST<->SSD, -k on HOST/SSD->RESIDENT).
+    std::function<void(int32_t spilled_delta)> synchronize;
+};
+
 struct llama_memory_params {
     // kv cache
     ggml_type type_k;
@@ -181,19 +215,19 @@ struct llama_memory_i {
     using commit_cb = std::function<bool(size_t host_bytes, size_t device_bytes, bool restoring, const std::function<bool()> & allocate)>;
     virtual void set_commit(const commit_cb & commit) { (void) commit; }
 
-    // Use the chosen resident boundary from context fitting. Synchronize before
-    // rebinding storage, with true for a spill and false for resident restoration.
-    virtual bool set_kv_spill(const std::string & directory, uint32_t resident_cells,
-                              const std::function<void(bool)> & synchronize) {
-        (void) directory;
-        (void) resident_cells;
-        (void) synchronize;
+    // Attach shared per-device and host spill budgets computed during context fitting.
+    // Synchronize is invoked before rebinding any layer's storage.
+    virtual bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) {
+        (void) budget;
         return false;
     }
     virtual std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const { return {}; }
     // whether set_kv_spill can move the memory's growing cells to the SSD: context fitting admits a context past
     // memory only for a memory that can (a cache without it keeps the context that fits memory)
     virtual bool can_spill() const { return false; }
+
+    // Spill one resident GPU KV layer to Host RAM or SSD to free device VRAM for compute/staging reservation.
+    virtual bool spill_one_device_layer() { return false; }
 
     // whether the memory allocates its cells as they are used (or would, sized without allocating: no_alloc), so that
     // a larger context costs memory only once it is filled

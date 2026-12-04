@@ -123,9 +123,10 @@ llama_kv_cache::llama_kv_cache(
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
               const char * name_tag,
-                 uint32_t   n_grow) :
+                 uint32_t   n_grow,
+       ggml_backend_dev_t   dev_override) :
     llama_kv_cache(model, model.hparams, type_k, type_v, v_trans, offload, unified, kv_size, n_seq_max, n_pad,
-            n_swa, swa_type, filter, reuse, name_tag, n_grow) {
+            n_swa, swa_type, filter, reuse, name_tag, n_grow, dev_override) {
 }
 
 llama_kv_cache::llama_kv_cache(
@@ -144,7 +145,8 @@ llama_kv_cache::llama_kv_cache(
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
               const char * name_tag,
-                 uint32_t   n_grow) :
+                 uint32_t   n_grow,
+       ggml_backend_dev_t   dev_override) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type),
     size_max(kv_size) {
@@ -215,11 +217,12 @@ llama_kv_cache::llama_kv_cache(
         const uint32_t n_embd_k_gqa =            hparams.n_embd_k_gqa(il);
         const uint32_t n_embd_v_gqa = !v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
 
-        auto * dev = offload ? model.dev_layer(il) : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        auto * dev = dev_override ? dev_override :
+            (offload ? model.dev_layer(il) : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
 
-        ggml_backend_buffer_type_t buft = offload ? ggml_backend_dev_buffer_type(dev) : ggml_backend_cpu_buffer_type();
+        ggml_backend_buffer_type_t buft = (dev_override || offload) ? ggml_backend_dev_buffer_type(dev) : ggml_backend_cpu_buffer_type();
 
-        LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, offload ? ggml_backend_dev_name(dev) : "CPU");
+        LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, (dev_override || offload) ? ggml_backend_dev_name(dev) : "CPU");
 
         kv_layer layer = {};
         layer.il = il;
@@ -276,6 +279,12 @@ llama_kv_cache::llama_kv_cache(
         layer.k_stream = layer.k_store.streams;
         layer.v        = layer.v_store.t;
         layer.v_stream = layer.v_store.t ? layer.v_store.streams : std::vector<ggml_tensor *>(n_stream, nullptr);
+        layer.tier         = kv_tier::RESIDENT;
+        layer.n_committed  = n_cells;
+        layer.home_dev     = ggml_backend_buft_get_device(layer.k_store.buft);
+        layer.home_is_host = ggml_backend_buft_is_host(layer.k_store.buft);
+        layer.row_bytes    = ggml_row_size(layer.k_store.type, layer.k_store.ne0) +
+            (layer.v_store.t ? ggml_row_size(layer.v_store.type, layer.v_store.ne0) : 0);
     }
 
     if (reuse) {
@@ -302,6 +311,7 @@ llama_kv_cache::llama_kv_cache(
             GGML_ASSERT(map_layer_ids.find(il_reuse) != map_layer_ids.end());
 
             map_layer_ids[il] = map_layer_ids[il_reuse];
+            ++layers[map_layer_ids[il_reuse]].reuse_count;
 
             LLAMA_LOG_DEBUG("%s: - layer %3d: reuse layer %d, is_swa = %d\n", __func__, il, il_reuse, hparams.is_swa(il));
         }
@@ -377,6 +387,14 @@ llama_kv_cache::llama_kv_cache(
     debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
 }
 
+llama_kv_cache::~llama_kv_cache() {
+    if (spill_budget) {
+        for (const auto & layer : layers) {
+            budget_account(layer, layer.tier, layer.n_committed, kv_tier::RESIDENT, 0);
+        }
+    }
+}
+
 void llama_kv_cache::clear(bool data) {
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
@@ -397,23 +415,23 @@ void llama_kv_cache::clear(bool data) {
     }
 }
 
-bool llama_kv_cache::commit_cells(kv_store & store, uint32_t n_old, uint32_t n) const {
+bool llama_kv_cache::commit_cells(kv_store & store, uint32_t n_old, uint32_t n, bool is_ssd) const {
     // a cache that grows has one stream: its first n cells are the tensor's first bytes
     const size_t row = ggml_row_size(store.type, store.ne0);
-    if (!spill && !llama_kv_set_committed(store.buf.get(), row*n)) {
+    if (!is_ssd && !llama_kv_set_committed(store.buf.get(), row*n)) {
         return false;
     }
-    // zeroed, which avoids NaNs in the cells graphs read before they are written. A spilled cache's file is created
-    // zero, and its cells past those written hold zeros or the values written before a trim: writing zeros there would
-    // only dirty the mapping's pages, which count as the process's memory until they are written back.
-    if (n > n_old && !spill) {
+    // zeroed, which avoids NaNs in the cells graphs read before they are written. An SSD-backed layer's file is
+    // created zero, and its cells past those written hold zeros or the values written before a trim: writing zeros
+    // there would only dirty the mapping's pages, which count as the process's memory until they are written back.
+    if (n > n_old && !is_ssd) {
         ggml_backend_tensor_memset(store.t, 0, row*n_old, row*(n - n_old));
     }
     return true;
 }
 
-size_t llama_kv_cache::store_bytes(const kv_store & store) const {
-    if (!store.buf || spill) {
+size_t llama_kv_cache::store_bytes(const kv_layer & layer, const kv_store & store) const {
+    if (!store.buf || layer.tier == kv_tier::SSD) {
         return 0;
     }
     if (hparams.no_alloc) {
@@ -422,7 +440,8 @@ size_t llama_kv_cache::store_bytes(const kv_store & store) const {
     return n_grow > 0 ? llama_kv_committed(store.buf.get()) : ggml_backend_buffer_get_size(store.buf.get());
 }
 
-bool llama_kv_cache::alloc_tensor(kv_store & store) const {
+bool llama_kv_cache::alloc_tensor(kv_store & store, ggml_backend_buffer_type_t alloc_buft) const {
+    ggml_backend_buffer_type_t target_buft = alloc_buft ? alloc_buft : store.buft;
     ggml_init_params params = {
         /*.mem_size   =*/ size_t(1 + n_stream)*ggml_tensor_overhead(),
         /*.mem_buffer =*/ NULL,
@@ -444,12 +463,12 @@ bool llama_kv_cache::alloc_tensor(kv_store & store) const {
 
     ggml_backend_buffer_t buf;
     if (hparams.no_alloc) {
-        buf = ggml_backend_buft_alloc_buffer(store.buft, /*size =*/ 0); // dummy buffer
+        buf = ggml_backend_buft_alloc_buffer(target_buft, /*size =*/ 0); // dummy buffer
         for (ggml_tensor * x = ggml_get_first_tensor(ctx.get()); x != nullptr; x = ggml_get_next_tensor(ctx.get(), x)) {
             x->buffer = buf; // set dummy buffer for KV cache so that the backend scheduler won't try to allocate it
         }
     } else {
-        buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), store.buft); // real buffer
+        buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), target_buft); // real buffer
     }
     if (!buf) {
         return false;
@@ -467,17 +486,215 @@ void llama_kv_cache::set_commit(const commit_cb & cb) {
     commit = cb;
 }
 
-bool llama_kv_cache::set_kv_spill(const std::string & directory, uint32_t resident,
-                                  const std::function<void(bool)> & synchronize) {
-    if (resident >= size_max || layers.empty()) {
-        return true;
-    }
-    if (n_grow == 0 || resident < get_size()) {
+bool llama_kv_cache::layer_is_shared(const kv_layer & layer) const {
+    if (layer.home_is_host || !layer.home_dev || !spill_budget) {
         return false;
     }
-    spill_directory = directory;
-    resident_cells = resident;
-    synchronize_spill = synchronize;
+    const auto it = spill_budget->device_shared.find(layer.home_dev);
+    return it != spill_budget->device_shared.end() && it->second;
+}
+
+bool llama_kv_cache::layer_is_discrete(const kv_layer & layer) const {
+    return !layer.home_is_host && layer.home_dev != nullptr && !layer_is_shared(layer);
+}
+
+bool llama_kv_cache::layer_can_host_spill(const kv_layer & layer) const {
+    return spill_budget && spill_budget->host_spill && spill_budget->host_buft != nullptr && layer_is_discrete(layer);
+}
+
+bool llama_kv_cache::can_ssd_spill() const {
+    return spill_budget && !spill_budget->spill_directory.empty();
+}
+
+size_t llama_kv_cache::layer_device_bytes(const kv_layer & layer, kv_tier tier, uint32_t cells) const {
+    if (tier != kv_tier::RESIDENT || layer.home_is_host || !layer.home_dev) {
+        return 0;
+    }
+    return layer.row_bytes * cells;
+}
+
+size_t llama_kv_cache::layer_host_bytes(const kv_layer & layer, kv_tier tier, uint32_t cells) const {
+    if (tier == kv_tier::SSD) {
+        return 0;
+    }
+    if (tier == kv_tier::HOST || layer.home_is_host || layer_is_shared(layer)) {
+        return layer.row_bytes * cells;
+    }
+    return 0;
+}
+
+size_t llama_kv_cache::device_stage_reserve(ggml_backend_dev_t dev, uint32_t n) const {
+    if (!spill_budget || !dev) {
+        return 0;
+    }
+    const auto it = spill_budget->stage_row_bytes.find(dev);
+    const size_t row = it != spill_budget->stage_row_bytes.end() ? it->second : 0;
+    return row * n + sizeof(float) * n;
+}
+
+size_t llama_kv_cache::host_stage_reserve(uint32_t n, ggml_backend_dev_t extra_spilled_dev) const {
+    if (!spill_budget) {
+        return 0;
+    }
+    if (spill_budget->total_spilled_layers == 0 && extra_spilled_dev == nullptr) {
+        return 0;
+    }
+    size_t bytes = sizeof(float) * n;
+    for (const auto & [dev, shared] : spill_budget->device_shared) {
+        if (!shared) {
+            continue;
+        }
+        const auto it = spill_budget->device_spilled_layers.find(dev);
+        const uint32_t spilled = it != spill_budget->device_spilled_layers.end() ? it->second : 0;
+        if (spilled > 0 || dev == extra_spilled_dev) {
+            bytes += device_stage_reserve(dev, n);
+        }
+    }
+    return bytes;
+}
+
+void llama_kv_cache::budget_account(const kv_layer & layer, kv_tier old_tier, uint32_t old_cells,
+                                    kv_tier new_tier, uint32_t new_cells) {
+    if (!spill_budget) {
+        return;
+    }
+    const size_t old_dev  = layer_device_bytes(layer, old_tier, old_cells);
+    const size_t new_dev  = layer_device_bytes(layer, new_tier, new_cells);
+    const size_t old_host = layer_host_bytes(layer, old_tier, old_cells);
+    const size_t new_host = layer_host_bytes(layer, new_tier, new_cells);
+    if (layer.home_dev && !layer.home_is_host) {
+        auto & used = spill_budget->device_used[layer.home_dev];
+        GGML_ASSERT(used >= old_dev);
+        used = used - old_dev + new_dev;
+    }
+    GGML_ASSERT(spill_budget->host_used >= old_host);
+    spill_budget->host_used = spill_budget->host_used - old_host + new_host;
+
+    const bool was_spilled = old_tier != kv_tier::RESIDENT;
+    const bool now_spilled = new_tier != kv_tier::RESIDENT;
+    if (!was_spilled && now_spilled) {
+        if (layer.home_dev) { ++spill_budget->device_spilled_layers[layer.home_dev]; }
+        ++spill_budget->total_spilled_layers;
+    } else if (was_spilled && !now_spilled) {
+        if (layer.home_dev) {
+            auto & cnt = spill_budget->device_spilled_layers[layer.home_dev];
+            GGML_ASSERT(cnt > 0);
+            --cnt;
+        }
+        GGML_ASSERT(spill_budget->total_spilled_layers > 0);
+        --spill_budget->total_spilled_layers;
+    }
+}
+
+void llama_kv_cache::rebind_layer_views(kv_layer & layer) {
+    layer.k        = layer.k_store.t;
+    layer.v        = layer.v_store.t;
+    layer.k_stream = layer.k_store.streams;
+    if (layer.v_store.t) {
+        layer.v_stream = layer.v_store.streams;
+    }
+}
+
+bool llama_kv_cache::ensure_ssd_backing() {
+    if (spill) {
+        return true;
+    }
+    if (!can_ssd_spill() || ssd_total_bytes == 0) {
+        return false;
+    }
+    try {
+        spill = std::make_unique<ssd::kv_backing>(std::filesystem::u8path(spill_budget->spill_directory), ssd_total_bytes);
+    } catch (const std::exception & error) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, error.what());
+        return false;
+    }
+    LLAMA_LOG_INFO("[ssd_kv_backing] backing_bytes=%zu\n", ssd_total_bytes);
+    return true;
+}
+
+void llama_kv_cache::maybe_release_ssd_backing() {
+    if (spill && get_n_layers_in_tier(kv_tier::SSD) == 0) {
+        spill.reset();
+        LLAMA_LOG_INFO("[ssd_kv_backing] released\n");
+    }
+}
+
+llama_kv_cache::kv_tier llama_kv_cache::get_layer_tier(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+    return layers[ikv].tier;
+}
+
+uint32_t llama_kv_cache::get_n_layers_in_tier(kv_tier tier) const {
+    uint32_t count = 0;
+    for (const auto & layer : layers) {
+        if (layer.tier == tier) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool llama_kv_cache::has_ssd_backing() const {
+    return spill != nullptr;
+}
+
+bool llama_kv_cache::set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) {
+    if (!budget || layers.empty()) {
+        return true;
+    }
+    if (n_grow == 0) {
+        // A fixed-size sub-cache (e.g. a small SWA window no larger than one growth step) stays resident.
+        return size_max <= n_grow_default;
+    }
+    if (budget->resident_cells > 0 && budget->resident_cells >= size_max) {
+        return true;
+    }
+    if (budget->resident_cells > 0 && budget->resident_cells < get_size()) {
+        return false;
+    }
+    if (budget->host_spill && !budget->host_buft) {
+        budget->host_buft = llama_kv_growable_buft(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+        if (!budget->host_buft) {
+            budget->host_spill = false;
+        }
+    }
+    if (!budget->host_spill && budget->spill_directory.empty()) {
+        return false;
+    }
+
+    const size_t alignment = ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type());
+    size_t total = 0;
+    for (auto & layer : layers) {
+        if (layer.k_store.buf) {
+            const size_t bytes = ggml_nbytes(layer.k_store.t);
+            if (bytes > SIZE_MAX - alignment - total) {
+                return false;
+            }
+            layer.ssd_k_offset = total;
+            layer.ssd_k_size   = bytes;
+            total += GGML_PAD(bytes, alignment);
+        }
+        if (layer.v_store.buf) {
+            const size_t bytes = ggml_nbytes(layer.v_store.t);
+            if (bytes > SIZE_MAX - alignment - total) {
+                return false;
+            }
+            layer.ssd_v_offset = total;
+            layer.ssd_v_size   = bytes;
+            total += GGML_PAD(bytes, alignment);
+        }
+    }
+    ssd_total_bytes = total;
+    spill_budget = std::move(budget);
+
+    for (const auto & layer : layers) {
+        if (layer.home_dev && !layer.home_is_host) {
+            auto & stage = spill_budget->stage_row_bytes[layer.home_dev];
+            stage = std::max(stage, layer.row_bytes);
+        }
+        budget_account(layer, kv_tier::RESIDENT, 0, layer.tier, layer.n_committed);
+    }
+    spill_budget->active_cells = std::max(spill_budget->active_cells, get_size());
     return true;
 }
 
@@ -495,114 +712,606 @@ std::map<ggml_backend_dev_t, size_t> llama_kv_cache::kv_stage_bytes() const {
     return result;
 }
 
-bool llama_kv_cache::spill_cells(uint32_t n_old) {
-    struct mapped_store {
-        kv_store * store;
-        size_t offset;
-        size_t size;
-        ggml_backend_buffer_ptr buffer;
+bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, uint32_t n_old, uint32_t n_target,
+                                       bool restoring, bool allow_ssd_fallback) {
+    if (!spill_budget || moves.empty()) {
+        return true;
+    }
+
+    struct prepared_move {
+        size_t idx = 0;
+        kv_tier target = kv_tier::RESIDENT;
+        kv_store next_k;
+        kv_store next_v;
+        ggml_backend_buffer_ptr ssd_k_buf;
+        ggml_backend_buffer_ptr ssd_v_buf;
     };
-    const size_t alignment = ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type());
-    std::vector<mapped_store> mapped;
-    size_t total = 0;
-    for (auto & layer : layers) {
-        for (auto * store : { &layer.k_store, &layer.v_store }) {
-            if (!store->buf) {
-                continue;
+
+    const uint32_t copy_cells = std::min(n_old, n_target);
+    std::vector<prepared_move> prepared;
+    prepared.reserve(moves.size());
+    bool all_ok = true;
+
+    for (const auto & req : moves) {
+        kv_layer & layer = layers[req.idx];
+        if (layer.tier == req.target) {
+            continue;
+        }
+
+        kv_tier target = req.target;
+        prepared_move entry;
+        entry.idx = req.idx;
+        bool ready = false;
+
+        if (target == kv_tier::HOST || target == kv_tier::RESIDENT) {
+            const bool to_host = (target == kv_tier::HOST);
+            ggml_backend_buffer_type_t alloc_buft = to_host ? spill_budget->host_buft : nullptr;
+            if (!to_host || alloc_buft != nullptr) {
+                const size_t host_req = layer_host_bytes(layer, target, n_target);
+                const size_t dev_req  = layer_device_bytes(layer, target, n_target);
+
+                auto make_store = [&](const kv_store & src, kv_store & dst) {
+                    if (!src.buf) {
+                        return true;
+                    }
+                    dst = {};
+                    dst.buft = src.buft; // always preserve home growable buft
+                    dst.type = src.type;
+                    dst.ne0  = src.ne0;
+                    dst.name = src.name;
+                    const size_t bytes = ggml_row_size(dst.type, dst.ne0) * n_target;
+                    if (!alloc_tensor(dst, alloc_buft) || !llama_kv_set_committed(dst.buf.get(), bytes)) {
+                        return false;
+                    }
+                    if (to_host) {
+                        ggml_backend_buffer_set_usage(dst.buf.get(), GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+                    }
+                    return true;
+                };
+
+                const auto allocate = [&] {
+                    if (!make_store(layer.k_store, entry.next_k) || !make_store(layer.v_store, entry.next_v)) {
+                        entry.next_k = {};
+                        entry.next_v = {};
+                        return false;
+                    }
+                    return true;
+                };
+
+                if (commit ? commit(host_req, dev_req, restoring && to_host, allocate) : allocate()) {
+                    entry.target = target;
+                    ready = true;
+                } else if (to_host && allow_ssd_fallback && can_ssd_spill()) {
+                    target = kv_tier::SSD;
+                }
+            } else if (allow_ssd_fallback && can_ssd_spill()) {
+                target = kv_tier::SSD;
             }
-            const size_t bytes = ggml_nbytes(store->t);
-            if (bytes > SIZE_MAX - alignment - total) {
-                return false;
+        }
+
+        if (!ready && target == kv_tier::SSD) {
+            if (ensure_ssd_backing()) {
+                auto * base = static_cast<char *>(spill->data());
+                bool ok = true;
+                if (layer.k_store.buf) {
+                    entry.ssd_k_buf.reset(ggml_backend_cpu_buffer_from_ptr(base + layer.ssd_k_offset, layer.ssd_k_size));
+                    ok = ok && entry.ssd_k_buf != nullptr;
+                    if (ok) {
+                        ggml_backend_buffer_set_usage(entry.ssd_k_buf.get(), GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+                    }
+                }
+                if (ok && layer.v_store.buf) {
+                    entry.ssd_v_buf.reset(ggml_backend_cpu_buffer_from_ptr(base + layer.ssd_v_offset, layer.ssd_v_size));
+                    ok = ok && entry.ssd_v_buf != nullptr;
+                    if (ok) {
+                        ggml_backend_buffer_set_usage(entry.ssd_v_buf.get(), GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+                    }
+                }
+                if (ok) {
+                    entry.target = kv_tier::SSD;
+                    ready = true;
+                }
             }
-            mapped.push_back({store, total, bytes, nullptr});
-            total += GGML_PAD(bytes, alignment);
+        }
+
+        if (ready) {
+            prepared.push_back(std::move(entry));
+        } else {
+            all_ok = false;
         }
     }
-    std::unique_ptr<ssd::kv_backing> backing;
-    try {
-        backing = std::make_unique<ssd::kv_backing>(std::filesystem::u8path(spill_directory), total);
-    } catch (const std::exception & error) {
-        LLAMA_LOG_ERROR("%s: %s\n", __func__, error.what());
+
+    if (prepared.empty()) {
         return false;
     }
-    auto * base = static_cast<char *>(backing->data());
-    for (auto & entry : mapped) {
-        entry.buffer.reset(ggml_backend_cpu_buffer_from_ptr(base + entry.offset, entry.size));
-        if (!entry.buffer) {
-            return false;
+
+    int32_t spilled_delta = 0;
+    for (const auto & entry : prepared) {
+        const bool was_spilled = layers[entry.idx].tier != kv_tier::RESIDENT;
+        const bool now_spilled = entry.target != kv_tier::RESIDENT;
+        if (!was_spilled && now_spilled) {
+            ++spilled_delta;
+        } else if (was_spilled && !now_spilled) {
+            --spilled_delta;
         }
-        ggml_backend_buffer_set_usage(entry.buffer.get(), GGML_BACKEND_BUFFER_USAGE_SSD_KV);
     }
-    synchronize_spill(true);
-    for (auto & entry : mapped) {
-        const kv_store & store = *entry.store;
-        ggml_backend_tensor_get(store.t, base + entry.offset, 0, ggml_row_size(store.type, store.ne0)*n_old);
+    if (spill_budget->synchronize) {
+        spill_budget->synchronize(spilled_delta);
     }
-    // The backing and every copy are ready before any live tensor is rebound.
-    for (auto & entry : mapped) {
-        kv_store & store = *entry.store;
-        store.t->buffer = nullptr;
-        store.t->data = nullptr;
-        store.t->extra = nullptr;
-        GGML_ASSERT(ggml_backend_tensor_alloc(entry.buffer.get(), store.t, base + entry.offset) == GGML_STATUS_SUCCESS);
-        for (auto * view : store.streams) {
-            view->buffer = nullptr;
-            view->extra = nullptr;
-            GGML_ASSERT(ggml_backend_view_init(view) == GGML_STATUS_SUCCESS);
+
+    for (auto & entry : prepared) {
+        kv_layer & layer = layers[entry.idx];
+        const kv_tier old_tier = layer.tier;
+        const uint32_t old_committed = layer.n_committed;
+
+        if (entry.target == kv_tier::SSD) {
+            auto * base = static_cast<char *>(spill->data());
+            auto rebind_ssd = [&](kv_store & store, size_t offset, ggml_backend_buffer_ptr & ssd_buf) {
+                if (!store.buf) {
+                    return;
+                }
+                const size_t row = ggml_row_size(store.type, store.ne0);
+                ggml_backend_tensor_get(store.t, base + offset, 0, row * copy_cells);
+                store.t->buffer = nullptr;
+                store.t->data   = nullptr;
+                store.t->extra  = nullptr;
+                GGML_ASSERT(ggml_backend_tensor_alloc(ssd_buf.get(), store.t, base + offset) == GGML_STATUS_SUCCESS);
+                for (auto * view : store.streams) {
+                    view->buffer = nullptr;
+                    view->extra  = nullptr;
+                    GGML_ASSERT(ggml_backend_view_init(view) == GGML_STATUS_SUCCESS);
+                }
+                store.buf = std::move(ssd_buf);
+            };
+            rebind_ssd(layer.k_store, layer.ssd_k_offset, entry.ssd_k_buf);
+            rebind_ssd(layer.v_store, layer.ssd_v_offset, entry.ssd_v_buf);
+            budget_account(layer, old_tier, old_committed, kv_tier::SSD, 0);
+            layer.tier = kv_tier::SSD;
+            layer.n_committed = 0;
+        } else if (entry.target == kv_tier::HOST) {
+            auto move_to_host = [&](kv_store & store, kv_store & next) {
+                if (!store.buf) {
+                    return;
+                }
+                const size_t row = ggml_row_size(store.type, store.ne0);
+                ggml_backend_tensor_get(store.t, next.t->data, 0, row * copy_cells);
+                if (n_target > copy_cells) {
+                    ggml_backend_tensor_memset(next.t, 0, row * copy_cells, row * (n_target - copy_cells));
+                }
+                store = std::move(next);
+            };
+            move_to_host(layer.k_store, entry.next_k);
+            move_to_host(layer.v_store, entry.next_v);
+            rebind_layer_views(layer);
+            budget_account(layer, old_tier, old_committed, kv_tier::HOST, n_target);
+            layer.tier = kv_tier::HOST;
+            layer.n_committed = n_target;
+        } else {
+            auto move_to_resident = [&](kv_store & store, kv_store & next) {
+                if (!store.buf) {
+                    return;
+                }
+                const size_t row = ggml_row_size(store.type, store.ne0);
+                ggml_backend_tensor_set(next.t, store.t->data, 0, row * copy_cells);
+                if (n_target > copy_cells) {
+                    ggml_backend_tensor_memset(next.t, 0, row * copy_cells, row * (n_target - copy_cells));
+                }
+                store = std::move(next);
+            };
+            move_to_resident(layer.k_store, entry.next_k);
+            move_to_resident(layer.v_store, entry.next_v);
+            rebind_layer_views(layer);
+            budget_account(layer, old_tier, old_committed, kv_tier::RESIDENT, n_target);
+            layer.tier = kv_tier::RESIDENT;
+            layer.n_committed = n_target;
         }
-        store.buf = std::move(entry.buffer);
     }
-    spill = std::move(backing);
+
     ++generation;
-    LLAMA_LOG_INFO("[ssd_kv_spill] resident_cells=%u backing_bytes=%zu\n", n_old, total);
-    return true;
+    maybe_release_ssd_backing();
+    LLAMA_LOG_INFO("[ssd_kv_tier] cells=%u resident=%u host=%u ssd=%u\n",
+            n_target,
+            get_n_layers_in_tier(kv_tier::RESIDENT),
+            get_n_layers_in_tier(kv_tier::HOST),
+            get_n_layers_in_tier(kv_tier::SSD));
+    return all_ok;
 }
 
-bool llama_kv_cache::restore_cells(uint32_t n) {
-    std::vector<std::pair<kv_store *, kv_store>> replacements;
-    size_t host = 0;
-    size_t device = 0;
-    for (auto & layer : layers) {
-        for (auto * store : { &layer.k_store, &layer.v_store }) {
-            if (!store->buf) {
+void llama_kv_cache::plan_and_apply_spills(uint32_t n_old, uint32_t n, bool restoring) {
+    if (!spill_budget || layers.empty()) {
+        return;
+    }
+
+    // Eviction order within a tier: non-shared layers first (reuse_count == 1), then highest index first
+    // so lower layers stay contiguously resident.
+    auto eviction_order = [&](const std::vector<size_t> & indices) {
+        std::vector<size_t> sorted = indices;
+        std::sort(sorted.begin(), sorted.end(), [&](size_t a, size_t b) {
+            if (layers[a].reuse_count != layers[b].reuse_count) {
+                return layers[a].reuse_count < layers[b].reuse_count;
+            }
+            return a > b;
+        });
+        return sorted;
+    };
+
+    // Track projected memory usage at `n` cells across devices and host while planning moves.
+    size_t proj_host = spill_budget->host_used;
+    std::map<ggml_backend_dev_t, size_t> proj_dev = spill_budget->device_used;
+    std::map<ggml_backend_dev_t, uint32_t> proj_dev_spilled = spill_budget->device_spilled_layers;
+    uint32_t proj_total_spilled = spill_budget->total_spilled_layers;
+
+    for (const auto & layer : layers) {
+        if (layer.tier == kv_tier::SSD || n <= layer.n_committed) {
+            continue;
+        }
+        const uint32_t delta = n - layer.n_committed;
+        proj_host += layer_host_bytes(layer, layer.tier, delta);
+        if (layer.home_dev && !layer.home_is_host) {
+            proj_dev[layer.home_dev] += layer_device_bytes(layer, layer.tier, delta);
+        }
+    }
+
+    auto current_host_overhead = [&](ggml_backend_dev_t extra_shared_dev = nullptr) -> size_t {
+        if (proj_total_spilled == 0 && extra_shared_dev == nullptr) {
+            return 0;
+        }
+        size_t bytes = sizeof(float) * n;
+        for (const auto & [dev, shared] : spill_budget->device_shared) {
+            if (!shared) {
                 continue;
             }
-            kv_store next;
-            next.buft = store->buft;
-            next.type = store->type;
-            next.ne0 = store->ne0;
-            next.name = store->name;
-            (ggml_backend_buft_is_host(store->buft) ? host : device) += ggml_row_size(store->type, store->ne0)*n;
-            replacements.emplace_back(store, std::move(next));
-        }
-    }
-    const auto allocate = [&] {
-        for (auto & [store, next] : replacements) {
-            const size_t bytes = ggml_row_size(store->type, store->ne0)*n;
-            if (!alloc_tensor(next) || !llama_kv_set_committed(next.buf.get(), bytes)) {
-                return false;
+            const uint32_t sp = proj_dev_spilled.count(dev) ? proj_dev_spilled.at(dev) : 0;
+            if (sp > 0 || dev == extra_shared_dev) {
+                bytes += device_stage_reserve(dev, n);
             }
         }
-        synchronize_spill(false);
-        for (auto & [store, next] : replacements) {
-            ggml_backend_tensor_set(next.t, store->t->data, 0, ggml_row_size(store->type, store->ne0)*n);
-            *store = std::move(next);
-        }
-        return true;
+        return bytes;
     };
-    if (!(commit ? commit(host, device, false, allocate) : allocate())) {
+
+    std::vector<kv_tier> planned_tier(layers.size());
+    for (size_t i = 0; i < layers.size(); ++i) {
+        planned_tier[i] = layers[i].tier;
+    }
+
+    // Phase 1: Per-device VRAM limits for non-host GPU devices.
+    std::vector<ggml_backend_dev_t> gpu_devs;
+    for (const auto & layer : layers) {
+        if (!layer.home_is_host && layer.home_dev &&
+                std::find(gpu_devs.begin(), gpu_devs.end(), layer.home_dev) == gpu_devs.end()) {
+            gpu_devs.push_back(layer.home_dev);
+        }
+    }
+
+    for (ggml_backend_dev_t dev : gpu_devs) {
+        const auto lim_it = spill_budget->device_limit.find(dev);
+        if (lim_it == spill_budget->device_limit.end() || lim_it->second == SIZE_MAX) {
+            continue;
+        }
+        const size_t limit_dev = lim_it->second;
+        const uint32_t dev_sp = proj_dev_spilled.count(dev) ? proj_dev_spilled.at(dev) : 0;
+        const size_t stage_res = device_stage_reserve(dev, n);
+        const size_t cap_dev = (dev_sp == 0 && proj_dev[dev] <= limit_dev)
+            ? limit_dev
+            : (limit_dev > stage_res ? limit_dev - stage_res : 0);
+        if (proj_dev[dev] <= cap_dev) {
+            continue;
+        }
+
+        std::vector<size_t> candidates;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (planned_tier[i] == kv_tier::RESIDENT && layers[i].home_dev == dev) {
+                candidates.push_back(i);
+            }
+        }
+        for (size_t idx : eviction_order(candidates)) {
+            if (proj_dev[dev] <= cap_dev) {
+                break;
+            }
+            const kv_layer & layer = layers[idx];
+            const size_t bytes_at_n = layer.row_bytes * n;
+            kv_tier target = kv_tier::RESIDENT;
+            if (layer_can_host_spill(layer)) {
+                // Tentatively place VRAM overflow in Host RAM; Phase 2 then evicts the highest-index
+                // HOST layers to SSD so tier residency stays monotonic (RESIDENT < HOST < SSD).
+                target = kv_tier::HOST;
+            } else if (can_ssd_spill()) {
+                target = kv_tier::SSD;
+            }
+            if (target == kv_tier::RESIDENT) {
+                break;
+            }
+
+            planned_tier[idx] = target;
+            GGML_ASSERT(proj_dev[dev] >= bytes_at_n);
+            proj_dev[dev] -= bytes_at_n;
+            if (layer_is_shared(layer)) {
+                // Moving a shared-memory GPU layer to SSD also frees its host memory.
+                GGML_ASSERT(proj_host >= bytes_at_n);
+                proj_host -= bytes_at_n;
+            } else if (target == kv_tier::HOST) {
+                proj_host += bytes_at_n;
+            }
+            ++proj_dev_spilled[dev];
+            ++proj_total_spilled;
+        }
+    }
+
+    // Phase 2: Host RAM limit -> SSD spill (evict HOST layers first, then CPU / shared-GPU RESIDENT layers).
+    if (can_ssd_spill()) {
+        const size_t limit_host = spill_budget->host_limit;
+        auto host_cap_for = [&](bool will_spill, ggml_backend_dev_t extra_shared_dev = nullptr) -> size_t {
+            if (!will_spill && proj_total_spilled == 0) {
+                return limit_host;
+            }
+            const size_t overhead = proj_total_spilled > 0
+                ? current_host_overhead(extra_shared_dev)
+                : (sizeof(float) * n + (extra_shared_dev ? device_stage_reserve(extra_shared_dev, n) : 0));
+            return limit_host > overhead ? limit_host - overhead : 0;
+        };
+
+        if (proj_host > host_cap_for(false)) {
+            std::vector<size_t> host_candidates;
+            std::vector<size_t> resident_candidates;
+            for (size_t i = 0; i < layers.size(); ++i) {
+                if (planned_tier[i] == kv_tier::HOST) {
+                    host_candidates.push_back(i);
+                } else if (planned_tier[i] == kv_tier::RESIDENT && (layers[i].home_is_host || layer_is_shared(layers[i]))) {
+                    resident_candidates.push_back(i);
+                }
+            }
+
+            // First evict HOST-tier layers (already off GPU; moving HOST -> SSD adds no GPU staging splits).
+            for (size_t idx : eviction_order(host_candidates)) {
+                if (proj_host <= host_cap_for(true)) {
+                    break;
+                }
+                const size_t bytes_at_n = layers[idx].row_bytes * n;
+                planned_tier[idx] = kv_tier::SSD;
+                GGML_ASSERT(proj_host >= bytes_at_n);
+                proj_host -= bytes_at_n;
+            }
+
+            // Next evict CPU / shared-memory RESIDENT layers if Host RAM is still over budget.
+            for (size_t idx : eviction_order(resident_candidates)) {
+                const kv_layer & layer = layers[idx];
+                ggml_backend_dev_t extra_shared = layer_is_shared(layer) ? layer.home_dev : nullptr;
+                if (proj_host <= host_cap_for(true, extra_shared)) {
+                    break;
+                }
+                const size_t bytes_at_n = layer.row_bytes * n;
+                planned_tier[idx] = kv_tier::SSD;
+                GGML_ASSERT(proj_host >= bytes_at_n);
+                proj_host -= bytes_at_n;
+                if (layer.home_dev && !layer.home_is_host) {
+                    GGML_ASSERT(proj_dev[layer.home_dev] >= bytes_at_n);
+                    proj_dev[layer.home_dev] -= bytes_at_n;
+                    ++proj_dev_spilled[layer.home_dev];
+                }
+                ++proj_total_spilled;
+            }
+        }
+    }
+
+    // Demote to SSD first so freed Host RAM / VRAM is returned before any RESIDENT -> HOST allocations.
+    std::vector<layer_move> ssd_moves;
+    std::vector<layer_move> host_moves;
+    for (size_t i = 0; i < layers.size(); ++i) {
+        if (planned_tier[i] == layers[i].tier) {
+            continue;
+        }
+        if (planned_tier[i] == kv_tier::SSD) {
+            ssd_moves.push_back({i, kv_tier::SSD});
+        } else {
+            host_moves.push_back({i, planned_tier[i]});
+        }
+    }
+    if (!ssd_moves.empty()) {
+        (void) apply_layer_moves(ssd_moves, n_old, n, restoring, /*allow_ssd_fallback=*/true);
+    }
+    if (!host_moves.empty()) {
+        (void) apply_layer_moves(host_moves, n_old, n, restoring, /*allow_ssd_fallback=*/true);
+    }
+}
+
+bool llama_kv_cache::spill_one_reactive(uint32_t n_old, uint32_t n, bool restoring, bool prefer_device) {
+    if (!spill_budget) {
         return false;
     }
-    for (auto & layer : layers) {
-        layer.k = layer.k_store.t;
-        layer.v = layer.v_store.t;
-        layer.k_stream = layer.k_store.streams;
-        if (layer.v_store.t) { layer.v_stream = layer.v_store.streams; }
+
+    auto pick_victim = [&](const std::function<bool(const kv_layer &)> & pred) -> size_t {
+        size_t best = SIZE_MAX;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (!pred(layers[i])) {
+                continue;
+            }
+            if (best == SIZE_MAX ||
+                layers[i].reuse_count < layers[best].reuse_count ||
+                (layers[i].reuse_count == layers[best].reuse_count && i > best)) {
+                best = i;
+            }
+        }
+        return best;
+    };
+
+    if (prefer_device) {
+        const size_t idx = pick_victim([&](const kv_layer & l) {
+            return l.tier == kv_tier::RESIDENT && (layer_can_host_spill(l) || (can_ssd_spill() && !l.home_is_host));
+        });
+        if (idx != SIZE_MAX) {
+            const kv_tier target = layer_can_host_spill(layers[idx]) ? kv_tier::HOST : kv_tier::SSD;
+            if (apply_layer_moves({{idx, target}}, n_old, n, restoring, /*allow_ssd_fallback=*/true)) {
+                return true;
+            }
+        }
     }
-    spill.reset();
-    ++generation;
-    LLAMA_LOG_INFO("[ssd_kv_restore] resident_cells=%u\n", n);
-    return true;
+
+    if (can_ssd_spill()) {
+        size_t idx = pick_victim([](const kv_layer & l) { return l.tier == kv_tier::HOST; });
+        if (idx == SIZE_MAX) {
+            idx = pick_victim([](const kv_layer & l) { return l.tier == kv_tier::RESIDENT; });
+        }
+        if (idx != SIZE_MAX) {
+            return apply_layer_moves({{idx, kv_tier::SSD}}, n_old, n, restoring, /*allow_ssd_fallback=*/false);
+        }
+    }
+    return false;
+}
+
+bool llama_kv_cache::spill_one_device_layer() {
+    if (!spill_budget || layers.empty()) {
+        return false;
+    }
+    const uint32_t cur = get_size();
+    return spill_one_reactive(cur, cur, /*restoring=*/false, /*prefer_device=*/true);
+}
+
+void llama_kv_cache::promote_layers(uint32_t cur_n) {
+    if (!spill_budget || layers.empty()) {
+        return;
+    }
+    if (get_n_layers_in_tier(kv_tier::RESIDENT) == layers.size()) {
+        maybe_release_ssd_backing();
+        return;
+    }
+
+    // Promotion order is exact reverse of eviction order: higher reuse_count first, then lower index first.
+    auto promotion_order = [&](const std::vector<size_t> & indices) {
+        std::vector<size_t> sorted = indices;
+        std::sort(sorted.begin(), sorted.end(), [&](size_t a, size_t b) {
+            if (layers[a].reuse_count != layers[b].reuse_count) {
+                return layers[a].reuse_count > layers[b].reuse_count;
+            }
+            return a < b;
+        });
+        return sorted;
+    };
+
+    // Pass 1: Promote spilled (HOST or SSD) layers back to RESIDENT on their home device.
+    // Group by home device (nullptr represents CPU host-home layers).
+    std::vector<ggml_backend_dev_t> home_devs;
+    for (const auto & layer : layers) {
+        if (layer.tier == kv_tier::RESIDENT) {
+            continue;
+        }
+        ggml_backend_dev_t key = layer.home_is_host ? nullptr : layer.home_dev;
+        if (std::find(home_devs.begin(), home_devs.end(), key) == home_devs.end()) {
+            home_devs.push_back(key);
+        }
+    }
+
+    for (ggml_backend_dev_t dev : home_devs) {
+        std::vector<size_t> spilled;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            ggml_backend_dev_t key = layers[i].home_is_host ? nullptr : layers[i].home_dev;
+            if (layers[i].tier != kv_tier::RESIDENT && key == dev) {
+                spilled.push_back(i);
+            }
+        }
+        spilled = promotion_order(spilled);
+        if (spilled.empty()) {
+            continue;
+        }
+
+        const bool is_host_home = (dev == nullptr);
+        const bool is_shared = !is_host_home &&
+            spill_budget->device_shared.count(dev) && spill_budget->device_shared.at(dev);
+        const size_t limit_dev = (!is_host_home && spill_budget->device_limit.count(dev))
+            ? spill_budget->device_limit.at(dev) : SIZE_MAX;
+        const size_t used_dev = (!is_host_home && spill_budget->device_used.count(dev))
+            ? spill_budget->device_used.at(dev) : 0;
+        const uint32_t dev_spilled_total = (!is_host_home && spill_budget->device_spilled_layers.count(dev))
+            ? spill_budget->device_spilled_layers.at(dev) : 0;
+
+        // Check if ALL spilled layers on this device (across all caches) can return to RESIDENT,
+        // eliminating staging overhead on this device completely.
+        size_t sum_add_dev = 0;
+        int64_t sum_delta_host = 0;
+        for (size_t idx : spilled) {
+            const kv_layer & l = layers[idx];
+            const size_t bytes = l.row_bytes * cur_n;
+            sum_add_dev += is_host_home ? 0 : bytes;
+            const size_t old_h = layer_host_bytes(l, l.tier, l.n_committed);
+            const size_t new_h = layer_host_bytes(l, kv_tier::RESIDENT, cur_n);
+            sum_delta_host += int64_t(new_h) - int64_t(old_h);
+        }
+
+        const bool clears_dev_spill = is_host_home || (spilled.size() == dev_spilled_total);
+        const bool clears_all_spill = (spilled.size() == spill_budget->total_spilled_layers);
+        const size_t host_after_all = sum_delta_host >= 0
+            ? spill_budget->host_used + size_t(sum_delta_host)
+            : (spill_budget->host_used > size_t(-sum_delta_host) ? spill_budget->host_used - size_t(-sum_delta_host) : 0);
+        const size_t host_oh_all = clears_all_spill ? 0
+            : (host_stage_reserve(cur_n) - (is_shared && clears_dev_spill ? device_stage_reserve(dev, cur_n) : 0));
+        const bool all_fit_dev  = is_host_home || (limit_dev == SIZE_MAX) || (used_dev + sum_add_dev <= limit_dev);
+        const bool all_fit_host = (host_after_all + host_oh_all <= spill_budget->host_limit);
+
+        std::vector<layer_move> to_resident;
+        if (clears_dev_spill && all_fit_dev && all_fit_host) {
+            for (size_t idx : spilled) {
+                to_resident.push_back({idx, kv_tier::RESIDENT});
+            }
+        } else {
+            // Partial promotion: keep staging reserve on this device while at least one layer stays spilled.
+            const size_t stage_res = is_host_home ? 0 : device_stage_reserve(dev, cur_n);
+            const size_t cap_dev = (is_host_home || limit_dev == SIZE_MAX)
+                ? SIZE_MAX
+                : (limit_dev > stage_res ? limit_dev - stage_res : 0);
+            const size_t host_oh = host_stage_reserve(cur_n);
+            const size_t cap_host = spill_budget->host_limit > host_oh ? spill_budget->host_limit - host_oh : 0;
+
+            size_t proj_d = used_dev;
+            size_t proj_h = spill_budget->host_used;
+            for (size_t idx : spilled) {
+                const kv_layer & l = layers[idx];
+                const size_t bytes = l.row_bytes * cur_n;
+                const size_t next_d = is_host_home ? 0 : proj_d + bytes;
+                const size_t old_h = layer_host_bytes(l, l.tier, l.n_committed);
+                const size_t new_h = layer_host_bytes(l, kv_tier::RESIDENT, cur_n);
+                const size_t next_h = proj_h - old_h + new_h;
+                if ((cap_dev != SIZE_MAX && next_d > cap_dev) || (new_h > old_h && next_h > cap_host)) {
+                    break;
+                }
+                to_resident.push_back({idx, kv_tier::RESIDENT});
+                proj_d = next_d;
+                proj_h = next_h;
+            }
+        }
+
+        if (!to_resident.empty()) {
+            (void) apply_layer_moves(to_resident, cur_n, cur_n, /*restoring=*/false, /*allow_ssd_fallback=*/false);
+        }
+    }
+
+    // Pass 2: Promote remaining SSD layers back to HOST RAM on discrete GPUs if Host RAM has room.
+    if (spill_budget->host_spill && spill_budget->host_buft) {
+        std::vector<size_t> ssd_discrete;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (layers[i].tier == kv_tier::SSD && layer_can_host_spill(layers[i])) {
+                ssd_discrete.push_back(i);
+            }
+        }
+        ssd_discrete = promotion_order(ssd_discrete);
+        if (!ssd_discrete.empty()) {
+            const size_t host_oh = host_stage_reserve(cur_n);
+            const size_t cap_host = spill_budget->host_limit > host_oh ? spill_budget->host_limit - host_oh : 0;
+            size_t proj_h = spill_budget->host_used;
+            std::vector<layer_move> to_host;
+            for (size_t idx : ssd_discrete) {
+                const size_t bytes = layers[idx].row_bytes * cur_n;
+                if (proj_h + bytes > cap_host) {
+                    break;
+                }
+                to_host.push_back({idx, kv_tier::HOST});
+                proj_h += bytes;
+            }
+            if (!to_host.empty()) {
+                (void) apply_layer_moves(to_host, cur_n, cur_n, /*restoring=*/false, /*allow_ssd_fallback=*/false);
+            }
+        }
+    }
+
+    maybe_release_ssd_backing();
 }
 
 bool llama_kv_cache::get_can_grow() const {
@@ -621,34 +1330,81 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
     n = std::min<uint32_t>(size_max, GGML_PAD(n, n_grow));
 
     const uint32_t n_old = get_size();
-    if (!spill && resident_cells && n > resident_cells && !spill_cells(n_old)) {
-        return false;
+    if (spill_budget) {
+        spill_budget->active_cells = std::max(spill_budget->active_cells, n);
+        plan_and_apply_spills(n_old, n, restoring);
     }
 
-    size_t host   = 0;
-    size_t device = 0;
-    for (const auto & layer : layers) {
-        for (const kv_store * store : { &layer.k_store, &layer.v_store }) {
-            if (store->buf && !spill) {
-                (ggml_backend_buft_is_host(store->buft) ? host : device) += ggml_row_size(store->type, store->ne0)*(n - n_old);
+    size_t final_host   = 0;
+    size_t final_device = 0;
+    for (;;) {
+        size_t host   = 0;
+        size_t device = 0;
+        for (const auto & layer : layers) {
+            if (layer.tier == kv_tier::SSD || layer.n_committed >= n) {
+                continue;
             }
+            const uint32_t delta = n - layer.n_committed;
+            host   += layer_host_bytes(layer, layer.tier, delta);
+            device += layer_device_bytes(layer, layer.tier, delta);
         }
-    }
+        final_host   = host;
+        final_device = device;
 
-    // A buffer that cannot grow leaves the others as they are: each holds memory for at least the cells the stream
-    // has, and the cells grow once all hold n.
-    const auto allocate = [&] {
-        for (auto & layer : layers) {
-            for (kv_store * store : { &layer.k_store, &layer.v_store }) {
-                if (store->buf && !commit_cells(*store, n_old, n)) {
+        if (host == 0 && device == 0) {
+            break;
+        }
+
+        // Track layers grown during this allocate() attempt so a mid-loop failure cleanly
+        // rolls back to each layer's prior committed size before canceling the commit ticket.
+        std::vector<std::pair<size_t, uint32_t>> grown;
+        size_t failed_idx = SIZE_MAX;
+        const auto allocate = [&] {
+            grown.clear();
+            failed_idx = SIZE_MAX;
+            for (size_t i = 0; i < layers.size(); ++i) {
+                kv_layer & layer = layers[i];
+                if (layer.tier == kv_tier::SSD || layer.n_committed >= n) {
+                    continue;
+                }
+                const uint32_t old_c = layer.n_committed;
+                bool ok = true;
+                if (layer.k_store.buf && !commit_cells(layer.k_store, old_c, n, false)) {
+                    ok = false;
+                }
+                if (ok && layer.v_store.buf && !commit_cells(layer.v_store, old_c, n, false)) {
+                    (void) commit_cells(layer.k_store, old_c, old_c, false);
+                    ok = false;
+                }
+                if (!ok) {
+                    failed_idx = i;
+                    for (const auto & [gi, prev_c] : grown) {
+                        kv_layer & gl = layers[gi];
+                        if (gl.k_store.buf) { (void) commit_cells(gl.k_store, prev_c, prev_c, false); }
+                        if (gl.v_store.buf) { (void) commit_cells(gl.v_store, prev_c, prev_c, false); }
+                        budget_account(gl, gl.tier, gl.n_committed, gl.tier, prev_c);
+                        gl.n_committed = prev_c;
+                    }
+                    grown.clear();
                     return false;
                 }
+                budget_account(layer, layer.tier, old_c, layer.tier, n);
+                layer.n_committed = n;
+                grown.emplace_back(i, old_c);
             }
-        }
-        return true;
-    };
+            return true;
+        };
 
-    if (!(commit && !spill ? commit(host, device, restoring, allocate) : allocate())) {
+        if (commit ? commit(host, device, restoring, allocate) : allocate()) {
+            break;
+        }
+
+        const bool prefer_device = device > 0 &&
+            (failed_idx == SIZE_MAX || (layers[failed_idx].tier == kv_tier::RESIDENT && !layers[failed_idx].home_is_host));
+        if (spill_budget && spill_one_reactive(n_old, n, restoring, prefer_device)) {
+            continue;
+        }
+
         LLAMA_LOG_ERROR("%s: no memory for %u cells of %u (%.1f MiB host, %.1f MiB device more)\n", __func__,
                 n, size_max, host/1024.0/1024.0, device/1024.0/1024.0);
         return false;
@@ -656,7 +1412,7 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
 
     if (!layers.empty()) {
         LLAMA_LOG_INFO("%s: %u -> %u cells of %u (%.1f MiB host, %.1f MiB device more)\n", __func__,
-                n_old, n, size_max, host/1024.0/1024.0, device/1024.0/1024.0);
+                n_old, n, size_max, final_host/1024.0/1024.0, final_device/1024.0/1024.0);
     }
 
     for (auto & cells : v_cells) {
@@ -701,7 +1457,9 @@ void llama_kv_cache::trim_cells(uint32_t n) {
 
     const uint32_t n_old = get_size();
     if (n >= n_old) {
-        if (spill && n_old <= resident_cells) { restore_cells(n_old); }
+        if (spill_budget) {
+            promote_layers(n_old);
+        }
         return;
     }
 
@@ -713,28 +1471,40 @@ void llama_kv_cache::trim_cells(uint32_t n) {
         head = head < n ? head : 0;
     }
     ++generation;
-    if (spill) {
-        if (n <= resident_cells) { restore_cells(n); }
-        return;
-    }
 
     size_t host   = 0;
     size_t device = 0;
     for (auto & layer : layers) {
+        if (layer.tier == kv_tier::SSD) {
+            continue;
+        }
+        bool shrunk = true;
         for (kv_store * store : { &layer.k_store, &layer.v_store }) {
             if (!store->buf) {
                 continue;
             }
-            const size_t before = store_bytes(*store);
-            if (commit_cells(*store, n, n)) {
-                (ggml_backend_buft_is_host(store->buft) ? host : device) += before - store_bytes(*store);
+            const size_t before = store_bytes(layer, *store);
+            if (commit_cells(*store, n, n, false)) {
+                const size_t freed = before - store_bytes(layer, *store);
+                (ggml_backend_buft_is_host(ggml_backend_buffer_get_type(store->buf.get())) ? host : device) += freed;
+            } else {
+                shrunk = false;
             }
+        }
+        if (shrunk && layer.n_committed > n) {
+            budget_account(layer, layer.tier, layer.n_committed, layer.tier, n);
+            layer.n_committed = n;
         }
     }
 
     if (!layers.empty()) {
         LLAMA_LOG_INFO("%s: %u -> %u cells of %u (%.1f MiB host, %.1f MiB device less)\n", __func__,
                 n_old, n, size_max, host/1024.0/1024.0, device/1024.0/1024.0);
+    }
+
+    if (spill_budget) {
+        spill_budget->active_cells = n;
+        promote_layers(n);
     }
 }
 
@@ -1022,7 +1792,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
                 ret[store->buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(store->ctx.get(), store->buft);
             } else {
                 // GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) != nullptr); // multi_buffer does not have a defined base
-                ret[store->buft] += store_bytes(*store);
+                ret[ggml_backend_buffer_get_type(store->buf.get())] += store_bytes(layer, *store);
             }
         }
     }
@@ -2227,7 +2997,7 @@ size_t llama_kv_cache::total_size() const {
 
     for (const auto & layer : layers) {
         for (const kv_store * store : { &layer.k_store, &layer.v_store }) {
-            size += store_bytes(*store);
+            size += store_bytes(layer, *store);
         }
     }
 
@@ -2238,7 +3008,7 @@ size_t llama_kv_cache::size_k_bytes() const {
     size_t size_k_bytes = 0;
 
     for (const auto & layer : layers) {
-        size_k_bytes += store_bytes(layer.k_store);
+        size_k_bytes += store_bytes(layer, layer.k_store);
     }
 
     return size_k_bytes;
@@ -2248,7 +3018,7 @@ size_t llama_kv_cache::size_v_bytes() const {
     size_t size_v_bytes = 0;
 
     for (const auto & layer : layers) {
-        size_v_bytes += store_bytes(layer.v_store);
+        size_v_bytes += store_bytes(layer, layer.v_store);
     }
 
     return size_v_bytes;
