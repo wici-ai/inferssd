@@ -61,12 +61,13 @@ holds; zero sets no limit of its own, and a value below the starting size keeps
 the starting size. To keep part of a card for something else, set one of these
 rather than a smaller budget.
 
-On a discrete CUDA device with an explicit byte budget and slot cap, the first
-grouped prompt can open the complete pool after reserving its workspace. The
-pool must fit with the existing VRAM reserve, and the first layer's share of
-compatible slots must hold the experts reused in that batch. Prefill can then
-retain experts it already reads for decode and later prompts. If either check
-fails or an allocation fails, the normal decode-time allocation still applies.
+On discrete CUDA and ROCm devices, the first grouped prefill batch can open the
+pool after reserving its workspace. The batch must have at least 16 rows, the
+explicit `vram.budget` must buy exactly the configured `vram.max_slots`, and
+the complete pool must fit with the existing VRAM reserve. The first layer's
+share of compatible slots must hold the experts reused in that batch. Prefill
+can then retain experts it already reads for decode and later prompts. Decode
+allocates the pool as usual when these checks or the early allocation fail.
 
 `kv.spill_directory` accepts one existing local SSD directory. With a growable attention
 cache and one sequence, context fitting admits a larger logical window when the SSD

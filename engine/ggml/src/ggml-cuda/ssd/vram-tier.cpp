@@ -55,6 +55,8 @@ struct tier {
     ssd::host::context_client * host_client = nullptr; // borrowed from L3 through sink lifetime
     static constexpr size_t elastic_block_slots=16;
     static constexpr size_t driver_margin_mib=64;
+    // A short group provides little evidence for copying experts ahead of decode.
+    static constexpr int first_prefill_min_rows = 16;
     size_t engine_held=0;
     // The decode engines' memory (format_api), on the device and page-locked on the host: a decode step of several rows
     // grows it (launch_rows) to its routes to the tier's experts, at most 256 rows. Recounted where an engine is made
@@ -2359,13 +2361,14 @@ struct tier {
         // the batched engine for the pass sizes announced (reserve_accumulate), before any read starts
         if(group && group_wanted_rows>group_rows)reserve_group(group_wanted_rows);
         // Warmup and scheduler reserve have finished, including the workspace
-        // required by this real group. Open only the complete configured pool,
-        // once, so the existing seed path can retain data the prompt already reads.
+        // required by this real group. Short groups keep decode-time allocation:
+        // even their repeated experts can displace the experts that decode uses.
         if (fixed_prefill == fixed_prefill_stage::ready && !table && !has_storage() && group_wanted_rows > 1 &&
             group_rows >= group_wanted_rows && seed_routes.size() == size_t(count)) {
             fixed_prefill = fixed_prefill_stage::decided;
-            if (vram_slot_table::first_prefill_repeats_fit(r[0].layer, seed_routes, elastic_max_slots,
-                    pool_classes, layer_class, priority)) {
+            if (group_wanted_rows >= first_prefill_min_rows &&
+                    vram_slot_table::first_prefill_repeats_fit(r[0].layer, seed_routes, elastic_max_slots,
+                        pool_classes, layer_class, priority)) {
                 try {
                     initialize_format(r[0].layer, true, true);
                 } catch (const std::bad_alloc &) {

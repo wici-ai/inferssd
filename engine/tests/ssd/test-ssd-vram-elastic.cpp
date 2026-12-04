@@ -316,6 +316,30 @@ int main() {
         ssd_vram_request r = {};r.layer=1;r.weight=1;
         for (int i = 0; i < 3; ++i) r.role[i].bytes = mx;
         const auto f = declared_layout::uniform(256,256,64,GGML_TYPE_Q4_K,GGML_TYPE_Q4_K,GGML_TYPE_Q4_K,{1,2});
+        for (int rows : {8, 15}) {
+            auto options = inputs.tier_policy();
+            options.max_slots = 32;
+            tier t(32 * 3 * mx, options);
+            t.declare(f.c);
+            require(t.preload_slots() == 0, "short prompt fixture requested a preload");
+            int slot = -1;
+            auto prefill = [&](int tokens) {
+                t.begin(22, 0, false);
+                t.reserve_prefill_engine(tokens);
+                t.sink_seed_routes = {tokens};
+                t.prepare_prefill(&r, 1, &slot);
+            };
+            prefill(rows);
+            require(slot == -1 && !t.table && !t.has_storage() && t.malloc_calls == 0 && !t.reclaimer_registered,
+                    "short grouped prompt allocated the fixed pool despite deferral");
+            prefill(16);
+            require(!t.table && !t.has_storage() && t.malloc_calls == 0,
+                    "a later group retried early allocation after the first group deferred");
+            t.begin(22, 1, true);
+            t.prepare_format(&r, 1, &slot);
+            require(t.table && t.slot_locations.size() == 32, "short prompt did not leave decode-time allocation available");
+            t.finish(output.data(), 256);
+        }
         for (uint64_t failure : {0u, 1u, 2u}) {
             auto options = inputs.tier_policy();
             options.max_slots = 32;
@@ -329,12 +353,12 @@ int main() {
                 t.sink_seed_routes.assign(1, tokens);
                 t.prepare_prefill(&r, 1, &slot);
             };
-            prepare(8);
+            prepare(16);
             require(!t.table && !t.has_storage(), "warmup allocated the decode pool");
             require(t.preload_slots() == 0, "early pool requested a preload");
             prepare(1);
             require(!t.table && !t.has_storage(), "vector pass opened the decode pool");
-            prepare(8);
+            prepare(16);
             require(slot == -1 && !t.reclaimer_armed, "new seed was a hit or armed mid-graph reclaim");
             if (failure) {
                 require(!t.table && !t.has_storage() && t.capacity_bytes == 0 && !t.reclaimer_registered,
@@ -349,15 +373,15 @@ int main() {
                 const void * roles[3] = {role_data.data(), role_data.data(), role_data.data()};
                 t.seed_from_host(0, roles);
                 t.wait_host_seed(0);
-                prepare(8);
+                prepare(16);
                 require(slot >= 0 && t.seeds_published == 1, "repeated group did not receive its published seed");
                 t.cancel_prefill();
                 tier peer(32 * 3 * mx, options);
                 peer.declare(f.c);
                 peer.preload_slots();
                 peer.begin(22, 0, false);
-                peer.reserve_prefill_engine(8);
-                peer.sink_seed_routes = {8};
+                peer.reserve_prefill_engine(16);
+                peer.sink_seed_routes = {16};
                 peer.prepare_prefill(&r, 1, &slot);
                 require(!peer.table && !peer.has_storage() && !peer.malloc_calls && !peer.reclaimer_registered,
                         "early prefill spent VRAM while another owner held the device callback");
