@@ -1318,24 +1318,18 @@ private:
                 return false;
             }
 
-            char draft_arch[64] = {};
-            llama_model_meta_val_str(model_dft.get(), "general.architecture", draft_arch, sizeof(draft_arch));
-            if (std::strcmp(draft_arch, "dflash") == 0) {
+            const common_speculative_type paired_type = common_speculative_paired_type(model_dft.get());
+            if (paired_type != COMMON_SPECULATIVE_TYPE_NONE) {
                 const int32_t block_size = std::max<int32_t>(2, (int32_t) llama_model_dflash_block_size(model_dft.get()));
                 // Keep DFlash/DFlash2/DSpark draft ubatch compact so injection buffers and SWA KV stay small
                 // even when the target uses one-pass prefill with a context-sized ubatch.
                 params_dft.n_ubatch = std::min<int32_t>(params_dft.n_ctx, std::max<int32_t>(512, block_size));
                 params_dft.n_batch  = params_dft.n_ubatch;
 
-                const common_speculative_type detected = llama_model_dflash_is_dspark(model_dft.get())
-                        ? COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK
-                        : (llama_model_dflash_selector_top_k(model_dft.get()) > 0
-                                ? COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2
-                                : COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
                 if (params_base.speculative.type == COMMON_SPECULATIVE_TYPE_NONE ||
                         params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT ||
                         params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) {
-                    params_base.speculative.type = detected;
+                    params_base.speculative.type = paired_type;
                 }
             } else {
                 params_dft.n_ubatch = std::min<int32_t>(params_dft.n_batch, std::max<int32_t>(1, params_dft.n_ubatch));
@@ -1443,7 +1437,8 @@ private:
             slot.n_ctx = n_ctx_slot;
 
             slot.ctx_seq_rm_type   = ctx_seq_rm_type;
-            slot.spec_adaptive     = params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+            slot.spec_adaptive     = params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+                    common_speculative_is_paired(params_base.speculative.type);
             // a state that rolls back only a draft's rows caches prompts as one that removes no tail does
             slot.cache_seq_rm_type = (ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa > 0) ||
                 ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ? COMMON_CONTEXT_SEQ_RM_TYPE_FULL : ctx_seq_rm_type;
@@ -1452,10 +1447,8 @@ private:
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
 
             // try speculative decoding
-            const bool require_paired =
-                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
-                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+            const bool require_paired = common_speculative_is_paired(params_base.speculative.type) ||
+                    common_speculative_paired_type(params_base.speculative.draft.model) != COMMON_SPECULATIVE_TYPE_NONE;
             if (ctx_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
                 slot.spec.reset(common_speculative_init(params_base.speculative, slot.ctx));
 

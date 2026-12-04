@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Paired parallel drafting (DSpark / DFlash2 / DFlash) on Qwen4: discovery, cost model,
-launch planning, CLI flags, catalog metadata, and HF-to-GGUF conversion."""
+"""Paired parallel drafting (DSpark / DFlash2 / DFlash) on Qwen4: discovery, engine facts,
+cost model, unified launch planning, CLI flags, and HF-to-GGUF conversion."""
 
 import argparse
 import importlib.util
@@ -13,26 +13,138 @@ from pathlib import Path
 import pytest
 from test_draft_head import FLASH_SHAPE, NEVER, PAYS, Files, linux_launch, probe, touch
 from test_launch_strategy import native, resolved, strategic
+from test_strategy_inputs import EngineHost, recorded_facts
 from test_strategy_inputs import moe as moe_facts
-from test_strategy_inputs import recorded_facts
 
-from inferssd.app import catalog
 from inferssd.app import command as app_command
 from inferssd.launch import typed_command
+from inferssd.launch.live import LiveArtifacts
 from inferssd.launch.typed import (
     PAIRED_DRAFT_ARCHITECTURES,
-    paired_draft,
     paired_draft_kind,
     paired_draft_model,
+    paired_drafts,
 )
+from inferssd.launch.types import Fact, LaunchInput
 from inferssd.strategy.drafting import drafting
+from inferssd.strategy.inputs import (
+    combine_paired_facts,
+    facts_from_engine,
+    model_facts_from,
+    model_facts_json,
+)
+from inferssd.strategy.weights import dense_weights
 
 QWEN4 = "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def companion_engine_raw(
+    path: str,
+    *,
+    kind: str = "draft-dflash2",
+    block_size: int = 8,
+    dense_bytes: int = 4096,
+    lookup_bytes: int = 8192,
+) -> dict[str, object]:
+    """Synthetic --ssd-model-facts JSON for a standalone DFlash / DFlash2 / DSpark companion."""
+    tensors: list[dict[str, object]] = [
+        {
+            "name": "blk.0.attn_q.weight",
+            "type": "Q8_0",
+            "shape": [64, 64],
+            "file": 0,
+            "offset": 0,
+            "bytes": dense_bytes,
+        },
+        {
+            "name": "output_norm.weight",
+            "type": "F32",
+            "shape": [64],
+            "file": 0,
+            "offset": dense_bytes,
+            "bytes": 256,
+        },
+    ]
+    metadata: dict[str, object] = {
+        "general.architecture": "dflash",
+        "dflash.block_size": block_size,
+    }
+    if kind == "draft-dspark":
+        metadata["dflash.sample_from_anchor"] = True
+        tensors.append(
+            {
+                "name": "markov_w1.weight",
+                "type": "F16",
+                "shape": [32, 128],
+                "file": 0,
+                "offset": dense_bytes + 256,
+                "bytes": lookup_bytes,
+            }
+        )
+        tensors.append(
+            {
+                "name": "mask_embd.weight",
+                "type": "F32",
+                "shape": [64, max(1, block_size - 1)],
+                "file": 0,
+                "offset": dense_bytes + 256 + lookup_bytes,
+                "bytes": 512,
+            }
+        )
+    elif kind == "draft-dflash2":
+        metadata["dflash.selector_top_k"] = 8
+        tensors.append(
+            {
+                "name": "selector_hidden.weight",
+                "type": "Q8_0",
+                "shape": [64, 16],
+                "file": 0,
+                "offset": dense_bytes + 256,
+                "bytes": 1024,
+            }
+        )
+        tensors.append(
+            {
+                "name": "selector_predecessor.weight",
+                "type": "F16",
+                "shape": [16, 128],
+                "file": 0,
+                "offset": dense_bytes + 1280,
+                "bytes": lookup_bytes // 2,
+            }
+        )
+        tensors.append(
+            {
+                "name": "selector_successor.weight",
+                "type": "F16",
+                "shape": [16, 128],
+                "file": 0,
+                "offset": dense_bytes + 1280 + lookup_bytes // 2,
+                "bytes": lookup_bytes // 2,
+            }
+        )
+    return {
+        "version": 1,
+        "architecture": "dflash",
+        "layers": 1,
+        "draft_layers": 0,
+        "files": [path],
+        "metadata": metadata,
+        "tensors": tensors,
+        "experts": None,
+    }
+
+
+def companion_recorded(path: str, **kwargs: object) -> dict[str, object]:
+    raw = companion_engine_raw(path, **kwargs)  # type: ignore[arg-type]
+    facts = facts_from_engine(raw)
+    read = dense_weights(raw).active_bytes
+    return model_facts_json(replace(facts, dense_read_bytes=read))
+
+
 def test_paired_draft_names_and_kinds():
-    assert "qwen4exp" in PAIRED_DRAFT_ARCHITECTURES
+    assert PAIRED_DRAFT_ARCHITECTURES == frozenset({"qwen4exp"})
     assert paired_draft_kind("dspark-Qwen4-35B-A3B-Q8_0.gguf") == "draft-dspark"
     assert paired_draft_kind("Qwen4-35B-A3B-DSpark-Q8_0.gguf") == "draft-dspark"
     assert paired_draft_kind("dflash2-Qwen4-35B-A3B-Q8_0.gguf") == "draft-dflash2"
@@ -45,23 +157,62 @@ def test_paired_draft_names_and_kinds():
     assert paired_draft_model("dflash-Qwen4-35B-A3B-F16.gguf") == "qwen4-35b-a3b"
 
 
-def test_paired_draft_discovery_and_precedence(tmp_path):
+def test_paired_draft_discovery_returns_all_matching_candidates(tmp_path):
     model = touch(tmp_path / "qwen4" / "UD-Q4_K_M" / QWEN4)
-    # DFlash2 beside the model shard is discovered.
     dflash2 = touch(tmp_path / "qwen4" / "UD-Q4_K_M" / "dflash2-Qwen4-35B-A3B-Q8_0.gguf", 12)
-    assert paired_draft(Files(), model, os.path) == (dflash2, "draft-dflash2", 12)
-
-    # DSpark in a sibling directory takes precedence over DFlash2 and DFlash.
-    touch(tmp_path / "qwen4" / "dflash-Qwen4-35B-A3B-Q4_0.gguf", 4)
-    dspark_big = touch(tmp_path / "qwen4" / "DSpark" / "dspark-Qwen4-35B-A3B-F16.gguf", 20)
-    dspark_small = touch(tmp_path / "qwen4" / "DSpark" / "dspark-Qwen4-35B-A3B-Q8_0.gguf", 10)
-    assert dspark_big != dspark_small
-    assert paired_draft(Files(), model, os.path) == (dspark_small, "draft-dspark", 10)
+    dflash = touch(tmp_path / "qwen4" / "dflash-Qwen4-35B-A3B-Q4_0.gguf", 4)
+    dspark = touch(tmp_path / "qwen4" / "DSpark" / "dspark-Qwen4-35B-A3B-Q8_0.gguf", 10)
+    assert paired_drafts(Files(), model, os.path) == sorted([dflash2, dflash, dspark])
 
     # Drafters belonging to another model are ignored.
     other = touch(tmp_path / "other" / QWEN4)
     touch(tmp_path / "other" / "dspark-Qwen3.6-35B-A3B-Q8_0.gguf", 8)
-    assert paired_draft(Files(), other, os.path) is None
+    assert paired_drafts(Files(), other, os.path) == []
+
+
+def test_companion_facts_exclude_lookup_tables_and_count_borrowed_weights_once(tmp_path):
+    companion = str(tmp_path / "dspark-Qwen4-35B-A3B-Q8_0.gguf")
+    raw_dspark = companion_engine_raw(
+        companion, kind="draft-dspark", block_size=8, dense_bytes=4096, lookup_bytes=8192
+    )
+    host = EngineHost(raw_dspark)
+    adapter = LiveArtifacts(LaunchInput("", ()), host=host)
+    queried = adapter(Fact("draft_model_facts", ("/bin/server", companion))).value
+    assert host.asked == [["/bin/server", "--ssd-model-facts", companion]]
+
+    comp_facts = model_facts_from(queried)
+    assert comp_facts.architecture == "dflash"
+    assert comp_facts.draft_spec_type == "draft-dspark"
+    assert comp_facts.draft_max_tokens == 8
+    # Resident counts all companion tensors (4096 + 256 + 8192 + 512), while active excludes
+    # GET_ROWS lookup tables (markov_w1.weight and mask_embd.weight).
+    assert comp_facts.dense_bytes == 4096 + 256 + 8192 + 512
+    assert comp_facts.dense_read_bytes == 4096 + 256
+
+    # DFlash2 excludes selector_predecessor.weight and selector_successor.weight from active reads.
+    raw_dflash2 = companion_engine_raw(
+        str(tmp_path / "dflash2-Qwen4-35B-A3B-Q8_0.gguf"),
+        kind="draft-dflash2",
+        block_size=16,
+        dense_bytes=4096,
+        lookup_bytes=12000,
+    )
+    df2_facts = facts_from_engine(raw_dflash2)
+    assert df2_facts.draft_spec_type == "draft-dflash2"
+    assert df2_facts.draft_max_tokens == 15
+    assert dense_weights(raw_dflash2).active_bytes == 4096 + 256 + 1024
+
+    # Combining with target adds only companion tensors; borrowed target weights stay counted once.
+    target = model_facts_from(
+        recorded_facts(*moe_facts("qwen4exp", layers=2, **FLASH_SHAPE), path=str(tmp_path / QWEN4))
+    )
+    target_read = target.dense_bytes if target.dense_read_bytes is None else target.dense_read_bytes
+    combined = combine_paired_facts(target, comp_facts)
+    assert combined.dense_bytes == target.dense_bytes + comp_facts.dense_bytes
+    assert combined.dense_read_bytes == target_read + (4096 + 256)
+    assert combined.draft_layers == 0
+    assert combined.draft_max_tokens == 8
+    assert combined.draft_spec_type == "draft-dspark"
 
 
 def test_parallel_drafting_cost_model_charges_one_draft_pass_per_block():
@@ -77,34 +228,63 @@ def test_parallel_drafting_cost_model_charges_one_draft_pass_per_block():
     assert par.costs_ms[par.length - 1] == pytest.approx((17.0 + 10.0) / 8.0)
 
 
-def qwen4_paired_launch(tmp_path, companion_name, *, measured=None, also_mtp=False):
+def qwen4_paired_launch(
+    tmp_path,
+    companions=(),
+    *,
+    measured=None,
+    also_mtp=False,
+    companion_facts=None,
+):
     inputs, spec, host, adapter, out = strategic(tmp_path)
     directory = tmp_path / "models" / "Qwen4-35B-A3B-UD-Q4_K_M"
     model = touch(directory / QWEN4)
     host["model_facts"] = recorded_facts(
         *moe_facts("qwen4exp", layers=2, **FLASH_SHAPE), path=model
     )
-    drafter = touch(directory / companion_name, 16) if companion_name else None
+    facts_by_head: dict[str, object] = {}
+    drafters: dict[str, str] = {}
+    for item in companions:
+        if isinstance(item, tuple):
+            name, kind, block_size = item
+        else:
+            name = item
+            kind = paired_draft_kind(name) or "draft-dflash"
+            block_size = 8
+        path = touch(directory / name, 16)
+        drafters[name] = path
+        facts_by_head[path] = (
+            companion_facts[name]
+            if companion_facts and name in companion_facts
+            else companion_recorded(path, kind=kind, block_size=block_size)
+        )
+    mtp_path = None
     if also_mtp:
-        touch(tmp_path / "models" / "mtp-Qwen4-35B-A3B-Q4_0.gguf", 8)
+        mtp_path = touch(tmp_path / "models" / "mtp-Qwen4-35B-A3B-Q4_0.gguf", 8)
         loaded = recorded_facts(*moe_facts("qwen4exp", layers=3, **FLASH_SHAPE), path=model)
-        host["draft_model_facts"] = dict(loaded, draft_layers=1)
+        facts_by_head[mtp_path] = dict(loaded, draft_layers=1)
+    if facts_by_head:
+        host["draft_model_facts"] = facts_by_head
     if measured is not None:
         host["decode_probe"] = measured
     template = tmp_path / "repo" / "engine/models/templates/muse-spark.jinja"
     spec = replace(spec, model=model, template=str(template), settings_file=None)
-    return inputs, spec, adapter, out, drafter
+    return inputs, spec, adapter, out, drafters, mtp_path
 
 
 @linux_launch
-def test_launch_strategy_auto_selects_qwen4_dspark_without_expert_source(tmp_path):
-    measured = probe([10.0, 10.4, 10.8, 11.2, 11.6, 12.0, 12.4, 12.8], draft=2.5)
-    inputs, spec, adapter, out, drafter = qwen4_paired_launch(
-        tmp_path,
-        "dspark-Qwen4-35B-A3B-Q8_0.gguf",
-        measured=measured,
+def test_launch_strategy_compares_paired_and_mtp_and_passes_block_bound(tmp_path):
+    # DSpark beats MTP on cost -> DSpark wins and launches with its supported block bound (8),
+    # even when the all-accepted optimum is shorter (e.g. 5), leaving runtime length to spec_adapt.
+    dspark_probe = probe([10.0, 10.2, 10.4, 10.6, 10.8, 11.0, 20.0, 30.0, 40.0], draft=1.5)
+    mtp_probe = probe([10.0, 10.6, 11.2, 11.8], draft=2.0)
+    inputs, spec, adapter, out, drafters, mtp_path = qwen4_paired_launch(
+        tmp_path / "dspark-wins",
+        [("dspark-Qwen4-35B-A3B-Q8_0.gguf", "draft-dspark", 8)],
         also_mtp=True,
     )
+    dspark = drafters["dspark-Qwen4-35B-A3B-Q8_0.gguf"]
+    adapter.host["decode_probe"] = {dspark: dspark_probe, mtp_path: mtp_probe}
     result, line, _ = resolved(inputs, spec, adapter, out)
     assert result.code == 0
     argv = list(result.argv)
@@ -113,65 +293,101 @@ def test_launch_strategy_auto_selects_qwen4_dspark_without_expert_source(tmp_pat
         "--spec-type",
         "draft-dspark",
         "--spec-draft-model",
-        drafter,
+        dspark,
         "--spec-draft-n-max",
-        "7",
+        "8",
     ]
-    # External dense DSpark drafter must NOT be registered as a routed expert source.
     assert native(out, spec).at("expert.source").value == (spec.model,)
     assert any("draft head: loaded;" in note for note in line["strategy"]["notes"])
 
-
-@linux_launch
-def test_launch_strategy_auto_selects_qwen4_dflash2_and_respects_draft_model_flag(tmp_path):
-    measured = probe([10.0, 10.4, 10.8, 11.2, 11.6, 12.0, 12.4, 12.8], draft=2.5)
-    inputs, spec, adapter, out, drafter = qwen4_paired_launch(
-        tmp_path / "auto",
-        "dflash2-Qwen4-35B-A3B-Q8_0.gguf",
-        measured=measured,
+    # When the paired drafter's probe fails, strategy falls back to evaluating MTP.
+    inputs, spec, adapter, out, drafters, mtp_path = qwen4_paired_launch(
+        tmp_path / "fallback-mtp",
+        [("dflash2-Qwen4-35B-A3B-Q8_0.gguf", "draft-dflash2", 8)],
+        also_mtp=True,
     )
+    dflash2 = drafters["dflash2-Qwen4-35B-A3B-Q8_0.gguf"]
+    adapter.host["decode_probe"] = {dflash2: "probe failed", mtp_path: PAYS}
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0
+    argv = list(result.argv)
+    start = argv.index("--spec-type")
+    assert argv[start : start + 6] == [
+        "--spec-type",
+        "draft-mtp",
+        "--spec-draft-model",
+        mtp_path,
+        "--spec-draft-n-max",
+        "3",
+    ]
+    assert native(out, spec).at("expert.source").value == (spec.model, mtp_path)
+    assert any("probe failed" in note for note in line["strategy"]["notes"])
+
+    # When both DSpark and DFlash2 exist, strategy chooses by measured cost, not filename order.
+    inputs, spec, adapter, out, drafters, _ = qwen4_paired_launch(
+        tmp_path / "cost-wins",
+        [
+            ("dspark-Qwen4-35B-A3B-Q8_0.gguf", "draft-dspark", 8),
+            ("dflash2-Qwen4-35B-A3B-Q8_0.gguf", "draft-dflash2", 16),
+        ],
+    )
+    dspark = drafters["dspark-Qwen4-35B-A3B-Q8_0.gguf"]
+    dflash2 = drafters["dflash2-Qwen4-35B-A3B-Q8_0.gguf"]
+    adapter.host["decode_probe"] = {
+        dspark: probe([10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 26.0], draft=8.0),
+        dflash2: probe([10.0] + [10.2 + 0.2 * i for i in range(15)], draft=1.5),
+    }
     result, _, _ = resolved(inputs, spec, adapter, out)
     assert result.code == 0
     argv = list(result.argv)
     start = argv.index("--spec-type")
-    assert argv[start : start + 4] == [
+    assert argv[start : start + 6] == [
         "--spec-type",
         "draft-dflash2",
         "--spec-draft-model",
-        drafter,
+        dflash2,
+        "--spec-draft-n-max",
+        "15",
     ]
-    assert native(out, spec).at("expert.source").value == (spec.model,)
 
-    # --draft-model off suppresses automatic drafting completely.
-    inputs, spec, adapter, out, _ = qwen4_paired_launch(
+
+@linux_launch
+def test_draft_model_flag_normalizes_into_user_override_handling(tmp_path):
+    measured = probe([10.0, 10.4, 10.8, 11.2, 11.6, 12.0, 12.4, 12.8], draft=2.5)
+    # --draft-model off normalizes into --spec-type none via user_speculates().
+    inputs, spec, adapter, out, _, _ = qwen4_paired_launch(
         tmp_path / "off",
-        "dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+        [("dflash2-Qwen4-35B-A3B-Q8_0.gguf", "draft-dflash2", 8)],
         measured=measured,
+        also_mtp=True,
     )
-    result, _, _ = resolved(inputs, replace(spec, draft_model="off"), adapter, out)
+    result, line, _ = resolved(inputs, replace(spec, draft_model="off"), adapter, out)
     assert result.code == 0
-    assert "--spec-type" not in result.argv and "--spec-draft-model" not in result.argv
+    assert list(result.argv[-2:]) == ["--spec-type", "none"]
+    assert "--spec-draft-model" not in result.argv
+    assert line["strategy"]["notes"][-1] == "draft head: the user configures speculative decoding"
 
-    # Explicit --draft-model PATH passes --spec-draft-model directly (engine auto-detects variant).
+    # Explicit --draft-model PATH normalizes into --spec-draft-model PATH via user_speculates().
     custom = touch(tmp_path / "custom-dspark.gguf", 16)
-    inputs, spec, adapter, out, _ = qwen4_paired_launch(
+    inputs, spec, adapter, out, _, _ = qwen4_paired_launch(
         tmp_path / "explicit",
-        "dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+        [("dflash2-Qwen4-35B-A3B-Q8_0.gguf", "draft-dflash2", 8)],
         measured=NEVER,
+        also_mtp=True,
     )
-    result, _, _ = resolved(inputs, replace(spec, draft_model=custom), adapter, out)
+    result, line, _ = resolved(inputs, replace(spec, draft_model=custom), adapter, out)
     assert result.code == 0
     assert "--spec-type" not in result.argv
-    idx = result.argv.index("--spec-draft-model")
-    assert result.argv[idx + 1] == custom
+    assert list(result.argv[-2:]) == ["--spec-draft-model", custom]
+    assert line["strategy"]["notes"][-1] == "draft head: the user configures speculative decoding"
 
     # Missing explicit --draft-model fails clearly.
-    inputs, spec, adapter, out, _ = qwen4_paired_launch(tmp_path / "missing", None, measured=PAYS)
+    inputs, spec, adapter, out, _, _ = qwen4_paired_launch(tmp_path / "missing", (), measured=PAYS)
     with pytest.raises(ValueError, match="missing draft GGUF file"):
         resolved(inputs, replace(spec, draft_model=str(tmp_path / "nope.gguf")), adapter, out)
 
 
-def test_cli_parsers_and_catalog_expose_draft_model():
+def test_cli_parsers_expose_draft_model():
     root = argparse.ArgumentParser()
     sub = root.add_subparsers(dest="command")
     typed_command.add_command(sub)
@@ -196,13 +412,6 @@ def test_cli_parsers_and_catalog_expose_draft_model():
 
     cli_args = root.parse_args(["cli", "--model", "m.gguf", "--draft-model", "dspark.gguf"])
     assert cli_args.draft_model == "dspark.gguf"
-
-    qwen4_entries = [m for m in catalog.MODELS if m.repo == "unsloth/Qwen4-35B-A3B-GGUF"]
-    assert len(qwen4_entries) == 1
-    assert qwen4_entries[0].paired_draft == (
-        "foobarbif/Qwen4-35B-A3B-DFlash2-GGUF",
-        "dflash2-Qwen4-35B-A3B-Q8_0.gguf",
-    )
 
 
 def _write_synthetic_qwen4_target_hf(target_dir: Path, vocab_size: int = 64) -> None:

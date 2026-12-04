@@ -120,10 +120,7 @@ int server_decode_probe(server_context & ctx_server, common_params & params) {
     const llama_model * model = llama_get_model(ctx);
     const bool mtp = llama_model_has_mtp(model);
     common_speculative * spec = ctx_server.get_speculative(0);
-    const bool paired_draft = !mtp && spec != nullptr &&
-            (params.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
-             params.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-             params.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
+    const bool paired_draft = !mtp && common_speculative_has_paired(spec);
 
     // the longest draft the speculative decoding configured verifies (0 without one), as the context's rollback
     // planes count it: a verification decodes the last token and up to that many drafts

@@ -132,6 +132,9 @@ class ModelFacts:
     # The dense weights a token reads whole (strategy.weights.dense_weights): dense_bytes less the
     # tables it reads a row of. None in facts recorded without it.
     dense_read_bytes: Optional[int] = None
+    # Supported draft block bound (tokens per step) and resolved --spec-type for a paired drafter.
+    draft_max_tokens: int = 0
+    draft_spec_type: Optional[str] = None
 
     @property
     def cpu_format(self) -> str:
@@ -270,6 +273,30 @@ def facts_from_engine(model: Mapping[str, Any]) -> ModelFacts:
     embedded_draft = (
         nextn if isinstance(nextn, int) and not isinstance(nextn, bool) and nextn > 0 else 0
     )
+    draft_max_tokens = 0
+    draft_spec_type: Optional[str] = None
+    if model["architecture"] == "dflash":
+        names = {t["name"] for t in model["tensors"]}
+        meta = metadata if isinstance(metadata, Mapping) else {}
+        is_dspark = "markov_w1.weight" in names
+        selector_top_k = meta.get("dflash.selector_top_k", 0)
+        has_selector = "selector_hidden.weight" in names or (
+            isinstance(selector_top_k, int)
+            and not isinstance(selector_top_k, bool)
+            and selector_top_k > 0
+        )
+        draft_spec_type = (
+            "draft-dspark" if is_dspark else "draft-dflash2" if has_selector else "draft-dflash"
+        )
+        raw_block = meta.get("dflash.block_size", 16)
+        block_size = (
+            raw_block
+            if isinstance(raw_block, int) and not isinstance(raw_block, bool) and raw_block >= 2
+            else 16
+        )
+        sample_anchor = meta.get("dflash.sample_from_anchor", True)
+        first_draft = 0 if (is_dspark and sample_anchor is True) else 1
+        draft_max_tokens = max(1, block_size - first_draft)
     return ModelFacts(
         paths=tuple(model["files"]),
         architecture=model["architecture"],
@@ -279,6 +306,41 @@ def facts_from_engine(model: Mapping[str, Any]) -> ModelFacts:
         cuda_layer_bytes=_cuda_layer_bytes(model, dense) if found and has_block_layout else (),
         draft_layers=model.get("draft_layers", 0),
         embedded_draft_layers=embedded_draft,
+        draft_max_tokens=draft_max_tokens,
+        draft_spec_type=draft_spec_type,
+    )
+
+
+def combine_paired_facts(target: ModelFacts, companion: ModelFacts) -> ModelFacts:
+    """Target facts combined with a standalone paired drafter's engine tensor facts.
+
+    Borrowed target weights (token_embd / output) are absent from the companion GGUF and therefore
+    counted once, in TARGET. Resident and active companion bytes come from the engine's header
+    facts and dense_weights rather than the GGUF file size.
+    """
+    if companion.architecture != "dflash":
+        raise ValueError(
+            f"companion draft model has architecture {companion.architecture!r}, expected 'dflash'"
+        )
+    target_read = target.dense_bytes if target.dense_read_bytes is None else target.dense_read_bytes
+    companion_read = (
+        companion.dense_bytes if companion.dense_read_bytes is None else companion.dense_read_bytes
+    )
+    cuda_layers = target.cuda_layer_bytes
+    if cuda_layers:
+        cuda_layers = (*cuda_layers[:-1], cuda_layers[-1] + companion.dense_bytes)
+    return ModelFacts(
+        paths=target.paths,
+        architecture=target.architecture,
+        dense_bytes=target.dense_bytes + companion.dense_bytes,
+        layer_format_bytes=target.layer_format_bytes,
+        experts=target.experts,
+        cuda_layer_bytes=cuda_layers,
+        draft_layers=0,
+        embedded_draft_layers=target.embedded_draft_layers,
+        dense_read_bytes=target_read + companion_read,
+        draft_max_tokens=companion.draft_max_tokens,
+        draft_spec_type=companion.draft_spec_type,
     )
 
 
@@ -329,6 +391,8 @@ MODEL_RECORD = record(
         "draft_layers": POSITIVE,
         "embedded_draft_layers": POSITIVE,
         "dense_read_bytes": COUNT,
+        "draft_max_tokens": POSITIVE,
+        "draft_spec_type": TEXT,
     },
 )
 
@@ -353,6 +417,8 @@ def model_facts_json(facts: ModelFacts) -> dict[str, object]:
             if facts.dense_read_bytes is not None
             else {}
         ),
+        **({"draft_max_tokens": facts.draft_max_tokens} if facts.draft_max_tokens else {}),
+        **({"draft_spec_type": facts.draft_spec_type} if facts.draft_spec_type is not None else {}),
         "experts": None
         if experts is None
         else {
@@ -429,6 +495,8 @@ def model_facts_from(value: object) -> ModelFacts:
         draft_layers=item.get("draft_layers", 0),
         embedded_draft_layers=item.get("embedded_draft_layers", 0),
         dense_read_bytes=item.get("dense_read_bytes"),
+        draft_max_tokens=item.get("draft_max_tokens", 0),
+        draft_spec_type=item.get("draft_spec_type"),
     )
 
 

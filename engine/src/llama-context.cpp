@@ -334,31 +334,6 @@ llama_context::llama_context(
             backends.emplace_back(backend);
         }
 
-        if (model.arch == LLM_ARCH_DFLASH && cparams.ctx_other) {
-            const auto * target = llama_get_model(cparams.ctx_other);
-            auto ensure_tensor_dev = [&](const ggml_tensor * t) {
-                if (!t || !t->buffer) {
-                    return;
-                }
-                ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
-                if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-                    return;
-                }
-                for (const auto & b : backends) {
-                    if (ggml_backend_get_device(b.get()) == dev) {
-                        return;
-                    }
-                }
-                ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
-                if (backend == nullptr) {
-                    throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev)));
-                }
-                backends.emplace_back(backend);
-            };
-            if (!model.tok_embd && target) { ensure_tensor_dev(target->tok_embd); }
-            if (!model.output   && target) { ensure_tensor_dev(target->output);   }
-        }
-
         // add ACCEL backends (such as BLAS)
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(i);
@@ -377,6 +352,28 @@ llama_context::llama_context(
             throw std::runtime_error("failed to initialize CPU backend");
         }
         backends.emplace_back(backend_cpu);
+
+        if (model.arch == LLM_ARCH_DFLASH && cparams.ctx_other) {
+            const auto * target = llama_get_model(cparams.ctx_other);
+            auto check_borrowed_buffer = [&](const ggml_tensor * t, const char * role) {
+                if (!t || !t->buffer) {
+                    return;
+                }
+                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+                const bool supported = std::any_of(backends.begin(), backends.end(),
+                        [buft](const ggml_backend_ptr & b) {
+                            return ggml_backend_supports_buft(b.get(), buft);
+                        });
+                if (!supported) {
+                    throw std::runtime_error(format(
+                            "paired draft backends cannot access target %s buffer (%s); "
+                            "select a compatible draft device or keep the weight on a shared device",
+                            role, ggml_backend_buft_name(buft)));
+                }
+            };
+            if (!model.tok_embd && target) { check_borrowed_buffer(target->tok_embd, "embedding"); }
+            if (!model.output   && target) { check_borrowed_buffer(target->output,   "output");    }
+        }
 
         if (ssd_runtime) {
             for (const auto & backend : backends) { ssd_runtime->attach_backend(backend.get(), model.split_mode()); }

@@ -121,9 +121,22 @@ class RecordedArtifacts:
                 return Reply(characteristics.dumps(characteristics.validate(value)))
             except ValueError as error:
                 raise ValueError(f"Recorded host fact {name}: {error}") from error
+        if name == "draft_model_facts" and isinstance(value, Mapping) and "paths" not in value:
+            head_key = args[1] if len(args) == 2 else (args[2] if len(args) >= 3 else "")
+            if head_key not in value:
+                raise ValueError(f"Missing recorded host fact: {name} for {head_key!r}")
+            value = value[head_key]
         if name == "draft_model_facts" and isinstance(value, str):
             return Reply(value)  # why the engine read no facts of the model with its head
         if name in ("decode_steps", "decode_probe"):
+            if isinstance(value, Mapping) and "version" not in value:
+                head_key = decode_steps.Request.parse(args).head if args else ""
+                if head_key in value:
+                    value = value[head_key]
+                elif name == "decode_steps":
+                    return Reply(None)
+                else:
+                    raise ValueError(f"Missing recorded host fact: {name} for {head_key!r}")
             # A decode probe's measurement (inferssd.engine.decode_steps); none kept, or why the
             # probe measured nothing.
             if (name == "decode_steps" and value is None) or (

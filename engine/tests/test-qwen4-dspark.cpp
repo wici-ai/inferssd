@@ -665,6 +665,185 @@ bool run_speculative_case(
     return true;
 }
 
+bool test_ngram_and_paired_dispatch(
+        const char * label,
+        llama_model * tgt_model,
+        const std::filesystem::path & dft_path,
+        int32_t n_gpu_layers) {
+    llama_model_params mparams_dft = llama_model_default_params();
+    mparams_dft.n_gpu_layers = n_gpu_layers;
+    llama_model * dft_model = llama_model_load_from_file(dft_path.string().c_str(), mparams_dft);
+    if (!dft_model) {
+        std::fprintf(stderr, "[%s] failed to load draft model\n", label);
+        return false;
+    }
+
+    if (common_speculative_paired_type(dft_model) != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
+        std::fprintf(stderr, "[%s] expected resolved paired type draft-dflash2\n", label);
+        llama_model_free(dft_model);
+        return false;
+    }
+
+    common_params_speculative sparams;
+    sparams.type = COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
+    sparams.ngram_simple.size_n = 2;
+    sparams.ngram_simple.size_m = 4;
+    sparams.draft.mparams.path = dft_path.string();
+    sparams.draft.model = dft_model;
+    sparams.draft.n_max = 8;
+    sparams.draft.n_min = 0;
+
+    if (common_speculative_draft_bound(sparams) < 8) {
+        std::fprintf(stderr, "[%s] expected draft bound >= 8 for ngram+paired\n", label);
+        llama_model_free(dft_model);
+        return false;
+    }
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx     = 128;
+    cparams.n_batch   = 64;
+    cparams.n_ubatch  = 64;
+    cparams.n_seq_max = 1;
+    cparams.n_rs_seq  = (uint32_t) common_speculative_draft_bound(sparams);
+    cparams.n_threads = 2;
+    cparams.n_threads_batch = 2;
+
+    llama_context * tgt_ctx = llama_init_from_model(tgt_model, cparams);
+    if (!tgt_ctx) {
+        std::fprintf(stderr, "[%s] failed to create target context\n", label);
+        llama_model_free(dft_model);
+        return false;
+    }
+
+    sparams.draft.cparams = llama_context_default_params();
+    sparams.draft.cparams.n_ctx = 128;
+    sparams.draft.cparams.n_batch = 64;
+    sparams.draft.cparams.n_ubatch = 64;
+    sparams.draft.cparams.n_threads = 2;
+    sparams.draft.cparams.n_threads_batch = 2;
+
+    common_speculative * spec = common_speculative_init(sparams, tgt_ctx);
+    if (!spec || !common_speculative_has_paired(spec)) {
+        std::fprintf(stderr, "[%s] failed to init combined ngram+paired speculative decoder\n", label);
+        common_speculative_free(spec);
+        llama_free(tgt_ctx);
+        llama_model_free(dft_model);
+        return false;
+    }
+
+    // Prompt has length > size_n + size_m + 1 and contains bigram (5, 11) followed by (17, 23, 29, 35),
+    // then repeats 5 so last=11 hits ngram-simple first.
+    const llama_tokens prompt = { 1, 5, 11, 17, 23, 29, 35, 41, 5 };
+    llama_batch batch = llama_batch_init(64, 0, 1);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        common_batch_add(batch, prompt[i], (llama_pos) i, { 0 }, i + 1 == prompt.size());
+    }
+    if (llama_decode(tgt_ctx, batch) != 0 || !common_speculative_process(spec, batch, 0)) {
+        std::fprintf(stderr, "[%s] prompt decode/process failed\n", label);
+        llama_batch_free(batch);
+        common_speculative_free(spec);
+        llama_free(tgt_ctx);
+        llama_model_free(dft_model);
+        return false;
+    }
+
+    const llama_tokens from_ngram = common_speculative_draft(spec, sparams, prompt, 11);
+    const llama_tokens expected_ngram = { 17, 23, 29, 35 };
+    if (from_ngram != expected_ngram) {
+        std::fprintf(stderr, "[%s] expected ngram-simple to draft before paired fallback (got %zu tokens)\n",
+                label, from_ngram.size());
+        llama_batch_free(batch);
+        common_speculative_free(spec);
+        llama_free(tgt_ctx);
+        llama_model_free(dft_model);
+        return false;
+    }
+
+    // Unseen tail token 31 misses ngram-simple and falls back to DFlash2; also check adaptive n_max shortening.
+    for (int32_t want_len : { 1, 2, 3 }) {
+        auto limited = sparams;
+        limited.draft.n_max = want_len;
+        const llama_tokens from_paired = common_speculative_draft(spec, limited, prompt, 31);
+        if ((int32_t) from_paired.size() != want_len) {
+            std::fprintf(stderr, "[%s] expected paired fallback draft of length %d, got %zu\n",
+                    label, want_len, from_paired.size());
+            llama_batch_free(batch);
+            common_speculative_free(spec);
+            llama_free(tgt_ctx);
+            llama_model_free(dft_model);
+            return false;
+        }
+    }
+
+    llama_batch_free(batch);
+    common_speculative_free(spec);
+    llama_free(tgt_ctx);
+    llama_model_free(dft_model);
+    std::printf("[PASS] %s (ngram-first + paired fallback + adaptive n_max)\n", label);
+    return true;
+}
+
+bool test_draft_device_selection(
+        const char * label,
+        llama_model * tgt_model,
+        const std::filesystem::path & dft_path,
+        bool expect_reject_cpu_only_draft) {
+    // Emulate --spec-draft-device none: empty device list (null-terminated) with no GPU offload.
+    ggml_backend_dev_t no_gpu[1] = { nullptr };
+    llama_model_params mparams_dft = llama_model_default_params();
+    mparams_dft.devices = no_gpu;
+    mparams_dft.n_gpu_layers = 0;
+
+    llama_model * dft_model = llama_model_load_from_file(dft_path.string().c_str(), mparams_dft);
+    if (!dft_model) {
+        std::fprintf(stderr, "[%s] failed to load CPU-only draft model\n", label);
+        return false;
+    }
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx     = 128;
+    cparams.n_batch   = 64;
+    cparams.n_ubatch  = 64;
+    cparams.n_seq_max = 1;
+    cparams.n_rs_seq  = 4;
+    cparams.n_threads = 2;
+    cparams.n_threads_batch = 2;
+
+    llama_context * tgt_ctx = llama_init_from_model(tgt_model, cparams);
+    if (!tgt_ctx) {
+        std::fprintf(stderr, "[%s] failed to create target context\n", label);
+        llama_model_free(dft_model);
+        return false;
+    }
+
+    common_params_speculative sparams;
+    sparams.type = COMMON_SPECULATIVE_TYPE_NONE;
+    sparams.draft.mparams.path = dft_path.string();
+    sparams.draft.model = dft_model;
+    sparams.draft.n_max = 4;
+    sparams.draft.cparams = llama_context_default_params();
+    sparams.draft.cparams.n_ctx = 128;
+    sparams.draft.cparams.n_batch = 64;
+    sparams.draft.cparams.n_ubatch = 64;
+    sparams.draft.cparams.n_threads = 2;
+    sparams.draft.cparams.n_threads_batch = 2;
+
+    common_speculative * spec = common_speculative_init(sparams, tgt_ctx);
+    const bool ok = expect_reject_cpu_only_draft ? (spec == nullptr) : (spec != nullptr);
+    if (!ok) {
+        std::fprintf(stderr, "[%s] unexpected result for CPU-only draft with %s target\n",
+                label, expect_reject_cpu_only_draft ? "GPU" : "CPU");
+    } else {
+        std::printf("[PASS] %s (cpu-only draft %s)\n",
+                label, expect_reject_cpu_only_draft ? "rejected for GPU borrowed weight" : "accepted for CPU borrowed weight");
+    }
+
+    common_speculative_free(spec);
+    llama_free(tgt_ctx);
+    llama_model_free(dft_model);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -696,7 +875,7 @@ int main() {
     drafter_spec dflash2;
     dflash2.dflash2       = true;
     dflash2.target_layers = { 1, 3, 4 };
-    dflash2.vocab_pre     = "qwen35"; // mirrors real foobarbif DFlash2 GGUF compatibility with Qwen4 target
+    dflash2.vocab_pre     = "qwen35"; // mirrors real DFlash2 GGUF compatibility with Qwen4 target
 
     bool ok = write_qwen4exp_gguf(tgt_path)
            && write_drafter_gguf(dspark_conf_path, dspark_conf)
@@ -750,6 +929,14 @@ int main() {
                 tgt_model, dflash2_path, ngl, prompt, expected,
                 /*check_d2t_even=*/false, /*check_conf_pruning=*/false,
                 /*check_reject_explicit_pmin=*/false, /*expected_draft_len=*/3);
+
+        ok = ok && test_ngram_and_paired_dispatch(
+                ("ngram-paired-dispatch-" + tag).c_str(),
+                tgt_model, dflash2_path, ngl);
+
+        ok = ok && test_draft_device_selection(
+                ("draft-device-check-" + tag).c_str(),
+                tgt_model, dflash2_path, /*expect_reject_cpu_only_draft=*/ngl > 0);
 
         llama_model_free(tgt_model);
     }

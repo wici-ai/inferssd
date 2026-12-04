@@ -650,15 +650,16 @@ struct common_speculative_state_dflash : public common_speculative_state {
 
         char target_arch[64] = {};
         llama_model_meta_val_str(target_model, "general.architecture", target_arch, sizeof(target_arch));
-        const bool has_final_tap =
-                std::strcmp(target_arch, "qwen4exp") == 0 ||
-                std::strcmp(target_arch, "qwen3") == 0 ||
-                std::strcmp(target_arch, "deepseek41") == 0;
+        const bool has_final_tap = std::strcmp(target_arch, "qwen4exp") == 0;
         const int32_t last_tap = llama_model_n_layer(target_model) - (has_final_tap ? 0 : 1);
         for (int32_t layer : taps) {
             if (layer < 0 || layer > last_tap) {
                 throw std::runtime_error("DFlash target layer is outside the target model's captured inputs");
             }
+        }
+
+        if (dspark && llama_model_dspark_has_markov_context(draft_model)) {
+            throw std::runtime_error("DSpark models with markov context (has_markov_context) are not yet supported");
         }
 
         mask = llama_vocab_mask(draft_vocab);
@@ -1415,6 +1416,37 @@ enum common_speculative_type common_speculative_type_from_name(const std::string
     return it->second;
 }
 
+enum common_speculative_type common_speculative_paired_type(const llama_model * model_dft) {
+    if (!model_dft || llama_model_dflash_block_size(model_dft) == 0) {
+        return COMMON_SPECULATIVE_TYPE_NONE;
+    }
+    if (llama_model_dflash_is_dspark(model_dft)) {
+        return COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+    }
+    if (llama_model_dflash_selector_top_k(model_dft) > 0) {
+        return COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+    }
+    return COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+}
+
+bool common_speculative_is_paired(enum common_speculative_type type) {
+    return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+           type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+           type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+}
+
+bool common_speculative_has_paired(const common_speculative * spec) {
+    if (!spec) {
+        return false;
+    }
+    for (const auto & impl : spec->impls) {
+        if (common_speculative_is_paired(impl->type)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 llama_context_params common_speculative_paired_context(
         llama_context_params cparams,
         llama_context      * target) {
@@ -1436,89 +1468,61 @@ llama_context_params common_speculative_paired_context(
 common_speculative * common_speculative_init(
         common_params_speculative & params,
         llama_context             * ctx_tgt) {
-    char draft_arch[64] = {};
-    if (params.draft.model) {
-        llama_model_meta_val_str(params.draft.model, "general.architecture", draft_arch, sizeof(draft_arch));
-    }
-    const bool is_dflash_arch = std::strcmp(draft_arch, "dflash") == 0;
-    const bool want_dflash =
-            params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
-            params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-            params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+    const common_speculative_type paired_type = common_speculative_paired_type(params.draft.model);
+    const bool is_paired_model = paired_type != COMMON_SPECULATIVE_TYPE_NONE;
+    const bool want_paired     = common_speculative_is_paired(params.type);
 
-    if (is_dflash_arch || want_dflash) {
-        if (!params.draft.model || !is_dflash_arch) {
+    if (want_paired) {
+        if (!params.draft.model || !is_paired_model) {
             LOG_ERR("%s: %s requires a matching DFlash/DFlash2/DSpark draft GGUF\n",
                     __func__, common_speculative_type_to_str(params.type).c_str());
             return nullptr;
         }
-        const bool is_dspark = llama_model_dflash_is_dspark(params.draft.model);
-        const int32_t selector_top_k = (int32_t) llama_model_dflash_selector_top_k(params.draft.model);
-        const common_speculative_type detected = is_dspark
-                ? COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK
-                : (selector_top_k > 0 ? COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 : COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
-
-        if ((params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK && !is_dspark) ||
-                (params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 && selector_top_k <= 0)) {
+        if ((params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK &&
+                    paired_type != COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) ||
+                (params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 &&
+                    paired_type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)) {
             LOG_ERR("%s: --spec-type %s does not match draft model variant (%s)\n",
                     __func__,
                     common_speculative_type_to_str(params.type).c_str(),
-                    common_speculative_type_to_str(detected).c_str());
-            return nullptr;
-        }
-
-        char target_arch[64] = {};
-        llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", target_arch, sizeof(target_arch));
-        const bool supported_target =
-                std::strcmp(target_arch, "qwen4exp") == 0 ||
-                std::strcmp(target_arch, "qwen3") == 0 ||
-                std::strcmp(target_arch, "qwen35") == 0 ||
-                std::strcmp(target_arch, "qwen35moe") == 0 ||
-                std::strcmp(target_arch, "gemma4") == 0 ||
-                std::strcmp(target_arch, "deepseek41") == 0;
-        if (!supported_target) {
-            LOG_ERR("%s: %s is not supported for target architecture '%s'\n",
-                    __func__, common_speculative_type_to_str(detected).c_str(), target_arch);
-            return nullptr;
-        }
-
-        const auto cparams = common_speculative_paired_context(params.draft.cparams, ctx_tgt);
-        std::unique_ptr<llama_context, decltype(&llama_free)> draft(
-                llama_init_from_model(params.draft.model, cparams), llama_free);
-        if (!draft) {
-            LOG_ERR("%s: failed to create paired draft context\n", __func__);
-            return nullptr;
-        }
-
-        try {
-            auto spec = std::make_unique<common_speculative>();
-            spec->impls.push_back(std::make_unique<common_speculative_state_dflash>(
-                    ctx_tgt, std::move(draft), selector_top_k, detected, params.draft));
-            LOG_INF("%s: initialized native %s (block_limit=%d)\n",
-                    __func__,
-                    common_speculative_type_to_str(detected).c_str(),
-                    spec->impls.front()->n_max(params));
-            return spec.release();
-        } catch (const std::exception & err) {
-            LOG_ERR("%s: %s\n", __func__, err.what());
+                    common_speculative_type_to_str(paired_type).c_str());
             return nullptr;
         }
     }
 
-    llama_context * ctx_dft = nullptr;
-    if (params.draft.model) {
-        params.draft.cparams.ctx_other = ctx_tgt;
-        ctx_dft = llama_init_from_model(params.draft.model, params.draft.cparams);
-        if (ctx_dft == nullptr) {
-            LOG_ERR("%s", "failed to create draft context\n");
+    if (is_paired_model) {
+        char target_arch[64] = {};
+        llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", target_arch, sizeof(target_arch));
+        if (std::strcmp(target_arch, "qwen4exp") != 0) {
+            LOG_ERR("%s: %s is not supported for target architecture '%s'\n",
+                    __func__, common_speculative_type_to_str(paired_type).c_str(), target_arch);
             return nullptr;
+        }
+    }
+
+    std::unique_ptr<llama_context, decltype(&llama_free)> ctx_dft(nullptr, llama_free);
+    if (params.draft.model) {
+        if (is_paired_model) {
+            const auto cparams = common_speculative_paired_context(params.draft.cparams, ctx_tgt);
+            ctx_dft.reset(llama_init_from_model(params.draft.model, cparams));
+            if (!ctx_dft) {
+                LOG_ERR("%s: failed to create paired draft context\n", __func__);
+                return nullptr;
+            }
+        } else {
+            params.draft.cparams.ctx_other = ctx_tgt;
+            ctx_dft.reset(llama_init_from_model(params.draft.model, params.draft.cparams));
+            if (!ctx_dft) {
+                LOG_ERR("%s", "failed to create draft context\n");
+                return nullptr;
+            }
         }
     }
 
     // Compute the implementations to use based on the config and their order of preference
     std::vector<common_speculative_config> configs = {}; // list of speculative configs to try
     {
-        bool has_draft = !params.draft.mparams.path.empty();
+        bool has_draft = params.draft.model != nullptr || !params.draft.mparams.path.empty();
         bool has_draft_eagle3 = false; // TODO PR-18039: if params.speculative.eagle3
 
         bool has_ngram_cache   = (params.type == COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
@@ -1569,7 +1573,8 @@ common_speculative * common_speculative_init(
             }
         }
         if (has_draft) {
-            configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT, params));
+            configs.push_back(common_speculative_config(
+                    is_paired_model ? paired_type : COMMON_SPECULATIVE_TYPE_DRAFT, params));
         }
         if (has_draft_eagle3) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_EAGLE3, params));
@@ -1584,14 +1589,31 @@ common_speculative * common_speculative_init(
             case COMMON_SPECULATIVE_TYPE_NONE:
                 break;
             case COMMON_SPECULATIVE_TYPE_DRAFT: {
-                const bool use_ckpt = common_context_can_seq_rm(ctx_dft) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                const bool use_ckpt = common_context_can_seq_rm(ctx_dft.get()) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
                 impls.push_back(std::make_unique<common_speculative_state_draft>(config.type,
                     /* .ctx_tgt      = */ ctx_tgt,
-                    /* .ctx_dft      = */ ctx_dft,
+                    /* .ctx_dft      = */ ctx_dft.release(),
                     /* .replacements = */ params.draft.replacements,
                     /* .use_ckpt     = */ use_ckpt
                 ));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: {
+                const int32_t selector_top_k = (int32_t) llama_model_dflash_selector_top_k(params.draft.model);
+                try {
+                    impls.push_back(std::make_unique<common_speculative_state_dflash>(
+                            ctx_tgt, std::move(ctx_dft), selector_top_k, config.type, params.draft));
+                    LOG_INF("%s: initialized native %s (block_limit=%d)\n",
+                            __func__,
+                            common_speculative_type_to_str(config.type).c_str(),
+                            impls.back()->n_max(params));
+                } catch (const std::exception & err) {
+                    LOG_ERR("%s: %s\n", __func__, err.what());
+                    return nullptr;
+                }
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_EAGLE3: {

@@ -18,6 +18,16 @@ common_speculative * common_speculative_init(
         common_params_speculative & params,
         llama_context             * ctx_tgt);
 
+// Resolve the paired speculative mode (DFlash / DFlash2 / DSpark) of a loaded draft model,
+// or COMMON_SPECULATIVE_TYPE_NONE for non-paired draft models.
+enum common_speculative_type common_speculative_paired_type(const llama_model * model_dft);
+
+// True if TYPE is a paired target-conditioned draft mode (DFlash / DFlash2 / DSpark).
+bool common_speculative_is_paired(enum common_speculative_type type);
+
+// True if SPEC has an active paired draft implementation (DFlash / DFlash2 / DSpark).
+bool common_speculative_has_paired(const common_speculative * spec);
+
 // Context parameters for a paired draft model (DFlash / DFlash2 / DSpark) tied to target.
 llama_context_params common_speculative_paired_context(
         llama_context_params cparams,

@@ -36,14 +36,20 @@ from inferssd.launch.types import (
     Threads,
 )
 from inferssd.machine.identity import TIER_BACKENDS
-from inferssd.strategy.inputs import ModelFacts, model_facts_from, runtime_facts_from
-from inferssd.strategy.launch import PAIRED_DRAFT_MAX, DraftHead, Planned, plan
+from inferssd.strategy.inputs import (
+    ModelFacts,
+    combine_paired_facts,
+    model_facts_from,
+    runtime_facts_from,
+)
+from inferssd.strategy.launch import DraftCandidate, DraftHead, Planned, plan
 
 # The architectures whose NextN block the engine drafts with (MTP), from a head file published
 # with the model.
 DRAFT_ARCHITECTURES = frozenset({"qwen4exp"})
-# The architectures for which companion paired drafters (DSpark / DFlash2 / DFlash) are discovered.
-PAIRED_DRAFT_ARCHITECTURES = frozenset({"qwen4exp", "qwen35moe"})
+# The architectures with target hidden-state taps for companion paired drafters
+# (DSpark / DFlash2 / DFlash).
+PAIRED_DRAFT_ARCHITECTURES = frozenset({"qwen4exp"})
 
 
 def paired_draft_kind(name: str) -> Optional[str]:
@@ -81,16 +87,16 @@ def paired_draft_model(name: str) -> str:
     return ""
 
 
-def paired_draft(s: State, model: str, os_path: ModuleType) -> Optional[tuple[str, str, int]]:
-    """A companion DSpark / DFlash2 / DFlash GGUF published beside MODEL, or None.
+def paired_drafts(s: State, model: str, os_path: ModuleType) -> list[str]:
+    """Companion DSpark / DFlash2 / DFlash GGUF paths published beside MODEL.
 
-    Returns (path, spec_type, size_bytes). Prefers DSpark over DFlash2 over DFlash, then the
-    smallest file (lowest quantization read cost).
+    Returns every matching companion in deterministic path order so the launch strategy chooses
+    among all eligible candidates (including MTP) by measured cost rather than filename priority.
     """
     here = os_path.dirname(model)
     above = os_path.dirname(here)
     name = os_path.basename(model).lower()
-    found: dict[str, tuple[str, int]] = {}
+    found: set[str] = set()
     search_dirs = dict.fromkeys(
         (
             here,
@@ -104,20 +110,14 @@ def paired_draft(s: State, model: str, os_path: ModuleType) -> Optional[tuple[st
         )
     )
     for directory in search_dirs:
-        for path_obj, size_obj in cast(list[list[object]], s.value("paired_drafts", directory)):
+        for path_obj, _ in cast(list[list[object]], s.value("paired_drafts", directory)):
             path = cast(str, path_obj)
-            size = cast(int, size_obj)
             base = os_path.basename(path)
             kind = paired_draft_kind(base)
             named = paired_draft_model(base)
             if kind and named and name.startswith(named + "-"):
-                found[path] = (kind, size)
-    if not found:
-        return None
-    priority = {"draft-dspark": 0, "draft-dflash2": 1, "draft-dflash": 2}
-    chosen = min(found, key=lambda p: (priority[found[p][0]], found[p][1], p))
-    kind, size = found[chosen]
-    return chosen, kind, size
+                found.add(path)
+    return sorted(found)
 
 
 def head_model(name: str) -> str:
@@ -519,12 +519,15 @@ def _resolve(
     # Host paths follow the launch platform's conventions, wherever this resolver runs.
     os_path = ntpath if platform == "windows" else posixpath
     model = s.text("resolved_path", spec.model)
-    draft_disabled = spec.draft_model is not None and spec.draft_model.lower() == "off"
-    explicit_draft: Optional[str] = None
-    if spec.draft_model is not None and not draft_disabled:
-        explicit_draft = s.text("resolved_path", spec.draft_model)
-        if not s.value("is_file", explicit_draft):
-            raise ValueError("missing draft GGUF file: " + explicit_draft)
+    if spec.draft_model is not None:
+        if spec.draft_model.lower() == "off":
+            draft_override: tuple[str, ...] = ("--spec-type", "none")
+        else:
+            explicit_draft = s.text("resolved_path", spec.draft_model)
+            if not s.value("is_file", explicit_draft):
+                raise ValueError("missing draft GGUF file: " + explicit_draft)
+            draft_override = ("--spec-draft-model", explicit_draft)
+        s.inputs = replace(s.inputs, extra=draft_override + s.inputs.extra)
     resources = spec.resources
     if resources is not None and resources.platform not in (None, platform):
         raise ValueError("engine resource platform differs from the selected platform")
@@ -789,22 +792,41 @@ def _resolve(
         # whose device runs it, which is every layer wherever the backends implement it.
         if planned is not None:
             command += list(planned.server_args)
-        if explicit_draft is not None:
-            command += ["--spec-draft-model", explicit_draft]
         return command + list(s.inputs.extra)
 
-    def head_facts(head: str) -> Union[ModelFacts, str]:
-        found = s.value("draft_model_facts", binary, model, head, *spec.shards)
+    def candidate_facts(candidate: DraftCandidate) -> Union[ModelFacts, str]:
+        if candidate.parallel:
+            found = s.value("draft_model_facts", binary, candidate.head)
+            if isinstance(found, str):
+                return found
+            try:
+                companion = model_facts_from(found)
+                if companion.draft_spec_type is None:
+                    fallback = paired_draft_kind(os_path.basename(candidate.head))
+                    if fallback is not None:
+                        companion = replace(companion, draft_spec_type=fallback)
+                return combine_paired_facts(facts, companion)
+            except ValueError as error:
+                return str(error)
+        found = s.value("draft_model_facts", binary, model, candidate.head, *spec.shards)
         return found if isinstance(found, str) else model_facts_from(found)
+
+    probe_index = 0
 
     def measure(drafted: Planned) -> Union[Mapping[str, Any], str]:
         """The engine's decode probe of the launch DRAFTED, which drafts with its head: the
         measurement this machine keeps for the same server, model and launch, else a new one."""
+        nonlocal probe_index
         value, threads, probed = launched(drafted)
         text = materialized_settings(value)
-        settings = os_path.join(directory, "decode-probe.ssd")
+        suffix = "" if probe_index == 0 else f"-{probe_index}"
+        settings = os_path.join(directory, f"decode-probe{suffix}.ssd")
         argv = server(
-            value, threads, probed, settings, os_path.join(directory, "decode-probe-events.jsonl")
+            value,
+            threads,
+            probed,
+            settings,
+            os_path.join(directory, f"decode-probe{suffix}-events.jsonl"),
         )
         inputs = cast(Mapping[str, object], drafted.receipt["inputs"])
         request = decode_steps.Request(
@@ -817,6 +839,7 @@ def _resolve(
         found = s.value("decode_steps", *request)
         if found is not None:
             return cast(Mapping[str, Any], found)
+        probe_index += 1
         s.ask("write_exclusive", settings, text)
         s.emit(
             "inferssd launch: measuring the model's decode steps with its draft head; later "
@@ -864,50 +887,23 @@ def _resolve(
                     )
     planned: Optional[Planned] = None
     if spec.strategy:
-        auto_draft = not draft_disabled and explicit_draft is None
-        paired_sizes: dict[str, int] = {}
-        paired_kinds: dict[str, str] = {}
 
-        def find_paired() -> Optional[str]:
-            found = paired_draft(s, model, os_path)
-            if found is None:
-                return None
-            path, kind, size = found
-            paired_sizes[path] = size
-            paired_kinds[path] = kind
-            return path
+        def find_drafters() -> list[DraftCandidate]:
+            candidates: list[DraftCandidate] = []
+            if facts.architecture in DRAFT_ARCHITECTURES:
+                mtp_head = "" if facts.embedded_draft_layers else draft_head(s, model, os_path)
+                if mtp_head is not None:
+                    candidates.append(DraftCandidate(mtp_head, parallel=False))
+            if facts.architecture in PAIRED_DRAFT_ARCHITECTURES:
+                for path in paired_drafts(s, model, os_path):
+                    candidates.append(DraftCandidate(path, parallel=True))
+            return candidates
 
-        def paired_facts(path: str) -> Union[ModelFacts, str]:
-            size = paired_sizes.get(path, 0)
-            read = facts.dense_bytes if facts.dense_read_bytes is None else facts.dense_read_bytes
-            return replace(
-                facts,
-                dense_bytes=facts.dense_bytes + size,
-                dense_read_bytes=read + size,
-            )
-
-        paired_drafter = (
-            DraftHead(
-                find_paired,
-                paired_facts,
-                measure,
-                kind=lambda path: paired_kinds.get(path, "draft-dflash"),
-                parallel=True,
-                max_tokens=PAIRED_DRAFT_MAX,
-                expert_source=False,
-            )
-            if auto_draft and facts.architecture in PAIRED_DRAFT_ARCHITECTURES
-            else None
-        )
-        # the MTP head carried in the model's own shards or published beside it, looked for once
-        # the strategy runs
+        # Eligible drafters (MTP heads and paired companions), discovered once the strategy runs
+        # and chosen by measured cost through one DraftHead path.
         drafter = (
-            DraftHead(
-                lambda: "" if facts.embedded_draft_layers else draft_head(s, model, os_path),
-                head_facts,
-                measure,
-            )
-            if auto_draft and facts.architecture in DRAFT_ARCHITECTURES
+            DraftHead(find_drafters, candidate_facts, measure)
+            if facts.architecture in (DRAFT_ARCHITECTURES | PAIRED_DRAFT_ARCHITECTURES)
             else None
         )
         # The strategy fills what the user left unset; the checks below see the result.
@@ -923,7 +919,6 @@ def _resolve(
             placement,
             fit_layers=fit_layers,
             draft_head=drafter,
-            paired_draft=paired_drafter,
         )
     value, threads, planned = launched(planned)
     # The launch reads the VRAM tier's GPUs through their driver: nvidia-smi for CUDA, amdkfd for

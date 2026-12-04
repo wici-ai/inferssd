@@ -231,16 +231,14 @@ llm_build_qwen4exp::llm_build_qwen4exp(const llama_model & model, const llm_grap
         cb(res_hc, "l_last", il);
     }
 
+    ggml_tensor * cur = nullptr;
     if (tap_final) {
-        res->t_layer_inp[n_layer] = build_hc_mix(res_hc,
+        cur = build_hc_mix(res_hc,
                 model.hc_head_norm, model.hc_head_down, model.hc_head_up,
                 nullptr, nullptr, nullptr, -1);
+        res->t_layer_inp[n_layer] = cur;
         cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
         ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
-        if (inp_out_ids && !mtp) {
-            ggml_tensor * h_all = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
-            res_hc = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, h_all, inp_out_ids), n_embd, hc, inp_out_ids->ne[0]);
-        }
     }
 
     if (mtp) {
@@ -256,9 +254,15 @@ llm_build_qwen4exp::llm_build_qwen4exp(const llama_model & model, const llm_grap
     }
 
     // the final mixer is the output norm: there is no separate one
-    ggml_tensor * cur = build_hc_mix(res_hc,
-            model.hc_head_norm, model.hc_head_down, model.hc_head_up,
-            nullptr, nullptr, nullptr, -1);
+    if (cur) {
+        if (inp_out_ids) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+    } else {
+        cur = build_hc_mix(res_hc,
+                model.hc_head_norm, model.hc_head_down, model.hc_head_up,
+                nullptr, nullptr, nullptr, -1);
+    }
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
