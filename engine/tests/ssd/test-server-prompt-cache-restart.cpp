@@ -321,9 +321,9 @@ static void test_cold_state_format(common_params params) {
                              "prefix-cache 1|" + server_model_files_identity({ params.model.path }) + "|" + desc);
         const int64_t expected = key_type == GGML_TYPE_F16 ? prefix_tokens : 0;
         require(!index.states.empty(), "the saved native state must be present for both cache types");
-        for (int pass = 0; pass < 2; ++pass) {
+        for (bool prewarm : {false, true}) {
             require(server_prompt_cache_testing::best_compatible(
-                        index, tokens, COMMON_CONTEXT_SEQ_RM_TYPE_PART, ctx) == expected,
+                        index, tokens, COMMON_CONTEXT_SEQ_RM_TYPE_PART, ctx, nullptr, prewarm) == expected,
                     "cold selection must exclude incompatible serialized K types");
             require(llama_memory_seq_pos_max(llama_get_memory(ctx), 0) < 0,
                     "format checks must leave the cold slot empty");
@@ -645,12 +645,14 @@ static void test_full_shared_cache_retry(common_params params, const fs::path & 
     server_prompt slot;
     slot.tokens = server_tokens(llama_tokens(hot, adapted_token), false);
     const auto hot_tokens = slot.tokens.clone();
-    require(cache.load(slot, query, 0, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART), "cache selection failed");
-    require(slot.tokens.get_tokens() == hot_tokens.get_tokens() && state(0) == hot_state,
-            "capacity refusal discarded the hot slot or its native KV state");
-    require(state(2) == sibling_state, "capacity refusal changed the shared prefix of another sequence");
-    require(cache.states.size() == 1 && read_file() == file_bytes,
-            "capacity refusal discarded the writable file or its index entry");
+    for (bool prewarm : {false, true}) {
+        require(cache.load(slot, query, 0, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART, prewarm), "cache selection failed");
+        require(slot.tokens.get_tokens() == hot_tokens.get_tokens() && state(0) == hot_state,
+                "capacity refusal discarded the hot slot or its native KV state");
+        require(state(2) == sibling_state, "capacity refusal changed the shared prefix of another sequence");
+        require(cache.states.size() == 1 && read_file() == file_bytes,
+                "capacity refusal discarded the writable file or its index entry");
+    }
 
     // Give the hot sequence one row and continue it. The sibling still owns its eight shared rows.
     const int blocker = capacity - hot;

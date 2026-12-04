@@ -23,10 +23,10 @@ struct server_prompt_cache_testing {
 
     static int64_t best_compatible(server_prompt_cache & cache, const server_tokens & request,
                                    common_context_seq_rm_type seq_rm_type, llama_context * ctx,
-                                   int64_t * checkpoint_tokens = nullptr) {
+                                   int64_t * checkpoint_tokens = nullptr, bool prewarm = false) {
         const server_prompt_checkpoint * checkpoint = nullptr;
         int64_t n = 0;
-        auto it = cache.best_to_load(server_prompt{}, request, 0, seq_rm_type, ctx, &checkpoint, &n);
+        auto it = cache.best_to_load(server_prompt{}, request, 0, seq_rm_type, ctx, &checkpoint, &n, {}, prewarm);
         if (checkpoint_tokens) {
             *checkpoint_tokens = checkpoint ? checkpoint->n_tokens : 0;
         }
