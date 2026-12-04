@@ -17,31 +17,32 @@ static bool ggml_cuda_q4k_mmvq_row_pack_enabled() {
     return false; // Frozen production profile: historical unset default.
 }
 
+template <bool stream = false>
 static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) {
     switch (type) {
-        case GGML_TYPE_Q1_0:    return vec_dot_q1_0_q8_1;
-        case GGML_TYPE_Q2_0:    return vec_dot_q2_0_q8_1;
-        case GGML_TYPE_Q4_0:    return vec_dot_q4_0_q8_1;
-        case GGML_TYPE_Q4_1:    return vec_dot_q4_1_q8_1;
-        case GGML_TYPE_Q5_0:    return vec_dot_q5_0_q8_1;
-        case GGML_TYPE_Q5_1:    return vec_dot_q5_1_q8_1;
-        case GGML_TYPE_Q8_0:    return vec_dot_q8_0_q8_1;
-        case GGML_TYPE_MXFP4:   return vec_dot_mxfp4_q8_1;
-        case GGML_TYPE_NVFP4:   return vec_dot_nvfp4_q8_1;
-        case GGML_TYPE_Q2_K:    return vec_dot_q2_K_q8_1;
-        case GGML_TYPE_Q3_K:    return vec_dot_q3_K_q8_1;
-        case GGML_TYPE_Q4_K:    return vec_dot_q4_K_q8_1;
-        case GGML_TYPE_Q5_K:    return vec_dot_q5_K_q8_1;
-        case GGML_TYPE_Q6_K:    return vec_dot_q6_K_q8_1;
-        case GGML_TYPE_IQ2_XXS: return vec_dot_iq2_xxs_q8_1;
-        case GGML_TYPE_IQ2_XS:  return vec_dot_iq2_xs_q8_1;
-        case GGML_TYPE_IQ2_S:   return vec_dot_iq2_s_q8_1;
-        case GGML_TYPE_IQ3_XXS: return vec_dot_iq3_xxs_q8_1;
-        case GGML_TYPE_IQ1_S:   return vec_dot_iq1_s_q8_1;
-        case GGML_TYPE_IQ1_M:   return vec_dot_iq1_m_q8_1;
-        case GGML_TYPE_IQ4_NL:  return vec_dot_iq4_nl_q8_1;
-        case GGML_TYPE_IQ4_XS:  return vec_dot_iq4_xs_q8_1;
-        case GGML_TYPE_IQ3_S:   return vec_dot_iq3_s_q8_1;
+        case GGML_TYPE_Q1_0:    return vec_dot_q1_0_q8_1<stream>;
+        case GGML_TYPE_Q2_0:    return vec_dot_q2_0_q8_1<stream>;
+        case GGML_TYPE_Q4_0:    return vec_dot_q4_0_q8_1<stream>;
+        case GGML_TYPE_Q4_1:    return vec_dot_q4_1_q8_1<stream>;
+        case GGML_TYPE_Q5_0:    return vec_dot_q5_0_q8_1<stream>;
+        case GGML_TYPE_Q5_1:    return vec_dot_q5_1_q8_1<stream>;
+        case GGML_TYPE_Q8_0:    return vec_dot_q8_0_q8_1<stream>;
+        case GGML_TYPE_MXFP4:   return vec_dot_mxfp4_q8_1<stream>;
+        case GGML_TYPE_NVFP4:   return vec_dot_nvfp4_q8_1<stream>;
+        case GGML_TYPE_Q2_K:    return vec_dot_q2_K_q8_1<stream>;
+        case GGML_TYPE_Q3_K:    return vec_dot_q3_K_q8_1<stream>;
+        case GGML_TYPE_Q4_K:    return vec_dot_q4_K_q8_1<stream>;
+        case GGML_TYPE_Q5_K:    return vec_dot_q5_K_q8_1<stream>;
+        case GGML_TYPE_Q6_K:    return vec_dot_q6_K_q8_1<stream>;
+        case GGML_TYPE_IQ2_XXS: return vec_dot_iq2_xxs_q8_1<stream>;
+        case GGML_TYPE_IQ2_XS:  return vec_dot_iq2_xs_q8_1<stream>;
+        case GGML_TYPE_IQ2_S:   return vec_dot_iq2_s_q8_1<stream>;
+        case GGML_TYPE_IQ3_XXS: return vec_dot_iq3_xxs_q8_1<stream>;
+        case GGML_TYPE_IQ1_S:   return vec_dot_iq1_s_q8_1<stream>;
+        case GGML_TYPE_IQ1_M:   return vec_dot_iq1_m_q8_1<stream>;
+        case GGML_TYPE_IQ4_NL:  return vec_dot_iq4_nl_q8_1<stream>;
+        case GGML_TYPE_IQ4_XS:  return vec_dot_iq4_xs_q8_1<stream>;
+        case GGML_TYPE_IQ3_S:   return vec_dot_iq3_s_q8_1<stream>;
         default:                return nullptr;
     }
 }
@@ -421,7 +422,9 @@ static __global__ void mul_mat_vec_q(
     constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
-    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+    // Stream single-token quantized weights with evict-first loads so they do not
+    // evict hot KV-cache / activation lines or force dirty L2 writebacks.
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda<ncols_dst == 1>(type);
 
     const     int tid = warp_size*threadIdx.y + threadIdx.x;
     const     int row0 = rows_per_cuda_block*blockIdx.x;
@@ -624,7 +627,7 @@ static __global__ void mul_mat_vec_q_moe(
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
-    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda<false>(type);
 
     const uint32_t token_idx   = threadIdx.y;
     const int      row0        = c_rows_per_block*blockIdx.x;
