@@ -20,6 +20,20 @@ flowchart LR
     D[Dense compute: Metal, CUDA, ROCm or Vulkan] --> O
 ```
 
+## GGUF weights larger than available RAM
+
+The shared launch strategy asks the bundled engine for tensor sizes and shard paths. On
+Windows x64 and Apple Silicon it compares resident weight bytes with available host memory
+after reserving room for the runtime. The tuned expert path counts the weights it already
+defers to SSD. When the remaining resident weights exceed the budget, the same engine opens
+them through its bounded SSD reader. The decision works for local models and complete
+Hugging Face snapshots through the same launch entry point.
+
+The native inference tools also use the bundled engine and its GGUF loader. KV cache,
+activation buffers and the engine's other working memory share the host with the weight
+budget. The integration test `tests/integration/llama-ssd-device.py` verifies launcher
+routing, inference, peak resident memory and direct weight reads on target hardware.
+
 ## Expert sources and caching
 
 Source indexes locate expert byte ranges in the model's GGUF files, a matching v1 expert pack, or an alias index of other files. The engine indexes GGUF files from their headers with ggml's own reader, without copying the payload. The framework reads no GGUF file: before a launch it asks the server for the model's facts (`inferssd-server --ssd-model-facts MODEL`), which the engine builds by the steps of its load, the routed experts' layout among them, without reading a weight or starting a backend. Packs group expert slices by layer and expert with **4 KiB alignment**, preserving the existing quantized bytes. The v1 format has no checkpoint fingerprint, so keep each pack paired with its source checkpoint.

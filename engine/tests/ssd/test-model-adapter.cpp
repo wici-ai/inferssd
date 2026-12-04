@@ -294,6 +294,7 @@ void refusal_reasons() {
     fixture f;
     const auto good = f.inputs();
     CHECK(refusal_of(LLM_ARCH_DEEPSEEK41, good) == refusal::none);
+    CHECK(refusal_of(LLM_ARCH_QWEN3NEXT, good) == refusal::none);
     CHECK(refusal_of(LLM_ARCH_LLAMA, good) == refusal::unsupported_model);
     auto in = good; in.backend_available = false;
     CHECK(refusal_of(LLM_ARCH_DEEPSEEK41, in) == refusal::no_executor);
@@ -303,6 +304,7 @@ void refusal_reasons() {
     CHECK(refusal_of(LLM_ARCH_DEEPSEEK41, in) == refusal::layout);
     in = good; in.gate_up = &f.up;
     CHECK(refusal_of(LLM_ARCH_DEEPSEEK41, in) == refusal::layout);
+    CHECK(refusal_of(LLM_ARCH_QWEN3NEXT, in) == refusal::layout);
     in = good; in.up_bias = &f.up;
     CHECK(refusal_of(LLM_ARCH_DEEPSEEK41, in) == refusal::extra_parameters);
     in = good; in.down_scale = &f.up;
@@ -330,6 +332,8 @@ void different_up_and_gate_types_pass_admission() {
     f.down = tensor(GGML_TYPE_Q4_K, 512, 256, 4);
     llama_hparams hparams{};
     hparams.swiglu_clamp_exp[0] = 7.0f;
+    const auto qwen_next = llama_ssd::describe_experts(LLM_ARCH_QWEN3NEXT, hparams, 0);
+    CHECK(llama_ssd::validate_experts(qwen_next, f.inputs()).accepted());
     const auto deepseek = llama_ssd::describe_experts(LLM_ARCH_DEEPSEEK41, hparams, 0);
     CHECK(llama_ssd::validate_experts(deepseek, f.inputs()).accepted());
     f.gate = tensor(GGML_TYPE_Q4_K, 256, 512, 4);

@@ -221,7 +221,7 @@ static void refit_search_holds_selected() {
                            search_case{48040, 25856, false, 0, "second reserve refused"}}) {
         uint32_t held = 0, last = 0;
         bool reserved_fits = false;
-        const uint32_t got = llama_prefill_ubatch_search(c.target, 1, [&](uint32_t n) {
+        const uint32_t got = llama_prefill_ubatch_search(c.target, 256, [&](uint32_t n) {
             bool ok = n <= c.fits && !(n == c.fits && reserved_fits && !c.again);
             reserved_fits = reserved_fits || (ok && n == c.fits);
             held = ok ? n : 0;

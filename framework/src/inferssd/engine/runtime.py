@@ -1,7 +1,4 @@
-"""Typed production launch and Linux controller factories.
-
-Darwin executes static M1 launches. Online adaptive Mac M2 remains deferred.
-"""
+"""Typed production launch and owned engine factories."""
 
 from __future__ import annotations
 
@@ -44,24 +41,21 @@ class Runtime:
         self.inputs, self.policy, self.host, self.emit = inputs, policy, host, emit
         self.configuration = configuration
         self.machine = machine
-        self.characteristics_text: Optional[tuple[Optional[str]]] = None
 
-    def characteristics(self, specification: Optional[LaunchSpec]) -> Optional[str]:
-        """The machine characteristics for SPECIFICATION's strategy, measured first if needed.
-
-        Measured once per runtime, before the first server is prepared.
-        """
+    def characteristics(
+        self, specification: Optional[LaunchSpec], *, benchmark: bool = True
+    ) -> Optional[str]:
+        """Refresh the machine characteristics for this launch's model and drive."""
         if self.machine is None or specification is None or not specification.strategy:
             return None
-        if self.characteristics_text is None:
-            platform, repo = self.policy.platform, self.inputs.repo
-            resources = specification.resources
-            binary = server_binary(platform, specification.binary, resources, repo, os.path.isfile)
-            binary = os.path.realpath(binary) if binary else None
-            probes = probe_paths(platform, binary, resources, repo, os.path.isfile)
-            text = machine_characteristics(self.machine, platform, specification.model, probes)
-            self.characteristics_text = (text,)
-        return self.characteristics_text[0]
+        platform, repo = self.policy.platform, self.inputs.repo
+        resources = specification.resources
+        binary = server_binary(platform, specification.binary, resources, repo, os.path.isfile)
+        binary = os.path.realpath(binary) if binary else None
+        probes = probe_paths(platform, binary, resources, repo, os.path.isfile)
+        return machine_characteristics(
+            self.machine, platform, specification.model, probes, benchmark=benchmark
+        )
 
     def resolve(
         self,
@@ -85,7 +79,7 @@ class Runtime:
         adapter = LiveArtifacts(
             inputs,
             host=self.host,
-            machine=self.characteristics(specification),
+            machine=lambda benchmark: self.characteristics(specification, benchmark=benchmark),
         )
         value = prepare(
             inputs,
@@ -148,8 +142,6 @@ class Runtime:
                 raise ValueError("owned Engine requires its exact health host and port")
             return value
 
-        # Measure the machine, if it must be, before the run directory exists.
-        self.characteristics(launch)
         effects = NativeEffects(connect_host(host))
 
         def own(result: Resolution, path: str) -> OwnedProcess:

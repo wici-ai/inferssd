@@ -115,9 +115,8 @@ def test_x86_uniform_machine_with_a_discrete_gpu(models):
     assert terms["drive_gbps"] == pytest.approx(9.623315)
     assert "4 MiB reads at QD 16" in s.settings["place.costs"].reason
     assert s.server_args == SERVER_ARGS == ("--ctx-checkpoints", "1")
-    # Every pass takes the engine's SSD sink, each prompt in one pass.
-    assert any(note.startswith("prefill: the SSD sink for every pass") for note in s.notes)
-    assert any(note.startswith("prefill: one pass a prompt") for note in s.notes)
+    assert any("read the routed weights" in note for note in s.notes)
+    assert any("request one pass per prompt" in note for note in s.notes)
     assert "host.headroom_mib" not in s.settings  # a discrete GPU
     assert s.inputs.platform == "linux"
     assert s.inputs.model_paths == models["dsv"].paths
@@ -251,7 +250,7 @@ def test_arm_unified_memory(models):
     assert "vram.budget" not in s.settings
     assert any(note.startswith("vram.budget: default auto for ") for note in s.notes)
     assert s.settings["host.headroom_mib"].value_text == "4096"
-    assert any(note.startswith("prefill: one pass a prompt") for note in s.notes)
+    assert any("request one pass per prompt" in note for note in s.notes)
 
 
 def two_clusters(fast, slow):
@@ -825,7 +824,7 @@ def test_experts_mixing_formats_across_layers_use_the_gpu_tier(tmp_path, experts
     gpu = GPUState(X86_GPU, 30 << 30, 0)
     s = derive(c, mixed, runtime(range(61), [gpu]), "linux", model_drive_key=drive(c))
     assert "vram.budget" not in s.settings
-    assert any(note.startswith("prefill: one pass a prompt") for note in s.notes)
+    assert any("request one pass per prompt" in note for note in s.notes)
 
 
 WINDOWS = "windows-x64-igpu.json"  # 4 + 4 Intel cores with an integrated GPU, one NVMe drive
@@ -881,7 +880,7 @@ def test_windows_runs_the_one_derivation(models):
     assert s.threads.batch == 7 and s.threads.decode_cpus in ((), (0, 1, 2, 3))
     terms = costs(s)
     assert "link_gbps" not in terms and terms["drive_gbps"] > 0
-    assert any(note.startswith("prefill: one pass a prompt") for note in s.notes)
+    assert any("request one pass per prompt" in note for note in s.notes)
 
 
 @pytest.mark.parametrize(
@@ -992,11 +991,10 @@ def test_a_dense_model_keeps_no_io_cpu_and_prices_no_expert(tmp_path):
     # No sink reads routed experts: prefill takes every CPU, and no CPU stays with I/O threads.
     assert s.threads.batch == 61
     assert s.settings["cpu.io_cpus"].value_text == '""'
-    assert "no routed experts to read" in s.settings["cpu.io_cpus"].reason
+    assert "the native model graph manages weight reads" in s.settings["cpu.io_cpus"].reason
     assert "place.costs" not in s.settings
-    assert "place.costs: omitted, the model has no routed experts to place" in s.notes
-    assert not any(note.startswith("prefill: the SSD sink") for note in s.notes)
-    # A pass reads none of its weights: the launch keeps its batch sizes.
-    assert any(note.startswith("prefill: the launch's batch sizes") for note in s.notes)
+    assert "place.costs: the native model graph manages weight placement" in s.notes
+    assert not any(note.startswith("prefill with grouped SSD experts") for note in s.notes)
+    assert "prefill: the native model graph uses the launch's batch sizes" in s.notes
     # Decode threads come from the layers' type, as an expert model's come from its experts'.
     assert any("Q8_0" in note for note in s.notes if note.startswith("threads: decode"))

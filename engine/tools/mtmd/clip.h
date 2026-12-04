@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ggml.h"
+#include "ggml-backend.h"
 #include "mtmd.h"
 
 #include <stddef.h>
@@ -11,6 +11,8 @@
 #define MTMD_INTERNAL_HEADER
 
 struct clip_ctx;
+struct ggml_ssd_weights;
+namespace ssd { struct runtime_services; }
 
 struct clip_image_size {
     int width;
@@ -40,6 +42,8 @@ struct clip_context_params {
     bool warmup;
     ggml_backend_sched_eval_callback cb_eval;
     void * cb_eval_user_data;
+    const ssd::runtime_services * ssd_services = nullptr;
+    ggml_backend_dev_t preferred_device = nullptr;
 };
 
 struct clip_init_result {
@@ -47,7 +51,8 @@ struct clip_init_result {
     struct clip_ctx * ctx_a; // audio context
 };
 
-struct clip_init_result clip_init(const char * fname, struct clip_context_params ctx_params);
+struct clip_init_result clip_init(const char * fname, struct clip_context_params ctx_params,
+                                  struct ggml_ssd_weights * ssd_weights);
 
 void clip_free(struct clip_ctx * ctx);
 

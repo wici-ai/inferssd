@@ -5,6 +5,7 @@
 #include "sampling.h"
 #include "llama.h"
 #include "chat.h"
+#include "inferssd/options.h"
 
 #include <clocale>
 #include <cstdint>
@@ -215,6 +216,7 @@ int main(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMPLETION, print_usage)) {
         return 1;
     }
+    common_ssd_enable_auto_host_limit(params);
 
     auto & sparams = params.sampling;
 

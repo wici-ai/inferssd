@@ -5,13 +5,13 @@
 // routed experts takes these facts from here; nothing derives them from a tensor per call or from the requests it has
 // seen. The C part crosses from the model to the CPU backend and from there to a GPU tier, which borrow it for the
 // lifetime of the context that built it.
+#include "../io/expert-read-range.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
 #define SSD_EXPERT_LAYOUT_VERSION 1
 enum { SSD_EXPERT_UP = 0, SSD_EXPERT_GATE = 1, SSD_EXPERT_DOWN = 2, SSD_EXPERT_ROLES = 3 };
-// A direct read starts and ends on this unit (platform::open_direct).
-#define SSD_EXPERT_READ_UNIT 4096u
 
 struct ssd_expert_role {
     int32_t type;       // ggml_type
@@ -44,17 +44,6 @@ struct ssd_expert_layout {
     uint64_t read_bytes[SSD_EXPERT_ROLES];    // each role's largest read (ssd_expert_read) over all layers and experts
 };
 
-// The read of a role whose bytes start at `offset`: whole units from the unit that holds its first byte; the role's
-// bytes start data_offset bytes into it.
-struct ssd_expert_read { uint64_t offset, bytes, data_offset; };
-static inline struct ssd_expert_read ssd_expert_read_of(uint64_t offset, uint64_t bytes) {
-    struct ssd_expert_read r;
-    r.data_offset = offset % SSD_EXPERT_READ_UNIT;
-    r.offset = offset - r.data_offset;
-    r.bytes = (r.data_offset + bytes + SSD_EXPERT_READ_UNIT - 1) / SSD_EXPERT_READ_UNIT * SSD_EXPERT_READ_UNIT;
-    return r;
-}
-
 #ifdef __cplusplus
 #include "ggml.h"
 #include "source.h"
@@ -81,7 +70,7 @@ inline bool same_format(const ssd_expert_format & a, const ssd_expert_format & b
 // "up/down" types, "up/gate/down" where gate's type is not up's
 inline std::string format_name(const ssd_expert_format & f) {
     std::string s = ggml_type_name(ggml_type(f.role[SSD_EXPERT_UP].type));
-    if (f.role[SSD_EXPERT_GATE].type != f.role[SSD_EXPERT_UP].type) {
+    if (f.role[SSD_EXPERT_GATE].bytes && f.role[SSD_EXPERT_GATE].type != f.role[SSD_EXPERT_UP].type) {
         s += std::string("/") + ggml_type_name(ggml_type(f.role[SSD_EXPERT_GATE].type));
     }
     return s + "/" + ggml_type_name(ggml_type(f.role[SSD_EXPERT_DOWN].type));
@@ -99,7 +88,21 @@ inline const ssd_expert_layout & checked_layout(const ssd_expert_layout * layout
 // expert's every role is resolved in once.
 class expert_layout {
 public:
-    struct routed_layer { int32_t id; const ggml_tensor * role[SSD_EXPERT_ROLES]; };
+    struct routed_layer { int32_t id; const ggml_tensor * role[SSD_EXPERT_ROLES]; bool ungated = false; };
+
+    // Shared by metadata-only fit probes and source-backed expert layouts.
+    static const char * describe_role(const ggml_tensor * t, ssd_expert_role & role) {
+        if (!t || t->type < 0 || t->type >= GGML_TYPE_COUNT || t->ne[0] <= 0 || t->ne[0] > 16384 ||
+                t->ne[1] <= 0 || t->ne[1] > 16384 || t->ne[2] <= 0 || t->ne[2] > 65536 || t->ne[3] != 1 ||
+                ggml_blck_size(t->type) <= 0 || t->ne[0] % ggml_blck_size(t->type) || !ggml_is_contiguous(t)) {
+            return "its experts are not contiguous rows of whole blocks";
+        }
+        const auto row_bytes = ggml_row_size(t->type, t->ne[0]);
+        const auto bytes = row_bytes * uint64_t(t->ne[1]);
+        if (bytes != t->nb[2]) { return "an expert's bytes are not its rows"; }
+        role = {int32_t(t->type), int32_t(t->ne[0]), int32_t(t->ne[1]), row_bytes, bytes};
+        return nullptr;
+    }
 
     // layers in model order. Throws, naming the layer, when one cannot be streamed: a role that is not contiguous or
     // whose rows are not whole blocks of its type, another geometry than the first layer's, or an expert the index
@@ -118,22 +121,15 @@ public:
             ssd_expert_format f = {};
             for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
                 const ggml_tensor * t = in.role[r];
-                if (!t || !ggml_is_contiguous(t) || t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[2] <= 0 || t->ne[3] != 1 ||
-                        t->ne[0] > 16384 || t->ne[1] > 16384 || t->ne[2] > 65536 ||
-                        t->type < 0 || t->type >= GGML_TYPE_COUNT || ggml_blck_size(t->type) <= 0 ||
-                        t->ne[0] % ggml_blck_size(t->type)) {
-                    throw std::runtime_error(where + ": its experts are not contiguous rows of whole blocks");
+                if (r == SSD_EXPERT_GATE && in.ungated && !t) {
+                    continue;
                 }
-                ssd_expert_role & role = f.role[r];
-                role.type = int32_t(t->type);
-                role.columns = int32_t(t->ne[0]);
-                role.rows = int32_t(t->ne[1]);
-                role.row_bytes = ggml_row_size(t->type, t->ne[0]);
-                role.bytes = role.row_bytes * uint64_t(t->ne[1]);
-                if (role.bytes != t->nb[2]) { throw std::runtime_error(where + ": an expert's bytes are not its rows"); }
+                if (const char * error = describe_role(t, f.role[r])) {
+                    throw std::runtime_error(where + ": " + error);
+                }
             }
             const ggml_tensor * up = in.role[SSD_EXPERT_UP], * gate = in.role[SSD_EXPERT_GATE], * down = in.role[SSD_EXPERT_DOWN];
-            if (gate->ne[0] != up->ne[0] || gate->ne[1] != up->ne[1] || gate->ne[2] != up->ne[2] ||
+            if ((gate && !ggml_are_same_shape(up, gate)) ||
                     down->ne[0] != up->ne[1] || down->ne[1] != up->ne[0] || down->ne[2] != up->ne[2]) {
                 throw std::runtime_error(where + ": up, gate and down do not form one expert's shapes");
             }
@@ -151,6 +147,10 @@ public:
             for (int32_t e = 0; e < out.c_.experts; ++e) {
                 for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
                     const uint64_t bytes = f.role[r].bytes;
+                    if (bytes == 0) {
+                        extents[size_t(e) * SSD_EXPERT_ROLES + size_t(r)] = {-1, 0};
+                        continue;
+                    }
                     int fd = -1; uint64_t offset = 0; size_t logical = 0;
                     if (!source.resolve(source.userdata, in.role[r]->name, e, size_t(bytes), out.c_.experts,
                             &fd, &offset, &logical) || logical != bytes || fd < 0) {

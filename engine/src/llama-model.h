@@ -8,11 +8,22 @@
 #include "llama-vocab.h"
 
 #include <map>
+#include <functional>
+#include <set>
+#include <stdexcept>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+struct llama_device_weight_shortfall : std::runtime_error {
+    ggml_backend_dev_t device;
+    size_t free_bytes;
+
+    llama_device_weight_shortfall(ggml_backend_dev_t device, size_t free_bytes, const std::string & message)
+        : std::runtime_error(message), device(device), free_bytes(free_bytes) {}
+};
 
 struct llama_cparams;
 struct llama_ubatch;
@@ -334,6 +345,9 @@ struct llama_layer {
     struct ggml_tensor * ffn_latent_up   = nullptr;
     struct ggml_tensor * ffn_pre_exp_norm  = nullptr;
     struct ggml_tensor * ffn_post_exp_norm = nullptr;
+    struct ggml_tensor * attn_resid_scale = nullptr;
+    struct ggml_tensor * ffn_resid_scale = nullptr;
+    struct ggml_tensor * ffn_post_shexp_norm = nullptr;
     struct ggml_tensor * attn_resid_alpha = nullptr;
     struct ggml_tensor * attn_resid_beta  = nullptr;
     struct ggml_tensor * ffn_resid_alpha  = nullptr;
@@ -712,6 +726,8 @@ struct llama_model {
 
     // the layers' matrices an SSD context homes (llama_model_params::ssd_homes), nullptr when there are none
     llama_dense_homes * dense_homes() const;
+    const std::set<const ggml_tensor *> & file_stream_matrices() const;
+    struct ggml_ssd_weights * ssd_weights() const;
 
     std::string arch_name() const;
     std::string type_name() const;
@@ -724,9 +740,10 @@ struct llama_model {
     const float * tensor_split() const;
 
     uint32_t n_gpu_layers() const;
+    uint64_t ssd_deferred_bytes() const;
     llama_split_mode split_mode() const;
 
-    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown(uint32_t demand_ubatch) const;
 
     // total number of parameters in the model
     uint64_t n_elements() const;

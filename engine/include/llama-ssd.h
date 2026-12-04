@@ -77,7 +77,7 @@ LLAMA_API bool llama_ssd_preload(struct llama_context * ctx);
 LLAMA_API double llama_ssd_sink_time_us(const struct llama_context * ctx);
 
 // Keep this reservation alive until allocation and first touch finish. NULL
-// means refusal. A context without the Linux SSD executor returns a valid no-op
+// means refusal. A context without SSD host admission returns a valid no-op
 // handle. Finish exactly once before destroying the context; false cancels an
 // unmaterialized allocation.
 struct llama_ssd_host_reservation;

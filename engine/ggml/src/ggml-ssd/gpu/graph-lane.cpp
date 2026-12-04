@@ -21,6 +21,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -64,8 +65,10 @@ struct lane_expert {
     const void * role[3];
     int (*stage)(void *, int32_t, int);
     void * stage_context;
-    std::vector<int32_t> rows;  // its tokens, ascending; a token's duplicate routes are merged
+    std::vector<int32_t> rows;  // its distinct tokens, ascending
     std::vector<float> weights;
+    std::vector<std::pair<size_t, float>> extra_weights;
+    std::vector<float> norm;
 };
 
 // The chain's line from whole graphs: a graph of c experts and r rows takes c * fixed + r * route. Least squares over
@@ -100,6 +103,7 @@ struct lane {
     ggml_backend_buffer_t work_buffer = nullptr;
     char * work_base = nullptr;
     int latent = 0, hidden = 0;
+    int experts_per_layer = 0;
     ggml_type up_type = GGML_TYPE_COUNT, gate_type = GGML_TYPE_COUNT, down_type = GGML_TYPE_COUNT;  // the prepared layer's
     bool format_known = false, usable = false;
     int current_format = -1;
@@ -108,6 +112,7 @@ struct lane {
     struct known_format { ggml_type up, gate, down; bool usable; std::set<std::pair<int, size_t>> warmed = {}; };
     std::vector<known_format> formats;
     std::vector<int> layer_format;
+    std::vector<int32_t> request_experts;
     size_t largest_expert = 0;
     bool pass_ready = false;  // this pass's working memory is there (reserve_pass): else every expert stays on the CPU
     int pass_tokens = 0;      // the tokens it was reserved for
@@ -287,7 +292,8 @@ struct lane {
         decode_work_ready = false;
     }
     size_t expert_bytes(ggml_type up, ggml_type gate, ggml_type down) const {
-        return (ggml_row_size(up, latent) + ggml_row_size(gate, latent)) * hidden + ggml_row_size(down, hidden) * latent;
+        const size_t gate_bytes = gate == GGML_TYPE_COUNT ? 0 : ggml_row_size(gate, latent) * hidden;
+        return ggml_row_size(up, latent) * hidden + gate_bytes + ggml_row_size(down, hidden) * latent;
     }
     size_t row_bytes() const { return (size_t(2) * latent + size_t(4) * hidden) * sizeof(float); }
     size_t work_needed(int rows) const {
@@ -356,9 +362,12 @@ struct lane {
     void declare(const ssd_expert_layout & layout) {
         if (format_known) { throw std::runtime_error("the GPU lane's expert layout is declared twice"); }
         latent = layout.latent; hidden = layout.hidden;
+        experts_per_layer = layout.experts;
         for (int k = 0; k < layout.n_formats; ++k) {
             const auto & f = layout.formats[k].role;
-            learn(ggml_type(f[SSD_EXPERT_UP].type), ggml_type(f[SSD_EXPERT_GATE].type), ggml_type(f[SSD_EXPERT_DOWN].type));
+            const auto & gate = f[SSD_EXPERT_GATE];
+            learn(ggml_type(f[SSD_EXPERT_UP].type), gate.bytes ? ggml_type(gate.type) : GGML_TYPE_COUNT,
+                ggml_type(f[SSD_EXPERT_DOWN].type));
         }
         for (int i = 0; i < layout.n_layers; ++i) {
             const int32_t id = layout.layers[i].id;
@@ -376,6 +385,19 @@ struct lane {
         up_type = now.up; gate_type = now.gate; down_type = now.down; usable = now.usable;
         current_format = k;
     }
+    void prepare(const ssd_vram_request * requests, int count) {
+        if (!count) { return; }
+        select(requests[0].layer);
+        request_experts.clear();
+        if (gate_type != GGML_TYPE_COUNT || !usable) { return; }
+        for (int i = 0; i < count; ++i) {
+            if (requests[i].layer != requests[0].layer || requests[i].expert < 0 ||
+                    requests[i].expert >= experts_per_layer) {
+                throw std::runtime_error("the GPU lane received an invalid ungated expert request");
+            }
+            request_experts.push_back(requests[i].expert);
+        }
+    }
     // Whether the device can run a format at all, from its own answer about the chain's operations: the layout's
     // formats in their order.
     void learn(ggml_type up_type_, ggml_type gate_type_, ggml_type down_type_) {
@@ -383,22 +405,29 @@ struct lane {
         const auto whole = [&](ggml_type type, int columns) {
             return int(type) >= 0 && int(type) < int(GGML_TYPE_COUNT) && ggml_blck_size(type) > 0 && columns % ggml_blck_size(type) == 0;
         };
+        const bool gated = gate_type_ != GGML_TYPE_COUNT;
         ggml_init_params params{ggml_tensor_overhead() * tensors_per_expert, nullptr, true};
-        ggml_context * ctx = whole(up_type_, latent) && whole(gate_type_, latent) && whole(down_type_, hidden) ?
+        ggml_context * ctx = whole(up_type_, latent) && (!gated || whole(gate_type_, latent)) && whole(down_type_, hidden) ?
             ggml_init(params) : nullptr;
         if (ctx) {
             ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, 2);
             ggml_tensor * up = ggml_new_tensor_2d(ctx, up_type_, latent, hidden);
-            ggml_tensor * gate = ggml_new_tensor_2d(ctx, gate_type_, latent, hidden);
             ggml_tensor * down = ggml_new_tensor_2d(ctx, down_type_, hidden, latent);
             ggml_tensor * u = ggml_mul_mat(ctx, up, x);
-            ggml_tensor * g = ggml_mul_mat(ctx, gate, x);
-            ggml_tensor * d = ggml_mul_mat(ctx, down, u);
-            // The products and what every activation can be made of (activate).
-            ggml_tensor * plain[] = { u, g, d, ggml_mul(ctx, u, u), ggml_silu(ctx, u), ggml_clamp(ctx, u, -1.0f, 1.0f),
-                ggml_scale(ctx, u, 2.0f), ggml_tanh(ctx, u), ggml_sigmoid(ctx, u) };
-            known.usable = true;
-            for (ggml_tensor * op : plain) { known.usable = known.usable && ggml_backend_dev_supports_op(device, op); }
+            const auto supports = [&](std::initializer_list<ggml_tensor *> ops) {
+                return std::all_of(ops.begin(), ops.end(), [&](auto * op) { return ggml_backend_dev_supports_op(device, op); });
+            };
+            if (gated) {
+                ggml_tensor * gate = ggml_new_tensor_2d(ctx, gate_type_, latent, hidden);
+                ggml_tensor * g = ggml_mul_mat(ctx, gate, x);
+                // The products and the operations used by the gated activations in activate().
+                known.usable = supports({ u, g, ggml_mul_mat(ctx, down, u), ggml_mul(ctx, u, u), ggml_silu(ctx, u),
+                    ggml_clamp(ctx, u, -1.0f, 1.0f), ggml_scale(ctx, u, 2.0f), ggml_tanh(ctx, u), ggml_sigmoid(ctx, u) });
+            } else {
+                ggml_tensor * relu = ggml_relu_inplace(ctx, u);
+                ggml_tensor * squared = ggml_sqr_inplace(ctx, relu);
+                known.usable = supports({ u, relu, squared, ggml_mul_mat(ctx, down, squared) });
+            }
             ggml_free(ctx);
         }
         formats.push_back(known);
@@ -407,6 +436,8 @@ struct lane {
     // The fused operation where the device has it, else the same math from plain operations.
     ggml_tensor * activate(ggml_context * ctx, ggml_tensor * gate, ggml_tensor * up, const ssd_vram_activation & act) const {
         switch (act.kind) {
+            case SSD_VRAM_ACTIVATION_RELU_SQR:
+                return ggml_sqr_inplace(ctx, ggml_relu_inplace(ctx, up));
             case SSD_VRAM_ACTIVATION_SWIGLU: {
                 ggml_tensor * fused = ggml_swiglu_split(ctx, gate, up);
                 return ggml_backend_dev_supports_op(device, fused) ? fused : ggml_mul(ctx, ggml_silu(ctx, gate), up);
@@ -480,21 +511,24 @@ struct lane {
         ggml_tallocr scratch = ggml_tallocr_new(work_buffer);
         std::vector<ggml_tensor *> inputs(count), ups(count), gates(count), acts(count), outputs(count);
         uint64_t rows = 0;
+        const bool ungated = activation.kind == SSD_VRAM_ACTIVATION_RELU_SQR;
         for (size_t i = 0; i < count; ++i) {
             const lane_expert & expert = experts[first + i];
             rows += expert.rows.size();
             ggml_tensor * up = ggml_new_tensor_2d(ctx, up_type, latent, hidden);
-            ggml_tensor * gate = ggml_new_tensor_2d(ctx, gate_type, latent, hidden);
             ggml_tensor * down = ggml_new_tensor_2d(ctx, down_type, hidden, latent);
             place_weights(up, expert.role[0], scratch);
-            place_weights(gate, expert.role[1], scratch);
             place_weights(down, expert.role[2], scratch);
             inputs[i] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, int64_t(expert.rows.size()));
             if (ggml_tallocr_alloc(&scratch, inputs[i]) != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("the GPU lane's working memory is too small");
             }
             ups[i] = ggml_mul_mat(ctx, up, inputs[i]);
-            gates[i] = ggml_mul_mat(ctx, gate, inputs[i]);
+            if (!ungated) {
+                ggml_tensor * gate = ggml_new_tensor_2d(ctx, gate_type, latent, hidden);
+                place_weights(gate, expert.role[1], scratch);
+                gates[i] = ggml_mul_mat(ctx, gate, inputs[i]);
+            }
             acts[i] = activate(ctx, gates[i], ups[i], activation);
             outputs[i] = ggml_mul_mat(ctx, down, acts[i]);
         }
@@ -502,7 +536,7 @@ struct lane {
         // Grouping independent stages minimizes GPU synchronization barriers across experts.
         for (size_t i = 0; i < count; ++i) {
             ggml_build_forward_expand(graph, ups[i]);
-            ggml_build_forward_expand(graph, gates[i]);
+            if (gates[i]) { ggml_build_forward_expand(graph, gates[i]); }
         }
         for (size_t i = 0; i < count; ++i) {
             ggml_build_forward_expand(graph, acts[i]);
@@ -534,8 +568,14 @@ struct lane {
         for (size_t i = 0; i < count; ++i) {
             const lane_expert & expert = experts[first + i];
             float * from = reinterpret_cast<float *>(host_of(outputs[i]));
+            size_t extra = 0;
             for (size_t row = 0; row < expert.rows.size(); ++row, from += latent) {
-                if (!post_norm.empty()) {
+                if (!expert.norm.empty()) {
+                    double sum = 0;
+                    for (int c = 0; c < latent; ++c) { sum += double(from[c] * from[c]); }
+                    const float scale = 1.0f / std::sqrt(float(sum / latent) + post_norm_eps);
+                    for (int c = 0; c < latent; ++c) { from[c] = (from[c] * scale) * expert.norm[size_t(c)]; }
+                } else if (!post_norm.empty()) {
                     double sum = 0;
                     for (int c = 0; c < latent; ++c) { from[c] *= post_norm[size_t(c)]; sum += double(from[c]) * from[c]; }
                     const float scale = 1.0f / std::sqrt(float(sum / latent) + post_norm_eps);
@@ -545,7 +585,20 @@ struct lane {
                 float * to = accumulator.data() + token * size_t(latent);
                 const float weight = expert.weights[row];
                 touched[token] = 1;
-                for (int c = 0; c < latent; ++c) { to[c] += from[c] * weight; }
+                if (ungated) {
+                    const auto add = [&](float route_weight) {
+                        for (int c = 0; c < latent; ++c) {
+                            volatile float contribution = from[c] * route_weight;
+                            to[c] += contribution;
+                        }
+                    };
+                    add(weight);
+                    while (extra < expert.extra_weights.size() && expert.extra_weights[extra].first == row) {
+                        add(expert.extra_weights[extra++].second);
+                    }
+                } else {
+                    for (int c = 0; c < latent; ++c) { to[c] += from[c] * weight; }
+                }
             }
         }
         const double add_us = elapsed_us(add_start);
@@ -566,7 +619,8 @@ struct lane {
         } else {
             GGML_LOG_INFO("[graph_lane] event=calibration_cold up=%s gate=%s down=%s latent=%d hidden=%d "
                 "activation=%d new_shapes=%zu experts=%zu routes=%llu compute_us=%.3f\n", ggml_type_name(up_type),
-                ggml_type_name(gate_type), ggml_type_name(down_type), latent, hidden, activation.kind, new_shapes, count,
+                gate_type == GGML_TYPE_COUNT ? "absent" : ggml_type_name(gate_type),
+                ggml_type_name(down_type), latent, hidden, activation.kind, new_shapes, count,
                 (unsigned long long) rows, compute_us);
         }
         stats.engine_overhead_us += fill_us + add_us;
@@ -807,8 +861,16 @@ struct lane {
             drain();
             input = static_cast<const char *>(rows);
             input_stride = stride; ntokens = tokens; activation = options->activation;
-            if (options->post_norm) { post_norm.assign(options->post_norm, options->post_norm + latent); post_norm_eps = options->post_norm_eps; }
-            else { post_norm.clear(); }
+            const bool ungated = activation.kind == SSD_VRAM_ACTIVATION_RELU_SQR;
+            if (ungated != (gate_type == GGML_TYPE_COUNT)) {
+                throw std::runtime_error("the GPU lane activation does not match its gated expert layout");
+            }
+            if (ungated && options->post_norm && (!std::isfinite(options->post_norm_eps) || options->post_norm_eps <= 0)) {
+                throw std::runtime_error("the GPU lane was given an invalid expert RMS epsilon");
+            }
+            post_norm.clear();
+            if (!ungated && options->post_norm) { post_norm.assign(options->post_norm, options->post_norm + latent); }
+            post_norm_eps = options->post_norm_eps;
             failure.clear(); stats = {}; fit = {};
             if (!pass_ready || work_bytes < work_needed(tokens)) { throw std::runtime_error("the GPU lane was given a pass it did not reserve"); }
             experts.clear();
@@ -816,7 +878,16 @@ struct lane {
             std::vector<int32_t> expert_of_request;
             for (int i = 0; i < transient_count; ++i) {
                 const auto & t = transient[i];
-                experts.push_back({ t.request_index, { t.role[0], t.role[1], t.role[2] }, t.stage, t.stage_context, {}, {} });
+                experts.push_back({ t.request_index, { t.role[0], t.role[1], t.role[2] }, t.stage, t.stage_context, {}, {}, {}, {} });
+                if (ungated) {
+                    if (size_t(t.request_index) >= request_experts.size() || t.role[SSD_EXPERT_GATE]) {
+                        throw std::runtime_error("the GPU lane was given an invalid ungated transient");
+                    }
+                    if (options->post_norm) {
+                        const float * norm = options->post_norm + size_t(request_experts[size_t(t.request_index)]) * latent;
+                        experts.back().norm.assign(norm, norm + latent);
+                    }
+                }
                 if (size_t(t.request_index) >= expert_of_request.size()) { expert_of_request.resize(size_t(t.request_index) + 1, -1); }
                 expert_of_request[size_t(t.request_index)] = i;
             }
@@ -826,7 +897,11 @@ struct lane {
                     const int32_t request = route_request[route];
                     if (request < 0 || size_t(request) >= expert_of_request.size() || expert_of_request[size_t(request)] < 0) { continue; }
                     auto & expert = experts[size_t(expert_of_request[size_t(request)])];
-                    if (!expert.rows.empty() && expert.rows.back() == token) { expert.weights.back() += weights[route]; continue; }
+                    if (!expert.rows.empty() && expert.rows.back() == token) {
+                        if (ungated) { expert.extra_weights.emplace_back(expert.rows.size() - 1, weights[route]); }
+                        else { expert.weights.back() += weights[route]; }
+                        continue;
+                    }
                     expert.rows.push_back(token);
                     expert.weights.push_back(weights[route]);
                 }
@@ -875,6 +950,11 @@ struct lane {
         if (!count) { return 0; }
         try {
             select(requests[0].layer);
+            if (gate_type == GGML_TYPE_COUNT) {
+                // Ungated graph-lane support is announced for grouped prefill. Decode keeps the CPU executor.
+                decode_nrequests = 0;
+                decode_routes = 0;
+            }
             return 0;
         } catch (const std::exception & e) {
             report(error, error_size, e.what());
@@ -1122,8 +1202,7 @@ const ssd_vram_format_api format_table = { 5, sizeof(ssd_vram_format_api), forma
 
 int prefill_prepare(void * context, const ssd_vram_request * requests, int count, int * slots, char * error, size_t error_size) {
     std::fill(slots, slots + count, -1);
-    if (!count) { return 0; }
-    try { self(context)->select(requests[0].layer); return 0; }
+    try { self(context)->prepare(requests, count); return 0; }
     catch (const std::exception & e) { report(error, error_size, e.what()); return 1; }
 }
 // The prepared layer's format runs here and its experts fit the pass's working memory; else the layer stays on the CPU.

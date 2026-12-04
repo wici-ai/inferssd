@@ -68,9 +68,13 @@ usage error, a `--model` path that does not exist, or when another
 
 Before a launch starts the server, it checks that the
 characteristics file exists and is current for this machine and for the drive
-that holds the model. When it is not, the launch measures what is missing
-first, printing its progress on stderr. On a new machine this takes one to
-three minutes; later launches find the file current and measure nothing.
+that holds the model. When it needs fresh measurements, the launch prints
+its progress on stderr. Measurements on a new machine can take several
+minutes. Later launches reuse current measurements.
+
+Linux, macOS and Windows refresh the profile even for models without a model
+profile. The native fitter uses engine capabilities and current host and
+device headroom to choose context, placement and SSD staging.
 
 The launch finds the probes next to the server executable, then in the
 [engine resource descriptor](engine-resources.md)'s `probes` map, then in the
@@ -107,10 +111,10 @@ memory, the available memory) to choose:
   and the drive reads slower;
 - the starting estimates the engine uses to place experts between the CPU and
   the GPU (it refines them as it runs);
-- `vram.budget = 0` when the engine has CUDA and no CUDA GPU is usable, and on
-  macOS and Windows the host memory budget from the runtime policy;
-- with an engine that has CUDA and one usable CUDA GPU, one prefill pass per prompt; on
-  a GPU sharing host memory, a host margin of 4096 MiB (`host.headroom_mib`);
+- `vram.budget = 0` when the engine has CUDA and no CUDA GPU is usable.
+  The runtime policy caps the host memory used by native placement;
+- a prefill batch large enough for one pass per prompt when native placement
+  selects grouped SSD experts. The fitter can reduce the batch to fit memory;
 - for a model published with an MTP draft head (an `mtp-*.gguf` file beside the model's
   files), whether to load it. The server measures the launch's decode steps with the head
   once (`--ssd-decode-probe`, about as long as loading the model): the dense time of a step

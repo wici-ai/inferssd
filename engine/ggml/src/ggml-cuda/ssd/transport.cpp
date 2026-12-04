@@ -3,13 +3,16 @@
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/io/read-ring.h"
 #include "ggml-ssd/platform/file.h"
+#include "ggml-ssd/telemetry/telemetry.h"
 #include "ggml-cuda.h"
 #include "gpu-runtime.h"
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -51,6 +54,8 @@ struct stream_item_state {
     int file = -1;                  // the registered file it is read from, -1 for an item in host memory
     uint64_t file_offset = 0;
     int64_t copied = -1;            // a drive item: the position the worker copied last
+    cudaEvent_t wait_begin = nullptr, wait_end = nullptr;
+    bool wait_pending = false, wait_in_phase = false;
 };
 
 struct stream_state {
@@ -62,6 +67,7 @@ struct stream_state {
     int64_t released = -1;     // every position up to it released
     std::vector<int64_t> released_at; // each item's last released position
     bool drive = false;        // an item is read from the drive
+    ssd::gpu::stream_wait_profile wait_profile;
 };
 
 // a model file the context maps, readable around the page cache
@@ -80,6 +86,7 @@ struct drive_stage {
     void * block = nullptr;
     std::vector<slot> slots;
     size_t slot_bytes = 0;
+    size_t alignment = 0;
     std::unique_ptr<ssd::io::read_ring> ring;
     bool failed = false; // could not be had: not asked for again
 };
@@ -87,6 +94,7 @@ struct drive_stage {
 struct transport_owner {
     int device;
     ssd::host::context_client * host;
+    const bool profile;
     std::mutex mutex;
     std::condition_variable changed; // a release, a drive copy done, a new plan, the end
     std::atomic<bool> closed{false};
@@ -94,14 +102,34 @@ struct transport_owner {
     std::vector<drive_file> files;
     drive_stage stage;               // the drive worker's alone while it copies
     std::thread worker;
+    bool drive_available = true;    // the worker could select the CUDA device
     bool stop = false;
     bool busy = false;               // the drive worker copies a position
     bool failed = false;             // a drive read failed: the plan's uses fail
     int64_t drive_next = 0;          // the next position the drive worker considers
-    transport_owner(const ssd::runtime_services & services, int ordinal) : device(ordinal), host(services.host) {}
+    transport_owner(const ssd::runtime_services & services, int ordinal) :
+        device(ordinal), host(services.host), profile(services.debug && services.debug->profile) {}
 };
 
 uint64_t align_up(uint64_t value, uint64_t a) { return (value + a - 1) / a * a; }
+
+void collect_wait(stream_item_state & item, ssd::gpu::stream_wait_profile & profile, bool phase_boundary) {
+    if (!item.wait_pending) return;
+    const auto completed = cudaEventQuery(item.wait_end);
+    if (completed == cudaErrorNotReady) {
+        // Do not carry an incomplete wait into the next phase's count.
+        if (phase_boundary) { item.wait_in_phase = false; }
+        return;
+    }
+    item.wait_pending = false;
+    if (completed == cudaSuccess && item.wait_in_phase) {
+        float elapsed_ms = 0;
+        if (cudaEventElapsedTime(&elapsed_ms, item.wait_begin, item.wait_end) == cudaSuccess && elapsed_ms >= 0) {
+            ++profile.samples;
+            profile.wait_ns += uint64_t(elapsed_ms * 1000000.0);
+        }
+    }
+}
 
 uint64_t virtual_start(const stream_state & s, int64_t position) {
     const size_t n = s.items.size();
@@ -121,42 +149,6 @@ int64_t overwritten(const stream_state & s, int64_t position) {
     return -1;
 }
 
-// the slots and their ring, admitted by the host budget and touched inside its reservation
-bool stage_allocate(transport_owner & owner, size_t align) {
-    drive_stage & st = owner.stage;
-    if (st.block) return true;
-    if (st.failed || !owner.host) return false;
-    const size_t slot_bytes = size_t(align_up(drive_chunk + 2 * align, align));
-    const size_t bytes = slot_bytes * drive_slots + align;
-    auto ticket = owner.host->take(bytes);
-    if (!ticket) { st.failed = true; return false; }
-    (void) ggml_cuda_admit_host_alloc(bytes); // unified memory: the reserve first, as for device memory
-    if (cudaHostAlloc(&st.block, bytes, cudaHostAllocDefault) != cudaSuccess) {
-        st.block = nullptr;
-        st.failed = true;
-        return false;
-    }
-    char * first = static_cast<char *>(st.block) + (align - reinterpret_cast<uintptr_t>(st.block) % align) % align;
-    st.slots.resize(drive_slots);
-    for (size_t i = 0; i < drive_slots; ++i) {
-        st.slots[i].host = first + i * slot_bytes;
-        if (cudaEventCreateWithFlags(&st.slots[i].done, cudaEventDisableTiming) != cudaSuccess) {
-            st.failed = true;
-            return false;
-        }
-    }
-    st.ring.reset(new ssd::io::read_ring);
-    if (!st.ring->init(unsigned(drive_slots), false)) {
-        st.ring.reset();
-        st.failed = true;
-        return false;
-    }
-    std::memset(first, 0, slot_bytes * drive_slots);
-    st.slot_bytes = slot_bytes;
-    ticket.value.commit();
-    return true;
-}
-
 void stage_release(transport_owner & owner) noexcept {
     drive_stage & st = owner.stage;
     const bool allocated = st.block != nullptr;
@@ -169,7 +161,52 @@ void stage_release(transport_owner & owner) noexcept {
     st.slots.clear();
     if (st.block && cudaFreeHost(st.block) != cudaSuccess) fatal("drive stage release");
     st.block = nullptr;
+    st.slot_bytes = 0;
+    st.alignment = 0;
     if (allocated && owner.host) (void) owner.host->note_known_memory_change();
+}
+
+// the slots and their ring, admitted by the host budget and touched inside its reservation
+bool stage_allocate(transport_owner & owner, size_t align) {
+    drive_stage & st = owner.stage;
+    if (st.failed || !owner.host || !owner.drive_available) return false;
+    if (st.block) return st.alignment % align == 0;
+    // Direct-read granules divide drive_chunk. One set of slots covers every registered shard.
+    for (const auto & file : owner.files) {
+        align = std::max(align, file.align);
+    }
+    const size_t slot_bytes = size_t(align_up(drive_chunk + 2 * align, align));
+    const size_t bytes = slot_bytes * drive_slots + align;
+    auto ticket = owner.host->take(bytes);
+    if (!ticket) { st.failed = true; return false; }
+    const auto refuse = [&]() {
+        st.failed = true;
+        stage_release(owner);
+        return false;
+    };
+    try {
+        st.slots.resize(drive_slots);
+        auto ring = std::make_unique<ssd::io::read_ring>();
+        (void) ggml_cuda_admit_host_alloc(bytes); // unified memory: the reserve first, as for device memory
+        if (cudaHostAlloc(&st.block, bytes, cudaHostAllocDefault) != cudaSuccess) {
+            st.block = nullptr;
+            return refuse();
+        }
+        char * first = static_cast<char *>(st.block) + (align - reinterpret_cast<uintptr_t>(st.block) % align) % align;
+        for (size_t i = 0; i < drive_slots; ++i) {
+            st.slots[i].host = first + i * slot_bytes;
+            if (cudaEventCreateWithFlags(&st.slots[i].done, cudaEventDisableTiming) != cudaSuccess) return refuse();
+        }
+        if (!ring->init(unsigned(drive_slots), false)) return refuse();
+        st.ring = std::move(ring);
+        std::memset(first, 0, slot_bytes * drive_slots);
+        st.slot_bytes = slot_bytes;
+        st.alignment = align;
+    } catch (...) {
+        return refuse();
+    }
+    ticket.value.commit();
+    return true;
 }
 
 // One position the drive worker copies: its item's bytes in chunks of at most a slot's payload, read in order of
@@ -206,6 +243,7 @@ bool drive_due(transport_owner & owner) {
 void drive_worker(transport_owner & owner) {
     if (cudaSetDevice(owner.device) != cudaSuccess) {
         std::lock_guard<std::mutex> lock(owner.mutex);
+        owner.drive_available = false;
         owner.failed = true;
         owner.changed.notify_all();
         return;
@@ -356,6 +394,11 @@ bool stream_drop(stream_state & s) noexcept {
     for (auto & item : s.items) {
         if (item.ready && cudaEventDestroy(item.ready) != cudaSuccess) ok = false;
         if (item.released && cudaEventDestroy(item.released) != cudaSuccess) ok = false;
+        if (item.wait_begin) {
+            collect_wait(item, s.wait_profile, true);
+            (void) cudaEventDestroy(item.wait_begin);
+        }
+        if (item.wait_end) { (void) cudaEventDestroy(item.wait_end); }
     }
     s.items.clear();
     s.released_at.clear();
@@ -402,54 +445,76 @@ bool stream_plan_impl(transport_owner & owner, const ssd::gpu::stream_item * ite
     std::unique_lock<std::mutex> lock(owner.mutex);
     if (owner.closed || cudaSetDevice(owner.device) != cudaSuccess) return false;
     stream_state & s = owner.stream;
-    bool same = n == s.items.size() && ring_bytes == s.ring_bytes && pass_bytes == s.pass_bytes;
+    bool same = !owner.failed && n == s.items.size() && ring_bytes == s.ring_bytes && pass_bytes == s.pass_bytes;
     for (size_t i = 0; same && i < n; ++i) {
         const auto & a = s.items[i];
         same = a.name == items[i].name && a.host == items[i].host && a.bytes == items[i].bytes &&
-            a.device == items[i].device && a.start == items[i].start;
+            a.device == items[i].device && a.start == items[i].start && (!items[i].require_file || a.file >= 0);
     }
-    if (same) return true;
+    if (same && n) return true;
     drive_hold(lock, owner);
     if (!stream_drop(s)) fatal("stream copies");
     owner.failed = false;
     owner.drive_next = 0;
-    if (n == 0) return true;
+    if (n == 0) {
+        stage_release(owner);
+        return true;
+    }
+    const auto reject = [&]() {
+        if (!stream_drop(s)) fatal("stream copies");
+        stage_release(owner);
+        return false;
+    };
     if (!s.copy && cudaStreamCreateWithFlags(&s.copy, cudaStreamNonBlocking) != cudaSuccess) {
         s.copy = nullptr;
-        return false;
+        return reject();
     }
     // the work queued before the plan may still read the ring: the first copies wait for it
     cudaEvent_t barrier = nullptr;
-    if (cudaEventCreateWithFlags(&barrier, cudaEventDisableTiming) != cudaSuccess) return false;
+    if (cudaEventCreateWithFlags(&barrier, cudaEventDisableTiming) != cudaSuccess) return reject();
     const bool waited = cudaEventRecord(barrier, stream) == cudaSuccess &&
         cudaStreamWaitEvent(s.copy, barrier, 0) == cudaSuccess;
-    if (cudaEventDestroy(barrier) != cudaSuccess || !waited) return false;
-    s.items.resize(n);
-    s.released_at.assign(n, -1);
-    for (size_t i = 0; i < n; ++i) {
-        auto & item = s.items[i];
-        item.name = items[i].name;
-        item.host = items[i].host;
-        item.bytes = items[i].bytes;
-        item.device = items[i].device;
-        item.start = items[i].start;
-        // bytes in a registered file's mapping, inside the file: read from the drive where its slots can be had
-        const char * at = static_cast<const char *>(item.host);
-        for (size_t f = 0; f < owner.files.size(); ++f) {
-            const auto & file = owner.files[f];
-            if (at >= file.base && at + item.bytes <= file.base + file.bytes &&
-                    uint64_t(at - file.base) + item.bytes <= file.size && stage_allocate(owner, file.align)) {
-                item.file = int(f);
-                item.file_offset = uint64_t(at - file.base);
-                s.drive = true;
-                break;
+    if (cudaEventDestroy(barrier) != cudaSuccess || !waited) return reject();
+    try {
+        s.items.resize(n);
+        s.released_at.assign(n, -1);
+        for (size_t i = 0; i < n; ++i) {
+            auto & item = s.items[i];
+            item.name = items[i].name;
+            item.host = items[i].host;
+            item.bytes = items[i].bytes;
+            item.device = items[i].device;
+            item.start = items[i].start;
+            // bytes in a registered file's mapping, inside the file: read from the drive where its slots can be had
+            const char * at = static_cast<const char *>(item.host);
+            for (size_t f = 0; f < owner.files.size(); ++f) {
+                const auto & file = owner.files[f];
+                if (at >= file.base && at + item.bytes <= file.base + file.bytes &&
+                        uint64_t(at - file.base) + item.bytes <= file.size && stage_allocate(owner, file.align)) {
+                    item.file = int(f);
+                    item.file_offset = uint64_t(at - file.base);
+                    break;
+                }
+            }
+            if (owner.profile && item.file >= 0) {
+                if (cudaEventCreate(&item.wait_begin) != cudaSuccess) {
+                    item.wait_begin = nullptr;
+                }
+                if (item.wait_begin && cudaEventCreate(&item.wait_end) != cudaSuccess) {
+                    item.wait_end = nullptr;
+                }
+            }
+            if (items[i].require_file && item.file < 0) {
+                std::fprintf(stderr, "[ssd.transport] no direct source for %s\n", items[i].name);
+                return reject();
+            }
+            if (cudaEventCreateWithFlags(&item.ready, cudaEventDisableTiming) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&item.released, cudaEventDisableTiming) != cudaSuccess) {
+                return reject();
             }
         }
-        if (cudaEventCreateWithFlags(&item.ready, cudaEventDisableTiming) != cudaSuccess ||
-                cudaEventCreateWithFlags(&item.released, cudaEventDisableTiming) != cudaSuccess) {
-            if (!stream_drop(s)) fatal("stream copies");
-            return false;
-        }
+    } catch (...) {
+        return reject();
     }
     s.ring_bytes = ring_bytes;
     s.pass_bytes = pass_bytes;
@@ -461,6 +526,9 @@ bool stream_plan_impl(transport_owner & owner, const ssd::gpu::stream_item * ite
         }
         drive += item.file >= 0 ? 1 : 0;
     }
+    // The worker can access the plan only after every item and event is ready.
+    s.drive = drive != 0;
+    if (!s.drive) stage_release(owner);
     if (mapped != drive) {
         std::fprintf(stderr, "[ssd.transport] %zu of %zu streamed weights in a mapped file read through the mapping: "
                      "no pinned slots for drive reads\n", mapped - drive, mapped);
@@ -504,7 +572,20 @@ bool stream_use_impl(transport_owner & owner, size_t index, void * stream_ptr, b
             if (!stream_issue(s)) return false;
         }
     }
+    bool timing = false;
+    if (owner.profile && item.file >= 0) {
+        ++s.wait_profile.items;
+        collect_wait(item, s.wait_profile, false);
+        // The compute stream records the time it reaches the dependency and the
+        // time it can proceed. Query completed timing events without blocking it.
+        timing = item.wait_begin && item.wait_end && !item.wait_pending &&
+            cudaEventRecord(item.wait_begin, stream) == cudaSuccess;
+    }
     if (cudaStreamWaitEvent(stream, item.ready, 0) != cudaSuccess) return false;
+    if (timing && cudaEventRecord(item.wait_end, stream) == cudaSuccess) {
+        item.wait_pending = true;
+        item.wait_in_phase = true;
+    }
     item.used = position;
     s.used = position + 1;
     stream_ahead(s);
@@ -616,9 +697,22 @@ bool stream_files(void * p, const ssd::gpu::stream_file * files, size_t n) noexc
     try { return stream_files_impl(*static_cast<transport_owner *>(p), files, n); }
     catch (...) { quiesce(p); return false; }
 }
+void stream_wait_stats(void * value, ssd::gpu::stream_wait_profile & profile) noexcept {
+    if (!value) return;
+    auto & owner = *static_cast<transport_owner *>(value);
+    if (!owner.profile) return;
+    std::lock_guard<std::mutex> lock(owner.mutex);
+    if (!owner.closed && cudaSetDevice(owner.device) == cudaSuccess) {
+        for (auto & item : owner.stream.items) {
+            collect_wait(item, owner.stream.wait_profile, true);
+        }
+    }
+    profile = owner.stream.wait_profile;
+}
 } // namespace
 extern "C" const ssd::gpu::transport_v2 * ggml_backend_cuda_ssd_transport_v2() {
-    static const ssd::gpu::transport_v2 api{3, sizeof(ssd::gpu::transport_v2), sizeof(ssd::runtime_services),
-        create, quiesce, destroy, stream_plan, stream_use, stream_release, stream_files};
+    static const ssd::gpu::transport_v2 api{ssd::gpu::transport_version, sizeof(ssd::gpu::transport_v2),
+        sizeof(ssd::runtime_services), create, quiesce, destroy, stream_plan, stream_use, stream_release, stream_files,
+        stream_wait_stats};
     return &api;
 }

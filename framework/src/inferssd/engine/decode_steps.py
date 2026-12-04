@@ -7,7 +7,7 @@ target decode steps of 1 to n_max + 1 rows and a step of the MTP head the launch
 prints one JSON object and exits. Its dense times are what the strategy cannot price from the
 model's bytes. A probe takes minutes, as loading the model does, so its measurement is kept beside
 the machine characteristics and reused while everything it depends on is the same: the server
-build, the characteristics, the model's and the head's files and the launch's arguments.
+build, the characteristics, the model's and the head's files and the native launch settings.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Optional, Union, cast
 
 from inferssd.contracts import ContractError
+from inferssd.engine import ENGINE_ENV_PREFIXES
 from inferssd.engine.model import Run
 from inferssd.machine.characteristics import (
     COUNT,
@@ -48,6 +49,8 @@ SCHEMA = "inferssd-decode-steps/1"
 # The options that name what is a run's own: its port and its telemetry file. Its settings file
 # lies in the run directory too; the digest of its content stands for it.
 VOLATILE = ("--port", "--ssd-telemetry")
+# The ROCm device-filter alias and InferSSD's native diagnostics switch.
+NATIVE_ENV_NAMES = ("GPU_DEVICE_ORDINAL", "INFERSSD_DEBUG")
 
 STEP = {"ms": NUMBER, "sink_ms": NUMBER, "dense_ms": NUMBER}
 MEASUREMENT = record(
@@ -169,7 +172,9 @@ def file_sha256(path: str) -> str:
     return digest.hexdigest()
 
 
-def identity(request: Request) -> dict[str, Any]:
+def identity(
+    request: Request, *, environment: Optional[Mapping[str, str]] = None
+) -> dict[str, Any]:
     """What a measurement of REQUEST holds for, keyed by the digest of it all."""
     entry: dict[str, Any] = {
         "server_sha256": file_sha256(request.argv[0]),
@@ -178,7 +183,15 @@ def identity(request: Request) -> dict[str, Any]:
         "head": [request.head, os.path.getsize(request.head)],
         "arguments": request.stable_arguments(),
     }
-    key = hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
+    native = {
+        name: value
+        for name, value in (environment or {}).items()
+        if name != "LLAMA_API_KEY"
+        and (name in NATIVE_ENV_NAMES or name.startswith(ENGINE_ENV_PREFIXES))
+    }
+    # The legacy key had no environment term. Include one even when empty, and only in the digest.
+    key_inputs = dict(entry, native_environment=native)
+    key = hashlib.sha256(json.dumps(key_inputs, sort_keys=True).encode()).hexdigest()
     return {"key": key, **entry}
 
 
@@ -208,15 +221,19 @@ def kept(path: Path) -> list[dict[str, Any]]:
     return entries
 
 
-def cached(request: Request, path: Path) -> Optional[dict[str, Any]]:
+def cached(
+    request: Request, path: Path, *, environment: Optional[Mapping[str, str]] = None
+) -> Optional[dict[str, Any]]:
     """The measurement of REQUEST kept in PATH, None when there is none."""
-    key = identity(request)["key"]
+    key = identity(request, environment=environment)["key"]
     return next((entry["measurement"] for entry in kept(path) if entry["key"] == key), None)
 
 
-def probe(request: Request, path: Path, run: Run) -> Union[dict[str, Any], str]:
+def probe(
+    request: Request, path: Path, run: Run, *, environment: Optional[Mapping[str, str]] = None
+) -> Union[dict[str, Any], str]:
     """REQUEST measured now with RUN and kept in PATH, or why the probe measured nothing."""
-    entry = identity(request)
+    entry = identity(request, environment=environment)
     measured = measure(request.argv, run)
     if isinstance(measured, str):
         return measured
@@ -235,8 +252,11 @@ def dense_ms(
     characteristics_sha256: str,
     model: Sequence[str],
 ) -> Optional[float]:
-    """The dense time of a one-row step of MODEL (its files, by name) measured with this server
-    on this machine, by any launch arguments: the latest such measurement's, None without one."""
+    """The latest one-row dense time for this model, server and machine that separates sink time.
+
+    The grouped estimate adds expert costs itself. A step without a measured sink may include
+    ordinary expert work in the reported dense time.
+    """
     names = sorted(os.path.basename(path) for path in model)
     matching = [
         entry
@@ -244,6 +264,7 @@ def dense_ms(
         if entry["server_sha256"] == server_sha256
         and entry["characteristics_sha256"] == characteristics_sha256
         and sorted(os.path.basename(path) for path, _ in entry["model"]) == names
+        and entry["measurement"]["rows"][0]["sink_ms"] > 0
     ]
     if not matching:
         return None

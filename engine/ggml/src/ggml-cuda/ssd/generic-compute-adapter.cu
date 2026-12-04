@@ -42,6 +42,11 @@ __global__ void generic_activate(const float * up_gate, float * hidden, int hits
     if (index >= hits * rows) {
         return;
     }
+    if (kind == SSD_VRAM_ACTIVATION_RELU_SQR) {
+        const float positive = up_gate[index] > 0.f ? up_gate[index] : 0.f;
+        hidden[index] = positive * positive;
+        return;
+    }
     const int hit = index / rows;
     const int row = index - hit * rows;
     hidden[index] = ssd_vram_activate(up_gate[(2 * hit) * rows + row], up_gate[(2 * hit + 1) * rows + row], kind,
@@ -56,6 +61,7 @@ struct generic_engine {
     int up_type = GGML_TYPE_COUNT;
     int gate_type = GGML_TYPE_COUNT;
     int down_type_ = GGML_TYPE_COUNT;
+    int up_roles = 2;
     size_t up_stride = 0;
     // A gate of another type than up's is quantized for on its own (the Q8_1 input depends on the weight type), into
     // device_q8 after up's operand.
@@ -81,7 +87,8 @@ struct generic_engine {
         if (up_type_ == GGML_TYPE_IQ2_XXS && down_type == GGML_TYPE_Q2_K) {
             throw std::runtime_error("IQ2_XXS/Q2_K expert format is retired");
         }
-        const bool floating = is_float(up_type_) && is_float(gate_type_) && is_float(down_type);
+        const bool gated = gate_type_ != GGML_TYPE_COUNT;
+        const bool floating = is_float(up_type_) && (!gated || is_float(gate_type_)) && is_float(down_type);
         // A row is whole blocks of its format (up and gate rows span the latent, down rows the hidden), as in a
         // GGUF tensor and ggml's mul_mat_vec_q; the Q8_1 input is padded to MATRIX_ROW_PADDING (q8_1_bytes).
         auto whole_blocks = [](int columns, int type) {
@@ -89,25 +96,28 @@ struct generic_engine {
         };
         // max_hits: a one-row decode layer's experts (16), or a decode step's routes to residents (16 rows of 16)
         if (latent <= 0 || hidden <= 0 || latent > 16384 || hidden > 16384 || max_hits < 1 || max_hits > 256 ||
-                !whole_blocks(latent, up_type_) || !whole_blocks(latent, gate_type_) || !whole_blocks(hidden, down_type)) {
+                !whole_blocks(latent, up_type_) || (gated && !whole_blocks(latent, gate_type_)) || !whole_blocks(hidden, down_type)) {
             throw std::runtime_error("unsupported generic VRAM expert geometry");
         }
         const auto supports = ggml_cuda_moe_stream_mmvq_supports;
-        if (!supports(up_type_) || !supports(gate_type_) || !supports(down_type)) {
+        const std::string gate_name = !gated ? "/ungated" : gate_type_ == up_type_ ? "" :
+            std::string("/") + ggml_type_name(ggml_type(gate_type_));
+        if (!supports(up_type_) || (gated && !supports(gate_type_)) || !supports(down_type)) {
             throw std::runtime_error(std::string("GPU expert layer: no CUDA matrix-vector kernel for ") +
-                ggml_type_name(ggml_type(up_type_)) + "/" + ggml_type_name(ggml_type(gate_type_)) + "/" +
+                ggml_type_name(ggml_type(up_type_)) + gate_name + "/" +
                 ggml_type_name(ggml_type(down_type)) + " experts");
         }
         up_type = up_type_; gate_type = gate_type_; down_type_ = down_type;
+        up_roles = gated ? 2 : 1;
         up_stride = ggml_row_size(ggml_type(up_type), latent);
-        gate_operand = gate_type != up_type && !is_float(gate_type);
+        gate_operand = gated && gate_type != up_type && !is_float(gate_type);
         q8_bytes = std::max((is_float(up_type) ? 0 : q8_1_bytes(latent)) + (gate_operand ? q8_1_bytes(latent) : 0),
             is_float(down_type_) ? 0 : size_t(max_hits) * q8_1_bytes(hidden));
         try {
             cuda_check(cudaSetDevice(device), "cudaSetDevice");
             cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreate");
             cuda_check(cudaMalloc(reinterpret_cast<void **>(&device_input), size_t(max_hits) * latent * sizeof(float)), "cudaMalloc input");
-            cuda_check(cudaMalloc(reinterpret_cast<void **>(&device_up_gate), size_t(2 * max_hits) * hidden * sizeof(float)), "cudaMalloc up/gate");
+            cuda_check(cudaMalloc(reinterpret_cast<void **>(&device_up_gate), size_t(up_roles * max_hits) * hidden * sizeof(float)), "cudaMalloc up/gate");
             cuda_check(cudaMalloc(reinterpret_cast<void **>(&device_hidden), size_t(max_hits) * hidden * sizeof(float)), "cudaMalloc hidden");
             cuda_check(cudaMalloc(reinterpret_cast<void **>(&device_down), size_t(max_hits) * latent * sizeof(float)), "cudaMalloc down");
             if (q8_bytes) { cuda_check(cudaMalloc(&device_q8, q8_bytes), "cudaMalloc Q8_1"); }
@@ -117,7 +127,6 @@ struct generic_engine {
             close();
             throw;
         }
-        const std::string gate_name = gate_type == up_type ? "" : std::string("/") + ggml_type_name(ggml_type(gate_type));
         std::fprintf(stderr,
             "[ssd_vram_bridge] format=%s%s/%s latent=%d hidden=%d input=f32 hidden_quantizer=%s bitwise=0\n",
             ggml_type_name(ggml_type(up_type)), gate_name.c_str(), ggml_type_name(ggml_type(down_type_)), latent, hidden,
@@ -157,7 +166,7 @@ struct generic_engine {
 
     size_t device_bytes() const {
         return (device_input ? size_t(max_hits) * latent * sizeof(float) : 0) +
-            (device_up_gate ? size_t(2 * max_hits) * hidden * sizeof(float) : 0) +
+            (device_up_gate ? size_t(up_roles * max_hits) * hidden * sizeof(float) : 0) +
             (device_hidden ? size_t(max_hits) * hidden * sizeof(float) : 0) +
             (device_down ? size_t(max_hits) * latent * sizeof(float) : 0) + (device_q8 ? q8_bytes : 0);
     }
@@ -174,6 +183,10 @@ struct generic_engine {
                 input_bytes != size_t(latent) * sizeof(float)) {
             throw std::runtime_error("generic VRAM engine input shape");
         }
+        const bool gated = gate_type != GGML_TYPE_COUNT;
+        if (gated == (activation.kind == SSD_VRAM_ACTIVATION_RELU_SQR)) {
+            throw std::runtime_error("generic VRAM activation does not match the expert format");
+        }
         if (activation.kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) {
             if (std::isnan(activation.swiglu_limit) || activation.swiglu_limit <= 1e-6f) {
                 throw std::runtime_error("generic VRAM engine invalid SwiGLU clamp");
@@ -183,12 +196,12 @@ struct generic_engine {
                     !std::isfinite(activation.situ_linear_beta)) {
                 throw std::runtime_error("generic VRAM engine invalid SiTU parameters");
             }
-        } else if (activation.kind != SSD_VRAM_ACTIVATION_SWIGLU) {
+        } else if (activation.kind != SSD_VRAM_ACTIVATION_SWIGLU && gated) {
             throw std::runtime_error("generic VRAM engine activation kind");
         }
         for (int i = 0; i < count; ++i) {
-            if (!experts[i].up || !experts[i].gate || !experts[i].down) {
-                throw std::runtime_error("generic VRAM engine null resident weight");
+            if (!experts[i].up || !experts[i].down || bool(experts[i].gate) != gated) {
+                throw std::runtime_error("generic VRAM engine weight roles");
             }
         }
     }
@@ -228,20 +241,21 @@ struct generic_engine {
         cuda_check(cudaSetDevice(device), "cudaSetDevice");
         cuda_check(cudaMemcpyAsync(row_input, staged, input_bytes, cudaMemcpyHostToDevice, stream), "generic input H2D");
         const void * x = operand(up_type, row_input, latent, 1);
-        const void * xg = !gate_operand ? (is_float(gate_type) == is_float(up_type) ? x : row_input) :
+        const bool gated = gate_type != GGML_TYPE_COUNT;
+        const void * xg = !gated ? nullptr : !gate_operand ? (is_float(gate_type) == is_float(up_type) ? x : row_input) :
             operand(gate_type, row_input, latent, 1, is_float(up_type) ? 0 : q8_1_bytes(latent));
         for (int i = 0; i < count; ++i) {
             const auto & e = experts[i];
-            float * up_gate = device_up_gate + size_t(2 * (first + i)) * hidden;
+            float * up_gate = device_up_gate + size_t(up_roles * (first + i)) * hidden;
             if (gate_type == up_type && e.gate == static_cast<const char *>(e.up) + size_t(hidden) * up_stride) {
                 product(up_type, e.up, 2 * hidden, latent, x, 0, up_gate);
             } else {
                 product(up_type, e.up, hidden, latent, x, 0, up_gate);
-                product(gate_type, e.gate, hidden, latent, xg, 0, up_gate + hidden);
+                if (gated) { product(gate_type, e.gate, hidden, latent, xg, 0, up_gate + hidden); }
             }
         }
         const int rows = count * hidden;
-        generic_activate<<<(rows + 255) / 256, 256, 0, stream>>>(device_up_gate + size_t(2 * first) * hidden,
+        generic_activate<<<(rows + 255) / 256, 256, 0, stream>>>(device_up_gate + size_t(up_roles * first) * hidden,
             device_hidden + size_t(first) * hidden, count, hidden, activation.kind, activation.situ_beta,
             activation.situ_linear_beta, activation.swiglu_limit);
         cuda_check(cudaGetLastError(), "generic activation launch");
