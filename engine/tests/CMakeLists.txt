@@ -418,6 +418,13 @@ if (LLAMA_SSD_STORE)
 endif()
 
 if (TARGET ggml-cpu)
+    add_executable(test-qwen4-spill-rows qwen4exp/test-spill-rows.cpp)
+    target_include_directories(test-qwen4-spill-rows PRIVATE ../src/models)
+    target_link_libraries(test-qwen4-spill-rows PRIVATE ggml-base ggml-cpu)
+    add_test(NAME qwen4_spill_rows COMMAND test-qwen4-spill-rows)
+    set_tests_properties(qwen4_spill_rows PROPERTIES LABELS unit)
+    inferssd_ci_test(test-qwen4-spill-rows qwen4_spill_rows)
+
     add_executable(test-ssd-split-devices ssd/test-split-devices.cpp)
     target_include_directories(test-ssd-split-devices PRIVATE ../ggml/src)
     target_link_libraries(test-ssd-split-devices PRIVATE llama-common)
