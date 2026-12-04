@@ -59,7 +59,7 @@ mrfakename's Q8_0 keeps the official bit widths: routed experts stay native 4-bi
 | --- | --- | ---: |
 | [UD-Q4_K_M](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_M) | [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | 35.2 |
 | [UD-Q8_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q8_K_XL) | [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | 62.3 |
-| [BF16](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/blob/main/Qwen4-35B-A3B-BF16.gguf) | [ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) | 111.1 |
+| [BF16](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF-old/blob/main/Qwen4-35B-A3B-BF16.gguf) | [ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF-old) | 111.1 |
 
 Unsloth's quantizations come in 2 shards (the second holds the n-gram embedding table); keep both shards together when loading by path. For image input, pass the matching [F16 projector](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-F16.gguf) to the native server with `--mmproj`.
 
