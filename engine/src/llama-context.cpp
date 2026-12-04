@@ -1424,7 +1424,16 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
     if (active && memory) {
         if (sched) { synchronize(); }
         const uint32_t generation = memory->get_generation();
-        const bool fitted = memory->fit_cells(prefill_tokens);
+        bool fitted = memory->fit_cells(prefill_tokens);
+        if (!fitted && cpu_prefill_actual_shape_active && sched) {
+            // The preceding segment has finished. Its workspace can give KV room to grow before
+            // the first ubatch reserves the next segment's graph alongside the larger cache.
+            drop_scheduler();
+            fitted = memory->fit_cells(prefill_tokens);
+            make_scheduler(sched_max_nodes);
+            dense_graph_cache_begin_phase(1);
+            sched_need_reserve = !fitted;
+        }
         if (memory->get_generation() != generation) {
             host_note_memory_change();
         }
