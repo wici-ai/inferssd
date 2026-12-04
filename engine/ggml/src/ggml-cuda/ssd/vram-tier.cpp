@@ -222,6 +222,7 @@ struct tier {
     std::vector<pending_seed> seeds;
     std::set<int> seed_planned;uint64_t seed_plan_generation=UINT64_MAX;
     uint64_t seed_budget_remaining = 0;
+    uint64_t seed_trial_limit = 0;
     bool bounded_prefill_seeds = false;
     uint64_t seed_observed_prompt = 0;
     uint64_t seed_current_bytes = 0, seed_previous_bytes = 0, seed_reuse_bytes = 0;
@@ -676,7 +677,7 @@ struct tier {
         if (seed_plan_generation != prompt_count) {
             seed_plan_generation = prompt_count;
             seed_planned.clear();
-            seed_budget_remaining = std::min(prefill_seed_budget, capacity_bytes);
+            seed_budget_remaining = bounded_prefill_seeds ? std::min(prefill_seed_budget, capacity_bytes) : 0;
         }
         if(!seed_planned.insert(layer).second)return; // a later pass of the prompt: its first one planned the layer
         size_t left = 0;
@@ -1171,7 +1172,7 @@ struct tier {
     // holds, which preload may fill.
     size_t preload_slots(){
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
-        if (prefill_seed_budget && fixed_prefill == fixed_prefill_stage::warming &&
+        if (fixed_prefill == fixed_prefill_stage::warming &&
             !table && !has_storage() && !unified && !poisoned &&
             !active && !prefill_live && budget != automatic_budget && budget && elastic_requested &&
             configuration.global && keep_across_requests) {
@@ -1998,8 +1999,8 @@ struct tier {
         if (first_prefill) {
             // Charge the rounded blocks against the optional budget and at most
             // one quarter of the normal budget and the current free headroom.
-            const uint64_t trial = std::min({prefill_seed_budget, budget / 4, uint64_t(free_bytes - safety_bytes) / 4});
-            count = prefill_slots_within(trial, count);
+            seed_trial_limit = vram_slot_table::prefill_seed_byte_limit(prefill_seed_budget, budget, free_bytes, safety_bytes);
+            count = prefill_slots_within(seed_trial_limit, count);
             const auto slot_class = layer_class[size_t(layer)];
             const size_t compatible = vram_slot_table::prefill_class_slots(layer, count, pool_classes, layer_class, priority);
             const size_t layers = std::count_if(priority.begin(), priority.end(),
@@ -2461,13 +2462,13 @@ struct tier {
         // the batched engine for the pass sizes announced (reserve_accumulate), before any read starts
         if(group && group_wanted_rows>group_rows)reserve_group(group_wanted_rows);
         // Warmup and scheduler reserve have finished, including the workspace
-        // required by this real group. Short groups keep decode-time allocation:
-        // even their repeated experts can displace the experts that decode uses.
+        // required by this real group. A few repeated experts in a dispersed
+        // union do not justify changing the first decode's resident set.
         if (fixed_prefill == fixed_prefill_stage::ready && !table && !has_storage() && group_wanted_rows > 1 &&
             group_rows >= group_wanted_rows && seed_routes.size() == size_t(count)) {
             fixed_prefill = fixed_prefill_stage::decided;
             if (group_wanted_rows >= first_prefill_min_rows &&
-                    std::any_of(seed_routes.begin(), seed_routes.end(), [](int32_t routes) { return routes > 1; })) {
+                    vram_slot_table::prefill_seed_amortizes_upload(seed_routes) && prefill_seed_budget) {
                 try {
                     initialize_format(r[0].layer, true, true);
                 } catch (const std::bad_alloc &) {
@@ -2475,10 +2476,15 @@ struct tier {
                 }
                 // The next graph reserve may arm reclamation. The graph that
                 // submitted this layer has already finished that boundary.
-                if (table) { prepare_prefill_reclaim(false); }
+                if (table) {
+                    prepare_prefill_reclaim(false);
+                    size_t charged = 0;
+                    for (const auto & block : blocks) { charged += ssd::gpu::device_pages(block.bytes); }
+                    std::fprintf(stderr, "[ssd_prefill_seed_trial] rows=%d slots=%zu bytes=%llu charged=%zu limit=%llu amortized=1\n",
+                        group_wanted_rows, slot_locations.size(), (unsigned long long)capacity_bytes, charged,
+                        (unsigned long long)seed_trial_limit);
+                }
             }
-            std::fprintf(stderr, "[ssd_prefill_seed_trial] rows=%d slots=%zu bytes=%llu\n",
-                group_wanted_rows, slot_locations.size(), (unsigned long long)capacity_bytes);
         }
         // The experimental quota applies only before the first decode base.
         // Subsequent prompts still build the resident set with the usual policy.
@@ -2486,6 +2492,15 @@ struct tier {
         if (bounded_prefill_seeds || seed_current_bytes || seed_previous_bytes) { observe_seed_reuse(); }
         prefill_slots.resize(size_t(count));
         if(!table){
+            std::fill(prefill_slots.begin(),prefill_slots.end(),-1);
+            cpu_requests+=size_t(count);
+            return;
+        }
+        if (bounded_prefill_seeds) {
+            // These slots retain uploads from the ordinary GPU placement. Keep
+            // them out of that placement until the first decode begins, even
+            // when the first prompt spans several prefill passes.
+            plan_sink_seeds(r,count,seed_routes);
             std::fill(prefill_slots.begin(),prefill_slots.end(),-1);
             cpu_requests+=size_t(count);
             return;

@@ -343,6 +343,29 @@ int main() {
         const auto bounded_layout = declared_layout::uniform(256,256,128,GGML_TYPE_Q4_K,GGML_TYPE_Q4_K,GGML_TYPE_Q4_K,{1,2});
         constexpr uint64_t seed_budget = 4ull << 20;
         const uint64_t decode_budget = 256 * 3 * mx;
+        {
+            auto options = inputs.tier_policy();
+            options.safety_blocks = 0;
+            tier t(decode_budget, options, nullptr, -1, seed_budget);
+            t.declare(bounded_layout.c);
+            t.preload_slots();
+            auto requests = std::vector<ssd_vram_request>(17, r);
+            for (size_t i = 0; i < requests.size(); ++i) { requests[i].expert = int32_t(i); }
+            std::vector<int> slots(requests.size());
+            t.begin(22, 0, false);
+            t.reserve_prefill_engine(16);
+            t.sink_seed_routes.assign(requests.size(), 2);
+            t.sink_seed_routes.front() = t.sink_seed_routes.back() = 1;
+            t.prepare_prefill(requests.data(), int(requests.size()), slots.data());
+            require(!t.table && !t.has_storage() && !t.malloc_calls,
+                    "a dispersed first-pass route union allocated a prefill pool");
+            t.begin(22, 0, false);
+            t.reserve_prefill_engine(32);
+            t.sink_seed_routes = {32};
+            t.prepare_prefill(&r, 1, slots.data());
+            require(!t.table && !t.has_storage() && !t.malloc_calls,
+                    "a later pass retried a declined prefill pool");
+        }
         for (uint64_t failure : {0u, 1u, 2u}) {
             auto options = inputs.tier_policy();
             options.safety_blocks = 0;
@@ -372,6 +395,10 @@ int main() {
                 t.finish(output.data(), 256);
             } else {
                 require(t.slot_locations.size() == 32 && t.seeds.size() == 1, "prompt did not reserve a partial pool");
+                size_t charged = 0;
+                for (const auto & block : t.blocks) { charged += ssd::gpu::device_pages(block.bytes); }
+                require(charged <= t.seed_trial_limit && t.seed_trial_limit <= seed_budget && t.seed_trial_limit <= decode_budget / 4,
+                        "page-rounded prefill pool exceeded a budget cap");
                 require(t.seed_budget_remaining == t.capacity_bytes - 3 * mx, "seed did not charge its aligned slot bytes");
                 std::vector<char> role_data(mx, char(0x5a));
                 const void * roles[3] = {role_data.data(), role_data.data(), role_data.data()};
@@ -389,8 +416,8 @@ int main() {
                 t.finish_prefill(grouped_output.data(), 256, nullptr);
                 require(t.seed_bytes == 3 * mx, "the ordinary GPU upload did not land in the seed slot");
                 prepare(16);
-                require(slot >= 0 && t.seeds_published == 1, "repeated group did not receive its published seed");
-                t.cancel_prefill();
+                require(slot < 0 && !t.prefill_live && t.seeds_published == 1,
+                        "a provisional seed changed placement in a later pass of the first prompt");
                 tier peer(decode_budget, options, nullptr, -1, seed_budget);
                 peer.declare(bounded_layout.c);
                 peer.preload_slots();

@@ -324,6 +324,15 @@ int main() { try {
         require(quota(8,2,2,16384,8192)==2,"larger layout exceeded the upload allowance");
         require(quota(8,2,2,4095,4096)==0,"upload allowance rounded up a slot");
         require(quota(2,4,1,16384,4096)==1,"a small pool could not seed with decode headroom");
+        const auto amortizes = vram_slot_table::prefill_seed_amortizes_upload;
+        require(!amortizes({}) && !amortizes({0, 0}),"empty routing justified speculative allocation");
+        require(!amortizes({1, 1, 1, 4}),"a hot expert masked a dispersed route union");
+        require(amortizes({1, 1, 2, 4}) && amortizes({0, 2, 2}),"repeated rows did not reach the admission boundary");
+        const auto limit = vram_slot_table::prefill_seed_byte_limit;
+        require(limit(10, 100, 200, 20) == 10,"explicit seed cap did not limit early allocation");
+        require(limit(50, 100, 200, 20) == 25,"decode budget did not limit early allocation");
+        require(limit(50, 100, 31, 20) == 2,"live headroom did not limit early allocation");
+        require(limit(50, 100, 18, 20) == 0,"VRAM reserve underflow allowed early allocation");
         // layer 3's experts take its two slots; layer 1's fill the four small ones, then evict among them though the
         // big ones are free
         t.next_token();

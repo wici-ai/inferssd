@@ -441,6 +441,22 @@ public:
         const size_t decode_slots = std::min(class_layers, free / 2);
         return size_t(std::min<uint64_t>((free - decode_slots) / unplanned, remaining_bytes / slot_bytes));
     }
+    static bool prefill_seed_amortizes_upload(const std::vector<int32_t> & routes) {
+        uint64_t routed_rows = 0;
+        uint64_t experts = 0;
+        for (const auto count : routes) {
+            if (count > 0) {
+                routed_rows += uint64_t(count);
+                ++experts;
+            }
+        }
+        // Each weight triplet costs the same to fetch within one layer. Require
+        // at least two routed rows per triplet on average before opening a pool.
+        return experts && routed_rows / experts >= 2;
+    }
+    static uint64_t prefill_seed_byte_limit(uint64_t requested, uint64_t budget, uint64_t free, uint64_t reserve) {
+        return free > reserve ? std::min({requested, budget / 4, (free - reserve) / 4}) : 0;
+    }
     // Seeds the decode after their prompt never selected: prompt heat of a request that is over. Before the next
     // prompt's seeds each becomes what a preload is: it keeps its expert, held and found by a lookup, and the next
     // prompt's seeds and decode's misses take its slot as if it were empty (available, prepare). So the next prompt
