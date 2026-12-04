@@ -541,17 +541,23 @@ struct vk_tier {
         return lo;
     }
 
-    void report(const char * reason) const {
+    void report(const char * reason) {
+        ssd_vram_host_costs c = {};
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            costs2(c);
+        }
         GGML_LOG_INFO("[ssd_vk_vram] reason=%s device=%d rebar=%d slots=%zu blocks=%zu capacity_bytes=%llu "
             "hits=%llu cpu_requests=%llu uploads=%llu upload_bytes=%llu upload_us=%.0f compute_us=%.0f "
-            "evictions=%llu admitted=%llu compaction_moves=%llu\n",
+            "evictions=%llu admitted=%llu compaction_moves=%llu resident_call_us=%.1f resident_expert_us=%.1f\n",
             reason, device, int(is_rebar), slot_locations.size(), blocks.size(),
             (unsigned long long) capacity_bytes, (unsigned long long) gpu_hits,
             (unsigned long long) cpu_requests, (unsigned long long) uploads,
             (unsigned long long) upload_bytes, upload_us, compute_us,
             (unsigned long long) (table ? table->evictions : 0),
             (unsigned long long) (table ? table->admitted : 0),
-            (unsigned long long) compaction_moves);
+            (unsigned long long) compaction_moves,
+            c.resident_call_us, c.resident_expert_us);
     }
 
     // ---- Layout declaration & op support check ----
@@ -3134,12 +3140,21 @@ struct vk_tier {
         }
     }
 
+    // Anchor the resident decode line to Vulkan's fixed per-call overhead (~120 us for graph build,
+    // submit, readback, and sync) rather than a fixed per-expert slope, so low-variance high-residency
+    // decode calls on slower or larger expert formats do not inflate resident_call_us into a phantom intercept.
     void costs2(ssd_vram_host_costs & c) {
         c = {};
         ssd_prefill_fit r;
         for (const auto & x : resident_calls.s) { r.add(x.first, x.second); }
         double a = 0.0, b = 0.0;
-        ssd_prefill_fit_line(r, 150.0, 20.0, a, b);
+        if (r.n >= 1.0) {
+            const double mean_x = r.x / r.n;
+            const double mean_y = std::max(0.0, r.t / r.n);
+            const double call_prior = std::min(120.0, 0.5 * mean_y);
+            const double slope_prior = mean_x > 0.0 ? std::max(0.0, mean_y - call_prior) / mean_x : 20.0;
+            ssd_prefill_fit_line(r, call_prior, slope_prior, a, b);
+        }
         c.resident_call_us = a;
         c.resident_expert_us = b;
         double pmb = 0.0, pus = 0.0;

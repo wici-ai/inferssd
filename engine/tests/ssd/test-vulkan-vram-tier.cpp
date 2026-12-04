@@ -719,7 +719,61 @@ int main() {
         provider->api->destroy(mtier);
     }
 
-    std::printf("VULKAN_VRAM_TIER_PASS prefill_rel_l2=%.6f copy_gbps=%.2f\n",
-        pre_err, costs.pageable_us_per_mb > 0.0 ? 1e3 / costs.pageable_us_per_mb : 0.0);
+    // ---- Test 8: Constant high-residency decode calls keep costs2 anchored on fixed call overhead ----
+    ssd_vram_host_costs const8_costs = {};
+    {
+        ssd::gpu::testing::tier_options c8_opts = opts;
+        c8_opts.max_slots = 32;
+        c8_opts.elastic = false;
+        c8_opts.watermark = false;
+        c8_opts.async_upload = false;
+        c8_opts.deferred_upload = false;
+        void * ctier = provider->testing->create(64ull << 20, &c8_opts, err, sizeof(err));
+        if (!ctier) { fail(err); }
+        if (provider->api->declare(ctier, &layout.c, err, sizeof(err))) { fail(err); }
+
+        std::vector<ssd_vram_request> c8_reqs;
+        c8_reqs.reserve(8);
+        for (int e = 0; e < 8; ++e) {
+            c8_reqs.push_back(make_request(0, e, 0.125f, up0_bytes, gate0_bytes, down0_bytes));
+        }
+        std::vector<int> c8_slots(8, -1);
+        std::vector<float> c8_out(8 * size_t(latent), 0.0f);
+        if (provider->api->begin(ctier, 1, 1, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(ctier, c8_reqs.data(), 8, c8_slots.data(), err, sizeof(err))) { fail(err); }
+        for (int e = 0; e < 8; ++e) {
+            if (provider->api->admit(ctier, &c8_reqs[size_t(e)], role0(e, 0), role0(e, 1), role0(e, 2), 0, err, sizeof(err))) {
+                fail(err);
+            }
+        }
+        if (provider->api->finish(ctier, c8_out.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+
+        for (int iter = 0; iter < 16; ++iter) {
+            if (provider->api->begin(ctier, 1, uint64_t(iter + 2), 1, err, sizeof(err))) { fail(err); }
+            if (provider->format->prepare(ctier, c8_reqs.data(), 8, c8_slots.data(), err, sizeof(err))) { fail(err); }
+            for (int e = 0; e < 8; ++e) {
+                if (c8_slots[size_t(e)] < 0) { fail("expected all 8 experts resident in constant-k costs2 test"); }
+            }
+            if (provider->format->launch(ctier, x_input.data(), size_t(latent) * sizeof(float), &act_swiglu, err, sizeof(err))) {
+                fail(err);
+            }
+            if (provider->api->finish(ctier, c8_out.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        }
+        provider->host->costs2(ctier, &const8_costs);
+        const double pred8 = const8_costs.resident_call_us + 8.0 * const8_costs.resident_expert_us;
+        if (!std::isfinite(const8_costs.resident_call_us) || !std::isfinite(const8_costs.resident_expert_us) ||
+                !(const8_costs.resident_call_us > 0.0) || !(const8_costs.resident_expert_us > 0.0) ||
+                const8_costs.resident_call_us > 120.0 + 1e-6 ||
+                const8_costs.resident_call_us > 0.5 * pred8 + 1e-6) {
+            std::fprintf(stderr, "const8 costs2 call_us=%.2f expert_us=%.2f pred8=%.2f\n",
+                const8_costs.resident_call_us, const8_costs.resident_expert_us, pred8);
+            fail("constant-k costs2 fit inflated resident_call_us or collapsed slope");
+        }
+        provider->api->destroy(ctier);
+    }
+
+    std::printf("VULKAN_VRAM_TIER_PASS prefill_rel_l2=%.6f copy_gbps=%.2f const8_call_us=%.1f const8_expert_us=%.1f\n",
+        pre_err, costs.pageable_us_per_mb > 0.0 ? 1e3 / costs.pageable_us_per_mb : 0.0,
+        const8_costs.resident_call_us, const8_costs.resident_expert_us);
     return 0;
 }
