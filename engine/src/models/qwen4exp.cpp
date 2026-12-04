@@ -11,7 +11,8 @@
 // fused-op probes decide the same for the hyper connection ops and the top-k mask; its lightning indexer stays fused
 // and runs on the CPU there.
 bool llm_build_qwen4exp::fused_supported(const ggml_tensor * op, int il) const {
-    return ggml_backend_dev_supports_op(model.dev_layer(il), op);
+    ggml_backend_dev_t dev = il >= 0 ? model.dev_layer(il) : model.dev_output();
+    return dev && ggml_backend_dev_supports_op(dev, op);
 }
 
 // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
@@ -31,9 +32,10 @@ ggml_tensor * llm_build_qwen4exp::build_hc_mix(
 
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [hc_dim] gamma
     // the converter folded each gamma to (1 + w)
+    // multiply before flattening so RMS_NORM + MUL fuses on GPU backends
     ggml_tensor * xn = ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps);
+    xn = ggml_mul(ctx0, xn, ggml_reshape_2d(ctx0, w_norm, n_embd, hc));
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
-    xn = ggml_mul(ctx0, xn, w_norm);
     cb(xn, "hc_norm", il);
 
     ggml_tensor * lo;
@@ -55,7 +57,7 @@ ggml_tensor * llm_build_qwen4exp::build_hc_mix(
     cb(gate, "hc_gate", il);
 
     ggml_tensor * mixed = nullptr;
-    if (cparams.ssd_hc_fused && il >= 0) {
+    if (cparams.ssd_hc_fused) {
         // sigmoid gate and mean over the streams in one op
         mixed = ggml_dsv4_hc_pre_gated(ctx0,
                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
@@ -1069,12 +1071,13 @@ ggml_tensor * llm_build_qwen4exp::build_conv_state_at(
             conv_input->nb[1], conv_input->nb[2],
             ggml_row_size(conv_input->type, conv_input->ne[0] - state_cols));
 
-    ggml_tensor * dst = ggml_view_2d(ctx0, conv_states_all,
-            state_cols * channels, n_seqs,
+    ggml_tensor * dst = ggml_view_3d(ctx0, conv_states_all,
+            state_cols, channels, n_seqs,
+            ggml_row_size(conv_states_all->type, state_cols),
             conv_states_all->nb[1],
             kv_head * row_size);
 
-    ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_cont(ctx0, tail), dst));
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, dst));
     // a draft's verification leaves its earlier tokens' histories as rollback planes
     build_conv_planes(inp, conv_states_all, conv_input, state_cols, channels);
 
@@ -1095,8 +1098,7 @@ ggml_tensor * llm_build_qwen4exp::build_mtp_input(
     cb(e, "mtp_enorm", il);
 
     ggml_tensor * hn = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, h, n_embd, hc, nt), hparams.f_norm_rms_eps);
-    hn = ggml_mul(ctx0, ggml_reshape_2d(ctx0, hn, n_embd*hc, nt), nextn.hnorm);
-    hn = ggml_reshape_3d(ctx0, hn, n_embd, hc, nt);
+    hn = ggml_mul(ctx0, hn, ggml_reshape_2d(ctx0, nextn.hnorm, n_embd, hc));
     cb(hn, "mtp_hnorm", il);
 
     ggml_tensor * cur = build_lora_mm(nextn.eh_proj, ggml_concat(ctx0, e, hn, 0)); // [n_embd, hc, nt]
@@ -1134,7 +1136,7 @@ ggml_tensor * llm_build_qwen4exp::build_mtp_h_prev(
     for (int64_t j = 0; j < n_planes; ++j) {
         ggml_tensor * src = ggml_view_2d(ctx0, rows, n_h, n_seqs, rows->nb[2], (n_seq_tokens - j) * rows->nb[1]);
         ggml_tensor * dst = ggml_view_2d(ctx0, states_all, n_h, n_seqs, row_size, (size_t(j) * size + head) * row_size);
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_cont(ctx0, src), dst));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
     }
 
     ggml_tensor * h_prev = ggml_view_3d(ctx0, rows, n_h, n_seq_tokens, n_seqs, rows->nb[1], rows->nb[2], 0);
@@ -1246,9 +1248,8 @@ ggml_tensor * llm_build_qwen4exp::build_ple(
     auto grouped_norm = [&](ggml_tensor * x, ggml_tensor * w) {
         ggml_tensor * t = ggml_reshape_3d(ctx0, x, n_embd, hc, n_tokens);
         t = ggml_rms_norm(ctx0, t, hparams.f_norm_rms_eps);
-        t = ggml_reshape_2d(ctx0, t, hc_dim, n_tokens);
-        t = ggml_mul(ctx0, t, w);
-        return ggml_reshape_3d(ctx0, t, n_embd, hc, n_tokens);
+        t = ggml_mul(ctx0, t, ggml_reshape_2d(ctx0, w, n_embd, hc));
+        return t;
     };
 
     key = grouped_norm(key, model.layers[il].ple_norm_key);

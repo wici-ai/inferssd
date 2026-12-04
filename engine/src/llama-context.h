@@ -464,6 +464,11 @@ private:
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
 
+    // Optional quantized copy of target->output for faster DFlash draft lm_head projection
+    // (lossless: drafted tokens are still verified against the untouched target model).
+    ggml_context_ptr        dflash_output_ctx;
+    ggml_backend_buffer_ptr dflash_output_buf;
+
     // training
     ggml_opt_context_t opt_ctx = nullptr;
 
@@ -482,6 +487,40 @@ private:
 
     llm_graph_result_ptr gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
+
+    struct cached_graph_entry {
+        llm_graph_result_ptr      res;
+        ggml_backend_sched_plan_t plan     = nullptr;
+        uint32_t                  n_tokens = 0;
+
+        cached_graph_entry() = default;
+        cached_graph_entry(llm_graph_result_ptr r, ggml_backend_sched_plan_t p, uint32_t nt) :
+            res(std::move(r)), plan(p), n_tokens(nt) {}
+        cached_graph_entry(cached_graph_entry && o) noexcept :
+            res(std::move(o.res)), plan(o.plan), n_tokens(o.n_tokens) { o.plan = nullptr; o.n_tokens = 0; }
+        cached_graph_entry & operator=(cached_graph_entry && o) noexcept {
+            if (this != &o) {
+                ggml_backend_sched_plan_free(plan);
+                res = std::move(o.res);
+                plan = o.plan;
+                n_tokens = o.n_tokens;
+                o.plan = nullptr;
+                o.n_tokens = 0;
+            }
+            return *this;
+        }
+        ~cached_graph_entry() { ggml_backend_sched_plan_free(plan); }
+        cached_graph_entry(const cached_graph_entry &) = delete;
+        cached_graph_entry & operator=(const cached_graph_entry &) = delete;
+    };
+    static constexpr size_t   GF_CACHE_MAX_ENTRIES = 16;
+    static constexpr uint32_t GF_CACHE_MAX_TOKENS  = 16;
+    std::vector<cached_graph_entry> gf_cache;
+    uint32_t                        gf_res_prev_n_tokens = 0;
+    void clear_gf_cache() noexcept {
+        gf_cache.clear();
+        gf_res_prev_n_tokens = 0;
+    }
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

@@ -32,6 +32,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 //
@@ -372,7 +373,97 @@ llama_context::llama_context(
                 }
             };
             if (!model.tok_embd && target) { check_borrowed_buffer(target->tok_embd, "embedding"); }
-            if (!model.output   && target) { check_borrowed_buffer(target->output,   "output");    }
+            if (!model.output   && target) {
+                check_borrowed_buffer(target->output, "output");
+                const ggml_tensor * tgt_out = target->output;
+                if (tgt_out && tgt_out->buffer && tgt_out->ne[0] % 32 == 0 &&
+                        ggml_nbytes(tgt_out) >= (128u << 20)) {
+                    const enum ggml_type src_type = tgt_out->type;
+                    const bool wide_type =
+                        src_type == GGML_TYPE_Q8_0 || src_type == GGML_TYPE_F16 ||
+                        src_type == GGML_TYPE_BF16 || src_type == GGML_TYPE_F32;
+                    ggml_backend_dev_t out_dev =
+                        ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tgt_out->buffer));
+                    const size_t src_row_bytes = ggml_row_size(src_type, tgt_out->ne[0]);
+                    if (wide_type && out_dev &&
+                            ggml_backend_dev_type(out_dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+                            tgt_out->nb[1] == src_row_bytes) {
+                        const enum ggml_type dst_type = GGML_TYPE_Q4_0;
+                        const auto * src_traits = ggml_get_type_traits(src_type);
+                        const auto * dst_traits = ggml_get_type_traits(dst_type);
+                        ggml_backend_buffer_type_t out_buft = ggml_backend_dev_buffer_type(out_dev);
+                        const bool out_buft_supported = out_buft && std::any_of(backends.begin(), backends.end(),
+                                [out_buft](const ggml_backend_ptr & b) {
+                                    return ggml_backend_supports_buft(b.get(), out_buft);
+                                });
+                        if ((src_type == GGML_TYPE_F32 || src_traits->to_float) &&
+                                dst_traits->from_float_ref && out_buft_supported) {
+                            const int64_t t0 = ggml_time_us();
+                            struct ggml_init_params gparams = {
+                                /*.mem_size   =*/ ggml_tensor_overhead() * 2,
+                                /*.mem_buffer =*/ nullptr,
+                                /*.no_alloc   =*/ true,
+                            };
+                            ggml_context_ptr ctx_q4(ggml_init(gparams));
+                            ggml_tensor * q4 = ggml_new_tensor_2d(ctx_q4.get(), dst_type, tgt_out->ne[0], tgt_out->ne[1]);
+                            ggml_set_name(q4, "dflash.output.q4");
+                            ggml_backend_buffer_ptr buf_q4(ggml_backend_alloc_ctx_tensors_from_buft(ctx_q4.get(), out_buft));
+                            if (buf_q4) {
+                                const int64_t ne0 = tgt_out->ne[0];
+                                const int64_t ne1 = tgt_out->ne[1];
+                                const size_t dst_row_bytes = ggml_row_size(dst_type, ne0);
+                                const int64_t chunk_rows = 16384;
+                                std::vector<uint8_t> src_buf((size_t) std::min(ne1, chunk_rows) * src_row_bytes);
+                                std::vector<uint8_t> dst_buf((size_t) std::min(ne1, chunk_rows) * dst_row_bytes);
+                                const int n_threads = std::min<int>(8, std::max<int>(1, cparams.n_threads_batch));
+                                for (int64_t row0 = 0; row0 < ne1; row0 += chunk_rows) {
+                                    const int64_t nrows = std::min(chunk_rows, ne1 - row0);
+                                    ggml_backend_tensor_get(tgt_out, src_buf.data(),
+                                            (size_t) row0 * src_row_bytes, (size_t) nrows * src_row_bytes);
+                                    auto worker = [&](int tid) {
+                                        const int64_t r0 = (nrows * tid) / n_threads;
+                                        const int64_t r1 = (nrows * (tid + 1)) / n_threads;
+                                        std::vector<float> f32_row(src_type == GGML_TYPE_F32 ? 0 : (size_t) ne0);
+                                        for (int64_t r = r0; r < r1; ++r) {
+                                            const uint8_t * srow = src_buf.data() + (size_t) r * src_row_bytes;
+                                            uint8_t       * drow = dst_buf.data() + (size_t) r * dst_row_bytes;
+                                            const float   * f32  = nullptr;
+                                            if (src_type == GGML_TYPE_F32) {
+                                                f32 = reinterpret_cast<const float *>(srow);
+                                            } else {
+                                                src_traits->to_float(srow, f32_row.data(), ne0);
+                                                f32 = f32_row.data();
+                                            }
+                                            dst_traits->from_float_ref(f32, drow, ne0);
+                                        }
+                                    };
+                                    if (n_threads <= 1) {
+                                        worker(0);
+                                    } else {
+                                        std::vector<std::thread> threads;
+                                        threads.reserve(n_threads);
+                                        for (int t = 0; t < n_threads; ++t) {
+                                            threads.emplace_back(worker, t);
+                                        }
+                                        for (auto & th : threads) {
+                                            th.join();
+                                        }
+                                    }
+                                    ggml_backend_tensor_set(q4, dst_buf.data(),
+                                            (size_t) row0 * dst_row_bytes, (size_t) nrows * dst_row_bytes);
+                                }
+                                dflash_output_ctx = std::move(ctx_q4);
+                                dflash_output_buf = std::move(buf_q4);
+                                cparams.dflash_output = q4;
+                                LLAMA_LOG_INFO("%s: quantized shared draft output head %s -> %s (%.1f MiB -> %.1f MiB) in %.1f ms\n",
+                                        __func__, ggml_type_name(src_type), ggml_type_name(dst_type),
+                                        ggml_nbytes(tgt_out) / 1048576.0, ggml_nbytes(q4) / 1048576.0,
+                                        (ggml_time_us() - t0) / 1000.0);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if (ssd_runtime) {
@@ -520,6 +611,7 @@ llama_context::llama_context(
                     ggml_backend_sched_reset(sched.get());
                 }
                 if (gf_res_prev) { gf_res_prev->reset(); }
+                clear_gf_cache();
                 sched_need_reserve = true;
                 // Where decode runs each node was recorded for the cache's old storage: a spilled layer is written on
                 // the CPU and read through staging, a restored one on its device again. A prompt graph is compared with
@@ -732,6 +824,7 @@ llama_context::~llama_context() {
     }
     // Graph nodes borrow this context's runtime. Complete their work before
     // releasing cache pages, worker threads, and the backend API pointers.
+    clear_gf_cache();
     if (cpu_sink_runtime) {
         if (sched) { synchronize(); }
         cpu_sink_runtime.reset();
@@ -1135,6 +1228,7 @@ void llama_context::hold_dense_layers() {
             homes->pinned_bytes() / 1073741824.0, free / 1073741824.0, keep / 1073741824.0);
     // the graph reserved before read the matrices in host memory and placed their copies in the ring just freed
     if (gf_res_prev) { gf_res_prev->reset(); }
+    clear_gf_cache();
     sched_need_reserve = true;
     sched_reserve();
 }
@@ -1161,6 +1255,7 @@ bool llama_context::give_dense_layers(size_t bytes) {
             homes->pinned_bytes() / 1073741824.0);
     // the graphs split before read the given-back matrices in the device
     if (gf_res_prev) { gf_res_prev->reset(); }
+    clear_gf_cache();
     sched_need_reserve = true;
     return true;
 }
@@ -1188,6 +1283,7 @@ void llama_context::pin_dense_layers() {
     // the graphs split before stream the matrices from where they were
     if (pinned && gf_res_prev) {
         gf_res_prev->reset();
+        clear_gf_cache();
     }
 }
 
@@ -1733,6 +1829,7 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
 }
 
 void llama_context::make_scheduler(size_t max_nodes) {
+    clear_gf_cache();
     gf_res_prev.reset(new llm_graph_result(max_nodes));
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
 
@@ -1750,6 +1847,7 @@ void llama_context::drop_scheduler() {
         synchronize();
         dense_graph_cache_end_phase();
     }
+    clear_gf_cache();
     gf_res_prev.reset();
     gf_res_reserve.reset();
     sched.reset();
@@ -1872,6 +1970,7 @@ bool llama_context::memory_update(bool optimize) {
         // TODO: change the mctx->apply() to return information if a graph reserve is needed
         //       reset the graph result only if the memory module did reset the scheduler
         gf_res_prev->reset();
+        clear_gf_cache();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -2218,6 +2317,7 @@ void llama_context::set_embeddings(bool value) {
             synchronize();
             dense_graph_cache_end_phase();
         }
+        clear_gf_cache();
         gf_res_prev.reset();
         gf_res_reserve.reset();
         sched.reset();
@@ -2425,47 +2525,86 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else {
-        res->reset();
-
-        ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
-
-        //const auto t_start_us = ggml_time_us();
-
-        gf = model.build_graph(gparams);
-
-        //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
-
-        if (!gf) {
-            LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
-            ret = GGML_STATUS_FAILED;
-            return nullptr;
+        bool cache_hit = false;
+        const bool can_use_gf_cache = !graph_reuse_disable && !cpu_sink_runtime && !cparams.pipeline_parallel;
+        if (can_use_gf_cache && !gf_cache.empty()) {
+            for (size_t ci = gf_cache.size(); ci-- > 0;) {
+                if (gf_cache[ci].res->can_reuse(gparams)) {
+                    // Synchronize before switching to another plan that shares sched->galloc buffers.
+                    ggml_backend_sched_synchronize(sched.get());
+                    if (ggml_backend_sched_plan_swap(sched.get(), gf_cache[ci].plan)) {
+                        std::swap(gf_res_prev, gf_cache[ci].res);
+                        std::swap(gf_res_prev_n_tokens, gf_cache[ci].n_tokens);
+                        if (gf_cache[ci].n_tokens == 0 || gf_cache[ci].n_tokens > GF_CACHE_MAX_TOKENS) {
+                            gf_cache.erase(gf_cache.begin() + (ptrdiff_t) ci);
+                        } else if (ci + 1 < gf_cache.size()) {
+                            cached_graph_entry tmp = std::move(gf_cache[ci]);
+                            gf_cache.erase(gf_cache.begin() + (ptrdiff_t) ci);
+                            gf_cache.push_back(std::move(tmp));
+                        }
+                        res = gf_res_prev.get();
+                        gf  = res->get_gf();
+                        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+                        res->prefetch_inputs(&ubatch);
+                        n_reused++;
+                        cache_hit = true;
+                    } else {
+                        clear_gf_cache();
+                    }
+                    break;
+                }
+            }
         }
 
-        // The managed scheduler cannot grow implicitly. Reserve the real graph
-        // under the same admission path used for worst-case load-time graphs.
-        // The input rows' reads go out once the graph has its room and before its buffers are allocated: the rows
-        // land in room the caches gave back, and the reads overlap the allocation.
-        const auto prefetch = [&]() { res->prefetch_inputs(&ubatch); };
-        bool allocated = false;
-        if (cpu_sink_runtime) {
-            allocated = reserve_compute_graph(gf, prompt_pass, prefetch,
-                    prompt_pass && cpu_prefill_reserve_pending ? ubatch.n_tokens : 0, res) &&
-                ggml_backend_sched_alloc_prepared(sched.get(), gf);
-        } else {
-            prefetch();
-            allocated = ggml_backend_sched_alloc_graph(sched.get(), gf);
-        }
-        if (!allocated) {
-            LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
-            // A refused graph is still parameterized but has no valid storage.
-            // Drain before dropping metadata and prevent same-shape reuse on a
-            // later request after resource pressure has been relieved.
-            ggml_backend_sched_synchronize(sched.get());
-            ggml_backend_sched_reset(sched.get());
+        if (!cache_hit) {
+            if (can_use_gf_cache && gf_res_prev_n_tokens > 0 && gf_res_prev_n_tokens <= GF_CACHE_MAX_TOKENS) {
+                ggml_backend_sched_synchronize(sched.get());
+                if (ggml_backend_sched_plan_t detached = ggml_backend_sched_plan_detach(sched.get())) {
+                    if (gf_cache.size() >= GF_CACHE_MAX_ENTRIES) {
+                        gf_cache.erase(gf_cache.begin());
+                    }
+                    gf_cache.emplace_back(std::move(gf_res_prev), detached, gf_res_prev_n_tokens);
+                    gf_res_prev.reset(new llm_graph_result(sched_max_nodes));
+                    gf_res_prev_n_tokens = 0;
+                    res = gf_res_prev.get();
+                }
+            }
+
             res->reset();
-            ret = GGML_STATUS_ALLOC_FAILED;
-            return nullptr;
+            gf_res_prev_n_tokens = 0;
+
+            ggml_backend_sched_reset(sched.get());
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+            const auto gparams_build = graph_params(res, ubatch, mctx, gtype);
+            gf = model.build_graph(gparams_build);
+
+            if (!gf) {
+                LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
+                ret = GGML_STATUS_FAILED;
+                return nullptr;
+            }
+
+            const auto prefetch = [&]() { res->prefetch_inputs(&ubatch); };
+            bool allocated = false;
+            if (cpu_sink_runtime) {
+                allocated = reserve_compute_graph(gf, prompt_pass, prefetch,
+                        prompt_pass && cpu_prefill_reserve_pending ? ubatch.n_tokens : 0, res) &&
+                    ggml_backend_sched_alloc_prepared(sched.get(), gf);
+            } else {
+                prefetch();
+                allocated = ggml_backend_sched_alloc_graph(sched.get(), gf);
+            }
+            if (!allocated) {
+                LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+                ggml_backend_sched_synchronize(sched.get());
+                ggml_backend_sched_reset(sched.get());
+                res->reset();
+                clear_gf_cache();
+                ret = GGML_STATUS_ALLOC_FAILED;
+                return nullptr;
+            }
+            gf_res_prev_n_tokens = ubatch.n_tokens;
         }
     }
     if (prompt_pass && cpu_prefill_reserve_pending) {
@@ -3843,6 +3982,7 @@ ggml_cgraph * llama_context::graph_reserve(
 
     // when the scheduler is reset, we cannot reuse the old graph, so we reset the previous graph result to prevent that
     gf_res_prev->reset();
+    clear_gf_cache();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -5700,6 +5840,7 @@ void llama_context::discard_failed_graph() noexcept {
         ggml_backend_sched_reset(sched.get());
     }
     if (gf_res_prev) { gf_res_prev->reset(); }
+    clear_gf_cache();
     if (gf_res_reserve) { gf_res_reserve->reset(); }
     sched_need_reserve = true;
 }

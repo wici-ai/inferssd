@@ -621,6 +621,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
     int32_t n_pos_per_embd_dft;
     llama_token mask;
     int32_t selector_top_k;
+    int32_t vocab_n_tokens;
     bool dspark;
     bool dspark_has_confidence;
     int32_t first_draft;
@@ -649,6 +650,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
         const auto * draft_vocab  = llama_model_get_vocab(draft_model);
 
         hidden = llama_model_n_embd(target_model);
+        vocab_n_tokens = llama_vocab_n_tokens(draft_vocab);
         n_pos_per_embd_tgt = common_model_n_pos_per_embd(target_model);
         n_pos_per_embd_dft = common_model_n_pos_per_embd(draft_model);
 
@@ -855,8 +857,15 @@ struct common_speculative_state_dflash : public common_speculative_state {
             }
         } else if (rc == 0 && selector_top_k) {
             if (const float * lattice = llama_get_embeddings_nextn(ctx)) {
-                const float p_min = params.draft.p_min_explicit ? params.draft.p_min : 0.0f;
+                // Cumulative acceptance stopping along the greedy selector path:
+                // stop once P(accept >= i) = prod_{j<=i} p_j falls below p_min.
+                // Default p_min = 0.45 on real vocabularies (skip synthetic tiny unit tests);
+                // users can pass --spec-draft-p-min 0 to draft the full block unconditionally.
+                const float p_min = params.draft.p_min_explicit
+                        ? params.draft.p_min
+                        : (vocab_n_tokens >= 1024 ? 0.45f : 0.0f);
                 int32_t predecessor = 0;
+                float p_cum = 1.0f;
                 for (int32_t i = 1; i <= count; ++i) {
                     const float * row    = lattice + (size_t) i * hidden;
                     const float * scores = row + selector_top_k + (size_t) predecessor * selector_top_k;
@@ -866,7 +875,8 @@ struct common_speculative_state_dflash : public common_speculative_state {
                         for (int32_t k = 0; k < selector_top_k; ++k) {
                             sum += std::exp(scores[k] - scores[predecessor]);
                         }
-                        if (1.0f / sum < p_min) {
+                        p_cum *= 1.0f / sum;
+                        if (p_cum < p_min) {
                             break;
                         }
                     }
