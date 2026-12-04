@@ -3,13 +3,63 @@
 
 #include <nlohmann/json.hpp>
 
+#include <memory>
 #include <string>
 #include <vector>
 
 // Texts in which versions or variants of an agent app differ while they tell the model the same, and the one text the
 // server renders for all of them, so that their users share the cached prefix past them (as with the identifiers in
-// identifiers.h). Each known text comes from requests that a named version of the app sent (the tables in
-// app-versions.cpp); a text that differs from the known ones in any way is left as it is.
+// identifiers.h). The descriptions of an app's own tools and skills come from the version the published prefix caches
+// were made from, verified per tool against its JSON schema contract (server_app_texts_of, server_app_texts_tool);
+// the other rules below change what a request has, each for texts that named versions of the app sent (the tables in
+// app-versions.cpp), and leave a text that differs from the known ones in any way as it is.
+
+// The descriptions, schema contracts, and canonical tool order of an app's own tools and skills on one system:
+// app-texts.json (written by scripts/app-texts.py from the requests the published prefix caches were made from).
+struct server_app_texts;
+
+// A matched app profile and the parsed version from the request's User-Agent header.
+struct server_app_match {
+    std::shared_ptr<const server_app_texts> texts;
+    std::vector<long>                       version;
+
+    explicit operator bool() const { return texts != nullptr; }
+};
+
+// Computes the 16-hex SHA-256 contract digest of a tool's JSON schema: all string-valued "description" fields are
+// stripped, object keys and "required" arrays are sorted, and the compact UTF-8 JSON is hashed.
+std::string server_app_schema_sha256(const nlohmann::ordered_json & schema);
+
+// Matches the app and version a User-Agent header names against the loaded profiles (min_version and optional
+// max_version, open-ended when unset; when multiple match, the one with the highest min_version wins), on Windows or,
+// for the other systems, on macOS. Empty match for another app, a version outside the profile's bounds, or a system
+// without texts of the app (the Claude desktop app's Claude mode has texts for macOS only).
+server_app_match server_app_texts_of(const std::string & user_agent, bool windows);
+
+// Watches a prefix-cache directory for external app profile files ("profile-*.json" or "prefix-profile-*.json",
+// schema "inferssd-app-profile 1"). External profiles reload automatically when the directory's modification time
+// changes and are authoritative for any app whose User-Agent pattern they declare (allowing an external max_version
+// cap to override the open-ended built-in table); apps not named by any external profile fall back to the built-in
+// default table. Pass an empty string to stop watching and use the built-in table only.
+void server_app_profiles_use_dir(const std::string & dir);
+
+// Gives a normalized function tool the descriptions the matched profile records for its name, when the tool is known
+// to the profile, allowed for the request's version (per-tool max_version), and its parameter schema matches the
+// profile's schema_sha256 digest. Only description strings (the tool's description and parameter descriptions where the
+// schema already has a string description) change; parameters, types, enums, and required lists stay as sent.
+// Returns true when the tool matched its contract in the profile (even if its own description was left out due to
+// per-computer paths), false otherwise.
+bool server_app_texts_tool(const server_app_match & match, nlohmann::ordered_json & tool);
+
+// Gives a Responses namespace its profile description ("<ns>::") when present and allowed for the matched version.
+void server_app_texts_namespace(const server_app_match & match, const std::string & ns, std::string & description);
+
+// The canonical rendered tool order of the matched app and system, or an empty vector when none is recorded.
+const std::vector<std::string> & server_app_texts_tool_order(const server_app_match & match);
+
+// The description its app's version gives one of the app's own skills, or nullptr: Codex's system skills (those of
+// skills/.system) and Claude Code's own and the Claude desktop app's (server_claude_code_skill_app_has).
+const std::string * server_app_texts_skill(const server_app_match & match, const std::string & name);
 
 // Whether the system blocks of an Anthropic Messages request are Claude Code's: the second one is its identity line,
 // "You are Claude Code, Anthropic's official CLI for Claude."
@@ -33,23 +83,17 @@ void server_unify_claude_code_system(nlohmann::ordered_json & system);
 // 2.1.328 defines max_results as optional, with a default of 5, and takes a call without it as well.
 void server_unify_claude_code_tool(nlohmann::ordered_json & tool);
 
-// The Claude desktop app's agent 2.1.331 (app 7.37095.0) describes two of its scheduled-task tools with sentences on
-// tasks that moved to the cloud (movedToCloud), which a Claude account offers and the third-party gateway profile the
-// WiCi app sets up does not; nothing else in its requests differs from 2.1.330's. An Anthropic tool whose description is
-// 2.1.331's gets 2.1.330's, so that both versions render as 2.1.330. tool is an Anthropic tool.
-void server_unify_claude_desktop_tool(nlohmann::ordered_json & tool);
-
-// Codex's exec_command tool describes its parameter login one way in 0.160 to 0.170 (also in the ChatGPT desktop app)
-// and another in 0.172, which says it differently on macOS and on Windows. The earlier description becomes the 0.172
-// one of the system whose requests the server renders (server_identifier_env::current): Windows', or macOS' on the
-// others. Codex 0.170 and 0.172 have three worktree tools in the namespace mcp__codex_tui that 0.160 lacks
+// Codex 0.170 and 0.172 have three worktree tools in the namespace mcp__codex_tui that 0.160 lacks
 // (create_worktree, get_worktree_creation_status and list_worktrees): a namespace without one gets it, as 0.172 defines
 // it, after the tool it follows there. The ChatGPT desktop app's custom tool exec (namespace functions) lists the
 // JavaScript API of each tool set the app offers it, and some of its conversations' requests lack the section of the
 // Codex app's tools (mcp__codex_app): in a conversation's request (send_message_to_user_async in the namespace), a
 // description that ends with the section clock and lacks it gets it there, as the app sends it on the system whose
-// requests the server renders; the requests that title a conversation keep their exec as sent. tool is a Responses
-// tool.
+// requests the server renders; the requests that title a conversation keep their exec as sent. The app's handoff_thread
+// (namespace mcp__codex_app) lists the hosts it can move a thread to, the computer itself (local) and every WSL
+// distribution or other remote the app knows there, in the description and the values of its parameter
+// destinationHostId and in the JavaScript API exec lists: they keep local only, which every computer has, so the
+// model no longer hands a thread to the others. tool is a Responses tool.
 void server_unify_codex_tool(nlohmann::ordered_json & tool, bool windows);
 
 // Codex and the ChatGPT desktop app offer the tools of the MCP servers and plugins configured on the computer, which

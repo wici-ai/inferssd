@@ -54,14 +54,26 @@ llama_kv_cache_kpool::llama_kv_cache_kpool(
             filter, nullptr, "idx_", n_grow);
     }()) {}
 
-bool llama_kv_cache_kpool::follow(llama_kv_cache & attention) {
+bool llama_kv_cache_kpool::follow(llama_kv_cache & attention, bool restoring) {
     const uint32_t n = attention.get_size();
     cache->trim_cells(n);
-    if (cache->grow_cells(n)) {
+    if (cache->grow_cells(n, restoring)) {
         return true;
     }
     attention.trim_cells(cache->get_size());
     return false;
+}
+
+void llama_kv_cache_kpool::state_admit(const llama_state_rows & rows, llama_kv_cache & attention) {
+    if (rows.count(cache.get()) && !follow(attention, true)) {
+        throw llama_state_capacity_error("no memory for the indexer cache's cells");
+    }
+}
+
+void llama_kv_cache_kpool::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
+        cache->state_check(io, flags);
+    }
 }
 
 void llama_kv_cache_kpool::clear(bool data) {

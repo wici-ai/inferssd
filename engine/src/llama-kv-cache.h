@@ -185,8 +185,10 @@ public:
 
     // whether every stream holding n cells needs more than it has allocated
     bool needs_cells(uint32_t n) const;
+    // the largest used cell count across streams
+    uint32_t max_stream_used() const;
     // allocates n cells a stream (rounded up to n_grow, at most get_size_max()); false when there is no memory for them
-    bool grow_cells(uint32_t n);
+    bool grow_cells(uint32_t n, bool restoring = false);
     // gives back the cells past the first n (rounded up to n_grow) that hold nothing
     void trim_cells(uint32_t n);
 
@@ -195,6 +197,8 @@ public:
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
     void state_read_sinfo(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, slot_info_vec_t * sinfos_out, const slot_info_vec_t * sinfos_in);
 
+    void state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const override;
+    void state_admit(const llama_state_rows & rows, llama_seq_id dest) override;
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
@@ -263,7 +267,7 @@ public:
     // find a slot of kv cells that can hold the ubatch
     // if cont == true, then the slot must be continuous
     // return empty slot_info on failure
-    slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
+    slot_info find_slot(const llama_ubatch & ubatch, bool cont, llama_seq_id replacing = -1) const;
 
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
@@ -436,6 +440,8 @@ private:
 
         std::vector<std::pair<uint32_t, uint32_t>> data; // ranges, from inclusive, to exclusive
     };
+
+    void reserve_state_cells(llama_seq_id dest, uint32_t count);
 
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;

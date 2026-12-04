@@ -62,10 +62,22 @@ The published prefix caches are listed at `https://appapi.wici.ai/versioning/inf
       "model": "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
       "app": "claude-code",
       "app_version": "2.1.328",
+      "kind": "chat",
+      "profile_id": "20261202-e1",
       "tokens": 10592,
       "size": 283085613,
       "sha256": "<64-hex>",
       "url": "https://cdn.wici.ai/apps/inferssd/prefix-cache-<sha256>.prompt"
+    }
+  ],
+  "profiles": [
+    {
+      "engines": ["<40-hex engine commit>", "..."],
+      "profile_id": "20261202-e1",
+      "apps": ["chatgpt-desktop", "claude-code", "claude-cowork", "claude-desktop-code", "codex"],
+      "size": 494190,
+      "sha256": "<64-hex>",
+      "url": "https://cdn.wici.ai/apps/inferssd/prefix-profile-<sha256>.json"
     }
   ]
 }
@@ -74,6 +86,12 @@ The published prefix caches are listed at `https://appapi.wici.ai/versioning/inf
 - `engines` are the engine commits (`inferssd --version --json`, `revision`) the file is published for.
 - `os` is the system the app ran on: an app's prompt names it, in its paths and its tools.
 - `model` is the model's first GGUF file, the one `inferssd serve -m` takes.
+- `kind` (optional) names the request kind (`chat`, `title`, `codex-cli`, `code`, `cowork`) so clients can download
+  chat caches ahead of auxiliary title caches.
+- `profiles` (optional) lists external app compatibility profiles (`schema: "inferssd-app-profile 1"`) synced beside
+  the `.prompt` files in `--prefix-cache DIR`, allowing app compatibility updates and epoch transitions without a new
+  engine release. An empty `engines` list applies to all profile-aware engine revisions; otherwise `engines` pins the
+  profile to those commits (`--profile-engine`).
 - Files are named by their SHA-256 and never change.
 
 The WiCi AI desktop app keeps each local model's prefix-cache directory to the files the list names for the installed engine and
@@ -84,20 +102,28 @@ for an engine published within the last hour, it leaves the directory as it is. 
 ## Making them
 
 A prefix cache is made by running the app's request through a server of the published engine with an empty prompt
-cache: the server saves the state after the shared prefix. The request is the one the app sends on that system with
-the configuration the desktop app gives it, with the user's identifiers already replaced by the server's stand-ins
-(`tools/server/inferssd/identifiers.h`), so the tokens are the ones every user's server renders.
+cache and `--checkpoint-branch-points`: the server saves the state after the shared prefix. The request is the one the
+app sends on that system with the configuration the desktop app gives it, with the user's identifiers already replaced
+by the server's stand-ins (`tools/server/inferssd/identifiers.h`), so the tokens are the ones every user's server
+renders.
 
-The state carries checkpoints where the prompts of other users or setups are likely to part. A sliding-window model,
-such as Gemma 4, keeps one at each group of tools and where the data in the user's context starts. Supported
-Qwen3-Next and Qwen3.5/3.6 hybrid models can keep the point where that data starts during a single-sequence
-text ubatch. A request of the same app and setup that parts there, in the app's other mode or with commands the
-user approved, can resume from that checkpoint. So can one with MCP servers of the user's own: in Codex and ChatGPT
-desktop app requests the server offers their tools as text with that data, at the end of the user's context, and the
-template's tool list at the top of the prompt keeps the tools every user has, the app's own and those of the MCP
-servers another installed app adds, which the server gives every request. The model still calls them as any other
-tool. Codex's list of skills is split the same way: Codex's system skills and the OpenAI plugins the apps bundle stay,
-and the skills the user installed go to the end of the context.
+The state carries checkpoints where the prompts of other users or setups are likely to part: where the tools start,
+where each group of tools ends (a namespace such as the ChatGPT desktop app's `functions` or `collaboration`, an MCP
+server, a run of the app's other tools), and where the data in the user's context starts. A group of fewer than 512
+tokens gets none of its own: resuming at the point before it costs little more. A sliding-window model, such as Gemma
+4, keeps these checkpoints on every server. Supported Qwen3-Next and Qwen3.5/3.6 hybrid models can save a state only
+between prompt batches, and every extra batch reads the model's weights once more. A server keeps the point where the
+context data starts during a single-sequence text ubatch, and the other points only with `--checkpoint-branch-points`,
+which the server that makes the prefix caches runs with. The checkpoints then come with the prefix cache to every
+user, and a request that parts in the middle of the tools resumes at the group before. A request of the same app and
+setup that parts where the context data starts, in the app's other mode or with commands the user approved, can resume
+from that checkpoint. So can one with MCP servers of the user's own: in Codex and ChatGPT desktop app requests the
+server offers their tools as text with that data, at the end of the user's context, and the template's tool list at
+the top of the prompt keeps the tools every user has, the app's own and those of the MCP servers another installed app
+adds, which the server gives every request. The model still calls them as any other tool. Codex's list of skills is
+split the same way: only Codex's system skills stay, and every other skill goes to the end of the context, the
+plugins' too. The ChatGPT desktop app's plugins update on their own, and a plugin of the user's account can take the
+place of one the app bundles, so they differ from one user to the next.
 
 The stand-ins are those of the system the server runs on, so a server renders another system's requests as that
 system's servers do only when told which system they come from. With `INFERSSD_IDENTIFIERS_OS` set to `macos`,
@@ -106,6 +132,20 @@ system's servers do only when told which system they come from. With `INFERSSD_I
 app version describes a tool differently on each system (`tools/server/inferssd/app-versions.h`): set them to the
 folders the app ran with, and a faster machine of any system makes the prefix caches of all of them. Only the state's
 numbers then differ, as between two backends.
+
+The descriptions of an app's own tools and skills come from the version the published prefix caches were made from,
+matched per tool by name and JSON schema contract digest (`schema_sha256`, computed after stripping description
+strings). `scripts/app-texts.py` extracts each app's tool contracts, descriptions, skill descriptions and canonical
+rendered tool order into an `inferssd-app-profile 1` table (`tools/server/inferssd/app-texts.json` as the built-in
+default, or external `profile-*.json` / `prefix-profile-*.json` files synced into `--prefix-cache DIR` and reloaded
+automatically on directory changes). Each app entry sets a `min_version` and an optional `max_version` (unset for
+forward-open compatibility with newer minor updates) plus optional per-tool `max_version` caps. When a request's tool
+matches its `schema_sha256`, its descriptions become the profile's and it stays in canonical tool order; a tool whose
+schema changed or a newly added built-in tool keeps its sent schema and description and moves to the end of the tool
+list after a branch point, preserving the cached prefix for all unchanged tools. Large contiguous tool groups also
+receive intermediate branch points, and per-machine shell lines in Codex and Claude environment blocks move to the end
+alongside the date. Use `scripts/check-app-profile-diff.py` to classify newly captured app versions into L0 (auto
+compatible), L1 (isolated tool additions or schema changes) or L2 (new epoch needed).
 
 For a new engine, each published prefix cache is made again. If the new state differs from the published one by no
 more than two backends differ, the file is kept and the new engine is added to its `engines`; otherwise the new file

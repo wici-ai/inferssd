@@ -407,6 +407,11 @@ extern "C" {
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
 
+    // Control whether an independent GPU compute prefix immediately following a CPU split may execute
+    // asynchronously while the CPU split runs. Enabled by default; callers whose CPU ops also dispatch
+    // work onto the same GPU (such as a VRAM residency tier) can disable it to avoid queue contention.
+    GGML_API void                 ggml_backend_sched_set_cpu_gpu_overlap(ggml_backend_sched_t sched, bool enable);
+
     //
     // Meta backend
     //

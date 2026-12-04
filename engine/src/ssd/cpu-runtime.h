@@ -2,6 +2,7 @@
 
 #include "ggml-cpu/ssd/cpu-sink.h"
 #include "cpu-prefill.h"
+#include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/settings/settings.h"
 #include "ggml-ssd/telemetry/telemetry.h"
 #include "ggml-ssd/store/expert-layout.h"
@@ -413,6 +414,15 @@ struct llama_ssd_executor_group {
     }
 
     bool has_cache() const { return primary().cache_budget || primary().vram_budget; }
+
+    bool uses_gpu_residency_tier() const {
+        for (const auto & executor : executors) {
+            if (executor && executor->vram_budget && executor->services.gpu && executor->services.gpu->residency) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     // the wall time the executors' calls took, in microseconds, as each sums its calls' rows
     double total_us() const {

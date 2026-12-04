@@ -1012,19 +1012,23 @@ template<> inline float4 elu_approx<float4>(float4 x) {
 
 constant short FC_unary_op [[function_constant(FC_UNARY + 0)]];
 constant bool  FC_unary_cnt[[function_constant(FC_UNARY + 1)]];
+constant bool  FC_unary_mul[[function_constant(FC_UNARY + 2)]];
 
 template <typename T0, typename T, typename TC>
 kernel void kernel_unary_impl(
         constant ggml_metal_kargs_unary & args,
         device const char * src0,
+        device const char * src1,
         device       char * dst,
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
 #define FC_OP  FC_unary_op
 #define FC_CNT FC_unary_cnt
+#define FC_MUL FC_unary_mul
 
     device const T0 * src0_ptr;
+    device const T0 * src1_ptr;
     device       T  * dst_ptr;
 
     int i0;
@@ -1033,6 +1037,7 @@ kernel void kernel_unary_impl(
         i0 = tgpig.x;
 
         src0_ptr = (device const T0 *) (src0);
+        src1_ptr = (device const T0 *) (src1);
         dst_ptr  = (device       T  *) (dst);
     } else {
         const int i03 = tgpig.z;
@@ -1043,6 +1048,14 @@ kernel void kernel_unary_impl(
         i0 = k0*ntg.x + tpitg.x;
 
         src0_ptr = (device const T0 *) (src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01);
+        if (FC_MUL) {
+            const int i13 = i03 % args.ne13;
+            const int i12 = i02 % args.ne12;
+            const int i11 = i01 % args.ne11;
+            src1_ptr = (device const T0 *) (src1 + i13*args.nb13 + i12*args.nb12 + i11*args.nb11);
+        } else {
+            src1_ptr = src0_ptr;
+        }
         dst_ptr  = (device       T  *) (dst  + i03*args.nb3  + i02*args.nb2  + i01*args.nb1 );
     }
 
@@ -1056,126 +1069,127 @@ kernel void kernel_unary_impl(
         }
 
         const TC x = (TC) src0_ptr[i0];
+        T out = (T) 0;
 
         if (FC_OP == OP_UNARY_NUM_SCALE) {
-            dst_ptr[i0] = (T) (args.scale * x + args.bias);
+            out = (T) (args.scale * x + args.bias);
         }
 
         if (FC_OP == OP_UNARY_NUM_FILL) {
-            dst_ptr[i0] = (T) args.val;
+            out = (T) args.val;
         }
 
         if (FC_OP == OP_UNARY_NUM_CLAMP) {
-            dst_ptr[i0] = (T) clamp(x, args.min, args.max);
+            out = (T) clamp(x, args.min, args.max);
         }
 
         if (FC_OP == OP_UNARY_NUM_SQR) {
-            dst_ptr[i0] = (T) (x * x);
+            out = (T) (x * x);
         }
 
         if (FC_OP == OP_UNARY_NUM_SQRT) {
-            dst_ptr[i0] = (T) sqrt(x);
+            out = (T) sqrt(x);
         }
 
         if (FC_OP == OP_UNARY_NUM_SIN) {
-            dst_ptr[i0] = (T) sin(x);
+            out = (T) sin(x);
         }
 
         if (FC_OP == OP_UNARY_NUM_COS) {
-            dst_ptr[i0] = (T) cos(x);
+            out = (T) cos(x);
         }
 
         if (FC_OP == OP_UNARY_NUM_LOG) {
-            dst_ptr[i0] = (T) log(x);
+            out = (T) log(x);
         }
 
         if (FC_OP == OP_UNARY_NUM_LEAKY_RELU) {
-            dst_ptr[i0] = (T) (TC(x > 0)*x + TC(x <= 0)*(x * args.slope));
+            out = (T) (TC(x > 0)*x + TC(x <= 0)*(x * args.slope));
         }
 
         if (FC_OP == OP_UNARY_NUM_TANH) {
-            dst_ptr[i0] = (T) precise::tanh(x);
+            out = (T) precise::tanh(x);
         }
 
         if (FC_OP == OP_UNARY_NUM_RELU) {
-            dst_ptr[i0] = (T) fmax(0, x);
+            out = (T) fmax(0, x);
         }
 
         if (FC_OP == OP_UNARY_NUM_SIGMOID) {
-            dst_ptr[i0] = (T) (1 / (1 + exp(-x)));
+            out = (T) (1 / (1 + exp(-x)));
         }
 
         if (FC_OP == OP_UNARY_NUM_GELU) {
-            dst_ptr[i0] = (T) (0.5*x*(1 + precise::tanh(SQRT_2_OVER_PI*x*(1 + GELU_COEF_A*x*x))));
+            out = (T) (0.5*x*(1 + precise::tanh(SQRT_2_OVER_PI*x*(1 + GELU_COEF_A*x*x))));
         }
 
         if (FC_OP == OP_UNARY_NUM_GELU_ERF) {
-            dst_ptr[i0] = (T) (0.5*x*(1 + erf_approx(SQRT_2_INV*x)));
+            out = (T) (0.5*x*(1 + erf_approx(SQRT_2_INV*x)));
         }
 
         if (FC_OP == OP_UNARY_NUM_GELU_QUICK) {
-            dst_ptr[i0] = (T) (x * (1/(1 + exp(GELU_QUICK_COEF*x))));
+            out = (T) (x * (1/(1 + exp(GELU_QUICK_COEF*x))));
         }
 
         if (FC_OP == OP_UNARY_NUM_SILU) {
-            dst_ptr[i0] = (T) (x / (1 + exp(-x)));
+            out = (T) (x / (1 + exp(-x)));
         }
 
         if (FC_OP == OP_UNARY_NUM_ELU) {
-            dst_ptr[i0] = (T) elu_approx(x);
+            out = (T) elu_approx(x);
         }
 
         if (FC_OP == OP_UNARY_NUM_NEG) {
-            dst_ptr[i0] = (T) -x;
+            out = (T) -x;
         }
 
         if (FC_OP == OP_UNARY_NUM_ABS) {
-            dst_ptr[i0] = (T) fabs(x);
+            out = (T) fabs(x);
         }
 
         if (FC_OP == OP_UNARY_NUM_SGN) {
-            dst_ptr[i0] = T(x > 0) - T(x < 0);
+            out = T(x > 0) - T(x < 0);
         }
 
         if (FC_OP == OP_UNARY_NUM_STEP) {
-            dst_ptr[i0] = T(x > 0);
+            out = T(x > 0);
         }
 
         if (FC_OP == OP_UNARY_NUM_HARDSWISH) {
-            dst_ptr[i0] = (T) (x * fmax(0, fmin(1, x/6 + 0.5)));
+            out = (T) (x * fmax(0, fmin(1, x/6 + 0.5)));
         }
 
         if (FC_OP == OP_UNARY_NUM_HARDSIGMOID) {
-            dst_ptr[i0] = (T) fmax(0, fmin(1, x/6 + 0.5));
+            out = (T) fmax(0, fmin(1, x/6 + 0.5));
         }
 
         if (FC_OP == OP_UNARY_NUM_EXP) {
-            dst_ptr[i0] = (T) exp(x);
+            out = (T) exp(x);
         }
 
         if (FC_OP == OP_UNARY_NUM_SOFTPLUS) {
-            dst_ptr[i0] = (T) select(log(1 + exp(x)), x, x > 20);
+            out = (T) select(log(1 + exp(x)), x, x > 20);
         }
 
         if (FC_OP == OP_UNARY_NUM_EXPM1) {
             // TODO: precise implementation
-            dst_ptr[i0] = (T) (exp(x) - 1);
+            out = (T) (exp(x) - 1);
         }
 
         if (FC_OP == OP_UNARY_NUM_FLOOR) {
-            dst_ptr[i0] = (T) floor(x);
+            out = (T) floor(x);
         }
 
         if (FC_OP == OP_UNARY_NUM_CEIL) {
-            dst_ptr[i0] = (T) ceil(x);
+            out = (T) ceil(x);
         }
 
         if (FC_OP == OP_UNARY_NUM_ROUND) {
-            dst_ptr[i0] = (T) round(x);
+            out = (T) round(x);
         }
 
         if (FC_OP == OP_UNARY_NUM_TRUNC) {
-            dst_ptr[i0] = (T) trunc(x);
+            out = (T) trunc(x);
         }
 
         if (FC_OP == OP_UNARY_NUM_XIELU) {
@@ -1184,12 +1198,20 @@ kernel void kernel_unary_impl(
             const TC clamped = fmin(xi, TC(args.val));
             const TC y_pos   = TC(args.scale) * xi * xi + TC(args.bias) * xi;
             const TC y_neg   = (exp(clamped) - TC(1.0f) - xi) * TC(args.slope) + TC(args.bias) * xi;
-            dst_ptr[i0] = (T) (gate * y_pos + (TC(1.0f) - gate) * y_neg);
+            out = (T) (gate * y_pos + (TC(1.0f) - gate) * y_neg);
+        }
+
+        if (FC_MUL) {
+            const int i10 = FC_CNT ? i0 : (args.ne10 == args.ne0 ? i0 : i0 % args.ne10);
+            dst_ptr[i0] = (T) ((TC) out * (TC) src1_ptr[i10]);
+        } else {
+            dst_ptr[i0] = out;
         }
     }
 
 #undef FC_OP
 #undef FC_CNT
+#undef FC_MUL
 }
 
 typedef decltype(kernel_unary_impl<float, float, float>) kernel_unary_t;
@@ -2102,6 +2124,8 @@ template [[host_name("kernel_soft_max_f16_4")]] kernel kernel_soft_max_4_t kerne
 template [[host_name("kernel_soft_max_f32_4")]] kernel kernel_soft_max_4_t kernel_soft_max_4<float4>;
 
 // ref: ggml.c:ggml_compute_forward_ssm_conv_f32
+constant bool  FC_ssm_conv_silu [[function_constant(FC_SSM_CONV + 1)]];
+
 kernel void kernel_ssm_conv_f32_f32(
         constant ggml_metal_kargs_ssm_conv & args,
         device const  void * src0,
@@ -2128,6 +2152,10 @@ kernel void kernel_ssm_conv_f32_f32(
 
     for (int64_t i0 = 0; i0 < nc; ++i0) {
         sumf += s[i0] * c[i0];
+    }
+
+    if (FC_ssm_conv_silu) {
+        sumf = sumf / (1.0f + exp(-sumf));
     }
 
     x[0] = sumf;
@@ -2159,6 +2187,10 @@ kernel void kernel_ssm_conv_f32_f32_4(
 
     for (int64_t i0 = 0; i0 < nc/4; ++i0) {
         sumf += dot(s[i0], c[i0]);
+    }
+
+    if (FC_ssm_conv_silu) {
+        sumf = sumf / (1.0f + exp(-sumf));
     }
 
     x[0] = sumf;
@@ -2210,6 +2242,10 @@ kernel void kernel_ssm_conv_f32_f32_batched(
         sumf += s[i0] * c[i0];
     }
 
+    if (FC_ssm_conv_silu) {
+        sumf = sumf / (1.0f + exp(-sumf));
+    }
+
     x[0] = sumf;
 }
 
@@ -2253,6 +2289,10 @@ kernel void kernel_ssm_conv_f32_f32_batched_4(
     float sumf = 0.0f;
     for (int64_t i0 = 0; i0 < nc/4; ++i0) {
         sumf += dot(s[i0], c[i0]);
+    }
+
+    if (FC_ssm_conv_silu) {
+        sumf = sumf / (1.0f + exp(-sumf));
     }
 
     x[0] = sumf;
@@ -3106,6 +3146,317 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_t;
 
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_t kernel_top_k_mask<float>;
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_t kernel_top_k_mask<half>;
+
+// GGML_OP_LIGHTNING_INDEXER
+// K_TYPE: 0=F32, 1=F16, 2=BF16, 3=Q8_0
+template<int K_TYPE>
+static inline float li_load_k1(device const char * k_row, int d) {
+    if (K_TYPE == 0) {
+        return ((device const float *) k_row)[d];
+    } else if (K_TYPE == 1) {
+        return float(((device const half *) k_row)[d]);
+    } else if (K_TYPE == 2) {
+        return as_type<float>(uint32_t(((device const uint16_t *) k_row)[d]) << 16);
+    } else {
+        device const block_q8_0 * blk = (device const block_q8_0 *) k_row + (d >> 5);
+        return float(blk->d) * float(blk->qs[d & 31]);
+    }
+}
+
+template<int K_TYPE>
+static inline float4 li_load_k4(device const char * k_row, int d) {
+    if (K_TYPE == 0) {
+        device const float * p = (device const float *) k_row + d;
+        return float4(p[0], p[1], p[2], p[3]);
+    } else if (K_TYPE == 1) {
+        device const half * p = (device const half *) k_row + d;
+        return float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));
+    } else if (K_TYPE == 2) {
+        device const uint16_t * p = (device const uint16_t *) k_row + d;
+        return float4(
+            as_type<float>(uint32_t(p[0]) << 16),
+            as_type<float>(uint32_t(p[1]) << 16),
+            as_type<float>(uint32_t(p[2]) << 16),
+            as_type<float>(uint32_t(p[3]) << 16));
+    } else {
+        device const block_q8_0 * blk = (device const block_q8_0 *) k_row + (d >> 5);
+        const int iq = d & 31;
+        const float sc = float(blk->d);
+        return float4(
+            float(blk->qs[iq + 0]),
+            float(blk->qs[iq + 1]),
+            float(blk->qs[iq + 2]),
+            float(blk->qs[iq + 3])) * sc;
+    }
+}
+
+template<int K_TYPE>
+static inline void li_load_k16(device const char * k_row, int d0, threadgroup float * dst) {
+    if (K_TYPE == 0) {
+        device const float * p = (device const float *) k_row + d0;
+        FOR_UNROLL (int i = 0; i < 16; ++i) {
+            dst[i] = p[i];
+        }
+    } else if (K_TYPE == 1) {
+        device const half * p = (device const half *) k_row + d0;
+        FOR_UNROLL (int i = 0; i < 16; ++i) {
+            dst[i] = float(p[i]);
+        }
+    } else if (K_TYPE == 2) {
+        device const uint16_t * p = (device const uint16_t *) k_row + d0;
+        FOR_UNROLL (int i = 0; i < 16; ++i) {
+            dst[i] = as_type<float>(uint32_t(p[i]) << 16);
+        }
+    } else {
+        device const block_q8_0 * blk = (device const block_q8_0 *) k_row + (d0 >> 5);
+        const int iq0 = d0 & 31;
+        const float sc = float(blk->d);
+        FOR_UNROLL (int i = 0; i < 16; ++i) {
+            dst[i] = float(blk->qs[iq0 + i]) * sc;
+        }
+    }
+}
+
+template<int K_TYPE>
+kernel void kernel_lightning_indexer_vec(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        uint   sgitg[[simdgroup_index_in_threadgroup]],
+        uint   tiisg[[thread_index_in_simdgroup]],
+        uint   nsg  [[simdgroups_per_threadgroup]]) {
+    const int ik = (int) tgpig.x;
+    const int t  = (int) tgpig.y;
+    const int s  = (int) tgpig.z;
+    if (ik >= args.n_kv || t >= args.n_tokens || s >= args.n_stream) {
+        return;
+    }
+
+    const int sm = s % args.nem3;
+    const float m_val = float(((device const half *) (m + (uint64_t) t * args.nbm1 + (uint64_t) sm * args.nbm3))[ik]);
+    if (m_val == -INFINITY) {
+        if (sgitg == 0 && tiisg == 0) {
+            ((device float *) (dst + (uint64_t) t * args.nbd1 + (uint64_t) s * args.nbd3))[ik] = -INFINITY;
+        }
+        return;
+    }
+
+    device const char  * k_row    = k + (uint64_t) ik * args.nbk2 + (uint64_t) s * args.nbk3;
+    device const char  * q_t_base = q + (uint64_t) t  * args.nbq2 + (uint64_t) s * args.nbq3;
+    device const float * w_row    = (device const float *) (w + (uint64_t) t * args.nbw1 + (uint64_t) s * args.nbw3);
+
+    float score = 0.0f;
+
+    if (args.n_embd == 128) {
+        const int d4 = (int) tiisg * 4;
+        const float4 k4 = li_load_k4<K_TYPE>(k_row, d4);
+        for (int h = (int) sgitg; h < args.n_head; h += (int) nsg) {
+            device const float * qf = (device const float *) (q_t_base + (uint64_t) h * args.nbq1) + d4;
+            const float4 q4 = float4(qf[0], qf[1], qf[2], qf[3]);
+            const float qk = simd_sum(dot(q4, k4));
+            if (tiisg == 0) {
+                score += MAX(qk, 0.0f) * w_row[h];
+            }
+        }
+    } else {
+        for (int h = (int) sgitg; h < args.n_head; h += (int) nsg) {
+            device const float * qf = (device const float *) (q_t_base + (uint64_t) h * args.nbq1);
+            float partial = 0.0f;
+            for (int d = (int) tiisg; d < args.n_embd; d += N_SIMDWIDTH) {
+                partial += qf[d] * li_load_k1<K_TYPE>(k_row, d);
+            }
+            const float qk = simd_sum(partial);
+            if (tiisg == 0) {
+                score += MAX(qk, 0.0f) * w_row[h];
+            }
+        }
+    }
+
+    if (nsg == 1) {
+        if (tiisg == 0) {
+            ((device float *) (dst + (uint64_t) t * args.nbd1 + (uint64_t) s * args.nbd3))[ik] = score + m_val;
+        }
+    } else {
+        threadgroup float s_sum[32];
+        if (tiisg == 0) {
+            s_sum[sgitg] = score;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg == 0 && tiisg == 0) {
+            float total = 0.0f;
+            for (uint i = 0; i < nsg; ++i) {
+                total += s_sum[i];
+            }
+            ((device float *) (dst + (uint64_t) t * args.nbd1 + (uint64_t) s * args.nbd3))[ik] = total + m_val;
+        }
+    }
+}
+
+template<int K_TYPE>
+kernel void kernel_lightning_indexer_mm(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        uint   tpitg[[thread_index_in_threadgroup]]) {
+    threadgroup float s_k[16 * 128];
+    threadgroup float s_q[4 * 8 * 32];
+    threadgroup float s_tmp[4 * 8 * 16];
+    threadgroup int   s_active[4];
+
+    const uint sgitg = tpitg >> 5;
+    const uint tiisg = tpitg & 31;
+
+    const int ik0 = (int) tgpig.x * 16;
+    const int t0  = (int) tgpig.y * 32;
+    const int s   = (int) tgpig.z;
+    const int sm  = s % args.nem3;
+
+    const int r   = (int) (tiisg >> 2);        // 0..7
+    const int c0  = (int) ((tiisg & 3) << 2);  // 0, 4, 8, 12
+    const int t_g = t0 + (int) sgitg * 8 + r;
+    const bool t_valid = (t_g < args.n_tokens);
+
+    float mv0 = -INFINITY;
+    float mv1 = -INFINITY;
+    float mv2 = -INFINITY;
+    float mv3 = -INFINITY;
+    if (t_valid) {
+        device const half * m_row = (device const half *) (m + (uint64_t) t_g * args.nbm1 + (uint64_t) sm * args.nbm3);
+        if (ik0 + c0 + 0 < args.n_kv) mv0 = float(m_row[ik0 + c0 + 0]);
+        if (ik0 + c0 + 1 < args.n_kv) mv1 = float(m_row[ik0 + c0 + 1]);
+        if (ik0 + c0 + 2 < args.n_kv) mv2 = float(m_row[ik0 + c0 + 2]);
+        if (ik0 + c0 + 3 < args.n_kv) mv3 = float(m_row[ik0 + c0 + 3]);
+    }
+
+    const bool sg_active = simd_any(mv0 != -INFINITY || mv1 != -INFINITY || mv2 != -INFINITY || mv3 != -INFINITY);
+    if (tiisg == 0) {
+        s_active[sgitg] = sg_active ? 1 : 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if ((s_active[0] | s_active[1] | s_active[2] | s_active[3]) == 0) {
+        if (t_valid) {
+            device float * d_row = (device float *) (dst + (uint64_t) t_g * args.nbd1 + (uint64_t) s * args.nbd3);
+            if (ik0 + c0 + 0 < args.n_kv) d_row[ik0 + c0 + 0] = -INFINITY;
+            if (ik0 + c0 + 1 < args.n_kv) d_row[ik0 + c0 + 1] = -INFINITY;
+            if (ik0 + c0 + 2 < args.n_kv) d_row[ik0 + c0 + 2] = -INFINITY;
+            if (ik0 + c0 + 3 < args.n_kv) d_row[ik0 + c0 + 3] = -INFINITY;
+        }
+        return;
+    }
+
+    // Cooperative load of K[16, 128] into threadgroup memory (reused across all heads and 32 tokens)
+    const int k_row_idx = (int) (tpitg >> 3);       // 0..15
+    const int k_d0      = (int) ((tpitg & 7) << 4); // 0, 16, ..., 112
+    threadgroup float * sk_dst = s_k + k_row_idx * 128 + k_d0;
+    if (ik0 + k_row_idx < args.n_kv) {
+        device const char * k_row = k + (uint64_t) (ik0 + k_row_idx) * args.nbk2 + (uint64_t) s * args.nbk3;
+        li_load_k16<K_TYPE>(k_row, k_d0, sk_dst);
+    } else {
+        FOR_UNROLL (int i = 0; i < 16; ++i) {
+            sk_dst[i] = 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!sg_active) {
+        if (t_valid) {
+            device float * d_row = (device float *) (dst + (uint64_t) t_g * args.nbd1 + (uint64_t) s * args.nbd3);
+            if (ik0 + c0 + 0 < args.n_kv) d_row[ik0 + c0 + 0] = -INFINITY;
+            if (ik0 + c0 + 1 < args.n_kv) d_row[ik0 + c0 + 1] = -INFINITY;
+            if (ik0 + c0 + 2 < args.n_kv) d_row[ik0 + c0 + 2] = -INFINITY;
+            if (ik0 + c0 + 3 < args.n_kv) d_row[ik0 + c0 + 3] = -INFINITY;
+        }
+        return;
+    }
+
+    threadgroup float * sq_sg = s_q   + sgitg * (8 * 32);
+    threadgroup float * st_sg = s_tmp + sgitg * (8 * 16);
+
+    const int q_c = (int) ((tiisg & 3) << 3); // 0, 8, 16, 24
+    device const char  * q_t_base = q + (uint64_t) t_g * args.nbq2 + (uint64_t) s * args.nbq3;
+    device const float * w_row    = (device const float *) (w + (uint64_t) t_g * args.nbw1 + (uint64_t) s * args.nbw3);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+
+    for (int h = 0; h < args.n_head; ++h) {
+        simdgroup_float8x8 mc0 = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        simdgroup_float8x8 mc1 = make_filled_simdgroup_matrix<float, 8>(0.0f);
+
+        device const float * qf_h = (device const float *) (q_t_base + (uint64_t) h * args.nbq1);
+
+        FOR_UNROLL (int d0 = 0; d0 < 128; d0 += 32) {
+            threadgroup float * sq_lane = sq_sg + r * 32 + q_c;
+            if (t_valid) {
+                device const float * qsrc = qf_h + d0 + q_c;
+                FOR_UNROLL (int i = 0; i < 8; ++i) {
+                    sq_lane[i] = qsrc[i];
+                }
+            } else {
+                FOR_UNROLL (int i = 0; i < 8; ++i) {
+                    sq_lane[i] = 0.0f;
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            FOR_UNROLL (int dd = 0; dd < 32; dd += 8) {
+                simdgroup_float8x8 ma;
+                simdgroup_float8x8 mb0;
+                simdgroup_float8x8 mb1;
+                simdgroup_load(ma,  sq_sg + dd,              32,  0, false);
+                simdgroup_load(mb0, s_k + 0 * 128 + d0 + dd, 128, 0, true);
+                simdgroup_load(mb1, s_k + 8 * 128 + d0 + dd, 128, 0, true);
+                simdgroup_multiply_accumulate(mc0, ma, mb0, mc0);
+                simdgroup_multiply_accumulate(mc1, ma, mb1, mc1);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        simdgroup_store(mc0, st_sg + 0, 16, 0, false);
+        simdgroup_store(mc1, st_sg + 8, 16, 0, false);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (t_valid) {
+            const float wh = w_row[h];
+            acc0 += MAX(st_sg[r * 16 + c0 + 0], 0.0f) * wh;
+            acc1 += MAX(st_sg[r * 16 + c0 + 1], 0.0f) * wh;
+            acc2 += MAX(st_sg[r * 16 + c0 + 2], 0.0f) * wh;
+            acc3 += MAX(st_sg[r * 16 + c0 + 3], 0.0f) * wh;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (t_valid) {
+        device float * d_row = (device float *) (dst + (uint64_t) t_g * args.nbd1 + (uint64_t) s * args.nbd3);
+        if (ik0 + c0 + 0 < args.n_kv) d_row[ik0 + c0 + 0] = (mv0 == -INFINITY) ? -INFINITY : (acc0 + mv0);
+        if (ik0 + c0 + 1 < args.n_kv) d_row[ik0 + c0 + 1] = (mv1 == -INFINITY) ? -INFINITY : (acc1 + mv1);
+        if (ik0 + c0 + 2 < args.n_kv) d_row[ik0 + c0 + 2] = (mv2 == -INFINITY) ? -INFINITY : (acc2 + mv2);
+        if (ik0 + c0 + 3 < args.n_kv) d_row[ik0 + c0 + 3] = (mv3 == -INFINITY) ? -INFINITY : (acc3 + mv3);
+    }
+}
+
+typedef decltype(kernel_lightning_indexer_vec<0>) kernel_lightning_indexer_vec_t;
+template [[host_name("kernel_lightning_indexer_vec_f32")]]  kernel kernel_lightning_indexer_vec_t kernel_lightning_indexer_vec<0>;
+template [[host_name("kernel_lightning_indexer_vec_f16")]]  kernel kernel_lightning_indexer_vec_t kernel_lightning_indexer_vec<1>;
+template [[host_name("kernel_lightning_indexer_vec_bf16")]] kernel kernel_lightning_indexer_vec_t kernel_lightning_indexer_vec<2>;
+template [[host_name("kernel_lightning_indexer_vec_q8_0")]] kernel kernel_lightning_indexer_vec_t kernel_lightning_indexer_vec<3>;
+
+typedef decltype(kernel_lightning_indexer_mm<0>) kernel_lightning_indexer_mm_t;
+template [[host_name("kernel_lightning_indexer_mm_f32")]]  kernel kernel_lightning_indexer_mm_t kernel_lightning_indexer_mm<0>;
+template [[host_name("kernel_lightning_indexer_mm_f16")]]  kernel kernel_lightning_indexer_mm_t kernel_lightning_indexer_mm<1>;
+template [[host_name("kernel_lightning_indexer_mm_bf16")]] kernel kernel_lightning_indexer_mm_t kernel_lightning_indexer_mm<2>;
+template [[host_name("kernel_lightning_indexer_mm_q8_0")]] kernel kernel_lightning_indexer_mm_t kernel_lightning_indexer_mm<3>;
 
 kernel void kernel_argmax_f32(
         constant ggml_metal_kargs_argmax & args,
@@ -4572,6 +4923,8 @@ template [[host_name("kernel_mul_mv_bf16_bf16_short")]] kernel mul_mv_t_t_short_
 
 constant bool FC_rope_is_imrope [[function_constant(FC_ROPE + 0)]];
 constant bool FC_rope_is_back   [[function_constant(FC_ROPE + 1)]];
+constant bool FC_rope_set_rows  [[function_constant(FC_ROPE + 2)]];
+constant bool FC_rope_idx_i32   [[function_constant(FC_ROPE + 3)]];
 
 static float rope_yarn_ramp(const float low, const float high, const int i0) {
     const float y = (i0 / 2 - low) / max(0.001f, high - low);
@@ -4614,19 +4967,26 @@ static void rope_yarn_corr_dims(
     dims[1] = min(n_dims - 1.0f, ceil(rope_yarn_corr_factor(n_dims, n_ctx_orig, beta_slow, freq_base)));
 }
 
-template<typename T>
+template<typename T_src, typename T_dst>
 kernel void kernel_rope_norm(
         constant ggml_metal_kargs_rope & args,
         device const char * src0,
         device const char * src1,
         device const char * src2,
         device       char * dst,
+        device const char * src3,
         ushort  tiitg[[thread_index_in_threadgroup]],
         ushort3 tptg [[threads_per_threadgroup]],
         uint3   tgpig[[threadgroup_position_in_grid]]) {
     const int i3 = tgpig[2];
     const int i2 = tgpig[1];
     const int i1 = tgpig[0];
+
+    const int64_t dst_i2 = FC_rope_set_rows
+        ? (FC_rope_idx_i32
+            ? (int64_t) ((device const int32_t *) (src3 + (uint64_t) i2*args.nb30))[0]
+            :           ((device const int64_t *) (src3 + (uint64_t) i2*args.nb30))[0])
+        : (int64_t) i2;
 
     float corr_dims[2];
     rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
@@ -4650,41 +5010,48 @@ kernel void kernel_rope_norm(
 
             rope_yarn(theta/freq_factor, args.freq_scale, corr_dims, iw, args.ext_factor, args.attn_factor, &cos_theta, &sin_theta);
 
-            device const T * const src = (device T *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
-            device       T * dst_data  = (device T *)( dst + i3*args.nb3  + i2*args.nb2  + i1*args.nb1  + i0*args.nb0);
+            device const T_src * const src = (device const T_src *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
+            device       T_dst * dst_data  = (device       T_dst *)( dst + i3*args.nb3  + (uint64_t) dst_i2*args.nb2 + i1*args.nb1 + i0*args.nb0);
 
             const float x0 = src[0];
             const float x1 = src[1];
 
-            dst_data[0] = x0*cos_theta - x1*sin_theta;
-            dst_data[1] = x0*sin_theta + x1*cos_theta;
+            dst_data[0] = (T_dst) (x0*cos_theta - x1*sin_theta);
+            dst_data[1] = (T_dst) (x0*sin_theta + x1*cos_theta);
         } else {
             if (args.inplace) {
                 continue;
             }
 
-            device const T * const src = (device T *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
-            device       T * dst_data  = (device T *)( dst + i3*args.nb3  + i2*args.nb2  + i1*args.nb1  + i0*args.nb0);
+            device const T_src * const src = (device const T_src *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
+            device       T_dst * dst_data  = (device       T_dst *)( dst + i3*args.nb3  + (uint64_t) dst_i2*args.nb2 + i1*args.nb1 + i0*args.nb0);
 
-            dst_data[0] = src[0];
-            dst_data[1] = src[1];
+            dst_data[0] = (T_dst) src[0];
+            dst_data[1] = (T_dst) src[1];
         }
     }
 }
 
-template<typename T>
+template<typename T_src, typename T_dst>
 kernel void kernel_rope_neox(
         constant ggml_metal_kargs_rope & args,
         device const char * src0,
         device const char * src1,
         device const char * src2,
         device       char * dst,
+        device const char * src3,
         ushort  tiitg[[thread_index_in_threadgroup]],
         ushort3 tptg [[threads_per_threadgroup]],
         uint3   tgpig[[threadgroup_position_in_grid]]) {
     const int i3 = tgpig[2];
     const int i2 = tgpig[1];
     const int i1 = tgpig[0];
+
+    const int64_t dst_i2 = FC_rope_set_rows
+        ? (FC_rope_idx_i32
+            ? (int64_t) ((device const int32_t *) (src3 + (uint64_t) i2*args.nb30))[0]
+            :           ((device const int64_t *) (src3 + (uint64_t) i2*args.nb30))[0])
+        : (int64_t) i2;
 
     float corr_dims[2];
     rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
@@ -4708,41 +5075,48 @@ kernel void kernel_rope_neox(
 
             rope_yarn(theta/freq_factor, args.freq_scale, corr_dims, iw, args.ext_factor, args.attn_factor, &cos_theta, &sin_theta);
 
-            device const T * const src = (device T *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + (args.n_offs + ic)*args.nb00);
-            device       T * dst_data  = (device T *)( dst + i3*args.nb3  + i2*args.nb2  + i1*args.nb1  + (args.n_offs + ic)*args.nb0);
+            device const T_src * const src = (device const T_src *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + (args.n_offs + ic)*args.nb00);
+            device       T_dst * dst_data  = (device       T_dst *)( dst + i3*args.nb3  + (uint64_t) dst_i2*args.nb2 + i1*args.nb1 + (args.n_offs + ic)*args.nb0);
 
             const float x0 = src[0];
             const float x1 = src[args.n_dims/2];
 
-            dst_data[0]             = x0*cos_theta - x1*sin_theta;
-            dst_data[args.n_dims/2] = x0*sin_theta + x1*cos_theta;
+            dst_data[0]             = (T_dst) (x0*cos_theta - x1*sin_theta);
+            dst_data[args.n_dims/2] = (T_dst) (x0*sin_theta + x1*cos_theta);
         } else {
             if (args.inplace) {
                 continue;
             }
 
-            device const T * const src = (device T *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
-            device       T * dst_data  = (device T *)( dst + i3*args.nb3  + i2*args.nb2  + i1*args.nb1  + i0*args.nb0);
+            device const T_src * const src = (device const T_src *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
+            device       T_dst * dst_data  = (device       T_dst *)( dst + i3*args.nb3  + (uint64_t) dst_i2*args.nb2 + i1*args.nb1 + i0*args.nb0);
 
-            dst_data[0] = src[0];
-            dst_data[1] = src[1];
+            dst_data[0] = (T_dst) src[0];
+            dst_data[1] = (T_dst) src[1];
         }
     }
 }
 
-template<typename T>
+template<typename T_src, typename T_dst>
 kernel void kernel_rope_multi(
         constant ggml_metal_kargs_rope & args,
         device const char * src0,
         device const char * src1,
         device const char * src2,
         device       char * dst,
+        device const char * src3,
         ushort  tiitg[[thread_index_in_threadgroup]],
         ushort3 tptg [[threads_per_threadgroup]],
         uint3   tgpig[[threadgroup_position_in_grid]]) {
     const int i3 = tgpig[2];
     const int i2 = tgpig[1];
     const int i1 = tgpig[0];
+
+    const int64_t dst_i2 = FC_rope_set_rows
+        ? (FC_rope_idx_i32
+            ? (int64_t) ((device const int32_t *) (src3 + (uint64_t) i2*args.nb30))[0]
+            :           ((device const int64_t *) (src3 + (uint64_t) i2*args.nb30))[0])
+        : (int64_t) i2;
 
     float corr_dims[2];
     rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
@@ -4796,41 +5170,48 @@ kernel void kernel_rope_multi(
 
             rope_yarn(theta/freq_factor, args.freq_scale, corr_dims, iw, args.ext_factor, args.attn_factor, &cos_theta, &sin_theta);
 
-            device const T * const src = (device T *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + (args.n_offs + ic)*args.nb00);
-            device       T * dst_data  = (device T *)( dst + i3*args.nb3  + i2*args.nb2  + i1*args.nb1  + (args.n_offs + ic)*args.nb0);
+            device const T_src * const src = (device const T_src *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + (args.n_offs + ic)*args.nb00);
+            device       T_dst * dst_data  = (device       T_dst *)( dst + i3*args.nb3  + (uint64_t) dst_i2*args.nb2 + i1*args.nb1 + (args.n_offs + ic)*args.nb0);
 
             const float x0 = src[0];
             const float x1 = src[args.n_dims/2];
 
-            dst_data[0]             = x0*cos_theta - x1*sin_theta;
-            dst_data[args.n_dims/2] = x0*sin_theta + x1*cos_theta;
+            dst_data[0]             = (T_dst) (x0*cos_theta - x1*sin_theta);
+            dst_data[args.n_dims/2] = (T_dst) (x0*sin_theta + x1*cos_theta);
         } else {
             if (args.inplace) {
                 continue;
             }
 
-            device const T * const src = (device T *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
-            device       T * dst_data  = (device T *)( dst + i3*args.nb3  + i2*args.nb2  + i1*args.nb1  + i0*args.nb0);
+            device const T_src * const src = (device const T_src *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
+            device       T_dst * dst_data  = (device       T_dst *)( dst + i3*args.nb3  + (uint64_t) dst_i2*args.nb2 + i1*args.nb1 + i0*args.nb0);
 
-            dst_data[0] = src[0];
-            dst_data[1] = src[1];
+            dst_data[0] = (T_dst) src[0];
+            dst_data[1] = (T_dst) src[1];
         }
     }
 }
 
-template<typename T>
+template<typename T_src, typename T_dst>
 kernel void kernel_rope_vision(
         constant ggml_metal_kargs_rope & args,
         device const char * src0,
         device const char * src1,
         device const char * src2,
         device       char * dst,
+        device const char * src3,
         ushort  tiitg[[thread_index_in_threadgroup]],
         ushort3 tptg [[threads_per_threadgroup]],
         uint3   tgpig[[threadgroup_position_in_grid]]) {
     const int i3 = tgpig[2];
     const int i2 = tgpig[1];
     const int i1 = tgpig[0];
+
+    const int64_t dst_i2 = FC_rope_set_rows
+        ? (FC_rope_idx_i32
+            ? (int64_t) ((device const int32_t *) (src3 + (uint64_t) i2*args.nb30))[0]
+            :           ((device const int64_t *) (src3 + (uint64_t) i2*args.nb30))[0])
+        : (int64_t) i2;
 
     float corr_dims[2];
     rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
@@ -4867,40 +5248,44 @@ kernel void kernel_rope_vision(
 
             rope_yarn(theta/freq_factor, args.freq_scale, corr_dims, i0, args.ext_factor, args.attn_factor, &cos_theta, &sin_theta);
 
-            device const T * const src = (device T *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + ic*args.nb00);
-            device       T * dst_data  = (device T *)( dst + i3*args.nb3  + i2*args.nb2  + i1*args.nb1  + ic*args.nb0);
+            device const T_src * const src = (device const T_src *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + ic*args.nb00);
+            device       T_dst * dst_data  = (device       T_dst *)( dst + i3*args.nb3  + (uint64_t) dst_i2*args.nb2 + i1*args.nb1 + ic*args.nb0);
 
             const float x0 = src[0];
             const float x1 = src[args.n_dims]; // different from kernel_rope_multi
 
-            dst_data[0]           = x0*cos_theta - x1*sin_theta;
-            dst_data[args.n_dims] = x0*sin_theta + x1*cos_theta; // different from kernel_rope_multi
+            dst_data[0]           = (T_dst) (x0*cos_theta - x1*sin_theta);
+            dst_data[args.n_dims] = (T_dst) (x0*sin_theta + x1*cos_theta); // different from kernel_rope_multi
         } else {
-            device const T * const src = (device T *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
-            device       T * dst_data  = (device T *)( dst + i3*args.nb3  + i2*args.nb2  + i1*args.nb1  + i0*args.nb0);
+            device const T_src * const src = (device const T_src *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
+            device       T_dst * dst_data  = (device       T_dst *)( dst + i3*args.nb3  + (uint64_t) dst_i2*args.nb2 + i1*args.nb1 + i0*args.nb0);
 
-            dst_data[0] = src[0];
-            dst_data[1] = src[1];
+            dst_data[0] = (T_dst) src[0];
+            dst_data[1] = (T_dst) src[1];
         }
     }
 }
 
-typedef decltype(kernel_rope_norm<float>) kernel_rope_norm_t;
-typedef decltype(kernel_rope_neox<float>) kernel_rope_neox_t;
-typedef decltype(kernel_rope_multi<float>) kernel_rope_multi_t;
-typedef decltype(kernel_rope_vision<float>) kernel_rope_vision_t;
+typedef decltype(kernel_rope_norm<float, float>)   kernel_rope_norm_t;
+typedef decltype(kernel_rope_neox<float, float>)   kernel_rope_neox_t;
+typedef decltype(kernel_rope_multi<float, float>)  kernel_rope_multi_t;
+typedef decltype(kernel_rope_vision<float, float>) kernel_rope_vision_t;
 
-template [[host_name("kernel_rope_norm_f32")]] kernel kernel_rope_norm_t kernel_rope_norm<float>;
-template [[host_name("kernel_rope_norm_f16")]] kernel kernel_rope_norm_t kernel_rope_norm<half>;
+template [[host_name("kernel_rope_norm_f32")]]       kernel kernel_rope_norm_t   kernel_rope_norm<float, float>;
+template [[host_name("kernel_rope_norm_f16")]]       kernel kernel_rope_norm_t   kernel_rope_norm<half,  half>;
+template [[host_name("kernel_rope_norm_f32_f16")]]   kernel kernel_rope_norm_t   kernel_rope_norm<float, half>;
 
-template [[host_name("kernel_rope_neox_f32")]] kernel kernel_rope_neox_t kernel_rope_neox<float>;
-template [[host_name("kernel_rope_neox_f16")]] kernel kernel_rope_neox_t kernel_rope_neox<half>;
+template [[host_name("kernel_rope_neox_f32")]]       kernel kernel_rope_neox_t   kernel_rope_neox<float, float>;
+template [[host_name("kernel_rope_neox_f16")]]       kernel kernel_rope_neox_t   kernel_rope_neox<half,  half>;
+template [[host_name("kernel_rope_neox_f32_f16")]]   kernel kernel_rope_neox_t   kernel_rope_neox<float, half>;
 
-template [[host_name("kernel_rope_multi_f32")]] kernel kernel_rope_multi_t kernel_rope_multi<float>;
-template [[host_name("kernel_rope_multi_f16")]] kernel kernel_rope_multi_t kernel_rope_multi<half>;
+template [[host_name("kernel_rope_multi_f32")]]      kernel kernel_rope_multi_t  kernel_rope_multi<float, float>;
+template [[host_name("kernel_rope_multi_f16")]]      kernel kernel_rope_multi_t  kernel_rope_multi<half,  half>;
+template [[host_name("kernel_rope_multi_f32_f16")]]  kernel kernel_rope_multi_t  kernel_rope_multi<float, half>;
 
-template [[host_name("kernel_rope_vision_f32")]] kernel kernel_rope_vision_t kernel_rope_vision<float>;
-template [[host_name("kernel_rope_vision_f16")]] kernel kernel_rope_vision_t kernel_rope_vision<half>;
+template [[host_name("kernel_rope_vision_f32")]]     kernel kernel_rope_vision_t kernel_rope_vision<float, float>;
+template [[host_name("kernel_rope_vision_f16")]]     kernel kernel_rope_vision_t kernel_rope_vision<half,  half>;
+template [[host_name("kernel_rope_vision_f32_f16")]] kernel kernel_rope_vision_t kernel_rope_vision<float, half>;
 
 typedef void (im2col_t)(
         constant ggml_metal_kargs_im2col & args,
@@ -6053,11 +6438,116 @@ kernel void kernel_flash_attn_ext_blk(
     }
 }
 
-constant bool FC_flash_attn_ext_has_mask  [[function_constant(FC_FLASH_ATTN_EXT + 0)]];
-constant bool FC_flash_attn_ext_has_sinks [[function_constant(FC_FLASH_ATTN_EXT + 1)]];
-constant bool FC_flash_attn_ext_has_bias  [[function_constant(FC_FLASH_ATTN_EXT + 2)]];
-constant bool FC_flash_attn_ext_has_scap  [[function_constant(FC_FLASH_ATTN_EXT + 3)]];
-constant bool FC_flash_attn_ext_has_kvpad [[function_constant(FC_FLASH_ATTN_EXT + 4)]];
+// Compact finite (> -MAXHALF) KV indices per mask row in ascending order into dst.
+// Layout per row (stride = args.sp_stride int32s): [count, pad, pad, pad, idx_0, idx_1, ...].
+kernel void kernel_flash_attn_ext_sparse_idx(
+        constant ggml_metal_kargs_flash_attn_ext_sparse_idx & args,
+        device const char * mask,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr uint32_t NSG   = 8;
+    constexpr uint32_t BLOCK = NSG * N_SIMDWIDTH; // 256
+    constexpr int32_t  STEP  = BLOCK * 8;         // 2048 mask entries per iteration
+
+    const int32_t i1 = (int32_t) tgpig[0];
+    const int32_t i2 = (int32_t) tgpig[1];
+    const int32_t i3 = (int32_t) tgpig[2];
+
+    device const half * pm = (device const half *) (mask +
+            (uint64_t) i1 * args.nb31 +
+            (uint64_t) i2 * args.nb32 +
+            (uint64_t) i3 * args.nb33);
+
+    const uint64_t row_id = ((uint64_t) i3 * (uint64_t) args.ne32 + (uint64_t) i2) * (uint64_t) args.ne01 + (uint64_t) i1;
+    device int32_t * out_row = (device int32_t *) dst + row_id * (uint64_t) args.sp_stride;
+    device int32_t * out_idx = out_row + 4;
+
+    threadgroup uint32_t sg_totals[NSG];
+    threadgroup uint32_t sg_offsets[NSG];
+    threadgroup uint32_t chunk_total;
+
+    const uint32_t tid      = (uint32_t) sgitg * N_SIMDWIDTH + (uint32_t) tiisg;
+    const bool     aligned4 = ((((uint64_t) pm) & 7u) == 0u);
+    uint32_t total = 0;
+
+    for (int32_t base = 0; base < args.ne11; base += STEP) {
+        const int32_t j0 = base + (int32_t) (tid * 8u);
+        uint32_t bits = 0u;
+
+        if (aligned4 && j0 + 8 <= args.ne11) {
+            device const half4 * pm4 = (device const half4 *) (pm + j0);
+            const half4 v0 = pm4[0];
+            const half4 v1 = pm4[1];
+            bits |= (v0[0] > -MAXHALF) ? (1u << 0) : 0u;
+            bits |= (v0[1] > -MAXHALF) ? (1u << 1) : 0u;
+            bits |= (v0[2] > -MAXHALF) ? (1u << 2) : 0u;
+            bits |= (v0[3] > -MAXHALF) ? (1u << 3) : 0u;
+            bits |= (v1[0] > -MAXHALF) ? (1u << 4) : 0u;
+            bits |= (v1[1] > -MAXHALF) ? (1u << 5) : 0u;
+            bits |= (v1[2] > -MAXHALF) ? (1u << 6) : 0u;
+            bits |= (v1[3] > -MAXHALF) ? (1u << 7) : 0u;
+        } else {
+            for (int32_t e = 0; e < 8; ++e) {
+                if (j0 + e < args.ne11 && pm[j0 + e] > -MAXHALF) {
+                    bits |= (1u << e);
+                }
+            }
+        }
+
+        const uint32_t k      = popcount(bits);
+        const uint32_t sg_off = simd_prefix_exclusive_sum(k);
+        const uint32_t sg_sum = simd_sum(k);
+
+        if (tiisg == 0) {
+            sg_totals[sgitg] = sg_sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sgitg == 0) {
+            const uint32_t val = tiisg < NSG ? sg_totals[tiisg] : 0u;
+            const uint32_t off = simd_prefix_exclusive_sum(val);
+            const uint32_t tot = simd_sum(val);
+            if (tiisg < NSG) {
+                sg_offsets[tiisg] = off;
+            }
+            if (tiisg == 0) {
+                chunk_total = tot;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint32_t tot = chunk_total;
+        if (bits != 0u) {
+            uint32_t pos = total + sg_offsets[sgitg] + sg_off;
+            while (bits != 0u) {
+                const uint32_t b = ctz(bits);
+                if (pos < (uint32_t) args.n_kv_max) {
+                    out_idx[pos] = j0 + (int32_t) b;
+                }
+                ++pos;
+                bits &= bits - 1u;
+            }
+        }
+
+        total += tot;
+        if (total >= (uint32_t) args.n_kv_max) {
+            break;
+        }
+    }
+
+    if (tid == 0) {
+        out_row[0] = (int32_t) min(total, (uint32_t) args.n_kv_max);
+    }
+}
+
+constant bool FC_flash_attn_ext_has_mask   [[function_constant(FC_FLASH_ATTN_EXT + 0)]];
+constant bool FC_flash_attn_ext_has_sinks  [[function_constant(FC_FLASH_ATTN_EXT + 1)]];
+constant bool FC_flash_attn_ext_has_bias   [[function_constant(FC_FLASH_ATTN_EXT + 2)]];
+constant bool FC_flash_attn_ext_has_scap   [[function_constant(FC_FLASH_ATTN_EXT + 3)]];
+constant bool FC_flash_attn_ext_has_kvpad  [[function_constant(FC_FLASH_ATTN_EXT + 4)]];
+constant bool FC_flash_attn_ext_has_sparse [[function_constant(FC_FLASH_ATTN_EXT + 5)]];
 
 constant bool FC_flash_attn_ext_bc_mask [[function_constant(FC_FLASH_ATTN_EXT + 10)]];
 
@@ -6114,8 +6604,8 @@ void kernel_flash_attn_ext_impl(
         ushort  tiisg,
         ushort  sgitg) {
     const ushort iq3 = tgpig[2];
-    const ushort iq2 = tgpig[1];
-    const ushort iq1 = tgpig[0]*Q;
+    const ushort iq2 = FC_flash_attn_ext_has_sparse ? tgpig[0]*Q : tgpig[1];
+    const ushort iq1 = FC_flash_attn_ext_has_sparse ? tgpig[1]   : tgpig[0]*Q;
 
 #define NS10 (FC_flash_attn_ext_ns10)
 #define NS20 (FC_flash_attn_ext_ns20)
@@ -6143,7 +6633,8 @@ void kernel_flash_attn_ext_impl(
 
     constexpr short NW  = N_SIMDWIDTH;
     constexpr short NQ  = Q/NSG;
-    constexpr short SH  = 2*C; // shared memory per simdgroup (s_t == float)
+    constexpr short SH  = 2*C; // dense shared memory stride per query row (s_t == float)
+    const     short SH_EFF = FC_flash_attn_ext_has_sparse ? C : SH;
 
     constexpr short TS = 2*SH;
     constexpr short T  = DK + 2*PV; // shared memory size per query in (half)
@@ -6155,25 +6646,42 @@ void kernel_flash_attn_ext_impl(
     threadgroup s_t  * ss  = (threadgroup s_t  *) (shmem_f16 + Q*T); // scratch buffer for attention, mask and diagonal matrix
     threadgroup s2_t * ss2 = (threadgroup s2_t *) (shmem_f16 + Q*T); // same as above but in s2_t
 
-    threadgroup k_t    * sk    = (threadgroup k_t    *) (shmem_f16 + sgitg*(4*16*KV) + Q*T + Q*TS); // scratch buffer to load K in shared memory
-    threadgroup k4x4_t * sk4x4 = (threadgroup k4x4_t *) (shmem_f16 + sgitg*(4*16*KV) + Q*T + Q*TS); // same as above but in k4x4_t
+    constexpr short k_stride_halfs = (4*16*KV) * (sizeof(k_t) / sizeof(half));
+    threadgroup half    * sm_sp = (threadgroup half    *) (shmem_f16 + Q*T + Q*2*C);
+    threadgroup int32_t * sidx  = (threadgroup int32_t *) (shmem_f16 + Q*T + Q*2*C + C);
 
-    threadgroup v_t    * sv    = (threadgroup v_t    *) (shmem_f16 + sgitg*(4*16*KV) + Q*T + Q*TS); // scratch buffer to load V in shared memory
-    threadgroup v4x4_t * sv4x4 = (threadgroup v4x4_t *) (shmem_f16 + sgitg*(4*16*KV) + Q*T + Q*TS); // same as above but in v4x4_t
+    threadgroup k_t    * sk    = (threadgroup k_t    *) (FC_flash_attn_ext_has_sparse
+            ? (shmem_f16 + Q*T + Q*2*C + 3*C + sgitg*k_stride_halfs)
+            : (shmem_f16 + sgitg*(4*16*KV) + Q*T + Q*TS));
+    threadgroup k4x4_t * sk4x4 = (threadgroup k4x4_t *) sk;
+
+    threadgroup v_t    * sv    = (threadgroup v_t    *) sk;
+    threadgroup v4x4_t * sv4x4 = (threadgroup v4x4_t *) sk;
 
     // mask storage in shared mem
-    threadgroup half2 * sm2 = (threadgroup half2 *) (shmem_f16 + Q*T + 2*C);
+    threadgroup half2 * sm2 = FC_flash_attn_ext_has_sparse
+            ? (threadgroup half2 *) sm_sp
+            : (threadgroup half2 *) (shmem_f16 + Q*T + 2*C);
 
-    // per-query mask pointers
-    device const half2 * pm2[NQ];
+    // per-query mask pointers (dense) / shared mask & sparse index list (sparse GQA)
+    device const half2   * pm2[NQ];
+    device const half    * pm_sp  = nullptr;
+    device const int32_t * sp_idx = nullptr;
+    int32_t                sp_nkv = 0;
 
-    FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
-        const short j = jj*NSG + sgitg;
+    if (FC_flash_attn_ext_has_sparse) {
+        pm_sp = (device const half *) (mask + (uint64_t) iq1*args.nb31 + (uint64_t)(iq3%args.ne33)*args.nb33);
+        const uint64_t sp_row_id = (uint64_t)(iq3%args.ne33) * (uint64_t) args.ne01 + (uint64_t) iq1;
+        device const int32_t * sp_row = (device const int32_t *) blk + sp_row_id * (uint64_t) args.sp_stride;
+        sp_nkv = sp_row[0];
+        sp_idx = sp_row + 4;
+    } else {
+        FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
+            const short j = jj*NSG + sgitg;
 
-        pm2[jj] = (device const half2 *) ((device const char *) mask + (iq1 + j)*args.nb31 + (iq2%args.ne32)*args.nb32 + (iq3%args.ne33)*args.nb33);
-    }
+            pm2[jj] = (device const half2 *) ((device const char *) mask + (iq1 + j)*args.nb31 + (iq2%args.ne32)*args.nb32 + (iq3%args.ne33)*args.nb33);
+        }
 
-    {
         const int32_t nblk1 = ((args.ne01 + Q - 1)/Q);
         const int32_t nblk0 = ((args.ne11 + C - 1)/C);
 
@@ -6194,10 +6702,12 @@ void kernel_flash_attn_ext_impl(
     FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
         const short j = jj*NSG + sgitg;
 
-        device const float4 * q4 = (device const float4 *) ((device const char *) q + j*args.nb01);
+        device const float4 * q4 = (device const float4 *) ((device const char *) q +
+                (FC_flash_attn_ext_has_sparse ? (uint64_t) j*args.nb02 : (uint64_t) j*args.nb01));
+        const bool q_valid = FC_flash_attn_ext_has_sparse ? (iq2 + j < args.ne02) : (iq1 + j < args.ne01);
 
         for (short i = tiisg; i < DK4; i += NW) {
-            if (iq1 + j < args.ne01) {
+            if (q_valid) {
                 sq4[j*DK4 + i] = (q4_t) q4[i];
             } else {
                 sq4[j*DK4 + i] = 0;
@@ -6213,8 +6723,8 @@ void kernel_flash_attn_ext_impl(
             so4[j*PV4 + i] = 0;
         }
 
-        for (short i = tiisg; i < SH; i += NW) {
-            ss[j*SH + i] = 0.0f;
+        for (short i = tiisg; i < SH_EFF; i += NW) {
+            ss[j*SH_EFF + i] = 0.0f;
         }
     }
 
@@ -6241,12 +6751,12 @@ void kernel_flash_attn_ext_impl(
         // each simdgroup handles blocks of Q rows and C columns
         for (int ic0 = 0; ; ++ic0) {
             int ic = ic0*C;
-            if (ic >= args.ne11) {
+            if (ic >= (FC_flash_attn_ext_has_sparse ? sp_nkv : args.ne11)) {
                 break;
             }
 
             // the last partial chunk uses the pad buffer as source
-            if (FC_flash_attn_ext_has_kvpad && ic + C > args.ne11) {
+            if (!FC_flash_attn_ext_has_sparse && FC_flash_attn_ext_has_kvpad && ic + C > args.ne11) {
                 k    = pad;
                 v    = k + args.nb11*C*args.ne_12_2*args.ne_12_3;
                 mask = v + args.nb21*C*args.ne_12_2*args.ne_12_3;
@@ -6285,8 +6795,22 @@ void kernel_flash_attn_ext_impl(
 
             char blk_cur = 1;
 
-            // read the mask into shared mem
-            if (FC_flash_attn_ext_has_mask) {
+            if (FC_flash_attn_ext_has_sparse) {
+                if (sgitg == 0) {
+                    for (short i = tiisg; i < C; i += NW) {
+                        if (ic + i < sp_nkv) {
+                            const int32_t r = sp_idx[ic + i];
+                            sidx[i]  = r;
+                            sm_sp[i] = pm_sp[r];
+                        } else {
+                            sidx[i]  = sp_idx[sp_nkv - 1];
+                            sm_sp[i] = -MAXHALF;
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            } else if (FC_flash_attn_ext_has_mask) {
+                // read the mask into shared mem
                 blk_cur = blk[ic0];
 
                 if (blk_cur == 0) {
@@ -6314,34 +6838,11 @@ void kernel_flash_attn_ext_impl(
                         pm2[jj] += NW;
                     }
                 }
-
-#if 0
-                // note: old -INF block optimization - obsoleted by pre-computing non-masked blocks
-
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                // used to detect blocks full of -INF
-                // skip only when the entire threadgroup is masked
-                half2 smax2(-MAXHALF/2, -MAXHALF/2);
-
-                FOR_UNROLL (short j = 0; j < Q; ++j) {
-                    smax2 = max(smax2, sm2[j*SH + tiisg]);
-                }
-
-                smax2 = simd_max(smax2);
-
-                if (max(smax2[0], smax2[1]) <= -MAXHALF/2) {
-                    // this barrier is important
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                    continue;
-                }
-#endif
             }
 
             // Q*K^T
             // this is compile-time check, so it does not have runtime overhead
-            if (is_same<kd4x4_t, k4x4_t>::value) {
+            if (!FC_flash_attn_ext_has_sparse && is_same<kd4x4_t, k4x4_t>::value) {
                 // we can read directly from global memory
                 device      const k_t * pk = (device const k_t *) (k + ic*args.nb11);
                 threadgroup const q_t * pq = sq;
@@ -6399,41 +6900,49 @@ void kernel_flash_attn_ext_impl(
                     ps += 8*(NSG);
                 }
             } else {
-                // TODO: this is the quantized K cache branch - not optimized yet
+                // quantized or sparse-gathered K cache branch
                 for (short ccc = 0; ccc < (C/8)/NSG; ++ccc) {
                     const short cc = ccc*NSG + sgitg;
 
                     const short tx = tiisg%4;
                     const short ty = tiisg/4;
 
+                    const int32_t kv_row = FC_flash_attn_ext_has_sparse ? sidx[8*cc + ty] : (ic + 8*cc + ty);
+                    device const kd4x4_t * pk4x4 = (device const kd4x4_t *) (k + (uint64_t) kv_row * args.nb11);
+
                     qk8x8_t mqk = make_filled_simdgroup_matrix<qk_t, 8>((qk_t) 0.0f);
 
-                    for (short ii = 0; ii < DK16; ii += 4) {
-                        device const kd4x4_t * pk4x4 = (device const kd4x4_t *) (k + ((ic + 8*cc + ty)*args.nb11));
+                    if (DK16%4 == 0) {
+                        // the head is evenly divisible by 4*16 = 64; pipeline device loads with MMA
+                        k4x4_t next_k;
+                        deq_k(pk4x4 + tx/nl_k, tx%nl_k, next_k);
 
-                        if (DK16%4 == 0) {
-                            // the head is evenly divisible by 4*16 = 64, so no need for bound checks
-                            {
-                                k4x4_t tmp;
-                                deq_k(pk4x4 + (ii + tx)/nl_k, (ii + tx)%nl_k, tmp);
-                                sk4x4[4*ty + tx] = tmp;
-                            }
+                        for (short ii = 0; ii < DK16; ii += 4) {
+                            sk4x4[4*ty + tx] = next_k;
 
                             simdgroup_barrier(mem_flags::mem_threadgroup);
 
-                            FOR_UNROLL (short k = 0; k < 4; ++k) {
-                                k8x8_t mk;
-                                q8x8_t mq;
-
-                                simdgroup_load(mk, sk + 16*k + 0*8, 4*16, 0, true); // transpose
-                                simdgroup_load(mq, sq + (2*(ii + k) + 0)*8, DK);
-                                simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
-
-                                simdgroup_load(mk, sk + 16*k + 1*8, 4*16, 0, true); // transpose
-                                simdgroup_load(mq, sq + (2*(ii + k) + 1)*8, DK);
-                                simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
+                            if (ii + 4 < DK16) {
+                                deq_k(pk4x4 + (ii + 4 + tx)/nl_k, (ii + 4 + tx)%nl_k, next_k);
                             }
-                        } else {
+
+                            FOR_UNROLL (short k = 0; k < 4; ++k) {
+                                k8x8_t mk[2];
+                                q8x8_t mq[2];
+
+                                simdgroup_load(mk[0], sk + 16*k + 0*8, 4*16, 0, true); // transpose
+                                simdgroup_load(mk[1], sk + 16*k + 1*8, 4*16, 0, true); // transpose
+                                simdgroup_load(mq[0], sq + (2*(ii + k) + 0)*8, DK);
+                                simdgroup_load(mq[1], sq + (2*(ii + k) + 1)*8, DK);
+
+                                simdgroup_multiply_accumulate(mqk, mq[0], mk[0], mqk);
+                                simdgroup_multiply_accumulate(mqk, mq[1], mk[1], mqk);
+                            }
+
+                            simdgroup_barrier(mem_flags::mem_threadgroup);
+                        }
+                    } else {
+                        for (short ii = 0; ii < DK16; ii += 4) {
                             if (ii + tx < DK16) {
                                 k4x4_t tmp;
                                 deq_k(pk4x4 + (ii + tx)/nl_k, (ii + tx)%nl_k, tmp);
@@ -6454,10 +6963,12 @@ void kernel_flash_attn_ext_impl(
                                 simdgroup_load(mq, sq + (2*(ii + k) + 1)*8, DK);
                                 simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
                             }
+
+                            simdgroup_barrier(mem_flags::mem_threadgroup);
                         }
                     }
 
-                    simdgroup_store(mqk, ss + 8*cc, SH, 0, false);
+                    simdgroup_store(mqk, ss + 8*cc, SH_EFF, 0, false);
                 }
             }
 
@@ -6470,14 +6981,16 @@ void kernel_flash_attn_ext_impl(
                 const float m = M[jj];
 
                 // scale and apply the logitcap / mask
-                float2 s2 = ss2[j*SH/2 + tiisg]*args.scale;
+                float2 s2 = ss2[j*(SH_EFF/2) + tiisg]*args.scale;
 
                 if (FC_flash_attn_ext_has_scap) {
                     s2 = args.logit_softcap*precise::tanh(s2);
                 }
 
                 // mqk = mqk + slope*mask
-                if (blk_cur != 2) {
+                if (FC_flash_attn_ext_has_sparse) {
+                    s2 += s2_t(sm2[tiisg]);
+                } else if (blk_cur != 2) {
                     if (FC_flash_attn_ext_has_bias) {
                         s2 += s2_t(sm2[j*SH + tiisg])*slope;
                     } else {
@@ -6493,7 +7006,7 @@ void kernel_flash_attn_ext_impl(
                 S[jj] = S[jj]*ms + simd_sum(vs2[0] + vs2[1]);
 
                 // the P matrix from the paper (Q rows, C columns)
-                ss2[j*SH/2 + tiisg] = vs2;
+                ss2[j*(SH_EFF/2) + tiisg] = vs2;
 
                 if (DV4 % NW == 0) {
                     FOR_UNROLL (short ii = 0; ii < DV4/NW; ++ii) {
@@ -6513,7 +7026,7 @@ void kernel_flash_attn_ext_impl(
             // O = O + (Q*K^T)*V
             {
                 // we can read directly from global memory
-                if (is_same<vd4x4_t, v4x4_t>::value) {
+                if (!FC_flash_attn_ext_has_sparse && is_same<vd4x4_t, v4x4_t>::value) {
                     static_assert(PV8 % NSG == 0, "");
 
                     constexpr short NO = PV8/NSG;
@@ -6589,69 +7102,153 @@ void kernel_flash_attn_ext_impl(
                             sot += 8*NSG;
                         }
                     }
-                } else {
-                    // TODO: this is the quantized V cache branch - not optimized yet
+                } else if (DV16 == 2*NSG) {
+                    // quantized or sparse-gathered V cache: 2*16 = 32 cols per simdgroup, all NSG active,
+                    // 16 KV rows per sv fill (16*32 = 512 elements = sv capacity), lo[4] held in registers
+                    const short tx = tiisg % 2;
+                    const short ty = tiisg / 2;
+                    const short ii = 2*sgitg;
 
+                    o8x8_t lo[4];
+                    FOR_UNROLL (short k = 0; k < 4; ++k) {
+                        simdgroup_load(lo[k], so + 8*(2*ii + k), PV, 0, false);
+                    }
+
+                    v4x4_t next_v;
+                    {
+                        const int32_t kv_row = FC_flash_attn_ext_has_sparse ? sidx[ty] : (ic + ty);
+                        device const vd4x4_t * pv4x4 = (device const vd4x4_t *) (v + (uint64_t) kv_row * args.nb21);
+                        deq_v(pv4x4 + (ii + tx)/nl_v, (ii + tx)%nl_v, next_v);
+                    }
+
+                    for (short cc = 0; cc < C/16; ++cc) {
+                        sv4x4[2*ty + tx] = next_v;
+
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                        if (cc + 1 < C/16) {
+                            const int32_t kv_row = FC_flash_attn_ext_has_sparse ? sidx[16*(cc + 1) + ty] : (ic + 16*(cc + 1) + ty);
+                            device const vd4x4_t * pv4x4 = (device const vd4x4_t *) (v + (uint64_t) kv_row * args.nb21);
+                            deq_v(pv4x4 + (ii + tx)/nl_v, (ii + tx)%nl_v, next_v);
+                        }
+
+                        s8x8_t vs[2];
+                        simdgroup_load(vs[0], ss + 16*cc + 0, SH_EFF, 0, false);
+                        simdgroup_load(vs[1], ss + 16*cc + 8, SH_EFF, 0, false);
+
+                        v8x8_t mv[4];
+                        simdgroup_load(mv[0], sv +  0, 32, 0, false);
+                        simdgroup_load(mv[1], sv +  8, 32, 0, false);
+                        simdgroup_load(mv[2], sv + 16, 32, 0, false);
+                        simdgroup_load(mv[3], sv + 24, 32, 0, false);
+
+                        simdgroup_multiply_accumulate(lo[0], vs[0], mv[0], lo[0]);
+                        simdgroup_multiply_accumulate(lo[1], vs[0], mv[1], lo[1]);
+                        simdgroup_multiply_accumulate(lo[2], vs[0], mv[2], lo[2]);
+                        simdgroup_multiply_accumulate(lo[3], vs[0], mv[3], lo[3]);
+
+                        simdgroup_load(mv[0], sv + 256 +  0, 32, 0, false);
+                        simdgroup_load(mv[1], sv + 256 +  8, 32, 0, false);
+                        simdgroup_load(mv[2], sv + 256 + 16, 32, 0, false);
+                        simdgroup_load(mv[3], sv + 256 + 24, 32, 0, false);
+
+                        simdgroup_multiply_accumulate(lo[0], vs[1], mv[0], lo[0]);
+                        simdgroup_multiply_accumulate(lo[1], vs[1], mv[1], lo[1]);
+                        simdgroup_multiply_accumulate(lo[2], vs[1], mv[2], lo[2]);
+                        simdgroup_multiply_accumulate(lo[3], vs[1], mv[3], lo[3]);
+
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+
+                    FOR_UNROLL (short k = 0; k < 4; ++k) {
+                        simdgroup_store(lo[k], so + 8*(2*ii + k), PV, 0, false);
+                    }
+                } else if (DV16%4 == 0) {
+                    // quantized or sparse-gathered V cache: hold lo[8] in registers across all cc
+                    const short tx = tiisg%4;
+                    const short ty = tiisg/4;
+
+                    for (short ii = 4*sgitg; ii < DV16; ii += 4*NSG) {
+                        o8x8_t lo[8];
+                        FOR_UNROLL (short k = 0; k < 8; ++k) {
+                            simdgroup_load(lo[k], so + 8*(2*ii + k), PV, 0, false);
+                        }
+
+                        v4x4_t next_v;
+                        {
+                            const int32_t kv_row = FC_flash_attn_ext_has_sparse ? sidx[ty] : (ic + ty);
+                            device const vd4x4_t * pv4x4 = (device const vd4x4_t *) (v + (uint64_t) kv_row * args.nb21);
+                            deq_v(pv4x4 + (ii + tx)/nl_v, (ii + tx)%nl_v, next_v);
+                        }
+
+                        for (short cc = 0; cc < C/8; ++cc) {
+                            sv4x4[4*ty + tx] = next_v;
+
+                            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                            if (cc + 1 < C/8) {
+                                const int32_t kv_row = FC_flash_attn_ext_has_sparse ? sidx[8*(cc + 1) + ty] : (ic + 8*(cc + 1) + ty);
+                                device const vd4x4_t * pv4x4 = (device const vd4x4_t *) (v + (uint64_t) kv_row * args.nb21);
+                                deq_v(pv4x4 + (ii + tx)/nl_v, (ii + tx)%nl_v, next_v);
+                            }
+
+                            s8x8_t vs;
+                            simdgroup_load(vs, ss + 8*cc, SH_EFF, 0, false);
+
+                            FOR_UNROLL (short k = 0; k < 4; ++k) {
+                                v8x8_t mv[2];
+                                simdgroup_load(mv[0], sv + 16*k + 0*8, 4*16, 0, false);
+                                simdgroup_load(mv[1], sv + 16*k + 1*8, 4*16, 0, false);
+
+                                simdgroup_multiply_accumulate(lo[2*k + 0], vs, mv[0], lo[2*k + 0]);
+                                simdgroup_multiply_accumulate(lo[2*k + 1], vs, mv[1], lo[2*k + 1]);
+                            }
+
+                            simdgroup_barrier(mem_flags::mem_threadgroup);
+                        }
+
+                        FOR_UNROLL (short k = 0; k < 8; ++k) {
+                            simdgroup_store(lo[k], so + 8*(2*ii + k), PV, 0, false);
+                        }
+                    }
+                } else {
+                    // quantized or sparse-gathered V cache fallback for DV16 % 4 != 0
                     const short tx = tiisg%4;
                     const short ty = tiisg/4;
 
                     for (short cc = 0; cc < C/8; ++cc) {
                         s8x8_t vs;
-                        simdgroup_load(vs, ss + 8*cc, SH, 0, false);
+                        simdgroup_load(vs, ss + 8*cc, SH_EFF, 0, false);
+
+                        const int32_t kv_row = FC_flash_attn_ext_has_sparse ? sidx[8*cc + ty] : (ic + 8*cc + ty);
+                        device const vd4x4_t * pv4x4 = (device const vd4x4_t *) (v + (uint64_t) kv_row * args.nb21);
 
                         for (short ii = 4*sgitg; ii < DV16; ii += 4*NSG) {
-                            device const vd4x4_t * pv4x4 = (device const vd4x4_t *) (v + ((ic + 8*cc + ty)*args.nb21));
-
-                            if (DV16%4 == 0) {
-                                // no need for bound checks
-                                {
-                                    v4x4_t tmp;
-                                    deq_v(pv4x4 + (ii + tx)/nl_v, (ii + tx)%nl_v, tmp);
-                                    sv4x4[4*ty + tx] = tmp;
-                                }
-
-                                simdgroup_barrier(mem_flags::mem_threadgroup);
-
-                                FOR_UNROLL (short k = 0; k < 4; ++k) {
-                                    v8x8_t mv[2];
-                                    o8x8_t lo[2];
-
-                                    simdgroup_load(mv[0], sv + 16*k + 0*8, 4*16, 0, false);
-                                    simdgroup_load(mv[1], sv + 16*k + 1*8, 4*16, 0, false);
-                                    simdgroup_load(lo[0], so + 8*(2*(ii + k) + 0), PV, 0, false);
-                                    simdgroup_load(lo[1], so + 8*(2*(ii + k) + 1), PV, 0, false);
-
-                                    simdgroup_multiply_accumulate(lo[0], vs, mv[0], lo[0]);
-                                    simdgroup_multiply_accumulate(lo[1], vs, mv[1], lo[1]);
-
-                                    simdgroup_store(lo[0], so + 8*(2*(ii + k) + 0), PV, 0, false);
-                                    simdgroup_store(lo[1], so + 8*(2*(ii + k) + 1), PV, 0, false);
-                                }
-                            } else {
-                                if (ii + tx < DV16) {
-                                    v4x4_t tmp;
-                                    deq_v(pv4x4 + (ii + tx)/nl_v, (ii + tx)%nl_v, tmp);
-                                    sv4x4[4*ty + tx] = tmp;
-                                }
-
-                                simdgroup_barrier(mem_flags::mem_threadgroup);
-
-                                for (short k = 0; k < 4 && ii + k < DV16; ++k) {
-                                    v8x8_t mv[2];
-                                    o8x8_t lo[2];
-
-                                    simdgroup_load(mv[0], sv + 16*k + 0*8, 4*16, 0, false);
-                                    simdgroup_load(mv[1], sv + 16*k + 1*8, 4*16, 0, false);
-                                    simdgroup_load(lo[0], so + 8*(2*(ii + k) + 0), PV, 0, false);
-                                    simdgroup_load(lo[1], so + 8*(2*(ii + k) + 1), PV, 0, false);
-
-                                    simdgroup_multiply_accumulate(lo[0], vs, mv[0], lo[0]);
-                                    simdgroup_multiply_accumulate(lo[1], vs, mv[1], lo[1]);
-
-                                    simdgroup_store(lo[0], so + 8*(2*(ii + k) + 0), PV, 0, false);
-                                    simdgroup_store(lo[1], so + 8*(2*(ii + k) + 1), PV, 0, false);
-                                }
+                            if (ii + tx < DV16) {
+                                v4x4_t tmp;
+                                deq_v(pv4x4 + (ii + tx)/nl_v, (ii + tx)%nl_v, tmp);
+                                sv4x4[4*ty + tx] = tmp;
                             }
+
+                            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                            for (short k = 0; k < 4 && ii + k < DV16; ++k) {
+                                v8x8_t mv[2];
+                                o8x8_t lo[2];
+
+                                simdgroup_load(mv[0], sv + 16*k + 0*8, 4*16, 0, false);
+                                simdgroup_load(mv[1], sv + 16*k + 1*8, 4*16, 0, false);
+                                simdgroup_load(lo[0], so + 8*(2*(ii + k) + 0), PV, 0, false);
+                                simdgroup_load(lo[1], so + 8*(2*(ii + k) + 1), PV, 0, false);
+
+                                simdgroup_multiply_accumulate(lo[0], vs, mv[0], lo[0]);
+                                simdgroup_multiply_accumulate(lo[1], vs, mv[1], lo[1]);
+
+                                simdgroup_store(lo[0], so + 8*(2*(ii + k) + 0), PV, 0, false);
+                                simdgroup_store(lo[1], so + 8*(2*(ii + k) + 1), PV, 0, false);
+                            }
+
+                            simdgroup_barrier(mem_flags::mem_threadgroup);
                         }
                     }
                 }
@@ -6665,7 +7262,7 @@ void kernel_flash_attn_ext_impl(
                 const short j = jj*NSG + sgitg;
 
                 const float m = M[jj];
-                const float s = tiisg == 0 ? ((device const float *) sinks)[iq2] : -FLT_MAX/2;
+                const float s = tiisg == 0 ? ((device const float *) sinks)[FC_flash_attn_ext_has_sparse ? (iq2 + j) : iq2] : -FLT_MAX/2;
 
                 M[jj] = simd_max(max(M[jj], s));
 
@@ -6684,11 +7281,19 @@ void kernel_flash_attn_ext_impl(
     // store to global memory
     for (short jj = 0; jj < NQ; ++jj) {
         const short j = jj*NSG + sgitg;
-        if (iq1 + j >= args.ne01) {
-            break;
+        if (FC_flash_attn_ext_has_sparse) {
+            if (iq2 + j >= args.ne02) {
+                break;
+            }
+        } else {
+            if (iq1 + j >= args.ne01) {
+                break;
+            }
         }
 
-        device float4 * dst4 = (device float4 *) dst + ((uint64_t)iq3*args.ne2*args.ne1 + iq2 + (uint64_t)(iq1 + j)*args.ne1)*DV4;
+        device float4 * dst4 = (device float4 *) dst + (FC_flash_attn_ext_has_sparse
+                ? ((uint64_t)iq3*args.ne2*args.ne1 + (iq2 + j) + (uint64_t)iq1*args.ne1)
+                : ((uint64_t)iq3*args.ne2*args.ne1 + iq2 + (uint64_t)(iq1 + j)*args.ne1))*DV4;
 
         const float scale = S[jj] == 0.0 ? 0.0f : 1.0f/S[jj];
 
@@ -6930,11 +7535,12 @@ template [[host_name("kernel_flash_attn_ext_q8_0_dk576_dv512")]] kernel flash_at
 #undef FA_TYPES_BF
 #undef FA_TYPES_F32
 
-constant bool FC_flash_attn_ext_vec_has_mask  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 0)]];
-constant bool FC_flash_attn_ext_vec_has_sinks [[function_constant(FC_FLASH_ATTN_EXT_VEC + 1)]];
-constant bool FC_flash_attn_ext_vec_has_bias  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 2)]];
-constant bool FC_flash_attn_ext_vec_has_scap  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 3)]];
-constant bool FC_flash_attn_ext_vec_has_kvpad [[function_constant(FC_FLASH_ATTN_EXT_VEC + 4)]];
+constant bool FC_flash_attn_ext_vec_has_mask   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 0)]];
+constant bool FC_flash_attn_ext_vec_has_sinks  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 1)]];
+constant bool FC_flash_attn_ext_vec_has_bias   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 2)]];
+constant bool FC_flash_attn_ext_vec_has_scap   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 3)]];
+constant bool FC_flash_attn_ext_vec_has_kvpad  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 4)]];
+constant bool FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 
 //constant float FC_flash_attn_ext_vec_scale         [[function_constant(FC_FLASH_ATTN_EXT_VEC + 10)]];
 //constant float FC_flash_attn_ext_vec_max_bias      [[function_constant(FC_FLASH_ATTN_EXT_VEC + 11)]];
@@ -7015,7 +7621,8 @@ kernel void kernel_flash_attn_ext_vec(
     threadgroup s_t   * ss  = (threadgroup s_t   *) (shmem_f16 +   sgitg*SH       + NSG*PK); // scratch buffer for attention
     threadgroup s4_t  * ss4 = (threadgroup s4_t  *) (shmem_f16 +   sgitg*SH       + NSG*PK); // same as above but in s4_t
     threadgroup half  * sm  = (threadgroup half  *) (shmem_f16 +   sgitg*SH + 2*C + NSG*PK); // scratch buffer for mask
-    threadgroup o4_t  * so4 = (threadgroup o4_t  *) (shmem_f16 + 2*sgitg*PV       + NSG*PK + NSG*SH); // scratch buffer for the results
+    threadgroup o4_t    * so4  = (threadgroup o4_t    *) (shmem_f16 + 2*sgitg*PV + NSG*PK + NSG*SH); // scratch buffer for the results
+    threadgroup int32_t * sidx = (threadgroup int32_t *) (shmem_f16 + NSG*PK + NSG*SH + 2*NSG*PV + sgitg*(2*C));
 
     // store the result for all queries in shared memory (the O matrix from the paper)
     so4 += tiisg;
@@ -7066,6 +7673,15 @@ kernel void kernel_flash_attn_ext_vec(
         // pointer to the mask
         device const half * pm = (device const half *) (mask + iq1*args.nb31 + (iq2%args.ne32)*args.nb32 + (iq3%args.ne33)*args.nb33);
 
+        device const int32_t * sp_idx = nullptr;
+        int32_t                sp_nkv = 0;
+        if (FC_flash_attn_ext_vec_has_sparse) {
+            const uint64_t sp_row_id = ((uint64_t)(iq3%args.ne33)*(uint64_t)args.ne32 + (uint64_t)(iq2%args.ne32))*(uint64_t)args.ne01 + (uint64_t)iq1;
+            device const int32_t * sp_row = (device const int32_t *) pad + sp_row_id*(uint64_t)args.sp_stride;
+            sp_nkv = sp_row[0];
+            sp_idx = sp_row + 4;
+        }
+
         float slope = 1.0f;
 
         // ALiBi
@@ -7082,101 +7698,162 @@ kernel void kernel_flash_attn_ext_vec(
         // each simdgroup handles blocks of Q rows and C columns
         for (int ic0 = iwg*NSG + sgitg; ; ic0 += NWG*NSG) {
             int ic = ic0*C;
-            if (ic >= args.ne11) {
+            if (ic >= (FC_flash_attn_ext_vec_has_sparse ? sp_nkv : args.ne11)) {
                 break;
             }
 
-            // the last partial chunk uses the pad buffer as source
-            if (FC_flash_attn_ext_vec_has_kvpad && ic + C > args.ne11) {
-                k    = pad;
-                v    = k + args.nb11*C*args.ne_12_2*args.ne_12_3;
-                mask = v + args.nb21*C*args.ne_12_2*args.ne_12_3;
-
-                const short ikv2 = iq2/(args.ne02/args.ne_12_2);
-                const short ikv3 = iq3/(args.ne03/args.ne_12_3);
-
-                k += (ikv2 + ikv3*args.ne_12_2)*args.nb11*C;
-                v += (ikv2 + ikv3*args.ne_12_2)*args.nb21*C;
-
-                if (!FC_flash_attn_ext_vec_has_mask) {
-                    if (ic + tiisg >= args.ne11) {
-                        sm[tiisg] = -MAXHALF;
-                    }
+            if (FC_flash_attn_ext_vec_has_sparse) {
+                int32_t kv_idx;
+                if (ic + tiisg < sp_nkv) {
+                    kv_idx = sp_idx[ic + tiisg];
+                    sm[tiisg] = pm[kv_idx];
                 } else {
-                    pm = (device const half *) (mask) +
-                        iq1*C +
-                        (iq2%args.ne32)*(C*args.ne31) +
-                        (iq3%args.ne33)*(C*args.ne31*args.ne32);
+                    kv_idx = sp_idx[sp_nkv - 1];
+                    sm[tiisg] = -MAXHALF;
+                }
+                sidx[tiisg] = kv_idx;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                // the last partial chunk uses the pad buffer as source
+                if (FC_flash_attn_ext_vec_has_kvpad && ic + C > args.ne11) {
+                    k    = pad;
+                    v    = k + args.nb11*C*args.ne_12_2*args.ne_12_3;
+                    mask = v + args.nb21*C*args.ne_12_2*args.ne_12_3;
+
+                    const short ikv2 = iq2/(args.ne02/args.ne_12_2);
+                    const short ikv3 = iq3/(args.ne03/args.ne_12_3);
+
+                    k += (ikv2 + ikv3*args.ne_12_2)*args.nb11*C;
+                    v += (ikv2 + ikv3*args.ne_12_2)*args.nb21*C;
+
+                    if (!FC_flash_attn_ext_vec_has_mask) {
+                        if (ic + tiisg >= args.ne11) {
+                            sm[tiisg] = -MAXHALF;
+                        }
+                    } else {
+                        pm = (device const half *) (mask) +
+                            iq1*C +
+                            (iq2%args.ne32)*(C*args.ne31) +
+                            (iq3%args.ne33)*(C*args.ne31*args.ne32);
+                    }
+
+                    ic = 0;
                 }
 
-                ic = 0;
-            }
+                if (FC_flash_attn_ext_vec_has_mask) {
+                    sm[tiisg] = pm[ic + tiisg];
+                }
 
-            if (FC_flash_attn_ext_vec_has_mask) {
-                sm[tiisg] = pm[ic + tiisg];
-            }
-
-            // skip -INF blocks
-            if (simd_max(sm[tiisg]) <= -MAXHALF) {
-                continue;
+                // skip -INF blocks
+                if (simd_max(sm[tiisg]) <= -MAXHALF) {
+                    continue;
+                }
             }
 
             // Q*K^T
             {
-                device      const k4_t * pk4 = (device const k4_t *) (k + ic*args.nb11);
-                threadgroup const q4_t * pq4 = sq4;
-
-                pk4 += ty*NS10/4 + tx;
-                pq4 += tx;
+                threadgroup const q4_t * pq4 = sq4 + tx;
 
                 qk_t mqk[C/NE] = { [ 0 ... C/NE - 1] = 0.0f };
 
-                // each simdgroup processes 1 query and NE (NW/NL) cache elements
-                FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
-                    if (is_same<kd4_t, k4_t>::value) {
-                        FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
-                            mqk[cc] += dot((float4) pk4[cc*NE*NS10/4 +  ii*NL], (float4) pq4[ii*NL]);
+                if (FC_flash_attn_ext_vec_has_sparse) {
+                    FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
+                        const int32_t kv_row = sidx[NE*cc + ty];
+                        if (is_same<kd4_t, k4_t>::value) {
+                            device const k4_t * pk4 = (device const k4_t *) (k + (uint64_t) kv_row * args.nb11) + tx;
+
+                            FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
+                                mqk[cc] += dot((float4) pk4[ii*NL], (float4) pq4[ii*NL]);
+                            }
+                        } else {
+                            device const kd4_t * pk = (device const kd4_t *) (k + (uint64_t) kv_row * args.nb11);
+
+                            k4_t mk;
+
+                            FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
+                                const short i = ii*NL + tx;
+
+                                deq_k_t4(pk + i/nl_k, i%nl_k, mk);
+
+                                mqk[cc] += dot((float4) mk, (float4) sq4[i]);
+                            }
                         }
-                    } else {
-                        device const kd4_t * pk = (device const kd4_t *) (k + ((ic + NE*cc + ty)*args.nb11));
 
-                        k4_t mk;
+                        if (NE == 1) {
+                            mqk[cc] = simd_sum(mqk[cc]);
+                        } else {
+                            if (NE <= 1) {
+                                mqk[cc] += simd_shuffle_down(mqk[cc], 16);
+                            }
+                            if (NE <= 2) {
+                                mqk[cc] += simd_shuffle_down(mqk[cc],  8);
+                            }
+                            if (NE <= 4) {
+                                mqk[cc] += simd_shuffle_down(mqk[cc],  4);
+                            }
+                            if (NE <= 8) {
+                                mqk[cc] += simd_shuffle_down(mqk[cc],  2);
+                            }
+                            if (NE <= 16) {
+                                mqk[cc] += simd_shuffle_down(mqk[cc],  1);
+                            }
 
-                        FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
-                            const short i = ii*NL + tx;
-
-                            deq_k_t4(pk + i/nl_k, i%nl_k, mk);
-
-                            mqk[cc] += dot((float4) mk, (float4) sq4[i]);
+                            // broadcast
+                            mqk[cc] = simd_shuffle(mqk[cc], NL*ty);
                         }
                     }
+                } else {
+                    device const k4_t * pk4 = (device const k4_t *) (k + ic*args.nb11);
 
-                    if (NE == 1) {
-                        mqk[cc] = simd_sum(mqk[cc]);
-                    } else {
-                        // simdgroup reduce (NE = 4)
-                        // [ 0 ..  7] -> [ 0]
-                        // [ 8 .. 15] -> [ 8]
-                        // [16 .. 23] -> [16]
-                        // [24 .. 31] -> [24]
-                        if (NE <= 1) {
-                            mqk[cc] += simd_shuffle_down(mqk[cc], 16);
-                        }
-                        if (NE <= 2) {
-                            mqk[cc] += simd_shuffle_down(mqk[cc],  8);
-                        }
-                        if (NE <= 4) {
-                            mqk[cc] += simd_shuffle_down(mqk[cc],  4);
-                        }
-                        if (NE <= 8) {
-                            mqk[cc] += simd_shuffle_down(mqk[cc],  2);
-                        }
-                        if (NE <= 16) {
-                            mqk[cc] += simd_shuffle_down(mqk[cc],  1);
+                    pk4 += ty*NS10/4 + tx;
+
+                    // each simdgroup processes 1 query and NE (NW/NL) cache elements
+                    FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
+                        if (is_same<kd4_t, k4_t>::value) {
+                            FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
+                                mqk[cc] += dot((float4) pk4[cc*NE*NS10/4 +  ii*NL], (float4) pq4[ii*NL]);
+                            }
+                        } else {
+                            device const kd4_t * pk = (device const kd4_t *) (k + ((ic + NE*cc + ty)*args.nb11));
+
+                            k4_t mk;
+
+                            FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
+                                const short i = ii*NL + tx;
+
+                                deq_k_t4(pk + i/nl_k, i%nl_k, mk);
+
+                                mqk[cc] += dot((float4) mk, (float4) sq4[i]);
+                            }
                         }
 
-                        // broadcast
-                        mqk[cc] = simd_shuffle(mqk[cc], NL*ty);
+                        if (NE == 1) {
+                            mqk[cc] = simd_sum(mqk[cc]);
+                        } else {
+                            // simdgroup reduce (NE = 4)
+                            // [ 0 ..  7] -> [ 0]
+                            // [ 8 .. 15] -> [ 8]
+                            // [16 .. 23] -> [16]
+                            // [24 .. 31] -> [24]
+                            if (NE <= 1) {
+                                mqk[cc] += simd_shuffle_down(mqk[cc], 16);
+                            }
+                            if (NE <= 2) {
+                                mqk[cc] += simd_shuffle_down(mqk[cc],  8);
+                            }
+                            if (NE <= 4) {
+                                mqk[cc] += simd_shuffle_down(mqk[cc],  4);
+                            }
+                            if (NE <= 8) {
+                                mqk[cc] += simd_shuffle_down(mqk[cc],  2);
+                            }
+                            if (NE <= 16) {
+                                mqk[cc] += simd_shuffle_down(mqk[cc],  1);
+                            }
+
+                            // broadcast
+                            mqk[cc] = simd_shuffle(mqk[cc], NL*ty);
+                        }
                     }
                 }
 
@@ -7235,7 +7912,30 @@ kernel void kernel_flash_attn_ext_vec(
                     lo[ii] = 0.0f;
                 }
 
-                if (is_same<vd4_t, v4_t>::value) {
+                if (FC_flash_attn_ext_vec_has_sparse) {
+                    FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
+                        const int32_t kv_row = sidx[NE*cc + ty];
+                        if (is_same<vd4_t, v4_t>::value) {
+                            device const v4_t * pv4 = (device const v4_t *) (v + (uint64_t) kv_row * args.nb21) + tx;
+                            const float4 p_val = float4(ss[NE*cc + ty]);
+
+                            FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
+                                lo[ii] += o4_t(float4(pv4[ii*NL])*p_val);
+                            }
+                        } else {
+                            device const vd4_t * pv4 = (device const vd4_t *) (v + (uint64_t) kv_row * args.nb21);
+
+                            FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
+                                const short i = ii*NL + tx;
+
+                                v4_t mv;
+                                deq_v_t4(pv4 + i/nl_v, i%nl_v, mv);
+
+                                lo[ii] += o4_t(float4(mv)*float4(ss[NE*cc + ty]));
+                            }
+                        }
+                    }
+                } else if (is_same<vd4_t, v4_t>::value) {
                     device const v4_t * pv4 = (device const v4_t *) (v + ic*args.nb21);
 
                     pv4 += ty*NS20/4 + tx;
@@ -11584,3 +12284,210 @@ kernel void kernel_count_equal(
 typedef decltype(kernel_count_equal<int32_t>) kernel_count_equal_t;
 
 template [[host_name("kernel_count_equal_i32")]] kernel kernel_count_equal_t kernel_count_equal<int32_t>;
+
+constant short FC_topk_moe_gate [[function_constant(FC_TOPK_MOE + 0)]];
+constant short FC_topk_moe_norm [[function_constant(FC_TOPK_MOE + 1)]];
+
+template<int EPT, bool KEEP_NEG_INF>
+static void topk_moe_softmax_simd(thread float (&vals)[EPT], const int limit, const ushort lane) {
+    float max_val = -INFINITY;
+    FOR_UNROLL (int i = 0; i < EPT; ++i) {
+        if ((int) lane + i * 32 < limit) {
+            max_val = max(max_val, vals[i]);
+        }
+    }
+    max_val = simd_max(max_val);
+
+    float sum = 0.0f;
+    FOR_UNROLL (int i = 0; i < EPT; ++i) {
+        if ((int) lane + i * 32 < limit) {
+            const float v = exp(vals[i] - max_val);
+            vals[i] = v;
+            sum += v;
+        } else {
+            vals[i] = KEEP_NEG_INF ? -INFINITY : 0.0f;
+        }
+    }
+    sum = simd_sum(sum);
+
+    const float inv_sum = 1.0f / sum;
+    FOR_UNROLL (int i = 0; i < EPT; ++i) {
+        if ((int) lane + i * 32 < limit) {
+            vals[i] *= inv_sum;
+        }
+    }
+}
+
+template<int EPT, bool HAS_BIAS>
+kernel void kernel_topk_moe(
+        constant ggml_metal_kargs_topk_moe & args,
+        device const char * logits,
+        device const char * bias,
+        device       char * ids,
+        device       char * weights,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort nsg  [[simdgroups_per_threadgroup]]) {
+    const int row = (int) (tgpig.x * nsg + sgitg);
+    if (row >= args.n_rows) {
+        return;
+    }
+
+    const ushort lane = tiisg;
+    constexpr int INVALID_EXPERT = 0x7fffffff;
+
+    device const float * row_logits  = (device const float *) (logits  + (uint64_t) row * args.nb_logits1);
+    device int32_t *     row_ids     = (device int32_t *)     (ids     + (uint64_t) row * args.nb_ids1);
+    device float *       row_weights = (device float *)       (weights + (uint64_t) row * args.nb_weights);
+
+    float wt[EPT];
+    FOR_UNROLL (int i = 0; i < EPT; ++i) {
+        const int expert = (int) lane + i * 32;
+        wt[i] = (expert < args.n_experts) ? row_logits[expert] : -INFINITY;
+    }
+
+    if (FC_topk_moe_gate == OP_TOPK_MOE_GATE_SOFTMAX) {
+        topk_moe_softmax_simd<EPT, true>(wt, args.n_experts, lane);
+    } else if (FC_topk_moe_gate == OP_TOPK_MOE_GATE_SIGMOID) {
+        FOR_UNROLL (int i = 0; i < EPT; ++i) {
+            const int expert = (int) lane + i * 32;
+            wt[i] = (expert < args.n_experts) ? (1.0f / (1.0f + exp(-wt[i]))) : -INFINITY;
+        }
+    } else if (FC_topk_moe_gate == OP_TOPK_MOE_GATE_SQRT_SOFTPLUS) {
+        FOR_UNROLL (int i = 0; i < EPT; ++i) {
+            const int expert = (int) lane + i * 32;
+            if (expert < args.n_experts) {
+                const float x  = wt[i];
+                const float sp = select(log(1.0f + exp(x)), x, x > 20.0f);
+                wt[i] = sqrt(sp);
+            } else {
+                wt[i] = -INFINITY;
+            }
+        }
+    }
+
+    // sanitize NaN on active slots so iterative argmax always selects unique experts
+    FOR_UNROLL (int i = 0; i < EPT; ++i) {
+        if ((int) lane + i * 32 < args.n_experts && isnan(wt[i])) {
+            wt[i] = -FLT_MAX;
+        }
+    }
+
+    float selection_wt[HAS_BIAS ? EPT : 1];
+    if (HAS_BIAS) {
+        device const float * bias_f32 = (device const float *) bias;
+        FOR_UNROLL (int i = 0; i < EPT; ++i) {
+            const int si     = HAS_BIAS ? i : 0;
+            const int expert = (int) lane + i * 32;
+            if (expert < args.n_experts) {
+                const float s = wt[i] + bias_f32[expert];
+                selection_wt[si] = isnan(s) ? -FLT_MAX : s;
+            } else {
+                selection_wt[si] = -INFINITY;
+            }
+        }
+    } else {
+        selection_wt[0] = -INFINITY;
+    }
+
+    float output_weights[EPT];
+    FOR_UNROLL (int i = 0; i < EPT; ++i) {
+        output_weights[i] = 0.0f;
+    }
+
+    for (int k = 0; k < args.n_expert_used; ++k) {
+        float max_val    = wt[0];
+        float max_val_s  = HAS_BIAS ? selection_wt[0] : wt[0];
+        int   max_expert = ((int) lane < args.n_experts) ? (int) lane : INVALID_EXPERT;
+
+        FOR_UNROLL (int i = 1; i < EPT; ++i) {
+            const int   si = HAS_BIAS ? i : 0;
+            const float s  = HAS_BIAS ? selection_wt[si] : wt[i];
+            if (s > max_val_s) {
+                max_val    = wt[i];
+                max_val_s  = s;
+                max_expert = (int) lane + i * 32;
+            }
+        }
+
+        const float g_max_s  = simd_max(max_val_s);
+        const int   g_expert = simd_min(select(INVALID_EXPERT, max_expert, max_val_s == g_max_s));
+        const float g_val    = HAS_BIAS ? simd_shuffle(max_val, (ushort) (g_expert & 31)) : g_max_s;
+
+        const int chosen_slot = g_expert >> 5;
+        if ((g_expert & 31) == (int) lane) {
+            FOR_UNROLL (int i = 0; i < EPT; ++i) {
+                if (i == chosen_slot) {
+                    if (HAS_BIAS) {
+                        const int si = HAS_BIAS ? i : 0;
+                        selection_wt[si] = -INFINITY;
+                    } else {
+                        wt[i] = -INFINITY;
+                    }
+                }
+            }
+        }
+
+        const int out_slot = k >> 5;
+        if ((k & 31) == (int) lane) {
+            FOR_UNROLL (int i = 0; i < EPT; ++i) {
+                if (i == out_slot) {
+                    output_weights[i] = g_val;
+                }
+            }
+            row_ids[k] = g_expert;
+        }
+    }
+
+    if (FC_topk_moe_gate == OP_TOPK_MOE_GATE_DELAYED_SOFTMAX) {
+        topk_moe_softmax_simd<EPT, false>(output_weights, args.n_expert_used, lane);
+    }
+
+    if (FC_topk_moe_norm != OP_TOPK_MOE_NORM_NONE) {
+        float wt_sum = 0.0f;
+        FOR_UNROLL (int i = 0; i < EPT; ++i) {
+            if ((int) lane + i * 32 < args.n_expert_used) {
+                wt_sum += output_weights[i];
+            }
+        }
+        wt_sum = simd_sum(wt_sum);
+
+        float denom;
+        if (FC_topk_moe_norm == OP_TOPK_MOE_NORM_CLAMP) {
+            denom = max(wt_sum, args.norm_param);
+        } else {
+            denom = wt_sum * args.norm_scale + args.norm_param;
+        }
+
+        FOR_UNROLL (int i = 0; i < EPT; ++i) {
+            if ((int) lane + i * 32 < args.n_expert_used) {
+                output_weights[i] /= denom;
+            }
+        }
+    }
+
+    FOR_UNROLL (int i = 0; i < EPT; ++i) {
+        const int idx = (int) lane + i * 32;
+        if (idx < args.n_expert_used) {
+            row_weights[idx] = output_weights[i] * args.scale_val;
+        }
+    }
+}
+
+typedef decltype(kernel_topk_moe<1, false>) kernel_topk_moe_t;
+
+template [[host_name("kernel_topk_moe_e1_0")]]  kernel kernel_topk_moe_t kernel_topk_moe<1,  false>;
+template [[host_name("kernel_topk_moe_e1_1")]]  kernel kernel_topk_moe_t kernel_topk_moe<1,  true>;
+template [[host_name("kernel_topk_moe_e2_0")]]  kernel kernel_topk_moe_t kernel_topk_moe<2,  false>;
+template [[host_name("kernel_topk_moe_e2_1")]]  kernel kernel_topk_moe_t kernel_topk_moe<2,  true>;
+template [[host_name("kernel_topk_moe_e4_0")]]  kernel kernel_topk_moe_t kernel_topk_moe<4,  false>;
+template [[host_name("kernel_topk_moe_e4_1")]]  kernel kernel_topk_moe_t kernel_topk_moe<4,  true>;
+template [[host_name("kernel_topk_moe_e8_0")]]  kernel kernel_topk_moe_t kernel_topk_moe<8,  false>;
+template [[host_name("kernel_topk_moe_e8_1")]]  kernel kernel_topk_moe_t kernel_topk_moe<8,  true>;
+template [[host_name("kernel_topk_moe_e12_0")]] kernel kernel_topk_moe_t kernel_topk_moe<12, false>;
+template [[host_name("kernel_topk_moe_e12_1")]] kernel kernel_topk_moe_t kernel_topk_moe<12, true>;
+template [[host_name("kernel_topk_moe_e16_0")]] kernel kernel_topk_moe_t kernel_topk_moe<16, false>;
+template [[host_name("kernel_topk_moe_e16_1")]] kernel kernel_topk_moe_t kernel_topk_moe<16, true>;
+template [[host_name("kernel_topk_moe_e32_0")]] kernel kernel_topk_moe_t kernel_topk_moe<32, false>;
+template [[host_name("kernel_topk_moe_e32_1")]] kernel kernel_topk_moe_t kernel_topk_moe<32, true>;

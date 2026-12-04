@@ -256,7 +256,7 @@ def package_name(version):
     return f"inferssd-{version}-macos-arm64"
 
 
-def make_package(tmp_path, version, sha256=None):
+def make_package(tmp_path, version, sha256=None, *, minimum_macos="15.0"):
     """A package as scripts/package-macos.sh lays it out, with its list, for file:// URLs."""
     import hashlib
     import json
@@ -293,7 +293,7 @@ def make_package(tmp_path, version, sha256=None):
                 "version": version,
                 "label": version + ".84bcc56",
                 "platform": "darwin-arm64",
-                "minimum_macos": "15.0",
+                "minimum_macos": minimum_macos,
                 "url": archive.as_uri(),
                 "size": archive.stat().st_size,
                 "sha256": sha256 or hashlib.sha256(archive.read_bytes()).hexdigest(),
@@ -365,6 +365,30 @@ def test_mac_package_needs_the_macos_it_was_built_for(installation, tmp_path):
     assert result.returncode != 0
     assert "needs macOS 15.0 or later" in result.stderr
     assert "INFERSSD_FROM_SOURCE=1" in result.stderr
+
+
+@posix_installer
+@pytest.mark.parametrize(
+    ("installed", "minimum", "compatible"),
+    [
+        ("15.1", "15.2", False),
+        ("15.2", "15.2.1", False),
+        ("15.2.1", "15.2.1", True),
+        ("15.10", "15.2.1", True),
+        ("15.2", "15.2.0", True),
+    ],
+)
+def test_mac_package_minimum_compares_minor_and_patch_versions(
+    installation, tmp_path, installed, minimum, compatible
+):
+    home, _, env = installation
+    listing = make_package(tmp_path, "261107.207", minimum_macos=minimum)
+    result = install(env, INFERSSD_PACKAGES=listing, TEST_MACOS=installed)
+    assert (result.returncode == 0) == compatible, result
+    assert home.joinpath("current").exists() == compatible
+    if not compatible:
+        assert f"needs macOS {minimum} or later" in result.stderr
+        assert "Downloading InferSSD" not in result.stdout
 
 
 @posix_installer

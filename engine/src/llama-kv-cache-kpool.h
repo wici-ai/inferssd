@@ -39,7 +39,9 @@ public:
     llama_kv_cache * get_cache() const { return cache.get(); }
 
     // Mirror the attention allocation, including rollback if the indexer cannot grow.
-    bool follow(llama_kv_cache & attention);
+    bool follow(llama_kv_cache & attention, bool restoring = false);
+    void state_admit(const llama_state_rows & rows, llama_kv_cache & attention);
+    void state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const;
 
     // The model's indexer pool size, 0 for a per-token indexer.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }

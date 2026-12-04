@@ -16,7 +16,21 @@ from pathlib import Path
 def decode_json(data):
     def invalid(value):
         raise ValueError(f"non-finite JSON value: {value}")
-    return json.loads(data, parse_constant=invalid)
+    def finite(value):
+        number = float(value)
+        if not math.isfinite(number):
+            invalid(value)
+        return number
+
+    def unique_members(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON field: {key}")
+            result[key] = value
+        return result
+
+    return json.loads(data, parse_constant=invalid, parse_float=finite, object_pairs_hook=unique_members)
 
 
 def digest(data):

@@ -146,6 +146,16 @@ uint32_t llama_memory_idx_iswa::get_generation() const {
     return mem_attn->get_generation() + mem_idx->get_cache()->get_generation();
 }
 
+void llama_memory_idx_iswa::state_admit(const llama_state_rows & rows, llama_seq_id dest) {
+    mem_attn->state_admit(rows, dest);
+    mem_idx->state_admit(rows, *mem_attn->get_base());
+}
+
+void llama_memory_idx_iswa::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
+    mem_attn->state_check(io, flags);
+    mem_idx->state_check(io, flags);
+}
+
 void llama_memory_idx_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     mem_attn->state_write(io, seq_id, flags);
 
@@ -161,8 +171,8 @@ void llama_memory_idx_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id
     try {
         mem_attn->state_read_sinfo(io, seq_id, flags, &sinfos_base);
         if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
-            if (!mem_idx->follow(*mem_attn->get_base())) {
-                throw std::runtime_error("no memory for the indexer cache's cells");
+            if (!mem_idx->follow(*mem_attn->get_base(), true)) {
+                throw llama_state_capacity_error("no memory for the indexer cache's cells");
             }
             mem_idx->state_read(io, seq_id, flags, sinfos_base);
         }

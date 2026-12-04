@@ -193,6 +193,20 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
     return mb;
 }
 
+void llama_memory_hybrid_idx::state_admit(const llama_state_rows & rows, llama_seq_id dest) {
+    llama_memory_hybrid::state_admit(rows, dest);
+    if (indexer) {
+        indexer->state_admit(rows, *get_mem_attn());
+    }
+}
+
+void llama_memory_hybrid_idx::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
+    llama_memory_hybrid::state_check(io, flags);
+    if (indexer) {
+        indexer->state_check(io, flags);
+    }
+}
+
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     llama_memory_hybrid::state_write(io, seq_id, flags);
 
@@ -219,8 +233,8 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
     try {
         state_read_sinfo(io, seq_id, flags, indexer ? &attention_slots : nullptr);
         if (indexer && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
-            if (!idx_follow()) {
-                throw std::runtime_error("no memory for the indexer cache's cells");
+            if (!indexer->follow(*get_mem_attn(), true)) {
+                throw llama_state_capacity_error("no memory for the indexer cache's cells");
             }
             indexer->state_read(io, seq_id, flags, attention_slots);
         }

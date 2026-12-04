@@ -187,6 +187,9 @@ public:
     // for compatibility with speculative decoding, ctx shift, slot save/load
     const llama_tokens & get_tokens() const;
 
+    // Disk prompt files can represent only sequences without media chunks.
+    const llama_tokens * get_tokens_if_text_only() const;
+
     llama_tokens get_text_tokens() const;
 
     // for compatibility with speculative decoding
@@ -343,6 +346,16 @@ inline constexpr const char * SERVER_USER_CONTEXT_MODE_DATA_CHARS = "inferssd_us
 // MCP servers that not every user of the app has, see inferssd/app-versions.h). oaicompat_chat_params_parse reads and
 // removes it, renders the prompt without them, and builds the grammar and the parser of the reply with every tool.
 inline constexpr const char * SERVER_CONTEXT_TOOLS = "inferssd_context_tools";
+
+// A chat request field set when an app profile matched (inferssd/app-versions.h): the canonical rendered tool order
+// for that app and system, so known tools stay in reference order and new or schema-changed tools move to the end
+// (server_order_tools). oaicompat_chat_params_parse reads and removes it.
+inline constexpr const char * SERVER_CANONICAL_TOOLS = "inferssd_canonical_tools";
+
+// A chat request field set alongside SERVER_CANONICAL_TOOLS: names of non-context tools whose schema contract did not
+// match the profile (or that are excluded by per-tool max_version), so server_order_tools places them after all
+// matched canonical tools. oaicompat_chat_params_parse reads and removes it.
+inline constexpr const char * SERVER_UNMATCHED_TOOLS = "inferssd_unmatched_tools";
 
 // A chat request field set by the conversion of a Responses request (server_chat_convert_responses_to_chatcmpl): the
 // names of its custom tools as the prompt offers them, each a function of the one string argument "input".
