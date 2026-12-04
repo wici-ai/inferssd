@@ -2342,11 +2342,22 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 n_tasks = n_threads;
             } break;
         case GGML_OP_GET_ROWS:
+            {
+                // Parallelize large row gathers (prefill embeddings, Engram, PLE) across threads while
+                // keeping tiny decode/router gathers single-threaded to avoid thread-launch overhead.
+                const int64_t nr = ggml_nelements(node->src[1]);
+                const int64_t n_bytes = ggml_nbytes(node);
+                const int64_t min_bytes_per_task = 64 * 1024;
+                if (n_threads > 1 && nr >= 2 && n_bytes >= 2 * min_bytes_per_task) {
+                    const int64_t tasks = MIN(nr, n_bytes / min_bytes_per_task);
+                    n_tasks = (int) MIN((int64_t) n_threads, tasks);
+                } else {
+                    n_tasks = 1;
+                }
+            } break;
         case GGML_OP_SET_ROWS:
             {
-                // FIXME: get_rows can use additional threads, but the cost of launching additional threads
-                // decreases performance with GPU offloading
-                //n_tasks = n_threads;
+                // Duplicate destination row indices in src1 would race across threads.
                 n_tasks = 1;
             } break;
         case GGML_OP_SCALE:

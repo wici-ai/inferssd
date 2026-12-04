@@ -224,6 +224,10 @@ struct llama_layer {
     ggml_tensor * index_q_norm = nullptr;
     ggml_tensor * index_k_norm = nullptr;
 
+    ggml_tensor * hc_attn_down_inject = nullptr;
+    ggml_tensor * hc_ffn_down_inject = nullptr;
+    ggml_tensor * wqkv_z = nullptr;
+    ggml_tensor * ssm_beta_alpha_cat = nullptr;
     ggml_tensor * hc_attn_down = nullptr;
     ggml_tensor * hc_attn_inject = nullptr;
     ggml_tensor * hc_attn_norm = nullptr;

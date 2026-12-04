@@ -17,7 +17,7 @@
 </p>
 <p align="center">macOS (Metal) &nbsp;·&nbsp; Windows 10/11 (CUDA · Vulkan · ROCm in progress) &nbsp;·&nbsp; Linux (CUDA · ROCm · Vulkan in progress)</p>
 
-**Run models larger than your RAM or VRAM.** InferSSD builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) to run large mixture-of-experts (MoE) models from SSD, using standard GGUF files, with browser chat and an OpenAI-compatible API. It runs **DeepSeek-V4.1-Flash-1017** and **Qwen3.8 Flash Next** in many quantizations, as well as **Muse-Spark-Open**, **Qwen3.6-35B-A3B** and **Gemma4 E4B**.
+**Run models larger than your RAM or VRAM.** InferSSD builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) to run large mixture-of-experts (MoE) models from SSD, using standard GGUF files, with browser chat and an OpenAI-compatible API. It runs **DeepSeek-V4.1-Flash-1017** and **Qwen3.8 Flash Next** in many quantizations, as well as **Muse-Spark-Open**, **Qwen3.6-35B-A3B**, **Qwen4-35B-A3B** and **Gemma4 E4B**.
 
 ## Models
 
@@ -49,6 +49,17 @@ mrfakename's Q8_0 keeps the official bit widths: routed experts stay native 4-bi
 | Quantization | Publisher | Size (GB) |
 | --- | --- | ---: |
 | [UD-Q4_K_XL](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF/tree/main/UD-Q4_K_XL) | [Unsloth](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF) | 505.5 |
+
+</details>
+
+<details>
+<summary><b>Qwen4-35B-A3B</b> · 35B / 3B active + 20B n-gram table · 2 GGUF shards</summary>
+
+| Quantization | Publisher | Size (GB) |
+| --- | --- | ---: |
+| [UD-Q4_K_M](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/742bc191ff171a5678cc369d5d82436612426e23/UD-Q4_K_M) | [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | 35.2 |
+
+The second shard holds the n-gram embedding table. Keep both shards together when loading by path. For image input, pass the matching [F16 projector](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/742bc191ff171a5678cc369d5d82436612426e23/mmproj-F16.gguf) to the native server with `--mmproj`.
 
 </details>
 
@@ -167,7 +178,7 @@ inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
 inferssd serve -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
 ```
 
-`-hf` downloads and runs `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF` (Q8_0), `unsloth/Muse-Spark-Open-816B-A42B-GGUF` (UD-Q4_K_XL), `unsloth/Qwen3.6-35B-A3B-GGUF` (UD-Q4_K_XL), `bartowski/Qwen3.8-Flash-Next-GGUF` (IQ4_XS) and `google/gemma-4-E4B-it-qat-q4_0-gguf`. For any other file in [Models](#models), download all of its files to one folder and pass the first with `-m`:
+`-hf` downloads and runs `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF` (Q8_0), `unsloth/Muse-Spark-Open-816B-A42B-GGUF` (UD-Q4_K_XL), `unsloth/Qwen3.6-35B-A3B-GGUF` (UD-Q4_K_XL), `bartowski/Qwen3.8-Flash-Next-GGUF` (IQ4_XS), `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_M) and `google/gemma-4-E4B-it-qat-q4_0-gguf`. For any other file in [Models](#models), download all of its files to one folder and pass the first with `-m`:
 
 ```sh
 hf download unsloth/DeepSeek-V4.1-Flash-1017-GGUF --include "UD-IQ1_S/*" --local-dir ~/models/deepseek

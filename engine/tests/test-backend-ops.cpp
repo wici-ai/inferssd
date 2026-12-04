@@ -10268,6 +10268,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 1024, 1)); // 4h PP-1024
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 64, 1, 1, false, true)); // KDA PP-64
 
+    // GET_ROWS: decode (small, stays single-threaded) and prefill/Engram (large, multi-threaded)
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_get_rows(type, 7168, 8192,    1, 1, 1, false));
+        test_cases.emplace_back(new test_get_rows(type, 7168, 8192,  512, 1, 1, false));
+        test_cases.emplace_back(new test_get_rows(type, 7168, 8192, 2048, 1, 1, false));
+    }
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_get_rows(type,  256, 65536,     8, 1, 1, false));
+        test_cases.emplace_back(new test_get_rows(type,  256, 65536, 16384, 1, 1, false));
+    }
+
     return test_cases;
 }
 

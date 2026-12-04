@@ -807,13 +807,13 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep, ggml_tensor * new_pool_pos, const llama_ubatch * ubatch) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
-    GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(pool_mask->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(tail_idxs->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_rep->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_pos->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host_accessible(pool_cells->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host_accessible(pool_idxs->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host_accessible(pool_mask->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host_accessible(tail_idxs->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host_accessible(new_pool_idxs->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host_accessible(new_pool_rep->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host_accessible(new_pool_pos->buffer));
     GGML_ASSERT(pool_mask->type == GGML_TYPE_F16);
 
     const uint32_t kpool = mem->get_kpool();

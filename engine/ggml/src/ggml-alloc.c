@@ -543,6 +543,11 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
 
         if (galloc->buf_tallocs[i] == NULL) {
             size_t alignment = ggml_backend_buft_get_alignment(bufts[i]);
+            if (!ggml_backend_buft_is_host(bufts[i]) && ggml_backend_buft_is_host_accessible(bufts[i]) && alignment < 128) {
+                // Separate tensors in unified-memory device compute buffers by at least one cache line
+                // so concurrent CPU/GPU split overlap cannot false-share adjacent tensors.
+                alignment = 128;
+            }
             size_t max_size = ggml_backend_buft_get_max_size(bufts[i]);
             galloc->buf_tallocs[i] = ggml_dyn_tallocr_new(alignment, max_size);
         }
@@ -682,6 +687,12 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                 }
 
                 struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
+                if ((!ggml_backend_buft_is_host(galloc->bufts[p_hn->buffer_id]) ||
+                     !ggml_backend_buft_is_host(galloc->bufts[buffer_id])) &&
+                    galloc->buf_tallocs[p_hn->buffer_id] != galloc->buf_tallocs[buffer_id]) {
+                    AT_PRINTF("not reusing parent %s for %s as buffer types are different\n", parent->name, node->name);
+                    continue;
+                }
                 if (p_hn->n_children == 1 && p_hn->n_views == 0) {
                     if (ggml_impl_is_view(parent)) {
                         struct ggml_tensor * view_src = parent->view_src;

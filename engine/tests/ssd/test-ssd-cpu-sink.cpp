@@ -3539,16 +3539,17 @@ static void host_ledger_tests(fixture_inputs & inputs) {
     {
         const uint64_t page = 4096;
         auto zones = [](uint64_t dma_boost, uint64_t normal_boost, bool boost_lines = true) {
-            auto zone = [&](const char * name, uint64_t boost, uint64_t low, uint64_t high, uint64_t managed) {
+            auto zone = [&](const char * name, uint64_t boost, uint64_t min_w, uint64_t low, uint64_t high, uint64_t managed) {
                 std::string z = std::string("Node 0, zone ") + name + "\n  pages free     1000\n";
                 if (boost_lines) { z += "        boost    " + std::to_string(boost) + "\n"; }
-                z += "        min      61\n        low      " + std::to_string(low + boost) + "\n        high     " +
-                    std::to_string(high + boost) + "\n        spanned  524288\n        managed  " + std::to_string(managed) +
+                z += "        min      " + std::to_string(min_w + boost) + "\n        low      " +
+                    std::to_string(low + boost) + "\n        high     " + std::to_string(high + boost) +
+                    "\n        spanned  524288\n        managed  " + std::to_string(managed) +
                     "\n  pagesets\n    cpu: 0\n              count: 12\n              high:  999999\n              batch: 63\n";
                 return z;
             };
-            return zone("DMA", dma_boost, 235, 409, 174798) + zone("DMA32", 0, 0, 0, 0) +
-                zone("Normal", normal_boost, 42934, 74638, 31726918) + zone("Movable", 0, 32, 32, 0);
+            return zone("DMA", dma_boost, 61, 235, 409, 174798) + zone("DMA32", 0, 0, 0, 0, 0) +
+                zone("Normal", normal_boost, 11230, 42934, 74638, 31726918) + zone("Movable", 0, 32, 32, 32, 0);
         };
         const std::string meminfo_text = "MemTotal:       127606864 kB\nMemFree:        1000000 kB\nMemAvailable:   5000000 kB\n"
             "Active(file):    1048576 kB\nInactive(file):  3145728 kB\nSReclaimable:     512000 kB\nKReclaimable:     512000 kB\n"
@@ -3571,11 +3572,22 @@ static void host_ledger_tests(fixture_inputs & inputs) {
         std::string hugetlb = meminfo_text;
         hugetlb.replace(hugetlb.find("HugePages_Total:       0"), 24, "HugePages_Total:      64");
         require(ssd_memory_boost::headroom(hugetlb, zones(0, 0), "15000\n", page) == 0, "a hugetlbfs pool kept memory back");
+        // Boosted min-watermark excess above unboosted high watermarks is invariant across current boost values.
+        const uint64_t excess = ((61 + 613 - 409) + (11230 + 111957 - 74638)) * page;
+        require(ssd_memory_boost::min_watermark_excess(meminfo_text, zones(0, 0), "15000\n", page) == excess &&
+                ssd_memory_boost::min_watermark_excess(meminfo_text, zones(0, 111957), "15000\n", page) == excess &&
+                ssd_memory_boost::min_watermark_excess(meminfo_text, zones(613, 111957), "15000\n", page) == excess &&
+                ssd_memory_boost::min_watermark_excess(meminfo_text, zones(0, 0), "0\n", page) == 0 &&
+                ssd_memory_boost::min_watermark_excess(meminfo_text, zones(0, 0, false), "15000\n", page) == 0,
+                "the boosted min-watermark excess");
+        require(ssd_memory_boost::cma_free(meminfo_text) == 0 &&
+                ssd_memory_boost::cma_free(meminfo_text + "CmaFree:          483708 kB\n") == 483708ull * 1024,
+                "CmaFree parsing");
 
-        // The ledger on unified memory: at the full boost for what an allocation outside the caches takes (the
-        // arbiter's take and its margin's intervals), as it is for the RAM cache's guard; a discrete GPU ignores it.
+        // The ledger on both unified and discrete hosts: at the full boost (drop + min-watermark excess) for what an
+        // admission takes, as it is (less CmaFree) for plain measure().
         uint64_t dma_boost = 0, normal_boost = 0;
-        const uint64_t full = (112570 + 20799) * page;
+        const uint64_t full = (112570 + 20799) * page + excess;
         auto boosted = [&](bool unified) {
             ssd_host_ledger ledger;
             ledger.read = [&](const std::string & path, std::string & text) {
@@ -3605,10 +3617,10 @@ static void host_ledger_tests(fixture_inputs & inputs) {
         room = u.measure(checkpoint, true);
         require(!room.fits() && room.boost_headroom == full && room.system_shortage == full - 64 * MiB,
                 "boost: an allocation outside the caches did not count the boost");
-        // A discrete GPU: no headroom anywhere.
+        // A discrete Linux host counts the same watermark boost headroom when the system term can bind.
         auto d = boosted(false);
-        require(d.memory_available_at_full_boost(at_full, headroom) && headroom == 0 && at_full == available &&
-                d.measure(checkpoint, true).boost_headroom == 0, "boost: a discrete GPU counted the boost");
+        require(d.memory_available_at_full_boost(at_full, headroom) && headroom == full && at_full == available - full &&
+                d.measure(checkpoint, true).boost_headroom == full, "boost: a discrete GPU did not count the boost");
         current = 0; file_pages = 0; refaults = 0;
     }
 

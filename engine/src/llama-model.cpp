@@ -3297,6 +3297,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
             }
 
             switch (hparams.n_layer) {
+                case 40: type = LLM_TYPE_35B_A3B; break;
                 case 48: type = LLM_TYPE_A3B; break;
                 default: type = LLM_TYPE_UNKNOWN;
             }
@@ -8526,15 +8527,27 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     const int64_t value_dim  = head_v_dim * n_v_heads;
                     const int64_t conv_dim   = key_dim * 2 + value_dim;
 
+                    // Current GGUFs concatenate projections that read the same input along their output rows.
+                    auto create_pair = [&](llm_tensor packed_id, llm_tensor first_id, llm_tensor second_id,
+                                           int64_t width, int64_t first_rows, int64_t second_rows,
+                                           ggml_tensor *& packed, ggml_tensor *& first, ggml_tensor *& second) {
+                        packed = create_tensor(tn(packed_id, "weight", il), { width, first_rows + second_rows },
+                                               TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
+                        if (!packed) {
+                            first  = create_tensor(tn(first_id,  "weight", il), { width, first_rows }, 0);
+                            second = create_tensor(tn(second_id, "weight", il), { width, second_rows }, 0);
+                        }
+                    };
+
                     // two HC modules per layer: before the token mixer, before the MoE
                     layer.hc_attn_norm   = create_tensor(tn(LLM_TENSOR_HC_ATTN_NORM,   "weight", il), { hc_dim }, 0);
-                    layer.hc_attn_down   = create_tensor(tn(LLM_TENSOR_HC_ATTN_DOWN,   "weight", il), { hc_dim, hc_lr }, 0);
                     layer.hc_attn_up     = create_tensor(tn(LLM_TENSOR_HC_ATTN_UP,     "weight", il), { hc_lr, hc_dim }, 0);
-                    layer.hc_attn_inject = create_tensor(tn(LLM_TENSOR_HC_ATTN_INJECT, "weight", il), { hc_dim, hc }, 0);
+                    create_pair(LLM_TENSOR_HC_ATTN_DOWN_INJECT, LLM_TENSOR_HC_ATTN_DOWN, LLM_TENSOR_HC_ATTN_INJECT,
+                                hc_dim, hc_lr, hc, layer.hc_attn_down_inject, layer.hc_attn_down, layer.hc_attn_inject);
                     layer.hc_ffn_norm    = create_tensor(tn(LLM_TENSOR_HC_FFN_NORM,    "weight", il), { hc_dim }, 0);
-                    layer.hc_ffn_down    = create_tensor(tn(LLM_TENSOR_HC_FFN_DOWN,    "weight", il), { hc_dim, hc_lr }, 0);
                     layer.hc_ffn_up      = create_tensor(tn(LLM_TENSOR_HC_FFN_UP,      "weight", il), { hc_lr, hc_dim }, 0);
-                    layer.hc_ffn_inject  = create_tensor(tn(LLM_TENSOR_HC_FFN_INJECT,  "weight", il), { hc_dim, hc }, 0);
+                    create_pair(LLM_TENSOR_HC_FFN_DOWN_INJECT, LLM_TENSOR_HC_FFN_DOWN, LLM_TENSOR_HC_FFN_INJECT,
+                                hc_dim, hc_lr, hc, layer.hc_ffn_down_inject, layer.hc_ffn_down, layer.hc_ffn_inject);
 
                     if (!hparams.is_recurrent(il)) {
                         // full attention: wq holds [q|gate] interleaved per head
@@ -8550,13 +8563,13 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.index_q_norm = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM, "weight", il), { idx_dim }, 0);
                         layer.index_k_norm = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", il), { idx_dim }, 0);
                     } else {
-                        layer.wqkv       = create_tensor(tn(LLM_TENSOR_ATTN_QKV,   "weight", il), { n_embd, key_dim * 2 + value_dim }, 0);
-                        layer.wqkv_gate  = create_tensor(tn(LLM_TENSOR_ATTN_GATE,  "weight", il), { n_embd, value_dim }, 0);
+                        create_pair(LLM_TENSOR_ATTN_QKV_GATE, LLM_TENSOR_ATTN_QKV, LLM_TENSOR_ATTN_GATE,
+                                    n_embd, conv_dim, value_dim, layer.wqkv_z, layer.wqkv, layer.wqkv_gate);
                         layer.ssm_conv1d = create_tensor(tn(LLM_TENSOR_SSM_CONV1D, "weight", il), { hparams.ssm_d_conv, conv_dim }, 0);
                         layer.ssm_dt     = create_tensor(tn(LLM_TENSOR_SSM_DT,     "bias",   il), { hparams.ssm_dt_rank }, 0);
                         layer.ssm_a      = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN,         il), { hparams.ssm_dt_rank }, 0);
-                        layer.ssm_beta   = create_tensor(tn(LLM_TENSOR_SSM_BETA,   "weight", il), { n_embd, n_v_heads }, 0);
-                        layer.ssm_alpha  = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,  "weight", il), { n_embd, n_v_heads }, 0);
+                        create_pair(LLM_TENSOR_SSM_BETA_ALPHA_CAT, LLM_TENSOR_SSM_BETA, LLM_TENSOR_SSM_ALPHA,
+                                    n_embd, n_v_heads, n_v_heads, layer.ssm_beta_alpha_cat, layer.ssm_beta, layer.ssm_alpha);
                         layer.ssm_norm   = create_tensor(tn(LLM_TENSOR_SSM_NORM,   "weight", il), { head_v_dim }, 0);
                         layer.ssm_out    = create_tensor(tn(LLM_TENSOR_SSM_OUT,    "weight", il), { value_dim, n_embd }, 0);
                     }
