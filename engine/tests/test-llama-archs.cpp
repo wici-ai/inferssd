@@ -10,6 +10,7 @@
 
 // TODO: replace with #include "llama-ext.h" in the future
 #include "../src/llama-arch.h"
+#include "../src/llama-context.h"
 #include "../src/llama-memory-hybrid.h"
 #include "../src/llama-model.h"
 #include "../src/llama-model-loader.h"
@@ -3285,7 +3286,39 @@ static std::vector<llm_arch> get_audit_archs(const llm_arch target_arch) {
         LLM_ARCH_MINIMAX_M2,
         LLM_ARCH_STEP35,
         LLM_ARCH_OPENAI_MOE,
+        LLM_ARCH_LLAMA,
+        LLM_ARCH_QWEN3,
+        LLM_ARCH_QWEN3MOE,
+        LLM_ARCH_QWEN35,
+        LLM_ARCH_GLM4_MOE,
+        LLM_ARCH_GEMMA3,
+        LLM_ARCH_GEMMA3N,
+        LLM_ARCH_GEMMA4,
+        LLM_ARCH_MIMO2,
+        LLM_ARCH_NEMOTRON_H_MOE,
     };
+}
+
+// Explicit per-architecture bounds when all layers are offloaded to a single GPU.
+// By default tok_embd stays in host memory (1 leading CPU split + 1 GPU split = 2).
+// Gemma 3n / Gemma 4 also keep per_layer_tok_embd in host memory, hoisted into the same leading CPU split (2 splits).
+// DeepSeek-V4.1 adds 2 mid-graph host-pinned Engram lookups (DSV41_ENGRAM_LAYERS = {1, 3}),
+// each adding a GPU -> CPU -> GPU transition (2 + 2 * 2 = 6 splits).
+static int max_expected_gpu_splits(const llm_arch arch) {
+    if (arch == LLM_ARCH_DEEPSEEK41) {
+        return 2 + 2 * (int) DSV41_ENGRAM_LAYERS.size();
+    }
+    return 2;
+}
+
+static size_t max_expected_cpu_nodes(const llm_arch arch) {
+    if (arch == LLM_ARCH_DEEPSEEK41) {
+        return 1 + DSV41_ENGRAM_LAYERS.size();
+    }
+    if (arch == LLM_ARCH_GEMMA3N || arch == LLM_ARCH_GEMMA4) {
+        return 2; // tok_embd + per_layer_tok_embd
+    }
+    return 1; // tok_embd
 }
 
 static int run_decode_batch(llama_context * lctx, const std::vector<llama_token> & tokens, const uint32_t pos0) {
@@ -3339,6 +3372,8 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
 
     struct audit_state {
         ggml_backend_dev_t gpu_dev = nullptr;
+        llama_context * lctx = nullptr;
+        ggml_backend_dev_t prev_exec_dev = nullptr;
         bool active = false;
         bool dump_ops = false;
         bool saw_fa = false;
@@ -3347,6 +3382,7 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
         std::map<std::string, size_t> all_ops;
         std::map<std::string, size_t> unsupported_ops;
         std::map<std::string, size_t> unexpected_cpu_ops;
+        std::vector<std::string> split_transitions;
     };
 
     auto eval_cb = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
@@ -3357,6 +3393,17 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
         ++st->n_nodes;
         if (t->op == GGML_OP_FLASH_ATTN_EXT) {
             st->saw_fa = true;
+        }
+        ggml_backend_sched_t sched = st->lctx ? st->lctx->get_sched() : nullptr;
+        ggml_backend_t exec_backend = sched ? ggml_backend_sched_get_tensor_backend(sched, t) : nullptr;
+        ggml_backend_dev_t exec_dev = exec_backend ? ggml_backend_get_device(exec_backend) : nullptr;
+        if (!st->dump_ops && exec_dev != nullptr && st->prev_exec_dev != nullptr && exec_dev != st->prev_exec_dev) {
+            st->split_transitions.push_back(
+                std::string(ggml_backend_dev_name(st->prev_exec_dev)) + " -> " +
+                ggml_backend_dev_name(exec_dev) + " @ " + describe_node_signature(t));
+        }
+        if (exec_dev != nullptr) {
+            st->prev_exec_dev = exec_dev;
         }
         if (is_expected_cpu_node(t)) {
             ++st->n_expected_cpu;
@@ -3370,9 +3417,13 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
             ++st->unsupported_ops[describe_node_signature(t)];
             return false;
         }
-        if (t->buffer != nullptr) {
+        if (exec_dev != nullptr) {
+            if (exec_dev != st->gpu_dev) {
+                ++st->unexpected_cpu_ops[describe_node_signature(t)];
+            }
+        } else if (t->buffer != nullptr) {
             ggml_backend_dev_t assigned = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
-            if (assigned != nullptr && assigned != st->gpu_dev) {
+            if (assigned != st->gpu_dev) {
                 ++st->unexpected_cpu_ops[describe_node_signature(t)];
             }
         }
@@ -3383,9 +3434,9 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
     std::map<std::string, std::set<std::string>> global_ops;
 
     if (!dump_ops) {
-        printf("|%14s|%28s|%4s|%4s|%6s|%6s|%6s|%6s|%6s|\n",
-            "Arch", "Device", "FA", "Pass", "Nodes", "ExpCPU", "Unsup", "Split", "Status");
-        printf("|--------------|----------------------------|----|----|------|------|------|------|------|\n");
+        printf("|%14s|%28s|%4s|%4s|%6s|%6s|%6s|%6s|%9s|%6s|\n",
+            "Arch", "Device", "FA", "Pass", "Nodes", "ExpCPU", "Unsup", "CpuOp", "Splits", "Status");
+        printf("|--------------|----------------------------|----|----|------|------|------|------|---------|------|\n");
     }
 
     // Use AUTO in GPU-split mode so synthetic fixtures whose shape intentionally falls outside
@@ -3433,15 +3484,18 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
                     all_ok = false;
                     continue;
                 }
+                st.lctx = lctx.get();
 
                 for (int phase = 0; phase < 2; ++phase) {
                     const char * phase_str = phase == 0 ? "pp64" : "tg1";
+                    st.prev_exec_dev = nullptr;
                     st.saw_fa = false;
                     st.n_nodes = 0;
                     st.n_expected_cpu = 0;
                     st.all_ops.clear();
                     st.unsupported_ops.clear();
                     st.unexpected_cpu_ops.clear();
+                    st.split_transitions.clear();
                     st.active = true;
 
                     const int rc = phase == 0
@@ -3455,6 +3509,10 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
                         break;
                     }
 
+                    const int n_splits = lctx->get_sched() ? ggml_backend_sched_get_n_splits(lctx->get_sched()) : 0;
+                    const int max_splits = max_expected_gpu_splits(arch);
+                    const size_t max_exp_cpu = max_expected_cpu_nodes(arch);
+
                     const char * fa_eff = fa == LLAMA_FLASH_ATTN_TYPE_DISABLED ? "off" : (st.saw_fa ? "on" : "off*");
                     if (dump_ops) {
                         const std::string tag = std::string(llm_arch_name(arch)) + ":" + fa_req + ":" + phase_str;
@@ -3464,11 +3522,16 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
                     } else {
                         const bool fa_required = fa == LLAMA_FLASH_ATTN_TYPE_AUTO &&
                             (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_QWEN4EXP);
-                        const bool ok = st.unsupported_ops.empty() && st.unexpected_cpu_ops.empty() && (!fa_required || st.saw_fa);
+                        const bool splits_ok = n_splits >= 1 && n_splits <= max_splits;
+                        const bool exp_cpu_ok = st.n_expected_cpu <= max_exp_cpu;
+                        const bool ok = st.unsupported_ops.empty() && st.unexpected_cpu_ops.empty() &&
+                                        splits_ok && exp_cpu_ok && (!fa_required || st.saw_fa);
                         if (!ok) {
                             all_ok = false;
                         }
-                        printf("|%14s|%28s|%4s|%4s|%6zu|%6zu|%6zu|%6zu|%6s|\n",
+                        char splits_buf[32];
+                        snprintf(splits_buf, sizeof(splits_buf), "%d/%d", n_splits, max_splits);
+                        printf("|%14s|%28s|%4s|%4s|%6zu|%6zu|%6zu|%6zu|%9s|%6s|\n",
                             llm_arch_name(arch),
                             ggml_backend_dev_description(dev),
                             fa_eff,
@@ -3477,7 +3540,19 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
                             st.n_expected_cpu,
                             st.unsupported_ops.size(),
                             st.unexpected_cpu_ops.size(),
+                            splits_buf,
                             ok ? "OK" : "FAIL");
+                        if (!exp_cpu_ok) {
+                            printf("  EXP_CPU     [%s fa=%s %s]: got %zu host-pinned CPU lookups, expected <= %zu\n",
+                                llm_arch_name(arch), fa_eff, phase_str, st.n_expected_cpu, max_exp_cpu);
+                        }
+                        if (!splits_ok) {
+                            printf("  SPLIT_COUNT [%s fa=%s %s]: got %d splits, expected <= %d\n",
+                                llm_arch_name(arch), fa_eff, phase_str, n_splits, max_splits);
+                            for (const std::string & tr : st.split_transitions) {
+                                printf("    TRANSITION: %s\n", tr.c_str());
+                            }
+                        }
                         if (fa_required && !st.saw_fa) {
                             printf("  FA_FALLBACK [%s %s]: AUTO unexpectedly disabled FLASH_ATTN_EXT\n",
                                 llm_arch_name(arch), phase_str);
