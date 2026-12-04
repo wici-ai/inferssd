@@ -1002,3 +1002,84 @@ struct llm_build_qwen4exp : public llm_build_delta_net_base {
         const llama_model & model;
 
 };
+
+class llama_memory_idx_iswa_context;
+
+struct llm_build_hy_v4_flash : public llm_graph_context {
+    class llm_graph_input_kpool;
+    llm_build_hy_v4_flash(const llama_model & model, const llm_graph_params & params);
+
+    // iHC, same layout as hy_v4
+    struct hc_pre {
+        ggml_tensor * cur;
+        ggml_tensor * post;
+    };
+
+    // reduce the hc streams to one, weighted by the pre gates
+    ggml_tensor * build_hc_reduce(
+            ggml_tensor * x,
+            ggml_tensor * weights,
+            int il) const;
+
+    hc_pre build_hc_pre(
+            ggml_tensor * x,
+            ggml_tensor * hc_fn,
+            ggml_tensor * hc_scale,
+            ggml_tensor * hc_base,
+            int il) const;
+
+    ggml_tensor * build_hc_post(
+            ggml_tensor * x,
+            ggml_tensor * residual,
+            ggml_tensor * post,
+            int il) const;
+
+    ggml_tensor * build_hc_head(
+            ggml_tensor * x,
+            ggml_tensor * hc_fn,
+            ggml_tensor * hc_scale,
+            ggml_tensor * hc_base) const;
+
+    ggml_tensor * build_hy4_rope(ggml_tensor * x, ggml_tensor * pos, float freq_base, int il) const;
+
+    // mctx_idx and inp_kpool are null without an indexer
+    ggml_tensor * build_attention(
+            const llama_model & model,
+            llm_graph_input_attn_kv_iswa * inp_attn,
+            ggml_tensor * cur,
+            ggml_tensor * inp_pos,
+            const llama_memory_idx_iswa_context * mctx_idx,
+            llm_graph_input_kpool * inp_kpool,
+            int il);
+
+    llm_graph_input_kpool * build_inp_kpool(const llama_memory_idx_iswa_context * mctx_idx);
+
+    // rotate only the trailing n_rot of each indexer head
+    ggml_tensor * build_indexer_rope(ggml_tensor * x, ggml_tensor * pos, int64_t n_idx,
+            float freq_base, int il) const;
+
+    // keep the best scored pools plus the current one
+    ggml_tensor * build_kpool_select(
+            ggml_tensor * cur,
+            ggml_tensor * qr,
+            ggml_tensor * inp_pos,
+            float freq_base,
+            const llama_layer & layer,
+            const llama_memory_idx_iswa_context * mctx_idx,
+            llm_graph_input_kpool * inp_kpool,
+            int il);
+
+    // routed experts run at n_expert_latent, the router and the shared expert at n_embd
+    ggml_tensor * build_latent_moe(
+            const llama_model & model,
+            ggml_tensor * cur,
+            int il) const;
+
+    // Engram adds its delta to the hc streams before the attention
+    ggml_tensor * build_engram(
+            const llama_model & model,
+            ggml_tensor * x,
+            ggml_tensor * rows,
+            ggml_tensor * valid,
+            int il) const;
+};

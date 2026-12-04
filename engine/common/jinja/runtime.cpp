@@ -334,11 +334,47 @@ value binary_expression::execute_impl(context & ctx) {
     throw std::runtime_error("Unknown operator \"" + op.value + "\" between " + left_val->type() + " and " + right_val->type());
 }
 
-static value try_builtin_func(context & ctx, const std::string & name, value & input, bool undef_on_missing = false) {
+// Python's string method as used by chat templates. Jinja's similarly named
+// filter has printf-style directives, so only member lookup binds this method.
+static value string_format(const func_args & args) {
+    const string origin = args.get_pos(0)->as_string();
+    const std::string pattern = origin.str();
+    string rendered;
+    size_t begin = 0, argument = 1, pos;
+    while ((pos = pattern.find_first_of("{}", begin)) != std::string::npos) {
+        rendered.append(origin.substr(begin, pos - begin));
+        const auto brace = pattern[pos];
+        const auto next = pos + 1 < pattern.size() ? pattern[pos + 1] : '\0';
+        const bool from_input = origin.substr(pos, 2).any_parts_are_input();
+        if (brace == next) {
+            rendered.append(string(std::string(1, brace), from_input));
+        } else if (brace == '{' && next == '}') {
+            const auto replacement = args.get_pos(argument++);
+            if (is_val<value_kwarg>(replacement)) {
+                throw raised_exception("format() expected a positional argument");
+            }
+            auto text = replacement->is_undefined() ? string() : replacement->as_string();
+            if (from_input) {
+                text.mark_input();
+            }
+            rendered.append(text);
+        } else {
+            throw not_implemented_exception("String format supports {} fields and escaped braces only");
+        }
+        begin = pos + 2;
+    }
+    rendered.append(origin.substr(begin));
+    return mk_val<value_string>(rendered);
+}
+
+static value try_builtin_func(context & ctx, const std::string & name, value & input, bool member_lookup = false) {
     JJ_DEBUG("Trying built-in function '%s' for type %s", name.c_str(), input->type().c_str());
     if (ctx.is_get_stats) {
         value_t::stats_t::mark_used(input);
         input->stats.ops.insert(name);
+    }
+    if (member_lookup && name == "format" && is_val<value_string>(input)) {
+        return mk_val<value_func>(name, string_format, input);
     }
     auto builtins = input->get_builtins();
     auto it = builtins.find(name);
@@ -346,7 +382,7 @@ static value try_builtin_func(context & ctx, const std::string & name, value & i
         JJ_DEBUG("Binding built-in '%s'", name.c_str());
         return mk_val<value_func>(name, it->second, input);
     }
-    if (undef_on_missing) {
+    if (member_lookup) {
         return mk_val<value_undefined>(name);
     }
     throw std::runtime_error("Unknown (built-in) filter '" + name + "' for type " + input->type());

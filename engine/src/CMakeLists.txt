@@ -33,6 +33,8 @@ add_library(llama
             llama-kv-cache.cpp
             llama-kv-cache-iswa.cpp
             llama-kv-cache-dsv4.cpp
+            llama-kv-cache-kpool.cpp
+            llama-memory-idx-iswa.cpp
             inferssd/state-range.cpp
             inferssd/state-iswa.cpp
             inferssd/state-dsv4.cpp

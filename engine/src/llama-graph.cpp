@@ -2247,12 +2247,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         case LLM_FFN_SILU:
             if (gate_exps) {
                 // Step35: per-layer clamp for routed experts
-                // DeepSeek-V4.1: same limit, computed by the fused swiglu_clamp op (as upstream)
-                if ((arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_DEEPSEEK41) && il >= 0) {
+                // DeepSeek-V4.1 and Hy4-Flash use the fused SwiGLU clamp (as upstream).
+                if ((arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_HY_V4_FLASH) && il >= 0) {
                     const float limit = hparams.swiglu_clamp_exp[il];
                     constexpr float eps = 1e-6f;
                     if (limit > eps) {
-                        if (arch == LLM_ARCH_DEEPSEEK41) {
+                        if (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_HY_V4_FLASH) {
                             cur = ggml_swiglu_clamp(ctx0, cur, up, limit);
                         } else {
                             ggml_tensor * gate_act = ggml_silu(ctx0, cur);
@@ -3220,14 +3220,16 @@ ggml_tensor * llm_graph_context::build_attn(
 // TODO: maybe separate the inner implementation into a separate function
 //       like with the non-sliding window equivalent
 //       once sliding-window hybrid caches are a thing.
-llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const {
+llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa(bool key_only) const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_iswa_context *>(mctx);
 
     auto inp = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, mctx_cur);
 
     {
         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
-        inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
+        if (!key_only) {
+            inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
+        }
 
         inp->self_kq_mask = build_attn_inp_kq_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
         inp->self_kq_mask_cnv = inp->self_kq_mask;
@@ -3237,17 +3239,23 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE && "Use llama_kv_cache for non-SWA");
 
         inp->self_k_idxs_swa = mctx_cur->get_swa()->build_input_k_idxs(ctx0, ubatch);
-        inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch);
+        if (!key_only) {
+            inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch);
+        }
 
         inp->self_kq_mask_swa = build_attn_inp_kq_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams);
         inp->self_kq_mask_swa_cnv = inp->self_kq_mask_swa;
     }
 
     inp->self_k_rot = mctx_cur->get_base()->build_input_k_rot(ctx0);
-    inp->self_v_rot = mctx_cur->get_base()->build_input_v_rot(ctx0);
+    if (!key_only) {
+        inp->self_v_rot = mctx_cur->get_base()->build_input_v_rot(ctx0);
+    }
 
     inp->self_k_rot_swa = mctx_cur->get_swa()->build_input_k_rot(ctx0);
-    inp->self_v_rot_swa = mctx_cur->get_swa()->build_input_v_rot(ctx0);
+    if (!key_only) {
+        inp->self_v_rot_swa = mctx_cur->get_swa()->build_input_v_rot(ctx0);
+    }
 
     return (llm_graph_input_attn_kv_iswa *) res->add_input(std::move(inp));
 }

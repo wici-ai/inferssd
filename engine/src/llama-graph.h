@@ -1150,7 +1150,7 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il) const;
 
-    llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa() const;
+    llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa(bool key_only = false) const;
 
     // DeepSeek-V4.1 memory (llama_kv_cache_dsv4): raw SWA inputs plus CSA / HCA / indexer compressed-cache inputs
     llm_graph_input_dsv4 * build_inp_dsv4() const;

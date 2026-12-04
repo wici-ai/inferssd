@@ -685,7 +685,7 @@ llama_model_loader::llama_model_loader(
                 /*.no_alloc = */ true,
                 /*.ctx      = */ nullptr,
             };
-            gguf_context_ptr probe { gguf_init_from_file(split_paths[idx].c_str(), probe_params) };
+            gguf_context_ptr probe { gguf_init_from_file_with_arch(split_paths[idx].c_str(), probe_params, arch_name.c_str()) };
             skip_shard_order_validation |= probe && is_ple_only(probe.get());
         }
 
@@ -708,7 +708,7 @@ llama_model_loader::llama_model_loader(
                 /*.no_alloc = */ true,
                 /*.ctx      = */ &ctx,
             };
-            gguf_context_ptr ctx_gguf { gguf_init_from_file(fname_split, split_params) };
+            gguf_context_ptr ctx_gguf { gguf_init_from_file_with_arch(fname_split, split_params, arch_name.c_str()) };
             ggml_context_ptr ctx_ptr(ctx);
             if (!ctx_gguf) {
                 throw std::runtime_error(format("%s: failed to load GGUF split from %s", __func__, fname_split));
@@ -1311,7 +1311,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // PLE and the deferred routed experts must remain ordinary CPU mmaps, including when other weights are
         // overridden: never a repacked, host or device copy.
         uint32_t expert_layer = 0;
-        const bool plain_mmap = (get_arch() == LLM_ARCH_QWEN4EXP && tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD) ||
+        const bool plain_mmap = ((get_arch() == LLM_ARCH_QWEN4EXP || get_arch() == LLM_ARCH_HY_V4_FLASH) &&
+                                tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD) ||
             (map_deferred_experts && llama_is_expert_tensor_name(tn.str(), expert_layer));
         if (plain_mmap) {
             buft = ggml_backend_cpu_buffer_type();

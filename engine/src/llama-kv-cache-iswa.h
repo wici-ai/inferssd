@@ -56,6 +56,17 @@ public:
             uint32_t n_ubatch,
             bool embd_all) override;
 
+    struct prepared_batch {
+        llama_kv_cache::slot_info_vec_t base;
+        llama_kv_cache::slot_info_vec_t swa;
+        std::vector<llama_ubatch> ubatches;
+    };
+
+    // The base slots are also the physical slots for an attached indexer.
+    prepared_batch prepare_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool split_by_seq);
+    void state_read_sinfo(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags,
+                          llama_kv_cache::slot_info_vec_t * base_slots);
+
     llama_memory_context_ptr init_full() override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;

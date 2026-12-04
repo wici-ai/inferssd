@@ -67,56 +67,60 @@ llama_memory_hybrid::llama_memory_hybrid(
             : filter_recr
     )) {}
 
-llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
-    do {
-        balloc.split_reset();
+llama_memory_hybrid::prepared_batch llama_memory_hybrid::prepare_batch(
+        llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+    balloc.split_reset();
 
-        // follow the recurrent pattern for creating the ubatch splits
-        std::vector<llama_ubatch> ubatches;
+    // follow the recurrent pattern for creating the ubatch splits
+    std::vector<llama_ubatch> ubatches;
 
-        while (true) {
-            llama_ubatch ubatch;
+    while (true) {
+        llama_ubatch ubatch;
 
-            if (embd_all) {
-                // if all tokens are output, split by sequence
-                ubatch = balloc.split_seq(n_ubatch);
-            } else {
-                // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
-                const bool unified = (mem_attn->get_n_stream() == 1);
-                ubatch = balloc.split_equal(n_ubatch, !unified);
-            }
-
-            if (ubatch.n_tokens == 0) {
-                break;
-            }
-
-            ubatches.push_back(std::move(ubatch)); // NOLINT
+        if (embd_all) {
+            // if all tokens are output, split by sequence
+            ubatch = balloc.split_seq(n_ubatch);
+        } else {
+            // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
+            const bool unified = (mem_attn->get_n_stream() == 1);
+            ubatch = balloc.split_equal(n_ubatch, !unified);
         }
 
-        if (balloc.get_n_used() < balloc.get_n_tokens()) {
-            // failed to find a suitable split
+        if (ubatch.n_tokens == 0) {
             break;
         }
 
-        // prepare the recurrent batches first
-        if (!mem_recr->prepare(ubatches)) {
-            // TODO: will the recurrent cache be in an undefined context at this point?
-            LLAMA_LOG_ERROR("%s: failed to prepare recurrent ubatches\n", __func__);
-            return std::make_unique<llama_memory_hybrid_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
-        }
+        ubatches.push_back(std::move(ubatch)); // NOLINT
+    }
 
-        // prepare the attention cache
-        auto heads_attn = mem_attn->prepare(ubatches);
-        if (heads_attn.empty()) {
-            LLAMA_LOG_ERROR("%s: failed to prepare attention ubatches\n", __func__);
-            return std::make_unique<llama_memory_hybrid_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
-        }
+    if (balloc.get_n_used() < balloc.get_n_tokens()) {
+        // failed to find a suitable split
+        return {};
+    }
 
-        return std::make_unique<llama_memory_hybrid_context>(
-                this, std::move(heads_attn), std::move(ubatches));
-    } while(false);
+    // prepare the recurrent batches first
+    if (!mem_recr->prepare(ubatches)) {
+        // TODO: will the recurrent cache be in an undefined context at this point?
+        LLAMA_LOG_ERROR("%s: failed to prepare recurrent ubatches\n", __func__);
+        return {};
+    }
 
-    return std::make_unique<llama_memory_hybrid_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+    // prepare the attention cache
+    auto heads_attn = mem_attn->prepare(ubatches);
+    if (heads_attn.empty()) {
+        LLAMA_LOG_ERROR("%s: failed to prepare attention ubatches\n", __func__);
+        return {};
+    }
+
+    return {std::move(heads_attn), std::move(ubatches)};
+}
+
+llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+    auto batch = prepare_batch(balloc, n_ubatch, embd_all);
+    if (batch.ubatches.empty()) {
+        return std::make_unique<llama_memory_hybrid_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+    }
+    return std::make_unique<llama_memory_hybrid_context>(this, std::move(batch.attention), std::move(batch.ubatches));
 }
 
 llama_memory_context_ptr llama_memory_hybrid::init_full() {
@@ -234,8 +238,13 @@ void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id
 }
 
 void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    state_read_sinfo(io, seq_id, flags, nullptr);
+}
+
+void llama_memory_hybrid::state_read_sinfo(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags,
+                                         llama_kv_cache::slot_info_vec_t * attention_slots) {
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
-        mem_attn->state_read(io, seq_id, flags);
+        mem_attn->state_read_sinfo(io, seq_id, flags, attention_slots, nullptr);
     }
     mem_recr->state_read(io, seq_id, flags);
 }

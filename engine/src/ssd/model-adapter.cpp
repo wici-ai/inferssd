@@ -17,6 +17,14 @@ expert_requirements describe_experts(
                 layer >= 0 ? hparams.swiglu_clamp_exp[layer] : 0.0f, true, false};
         case LLM_ARCH_MUSE_SPARK:
             return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, true};
+        case LLM_ARCH_HY_V4_FLASH: {
+            const float limit = layer >= 0 ? hparams.swiglu_clamp_exp[layer] : 0.0f;
+            if (limit > 1e-6f) {
+                return {expert_quantization::executor_checked, expert_activation::swiglu_clamp,
+                    limit, true, false};
+            }
+            return {expert_quantization::executor_checked, expert_activation::swiglu};
+        }
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_QWEN4EXP:
             return {expert_quantization::executor_checked, expert_activation::swiglu, 0.0f, false, false};

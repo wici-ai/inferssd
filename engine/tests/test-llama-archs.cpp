@@ -28,6 +28,7 @@
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <random>
@@ -74,6 +75,12 @@ static void set_tensor_data_named(struct ggml_tensor * tensor, const std::string
             tmp[i] = ggml_fp32_to_fp16(dis(gen));
         }
         ggml_backend_tensor_set(tensor, tmp.data(), 0, ggml_nbytes(tensor));
+    } else if (tensor->type == GGML_TYPE_F8_E4M3) {
+        std::vector<uint8_t> tmp(ne);
+        for (auto & code : tmp) {
+            code = (gen() & 0x80) | (0x28 + gen() % 0x20);
+        }
+        ggml_backend_tensor_set(tensor, tmp.data(), 0, ggml_nbytes(tensor));
     } else {
         GGML_ABORT("fatal error");
     }
@@ -84,7 +91,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--gemma4-shared-kv] [--kv-grow] [--nextn] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--gemma4-shared-kv] [--kv-grow] [--nextn] [--engram-layouts] [--dense-ssd] [--hy4-ssd|--hy4-ssd-cuda] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -144,7 +151,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_GLM_DSA
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_KIMI_K3
-            || arch == LLM_ARCH_MISTRAL4) {
+            || arch == LLM_ARCH_MISTRAL4
+            || arch == LLM_ARCH_HY_V4_FLASH) {
         n_embd = 128;
         n_head = 1;
         n_ff   = 192;
@@ -203,7 +211,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, kv_heads);
     } else {
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head);
-        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, arch == LLM_ARCH_DEEPSEEK41 ? uint32_t(1) : n_head);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_HY_V4_FLASH) ? uint32_t(1) : n_head);
     }
 
     ms.add_kv(LLM_KV_ATTENTION_MAX_ALIBI_BIAS, 8.0f);
@@ -215,7 +223,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_GLM_DSA
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_KIMI_K3
-            || arch == LLM_ARCH_MISTRAL4) {
+            || arch == LLM_ARCH_MISTRAL4
+            || arch == LLM_ARCH_HY_V4_FLASH) {
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,       uint32_t(576));
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,     uint32_t(512));
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,       uint32_t(64));
@@ -227,7 +236,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,      1e-5f);
     ms.add_kv(LLM_KV_ATTENTION_GROUPNORM_EPS,          1e-5f);
     ms.add_kv(LLM_KV_ATTENTION_GROUPNORM_GROUPS,       uint32_t(8));
-    ms.add_kv(LLM_KV_ATTENTION_Q_LORA_RANK,            arch == LLM_ARCH_DEEPSEEK41 ? uint32_t(64) : uint32_t(512));
+    ms.add_kv(LLM_KV_ATTENTION_Q_LORA_RANK,            (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_HY_V4_FLASH) ? uint32_t(64) : uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_KV_LORA_RANK,           uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT, uint32_t(8));
     ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,         n_ctx/8);
@@ -240,7 +249,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA,              10000.0f);
         // SWA pattern: every 5th layer is full attention (matches E2B layer_types)
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, uint32_t(5));
-    } else if (arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_MUSE_SPARK) {
+    } else if (arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_HY_V4_FLASH) {
         std::vector<uint32_t> pattern;
         pattern.reserve(n_block);
         for (uint32_t il = 0; il < n_block; il++) {
@@ -273,6 +282,19 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK, uint32_t(8));
         // without this the QSA layers fall back to dense and go uncovered
         ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>(n_block, 4));
+    }
+
+    if (arch == LLM_ARCH_HY_V4_FLASH) {
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,      uint32_t(4));
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_EPSILON,    1.0e-6f);
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_MAGNITUDE,  2.0f);
+        ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA,          10000.0f);
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL,     uint32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, true);
+        std::vector<uint32_t> indexers(n_layer);
+        indexers[0] = 1;
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TYPES, indexers);
+        ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP, 10.0f);
     }
 
     if (arch == LLM_ARCH_DEEPSEEK41) {
@@ -312,15 +334,20 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(1));
     // qwen4exp ropes indexer keys with the main rotary width, so its head can't be < n_rot
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,
-              arch == LLM_ARCH_QWEN4EXP ? n_embd_head : uint32_t(64));
+              arch == LLM_ARCH_HY_V4_FLASH ? uint32_t(128) : arch == LLM_ARCH_QWEN4EXP ? n_embd_head : uint32_t(64));
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(8));
-    ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({n_embd_head/4, n_embd_head/4, n_embd_head/4, n_embd_head/4}));
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, arch == LLM_ARCH_HY_V4_FLASH
+            ? std::vector<uint32_t>{12, 10, 10, 0}
+            : std::vector<uint32_t>{n_embd_head/4, n_embd_head/4, n_embd_head/4, n_embd_head/4});
     ms.add_kv(LLM_KV_TOKENIZER_MODEL,         "no_vocab");
     // ms.add_kv(LLM_KV_DENSE_2_FEAT_OUT,     n_embd);
     // ms.add_kv(LLM_KV_DENSE_3_FEAT_IN,      n_embd);
 
     if (moe) {
         ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, n_ff);
+        if (arch == LLM_ARCH_HY_V4_FLASH) {
+            ms.add_kv(LLM_KV_EXPERT_LATENT_LENGTH, n_embd/2);
+        }
         ms.add_kv(LLM_KV_INTERLEAVE_MOE_LAYER_STEP,  uint32_t(2));
         ms.add_kv(LLM_KV_EXPERT_COUNT,               uint32_t(2));
         ms.add_kv(LLM_KV_EXPERT_USED_COUNT,          uint32_t(1));
@@ -410,14 +437,15 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
 }
 
 static std::vector<float> get_logits(
-        llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, bool encode = false) {
+        llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, bool encode = false,
+        uint32_t first_pos = 0) {
     const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
     const uint32_t n_ctx    = llama_n_ctx(lctx);
     const uint32_t n_tokens = tokens.size();
     llama_batch batch = llama_batch_init(n_ctx, 0, 1);
-    GGML_ASSERT(n_tokens <= n_ctx);
+    GGML_ASSERT(first_pos <= n_ctx && n_tokens <= n_ctx - first_pos);
     for (uint32_t pos = 0; pos < n_tokens; pos++) {
-        common_batch_add(batch, tokens[pos], pos, {0}, true);
+        common_batch_add(batch, tokens[pos], first_pos + pos, {0}, true);
     }
     batch.n_tokens = n_tokens;
     if (encode) {
@@ -453,6 +481,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_QWEN3VLMOE:
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_QWEN4EXP:
+        case LLM_ARCH_HY_V4_FLASH:
         case LLM_ARCH_PHIMOE:
         case LLM_ARCH_DBRX:
         case LLM_ARCH_OLMOE:
@@ -938,6 +967,223 @@ static bool test_head_facts(const size_t seed) {
         drafting["experts"]["formats"] == own["experts"]["formats"];
 }
 #endif
+
+// Run the same latent routed experts through the ordinary graph and the SSD
+// executor, first as a grouped prompt and then with the one-token decode path.
+static int test_hy4_ssd(size_t seed, bool cuda) {
+    namespace fs = std::filesystem;
+    struct fixture_directory {
+        fs::path path;
+        fixture_directory() {
+            std::random_device entropy;
+            do {
+                path = fs::temp_directory_path() / ("test-hy4-ssd-" + std::to_string(entropy()));
+            } while (!fs::create_directory(path));
+        }
+        ~fixture_directory() {
+            std::error_code ignored;
+            fs::remove_all(path, ignored);
+        }
+    } fixture;
+    const std::array<std::string, 2> paths = {
+        (fixture.path / "model-00001-of-00002.gguf").string(),
+        (fixture.path / "model-00002-of-00002.gguf").string(),
+    };
+    const std::string events = (fixture.path / "events.jsonl").string();
+    gguf_context_ptr gguf = get_gguf_ctx(LLM_ARCH_HY_V4_FLASH, true);
+    const LLM_KV kv(LLM_ARCH_HY_V4_FLASH);
+    gguf_set_val_f32(gguf.get(), kv(LLM_KV_SWIGLU_CLAMP_EXP).c_str(), 2e-6f);
+    // F16 exercises the executor's input conversion and dot interface.
+    for (const char * role : { "up", "gate", "down" }) {
+        ggml_tensor t{};
+        t.type = GGML_TYPE_F16;
+        ggml_format_name(&t, "blk.1.ffn_%s_exps.weight", role);
+        gguf_add_tensor(gguf.get(), &t);
+    }
+    auto trunk = get_model_and_ctx(gguf.get(), nullptr, seed, {});
+
+    const uint32_t engram_layer[] = {1};
+    const uint32_t head_dim = 32;
+    const uint32_t n_heads = 1;
+    const uint32_t ngram_size = 3;
+    const uint64_t multipliers[] = {3, 7, 17};
+    const uint64_t bucket_sizes[] = {13, 17};
+    const uint64_t bucket_offsets[] = {0, bucket_sizes[0]};
+    std::array<int32_t, 128> token_map{};
+    for (uint32_t i = 0; i < token_map.size(); ++i) {
+        token_map[i] = i % 61;
+    }
+    token_map[5] = -1;
+    gguf_set_arr_data(gguf.get(), kv(LLM_KV_PLE_LAYERS).c_str(), GGUF_TYPE_UINT32, engram_layer, std::size(engram_layer));
+    gguf_set_val_u32(gguf.get(), kv(LLM_KV_PLE_NGRAM_SIZE).c_str(), ngram_size);
+    gguf_set_val_u32(gguf.get(), kv(LLM_KV_PLE_HEADS_PER_NGRAM).c_str(), n_heads);
+    gguf_set_val_u32(gguf.get(), kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER).c_str(), head_dim);
+    gguf_set_arr_data(gguf.get(), kv(LLM_KV_PLE_LAYER_MULTIPLIERS).c_str(), GGUF_TYPE_UINT64, multipliers, std::size(multipliers));
+    gguf_set_arr_data(gguf.get(), kv(LLM_KV_PLE_HEAD_VOCAB_SIZES).c_str(), GGUF_TYPE_UINT64, bucket_sizes, std::size(bucket_sizes));
+    gguf_set_arr_data(gguf.get(), kv(LLM_KV_PLE_HEAD_OFFSETS).c_str(), GGUF_TYPE_UINT64, bucket_offsets, std::size(bucket_offsets));
+    gguf_set_val_u32(gguf.get(), kv(LLM_KV_ENGRAM_PAD_TOKEN_ID).c_str(), 2);
+    gguf_set_arr_data(gguf.get(), kv(LLM_KV_ENGRAM_TOKEN_MAP).c_str(), GGUF_TYPE_INT32, token_map.data(), token_map.size());
+
+    // Published Hy4 GGUFs keep the sole F8 lookup on a metadata-less second shard.
+    std::array<gguf_context_ptr, 2> shards{gguf_context_ptr(gguf_init_empty()), gguf_context_ptr(gguf_init_empty())};
+    gguf_set_kv(shards[0].get(), gguf.get());
+    for (const auto & named : trunk.first->tensors_by_name) {
+        if (gguf_find_tensor(shards[0].get(), named.first.c_str()) < 0) {
+            gguf_add_tensor(shards[0].get(), named.second);
+        }
+    }
+    const int64_t n_embd = llama_model_n_embd(trunk.first.get());
+    const int64_t hc = trunk.first->hparams.dsv4_hc_mult;
+    const int64_t columns = (ngram_size - 1) * n_heads;
+    const ggml_init_params engram_params = {7 * ggml_tensor_overhead(), nullptr, true};
+    ggml_context_ptr engram(ggml_init(engram_params));
+    ggml_tensor * table = ggml_new_tensor_2d(engram.get(), GGML_TYPE_F8_E4M3, head_dim, bucket_sizes[0] + bucket_sizes[1]);
+    ggml_set_name(table, "per_layer_token_embd.weight");
+    const LLM_TN tn(LLM_ARCH_HY_V4_FLASH);
+    auto matrix = [&](llm_tensor role, int64_t width, int64_t rows) {
+        ggml_tensor * t = ggml_new_tensor_2d(engram.get(), GGML_TYPE_F32, width, rows);
+        ggml_set_name(t, tn(role, "weight", engram_layer[0]).str().c_str());
+        return t;
+    };
+    const ggml_tensor * weights[] = {
+        matrix(LLM_TENSOR_ENGRAM_KV, columns * head_dim, n_embd * (hc + 1)),
+        matrix(LLM_TENSOR_ENGRAM_KV_B, n_embd, hc + 1),
+        matrix(LLM_TENSOR_ENGRAM_GATE, n_embd, hc),
+        matrix(LLM_TENSOR_ENGRAM_LOOKUP_NORM, head_dim, columns),
+        matrix(LLM_TENSOR_ENGRAM_PRE_GAMMA, n_embd, 1),
+        matrix(LLM_TENSOR_ENGRAM_HC_SCALE, n_embd, hc),
+    };
+    ggml_backend_buffer_ptr engram_buf(ggml_backend_alloc_ctx_tensors_from_buft(engram.get(), ggml_backend_cpu_buffer_type()));
+    if (!engram_buf) {
+        throw std::runtime_error("failed to allocate Hy4 Engram fixture");
+    }
+    for (ggml_tensor * t = ggml_get_first_tensor(engram.get()); t; t = ggml_get_next_tensor(engram.get(), t)) {
+        set_tensor_data_named(t, t->name, seed);
+    }
+    for (const ggml_tensor * t : weights) {
+        gguf_add_tensor(shards[0].get(), t);
+    }
+    gguf_add_tensor(shards[1].get(), table);
+    const int32_t tensor_count = gguf_get_n_tensors(shards[0].get()) + gguf_get_n_tensors(shards[1].get());
+    for (uint16_t i = 0; i < shards.size(); ++i) {
+        gguf_set_val_u16(shards[i].get(), "split.no", i);
+        gguf_set_val_u16(shards[i].get(), "split.count", shards.size());
+        gguf_set_val_i32(shards[i].get(), "split.tensors.count", tensor_count);
+        if (!gguf_write_to_file(shards[i].get(), paths[i].c_str(), false)) {
+            throw std::runtime_error("failed to write " + paths[i]);
+        }
+    }
+    auto model_params = llama_model_default_params();
+    ggml_backend_dev_t devices[] = {nullptr, nullptr};
+    model_params.devices = devices;
+    model_params.progress_callback = silent_model_load_progress;
+    llama_model_ptr reference(llama_model_load_from_file(paths[0].c_str(), model_params));
+    if (!reference) {
+        throw std::runtime_error("failed to load Hy4 reference fixture");
+    }
+    auto ctx_params = get_ctx_params(false);
+    llama_context_ptr reference_ctx(llama_init_from_model(reference.get(), ctx_params));
+    if (!reference_ctx) {
+        throw std::runtime_error("failed to initialize Hy4 reference fixture");
+    }
+    auto prompt = get_tokens(19, llama_vocab_n_tokens(llama_model_get_vocab(reference.get())), seed);
+    prompt[5] = 5; // a masked token also crosses the n-gram history
+    const std::vector<llama_token> suffix = {43};
+    const auto expected_prefill = get_logits(reference.get(), reference_ctx.get(), prompt);
+    // The indexer follows the base slots on a full restore. A partial restore contains only SWA.
+    const auto save = [&](llama_state_seq_flags flags) {
+        std::vector<uint8_t> state(llama_state_seq_get_size_ext(reference_ctx.get(), 0, flags));
+        if (state.empty() || llama_state_seq_get_data_ext(reference_ctx.get(), state.data(), state.size(), 0, flags) != state.size()) {
+            throw std::runtime_error("failed to save Hy4 prefix");
+        }
+        return state;
+    };
+    const auto restore = [&](const std::vector<uint8_t> & state, llama_state_seq_flags flags) {
+        if (llama_ssd_state_admit(reference_ctx.get(), 0, nullptr, state.data(), state.size(), flags) !=
+                    LLAMA_SSD_STATE_ADMITTED ||
+                llama_state_seq_set_data_ext(reference_ctx.get(), state.data(), state.size(), 0, flags) != state.size()) {
+            throw std::runtime_error("failed to admit or restore Hy4 prefix");
+        }
+    };
+    const auto full = save(0);
+    const auto partial = save(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    const auto expected_decode = get_logits(reference.get(), reference_ctx.get(), suffix, false, prompt.size());
+    const auto advanced_swa = save(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+
+    llama_memory_clear(llama_get_memory(reference_ctx.get()), true);
+    restore(full, 0);
+    if (save(0) != full || get_logits(reference.get(), reference_ctx.get(), suffix, false, prompt.size()) != expected_decode) {
+        throw std::runtime_error("full Hy4 restore changed the prefix or continuation");
+    }
+    llama_memory_clear(llama_get_memory(reference_ctx.get()), true);
+    restore(full, 0);
+    restore(advanced_swa, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    if (save(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != advanced_swa || advanced_swa == partial) {
+        throw std::runtime_error("Hy4 partial restore did not replace the SWA state");
+    }
+    restore(partial, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    if (save(0) != full) {
+        throw std::runtime_error("Hy4 partial restore changed the base or indexer, or lost SWA rows");
+    }
+    // Replacing live SWA rows can put them in different physical slots and change attention's summation order.
+    const auto continued = get_logits(reference.get(), reference_ctx.get(), suffix, false, prompt.size());
+    if (!(nmse(expected_decode, continued) < 1e-9)) {
+        throw std::runtime_error("partial Hy4 restore changed continuation logits");
+    }
+
+    if (cuda) {
+        devices[0] = ggml_backend_dev_by_name("CUDA0");
+        if (!devices[0]) {
+            throw std::runtime_error("--hy4-ssd-cuda requires the CUDA0 device");
+        }
+        model_params.n_gpu_layers = 99;
+    }
+    model_params.defer_experts = true;
+    llama_model_ptr model(llama_model_load_from_file(paths[0].c_str(), model_params));
+    if (!model) {
+        throw std::runtime_error("failed to load Hy4 SSD fixture");
+    }
+    char error[512] = {};
+    const std::string sources = nlohmann::json(paths).dump();
+    const llama_ssd_override overrides[] = {
+        {"expert.source", sources.c_str()}, {"vram.budget", cuda ? "67108864" : "0"}, {"prefetch.depth", "0"}
+    };
+    std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(
+        llama_ssd_options_create(nullptr, overrides, std::size(overrides), events.c_str(), error, sizeof(error)),
+        llama_ssd_options_free);
+    if (!options) {
+        throw std::runtime_error(std::string("failed to create Hy4 SSD options: ") + error);
+    }
+    ctx_params.ssd_options = options.get();
+    llama_context_ptr ctx(llama_init_from_model(model.get(), ctx_params));
+    if (!ctx || !llama_ssd_prefill_phase(ctx.get(), true, prompt.size(), prompt.size())) {
+        throw std::runtime_error("failed to start Hy4 SSD prefill");
+    }
+    const auto actual_prefill = get_logits(model.get(), ctx.get(), prompt);
+    if (!llama_ssd_prefill_phase(ctx.get(), false, 0, 0)) {
+        throw std::runtime_error("failed to start Hy4 SSD decode");
+    }
+    const auto actual_decode = get_logits(model.get(), ctx.get(), suffix, false, prompt.size());
+    ctx.reset();
+
+    // Confirm that the prompt's routed layers read from the fixture, so this
+    // cannot pass by running the resident graph twice.
+    std::ifstream stream(events);
+    bool prefill_read = false;
+    for (std::string line; std::getline(stream, line); ) {
+        const auto event = nlohmann::json::parse(line);
+        if (event.value("ev", "") == "ssd.prefill.layer" &&
+                event.value("layer", -1) == 1 && event.value("read_bytes", 0) > 0) {
+            prefill_read = true;
+        }
+    }
+    const double prefill_error = nmse(expected_prefill, actual_prefill);
+    const double decode_error = nmse(expected_decode, actual_decode);
+    printf("Hy4 SSD (%s): prefill NMSE %.3g, decode NMSE %.3g, reads %s\n",
+           cuda ? "CUDA" : "CPU", prefill_error, decode_error, prefill_read ? "confirmed" : "missing");
+    const double tolerance = cuda ? 1e-4 : 1e-5;
+    return prefill_read && prefill_error <= tolerance && decode_error <= tolerance ? 0 : 1;
+}
 
 // A file's NextN blocks are not part of the model. A model whose metadata counts one after its blocks
 // has the same blocks and logits, bit for bit, as the model without it; loaded from a file that also
@@ -3530,6 +3776,8 @@ int main(int argc, char ** argv) {
     bool keep_random = false;
     bool gpu_splits = false;
     bool dump_ops = false;
+    bool hy4_ssd = false;
+    bool hy4_ssd_cuda = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--gemma4-shared-kv") == 0) {
@@ -3566,6 +3814,11 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--dump-ops") == 0) {
             dump_ops = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--hy4-ssd") == 0 || strcmp(argv[i], "--hy4-ssd-cuda") == 0) {
+            hy4_ssd = true;
+            hy4_ssd_cuda = strcmp(argv[i], "--hy4-ssd-cuda") == 0;
             continue;
         }
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -3631,6 +3884,9 @@ int main(int argc, char ** argv) {
         }
         if (gpu_splits || dump_ops) {
             return test_gpu_splits(arch, seed, log_level, dump_ops);
+        }
+        if (hy4_ssd) {
+            return test_hy4_ssd(seed, hy4_ssd_cuda);
         }
         return test_backends(arch, seed, log_level);
     } catch (const std::exception & err) {

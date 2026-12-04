@@ -223,6 +223,16 @@ struct llama_hparams {
     uint32_t indexer_head_size = 0;
     uint32_t indexer_top_k     = 0;
     uint32_t indexer_kpool     = 0; // k-pool size: the indexer keys are pooled per block of this many cells
+    bool indexer_kpool_select_tail = false;
+    uint32_t indexer_kpool_row = 2;
+
+    // Hy4-Flash per-layer feed-forward dimensions and sparse-layer indexers.
+    std::array<uint32_t, LLAMA_MAX_LAYERS> hy4_indexer_types = {};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> hy4_n_ff_exp = {};
+    float hc_magnitude = 1.0f;
+
+    bool is_indexer_full(uint32_t il) const { return hy4_indexer_types[il] != 0; }
+
 
     // DeepSeek-V4.1 (LLM_ARCH_DEEPSEEK41). Field names follow upstream so the model code ports as is;
     // this fork's own DEEPSEEK4 port does not read them.

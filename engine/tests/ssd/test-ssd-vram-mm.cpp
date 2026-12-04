@@ -89,11 +89,10 @@ std::vector<float> cpu_mul_mat(ggml_type type, const std::vector<uint8_t> & w, i
     return out;
 }
 
-// dst[n][nrows] = w x columns on ggml's CUDA MUL_MAT. With fewer than 9 columns ggml takes MMVQ, so the product is of
-// the columns repeated to 9 (each output column depends on its own input column only) and the first n are kept.
+// Pad only when testing the FP4 MMQ quantizer: ordinary MUL_MAT selects MMVQ below nine columns.
 std::vector<float> cuda_mul_mat(ggml_backend_t backend, ggml_type type, const std::vector<uint8_t> & w, int64_t nrows,
-        int64_t ncols, const std::vector<float> & columns, int64_t n) {
-    const int64_t m = std::max<int64_t>(n, 9);
+        int64_t ncols, const std::vector<float> & columns, int64_t n, int64_t min_columns = 1) {
+    const int64_t m = std::max(n, min_columns);
     std::vector<float> wide(size_t(m) * ncols);
     for (int64_t c = 0; c < m; ++c) {
         std::memcpy(wide.data() + c * ncols, columns.data() + std::min(c, n - 1) * ncols, size_t(ncols) * sizeof(float));
@@ -205,7 +204,7 @@ void time_products(void * mm, ggml_type type, int64_t nrows, int64_t ncols, cons
 constexpr size_t poison_bytes = 4096; // after every matrix: a read past it meets NaN scales
 
 void run_type(void * mm, ggml_backend_t backend, ggml_type type, int64_t nrows, int64_t ncols, cudaStream_t stream, totals & t,
-        bool timing) {
+        bool timing, bool compare_backend = false) {
     const std::vector<int64_t> counts = { 1, 7, 26, 129, 150, 300 };
     const int64_t max_columns = 300, rows_total = 512, stride = ncols + 64; // x is wider than a column and scattered
     std::mt19937 rng(uint32_t(20261021 + int(type) * 131 + ncols));
@@ -281,9 +280,15 @@ void run_type(void * mm, ggml_backend_t backend, ggml_type type, int64_t nrows, 
             char item[192];
             int used = std::snprintf(item, sizeof(item), " n%lld%s=%s:%.2e", (long long) n, with_ids ? "" : "/seq",
                 kernel_name(ggml_cuda_moe_stream_mm_kernel(mm, type, ncols, n)), e);
+            if (compare_backend) {
+                const double g = nmse(got, cuda_mul_mat(backend, type, w, nrows, ncols, columns, n));
+                require(g <= tolerance, "grouped product differs from same-shape CUDA MUL_MAT for " + what +
+                        ": NMSE " + std::to_string(g));
+                ++t.checks;
+            }
             if (fp4) {
                 // the FP4 path's own reference: ggml's MUL_MAT takes the same quantizer and kernel
-                const double g = nmse(got, cuda_mul_mat(backend, type, w, nrows, ncols, columns, n));
+                const double g = nmse(got, cuda_mul_mat(backend, type, w, nrows, ncols, columns, n, 9));
                 used += std::snprintf(item + used, sizeof(item) - used, "(ggml_cuda=%.1e)", g);
                 require(g <= 1e-8, "the FP4 product differs from ggml's CUDA MUL_MAT for " + what + ": NMSE " + std::to_string(g));
                 ++t.checks;
@@ -372,6 +377,9 @@ int main(int argc, char ** argv) {
         void * mm = ggml_cuda_moe_stream_mm_create(device);
         require(mm, "create");
         run_type(mm, backend, GGML_TYPE_Q2_0, 2560, 640, stream, t, true);
+        // Published Hy4-Flash IQ2_AH uses square 1536-wide experts with these up/gate and down formats.
+        run_type(mm, backend, GGML_TYPE_IQ2_XXS, 1536, 1536, stream, t, false, true);
+        run_type(mm, backend, GGML_TYPE_Q4_K,    1536, 1536, stream, t, false, true);
         // Muse Spark's routed experts: up/gate Q4_K and down Q5_K, 4096 x 4096 each
         run_type(mm, backend, GGML_TYPE_Q4_K, 4096, 4096, stream, t, true);
         run_type(mm, backend, GGML_TYPE_Q5_K, 4096, 4096, stream, t, true);

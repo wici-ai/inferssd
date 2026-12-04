@@ -394,7 +394,7 @@ bool gguf_read_emplace_helper(const struct gguf_reader & gr, std::vector<struct 
     return true;
 }
 
-struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_params params) {
+struct gguf_context * gguf_init_from_file_ptr_with_arch(FILE * file, struct gguf_init_params params, const char * arch) {
     if (!file) {
         return nullptr;
     }
@@ -567,6 +567,12 @@ struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_para
         }
     }
 
+    const int64_t arch_key = gguf_find_key(ctx, "general.architecture");
+    if (arch_key >= 0 && gguf_get_kv_type(ctx, arch_key) == GGUF_TYPE_STRING) {
+        arch = gguf_get_val_str(ctx, arch_key);
+    }
+    const bool hy4_fp8 = arch && std::strcmp(arch, "hy_v4_flash") == 0;
+
     // read the tensor info
     for (int64_t i = 0; ok && i < n_tensors; ++i) {
         struct gguf_tensor_info info;
@@ -648,12 +654,15 @@ struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_para
         {
             ok = ok && gr.read(info.t.type);
 
-            // check that tensor type is within defined range
-            if (info.t.type < 0 || info.t.type >= GGML_TYPE_COUNT) {
-                GGML_LOG_ERROR("%s: tensor '%s' has invalid ggml type %d. should be in [0, %d)\n",
-                    __func__, info.t.name, info.t.type, GGML_TYPE_COUNT);
+            // F8_E4M3 has only an internal enum value. Its GGUF encoding shares 43 with legacy MXFP8.
+            if (info.t.type < 0 || info.t.type >= GGML_TYPE_COUNT || info.t.type == GGML_TYPE_F8_E4M3) {
+                GGML_LOG_ERROR("%s: tensor '%s' has invalid GGUF tensor type %d\n",
+                    __func__, info.t.name, info.t.type);
                 ok = false;
                 break;
+            }
+            if (hy4_fp8 && info.t.type == GGML_TYPE_MXFP8) {
+                info.t.type = GGML_TYPE_F8_E4M3;
             }
             const size_t  type_size = ggml_type_size(info.t.type);
             const int64_t blck_size = ggml_blck_size(info.t.type);
@@ -851,7 +860,11 @@ struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_para
     return ctx;
 }
 
-struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_params params) {
+struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_params params) {
+    return gguf_init_from_file_ptr_with_arch(file, params, nullptr);
+}
+
+struct gguf_context * gguf_init_from_file_with_arch(const char * fname, struct gguf_init_params params, const char * arch) {
     FILE * file = ggml_fopen(fname, "rb");
 
     if (!file) {
@@ -859,9 +872,13 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
         return nullptr;
     }
 
-    struct gguf_context * result = gguf_init_from_file_ptr(file, params);
+    struct gguf_context * result = gguf_init_from_file_ptr_with_arch(file, params, arch);
     fclose(file);
     return result;
+}
+
+struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_params params) {
+    return gguf_init_from_file_with_arch(fname, params, nullptr);
 }
 
 void gguf_free(struct gguf_context * ctx) {
@@ -1381,7 +1398,7 @@ struct gguf_writer_base {
         for (uint32_t j = 0; j < n_dims; ++j) {
             write(info.t.ne[j]);
         }
-        write(info.t.type);
+        write(info.t.type == GGML_TYPE_F8_E4M3 ? GGML_TYPE_MXFP8 : info.t.type);
         write(info.offset);
     }
 

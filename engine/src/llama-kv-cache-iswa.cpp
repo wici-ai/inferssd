@@ -144,21 +144,21 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
     return mb;
 }
 
-llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
-    GGML_UNUSED(embd_all);
-
-    // first try simple split
-    do {
-        if (!unified) {
+llama_kv_cache_iswa::prepared_batch llama_kv_cache_iswa::prepare_batch(
+        llama_batch_allocr & balloc, uint32_t n_ubatch, bool split_by_seq) {
+    // first try simple split, if it fails, try equal split
+    for (const bool simple : { true, false }) {
+        if (simple && !unified) {
             // requires equal splits, so we skip the simple split
-            break;
+            continue;
         }
 
         balloc.split_reset();
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = balloc.split_simple(n_ubatch);
+            auto ubatch = simple ? balloc.split_simple(n_ubatch) :
+                split_by_seq ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified);
 
             if (ubatch.n_tokens == 0) {
                 break;
@@ -169,65 +169,34 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
         if (balloc.get_n_used() < balloc.get_n_tokens()) {
             // failed to find a suitable split
-            break;
+            continue;
         }
 
         auto sinfos_base = kv_base->prepare(ubatches);
         if (sinfos_base.empty()) {
-            break;
+            continue;
         }
 
         auto sinfos_swa = kv_swa->prepare(ubatches);
         if (sinfos_swa.empty()) {
-            break;
+            continue;
         }
 
         assert(sinfos_base.size() == sinfos_swa.size());
 
-        return std::make_unique<llama_kv_cache_iswa_context>(
-                this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches));
-    } while (false);
+        return {std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches)};
+    }
 
-    // if it fails, try equal split
-    do {
-        balloc.split_reset();
+    return {};
+}
 
-        std::vector<llama_ubatch> ubatches;
-        while (true) {
-            auto ubatch = balloc.split_equal(n_ubatch, !unified);
-
-            if (ubatch.n_tokens == 0) {
-                break;
-            }
-
-            ubatches.push_back(std::move(ubatch)); // NOLINT
-        }
-
-        if (balloc.get_n_used() < balloc.get_n_tokens()) {
-            // failed to find a suitable split
-            break;
-        }
-
-        auto sinfos_base = kv_base->prepare(ubatches);
-        if (sinfos_base.empty()) {
-            break;
-        }
-
-        auto sinfos_swa = kv_swa->prepare(ubatches);
-        if (sinfos_swa.empty()) {
-            break;
-        }
-
-        assert(sinfos_base.size() == sinfos_swa.size());
-
-        return std::make_unique<llama_kv_cache_iswa_context>(
-                this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches));
-    } while (false);
-
-    // TODO: if we fail again, we should attempt different splitting strategies
-    //       but to do that properly, we first have to refactor the batches to be more flexible
-
-    return std::make_unique<llama_kv_cache_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool /*embd_all*/) {
+    auto batch = prepare_batch(balloc, n_ubatch, false);
+    if (batch.ubatches.empty()) {
+        return std::make_unique<llama_kv_cache_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+    }
+    return std::make_unique<llama_kv_cache_iswa_context>(
+            this, std::move(batch.base), std::move(batch.swa), std::move(batch.ubatches));
 }
 
 llama_memory_context_ptr llama_kv_cache_iswa::init_full() {
@@ -265,8 +234,13 @@ void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id
 }
 
 void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    state_read_sinfo(io, seq_id, flags, nullptr);
+}
+
+void llama_kv_cache_iswa::state_read_sinfo(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags,
+                                         llama_kv_cache::slot_info_vec_t * base_slots) {
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
-        kv_base->state_read(io, seq_id, flags);
+        kv_base->state_read_sinfo(io, seq_id, flags, base_slots, nullptr);
     }
 
     kv_swa->state_read(io, seq_id, flags);

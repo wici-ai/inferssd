@@ -32,6 +32,12 @@ source tree.
    4e201388c319fc9f747fbe6a666793e2dc2a6d8e (pull request 29707).
    The same MIT license applies.
 
+   Hy4-Flash text model support adapts code from ggml-org/llama.cpp pull
+   request 32517, revision 384369199f34299b2a0389ab50c43d2f0b1663b5,
+   including its model graph and attention index cache. The F8_E4M3 format
+   handling follows ggml at revision 9581154a2250cc9e6948e4c2a2fc4b4e19d1a57e.
+   Copyright (c) 2023-2026 The ggml authors. MIT (engine/LICENSE).
+
 2. DeepSeek V4 support
    https://github.com/nisparks/llama.cpp
    Ported from Nicholas Sparks' MIT-licensed fork. Copyright (c) 2023-2026

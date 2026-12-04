@@ -25,6 +25,7 @@ bool llama_model_saver_supports_arch(llm_arch arch) {
         case LLM_ARCH_OLMO2:
         case LLM_ARCH_MUSE_SPARK:
         case LLM_ARCH_DEEPSEEK41:
+        case LLM_ARCH_HY_V4_FLASH:
         case LLM_ARCH_BITNET:
         case LLM_ARCH_T5:
         case LLM_ARCH_EXAONE_MOE:

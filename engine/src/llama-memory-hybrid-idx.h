@@ -4,11 +4,7 @@
 
 #include "llama-memory-hybrid.h"
 
-#include <array>
-#include <cstdint>
-#include <limits>
-#include <memory>
-#include <vector>
+#include "llama-kv-cache-kpool.h"
 
 //
 // llama_memory_hybrid_idx
@@ -46,9 +42,6 @@ public:
                             /* the states a sequence can roll back by (llama_memory_recurrent) */
                  uint32_t   n_rs_seq = 0);
 
-    // defined out of line because kpool_layout is incomplete here
-    ~llama_memory_hybrid_idx();
-
     //
     // llama_memory_i
     //
@@ -81,7 +74,7 @@ public:
                       const std::function<void(bool)> & synchronize) override;
     std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override;
     bool can_spill() const override {
-        return llama_memory_hybrid::can_spill() && (!mem_idx || mem_idx->can_spill());
+        return llama_memory_hybrid::can_spill() && (!get_mem_idx() || get_mem_idx()->can_spill());
     }
     bool cells_short(uint32_t n_tokens) const override;
     bool reserve_cells(uint32_t n_tokens) override;
@@ -104,81 +97,23 @@ public:
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
-    // the model's indexer pool size
-    uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
-
-    // Which cells of a sequence make up which pool: kpool consecutive cells in sequence order.
-    // It is kept here because it outlives the batch: a ubatch only ever appends to it.
-    // Sequence edits drop it, see mem_idx_stale.
-    struct kpool_layout;
-
-    const kpool_layout & kpool_layout_update();
-    const kpool_layout & kpool_layout_get() const;
-    // Forget the layout, kept allocated: the next kpool_layout_update rebuilds it from the cells. A ubatch undone
-    // after apply leaves a layout that holds cells the caches no longer have.
-    void kpool_layout_drop() noexcept;
-
-    // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
-    // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
-    using stale_pos_t = std::array<llama_pos, LLAMA_MAX_SEQ>;
-
-    static constexpr llama_pos POS_CLEAN = std::numeric_limits<llama_pos>::max();
-
-    static stale_pos_t stale_pos_clean() {
-        stale_pos_t res;
-        res.fill(POS_CLEAN);
-        return res;
-    }
-
-    const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
-    void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
+    llama_kv_cache_kpool * get_indexer() const { return indexer.get(); }
 
 private:
     // the indexer cache's cells set to the attention cache's; false (the attention cache back to the indexer's) when
     // there is no memory for them
-    bool idx_follow(bool restoring = false);
+    bool idx_follow();
 
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
     void state_drop(llama_seq_id seq_id);
 
-    // the indexer cache holds one key head per layer, so it needs its own hparams:
-    // llama_kv_cache keeps a reference to what it is given
-    llama_hparams hparams_idx;
-
-    const std::unique_ptr<llama_kv_cache> mem_idx;
-
-    // unique_ptr because kpool_layout is incomplete here
-    std::unique_ptr<kpool_layout> kpool_lay;
-
-    // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
-    void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
-
-    // the position an edit at p0 stales the sequence from
-    llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
-
-    stale_pos_t mem_idx_stale = stale_pos_clean();
+    const std::unique_ptr<llama_kv_cache_kpool> indexer;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
 public:
-    // the raw keys and the pooled keys of one layer's idx cache, across all streams
-    class kpool_access {
-    public:
-        ggml_tensor * gather_keys(ggml_tensor * idxs) const;
-        ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
-        ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
-
-    private:
-        friend class llama_memory_hybrid_idx_context;
-
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
-
-        ggml_context * ctx;
-        ggml_tensor  * keys;
-        ggml_tensor  * pooled;
-    };
-
+    using kpool_access = llama_kv_cache_kpool_context::kpool_access;
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
 
     // used for errors
@@ -200,9 +135,6 @@ public:
                     slot_info_vec_t   sinfos_idx,
           std::vector<llama_ubatch>   ubatches);
 
-    // defined out of line because kpool_state is incomplete here
-    ~llama_memory_hybrid_idx_context();
-
     //
     // llama_memory_context_i
     //
@@ -220,15 +152,17 @@ public:
     //
 
     // nullptr with no indexer. Update contexts carry pending copies but build no sparse graph.
-    const llama_kv_cache_context * get_idx() const;
+    const llama_kv_cache_context * get_idx() const { return kpool.get_idx(); }
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
-    uint32_t get_n_stream() const;
+    uint32_t get_n_stream() const { return kpool.get_n_stream(); }
 
     // complete pools of kpool cells per sequence, scored as whole pools (qwen4exp QSA)
-    uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
-    uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
-    kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
+    uint32_t get_n_kpool    () const { return kpool.get_n_kpool(); } // Padded pool count, where the last pool is always unused.
+    uint32_t get_n_kpool_new() const { return kpool.get_n_kpool_new(); } // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const {
+        return kpool.get_kpool_access(ctx, il, n_embd);
+    }
     //   pool_cells    I32 [n_pool]         cell caching each pool's pooled key
     //   pool_idxs     I32 [kpool, n_pool]  member cells per pool, the n_kv sentinel for padded pools
     //   pool_mask     F16 [n_pool, n_tokens]
@@ -241,37 +175,5 @@ public:
                          const llama_ubatch * ubatch) const;
 
 private:
-    llama_memory_hybrid_idx * mem = nullptr;
-
-    // streams per ubatch, read from the slot infos before ctx_idx takes them
-    // declared first, so it is initialised while sinfos_idx is still intact
-    const std::vector<uint32_t> ns_ubatch;
-
-    // the indexer cells of each ubatch, kept for pools in cache order: token s*n + i of ubatch u
-    // sits in cell idxs[s][i] of stream strm[s] of sinfos_kpool[u], and several cells can share a position
-    const slot_info_vec_t sinfos_kpool;
-
-    // null unless the model has an indexer
-    const llama_memory_context_ptr ctx_idx;
-
-    // mirrors the base class's ubatch cursor, which is private there
-    size_t i_cur = 0;
-
-    // Which pools of the layout this ubatch must re-pool. The layout itself belongs to the memory.
-    struct kpool_state;
-    kpool_state kpool_build_sizes() const;
-    void kpool_build_state(const llama_ubatch & ubatch);
-    const kpool_state & kpool_cur() const;
-
-    // unique_ptr because kpool_state is incomplete here
-    std::unique_ptr<kpool_state> kpool_st;
-
-    // the ubatch kpool_st was built for, guards against reads before apply
-    size_t i_kpool = SIZE_MAX;
-
-    // whether this context tracks k-pool states
-    bool kpool_track() const;
-
-    // positions each sequence must re-pool from, cleared only after the first ubatch succeeds
-    llama_memory_hybrid_idx::stale_pos_t mem_idx_stale_batch = llama_memory_hybrid_idx::stale_pos_clean();
+    llama_kv_cache_kpool_context kpool;
 };

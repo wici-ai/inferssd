@@ -189,12 +189,12 @@ static void recurrent_and_hybrid_undo(llama_model & model) {
                                     GGML_TYPE_F32, GGML_TYPE_F32, 1, 1, false, true, nullptr, nullptr,
                                     [](int32_t) { return true; });
         model.hparams.indexer_kpool = 0;
-        require(idx.get_mem_idx() != nullptr && idx.get_kpool() == 2, "indexer cache setup");
+        require(idx.get_mem_idx() != nullptr && idx.get_indexer()->get_kpool() == 2, "indexer cache setup");
         if (prefix) {
             idx.get_mem_attn()->apply_ubatch(slot(cells_of(first)), batch(first));
             idx.get_mem_idx()->apply_ubatch(slot(cells_of(first)), batch(first));
             require(idx.get_mem_recr()->find_slot(batch(first)), "hybrid idx recurrent prefix");
-            (void) idx.kpool_layout_update();
+            (void) idx.get_indexer()->layout_update();
         }
         const auto idx_saved = idx.get_mem_recr()->save_metadata();
         const auto make_idx = [&] { return std::make_unique<llama_memory_hybrid_idx_context>(&idx,

@@ -28,6 +28,7 @@ static void rendering_tests() {
         "{'a': 1, 'b': 2}|tojson(separators=[messages[0].content, ':'])",
         "strftime_now(messages[0].content)",
         "[messages[0].content]|join('')", "messages[0].content.replace('absent', '')",
+        "'<{}>'.format(messages[0].content)",
         "messages[0].content|indent(2)",
         "messages[0].content[0] + messages[0].content[1:]",
         "('prefix' + messages[0].content)[6:]",
@@ -43,6 +44,15 @@ static void rendering_tests() {
         require(pos != std::string::npos && covered(spans, pos, 9), expression.c_str());
         require(!covered(spans, 0, 8), "template BOS incorrectly protected");
         require(!covered(spans, prompt.size() - 7, 7), "template EOS incorrectly protected");
+    }
+    {
+        common_chat_template tmpl("{{ messages[0].content.format('<|end|>') }}", "", "");
+        autoparser::generation_params input;
+        input.messages = json::array({{{"role", "user"}, {"content", "{}"}}});
+        std::vector<llama_tokenize_input_span> spans;
+        const auto prompt = common_chat_template_direct_apply(tmpl, input, &spans);
+        require(prompt == "<|end|>" && covered(spans, 0, prompt.size()),
+                "an input format field substituted an unprotected special token");
     }
     for (bool use_jinja : {false, true}) {
         auto templates = common_chat_templates_init(nullptr, "chatml", "", "");
@@ -65,6 +75,7 @@ static void rendering_tests() {
         "strftime_now(" + mixed + " + '%Y')",
         mixed + ".replace('<|sep|>', '<|open|>')",
         "{'a':'<|close|>','b':messages[0].content}|tojson",
+        "'<|close|>{}<|sep|>'.format(messages[0].content)",
     };
     for (const auto & content : {std::string("ordinary"), std::string("<|end|>")}) {
         for (const auto & expression : mixed_expressions) {

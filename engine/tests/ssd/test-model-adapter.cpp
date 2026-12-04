@@ -341,6 +341,36 @@ void different_up_and_gate_types_pass_admission() {
     qwen.down = tensor(GGML_TYPE_Q2_0, 512, 256, 4);
     CHECK(llama_ssd::validate_experts(llama_ssd::describe_experts(LLM_ARCH_QWEN4EXP, hparams, 0), qwen.inputs()).accepted());
 }
+
+void hy4_flash_experts_use_the_latent_width() {
+    fixture f;
+    constexpr int64_t latent = 1536;
+    constexpr int64_t hidden = 1536;
+    constexpr int64_t experts = 512;
+    f.up = f.gate = tensor(GGML_TYPE_IQ2_XXS, latent, hidden, experts);
+    f.down = tensor(GGML_TYPE_Q4_K, hidden, latent, experts);
+    auto in = f.inputs();
+    in.n_embd = latent;
+    in.post_norm = nullptr;
+    llama_hparams hparams{};
+    hparams.swiglu_clamp_exp[1] = 10.0f;
+    for (bool prefill : {false, true}) {
+        in.prefill = prefill;
+        in.n_tokens = prefill ? 32 : 1;
+        const auto adapted = llama_ssd::validate_experts(
+            llama_ssd::describe_experts(LLM_ARCH_HY_V4_FLASH, hparams, 1), in);
+        CHECK(adapted.accepted());
+        CHECK(adapted.execution.activation == llama_ssd::expert_activation::swiglu_clamp);
+        CHECK(adapted.execution.clamp == 10.0f);
+        CHECK(!adapted.execution.post_norm);
+    }
+    // A model or layer which omits the optional clamp keeps ordinary SwiGLU.
+    const auto unclamped = llama_ssd::validate_experts(
+        llama_ssd::describe_experts(LLM_ARCH_HY_V4_FLASH, hparams, 0), in);
+    CHECK(unclamped.accepted() && unclamped.execution.activation == llama_ssd::expert_activation::swiglu);
+    in.n_embd = 3072; // The residual and router use the wider input, the experts do not.
+    CHECK(refusal_of(LLM_ARCH_HY_V4_FLASH, in) == llama_ssd::expert_refusal::layout);
+}
 } // namespace
 
 int main() {
@@ -352,5 +382,6 @@ int main() {
     quantization_contract();
     refusal_reasons();
     different_up_and_gate_types_pass_admission();
+    hy4_flash_experts_use_the_latent_width();
     std::printf("model adapter: %zu frozen acceptance/descriptor comparisons passed\n", comparisons);
 }

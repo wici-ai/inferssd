@@ -558,6 +558,13 @@ struct llama_layer {
     struct ggml_tensor * engram_q           = nullptr;
     struct ggml_tensor * engram_k           = nullptr;
     struct ggml_tensor * engram_gate        = nullptr; // engram_q * engram_k, where a file stores their product
+    struct ggml_tensor * engram_kv_b        = nullptr;
+    struct ggml_tensor * engram_lookup_norm = nullptr;
+    struct ggml_tensor * engram_pre_gamma   = nullptr;
+    struct ggml_tensor * engram_hc_scale    = nullptr;
+    struct ggml_tensor * indexer_kpool_value = nullptr;
+    struct ggml_tensor * indexer_kpool_gate  = nullptr;
+    struct ggml_tensor * indexer_kpool_ape   = nullptr;
 
     // gemma4 layer output scale
     struct ggml_tensor * out_scale = nullptr;
