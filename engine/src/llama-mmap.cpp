@@ -7,6 +7,7 @@
 #include <cstring>
 #include <climits>
 #include <stdexcept>
+#include <system_error>
 #include <cerrno>
 #include <algorithm>
 #include <cstdlib>
@@ -142,6 +143,14 @@ struct llama_file::impl {
         }
     }
 
+    void read_raw_at(void * ptr, size_t offset, size_t len) {
+        if (len == 0) {
+            return;
+        }
+        seek(offset, SEEK_SET);
+        read_raw(ptr, len);
+    }
+
     uint32_t read_u32() {
         uint32_t val;
         read_raw(&val, sizeof(val));
@@ -171,6 +180,10 @@ struct llama_file::impl {
 
     bool has_direct_io() const {
         return true;
+    }
+
+    bool supports_concurrent_read() const {
+        return false;
     }
 
     ~impl() {
@@ -372,6 +385,37 @@ struct llama_file::impl {
         }
     }
 
+    void read_raw_at(void * ptr, size_t offset, size_t len) {
+        if (len == 0) {
+            return;
+        }
+        if (offset > size || len > size - offset) {
+            throw std::runtime_error("unexpectedly reached end of file");
+        }
+        if (fd != -1 && alignment == 1) {
+            size_t bytes_read = 0;
+            while (bytes_read < len) {
+                const size_t to_read = std::min<size_t>(len - bytes_read, 64 * 1024 * 1024);
+                const off_t pos = static_cast<off_t>(offset + bytes_read);
+                const ssize_t ret = ::pread(fd, reinterpret_cast<char *>(ptr) + bytes_read, to_read, pos);
+                if (ret == -1) {
+                    const int err = errno;
+                    if (err == EINTR) {
+                        continue;
+                    }
+                    throw std::runtime_error(format("pread error: %s", std::system_category().message(err).c_str()));
+                }
+                if (ret == 0) {
+                    throw std::runtime_error("unexpectedly reached end of file");
+                }
+                bytes_read += static_cast<size_t>(ret);
+            }
+            return;
+        }
+        seek(offset, SEEK_SET);
+        read_raw(ptr, len);
+    }
+
     uint32_t read_u32() {
         uint32_t ret;
         read_raw(&ret, sizeof(ret));
@@ -399,6 +443,10 @@ struct llama_file::impl {
 #else
         return fd != -1 && alignment > 1;
 #endif
+    }
+
+    bool supports_concurrent_read() const {
+        return fd != -1 && alignment == 1;
     }
 
     ~impl() {
@@ -435,6 +483,7 @@ size_t llama_file::size() const { return pimpl->size; }
 
 size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
 bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
+bool llama_file::supports_concurrent_read() const { return pimpl->supports_concurrent_read(); }
 
 int llama_file::file_id() const {
 #ifdef _WIN32
@@ -458,6 +507,7 @@ void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw(ptr, 
 #else
 void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
 #endif
+void llama_file::read_raw_at(void * ptr, size_t offset, size_t len) { pimpl->read_raw_at(ptr, offset, len); }
 
 uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
 

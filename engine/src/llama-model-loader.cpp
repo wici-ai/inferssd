@@ -9,17 +9,23 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <future>
 #include <limits>
+#include <mutex>
 #include <regex>
 #include <sstream>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -1773,6 +1779,16 @@ bool llama_model_loader::load_all_data(
             ggml_backend_name(upload_backend));
     }
 
+    struct direct_copy_span {
+        uint16_t file_idx;
+        size_t   file_offs;
+        void *   dst;
+        size_t   len;
+    };
+    std::vector<direct_copy_span> direct_copy_spans;
+    size_t direct_copy_bytes = 0;
+    constexpr size_t direct_copy_chunk_bytes = 16 * 1024 * 1024;
+
     for (struct ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
@@ -1780,13 +1796,8 @@ bool llama_model_loader::load_all_data(
             continue;
         }
 
-        if (progress_callback) {
-            if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
-                return false;
-            }
-        }
-
-        size_t n_size = ggml_nbytes(cur);
+        const size_t n_size = ggml_nbytes(cur);
+        bool deferred_direct_copy = false;
 
         if (use_mmap && !upload_backend) { // an upload backend is a device buffer's, whose tensors are copied
             const auto & mapping = mappings.at(weight->idx);
@@ -1804,6 +1815,9 @@ bool llama_model_loader::load_all_data(
 
             GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
             if (buf_mmap && cur->data == nullptr) {
+                if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                    return false;
+                }
                 ggml_backend_tensor_alloc(buf_mmap, cur, data);
                 if (lmlocks) {
                     const auto & lmlock = lmlocks->at(weight->idx);
@@ -1817,17 +1831,40 @@ bool llama_model_loader::load_all_data(
                 ggml_backend_buffer_t target_buffer = cur->view_src ? cur->view_src->buffer : cur->buffer;
                 if (use_direct_copy && target_buffer && !ggml_backend_buffer_is_host(target_buffer)) {
                     const auto & file = direct_files.at(weight->idx);
-                    constexpr size_t chunk_cap = 64 * 1024 * 1024;
-                    read_buf.resize(std::min(n_size, chunk_cap));
-                    size_t copied = 0;
-                    while (copied < n_size) {
-                        const size_t chunk = std::min(n_size - copied, chunk_cap);
-                        file->seek(weight->offs + copied, SEEK_SET);
-                        file->read_raw(read_buf.data(), chunk);
-                        ggml_backend_tensor_set(cur, read_buf.data(), copied, chunk);
-                        copied += chunk;
+                    if (cur->view_src == nullptr && cur->data != nullptr &&
+                            ggml_backend_buffer_is_host_accessible(target_buffer) &&
+                            file->has_direct_io() && file->read_alignment() == 1 &&
+                            file->supports_concurrent_read()) {
+                        for (size_t copied = 0; copied < n_size; copied += direct_copy_chunk_bytes) {
+                            const size_t chunk = std::min(n_size - copied, direct_copy_chunk_bytes);
+                            direct_copy_spans.push_back({
+                                weight->idx,
+                                weight->offs + copied,
+                                static_cast<uint8_t *>(cur->data) + copied,
+                                chunk,
+                            });
+                        }
+                        direct_copy_bytes += n_size;
+                        deferred_direct_copy = true;
+                    } else {
+                        if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                            return false;
+                        }
+                        constexpr size_t chunk_cap = 64 * 1024 * 1024;
+                        read_buf.resize(std::min(n_size, chunk_cap));
+                        size_t copied = 0;
+                        while (copied < n_size) {
+                            const size_t chunk = std::min(n_size - copied, chunk_cap);
+                            file->seek(weight->offs + copied, SEEK_SET);
+                            file->read_raw(read_buf.data(), chunk);
+                            ggml_backend_tensor_set(cur, read_buf.data(), copied, chunk);
+                            copied += chunk;
+                        }
                     }
                 } else {
+                    if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                        return false;
+                    }
                     ggml_backend_tensor_set(cur, data, 0, n_size);
                 }
                 uint32_t expert_layer = 0;
@@ -1838,6 +1875,9 @@ bool llama_model_loader::load_all_data(
                 }
             }
         } else {
+            if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                return false;
+            }
             const auto & file = read_files.at(weight->idx);
 
             if (ggml_backend_buffer_is_host(cur->buffer)) {
@@ -1914,7 +1954,166 @@ bool llama_model_loader::load_all_data(
             }
         }
 
-        size_done += n_size;
+        if (!deferred_direct_copy) {
+            size_done += n_size;
+        }
+    }
+
+    if (!direct_copy_spans.empty()) {
+        if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+            return false;
+        }
+
+        std::sort(direct_copy_spans.begin(), direct_copy_spans.end(),
+            [](const direct_copy_span & a, const direct_copy_span & b) {
+                if (a.file_idx != b.file_idx) {
+                    return a.file_idx < b.file_idx;
+                }
+                return a.file_offs < b.file_offs;
+            });
+
+        const auto t_start = std::chrono::steady_clock::now();
+        constexpr size_t max_direct_threads = 4;
+        const size_t hw_threads = std::max<size_t>(1, static_cast<size_t>(std::thread::hardware_concurrency()));
+        const size_t n_workers = std::min({ max_direct_threads, hw_threads, direct_copy_spans.size() });
+
+        if (n_workers <= 1) {
+            for (const auto & span : direct_copy_spans) {
+                direct_files.at(span.file_idx)->read_raw_at(span.dst, span.file_offs, span.len);
+                size_done += span.len;
+                if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                    return false;
+                }
+            }
+        } else {
+            std::atomic<size_t> next_span{0};
+            std::atomic<bool> stop{false};
+            std::mutex state_mutex;
+            std::condition_variable state_cv;
+            size_t bytes_completed = 0;
+            size_t workers_active = 0;
+            std::exception_ptr first_err;
+            std::vector<std::thread> workers;
+            workers.reserve(n_workers);
+
+            struct worker_guard {
+                std::atomic<bool> & stop_flag;
+                std::vector<std::thread> & threads;
+                ~worker_guard() {
+                    stop_flag.store(true, std::memory_order_relaxed);
+                    for (auto & t : threads) {
+                        if (t.joinable()) {
+                            t.join();
+                        }
+                    }
+                }
+            } guard{stop, workers};
+
+            auto run_worker = [&](bool notify_progress) {
+                while (!stop.load(std::memory_order_relaxed)) {
+                    const size_t idx = next_span.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= direct_copy_spans.size()) {
+                        break;
+                    }
+                    const auto & span = direct_copy_spans[idx];
+                    try {
+                        direct_files.at(span.file_idx)->read_raw_at(span.dst, span.file_offs, span.len);
+                    } catch (...) {
+                        {
+                            std::lock_guard<std::mutex> lock(state_mutex);
+                            if (!first_err) {
+                                first_err = std::current_exception();
+                            }
+                            stop.store(true, std::memory_order_relaxed);
+                        }
+                        if (notify_progress) {
+                            state_cv.notify_one();
+                        }
+                        break;
+                    }
+                    if (notify_progress) {
+                        {
+                            std::lock_guard<std::mutex> lock(state_mutex);
+                            bytes_completed += span.len;
+                        }
+                        state_cv.notify_one();
+                    }
+                }
+                if (notify_progress) {
+                    {
+                        std::lock_guard<std::mutex> lock(state_mutex);
+                        --workers_active;
+                    }
+                    state_cv.notify_one();
+                }
+            };
+
+            bool cancelled = false;
+            if (progress_callback) {
+                workers_active = n_workers;
+                for (size_t i = 0; i < n_workers; ++i) {
+                    workers.emplace_back(run_worker, true);
+                }
+
+                size_t reported_bytes = 0;
+                while (true) {
+                    size_t done_now = 0;
+                    bool all_done = false;
+                    bool has_err = false;
+                    {
+                        std::unique_lock<std::mutex> lock(state_mutex);
+                        state_cv.wait(lock, [&] {
+                            return bytes_completed > reported_bytes || workers_active == 0 || first_err != nullptr;
+                        });
+                        done_now = bytes_completed;
+                        all_done = (workers_active == 0);
+                        has_err  = (first_err != nullptr);
+                    }
+                    if (has_err) {
+                        break;
+                    }
+                    if (done_now > reported_bytes) {
+                        size_done += done_now - reported_bytes;
+                        reported_bytes = done_now;
+                        if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                            cancelled = true;
+                            stop.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                    if (all_done) {
+                        break;
+                    }
+                }
+            } else {
+                for (size_t i = 1; i < n_workers; ++i) {
+                    workers.emplace_back(run_worker, false);
+                }
+                run_worker(false);
+            }
+
+            for (auto & t : workers) {
+                if (t.joinable()) {
+                    t.join();
+                }
+            }
+
+            if (first_err) {
+                std::rethrow_exception(first_err);
+            }
+            if (cancelled) {
+                return false;
+            }
+            if (!progress_callback) {
+                size_done += direct_copy_bytes;
+            }
+        }
+
+        const double elapsed_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_start).count();
+        const double gb_per_s = elapsed_ms > 0.0 ? (direct_copy_bytes / 1e9) / (elapsed_ms / 1e3) : 0.0;
+        LLAMA_LOG_INFO("%s: direct zero-copy read %.2f MiB in %.1f ms (%.2f GB/s, %zu threads)\n",
+            __func__, direct_copy_bytes / 1024.0 / 1024.0, elapsed_ms, gb_per_s, n_workers);
     }
 
     // free temporary resources used for async uploads

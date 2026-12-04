@@ -1,11 +1,16 @@
 #include "llama-mmap.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include <fcntl.h>
@@ -104,6 +109,7 @@ int main() {
             llama_file direct_file(direct_fixture.path, "rb", true);
             require(direct_file.has_direct_io(), "llama_file direct I/O not active on Darwin");
             require(direct_file.read_alignment() == 1, "F_NOCACHE should not require alignment bounce buffers");
+            require(direct_file.supports_concurrent_read(), "F_NOCACHE direct_file should support concurrent pread");
             const size_t offset = 17;
             const size_t span = 7 * page - 19;
             std::vector<uint8_t> got(span);
@@ -118,7 +124,96 @@ int main() {
                 require((after_direct[i] & MINCORE_INCORE) == 0, "direct I/O read populated UBC page");
             }
         }
-        std::puts("PASS mmap dontneed: UBC eviction, boundary pages, unmapped errors and Darwin direct I/O");
+
+        // Verify concurrent llama_file::read_raw_at() across 4 threads on unaligned/large spans
+        // produces byte-exact results without populating UBC.
+        {
+            temporary_file mt_fixture;
+            require(fcntl(mt_fixture.fd, F_NOCACHE, 1) == 0, "F_NOCACHE on MT fixture write failed");
+            const size_t n_pages = 256; // 4 MiB on 16 KiB Apple Silicon pages
+            std::vector<uint8_t> mt_expected(n_pages * page);
+            for (size_t i = 0; i < mt_expected.size(); ++i) {
+                mt_expected[i] = uint8_t((i * 131 + (i >> 8) * 17 + 29) & 0xFF);
+            }
+            require(write(mt_fixture.fd, mt_expected.data(), mt_expected.size()) == ssize_t(mt_expected.size()),
+                    "MT fixture write failed");
+            require(fsync(mt_fixture.fd) == 0, "MT fixture fsync failed");
+
+            llama_file mt_file(mt_fixture.path, "rb", true);
+            require(mt_file.has_direct_io(), "MT direct I/O not active on Darwin");
+            require(mt_file.read_alignment() == 1, "MT F_NOCACHE should have alignment 1");
+            require(mt_file.supports_concurrent_read(), "MT F_NOCACHE should support concurrent reads");
+
+            struct span_t {
+                size_t offs;
+                size_t len;
+            };
+            std::vector<span_t> spans;
+            // Partition the entire file into intentionally unaligned spans (varying from tiny to multi-page),
+            // plus a zero-length span to test boundary handling.
+            spans.push_back({ 0, 0 });
+            size_t cursor = 0;
+            size_t step_idx = 0;
+            while (cursor < mt_expected.size()) {
+                const size_t raw_len = ((step_idx % 5) + 1) * page + (step_idx * 137 + 19) % (page - 1);
+                const size_t len = std::min(raw_len, mt_expected.size() - cursor);
+                spans.push_back({ cursor, len });
+                cursor += len;
+                ++step_idx;
+            }
+            require(spans.size() >= 16, "expected at least 16 spans for concurrent read test");
+
+            std::vector<uint8_t> mt_got(mt_expected.size(), 0xA5);
+            std::atomic<size_t> next_span{0};
+            std::mutex err_mutex;
+            std::exception_ptr first_err;
+            std::vector<std::thread> workers;
+            for (size_t t = 0; t < 4; ++t) {
+                workers.emplace_back([&]() {
+                    while (true) {
+                        const size_t idx = next_span.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= spans.size()) {
+                            break;
+                        }
+                        try {
+                            mt_file.read_raw_at(mt_got.data() + spans[idx].offs, spans[idx].offs, spans[idx].len);
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lock(err_mutex);
+                            if (!first_err) {
+                                first_err = std::current_exception();
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+            for (auto & t : workers) {
+                t.join();
+            }
+            if (first_err) {
+                std::rethrow_exception(first_err);
+            }
+            require(std::memcmp(mt_got.data(), mt_expected.data(), mt_expected.size()) == 0,
+                    "concurrent read_raw_at bytes differ");
+
+            // Out-of-bounds read_raw_at must throw cleanly.
+            bool oob_threw = false;
+            try {
+                uint8_t byte = 0;
+                mt_file.read_raw_at(&byte, mt_expected.size(), 1);
+            } catch (const std::runtime_error &) {
+                oob_threw = true;
+            }
+            require(oob_threw, "out-of-bounds read_raw_at did not throw");
+
+            llama_file mt_probe(mt_fixture.path, "rb", false);
+            llama_mmap mt_map(&mt_probe, 0, false);
+            const auto after_mt = page_residency(mt_map.addr(), mt_expected.size(), page);
+            for (size_t i = 0; i < n_pages; ++i) {
+                require((after_mt[i] & MINCORE_INCORE) == 0, "concurrent direct I/O read populated UBC page");
+            }
+        }
+        std::puts("PASS mmap dontneed: UBC eviction, boundary pages, unmapped errors and Darwin concurrent direct I/O");
     } catch (const std::exception & error) {
         std::fprintf(stderr, "test-llama-mmap-dontneed: %s\n", error.what());
         return 1;
