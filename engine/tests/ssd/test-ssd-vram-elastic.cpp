@@ -400,6 +400,9 @@ int main() {
                 peer.prepare_prefill(&r, 1, &slot);
                 require(!peer.table && !peer.has_storage() && !peer.malloc_calls && !peer.reclaimer_registered,
                         "early prefill spent VRAM while another owner held the device callback");
+                t.phase_complete(true);
+                require(t.slot_locations.size() == 32 && t.prefill_decode_base_pending,
+                        "prompt completion allocated the decode pool before the first output");
                 t.begin(22, 1, true);
                 require(t.base_slots == 256 && t.slot_locations.size() == 256, "decode kept the partial prefill base");
                 t.prepare_format(&r, 1, &slot);

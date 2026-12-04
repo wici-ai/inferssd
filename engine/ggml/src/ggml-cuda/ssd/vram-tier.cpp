@@ -1288,7 +1288,7 @@ struct tier {
         publish_engine_held();
         group_rows=0;group_output=nullptr;
     }
-    void phase_complete(bool decode){
+    void phase_complete(bool decode, bool beginning_decode = false){
         if(decode){prefill_transient_phase=false;prompt_open=false;}
         if(decode && group){drain();release_group();}
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
@@ -1308,6 +1308,10 @@ struct tier {
             prefill_transient_bytes=0;publish_storage();
         }
         if(!elastic_active)return;
+        // The server closes the prompt before returning its first token.
+        // Keep only the trial pool at that boundary, and grow at the real
+        // decode begin where an ordinary explicit-budget pool is opened.
+        if (decode && prefill_decode_base_pending && !beginning_decode) { return; }
         // The server restores and reserves the decode graph before the first
         // decode cache begin().  A tier created outside decode was grown
         // against a larger graph, so re-arm growth here while the tier is
@@ -1372,7 +1376,7 @@ struct tier {
         if(memory_trace)memory_sample("after_release",micros(release_start));
     }
     void begin(uint64_t e,uint64_t t,bool decode){
-        if (decode && prefill_decode_base_pending) { phase_complete(true); }
+        if (decode && prefill_decode_base_pending) { phase_complete(true, true); }
         prefill_transient_phase=!decode;
         const bool new_prompt=!decode && !prompt_open;
         prompt_count+=new_prompt;prompt_open=!decode;

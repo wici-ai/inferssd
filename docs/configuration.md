@@ -69,7 +69,7 @@ The page-rounded allocation fits within the seed allowance, one quarter
 of the normal byte budget, and one quarter of the free memory above the
 VRAM reserve. The normal upload for a selected repeated GPU expert lands
 in its retained slot. CPU and in-place experts issue no additional upload.
-Decode sizes the normal pool after releasing the prompt workspace. Zero,
+The first decode step sizes the normal pool after releasing the prompt workspace. Zero,
 shorter first batches, automatic pools and subsequent requests use ordinary
 expert caching.
 
