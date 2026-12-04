@@ -1282,12 +1282,24 @@ private:
 
             auto params_dft = params_base;
 
+            // Draft models are standalone dense models: never inherit the target's SSD runtime,
+            // sharded/MTP target files, KV overrides, LoRA adapters, or recursive speculative config.
+            params_dft.ssd_enabled = false;
+            params_dft.ssd_options.reset();
+            params_dft.ssd_overrides.clear();
+            params_dft.ssd_settings_file.clear();
+            params_dft.ssd_telemetry_file.clear();
+            params_dft.kv_overrides.clear();
+            params_dft.lora_adapters.clear();
+            params_dft.control_vectors.clear();
+            params_dft.speculative = {};
+
             params_dft.n_parallel   = 1;
             params_dft.n_ctx        = params_spec.n_ctx == 0 ? llama_n_ctx_seq(ctx) : params_spec.n_ctx;
             params_dft.n_batch      = llama_n_ctx_seq(ctx);
             params_dft.devices      = params_spec.devices;
             params_dft.model        = params_spec.mparams;
-            params_dft.n_gpu_layers = params_spec.n_gpu_layers;
+            params_dft.n_gpu_layers = params_spec.n_gpu_layers < 0 ? params_base.n_gpu_layers : params_spec.n_gpu_layers;
             params_dft.cache_type_k = params_spec.cache_type_k;
             params_dft.cache_type_v = params_spec.cache_type_v;
 
@@ -1306,8 +1318,32 @@ private:
                 return false;
             }
 
-            params_base.speculative.draft.model = model_dft.get();
+            char draft_arch[64] = {};
+            llama_model_meta_val_str(model_dft.get(), "general.architecture", draft_arch, sizeof(draft_arch));
+            if (std::strcmp(draft_arch, "dflash") == 0) {
+                const int32_t block_size = std::max<int32_t>(2, (int32_t) llama_model_dflash_block_size(model_dft.get()));
+                // Keep DFlash/DFlash2/DSpark draft ubatch compact so injection buffers and SWA KV stay small
+                // even when the target uses one-pass prefill with a context-sized ubatch.
+                params_dft.n_ubatch = std::min<int32_t>(params_dft.n_ctx, std::max<int32_t>(512, block_size));
+                params_dft.n_batch  = params_dft.n_ubatch;
+
+                const common_speculative_type detected = llama_model_dflash_is_dspark(model_dft.get())
+                        ? COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK
+                        : (llama_model_dflash_selector_top_k(model_dft.get()) > 0
+                                ? COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2
+                                : COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+                if (params_base.speculative.type == COMMON_SPECULATIVE_TYPE_NONE ||
+                        params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT ||
+                        params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) {
+                    params_base.speculative.type = detected;
+                }
+            } else {
+                params_dft.n_ubatch = std::min<int32_t>(params_dft.n_batch, std::max<int32_t>(1, params_dft.n_ubatch));
+            }
+
+            params_base.speculative.draft.model   = model_dft.get();
             params_base.speculative.draft.cparams = common_context_params_to_llama(params_dft);
+            params_base.speculative.draft.cparams.ctx_other = ctx;
         }
 
         std::string & mmproj_path = params_base.mmproj.path;
@@ -1416,12 +1452,24 @@ private:
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
 
             // try speculative decoding
+            const bool require_paired =
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                    params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
             if (ctx_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
                 slot.spec.reset(common_speculative_init(params_base.speculative, slot.ctx));
 
                 if (slot.spec) {
                     SLT_INF(slot, "%s", "speculative decoding context initialized\n");
+                } else if (require_paired) {
+                    SRV_ERR("failed to initialize paired speculative decoding (%s)\n",
+                            common_speculative_type_to_str(params_base.speculative.type).c_str());
+                    return false;
                 }
+            } else if (require_paired) {
+                SRV_ERR("target context does not support speculative rollback required by %s\n",
+                        common_speculative_type_to_str(params_base.speculative.type).c_str());
+                return false;
             }
 
             SLT_INF(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
@@ -1543,6 +1591,8 @@ private:
 
         // propagate new defaults back to caller
         params = params_base;
+
+        params.speculative = params_base.speculative;
 
         if (!is_resume) {
             return init();
@@ -4397,6 +4447,13 @@ void server_context::keep_states() {
 
 llama_context * server_context::get_llama_context() const {
     return impl->ctx;
+}
+
+common_speculative * server_context::get_speculative(int slot_id) const {
+    if (slot_id < 0 || slot_id >= (int) impl->slots.size()) {
+        return nullptr;
+    }
+    return impl->slots[slot_id].spec.get();
 }
 
 server_response_reader server_context::get_response_reader() {

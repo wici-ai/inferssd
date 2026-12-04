@@ -12,6 +12,7 @@ embeddings, DeepSeek-V4.1's engram tables and the per-layer embeddings in Qwen a
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 
 from inferssd.strategy.inputs import ModelFacts, model_facts_from
 
@@ -27,6 +28,8 @@ class Model:
     # routed experts read little more than the tested quantization's (a cache slot holds the
     # largest expert)
     head: str = ""
+    # Optional companion paired drafter (HF repo, GGUF filename) such as DFlash2 or DSpark.
+    paired_draft: Optional[tuple[str, str]] = None
 
     @property
     def dense_read_bytes(self) -> int:
@@ -253,5 +256,9 @@ MODELS: tuple[Model, ...] = (
             }
         ),
         11869892608,  # token_embd.weight and per_layer_token_embd.weight
+        paired_draft=(
+            "foobarbif/Qwen4-35B-A3B-DFlash2-GGUF",
+            "dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+        ),
     ),
 )

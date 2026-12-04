@@ -42,14 +42,26 @@ class Planned:
     # A derived strategy prefills each prompt in one pass (-b and -ub as large as the context);
     # a skipped one leaves the launch's sizes.
     one_pass: bool = False
-    # the MTP head the server drafts with: a file path (listed in expert sources), "" for an
-    # embedded NextN block in the model's own shards, or None without one
+    # the draft model or MTP head the server drafts with: a file path, "" for an embedded NextN
+    # block in the model's own shards, or None without one
     draft_head: Optional[str] = None
+    # True when draft_head is an MTP shard carrying routed experts that belong in expert.source.
+    draft_is_expert_source: bool = True
+
+
+# The draft tokens a step verifies at most with an MTP head; the server drafts the length that pays.
+DRAFT_MAX = 3
+# Default maximum block length probed for parallel paired drafters (DSpark / DFlash2 / DFlash).
+PAIRED_DRAFT_MAX = 8
+
+
+def _mtp_kind(_head: str) -> str:
+    return "draft-mtp"
 
 
 @dataclass(frozen=True)
 class DraftHead:
-    """The MTP head published with a launch's model: how the strategy finds it, reads the model's
+    """A drafter published with a launch's model: how the strategy finds it, reads the model's
     facts with it loaded and has the engine measure a launch that drafts with it."""
 
     find: Callable[[], Optional[str]]
@@ -58,10 +70,12 @@ class DraftHead:
     # the engine's decode probe of a launch that drafts with its head
     # (inferssd.engine.decode_steps), or why it measured nothing
     measure: Callable[[Planned], Union[Mapping[str, Any], str]]
+    kind: Callable[[str], str] = _mtp_kind
+    parallel: bool = False
+    max_tokens: int = DRAFT_MAX
+    expert_source: bool = True
 
 
-# The draft tokens a step verifies at most with an MTP head; the server drafts the length that pays.
-DRAFT_MAX = 3
 # The server's speculative decoding options: a user who sets one decides it all.
 SPEC_OPTIONS = ("--spec-", "-md", "--model-draft", "--draft")
 
@@ -85,6 +99,7 @@ def plan(
     *,
     fit_layers: bool = False,
     draft_head: Optional[DraftHead] = None,
+    paired_draft: Optional[DraftHead] = None,
 ) -> Planned:
     """SETTINGS and the user's THREADS completed by the strategy for this launch.
 
@@ -144,7 +159,11 @@ def plan(
         return skipped(str(error))
 
     def planned(
-        strategy: Strategy, note: Optional[str] = None, head: Optional[str] = None
+        strategy: Strategy,
+        note: Optional[str] = None,
+        head: Optional[str] = None,
+        *,
+        draft_is_expert_source: bool = True,
     ) -> Planned:
         if note is not None:
             strategy = replace(strategy, notes=strategy.notes + (note,))
@@ -191,32 +210,46 @@ def plan(
             receipt,
             one_pass=model.experts is not None,
             draft_head=head,
+            draft_is_expert_source=draft_is_expert_source,
         )
 
-    head = draft_head.find() if draft_head is not None else None
-    if draft_head is None or head is None:
+    active_drafter: Optional[DraftHead] = None
+    head: Optional[str] = None
+    if paired_draft is not None:
+        head = paired_draft.find()
+        if head is not None:
+            active_drafter = paired_draft
+    if active_drafter is None and draft_head is not None:
+        head = draft_head.find()
+        if head is not None:
+            active_drafter = draft_head
+    if active_drafter is None or head is None:
         return planned(strategy)
     if user_speculates(s.inputs.extra, s.env):
         return planned(strategy, "draft head: the user configures speculative decoding")
     label = head or "embedded"
-    facts = draft_head.facts(head)
+    facts = active_drafter.facts(head)
     if isinstance(facts, str):
         return planned(strategy, f"draft head: {label} left out; the engine read no facts: {facts}")
-    if facts.draft_layers < 1:
+    if not active_drafter.parallel and facts.draft_layers < 1:
         return planned(strategy, f"draft head: {label} left out; the model loaded no draft layer")
-    # The launch with the head is derived as any launch is, from the model's facts with the head:
-    # its tensors take memory, its routed layer shares the expert caches.
+    # The launch with the drafter is derived as any launch is, from the model's facts with it:
+    # its tensors take memory, and an MTP head's routed layer shares the expert caches.
     drafted = derived(facts)
-    drafting_args: tuple[str, ...] = ("--spec-type", "draft-mtp")
+    spec_type = active_drafter.kind(head)
+    max_tokens = active_drafter.max_tokens
+    drafting_args: tuple[str, ...] = ("--spec-type", spec_type)
     if head:
         drafting_args += ("--spec-draft-model", head)
-    drafting_args += ("--spec-draft-n-max", str(DRAFT_MAX))
-    drafted = replace(
+    drafting_args += ("--spec-draft-n-max", str(max_tokens))
+    probed_drafted = replace(
         drafted,
         server_args=drafted.server_args + drafting_args,
-        notes=drafted.notes + (f"draft head: {label}, drafts of up to {DRAFT_MAX} tokens",),
+        notes=drafted.notes + (f"draft head: {label}, drafts of up to {max_tokens} tokens",),
     )
-    measured = draft_head.measure(planned(drafted, head=head))
+    measured = active_drafter.measure(
+        planned(probed_drafted, head=head, draft_is_expert_source=active_drafter.expert_source)
+    )
     if isinstance(measured, str):
         return planned(
             strategy, f"draft head: {label} left out; its decode probe failed: {measured}"
@@ -233,14 +266,16 @@ def plan(
     plain, loaded = estimated(model), estimated(facts)
     plain_ms, head_ms = routed_ms(plain), routed_ms(loaded)
     layers = facts.experts.layers if facts.experts is not None else 0
-    rows = measured["rows"][: DRAFT_MAX + 1]
+    draft_layers = 0 if active_drafter.parallel else facts.draft_layers
+    rows = measured["rows"][: max_tokens + 1]
     choice = drafting(
         [row["dense_ms"] for row in rows],
         measured["draft"]["dense_ms"],
         plain_ms,
         head_ms,
         layers,
-        facts.draft_layers,
+        draft_layers,
+        parallel=active_drafter.parallel,
     )
     if plain_ms is None or head_ms is None:
         reason = plain.detail if plain_ms is None else loaded.detail
@@ -248,7 +283,7 @@ def plan(
     else:
         experts = (
             f"routed experts {plain_ms:.2f} ms a token without the head, {head_ms:.2f} ms with it "
-            f"over {layers} routed layers, {facts.draft_layers} of them the head's"
+            f"over {layers} routed layers, {draft_layers} of them the head's"
         )
     numbers = (
         f"dense ms of a step of 1 to {len(rows)} rows "
@@ -259,11 +294,24 @@ def plan(
     )
     if choice.length is not None:
         cost = choice.costs_ms[choice.length - 1]
+        chosen_drafted = probed_drafted
+        if active_drafter.parallel and choice.length != max_tokens:
+            chosen_args: tuple[str, ...] = ("--spec-type", spec_type)
+            if head:
+                chosen_args += ("--spec-draft-model", head)
+            chosen_args += ("--spec-draft-n-max", str(choice.length))
+            chosen_drafted = replace(
+                drafted,
+                server_args=drafted.server_args + chosen_args,
+                notes=drafted.notes
+                + (f"draft head: {label}, drafts of up to {choice.length} tokens",),
+            )
         return planned(
-            drafted,
+            chosen_drafted,
             f"draft head: loaded; drafting {choice.length} a step, all accepted, costs {cost:.2f} "
             f"ms a token against {choice.plain_ms:.2f} ms without it; " + numbers,
             head,
+            draft_is_expert_source=active_drafter.expert_source,
         )
     least = min(choice.costs_ms, default=None)
     return planned(

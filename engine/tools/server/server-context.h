@@ -78,6 +78,10 @@ struct server_context {
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;
 
+    // get the initialized speculative decoder of slot SLOT_ID, or nullptr
+    // not thread-safe, should only be used from the main thread
+    struct common_speculative * get_speculative(int slot_id = 0) const;
+
     // get a new response reader, used by CLI application
     server_response_reader get_response_reader();
 

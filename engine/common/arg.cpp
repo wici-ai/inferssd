@@ -3672,6 +3672,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("minimum speculative decoding probability (greedy) (default: %.2f)", (double)params.speculative.draft.p_min),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.p_min = std::stof(value);
+            params.speculative.draft.p_min_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
     add_opt(common_arg(
@@ -3724,7 +3725,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
-        {"--spec-type"}, "[none|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|draft-mtp]",
+        {"--spec-type"}, "[none|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|draft-mtp|draft-dflash|draft-dflash2|draft-dspark]",
         string_format("type of speculative decoding (default: %s)\n",
             common_speculative_type_to_str(params.speculative.type).c_str()),
         [](common_params & params, const std::string & value) {
@@ -3743,6 +3744,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             } else if (value == "draft-mtp") {
                 // the model's own draft head; a head published as a file of its own is given with --spec-draft-model
                 params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+            } else if (value == "draft-dflash") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+            } else if (value == "draft-dflash2") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+            } else if (value == "draft-dspark") {
+                params.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
             } else {
                 throw std::invalid_argument("unknown speculative decoding type");
             }

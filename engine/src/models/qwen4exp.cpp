@@ -141,6 +141,8 @@ llm_build_qwen4exp::llm_build_qwen4exp(const llama_model & model, const llm_grap
 
     // with an MTP head the model's every row reaches the head's cache, so no row is dropped before the last layer
     const bool mtp = hparams.n_mtp > 0;
+    const bool tap_final = (size_t) n_layer < cparams.embeddings_layer_inp.size() &&
+        cparams.embeddings_layer_inp[n_layer];
 
     auto * inp = build_inp_mem_hybrid();
 
@@ -170,8 +172,6 @@ llm_build_qwen4exp::llm_build_qwen4exp(const llama_model & model, const llm_grap
     cb(res_hc, "hc_init", -1);
 
     for (int il = 0; il < n_layer; ++il) {
-        res->t_layer_inp[il] = res_hc;
-
         if (hparams.is_ple(il)) {
             res_hc = build_ple(inp->get_recr(), mctx_hyb, res_hc, il);
         }
@@ -184,6 +184,12 @@ llm_build_qwen4exp::llm_build_qwen4exp(const llama_model & model, const llm_grap
                 model.layers[il].hc_attn_inject, model.layers[il].hc_attn_down_inject,
                 &inject, il);
 
+        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            res->t_layer_inp[il] = cur;
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
+
         ggml_build_forward_expand(gf, cur);
 
         if (hparams.is_recurrent(il)) {
@@ -192,7 +198,7 @@ llm_build_qwen4exp::llm_build_qwen4exp(const llama_model & model, const llm_grap
             cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
         }
 
-        if (il == n_layer - 1 && inp_out_ids && !mtp) {
+        if (il == n_layer - 1 && inp_out_ids && !mtp && !tap_final) {
             // everything below is per token, so drop the rows that produce no output
             cur    = ggml_get_rows(ctx0, cur,    inp_out_ids);
             inject = ggml_get_rows(ctx0, inject, inp_out_ids);
@@ -223,6 +229,18 @@ llm_build_qwen4exp::llm_build_qwen4exp(const llama_model & model, const llm_grap
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
+    }
+
+    if (tap_final) {
+        res->t_layer_inp[n_layer] = build_hc_mix(res_hc,
+                model.hc_head_norm, model.hc_head_down, model.hc_head_up,
+                nullptr, nullptr, nullptr, -1);
+        cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
+        ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
+        if (inp_out_ids && !mtp) {
+            ggml_tensor * h_all = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
+            res_hc = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, h_all, inp_out_ids), n_embd, hc, inp_out_ids->ne[0]);
+        }
     }
 
     if (mtp) {

@@ -29,7 +29,10 @@ const std::vector<enum common_speculative_type> common_speculative_types = {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,
-    COMMON_SPECULATIVE_TYPE_DRAFT_MTP
+    COMMON_SPECULATIVE_TYPE_DRAFT_MTP,
+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,
+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,
+    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,
 };
 
 const std::map<std::string, enum common_speculative_type> common_speculative_type_from_name_map = {
@@ -41,7 +44,11 @@ const std::map<std::string, enum common_speculative_type> common_speculative_typ
     {"ngram_map_k4v", COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram_mod",     COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
     {"ngram_cache",   COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
-    {"draft_mtp",     COMMON_SPECULATIVE_TYPE_DRAFT_MTP}
+    {"draft_mtp",     COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
+    {"draft-mtp",     COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
+    {"draft-dflash",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
+    {"draft-dflash2", COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
+    {"draft-dspark",  COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
 };
 
 struct common_speculative_config {
@@ -585,6 +592,285 @@ struct common_speculative_state_draft : public common_speculative_state {
     }
 };
 
+static int32_t common_model_n_pos_per_embd(const llama_model * model) {
+    const llama_rope_type rt = llama_model_rope_type(model);
+    return (rt == LLAMA_ROPE_TYPE_MROPE || rt == LLAMA_ROPE_TYPE_IMROPE) ? 4 : 1;
+}
+
+// Each server slot has a separate DFlash / DFlash2 / DSpark context; the target keeps its own cache.
+struct common_speculative_state_dflash : public common_speculative_state {
+    llama_context * target;
+    std::unique_ptr<llama_context, decltype(&llama_free)> draft_context;
+    std::vector<int32_t> taps;
+    int32_t hidden;
+    int32_t capacity;
+    int32_t block_limit;
+    int32_t n_pos_per_embd_tgt;
+    int32_t n_pos_per_embd_dft;
+    llama_token mask;
+    int32_t selector_top_k;
+    bool dspark;
+    bool dspark_has_confidence;
+    int32_t first_draft;
+    llama_batch inject = {};
+    llama_pos * inject_pos_orig = nullptr;
+    std::vector<llama_pos> inject_pos_buf;
+    llama_batch noise = {};
+    common_sampler_ptr sampler;
+
+    common_speculative_state_dflash(
+            llama_context * target,
+            std::unique_ptr<llama_context, decltype(&llama_free)> draft_context,
+            int32_t selector_top_k,
+            common_speculative_type type,
+            const common_params_speculative_draft & draft_params) :
+            common_speculative_state(type),
+            target(target),
+            draft_context(std::move(draft_context)),
+            selector_top_k(selector_top_k),
+            dspark(type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) {
+        auto * draft = this->draft_context.get();
+        const auto * target_model = llama_get_model(target);
+        const auto * draft_model  = llama_get_model(draft);
+        const auto * target_vocab = llama_model_get_vocab(target_model);
+        const auto * draft_vocab  = llama_model_get_vocab(draft_model);
+
+        hidden = llama_model_n_embd(target_model);
+        n_pos_per_embd_tgt = common_model_n_pos_per_embd(target_model);
+        n_pos_per_embd_dft = common_model_n_pos_per_embd(draft_model);
+
+        const auto count = llama_model_target_layer_ids_n(draft_model);
+        const auto * ids = llama_model_target_layer_ids(draft_model);
+        if (llama_model_n_embd(draft_model) != hidden || !ids || !count ||
+                llama_vocab_n_tokens(target_vocab) != llama_vocab_n_tokens(draft_vocab) ||
+                !common_speculative_are_compatible(target_model, draft_model)) {
+            throw std::runtime_error("DFlash draft geometry or vocabulary does not match the target");
+        }
+        taps.assign(ids, ids + count);
+
+        char target_arch[64] = {};
+        llama_model_meta_val_str(target_model, "general.architecture", target_arch, sizeof(target_arch));
+        const bool has_final_tap =
+                std::strcmp(target_arch, "qwen4exp") == 0 ||
+                std::strcmp(target_arch, "qwen3") == 0 ||
+                std::strcmp(target_arch, "deepseek41") == 0;
+        const int32_t last_tap = llama_model_n_layer(target_model) - (has_final_tap ? 0 : 1);
+        for (int32_t layer : taps) {
+            if (layer < 0 || layer > last_tap) {
+                throw std::runtime_error("DFlash target layer is outside the target model's captured inputs");
+            }
+        }
+
+        mask = llama_vocab_mask(draft_vocab);
+        if (mask < 0 || mask >= llama_vocab_n_tokens(draft_vocab)) {
+            throw std::runtime_error("DFlash draft requires the matching mask token");
+        }
+
+        capacity = (int32_t) llama_n_ubatch(draft);
+        const int32_t block_size = (int32_t) llama_model_dflash_block_size(draft_model);
+        first_draft = dspark && llama_model_dspark_samples_anchor(draft_model) ? 0 : 1;
+        block_limit = std::min(capacity, block_size) - first_draft;
+        if (block_limit < 1) {
+            throw std::runtime_error("DFlash draft context needs an ubatch with at least two tokens");
+        }
+
+        dspark_has_confidence = dspark && llama_model_dspark_has_confidence(draft_model);
+        if (dspark && !dspark_has_confidence && draft_params.p_min_explicit && draft_params.p_min > 0.0f) {
+            throw std::runtime_error("DSpark draft has no confidence head: please set --spec-draft-p-min 0");
+        }
+
+        if (selector_top_k || dspark) {
+            llama_set_embeddings_nextn(draft, true, false);
+        } else {
+            common_params_sampling sample_params;
+            sample_params.top_k = 10;
+            sample_params.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+            sampler.reset(common_sampler_init(draft_model, sample_params));
+        }
+
+        char causal[16] = {};
+        const bool causal_block = llama_model_meta_val_str(draft_model, "dflash.attention.causal", causal, sizeof(causal)) >= 0 &&
+                std::strcmp(causal, "true") == 0;
+        llama_set_causal_attn(draft, causal_block);
+
+        inject = llama_batch_init(capacity, hidden * (int32_t) taps.size(), 1);
+        if (n_pos_per_embd_dft > 1) {
+            // M-RoPE embedding batches index batch.pos[j * batch.n_tokens + i] for j in [0, n_pos_per_embd_dft).
+            inject_pos_orig = inject.pos;
+            inject_pos_buf.resize((size_t) capacity * (size_t) n_pos_per_embd_dft, 0);
+            inject.pos = inject_pos_buf.data();
+        }
+        noise = llama_batch_init(block_limit + first_draft, 0, 1);
+
+        for (int32_t layer : taps) {
+            llama_set_embeddings_layer_inp(target, layer, true);
+        }
+    }
+
+    ~common_speculative_state_dflash() override {
+        if (inject_pos_orig) {
+            inject.pos = inject_pos_orig;
+        }
+        llama_batch_free(inject);
+        llama_batch_free(noise);
+    }
+
+    void begin(const llama_tokens &) override {}
+
+    bool process(const llama_batch & batch, llama_seq_id target_seq_id) override {
+        std::vector<int32_t> rows;
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            if (!batch.seq_id) {
+                if (target_seq_id == 0) {
+                    rows.push_back(i);
+                }
+            } else if (std::find(batch.seq_id[i], batch.seq_id[i] + batch.n_seq_id[i], target_seq_id) !=
+                    batch.seq_id[i] + batch.n_seq_id[i]) {
+                rows.push_back(i);
+            }
+        }
+        if (rows.empty()) {
+            return true;
+        }
+
+        auto * ctx = draft_context.get();
+        auto * mem = llama_get_memory(ctx);
+        const llama_pos first_pos = batch.pos
+                ? batch.pos[rows.front()]
+                : (llama_memory_seq_pos_max(llama_get_memory(target), target_seq_id) - (llama_pos) rows.size() + 1);
+        if (first_pos < 0 || first_pos > llama_memory_seq_pos_max(mem, 0) + 1) {
+            // The target can restore a cached prefix for which we have no captured rows.
+            return true;
+        }
+        if (!llama_memory_seq_rm(mem, 0, first_pos, -1)) {
+            return false;
+        }
+
+        llama_synchronize(target);
+        std::vector<const float *> layers;
+        layers.reserve(taps.size());
+        for (int32_t layer : taps) {
+            const float * ptr = llama_get_embeddings_layer_inp(target, layer);
+            if (!ptr) {
+                return false;
+            }
+            layers.push_back(ptr);
+        }
+
+        for (size_t begin = 0; begin < rows.size();) {
+            inject.n_tokens = (int32_t) std::min<size_t>(capacity, rows.size() - begin);
+            for (int32_t i = 0; i < inject.n_tokens; ++i) {
+                const int32_t row = rows[begin + i];
+                const llama_pos p0 = batch.pos ? batch.pos[row] : (first_pos + (llama_pos) (begin + i));
+                if (n_pos_per_embd_dft > 1) {
+                    if (!batch.token && batch.embd && batch.pos && n_pos_per_embd_tgt == n_pos_per_embd_dft) {
+                        for (int32_t j = 0; j < n_pos_per_embd_dft; ++j) {
+                            inject.pos[(size_t) j * inject.n_tokens + i] = batch.pos[(size_t) j * batch.n_tokens + row];
+                        }
+                    } else {
+                        for (int32_t j = 0; j < n_pos_per_embd_dft; ++j) {
+                            inject.pos[(size_t) j * inject.n_tokens + i] = p0;
+                        }
+                    }
+                } else {
+                    inject.pos[i] = p0;
+                }
+                inject.n_seq_id[i] = 1;
+                inject.seq_id[i][0] = 0;
+                inject.logits[i] = 0;
+                for (size_t j = 0; j < layers.size(); ++j) {
+                    std::memcpy(inject.embd + ((size_t) i * layers.size() + j) * hidden,
+                            layers[j] + (size_t) row * hidden, (size_t) hidden * sizeof(float));
+                }
+            }
+            if (llama_decode(ctx, inject) != 0) {
+                return false;
+            }
+            begin += inject.n_tokens;
+        }
+        return true;
+    }
+
+    void draft(const common_params_speculative & params, const llama_tokens & prompt,
+            llama_token last, llama_tokens & result) override {
+        auto * ctx = draft_context.get();
+        auto * mem = llama_get_memory(ctx);
+        const llama_pos start = (llama_pos) prompt.size();
+        // A checkpoint restore may skip target prefill. Only draft with a matching injected prefix.
+        if (start <= 0 || llama_memory_seq_pos_max(mem, 0) < start - 1 || !llama_memory_seq_rm(mem, 0, start, -1)) {
+            return;
+        }
+        const int32_t count = std::min<int32_t>(n_max(params), (int32_t) llama_n_ctx_seq(ctx) - start - first_draft);
+        if (count < 1) {
+            return;
+        }
+        const int32_t noise_count = count + first_draft;
+        common_batch_clear(noise);
+        for (int32_t i = 0; i < noise_count; ++i) {
+            common_batch_add(noise, i == 0 ? last : mask, start + i, { 0 }, !selector_top_k && !dspark && i != 0);
+        }
+
+        const int rc = llama_decode(ctx, noise);
+        if (rc == 0) {
+            llama_synchronize(ctx);
+        }
+        if (rc == 0 && dspark) {
+            if (const float * selected = llama_get_embeddings_nextn(ctx)) {
+                const float p_min = dspark_has_confidence ? params.draft.p_min : 0.0f;
+                for (int32_t i = first_draft; i < count + first_draft; ++i) {
+                    const float * row = selected + (size_t) i * hidden;
+                    if (p_min > 0.0f && row[1] < p_min) {
+                        break;
+                    }
+                    result.push_back((llama_token) row[0]);
+                }
+                if (result.size() < (size_t) n_min(params)) {
+                    result.clear();
+                }
+            }
+        } else if (rc == 0 && selector_top_k) {
+            if (const float * lattice = llama_get_embeddings_nextn(ctx)) {
+                const float p_min = params.draft.p_min_explicit ? params.draft.p_min : 0.0f;
+                int32_t predecessor = 0;
+                for (int32_t i = 1; i <= count; ++i) {
+                    const float * row    = lattice + (size_t) i * hidden;
+                    const float * scores = row + selector_top_k + (size_t) predecessor * selector_top_k;
+                    predecessor = (int32_t) (std::max_element(scores, scores + selector_top_k) - scores);
+                    if (p_min > 0.0f) {
+                        float sum = 0.0f;
+                        for (int32_t k = 0; k < selector_top_k; ++k) {
+                            sum += std::exp(scores[k] - scores[predecessor]);
+                        }
+                        if (1.0f / sum < p_min) {
+                            break;
+                        }
+                    }
+                    result.push_back((llama_token) row[predecessor]);
+                }
+                if (result.size() < (size_t) n_min(params)) {
+                    result.clear();
+                }
+            }
+        } else if (rc == 0) {
+            common_sampler_reset(sampler.get());
+            for (int32_t i = 1; i <= count; ++i) {
+                common_sampler_sample(sampler.get(), ctx, i, true);
+                const auto * candidates = common_sampler_get_candidates(sampler.get(), true);
+                if (!candidates->size || candidates->data[0].p < params.draft.p_min) {
+                    break;
+                }
+                result.push_back(candidates->data[0].id);
+            }
+        }
+        // The target will inject newly verified rows. Discard every provisional position.
+        llama_memory_seq_rm(mem, 0, start, -1);
+    }
+
+    void accept(uint16_t) override {}
+    int32_t n_max(const common_params_speculative & params) const override { return std::min(params.draft.n_max, block_limit); }
+    int32_t n_min(const common_params_speculative & params) const override { return std::min(params.draft.n_min, block_limit); }
+};
+
 struct common_speculative_state_eagle3 : public common_speculative_state {
     common_speculative_state_eagle3(enum common_speculative_type type) : common_speculative_state(type) {}
 
@@ -1114,6 +1400,9 @@ std::string common_speculative_type_to_str(enum common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:     return "ngram_mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:   return "ngram_cache";
         case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:     return "draft_mtp";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:  return "draft-dflash";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2: return "draft-dflash2";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:  return "draft-dspark";
         default:                                    return "unknown";
     }
 }
@@ -1126,11 +1415,96 @@ enum common_speculative_type common_speculative_type_from_name(const std::string
     return it->second;
 }
 
+llama_context_params common_speculative_paired_context(
+        llama_context_params cparams,
+        llama_context      * target) {
+    cparams.n_seq_max = 1;
+    cparams.ctx_other = target;
+    cparams.ssd_options = nullptr;
+    if (cparams.n_ctx == 0) {
+        cparams.n_ctx = llama_n_ctx_seq(target);
+    }
+    if (cparams.n_ubatch == 0 || cparams.n_ubatch > cparams.n_ctx) {
+        cparams.n_ubatch = std::min<uint32_t>(cparams.n_ctx, 512);
+    }
+    cparams.n_batch = std::min<uint32_t>(cparams.n_ctx, std::max<uint32_t>(cparams.n_batch, cparams.n_ubatch));
+    return cparams;
+}
+
 // initialization of the speculative decoding system
 //
 common_speculative * common_speculative_init(
         common_params_speculative & params,
         llama_context             * ctx_tgt) {
+    char draft_arch[64] = {};
+    if (params.draft.model) {
+        llama_model_meta_val_str(params.draft.model, "general.architecture", draft_arch, sizeof(draft_arch));
+    }
+    const bool is_dflash_arch = std::strcmp(draft_arch, "dflash") == 0;
+    const bool want_dflash =
+            params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+            params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+            params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+
+    if (is_dflash_arch || want_dflash) {
+        if (!params.draft.model || !is_dflash_arch) {
+            LOG_ERR("%s: %s requires a matching DFlash/DFlash2/DSpark draft GGUF\n",
+                    __func__, common_speculative_type_to_str(params.type).c_str());
+            return nullptr;
+        }
+        const bool is_dspark = llama_model_dflash_is_dspark(params.draft.model);
+        const int32_t selector_top_k = (int32_t) llama_model_dflash_selector_top_k(params.draft.model);
+        const common_speculative_type detected = is_dspark
+                ? COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK
+                : (selector_top_k > 0 ? COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 : COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+
+        if ((params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK && !is_dspark) ||
+                (params.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 && selector_top_k <= 0)) {
+            LOG_ERR("%s: --spec-type %s does not match draft model variant (%s)\n",
+                    __func__,
+                    common_speculative_type_to_str(params.type).c_str(),
+                    common_speculative_type_to_str(detected).c_str());
+            return nullptr;
+        }
+
+        char target_arch[64] = {};
+        llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", target_arch, sizeof(target_arch));
+        const bool supported_target =
+                std::strcmp(target_arch, "qwen4exp") == 0 ||
+                std::strcmp(target_arch, "qwen3") == 0 ||
+                std::strcmp(target_arch, "qwen35") == 0 ||
+                std::strcmp(target_arch, "qwen35moe") == 0 ||
+                std::strcmp(target_arch, "gemma4") == 0 ||
+                std::strcmp(target_arch, "deepseek41") == 0;
+        if (!supported_target) {
+            LOG_ERR("%s: %s is not supported for target architecture '%s'\n",
+                    __func__, common_speculative_type_to_str(detected).c_str(), target_arch);
+            return nullptr;
+        }
+
+        const auto cparams = common_speculative_paired_context(params.draft.cparams, ctx_tgt);
+        std::unique_ptr<llama_context, decltype(&llama_free)> draft(
+                llama_init_from_model(params.draft.model, cparams), llama_free);
+        if (!draft) {
+            LOG_ERR("%s: failed to create paired draft context\n", __func__);
+            return nullptr;
+        }
+
+        try {
+            auto spec = std::make_unique<common_speculative>();
+            spec->impls.push_back(std::make_unique<common_speculative_state_dflash>(
+                    ctx_tgt, std::move(draft), selector_top_k, detected, params.draft));
+            LOG_INF("%s: initialized native %s (block_limit=%d)\n",
+                    __func__,
+                    common_speculative_type_to_str(detected).c_str(),
+                    spec->impls.front()->n_max(params));
+            return spec.release();
+        } catch (const std::exception & err) {
+            LOG_ERR("%s: %s\n", __func__, err.what());
+            return nullptr;
+        }
+    }
+
     llama_context * ctx_dft = nullptr;
     if (params.draft.model) {
         params.draft.cparams.ctx_other = ctx_tgt;

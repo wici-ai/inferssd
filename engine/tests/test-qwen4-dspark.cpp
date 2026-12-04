@@ -1,0 +1,761 @@
+// SPDX-License-Identifier: Apache-2.0
+// End-to-end tests for DSpark and DFlash2 speculative decoding on Qwen4 (qwen4exp).
+
+#include "common.h"
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "gguf.h"
+#include "llama.h"
+#include "llama-ext.h"
+#include "speculative.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr int32_t kVocab       = 64;
+constexpr int32_t kMaskToken   = 63;
+constexpr int32_t kEosToken    = 62;
+constexpr int32_t kEmbd        = 64;
+constexpr int32_t kTargetLayer = 4;   // 3 GDN recurrent + 1 QSA full-attention
+constexpr int32_t kHeadK       = 32;  // Metal FlashAttention supports head_k >= 32
+constexpr int32_t kHead        = 2;
+constexpr int32_t kHeadKv      = 2;
+constexpr int32_t kHcMult      = 4;
+constexpr int32_t kHcLowRank   = 16;
+constexpr int32_t kExperts     = 4;
+constexpr int32_t kExpertUsed  = 2;
+constexpr int32_t kFfExp       = 32;
+constexpr int32_t kFfShexp     = 32;
+constexpr int32_t kSsmConv     = 4;
+constexpr int32_t kSsmState    = 16;
+constexpr int32_t kSsmGroups   = 2;
+constexpr int32_t kSsmDtRank   = 4;
+constexpr int32_t kIdxHead     = 2;
+constexpr int32_t kIdxDim      = 32;
+constexpr int32_t kIdxTopK     = 8;
+
+struct gguf_builder {
+    gguf_context * ctx = nullptr;
+    ggml_context * gctx = nullptr;
+    std::vector<std::vector<uint8_t>> storage;
+    uint64_t rng = 0x9e3779b97f4a7c15ULL;
+
+    gguf_builder() {
+        ctx = gguf_init_empty();
+        ggml_init_params gp = {
+            /* .mem_size   = */ 32 * 1024 * 1024,
+            /* .mem_buffer = */ nullptr,
+            /* .no_alloc   = */ true,
+        };
+        gctx = ggml_init(gp);
+    }
+
+    ~gguf_builder() {
+        if (ctx) {
+            gguf_free(ctx);
+        }
+        if (gctx) {
+            ggml_free(gctx);
+        }
+    }
+
+    float next_uniform() {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        const uint32_t bits = (uint32_t) (rng >> 40);
+        return (float) bits / (float) (1u << 24) * 2.0f - 1.0f;
+    }
+
+    void add_f32(const std::string & name, std::initializer_list<int64_t> dims, float scale, float offset = 0.0f) {
+        int64_t ne[4] = { 1, 1, 1, 1 };
+        int n_dims = 0;
+        for (int64_t d : dims) {
+            ne[n_dims++] = d;
+        }
+        ggml_tensor * t = ggml_new_tensor(gctx, GGML_TYPE_F32, n_dims, ne);
+        ggml_set_name(t, name.c_str());
+
+        const size_t n = (size_t) ggml_nelements(t);
+        storage.emplace_back(n * sizeof(float));
+        auto * dst = reinterpret_cast<float *>(storage.back().data());
+        for (size_t i = 0; i < n; ++i) {
+            dst[i] = offset + scale * next_uniform();
+        }
+        t->data = dst;
+        gguf_add_tensor(ctx, t);
+    }
+
+    void add_i64(const std::string & name, const std::vector<int64_t> & values) {
+        ggml_tensor * t = ggml_new_tensor_1d(gctx, GGML_TYPE_I64, (int64_t) values.size());
+        ggml_set_name(t, name.c_str());
+
+        storage.emplace_back(values.size() * sizeof(int64_t));
+        std::memcpy(storage.back().data(), values.data(), values.size() * sizeof(int64_t));
+        t->data = storage.back().data();
+        gguf_add_tensor(ctx, t);
+    }
+
+    bool write(const std::filesystem::path & path) {
+        return gguf_write_to_file(ctx, path.string().c_str(), false);
+    }
+};
+
+void add_shared_vocab(gguf_context * ctx, const char * pre) {
+    std::vector<std::string> token_storage;
+    std::vector<const char *> tokens;
+    std::vector<int32_t> types;
+    token_storage.reserve(kVocab);
+    tokens.reserve(kVocab);
+    types.reserve(kVocab);
+    for (int i = 0; i < kVocab; ++i) {
+        if (i == kEosToken) {
+            token_storage.push_back("<|im_end|>");
+            types.push_back(3);
+        } else if (i == kMaskToken) {
+            token_storage.push_back("<|MASK|>");
+            types.push_back(3);
+        } else {
+            token_storage.push_back("tok" + std::to_string(i));
+            types.push_back(1);
+        }
+        tokens.push_back(token_storage.back().c_str());
+    }
+    const char * merges[] = { "t o" };
+
+    gguf_set_val_str(ctx, "tokenizer.ggml.model", "gpt2");
+    gguf_set_val_str(ctx, "tokenizer.ggml.pre", pre);
+    gguf_set_arr_str(ctx, "tokenizer.ggml.tokens", tokens.data(), tokens.size());
+    gguf_set_arr_data(ctx, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    gguf_set_arr_str(ctx, "tokenizer.ggml.merges", merges, 1);
+    gguf_set_val_u32(ctx, "tokenizer.ggml.eos_token_id", (uint32_t) kEosToken);
+    gguf_set_val_u32(ctx, "tokenizer.ggml.padding_token_id", (uint32_t) kEosToken);
+    gguf_set_val_bool(ctx, "tokenizer.ggml.add_bos_token", false);
+    gguf_set_val_bool(ctx, "tokenizer.ggml.add_eos_token", false);
+    gguf_set_val_u32(ctx, "tokenizer.ggml.mask_token_id", (uint32_t) kMaskToken);
+}
+
+bool write_qwen4exp_gguf(const std::filesystem::path & path) {
+    gguf_builder b;
+    b.rng = 0x123456789abcdef0ULL;
+
+    gguf_set_val_str(b.ctx, "general.architecture", "qwen4exp");
+    gguf_set_val_str(b.ctx, "general.name", "tiny-qwen4exp");
+    gguf_set_val_u32(b.ctx, "qwen4exp.context_length", 256);
+    gguf_set_val_u32(b.ctx, "qwen4exp.embedding_length", kEmbd);
+    gguf_set_val_u32(b.ctx, "qwen4exp.block_count", kTargetLayer);
+    gguf_set_val_u32(b.ctx, "qwen4exp.feed_forward_length", kEmbd);
+    gguf_set_val_u32(b.ctx, "qwen4exp.expert_count", kExperts);
+    gguf_set_val_u32(b.ctx, "qwen4exp.expert_used_count", kExpertUsed);
+    gguf_set_val_u32(b.ctx, "qwen4exp.expert_feed_forward_length", kFfExp);
+    gguf_set_val_u32(b.ctx, "qwen4exp.expert_shared_feed_forward_length", kFfShexp);
+    gguf_set_val_u32(b.ctx, "qwen4exp.attention.head_count", kHead);
+    gguf_set_val_u32(b.ctx, "qwen4exp.attention.head_count_kv", kHeadKv);
+    gguf_set_val_u32(b.ctx, "qwen4exp.attention.key_length", kHeadK);
+    gguf_set_val_u32(b.ctx, "qwen4exp.attention.value_length", kHeadK);
+    gguf_set_val_f32(b.ctx, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    gguf_set_val_f32(b.ctx, "qwen4exp.rope.freq_base", 10000000.0f);
+    gguf_set_val_u32(b.ctx, "qwen4exp.rope.dimension_count", kHeadK);
+    const int32_t rope_sections[4] = { 8, 8, 0, 0 };
+    gguf_set_arr_data(b.ctx, "qwen4exp.rope.dimension_sections", GGUF_TYPE_INT32, rope_sections, 4);
+    gguf_set_val_u32(b.ctx, "qwen4exp.full_attention_interval", 4);
+    gguf_set_val_u32(b.ctx, "qwen4exp.ssm.conv_kernel", kSsmConv);
+    gguf_set_val_u32(b.ctx, "qwen4exp.ssm.inner_size", kSsmState * kSsmDtRank);
+    gguf_set_val_u32(b.ctx, "qwen4exp.ssm.state_size", kSsmState);
+    gguf_set_val_u32(b.ctx, "qwen4exp.ssm.time_step_rank", kSsmDtRank);
+    gguf_set_val_u32(b.ctx, "qwen4exp.ssm.group_count", kSsmGroups);
+    gguf_set_val_u32(b.ctx, "qwen4exp.hyper_connection.count", kHcMult);
+    gguf_set_val_u32(b.ctx, "qwen4exp.hyper_connection.low_rank", kHcLowRank);
+    gguf_set_val_u32(b.ctx, "qwen4exp.attention.indexer.head_count", kIdxHead);
+    gguf_set_val_u32(b.ctx, "qwen4exp.attention.indexer.key_length", kIdxDim);
+    gguf_set_val_u32(b.ctx, "qwen4exp.attention.indexer.top_k", kIdxTopK);
+    add_shared_vocab(b.ctx, "qwen4");
+
+    const int64_t hc_dim = (int64_t) kHcMult * kEmbd;
+    b.add_f32("token_embd.weight",     { kEmbd, kVocab }, 0.25f);
+    b.add_f32("output.weight",         { kEmbd, kVocab }, 0.25f);
+    b.add_f32("output_hc_norm.weight", { hc_dim },        0.02f, 1.0f);
+    b.add_f32("output_hc_down.weight", { hc_dim, kHcLowRank }, 0.08f);
+    b.add_f32("output_hc_up.weight",   { kHcLowRank, hc_dim }, 0.08f);
+
+    const int64_t key_dim   = (int64_t) kSsmState * kSsmGroups;
+    const int64_t value_dim = (int64_t) kSsmState * kSsmDtRank;
+    const int64_t conv_dim  = key_dim * 2 + value_dim;
+
+    for (int il = 0; il < kTargetLayer; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        b.add_f32(p + "hc_attn_norm.weight",   { hc_dim },             0.02f, 1.0f);
+        b.add_f32(p + "hc_attn_down.weight",   { hc_dim, kHcLowRank }, 0.08f);
+        b.add_f32(p + "hc_attn_up.weight",     { kHcLowRank, hc_dim }, 0.08f);
+        b.add_f32(p + "hc_attn_inject.weight", { hc_dim, kHcMult },    0.05f);
+        b.add_f32(p + "hc_ffn_norm.weight",    { hc_dim },             0.02f, 1.0f);
+        b.add_f32(p + "hc_ffn_down.weight",    { hc_dim, kHcLowRank }, 0.08f);
+        b.add_f32(p + "hc_ffn_up.weight",      { kHcLowRank, hc_dim }, 0.08f);
+        b.add_f32(p + "hc_ffn_inject.weight",  { hc_dim, kHcMult },    0.05f);
+
+        if ((il + 1) % 4 != 0) {
+            b.add_f32(p + "attn_qkv.weight",   { kEmbd, conv_dim },    0.08f);
+            b.add_f32(p + "attn_gate.weight",  { kEmbd, value_dim },   0.08f);
+            b.add_f32(p + "ssm_conv1d.weight", { kSsmConv, conv_dim }, 0.1f);
+            b.add_f32(p + "ssm_dt.bias",       { kSsmDtRank },         0.05f, -0.5f);
+            b.add_f32(p + "ssm_a",             { kSsmDtRank },         0.05f, -0.5f);
+            b.add_f32(p + "ssm_beta.weight",   { kEmbd, kSsmDtRank },  0.08f);
+            b.add_f32(p + "ssm_alpha.weight",  { kEmbd, kSsmDtRank },  0.08f);
+            b.add_f32(p + "ssm_norm.weight",   { kSsmState },          0.02f, 1.0f);
+            b.add_f32(p + "ssm_out.weight",    { value_dim, kEmbd },   0.08f);
+        } else {
+            b.add_f32(p + "attn_q.weight",        { kEmbd, kHeadK * kHead * 2 }, 0.08f);
+            b.add_f32(p + "attn_k.weight",        { kEmbd, kHeadK * kHeadKv },   0.08f);
+            b.add_f32(p + "attn_v.weight",        { kEmbd, kHeadK * kHeadKv },   0.08f);
+            b.add_f32(p + "attn_output.weight",   { kHeadK * kHead, kEmbd },     0.08f);
+            b.add_f32(p + "attn_q_norm.weight",   { kHeadK },                    0.02f, 1.0f);
+            b.add_f32(p + "attn_k_norm.weight",   { kHeadK },                    0.02f, 1.0f);
+            b.add_f32(p + "indexer.q_proj.weight", { kEmbd, kIdxHead * kIdxDim }, 0.08f);
+            b.add_f32(p + "indexer.k_proj.weight", { kEmbd, kIdxDim },            0.08f);
+            b.add_f32(p + "indexer.q_norm.weight", { kIdxDim },                   0.02f, 1.0f);
+            b.add_f32(p + "indexer.k_norm.weight", { kIdxDim },                   0.02f, 1.0f);
+        }
+
+        b.add_f32(p + "ffn_gate_inp.weight",       { kEmbd, kExperts },           0.1f);
+        b.add_f32(p + "ffn_gate_exps.weight",      { kEmbd, kFfExp, kExperts },   0.08f);
+        b.add_f32(p + "ffn_up_exps.weight",        { kEmbd, kFfExp, kExperts },   0.08f);
+        b.add_f32(p + "ffn_down_exps.weight",      { kFfExp, kEmbd, kExperts },   0.08f);
+        b.add_f32(p + "ffn_gate_inp_shexp.weight", { kEmbd },                     0.08f);
+        b.add_f32(p + "ffn_gate_shexp.weight",     { kEmbd, kFfShexp },           0.08f);
+        b.add_f32(p + "ffn_up_shexp.weight",       { kEmbd, kFfShexp },           0.08f);
+        b.add_f32(p + "ffn_down_shexp.weight",     { kFfShexp, kEmbd },           0.08f);
+    }
+
+    return b.write(path);
+}
+
+struct drafter_spec {
+    bool dspark             = false;
+    bool dflash2            = false;
+    bool sample_from_anchor = true;
+    bool has_confidence     = false;
+    float conf_bias         = 0.0f;
+    bool with_d2t           = false;
+    bool with_joint_rnn     = false;
+    bool per_layer_ctx_mix  = false;
+    uint32_t block_size     = 4;
+    std::vector<int32_t> target_layers = { 1, 2, 4 };
+    const char * vocab_pre  = "qwen4";
+};
+
+bool write_drafter_gguf(const std::filesystem::path & path, const drafter_spec & spec) {
+    gguf_builder b;
+    b.rng = 0xfeedfacecafebeefULL;
+
+    constexpr int32_t n_layer = 2;
+    constexpr int32_t n_ff = 128;
+    constexpr int32_t markov_rank = 16;
+    constexpr int32_t selector_rank = 16;
+    constexpr int32_t selector_top_k = 4;
+    constexpr int32_t conv_kernel = 2;
+    constexpr int32_t conv_group = 16;
+    const int32_t n_vocab_draft = spec.with_d2t ? 32 : kVocab;
+
+    gguf_set_val_str(b.ctx, "general.architecture", "dflash");
+    gguf_set_val_str(b.ctx, "general.name", spec.dspark ? "tiny-dspark" : "tiny-dflash2");
+    gguf_set_val_u32(b.ctx, "dflash.context_length", 256);
+    gguf_set_val_u32(b.ctx, "dflash.embedding_length", kEmbd);
+    gguf_set_val_u32(b.ctx, "dflash.block_count", n_layer);
+    gguf_set_val_u32(b.ctx, "dflash.feed_forward_length", n_ff);
+    gguf_set_val_u32(b.ctx, "dflash.attention.head_count", kHead);
+    gguf_set_val_u32(b.ctx, "dflash.attention.head_count_kv", kHeadKv);
+    gguf_set_val_u32(b.ctx, "dflash.attention.key_length", kHeadK);
+    gguf_set_val_u32(b.ctx, "dflash.attention.value_length", kHeadK);
+    gguf_set_val_f32(b.ctx, "dflash.attention.layer_norm_rms_epsilon", 1e-6f);
+    gguf_set_val_f32(b.ctx, "dflash.rope.freq_base", 10000000.0f);
+    gguf_set_val_u32(b.ctx, "dflash.rope.dimension_count", kHeadK);
+    // Degenerate M-RoPE matching real Qwen4 DFlash2 / Qwen3.6 DSpark GGUFs.
+    const int32_t rope_sections[4] = { kHeadK / 2, 0, 0, 0 };
+    gguf_set_arr_data(b.ctx, "dflash.rope.dimension_sections", GGUF_TYPE_INT32, rope_sections, 4);
+    gguf_set_val_u32(b.ctx, "dflash.block_size", spec.block_size);
+    gguf_set_arr_data(b.ctx, "dflash.target_layers", GGUF_TYPE_INT32,
+            spec.target_layers.data(), spec.target_layers.size());
+    gguf_set_val_u32(b.ctx, "dflash.attention.sliding_window", 64);
+    const int8_t swa_pat[n_layer] = { 1, 1 };
+    gguf_set_arr_data(b.ctx, "dflash.attention.sliding_window_pattern", GGUF_TYPE_BOOL, swa_pat, n_layer);
+
+    if (spec.dflash2) {
+        gguf_set_val_bool(b.ctx, "dflash.attention.causal", true);
+        gguf_set_val_u32(b.ctx, "dflash.conv_kernel_size", conv_kernel);
+        gguf_set_val_u32(b.ctx, "dflash.conv_group_size", conv_group);
+        gguf_set_val_u32(b.ctx, "dflash.selector_rank", selector_rank);
+        gguf_set_val_u32(b.ctx, "dflash.selector_top_k", selector_top_k);
+        gguf_set_val_f32(b.ctx, "dflash.logit_scale", 1.0f);
+    }
+
+    if (spec.dspark) {
+        gguf_set_val_bool(b.ctx, "dflash.sample_from_anchor", spec.sample_from_anchor);
+        gguf_set_val_bool(b.ctx, "dflash.has_confidence_head", spec.has_confidence);
+    }
+
+    add_shared_vocab(b.ctx, spec.vocab_pre);
+
+    if (spec.with_d2t) {
+        std::vector<int64_t> d2t(n_vocab_draft);
+        for (int32_t i = 0; i < n_vocab_draft; ++i) {
+            d2t[i] = (int64_t) (i * 2); // even token IDs in [0, 62]
+        }
+        b.add_i64("d2t", d2t);
+        b.add_f32("output.weight", { kEmbd, n_vocab_draft }, 0.2f);
+    }
+
+    if (spec.dspark) {
+        b.add_f32("markov_w1.weight", { markov_rank, kVocab }, 0.1f);
+        b.add_f32("markov_w2.weight", { markov_rank, n_vocab_draft }, 0.1f);
+        b.add_f32("markov_w2.bias",   { n_vocab_draft }, 0.05f);
+        if (spec.has_confidence) {
+            b.add_f32("conf_proj.weight", { kEmbd + markov_rank, 1 }, 0.01f);
+            b.add_f32("conf_proj.bias",   { 1 }, 0.0f, spec.conf_bias);
+        }
+        if (spec.with_joint_rnn) {
+            b.add_f32("joint_proj.weight", { kEmbd + 2 * markov_rank, 3 * markov_rank }, 0.05f);
+            b.add_f32("joint_proj.bias",   { 3 * markov_rank }, 0.01f);
+        }
+    }
+
+    if (spec.dflash2) {
+        b.add_f32("selector_predecessor.weight", { selector_rank, kVocab }, 0.1f);
+        b.add_f32("selector_successor.weight",   { selector_rank, kVocab }, 0.1f);
+        b.add_f32("selector_hidden.weight",      { kEmbd, selector_rank },  0.1f);
+    }
+
+    if (!spec.per_layer_ctx_mix) {
+        b.add_f32("fc.weight",              { (int64_t) spec.target_layers.size() * kEmbd, kEmbd }, 0.08f);
+        b.add_f32("enc.output_norm.weight", { kEmbd }, 0.02f, 1.0f);
+    }
+    b.add_f32("output_norm.weight", { kEmbd }, 0.02f, 1.0f);
+
+    const int64_t groups = kEmbd / conv_group;
+    const int64_t conv_proj_dim = 2 * conv_kernel * groups;
+    for (int il = 0; il < n_layer; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        if (spec.dflash2) {
+            b.add_f32(p + "attn_conv_base",        { kEmbd, conv_kernel, 2 }, 0.05f, 0.5f);
+            b.add_f32(p + "attn_conv_proj.weight", { kEmbd, conv_proj_dim },  0.05f);
+            b.add_f32(p + "ffn_conv_base",         { kEmbd, conv_kernel, 2 }, 0.05f, 0.5f);
+            b.add_f32(p + "ffn_conv_proj.weight",  { kEmbd, conv_proj_dim },  0.05f);
+        }
+        b.add_f32(p + "attn_norm.weight",   { kEmbd },               0.02f, 1.0f);
+        b.add_f32(p + "attn_q.weight",      { kEmbd, kHeadK * kHead },   0.08f);
+        b.add_f32(p + "attn_k.weight",      { kEmbd, kHeadK * kHeadKv }, 0.08f);
+        b.add_f32(p + "attn_v.weight",      { kEmbd, kHeadK * kHeadKv }, 0.08f);
+        b.add_f32(p + "attn_output.weight", { kHeadK * kHead, kEmbd },   0.08f);
+        b.add_f32(p + "attn_q_norm.weight", { kHeadK },              0.02f, 1.0f);
+        b.add_f32(p + "attn_k_norm.weight", { kHeadK },              0.02f, 1.0f);
+        b.add_f32(p + "ffn_norm.weight",    { kEmbd },               0.02f, 1.0f);
+        b.add_f32(p + "ffn_gate.weight",    { kEmbd, n_ff },         0.08f);
+        b.add_f32(p + "ffn_up.weight",      { kEmbd, n_ff },         0.08f);
+        b.add_f32(p + "ffn_down.weight",    { n_ff, kEmbd },         0.08f);
+
+        if (spec.per_layer_ctx_mix) {
+            b.add_f32(p + "ctx_mix.weight",         { (int64_t) spec.target_layers.size() }, 0.1f, 0.3f);
+            b.add_f32(p + "ctx_norm.weight",        { kEmbd },               0.02f, 1.0f);
+            b.add_f32(p + "attn_k_ctx.weight",      { kEmbd, kHeadK * kHeadKv }, 0.08f);
+            b.add_f32(p + "attn_v_ctx.weight",      { kEmbd, kHeadK * kHeadKv }, 0.08f);
+            b.add_f32(p + "attn_k_ctx_norm.weight", { kHeadK },              0.02f, 1.0f);
+        }
+    }
+
+    return b.write(path);
+}
+
+llama_token argmax_logits(llama_context * ctx, int32_t idx) {
+    const float * logits = llama_get_logits_ith(ctx, idx);
+    if (!logits) {
+        return LLAMA_TOKEN_NULL;
+    }
+    int32_t best = 0;
+    float best_v = logits[0];
+    for (int32_t i = 1; i < kVocab; ++i) {
+        if (!std::isfinite(logits[i])) {
+            return LLAMA_TOKEN_NULL;
+        }
+        if (logits[i] > best_v) {
+            best_v = logits[i];
+            best = i;
+        }
+    }
+    return (llama_token) best;
+}
+
+bool greedy_reference(
+        llama_model * model,
+        const llama_tokens & prompt,
+        int n_gen,
+        llama_tokens & out) {
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx     = 128;
+    cparams.n_batch   = 64;
+    cparams.n_ubatch  = 64;
+    cparams.n_seq_max = 1;
+    cparams.n_threads = 2;
+    cparams.n_threads_batch = 2;
+
+    llama_context * ctx = llama_init_from_model(model, cparams);
+    if (!ctx) {
+        return false;
+    }
+
+    llama_batch batch = llama_batch_init(64, 0, 1);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        common_batch_add(batch, prompt[i], (llama_pos) i, { 0 }, i + 1 == prompt.size());
+    }
+    if (llama_decode(ctx, batch) != 0) {
+        llama_batch_free(batch);
+        llama_free(ctx);
+        return false;
+    }
+
+    out.clear();
+    llama_token cur = argmax_logits(ctx, batch.n_tokens - 1);
+    if (cur == LLAMA_TOKEN_NULL) {
+        llama_batch_free(batch);
+        llama_free(ctx);
+        return false;
+    }
+    out.push_back(cur);
+
+    llama_pos pos = (llama_pos) prompt.size();
+    while ((int) out.size() < n_gen) {
+        common_batch_clear(batch);
+        common_batch_add(batch, cur, pos++, { 0 }, true);
+        if (llama_decode(ctx, batch) != 0) {
+            llama_batch_free(batch);
+            llama_free(ctx);
+            return false;
+        }
+        cur = argmax_logits(ctx, 0);
+        if (cur == LLAMA_TOKEN_NULL) {
+            llama_batch_free(batch);
+            llama_free(ctx);
+            return false;
+        }
+        out.push_back(cur);
+    }
+
+    llama_batch_free(batch);
+    llama_free(ctx);
+    return true;
+}
+
+bool run_speculative_case(
+        const char * label,
+        llama_model * tgt_model,
+        const std::filesystem::path & dft_path,
+        int32_t n_gpu_layers,
+        const llama_tokens & prompt,
+        const llama_tokens & expected,
+        bool check_d2t_even,
+        bool check_conf_pruning,
+        bool check_reject_explicit_pmin,
+        int32_t expected_draft_len) {
+    llama_model_params mparams_dft = llama_model_default_params();
+    mparams_dft.n_gpu_layers = n_gpu_layers;
+    llama_model * dft_model = llama_model_load_from_file(dft_path.string().c_str(), mparams_dft);
+    if (!dft_model) {
+        std::fprintf(stderr, "[%s] failed to load draft model\n", label);
+        return false;
+    }
+
+    // Verify draft-bound calculation keeps rollback planes active even when spec.type == NONE.
+    common_params_speculative sparams;
+    sparams.type = COMMON_SPECULATIVE_TYPE_NONE;
+    sparams.draft.mparams.path = dft_path.string();
+    sparams.draft.model = dft_model;
+    sparams.draft.n_max = 8;
+    sparams.draft.n_min = 0;
+    if (common_speculative_draft_bound(sparams) < 8) {
+        std::fprintf(stderr, "[%s] common_speculative_draft_bound failed for auto-detected draft\n", label);
+        llama_model_free(dft_model);
+        return false;
+    }
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx     = 128;
+    cparams.n_batch   = 64;
+    cparams.n_ubatch  = 64;
+    cparams.n_seq_max = 1;
+    cparams.n_rs_seq  = (uint32_t) common_speculative_draft_bound(sparams);
+    cparams.n_threads = 2;
+    cparams.n_threads_batch = 2;
+
+    llama_context * tgt_ctx = llama_init_from_model(tgt_model, cparams);
+    if (!tgt_ctx) {
+        std::fprintf(stderr, "[%s] failed to create target context\n", label);
+        llama_model_free(dft_model);
+        return false;
+    }
+
+    sparams.draft.cparams = llama_context_default_params();
+    sparams.draft.cparams.n_ctx = 128;
+    sparams.draft.cparams.n_batch = 64;
+    sparams.draft.cparams.n_ubatch = 64;
+    sparams.draft.cparams.n_threads = 2;
+    sparams.draft.cparams.n_threads_batch = 2;
+
+    if (check_reject_explicit_pmin) {
+        auto bad = sparams;
+        bad.draft.p_min = 0.5f;
+        bad.draft.p_min_explicit = true;
+        if (common_speculative * rejected = common_speculative_init(bad, tgt_ctx)) {
+            std::fprintf(stderr, "[%s] expected explicit p_min without confidence head to fail\n", label);
+            common_speculative_free(rejected);
+            llama_free(tgt_ctx);
+            llama_model_free(dft_model);
+            return false;
+        }
+    }
+
+    common_speculative * spec = common_speculative_init(sparams, tgt_ctx);
+    if (!spec) {
+        std::fprintf(stderr, "[%s] common_speculative_init failed\n", label);
+        llama_free(tgt_ctx);
+        llama_model_free(dft_model);
+        return false;
+    }
+
+    llama_batch batch = llama_batch_init(64, 0, 1);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        common_batch_add(batch, prompt[i], (llama_pos) i, { 0 }, i + 1 == prompt.size());
+    }
+    if (llama_decode(tgt_ctx, batch) != 0 || !common_speculative_process(spec, batch, 0)) {
+        std::fprintf(stderr, "[%s] prompt decode/process failed\n", label);
+        llama_batch_free(batch);
+        common_speculative_free(spec);
+        llama_free(tgt_ctx);
+        llama_model_free(dft_model);
+        return false;
+    }
+
+    llama_tokens hist = prompt;
+    llama_tokens generated;
+    llama_token last = argmax_logits(tgt_ctx, batch.n_tokens - 1);
+    generated.push_back(last);
+
+    if (check_conf_pruning) {
+        auto high_p = sparams;
+        high_p.draft.p_min = 0.9999f;
+        high_p.draft.p_min_explicit = true;
+        const llama_tokens pruned = common_speculative_draft(spec, high_p, hist, last);
+        if (!pruned.empty()) {
+            std::fprintf(stderr, "[%s] expected p_min=0.9999 to prune drafts, got %zu\n", label, pruned.size());
+            llama_batch_free(batch);
+            common_speculative_free(spec);
+            llama_free(tgt_ctx);
+            llama_model_free(dft_model);
+            return false;
+        }
+        sparams.draft.p_min = 0.01f;
+        sparams.draft.p_min_explicit = true;
+    }
+
+    bool saw_expected_len = false;
+    while (generated.size() < expected.size()) {
+        const llama_tokens draft = common_speculative_draft(spec, sparams, hist, last);
+        if ((int32_t) draft.size() == expected_draft_len) {
+            saw_expected_len = true;
+        }
+        if (draft.empty()) {
+            std::fprintf(stderr, "[%s] draft returned 0 tokens\n", label);
+            llama_batch_free(batch);
+            common_speculative_free(spec);
+            llama_free(tgt_ctx);
+            llama_model_free(dft_model);
+            return false;
+        }
+        if (check_d2t_even) {
+            for (llama_token tok : draft) {
+                if (tok < 0 || tok >= kVocab || (tok % 2) != 0) {
+                    std::fprintf(stderr, "[%s] d2t token %d outside expected subset\n", label, (int) tok);
+                    llama_batch_free(batch);
+                    common_speculative_free(spec);
+                    llama_free(tgt_ctx);
+                    llama_model_free(dft_model);
+                    return false;
+                }
+            }
+        }
+
+        const llama_pos base_pos = (llama_pos) hist.size();
+        common_batch_clear(batch);
+        common_batch_add(batch, last, base_pos, { 0 }, true);
+        for (size_t i = 0; i < draft.size(); ++i) {
+            common_batch_add(batch, draft[i], base_pos + 1 + (llama_pos) i, { 0 }, true);
+        }
+        if (llama_decode(tgt_ctx, batch) != 0 || !common_speculative_process(spec, batch, 0)) {
+            std::fprintf(stderr, "[%s] verify decode/process failed\n", label);
+            llama_batch_free(batch);
+            common_speculative_free(spec);
+            llama_free(tgt_ctx);
+            llama_model_free(dft_model);
+            return false;
+        }
+
+        // Greedy verification & rollback on Qwen4 recurrent planes.
+        hist.push_back(last);
+        llama_token next_last = LLAMA_TOKEN_NULL;
+        size_t n_acc = 0;
+        for (size_t i = 0; i <= draft.size(); ++i) {
+            const llama_token tok = argmax_logits(tgt_ctx, (int32_t) i);
+            if (tok == LLAMA_TOKEN_NULL) {
+                std::fprintf(stderr, "[%s] non-finite logits during verify\n", label);
+                llama_batch_free(batch);
+                common_speculative_free(spec);
+                llama_free(tgt_ctx);
+                llama_model_free(dft_model);
+                return false;
+            }
+            if (generated.size() < expected.size()) {
+                generated.push_back(tok);
+            }
+            next_last = tok;
+            if (i < draft.size() && draft[i] == tok) {
+                hist.push_back(tok);
+                ++n_acc;
+            } else {
+                break;
+            }
+        }
+        if (!llama_memory_seq_rm(llama_get_memory(tgt_ctx), 0, (llama_pos) hist.size(), -1)) {
+            std::fprintf(stderr, "[%s] target recurrent rollback failed\n", label);
+            llama_batch_free(batch);
+            common_speculative_free(spec);
+            llama_free(tgt_ctx);
+            llama_model_free(dft_model);
+            return false;
+        }
+        common_speculative_accept(spec, (uint16_t) n_acc);
+        last = next_last;
+    }
+
+    llama_batch_free(batch);
+    common_speculative_free(spec);
+    llama_free(tgt_ctx);
+    llama_model_free(dft_model);
+
+    if (!saw_expected_len) {
+        std::fprintf(stderr, "[%s] never observed expected draft length %d\n", label, expected_draft_len);
+        return false;
+    }
+    if (generated != expected) {
+        std::fprintf(stderr, "[%s] greedy parity mismatch!\n", label);
+        for (size_t i = 0; i < expected.size(); ++i) {
+            if (generated[i] != expected[i]) {
+                std::fprintf(stderr, "  idx %zu: got %d expected %d\n", i, (int) generated[i], (int) expected[i]);
+                break;
+            }
+        }
+        return false;
+    }
+
+    std::printf("[PASS] %s (parity=%zu/%zu tokens, draft_len=%d)\n",
+            label, generated.size(), expected.size(), expected_draft_len);
+    return true;
+}
+
+} // namespace
+
+int main() {
+    llama_backend_init();
+
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "inferssd-test-qwen4-dspark";
+    std::filesystem::create_directories(tmp);
+    const auto tgt_path          = tmp / "qwen4exp.gguf";
+    const auto dspark_conf_path  = tmp / "dspark-conf.gguf";
+    const auto dspark_d2t_path   = tmp / "dspark-d2t-rnn.gguf";
+    const auto dflash2_path      = tmp / "dflash2.gguf";
+
+    drafter_spec dspark_conf;
+    dspark_conf.dspark             = true;
+    dspark_conf.sample_from_anchor = true;
+    dspark_conf.has_confidence     = true;
+    dspark_conf.conf_bias          = 0.0f; // sigmoid(0) = 0.5 -> pruned at 0.9999, kept at 0.01
+    dspark_conf.target_layers      = { 1, 2, 4 };
+
+    drafter_spec dspark_d2t;
+    dspark_d2t.dspark             = true;
+    dspark_d2t.sample_from_anchor = false;
+    dspark_d2t.has_confidence     = false;
+    dspark_d2t.with_d2t           = true;
+    dspark_d2t.with_joint_rnn     = true;
+    dspark_d2t.per_layer_ctx_mix  = true;
+    dspark_d2t.target_layers      = { 1, 3, 4 };
+
+    drafter_spec dflash2;
+    dflash2.dflash2       = true;
+    dflash2.target_layers = { 1, 3, 4 };
+    dflash2.vocab_pre     = "qwen35"; // mirrors real foobarbif DFlash2 GGUF compatibility with Qwen4 target
+
+    bool ok = write_qwen4exp_gguf(tgt_path)
+           && write_drafter_gguf(dspark_conf_path, dspark_conf)
+           && write_drafter_gguf(dspark_d2t_path, dspark_d2t)
+           && write_drafter_gguf(dflash2_path, dflash2);
+
+    const llama_tokens prompt = { 1, 5, 11, 17, 23, 29 };
+    const int n_gen = 12;
+
+    std::vector<int32_t> gpu_modes = { 0 };
+    if (ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != nullptr) {
+        gpu_modes.push_back(99);
+    }
+
+    for (int32_t ngl : gpu_modes) {
+        if (!ok) {
+            break;
+        }
+        const std::string tag = ngl > 0 ? "gpu" : "cpu";
+        llama_model_params mparams = llama_model_default_params();
+        mparams.n_gpu_layers = ngl;
+        llama_model * tgt_model = llama_model_load_from_file(tgt_path.string().c_str(), mparams);
+        if (!tgt_model) {
+            std::fprintf(stderr, "failed to load synthetic qwen4exp (%s)\n", tag.c_str());
+            ok = false;
+            break;
+        }
+
+        llama_tokens expected;
+        if (!greedy_reference(tgt_model, prompt, n_gen, expected)) {
+            std::fprintf(stderr, "greedy_reference failed (%s)\n", tag.c_str());
+            llama_model_free(tgt_model);
+            ok = false;
+            break;
+        }
+
+        ok = ok && run_speculative_case(
+                ("dspark-anchor-conf-" + tag).c_str(),
+                tgt_model, dspark_conf_path, ngl, prompt, expected,
+                /*check_d2t_even=*/false, /*check_conf_pruning=*/true,
+                /*check_reject_explicit_pmin=*/false, /*expected_draft_len=*/4);
+
+        ok = ok && run_speculative_case(
+                ("dspark-d2t-rnn-ctxmix-" + tag).c_str(),
+                tgt_model, dspark_d2t_path, ngl, prompt, expected,
+                /*check_d2t_even=*/true, /*check_conf_pruning=*/false,
+                /*check_reject_explicit_pmin=*/true, /*expected_draft_len=*/3);
+
+        ok = ok && run_speculative_case(
+                ("dflash2-conv-selector-" + tag).c_str(),
+                tgt_model, dflash2_path, ngl, prompt, expected,
+                /*check_d2t_even=*/false, /*check_conf_pruning=*/false,
+                /*check_reject_explicit_pmin=*/false, /*expected_draft_len=*/3);
+
+        llama_model_free(tgt_model);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    llama_backend_free();
+    return ok ? 0 : 1;
+}

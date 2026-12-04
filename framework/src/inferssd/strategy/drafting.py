@@ -57,13 +57,16 @@ def drafting(
     head_experts_ms: Optional[float],
     routed_layers: int,
     draft_layers: int,
+    *,
+    parallel: bool = False,
 ) -> Drafting:
     """The costs of the module docstring.
 
     DENSE_MS are D(1), D(2), ...; DRAFT_MS is Dd; PLAIN_EXPERTS_MS and HEAD_EXPERTS_MS are Ep and
     Eh, None where they cannot be estimated: then neither side counts routed experts, and the
     comparison is of the dense work alone. ROUTED_LAYERS are the routed layers with the head,
-    DRAFT_LAYERS of them the head's.
+    DRAFT_LAYERS of them the head's. When PARALLEL is true (DFlash / DFlash2 / DSpark), a whole
+    draft block pays one DRAFT_MS pass rather than n sequential steps.
     """
     if plain_experts_ms is None or head_experts_ms is None:
         plain_experts_ms = head_experts_ms = 0.0
@@ -72,9 +75,9 @@ def drafting(
     costs = tuple(
         (
             dense_ms[n]
-            + n * draft_ms
+            + (draft_ms if parallel else n * draft_ms)
             + (n + 1) * model_layers * layer_ms
-            + n * draft_layers * layer_ms
+            + (0.0 if parallel else n * draft_layers * layer_ms)
         )
         / (n + 1)
         for n in range(1, len(dense_ms))

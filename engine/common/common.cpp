@@ -1415,7 +1415,8 @@ std::string common_get_model_endpoint() {
 // must be able to roll back by.
 uint32_t common_speculative_draft_bound(const common_params_speculative & params) {
     switch (params.type) {
-        case COMMON_SPECULATIVE_TYPE_NONE:          return 0;
+        case COMMON_SPECULATIVE_TYPE_NONE:
+            return params.has_dft() ? (uint32_t) std::max(0, params.draft.n_max) : 0;
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:  return params.ngram_simple.size_m;
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:   return params.ngram_map_k.size_m;
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V: return params.ngram_map_k4v.size_m;

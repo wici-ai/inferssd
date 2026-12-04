@@ -279,6 +279,20 @@ struct llama_hparams {
     // gemma4 per-layer embedding
     uint32_t n_embd_per_layer = 0;
 
+    // DFlash / DFlash2 / DSpark block-diffusion draft models
+    uint32_t dflash_block_size       = 16;
+    uint32_t dflash_conv_kernel_size = 0;
+    uint32_t dflash_conv_group_size  = 0;
+    uint32_t dflash_selector_rank    = 0;
+    uint32_t dflash_selector_top_k   = 0;
+    uint32_t dflash_ffn_op           = 0; // llm_ffn_op_type (default LLM_FFN_SILU)
+    bool     dflash_softcap_post     = false;
+    bool     dflash_context_mix      = false;
+    bool     dspark_sample_from_anchor = true;
+    bool     dspark_has_confidence   = false;
+    bool     dspark_f_rnn            = false;
+    std::array<bool, LLAMA_MAX_LAYERS> rope_disabled_layers = {};
+
     // needed by encoder-decoder models (e.g. T5, FLAN-T5)
     // ref: https://github.com/ggml-org/llama.cpp/pull/8141
     llama_token dec_start_token_id = LLAMA_TOKEN_NULL;

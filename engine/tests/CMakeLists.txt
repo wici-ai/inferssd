@@ -132,6 +132,13 @@ add_test(NAME qwen4_tokenizer COMMAND test-qwen4-tokenizer)
 set_property(TEST qwen4_tokenizer PROPERTY LABELS unit)
 inferssd_ci_test(test-qwen4-tokenizer qwen4_tokenizer)
 
+add_executable(test-qwen4-dspark test-qwen4-dspark.cpp)
+target_include_directories(test-qwen4-dspark PRIVATE ../src)
+target_link_libraries(test-qwen4-dspark PRIVATE llama llama-common ggml-base)
+add_test(NAME qwen4_dspark COMMAND test-qwen4-dspark)
+set_property(TEST qwen4_dspark PROPERTY LABELS unit)
+inferssd_ci_test(test-qwen4-dspark qwen4_dspark)
+
 add_executable(test-q2_0 test-q2_0.cpp)
 target_include_directories(test-q2_0 PRIVATE ../ggml/src)
 target_link_libraries(test-q2_0 PRIVATE ggml-cpu ggml-base)

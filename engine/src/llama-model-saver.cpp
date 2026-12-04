@@ -392,8 +392,8 @@ void llama_model_saver::add_kv_from_model() {
 }
 
 void llama_model_saver::add_tensors_from_model() {
-    if (model->output != nullptr &&
-            std::string(model->output->name) != std::string(model->tok_embd->name)) {
+    if (model->tok_embd != nullptr &&
+            (model->output == nullptr || std::string(model->output->name) != std::string(model->tok_embd->name))) {
         add_tensor(model->tok_embd); // some models use the same tensor for tok_embd and output
     }
     add_tensor(model->type_embd);
@@ -406,6 +406,21 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->output);
     add_tensor(model->output_b);
     add_tensor(model->output_norm_enc);
+    add_tensor(model->fc);
+    add_tensor(model->d2t);
+    add_tensor(model->dflash_selector_prev);
+    add_tensor(model->dflash_selector_next);
+    add_tensor(model->dflash_selector_hidden);
+    add_tensor(model->dspark_markov_w1);
+    add_tensor(model->dspark_markov_w2);
+    add_tensor(model->dspark_markov_w2_b);
+    add_tensor(model->dspark_conf_proj);
+    add_tensor(model->dspark_conf_proj_b);
+    add_tensor(model->dspark_mask_embd);
+    add_tensor(model->dspark_joint_proj);
+    add_tensor(model->dspark_joint_proj_b);
+    add_tensor(model->dspark_markov_ctx_mix);
+    add_tensor(model->dspark_markov_ctx_norm);
     add_tensor(model->cls);
     add_tensor(model->cls_b);
     add_tensor(model->cls_out);

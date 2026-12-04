@@ -119,10 +119,17 @@ int server_decode_probe(server_context & ctx_server, common_params & params) {
     llama_context * ctx = ctx_server.get_llama_context();
     const llama_model * model = llama_get_model(ctx);
     const bool mtp = llama_model_has_mtp(model);
+    common_speculative * spec = ctx_server.get_speculative(0);
+    const bool paired_draft = !mtp && spec != nullptr &&
+            (params.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+             params.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+             params.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
 
     // the longest draft the speculative decoding configured verifies (0 without one), as the context's rollback
     // planes count it: a verification decodes the last token and up to that many drafts
-    const int n_max = (int) common_speculative_draft_bound(params.speculative);
+    const int n_max = paired_draft
+            ? common_speculative_n_max(spec, params.speculative)
+            : (int) common_speculative_draft_bound(params.speculative);
     int n_positions = N_PROMPT + (mtp ? N_WARM_UP + N_MEASURED : 0);
     for (int rows = 1; rows <= n_max + 1; ++rows) {
         n_positions += (N_WARM_UP + N_MEASURED) * rows;
@@ -148,12 +155,19 @@ int server_decode_probe(server_context & ctx_server, common_params & params) {
     if (!server_moe_workspace_transition(ctx, "request_begin", -1, N_PROMPT, N_PROMPT)) {
         return fail("the prompt's prefill phase did not start");
     }
+    llama_tokens prompt_tokens;
+    prompt_tokens.reserve(N_PROMPT);
     common_batch_clear(batch);
     for (int i = 0; i < N_PROMPT; ++i, ++pos) {
-        common_batch_add(batch, token_at(pos), pos, { 0 }, i + 1 == N_PROMPT);
+        const llama_token tok = token_at(pos);
+        prompt_tokens.push_back(tok);
+        common_batch_add(batch, tok, pos, { 0 }, i + 1 == N_PROMPT);
     }
     if (llama_decode(ctx, batch) != 0) {
         return fail("the prompt did not decode");
+    }
+    if (paired_draft && !common_speculative_process(spec, batch, 0)) {
+        return fail("the paired draft failed to ingest prompt target features");
     }
     if (!server_moe_phase_report(ctx, "prefill_done", -1)) {
         return fail("the decode phase did not start after the prompt");
@@ -202,6 +216,20 @@ int server_decode_probe(server_context & ctx_server, common_params & params) {
         };
         if (!time_steps(ctx, draft_step, steps)) {
             return fail("an MTP draft step failed");
+        }
+        draft = json::object();
+        add_medians(draft, steps);
+    } else if (paired_draft) {
+        // Time a full parallel draft block (DFlash / DFlash2 / DSpark) against the prompt prefix
+        // already injected into the draft context; each draft call discards its provisional noise
+        // positions so the prefix stays ready across warmup and measured steps.
+        const llama_token anchor = token_at(N_PROMPT);
+        const auto draft_step = [&]() {
+            (void) common_speculative_draft(spec, params.speculative, prompt_tokens, anchor);
+            return true;
+        };
+        if (!time_steps(ctx, draft_step, steps)) {
+            return fail("a paired draft step failed");
         }
         draft = json::object();
         add_medians(draft, steps);

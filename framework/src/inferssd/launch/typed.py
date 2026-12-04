@@ -37,11 +37,87 @@ from inferssd.launch.types import (
 )
 from inferssd.machine.identity import TIER_BACKENDS
 from inferssd.strategy.inputs import ModelFacts, model_facts_from, runtime_facts_from
-from inferssd.strategy.launch import DraftHead, Planned, plan
+from inferssd.strategy.launch import PAIRED_DRAFT_MAX, DraftHead, Planned, plan
 
 # The architectures whose NextN block the engine drafts with (MTP), from a head file published
 # with the model.
 DRAFT_ARCHITECTURES = frozenset({"qwen4exp"})
+# The architectures for which companion paired drafters (DSpark / DFlash2 / DFlash) are discovered.
+PAIRED_DRAFT_ARCHITECTURES = frozenset({"qwen4exp", "qwen35moe"})
+
+
+def paired_draft_kind(name: str) -> Optional[str]:
+    """The engine --spec-type for a paired drafter GGUF filename, or None."""
+    lower = name.lower()
+    if not lower.endswith(".gguf"):
+        return None
+    if "dspark" in lower:
+        return "draft-dspark"
+    if "dflash2" in lower:
+        return "draft-dflash2"
+    if "dflash" in lower:
+        return "draft-dflash"
+    return None
+
+
+def paired_draft_model(name: str) -> str:
+    """The target model stem a paired drafter GGUF names.
+
+    Examples:
+        dflash2-Qwen4-35B-A3B-Q8_0.gguf -> qwen4-35b-a3b
+        Qwen4-35B-A3B-DSpark-Q8_0.gguf -> qwen4-35b-a3b
+        dspark-Qwen4-35B-A3B-BF16.gguf -> qwen4-35b-a3b
+    """
+    stem = name.lower()
+    if stem.endswith(".gguf"):
+        stem = stem[: -len(".gguf")]
+    for prefix in ("dspark-", "dflash2-", "dflash-"):
+        if stem.startswith(prefix):
+            body = stem[len(prefix) :]
+            return body.rsplit("-", 1)[0] if "-" in body else body
+    for marker in ("-dspark", "-dflash2", "-dflash"):
+        if marker in stem:
+            return stem.split(marker, 1)[0]
+    return ""
+
+
+def paired_draft(s: State, model: str, os_path: ModuleType) -> Optional[tuple[str, str, int]]:
+    """A companion DSpark / DFlash2 / DFlash GGUF published beside MODEL, or None.
+
+    Returns (path, spec_type, size_bytes). Prefers DSpark over DFlash2 over DFlash, then the
+    smallest file (lowest quantization read cost).
+    """
+    here = os_path.dirname(model)
+    above = os_path.dirname(here)
+    name = os_path.basename(model).lower()
+    found: dict[str, tuple[str, int]] = {}
+    search_dirs = dict.fromkeys(
+        (
+            here,
+            os_path.join(here, "draft"),
+            os_path.join(here, "DSpark"),
+            os_path.join(here, "DFlash2"),
+            above,
+            os_path.join(above, "draft"),
+            os_path.join(above, "DSpark"),
+            os_path.join(above, "DFlash2"),
+        )
+    )
+    for directory in search_dirs:
+        for path_obj, size_obj in cast(list[list[object]], s.value("paired_drafts", directory)):
+            path = cast(str, path_obj)
+            size = cast(int, size_obj)
+            base = os_path.basename(path)
+            kind = paired_draft_kind(base)
+            named = paired_draft_model(base)
+            if kind and named and name.startswith(named + "-"):
+                found[path] = (kind, size)
+    if not found:
+        return None
+    priority = {"draft-dspark": 0, "draft-dflash2": 1, "draft-dflash": 2}
+    chosen = min(found, key=lambda p: (priority[found[p][0]], found[p][1], p))
+    kind, size = found[chosen]
+    return chosen, kind, size
 
 
 def head_model(name: str) -> str:
@@ -152,6 +228,9 @@ class LaunchSpec:
     main_gpu: Optional[int] = None
     split_mode: Optional[str] = None
     tensor_split: Optional[str] = None
+    # External paired draft GGUF (DSpark / DFlash2 / DFlash), "off" to suppress auto-drafting,
+    # or None for automatic discovery.
+    draft_model: Optional[str] = None
 
 
 def gpu_arguments(spec: LaunchSpec) -> list[str]:
@@ -440,6 +519,12 @@ def _resolve(
     # Host paths follow the launch platform's conventions, wherever this resolver runs.
     os_path = ntpath if platform == "windows" else posixpath
     model = s.text("resolved_path", spec.model)
+    draft_disabled = spec.draft_model is not None and spec.draft_model.lower() == "off"
+    explicit_draft: Optional[str] = None
+    if spec.draft_model is not None and not draft_disabled:
+        explicit_draft = s.text("resolved_path", spec.draft_model)
+        if not s.value("is_file", explicit_draft):
+            raise ValueError("missing draft GGUF file: " + explicit_draft)
     resources = spec.resources
     if resources is not None and resources.platform not in (None, platform):
         raise ValueError("engine resource platform differs from the selected platform")
@@ -583,10 +668,11 @@ def _resolve(
                 value,
                 entries=tuple(selected if x.key == selected.key else x for x in value.entries),
             )
-        # An external draft head's routed experts are read as the model's are.
+        # An external MTP draft head's routed experts are read as the model's are.
         head = planned.draft_head if planned is not None else None
+        is_expert_source = planned.draft_is_expert_source if planned is not None else False
         sources = cast(tuple[str, ...], value.at("expert.source").value)
-        if experts and head and head not in sources:
+        if experts and head and is_expert_source and head not in sources:
             source = value.at("expert.source")
             added = replace(
                 source,
@@ -703,6 +789,8 @@ def _resolve(
         # whose device runs it, which is every layer wherever the backends implement it.
         if planned is not None:
             command += list(planned.server_args)
+        if explicit_draft is not None:
+            command += ["--spec-draft-model", explicit_draft]
         return command + list(s.inputs.extra)
 
     def head_facts(head: str) -> Union[ModelFacts, str]:
@@ -776,6 +864,41 @@ def _resolve(
                     )
     planned: Optional[Planned] = None
     if spec.strategy:
+        auto_draft = not draft_disabled and explicit_draft is None
+        paired_sizes: dict[str, int] = {}
+        paired_kinds: dict[str, str] = {}
+
+        def find_paired() -> Optional[str]:
+            found = paired_draft(s, model, os_path)
+            if found is None:
+                return None
+            path, kind, size = found
+            paired_sizes[path] = size
+            paired_kinds[path] = kind
+            return path
+
+        def paired_facts(path: str) -> Union[ModelFacts, str]:
+            size = paired_sizes.get(path, 0)
+            read = facts.dense_bytes if facts.dense_read_bytes is None else facts.dense_read_bytes
+            return replace(
+                facts,
+                dense_bytes=facts.dense_bytes + size,
+                dense_read_bytes=read + size,
+            )
+
+        paired_drafter = (
+            DraftHead(
+                find_paired,
+                paired_facts,
+                measure,
+                kind=lambda path: paired_kinds.get(path, "draft-dflash"),
+                parallel=True,
+                max_tokens=PAIRED_DRAFT_MAX,
+                expert_source=False,
+            )
+            if auto_draft and facts.architecture in PAIRED_DRAFT_ARCHITECTURES
+            else None
+        )
         # the MTP head carried in the model's own shards or published beside it, looked for once
         # the strategy runs
         drafter = (
@@ -784,7 +907,7 @@ def _resolve(
                 head_facts,
                 measure,
             )
-            if facts.architecture in DRAFT_ARCHITECTURES
+            if auto_draft and facts.architecture in DRAFT_ARCHITECTURES
             else None
         )
         # The strategy fills what the user left unset; the checks below see the result.
@@ -800,6 +923,7 @@ def _resolve(
             placement,
             fit_layers=fit_layers,
             draft_head=drafter,
+            paired_draft=paired_drafter,
         )
     value, threads, planned = launched(planned)
     # The launch reads the VRAM tier's GPUs through their driver: nvidia-smi for CUDA, amdkfd for

@@ -95,7 +95,28 @@ llama_context::llama_context(
 
     cparams.embeddings_layer_inp.resize(hparams.n_layer + 1, false);
     embd_layer_inp.resize(hparams.n_layer + 1);
-    cparams.ctx_other = nullptr;
+    const bool paired_draft = model.arch == LLM_ARCH_DFLASH;
+    cparams.ctx_other = paired_draft ? params.ctx_other : nullptr;
+    if (paired_draft) {
+        const auto * target = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
+        auto validate_shared = [&](const ggml_tensor * own, const ggml_tensor * other) {
+            if (!own && (!other || other->ne[0] != hparams.n_embd || other->ne[1] < model.vocab.n_tokens())) {
+                throw std::runtime_error("the draft requires the matching target model's embedding or output weights");
+            }
+        };
+        validate_shared(model.tok_embd, target ? target->tok_embd : nullptr);
+        validate_shared(model.output, target ? target->output : nullptr);
+
+        if (model.d2t && !hparams.no_alloc) {
+            std::vector<int64_t> ids(model.d2t->ne[0]);
+            ggml_backend_tensor_get(model.d2t, ids.data(), 0, ids.size() * sizeof(ids[0]));
+            std::sort(ids.begin(), ids.end());
+            if (ids.empty() || ids.front() < 0 || ids.back() >= model.vocab.n_tokens() ||
+                    std::adjacent_find(ids.begin(), ids.end()) != ids.end()) {
+                throw std::runtime_error("invalid DSpark vocabulary scatter indices");
+            }
+        }
+    }
 
     cparams.n_ctx            = params.n_ctx           == 0    ? hparams.n_ctx_train           : params.n_ctx;
     // A sequence's context past the trained one holds positions the model has not seen, and its cache memory is
@@ -311,6 +332,31 @@ llama_context::llama_context(
                 throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
             }
             backends.emplace_back(backend);
+        }
+
+        if (model.arch == LLM_ARCH_DFLASH && cparams.ctx_other) {
+            const auto * target = llama_get_model(cparams.ctx_other);
+            auto ensure_tensor_dev = [&](const ggml_tensor * t) {
+                if (!t || !t->buffer) {
+                    return;
+                }
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+                if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    return;
+                }
+                for (const auto & b : backends) {
+                    if (ggml_backend_get_device(b.get()) == dev) {
+                        return;
+                    }
+                }
+                ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+                if (backend == nullptr) {
+                    throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev)));
+                }
+                backends.emplace_back(backend);
+            };
+            if (!model.tok_embd && target) { ensure_tensor_dev(target->tok_embd); }
+            if (!model.output   && target) { ensure_tensor_dev(target->output);   }
         }
 
         // add ACCEL backends (such as BLAS)
@@ -2652,7 +2698,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
     const auto & hparams = model.hparams;
 
     const int64_t n_vocab = vocab.n_tokens();
-    const int64_t n_embd  = hparams.n_embd_inp();
+    const int64_t n_embd  = model.arch == LLM_ARCH_DFLASH && batch_inp.embd && !batch_inp.token
+            ? hparams.n_embd_inp_enc() : hparams.n_embd_inp();
 
     // when computing embeddings, all tokens are output
     const bool output_all   = cparams.embeddings;
@@ -3437,6 +3484,11 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     if (model.arch == LLM_ARCH_DEEPSEEK41) {
         // same bound upstream uses for DeepSeek-V4.1
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
+    }
+    if (model.arch == LLM_ARCH_DFLASH) {
+        // DFlash2 convolutions/selector and DSpark unrolled Markov steps add shape/loop nodes per block position.
+        const uint32_t scale = std::max<uint32_t>(1u, model.hparams.dflash_block_size / 8u);
+        return std::max<uint32_t>(4096u, 16u * model.n_tensors() * scale);
     }
     uint32_t res = std::max<uint32_t>(1024u, 8u*model.n_tensors());
     for (const auto & lora : model.loras) {

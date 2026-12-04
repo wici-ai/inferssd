@@ -18,6 +18,11 @@ common_speculative * common_speculative_init(
         common_params_speculative & params,
         llama_context             * ctx_tgt);
 
+// Context parameters for a paired draft model (DFlash / DFlash2 / DSpark) tied to target.
+llama_context_params common_speculative_paired_context(
+        llama_context_params cparams,
+        llama_context      * target);
+
 void common_speculative_free(common_speculative * spec);
 
 // optionally call once at the beginning of a new generation
