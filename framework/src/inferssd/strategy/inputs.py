@@ -127,6 +127,8 @@ class ModelFacts:
     cuda_layer_bytes: tuple[int, ...] = ()
     # The facts of a model read with its MTP head: how many of the routed layers are the head's.
     draft_layers: int = 0
+    # NextN blocks inside the model's own GGUF shards (dropped unless loaded with draft-mtp).
+    embedded_draft_layers: int = 0
     # The dense weights a token reads whole (strategy.weights.dense_weights): dense_bytes less the
     # tables it reads a row of. None in facts recorded without it.
     dense_read_bytes: Optional[int] = None
@@ -259,6 +261,15 @@ def facts_from_engine(model: Mapping[str, Any]) -> ModelFacts:
                 per_type[t["type"].upper()] += t["bytes"]
     if not per_type:
         raise ValueError(f"{model['files'][0]}: the model has no layer tensors")
+    metadata = model.get("metadata")
+    nextn = (
+        metadata.get(f"{model['architecture']}.nextn_predict_layers")
+        if isinstance(metadata, Mapping)
+        else None
+    )
+    embedded_draft = (
+        nextn if isinstance(nextn, int) and not isinstance(nextn, bool) and nextn > 0 else 0
+    )
     return ModelFacts(
         paths=tuple(model["files"]),
         architecture=model["architecture"],
@@ -267,6 +278,7 @@ def facts_from_engine(model: Mapping[str, Any]) -> ModelFacts:
         experts=found,
         cuda_layer_bytes=_cuda_layer_bytes(model, dense) if found and has_block_layout else (),
         draft_layers=model.get("draft_layers", 0),
+        embedded_draft_layers=embedded_draft,
     )
 
 
@@ -315,6 +327,7 @@ MODEL_RECORD = record(
     optional={
         "cuda_layer_bytes": array(COUNT, minimum=1),
         "draft_layers": POSITIVE,
+        "embedded_draft_layers": POSITIVE,
         "dense_read_bytes": COUNT,
     },
 )
@@ -330,6 +343,11 @@ def model_facts_json(facts: ModelFacts) -> dict[str, object]:
         "layer_format_bytes": [list(item) for item in facts.layer_format_bytes],
         **({"cuda_layer_bytes": list(facts.cuda_layer_bytes)} if facts.cuda_layer_bytes else {}),
         **({"draft_layers": facts.draft_layers} if facts.draft_layers else {}),
+        **(
+            {"embedded_draft_layers": facts.embedded_draft_layers}
+            if facts.embedded_draft_layers
+            else {}
+        ),
         **(
             {"dense_read_bytes": facts.dense_read_bytes}
             if facts.dense_read_bytes is not None
@@ -409,6 +427,7 @@ def model_facts_from(value: object) -> ModelFacts:
         experts=found,
         cuda_layer_bytes=tuple(item.get("cuda_layer_bytes", ())),
         draft_layers=item.get("draft_layers", 0),
+        embedded_draft_layers=item.get("embedded_draft_layers", 0),
         dense_read_bytes=item.get("dense_read_bytes"),
     )
 

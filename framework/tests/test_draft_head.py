@@ -536,3 +536,91 @@ def test_the_estimates_take_a_kept_measurement_of_the_model(tmp_path):
     entry["model"] = [["/elsewhere/other.gguf", 1]]
     kept.write_text(json.dumps({"schema": decode_steps.SCHEMA, "entries": [entry]}))
     assert dense_ms() == priced
+
+
+@linux_launch
+def test_an_embedded_head_drafts_without_a_separate_head_file(tmp_path):
+    inputs, spec, adapter, out, _ = flash_launch(tmp_path, head=False)
+    adapter.host["model_facts"] = dict(adapter.host["model_facts"], embedded_draft_layers=1)
+    # Even if an external head file sits beside the model, the embedded head takes precedence.
+    unused = touch(tmp_path / "models" / "MTP" / "mtp-Qwen3.8-Flash-Next-Q8_0.gguf")
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0
+    argv = list(result.argv)
+    start = argv.index("--spec-type")
+    assert argv[start : start + 4] == ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"]
+    assert "--spec-draft-model" not in argv and unused not in argv
+    assert native(out, spec).at("expert.source").value == (spec.model,)
+    notes = line["strategy"]["notes"]
+    assert "draft head: embedded, drafts of up to 3 tokens" in notes
+    assert notes[-1].startswith("draft head: loaded; drafting 3 a step, all accepted, costs ")
+    (fact,) = asked(result, "decode_probe")
+    request = decode_steps.Request.parse(fact.arguments)
+    assert (request.model, request.head) == ((spec.model,), "")
+
+
+@linux_launch
+def test_an_embedded_head_is_left_out_when_unloaded_or_slower(tmp_path):
+    inputs, spec, adapter, out, _ = flash_launch(tmp_path / "slow", head=False, measured=NEVER)
+    adapter.host["model_facts"] = dict(adapter.host["model_facts"], embedded_draft_layers=1)
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and "--spec-type" not in result.argv
+    assert line["strategy"]["notes"][-1].startswith(
+        "draft head: embedded left out; no draft length costs less than the "
+    )
+
+    inputs, spec, adapter, out, _ = flash_launch(tmp_path / "none", head=False, measured=None)
+    adapter.host["model_facts"] = dict(adapter.host["model_facts"], embedded_draft_layers=1)
+    adapter.host["draft_model_facts"] = dict(adapter.host["model_facts"])
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and "--spec-type" not in result.argv
+    assert line["strategy"]["notes"][-1] == (
+        "draft head: embedded left out; the model loaded no draft layer"
+    )
+    assert not asked(result, "decode_steps") and not asked(result, "decode_probe")
+
+
+def test_embedded_head_facts_and_probe_round_trip(tmp_path):
+    model = str(tmp_path / "m.gguf")
+    shape = dict(experts=8, used=2, latent=64, hidden=32, gate=Q8_0, up=Q8_0, down=Q8_0)
+    plain = engine_facts(*moe("qwen4exp", layers=2, **shape), path=model)
+    plain["metadata"] = {"qwen4exp.nextn_predict_layers": 1}
+    assert facts_from_engine(plain).embedded_draft_layers == 1
+    assert model_facts_from(model_facts_json(facts_from_engine(plain))).embedded_draft_layers == 1
+    assert "embedded_draft_layers" not in model_facts_json(
+        facts_from_engine(dict(plain, metadata={}))
+    )
+
+    loaded = dict(engine_facts(*moe("qwen4exp", layers=3, **shape), path=model), draft_layers=1)
+    host = EngineHost(loaded)
+    adapter = LiveArtifacts(LaunchInput("", ()), host=host)
+    value = adapter(Fact("draft_model_facts", ("/bin/server", model, "", "/t/table.gguf"))).value
+    assert host.asked == [
+        ["/bin/server", "--ssd-model-facts", model, "--shard", "/t/table.gguf"]
+        + ["--spec-type", "draft-mtp"]
+    ]
+    assert model_facts_from(value).draft_layers == 1
+
+    request, server = probe_files(tmp_path)
+    embedded_argv = tuple(
+        item for item in request.argv if item not in ("--spec-draft-model", request.head)
+    )
+    embedded = replace(request, head="", argv=embedded_argv)
+    kept = tmp_path / "state" / "decode-steps.json"
+    engine = Engine()
+    probe_adapter = LiveArtifacts(LaunchInput("", ()), host=engine, measurements=kept)
+    assert probe_adapter(Fact("decode_steps", embedded.arguments())).value is None
+    assert probe_adapter(Fact("decode_probe", embedded.arguments())).value == PAYS
+    (entry,) = json.loads(kept.read_text())["entries"]
+    assert entry["head"] is None
+    assert probe_adapter(Fact("decode_steps", embedded.arguments())).value == PAYS
+    assert len(engine.asked) == 1
+    assert (
+        decode_steps.dense_ms(
+            decode_steps.kept(kept),
+            decode_steps.file_sha256(str(server)),
+            embedded.characteristics_sha256,
+            embedded.model,
+        )
+        == PAYS["rows"][0]["dense_ms"]
+    )

@@ -121,13 +121,16 @@ def query(
 
     SHARDS are the model's --shard/--ple values, as the server takes them: the facts name
     the files the engine loads the model from, theirs among them. With HEAD, an MTP head
-    the model drafts with, they are the facts of the model with the head loaded: its
-    routed layer among the experts' and its tensors among the model's."""
+    the model drafts with (a file path, or "" for a NextN block embedded in the model's
+    own shards), they are the facts of the model with the head loaded: its routed layer
+    among the experts' and its tensors among the model's."""
     argv = [binary, "--ssd-model-facts", path]
     for shard in shards:
         argv += ["--shard", shard]
     if head is not None:
-        argv += ["--spec-type", "draft-mtp", "--spec-draft-model", head]
+        argv += ["--spec-type", "draft-mtp"]
+        if head:
+            argv += ["--spec-draft-model", head]
     try:
         done = run(argv)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:

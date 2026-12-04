@@ -42,7 +42,8 @@ class Planned:
     # A derived strategy prefills each prompt in one pass (-b and -ub as large as the context);
     # a skipped one leaves the launch's sizes.
     one_pass: bool = False
-    # the MTP head the server drafts with, which the expert sources list too
+    # the MTP head the server drafts with: a file path (listed in expert sources), "" for an
+    # embedded NextN block in the model's own shards, or None without one
     draft_head: Optional[str] = None
 
 
@@ -197,26 +198,31 @@ def plan(
         return planned(strategy)
     if user_speculates(s.inputs.extra, s.env):
         return planned(strategy, "draft head: the user configures speculative decoding")
+    label = head or "embedded"
     facts = draft_head.facts(head)
     if isinstance(facts, str):
-        return planned(strategy, f"draft head: {head} left out; the engine read no facts: {facts}")
+        return planned(strategy, f"draft head: {label} left out; the engine read no facts: {facts}")
+    if facts.draft_layers < 1:
+        return planned(strategy, f"draft head: {label} left out; the model loaded no draft layer")
     # The launch with the head is derived as any launch is, from the model's facts with the head:
     # its tensors take memory, its routed layer shares the expert caches.
     drafted = derived(facts)
-    drafting_args: tuple[str, ...] = ("--spec-type", "draft-mtp", "--spec-draft-model", head)
+    drafting_args: tuple[str, ...] = ("--spec-type", "draft-mtp")
+    if head:
+        drafting_args += ("--spec-draft-model", head)
     drafting_args += ("--spec-draft-n-max", str(DRAFT_MAX))
     drafted = replace(
         drafted,
         server_args=drafted.server_args + drafting_args,
-        notes=drafted.notes + (f"draft head: {head}, drafts of up to {DRAFT_MAX} tokens",),
+        notes=drafted.notes + (f"draft head: {label}, drafts of up to {DRAFT_MAX} tokens",),
     )
     measured = draft_head.measure(planned(drafted, head=head))
     if isinstance(measured, str):
         return planned(
-            strategy, f"draft head: {head} left out; its decode probe failed: {measured}"
+            strategy, f"draft head: {label} left out; its decode probe failed: {measured}"
         )
     if measured["draft"] is None:
-        return planned(strategy, f"draft head: {head} left out; its decode probe timed no draft")
+        return planned(strategy, f"draft head: {label} left out; its decode probe timed no draft")
 
     def estimated(priced: ModelFacts) -> Estimate:
         # Facts recorded without what a token reads whole keep every dense byte resident.
@@ -262,7 +268,7 @@ def plan(
     least = min(choice.costs_ms, default=None)
     return planned(
         strategy,
-        f"draft head: {head} left out; no draft length costs less than the "
+        f"draft head: {label} left out; no draft length costs less than the "
         f"{choice.plain_ms:.2f} ms a token without it"
         + (f" (the least, all accepted: {least:.2f} ms)" if least is not None else "")
         + "; "

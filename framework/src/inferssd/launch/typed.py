@@ -583,10 +583,10 @@ def _resolve(
                 value,
                 entries=tuple(selected if x.key == selected.key else x for x in value.entries),
             )
-        # The draft head's routed experts are read as the model's are.
+        # An external draft head's routed experts are read as the model's are.
         head = planned.draft_head if planned is not None else None
         sources = cast(tuple[str, ...], value.at("expert.source").value)
-        if experts and head is not None and head not in sources:
+        if experts and head and head not in sources:
             source = value.at("expert.source")
             added = replace(
                 source,
@@ -776,9 +776,14 @@ def _resolve(
                     )
     planned: Optional[Planned] = None
     if spec.strategy:
-        # the MTP head published with the model, looked for once the strategy runs
+        # the MTP head carried in the model's own shards or published beside it, looked for once
+        # the strategy runs
         drafter = (
-            DraftHead(lambda: draft_head(s, model, os_path), head_facts, measure)
+            DraftHead(
+                lambda: "" if facts.embedded_draft_layers else draft_head(s, model, os_path),
+                head_facts,
+                measure,
+            )
             if facts.architecture in DRAFT_ARCHITECTURES
             else None
         )
