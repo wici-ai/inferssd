@@ -5,7 +5,7 @@ Each model's facts are ``model_facts_json`` of the engine's facts of its shards
 (``inferssd-server --ssd-model-facts``) at the revision named, so a speed
 estimate needs no download. ``lookup_bytes`` counts
 the dense tensors a token reads one row of rather than whole: the token
-embeddings, DeepSeek-V4.1's engram tables and Gemma 4's per-layer embeddings
+embeddings, DeepSeek-V4.1's engram tables and the per-layer embeddings in Qwen and Gemma
 (Gemma's token embeddings are also its output projection, read whole).
 """
 
@@ -192,5 +192,65 @@ MODELS: tuple[Model, ...] = (
             }
         ),
         2312110080,  # per_layer_token_embd.weight
+    ),
+    Model(
+        "unsloth/Qwen4-35B-A3B-GGUF",
+        "UD-Q4_K_M",
+        "742bc191ff171a5678cc369d5d82436612426e23",
+        model_facts_from(
+            {
+                "paths": _shards("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M", 2),
+                "architecture": "qwen4exp",
+                "dense_bytes": 14430257664,
+                "layer_format_bytes": [
+                    ["Q8_0", 1856389120],
+                    ["F32", 90919424],
+                    ["BF16", 68157440],
+                    ["F16", 65536],
+                ],
+                "cuda_layer_bytes": [50419200, 92526080, 50419200, 46087936]
+                + [50419200, 50419200, 50419200, 46087936] * 9
+                + [544833920],
+                "experts": {
+                    "layers": 40,
+                    "count": 256,
+                    "used": 8,
+                    "roles": {
+                        "gate": {
+                            "formats": [
+                                ["Q4_K", 24, 589824],
+                                ["IQ4_XS", 8, 557056],
+                                ["Q5_K", 8, 720896],
+                            ],
+                            "rows": 512,
+                            "cols": 2048,
+                        },
+                        "up": {
+                            "formats": [
+                                ["Q4_K", 24, 589824],
+                                ["IQ4_XS", 8, 557056],
+                                ["Q5_K", 8, 720896],
+                            ],
+                            "rows": 512,
+                            "cols": 2048,
+                        },
+                        "down": {
+                            "formats": [["Q5_K", 32, 720896], ["Q6_K", 8, 860160]],
+                            "rows": 2048,
+                            "cols": 512,
+                        },
+                    },
+                    "expert_bytes": 2301952,
+                    "expert_read_bytes": 2314240,
+                    "format_bytes": [
+                        ["Q5_K", 8858370048],
+                        ["Q4_K", 7247757312],
+                        ["IQ4_XS", 2281701376],
+                        ["Q6_K", 1761607680],
+                    ],
+                },
+            }
+        ),
+        11869892608,  # token_embd.weight and per_layer_token_embd.weight
     ),
 )

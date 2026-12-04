@@ -46,6 +46,20 @@ def test_new_models_use_complete_quant_tokens_and_ignore_projectors():
         hub.select_files(["Q4_0/gemma-4-E4B-Q4_0_4_8.gguf"], "Q4_0")
 
 
+def test_qwen4_download_selects_both_text_shards():
+    repo = "unsloth/Qwen4-35B-A3B-GGUF"
+    _, quant = hub.selection(repo)
+    assert quant == "UD-Q4_K_M"
+    shards = [f"{quant}/Qwen4-35B-A3B-{quant}-{n:05}-of-00002.gguf" for n in (1, 2)]
+    names = [
+        *shards,
+        "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+        "mmproj-F16.gguf",
+        "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+    ]
+    assert hub.select_files(names, quant) == shards
+
+
 @pytest.fixture
 def fake_hub(monkeypatch):
     names = [f"Model-Q8_0-{n:05}-of-00002.gguf" for n in (1, 2)]

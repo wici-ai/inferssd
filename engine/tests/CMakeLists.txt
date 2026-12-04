@@ -126,6 +126,12 @@ function(inferssd_ci_test target)
     set_property(TEST ${ARGN} APPEND PROPERTY LABELS ci)
 endfunction()
 
+add_executable(test-qwen4-tokenizer test-qwen4-tokenizer.cpp)
+target_link_libraries(test-qwen4-tokenizer PRIVATE llama ggml-base)
+add_test(NAME qwen4_tokenizer COMMAND test-qwen4-tokenizer)
+set_property(TEST qwen4_tokenizer PROPERTY LABELS unit)
+inferssd_ci_test(test-qwen4-tokenizer qwen4_tokenizer)
+
 add_executable(test-q2_0 test-q2_0.cpp)
 target_include_directories(test-q2_0 PRIVATE ../ggml/src)
 target_link_libraries(test-q2_0 PRIVATE ggml-cpu ggml-base)

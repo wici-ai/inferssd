@@ -35,7 +35,7 @@ def ssd_models():
 def unmeasured(model):
     """MODEL's expert formats that the Mac profile has no CPU compute measurement of."""
     measured = {row["format"].upper() for row in MAC["compute"]["cpu"] if not row.get("cpus")}
-    return sorted({role.format.upper() for role in model.facts.experts.roles} - measured)
+    return sorted({name.upper() for name, _ in model.facts.experts.format_bytes} - measured)
 
 
 def test_the_catalog_is_the_download_list_and_its_facts_add_up():
