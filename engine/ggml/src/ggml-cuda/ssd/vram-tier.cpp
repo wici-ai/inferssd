@@ -965,6 +965,9 @@ struct tier {
         std::unique_lock<std::mutex> building(lifecycle_mutex, std::defer_lock);
         if (optional) {
             building.lock();
+            // Make the bookkeeping allocation fallible before holding any device pages.
+            blocks.reserve((base_slots + elastic_block_slots - 1) / elastic_block_slots);
+            slot_locations.reserve(base_slots);
             // A peer may already own this device's callback. Check before
             // spending any VRAM and keep callbacks off the unfinished block map.
             if (!register_oom_reclaimer(true)) { return false; }
