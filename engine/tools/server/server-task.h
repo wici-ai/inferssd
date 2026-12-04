@@ -216,7 +216,7 @@ struct server_task {
     // and the places inside them where a prompt of another user or setup is likely to part from this one
     server_prompt_points points;
     bool prewarm = false; // idle-only, stops after evaluating the prefix
-    std::string published_prefix; // content-addressed basename in the prefix index
+    std::string published_prefix; // SHA-256 digest in the published prefix index
 
     // tokens of the prompt that every state of its conversation starts with: the shared prefix and the user
     // messages before the first reply (0 if unknown); the prompt cache keeps one state per conversation by them

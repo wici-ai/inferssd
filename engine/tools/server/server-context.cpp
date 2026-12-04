@@ -370,16 +370,17 @@ struct server_slot {
 
     // how many tokens of `tokens` the slot's own state lets it skip (a state that cannot be rolled back is reused up
     // to its end or one of its checkpoints)
-    int64_t prompt_reuse(const server_tokens & tokens) const {
+    int64_t prompt_reuse(const server_tokens & tokens, bool prewarm) const {
         if (cache_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
             return prompt.tokens.get_common_prefix(tokens);
         }
         const server_prompt_checkpoint * checkpoint = nullptr;
-        return std::max<int64_t>(0, server_prompt_reuse_full(prompt, tokens, &checkpoint));
+        return std::max<int64_t>(0, server_prompt_reuse_full(prompt, tokens, &checkpoint,
+                prewarm && prompt.tokens.size() == tokens.size()));
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, bool longest_prefix) {
-        bool res = prompt_cache.load(prompt, tokens, prompt_reuse(tokens), ctx, id, cache_seq_rm_type, longest_prefix);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, bool prewarm) {
+        bool res = prompt_cache.load(prompt, tokens, prompt_reuse(tokens, prewarm), ctx, id, cache_seq_rm_type, prewarm);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -402,6 +403,15 @@ struct server_slot {
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
     int32_t prompt_alora_invocation_start = -1;
+
+    int32_t limit_alora_reuse(int32_t count, int32_t next_invocation) const {
+        if (next_invocation < 0) {
+            return count;
+        }
+        const int32_t first = prompt_alora_invocation_start < 0 ? next_invocation :
+                std::min(next_invocation, prompt_alora_invocation_start);
+        return std::min(count, std::max(0, first - 1));
+    }
 
     bool prompt_lora_can_reuse(const server_task_lora & next) const {
         if (next.invocation_start >= 0 && (prompt_alora_invocation_start >= 0 ||
@@ -2837,7 +2847,9 @@ private:
 
                     if (task.prewarm && slot->prompt_lora_can_reuse(task_lora) &&
                             slot->prompt.tokens.size() == task.tokens.size() &&
-                            slot->prompt_reuse(task.tokens) == (int64_t) task.tokens.size()) {
+                            slot->limit_alora_reuse(slot->prompt_reuse(task.tokens, true),
+                                    task_lora.invocation_start) == task.n_tokens()) {
+                        keep_shared_prefix(*slot, task.n_tokens(), true);
                         finish_prewarm(task, task.n_tokens(), 0);
                         break;
                     }
@@ -3356,13 +3368,7 @@ private:
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
 
                                 // An aLoRA can only reuse tokens before both the old and new invocations.
-                                if (slot.alora_invocation_start >= 0) {
-                                    int32_t invocation_start = slot.alora_invocation_start;
-                                    if (slot.prompt_alora_invocation_start >= 0) {
-                                        invocation_start = std::min(invocation_start, slot.prompt_alora_invocation_start);
-                                    }
-                                    n_past = std::min(n_past, std::max(0, invocation_start - 1));
-                                }
+                                n_past = slot.limit_alora_reuse(n_past, slot.alora_invocation_start);
 
                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
 
@@ -5242,7 +5248,7 @@ void server_routes::init_routes() {
             if (digest.size() != 64 || digest.find_first_not_of("0123456789abcdef") != std::string::npos) {
                 throw std::invalid_argument("Invalid prefix digest");
             }
-            task.published_prefix = digest + ".prompt";
+            task.published_prefix = digest;
         }
         if (body.contains("responses")) {
             // Recipes contain only text messages and tool declarations. Restrict the shape
@@ -5252,9 +5258,19 @@ void server_routes::init_routes() {
                 throw std::invalid_argument("Expected a text Responses recipe");
             }
             for (const auto & message : recipe.at("input")) {
-                if (!message.is_object() || !message.contains("content") || !message.at("content").is_string() ||
+                if (!message.is_object() || !message.contains("content") ||
                         !message.contains("role") || !message.at("role").is_string()) {
                     throw std::invalid_argument("Expected text messages in the prefix recipe");
+                }
+                const auto & content = message.at("content");
+                if (content.is_string()) {
+                    continue;
+                }
+                if (!content.is_array() || !std::all_of(content.begin(), content.end(), [](const json & part) {
+                            return part.is_object() && json_value(part, "type", std::string()) == "input_text" &&
+                                    part.contains("text") && part.at("text").is_string();
+                        })) {
+                    throw std::invalid_argument("Expected string content or input_text parts in the prefix recipe");
                 }
             }
             json request = {{"input", recipe.at("input")}};

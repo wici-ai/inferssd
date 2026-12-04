@@ -210,27 +210,87 @@ static completion first_token(const common_params & params, std::optional<float>
     return first_token(restarted.server, scale);
 }
 
-static void test_prewarm(common_params params, const fs::path & cache) {
+static void require_prewarm(server_context & server, const llama_tokens & tokens, int cached,
+        std::optional<float> adapter_scale = {}) {
+    auto reader = server.get_response_reader();
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.id = reader.get_new_id();
+    task.prewarm = true;
+    task.tokens = server_tokens(tokens, false);
+    if (adapter_scale) {
+        task.params.lora[0] = *adapter_scale;
+    }
+    reader.post_task(std::move(task));
+    const auto result = receive(reader);
+    const auto * receipt = dynamic_cast<const server_task_result_prewarm *>(result.get());
+    require(receipt && receipt->cached == cached && receipt->evaluated == (int) tokens.size() - cached,
+            "incorrect prewarm token counts");
+}
+
+static void test_prewarm(common_params params, const fs::path & cache, bool start_from_completion) {
     require(fs::create_directory(cache), "could not create prewarm cache");
     params.cache_disk = cache.string();
+    const llama_tokens prefix(prefix_tokens, base_token);
     {
         server_run run(params);
-        for (bool repeat : {false, true}) {
-            auto reader = run.server.get_response_reader();
-            server_task task(SERVER_TASK_TYPE_COMPLETION);
-            task.id = reader.get_new_id();
-            task.prewarm = true;
-            task.tokens = server_tokens(llama_tokens(prefix_tokens, base_token), false);
-            reader.post_task(std::move(task));
-            auto result = receive(reader);
-            const auto * receipt = dynamic_cast<const server_task_result_prewarm *>(result.get());
-            require(receipt && receipt->evaluated == (repeat ? 0 : prefix_tokens) &&
-                    receipt->cached == (repeat ? prefix_tokens : 0), "incorrect prewarm token counts");
+        if (start_from_completion) {
+            require_completion(first_token(run.server, prefix, {}, -1, 0, 0), 0, base_token, "cold completion failed");
+            require(!has_prompt_file(cache), "the completed prefix must initially be live only");
+        } else {
+            require_prewarm(run.server, prefix, 0);
         }
+        require_prewarm(run.server, prefix, prefix_tokens);
         require(has_prompt_file(cache), "prewarm must persist before slot eviction");
-        require_completion(first_token(run.server), prefix_tokens, base_token, "first chat must reuse the live prefix");
     }
     require_completion(first_token(params), prefix_tokens, base_token, "first chat must reuse prewarm after restart");
+}
+
+static void test_recipe_prewarm(common_params params) {
+    params.chat_template = "chatml";
+    params.cache_disk.clear();
+    server_run run(params);
+    server_routes routes(params, run.server);
+    routes.update_meta(run.server);
+    const std::function<bool()> keep_reading = [] { return false; };
+    const auto prewarm = [&](const json & messages) {
+        const json body = {{"responses", {{"input", messages}}}};
+        const auto response = routes.post_prewarm({{}, {}, "/prewarm", {}, body.dump(), {}, keep_reading});
+        require(response->status == 200, "text recipe failed to prewarm");
+        return json::parse(response->data);
+    };
+    json messages = {{{"role", "developer"}, {"content", "Shared instructions"}},
+                     {{"role", "user"}, {"content", "Hello"}}};
+    const int count = prewarm(messages).at("evaluated_tokens");
+    require(count > 0, "expected a nonempty rendered prefix");
+    for (auto & message : messages) {
+        message["content"] = json::array({{{"type", "input_text"}, {"text", message.at("content")}}});
+    }
+    const json repeated = prewarm(messages);
+    require(repeated.at("cached_tokens") == count && repeated.at("evaluated_tokens") == 0,
+            "string and input_text recipes must select identical tokens");
+    messages.back()["content"].push_back({{"type", "input_image"}, {"image_url", "invalid"}});
+    try {
+        prewarm(messages);
+    } catch (const std::invalid_argument &) {
+        return;
+    }
+    throw std::runtime_error("a mixed text and image recipe must be rejected");
+}
+
+static void test_invoked_prewarm(common_params params, const fs::path & work) {
+    const auto alora = work / "prewarm-alora.gguf";
+    constexpr llama_token invocation = 3 + 'z';
+    write_adapter(alora, 4.0f, invocation);
+    params.lora_adapters.push_back({alora.string(), 0.0f, "", "", nullptr});
+    params.cache_disk.clear();
+    llama_tokens prefix(prefix_tokens, base_token);
+    prefix[12] = invocation;
+    server_run run(params);
+    require_completion(first_token(run.server, prefix, {}, -1, 0, 0), 0, base_token, "base completion failed");
+    require_prewarm(run.server, prefix, 11, 1.0f);
+    prefix.push_back(base_token);
+    require_completion(first_token(run.server, prefix, 1.0f, -1), 11, adapted_token,
+            "aLoRA completion must observe the active adapter after prewarm");
 }
 
 static void save_completed_prefix(const common_params & params, std::optional<float> scale = {}) {
@@ -461,7 +521,10 @@ static void test_restart(const fs::path & work) {
     params.warmup = false;
     params.fit_params = false;
 
-    test_prewarm(params, work / "prewarm");
+    test_prewarm(params, work / "prewarm-live-only", true);
+    test_invoked_prewarm(params, work);
+    test_recipe_prewarm(params);
+    test_prewarm(params, work / "prewarm", false);
     test_vision_slot_disk_cache(params, work / "vision-cache");
     save_completed_prefix(params);
     require_completion(first_token(params), prefix_tokens, base_token,

@@ -226,11 +226,11 @@ static bool server_prompt_can_restore_prefix(
 int64_t server_prompt_reuse_full(
         const server_prompt              & prompt,
         const server_tokens              & tokens_new,
-        const server_prompt_checkpoint ** checkpoint) {
+        const server_prompt_checkpoint ** checkpoint, bool prewarm) {
     *checkpoint = nullptr;
 
     const int64_t lcp   = prompt.tokens.get_common_prefix(tokens_new);
-    const int64_t limit = std::min<int64_t>(lcp, (int64_t) tokens_new.size() - 1);
+    const int64_t limit = std::min<int64_t>(lcp, (int64_t) tokens_new.size() - (prewarm ? 0 : 1));
 
     if (prompt.n_tokens() <= limit) {
         return prompt.n_tokens();
@@ -1012,7 +1012,7 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
         int64_t                            n_reuse_slot,
         common_context_seq_rm_type         seq_rm_type,
         const server_prompt_checkpoint  ** checkpoint,
-        int64_t                          * n_tokens, bool longest_prefix) {
+        int64_t                          * n_tokens, bool prewarm) {
     auto it_best = states.end();
     const server_prompt_checkpoint * checkpoint_best = nullptr;
     int64_t n_tokens_best = -1;
@@ -1028,14 +1028,14 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
                 continue;
             }
             const server_prompt_checkpoint * checkpoint_cur = nullptr;
-            const int64_t n_tokens_cur = server_prompt_reuse_full(*it, tokens_new, &checkpoint_cur);
+            const int64_t n_tokens_cur = server_prompt_reuse_full(*it, tokens_new, &checkpoint_cur, prewarm);
             if (n_tokens_cur > n_tokens_best) {
                 it_best         = it;
                 checkpoint_best = checkpoint_cur;
                 n_tokens_best   = n_tokens_cur;
             }
         }
-    } else if (longest_prefix) {
+    } else if (prewarm) {
         // An idle prefill can spend disk I/O to move every possible token off the first chat.
         n_tokens_best = n_reuse_slot;
         for (auto it = states.begin(); it != states.end(); ++it) {
@@ -1084,11 +1084,17 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
     return it_best;
 }
 
-server_tokens server_prompt_cache::published_tokens(const std::string & filename) {
+server_tokens server_prompt_cache::published_tokens(const std::string & digest) {
     std::lock_guard<std::recursive_mutex> index(index_mutex);
     scan_prefix_dir();
+    const std::string bare = digest + ".prompt";
+    const std::string published = "prefix-cache-" + bare;
     for (const auto & state : states) {
-        if (state.read_only && std::filesystem::u8path(state.file).filename().u8string() == filename) {
+        if (!state.read_only) {
+            continue;
+        }
+        const auto name = std::filesystem::u8path(state.file).filename().u8string();
+        if (name == published || name == bare) {
             return state.tokens.clone();
         }
     }
@@ -1101,7 +1107,7 @@ bool server_prompt_cache::load(
         int64_t                      n_reuse_slot,
         llama_context              * ctx,
         int32_t                      id_slot,
-        common_context_seq_rm_type   seq_rm_type, bool longest_prefix) {
+        common_context_seq_rm_type   seq_rm_type, bool prewarm) {
     if (!prompt.adapter_key) {
         return true;
     }
@@ -1114,7 +1120,7 @@ bool server_prompt_cache::load(
     for (;;) {
         const server_prompt_checkpoint * checkpoint_best = nullptr;
         int64_t n_tokens_best = -1;
-        const auto it_best = best_to_load(prompt, tokens_new, n_reuse_slot, seq_rm_type, &checkpoint_best, &n_tokens_best, longest_prefix);
+        const auto it_best = best_to_load(prompt, tokens_new, n_reuse_slot, seq_rm_type, &checkpoint_best, &n_tokens_best, prewarm);
         if (it_best == states.end()) {
             return true;
         }

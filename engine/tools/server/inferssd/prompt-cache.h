@@ -180,13 +180,13 @@ struct server_prompt {
 };
 
 // For a state that cannot be rolled back: how many tokens of `tokens_new` a prompt lets a slot skip, restoring its
-// whole state (when that is a prefix of tokens_new) or else its last checkpoint inside the common prefix, always
-// leaving a token of tokens_new to process for the logits; -1 if neither fits. *checkpoint is the checkpoint to
+// whole state (when that is a prefix of tokens_new) or else its last checkpoint inside the common prefix,
+// leaving a token of tokens_new for logits unless this is a prewarm; -1 if neither fits. *checkpoint is the checkpoint to
 // restore, nullptr for the whole state.
 int64_t server_prompt_reuse_full(
         const server_prompt              & prompt,
         const server_tokens              & tokens_new,
-        const server_prompt_checkpoint ** checkpoint);
+        const server_prompt_checkpoint ** checkpoint, bool prewarm = false);
 
 // The places of a prompt where the server keeps a state for later prompts (oaicompat_chat_params_parse): the end of
 // the shared prefix (the leading system messages and the tools, which every conversation with the app's setup starts
@@ -407,10 +407,10 @@ struct server_prompt_cache {
             int64_t                      n_reuse_slot,
             llama_context              * ctx,
             int32_t                      id_slot,
-            common_context_seq_rm_type   seq_rm_type, bool longest_prefix = false);
+            common_context_seq_rm_type   seq_rm_type, bool prewarm = false);
 
     // Tokens of a validated published entry, or empty if absent for this model.
-    server_tokens published_tokens(const std::string & filename);
+    server_tokens published_tokens(const std::string & digest);
 
     void update();
 
@@ -459,7 +459,7 @@ private:
     // with the checkpoint it starts from (nullptr for its whole state) and the tokens it lets the slot skip
     std::list<server_prompt>::iterator best_to_load(const server_prompt & prompt, const server_tokens & tokens_new,
                                                     int64_t n_reuse_slot, common_context_seq_rm_type seq_rm_type,
-                                                    const server_prompt_checkpoint ** checkpoint, int64_t * n_tokens, bool longest_prefix);
+                                                    const server_prompt_checkpoint ** checkpoint, int64_t * n_tokens, bool prewarm);
     enum class take_result { restored, stale_index, restore_failed };
     // A stale index has not changed the sequence. A failed restore may have overwritten it.
     take_result take(std::list<server_prompt>::iterator it_best, const server_prompt_checkpoint * checkpoint_best,

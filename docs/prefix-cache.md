@@ -163,7 +163,8 @@ Once the model server is ready, a client can POST a JSON object to `/prewarm`.
 Set `sha256` to a published prefix digest, supply a text Responses recipe, or
 supply both. The server resolves the digest in the loaded model's validated
 prefix index. A recipe uses the Responses converter, active app profile, model
-template and tokenizer. Supply the representative client's `user_agent`, its
+template and tokenizer. Each message can use a string or an array of
+`input_text` parts. Supply the representative client's `user_agent`, its
 leading system or developer messages and a placeholder user turn. The evaluated
 prefix ends at the template's shared or context boundary. The placeholder and
 generation prompt stay outside the saved state.

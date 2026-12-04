@@ -356,6 +356,10 @@ static void test_shared_prefix_serves_a_new_conversation() {
             "the previous conversation's state and checkpoint lie past where the new one branches off");
     require(server_prompt_reuse_full(prefix, next, &checkpoint) == 6 && checkpoint == nullptr,
             "the shared prefix restores its whole state for the new conversation");
+    require(server_prompt_reuse_full(prefix, prefix.tokens, &checkpoint) == -1,
+            "generation must evaluate a token for logits");
+    require(server_prompt_reuse_full(prefix, prefix.tokens, &checkpoint, true) == 6 && checkpoint == nullptr,
+            "prewarm can use an exact recurrent end state");
 }
 
 // a cached prompt file as the cache writes it (no checkpoints), with `n_data` bytes of state
@@ -446,7 +450,9 @@ static void test_prefix_dir_takes_only_this_models_files() {
     const auto dir = fresh_dir("inferssd-test-prefix-dir-models");
     // a file of another build's prompt cache for this model, one for another model, one whose model's fingerprint
     // only starts the same
-    write_prompt_file((dir / "a.prompt").string(), "prefix-cache 1|this model|build 2|adapter-cache=1",
+    const std::string digest(64, 'a');
+    const auto published = dir / ("prefix-cache-" + digest + ".prompt");
+    write_prompt_file(published.string(), "prefix-cache 1|this model|build 2|adapter-cache=1",
                       { 1, 2, 3, 4, 5, 6 }, 64);
     write_prompt_file((dir / "b.prompt").string(), "prefix-cache 1|another model|build 1|adapter-cache=1",
                       { 1, 2, 3, 4, 5, 6 }, 64);
@@ -463,7 +469,7 @@ static void test_prefix_dir_takes_only_this_models_files() {
     server_prompt_cache cache(1, 0);
     cache.use_prefix_dir(dir.string(), "prefix-cache 1|this model");
     require(cache.states.size() == 1 && cache.states.front().read_only, "the cache takes the prefix cache of its model");
-    require(cache.states.front().n_tokens() == 6 && cache.states.front().file == (dir / "a.prompt").string(),
+    require(cache.states.front().n_tokens() == 6 && cache.states.front().file == published.string(),
             "the prefix cache keeps its tokens and its file");
     require(std::filesystem::exists(dir / "b.prompt"), "a prefix cache of another model stays where it is");
     require(std::filesystem::exists(legacy), "an unverified legacy file stays where it is");
@@ -472,6 +478,10 @@ static void test_prefix_dir_takes_only_this_models_files() {
     adapted.adapter_key = "0123456789abcdef";
     require(!server_prompt_cache_testing::contains(cache, adapted, COMMON_CONTEXT_SEQ_RM_TYPE_FULL),
             "a portable base prefix does not satisfy an adapted request");
+    require(cache.published_tokens(digest).size() == 6, "the publisher basename must resolve by digest");
+    std::filesystem::rename(published, dir / (digest + ".prompt"));
+    touch_dir(dir, 2);
+    require(cache.published_tokens(digest).size() == 6, "the bare digest basename must also resolve");
     std::filesystem::remove_all(dir);
 }
 
