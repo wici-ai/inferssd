@@ -14,6 +14,7 @@
 #include "../../ggml-impl.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -147,6 +148,386 @@ void fit_decode_costs(const std::deque<decode_sample> & samples, double prior_ca
 #else
 #define SSD_LANE_RESTRICT __restrict__
 #endif
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+// Token chunk granularity for parallel accumulation: 128 tokens = 128 bytes of touched[],
+// matching 64-byte and 128-byte (Apple Silicon) cache lines so workers never false-share touched[].
+constexpr int accum_token_chunk = 128;
+// Minimum float volume (routes * latent or tokens * latent) to wake helper threads:
+// exposed steps (final/stalled batch, input copy, output finish) parallelize above 512 Ki floats (2 MiB);
+// batches overlapped with an in-flight GPU graph use a higher 2 Mi floats (8 MiB) threshold so small
+// GPU-bound batches stay single-threaded without contending with CPU-sink worker threads.
+constexpr size_t parallel_min_floats = size_t(1) << 19;     // 512 Ki floats (2 MiB)
+constexpr size_t parallel_ovl_min_floats = size_t(1) << 21; // 2 Mi floats (8 MiB)
+
+static inline void scale_row(float * SSD_LANE_RESTRICT dst, const float * SSD_LANE_RESTRICT src, int n, float w) {
+    int c = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const float32x4_t vw = vdupq_n_f32(w);
+    for (; c + 16 <= n; c += 16) {
+        const float32x4_t s0 = vld1q_f32(src + c + 0);
+        const float32x4_t s1 = vld1q_f32(src + c + 4);
+        const float32x4_t s2 = vld1q_f32(src + c + 8);
+        const float32x4_t s3 = vld1q_f32(src + c + 12);
+        vst1q_f32(dst + c + 0,  vmulq_f32(s0, vw));
+        vst1q_f32(dst + c + 4,  vmulq_f32(s1, vw));
+        vst1q_f32(dst + c + 8,  vmulq_f32(s2, vw));
+        vst1q_f32(dst + c + 12, vmulq_f32(s3, vw));
+    }
+#endif
+    for (; c < n; ++c) { dst[c] = src[c] * w; }
+}
+
+static inline void fmadd_row(float * SSD_LANE_RESTRICT dst, const float * SSD_LANE_RESTRICT src, int n, float w) {
+    int c = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const float32x4_t vw = vdupq_n_f32(w);
+    for (; c + 16 <= n; c += 16) {
+        const float32x4_t s0 = vld1q_f32(src + c + 0);
+        const float32x4_t s1 = vld1q_f32(src + c + 4);
+        const float32x4_t s2 = vld1q_f32(src + c + 8);
+        const float32x4_t s3 = vld1q_f32(src + c + 12);
+        const float32x4_t d0 = vld1q_f32(dst + c + 0);
+        const float32x4_t d1 = vld1q_f32(dst + c + 4);
+        const float32x4_t d2 = vld1q_f32(dst + c + 8);
+        const float32x4_t d3 = vld1q_f32(dst + c + 12);
+        vst1q_f32(dst + c + 0,  vfmaq_f32(d0, s0, vw));
+        vst1q_f32(dst + c + 4,  vfmaq_f32(d1, s1, vw));
+        vst1q_f32(dst + c + 8,  vfmaq_f32(d2, s2, vw));
+        vst1q_f32(dst + c + 12, vfmaq_f32(d3, s3, vw));
+    }
+#endif
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    for (; c < n; ++c) { dst[c] = std::fmaf(src[c], w, dst[c]); }
+#else
+    for (; c < n; ++c) { dst[c] += src[c] * w; }
+#endif
+}
+
+template <bool Init>
+static inline void fmadd_row_2(float * SSD_LANE_RESTRICT dst,
+        const float * SSD_LANE_RESTRICT a0, float w0,
+        const float * SSD_LANE_RESTRICT a1, float w1, int n) {
+    int c = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const float32x4_t vw0 = vdupq_n_f32(w0);
+    const float32x4_t vw1 = vdupq_n_f32(w1);
+    for (; c + 16 <= n; c += 16) {
+        float32x4_t d0, d1, d2, d3;
+        if constexpr (Init) {
+            d0 = vmulq_f32(vld1q_f32(a0 + c + 0),  vw0);
+            d1 = vmulq_f32(vld1q_f32(a0 + c + 4),  vw0);
+            d2 = vmulq_f32(vld1q_f32(a0 + c + 8),  vw0);
+            d3 = vmulq_f32(vld1q_f32(a0 + c + 12), vw0);
+        } else {
+            d0 = vfmaq_f32(vld1q_f32(dst + c + 0),  vld1q_f32(a0 + c + 0),  vw0);
+            d1 = vfmaq_f32(vld1q_f32(dst + c + 4),  vld1q_f32(a0 + c + 4),  vw0);
+            d2 = vfmaq_f32(vld1q_f32(dst + c + 8),  vld1q_f32(a0 + c + 8),  vw0);
+            d3 = vfmaq_f32(vld1q_f32(dst + c + 12), vld1q_f32(a0 + c + 12), vw0);
+        }
+        d0 = vfmaq_f32(d0, vld1q_f32(a1 + c + 0),  vw1);
+        d1 = vfmaq_f32(d1, vld1q_f32(a1 + c + 4),  vw1);
+        d2 = vfmaq_f32(d2, vld1q_f32(a1 + c + 8),  vw1);
+        d3 = vfmaq_f32(d3, vld1q_f32(a1 + c + 12), vw1);
+        vst1q_f32(dst + c + 0,  d0);
+        vst1q_f32(dst + c + 4,  d1);
+        vst1q_f32(dst + c + 8,  d2);
+        vst1q_f32(dst + c + 12, d3);
+    }
+#endif
+    if constexpr (Init) {
+        for (; c < n; ++c) {
+            float d = a0[c] * w0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            d = std::fmaf(a1[c], w1, d);
+#else
+            d += a1[c] * w1;
+#endif
+            dst[c] = d;
+        }
+    } else {
+        for (; c < n; ++c) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            float d = std::fmaf(a0[c], w0, dst[c]);
+            d = std::fmaf(a1[c], w1, d);
+#else
+            float d = dst[c] + a0[c] * w0;
+            d += a1[c] * w1;
+#endif
+            dst[c] = d;
+        }
+    }
+}
+
+template <bool Init>
+static inline void fmadd_row_3(float * SSD_LANE_RESTRICT dst,
+        const float * SSD_LANE_RESTRICT a0, float w0,
+        const float * SSD_LANE_RESTRICT a1, float w1,
+        const float * SSD_LANE_RESTRICT a2, float w2, int n) {
+    int c = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const float32x4_t vw0 = vdupq_n_f32(w0);
+    const float32x4_t vw1 = vdupq_n_f32(w1);
+    const float32x4_t vw2 = vdupq_n_f32(w2);
+    for (; c + 16 <= n; c += 16) {
+        float32x4_t d0, d1, d2, d3;
+        if constexpr (Init) {
+            d0 = vmulq_f32(vld1q_f32(a0 + c + 0),  vw0);
+            d1 = vmulq_f32(vld1q_f32(a0 + c + 4),  vw0);
+            d2 = vmulq_f32(vld1q_f32(a0 + c + 8),  vw0);
+            d3 = vmulq_f32(vld1q_f32(a0 + c + 12), vw0);
+        } else {
+            d0 = vfmaq_f32(vld1q_f32(dst + c + 0),  vld1q_f32(a0 + c + 0),  vw0);
+            d1 = vfmaq_f32(vld1q_f32(dst + c + 4),  vld1q_f32(a0 + c + 4),  vw0);
+            d2 = vfmaq_f32(vld1q_f32(dst + c + 8),  vld1q_f32(a0 + c + 8),  vw0);
+            d3 = vfmaq_f32(vld1q_f32(dst + c + 12), vld1q_f32(a0 + c + 12), vw0);
+        }
+        d0 = vfmaq_f32(d0, vld1q_f32(a1 + c + 0),  vw1);
+        d1 = vfmaq_f32(d1, vld1q_f32(a1 + c + 4),  vw1);
+        d2 = vfmaq_f32(d2, vld1q_f32(a1 + c + 8),  vw1);
+        d3 = vfmaq_f32(d3, vld1q_f32(a1 + c + 12), vw1);
+        d0 = vfmaq_f32(d0, vld1q_f32(a2 + c + 0),  vw2);
+        d1 = vfmaq_f32(d1, vld1q_f32(a2 + c + 4),  vw2);
+        d2 = vfmaq_f32(d2, vld1q_f32(a2 + c + 8),  vw2);
+        d3 = vfmaq_f32(d3, vld1q_f32(a2 + c + 12), vw2);
+        vst1q_f32(dst + c + 0,  d0);
+        vst1q_f32(dst + c + 4,  d1);
+        vst1q_f32(dst + c + 8,  d2);
+        vst1q_f32(dst + c + 12, d3);
+    }
+#endif
+    if constexpr (Init) {
+        for (; c < n; ++c) {
+            float d = a0[c] * w0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            d = std::fmaf(a1[c], w1, d);
+            d = std::fmaf(a2[c], w2, d);
+#else
+            d += a1[c] * w1;
+            d += a2[c] * w2;
+#endif
+            dst[c] = d;
+        }
+    } else {
+        for (; c < n; ++c) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            float d = std::fmaf(a0[c], w0, dst[c]);
+            d = std::fmaf(a1[c], w1, d);
+            d = std::fmaf(a2[c], w2, d);
+#else
+            float d = dst[c] + a0[c] * w0;
+            d += a1[c] * w1;
+            d += a2[c] * w2;
+#endif
+            dst[c] = d;
+        }
+    }
+}
+
+template <bool Init>
+static inline void fmadd_row_4(float * SSD_LANE_RESTRICT dst,
+        const float * SSD_LANE_RESTRICT a0, float w0,
+        const float * SSD_LANE_RESTRICT a1, float w1,
+        const float * SSD_LANE_RESTRICT a2, float w2,
+        const float * SSD_LANE_RESTRICT a3, float w3, int n) {
+    int c = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const float32x4_t vw0 = vdupq_n_f32(w0);
+    const float32x4_t vw1 = vdupq_n_f32(w1);
+    const float32x4_t vw2 = vdupq_n_f32(w2);
+    const float32x4_t vw3 = vdupq_n_f32(w3);
+    for (; c + 16 <= n; c += 16) {
+        float32x4_t d0, d1, d2, d3;
+        if constexpr (Init) {
+            d0 = vmulq_f32(vld1q_f32(a0 + c + 0),  vw0);
+            d1 = vmulq_f32(vld1q_f32(a0 + c + 4),  vw0);
+            d2 = vmulq_f32(vld1q_f32(a0 + c + 8),  vw0);
+            d3 = vmulq_f32(vld1q_f32(a0 + c + 12), vw0);
+        } else {
+            d0 = vfmaq_f32(vld1q_f32(dst + c + 0),  vld1q_f32(a0 + c + 0),  vw0);
+            d1 = vfmaq_f32(vld1q_f32(dst + c + 4),  vld1q_f32(a0 + c + 4),  vw0);
+            d2 = vfmaq_f32(vld1q_f32(dst + c + 8),  vld1q_f32(a0 + c + 8),  vw0);
+            d3 = vfmaq_f32(vld1q_f32(dst + c + 12), vld1q_f32(a0 + c + 12), vw0);
+        }
+        d0 = vfmaq_f32(d0, vld1q_f32(a1 + c + 0),  vw1);
+        d1 = vfmaq_f32(d1, vld1q_f32(a1 + c + 4),  vw1);
+        d2 = vfmaq_f32(d2, vld1q_f32(a1 + c + 8),  vw1);
+        d3 = vfmaq_f32(d3, vld1q_f32(a1 + c + 12), vw1);
+        d0 = vfmaq_f32(d0, vld1q_f32(a2 + c + 0),  vw2);
+        d1 = vfmaq_f32(d1, vld1q_f32(a2 + c + 4),  vw2);
+        d2 = vfmaq_f32(d2, vld1q_f32(a2 + c + 8),  vw2);
+        d3 = vfmaq_f32(d3, vld1q_f32(a2 + c + 12), vw2);
+        d0 = vfmaq_f32(d0, vld1q_f32(a3 + c + 0),  vw3);
+        d1 = vfmaq_f32(d1, vld1q_f32(a3 + c + 4),  vw3);
+        d2 = vfmaq_f32(d2, vld1q_f32(a3 + c + 8),  vw3);
+        d3 = vfmaq_f32(d3, vld1q_f32(a3 + c + 12), vw3);
+        vst1q_f32(dst + c + 0,  d0);
+        vst1q_f32(dst + c + 4,  d1);
+        vst1q_f32(dst + c + 8,  d2);
+        vst1q_f32(dst + c + 12, d3);
+    }
+#endif
+    if constexpr (Init) {
+        for (; c < n; ++c) {
+            float d = a0[c] * w0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            d = std::fmaf(a1[c], w1, d);
+            d = std::fmaf(a2[c], w2, d);
+            d = std::fmaf(a3[c], w3, d);
+#else
+            d += a1[c] * w1;
+            d += a2[c] * w2;
+            d += a3[c] * w3;
+#endif
+            dst[c] = d;
+        }
+    } else {
+        for (; c < n; ++c) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            float d = std::fmaf(a0[c], w0, dst[c]);
+            d = std::fmaf(a1[c], w1, d);
+            d = std::fmaf(a2[c], w2, d);
+            d = std::fmaf(a3[c], w3, d);
+#else
+            float d = dst[c] + a0[c] * w0;
+            d += a1[c] * w1;
+            d += a2[c] * w2;
+            d += a3[c] * w3;
+#endif
+            dst[c] = d;
+        }
+    }
+}
+
+static inline void add_row(float * SSD_LANE_RESTRICT dst, const float * SSD_LANE_RESTRICT src, int n) {
+    int c = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    for (; c + 16 <= n; c += 16) {
+        const float32x4_t s0 = vld1q_f32(src + c + 0);
+        const float32x4_t s1 = vld1q_f32(src + c + 4);
+        const float32x4_t s2 = vld1q_f32(src + c + 8);
+        const float32x4_t s3 = vld1q_f32(src + c + 12);
+        const float32x4_t d0 = vld1q_f32(dst + c + 0);
+        const float32x4_t d1 = vld1q_f32(dst + c + 4);
+        const float32x4_t d2 = vld1q_f32(dst + c + 8);
+        const float32x4_t d3 = vld1q_f32(dst + c + 12);
+        vst1q_f32(dst + c + 0,  vaddq_f32(d0, s0));
+        vst1q_f32(dst + c + 4,  vaddq_f32(d1, s1));
+        vst1q_f32(dst + c + 8,  vaddq_f32(d2, s2));
+        vst1q_f32(dst + c + 12, vaddq_f32(d3, s3));
+    }
+#endif
+    for (; c < n; ++c) { dst[c] += src[c]; }
+}
+
+// Persistent lightweight helper pool for large prefill output accumulation and copy steps.
+// Lazily spawns helper threads so small passes and decode pay zero thread overhead, and parks
+// idle helpers on OS wait-on-address with zero CPU spin.
+struct lane_pool {
+    struct event {
+        alignas(64) std::atomic<uint32_t> count{0};
+        std::atomic<uint32_t> sleepers{0};
+
+        template <typename Ready>
+        void wait(Ready ready) {
+            while (!ready()) {
+                const uint32_t seen = count.load();
+                sleepers.fetch_add(1);
+                if (!ready()) { ssd::platform::wait_on(count, seen); }
+                sleepers.fetch_sub(1, std::memory_order_relaxed);
+            }
+        }
+        void notify() {
+            count.fetch_add(1);
+            if (sleepers.load() > 0) { ssd::platform::wake_all(count); }
+        }
+    };
+
+    int target_threads = 1;
+    bool started = false;
+    std::vector<std::thread> helpers;
+    void (*job_fn)(void *, int, int) = nullptr;
+    void * job_ctx = nullptr;
+    int job_total = 1;
+    alignas(64) std::atomic<uint32_t> job_gen{0};
+    alignas(64) std::atomic<uint32_t> pending{0};
+    std::atomic<bool> stopping{false};
+    event start_ev;
+    event done_ev;
+
+    lane_pool() {
+        ssd::platform::cpu_list cpus;
+        const int hw = ssd::platform::process_cpus(cpus) && !cpus.empty()
+            ? int(cpus.size())
+            : int(std::thread::hardware_concurrency());
+        target_threads = hw >= 2 ? std::min(4, std::max(2, hw / 4)) : 1;
+    }
+    ~lane_pool() { shutdown(); }
+    lane_pool(const lane_pool &) = delete;
+    lane_pool & operator=(const lane_pool &) = delete;
+
+    int max_threads() const { return target_threads; }
+
+    void ensure_started() {
+        if (started || target_threads <= 1) { return; }
+        started = true;
+        const int n_helpers = target_threads - 1;
+        helpers.reserve(size_t(n_helpers));
+        for (int h = 0; h < n_helpers; ++h) {
+            try {
+                helpers.emplace_back([this, tid = h + 1] { helper_loop(tid); });
+            } catch (...) {
+                break;
+            }
+        }
+    }
+    void shutdown() {
+        if (helpers.empty()) { return; }
+        stopping.store(true);
+        start_ev.notify();
+        for (auto & t : helpers) {
+            if (t.joinable()) { t.join(); }
+        }
+        helpers.clear();
+        started = false;
+        stopping.store(false, std::memory_order_relaxed);
+    }
+    void helper_loop(int tid) {
+        (void) ssd::platform::set_thread_role(ssd::platform::thread_role::io);
+        uint32_t seen_gen = 0;
+        for (;;) {
+            start_ev.wait([&] { return stopping.load() || job_gen.load() != seen_gen; });
+            if (stopping.load()) { return; }
+            seen_gen = job_gen.load();
+            job_fn(job_ctx, tid, job_total);
+            if (pending.fetch_sub(1) == 1) { done_ev.notify(); }
+        }
+    }
+    template <typename Fn>
+    void run(Fn && fn) {
+        ensure_started();
+        const int n_helpers = int(helpers.size());
+        if (n_helpers == 0) {
+            fn(0, 1);
+            return;
+        }
+        job_fn = [](void * ctx, int tid, int total) { (*static_cast<Fn *>(ctx))(tid, total); };
+        job_ctx = &fn;
+        job_total = n_helpers + 1;
+        pending.store(uint32_t(n_helpers));
+        job_gen.fetch_add(1);
+        start_ev.notify();
+        fn(0, job_total);
+        for (int spin = 0; spin < 256; ++spin) {
+            if (pending.load() == 0) { return; }
+            ssd::platform::cpu_relax();
+        }
+        done_ev.wait([&] { return pending.load() == 0; });
+    }
+};
 
 // A range of host memory the device reads in place.
 struct imported_range {
@@ -302,6 +683,7 @@ struct lane {
     std::condition_variable work_cv;
     std::condition_variable done_cv;
     std::thread worker;
+    lane_pool pool;
     bool worker_started = false;
     bool worker_stop = false;
     bool prefill_pending = false;
@@ -353,6 +735,7 @@ struct lane {
         }
         work_cv.notify_one();
         if (worker.joinable()) { worker.join(); }
+        pool.shutdown();
         GGML_LOG_INFO("[graph_lane] experts=%llu routes=%llu copied_bytes=%llu prefill_batches=%llu "
             "prefill_overlaps=%llu prefill_get_rows=%llu prefill_post_norm=%llu prefill_prep_ms=%.1f "
             "prefill_compute_ms=%.1f prefill_sync_ms=%.1f prefill_add_ms=%.1f prefill_out_ms=%.1f "
@@ -846,57 +1229,174 @@ struct lane {
         out.ready = true;
         guard.c = nullptr;
     }
-    void accumulate_row(float * SSD_LANE_RESTRICT from, int32_t token, float weight, bool do_cpu_post_norm) {
-        if (do_cpu_post_norm && !post_norm.empty()) {
-            double sum = 0.0;
-            const float * SSD_LANE_RESTRICT nw = post_norm.data();
-            for (int c = 0; c < latent; ++c) {
-                from[c] *= nw[c];
-                sum += double(from[c]) * double(from[c]);
-            }
-            const float scale = 1.0f / std::sqrt(float(sum / latent) + post_norm_eps);
-            for (int c = 0; c < latent; ++c) { from[c] *= scale; }
+    void apply_cpu_post_norm(float * SSD_LANE_RESTRICT from) const {
+        const int n = latent;
+        double sum = 0.0;
+        const float * SSD_LANE_RESTRICT nw = post_norm.data();
+        for (int c = 0; c < n; ++c) {
+            from[c] *= nw[c];
+            sum += double(from[c]) * double(from[c]);
         }
-        float * SSD_LANE_RESTRICT to = accumulator.data() + size_t(token) * size_t(latent);
-        const float * SSD_LANE_RESTRICT src = from;
+        const float scale = 1.0f / std::sqrt(float(sum / n) + post_norm_eps);
+        for (int c = 0; c < n; ++c) { from[c] *= scale; }
+    }
+    void accumulate_row(float * SSD_LANE_RESTRICT from, int32_t token, float weight, bool do_cpu_post_norm) {
+        const int n = latent;
+        if (do_cpu_post_norm && !post_norm.empty()) { apply_cpu_post_norm(from); }
+        float * SSD_LANE_RESTRICT to = accumulator.data() + size_t(token) * size_t(n);
         if (!touched[size_t(token)]) {
             touched[size_t(token)] = 1;
-            for (int c = 0; c < latent; ++c) { to[c] = src[c] * weight; }
+            scale_row(to, from, n, weight);
         } else {
-            for (int c = 0; c < latent; ++c) { to[c] += src[c] * weight; }
+            fmadd_row(to, from, n, weight);
         }
     }
-    void accumulate_batch(const prefill_batch & b, bool do_cpu_post_norm) {
+    // Accumulates k > 0 expert contributions for one token in exact ascending order, fusing up to
+    // 4 experts per pass in registers so accumulator[token] is loaded and stored once per 4 experts.
+    void accumulate_token_fused(int32_t token, float * const * srcs, const float * ws, int k, bool do_cpu_post_norm) {
+        if (do_cpu_post_norm && !post_norm.empty()) {
+            for (int j = 0; j < k; ++j) { apply_cpu_post_norm(srcs[j]); }
+        }
+        const int n = latent;
+        float * SSD_LANE_RESTRICT to = accumulator.data() + size_t(token) * size_t(n);
+        bool init = !touched[size_t(token)];
+        if (init) { touched[size_t(token)] = 1; }
+        int j = 0;
+        while (j + 4 <= k) {
+            if (init) {
+                fmadd_row_4<true>(to, srcs[j], ws[j], srcs[j + 1], ws[j + 1], srcs[j + 2], ws[j + 2], srcs[j + 3], ws[j + 3], n);
+                init = false;
+            } else {
+                fmadd_row_4<false>(to, srcs[j], ws[j], srcs[j + 1], ws[j + 1], srcs[j + 2], ws[j + 2], srcs[j + 3], ws[j + 3], n);
+            }
+            j += 4;
+        }
+        const int rem = k - j;
+        if (rem == 3) {
+            if (init) { fmadd_row_3<true>(to, srcs[j], ws[j], srcs[j + 1], ws[j + 1], srcs[j + 2], ws[j + 2], n); }
+            else      { fmadd_row_3<false>(to, srcs[j], ws[j], srcs[j + 1], ws[j + 1], srcs[j + 2], ws[j + 2], n); }
+        } else if (rem == 2) {
+            if (init) { fmadd_row_2<true>(to, srcs[j], ws[j], srcs[j + 1], ws[j + 1], n); }
+            else      { fmadd_row_2<false>(to, srcs[j], ws[j], srcs[j + 1], ws[j + 1], n); }
+        } else if (rem == 1) {
+            if (init) { scale_row(to, srcs[j], n, ws[j]); }
+            else      { fmadd_row(to, srcs[j], n, ws[j]); }
+        }
+    }
+    void accumulate_batch(const prefill_batch & b, bool do_cpu_post_norm, bool overlapped) {
         const work_slot & slot = work_slots[b.slot_idx];
         const size_t count = b.indices.size();
-        if (count == 1) {
-            const lane_expert & expert = experts[b.indices[0]];
-            float * from = reinterpret_cast<float *>(slot.host_of(b.outputs[0]));
-            for (size_t row = 0; row < expert.rows.size(); ++row, from += latent) {
-                accumulate_row(from, expert.rows[row], expert.weights[row], do_cpu_post_norm);
+        if (count == 0) { return; }
+        float * bases[max_prefill_experts] = {};
+        int min_tok = ntokens, max_tok = -1;
+        for (size_t i = 0; i < count; ++i) {
+            bases[i] = reinterpret_cast<float *>(slot.host_of(b.outputs[i]));
+            const auto & r = experts[b.indices[i]].rows;
+            if (!r.empty()) {
+                min_tok = std::min(min_tok, int(r.front()));
+                max_tok = std::max(max_tok, int(r.back()));
+            }
+        }
+        if (max_tok < min_tok) { return; }
+
+        const int first_chunk = min_tok / accum_token_chunk;
+        const int last_chunk = max_tok / accum_token_chunk;
+        const int n_chunks = last_chunk - first_chunk + 1;
+        const size_t total_floats = size_t(b.rows) * size_t(latent);
+        const size_t min_floats = overlapped ? parallel_ovl_min_floats : parallel_min_floats;
+
+        if (pool.max_threads() <= 1 || n_chunks < 2 || total_floats < min_floats) {
+            if (count == 1) {
+                const lane_expert & expert = experts[b.indices[0]];
+                float * from = bases[0];
+                for (size_t row = 0; row < expert.rows.size(); ++row, from += latent) {
+                    accumulate_row(from, expert.rows[row], expert.weights[row], do_cpu_post_norm);
+                }
+                return;
+            }
+            size_t cursor[max_prefill_experts] = {};
+            uint8_t hit_cnt[accum_token_chunk] = {};
+            float * hit_src[accum_token_chunk][max_prefill_experts];
+            float hit_w[accum_token_chunk][max_prefill_experts];
+            for (int chunk = first_chunk; chunk <= last_chunk; ++chunk) {
+                const int c_lo = chunk * accum_token_chunk;
+                const int c_hi = std::min(ntokens, c_lo + accum_token_chunk);
+                int dt_lo = accum_token_chunk, dt_hi = -1;
+                for (size_t i = 0; i < count; ++i) {
+                    const lane_expert & expert = experts[b.indices[i]];
+                    size_t & row = cursor[i];
+                    const size_t n = expert.rows.size();
+                    while (row < n && expert.rows[row] < c_hi) {
+                        const int dt = expert.rows[row] - c_lo;
+                        const uint8_t k = hit_cnt[dt];
+                        if (dt < dt_lo) { dt_lo = dt; }
+                        if (dt > dt_hi) { dt_hi = dt; }
+                        hit_src[dt][k] = bases[i] + row * size_t(latent);
+                        hit_w[dt][k] = expert.weights[row];
+                        hit_cnt[dt] = uint8_t(k + 1);
+                        ++row;
+                    }
+                }
+                for (int dt = dt_lo; dt <= dt_hi; ++dt) {
+                    const int k = int(hit_cnt[dt]);
+                    if (k == 0) { continue; }
+                    hit_cnt[dt] = 0;
+                    accumulate_token_fused(c_lo + dt, hit_src[dt], hit_w[dt], k, do_cpu_post_norm);
+                }
             }
             return;
         }
-        // Each expert's rows are ascending: sweep in L2-sized token tiles so accumulator rows stay hot in cache
-        // across all experts in the batch instead of streaming the full accumulator once per expert.
-        const int tile_tokens = std::max(1, int((1024u * 1024u) / std::max<size_t>(1, size_t(latent) * sizeof(float))));
-        size_t cursor[max_prefill_experts] = {};
-        float * bases[max_prefill_experts] = {};
-        for (size_t i = 0; i < count; ++i) {
-            bases[i] = reinterpret_cast<float *>(slot.host_of(b.outputs[i]));
-        }
-        for (int t_lo = 0; t_lo < ntokens; t_lo += tile_tokens) {
-            const int t_hi = std::min(ntokens, t_lo + tile_tokens);
-            for (size_t i = 0; i < count; ++i) {
-                const lane_expert & expert = experts[b.indices[i]];
-                size_t & row = cursor[i];
-                const size_t n = expert.rows.size();
-                while (row < n && expert.rows[row] < t_hi) {
-                    accumulate_row(bases[i] + row * size_t(latent), expert.rows[row], expert.weights[row], do_cpu_post_norm);
-                    ++row;
+
+        // Parallelize across disjoint 128-token chunks: different chunks write to completely disjoint
+        // ranges of accumulator and touched[], preserving exact per-token expert summation order (0..count-1).
+        std::atomic<int> next_chunk{first_chunk};
+        pool.run([&](int, int) {
+            uint8_t hit_cnt[accum_token_chunk] = {};
+            float * hit_src[accum_token_chunk][max_prefill_experts];
+            float hit_w[accum_token_chunk][max_prefill_experts];
+            for (;;) {
+                const int chunk = next_chunk.fetch_add(1, std::memory_order_relaxed);
+                if (chunk > last_chunk) { break; }
+                const int c_lo = chunk * accum_token_chunk;
+                const int c_hi = std::min(ntokens, c_lo + accum_token_chunk);
+                if (count == 1) {
+                    const lane_expert & expert = experts[b.indices[0]];
+                    const auto & rows = expert.rows;
+                    if (rows.empty() || rows.back() < c_lo || rows.front() >= c_hi) { continue; }
+                    size_t row = size_t(std::lower_bound(rows.begin(), rows.end(), c_lo) - rows.begin());
+                    const size_t n = rows.size();
+                    while (row < n && rows[row] < c_hi) {
+                        accumulate_row(bases[0] + row * size_t(latent), rows[row], expert.weights[row], do_cpu_post_norm);
+                        ++row;
+                    }
+                    continue;
+                }
+                int dt_lo = accum_token_chunk, dt_hi = -1;
+                for (size_t i = 0; i < count; ++i) {
+                    const lane_expert & expert = experts[b.indices[i]];
+                    const auto & rows = expert.rows;
+                    if (rows.empty() || rows.back() < c_lo || rows.front() >= c_hi) { continue; }
+                    size_t row = size_t(std::lower_bound(rows.begin(), rows.end(), c_lo) - rows.begin());
+                    const size_t n = rows.size();
+                    while (row < n && rows[row] < c_hi) {
+                        const int dt = rows[row] - c_lo;
+                        const uint8_t k = hit_cnt[dt];
+                        if (dt < dt_lo) { dt_lo = dt; }
+                        if (dt > dt_hi) { dt_hi = dt; }
+                        hit_src[dt][k] = bases[i] + row * size_t(latent);
+                        hit_w[dt][k] = expert.weights[row];
+                        hit_cnt[dt] = uint8_t(k + 1);
+                        ++row;
+                    }
+                }
+                for (int dt = dt_lo; dt <= dt_hi; ++dt) {
+                    const int k = int(hit_cnt[dt]);
+                    if (k == 0) { continue; }
+                    hit_cnt[dt] = 0;
+                    accumulate_token_fused(c_lo + dt, hit_src[dt], hit_w[dt], k, do_cpu_post_norm);
                 }
             }
-        }
+        });
     }
     void record_prefill_batch_stats(const prefill_batch & b, double compute_us, double sync_wait_us, bool clean_gpu_sample) {
         // Pipeline compilation belongs to request time, not the steady per-route fit. The cached format's
@@ -1133,7 +1633,23 @@ struct lane {
         if (use_gpu_gather || use_gpu_post_norm) {
             const auto copy_start = lane_clock::now();
             if (use_gpu_gather) {
-                if (input_stride == row_size) {
+                const size_t copy_floats = size_t(ntokens) * size_t(latent);
+                if (pool.max_threads() > 1 && ntokens >= accum_token_chunk * 2 && copy_floats >= parallel_min_floats) {
+                    pool.run([&](int tid, int total) {
+                        const int t0 = int((int64_t(ntokens) * tid) / total);
+                        const int t1 = int((int64_t(ntokens) * (tid + 1)) / total);
+                        if (t0 >= t1) { return; }
+                        if (input_stride == row_size) {
+                            std::memcpy(pass_shared.host + size_t(t0) * row_size,
+                                input + size_t(t0) * row_size, size_t(t1 - t0) * row_size);
+                        } else {
+                            char * to = pass_shared.host + size_t(t0) * row_size;
+                            for (int t = t0; t < t1; ++t, to += row_size) {
+                                std::memcpy(to, input + size_t(t) * input_stride, row_size);
+                            }
+                        }
+                    });
+                } else if (input_stride == row_size) {
                     std::memcpy(pass_shared.host, input, size_t(ntokens) * row_size);
                 } else {
                     char * to = pass_shared.host;
@@ -1363,7 +1879,7 @@ struct lane {
 
             const auto add_start = lane_clock::now();
             if (failure.empty()) {
-                accumulate_batch(completed, !completed.used_post_norm);
+                accumulate_batch(completed, !completed.used_post_norm, inflight.ready);
             }
             const double add_us = elapsed_us(add_start);
             prefill_add_us += add_us;
@@ -1438,11 +1954,29 @@ struct lane {
         drain();
         const auto start = lane_clock::now();
         if (failure.empty()) {
-            for (int token = 0; token < ntokens; ++token) {
-                if (!touched[size_t(token)]) { continue; }
-                float * SSD_LANE_RESTRICT to = output + size_t(token) * stride;
-                const float * SSD_LANE_RESTRICT from = accumulator.data() + size_t(token) * size_t(latent);
-                for (int c = 0; c < latent; ++c) { to[c] += from[c]; }
+            const size_t out_floats = size_t(ntokens) * size_t(latent);
+            if (pool.max_threads() > 1 && ntokens >= accum_token_chunk * 2 && out_floats >= parallel_min_floats) {
+                const int n_chunks = (ntokens + accum_token_chunk - 1) / accum_token_chunk;
+                std::atomic<int> next_chunk{0};
+                pool.run([&](int, int) {
+                    for (;;) {
+                        const int chunk = next_chunk.fetch_add(1, std::memory_order_relaxed);
+                        if (chunk >= n_chunks) { break; }
+                        const int c_lo = chunk * accum_token_chunk;
+                        const int c_hi = std::min(ntokens, c_lo + accum_token_chunk);
+                        for (int token = c_lo; token < c_hi; ++token) {
+                            if (!touched[size_t(token)]) { continue; }
+                            add_row(output + size_t(token) * stride,
+                                accumulator.data() + size_t(token) * size_t(latent), latent);
+                        }
+                    }
+                });
+            } else {
+                for (int token = 0; token < ntokens; ++token) {
+                    if (!touched[size_t(token)]) { continue; }
+                    add_row(output + size_t(token) * stride,
+                        accumulator.data() + size_t(token) * size_t(latent), latent);
+                }
             }
         }
         const double out_us = elapsed_us(start);

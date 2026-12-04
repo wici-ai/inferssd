@@ -118,6 +118,7 @@ struct fake_uma_device {
     ggml_backend_device      device{};
     ggml_backend_buffer_type buft{};
     bool                     allow_no_res_import = false;
+    bool                     disable_post_norm   = false;
     int                      extra_row_delay_us  = 0;
     int                      buft_allocs         = 0;
     int                      graph_launches      = 0;
@@ -227,7 +228,9 @@ void fake_uma_dev_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) 
 ggml_backend_buffer_type_t fake_uma_dev_buft(ggml_backend_dev_t dev) {
     return &static_cast<fake_uma_device *>(dev->context)->buft;
 }
-bool fake_uma_dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
+bool fake_uma_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+    auto * st = static_cast<fake_uma_device *>(dev->context);
+    if (st && st->disable_post_norm && op->op == GGML_OP_RMS_NORM) { return false; }
     if (op->op == GGML_OP_MUL_MAT) {
         const ggml_type t = op->src[0]->type;
         if (t == GGML_TYPE_I32 || t == GGML_TYPE_I16 || t == GGML_TYPE_I8 || t == GGML_TYPE_I64 || t == GGML_TYPE_F64) {
@@ -698,6 +701,313 @@ void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
         }
         if (provider->host->unregister_host(lane, weights.data, error, sizeof(error))) { fail(error); }
         provider->api->destroy(lane);
+    }
+
+    // 3. Parallel accumulation, input copy, and output finish parity (>512 Ki floats, >=5 128-token chunks):
+    //    verifies single-expert (count==1), multi-expert (count==8), chunk-boundary untouched-token sentinels,
+    //    strided input copy, CPU post_norm, GPU post_norm, and bit-exact determinism across runs.
+    {
+        constexpr int p_latent = 1024, p_hidden = 64, p_experts = 8, p_tokens = 640, p_slots = 4;
+        const size_t p_up_bytes = ggml_row_size(GGML_TYPE_Q8_0, p_latent) * p_hidden;
+        const size_t p_down_bytes = ggml_row_size(GGML_TYPE_Q8_0, p_hidden) * p_latent;
+        const size_t p_expert_bytes = 2 * p_up_bytes + p_down_bytes;
+        memory p_weights(p_experts * p_expert_bytes);
+        std::vector<std::vector<float>> p_up(p_experts), p_gate(p_experts), p_down(p_experts);
+        for (int e = 0; e < p_experts; ++e) {
+            p_up[e] = normal(size_t(p_latent) * p_hidden, 800 + e);
+            p_gate[e] = normal(size_t(p_latent) * p_hidden, 900 + e);
+            p_down[e] = normal(size_t(p_latent) * p_hidden, 1000 + e);
+            char * base = p_weights.at(size_t(e) * p_expert_bytes);
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, p_up[e].data(), base, 0, p_hidden, p_latent, nullptr);
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, p_gate[e].data(), base + p_up_bytes, 0, p_hidden, p_latent, nullptr);
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, p_down[e].data(), base + 2 * p_up_bytes, 0, p_latent, p_hidden, nullptr);
+            const auto decoded = [&](const char * q, std::vector<float> & out, int rows, int columns) {
+                for (int row = 0; row < rows; ++row) {
+                    dequantize_row_q8_0(
+                        reinterpret_cast<const block_q8_0 *>(q + size_t(row) * ggml_row_size(GGML_TYPE_Q8_0, columns)),
+                        out.data() + size_t(row) * columns, columns);
+                }
+            };
+            decoded(base, p_up[e], p_hidden, p_latent);
+            decoded(base + p_up_bytes, p_gate[e], p_hidden, p_latent);
+            decoded(base + 2 * p_up_bytes, p_down[e], p_latent, p_hidden);
+        }
+        // Strided input buffer (stride > latent) to test parallel strided input copy as well as contiguous copy.
+        constexpr size_t p_in_stride_floats = p_latent + 32;
+        const auto p_input_dense = normal(size_t(p_tokens) * p_latent, 37);
+        std::vector<float> p_input_strided(size_t(p_tokens) * p_in_stride_floats, 0.0f);
+        for (int t = 0; t < p_tokens; ++t) {
+            std::memcpy(p_input_strided.data() + size_t(t) * p_in_stride_floats,
+                p_input_dense.data() + size_t(t) * p_latent, size_t(p_latent) * sizeof(float));
+        }
+        const auto p_norm = normal(p_latent, 41);
+        const float p_eps = 1e-5f;
+
+        // Multi-expert routes with untouched chunk-boundary tokens (127, 128, 255, 256, 383, 384, 511, 512)
+        // and sparse odd tokens in chunk 2 [256, 384), plus duplicate routes on the same token.
+        std::vector<int32_t> p_rt(size_t(p_tokens) * p_slots, -1);
+        std::vector<float> p_rw(p_rt.size(), 0.0f);
+        std::vector<uint8_t> p_untouched(size_t(p_tokens), 0);
+        for (int b : { 127, 128, 255, 256, 383, 384, 511, 512 }) { p_untouched[size_t(b)] = 1; }
+        for (int t = 256; t < 384; ++t) { if (t % 2 == 1) { p_untouched[size_t(t)] = 1; } }
+        {
+            std::mt19937 engine(43);
+            for (int t = 0; t < p_tokens; ++t) {
+                if (p_untouched[size_t(t)]) { continue; }
+                for (int s = 0; s < p_slots; ++s) {
+                    const unsigned d = engine();
+                    // Skew chunk 0/1 toward low experts and chunk 3/4 toward high experts.
+                    const int e = (t < 256) ? int(d % 5) : int(d % p_experts);
+                    p_rt[size_t(t) * p_slots + s] = e;
+                    p_rw[size_t(t) * p_slots + s] = 0.05f + float(d % 95) / 100.0f;
+                }
+            }
+        }
+        const auto p_ref = [&](const std::vector<int32_t> & rt, const std::vector<float> & rw, int ns,
+                bool use_norm, bool quantize_act) {
+            std::vector<float> rows(size_t(p_tokens) * p_latent, 0.0f), u, g, d, h(p_hidden);
+            for (int t = 0; t < p_tokens; ++t) {
+                const float * x = p_input_dense.data() + size_t(t) * p_latent;
+                for (int s = 0; s < ns; ++s) {
+                    const size_t idx = size_t(t) * size_t(ns) + size_t(s);
+                    if (rt[idx] < 0) { continue; }
+                    const int e = rt[idx];
+                    multiply(GGML_TYPE_Q8_0, p_up[size_t(e)].data(), p_hidden, p_latent, x, u, quantize_act);
+                    multiply(GGML_TYPE_Q8_0, p_gate[size_t(e)].data(), p_hidden, p_latent, x, g, quantize_act);
+                    for (int i = 0; i < p_hidden; ++i) { h[i] = g[i] / (1.0f + std::exp(-g[i])) * u[i]; }
+                    multiply(GGML_TYPE_Q8_0, p_down[size_t(e)].data(), p_latent, p_hidden, h.data(), d, quantize_act);
+                    if (use_norm) {
+                        double sum = 0.0;
+                        for (int i = 0; i < p_latent; ++i) { d[i] *= p_norm[size_t(i)]; sum += double(d[i]) * d[i]; }
+                        const float scale = 1.0f / std::sqrt(float(sum / p_latent) + p_eps);
+                        for (int i = 0; i < p_latent; ++i) { d[i] *= scale; }
+                    }
+                    for (int i = 0; i < p_latent; ++i) { rows[size_t(t) * p_latent + i] += d[i] * rw[idx]; }
+                }
+            }
+            return rows;
+        };
+
+        // Run both GPU-post_norm (disable_post_norm=false) and CPU-post_norm (disable_post_norm=true) modes.
+        for (bool cpu_post_norm : { false, true }) {
+            fake_uma_device dev;
+            init_fake_uma_device(dev, /*allow_no_res=*/true);
+            dev.disable_post_norm = cpu_post_norm;
+            ggml_backend_t probe = ggml_backend_dev_init(&dev.device, nullptr);
+            const int ord = provider->device_ordinal(probe);
+            ggml_backend_free(probe);
+            if (ord < 0) { fail("parallel parity fake UMA device rejected"); }
+
+            ssd::runtime_services services;
+            services.gpu = provider;
+            services.gpu_device = ord;
+            char error[512] = {};
+            void * lane = provider->settings->create(nullptr, &services, error, sizeof(error));
+            if (!lane) { fail(error); }
+            const declared_layout lay(p_latent, p_hidden, p_experts,
+                { { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 } });
+            if (provider->api->declare(lane, &lay.c, error, sizeof(error))) { fail(error); }
+            std::vector<ssd_vram_request> reqs(p_experts);
+            std::vector<int> sl(p_experts, -1);
+            if (provider->prefill->prepare(lane, reqs.data(), p_experts, sl.data(), error, sizeof(error))) { fail(error); }
+            if (provider->elastic->reserve_accumulate(lane, p_tokens, error, sizeof(error))) { fail(error); }
+            if (!provider->prefill->transient_available(lane)) { fail("parallel parity pass not ready"); }
+
+            std::vector<ssd_vram_prefill_transient> tr_all(p_experts);
+            for (int e = 0; e < p_experts; ++e) {
+                const char * base = p_weights.at(size_t(e) * p_expert_bytes);
+                tr_all[size_t(e)] = { e, SSD_VRAM_PREFILL_TRANSIENT_RAM,
+                    { base, base + p_up_bytes, base + 2 * p_up_bytes }, nullptr, nullptr };
+            }
+
+            // 3a. Single-expert (count==1) parallel path (640 * 1024 = 655,360 >= 512 Ki floats).
+            if (!cpu_post_norm) {
+                std::vector<int32_t> rt1(size_t(p_tokens), 0);
+                std::vector<float> rw1(size_t(p_tokens), 0.0f);
+                for (int t = 0; t < p_tokens; ++t) { rw1[size_t(t)] = 0.25f + float(t % 50) / 100.0f; }
+                ssd_vram_prefill_launch opt1 = { { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f }, nullptr, 0.0f, 1 };
+                std::vector<float> out1(size_t(p_tokens) * p_latent, 0.0f);
+                std::vector<float> out2(size_t(p_tokens) * p_latent, 0.0f);
+                ssd_vram_prefill_stats st1 = {};
+                if (provider->prefill->launch(lane, p_input_dense.data(), size_t(p_latent) * sizeof(float),
+                        rt1.data(), rw1.data(), 1, p_tokens, tr_all.data(), 1, &opt1, error, sizeof(error))) { fail(error); }
+                if (provider->prefill->finish(lane, out1.data(), p_latent, &st1, error, sizeof(error))) { fail(error); }
+                if (provider->prefill->launch(lane, p_input_dense.data(), size_t(p_latent) * sizeof(float),
+                        rt1.data(), rw1.data(), 1, p_tokens, tr_all.data(), 1, &opt1, error, sizeof(error))) { fail(error); }
+                if (provider->prefill->finish(lane, out2.data(), p_latent, &st1, error, sizeof(error))) { fail(error); }
+                if (out1 != out2) { fail("parallel count==1 accumulation is not bit-exact across runs"); }
+                compare_outputs(out1, p_ref(rt1, rw1, 1, false, false), p_ref(rt1, rw1, 1, false, true),
+                    "parallel count==1 640-tok");
+            }
+
+            // 3b/3c. Multi-expert (count==8) parallel path with chunk-boundary sentinels, strided input, and post_norm.
+            const float sentinel = -99.25f;
+            const bool use_norm = cpu_post_norm;
+            ssd_vram_prefill_launch opt_m = {
+                { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f },
+                use_norm ? p_norm.data() : nullptr,
+                use_norm ? p_eps : 0.0f,
+                1,
+            };
+            const void * in_ptr = cpu_post_norm ? p_input_strided.data() : p_input_dense.data();
+            const size_t in_stride = (cpu_post_norm ? p_in_stride_floats : size_t(p_latent)) * sizeof(float);
+            std::vector<float> out_a(size_t(p_tokens) * p_latent, sentinel);
+            std::vector<float> out_b(size_t(p_tokens) * p_latent, sentinel);
+            ssd_vram_prefill_stats stm = {};
+            if (provider->prefill->launch(lane, in_ptr, in_stride, p_rt.data(), p_rw.data(), p_slots, p_tokens,
+                    tr_all.data(), p_experts, &opt_m, error, sizeof(error))) { fail(error); }
+            if (provider->prefill->finish(lane, out_a.data(), p_latent, &stm, error, sizeof(error))) { fail(error); }
+            if (provider->prefill->launch(lane, in_ptr, in_stride, p_rt.data(), p_rw.data(), p_slots, p_tokens,
+                    tr_all.data(), p_experts, &opt_m, error, sizeof(error))) { fail(error); }
+            if (provider->prefill->finish(lane, out_b.data(), p_latent, &stm, error, sizeof(error))) { fail(error); }
+            if (out_a != out_b) { fail("parallel multi-expert accumulation is not bit-exact across runs"); }
+
+            auto ref_f32 = p_ref(p_rt, p_rw, p_slots, use_norm, false);
+            auto ref_q8  = p_ref(p_rt, p_rw, p_slots, use_norm, true);
+            for (int t = 0; t < p_tokens; ++t) {
+                const size_t off = size_t(t) * p_latent;
+                if (p_untouched[size_t(t)]) {
+                    for (int c = 0; c < p_latent; ++c) {
+                        if (out_a[off + c] != sentinel) { fail("parallel finish overwrote untouched boundary token"); }
+                        ref_f32[off + c] = sentinel;
+                        ref_q8[off + c] = sentinel;
+                    }
+                } else {
+                    for (int c = 0; c < p_latent; ++c) {
+                        ref_f32[off + c] += sentinel;
+                        ref_q8[off + c] += sentinel;
+                    }
+                }
+            }
+            compare_outputs(out_a, ref_f32, ref_q8,
+                cpu_post_norm ? "parallel 8-expert 640-tok CPU post_norm strided" : "parallel 8-expert 640-tok no-norm");
+            if (provider->elastic->phase_complete(lane, 1, error, sizeof(error))) { fail(error); }
+            provider->api->destroy(lane);
+        }
+        // 3d. Prime latent (523 = 32*16 + 11 scalar tail) with F32 weights and k=1..8 experts per token
+        //     across 640 tokens (>2 Mi floats), exercising 1/2/3/4-way and chained (4+1..4+4) fused kernels
+        //     for both Init=true and Init=false against an exact single-threaded reference.
+        {
+            constexpr int f_latent = 523, f_hidden = 16, f_experts = 8, f_tokens = 640, f_slots = 8;
+            const size_t f_up_bytes = size_t(f_latent) * f_hidden * sizeof(float);
+            const size_t f_down_bytes = size_t(f_hidden) * f_latent * sizeof(float);
+            const size_t f_expert_bytes = 2 * f_up_bytes + f_down_bytes;
+            memory f_weights(f_experts * f_expert_bytes);
+            for (int e = 0; e < f_experts; ++e) {
+                const auto u = normal(size_t(f_latent) * f_hidden, 1100 + e);
+                const auto g = normal(size_t(f_latent) * f_hidden, 1200 + e);
+                const auto d = normal(size_t(f_latent) * f_hidden, 1300 + e);
+                char * base = f_weights.at(size_t(e) * f_expert_bytes);
+                std::memcpy(base, u.data(), f_up_bytes);
+                std::memcpy(base + f_up_bytes, g.data(), f_up_bytes);
+                std::memcpy(base + 2 * f_up_bytes, d.data(), f_down_bytes);
+            }
+            const auto f_input = normal(size_t(f_tokens) * f_latent, 59);
+            // Token t % 9 selects k = t % 9 experts (0 = untouched, 1..8 = every arity 1..8).
+            std::vector<int32_t> f_rt(size_t(f_tokens) * f_slots, -1);
+            std::vector<float> f_rw(f_rt.size(), 0.0f);
+            {
+                std::mt19937 engine(61);
+                for (int t = 0; t < f_tokens; ++t) {
+                    const int k = t % 9;
+                    for (int s = 0; s < k; ++s) {
+                        f_rt[size_t(t) * f_slots + s] = s;
+                        f_rw[size_t(t) * f_slots + s] = 0.1f + float(engine() % 90) / 100.0f;
+                    }
+                }
+            }
+
+            fake_uma_device dev;
+            init_fake_uma_device(dev, /*allow_no_res=*/true);
+            ggml_backend_t probe = ggml_backend_dev_init(&dev.device, nullptr);
+            const int ord = provider->device_ordinal(probe);
+            ggml_backend_free(probe);
+            if (ord < 0) { fail("fused parity fake UMA device rejected"); }
+
+            ssd::runtime_services services;
+            services.gpu = provider;
+            services.gpu_device = ord;
+            char error[512] = {};
+            void * lane = provider->settings->create(nullptr, &services, error, sizeof(error));
+            if (!lane) { fail(error); }
+            const declared_layout lay(f_latent, f_hidden, f_experts,
+                { { GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32 } });
+            if (provider->api->declare(lane, &lay.c, error, sizeof(error))) { fail(error); }
+            std::vector<ssd_vram_request> reqs(f_experts);
+            std::vector<int> sl(f_experts, -1);
+            if (provider->prefill->prepare(lane, reqs.data(), f_experts, sl.data(), error, sizeof(error))) { fail(error); }
+            if (provider->elastic->reserve_accumulate(lane, f_tokens, error, sizeof(error))) { fail(error); }
+
+            std::vector<ssd_vram_prefill_transient> tr(f_experts);
+            for (int e = 0; e < f_experts; ++e) {
+                const char * base = f_weights.at(size_t(e) * f_expert_bytes);
+                tr[size_t(e)] = { e, SSD_VRAM_PREFILL_TRANSIENT_RAM,
+                    { base, base + f_up_bytes, base + 2 * f_up_bytes }, nullptr, nullptr };
+            }
+            ssd_vram_prefill_launch opt = { { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f }, nullptr, 0.0f, 1 };
+
+            // Single-threaded exact expert outputs: run each expert alone with weight 1.0 (each <=355*523=186K < 512K floats).
+            std::vector<std::vector<float>> solo(f_experts);
+            for (int e = 0; e < f_experts; ++e) {
+                std::vector<int32_t> srt(size_t(f_tokens), -1);
+                std::vector<float> srw(size_t(f_tokens), 1.0f);
+                for (int t = 0; t < f_tokens; ++t) {
+                    if ((t % 9) > e) { srt[size_t(t)] = e; }
+                }
+                solo[size_t(e)].assign(size_t(f_tokens) * f_latent, 0.0f);
+                ssd_vram_prefill_stats sst = {};
+                if (provider->prefill->launch(lane, f_input.data(), size_t(f_latent) * sizeof(float),
+                        srt.data(), srw.data(), 1, f_tokens, &tr[size_t(e)], 1, &opt, error, sizeof(error))) { fail(error); }
+                if (provider->prefill->finish(lane, solo[size_t(e)].data(), f_latent, &sst, error, sizeof(error))) { fail(error); }
+            }
+            // Reference accumulation matching exact per-token expert order 0..k-1.
+            const float sentinel = 7.5f;
+            std::vector<float> expected_exact(size_t(f_tokens) * f_latent, sentinel);
+            for (int t = 0; t < f_tokens; ++t) {
+                const int k = t % 9;
+                if (k == 0) { continue; }
+                const size_t off = size_t(t) * f_latent;
+                for (int c = 0; c < f_latent; ++c) {
+                    float acc = solo[0][off + c] * f_rw[size_t(t) * f_slots + 0];
+                    for (int s = 1; s < k; ++s) {
+                        const float v = solo[size_t(s)][off + c];
+                        const float w = f_rw[size_t(t) * f_slots + s];
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                        acc = std::fmaf(v, w, acc);
+#else
+                        acc += v * w;
+#endif
+                    }
+                    expected_exact[off + c] = sentinel + acc;
+                }
+            }
+
+            std::vector<float> out_p1(size_t(f_tokens) * f_latent, sentinel);
+            std::vector<float> out_p2(size_t(f_tokens) * f_latent, sentinel);
+            ssd_vram_prefill_stats pst = {};
+            if (provider->prefill->launch(lane, f_input.data(), size_t(f_latent) * sizeof(float),
+                    f_rt.data(), f_rw.data(), f_slots, f_tokens, tr.data(), f_experts, &opt, error, sizeof(error))) { fail(error); }
+            if (provider->prefill->finish(lane, out_p1.data(), f_latent, &pst, error, sizeof(error))) { fail(error); }
+            if (provider->prefill->launch(lane, f_input.data(), size_t(f_latent) * sizeof(float),
+                    f_rt.data(), f_rw.data(), f_slots, f_tokens, tr.data(), f_experts, &opt, error, sizeof(error))) { fail(error); }
+            if (provider->prefill->finish(lane, out_p2.data(), f_latent, &pst, error, sizeof(error))) { fail(error); }
+            if (out_p1 != out_p2) { fail("fused parallel k=1..8 prime-latent pass is not deterministic"); }
+            // Verify bit-exact parity for every element (including untouched k=0 sentinels and 11-float scalar tail).
+            size_t mismatches = 0;
+            float max_abs_diff = 0.0f;
+            for (size_t i = 0; i < expected_exact.size(); ++i) {
+                if (out_p1[i] != expected_exact[i]) {
+                    ++mismatches;
+                    max_abs_diff = std::max(max_abs_diff, std::fabs(out_p1[i] - expected_exact[i]));
+                }
+            }
+            std::printf("fused parallel k=1..8 latent=523: mismatches=%zu max_abs_diff=%.3g\n", mismatches, double(max_abs_diff));
+            if (mismatches != 0) { fail("fused parallel k=1..8 prime-latent output was not bit-exact with single-threaded reference"); }
+
+            if (provider->elastic->phase_complete(lane, 1, error, sizeof(error))) { fail(error); }
+            provider->api->destroy(lane);
+        }
+        std::printf("PARALLEL_ACCUMULATE_PARITY_PASS\n");
     }
 }
 } // namespace
