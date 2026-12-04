@@ -452,6 +452,36 @@ void test_expected_cpu_lookup_bounded(ggml_backend_t cpu, bool uma) {
     ggml_free(ctx);
 }
 
+// The same GET_ROWS graph feeds a GPU consumer. Only a size-reducing lookup
+// in an SSD-backed view should move to the CPU; an explicit placement wins.
+void test_spill_gather(ggml_backend_t cpu, ggml_backend_buffer_usage usage, int rows, bool pin_gpu, bool expect_cpu) {
+    mock_gpu_state gpu;
+    init_mock_gpu(gpu, cpu, false, GGML_OP_NONE);
+    ggml_backend_t backends[] = { &gpu.backend, cpu };
+    auto * sched = ggml_backend_sched_new(backends, nullptr, 2, 128, false, true);
+    auto * ctx = ggml_init({ggml_tensor_overhead()*16 + ggml_graph_overhead(), nullptr, true});
+    auto * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, 64);
+    auto * buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), ggml_nbytes(cache));
+    ggml_backend_tensor_alloc(buf, cache, ggml_backend_buffer_get_base(buf));
+    ggml_backend_buffer_set_usage(buf, usage);
+    auto * view = ggml_view_2d(ctx, cache, 16, 32, cache->nb[1], cache->nb[1]);
+    auto * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows);
+    auto * gather = ggml_get_rows(ctx, view, ids);
+    auto * out = ggml_scale(ctx, gather, 0.5f);
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    ggml_backend_sched_set_tensor_backend(sched, out, &gpu.backend);
+    if (pin_gpu) {
+        ggml_backend_sched_set_tensor_backend(sched, gather, &gpu.backend);
+    }
+    check(ggml_backend_sched_alloc_graph(sched, graph), "allocate spill gather graph");
+    check(ggml_backend_sched_get_tensor_backend(sched, gather) == (expect_cpu ? cpu : &gpu.backend),
+            "spill gather execution backend");
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+}
+
 } // namespace
 
 int main() {
@@ -465,7 +495,12 @@ int main() {
     test_expected_cpu_lookup_bounded(cpu, false);
     test_expected_cpu_lookup_bounded(cpu, true);
 
+    test_spill_gather(cpu, GGML_BACKEND_BUFFER_USAGE_SSD_KV, 2, false, true);
+    test_spill_gather(cpu, GGML_BACKEND_BUFFER_USAGE_SSD_KV, 32, false, false);
+    test_spill_gather(cpu, GGML_BACKEND_BUFFER_USAGE_SSD_KV, 2, true, false);
+    test_spill_gather(cpu, GGML_BACKEND_BUFFER_USAGE_ANY, 2, false, false);
+
     ggml_backend_free(cpu);
-    std::printf("PASS: test-sched-gpu-splits (6/6)\n");
+    std::printf("PASS: test-sched-gpu-splits\n");
     return 0;
 }

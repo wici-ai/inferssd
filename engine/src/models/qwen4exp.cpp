@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Graph ported from llama.cpp 2e0d86bebc, with packed projections from 9581154a22.
 #include "models.h"
-#include "qwen4exp-spill.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
@@ -420,10 +419,6 @@ ggml_tensor * llm_build_qwen4exp::build_qsa_sel(
 
     // pool only the blocks this ubatch completes or regroups
     ggml_tensor * rows = kpool_cache.gather_keys(inp_kpool->new_pool_idxs);
-    const bool gather_on_host = n_tokens == 1 && ggml_backend_tensor_is_ssd_kv(rows->src[0]);
-    if (gather_on_host) {
-        ggml_backend_sched_set_tensor_backend(sched, rows, backend_cpu);
-    }
     rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
 
     // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
@@ -446,11 +441,6 @@ ggml_tensor * llm_build_qwen4exp::build_qsa_sel(
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-    if (gather_on_host) {
-        // The source views span the entire mapped index cache. Only the rows
-        // returned by GET_ROWS should cross to the device that scores them.
-        ggml_backend_sched_set_tensor_backend(sched, pooled, backend_cpu);
-    }
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
 
@@ -596,17 +586,6 @@ ggml_tensor * llm_build_qwen4exp::build_attn_qsa(
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
-
-    // Keep the same sparse Flash Attention kernel and reduction order as the full cache.
-    // CUDA dispatches it when at most half of the input positions can be visible.
-    const int64_t capacity = GGML_PAD(2*n_sel, 256);
-    if (n_tokens == 1 && k->ne[3] == 1 && capacity < k->ne[2] && cparams.flash_attn &&
-            k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && sel->type == GGML_TYPE_F16 &&
-            ggml_is_contiguous(k) && ggml_is_contiguous(v) && ggml_is_contiguous(sel) &&
-            ggml_backend_tensor_is_ssd_kv(k) && ggml_backend_tensor_is_ssd_kv(v)) {
-        ggml_tensor * packed = qwen4_build_spilled_kv_rows(ctx0, capacity, k, v, sel);
-        ggml_backend_sched_set_tensor_backend(sched, packed, backend_cpu);
-    }
 
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];

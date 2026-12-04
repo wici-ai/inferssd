@@ -1,4 +1,5 @@
 #include "ggml-vulkan.h"
+#include "ggml-attn-sparse.h"
 #include "gpu/graph-lane.h"
 #include "vulkan-vram-tier.h"
 #include <vulkan/vulkan_core.h>
@@ -7511,7 +7512,7 @@ static uint64_t ggml_vk_node_flops(const ggml_tensor * node) {
     case GGML_OP_FLASH_ATTN_EXT: {
         const int64_t kv = node->src[1]->ne[1];
         const int32_t n_kv_max = ggml_get_op_params_i32(node, 4);
-        const uint64_t eff_kv = (node->src[3] && n_kv_max > 0 && kv >= 64 && (int64_t) n_kv_max * 2 <= kv)
+        const uint64_t eff_kv = (node->src[3] && n_kv_max > 0 && kv >= ggml_flash_attn_sparse_min_kv(n_kv_max))
             ? (uint64_t) n_kv_max
             : (uint64_t) kv;
         return 2ULL * (uint64_t) node->src[0]->ne[1] * eff_kv *
@@ -9877,7 +9878,7 @@ static uint32_t ggml_vk_flash_attn_sparse_n_kv_max(const vk_device & device, con
     }
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
     const int64_t kv = k->ne[1];
-    if (n_kv_max <= 0 || kv < 64 || (int64_t) n_kv_max * 2 > kv) {
+    if (n_kv_max <= 0 || kv < ggml_flash_attn_sparse_min_kv(n_kv_max)) {
         return 0;
     }
     if (mask->ne[0] != kv || !ggml_is_contiguous(mask)) {

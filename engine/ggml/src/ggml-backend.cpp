@@ -1095,6 +1095,13 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
             continue;
         }
         const enum ggml_backend_dev_type type = ggml_backend_dev_type(ggml_backend_get_device(sched->backends[src_backend_id]));
+        // Read a mapped KV table on its supported host backend when transferring
+        // the gathered rows is cheaper than staging the source view (including its strides).
+        if (i == 0 && tensor->op == GGML_OP_GET_ROWS && buffer->usage == GGML_BACKEND_BUFFER_USAGE_SSD_KV &&
+                ggml_nbytes(tensor) < ggml_nbytes(src)) {
+            SET_CAUSE(tensor, "1.spill_rows");
+            return src_backend_id;
+        }
         if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
             SET_CAUSE(tensor, "1.cache%d", i);
             return src_backend_id;

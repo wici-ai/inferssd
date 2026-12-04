@@ -1,4 +1,5 @@
 #include "llama-graph.h"
+#include "llama-attn-spill.h"
 
 #include "llama-impl.h"
 #include "llama-kimi-compat.h"
@@ -2664,6 +2665,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il) const {
     const bool v_trans = v->nb[1] > v->nb[2];
+    const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
+    GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
+    if (use_flash_attn && n_kv_max > 0 && q->ne[2] == 1 && q->ne[3] == 1 && !v_trans) {
+        if (auto * packed = llm_build_spilled_kv_rows(ctx0, static_cast<int32_t>(n_kv_max), k, v, kq_mask)) {
+            ggml_backend_sched_set_tensor_backend(sched, packed, backend_cpu);
+        }
+    }
 
     // split the batch into streams if needed
     const auto n_stream = k->ne[3];
@@ -2676,7 +2684,6 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     ggml_tensor * cur;
 
-    const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
     if (use_flash_attn) {
         GGML_ASSERT(kq_b == nullptr && "Flash attention does not support KQ bias yet");
 
@@ -2704,7 +2711,6 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         cb(cur, LLAMA_TENSOR_NAME_FATTN, il);
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
-        GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         if (n_kv_max > 0) {
             // the mask keeps at most n_kv_max finite entries per query (sparse K/V set)
             ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
