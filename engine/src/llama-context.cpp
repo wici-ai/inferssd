@@ -3939,6 +3939,12 @@ public:
         memcpy(dst, read(size), size);
     }
 
+    void skip(size_t size) override {
+        if (size > 0) {
+            (void) read(size);
+        }
+    }
+
     size_t n_bytes() override {
         return size_read;
     }
@@ -3987,6 +3993,19 @@ public:
         temp_buffer.resize(size);
         read_to(temp_buffer.data(), size);
         return temp_buffer.data();
+    }
+
+    void skip(size_t size) override {
+        if (size == 0) {
+            return;
+        }
+        const size_t pos = file->tell();
+        const size_t total = file->size();
+        if (pos > total || size > total - pos) {
+            throw std::runtime_error("unexpectedly reached end of state");
+        }
+        file->seek(size, SEEK_CUR);
+        size_read += size;
     }
 
     size_t n_bytes() override {
@@ -4042,6 +4061,31 @@ public:
         temp_buffer.resize(size);
         read_to(temp_buffer.data(), size);
         return temp_buffer.data();
+    }
+
+    void skip(size_t size) override {
+        if (size == 0) {
+            return;
+        }
+        if (size > 1) {
+            const size_t step = size - 1;
+            if (step > size_t(std::numeric_limits<int64_t>::max())) {
+                throw std::runtime_error("cannot seek in state");
+            }
+#if defined(_WIN32)
+            const int rc = _fseeki64(fp, static_cast<int64_t>(step), SEEK_CUR);
+#else
+            const int rc = fseeko(fp, static_cast<off_t>(step), SEEK_CUR);
+#endif
+            if (rc != 0) {
+                throw std::runtime_error("cannot seek in state");
+            }
+        }
+        uint8_t tail = 0;
+        if (std::fread(&tail, 1, 1, fp) != 1) {
+            throw std::runtime_error("unexpectedly reached end of state");
+        }
+        size_read += size;
     }
 
     size_t n_bytes() override {

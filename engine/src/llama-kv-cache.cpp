@@ -2414,6 +2414,79 @@ void llama_kv_cache::state_admit(const llama_state_rows & rows, llama_seq_id des
     reserve_state_cells(dest, it->second);
 }
 
+bool llama_kv_cache::can_skip_mtp_layer() const {
+    return model.arch == LLM_ARCH_QWEN4EXP && hparams.n_mtp == 0 && !layers.empty() && layers.back().v != nullptr;
+}
+
+void llama_kv_cache::state_check_data(llama_state_format_reader & io, uint32_t strm, uint32_t cell_count) const {
+    const uint32_t v_trans_expected = this->v_trans ? 1 : 0;
+    io.write(&v_trans_expected, sizeof(v_trans_expected));
+
+    const uint32_t saved_n_layer = io.next_u32();
+    const bool skip_mtp = can_skip_mtp_layer() && saved_n_layer == layers.size() + 1;
+    if (saved_n_layer != layers.size() && !skip_mtp) {
+        throw std::runtime_error("mismatched layer count");
+    }
+
+    auto check_k_layer = [&](const kv_layer & layer) {
+        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(layer.il);
+        const auto * k = layer.k_stream[strm];
+        const int32_t k_type_i = (int32_t) k->type;
+        const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        io.write(&k_type_i, sizeof(k_type_i));
+        io.write(&k_size_row, sizeof(k_size_row));
+        io.write_tensor(nullptr, 0, size_t(cell_count) * k_size_row);
+    };
+    for (const auto & layer : layers) {
+        check_k_layer(layer);
+    }
+    if (skip_mtp) {
+        // The MTP head appends one trailing full-attention layer with the last attention layer's geometry.
+        check_k_layer(layers.back());
+    }
+
+    if (!this->v_trans) {
+        auto check_v_layer = [&](const kv_layer & layer) {
+            const auto * v = layer.v_stream[strm];
+            if (!v) {
+                return;
+            }
+            const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(layer.il);
+            const int32_t v_type_i = (int32_t) v->type;
+            const uint64_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+            io.write(&v_type_i, sizeof(v_type_i));
+            io.write(&v_size_row, sizeof(v_size_row));
+            io.write_tensor(nullptr, 0, size_t(cell_count) * v_size_row);
+        };
+        for (const auto & layer : layers) {
+            check_v_layer(layer);
+        }
+        if (skip_mtp) {
+            check_v_layer(layers.back());
+        }
+    } else {
+        auto check_v_layer = [&](const kv_layer & layer) {
+            const auto * v = layer.v_stream[strm];
+            if (!v) {
+                return;
+            }
+            const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(layer.il);
+            const int32_t v_type_i = (int32_t) v->type;
+            const uint32_t v_size_el = ggml_type_size(v->type);
+            io.write(&v_type_i, sizeof(v_type_i));
+            io.write(&v_size_el, sizeof(v_size_el));
+            io.write(&n_embd_v_gqa, sizeof(n_embd_v_gqa));
+            io.write_tensor(nullptr, 0, size_t(n_embd_v_gqa) * cell_count * v_size_el);
+        };
+        for (const auto & layer : layers) {
+            check_v_layer(layer);
+        }
+        if (skip_mtp) {
+            check_v_layer(layers.back());
+        }
+    }
+}
+
 void llama_kv_cache::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
     GGML_UNUSED(flags);
     io.write(&n_stream, sizeof(n_stream));
@@ -2432,8 +2505,7 @@ void llama_kv_cache::state_check(llama_state_format_reader & io, llama_state_seq
         }
         io.note_rows(this, cells);
         io.cells(cells, 1, has_cell_ext() ? sizeof(llama_kv_cell_ext) : 0);
-        // One logical range has the same byte layout as the writer's possibly fragmented ranges.
-        state_write_data(io, { s, { { 0, cells } } });
+        state_check_data(io, s, cells);
     }
 }
 
@@ -2825,7 +2897,8 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     io.read_to(&v_trans, sizeof(v_trans));
     io.read_to(&n_layer, sizeof(n_layer));
 
-    if (n_layer != layers.size()) {
+    const bool skip_mtp = can_skip_mtp_layer() && n_layer == layers.size() + 1;
+    if (n_layer != layers.size() && !skip_mtp) {
         LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, (uint32_t) layers.size());
         return false;
     }
@@ -2881,6 +2954,28 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
     }
 
+    if (skip_mtp) {
+        const auto & ref = layers.back();
+        const auto * k = ref.k_stream[strm];
+        int32_t k_type_i_ref;
+        io.read_to(&k_type_i_ref, sizeof(k_type_i_ref));
+        const int32_t k_type_i = (int32_t) k->type;
+        if (k_type_i != k_type_i_ref) {
+            LLAMA_LOG_ERROR("%s: mismatched trailing MTP key type (%d != %d)\n", __func__, k_type_i, k_type_i_ref);
+            return false;
+        }
+        uint64_t k_size_row_ref;
+        io.read_to(&k_size_row_ref, sizeof(k_size_row_ref));
+        const size_t k_size_row = ggml_row_size(k->type, hparams.n_embd_k_gqa(ref.il));
+        if (k_size_row != k_size_row_ref) {
+            LLAMA_LOG_ERROR("%s: mismatched trailing MTP key row size (%zu != %zu)\n", __func__, k_size_row, (size_t) k_size_row_ref);
+            return false;
+        }
+        if (cell_count) {
+            io.skip(size_t(cell_count) * k_size_row);
+        }
+    }
+
     if (!this->v_trans) {
         for (const auto & layer : layers) {
             const uint32_t il = layer.il;
@@ -2922,6 +3017,27 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                         ggml_backend_tensor_set(v, (const char*)src + i * v_size_row, dst_offset, v_size_row);
                     }
                 }
+            }
+        }
+        if (skip_mtp) {
+            const auto & ref = layers.back();
+            const auto * v = ref.v_stream[strm];
+            int32_t v_type_i_ref;
+            io.read_to(&v_type_i_ref, sizeof(v_type_i_ref));
+            const int32_t v_type_i = (int32_t) v->type;
+            if (v_type_i != v_type_i_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched trailing MTP value type (%d != %d)\n", __func__, v_type_i, v_type_i_ref);
+                return false;
+            }
+            uint64_t v_size_row_ref;
+            io.read_to(&v_size_row_ref, sizeof(v_size_row_ref));
+            const size_t v_size_row = ggml_row_size(v->type, hparams.n_embd_v_gqa(ref.il));
+            if (v_size_row != v_size_row_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched trailing MTP value row size (%zu != %zu)\n", __func__, v_size_row, (size_t) v_size_row_ref);
+                return false;
+            }
+            if (cell_count) {
+                io.skip(size_t(cell_count) * v_size_row);
             }
         }
     } else {
@@ -2980,6 +3096,34 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                         }
                     }
                 }
+            }
+        }
+        if (skip_mtp) {
+            const auto & ref = layers.back();
+            const auto * v = ref.v_stream[strm];
+            const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(ref.il);
+            int32_t v_type_i_ref;
+            io.read_to(&v_type_i_ref, sizeof(v_type_i_ref));
+            const int32_t v_type_i = (int32_t) v->type;
+            if (v_type_i != v_type_i_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched trailing MTP value type (%d != %d)\n", __func__, v_type_i, v_type_i_ref);
+                return false;
+            }
+            uint32_t v_size_el_ref;
+            io.read_to(&v_size_el_ref, sizeof(v_size_el_ref));
+            const size_t v_size_el = ggml_type_size(v->type);
+            if (v_size_el != v_size_el_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched trailing MTP value element size (%zu != %zu)\n", __func__, v_size_el, (size_t) v_size_el_ref);
+                return false;
+            }
+            uint32_t n_embd_v_gqa_ref;
+            io.read_to(&n_embd_v_gqa_ref, sizeof(n_embd_v_gqa_ref));
+            if (n_embd_v_gqa != n_embd_v_gqa_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched trailing MTP GQA embedding size (%u != %u)\n", __func__, n_embd_v_gqa, n_embd_v_gqa_ref);
+                return false;
+            }
+            if (cell_count) {
+                io.skip(size_t(n_embd_v_gqa) * cell_count * v_size_el);
             }
         }
     }

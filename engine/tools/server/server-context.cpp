@@ -13,6 +13,7 @@
 #include "common.h"
 #include "ggml-cpu.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -1153,14 +1154,29 @@ private:
     // What a prefix cache that another server made depends on besides its tokens: the model, by the sizes and
     // headers of its files, not where they are or when they were written, plus any non-default runtime settings.
     // Not the build: a prefix cache is published for the builds that compute it the same, up to rounding.
+    // An optional MTP head is recorded separately (|mtp=<id>) after the model description so a non-MTP server
+    // can reuse an MTP prefix cache by skipping the trailing MTP state, and an MTP server can reuse an MTP
+    // prefix cache made with any quantization of the head for the same base model.
     std::string prefix_cache_fingerprint() const {
-        const std::string files = server_model_files_identity(params_base.model.get_paths());
+        const std::string files = server_model_files_identity(params_base.model.get_base_paths());
         if (files.empty()) {
             return "";
         }
         char desc[256];
         llama_model_desc(model, desc, sizeof(desc));
-        return "prefix-cache 1|" + prompt_cache_settings() + files + "|" + desc;
+        std::string fp = "prefix-cache 1|" + prompt_cache_settings() + files + "|" + desc;
+        if (llama_model_has_mtp(model)) {
+            if (!params_base.model.mtp_path.empty()) {
+                const std::string mtp = server_model_files_identity({ params_base.model.mtp_path });
+                if (mtp.empty()) {
+                    return "";
+                }
+                fp += "|mtp=" + mtp;
+            } else {
+                fp += "|mtp=embedded";
+            }
+        }
+        return fp;
     }
 
     void slot_save_and_clear(server_slot & slot) {

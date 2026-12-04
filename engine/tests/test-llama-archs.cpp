@@ -274,6 +274,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK, uint32_t(8));
         // without this the QSA layers fall back to dense and go uncovered
         ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>(n_block, 4));
+        if (n_nextn > 0) {
+            std::vector<uint8_t> rec(n_block, 0);
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                rec[il] = ((il + 1) % 2 != 0) ? 1 : 0;
+            }
+            const LLM_KV kv(arch);
+            gguf_set_arr_data(ms.gguf_ctx, kv(LLM_KV_ATTENTION_RECURRENT_LAYERS).c_str(),
+                              GGUF_TYPE_BOOL, rec.data(), rec.size());
+        }
     }
 
     if (arch == LLM_ARCH_DEEPSEEK41) {
@@ -1244,6 +1253,108 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
                 const bool trunc_invalid = llama_ssd_state_admit(dst.get(), 0, nullptr, truncated.data(), truncated.size(), flags) ==
                                            LLAMA_SSD_STATE_INVALID;
                 ok = ok && admitted && wrong_flags && trunc_invalid;
+            }
+
+            // Verify that a qwen4exp state saved with MTP restores identically into a non-MTP context
+            // (both full state and PARTIAL_ONLY checkpoint, and both flash-attn on/off), while a
+            // non-MTP state is rejected by an MTP context.
+            gguf_context_ptr gguf_mtp = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, n_ctx, 1);
+            auto fill_by_name = [](struct ggml_tensor * t, void * ud) {
+                uint64_t h = 1469598103934665603ULL ^ *(const size_t *) ud;
+                for (const char * p = t->name; *p; ++p) {
+                    h ^= (uint8_t) *p;
+                    h *= 1099511628211ULL;
+                }
+                size_t s = (size_t) h;
+                set_tensor_data(t, &s);
+            };
+            size_t mtp_seed = seed;
+            llama_model_params mp_base = model_params;
+            mp_base.mtp = false;
+            llama_model_params mp_mtp = model_params;
+            mp_mtp.mtp = true;
+            llama_model_ptr m_base(llama_model_init_from_user(gguf_mtp.get(), fill_by_name, &mtp_seed, mp_base));
+            llama_model_ptr m_mtp(llama_model_init_from_user(gguf_mtp.get(), fill_by_name, &mtp_seed, mp_mtp));
+            if (!m_base || !m_mtp || m_base->hparams.n_mtp != 0 || m_mtp->hparams.n_mtp != 1) {
+                throw std::runtime_error("failed to create qwen4exp base/MTP models");
+            }
+            for (const llama_flash_attn_type fa : { LLAMA_FLASH_ATTN_TYPE_ENABLED, LLAMA_FLASH_ATTN_TYPE_DISABLED }) {
+                auto make_pair_ctx = [&](llama_model * m) {
+                    llama_context_params cp = llama_context_default_params();
+                    cp.n_ctx           = n_ctx;
+                    cp.n_batch         = 512;
+                    cp.n_ubatch        = 512;
+                    cp.n_seq_max       = 1;
+                    cp.flash_attn_type = fa;
+                    cp.n_threads       = KEEP_TEST_THREADS;
+                    cp.n_threads_batch = KEEP_TEST_THREADS;
+                    llama_context_ptr c(llama_init_from_model(m, cp));
+                    if (!c) {
+                        throw std::runtime_error("failed to create qwen4exp compat context");
+                    }
+                    return c;
+                };
+                auto c_mtp_src  = make_pair_ctx(m_mtp.get());
+                auto c_mtp_dst  = make_pair_ctx(m_mtp.get());
+                auto c_base_ref = make_pair_ctx(m_base.get());
+                auto c_base_dst = make_pair_ctx(m_base.get());
+
+                decode_at(c_mtp_src.get(), tokens, pos_index, 0, 32);
+                const auto mtp_cp32 = seq_state(c_mtp_src.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                decode_at(c_mtp_src.get(), tokens, pos_index, 32, 64);
+                const auto mtp_full64 = seq_state(c_mtp_src.get(), 0, 0);
+
+                decode_at(c_base_ref.get(), tokens, pos_index, 0, 32);
+                const auto base_cp32 = seq_state(c_base_ref.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                decode_at(c_base_ref.get(), tokens, pos_index, 32, 64);
+                const auto base_full64 = seq_state(c_base_ref.get(), 0, 0);
+                const auto ref_logits  = decode_at(c_base_ref.get(), tokens, pos_index, 64, 65);
+
+                // Non-MTP admits and restores full MTP state bit-identically, producing matching logits.
+                const bool admit_full = llama_ssd_state_admit(c_base_dst.get(), 0, nullptr, mtp_full64.data(), mtp_full64.size(), 0) ==
+                                        LLAMA_SSD_STATE_ADMITTED;
+                const bool set_full   = llama_state_seq_set_data_ext(c_base_dst.get(), mtp_full64.data(), mtp_full64.size(), 0, 0) ==
+                                        mtp_full64.size();
+                const bool full_exact = seq_state(c_base_dst.get(), 0, 0) == base_full64;
+                const auto got_full_logits = decode_at(c_base_dst.get(), tokens, pos_index, 64, 65);
+                float full_max_diff = 0.0f;
+                for (size_t i = 0; i < ref_logits.size(); ++i) {
+                    full_max_diff = std::max(full_max_diff, std::fabs(got_full_logits[i] - ref_logits[i]));
+                }
+                const bool full_logits_ok = full_max_diff < 1e-5f;
+
+                // Non-MTP restores PARTIAL_ONLY MTP checkpoint (at 32), trims KV to 32, replays 32..65 -> identical logits.
+                const bool admit_cp  = llama_ssd_state_admit(c_base_dst.get(), 0, nullptr, mtp_cp32.data(), mtp_cp32.size(),
+                                                             LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == LLAMA_SSD_STATE_ADMITTED;
+                const bool set_cp    = llama_state_seq_set_data_ext(c_base_dst.get(), mtp_cp32.data(), mtp_cp32.size(), 0,
+                                                                    LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == mtp_cp32.size();
+                const bool cp_exact  = seq_state(c_base_dst.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == base_cp32;
+                const bool trimmed32 = llama_memory_seq_rm(llama_get_memory(c_base_dst.get()), 0, 32, -1);
+                decode_at(c_base_dst.get(), tokens, pos_index, 32, 64);
+                const auto got_cp_logits = decode_at(c_base_dst.get(), tokens, pos_index, 64, 65);
+                float max_diff = 0.0f;
+                for (size_t i = 0; i < ref_logits.size(); ++i) {
+                    max_diff = std::max(max_diff, std::fabs(got_cp_logits[i] - ref_logits[i]));
+                }
+                const bool cp_logits_ok = max_diff < 1e-5f;
+
+                // MTP context rejects non-MTP full and partial states.
+                const bool reject_base_full =
+                    llama_ssd_state_admit(c_mtp_dst.get(), 0, nullptr, base_full64.data(), base_full64.size(), 0) == LLAMA_SSD_STATE_INVALID &&
+                    llama_state_seq_set_data_ext(c_mtp_dst.get(), base_full64.data(), base_full64.size(), 0, 0) == 0;
+                const bool reject_base_cp =
+                    llama_ssd_state_admit(c_mtp_dst.get(), 0, nullptr, base_cp32.data(), base_cp32.size(),
+                                          LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == LLAMA_SSD_STATE_INVALID &&
+                    llama_state_seq_set_data_ext(c_mtp_dst.get(), base_cp32.data(), base_cp32.size(), 0,
+                                                 LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0;
+
+                const bool fa_ok = admit_full && set_full && full_exact && full_logits_ok &&
+                                   admit_cp && set_cp && cp_exact && trimmed32 && cp_logits_ok &&
+                                   reject_base_full && reject_base_cp;
+                printf("qwen4exp MTP->base (fa=%d): full=%d/%d full_exact=%d full_max_diff=%.3e cp=%d/%d cp_exact=%d trim=%d max_diff=%.3e reject_base=%d/%d\n",
+                       (int) fa, admit_full, set_full, full_exact, full_max_diff,
+                       admit_cp, set_cp, cp_exact, trimmed32, max_diff, reject_base_full, reject_base_cp);
+                ok = ok && fa_ok;
             }
             // Its indexer follows the bounded export. Its model graph does not keep an in-batch state.
             failures += ok ? 0 : 1;

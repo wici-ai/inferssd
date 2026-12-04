@@ -618,9 +618,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         common_params_handle_model(params.vocoder.model,             params.hf_token, params.offline);
     }
 
-    // An MTP head is part of the model: a head file is one of the model's files (an extra shard), not a draft model.
+    // An MTP head is part of the model: loaded as an extra shard via model.mtp_path so prefix-cache
+    // fingerprints can identify the base model files separately from the optional MTP head.
     if (params.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP && !params.speculative.draft.mparams.path.empty()) {
-        params.model.shards.push_back(params.speculative.draft.mparams.path);
+        params.model.mtp_path = params.speculative.draft.mparams.path;
         params.speculative.draft.mparams = {};
     }
 

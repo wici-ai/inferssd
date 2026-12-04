@@ -298,15 +298,24 @@ struct common_params_model {
     std::string hf_file     = ""; // HF file                                                // NOLINT
     std::string docker_repo = ""; // Docker repo                                            // NOLINT
     std::string name        = ""; // in format <user>/<model>[:<tag>] (tag is optional)     // NOLINT
+    std::string mtp_path    = ""; // optional MTP head file loaded as an extra shard        // NOLINT
 
     std::vector<std::string> shards;
 
-    std::vector<std::string> get_paths() const {
+    std::vector<std::string> get_base_paths() const {
         std::vector<std::string> paths = { path };
         for (const auto & shard : shards) {
             if (std::find(paths.begin(), paths.end(), shard) == paths.end()) {
                 paths.push_back(shard);
             }
+        }
+        return paths;
+    }
+
+    std::vector<std::string> get_paths() const {
+        std::vector<std::string> paths = get_base_paths();
+        if (!mtp_path.empty() && std::find(paths.begin(), paths.end(), mtp_path) == paths.end()) {
+            paths.push_back(mtp_path);
         }
         return paths;
     }

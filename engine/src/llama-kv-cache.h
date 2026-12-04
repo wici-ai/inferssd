@@ -443,6 +443,9 @@ private:
 
     void reserve_state_cells(llama_seq_id dest, uint32_t count);
 
+    bool can_skip_mtp_layer() const;
+
+    void state_check_data(llama_state_format_reader & io, uint32_t strm, uint32_t cell_count) const;
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
 

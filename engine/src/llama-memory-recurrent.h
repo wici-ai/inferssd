@@ -179,7 +179,7 @@ public:
     std::vector<ggml_tensor *> s_l;
 
 private:
-    //const llama_model & model;
+    const llm_arch        arch;
     const llama_hparams & hparams;
 
     const uint32_t n_seq_max = 1;
@@ -200,6 +200,10 @@ private:
     size_t size_r_bytes() const;
     size_t size_s_bytes() const;
 
+    uint32_t n_mtp_states() const;
+    bool     can_skip_mtp_state(uint32_t saved_n_mtp) const;
+
+    void state_check_data(llama_state_format_reader & io, uint32_t cell_count) const;
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
     void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,

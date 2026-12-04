@@ -17,13 +17,16 @@ computes the same values up to rounding, as a GPU and a CPU do, and the server t
 them between its own prompt passes. A prefix cache is a file of a server's prompt cache on disk, whose fingerprint
 is
 
-    prefix-cache 1|[settings=<hash>|]<size>:<header hash>,...|<model description>|<build>|adapter-cache=1
+    prefix-cache 1|[settings=<hash>|]<size>:<header hash>,...|<model description>[|mtp=<mtp id>]|<build>|adapter-cache=1
 
-with the size and an FNV-1a hash of the header (the metadata and the tensor list) of each file the model is loaded
-from, the other files of a split model included, and the build that saved it. A server takes a file of its own prompt
-cache only from its own build, and a prefix cache from any build: it compares the fingerprint up to the build. Where
-the files are and when they were written are not in it. A
-state saved with another layout (another KV type, or flash attention on where it was off) fails to restore; the
+with the size and an FNV-1a hash of the header (the metadata and the tensor list) of each base file the model is loaded
+from, the other files of a split model included, an optional `|mtp=<mtp id>` when an MTP head is loaded, and the build
+that saved it. A server takes a file of its own prompt cache only from its own build and exact MTP head, and a prefix
+cache from any build: it compares the base model fingerprint up to `|mtp=` / `|<build>`. For `qwen4exp`, a prefix
+cache saved with an MTP head serves both MTP servers (any MTP quantization of the same base model) and non-MTP servers
+(which validate and skip the trailing MTP KV layer and hidden state in both full states and partial checkpoints); a
+prefix cache saved without MTP is not used by an MTP server. Where the files are and when they were written are not in
+it. A state saved with another layout (another KV type, or flash attention on where it was off) fails to restore; the
 server then leaves that file and processes the prefix itself.
 
 The optional `settings=<hash>|` field binds runtime settings that change computed state values: GGUF metadata
