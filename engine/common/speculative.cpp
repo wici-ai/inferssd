@@ -859,11 +859,15 @@ struct common_speculative_state_dflash : public common_speculative_state {
             if (const float * lattice = llama_get_embeddings_nextn(ctx)) {
                 // Cumulative acceptance stopping along the greedy selector path:
                 // stop once P(accept >= i) = prod_{j<=i} p_j falls below p_min.
-                // Default p_min = 0.45 on real vocabularies (skip synthetic tiny unit tests);
-                // users can pass --spec-draft-p-min 0 to draft the full block unconditionally.
+                // Default p_min = 0.45 on real vocabularies (skip synthetic tiny unit tests),
+                // with a lower first-token floor (0.15) because draft cost is already sunk and
+                // verifying m=1 costs only ~3-10% more than m=0; pass --spec-draft-p-min 0 to disable.
                 const float p_min = params.draft.p_min_explicit
                         ? params.draft.p_min
                         : (vocab_n_tokens >= 1024 ? 0.45f : 0.0f);
+                const float p_min_first = params.draft.p_min_explicit
+                        ? p_min
+                        : (p_min > 0.0f ? std::min(p_min, 0.15f) : 0.0f);
                 int32_t predecessor = 0;
                 float p_cum = 1.0f;
                 for (int32_t i = 1; i <= count; ++i) {
@@ -876,7 +880,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
                             sum += std::exp(scores[k] - scores[predecessor]);
                         }
                         p_cum *= 1.0f / sum;
-                        if (p_cum < p_min) {
+                        if (p_cum < (i == 1 ? p_min_first : p_min)) {
                             break;
                         }
                     }
