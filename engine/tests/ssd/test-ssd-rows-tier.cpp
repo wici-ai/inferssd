@@ -115,9 +115,9 @@ const ssd::gpu::provider_v1 * serving_provider() {
         [](void *, const ssd_vram_request *, const void *, const void *, const void *, int, char *, size_t) { return 0; },
         tier_finish, [](void *, char *, size_t) { return 0; } };
     static const ssd_vram_residency_api residency = { 3, sizeof(ssd_vram_residency_api), tier_held };
-    static const ssd_vram_format_api format = { 6, sizeof(ssd_vram_format_api), tier_prepare, tier_launch,
-        tier_prepare_rows, tier_launch_rows, nullptr };
-    static const ssd_vram_prefill_api prefill = { 13, sizeof(ssd_vram_prefill_api),
+    static const ssd_vram_format_api format = { 5, sizeof(ssd_vram_format_api), tier_prepare, tier_launch,
+        tier_prepare_rows, tier_launch_rows };
+    static const ssd_vram_prefill_api prefill = { 12, sizeof(ssd_vram_prefill_api),
         [](void *, const ssd_vram_request *, int count, int * slots, char *, size_t) {
             std::fill(slots, slots + count, -1); return 0; },
         [](void *) { return 0; },
@@ -130,7 +130,7 @@ const ssd::gpu::provider_v1 * serving_provider() {
         [](void *, ssd_vram_prefill_lane *) {},
         [](void *, const int32_t *, int, char *, size_t) { return 0; },
         [](void *, int32_t, const void *, const void *, const void *, char *, size_t) { return 0; },
-        [](void *, int32_t, char *, size_t) { return 0; }, nullptr };
+        [](void *, int32_t, char *, size_t) { return 0; } };
     static const ssd_vram_elastic_api elastic = { 8, sizeof(ssd_vram_elastic_api),
         [](void *, int, char *, size_t) { return 0; }, [](void *, int, char *, size_t) { return 0; },
         [](void *, char *, size_t) { return 0; },

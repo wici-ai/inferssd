@@ -33,9 +33,6 @@
 #include <vector>
 
 extern "C" {
-bool   ssd_vram_decode_supports_q8_k(int up, int gate, int down);
-bool   ggml_cuda_moe_stream_quantize_q8k(const float *, void *, int64_t, cudaStream_t);
-bool   ggml_cuda_moe_stream_mmvq_q8k_dev(int, const void *, int, int, const void *, float *, cudaStream_t);
 bool   ggml_cuda_moe_stream_mmvq_supports(int type);
 bool   ggml_cuda_moe_stream_mm_supports(int type);
 void * ggml_cuda_moe_stream_mm_create(int device);
@@ -319,22 +316,6 @@ void run_type(void * mm, ggml_backend_t backend, ggml_type type, int64_t nrows, 
     const size_t after = ggml_cuda_moe_stream_mm_device_bytes(mm);
     require(after == reserved, std::string("the context grew after reserve: ") + std::to_string(reserved) + " -> " +
         std::to_string(after) + " bytes for " + ggml_type_name(type));
-    // A resident decode row must preserve the CPU operand and, on AVX2/FMA,
-    // its reduction order. A smaller product error can still change Hy4 routing.
-    if (compare_backend && ssd_vram_decode_supports_q8_k(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, GGML_TYPE_Q4_K)) {
-        const std::vector<float> row(x.begin(), x.begin() + ncols);
-        const auto ref = cpu_mul_mat(type, w, nrows, ncols, row, 1);
-        device_buffer operand(ggml_row_size(GGML_TYPE_Q8_K, ncols));
-        require(ggml_cuda_moe_stream_quantize_q8k(d_x.as<float>(), operand.p, ncols, stream), "Q8_K quantize");
-        require(ggml_cuda_moe_stream_mmvq_q8k_dev(type, d_w.p, int(nrows), int(ncols), operand.p, d_dst.as<float>(), stream),
-                "Q8_K matvec");
-        cuda(cudaStreamSynchronize(stream), "Q8_K matvec");
-        std::vector<float> result(ref.size());
-        cuda(cudaMemcpy(result.data(), d_dst.p, result.size() * sizeof(float), cudaMemcpyDeviceToHost), "Q8_K readback");
-        require(nmse(result, ref) < 1e-12, "Q8_K decode differs from CPU");
-        if (ggml_cpu_has_avx2() && ggml_cpu_has_fma()) { require(result == ref, "Q8_K decode reduction order"); }
-        ++t.checks;
-    }
     ++t.checks;
 }
 } // namespace

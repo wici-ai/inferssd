@@ -61,12 +61,6 @@ holds; zero sets no limit of its own, and a value below the starting size keeps
 the starting size. To keep part of a card for something else, set one of these
 rather than a smaller budget.
 
-Hy4-Flash IQ2_AH uses IQ2_XXS up/gate weights and Q4_K down weights.
-Its routed experts require Q8_K activations. The CUDA provider uses this
-encoding for resident decode experts. The CPU handles grouped prefill and
-expert work on providers that lack the required encoding. The usual
-`vram.budget` setting controls residency.
-
 `kv.spill_directory` accepts one existing local SSD directory. With a growable attention
 cache and one sequence, context fitting admits a larger logical window when the SSD
 has room for the cache and the original devices can stage the active layers. The

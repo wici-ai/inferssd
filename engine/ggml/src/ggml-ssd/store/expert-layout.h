@@ -8,8 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SSD_EXPERT_LAYOUT_VERSION 2
-enum ssd_expert_operand { SSD_EXPERT_OPERAND_NATIVE = 0, SSD_EXPERT_OPERAND_Q8_K };
+#define SSD_EXPERT_LAYOUT_VERSION 1
 enum { SSD_EXPERT_UP = 0, SSD_EXPERT_GATE = 1, SSD_EXPERT_DOWN = 2, SSD_EXPERT_ROLES = 3 };
 // A direct read starts and ends on this unit (platform::open_direct).
 #define SSD_EXPERT_READ_UNIT 4096u
@@ -22,10 +21,7 @@ struct ssd_expert_role {
     uint64_t bytes;     // one expert: row_bytes * rows
 };
 // The roles of one expert. Layers may differ in it (a quantization's mix), and so may gate from up within one.
-struct ssd_expert_format {
-    struct ssd_expert_role role[SSD_EXPERT_ROLES];
-    enum ssd_expert_operand operand;
-};
+struct ssd_expert_format { struct ssd_expert_role role[SSD_EXPERT_ROLES]; };
 struct ssd_expert_extent {
     int32_t fd;      // the direct-read descriptor of the role's file, borrowed from the source index
     uint64_t offset; // the role's first byte in that file
@@ -80,7 +76,7 @@ inline bool same_format(const ssd_expert_format & a, const ssd_expert_format & b
         const ssd_expert_role & x = a.role[r], & y = b.role[r];
         if (x.type != y.type || x.columns != y.columns || x.rows != y.rows) { return false; }
     }
-    return a.operand == b.operand;
+    return true;
 }
 // "up/down" types, "up/gate/down" where gate's type is not up's
 inline std::string format_name(const ssd_expert_format & f) {
@@ -103,11 +99,7 @@ inline const ssd_expert_layout & checked_layout(const ssd_expert_layout * layout
 // expert's every role is resolved in once.
 class expert_layout {
 public:
-    struct routed_layer {
-        int32_t id;
-        const ggml_tensor * role[SSD_EXPERT_ROLES];
-        ssd_expert_operand operand = SSD_EXPERT_OPERAND_NATIVE;
-    };
+    struct routed_layer { int32_t id; const ggml_tensor * role[SSD_EXPERT_ROLES]; };
 
     // layers in model order. Throws, naming the layer, when one cannot be streamed: a role that is not contiguous or
     // whose rows are not whole blocks of its type, another geometry than the first layer's, or an expert the index
@@ -124,7 +116,6 @@ public:
                 throw std::runtime_error(where + ": routed layers must be listed once, in model order");
             }
             ssd_expert_format f = {};
-            f.operand = in.operand;
             for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
                 const ggml_tensor * t = in.role[r];
                 if (!t || !ggml_is_contiguous(t) || t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[2] <= 0 || t->ne[3] != 1 ||

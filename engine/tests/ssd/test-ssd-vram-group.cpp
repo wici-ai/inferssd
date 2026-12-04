@@ -494,7 +494,7 @@ void run_numerics(fixture_inputs & inputs, size_t & checks, double & worst) {
 // make the GPU cheap move transients; the CPU still computes the experts the planner leaves it. mixed_layers: layer 1's
 // down is Q4_K and layer 2's Q5_K (Muse Q4_K_S), declared to the tier at load, both layers' residents in its one pool
 // and each pass over both layers on the one engine.
-void run_tier_lane(fixture_inputs & inputs, size_t & checks, double & worst, bool mixed_layers = false, bool qwen_q2 = false, bool hy4_operand = false) {
+void run_tier_lane(fixture_inputs & inputs, size_t & checks, double & worst, bool mixed_layers = false, bool qwen_q2 = false) {
     fixture f;
     f.type = GGML_TYPE_Q4_K; f.down_type = GGML_TYPE_Q5_K;
     if (mixed_layers) { f.layer_down_types[1] = GGML_TYPE_Q4_K; }
@@ -503,10 +503,6 @@ void run_tier_lane(fixture_inputs & inputs, size_t & checks, double & worst, boo
         f.type = GGML_TYPE_IQ3_XXS; f.down_type = GGML_TYPE_Q2_0;
         f.latent = 2560; f.hidden = 640;
         if (mixed_layers) { f.layer_down_types[1] = GGML_TYPE_IQ4_NL; }
-    }
-    if (hy4_operand) {
-        f.type = GGML_TYPE_IQ2_XXS; f.down_type = GGML_TYPE_Q4_K;
-        f.q8_k_layer = 1; // identical weight types in both layers; only one requires Q8_K
     }
     make_synthetic(f, 20261023);
     inputs.set("vram_budget", "0");
@@ -517,10 +513,7 @@ void run_tier_lane(fixture_inputs & inputs, size_t & checks, double & worst, boo
     inputs.set("tier.global", "1");
     inputs.set("vram_prefill", "1");
     inputs.set("tier.min_count", "0");
-    // This fixture exercises transient placement before any measurements. Its first pass must be
-    // compute-bound: with a slow drive prior, moving an expert cannot shorten the critical path.
-    inputs.set("place_costs", "cpu_fixed_us=5000,cpu_route_us=1500,gpu_fixed_us=1,gpu_route_us=0.01,"
-        "gpu_host_fixed_us=1,gpu_host_route_us=0.01");
+    inputs.set("place_costs", "gpu_fixed_us=1,gpu_route_us=0.01,gpu_host_fixed_us=1,gpu_host_route_us=0.01");
     auto mixed = make_sink(inputs, f, 8, 4);
     configure_cache(cpu.get(), 0, {1, 2}, f.experts);
     configure_cache(mixed.get(), 0, {1, 2}, f.experts);
@@ -594,11 +587,6 @@ void run_tier_lane(fixture_inputs & inputs, size_t & checks, double & worst, boo
                 (unsigned long long) gs.gpu_transient_experts, (unsigned long long) gs.gpu_ssd_transient_experts,
                 (unsigned long long) gs.ssd_experts, lanes);
             require(lanes <= 1.5e-3, "the tier's lane is more than 1.5e-3 from the CPU lane");
-            if (layer == f.q8_k_layer) {
-                require(gs.gpu_experts == 0 && moved == 0 && got == expected, "Q8_K grouped prefill must use CPU");
-                ++checks;
-                continue;
-            }
             require(gs.gpu_experts > 0, "the residents did not compute on the GPU");
             // Only the start values make the GPU cheap: the first pass of several tokens prices with them and moves
             // transients. The planner then prices with what it measured, and where the CPU computes them faster (the
@@ -987,7 +975,6 @@ int main(int argc, char ** argv) {
         size_t checks = 0;
         double worst = 0.0, lane_worst = 0.0;
         run_numerics(inputs, checks, worst);
-        run_tier_lane(inputs, checks, lane_worst, true, false, true);
         run_tier_lane(inputs, checks, lane_worst);
         run_tier_lane(inputs, checks, lane_worst, true);
         run_tier_lane(inputs, checks, lane_worst, true, true);

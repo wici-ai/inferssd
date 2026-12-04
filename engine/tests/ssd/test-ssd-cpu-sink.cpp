@@ -131,7 +131,6 @@ struct fixture {
     int latent = 256, hidden = 256, experts = 20, fd = -1;
     ggml_type type = GGML_TYPE_Q3_K, down_type = GGML_TYPE_Q3_K; // up/gate and down payload types
     std::map<int, ggml_type> layer_down_types; // a layer's down type where it is not down_type (as Muse Q4_K_S's)
-    int q8_k_layer = -1;
     std::map<int, ggml_type> layer_types;      // a layer's up/gate type where it is not type (as unsloth's UD quants)
     ggml_type gate_type = GGML_TYPE_COUNT;     // the gate's type where it is not up's (as Qwen3.8 UD-IQ1_S's layer 18)
     std::map<int, ggml_type> layer_gate_types; // a layer's gate type where it is neither gate_type nor its up type
@@ -297,8 +296,7 @@ std::shared_ptr<const ssd::store::expert_layout> fixture::layout(char * error, s
     for (int layer : ids) {
         metadata.push_back(std::make_unique<tensors>(*this, layer));
         const auto & m = *metadata.back();
-        routed.push_back({ layer, { m.role[0], m.role[1], m.role[2] },
-                           layer == q8_k_layer ? SSD_EXPERT_OPERAND_Q8_K : SSD_EXPERT_OPERAND_NATIVE });
+        routed.push_back({ layer, { m.role[0], m.role[1], m.role[2] } });
     }
     try { return test_layout::build(routed, fixture::resolve, this); }
     catch (const std::exception & e) { if (error && size) { std::snprintf(error, size, "%s", e.what()); } return nullptr; }

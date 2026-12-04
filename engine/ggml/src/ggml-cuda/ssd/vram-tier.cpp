@@ -122,7 +122,7 @@ struct tier {
     // as a slot lays it out, rounded up to 4 KiB.
     // rows: the engine's, the most experts its calls in flight at once take (launch_call): a one-row layer's 16, or a
     // decode step's routes to hits (launch_rows).
-    struct expert_format { int type[3]={-1,-1,-1}; size_t role_bytes[3]={},payload[3]={},bytes=0; void * engine=nullptr; int rows=16; ssd_expert_operand operand=SSD_EXPERT_OPERAND_NATIVE; };
+    struct expert_format { int type[3]={-1,-1,-1}; size_t role_bytes[3]={},payload[3]={},bytes=0; void * engine=nullptr; int rows=16; };
     std::vector<expert_format> formats;std::vector<int> layer_format,priority;size_t cur=0,stride=0;
     // Slots by size (vram_slot_table::set_classes): a class for each distinct expert size of the formats, smallest
     // first, its slots' bytes (class_bytes), and each layer ID's class. stride stays the largest expert's, which the
@@ -1771,7 +1771,6 @@ struct tier {
         std::vector<expert_format> found;
         for(int k=0;k<L.n_formats;++k){
             expert_format x;
-            x.operand=L.formats[k].operand;
             for(int r=0;r<3;++r){
                 const ssd_expert_role & role=L.formats[k].role[r];
                 if(role.type<0 || role.type>=int(GGML_TYPE_COUNT) || !role.bytes)throw std::runtime_error("invalid VRAM expert format");
@@ -1820,14 +1819,14 @@ struct tier {
             // the generic engine serves every format the CUDA backend has a matrix-vector kernel for, and refuses the
             // others when it is created
             format_api=ssd_vram_generic_format_compute_get_api();
-            if(!format_api || format_api->version!=6 || format_api->size!=sizeof(*format_api) || !format_api->create ||
+            if(!format_api || format_api->version!=5 || format_api->size!=sizeof(*format_api) || !format_api->create ||
                     !format_api->destroy || !format_api->compute || !format_api->device_scratch_bytes || !format_api->host_scratch_bytes ||
                     !format_api->launch || !format_api->host_rows)
                 throw std::runtime_error("explicit-format VRAM engine ABI mismatch");
             for(auto & x:formats){
-                if(x.engine || (x.operand!=SSD_EXPERT_OPERAND_NATIVE && !ssd_vram_decode_supports_q8_k(x.type[0],x.type[1],x.type[2])))continue;
+                if(x.engine)continue;
                 char error[512]={};
-                x.engine=format_api->create(device,latent,hidden,x.rows,x.type[0],x.type[1],x.type[2],x.operand,error,sizeof(error));
+                x.engine=format_api->create(device,latent,hidden,x.rows,x.type[0],x.type[1],x.type[2],error,sizeof(error));
                 if(!x.engine)throw std::runtime_error(error);
             }
             count_decode_engines();
@@ -1960,7 +1959,7 @@ struct tier {
             if(resident>256)throw std::runtime_error("VRAM decode step routes");
             auto & x=formats.at(cur);
             char error[512]={};
-            void * engine=format_api->create(device,latent,hidden,resident,x.type[0],x.type[1],x.type[2],x.operand,error,sizeof(error));
+            void * engine=format_api->create(device,latent,hidden,resident,x.type[0],x.type[1],x.type[2],error,sizeof(error));
             if(!engine)throw std::runtime_error(error);
             format_api->destroy(x.engine);x.engine=engine;x.rows=resident;
             count_decode_engines();
@@ -2779,16 +2778,14 @@ extern "C" const ssd_vram_elastic_api * ssd_vram_elastic_get_api(){
         elastic_preload_slots,elastic_preload,elastic_reserve_pass};return &api;
 }
 extern "C" const ssd_vram_format_api * ssd_vram_format_get_api(){
-    static const ssd_vram_format_api api={6,sizeof(ssd_vram_format_api),format_prepare,format_launch,format_prepare_rows,
-        format_launch_rows,[](const ssd_expert_format * f){ return int(f->operand==SSD_EXPERT_OPERAND_NATIVE ||
-                (f->operand==SSD_EXPERT_OPERAND_Q8_K && ssd_vram_decode_supports_q8_k(f->role[0].type,f->role[1].type,f->role[2].type))); }};return &api;
+    static const ssd_vram_format_api api={5,sizeof(ssd_vram_format_api),format_prepare,format_launch,format_prepare_rows,
+        format_launch_rows};return &api;
 }
-extern "C" int ssd_vram_group_supports_operand(const ssd_expert_format *);
 extern "C" const ssd_vram_prefill_api * ssd_vram_prefill_get_api(){
-    static const ssd_vram_prefill_api api={13,sizeof(ssd_vram_prefill_api),prefill_prepare,
+    static const ssd_vram_prefill_api api={12,sizeof(ssd_vram_prefill_api),prefill_prepare,
         prefill_transient_available,prefill_launch,prefill_finish,prefill_cancel,
         prefill_cold_admission_active,prefill_admit_cold,prefill_lane,
-        prefill_seed_routes,prefill_seed_host,prefill_seed_wait,ssd_vram_group_supports_operand};return &api;
+        prefill_seed_routes,prefill_seed_host,prefill_seed_wait};return &api;
 }
 
 extern "C" const ssd::gpu::settings_api * ggml_backend_cuda_ssd_tier_settings_get_api() {

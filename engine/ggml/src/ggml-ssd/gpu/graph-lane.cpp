@@ -584,9 +584,9 @@ void prefill_lane_info(void * context, ssd_vram_prefill_lane * out) {
 int prefill_seed_routes(void *, const int32_t *, int, char *, size_t) { return 0; }
 int prefill_seed_host(void *, int32_t, const void *, const void *, const void *, char *, size_t) { return 0; }
 int prefill_seed_wait(void *, int32_t, char *, size_t) { return 0; }
-const ssd_vram_prefill_api prefill_table = { 13, sizeof(ssd_vram_prefill_api), prefill_prepare, prefill_transient_available, prefill_launch,
+const ssd_vram_prefill_api prefill_table = { 12, sizeof(ssd_vram_prefill_api), prefill_prepare, prefill_transient_available, prefill_launch,
     prefill_finish, tier_cancel, prefill_cold_active, prefill_admit_cold, prefill_lane_info,
-    prefill_seed_routes, prefill_seed_host, prefill_seed_wait, nullptr };
+    prefill_seed_routes, prefill_seed_host, prefill_seed_wait };
 
 int elastic_phase_complete(void * context, int decode, char *, size_t) {
     if (decode) { self(context)->drain(); self(context)->release_work(); }

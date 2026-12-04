@@ -33,13 +33,6 @@ expert_requirements describe_experts(
     }
 }
 
-bool requires_q8_k_operand(llm_arch architecture, const ggml_tensor & up,
-                           const ggml_tensor & gate, const ggml_tensor & down) noexcept {
-    // Hy4 IQ2_AH: the reference up/gate and down products quantize activations in 256-value Q8_K blocks.
-    return architecture == LLM_ARCH_HY_V4_FLASH && up.type == GGML_TYPE_IQ2_XXS &&
-           gate.type == GGML_TYPE_IQ2_XXS && down.type == GGML_TYPE_Q4_K;
-}
-
 namespace {
 
 bool separate_contiguous_experts(const expert_inputs & in) noexcept {

@@ -27,10 +27,6 @@ struct expert_requirements {
 [[nodiscard]] expert_requirements describe_experts(
         llm_arch architecture, const llama_hparams & hparams, int layer) noexcept;
 
-// The activation encoding the expert products must preserve across placement decisions.
-[[nodiscard]] bool requires_q8_k_operand(llm_arch architecture, const ggml_tensor & up,
-                                         const ggml_tensor & gate, const ggml_tensor & down) noexcept;
-
 struct expert_inputs {
     bool backend_available;
     bool runtime_available;

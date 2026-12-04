@@ -10,7 +10,6 @@
 //   6. per token: the post norm (multiply by its weights, RMS-normalize) when the layer has one, the routing weight,
 //      and the add into the accumulator row. A group's rows ascend strictly and groups run in order on one stream, so
 //      every row is written by one block at a time; nothing is atomic and the sum is deterministic.
-#include "ggml-ssd/gpu/vram-tier-api.h"
 #include "vram-compute-api.h"
 #include "vram-activation.cuh"
 #include "ggml.h"
@@ -98,12 +97,6 @@ __global__ void group_scatter(const float * down, int latent, const int32_t * ro
     }
 }
 
-bool supports_product(int type, int columns, ssd_expert_operand operand) {
-    // Quantized grouped kernels pack Q8_1 (or FP4); the GEMM path uses floating operands.
-    return operand == SSD_EXPERT_OPERAND_NATIVE && ggml_cuda_moe_stream_mm_supports(type) &&
-           columns > 0 && columns % ggml_blck_size(ggml_type(type)) == 0;
-}
-
 struct group_engine {
     static constexpr int chunk = 256; // tokens of one expert per chain pass
     int device = -1, latent = 0, hidden = 0;
@@ -187,9 +180,13 @@ struct group_engine {
                 throw std::runtime_error("CUDA grouped expert products are missing from the SSD executor");
             }
             for (const auto & f : formats) {
-                if (!supports_product(f.up, latent, SSD_EXPERT_OPERAND_NATIVE) || !supports_product(f.gate, latent, SSD_EXPERT_OPERAND_NATIVE) ||
-                        !supports_product(f.down, hidden, SSD_EXPERT_OPERAND_NATIVE)) {
-                    throw std::runtime_error(std::string("unsupported grouped VRAM expert product for ") + name(f));
+                if (!supports(f.up) || !supports(f.gate) || !supports(f.down)) {
+                    throw std::runtime_error(std::string("grouped VRAM engine: no CUDA matrix product for ") + name(f) +
+                        " experts");
+                }
+                if (latent % ggml_blck_size(ggml_type(f.up)) || latent % ggml_blck_size(ggml_type(f.gate)) ||
+                        hidden % ggml_blck_size(ggml_type(f.down))) {
+                    throw std::runtime_error("grouped VRAM engine: expert rows are not whole blocks");
                 }
             }
             cuda_check(cudaSetDevice(device), "cudaSetDevice");
@@ -616,15 +613,6 @@ void geometry(void * context, vram_group_geometry * g) {
 size_t device_bytes(void * context) { return context ? static_cast<group_engine *>(context)->device_bytes() : 0; }
 size_t host_bytes(void * context) { return context ? static_cast<group_engine *>(context)->host_bytes() : 0; }
 } // namespace
-
-extern "C" int ssd_vram_group_supports_operand(const ssd_expert_format * format) {
-    for (const auto & role : format->role) {
-        if (!supports_product(role.type, role.columns, format->operand)) {
-            return 0;
-        }
-    }
-    return 1;
-}
 
 extern "C" const vram_group_compute_api * ssd_vram_group_compute_get_api() {
     static const vram_group_compute_api api = {

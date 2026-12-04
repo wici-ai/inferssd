@@ -349,9 +349,6 @@ void hy4_flash_experts_use_the_latent_width() {
     constexpr int64_t experts = 512;
     f.up = f.gate = tensor(GGML_TYPE_IQ2_XXS, latent, hidden, experts);
     f.down = tensor(GGML_TYPE_Q4_K, hidden, latent, experts);
-    CHECK(llama_ssd::requires_q8_k_operand(LLM_ARCH_HY_V4_FLASH, f.up, f.gate, f.down));
-    CHECK(!llama_ssd::requires_q8_k_operand(LLM_ARCH_QWEN4EXP, f.up, f.gate, f.down));
-    CHECK(!llama_ssd::requires_q8_k_operand(LLM_ARCH_HY_V4_FLASH, f.down, f.gate, f.down));
     auto in = f.inputs();
     in.n_embd = latent;
     in.post_norm = nullptr;
