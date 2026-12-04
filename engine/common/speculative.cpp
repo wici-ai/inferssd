@@ -161,6 +161,12 @@ struct common_speculative_state {
         return true;
     }
 
+    virtual void synchronize() {}
+
+    virtual size_t ingested_tokens() const {
+        return 0;
+    }
+
     virtual void draft(
             const common_params_speculative & params,
             const llama_tokens & prompt_tgt,
@@ -264,6 +270,12 @@ struct common_speculative_state_draft : public common_speculative_state {
         common_sampler_free(smpl);
 
         llama_batch_free(batch);
+    }
+
+    void synchronize() override {
+        if (ctx_dft) {
+            llama_synchronize(ctx_dft);
+        }
     }
 
     void begin(const llama_tokens & prompt) override {
@@ -617,6 +629,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
     std::vector<llama_pos> inject_pos_buf;
     llama_batch noise = {};
     common_sampler_ptr sampler;
+    size_t n_ingest_tokens = 0;
 
     common_speculative_state_dflash(
             llama_context * target,
@@ -787,9 +800,20 @@ struct common_speculative_state_dflash : public common_speculative_state {
             if (llama_decode(ctx, inject) != 0) {
                 return false;
             }
+            n_ingest_tokens += (size_t) inject.n_tokens;
             begin += inject.n_tokens;
         }
         return true;
+    }
+
+    void synchronize() override {
+        if (draft_context) {
+            llama_synchronize(draft_context.get());
+        }
+    }
+
+    size_t ingested_tokens() const override {
+        return n_ingest_tokens;
     }
 
     void draft(const common_params_speculative & params, const llama_tokens & prompt,
@@ -1730,6 +1754,30 @@ bool common_speculative_process(
         result = result && impl->process(batch, target_seq_id);
     }
     return result;
+}
+
+void common_speculative_synchronize(common_speculative * spec) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->synchronize();
+    }
+}
+
+size_t common_speculative_paired_ingested_tokens(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return 0;
+    }
+
+    size_t total = 0;
+    for (const auto & impl : spec->impls) {
+        if (common_speculative_is_paired(impl->type)) {
+            total += impl->ingested_tokens();
+        }
+    }
+    return total;
 }
 
 llama_tokens common_speculative_draft(

@@ -4,7 +4,8 @@
 // each token it gives still runs its own routed experts, which the framework counts itself. So the probe loads the
 // model as the server does to serve it, every routed expert in the CPU sink (no GPU expert tier, no read-ahead), and
 // takes the sink's time out of the wall time of target decodes of 1 .. n_max + 1 rows, as a verification decodes
-// them, and of the MTP head's draft steps. The context is the probe's alone: its positions only go forward.
+// them (including synchronized feature ingestion for paired drafters on verified widths >= 2 while keeping the 1-row
+// step plain), and of the drafter's draft steps. The context is the probe's alone: its positions only go forward.
 #include "decode-probe.h"
 #include "runtime.h"
 
@@ -71,9 +72,9 @@ void add_medians(json & out, const std::vector<step_time> & steps) {
     out["dense_ms"] = rounded(median(dense_ms));
 }
 
-// N_WARM_UP + N_MEASURED runs of STEP, the context synchronized after each; the measured runs' times in STEPS
-template <typename F>
-bool time_steps(llama_context * ctx, F && step, std::vector<step_time> & steps) {
+// N_WARM_UP + N_MEASURED runs of STEP, the context synchronized after each; AFTER runs outside the timed window.
+template <typename F, typename After>
+bool time_steps(llama_context * ctx, F && step, After && after, std::vector<step_time> & steps) {
     steps.clear();
     for (int i = 0; i < N_WARM_UP + N_MEASURED; ++i) {
         const double sink_us = llama_ssd_sink_time_us(ctx);
@@ -86,8 +87,16 @@ bool time_steps(llama_context * ctx, F && step, std::vector<step_time> & steps) 
         if (i >= N_WARM_UP) {
             steps.push_back({ (t_end - t_start) / 1e3, (llama_ssd_sink_time_us(ctx) - sink_us) / 1e3 });
         }
+        if (!after()) {
+            return false;
+        }
     }
     return true;
+}
+
+template <typename F>
+bool time_steps(llama_context * ctx, F && step, std::vector<step_time> & steps) {
+    return time_steps(ctx, std::forward<F>(step), []() { return true; }, steps);
 }
 
 int fail(const std::string & why) {
@@ -101,7 +110,7 @@ struct batch_guard {
 };
 } // namespace
 
-int server_decode_probe(server_context & ctx_server, common_params & params) {
+int server_decode_probe(server_context & ctx_server, common_params & params, std::string * json_out) {
     // Every routed expert in the CPU sink, whose time each step's is less: no GPU expert tier, no read-ahead. Set after
     // the launch's own settings, so they win, and before the context starts the SSD runtime.
     if (params.ssd_enabled) {
@@ -163,8 +172,11 @@ int server_decode_probe(server_context & ctx_server, common_params & params) {
     if (llama_decode(ctx, batch) != 0) {
         return fail("the prompt did not decode");
     }
-    if (paired_draft && !common_speculative_process(spec, batch, 0)) {
-        return fail("the paired draft failed to ingest prompt target features");
+    if (paired_draft) {
+        if (!common_speculative_process(spec, batch, 0)) {
+            return fail("the paired draft failed to ingest prompt target features");
+        }
+        common_speculative_synchronize(spec);
     }
     if (!server_moe_phase_report(ctx, "prefill_done", -1)) {
         return fail("the decode phase did not start after the prompt");
@@ -173,15 +185,38 @@ int server_decode_probe(server_context & ctx_server, common_params & params) {
     std::vector<step_time> steps;
     json rows = json::array();
     for (int n_rows = 1; n_rows <= n_max + 1; ++n_rows) {
+        // Keep the 1-row measurement as plain target decoding (without paired feature ingestion),
+        // while catching the paired draft cache up outside the timer so every verified batch width
+        // (n_rows >= 2) stays contiguous and times both target decode and synchronized feature ingestion.
+        const bool ingest_timed = paired_draft && n_rows > 1;
+        const bool ingest_after = paired_draft && n_rows == 1;
         // a verification's decode: the next n_rows tokens, logits for each of them
         const auto decode = [&]() {
             common_batch_clear(batch);
             for (int i = 0; i < n_rows; ++i, ++pos) {
                 common_batch_add(batch, token_at(pos), pos, { 0 }, true);
             }
-            return llama_decode(ctx, batch) == 0;
+            if (llama_decode(ctx, batch) != 0) {
+                return false;
+            }
+            if (ingest_timed) {
+                if (!common_speculative_process(spec, batch, 0)) {
+                    return false;
+                }
+                common_speculative_synchronize(spec);
+            }
+            return true;
         };
-        if (!time_steps(ctx, decode, steps)) {
+        const auto after = [&]() {
+            if (ingest_after) {
+                if (!common_speculative_process(spec, batch, 0)) {
+                    return false;
+                }
+                common_speculative_synchronize(spec);
+            }
+            return true;
+        };
+        if (!time_steps(ctx, decode, after, steps)) {
             return fail("a decode of " + std::to_string(n_rows) + " rows failed");
         }
         json row = json::object();
@@ -223,6 +258,7 @@ int server_decode_probe(server_context & ctx_server, common_params & params) {
         const llama_token anchor = token_at(N_PROMPT);
         const auto draft_step = [&]() {
             (void) common_speculative_draft(spec, params.speculative, prompt_tokens, anchor);
+            common_speculative_synchronize(spec);
             return true;
         };
         if (!time_steps(ctx, draft_step, steps)) {
@@ -238,6 +274,10 @@ int server_decode_probe(server_context & ctx_server, common_params & params) {
     out["rows"]    = std::move(rows);
     out["draft"]   = std::move(draft);
     const std::string line = out.dump();
+    if (json_out != nullptr) {
+        *json_out = line;
+        return 0;
+    }
     std::fwrite(line.data(), 1, line.size(), stdout);
     std::fputc('\n', stdout);
     return std::fflush(stdout) == 0 ? 0 : 1;

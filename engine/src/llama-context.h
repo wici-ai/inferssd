@@ -303,7 +303,7 @@ public:
 
 private:
     // Async-copy enabled target layer inputs into the paired-drafter staging buffers.
-    void extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
+    void extract_layer_inputs(const llm_graph_result * res, const llama_ubatch & ubatch, size_t token_offset);
 
     void dense_graph_cache_begin_phase(int phase);
     void dense_pool_hold(bool hold);

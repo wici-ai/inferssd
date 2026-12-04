@@ -51,6 +51,12 @@ bool common_speculative_process(
         const llama_batch & batch,
         llama_seq_id target_seq_id);
 
+// Synchronize any asynchronous backend work queued on draft contexts.
+void common_speculative_synchronize(common_speculative * spec);
+
+// Total target tokens ingested into paired draft contexts (for probe/test verification).
+size_t common_speculative_paired_ingested_tokens(const common_speculative * spec);
+
 // sample up to n_draft tokens and add them to the batch using the draft model.
 // When adapt is non-null, adaptive implementations (MTP and paired DFlash/DFlash2/DSpark)
 // consult adapt->choose() within [n_min, min(impl_n_max, n_draft_cap)], record empty drafts

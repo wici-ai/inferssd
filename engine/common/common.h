@@ -333,7 +333,7 @@ struct common_params_speculative_draft {
 
     float p_split = 0.1f;  // speculative decoding split probability
     float p_min   = 0.75f; // minimum speculative decoding probability (greedy)
-    bool  p_min_explicit = false; // true when the user explicitly passed --spec-draft-p-min
+    bool  p_min_explicit = false; // true when --spec-draft-p-min or request speculative.p_min was explicitly set
 
     common_params_model mparams;
 

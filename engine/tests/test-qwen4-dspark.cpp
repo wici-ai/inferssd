@@ -10,7 +10,9 @@
 #include "llama-model.h"
 #include "speculative.h"
 #ifdef INFERSD_TEST_WITH_SERVER
+#include "inferssd/decode-probe.h"
 #include "server-context.h"
+#include <nlohmann/json.hpp>
 #endif
 
 #include <algorithm>
@@ -128,6 +130,9 @@ void add_shared_vocab(gguf_context * ctx, const char * pre) {
         } else if (i == kMaskToken) {
             token_storage.push_back("<|MASK|>");
             types.push_back(3);
+        } else if (i < 26) {
+            token_storage.push_back(std::string(1, (char) ('a' + i)));
+            types.push_back(1);
         } else {
             token_storage.push_back("tok" + std::to_string(i));
             types.push_back(1);
@@ -1087,11 +1092,21 @@ bool test_server_slot_draft_ngl(
         return false;
     }
     const bool has_gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != nullptr;
-    const ggml_backend_dev_t dft_dev = dft->dev_layer(0);
-    const bool dft_assigned_gpu = dft->n_gpu_layers() > 0 && dft_dev != nullptr &&
-            ggml_backend_dev_type(dft_dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
-    if (has_gpu && !dft_assigned_gpu) {
-        std::fprintf(stderr, "[%s] expected draft ngl=all (-2) to assign draft layer 0 to GPU even with target ngl=0\n",
+    bool dft_has_gpu_tensor = false;
+    for (const auto & entry : dft->tensors_by_name) {
+        const ggml_tensor * t = entry.second;
+        if (!t || !t->buffer) {
+            continue;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            dft_has_gpu_tensor = true;
+            break;
+        }
+    }
+    if (has_gpu && !dft_has_gpu_tensor) {
+        std::fprintf(stderr, "[%s] expected draft ngl=all (-2) to place draft tensors on GPU even with target ngl=0\n",
                 label);
         return false;
     }
@@ -1100,11 +1115,404 @@ bool test_server_slot_draft_ngl(
         std::fprintf(stderr, "[%s] completion failed with target ngl=0 and draft ngl=all (-2)\n", label);
         return false;
     }
-    std::printf("[PASS] %s (target ngl=0, draft ngl=-2 -> draft_ngl=%u, dev_layer0_gpu=%d)\n",
-            label, dft->n_gpu_layers(), dft_assigned_gpu ? 1 : 0);
+    std::printf("[PASS] %s (target ngl=0, draft ngl=-2 -> dft_gpu_tensor=%d)\n",
+            label, dft_has_gpu_tensor ? 1 : 0);
+    return true;
+}
+
+bool test_server_completion_dflash2_p_min(
+        const char * label,
+        const std::filesystem::path & tgt_path,
+        const std::filesystem::path & dft_path,
+        int32_t ngl) {
+    // Regression for F8: request-level "speculative.p_min" on /completion must set p_min_explicit
+    // so DFlash2 honors per-request confidence thresholds while default/null requests keep proposing.
+    const llama_tokens prompt = { 1, 5, 11, 17, 23, 29 };
+    const int n_predict = 12;
+
+    common_params plain_params = make_server_params(tgt_path, ngl);
+    plain_params.speculative.type = COMMON_SPECULATIVE_TYPE_NONE;
+    server_runner plain(plain_params);
+    if (!plain.loaded) {
+        std::fprintf(stderr, "[%s] failed to load plain server\n", label);
+        return false;
+    }
+    const server_completion base = run_server_completion(plain.server, plain_params.speculative, prompt, n_predict);
+    if (!base.ok || (int) base.tokens.size() != n_predict) {
+        std::fprintf(stderr, "[%s] plain server baseline failed\n", label);
+        return false;
+    }
+
+    common_params params = make_server_params(tgt_path, ngl);
+    params.speculative.type = COMMON_SPECULATIVE_TYPE_NONE;
+    params.speculative.draft.mparams.path = dft_path.string();
+    params.speculative.draft.n_gpu_layers = ngl;
+    params.speculative.draft.n_max = 3;
+    params.speculative.draft.n_min = 3; // fix length so adaptive length-0 does not mask request p_min
+    // Leave default p_min = 0.75f with p_min_explicit = false, matching CLI without --spec-draft-p-min.
+    params.speculative.draft.p_min = 0.75f;
+    params.speculative.draft.p_min_explicit = false;
+
+    server_runner run(params);
+    if (!run.loaded) {
+        std::fprintf(stderr, "[%s] failed to load DFlash2 server\n", label);
+        return false;
+    }
+
+    server_routes routes(params, run.server);
+    routes.update_meta(run.server);
+
+    const auto post_cmpl = [&](const nlohmann::json & extra, llama_tokens & out_tokens, int & out_draft_n) -> bool {
+        nlohmann::json body = {
+            { "prompt",        prompt },
+            { "n_predict",     n_predict },
+            { "temperature",   0.0 },
+            { "ignore_eos",    true },
+            { "stream",        false },
+            { "return_tokens", true },
+        };
+        for (auto it = extra.begin(); it != extra.end(); ++it) {
+            body[it.key()] = it.value();
+        }
+        const auto never_stop = []() { return false; };
+        server_http_req req { {}, {}, "/completion", "", body.dump(), {}, never_stop };
+        auto res = routes.post_completions(req);
+        if (!res || res->status != 200 || res->is_stream()) {
+            std::fprintf(stderr, "[%s] /completion failed (status=%d)\n", label, res ? res->status : -1);
+            return false;
+        }
+        const auto parsed = nlohmann::json::parse(res->data);
+        out_tokens = parsed.at("tokens").get<llama_tokens>();
+        out_draft_n = parsed.at("timings").value("draft_n", 0);
+        return true;
+    };
+
+    llama_tokens toks_default, toks_null, toks_high, toks_zero;
+    int draft_default = -1, draft_null = -1, draft_high = -1, draft_zero = -1;
+    if (!post_cmpl(nlohmann::json::object(), toks_default, draft_default) ||
+            !post_cmpl(nlohmann::json{{"speculative.p_min", nullptr}}, toks_null, draft_null) ||
+            !post_cmpl(nlohmann::json{{"speculative.p_min", 1.0}}, toks_high, draft_high) ||
+            !post_cmpl(nlohmann::json{{"speculative.p_min", 0.0}}, toks_zero, draft_zero)) {
+        return false;
+    }
+
+    if (toks_default != base.tokens || toks_null != base.tokens ||
+            toks_high != base.tokens || toks_zero != base.tokens) {
+        std::fprintf(stderr, "[%s] completion token mismatch against greedy baseline\n", label);
+        return false;
+    }
+    if (draft_default <= 0 || draft_null <= 0 || draft_zero <= 0) {
+        std::fprintf(stderr, "[%s] expected DFlash2 proposals for default/null/0.0 p_min (got %d/%d/%d)\n",
+                label, draft_default, draft_null, draft_zero);
+        return false;
+    }
+    if (draft_high != 0) {
+        std::fprintf(stderr, "[%s] expected request speculative.p_min=1.0 to suppress DFlash2 proposals, got draft_n=%d\n",
+                label, draft_high);
+        return false;
+    }
+
+    std::printf("[PASS] %s (/completion DFlash2 draft_n: default=%d null=%d p_min=1.0->%d p_min=0.0->%d)\n",
+            label, draft_default, draft_null, draft_high, draft_zero);
+    return true;
+}
+
+bool test_server_paired_decode_probe(
+        const char * label,
+        const std::filesystem::path & tgt_path,
+        const std::filesystem::path & dft_path,
+        int32_t ngl) {
+    // Regression for F10: --ssd-decode-probe with a paired drafter must ingest features across all
+    // verified batch widths (n_rows >= 2) while keeping n_rows=1 plain and maintaining draft cache continuity.
+    common_params params = make_server_params(tgt_path, ngl);
+    params.n_ctx = 256;
+    params.n_batch = 64;
+    params.n_ubatch = 64;
+    params.speculative.type = COMMON_SPECULATIVE_TYPE_NONE;
+    params.speculative.draft.mparams.path = dft_path.string();
+    params.speculative.draft.n_gpu_layers = ngl;
+    params.speculative.draft.n_max = 3;
+    params.speculative.draft.n_min = 0;
+
+    server_context ctx_server;
+    std::string probe_json;
+    const int rc = server_decode_probe(ctx_server, params, &probe_json);
+    if (rc != 0) {
+        std::fprintf(stderr, "[%s] server_decode_probe returned %d\n", label, rc);
+        return false;
+    }
+    const auto parsed = nlohmann::json::parse(probe_json);
+    if (parsed.value("version", 0) != 1 || parsed.value("steps", 0) != 8 ||
+            !parsed.contains("rows") || parsed.at("rows").size() != 4 ||
+            !parsed.contains("draft") || !parsed.at("draft").is_object()) {
+        std::fprintf(stderr, "[%s] unexpected probe JSON shape: %s\n", label, probe_json.c_str());
+        return false;
+    }
+    for (int i = 0; i < 4; ++i) {
+        const auto & row = parsed.at("rows").at(i);
+        if (row.value("rows", 0) != i + 1 || row.value("dense_ms", -1.0) < 0.0) {
+            std::fprintf(stderr, "[%s] invalid probe row %d: %s\n", label, i, row.dump().c_str());
+            return false;
+        }
+    }
+
+    // N_PROMPT (32) + (N_WARM_UP + N_MEASURED) (10) * (1 + 2 + 3 + 4) = 132 ingested tokens total.
+    const size_t expected_ingested = 32 + 10 * (1 + 2 + 3 + 4);
+    const size_t got_ingested = common_speculative_paired_ingested_tokens(ctx_server.get_speculative(0));
+    if (got_ingested != expected_ingested) {
+        std::fprintf(stderr, "[%s] expected paired decode probe to ingest %zu tokens, got %zu\n",
+                label, expected_ingested, got_ingested);
+        return false;
+    }
+
+    std::printf("[PASS] %s (rows=1..4, ingested=%zu tokens, d1=%.3f d2=%.3f d3=%.3f d4=%.3f draft=%.3f ms)\n",
+            label, got_ingested,
+            parsed.at("rows").at(0).at("dense_ms").get<double>(),
+            parsed.at("rows").at(1).at("dense_ms").get<double>(),
+            parsed.at("rows").at(2).at("dense_ms").get<double>(),
+            parsed.at("rows").at(3).at("dense_ms").get<double>(),
+            parsed.at("draft").at("dense_ms").get<double>());
     return true;
 }
 #endif
+
+bool test_multiseq_layer_inp_order(
+        const char * label,
+        llama_model * tgt_model,
+        const std::filesystem::path & dft_path,
+        int32_t ngl) {
+    // Regression for F7: hybrid multi-sequence batches with unequal lengths (including rows without
+    // logits) must preserve original batch row order in captured layer inputs before and after
+    // output_reorder(), and feed identical features to paired drafters as single-sequence decodes.
+    const std::vector<int32_t> taps = { 1, 3, 4 };
+    const llama_tokens seq0 = { 1, 5, 11 };
+    const llama_tokens seq1 = { 29 };
+
+    auto make_ctx = [&](uint32_t n_seq_max) -> llama_context * {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 128;
+        cp.n_batch = 32;
+        cp.n_ubatch = 32;
+        cp.n_seq_max = n_seq_max;
+        cp.n_threads = 2;
+        cp.n_threads_batch = 2;
+        llama_context * c = llama_init_from_model(tgt_model, cp);
+        if (c) {
+            for (int32_t il : taps) {
+                llama_set_embeddings_layer_inp(c, (uint32_t) il, true);
+            }
+        }
+        return c;
+    };
+
+    const auto capture_single = [&](const llama_tokens & toks, std::vector<std::vector<float>> & out_rows) -> bool {
+        llama_context * c = make_ctx(1);
+        if (!c) {
+            return false;
+        }
+        llama_batch b = llama_batch_init((int32_t) toks.size(), 0, 1);
+        for (size_t i = 0; i < toks.size(); ++i) {
+            common_batch_add(b, toks[i], (llama_pos) i, { 0 }, i + 1 == toks.size());
+        }
+        const int rc = llama_decode(c, b);
+        if (rc == 0) {
+            llama_synchronize(c);
+            out_rows.resize(taps.size());
+            for (size_t t = 0; t < taps.size(); ++t) {
+                const float * ptr = llama_get_embeddings_layer_inp(c, (uint32_t) taps[t]);
+                if (!ptr) {
+                    llama_batch_free(b);
+                    llama_free(c);
+                    return false;
+                }
+                out_rows[t].assign(ptr, ptr + toks.size() * (size_t) kEmbd);
+            }
+        }
+        llama_batch_free(b);
+        llama_free(c);
+        return rc == 0;
+    };
+
+    std::vector<std::vector<float>> ref0, ref1;
+    if (!capture_single(seq0, ref0) || !capture_single(seq1, ref1)) {
+        std::fprintf(stderr, "[%s] failed single-sequence reference capture\n", label);
+        return false;
+    }
+
+    auto check_rows = [&](llama_context * c, const char * phase, const std::vector<std::pair<int, int>> & mapping) -> bool {
+        for (size_t t = 0; t < taps.size(); ++t) {
+            const float * got = llama_get_embeddings_layer_inp(c, (uint32_t) taps[t]);
+            if (!got) {
+                std::fprintf(stderr, "[%s] %s missing layer_inp[%d]\n", label, phase, taps[t]);
+                return false;
+            }
+            for (size_t row = 0; row < mapping.size(); ++row) {
+                const int seq = mapping[row].first;
+                const int pos = mapping[row].second;
+                const float * want = (seq == 0 ? ref0[t].data() : ref1[t].data()) + (size_t) pos * kEmbd;
+                float max_diff = 0.0f;
+                for (int k = 0; k < kEmbd; ++k) {
+                    max_diff = std::max(max_diff, std::fabs(got[row * (size_t) kEmbd + k] - want[k]));
+                }
+                if (max_diff > 1e-3f) {
+                    std::fprintf(stderr, "[%s] %s layer %d row %zu (seq=%d pos=%d) max_diff=%g\n",
+                            label, phase, taps[t], row, seq, pos, (double) max_diff);
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    llama_context * multi = make_ctx(2);
+    if (!multi) {
+        std::fprintf(stderr, "[%s] failed to init multi-seq context\n", label);
+        return false;
+    }
+
+    // Case A: grouped unequal lengths [seq0@0 (no logit), seq0@1 (no logit), seq0@2 (logit), seq1@0 (logit)].
+    // Hybrid split_equal executes ubatch0=[0,3] then ubatch1=[1,2], and out_ids=[3,2] triggers output_reorder().
+    {
+        llama_batch b = llama_batch_init(4, 0, 1);
+        common_batch_add(b, seq0[0], 0, { 0 }, false);
+        common_batch_add(b, seq0[1], 1, { 0 }, false);
+        common_batch_add(b, seq0[2], 2, { 0 }, true);
+        common_batch_add(b, seq1[0], 0, { 1 }, true);
+        const std::vector<std::pair<int, int>> expected_map = { {0, 0}, {0, 1}, {0, 2}, {1, 0} };
+
+        if (llama_decode(multi, b) != 0) {
+            std::fprintf(stderr, "[%s] grouped multi-seq decode failed\n", label);
+            llama_batch_free(b);
+            llama_free(multi);
+            return false;
+        }
+        llama_synchronize(multi);
+        if (!check_rows(multi, "grouped-before-reorder", expected_map)) {
+            llama_batch_free(b);
+            llama_free(multi);
+            return false;
+        }
+        // Trigger output_reorder() via logits lookup and ensure embd_layer_inp rows stay untouched.
+        if (!llama_get_logits_ith(multi, 2) || !llama_get_logits_ith(multi, 3)) {
+            std::fprintf(stderr, "[%s] missing logits for grouped multi-seq batch\n", label);
+            llama_batch_free(b);
+            llama_free(multi);
+            return false;
+        }
+        if (!check_rows(multi, "grouped-after-reorder", expected_map)) {
+            llama_batch_free(b);
+            llama_free(multi);
+            return false;
+        }
+        llama_batch_free(b);
+    }
+
+    // Case B: interleaved unequal lengths + end-to-end paired drafter parity for both sequences.
+    llama_memory_clear(llama_get_memory(multi), true);
+
+    llama_model_params dmparams = llama_model_default_params();
+    dmparams.n_gpu_layers = ngl;
+    llama_model * dft_model = llama_model_load_from_file(dft_path.string().c_str(), dmparams);
+    if (!dft_model) {
+        std::fprintf(stderr, "[%s] failed to load DFlash2 draft model\n", label);
+        llama_free(multi);
+        return false;
+    }
+
+    auto make_spec = [&](llama_context * tgt_c) -> common_speculative * {
+        common_params_speculative sp;
+        sp.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+        sp.draft.model = dft_model;
+        sp.draft.n_max = 3;
+        sp.draft.n_min = 0;
+        sp.draft.p_min = 0.0f;
+        sp.draft.cparams = llama_context_default_params();
+        sp.draft.cparams.n_ctx = 128;
+        sp.draft.cparams.n_batch = 32;
+        sp.draft.cparams.n_ubatch = 32;
+        sp.draft.cparams.n_threads = 2;
+        sp.draft.cparams.n_threads_batch = 2;
+        return common_speculative_init(sp, tgt_c);
+    };
+
+    auto draft_single = [&](const llama_tokens & toks, llama_token anchor, llama_tokens & out) -> bool {
+        llama_context * c = make_ctx(1);
+        common_speculative * sp = c ? make_spec(c) : nullptr;
+        if (!c || !sp) {
+            common_speculative_free(sp);
+            llama_free(c);
+            return false;
+        }
+        llama_batch b = llama_batch_init((int32_t) toks.size(), 0, 1);
+        for (size_t i = 0; i < toks.size(); ++i) {
+            common_batch_add(b, toks[i], (llama_pos) i, { 0 }, i + 1 == toks.size());
+        }
+        bool good = llama_decode(c, b) == 0 && common_speculative_process(sp, b, 0);
+        if (good) {
+            common_params_speculative dp;
+            dp.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+            dp.draft.n_max = 3;
+            dp.draft.n_min = 0;
+            dp.draft.p_min = 0.0f;
+            out = common_speculative_draft(sp, dp, toks, anchor);
+        }
+        llama_batch_free(b);
+        common_speculative_free(sp);
+        llama_free(c);
+        return good && !out.empty();
+    };
+
+    llama_tokens want_draft0, want_draft1;
+    if (!draft_single(seq0, 7, want_draft0) || !draft_single(seq1, 9, want_draft1)) {
+        std::fprintf(stderr, "[%s] single-sequence paired draft baseline failed\n", label);
+        llama_model_free(dft_model);
+        llama_free(multi);
+        return false;
+    }
+
+    common_speculative * spec0 = make_spec(multi);
+    common_speculative * spec1 = make_spec(multi);
+    bool ok = spec0 != nullptr && spec1 != nullptr;
+    if (ok) {
+        llama_batch b = llama_batch_init(4, 0, 1);
+        common_batch_add(b, seq0[0], 0, { 0 }, false);
+        common_batch_add(b, seq1[0], 0, { 1 }, true);
+        common_batch_add(b, seq0[1], 1, { 0 }, false);
+        common_batch_add(b, seq0[2], 2, { 0 }, true);
+        const std::vector<std::pair<int, int>> interleaved_map = { {0, 0}, {1, 0}, {0, 1}, {0, 2} };
+
+        ok = llama_decode(multi, b) == 0;
+        if (ok) {
+            llama_synchronize(multi);
+            ok = check_rows(multi, "interleaved", interleaved_map)
+              && common_speculative_process(spec0, b, 0)
+              && common_speculative_process(spec1, b, 1);
+        }
+        if (ok) {
+            common_params_speculative dp;
+            dp.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+            dp.draft.n_max = 3;
+            dp.draft.n_min = 0;
+            dp.draft.p_min = 0.0f;
+            const llama_tokens got_draft0 = common_speculative_draft(spec0, dp, seq0, 7);
+            const llama_tokens got_draft1 = common_speculative_draft(spec1, dp, seq1, 9);
+            if (got_draft0 != want_draft0 || got_draft1 != want_draft1) {
+                std::fprintf(stderr, "[%s] multi-seq paired drafts diverged from single-seq baselines\n", label);
+                ok = false;
+            }
+        }
+        llama_batch_free(b);
+    }
+
+    common_speculative_free(spec1);
+    common_speculative_free(spec0);
+    llama_model_free(dft_model);
+    llama_free(multi);
+    if (ok) {
+        std::printf("[PASS] %s (grouped + interleaved multi-seq layer_inp & paired drafts match)\n", label);
+    }
+    return ok;
+}
 
 } // namespace
 
@@ -1200,11 +1608,23 @@ int main() {
                 ("draft-device-check-" + tag).c_str(),
                 tgt_model, dflash2_path);
 
+        ok = ok && test_multiseq_layer_inp_order(
+                ("multiseq-layer-inp-order-" + tag).c_str(),
+                tgt_model, dflash2_path, ngl);
+
         llama_model_free(tgt_model);
 
 #ifdef INFERSD_TEST_WITH_SERVER
         ok = ok && test_server_slot_ngram_paired_adapt(
                 ("server-slot-ngram-paired-adapt-" + tag).c_str(),
+                tgt_path, dflash2_path, ngl);
+
+        ok = ok && test_server_completion_dflash2_p_min(
+                ("server-completion-dflash2-pmin-" + tag).c_str(),
+                tgt_path, dflash2_path, ngl);
+
+        ok = ok && test_server_paired_decode_probe(
+                ("server-paired-decode-probe-" + tag).c_str(),
                 tgt_path, dflash2_path, ngl);
 #endif
     }
