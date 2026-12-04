@@ -196,6 +196,8 @@ struct tier {
     // or in place from host memory), the accumulated rows come back once and are added at finish.
     const vram_group_compute_api * group_api=nullptr;void * group=nullptr;
     int group_rows=0,group_wanted_rows=0;
+    enum class fixed_prefill_stage { warming, ready, decided };
+    fixed_prefill_stage fixed_prefill = fixed_prefill_stage::warming;
     // The grouped engine's fixed device bytes as its last reservation measured them (vram_group_geometry): a release
     // frees them with the pass's buffers, and the same format reserves the same again. 0 before the first.
     size_t group_fixed_bytes=0;
@@ -620,13 +622,16 @@ struct tier {
             return -1;
         }
     }
-    void register_oom_reclaimer(){
-        if(!elastic_active || reclaimer_registered)return;
+    bool register_oom_reclaimer(bool optional = false){
+        if(!elastic_active || reclaimer_registered)return true;
         reclaimer_register=ggml_cuda_oom_reclaimer_register;
         reclaimer_unregister=ggml_cuda_oom_reclaimer_unregister;
-        if(!reclaimer_register || !reclaimer_unregister || !reclaimer_register(device,oom_reclaim_thunk,this))
+        if(!reclaimer_register || !reclaimer_unregister || !reclaimer_register(device,oom_reclaim_thunk,this)) {
+            if (optional) { return false; }
             throw std::runtime_error("CUDA OOM reclaimer registry is unavailable or busy");
+        }
         reclaimer_registered=true;
+        return true;
     }
     void unregister_oom_reclaimer(){
         if(!reclaimer_registered)return;
@@ -899,10 +904,18 @@ struct tier {
     // after that measure (kernels load on first use, the first decode step's buffers), so a block that does not fit
     // ends the base at the blocks already allocated, as a decode growth ends, and the watermarks hold the margin
     // from the next token boundary on. Only a base without a single block fails.
-    void allocate_base(){
+    bool allocate_base(bool optional = false){
+        std::unique_lock<std::mutex> building(lifecycle_mutex, std::defer_lock);
+        if (optional) {
+            building.lock();
+            // A peer may already own this device's callback. Check before
+            // spending any VRAM and keep callbacks off the unfinished block map.
+            if (!register_oom_reclaimer(true)) { return false; }
+        }
         while(slot_locations.size()<base_slots){
             const size_t count=std::min(elastic_block_slots,base_slots-slot_locations.size());
             if(allocate_block(count,"base"))continue;
+            if (optional) { return false; }
             if(blocks.empty())throw std::runtime_error("elastic VRAM base allocation failed");
             std::fprintf(stderr,"[ssd_vram_elastic] event=base_short planned_slots=%zu slots=%zu blocks=%zu\n",
                 base_slots,slot_locations.size(),blocks.size());
@@ -910,9 +923,19 @@ struct tier {
             if(table)table->resize_global(base_slots);
             break;
         }
-        register_oom_reclaimer();
+        if (!optional) { register_oom_reclaimer(); }
+        return true;
     }
-    void prepare_prefill_reclaim(){
+    // Nothing has leased or published a seed at this point. Preserve the group's
+    // existing engine and transient buffers for this prompt's normal execution.
+    void discard_first_prefill_pool() {
+        unregister_oom_reclaimer();
+        table.reset();
+        while (!blocks.empty()) { free_last_block("release", false); }
+        base_slots = max_slots = 0;
+        elastic_active = false;
+    }
+    void prepare_prefill_reclaim(bool before_graph = true){
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
         if(!elastic_active)return;
         if(poisoned)throw std::runtime_error("elastic VRAM tier is poisoned");
@@ -925,11 +948,11 @@ struct tier {
             (slot_locations.size()>base_slots?(slot_locations.size()-base_slots+elastic_block_slots-1)/elastic_block_slots:0);
         if(!elastic_demand_reclaim){while(slot_locations.size()>base_slots)free_last_block("prefill",false);}
         decode_growth_done=false;
-        reclaimer_armed=true;
+        reclaimer_armed=before_graph;
         const uint64_t safety=uint64_t(elastic_safety_blocks)*uint64_t(elastic_block_slots)*uint64_t(stride)+
             uint64_t(elastic_safety_mib)*uint64_t(1U<<20);
-        std::fprintf(stderr,"[ssd_vram_elastic] event=prefill_armed generation=%llu policy=%s free_before=%zu safety_bytes=%llu slots_before=%zu slots_after=%zu planned_blocks=%zu blocks=%zu base_slots=%zu\n",
-            (unsigned long long)phase_generation,elastic_demand_reclaim?"demand":"base",phase_free_before,
+        std::fprintf(stderr,"[ssd_vram_elastic] event=%s generation=%llu policy=%s free_before=%zu safety_bytes=%llu slots_before=%zu slots_after=%zu planned_blocks=%zu blocks=%zu base_slots=%zu\n",
+            before_graph?"prefill_armed":"prefill_seed_pool",(unsigned long long)phase_generation,elastic_demand_reclaim?"demand":"base",phase_free_before,
             (unsigned long long)safety,phase_slots_before,slot_locations.size(),planned_blocks,blocks.size(),base_slots);
     }
     // start: when the caller began to wait for the growth, for the receipt's duration
@@ -1072,6 +1095,11 @@ struct tier {
     // holds, which preload may fill.
     size_t preload_slots(){
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
+        if (fixed_prefill == fixed_prefill_stage::warming && !table && !has_storage() && !unified && !poisoned &&
+            !active && !prefill_live && budget != automatic_budget && budget && elastic_requested && elastic_max_slots &&
+            configuration.global && keep_across_requests) {
+            fixed_prefill = fixed_prefill_stage::ready;
+        }
         if(!table || !has_storage() || poisoned || active || prefill_live)return 0;
         if(elastic_active && growth_deferred && settled)grow_decode_locked();
         return table->empty_slots();
@@ -1810,7 +1838,7 @@ struct tier {
     }
     // The declared formats' engines, made at the first layer the tier takes (`layer`, whose format becomes the current
     // one); they share the slot, upload and lease lifecycle.
-    void initialize_format(int32_t layer,bool allocate_cache=true){
+    void initialize_format(int32_t layer,bool allocate_cache=true,bool first_prefill=false){
         if(formats.empty())throw std::runtime_error("VRAM tier used before its expert layout was declared");
         select(layer);
         if(!format_mode){
@@ -1866,12 +1894,23 @@ struct tier {
         // (kernels, cuBLAS handles) that nothing counts, is what the reserve is kept against.
         ggml_memory_query::instance().anchor(device);
         size_t free_bytes=0,total=0;mem_info(&free_bytes,&total);
+        if (first_prefill && (free_bytes <= safety_bytes || budget > free_bytes - safety_bytes)) { return; }
         if(free_bytes<=safety_bytes || std::min<uint64_t>(budget,free_bytes-safety_bytes)<stride)
             throw std::runtime_error("no VRAM cache capacity after safety reserve: "+std::to_string(free_bytes>>20)+" MiB free, "+
                 std::to_string(safety_bytes>>20)+" MiB kept free (vram.reserve_mib plus 64 MiB)");
         const size_t logical_max=size_t(priority.size())*size_t(n_experts);
         const bool global = configuration.global;
         const size_t count=initial_slots(free_bytes,logical_max,global);
+        if (first_prefill && count != elastic_max_slots) { return; }
+        if (first_prefill) {
+            // A fixed pool consists of separate CUDA allocations. Each block
+            // takes whole device pages, including the final partial block.
+            size_t device_bytes = 0;
+            for (size_t first = 0; first < count; first += elastic_block_slots) {
+                device_bytes += ssd::gpu::device_pages(span_bytes(first, std::min(elastic_block_slots, count - first)));
+            }
+            if (device_bytes > free_bytes - safety_bytes) { return; }
+        }
         base_slots=count;
         table=std::make_unique<vram_slot_table>(count,priority,configuration.count_policy,configuration.min_count,
                 global,configuration.half_life,0,SSD_VRAM_MAX_LAYERS-1,n_experts);
@@ -1881,7 +1920,16 @@ struct tier {
         configure_elastic(global,logical_max);
         memory_sample("before_allocate");
         const auto allocate_start=memory_trace?clock_type::now():clock_type::time_point{};
-        if(elastic_active)allocate_base();
+        if(elastic_active) {
+            if (!allocate_base(first_prefill)) {
+                discard_first_prefill_pool();
+                return;
+            }
+            if (first_prefill) {
+                mem_info(&free_bytes, &total);
+                if (free_bytes < safety_bytes) { discard_first_prefill_pool(); return; }
+            }
+        }
         else{
             arena_offsets.assign(count+1,0);
             for(size_t i=0;i<count;++i)arena_offsets[i+1]=arena_offsets[i]+slot_bytes(i);
@@ -1893,7 +1941,7 @@ struct tier {
         // On unified memory the rest of the first decode step (the RAM cache committing its slots, graph
         // instantiation) comes out of the same DRAM: grow at the token boundary after it (grow_after_first_token,
         // which counts this step when a decode step allocated the tier).
-        if(elastic_active && !unified && !growth_deferred){std::lock_guard<std::mutex> lock(lifecycle_mutex);grow_decode_locked();}
+        if(elastic_active && !unified && !growth_deferred && !first_prefill){std::lock_guard<std::mutex> lock(lifecycle_mutex);grow_decode_locked();}
         else if(elastic_active && active)phase_decode_tokens=1;
         report("allocated");
     }
@@ -2310,6 +2358,24 @@ struct tier {
         if(!group)return;
         // the batched engine for the pass sizes announced (reserve_accumulate), before any read starts
         if(group && group_wanted_rows>group_rows)reserve_group(group_wanted_rows);
+        // Warmup and scheduler reserve have finished, including the workspace
+        // required by this real group. Open only the complete configured pool,
+        // once, so the existing seed path can retain data the prompt already reads.
+        if (fixed_prefill == fixed_prefill_stage::ready && !table && !has_storage() && group_wanted_rows > 1 &&
+            group_rows >= group_wanted_rows && seed_routes.size() == size_t(count)) {
+            fixed_prefill = fixed_prefill_stage::decided;
+            if (vram_slot_table::first_prefill_repeats_fit(r[0].layer, seed_routes, elastic_max_slots,
+                    pool_classes, layer_class, priority)) {
+                try {
+                    initialize_format(r[0].layer, true, true);
+                } catch (const std::bad_alloc &) {
+                    discard_first_prefill_pool();
+                }
+                // The next graph reserve may arm reclamation. The graph that
+                // submitted this layer has already finished that boundary.
+                if (table) { prepare_prefill_reclaim(false); }
+            }
+        }
         prefill_slots.resize(size_t(count));
         if(!table){
             std::fill(prefill_slots.begin(),prefill_slots.end(),-1);

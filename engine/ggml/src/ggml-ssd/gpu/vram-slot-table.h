@@ -420,6 +420,22 @@ public:
         for(size_t i=l.begin;i<l.begin+l.count;++i)n+=available(slots[i],id) && fits(i,id);
         return n;
     }
+    // Before allocating a fixed pool for a real prompt, test the capacity of the
+    // slot class this layer can use. The layer's normal share must hold every expert
+    // already reused within this batch. A diffuse prompt keeps decode-first allocation.
+    static bool first_prefill_repeats_fit(int id, const std::vector<int32_t> & routes, size_t capacity,
+            const std::vector<uint8_t> & classes, const std::vector<uint8_t> & layer_class,
+            const std::vector<int> & pool_layers) {
+        if (capacity > classes.size() || std::find(pool_layers.begin(), pool_layers.end(), id) == pool_layers.end()) {
+            return false;
+        }
+        const uint8_t type = layer_class.at(size_t(id));
+        const size_t slots = size_t(std::count(classes.begin(), classes.begin() + capacity, type));
+        const size_t repeated = size_t(std::count_if(routes.begin(), routes.end(), [](int32_t n) { return n > 1; }));
+        const size_t sharing = size_t(std::count_if(pool_layers.begin(), pool_layers.end(),
+            [&](int layer) { return layer_class.at(size_t(layer)) == type; }));
+        return repeated > 0 && repeated <= slots / sharing;
+    }
     // Seeds the decode after their prompt never selected: prompt heat of a request that is over. Before the next
     // prompt's seeds each becomes what a preload is: it keeps its expert, held and found by a lookup, and the next
     // prompt's seeds and decode's misses take its slot as if it were empty (available, prepare). So the next prompt

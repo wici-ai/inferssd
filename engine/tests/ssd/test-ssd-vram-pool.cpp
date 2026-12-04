@@ -311,6 +311,14 @@ int main() { try {
         for (size_t i=0;i<t.slots.size();++i) { require(t.slot_class(i)==order[i],"the table's classes are not the sequence"); small+=order[i]==0; }
         require(small==4,"six slots of three layers do not give two classes four and two");
         require(t.free_slots(1)==4 && t.free_slots(3)==2,"a layer counts free slots of another class");
+        const auto fits = [&](int layer, std::vector<int32_t> counts, size_t cap=6) {
+            return vram_slot_table::first_prefill_repeats_fit(layer,counts,cap,t.classes,per_layer,pool_layers);
+        };
+        require(fits(1,{3,2,1,1}),"two repeated experts do not fit the layer's two slots");
+        require(!fits(1,{3,2,2}),"the prompt spent another layer's or class's share");
+        require(!fits(1,{1,1,1}),"a prompt without any reuse opened the fixed pool");
+        require(!fits(0,{3}),"unknown layer obtained a share of the pool");
+        require(!fits(1,{3},t.classes.size()+1),"slot cap exceeded the complete layout");
         // layer 3's experts take its two slots; layer 1's fill the four small ones, then evict among them though the
         // big ones are free
         t.next_token();

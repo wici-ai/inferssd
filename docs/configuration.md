@@ -61,6 +61,13 @@ holds; zero sets no limit of its own, and a value below the starting size keeps
 the starting size. To keep part of a card for something else, set one of these
 rather than a smaller budget.
 
+On a discrete CUDA device with an explicit byte budget and slot cap, the first
+grouped prompt can open the complete pool after reserving its workspace. The
+pool must fit with the existing VRAM reserve, and the first layer's share of
+compatible slots must hold the experts reused in that batch. Prefill can then
+retain experts it already reads for decode and later prompts. If either check
+fails or an allocation fails, the normal decode-time allocation still applies.
+
 `kv.spill_directory` accepts one existing local SSD directory. With a growable attention
 cache and one sequence, context fitting admits a larger logical window when the SSD
 has room for the cache and the original devices can stage the active layers. The

@@ -316,6 +316,53 @@ int main() {
         ssd_vram_request r = {};r.layer=1;r.weight=1;
         for (int i = 0; i < 3; ++i) r.role[i].bytes = mx;
         const auto f = declared_layout::uniform(256,256,64,GGML_TYPE_Q4_K,GGML_TYPE_Q4_K,GGML_TYPE_Q4_K,{1,2});
+        for (uint64_t failure : {0u, 1u, 2u}) {
+            auto options = inputs.tier_policy();
+            options.max_slots = 32;
+            options.fail_malloc_at = failure;
+            tier t(32 * 3 * mx, options);
+            t.declare(f.c);
+            int slot = -1;
+            auto prepare = [&](int tokens) {
+                t.begin(22, 0, false);
+                t.reserve_prefill_engine(tokens);
+                t.sink_seed_routes.assign(1, tokens);
+                t.prepare_prefill(&r, 1, &slot);
+            };
+            prepare(8);
+            require(!t.table && !t.has_storage(), "warmup allocated the decode pool");
+            require(t.preload_slots() == 0, "early pool requested a preload");
+            prepare(1);
+            require(!t.table && !t.has_storage(), "vector pass opened the decode pool");
+            prepare(8);
+            require(slot == -1 && !t.reclaimer_armed, "new seed was a hit or armed mid-graph reclaim");
+            if (failure) {
+                require(!t.table && !t.has_storage() && t.capacity_bytes == 0 && !t.reclaimer_registered,
+                        "failed speculative allocation retained blocks, their charge, or the reclaimer");
+                t.begin(22, 1, true);
+                t.prepare_format(&r, 1, &slot);
+                require(t.table && t.slot_locations.size() == 32, "decode did not recover the configured pool");
+                t.finish(output.data(), 256);
+            } else {
+                require(t.slot_locations.size() == 32 && t.seeds.size() == 1, "prompt failed to reserve its seed");
+                std::vector<char> role_data(mx, char(0x5a));
+                const void * roles[3] = {role_data.data(), role_data.data(), role_data.data()};
+                t.seed_from_host(0, roles);
+                t.wait_host_seed(0);
+                prepare(8);
+                require(slot >= 0 && t.seeds_published == 1, "repeated group did not receive its published seed");
+                t.cancel_prefill();
+                tier peer(32 * 3 * mx, options);
+                peer.declare(f.c);
+                peer.preload_slots();
+                peer.begin(22, 0, false);
+                peer.reserve_prefill_engine(8);
+                peer.sink_seed_routes = {8};
+                peer.prepare_prefill(&r, 1, &slot);
+                require(!peer.table && !peer.has_storage() && !peer.malloc_calls && !peer.reclaimer_registered,
+                        "early prefill spent VRAM while another owner held the device callback");
+            }
+        }
         for (bool settle : {true, false}) {
             tier t(tier::automatic_budget, inputs.tier_policy());
             t.declare(f.c);t.reserve();
