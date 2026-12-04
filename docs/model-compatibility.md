@@ -5,7 +5,7 @@
 
 | InferSSD entry point | Supported models |
 | --- | --- |
-| Download with `inferssd cli -hf` or `inferssd serve -hf` | DeepSeek-V4.1-Flash-1017, Muse-Spark-Open, Qwen3.6-35B-A3B, Qwen3.8 Flash Next and Gemma 4 E4B. The [download catalog](../framework/src/inferssd/app/catalog.py) specifies the repository and the single tested quantization accepted by `-hf` for each. |
+| Download with `inferssd cli -hf` or `inferssd serve -hf` | DeepSeek-V4.1-Flash-1017, Muse-Spark-Open, Qwen3.6-35B-A3B, Qwen3.8 Flash Next, Qwen4-35B-A3B and Gemma 4 E4B. The [download catalog](../framework/src/inferssd/app/catalog.py) specifies the repository and the single tested quantization accepted by `-hf` for each. |
 | Stream routed MoE experts from SSD | DeepSeek-V4.1 (`deepseek41`), Muse Spark (`muse-spark`), Qwen3.6-35B-A3B (`qwen35moe`), Qwen3.8 Flash Next and Qwen4-35B-A3B text (`qwen4exp`) and Kimi K3 text (`kimi-k3`). This path requires separate up, gate and down expert weights in a layout and quantization the executor accepts. [SSD expert adapters](../engine/src/ssd/model-adapter.cpp) |
 | Open a local GGUF with `inferssd cli -m` or `inferssd serve -m` | For a split GGUF, pass the first shard. A dense decoder can run without a model profile. When the launcher detects separate routed expert weights, it uses the SSD expert path and requires a supported profile and adapter. For example, `inferssd-server -m` can run a `qwen3moe` model directly using its native graph and in-memory experts. [Launcher rules](../framework/src/inferssd/launch/typed.py) |
 

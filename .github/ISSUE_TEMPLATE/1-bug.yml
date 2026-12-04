@@ -48,6 +48,7 @@ body:
         - unsloth/Muse-Spark-Open-816B-A42B-GGUF (UD-Q4_K_XL)
         - unsloth/Qwen3.6-35B-A3B-GGUF (UD-Q4_K_XL)
         - bartowski/Qwen3.8-Flash-Next-GGUF (IQ4_XS)
+        - unsloth/Qwen4-35B-A3B-GGUF (UD-Q4_K_M)
         - google/gemma-4-E4B-it-qat-q4_0-gguf (Q4_0)
         - Other (name it under Reproduction)
     validations:
