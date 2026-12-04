@@ -119,9 +119,15 @@ struct fake_uma_device {
     ggml_backend_buffer_type buft{};
     bool                     allow_no_res_import = false;
     bool                     disable_post_norm   = false;
+    bool                     allow_host_ptr      = false;
+    bool                     expose_weight_align = false;
+    size_t                   alignment           = 32;
+    const char *             track_range_lo      = nullptr;
+    const char *             track_range_hi      = nullptr;
     int                      extra_row_delay_us  = 0;
     int                      buft_allocs         = 0;
     int                      graph_launches      = 0;
+    int                      in_place_weights    = 0;
 };
 
 struct fake_uma_backend_ctx {
@@ -195,6 +201,12 @@ ggml_backend_buffer_t fake_uma_import_no_res(ggml_backend_dev_t dev, void * ptr,
     };
     return ggml_backend_buffer_init(&st->buft, iface, ptr, size);
 }
+size_t fake_uma_weight_align(ggml_backend_dev_t dev, enum ggml_type type) {
+    auto * st = static_cast<fake_uma_device *>(dev->context);
+    if (type == GGML_TYPE_F32) { return std::min<size_t>(st->alignment, 32); }
+    if (type == GGML_TYPE_F16 || type == GGML_TYPE_BF16) { return std::min<size_t>(st->alignment, 16); }
+    return st->alignment;
+}
 void * fake_uma_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     auto * st = static_cast<fake_uma_device *>(reg->context);
     if (std::strcmp(name, "ggml_backend_buft_is_host_accessible") == 0) {
@@ -203,10 +215,16 @@ void * fake_uma_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) 
     if (st->allow_no_res_import && std::strcmp(name, "ggml_backend_ssd_dev_buffer_from_host_ptr") == 0) {
         return reinterpret_cast<void *>(fake_uma_import_no_res);
     }
+    if (st->expose_weight_align && std::strcmp(name, "ggml_backend_ssd_dev_weight_alignment") == 0) {
+        return reinterpret_cast<void *>(fake_uma_weight_align);
+    }
     return nullptr;
 }
 const char * fake_uma_buft_name(ggml_backend_buffer_type_t) { return "fake_UMA"; }
-size_t fake_uma_buft_alignment(ggml_backend_buffer_type_t) { return 32; }
+size_t fake_uma_buft_alignment(ggml_backend_buffer_type_t buft) {
+    auto * st = static_cast<fake_uma_device *>(buft->context);
+    return st ? st->alignment : 32;
+}
 bool fake_uma_buft_is_host(ggml_backend_buffer_type_t) { return false; }
 
 const char * fake_uma_dev_name(ggml_backend_dev_t) { return "fake_UMA0"; }
@@ -217,13 +235,14 @@ void fake_uma_dev_mem(ggml_backend_dev_t, size_t * free, size_t * total) {
 }
 enum ggml_backend_dev_type fake_uma_dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_IGPU; }
 void fake_uma_dev_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
+    auto * st = static_cast<fake_uma_device *>(dev->context);
     *props = {};
     props->name = fake_uma_dev_name(dev);
     props->description = fake_uma_dev_desc(dev);
     props->type = GGML_BACKEND_DEVICE_TYPE_IGPU;
     fake_uma_dev_mem(dev, &props->memory_free, &props->memory_total);
     props->caps.async = true;
-    props->caps.buffer_from_host_ptr = false;
+    props->caps.buffer_from_host_ptr = st ? st->allow_host_ptr : false;
 }
 ggml_backend_buffer_type_t fake_uma_dev_buft(ggml_backend_dev_t dev) {
     return &static_cast<fake_uma_device *>(dev->context)->buft;
@@ -262,6 +281,17 @@ enum ggml_status fake_uma_backend_graph_compute(ggml_backend_t backend, ggml_cgr
     // Defer graph execution until synchronize() so ping-pong double-buffering truly prepares the next batch
     // in slot 1 while this batch's inputs/weights still reside unread in slot 0.
     ctx->queued.push_back([ctx, graph, delay_us] {
+        if (ctx->dev->track_range_lo && ctx->dev->track_range_hi) {
+            for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+                const ggml_tensor * n = ggml_graph_node(graph, i);
+                if (n->op == GGML_OP_MUL_MAT && n->src[0] && n->src[0]->data) {
+                    const char * p = static_cast<const char *>(n->src[0]->data);
+                    if (p >= ctx->dev->track_range_lo && p < ctx->dev->track_range_hi) {
+                        ++ctx->dev->in_place_weights;
+                    }
+                }
+            }
+        }
         if (delay_us > 0) {
             int64_t total_rows = 0;
             for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
@@ -306,9 +336,13 @@ ggml_backend_t fake_uma_dev_init(ggml_backend_dev_t dev, const char *) {
     static ggml_guid guid = { 0x47, 0x4c, 0x55, 0x4d, 0x41, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x01 };
     return new ggml_backend{ &guid, iface, dev, ctx };
 }
-void init_fake_uma_device(fake_uma_device & st, bool allow_no_res, int extra_row_delay_us = 0) {
+void init_fake_uma_device(fake_uma_device & st, bool allow_no_res, int extra_row_delay_us = 0,
+        bool allow_host_ptr = false, size_t alignment = 32, bool expose_weight_align = false) {
     st = {};
     st.allow_no_res_import = allow_no_res;
+    st.allow_host_ptr = allow_host_ptr;
+    st.expose_weight_align = expose_weight_align;
+    st.alignment = alignment;
     st.extra_row_delay_us = extra_row_delay_us;
     st.reg.api_version = GGML_BACKEND_API_VERSION;
     st.reg.iface.get_name = fake_uma_reg_name;
@@ -333,7 +367,7 @@ void init_fake_uma_device(fake_uma_device & st, bool allow_no_res, int extra_row
     st.device.iface.get_props = fake_uma_dev_props;
     st.device.iface.init_backend = fake_uma_dev_init;
     st.device.iface.get_buffer_type = fake_uma_dev_buft;
-    st.device.iface.buffer_from_host_ptr = nullptr;
+    st.device.iface.buffer_from_host_ptr = allow_host_ptr ? fake_uma_import_no_res : nullptr;
     st.device.iface.supports_op = fake_uma_dev_supports_op;
     st.device.iface.supports_buft = fake_uma_dev_supports_buft;
 }
@@ -1009,6 +1043,80 @@ void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
         }
         std::printf("PARALLEL_ACCUMULATE_PARITY_PASS\n");
     }
+
+    // 4. Sub-aligned weight binding (128-B device alignment, 32-B F32 weight alignment) binds +32/+96/+160
+    // offsets in place without copying and produces bitwise-identical output to 4096-aligned weights.
+    {
+        fake_uma_device dev;
+        init_fake_uma_device(dev, /*allow_no_res=*/false, /*extra_row_delay_us=*/0,
+            /*allow_host_ptr=*/true, /*alignment=*/128, /*expose_weight_align=*/true);
+        ggml_backend_t probe = ggml_backend_dev_init(&dev.device, nullptr);
+        const int ord = provider->device_ordinal(probe);
+        ggml_backend_free(probe);
+        if (ord < 0) { fail("synthetic sub-aligned UMA device rejected"); }
+
+        ssd::runtime_services services;
+        services.gpu = provider;
+        services.gpu_device = ord;
+        char error[512] = {};
+        void * lane = provider->settings->create(nullptr, &services, error, sizeof(error));
+        if (!lane) { fail(error); }
+
+        const size_t f32_role = size_t(latent) * size_t(hidden) * sizeof(float);
+        const declared_layout lay(latent, hidden, 2, { { GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32 } });
+        if (provider->api->declare(lane, &lay.c, error, sizeof(error))) { fail(error); }
+        if (provider->elastic->reserve_accumulate(lane, tokens, error, sizeof(error))) { fail(error); }
+        std::vector<ssd_vram_request> reqs(2);
+        std::vector<int> sl(2, -1);
+        if (provider->prefill->prepare(lane, reqs.data(), 2, sl.data(), error, sizeof(error))) { fail(error); }
+
+        const size_t pad_bytes = 256;
+        memory aligned_buf(2 * (3 * (f32_role + 4096)));
+        memory misalign_buf(2 * (3 * (f32_role + pad_bytes) + 4096));
+        std::memset(misalign_buf.data, 0x7f, misalign_buf.bytes);
+        std::vector<ssd_vram_prefill_transient> tr_aligned(2), tr_misaligned(2);
+        const size_t shifts[3] = { 32, 96, 160 };
+        for (int e = 0; e < 2; ++e) {
+            tr_aligned[e] = { e, SSD_VRAM_PREFILL_TRANSIENT_RAM, {}, nullptr, nullptr };
+            tr_misaligned[e] = { e, SSD_VRAM_PREFILL_TRANSIENT_RAM, {}, nullptr, nullptr };
+            for (int r = 0; r < 3; ++r) {
+                const auto w = normal(size_t(latent) * size_t(hidden), 900u + unsigned(e * 3 + r));
+                char * dst_a = aligned_buf.at((size_t(e) * 3 + size_t(r)) * (f32_role + 4096));
+                char * dst_m = misalign_buf.at((size_t(e) * 3 + size_t(r)) * (f32_role + pad_bytes) + shifts[r]);
+                std::memcpy(dst_a, w.data(), f32_role);
+                std::memcpy(dst_m, w.data(), f32_role);
+                tr_aligned[e].role[r] = dst_a;
+                tr_misaligned[e].role[r] = dst_m;
+            }
+        }
+        if (provider->host->register_host(lane, misalign_buf.data, misalign_buf.bytes, error, sizeof(error))) {
+            fail(error);
+        }
+        dev.track_range_lo = misalign_buf.at(0);
+        dev.track_range_hi = misalign_buf.at(misalign_buf.bytes);
+        std::vector<int32_t> rt(size_t(tokens), -1);
+        std::vector<float> rw(size_t(tokens), 0.5f);
+        // Expert 0 gets 3 rows (matvec range), expert 1 gets 32 rows (matmul range).
+        for (int t = 0; t < 3; ++t) { rt[size_t(t)] = 0; }
+        for (int t = 3; t < 35; ++t) { rt[size_t(t)] = 1; }
+        ssd_vram_prefill_launch opt = { { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f }, nullptr, 0.0f, 1 };
+        std::vector<float> out_a(size_t(tokens) * latent, 0.0f), out_m(size_t(tokens) * latent, 0.0f);
+        ssd_vram_prefill_stats st = {};
+        if (provider->prefill->launch(lane, input.data(), size_t(latent) * sizeof(float), rt.data(), rw.data(), 1, tokens,
+                tr_aligned.data(), 2, &opt, error, sizeof(error))) { fail(error); }
+        if (provider->prefill->finish(lane, out_a.data(), latent, &st, error, sizeof(error))) { fail(error); }
+        if (provider->prefill->launch(lane, input.data(), size_t(latent) * sizeof(float), rt.data(), rw.data(), 1, tokens,
+                tr_misaligned.data(), 2, &opt, error, sizeof(error))) { fail(error); }
+        if (provider->prefill->finish(lane, out_m.data(), latent, &st, error, sizeof(error))) { fail(error); }
+        if (dev.in_place_weights != 6) {
+            std::fprintf(stderr, "test-graph-lane: expected 6 sub-aligned weights bound in place, got %d\n", dev.in_place_weights);
+            std::exit(1);
+        }
+        if (out_a != out_m) { fail("synthetic sub-aligned in-place weights diverged from aligned reference"); }
+        if (provider->host->unregister_host(lane, misalign_buf.data, error, sizeof(error))) { fail(error); }
+        provider->api->destroy(lane);
+        std::printf("UMA_SUBALIGN_PASS in_place=%d\n", dev.in_place_weights);
+    }
 }
 } // namespace
 
@@ -1519,6 +1627,81 @@ int main() {
         compare_with(output, expected, expected_q8, "layer of the larger format after the smaller");
         if (provider->elastic->phase_complete(mixed, 1, error, sizeof(error))) { fail(error); }
         provider->api->destroy(mixed);
+    }
+
+    // Real-device sub-aligned weight binding (BF16, F16, F32 at +32/+96/+160 byte offsets inside a registered host
+    // range): verifies both small-row (mul_mat_vec) and large-row (mul_mm) dispatches produce bitwise-identical
+    // outputs against 4096-byte-aligned reference weights.
+    for (ggml_type wtype : { GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32 }) {
+        void * sub_lane = provider->settings->create(nullptr, &services, error, sizeof(error));
+        if (!sub_lane) { fail(error); }
+        const declared_layout lay(latent, hidden, 2, { { wtype, wtype, wtype } });
+        if (provider->api->declare(sub_lane, &lay.c, error, sizeof(error))) { fail(error); }
+        std::vector<ssd_vram_request> reqs(2);
+        std::vector<int> sl(2, -1);
+        if (provider->elastic->reserve_accumulate(sub_lane, tokens, error, sizeof(error))) { fail(error); }
+        if (provider->prefill->prepare(sub_lane, reqs.data(), 2, sl.data(), error, sizeof(error))) { fail(error); }
+        ssd_vram_prefill_lane sub_info = {};
+        provider->prefill->lane(sub_lane, &sub_info);
+        if (sub_info.engine != SSD_VRAM_PREFILL_ENGINE_BATCHED || !provider->prefill->transient_available(sub_lane)) {
+            provider->api->destroy(sub_lane);
+            continue;
+        }
+        const size_t role_b[3] = {
+            ggml_row_size(wtype, latent) * size_t(hidden),
+            ggml_row_size(wtype, latent) * size_t(hidden),
+            ggml_row_size(wtype, hidden) * size_t(latent),
+        };
+        const size_t max_role = std::max({ role_b[0], role_b[1], role_b[2] });
+        const size_t stride_a = ((max_role + 4095) & ~size_t(4095));
+        const size_t stride_m = ((max_role + 255) & ~size_t(255)) + 256;
+        memory buf_a(6 * stride_a);
+        memory buf_m(6 * stride_m);
+        std::memset(buf_m.data, 0x7f, buf_m.bytes);
+        const size_t shifts[3] = { 32, 96, 160 };
+        std::vector<ssd_vram_prefill_transient> tr_a(2), tr_m(2);
+        for (int e = 0; e < 2; ++e) {
+            tr_a[e] = { e, SSD_VRAM_PREFILL_TRANSIENT_RAM, {}, nullptr, nullptr };
+            tr_m[e] = { e, SSD_VRAM_PREFILL_TRANSIENT_RAM, {}, nullptr, nullptr };
+            for (int r = 0; r < 3; ++r) {
+                const int rows = r == 2 ? latent : hidden;
+                const int cols = r == 2 ? hidden : latent;
+                const auto src = normal(size_t(rows) * size_t(cols), 1200u + unsigned(e * 3 + r));
+                char * da = buf_a.at((size_t(e) * 3 + size_t(r)) * stride_a);
+                char * dm = buf_m.at((size_t(e) * 3 + size_t(r)) * stride_m + shifts[r]);
+                if (wtype == GGML_TYPE_F32) {
+                    std::memcpy(da, src.data(), role_b[r]);
+                } else {
+                    ggml_quantize_chunk(wtype, src.data(), da, 0, rows, cols, nullptr);
+                }
+                std::memcpy(dm, da, role_b[r]);
+                tr_a[e].role[r] = da;
+                tr_m[e].role[r] = dm;
+            }
+        }
+        const bool registered = provider->host->register_host(sub_lane, buf_m.data, buf_m.bytes, error, sizeof(error)) == 0;
+        // Expert 0 gets 3 rows (exercises mul_mat_vec), expert 1 gets 32 rows (exercises mul_mm).
+        std::vector<int32_t> rt(size_t(tokens), -1);
+        std::vector<float> rw(size_t(tokens), 0.75f);
+        for (int t = 0; t < 3; ++t) { rt[size_t(t)] = 0; }
+        for (int t = 3; t < 35; ++t) { rt[size_t(t)] = 1; }
+        ssd_vram_prefill_launch sub_opt = { { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f }, nullptr, 0.0f, 1 };
+        std::vector<float> out_a(size_t(tokens) * latent, 0.0f), out_m(size_t(tokens) * latent, 0.0f);
+        ssd_vram_prefill_stats sub_st = {};
+        if (provider->prefill->launch(sub_lane, input.data(), size_t(latent) * sizeof(float), rt.data(), rw.data(), 1, tokens,
+                tr_a.data(), 2, &sub_opt, error, sizeof(error))) { fail(error); }
+        if (provider->prefill->finish(sub_lane, out_a.data(), latent, &sub_st, error, sizeof(error))) { fail(error); }
+        if (provider->prefill->launch(sub_lane, input.data(), size_t(latent) * sizeof(float), rt.data(), rw.data(), 1, tokens,
+                tr_m.data(), 2, &sub_opt, error, sizeof(error))) { fail(error); }
+        if (provider->prefill->finish(sub_lane, out_m.data(), latent, &sub_st, error, sizeof(error))) { fail(error); }
+        if (out_a != out_m) {
+            std::fprintf(stderr, "test-graph-lane: sub-aligned %s weights diverged from aligned reference\n", ggml_type_name(wtype));
+            std::exit(1);
+        }
+        if (registered && provider->host->unregister_host(sub_lane, buf_m.data, error, sizeof(error))) { fail(error); }
+        if (provider->elastic->phase_complete(sub_lane, 1, error, sizeof(error))) { fail(error); }
+        provider->api->destroy(sub_lane);
+        std::printf("SUBALIGN_%s_PASS registered=%d\n", ggml_type_name(wtype), int(registered));
     }
     std::printf("GRAPH_LANE_PASS\n");
     return 0;

@@ -563,10 +563,12 @@ struct batch_fit {
 
 struct lane {
     using import_fn = ggml_backend_buffer_t (*)(ggml_backend_dev_t, void *, size_t, size_t);
+    using weight_align_fn = size_t (*)(ggml_backend_dev_t, enum ggml_type);
     ggml_backend_dev_t device = nullptr;
     ggml_backend_t backend = nullptr;
     ssd::host::context_client * host = nullptr;
     import_fn import_no_res = nullptr;
+    weight_align_fn weight_align = nullptr;
     bool decode_host_enabled = false;
     size_t tensor_alignment = 1;
     std::mutex imports_mutex;
@@ -1041,16 +1043,25 @@ struct lane {
                 throw std::runtime_error("the GPU lane has no such activation");
         }
     }
+    // Minimum byte alignment required by the backend for an in-place weight matrix (src0 of MUL_MAT) of `type`.
+    size_t weight_alignment(ggml_type type) const {
+        if (weight_align) {
+            const size_t align = weight_align(device, type);
+            if (align > 0) { return align; }
+        }
+        return tensor_alignment;
+    }
     // The range the device can read these bytes in, at an offset it allows (a copy of it); false: they need a copy.
     // The ranges are sorted by base and do not overlap: the read ring's buffers and the RAM cache's slots.
-    bool readable(const void * data, size_t bytes, imported_range & out) {
+    bool readable(const void * data, size_t bytes, ggml_type type, imported_range & out) {
         const char * pointer = static_cast<const char *>(data);
+        const size_t align = weight_alignment(type);
         std::lock_guard<std::mutex> lock(imports_mutex);
         auto after = std::upper_bound(imports.begin(), imports.end(), pointer,
             [](const char * p, const imported_range & r) { return p < r.base; });
         if (after == imports.begin()) { return false; }
         const imported_range & range = *(after - 1);
-        if (pointer + bytes > range.base + range.bytes || size_t(pointer - range.base) % tensor_alignment) {
+        if (pointer + bytes > range.base + range.bytes || size_t(pointer - range.base) % align) {
             return false;
         }
         out = range;
@@ -1060,7 +1071,7 @@ struct lane {
     void place_weights(ggml_tensor * tensor, const void * data, ggml_tallocr & scratch, const work_slot & slot) {
         const size_t bytes = ggml_nbytes(tensor);
         imported_range range = {};
-        if (readable(data, bytes, range)) {
+        if (readable(data, bytes, tensor->type, range)) {
             const size_t offset = size_t(static_cast<const char *>(data) - range.base);
             if (ggml_backend_tensor_alloc(range.buffer, tensor,
                     static_cast<char *>(ggml_backend_buffer_get_base(range.buffer)) + offset) != GGML_STATUS_SUCCESS) {
@@ -1102,10 +1113,11 @@ struct lane {
         b.ready = false;
     }
     size_t expert_copy_bytes(const lane_expert & expert, const size_t role_nbytes[3]) {
+        const ggml_type role_types[3] = { up_type, gate_type, down_type };
         size_t copy = 0;
         for (int role = 0; role < 3; ++role) {
             imported_range tmp = {};
-            if (!readable(expert.role[role], role_nbytes[role], tmp)) { copy += role_nbytes[role]; }
+            if (!readable(expert.role[role], role_nbytes[role], role_types[role], tmp)) { copy += role_nbytes[role]; }
         }
         return copy;
     }
@@ -1459,9 +1471,10 @@ struct lane {
                     item.route_urow.push_back(item.urows.size() - 1);
                 }
             }
+            const ggml_type role_types[3] = { up_type, gate_type, down_type };
             for (int role = 0; role < 3; ++role) {
                 imported_range tmp = {};
-                if (!readable(job.role[role], role_nbytes[role], tmp)) { item.copy_bytes += role_nbytes[role]; }
+                if (!readable(job.role[role], role_nbytes[role], role_types[role], tmp)) { item.copy_bytes += role_nbytes[role]; }
             }
             items.push_back(std::move(item));
         }
@@ -2203,6 +2216,8 @@ void * create_lane(const settings::snapshot *, const runtime_services * services
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(device);
         created->import_no_res = reg ? reinterpret_cast<lane::import_fn>(
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_buffer_from_host_ptr")) : nullptr;
+        created->weight_align = reg ? reinterpret_cast<lane::weight_align_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_weight_alignment")) : nullptr;
         // Enable decode host-GPU execution only on backends supporting zero-residency persistent host imports (Metal).
         // Backends where host imports consume device heap / residency budget keep decode on the CPU.
         created->decode_host_enabled = created->import_no_res != nullptr;
