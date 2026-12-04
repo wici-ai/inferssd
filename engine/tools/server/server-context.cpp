@@ -3661,10 +3661,17 @@ private:
                     // Reserve only after the remaining prompt length is final.
                     if (slot.task->need_sampling()) {
                         const uint32_t prompt_tokens = static_cast<uint32_t>(slot.task->n_tokens());
-                        const uint32_t prefill_tokens = prompt_tokens -
-                            static_cast<uint32_t>(slot.prompt.n_tokens());
+                        const uint32_t cached = static_cast<uint32_t>(slot.prompt.n_tokens());
+                        uint32_t prefill_tokens = prompt_tokens - cached;
+                        if (slot.can_split() && !input_tokens.has_mtmd) {
+                            const uint32_t limit = llama_ssd_prefill_batch_limit(slot.ctx);
+                            if (limit) {
+                                n_batch = std::min(n_batch, static_cast<int32_t>(limit));
+                                prefill_tokens = std::min(prefill_tokens, limit);
+                            }
+                        }
                         if (!server_moe_workspace_transition(
-                                slot.ctx, "request_begin", slot.task->id, prompt_tokens, prefill_tokens)) {
+                                slot.ctx, "request_begin", slot.task->id, cached + prefill_tokens, prefill_tokens)) {
                             send_error(slot, "failed to prepare GPU memory for prompt processing", ERROR_TYPE_SERVER);
                             slot.release();
                             continue;

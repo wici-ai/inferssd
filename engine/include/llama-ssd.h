@@ -41,7 +41,11 @@ LLAMA_API size_t llama_ssd_schema_json(char * output, size_t output_size);
 LLAMA_API bool llama_ssd_model_facts(const char * const * paths, size_t n_paths, bool mtp,
     void (*write)(const char * text, size_t size, void * user), void * user, char * error, size_t error_size);
 
-// Request lifecycle transition; counts are tokens after prompt-cache reuse.
+// Maximum text tokens to submit in one prefill batch when experts and growing KV share memory.
+// Zero leaves the caller's batching policy in effect.
+LLAMA_API uint32_t llama_ssd_prefill_batch_limit(const struct llama_context * ctx);
+
+// Request lifecycle transition. Pass the end position of the submitted segment and its uncached token count.
 // Failure is reported without allowing C++ exceptions across the C boundary.
 LLAMA_API bool llama_ssd_prefill_phase(struct llama_context * ctx, bool active,
     uint32_t prompt_tokens, uint32_t prefill_tokens);
