@@ -3459,6 +3459,15 @@ static bool llama_sched_runs_on_host(ggml_backend_sched_t sched, ggml_tensor * n
     return type == GGML_BACKEND_DEVICE_TYPE_CPU || type == GGML_BACKEND_DEVICE_TYPE_ACCEL;
 }
 
+// Whether node (or its view source) is a shrinking row gather over a host-mapped SSD KV cache,
+// which ggml_backend_sched_backend_id_from_cur intentionally places on the host.
+static bool llama_is_spilled_kv_gather(const ggml_tensor * node) {
+    const ggml_tensor * base = node && node->view_src ? node->view_src : node;
+    return base && base->op == GGML_OP_GET_ROWS && base->src[0] != nullptr &&
+        ggml_backend_tensor_is_ssd_kv(base->src[0]) &&
+        ggml_nbytes(base) < ggml_nbytes(base->src[0]);
+}
+
 bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, const std::function<void()> & admitted,
         uint32_t pass_tokens, const llm_graph_result * pass_graph) {
     if (!cpu_sink_runtime) {
@@ -3502,7 +3511,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             ggml_tensor * node = ggml_graph_node(graph, i);
             if (llama_node_name_is_given(node->name) && decode_gpu_nodes.count(node->name) &&
-                    llama_sched_runs_on_host(sched.get(), node)) {
+                    llama_sched_runs_on_host(sched.get(), node) && !llama_is_spilled_kv_gather(node)) {
                 first = first ? first : node->name;
                 ++moved;
             }
@@ -3828,10 +3837,19 @@ llm_graph_cb llama_context::graph_get_cb() const {
         }
 
         // Spilled tensors live in host mappings. Stage their readers back to the
-        // model layer's original device instead of moving attention to the CPU.
-        if (kv_spilled_caches && cparams.offload_kqv && il >= 0 && !cur->view_src) {
-            const bool reads_spill = std::any_of(std::begin(cur->src), std::end(cur->src),
-                    ggml_backend_tensor_is_ssd_kv);
+        // model layer's original device instead of moving attention to the CPU, while
+        // leaving shrinking SSD_KV row gathers un-preassigned so the scheduler keeps them on host.
+        if (kv_spilled_caches && cparams.offload_kqv && il >= 0 && !cur->view_src &&
+                !llama_is_spilled_kv_gather(cur)) {
+            const auto reads_spilled_src = [](const ggml_tensor * src) {
+                if (ggml_backend_tensor_is_ssd_kv(src)) {
+                    return true;
+                }
+                const ggml_tensor * base = src && src->view_src ? src->view_src : src;
+                return base && base->op == GGML_OP_CUSTOM &&
+                    std::any_of(std::begin(base->src), std::end(base->src), ggml_backend_tensor_is_ssd_kv);
+            };
+            const bool reads_spill = std::any_of(std::begin(cur->src), std::end(cur->src), reads_spilled_src);
             if (reads_spill) {
                 for (const auto & backend : backends) {
                     if (ggml_backend_get_device(backend.get()) == model.dev_layer(il) &&

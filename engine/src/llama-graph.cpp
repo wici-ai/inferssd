@@ -2667,7 +2667,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     const bool v_trans = v->nb[1] > v->nb[2];
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
     GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
-    if (use_flash_attn && n_kv_max > 0 && q->ne[2] == 1 && q->ne[3] == 1 && !v_trans) {
+    if (use_flash_attn && cparams.offload_kqv && n_kv_max > 0 && q->ne[2] == 1 && q->ne[3] == 1 && !v_trans &&
+            sched != nullptr && backend_cpu != nullptr && ggml_backend_sched_get_n_backends(sched) > 1) {
         if (auto * packed = llm_build_spilled_kv_rows(ctx0, static_cast<int32_t>(n_kv_max), k, v, kq_mask)) {
             ggml_backend_sched_set_tensor_backend(sched, packed, backend_cpu);
         }
