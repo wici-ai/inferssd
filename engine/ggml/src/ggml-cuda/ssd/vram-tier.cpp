@@ -52,6 +52,7 @@ using clock_type=std::chrono::steady_clock;
 double micros(clock_type::time_point t){return std::chrono::duration<double,std::micro>(clock_type::now()-t).count();}
 struct tier {
     const tier_options configuration;
+    const uint64_t prefill_seed_budget;
     ssd::host::context_client * host_client = nullptr; // borrowed from L3 through sink lifetime
     static constexpr size_t elastic_block_slots=16;
     static constexpr size_t driver_margin_mib=64;
@@ -200,6 +201,7 @@ struct tier {
     int group_rows=0,group_wanted_rows=0;
     enum class fixed_prefill_stage { warming, ready, decided };
     fixed_prefill_stage fixed_prefill = fixed_prefill_stage::warming;
+    bool prefill_decode_base_pending = false;
     // The grouped engine's fixed device bytes as its last reservation measured them (vram_group_geometry): a release
     // frees them with the pass's buffers, and the same format reserves the same again. 0 before the first.
     size_t group_fixed_bytes=0;
@@ -216,9 +218,13 @@ struct tier {
     // Seeds of a prefill (ssd_vram_prefill_api v10): empty slots filled with the prompt's most-routed experts of each
     // layer, published when the prefill completes. A layer plans its share of the free slots (free / layers not yet
     // planned) before its first prepare (plan_sink_seeds).
-    struct pending_seed { int slot; ssd_vram_request key; uint8_t roles; };
+    struct pending_seed { int slot; ssd_vram_request key; uint8_t roles; bool bounded = false; };
     std::vector<pending_seed> seeds;
     std::set<int> seed_planned;uint64_t seed_plan_generation=UINT64_MAX;
+    uint64_t seed_budget_remaining = 0;
+    bool bounded_prefill_seeds = false;
+    uint64_t seed_observed_prompt = 0;
+    uint64_t seed_current_bytes = 0, seed_previous_bytes = 0, seed_reuse_bytes = 0;
     cudaStream_t seed_stream=nullptr; // the lane's seed copies
     uint64_t seeds_planned=0,seeds_published=0,seeds_cancelled=0,seeds_released=0,seed_copies=0,seed_bytes=0;
     double seed_wait_us=0;
@@ -255,7 +261,8 @@ struct tier {
     std::string failure;
 
     explicit tier(uint64_t b, const tier_options & options = {}, ssd::host::context_client * host = nullptr,
-            int configured_device = -1) : configuration(options), host_client(host),
+            int configured_device = -1, uint64_t seed_budget = 0) :
+        configuration(options), prefill_seed_budget(seed_budget), host_client(host),
         budget(b), safety_bytes(options.safety_mib << 20), async_upload(options.async_upload),
         memory_trace(options.memory_trace), keep_across_requests(options.keep_across_requests), timing(options.timing),
         elastic_requested(options.elastic), elastic_demand_reclaim(options.demand_reclaim || b == automatic_budget),
@@ -644,6 +651,18 @@ struct tier {
     void disarm_reclaimer(){
         std::lock_guard<std::mutex> lock(lifecycle_mutex);reclaimer_armed=false;
     }
+    void observe_seed_reuse() {
+        if (seed_observed_prompt != prompt_count) {
+            if (seed_previous_bytes) {
+                std::fprintf(stderr, "[ssd_vram_seed] event=reuse prompt=%llu retained=%llu reused=%llu limit=%llu\n",
+                    (unsigned long long)seed_observed_prompt, (unsigned long long)seed_previous_bytes,
+                    (unsigned long long)seed_reuse_bytes, (unsigned long long)prefill_seed_budget);
+            }
+            seed_previous_bytes = seed_current_bytes;
+            seed_current_bytes = seed_reuse_bytes = 0;
+            seed_observed_prompt = prompt_count;
+        }
+    }
     // A prefill's seeds for one layer (seed_routes before its prepare): the layer's share of the empty slots of its
     // size, the free ones over the layers of its size not planned yet in this prefill (what an earlier layer left rolls
     // forward), for the experts the pass routes most that no slot holds. Before the prepare leases its residents.
@@ -654,15 +673,33 @@ struct tier {
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
         const int layer=r[0].layer;
         if(poisoned || !has_storage() || std::find(table->pool_layers.begin(),table->pool_layers.end(),layer)==table->pool_layers.end())return;
-        if(seed_plan_generation!=prompt_count){seed_plan_generation=prompt_count;seed_planned.clear();}
+        if (seed_plan_generation != prompt_count) {
+            seed_plan_generation = prompt_count;
+            seed_planned.clear();
+            seed_budget_remaining = std::min(prefill_seed_budget, capacity_bytes);
+        }
         if(!seed_planned.insert(layer).second)return; // a later pass of the prompt: its first one planned the layer
-        size_t left=0;
-        for(int id:table->pool_layers)left+=table->class_of(id)==table->class_of(layer) && (id==layer || !seed_planned.count(id));
-        const size_t quota=table->free_slots(layer)/std::max<size_t>(left,1);
+        size_t left = 0;
+        size_t class_layers = 0;
+        const uint8_t slot_class = table->class_of(layer);
+        for (int id : table->pool_layers) {
+            if (table->class_of(id) == slot_class) {
+                ++class_layers;
+                left += id == layer || !seed_planned.count(id);
+            }
+        }
+        const size_t free = table->free_slots(layer);
+        const size_t seed_bytes = bounded_prefill_seeds ? class_bytes[slot_class] : 0;
+        const size_t quota = bounded_prefill_seeds ?
+            vram_slot_table::prefill_seed_quota(free, class_layers, left, seed_budget_remaining, seed_bytes) :
+            free / std::max<size_t>(left, 1);
         if(!quota)return;
         std::vector<int> order;
-        for(int j=0;j<count;++j)if(routes[size_t(j)]>0)order.push_back(j);
-        std::stable_sort(order.begin(),order.end(),[&](int a,int b){return routes[size_t(a)]>routes[size_t(b)];});
+        const int min_routes = bounded_prefill_seeds ? 2 : 1;
+        for (int i = 0; i < count; ++i) {
+            if (routes[size_t(i)] >= min_routes) { order.push_back(i); }
+        }
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return routes[size_t(a)] > routes[size_t(b)]; });
         size_t taken=0;
         for(int j:order){
             if(taken==quota)break;
@@ -671,8 +708,9 @@ struct tier {
             if(table->find(r[j],[](const vram_slot_table::entry & e){return e.valid || e.uploading;})>=0)continue;
             const int slot=table->reserve_cold_prefill(r[j]);
             if(slot<0)break;
-            seeds.push_back({slot,r[j],0});sink_seed_slot[size_t(j)]=slot;++taken;
+            seeds.push_back({slot,r[j],0,bounded_prefill_seeds});sink_seed_slot[size_t(j)]=slot;++taken;
         }
+        if (bounded_prefill_seeds) { seed_budget_remaining -= taken * uint64_t(seed_bytes); }
         seeds_planned+=taken;
     }
     // The seed still to copy for request `request` of the prepared union, or null: none planned, already copied, or
@@ -688,6 +726,8 @@ struct tier {
     // on the host seed stream; wait_host_seed returns once they are in. In place the device reads the host's pages, so
     // the copy is a device copy and never staged through a host thread.
     void seed_from_host(int32_t request,const void * const * data){
+        // The bounded policy retains transfers the GPU already needs.
+        if (bounded_prefill_seeds) { return; }
         pending_seed * s=sink_seed(request);
         if(!s)return;
         for(int role=0;role<3;++role)if(!data[role])throw std::runtime_error("null seed payload");
@@ -731,7 +771,11 @@ struct tier {
         seed_wait_us+=micros(start);
         size_t published=0,cancelled=0;
         for(const auto & s:seeds){
-            if(s.roles==7){table->publish_cold_prefill(size_t(s.slot),s.key);++published;}
+            if(s.roles==7){
+                table->publish_cold_prefill(size_t(s.slot),s.key,s.bounded?seed_plan_generation:0);
+                if (s.bounded) { seed_current_bytes += slot_bytes(size_t(s.slot)); }
+                ++published;
+            }
             else{table->cancel_cold_prefill(size_t(s.slot),s.key);++cancelled;}
         }
         seeds_published+=published;seeds_cancelled+=cancelled;
@@ -891,6 +935,17 @@ struct tier {
         }
         return slots_within(0,std::min<uint64_t>(budget,free_bytes-safety_bytes),logical_max,global);
     }
+    size_t prefill_slots_within(uint64_t bytes, size_t limit) const {
+        size_t first = 0;
+        while (first < limit) {
+            const size_t count = std::min(elastic_block_slots, limit - first);
+            const size_t charged = ssd::gpu::device_pages(span_bytes(first, count));
+            if (charged > bytes) { break; }
+            bytes -= charged;
+            first += count;
+        }
+        return first;
+    }
     void configure_elastic(bool global,size_t logical_max){
         elastic_active=elastic_requested && global && keep_across_requests;
         max_slots=logical_max;
@@ -936,6 +991,7 @@ struct tier {
         while (!blocks.empty()) { free_last_block("release", false); }
         base_slots = max_slots = 0;
         elastic_active = false;
+        prefill_decode_base_pending = false;
     }
     void prepare_prefill_reclaim(bool before_graph = true){
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
@@ -963,8 +1019,18 @@ struct tier {
         if(busy() || !deferred_settled())throw std::runtime_error("elastic VRAM decode grow is not quiescent");
         // a tier made at load takes the card from here: what it offers now, after the allocations nothing counts, is
         // what the reserve is kept against
-        if(growth_deferred){ggml_memory_query::instance().anchor(device);growth_deferred=false;}
+        const bool settle_prefill_base = prefill_decode_base_pending && !prefill_transient_phase;
+        if(growth_deferred || settle_prefill_base){ggml_memory_query::instance().anchor(device);growth_deferred=false;}
         size_t free_bytes=0,total=0;cuda_check(cudaSetDevice(device));mem_info(&free_bytes,&total);
+        if (settle_prefill_base) {
+            // Apply the normal base sizing after the prompt workspace was
+            // returned, including pages the provisional pool already holds.
+            size_t held = 0;
+            for (const auto & block : blocks) { held += ssd::gpu::device_pages(block.bytes); }
+            const size_t logical_max = priority.size() * size_t(n_experts);
+            base_slots = initial_slots(std::max<size_t>(free_bytes + held, safety_bytes), logical_max, true);
+            configure_elastic(true, logical_max);
+        }
         const uint64_t safety=uint64_t(elastic_safety_blocks)*uint64_t(elastic_block_slots)*uint64_t(stride)+
             uint64_t(elastic_safety_mib)*uint64_t(1U<<20);
         const size_t before=slot_locations.size();
@@ -982,6 +1048,11 @@ struct tier {
             measure_withheld();
             size_t now=0,t=0;mem_info(&now,&t);
             while(now<safety && blocks.size()>1 && free_last_block("withheld",false))mem_info(&now,&t);
+        }
+        if (settle_prefill_base) {
+            base_slots = std::min(base_slots, slot_locations.size());
+            prefill_decode_base_pending = false;
+            probe_upload();
         }
         owed=owed_hold=false;
         ++grow_events;
@@ -1097,8 +1168,9 @@ struct tier {
     // holds, which preload may fill.
     size_t preload_slots(){
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
-        if (fixed_prefill == fixed_prefill_stage::warming && !table && !has_storage() && !unified && !poisoned &&
-            !active && !prefill_live && budget != automatic_budget && budget && elastic_requested && elastic_max_slots &&
+        if (prefill_seed_budget && fixed_prefill == fixed_prefill_stage::warming &&
+            !table && !has_storage() && !unified && !poisoned &&
+            !active && !prefill_live && budget != automatic_budget && budget && elastic_requested &&
             configuration.global && keep_across_requests) {
             fixed_prefill = fixed_prefill_stage::ready;
         }
@@ -1277,9 +1349,11 @@ struct tier {
         {
             std::lock_guard<std::mutex> lock(lifecycle_mutex);reclaimer_armed=false;
             cancel_seeds();seed_planned.clear();seed_plan_generation=UINT64_MAX;
+            seed_observed_prompt = seed_current_bytes = seed_previous_bytes = seed_reuse_bytes = 0;
             if(table)table->abort();
             while(!blocks.empty())free_last_block("release",false);
             table.reset();elastic_active=false;decode_growth_done=false;base_slots=max_slots=0;slot_locations.clear();
+            prefill_decode_base_pending = false;
             growth_deferred=settled=false;settle_free=SIZE_MAX;
         }
         if(arena){cuda_check(cudaSetDevice(device));cuda_check(free_dram(arena,capacity_bytes));arena=nullptr;}
@@ -1298,6 +1372,7 @@ struct tier {
         if(memory_trace)memory_sample("after_release",micros(release_start));
     }
     void begin(uint64_t e,uint64_t t,bool decode){
+        if (decode && prefill_decode_base_pending) { phase_complete(true); }
         prefill_transient_phase=!decode;
         const bool new_prompt=!decode && !prompt_open;
         prompt_count+=new_prompt;prompt_open=!decode;
@@ -1490,7 +1565,8 @@ struct tier {
                     const vram_compute_expert w={job.role[0],job.role[1],job.role[2]};
                     if(group_api->compute(group,g,&w,nullptr,&done,error,sizeof(error)))throw std::runtime_error(error[0]?error:"grouped prefill compute failed");
                     cudaEvent_t back=done;
-                    if(pending_seed * s=sink_seed(job.request_index)){
+                    // In-place work needs no upload to reuse.
+                    if(pending_seed * s=bounded_prefill_seeds ? nullptr : sink_seed(job.request_index)){
                         // the seed's roles from the bytes the chain reads, behind it: its ring slot goes back after both
                         if(!seed_stream)cuda_check(cudaStreamCreateWithFlags(&seed_stream,cudaStreamNonBlocking));
                         while(lane_seed_events.size()<=i){cudaEvent_t e=nullptr;cuda_check(cudaEventCreateWithFlags(&e,cudaEventDisableTiming));lane_seed_events.push_back(e);}
@@ -1502,29 +1578,34 @@ struct tier {
                     if(job.stage)handback.back().second=back;
                     continue;
                 }
-                const size_t slot=next_slot;next_slot^=1;
+                pending_seed * seed = sink_seed(job.request_index);
+                const bool direct_seed = bounded_prefill_seeds && seed;
+                const size_t slot = next_slot;
+                if (!direct_seed) { next_slot ^= 1; }
                 locked[i]=page_locked(job.role[0]);
-                if(slot_done[slot]){
+                if(!direct_seed && slot_done[slot]){
                     // a page-locked copy waits on the device; a pageable one is staged by this call, which waits for
                     // the upload stream: the wait for the slot's last chain is taken here, outside the copy's time
                     if(locked[i])cuda_check(cudaStreamWaitEvent(upload_stream,slot_done[slot],0));
                     else{cuda_check(cudaEventSynchronize(slot_done[slot]));cuda_check(cudaStreamSynchronize(upload_stream));}
                 }
-                char * dst=prefill_transient_arena+slot*stride;
+                char * dst=direct_seed?slot_base(size_t(seed->slot)):prefill_transient_arena+slot*stride;
                 const auto copy_start=clock_type::now();
                 cuda_check(cudaEventRecord(group_dma[2*i],upload_stream));
                 {const void * const src[3]={job.role[0],job.role[1],job.role[2]};copy_roles(dst,src,F,cudaMemcpyHostToDevice,upload_stream);}
                 cuda_check(cudaEventRecord(group_dma[2*i+1],upload_stream));
                 staged_us[i]=micros(copy_start); // a pageable copy is staged by this call: the copy's time
-                if(pending_seed * s=sink_seed(job.request_index)){
-                    // the seed from the arena slot, on the device: ordered before the next copy into that arena slot
-                    const size_t bytes=F.role_bytes[0]+F.role_bytes[1]+F.role_bytes[2];
-                    cuda_check(cudaMemcpyAsync(slot_base(size_t(s->slot)),dst,bytes,cudaMemcpyDeviceToDevice,upload_stream));
-                    s->roles=7;seed_copies+=3;seed_bytes+=moved_bytes(F);
+                if(seed){
+                    if (!direct_seed) {
+                        // Publish a copy of the scratch slot before it is reused.
+                        const size_t bytes=F.role_bytes[0]+F.role_bytes[1]+F.role_bytes[2];
+                        cuda_check(cudaMemcpyAsync(slot_base(size_t(seed->slot)),dst,bytes,cudaMemcpyDeviceToDevice,upload_stream));
+                    }
+                    seed->roles=7;seed_copies+=3;seed_bytes+=moved_bytes(F);
                 }
                 const vram_compute_expert w=roles_at(dst,F);
                 if(group_api->compute(group,g,&w,group_dma[2*i+1],&done,error,sizeof(error)))throw std::runtime_error(error[0]?error:"grouped prefill compute failed");
-                slot_done[slot]=done;
+                if (!direct_seed) { slot_done[slot]=done; }
                 if(job.stage)handback.back().second=group_dma[2*i+1];
             }
             // the ring slots still held go back as their copies (or chains) end, before the layer's end is awaited:
@@ -1759,13 +1840,16 @@ struct tier {
     // copies, past the driver's first-use cost. Measured uploads replace it.
     void probe_upload(){
         if(upload_us_per_expert>0 || !table || table->slots.empty() || !stride)return;
-        // a slot's worth: an expert of the first slot's size
-        const expert_format & F=*std::find_if(formats.begin(),formats.end(),[&](const expert_format & x){return x.bytes==slot_bytes(0);});
+        const auto empty = std::find_if(table->slots.begin(), table->slots.end(),
+            [](const auto & entry) { return !entry.valid && !entry.uploading && !entry.locked && !entry.native_refs; });
+        if (empty == table->slots.end()) { return; }
+        const size_t slot = size_t(empty - table->slots.begin());
+        const expert_format & F=*std::find_if(formats.begin(),formats.end(),[&](const expert_format & x){return x.bytes==slot_bytes(slot);});
         std::vector<char> payload(stride);
         cuda_check(cudaSetDevice(device));
         double us=0;
         for(int pass=0;pass<2;++pass){
-            char * dst=slot_base(0);const char * src=payload.data();const auto t=clock_type::now();
+            char * dst=slot_base(slot);const char * src=payload.data();const auto t=clock_type::now();
             for(int i=0;i<3;++i){cuda_check(cudaMemcpyAsync(dst,src,F.role_bytes[i],cudaMemcpyHostToDevice,upload_stream));dst+=F.role_bytes[i];src+=F.role_bytes[i];}
             cuda_check(cudaStreamSynchronize(upload_stream));
             us=micros(t);
@@ -1896,22 +1980,27 @@ struct tier {
         // (kernels, cuBLAS handles) that nothing counts, is what the reserve is kept against.
         ggml_memory_query::instance().anchor(device);
         size_t free_bytes=0,total=0;mem_info(&free_bytes,&total);
-        if (first_prefill && (free_bytes <= safety_bytes || budget > free_bytes - safety_bytes)) { return; }
-        if(free_bytes<=safety_bytes || std::min<uint64_t>(budget,free_bytes-safety_bytes)<stride)
+        if(free_bytes<=safety_bytes || std::min<uint64_t>(budget,free_bytes-safety_bytes)<stride) {
+            if (first_prefill) { return; }
             throw std::runtime_error("no VRAM cache capacity after safety reserve: "+std::to_string(free_bytes>>20)+" MiB free, "+
                 std::to_string(safety_bytes>>20)+" MiB kept free (vram.reserve_mib plus 64 MiB)");
+        }
         const size_t logical_max=size_t(priority.size())*size_t(n_experts);
         const bool global = configuration.global;
-        const size_t count=initial_slots(free_bytes,logical_max,global);
-        if (first_prefill && count != elastic_max_slots) { return; }
+        size_t count=initial_slots(free_bytes,logical_max,global);
         if (first_prefill) {
-            // A fixed pool consists of separate CUDA allocations. Each block
-            // takes whole device pages, including the final partial block.
-            size_t device_bytes = 0;
-            for (size_t first = 0; first < count; first += elastic_block_slots) {
-                device_bytes += ssd::gpu::device_pages(span_bytes(first, std::min(elastic_block_slots, count - first)));
+            // Charge the rounded blocks against the optional budget and at most
+            // one quarter of the normal budget and the current free headroom.
+            const uint64_t trial = std::min({prefill_seed_budget, budget / 4, uint64_t(free_bytes - safety_bytes) / 4});
+            count = prefill_slots_within(trial, count);
+            const auto slot_class = layer_class[size_t(layer)];
+            const size_t compatible = vram_slot_table::prefill_class_slots(layer, count, pool_classes, layer_class, priority);
+            const size_t layers = std::count_if(priority.begin(), priority.end(),
+                [&](int id) { return layer_class[size_t(id)] == slot_class; });
+            if (!vram_slot_table::prefill_seed_quota(compatible, layers, layers,
+                    prefill_seed_budget, class_bytes[slot_class])) {
+                return;
             }
-            if (device_bytes > free_bytes - safety_bytes) { return; }
         }
         base_slots=count;
         table=std::make_unique<vram_slot_table>(count,priority,configuration.count_policy,configuration.min_count,
@@ -1938,8 +2027,11 @@ struct tier {
             const size_t bytes=size_t(arena_offsets[count]);cuda_check(allocate_dram(&arena,bytes));capacity_bytes=bytes;
         }
         if(memory_trace)memory_sample("after_allocate",micros(allocate_start));
-        probe_upload();
-        arena_epoch=epoch;table->next_token();adopt_next_decode=!active;
+        if (first_prefill) { prefill_decode_base_pending = true; }
+        else { probe_upload(); }
+        arena_epoch=epoch;
+        if (!first_prefill) { table->next_token(); }
+        adopt_next_decode=!active;
         // On unified memory the rest of the first decode step (the RAM cache committing its slots, graph
         // instantiation) comes out of the same DRAM: grow at the token boundary after it (grow_after_first_token,
         // which counts this step when a decode step allocated the tier).
@@ -2342,6 +2434,7 @@ struct tier {
         if(count)std::fill(slots,slots+count,-1);
         std::vector<int32_t> seed_routes;seed_routes.swap(sink_seed_routes);
         sink_seed_slot.clear();sink_seed_pending.clear();
+        bounded_prefill_seeds = false;
         if(prefill_live || prefill_queued || active || have_token)
             throw std::runtime_error("grouped prefill outside a retained prefill phase");
         if(!keep_across_requests || !count)return;
@@ -2367,8 +2460,7 @@ struct tier {
             group_rows >= group_wanted_rows && seed_routes.size() == size_t(count)) {
             fixed_prefill = fixed_prefill_stage::decided;
             if (group_wanted_rows >= first_prefill_min_rows &&
-                    vram_slot_table::first_prefill_repeats_fit(r[0].layer, seed_routes, elastic_max_slots,
-                        pool_classes, layer_class, priority)) {
+                    std::any_of(seed_routes.begin(), seed_routes.end(), [](int32_t routes) { return routes > 1; })) {
                 try {
                     initialize_format(r[0].layer, true, true);
                 } catch (const std::bad_alloc &) {
@@ -2378,7 +2470,13 @@ struct tier {
                 // submitted this layer has already finished that boundary.
                 if (table) { prepare_prefill_reclaim(false); }
             }
+            std::fprintf(stderr, "[ssd_prefill_seed_trial] rows=%d slots=%zu bytes=%llu\n",
+                group_wanted_rows, slot_locations.size(), (unsigned long long)capacity_bytes);
         }
+        // The experimental quota applies only before the first decode base.
+        // Subsequent prompts still build the resident set with the usual policy.
+        bounded_prefill_seeds = prefill_decode_base_pending;
+        if (bounded_prefill_seeds || seed_current_bytes || seed_previous_bytes) { observe_seed_reuse(); }
         prefill_slots.resize(size_t(count));
         if(!table){
             std::fill(prefill_slots.begin(),prefill_slots.end(),-1);
@@ -2389,6 +2487,16 @@ struct tier {
         {std::lock_guard<std::mutex> lock(lifecycle_mutex);table->adopt_preloaded(r,size_t(count));}
         plan_sink_seeds(r,count,seed_routes);
         prefill_generation=table->acquire_slots(r,size_t(count),prefill_slots.data());
+        if (seed_previous_bytes && prompt_count > 1) {
+            for (int slot : prefill_slots) {
+                if (slot < 0) { continue; }
+                auto & entry = table->slots[size_t(slot)];
+                if (entry.retained_prompt == prompt_count - 1) {
+                    seed_reuse_bytes += slot_bytes(size_t(slot));
+                    entry.retained_prompt = 0;
+                }
+            }
+        }
         std::copy(prefill_slots.begin(),prefill_slots.end(),slots);
         const size_t hits=size_t(std::count_if(prefill_slots.begin(),prefill_slots.end(),[](int slot){return slot>=0;}));
         gpu_hits+=hits;cpu_requests+=size_t(count)-hits;
@@ -2792,7 +2900,8 @@ void * create_configured_tier(const ssd::settings::snapshot * input, const ssd::
         const auto * budget = settings.vram_budget();
         const auto * reserve = settings.integer("vram.reserve_mib");
         const auto * slots = settings.integer("vram.max_slots");
-        if (!budget || !reserve || !slots || *reserve > 8192) {
+        const auto * seed_budget = settings.integer("prefill.seed_budget");
+        if (!budget || !reserve || !slots || !seed_budget || *reserve > 8192) {
             throw std::runtime_error("invalid typed GPU tier budget or reserve");
         }
         const uint64_t bytes = budget->automatic ? tier::automatic_budget : budget->bytes;
@@ -2818,7 +2927,7 @@ void * create_configured_tier(const ssd::settings::snapshot * input, const ssd::
             options.memory_trace = debug.ledger;
             options.timing = debug.profile;
         }
-        return new tier(bytes, options, services->host, services->gpu_device);
+        return new tier(bytes, options, services->host, services->gpu_device, uint64_t(*seed_budget));
     } catch (const std::exception & e) {
         if (error && size) { std::snprintf(error, size, "%s", e.what()); }
         return nullptr;

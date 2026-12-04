@@ -13,6 +13,7 @@ Python resource. There are no environment mirrors or legacy-name aliases.
 | `prefetch.depth` | integer / predicted experts | `64` | plan | all |  |
 | `place.costs` | costs / named us and GB/s terms | `empty` | plan | all |  |
 | `prefill.lookahead` | integer / boolean | `1` | plan | all |  |
+| `prefill.seed_budget` | integer / bytes | `0` | plan | all | CUDA, ROCm |
 | `vram.budget` | budget / bytes | `auto` | plan | all |  |
 | `vram.max_slots` | integer / slots | `0` | plan | all | CUDA, ROCm |
 | `vram.reserve_mib` | integer / MiB | `0` | launch | all | CUDA, ROCm |
@@ -61,13 +62,16 @@ holds; zero sets no limit of its own, and a value below the starting size keeps
 the starting size. To keep part of a card for something else, set one of these
 rather than a smaller budget.
 
-On discrete CUDA and ROCm devices, the first grouped prefill batch can open the
-pool after reserving its workspace. The batch must have at least 16 rows, the
-explicit `vram.budget` must buy exactly the configured `vram.max_slots`, and
-the complete pool must fit with the existing VRAM reserve. The first layer's
-share of compatible slots must hold the experts reused in that batch. Prefill
-can then retain experts it already reads for decode and later prompts. Decode
-allocates the pool as usual when these checks or the early allocation fail.
+A positive `prefill.seed_budget` lets a discrete CUDA or ROCm device with
+an explicit `vram.budget` reserve a small expert pool during its first
+grouped batch of at least 16 rows. The prompt workspace is reserved first.
+The page-rounded allocation fits within the seed allowance, one quarter
+of the normal byte budget, and one quarter of the free memory above the
+VRAM reserve. The normal upload for a selected repeated GPU expert lands
+in its retained slot. CPU and in-place experts issue no additional upload.
+Decode sizes the normal pool after releasing the prompt workspace. Zero,
+shorter first batches, automatic pools and subsequent requests use ordinary
+expert caching.
 
 `kv.spill_directory` accepts one existing local SSD directory. With a growable attention
 cache and one sequence, context fitting admits a larger logical window when the SSD

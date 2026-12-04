@@ -319,7 +319,7 @@ int main() {
         for (int rows : {8, 15}) {
             auto options = inputs.tier_policy();
             options.max_slots = 32;
-            tier t(32 * 3 * mx, options);
+            tier t(32 * 3 * mx, options, nullptr, -1, 3 * mx);
             t.declare(f.c);
             require(t.preload_slots() == 0, "short prompt fixture requested a preload");
             int slot = -1;
@@ -340,12 +340,15 @@ int main() {
             require(t.table && t.slot_locations.size() == 32, "short prompt did not leave decode-time allocation available");
             t.finish(output.data(), 256);
         }
+        const auto bounded_layout = declared_layout::uniform(256,256,128,GGML_TYPE_Q4_K,GGML_TYPE_Q4_K,GGML_TYPE_Q4_K,{1,2});
+        constexpr uint64_t seed_budget = 4ull << 20;
+        const uint64_t decode_budget = 256 * 3 * mx;
         for (uint64_t failure : {0u, 1u, 2u}) {
             auto options = inputs.tier_policy();
-            options.max_slots = 32;
+            options.safety_blocks = 0;
             options.fail_malloc_at = failure;
-            tier t(32 * 3 * mx, options);
-            t.declare(f.c);
+            tier t(decode_budget, options, nullptr, -1, seed_budget);
+            t.declare(bounded_layout.c);
             int slot = -1;
             auto prepare = [&](int tokens) {
                 t.begin(22, 0, false);
@@ -365,19 +368,31 @@ int main() {
                         "failed speculative allocation retained blocks, their charge, or the reclaimer");
                 t.begin(22, 1, true);
                 t.prepare_format(&r, 1, &slot);
-                require(t.table && t.slot_locations.size() == 32, "decode did not recover the configured pool");
+                require(t.table && t.slot_locations.size() == 256, "decode did not recover the configured pool");
                 t.finish(output.data(), 256);
             } else {
-                require(t.slot_locations.size() == 32 && t.seeds.size() == 1, "prompt failed to reserve its seed");
+                require(t.slot_locations.size() == 32 && t.seeds.size() == 1, "prompt did not reserve a partial pool");
+                require(t.seed_budget_remaining == t.capacity_bytes - 3 * mx, "seed did not charge its aligned slot bytes");
                 std::vector<char> role_data(mx, char(0x5a));
                 const void * roles[3] = {role_data.data(), role_data.data(), role_data.data()};
                 t.seed_from_host(0, roles);
                 t.wait_host_seed(0);
+                require(t.seed_bytes == 0 && t.seeds[0].roles == 0, "bounded seeding uploaded a CPU expert");
+                ssd_vram_prefill_transient transient = {};
+                transient.source = SSD_VRAM_PREFILL_TRANSIENT_RAM;
+                for (int i = 0; i < 3; ++i) { transient.role[i] = roles[i]; }
+                const ssd_vram_prefill_launch launch = {{SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f}, nullptr, 0.0f, 0};
+                const std::vector<float> input(16 * 256, 0.0f), weights(16, 1.0f);
+                const std::vector<int32_t> routes(16, 0);
+                std::vector<float> grouped_output(input.size());
+                t.launch_prefill(input.data(), 256 * sizeof(float), routes.data(), weights.data(), 1, 16, &transient, 1, &launch);
+                t.finish_prefill(grouped_output.data(), 256, nullptr);
+                require(t.seed_bytes == 3 * mx, "the ordinary GPU upload did not land in the seed slot");
                 prepare(16);
                 require(slot >= 0 && t.seeds_published == 1, "repeated group did not receive its published seed");
                 t.cancel_prefill();
-                tier peer(32 * 3 * mx, options);
-                peer.declare(f.c);
+                tier peer(decode_budget, options, nullptr, -1, seed_budget);
+                peer.declare(bounded_layout.c);
                 peer.preload_slots();
                 peer.begin(22, 0, false);
                 peer.reserve_prefill_engine(16);
@@ -385,6 +400,29 @@ int main() {
                 peer.prepare_prefill(&r, 1, &slot);
                 require(!peer.table && !peer.has_storage() && !peer.malloc_calls && !peer.reclaimer_registered,
                         "early prefill spent VRAM while another owner held the device callback");
+                t.begin(22, 1, true);
+                require(t.base_slots == 256 && t.slot_locations.size() == 256, "decode kept the partial prefill base");
+                t.prepare_format(&r, 1, &slot);
+                require(slot >= 0, "the decode transition discarded the resident seed");
+                std::vector<char> saved(mx);
+                cuda_check(cudaMemcpy(saved.data(), t.slot_base(size_t(slot)), mx, cudaMemcpyDeviceToHost));
+                require(saved == role_data, "the decode upload probe overwrote retained weights");
+                t.finish(output.data(), 256);
+                prepare(16);
+                require(t.seed_reuse_bytes == 3 * mx, "a later prompt did not count the retained expert");
+                t.cancel_prefill();
+                // The next request must still retain a CPU expert used only
+                // once, just as the ordinary warm prefill would.
+                auto ordinary = r;
+                ordinary.layer = 2;
+                t.reserve_prefill_engine(16);
+                t.sink_seed_routes = {1};
+                t.prepare_prefill(&ordinary, 1, &slot);
+                require(t.seeds.size() == 1 && !t.seeds[0].bounded, "warm prefill kept the experimental seed policy");
+                t.seed_from_host(0, roles);
+                t.wait_host_seed(0);
+                t.begin(22, 0, false);
+                require(t.table->holds(2, ordinary.expert), "ordinary warm prefill stopped retaining CPU experts");
             }
         }
         for (bool settle : {true, false}) {

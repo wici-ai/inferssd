@@ -14,6 +14,7 @@ public:
     struct entry {
         ssd_vram_request key = {};
         uint64_t touched = 0;
+        uint64_t retained_prompt = 0;
         uint32_t native_refs = 0;
         // uploading: reserved by a deferred upload that outlives its layer; never a victim until published
         bool valid = false, locked = false, uploading = false;
@@ -357,7 +358,7 @@ public:
             const bool occupied=e.valid && !e.preloaded;
             if(occupied && count_decay && (priced()?count*candidate_saving<=score(e)*(ram_copy(e.key)?ram_saving:drive_saving):
                                                    count<score(e)))continue;
-            change(e,[&](entry & x){evictions+=x.valid;x.valid=false;x.seed=x.preloaded=false;x.locked=true;x.key=requests[j];x.keyed=true;x.touched=++clock;});
+            change(e,[&](entry & x){evictions+=x.valid;x.valid=false;x.seed=x.preloaded=false;x.locked=true;x.key=requests[j];x.keyed=true;x.touched=++clock;x.retained_prompt=0;});
             admissions[j]=victim;
         }
         in_flight=true;
@@ -420,21 +421,25 @@ public:
         for(size_t i=l.begin;i<l.begin+l.count;++i)n+=available(slots[i],id) && fits(i,id);
         return n;
     }
-    // Before allocating a fixed pool for a real prompt, test the capacity of the
-    // slot class this layer can use. The layer's normal share must hold every expert
-    // already reused within this batch. A diffuse prompt keeps decode-first allocation.
-    static bool first_prefill_repeats_fit(int id, const std::vector<int32_t> & routes, size_t capacity,
+    // Before opening a pool, count the slots the first layer can actually use.
+    static size_t prefill_class_slots(int id, size_t capacity,
             const std::vector<uint8_t> & classes, const std::vector<uint8_t> & layer_class,
             const std::vector<int> & pool_layers) {
         if (capacity > classes.size() || std::find(pool_layers.begin(), pool_layers.end(), id) == pool_layers.end()) {
-            return false;
+            return 0;
         }
         const uint8_t type = layer_class.at(size_t(id));
-        const size_t slots = size_t(std::count(classes.begin(), classes.begin() + capacity, type));
-        const size_t repeated = size_t(std::count_if(routes.begin(), routes.end(), [](int32_t n) { return n > 1; }));
-        const size_t sharing = size_t(std::count_if(pool_layers.begin(), pool_layers.end(),
-            [&](int layer) { return layer_class.at(size_t(layer)) == type; }));
-        return repeated > 0 && repeated <= slots / sharing;
+        return size_t(std::count(classes.begin(), classes.begin() + capacity, type));
+    }
+    static size_t prefill_seed_quota(size_t free, size_t class_layers, size_t unplanned,
+            uint64_t remaining_bytes, size_t slot_bytes) {
+        if (!unplanned || !slot_bytes) {
+            return 0;
+        }
+        // Leave a decode slot per layer where possible. Small pools can still seed
+        // when reserving one slot for every layer would use their whole capacity.
+        const size_t decode_slots = std::min(class_layers, free / 2);
+        return size_t(std::min<uint64_t>((free - decode_slots) / unplanned, remaining_bytes / slot_bytes));
     }
     // Seeds the decode after their prompt never selected: prompt heat of a request that is over. Before the next
     // prompt's seeds each becomes what a preload is: it keeps its expert, held and found by a lookup, and the next
@@ -446,13 +451,13 @@ public:
         for(auto & e:slots)if(e.valid && e.seed && !e.locked){change(e,[](entry & x){x.seed=false;x.preloaded=true;});++n;}
         return n;
     }
-    void publish_cold_prefill(size_t slot,const ssd_vram_request & request) {
+    void publish_cold_prefill(size_t slot,const ssd_vram_request & request, uint64_t retained_prompt = 0) {
         if(in_flight || lease_generation || slot>=slots.size())
             throw std::runtime_error("invalid cold-prefill VRAM publication phase");
         auto & e=slots[slot];
         if(!e.uploading || e.valid || !same(e.key,request))
             throw std::runtime_error("cold-prefill VRAM publication lost its reservation");
-        change(e,[](entry & x){x.uploading=false;x.valid=true;});++admitted;
+        change(e,[&](entry & x){x.uploading=false;x.valid=true;x.retained_prompt=retained_prompt;});++admitted;
     }
     // A reservation of a slot no request asked for: a seed (seed) or a preload. `layer`: the latest layer whose
     // preloaded entries it may take (available); below first_layer, only an empty slot.
