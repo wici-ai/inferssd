@@ -1744,9 +1744,27 @@ bool llama_model_loader::load_all_data(
         return backend;
     }(__func__);
 
+    bool use_direct_copy = false;
+    if (use_mmap && !upload_backend && !direct_files.empty() && !check_tensors) {
+        auto * first = ggml_get_first_tensor(ctx);
+        auto * buf = bufs.count(0) ? bufs.at(0) : nullptr;
+        if (first && first->data != nullptr && buf) {
+            auto * buft = ggml_backend_buffer_get_type(buf);
+            auto * dev  = ggml_backend_buft_get_device(buft);
+            if (dev && buft == ggml_backend_dev_buffer_type(dev) && !ggml_backend_buft_is_host(buft)) {
+                const auto dev_type = ggml_backend_dev_type(dev);
+                use_direct_copy = dev_type == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                                  dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+            }
+        }
+    }
+
     if (upload_backend && use_mmap) {
         LLAMA_LOG_INFO("%s: device %s tensors read with direct I/O into pinned buffers\n", __func__,
             ggml_backend_dev_name(ggml_backend_get_device(upload_backend)));
+    } else if (use_direct_copy) {
+        LLAMA_LOG_INFO("%s: device %s tensors read with direct I/O\n", __func__,
+            ggml_backend_dev_name(ggml_backend_buft_get_device(ggml_backend_buffer_get_type(bufs.at(0)))));
     }
     if (upload_backend) {
         LLAMA_LOG_DEBUG("%s: using async uploads for device %s, buffer type %s, backend %s\n", __func__,
@@ -1796,8 +1814,22 @@ bool llama_model_loader::load_all_data(
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
-                ggml_backend_tensor_set(cur, data, 0, n_size);
                 ggml_backend_buffer_t target_buffer = cur->view_src ? cur->view_src->buffer : cur->buffer;
+                if (use_direct_copy && target_buffer && !ggml_backend_buffer_is_host(target_buffer)) {
+                    const auto & file = direct_files.at(weight->idx);
+                    constexpr size_t chunk_cap = 64 * 1024 * 1024;
+                    read_buf.resize(std::min(n_size, chunk_cap));
+                    size_t copied = 0;
+                    while (copied < n_size) {
+                        const size_t chunk = std::min(n_size - copied, chunk_cap);
+                        file->seek(weight->offs + copied, SEEK_SET);
+                        file->read_raw(read_buf.data(), chunk);
+                        ggml_backend_tensor_set(cur, read_buf.data(), copied, chunk);
+                        copied += chunk;
+                    }
+                } else {
+                    ggml_backend_tensor_set(cur, data, 0, n_size);
+                }
                 uint32_t expert_layer = 0;
                 if (drop_gpu_dense_sources && target_buffer &&
                         !ggml_backend_buffer_is_host(target_buffer) &&
