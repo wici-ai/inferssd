@@ -482,6 +482,141 @@ void test_spill_gather(ggml_backend_t cpu, ggml_backend_buffer_usage usage, int 
     ggml_free(ctx);
 }
 
+static void noop_spilled_pack(ggml_tensor * dst, int ith, int nth, void *) {
+    if (ith == 0 && nth > 0 && dst && dst->data) {
+        std::memset(dst->data, 0, ggml_nbytes(dst));
+    }
+}
+
+// Regression test for Qwen4 QSA spilled decode (SPLIT #102):
+// When both the indexer cache and attention KV cache are spilled (SSD_KV), GET_ROWS(pooled)
+// intentionally runs on CPU (1.spill_rows) and spilled_kv_rows is pinned to CPU.
+// Without expanding pooled right after scatter_pooled (and sel before spilled_kv_rows),
+// LIGHTNING_INDEXER + TOP_K + TOP_K_IDX land between those two CPU nodes and get swept onto CPU.
+// Expanding pooled right after scatter_pooled merges them into one CPU split and keeps
+// FILL(weights) + LIGHTNING_INDEXER + TOP_K + TOP_K_IDX on GPU.
+void test_qsa_spilled_indexer_placement(ggml_backend_t cpu, bool uma) {
+    constexpr int64_t idx_dim = 16, n_idx_h = 2, n_cells = 64, kpool = 4, n_pool = 16, n_top = 4, n_tokens = 1;
+
+    for (bool fixed_order : { false, true }) {
+        mock_gpu_state gpu;
+        init_mock_gpu(gpu, cpu, uma, GGML_OP_NONE);
+
+        ggml_backend_t backends[2] = { &gpu.backend, cpu };
+        ggml_backend_buffer_type_t bufts[2] = { &gpu.buft, ggml_backend_cpu_buffer_type() };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 256, false, true);
+
+        ggml_init_params p{ ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+
+        // Spilled indexer cache [2 * idx_dim, n_cells] F16 in SSD_KV host buffer.
+        ggml_tensor * idx_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 2 * idx_dim, n_cells);
+        ggml_backend_buffer_t idx_buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), ggml_nbytes(idx_cache));
+        ggml_backend_buffer_set_usage(idx_buf, GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+        ggml_backend_tensor_alloc(idx_buf, idx_cache, ggml_backend_buffer_get_base(idx_buf));
+        std::memset(idx_cache->data, 0, ggml_nbytes(idx_cache));
+
+        // Spilled attention K/V buffers.
+        ggml_tensor * attn_k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, idx_dim, 1, n_cells);
+        ggml_backend_buffer_t ak_buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), ggml_nbytes(attn_k));
+        ggml_backend_buffer_set_usage(ak_buf, GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+        ggml_backend_tensor_alloc(ak_buf, attn_k, ggml_backend_buffer_get_base(ak_buf));
+        std::memset(attn_k->data, 0, ggml_nbytes(attn_k));
+
+        // GPU weight for index_q_proj.
+        ggml_tensor * w_q = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, idx_dim, idx_dim * n_idx_h);
+        ggml_backend_buffer_t w_buf = ggml_backend_buft_alloc_buffer(&gpu.buft, ggml_nbytes(w_q));
+        ggml_backend_buffer_set_usage(w_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_alloc(w_buf, w_q, ggml_backend_buffer_get_base(w_buf));
+        std::vector<float> w_ones(size_t(idx_dim * idx_dim * n_idx_h), 0.05f);
+        ggml_backend_tensor_set(w_q, w_ones.data(), 0, ggml_nbytes(w_q));
+
+        // Graph inputs.
+        ggml_tensor * cur          = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, idx_dim, n_tokens);
+        ggml_tensor * pooled_new   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, idx_dim, 1);
+        ggml_tensor * new_pool_rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+        ggml_tensor * pool_cells   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pool);
+        ggml_tensor * pool_mask    = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_pool, n_tokens);
+        ggml_tensor * pool_idxs    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pool);
+        ggml_tensor * tail_idxs    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool - 1, n_tokens);
+        for (ggml_tensor * inp : { cur, pooled_new, new_pool_rep, pool_cells, pool_mask, pool_idxs, tail_idxs }) {
+            ggml_set_input(inp);
+        }
+
+        ggml_tensor * pooled_view = ggml_view_2d(ctx, idx_cache, idx_dim, n_cells, idx_cache->nb[1],
+                ggml_row_size(GGML_TYPE_F16, idx_dim));
+        ggml_tensor * scatter_pooled = ggml_set_rows(ctx, pooled_view, pooled_new, new_pool_rep);
+        ggml_tensor * pooled_rows    = ggml_get_rows(ctx, pooled_view, pool_cells);
+        ggml_tensor * pooled         = ggml_reshape_3d(ctx, pooled_rows, idx_dim, 1, n_pool);
+
+        ggml_tensor * q       = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w_q, cur), idx_dim, n_idx_h, n_tokens);
+        ggml_tensor * weights = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_idx_h, n_tokens), 0.25f);
+        ggml_tensor * score   = ggml_lightning_indexer(ctx, q, pooled, weights, pool_mask);
+        ggml_tensor * top_k   = ggml_top_k(ctx, score, n_top);
+        ggml_tensor * sel     = ggml_top_k_idx(ctx, top_k, nullptr, score, pool_idxs, tail_idxs, int32_t(n_cells), 0);
+
+        ggml_tensor * pack_args[] = { attn_k, sel };
+        ggml_tensor * packed = ggml_custom_4d(ctx, GGML_TYPE_F32, 16, 1, 1, 1,
+                pack_args, 2, noop_spilled_pack, GGML_N_TASKS_MAX, nullptr);
+        ggml_tensor * out = ggml_scale(ctx, packed, 1.0f);
+        ggml_set_output(out);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, scatter_pooled);
+        if (fixed_order) {
+            ggml_build_forward_expand(gf, pooled);
+            ggml_build_forward_expand(gf, sel);
+        }
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_sched_set_tensor_backend(sched, packed, cpu);
+        ggml_backend_sched_set_tensor_backend(sched, out, &gpu.backend);
+
+        check(ggml_backend_sched_alloc_graph(sched, gf), "alloc QSA spilled indexer graph");
+
+        check(ggml_backend_sched_get_tensor_backend(sched, pooled_rows) == cpu,
+                "spilled GET_ROWS(pooled) must stay on CPU (1.spill_rows)");
+        check(ggml_backend_sched_get_tensor_backend(sched, packed) == cpu,
+                "spilled_kv_rows custom op must stay on CPU");
+
+        ggml_backend_t want = fixed_order ? &gpu.backend : cpu;
+        check(ggml_backend_sched_get_tensor_backend(sched, score) == want,
+                fixed_order ? "fixed order must place LIGHTNING_INDEXER on GPU" : "old order traps LIGHTNING_INDEXER on CPU");
+        check(ggml_backend_sched_get_tensor_backend(sched, top_k) == want,
+                fixed_order ? "fixed order must place TOP_K on GPU" : "old order traps TOP_K on CPU");
+        check(ggml_backend_sched_get_tensor_backend(sched, sel) == want,
+                fixed_order ? "fixed order must place TOP_K_IDX on GPU" : "old order traps TOP_K_IDX on CPU");
+
+        // Populate valid inputs and execute end-to-end.
+        std::vector<float> cur_d(size_t(idx_dim), 1.0f);
+        std::vector<float> pn_d(size_t(idx_dim), 0.5f);
+        int64_t rep_d = 0;
+        std::vector<int32_t> cells_d(static_cast<size_t>(n_pool));
+        for (int64_t i = 0; i < n_pool; ++i) { cells_d[size_t(i)] = int32_t(i); }
+        std::vector<ggml_fp16_t> mask_d(static_cast<size_t>(n_pool), ggml_fp32_to_fp16(0.0f));
+        std::vector<int32_t> pidxs_d(static_cast<size_t>(kpool * n_pool));
+        for (int64_t i = 0; i < kpool * n_pool; ++i) { pidxs_d[size_t(i)] = int32_t(i); }
+        std::vector<int32_t> tidxs_d(size_t(kpool - 1), -1);
+
+        ggml_backend_tensor_set(cur,          cur_d.data(),   0, ggml_nbytes(cur));
+        ggml_backend_tensor_set(pooled_new,   pn_d.data(),    0, ggml_nbytes(pooled_new));
+        ggml_backend_tensor_set(new_pool_rep, &rep_d,         0, ggml_nbytes(new_pool_rep));
+        ggml_backend_tensor_set(pool_cells,   cells_d.data(), 0, ggml_nbytes(pool_cells));
+        ggml_backend_tensor_set(pool_mask,    mask_d.data(),  0, ggml_nbytes(pool_mask));
+        ggml_backend_tensor_set(pool_idxs,    pidxs_d.data(), 0, ggml_nbytes(pool_idxs));
+        ggml_backend_tensor_set(tail_idxs,    tidxs_d.data(), 0, ggml_nbytes(tail_idxs));
+
+        check(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS,
+                "QSA spilled indexer graph compute");
+
+        ggml_backend_sched_free(sched);
+        ggml_backend_buffer_free(w_buf);
+        ggml_backend_buffer_free(ak_buf);
+        ggml_backend_buffer_free(idx_buf);
+        ggml_free(ctx);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -499,6 +634,9 @@ int main() {
     test_spill_gather(cpu, GGML_BACKEND_BUFFER_USAGE_SSD_KV, 32, false, false);
     test_spill_gather(cpu, GGML_BACKEND_BUFFER_USAGE_SSD_KV, 2, true, false);
     test_spill_gather(cpu, GGML_BACKEND_BUFFER_USAGE_ANY, 2, false, false);
+
+    test_qsa_spilled_indexer_placement(cpu, false);
+    test_qsa_spilled_indexer_placement(cpu, true);
 
     ggml_backend_free(cpu);
     std::printf("PASS: test-sched-gpu-splits\n");

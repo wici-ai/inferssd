@@ -6,32 +6,152 @@
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <vector>
 
+static constexpr size_t LLAMA_SPILLED_KV_ALIGN = 256;
+
+struct llm_spilled_kv_layout {
+    int64_t capacity;
+    size_t  k_nb1;
+    size_t  k_nb2;
+    size_t  v_nb1;
+    size_t  v_nb2;
+    size_t  k_bytes;
+    size_t  v_bytes;
+    size_t  mask_bytes;
+    size_t  v_offset;
+    size_t  mask_offset;
+    size_t  total_bytes;
+};
+
+static inline bool llm_spilled_kv_type_supported(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline bool llm_spilled_kv_compute_layout(
+        const ggml_tensor * k, const ggml_tensor * v, int64_t capacity, llm_spilled_kv_layout & out) {
+    if (!k || !v || capacity <= 0 || k->ne[0] <= 0 || k->ne[1] <= 0 || v->ne[0] <= 0 || v->ne[1] <= 0) {
+        return false;
+    }
+    if (k->ne[0] % ggml_blck_size(k->type) != 0 || v->ne[0] % ggml_blck_size(v->type) != 0) {
+        return false;
+    }
+    const size_t cap = static_cast<size_t>(capacity);
+    const size_t k_nb1 = ggml_row_size(k->type, k->ne[0]);
+    const size_t v_nb1 = ggml_row_size(v->type, v->ne[0]);
+    const size_t k_heads = static_cast<size_t>(k->ne[1]);
+    const size_t v_heads = static_cast<size_t>(v->ne[1]);
+    if (k_nb1 == 0 || v_nb1 == 0 || k_nb1 > SIZE_MAX / k_heads || v_nb1 > SIZE_MAX / v_heads) {
+        return false;
+    }
+    const size_t k_nb2 = k_nb1 * k_heads;
+    const size_t v_nb2 = v_nb1 * v_heads;
+    if (cap > SIZE_MAX / k_nb2 || cap > SIZE_MAX / v_nb2 || cap > SIZE_MAX / sizeof(ggml_fp16_t)) {
+        return false;
+    }
+    const size_t k_bytes = cap * k_nb2;
+    const size_t v_bytes = cap * v_nb2;
+    const size_t mask_bytes = cap * sizeof(ggml_fp16_t);
+    if (k_bytes > SIZE_MAX - LLAMA_SPILLED_KV_ALIGN) {
+        return false;
+    }
+    const size_t v_offset = GGML_PAD(k_bytes, LLAMA_SPILLED_KV_ALIGN);
+    if (v_bytes > SIZE_MAX - v_offset || v_offset + v_bytes > SIZE_MAX - LLAMA_SPILLED_KV_ALIGN) {
+        return false;
+    }
+    const size_t mask_offset = GGML_PAD(v_offset + v_bytes, LLAMA_SPILLED_KV_ALIGN);
+    if (mask_bytes > SIZE_MAX - mask_offset) {
+        return false;
+    }
+    const size_t total_bytes = mask_offset + mask_bytes;
+    if (total_bytes > static_cast<size_t>(INT64_MAX)) {
+        return false;
+    }
+    out = { capacity, k_nb1, k_nb2, v_nb1, v_nb2, k_bytes, v_bytes, mask_bytes, v_offset, mask_offset, total_bytes };
+    return true;
+}
+
+static inline ggml_tensor * llm_view_3d_from_bytes(
+        ggml_context * ctx0, ggml_tensor * bytes, ggml_type type,
+        int64_t ne0, int64_t ne1, int64_t ne2,
+        size_t nb1, size_t nb2, size_t offset) {
+    const size_t nbytes = static_cast<size_t>(ne2) * nb2;
+    ggml_tensor * view = ggml_view_1d(ctx0, bytes, static_cast<int64_t>(nbytes), offset);
+    view->type  = type;
+    view->ne[0] = ne0;
+    view->ne[1] = ne1;
+    view->ne[2] = ne2;
+    view->ne[3] = 1;
+    view->nb[0] = ggml_type_size(type);
+    view->nb[1] = nb1;
+    view->nb[2] = nb2;
+    view->nb[3] = nbytes;
+    return view;
+}
+
+static inline ggml_tensor * llm_view_1d_from_bytes(
+        ggml_context * ctx0, ggml_tensor * bytes, ggml_type type,
+        int64_t ne0, size_t offset) {
+    const size_t nbytes = ggml_row_size(type, ne0);
+    ggml_tensor * view = ggml_view_1d(ctx0, bytes, static_cast<int64_t>(nbytes), offset);
+    view->type  = type;
+    view->ne[0] = ne0;
+    view->ne[1] = 1;
+    view->ne[2] = 1;
+    view->ne[3] = 1;
+    view->nb[0] = ggml_type_size(type);
+    view->nb[1] = nbytes;
+    view->nb[2] = nbytes;
+    view->nb[3] = nbytes;
+    return view;
+}
+
 // Pack the visible rows in physical cell order, retaining their original mask values.
-// Lay out K, V and mask consecutively so each view can be staged independently.
-static inline void llm_pack_spilled_kv(ggml_tensor * dst, int, int, void *) {
+// Lay out K, V and compact F16 mask consecutively in an aligned byte buffer so each typed view
+// can be staged independently across all FlashAttention-supported KV types and threads.
+static inline void llm_pack_spilled_kv(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    if (nth <= 0 || ith < 0 || ith >= nth) {
+        return;
+    }
     const ggml_tensor * k = dst->src[0];
     const ggml_tensor * v = dst->src[1];
     const ggml_tensor * sel = dst->src[2];
-    const int64_t k_width = k->ne[0]*k->ne[1];
-    const int64_t v_width = v->ne[0]*v->ne[1];
-    const int64_t capacity = dst->ne[0]/(k_width + v_width + 1);
-    auto * keys = static_cast<ggml_fp16_t *>(dst->data);
-    auto * values = keys + capacity*k_width;
-    auto * compact_mask = values + capacity*v_width;
+    const int64_t capacity = static_cast<int64_t>(reinterpret_cast<uintptr_t>(userdata));
+    llm_spilled_kv_layout layout{};
+    GGML_ASSERT(llm_spilled_kv_compute_layout(k, v, capacity, layout));
+    GGML_ASSERT(layout.total_bytes <= ggml_nbytes(dst));
+
+    auto * base = static_cast<char *>(dst->data);
+    auto * keys = base;
+    auto * values = base + layout.v_offset;
+    auto * compact_mask = reinterpret_cast<ggml_fp16_t *>(base + layout.mask_offset);
+    const auto * k_src = static_cast<const char *>(k->data);
+    const auto * v_src = static_cast<const char *>(v->data);
     const auto masked = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
     // Match sparse Flash Attention visibility (> -FLT_MAX / 2, skipping both -inf and NaN).
     constexpr float neg_limit = -std::numeric_limits<float>::max() * 0.5f;
 
-    int64_t count = 0;
+    std::vector<int32_t> valid;
     if (sel->type == GGML_TYPE_I32) {
         const auto * idxs = static_cast<const int32_t *>(sel->data);
         const int64_t n_idx = sel->ne[0];
-        std::vector<int32_t> valid;
-        valid.reserve(std::min<int64_t>(n_idx, capacity));
+        valid.reserve(static_cast<size_t>(std::min<int64_t>(n_idx, capacity)));
         for (int64_t j = 0; j < n_idx; ++j) {
             const int32_t idx = idxs[j];
             if (idx >= 0 && idx < k->ne[2]) {
@@ -39,60 +159,94 @@ static inline void llm_pack_spilled_kv(ggml_tensor * dst, int, int, void *) {
             }
         }
         std::sort(valid.begin(), valid.end());
-        GGML_ASSERT((int64_t) valid.size() <= capacity);
+    } else {
+        const auto * mask = static_cast<const ggml_fp16_t *>(sel->data);
+        valid.reserve(static_cast<size_t>(capacity));
+        for (int64_t i = 0; i < k->ne[2]; ++i) {
+            const ggml_fp16_t m = mask[i];
+            if (m == masked || !(ggml_fp16_to_fp32(m) > neg_limit)) {
+                continue;
+            }
+            valid.push_back(static_cast<int32_t>(i));
+        }
+    }
+
+    const int64_t count = static_cast<int64_t>(valid.size());
+    GGML_ASSERT(count <= capacity);
+
+    const int64_t r0 = (count * ith) / nth;
+    const int64_t r1 = (count * (ith + 1)) / nth;
+    if (sel->type == GGML_TYPE_I32) {
         const auto keep = ggml_fp32_to_fp16(0.0f);
-        for (const int32_t idx : valid) {
-            std::memcpy(keys + count*k_width, static_cast<const char *>(k->data) + idx*k->nb[2], size_t(k_width)*sizeof(*keys));
-            std::memcpy(values + count*v_width, static_cast<const char *>(v->data) + idx*v->nb[2], size_t(v_width)*sizeof(*values));
-            compact_mask[count++] = keep;
+        for (int64_t r = r0; r < r1; ++r) {
+            const size_t src_idx = static_cast<size_t>(valid[static_cast<size_t>(r)]);
+            std::memcpy(keys   + static_cast<size_t>(r) * layout.k_nb2, k_src + src_idx * k->nb[2], layout.k_nb2);
+            std::memcpy(values + static_cast<size_t>(r) * layout.v_nb2, v_src + src_idx * v->nb[2], layout.v_nb2);
+            compact_mask[r] = keep;
         }
     } else {
         const auto * mask = static_cast<const ggml_fp16_t *>(sel->data);
-        for (int64_t i = 0; i < k->ne[2]; ++i) {
-            if (!(ggml_fp16_to_fp32(mask[i]) > neg_limit)) {
-                continue;
-            }
-            GGML_ASSERT(count < capacity);
-            std::memcpy(keys + count*k_width, static_cast<const char *>(k->data) + i*k->nb[2], size_t(k_width)*sizeof(*keys));
-            std::memcpy(values + count*v_width, static_cast<const char *>(v->data) + i*v->nb[2], size_t(v_width)*sizeof(*values));
-            compact_mask[count++] = mask[i];
+        for (int64_t r = r0; r < r1; ++r) {
+            const size_t src_idx = static_cast<size_t>(valid[static_cast<size_t>(r)]);
+            std::memcpy(keys   + static_cast<size_t>(r) * layout.k_nb2, k_src + src_idx * k->nb[2], layout.k_nb2);
+            std::memcpy(values + static_cast<size_t>(r) * layout.v_nb2, v_src + src_idx * v->nb[2], layout.v_nb2);
+            compact_mask[r] = mask[src_idx];
         }
     }
-    std::fill(keys + count*k_width, values, 0);
-    std::fill(values + count*v_width, compact_mask, 0);
-    std::fill(compact_mask + count, compact_mask + capacity, masked);
+
+    const int64_t tail = capacity - count;
+    const int64_t t0 = count + (tail * ith) / nth;
+    const int64_t t1 = count + (tail * (ith + 1)) / nth;
+    if (t1 > t0) {
+        std::memset(keys   + static_cast<size_t>(t0) * layout.k_nb2, 0, static_cast<size_t>(t1 - t0) * layout.k_nb2);
+        std::memset(values + static_cast<size_t>(t0) * layout.v_nb2, 0, static_cast<size_t>(t1 - t0) * layout.v_nb2);
+        std::fill(compact_mask + t0, compact_mask + t1, masked);
+    }
+
+    if (ith == 0) {
+        if (layout.v_offset > layout.k_bytes) {
+            std::memset(base + layout.k_bytes, 0, layout.v_offset - layout.k_bytes);
+        }
+        const size_t v_end = layout.v_offset + layout.v_bytes;
+        if (layout.mask_offset > v_end) {
+            std::memset(base + v_end, 0, layout.mask_offset - v_end);
+        }
+    }
 }
 
-// Single-query sparse Flash Attention. Leave incompatible layouts and resident caches
-// untouched. Padding preserves sparse dispatch and its floating-point reduction order.
+// Single-query spilled sparse Flash Attention. Compact visible rows to a dense KQ_STRIDE-aligned
+// prefix [0..capacity) (eliminating 2x sparse-threshold zero-padding) so downstream FlashAttention
+// runs dense kernels directly (including native quantized vec/MMA kernels) across all backends.
 static inline ggml_tensor * llm_build_spilled_kv_rows(ggml_context * ctx0, int32_t n_kv_max,
         ggml_tensor * & k, ggml_tensor * & v, ggml_tensor * & sel) {
     GGML_ASSERT(&k != &v && &k != &sel && &v != &sel);
-    const int64_t capacity = GGML_PAD(ggml_flash_attn_sparse_min_kv(n_kv_max), GGML_FLASH_ATTN_KQ_STRIDE);
+    if (n_kv_max <= 0 || !k || !v) {
+        return nullptr;
+    }
+    const int64_t capacity = GGML_PAD(int64_t(n_kv_max), GGML_FLASH_ATTN_KQ_STRIDE);
     const bool sel_ok = sel && ggml_is_vector(sel) && ggml_is_contiguous(sel) &&
         ((sel->type == GGML_TYPE_F16 && sel->ne[0] == k->ne[2]) ||
          (sel->type == GGML_TYPE_I32 && sel->ne[0] >= 1));
-    if (n_kv_max <= 0 || capacity >= k->ne[2] || k->ne[2] != v->ne[2] || k->ne[3] != 1 || v->ne[3] != 1 ||
+    if (capacity >= k->ne[2] || k->ne[2] > INT32_MAX || k->ne[2] != v->ne[2] || k->ne[3] != 1 || v->ne[3] != 1 ||
             !sel_ok ||
-            k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
+            !llm_spilled_kv_type_supported(k->type) || !llm_spilled_kv_type_supported(v->type) ||
             !ggml_is_contiguous(k) || !ggml_is_contiguous(v) ||
             !ggml_backend_tensor_is_ssd_kv(k) || !ggml_backend_tensor_is_ssd_kv(v)) {
         return nullptr;
     }
-    const int64_t k_width = k->ne[0]*k->ne[1];
-    const int64_t v_width = v->ne[0]*v->ne[1];
+    llm_spilled_kv_layout layout{};
+    if (!llm_spilled_kv_compute_layout(k, v, capacity, layout) ||
+            k->nb[1] != layout.k_nb1 || k->nb[2] != layout.k_nb2 ||
+            v->nb[1] != layout.v_nb1 || v->nb[2] != layout.v_nb2) {
+        return nullptr;
+    }
     ggml_tensor * inputs[] = { k, v, sel };
-    auto * packed = ggml_custom_4d(ctx0, GGML_TYPE_F16, (k_width + v_width + 1)*capacity, 1, 1, 1,
-            inputs, 3, llm_pack_spilled_kv, 1, nullptr);
+    auto * packed = ggml_custom_4d(ctx0, GGML_TYPE_I8, static_cast<int64_t>(layout.total_bytes), 1, 1, 1,
+            inputs, 3, llm_pack_spilled_kv, GGML_N_TASKS_MAX,
+            reinterpret_cast<void *>(static_cast<uintptr_t>(capacity)));
     ggml_set_name(packed, "spilled_kv_rows");
-    const size_t k_nb1 = size_t(k->ne[0])*sizeof(ggml_fp16_t);
-    const size_t k_nb2 = size_t(k_width)*sizeof(ggml_fp16_t);
-    const size_t v_nb1 = size_t(v->ne[0])*sizeof(ggml_fp16_t);
-    const size_t v_nb2 = size_t(v_width)*sizeof(ggml_fp16_t);
-    const size_t k_bytes = size_t(capacity)*k_nb2;
-    const size_t v_bytes = size_t(capacity)*v_nb2;
-    k = ggml_view_3d(ctx0, packed, k->ne[0], k->ne[1], capacity, k_nb1, k_nb2, 0);
-    v = ggml_view_3d(ctx0, packed, v->ne[0], v->ne[1], capacity, v_nb1, v_nb2, k_bytes);
-    sel = ggml_view_1d(ctx0, packed, capacity, k_bytes + v_bytes);
+    k   = llm_view_3d_from_bytes(ctx0, packed, k->type, k->ne[0], k->ne[1], capacity, layout.k_nb1, layout.k_nb2, 0);
+    v   = llm_view_3d_from_bytes(ctx0, packed, v->type, v->ne[0], v->ne[1], capacity, layout.v_nb1, layout.v_nb2, layout.v_offset);
+    sel = llm_view_1d_from_bytes(ctx0, packed, GGML_TYPE_F16, capacity, layout.mask_offset);
     return packed;
 }

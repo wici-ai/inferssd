@@ -19,6 +19,7 @@
 #include "llama-vocab.h"
 
 #include "ggml-backend.h"
+#include "ggml-backend-impl.h"
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
 
@@ -28,9 +29,11 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 static void require(bool ok, const std::string & what) {
@@ -393,58 +396,81 @@ void test_top_k_idx_vs_top_k_mask() {
 
 void test_spilled_kv_pack_i32_vs_f16() {
     // Directly invoke llm_pack_spilled_kv on matching F16 dense mask and I32 unordered sparse indices
-    // (including -1 and >= n_kv sentinels, and an empty-row case) and assert byte-identical packed K/V/mask.
-    const int64_t dk = 16, dv = 16, nh = 2, n_kv = 128, n_sel = 20, capacity = 32;
-    const int64_t k_width = dk * nh;
-    const int64_t v_width = dv * nh;
+    // (including -1 and >= n_kv sentinels, and an empty-row case) across F16, Q8_0, and Q4_0 KV types
+    // and both nth=1 and nth=4 (multi-threaded) and assert byte-identical packed K/V/mask.
+    const int64_t dk = 64, dv = 64, nh = 2, n_kv = 128, n_sel = 20, capacity = 32;
+    void * const cap_ud = reinterpret_cast<void *>(static_cast<uintptr_t>(capacity));
 
-    const size_t ctx_size = 32 * ggml_tensor_overhead();
-    ggml_init_params p = { ctx_size, nullptr, true };
-    ggml_context_ptr ctx(ggml_init(p));
+    for (ggml_type type_kv : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+        const size_t ctx_size = 32 * ggml_tensor_overhead();
+        ggml_init_params p = { ctx_size, nullptr, true };
+        ggml_context_ptr ctx(ggml_init(p));
 
-    ggml_tensor * k      = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, dk, nh, n_kv, 1);
-    ggml_tensor * v      = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, dv, nh, n_kv, 1);
-    ggml_tensor * sel_f  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F16, n_kv);
-    ggml_tensor * sel_i  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_sel);
-    ggml_tensor * dst_f  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F16, capacity * (k_width + v_width + 1));
-    ggml_tensor * dst_i  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F16, capacity * (k_width + v_width + 1));
-    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
-    require(buf != nullptr, "spill test alloc failed");
+        ggml_tensor * k     = ggml_new_tensor_4d(ctx.get(), type_kv,       dk, nh, n_kv, 1);
+        ggml_tensor * v     = ggml_new_tensor_4d(ctx.get(), type_kv,       dv, nh, n_kv, 1);
+        ggml_tensor * sel_f = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F16, n_kv);
+        ggml_tensor * sel_i = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_sel);
 
-    auto * kd = static_cast<ggml_fp16_t *>(k->data);
-    auto * vd = static_cast<ggml_fp16_t *>(v->data);
-    for (int64_t i = 0; i < ggml_nelements(k); ++i) { kd[i] = ggml_fp32_to_fp16(det_val(i + 7)); }
-    for (int64_t i = 0; i < ggml_nelements(v); ++i) { vd[i] = ggml_fp32_to_fp16(det_val(i + 999)); }
+        llm_spilled_kv_layout layout{};
+        require(llm_spilled_kv_compute_layout(k, v, capacity, layout), "spilled kv layout failed");
+        ggml_tensor * dst_f  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, static_cast<int64_t>(layout.total_bytes));
+        ggml_tensor * dst_i  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, static_cast<int64_t>(layout.total_bytes));
+        ggml_tensor * dst_mt = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, static_cast<int64_t>(layout.total_bytes));
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+        require(buf != nullptr, "spill test alloc failed");
 
-    dst_f->src[0] = k; dst_f->src[1] = v; dst_f->src[2] = sel_f;
-    dst_i->src[0] = k; dst_i->src[1] = v; dst_i->src[2] = sel_i;
+        std::vector<float> k_f32(size_t(dk * nh * n_kv));
+        std::vector<float> v_f32(size_t(dv * nh * n_kv));
+        for (size_t i = 0; i < k_f32.size(); ++i) { k_f32[i] = det_val(int64_t(i) + 7); }
+        for (size_t i = 0; i < v_f32.size(); ++i) { v_f32[i] = det_val(int64_t(i) + 999); }
+        ggml_quantize_chunk(type_kv, k_f32.data(), k->data, 0, nh * n_kv, dk, nullptr);
+        ggml_quantize_chunk(type_kv, v_f32.data(), v->data, 0, nh * n_kv, dv, nullptr);
 
-    for (int mode = 0; mode < 2; ++mode) {
-        auto * mf = static_cast<ggml_fp16_t *>(sel_f->data);
-        auto * mi = static_cast<int32_t *>(sel_i->data);
-        std::fill(mf, mf + n_kv, ggml_fp32_to_fp16(-INFINITY));
-        std::fill(mi, mi + n_sel, -1);
+        dst_f->src[0]  = k; dst_f->src[1]  = v; dst_f->src[2]  = sel_f;
+        dst_i->src[0]  = k; dst_i->src[1]  = v; dst_i->src[2]  = sel_i;
+        dst_mt->src[0] = k; dst_mt->src[1] = v; dst_mt->src[2] = sel_i;
 
-        if (mode == 0) {
-            // Unordered distinct valid indices + OOB sentinels
-            const int32_t picks[] = { 97, -1, 3, 128, 42, 0, 127, 15, 200, 64, 19, -5 };
-            for (size_t j = 0; j < sizeof(picks) / sizeof(picks[0]); ++j) {
-                mi[j] = picks[j];
-                if (picks[j] >= 0 && picks[j] < n_kv) {
-                    mf[picks[j]] = ggml_fp32_to_fp16(0.0f);
+        for (int mode = 0; mode < 2; ++mode) {
+            auto * mf = static_cast<ggml_fp16_t *>(sel_f->data);
+            auto * mi = static_cast<int32_t *>(sel_i->data);
+            std::fill(mf, mf + n_kv, ggml_fp32_to_fp16(-INFINITY));
+            std::fill(mi, mi + n_sel, -1);
+
+            if (mode == 0) {
+                // Unordered distinct valid indices + OOB sentinels
+                const int32_t picks[] = { 97, -1, 3, 128, 42, 0, 127, 15, 200, 64, 19, -5 };
+                for (size_t j = 0; j < sizeof(picks) / sizeof(picks[0]); ++j) {
+                    mi[j] = picks[j];
+                    if (picks[j] >= 0 && picks[j] < n_kv) {
+                        mf[picks[j]] = ggml_fp32_to_fp16(0.0f);
+                    }
                 }
             }
+            // mode == 1: empty selection (all -1 / all -INF)
+
+            std::memset(dst_f->data,  0xA5, ggml_nbytes(dst_f));
+            std::memset(dst_i->data,  0x5A, ggml_nbytes(dst_i));
+            std::memset(dst_mt->data, 0x3C, ggml_nbytes(dst_mt));
+
+            llm_pack_spilled_kv(dst_f, 0, 1, cap_ud);
+            llm_pack_spilled_kv(dst_i, 0, 1, cap_ud);
+
+            require(std::memcmp(dst_f->data, dst_i->data, ggml_nbytes(dst_f)) == 0,
+                    "llm_pack_spilled_kv I32 vs F16 byte mismatch in mode " + std::to_string(mode));
+
+            // Run 4 concurrent threads on dst_mt and verify exact byte identity against nth=1.
+            std::vector<std::thread> workers;
+            workers.reserve(4);
+            for (int ith = 0; ith < 4; ++ith) {
+                workers.emplace_back([&, ith]() {
+                    llm_pack_spilled_kv(dst_mt, ith, 4, cap_ud);
+                });
+            }
+            for (auto & t : workers) { t.join(); }
+
+            require(std::memcmp(dst_i->data, dst_mt->data, ggml_nbytes(dst_i)) == 0,
+                    "llm_pack_spilled_kv nth=4 vs nth=1 byte mismatch in mode " + std::to_string(mode));
         }
-        // mode == 1: empty selection (all -1 / all -INF)
-
-        std::memset(dst_f->data, 0xA5, ggml_nbytes(dst_f));
-        std::memset(dst_i->data, 0x5A, ggml_nbytes(dst_i));
-
-        llm_pack_spilled_kv(dst_f, 0, 1, nullptr);
-        llm_pack_spilled_kv(dst_i, 0, 1, nullptr);
-
-        require(std::memcmp(dst_f->data, dst_i->data, ggml_nbytes(dst_f)) == 0,
-                "llm_pack_spilled_kv I32 vs F16 byte mismatch in mode " + std::to_string(mode));
     }
 }
 
@@ -592,6 +618,291 @@ void test_kv_cache_sparse_idx() {
     }
 }
 
+struct mock_rot_gpu {
+    ggml_backend_reg         reg{};
+    ggml_backend_device      device{};
+    ggml_backend             backend{};
+    ggml_backend_buffer_type buft{};
+    ggml_backend_t           cpu = nullptr;
+
+    static const char * reg_name(ggml_backend_reg_t) { return "mock_rot_gpu_reg"; }
+    static size_t reg_dev_count(ggml_backend_reg_t) { return 1; }
+    static ggml_backend_dev_t reg_dev_get(ggml_backend_reg_t r, size_t) {
+        return &static_cast<mock_rot_gpu *>(r->context)->device;
+    }
+    static void * reg_proc_addr(ggml_backend_reg_t, const char *) { return nullptr; }
+
+    static const char * buft_name(ggml_backend_buffer_type_t) { return "MockRotGPU0"; }
+    static bool buft_is_host(ggml_backend_buffer_type_t) { return false; }
+    static size_t buft_alignment(ggml_backend_buffer_type_t) { return 64; }
+
+    static void buf_free(ggml_backend_buffer_t b) {
+        ::operator delete(b->context, std::align_val_t(64));
+    }
+    static void * buf_get_base(ggml_backend_buffer_t b) { return b->context; }
+    static void buf_memset(ggml_backend_buffer_t, ggml_tensor * t, uint8_t v, size_t offs, size_t sz) {
+        std::memset(static_cast<char *>(t->data) + offs, v, sz);
+    }
+    static void buf_set(ggml_backend_buffer_t, ggml_tensor * t, const void * d, size_t offs, size_t sz) {
+        std::memcpy(static_cast<char *>(t->data) + offs, d, sz);
+    }
+    static void buf_get(ggml_backend_buffer_t, const ggml_tensor * t, void * d, size_t offs, size_t sz) {
+        std::memcpy(d, static_cast<const char *>(t->data) + offs, sz);
+    }
+    static bool buf_cpy(ggml_backend_buffer_t, const ggml_tensor * src, ggml_tensor * dst) {
+        std::memcpy(dst->data, src->data, ggml_nbytes(src));
+        return true;
+    }
+    static void buf_clear(ggml_backend_buffer_t b, uint8_t v) {
+        if (b->size > 0) {
+            std::memset(b->context, v, b->size);
+        }
+    }
+    static ggml_backend_buffer_t buft_alloc(ggml_backend_buffer_type_t bt, size_t sz) {
+        const size_t alloc_sz = std::max<size_t>(sz, 64);
+        void * mem = ::operator new(alloc_sz, std::align_val_t(64));
+        static const ggml_backend_buffer_i iface = {
+            /* .free_buffer   = */ buf_free,
+            /* .get_base      = */ buf_get_base,
+            /* .init_tensor   = */ nullptr,
+            /* .memset_tensor = */ buf_memset,
+            /* .set_tensor    = */ buf_set,
+            /* .get_tensor    = */ buf_get,
+            /* .set_tensor_2d = */ nullptr,
+            /* .get_tensor_2d = */ nullptr,
+            /* .cpy_tensor    = */ buf_cpy,
+            /* .clear         = */ buf_clear,
+            /* .reset         = */ nullptr,
+        };
+        return ggml_backend_buffer_init(bt, iface, mem, sz);
+    }
+
+    static const char * dev_name(ggml_backend_dev_t) { return "MockRotGPU0"; }
+    static const char * dev_desc(ggml_backend_dev_t) { return "MockRotGPU0"; }
+    static void dev_memory(ggml_backend_dev_t, size_t * f, size_t * t) { *f = *t = size_t(1) << 30; }
+    static enum ggml_backend_dev_type dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
+    static void dev_props(ggml_backend_dev_t d, ggml_backend_dev_props * p) {
+        *p = {};
+        p->name = dev_name(d);
+        p->description = dev_desc(d);
+        p->type = GGML_BACKEND_DEVICE_TYPE_GPU;
+        p->memory_free = p->memory_total = size_t(1) << 30;
+    }
+    static ggml_backend_t dev_init(ggml_backend_dev_t d, const char *) {
+        return &static_cast<mock_rot_gpu *>(d->context)->backend;
+    }
+    static ggml_backend_buffer_type_t dev_buft(ggml_backend_dev_t d) {
+        return &static_cast<mock_rot_gpu *>(d->context)->buft;
+    }
+    static bool dev_supports_op(ggml_backend_dev_t d, const ggml_tensor * op) {
+        return ggml_backend_supports_op(static_cast<mock_rot_gpu *>(d->context)->cpu, op);
+    }
+    static bool dev_supports_buft(ggml_backend_dev_t d, ggml_backend_buffer_type_t b) {
+        return b == &static_cast<mock_rot_gpu *>(d->context)->buft;
+    }
+    static const char * be_name(ggml_backend_t) { return "MockRotGPU0"; }
+    static void be_free(ggml_backend_t) {}
+    static enum ggml_status be_graph_compute(ggml_backend_t b, ggml_cgraph * g) {
+        return ggml_backend_graph_compute(static_cast<mock_rot_gpu *>(b->context)->cpu, g);
+    }
+
+    explicit mock_rot_gpu(ggml_backend_t cpu_be) : cpu(cpu_be) {
+        static const ggml_backend_reg_i reg_iface = {
+            reg_name, reg_dev_count, reg_dev_get, reg_proc_addr,
+        };
+        static const ggml_backend_buffer_type_i buft_iface = {
+            buft_name, buft_alloc, buft_alignment, nullptr, nullptr, buft_is_host,
+        };
+        static const ggml_backend_device_i dev_iface = {
+            dev_name, dev_desc, dev_memory, dev_type, dev_props, dev_init,
+            dev_buft, nullptr, nullptr, dev_supports_op, dev_supports_buft,
+            nullptr, nullptr, nullptr, nullptr,
+        };
+        static const ggml_backend_i be_iface = {
+            be_name, be_free, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, be_graph_compute,
+            nullptr, nullptr, nullptr, nullptr,
+        };
+        reg.api_version = GGML_BACKEND_API_VERSION;
+        reg.iface       = reg_iface;
+        reg.context     = this;
+        device.iface    = dev_iface;
+        device.reg      = &reg;
+        device.context  = this;
+        buft.iface      = buft_iface;
+        buft.device     = &device;
+        buft.context    = this;
+        backend.iface   = be_iface;
+        backend.device  = &device;
+        backend.context = this;
+    }
+};
+
+void verify_hadamard_orthonormal(const ggml_tensor * t, int64_t expected_n) {
+    require(t != nullptr, "rotation tensor must be non-null");
+    require(t->type == GGML_TYPE_F32 && t->ne[0] == expected_n && t->ne[1] == expected_n,
+            "unexpected rotation tensor shape/type");
+    std::vector<float> h(size_t(expected_n * expected_n));
+    ggml_backend_tensor_get(t, h.data(), 0, ggml_nbytes(t));
+    const float inv_sqrt_n = 1.0f / std::sqrt(static_cast<float>(expected_n));
+    require(std::fabs(h[0] - inv_sqrt_n) < 1e-5f, "H[0,0] != 1/sqrt(n)");
+    // Spot-check H * H^T == I on a subset of rows/cols (symmetric orthonormal involution).
+    const int64_t step = std::max<int64_t>(1, expected_n / 8);
+    for (int64_t i = 0; i < expected_n; i += step) {
+        for (int64_t j = 0; j < expected_n; j += step) {
+            float dot = 0.0f;
+            for (int64_t k = 0; k < expected_n; ++k) {
+                dot += h[size_t(i * expected_n + k)] * h[size_t(j * expected_n + k)];
+            }
+            const float want = (i == j) ? 1.0f : 0.0f;
+            require(std::fabs(dot - want) < 1e-4f, "Hadamard matrix is not orthonormal");
+        }
+    }
+}
+
+void test_device_side_attn_rot_hadamard() {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    require(cpu != nullptr, "ggml_backend_cpu_init failed");
+    mock_rot_gpu gpu(cpu);
+
+    // 1) Discrete GPU quantized KV cache (head_k=128 -> nrot_k=128, head_v=128 -> nrot_v=64):
+    //    k_rot/v_rot must reside in persistent non-host GPU buffers (no GGML_TENSOR_FLAG_INPUT),
+    //    set_input_*_rot must be a safe no-op, and ggml_mul_mat runs in 1 GPU split with 0 H2D copy.
+    {
+        llama_model model{llama_model_default_params()};
+        model.arch = LLM_ARCH_LLAMA;
+        auto & hp = model.hparams;
+        hp.n_layer = 2;
+        hp.n_embd = 128;
+        hp.n_ctx_train = 64;
+        hp.n_head_arr.fill(1);
+        hp.n_head_kv_arr.fill(1);
+        hp.n_embd_head_k_full = 128;
+        hp.n_embd_head_v_full = 128;
+
+        llama_kv_cache kv(
+            model, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, /*v_trans*/ false, /*offload*/ true,
+            /*unified*/ true, /*kv_size*/ 32, /*n_seq_max*/ 1, /*n_pad*/ 1,
+            /*n_swa*/ 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, "", /*n_grow*/ 0, &gpu.device);
+
+        ggml_init_params p = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context_ptr ctx(ggml_init(p));
+
+        ggml_tensor * k_rot = kv.build_input_k_rot(ctx.get());
+        ggml_tensor * v_rot = kv.build_input_v_rot(ctx.get());
+        require(k_rot != nullptr && v_rot != nullptr && k_rot != v_rot, "expected distinct k_rot(128) and v_rot(64)");
+        require((k_rot->flags & GGML_TENSOR_FLAG_INPUT) == 0 && (v_rot->flags & GGML_TENSOR_FLAG_INPUT) == 0,
+                "device-side rotation tensors must not be marked GGML_TENSOR_FLAG_INPUT");
+        require(k_rot->buffer != nullptr && v_rot->buffer != nullptr, "rotation tensors must be pre-allocated");
+        require(!ggml_backend_buffer_is_host(k_rot->buffer) && !ggml_backend_buffer_is_host(v_rot->buffer),
+                "rotation tensors must reside in non-host GPU buffer");
+        require(ggml_backend_buffer_get_type(k_rot->buffer) == &gpu.buft &&
+                ggml_backend_buffer_get_type(v_rot->buffer) == &gpu.buft,
+                "rotation tensors must use the layer device's buffer type");
+        require(kv.get_k_rot(0) == k_rot && kv.get_k_rot(1) == k_rot, "get_k_rot mismatch");
+        require(kv.get_v_rot(0) == v_rot && kv.get_v_rot(1) == v_rot, "get_v_rot mismatch");
+
+        // Must not assert is_host_accessible on device-resident buffers.
+        kv.set_input_k_rot(k_rot);
+        kv.set_input_v_rot(v_rot);
+
+        verify_hadamard_orthonormal(k_rot, 128);
+        verify_hadamard_orthonormal(v_rot, 64);
+
+        // Executing H*(H*x) on GPU must stay in 1 split (no CPU->GPU split for k_rot) and recover x.
+        ggml_backend_t backends[2] = { &gpu.backend, cpu };
+        ggml_backend_buffer_type_t bufts[2] = { &gpu.buft, ggml_backend_cpu_buffer_type() };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 128, false, true);
+
+        ggml_tensor * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 128, 2);
+        ggml_set_input(x);
+        ggml_tensor * y1 = ggml_mul_mat(ctx.get(), k_rot, x);
+        ggml_tensor * y2 = ggml_mul_mat(ctx.get(), k_rot, y1);
+        ggml_set_output(y2);
+        ggml_cgraph * gf = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, y2);
+        ggml_backend_sched_set_tensor_backend(sched, x, &gpu.backend);
+
+        require(ggml_backend_sched_alloc_graph(sched, gf), "sched alloc for device k_rot failed");
+        require(ggml_backend_sched_get_n_splits(sched) == 1,
+                "device-side k_rot must execute in a single GPU split without H2D input copy");
+        require(ggml_backend_sched_get_tensor_backend(sched, k_rot) == &gpu.backend,
+                "device-side k_rot must remain resident on GPU backend");
+        require(ggml_backend_sched_get_tensor_backend(sched, y1) == &gpu.backend &&
+                ggml_backend_sched_get_tensor_backend(sched, y2) == &gpu.backend,
+                "mul_mat with device-side k_rot must execute on GPU");
+
+        std::vector<float> x_in(256);
+        for (size_t i = 0; i < x_in.size(); ++i) { x_in[i] = det_val(int64_t(i) + 41); }
+        ggml_backend_tensor_set(x, x_in.data(), 0, ggml_nbytes(x));
+        require(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS, "k_rot graph compute failed");
+
+        std::vector<float> y2_out(256);
+        ggml_backend_tensor_get(y2, y2_out.data(), 0, ggml_nbytes(y2));
+        for (size_t i = 0; i < x_in.size(); ++i) {
+            require(std::fabs(y2_out[i] - x_in[i]) < 1e-4f, "H*(H*x) did not recover x");
+        }
+        ggml_backend_sched_free(sched);
+    }
+
+    // 2) offload=false with head_k=64, head_v=64: shared persistent CPU tensor (k_rot == v_rot).
+    {
+        llama_model model{llama_model_default_params()};
+        model.arch = LLM_ARCH_LLAMA;
+        auto & hp = model.hparams;
+        hp.n_layer = 1;
+        hp.n_embd = 64;
+        hp.n_ctx_train = 64;
+        hp.n_head_arr.fill(1);
+        hp.n_head_kv_arr.fill(1);
+        hp.n_embd_head_k_full = 64;
+        hp.n_embd_head_v_full = 64;
+
+        llama_kv_cache kv(
+            model, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, /*v_trans*/ false, /*offload*/ false,
+            /*unified*/ true, /*kv_size*/ 32, /*n_seq_max*/ 1, /*n_pad*/ 1,
+            /*n_swa*/ 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, "", /*n_grow*/ 0);
+
+        ggml_tensor * k_rot = kv.build_input_k_rot(nullptr);
+        ggml_tensor * v_rot = kv.build_input_v_rot(nullptr);
+        require(k_rot != nullptr && k_rot == v_rot, "equal-sized k_rot and v_rot should share one tensor");
+        require((k_rot->flags & GGML_TENSOR_FLAG_INPUT) == 0, "persistent host rot must not have INPUT flag");
+        require(k_rot->buffer != nullptr && ggml_backend_buffer_is_host(k_rot->buffer),
+                "offload=false rot tensor must live in host buffer");
+        verify_hadamard_orthonormal(k_rot, 64);
+    }
+
+    // 3) hparams.no_alloc=true with discrete GPU device: dummy buffer attached, no crash on set_input.
+    {
+        llama_model model{llama_model_default_params()};
+        model.arch = LLM_ARCH_LLAMA;
+        auto & hp = model.hparams;
+        hp.no_alloc = true;
+        hp.n_layer = 1;
+        hp.n_embd = 128;
+        hp.n_ctx_train = 64;
+        hp.n_head_arr.fill(1);
+        hp.n_head_kv_arr.fill(1);
+        hp.n_embd_head_k_full = 128;
+        hp.n_embd_head_v_full = 128;
+
+        llama_kv_cache kv(
+            model, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, /*v_trans*/ false, /*offload*/ true,
+            /*unified*/ true, /*kv_size*/ 32, /*n_seq_max*/ 1, /*n_pad*/ 1,
+            /*n_swa*/ 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, "", /*n_grow*/ 0, &gpu.device);
+
+        ggml_tensor * k_rot = kv.build_input_k_rot(nullptr);
+        ggml_tensor * v_rot = kv.build_input_v_rot(nullptr);
+        require(k_rot != nullptr && v_rot != nullptr, "no_alloc must still create rot metadata tensors");
+        require(k_rot->buffer != nullptr && ggml_backend_buffer_get_type(k_rot->buffer) == &gpu.buft,
+                "no_alloc rot must carry dummy buffer of target device buft");
+        kv.set_input_k_rot(k_rot);
+        kv.set_input_v_rot(v_rot);
+    }
+
+    ggml_backend_free(cpu);
+}
+
 } // namespace
 
 int main() {
@@ -599,6 +910,7 @@ int main() {
     test_top_k_idx_vs_top_k_mask();
     test_spilled_kv_pack_i32_vs_f16();
     test_kv_cache_sparse_idx();
+    test_device_side_attn_rot_hadamard();
     std::printf("test-fa-sparse-idx: PASS\n");
     return 0;
 }

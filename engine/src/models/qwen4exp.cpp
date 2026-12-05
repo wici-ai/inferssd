@@ -511,11 +511,15 @@ ggml_tensor * llm_build_qwen4exp::build_qsa_sel(
     cb(pooled_new, "indexer_pool_k_new", il);
 
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
-    // the older pools come from the rows earlier ubatches wrote
+    // the older pools come from the rows earlier ubatches wrote.
+    // Expand pooled right after scatter_pooled so that when the indexer cache is spilled, both
+    // merge into one host split instead of emitting gather_pooled between q (GPU) and
+    // lightning_indexer/top_k/sel (which trapped them on CPU before spilled_kv_rows).
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
+    ggml_build_forward_expand(gf, pooled);
 
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
     q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
@@ -539,7 +543,6 @@ ggml_tensor * llm_build_qwen4exp::build_qsa_sel(
     const int64_t n_stream = mctx_hyb->get_n_stream();
     const ggml_type type_k = mctx_hyb->get_attn()->get_k(ctx0, il)->type;
     const ggml_type type_v = mctx_hyb->get_attn()->get_v(ctx0, il)->type;
-
     // Size tiles against the cache's pool capacity so graph reserve covers runtime ubatches in the same phase.
     const int64_t n_pool_tile  = std::max<int64_t>(n_pool, n_kv / kpool);
     const int64_t n_tile_fused = qwen4exp_qsa_tile_tokens(n_pool_tile, n_idx_h, n_tokens, /*fused=*/true);
@@ -690,6 +693,7 @@ ggml_tensor * llm_build_qwen4exp::build_qsa_sel(
     if (n_tile >= n_tokens) {
         ggml_tensor * sel = build_tile(q, inp_kpool->pool_mask, inp_kpool->pool_idxs, inp_kpool->tail_idxs);
         cb(sel, "indexer_sel", il);
+        ggml_build_forward_expand(gf, sel);
         return sel;
     }
 
@@ -715,6 +719,7 @@ ggml_tensor * llm_build_qwen4exp::build_qsa_sel(
 
     ggml_tensor * sel = qwen4exp_concat_tree_finish(ctx0, gf, sel_tree);
     cb(sel, "indexer_sel", il);
+    ggml_build_forward_expand(gf, sel);
     return sel;
 }
 
@@ -728,15 +733,20 @@ ggml_tensor * llm_build_qwen4exp::build_attn_qsa(
         int64_t                   n_sel,
         float                     kq_scale,
         int                       il) {
+    const auto * mctx_cur = inp->mctx;
+
+    ggml_tensor * k_rot = mctx_cur->get_k_rot(il);
+    ggml_tensor * v_rot = mctx_cur->get_v_rot(il);
+
     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
     // has already scored with its own query in build_qsa_sel, so the selection is unaffected.
-    if (inp->self_k_rot) {
-        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot);
-        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot);
+    if (k_rot) {
+        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
+        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
     }
 
-    if (inp->self_v_rot) {
-        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot);
+    if (v_rot) {
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, v_rot);
     }
 
     // these nodes are added to the graph together so that they are not reordered
@@ -745,8 +755,6 @@ ggml_tensor * llm_build_qwen4exp::build_attn_qsa(
     ggml_build_forward_expand(gf, q_cur);
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
-
-    const auto * mctx_cur = inp->mctx;
 
     // store to KV cache
     {
@@ -771,8 +779,8 @@ ggml_tensor * llm_build_qwen4exp::build_attn_qsa(
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output
-    if (inp->self_v_rot) {
-        cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot);
+    if (v_rot) {
+        cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
     }
 
     return cur;

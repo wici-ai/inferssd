@@ -241,6 +241,7 @@ llama_kv_cache::llama_kv_cache(
 
         growable.push_back(grows ? llama_kv_growable_buft(dev) : nullptr);
         grows = grows && growable.back();
+        layer_rot_buft.push_back(buft);
 
         map_layer_ids[il] = layers.size();
 
@@ -360,26 +361,143 @@ llama_kv_cache::llama_kv_cache(
         hparams.n_embd_head_v() % 64 == 0;
 
     LLAMA_LOG_INFO("%s: attn_rot_k = %d, n_embd_head_k_all = %d\n", __func__, attn_rot_k, n_embd_head_k_all);
-    LLAMA_LOG_INFO("%s: attn_rot_v = %d, n_embd_head_k_all = %d\n", __func__, attn_rot_v, n_embd_head_v_all);
+    LLAMA_LOG_INFO("%s: attn_rot_v = %d, n_embd_head_v_all = %d\n", __func__, attn_rot_v, n_embd_head_v_all);
 
-    // pre-compute the haramard matrices and keep them in host memory
-    // TODO: in the future, we can make copies in the backend buffers to avoid host -> device transfers
-    if (attn_rot_k || attn_rot_v) {
-        for (int64_t n = 64; n <= std::max(n_embd_head_k_all, n_embd_head_v_all); n *= 2) {
-            attn_rot_hadamard[n] = std::vector<float>(n*n);
+    // Pre-compute the Walsh-Hadamard rotation matrices once and keep them in persistent
+    // device buffers to avoid per-step host copies and H2D transfers.
+    int64_t nrot_k = 0;
+    // a cache with no layers leaves n_embd_head_k_all at 0, and every nrot divides 0, so the
+    // search below would never end. there is nothing to rotate in that case anyway.
+    if (attn_rot_k && n_embd_head_k_all > 0) {
+        nrot_k = 64;
+
+        // TODO: investigate if using the smallest rotation matrix is beneficial also for K (similar as for V)
+        // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4141323088
+        do {
+            nrot_k *= 2;
+        } while (n_embd_head_k_all % nrot_k == 0);
+        nrot_k /= 2;
+    }
+
+    int64_t nrot_v = 0;
+    if (attn_rot_v && n_embd_head_v_all > 0) {
+        // using smaller rotation matrices for V seems beneficial
+        // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4146397570
+        nrot_v = 64;
+    }
+
+    if (nrot_k > 0 || nrot_v > 0) {
+        auto make_hadamard_data = [](int64_t n) {
+            std::vector<float> data(size_t(n) * size_t(n));
 
             ggml_init_params params = {
-                /* .mem_size   = */ 1*ggml_tensor_overhead(),
+                /* .mem_size   = */ 1 * ggml_tensor_overhead(),
                 /* .mem_buffer = */ nullptr,
                 /* .no_alloc   = */ true,
             };
 
             ggml_context_ptr ctx { ggml_init(params) };
-
             ggml_tensor * tmp = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n, n);
-            tmp->data = attn_rot_hadamard[n].data();
-
+            tmp->data = data.data();
             ggml_gen_hadamard(tmp);
+
+            return data;
+        };
+
+        const auto k_data = nrot_k > 0 ? make_hadamard_data(nrot_k) : std::vector<float>{};
+        const auto v_data = (nrot_v > 0 && nrot_v != nrot_k) ? make_hadamard_data(nrot_v) : std::vector<float>{};
+
+        auto alloc_rot_store = [&](ggml_backend_buffer_type_t target_buft) -> rot_store {
+            rot_store store;
+            const bool same_rot = nrot_k > 0 && nrot_v > 0 && nrot_k == nrot_v;
+            const size_t n_tensors = (nrot_k > 0 ? 1u : 0u) + (nrot_v > 0 && !same_rot ? 1u : 0u);
+
+            ggml_init_params params = {
+                /* .mem_size   = */ n_tensors * ggml_tensor_overhead(),
+                /* .mem_buffer = */ nullptr,
+                /* .no_alloc   = */ true,
+            };
+
+            store.ctx.reset(ggml_init(params));
+            if (!store.ctx) {
+                throw std::runtime_error("failed to create ggml context for attention rotation");
+            }
+
+            if (nrot_k > 0) {
+                store.k = ggml_new_tensor_2d(store.ctx.get(), GGML_TYPE_F32, nrot_k, nrot_k);
+                ggml_set_name(store.k, "attn_inp_k_rot");
+            }
+            if (nrot_v > 0) {
+                if (same_rot) {
+                    store.v = store.k;
+                } else {
+                    store.v = ggml_new_tensor_2d(store.ctx.get(), GGML_TYPE_F32, nrot_v, nrot_v);
+                    ggml_set_name(store.v, "attn_inp_v_rot");
+                }
+            }
+
+            ggml_backend_buffer_t buf = nullptr;
+            if (hparams.no_alloc) {
+                buf = ggml_backend_buft_alloc_buffer(target_buft, /*size =*/ 0);
+                if (buf) {
+                    if (store.k) {
+                        store.k->buffer = buf;
+                    }
+                    if (store.v) {
+                        store.v->buffer = buf;
+                    }
+                }
+            } else {
+                buf = ggml_backend_alloc_ctx_tensors_from_buft(store.ctx.get(), target_buft);
+            }
+            if (!buf) {
+                return {};
+            }
+
+            store.buf.reset(buf);
+            if (!hparams.no_alloc) {
+                if (store.k) {
+                    ggml_backend_tensor_set(store.k, k_data.data(), 0, ggml_nbytes(store.k));
+                }
+                if (store.v && store.v != store.k) {
+                    ggml_backend_tensor_set(store.v, v_data.data(), 0, ggml_nbytes(store.v));
+                }
+            }
+
+            return store;
+        };
+
+        std::vector<ggml_backend_buffer_type_t> unique_bufts;
+        for (ggml_backend_buffer_type_t buft : layer_rot_buft) {
+            if (buft && std::find(unique_bufts.begin(), unique_bufts.end(), buft) == unique_bufts.end()) {
+                unique_bufts.push_back(buft);
+            }
+        }
+
+        if (unique_bufts.size() == 1) {
+            attn_rot = alloc_rot_store(unique_bufts[0]);
+            if (!attn_rot.buf && unique_bufts[0] != ggml_backend_cpu_buffer_type()) {
+                LLAMA_LOG_WARN("%s: failed to allocate attention rotation on %s, falling back to CPU\n",
+                        __func__, ggml_backend_buft_name(unique_bufts[0]));
+                attn_rot = alloc_rot_store(ggml_backend_cpu_buffer_type());
+            }
+            if (!attn_rot.buf) {
+                throw std::runtime_error("failed to allocate buffer for attention rotation");
+            }
+        } else {
+            attn_rot = alloc_rot_store(ggml_backend_cpu_buffer_type());
+            if (!attn_rot.buf) {
+                throw std::runtime_error("failed to allocate buffer for attention rotation");
+            }
+            for (ggml_backend_buffer_type_t buft : unique_bufts) {
+                if (buft == ggml_backend_cpu_buffer_type()) {
+                    continue;
+                }
+                auto per_dev = alloc_rot_store(buft);
+                if (per_dev.buf) {
+                    attn_rot_by_buft.emplace(buft, std::move(per_dev));
+                }
+            }
         }
     }
 
@@ -2581,46 +2699,45 @@ ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama
 }
 
 ggml_tensor * llama_kv_cache::build_input_k_rot(ggml_context * ctx) const {
-    ggml_tensor * res = nullptr;
-
-    // a cache with no layers leaves n_embd_head_k_all at 0, and every nrot divides 0, so the
-    // search below would never end. there is nothing to rotate in that case anyway.
-    if (attn_rot_k && n_embd_head_k_all > 0) {
-        int nrot = 64;
-
-        // TODO: investigate if using the smallest rotation matrix is beneficial also for K (similar as for V)
-        // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4141323088
-        do {
-            nrot *= 2;
-        } while (n_embd_head_k_all % nrot == 0);
-        nrot /= 2;
-
-        res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nrot, nrot);
-        ggml_set_input(res);
-        ggml_set_name(res, "attn_inp_k_rot");
-    }
-
-    return res;
+    GGML_UNUSED(ctx);
+    return attn_rot.k;
 }
 
 ggml_tensor * llama_kv_cache::build_input_v_rot(ggml_context * ctx) const {
-    ggml_tensor * res = nullptr;
+    GGML_UNUSED(ctx);
+    return attn_rot.v;
+}
 
-    if (attn_rot_v) {
-        int nrot = 64;
-        // using smaller rotation matrices for V seems beneficial
-        // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4146397570
-        //do {
-        //    nrot *= 2;
-        //} while (hparams.n_embd_head_v() % nrot == 0);
-        //nrot /= 2;
-
-        res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nrot, nrot);
-        ggml_set_input(res);
-        ggml_set_name(res, "attn_inp_v_rot");
+ggml_tensor * llama_kv_cache::get_k_rot(int32_t il) const {
+    if (!attn_rot.k) {
+        return nullptr;
     }
+    if (!attn_rot_by_buft.empty()) {
+        const auto it_layer = map_layer_ids.find(il);
+        if (it_layer != map_layer_ids.end()) {
+            const auto it_rot = attn_rot_by_buft.find(layer_rot_buft[it_layer->second]);
+            if (it_rot != attn_rot_by_buft.end() && it_rot->second.k) {
+                return it_rot->second.k;
+            }
+        }
+    }
+    return attn_rot.k;
+}
 
-    return res;
+ggml_tensor * llama_kv_cache::get_v_rot(int32_t il) const {
+    if (!attn_rot.v) {
+        return nullptr;
+    }
+    if (!attn_rot_by_buft.empty()) {
+        const auto it_layer = map_layer_ids.find(il);
+        if (it_layer != map_layer_ids.end()) {
+            const auto it_rot = attn_rot_by_buft.find(layer_rot_buft[it_layer->second]);
+            if (it_rot != attn_rot_by_buft.end() && it_rot->second.v) {
+                return it_rot->second.v;
+            }
+        }
+    }
+    return attn_rot.v;
 }
 
 void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
@@ -3282,21 +3399,31 @@ void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch 
 }
 
 void llama_kv_cache::set_input_k_rot(ggml_tensor * dst) const {
+    if (dst == nullptr || dst == attn_rot.k || (attn_rot.buf && dst->buffer == attn_rot.buf.get())) {
+        return;
+    }
+    for (const auto & [buft, store] : attn_rot_by_buft) {
+        GGML_UNUSED(buft);
+        if (dst == store.k || (store.buf && dst->buffer == store.buf.get())) {
+            return;
+        }
+    }
     GGML_ASSERT(ggml_backend_buffer_is_host_accessible(dst->buffer));
-
-    const auto n_rot = dst->ne[0];
-    GGML_ASSERT(attn_rot_hadamard.count(dst->ne[0]));
-
-    memcpy(dst->data, attn_rot_hadamard.at(n_rot).data(), ggml_nbytes(dst));
+    ggml_gen_hadamard(dst);
 }
 
 void llama_kv_cache::set_input_v_rot(ggml_tensor * dst) const {
+    if (dst == nullptr || dst == attn_rot.v || (attn_rot.buf && dst->buffer == attn_rot.buf.get())) {
+        return;
+    }
+    for (const auto & [buft, store] : attn_rot_by_buft) {
+        GGML_UNUSED(buft);
+        if (dst == store.v || (store.buf && dst->buffer == store.buf.get())) {
+            return;
+        }
+    }
     GGML_ASSERT(ggml_backend_buffer_is_host_accessible(dst->buffer));
-
-    const auto n_rot = dst->ne[0];
-    GGML_ASSERT(attn_rot_hadamard.count(dst->ne[0]));
-
-    memcpy(dst->data, attn_rot_hadamard.at(n_rot).data(), ggml_nbytes(dst));
+    ggml_gen_hadamard(dst);
 }
 
 bool llama_kv_cache::has_cell_ext() const {
@@ -3506,7 +3633,7 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
                 ggml_row_size(layer.k->type, n_embd_k_gqa),
                 ggml_row_size(layer.k->type, n_embd_nope));
 
-        ggml_tensor * cur = build_rope_shift(cparams, ctx, k, inp->k_shift, inp->k_rot, rope_factors, freq_base_l, freq_scale_l, il);
+        ggml_tensor * cur = build_rope_shift(cparams, ctx, k, inp->k_shift, get_k_rot(il), rope_factors, freq_base_l, freq_scale_l, il);
 
         ggml_build_forward_expand(gf, cur);
     }
@@ -4403,6 +4530,14 @@ ggml_tensor * llama_kv_cache_context::build_input_k_rot(ggml_context * ctx) cons
 
 ggml_tensor * llama_kv_cache_context::build_input_v_rot(ggml_context * ctx) const {
     return kv->build_input_v_rot(ctx);
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_rot(int32_t il) const {
+    return kv->get_k_rot(il);
+}
+
+ggml_tensor * llama_kv_cache_context::get_v_rot(int32_t il) const {
+    return kv->get_v_rot(il);
 }
 
 void llama_kv_cache_context::set_input_k_shift(ggml_tensor * dst) const {

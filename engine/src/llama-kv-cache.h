@@ -297,6 +297,9 @@ public:
     ggml_tensor * build_input_k_rot(ggml_context * ctx) const;
     ggml_tensor * build_input_v_rot(ggml_context * ctx) const;
 
+    ggml_tensor * get_k_rot(int32_t il) const;
+    ggml_tensor * get_v_rot(int32_t il) const;
+
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
 
@@ -489,8 +492,20 @@ private:
     int32_t n_embd_head_k_all = 0;
     int32_t n_embd_head_v_all = 0;
 
-    // pre-computed hadamard martrices
-    std::unordered_map<int64_t, std::vector<float>> attn_rot_hadamard;
+    struct rot_store {
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf; // declared after ctx so buf frees before ctx
+        ggml_tensor *           k = nullptr;
+        ggml_tensor *           v = nullptr;
+    };
+
+    // Persistent Walsh-Hadamard rotation matrices initialized once at KV cache creation.
+    // When every layer shares one home buffer type, attn_rot lives directly on that device.
+    // When layers span multiple devices, attn_rot lives in persistent host memory for
+    // single-tensor callers while attn_rot_by_buft keeps a device copy per layer buffer type.
+    rot_store attn_rot;
+    std::unordered_map<ggml_backend_buffer_type_t, rot_store> attn_rot_by_buft;
+    std::vector<ggml_backend_buffer_type_t> layer_rot_buft;
 
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
@@ -679,6 +694,9 @@ public:
 
     ggml_tensor * build_input_k_rot(ggml_context * ctx) const;
     ggml_tensor * build_input_v_rot(ggml_context * ctx) const;
+
+    ggml_tensor * get_k_rot(int32_t il) const;
+    ggml_tensor * get_v_rot(int32_t il) const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
