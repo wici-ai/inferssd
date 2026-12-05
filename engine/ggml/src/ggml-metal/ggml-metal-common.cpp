@@ -901,6 +901,8 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             case GGML_OP_SOFT_MAX:
             case GGML_OP_SSM_CONV:
             case GGML_OP_SSM_SCAN:
+            case GGML_OP_GATED_DELTA_NET:
+            case GGML_OP_FLASH_ATTN_EXT:
             case GGML_OP_CLAMP:
             case GGML_OP_TRI:
             case GGML_OP_DIAG:
@@ -1101,6 +1103,103 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
             ops[1] = GGML_OP_UNARY;
             if (ggml_can_fuse(gf, i, ops, 2)) {
                 node.add_fused(gf->nodes[++i]);
+            }
+        } else if (node.op() == GGML_OP_CONT &&
+                   (node.node->type == GGML_TYPE_F32 || node.node->type == GGML_TYPE_F16) &&
+                   node.node->src[0]->type == node.node->type &&
+                   ggml_is_contiguous_rows(node.node->src[0]) &&
+                   ggml_are_same_shape(node.node->src[0], node.node)) {
+            auto valid_act = [&](ggml_tensor * act, ggml_tensor * prev) {
+                return act->src[0] == prev &&
+                    act->type == node.node->type &&
+                    act->view_src == nullptr &&
+                    ggml_are_same_shape(prev, act) &&
+                    ggml_is_contiguous_rows(act) &&
+                    ggml_get_unary_op(act) != GGML_UNARY_OP_XIELU;
+            };
+            const ggml_op f_csus[4] = { GGML_OP_CONT, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE };
+            const ggml_op f_csu[3]  = { GGML_OP_CONT, GGML_OP_SCALE, GGML_OP_UNARY };
+            const ggml_op f_cu[2]   = { GGML_OP_CONT, GGML_OP_UNARY };
+            const ggml_op f_cs[2]   = { GGML_OP_CONT, GGML_OP_SCALE };
+
+            if (i + 3 < n && ggml_can_fuse(gf, i, f_csus, 4)) {
+                ggml_tensor * f1 = gf->nodes[i + 1];
+                ggml_tensor * f2 = gf->nodes[i + 2];
+                ggml_tensor * f3 = gf->nodes[i + 3];
+                if (f1->src[0] == node.node && f1->type == node.node->type && f1->view_src == nullptr &&
+                    ggml_are_same_shape(node.node, f1) && ggml_get_op_params_f32(f1, 1) == 0.0f &&
+                    valid_act(f2, f1) &&
+                    f3->src[0] == f2 && f3->type == node.node->type && f3->view_src == nullptr &&
+                    ggml_are_same_shape(f2, f3) && ggml_is_contiguous_rows(f3) &&
+                    ggml_get_op_params_f32(f3, 1) == 0.0f) {
+                    node.add_fused(gf->nodes[++i]);
+                    node.add_fused(gf->nodes[++i]);
+                    node.add_fused(gf->nodes[++i]);
+                }
+            }
+            if (node.fused.empty() && i + 2 < n && ggml_can_fuse(gf, i, f_csu, 3)) {
+                ggml_tensor * f1 = gf->nodes[i + 1];
+                ggml_tensor * f2 = gf->nodes[i + 2];
+                if (f1->src[0] == node.node && f1->type == node.node->type && f1->view_src == nullptr &&
+                    ggml_are_same_shape(node.node, f1) && ggml_get_op_params_f32(f1, 1) == 0.0f &&
+                    valid_act(f2, f1)) {
+                    node.add_fused(gf->nodes[++i]);
+                    node.add_fused(gf->nodes[++i]);
+                }
+            }
+            if (node.fused.empty() && i + 1 < n && ggml_can_fuse(gf, i, f_cu, 2)) {
+                ggml_tensor * f1 = gf->nodes[i + 1];
+                const ggml_unary_op uop = ggml_get_unary_op(f1);
+                const bool maybe_topk = (uop == GGML_UNARY_OP_SIGMOID || uop == GGML_UNARY_OP_SOFTPLUS) &&
+                    (i + 2 < n) &&
+                    (gf->nodes[i + 2]->op == GGML_OP_ARGSORT || gf->nodes[i + 2]->op == GGML_OP_TOP_K || gf->nodes[i + 2]->op == GGML_OP_ADD);
+                if (!maybe_topk && valid_act(f1, node.node)) {
+                    node.add_fused(gf->nodes[++i]);
+                }
+            }
+            if (node.fused.empty() && i + 1 < n && ggml_can_fuse(gf, i, f_cs, 2)) {
+                ggml_tensor * f1 = gf->nodes[i + 1];
+                if (f1->src[0] == node.node && f1->type == node.node->type && f1->view_src == nullptr &&
+                    ggml_are_same_shape(node.node, f1) && ggml_is_contiguous_rows(f1)) {
+                    node.add_fused(gf->nodes[++i]);
+                }
+            }
+        } else if (node.op() == GGML_OP_SCALE &&
+                   ggml_get_op_params_f32(node.node, 1) == 0.0f &&
+                   (node.node->type == GGML_TYPE_F32 || node.node->type == GGML_TYPE_F16) &&
+                   node.node->src[0]->type == node.node->type &&
+                   node.node->view_src == nullptr &&
+                   i + 1 < n && gf->nodes[i + 1]->op == GGML_OP_UNARY) {
+            auto valid_act = [&](ggml_tensor * f1) {
+                return f1->src[0] == node.node &&
+                    f1->type == node.node->type &&
+                    f1->view_src == nullptr &&
+                    ggml_are_same_shape(node.node, f1) &&
+                    ggml_is_contiguous_rows(f1) &&
+                    ggml_get_unary_op(f1) != GGML_UNARY_OP_XIELU;
+            };
+            const ggml_op fops3[3] = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE };
+            const ggml_op fops2[2] = { GGML_OP_SCALE, GGML_OP_UNARY };
+
+            if (i + 2 < n && ggml_can_fuse(gf, i, fops3, 3)) {
+                ggml_tensor * f1 = gf->nodes[i + 1];
+                ggml_tensor * f2 = gf->nodes[i + 2];
+                if (valid_act(f1) &&
+                    f2->src[0] == f1 &&
+                    f2->type == node.node->type &&
+                    f2->view_src == nullptr &&
+                    ggml_are_same_shape(f1, f2) &&
+                    ggml_is_contiguous_rows(f2) &&
+                    ggml_get_op_params_f32(f2, 1) == 0.0f) {
+                    node.add_fused(gf->nodes[++i]);
+                    node.add_fused(gf->nodes[++i]);
+                }
+            }
+            if (node.fused.empty() && ggml_can_fuse(gf, i, fops2, 2)) {
+                ggml_tensor * f1 = gf->nodes[i + 1];
+                if (valid_act(f1)) {
+                    node.add_fused(gf->nodes[++i]);
+                }
             }
         } else if ((node.op() == GGML_OP_UNARY ||
                     node.op() == GGML_OP_SCALE ||
