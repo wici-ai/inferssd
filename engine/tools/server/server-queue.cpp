@@ -116,16 +116,6 @@ void server_queue::wait_until_no_sleep() {
     }
 }
 
-bool server_queue::wait_for_task_until(std::chrono::steady_clock::time_point deadline) {
-    std::unique_lock<std::mutex> lock(mutex_tasks);
-    auto ready = [&] { return !running || !queue_tasks.empty(); };
-    if (deadline == std::chrono::steady_clock::time_point::max()) {
-        condition_tasks.wait(lock, ready);
-        return true;
-    }
-    return condition_tasks.wait_until(lock, deadline, ready);
-}
-
 void server_queue::terminate() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     running = false;
