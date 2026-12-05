@@ -18,8 +18,9 @@ struct decode_learning {
     double cpu_expert_us = 0, read_bytes_per_us = 0;
     std::deque<std::pair<double, double>> reads;
     double early = 0, fixed_us = 0, cpu_alone_us = 0, cpu_shared_us = 0;
+    uint64_t shared_stale_layers = 0;
     double cpu_moved() const {
-        return cpu_alone_us > 0 && cpu_shared_us > 0 ? std::max(1.0, cpu_shared_us / cpu_alone_us) : 1.0;
+        return cpu_alone_us > 0 && cpu_shared_us > 0 ? std::clamp(cpu_shared_us / cpu_alone_us, 1.0, 3.0) : 1.0;
     }
 };
 struct expert_feedback { double expert_us, early_us; bool no_reads, moved; };
@@ -29,8 +30,15 @@ inline void observe_expert(decode_learning & s, const expert_feedback & f) {
         const double early = f.early_us / f.expert_us;
         s.early = s.early > 0 ? 0.9 * s.early + 0.1 * early : early;
         if (f.no_reads) {
-            double & line = f.moved ? s.cpu_shared_us : s.cpu_alone_us;
-            line = line > 0 ? 0.9 * line + 0.1 * f.expert_us : f.expert_us;
+            if (f.moved) {
+                // Winsorize single-sample OS preemption spikes so one outlier cannot blow up cpu_shared_us.
+                const double cap = s.cpu_alone_us > 0 ? 4.0 * std::max(s.cpu_alone_us, s.cpu_shared_us) : f.expert_us;
+                const double sample = std::min(f.expert_us, cap);
+                s.cpu_shared_us = s.cpu_shared_us > 0 ? 0.9 * s.cpu_shared_us + 0.1 * sample : sample;
+                s.shared_stale_layers = 0;
+            } else {
+                s.cpu_alone_us = s.cpu_alone_us > 0 ? 0.9 * s.cpu_alone_us + 0.1 * f.expert_us : f.expert_us;
+            }
         }
     }
 }
@@ -44,6 +52,12 @@ inline double observe_layer(decode_learning & s, uint64_t read_bytes, double io_
     if (read_bytes && io_us > 0) {
         s.reads.emplace_back(double(read_bytes) / 1e6, io_us);
         if (s.reads.size() > 64) { s.reads.pop_front(); }
+    }
+    // If no moved-with-CPU expert was observed for 64 layers (e.g., an outlier pushed the planner
+    // to k==0 or k==N), gently relax cpu_shared_us toward cpu_alone_us so it can re-observe cleanly.
+    ++s.shared_stale_layers;
+    if (s.cpu_alone_us > 0 && s.cpu_shared_us > s.cpu_alone_us && s.shared_stale_layers >= 64) {
+        s.cpu_shared_us = 0.95 * s.cpu_shared_us + 0.05 * s.cpu_alone_us;
     }
     const double fixed = std::max(0.0, total_us - lanes_us);
     s.fixed_us = s.fixed_us > 0 ? 0.9 * s.fixed_us + 0.1 * fixed : fixed;
@@ -141,11 +155,15 @@ inline ssd_place_table make_table(const cost_lines & s, const cost_lines & prior
         const lane_measurement & c, const lane_geometry & lane, int ntokens, double route_bytes) {
     ssd_place_table t;
     t.cpu_fixed_us = s.cpu_fixed_us; t.cpu_route_us = s.cpu_route_us;
-    t.cpu_one_us = decode.cpu_expert_us > 0 ? decode.cpu_expert_us : s.cpu_fixed_us + s.cpu_route_us;
+    // Use uncontended cpu_alone_us when observed so ssd_place_layer never double-scales by blending
+    // cpu_shared_us into cpu_one_us and then multiplying by cpu_moved = cpu_shared_us / cpu_alone_us.
+    const double cpu_base_us = decode.cpu_alone_us > 0 ? decode.cpu_alone_us : decode.cpu_expert_us;
+    t.cpu_one_us = cpu_base_us > 0 ? cpu_base_us : s.cpu_fixed_us + s.cpu_route_us;
     t.cpu_early = std::clamp(decode.early, 0.0, 1.0);
     t.cpu_moved = decode.cpu_moved();
     t.vector.device = { c.resident_call_us, c.resident_expert_us, 0.0 };
-    t.vector.moved = { c.host_call_us > 0 ? c.host_call_us : c.resident_call_us,
+    const bool host_known = c.host_call_us > 0 || c.host_expert_us > 0;
+    t.vector.moved = { host_known ? c.host_call_us : c.resident_call_us,
         c.host_expert_us > 0 ? c.host_expert_us : c.resident_expert_us, 0.0 };
     t.vector_tokens = c.vector_tokens > 0 ? c.vector_tokens : 1;
     t.batched.device = { 0.0, s.gpu_fixed_us, s.gpu_route_us };
@@ -382,6 +400,39 @@ inline expert_use_costs miss_costs(size_t ssd, double cpu_expert_us, double io_u
     double compute = cpu_expert_us;
     if (in_place && host_expert_us > 0) { compute = std::min(compute, host_expert_us); }
     return { compute, ssd ? std::max(compute, io_us / double(ssd)) : 0.0 };
+}
+
+// Coverage-preserving elastic prefix homing on unified memory without a per-expert residency tier:
+// returns the largest additional prefix `add` in [0, min(max_fit, unheld_layer_bytes.size())] whose
+// unified bytes fit `host_budget` (free headroom + reclaimable RAM cache) and either reach full-fit
+// (tail == 0) or leave residual host budget R(add) = host_budget - H(add) >= min_tail_coverage * U(add)
+// for the remaining unheld unified tail (including any `ineligible_unheld_bytes`).
+inline size_t uma_homing_prefix(
+        const std::vector<uint64_t> & unheld_layer_bytes,
+        uint64_t host_budget,
+        size_t max_fit,
+        double min_tail_coverage = 0.70,
+        uint64_t ineligible_unheld_bytes = 0) {
+    const size_t n = unheld_layer_bytes.size();
+    const size_t limit = std::min(max_fit, n);
+    const auto sat_add = [](uint64_t a, uint64_t b) { return b > UINT64_MAX - a ? UINT64_MAX : a + b; };
+    uint64_t total_unheld = ineligible_unheld_bytes;
+    for (uint64_t b : unheld_layer_bytes) { total_unheld = sat_add(total_unheld, b); }
+    if (total_unheld == 0) { return limit; }
+    std::vector<uint64_t> prefix(limit + 1, 0);
+    for (size_t i = 0; i < limit; ++i) {
+        prefix[i + 1] = sat_add(prefix[i], unheld_layer_bytes[i]);
+    }
+    for (size_t add = limit; add > 0; --add) {
+        const uint64_t added = prefix[add];
+        if (added > host_budget) { continue; }
+        const uint64_t residual = host_budget - added;
+        const uint64_t tail = total_unheld >= added ? total_unheld - added : 0;
+        if (tail == 0 || double(residual) >= min_tail_coverage * double(tail)) {
+            return add;
+        }
+    }
+    return 0;
 }
 
 }} // namespace ssd::place

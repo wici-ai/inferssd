@@ -892,7 +892,6 @@ struct ssd_cpu_sink {
         uint64_t pass_released_count = 0, pass_released_bytes = 0;
         double register_us = 0, release_us = 0;
     } slot_imports;
-    int last_reserve_pass_tokens = 0;
     // A diagnostic switch for A/B runs; on by default.
     const bool host_gpu_enabled = true;
     std::vector<uint8_t> staged_quant_hidden;
@@ -2006,8 +2005,10 @@ struct ssd_cpu_sink {
     };
     void preload() {
         const auto start = sink_clock::now();
-        std::vector<std::pair<int32_t, int>> routed; // (layer, experts), the cache's layers in their order
-        for (const auto & l : cache.layers) { routed.emplace_back(l.id, layout.experts); }
+        std::vector<std::pair<int32_t, int>> routed; // (layer, experts), the cache's non-homed layers in their order
+        for (const auto & l : cache.layers) {
+            if (!l.homed) { routed.emplace_back(l.id, layout.experts); }
+        }
         if (routed.empty() || slots.empty()) { return; }
         reserve_ring(true);
         sink_ring reads;
@@ -2464,9 +2465,11 @@ struct ssd_cpu_sink {
         vram.host_api->costs2(vram.context, &c);
         slot_imports.enabled = host_gpu_enabled && c.in_place && c.in_place_only &&
             cache.page_slots() && uintptr_t(cache.arena) % cache.page_size == 0;
-        // Backends supporting zero-residency persistent host imports (decode host execution enabled: host_call_us > 0)
-        // keep RAM cache slots mapped until discard/teardown instead of using bounded prefill region imports.
-        slot_imports.persistent = slot_imports.enabled && c.host_call_us > 0.0;
+        // Backends supporting zero-residency persistent host imports (decode host execution enabled)
+        // report a real decode host cost (host_call_us > 0, or host_expert_us in (0, 1e5) when NNLS
+        // clamped call_us to 0) rather than the 1e6 non-decode-host sentinel.
+        slot_imports.persistent = slot_imports.enabled &&
+            (c.host_call_us > 0.0 || (c.host_expert_us > 0.0 && c.host_expert_us < 1e5));
         GGML_LOG_INFO("[ssd_host_import] reason=decided enabled=%d persistent=%d in_place=%d in_place_only=%d stride=%zu\n",
             int(slot_imports.enabled), int(slot_imports.persistent), int(c.in_place), int(c.in_place_only), cache.stride);
     }
@@ -4904,6 +4907,15 @@ extern "C" bool ssd_cpu_sink_cache_configure(struct ssd_cpu_sink * sink, uint64_
     if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
     try {
+        // Explicit homed-layer exclusion update (quota == INT_MIN, budget == 0): updates the set of
+        // GPU-homed layers excluded from RAM cache capacity without dropping or resetting the arena.
+        if (quota == std::numeric_limits<int>::min() && budget == 0) {
+            if (n < 0 || n > 256 || (n && !priority)) {
+                throw std::runtime_error("invalid CPU sink homed layers list");
+            }
+            sink->cache.set_homed_layers(priority, size_t(n));
+            return true;
+        }
         for (int i = 0; i < n; ++i) {
             if (priority && sink->index_of(priority[i]) < 0) {
                 throw std::runtime_error("CPU sink cache layer " + std::to_string(priority[i]) + " is not a routed layer");
@@ -4978,7 +4990,6 @@ extern "C" bool ssd_cpu_sink_vram_phase_complete(
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
     try {
         if (decode) {
-            sink->last_reserve_pass_tokens = 0;
             sink->slot_import_release_all_regions();
         }
         sink->vram.phase_complete(decode);
@@ -5004,13 +5015,17 @@ extern "C" bool ssd_cpu_sink_vram_reserve_pass(
     if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
     try {
-        // When prefill_refit retries a smaller ubatch after a graph refusal, release idle RAM-cache
-        // host imports first so their device working-set footprint is returned without evicting the RAM cache.
-        if ((sink->slot_imports.persistent || !sink->slot_imports.regions.empty()) &&
-                sink->last_reserve_pass_tokens > 0 && tokens < sink->last_reserve_pass_tokens) {
+        // tokens <= 0 is an explicit shrinking-refit / device-working-set release signal from
+        // prefill_refit() or reserve_compute_graph(): release idle RAM-cache host imports without
+        // evicting RAM cache slots. Normal prompt passes and short prompt tail batches (tokens > 0)
+        // keep persistent host imports intact.
+        if (tokens <= 0) {
             sink->slot_import_release_all();
+            if (tokens < 0) {
+                sink->vram.reserve_pass(-tokens);
+            }
+            return true;
         }
-        sink->last_reserve_pass_tokens = tokens;
         sink->vram.reserve_pass(tokens);
         return true;
     }

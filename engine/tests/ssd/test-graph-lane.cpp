@@ -126,6 +126,7 @@ struct fake_uma_device {
     const char *             track_range_lo      = nullptr;
     const char *             track_range_hi      = nullptr;
     int                      extra_row_delay_us  = 0;
+    bool                     quad_row_delay      = false;
     int                      buft_allocs         = 0;
     int                      graph_launches      = 0;
     int                      in_place_weights    = 0;
@@ -316,7 +317,8 @@ enum ggml_status fake_uma_backend_graph_compute(ggml_backend_t backend, ggml_cgr
                 if (n->op == GGML_OP_MUL_MAT && n->ne[0] == latent) { total_rows += n->ne[1]; }
             }
             // Busy-wait rather than sleep_for so delay resolution is accurate on Windows (15.6 ms default timer tick).
-            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(delay_us * total_rows);
+            const int64_t mult = ctx->dev->quad_row_delay ? total_rows * total_rows : total_rows;
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(delay_us * mult);
             while (std::chrono::steady_clock::now() < until) {}
         }
         if (ggml_backend_graph_compute(ctx->cpu, graph) != GGML_STATUS_SUCCESS) {
@@ -751,6 +753,110 @@ void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
         if (!(c1.host_expert_us > 0.0) || !(c4.host_expert_us > c1.host_expert_us + 200.0)) {
             fail("multi-row decode cost fit must distinguish 4-row cost from 1-row cost");
         }
+        // Verify decode_costs_measured: linear per-expert delay with near-zero fixed overhead must never
+        // inject the unmeasured 200.0 us fallback prior once fit_decode_costs() has run.
+        if (c1.host_call_us == 200.0) {
+            fail("measured decode host_call_us fell back to unmeasured 200.0 us prior");
+        }
+        if (provider->host->unregister_host(lane, weights.data, error, sizeof(error))) { fail(error); }
+        provider->api->destroy(lane);
+    }
+
+    // 2b. Decode 1-row shared-input + cached imported_range lookup + NNLS-clamped call_us==0 check:
+    //     exercises 8 experts (mixed in-place + copied, weights == 1.0f and != 1.0f) with a superlinear
+    //     per-expert delay so fit_decode_costs deterministically clamps decode_call_us == 0.0, verifying
+    //     both output accuracy and that host_costs2() reports 0.0 rather than injecting phantom +200.0 us.
+    {
+        fake_uma_device dev;
+        init_fake_uma_device(dev, /*allow_no_res=*/true, /*extra_row_delay_us=*/800);
+        dev.quad_row_delay = true;
+        ggml_backend_t b = ggml_backend_dev_init(&dev.device, nullptr);
+        const int ord = provider->device_ordinal(b);
+        ggml_backend_free(b);
+        if (ord < 0) { fail("fake UMA device_ordinal failed for 1-row decode test"); }
+
+        ssd::runtime_services svc;
+        svc.gpu = provider;
+        svc.gpu_device = ord;
+        char error[512] = {};
+        void * lane = provider->settings->create(nullptr, &svc, error, sizeof(error));
+        if (!lane) { fail(error); }
+        const declared_layout lay(latent, hidden, 8, { { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 } });
+        if (provider->api->declare(lane, &lay.c, error, sizeof(error))) { fail(error); }
+
+        // Before measurement, host_costs2 must report the 200.0 us unmeasured prior.
+        ssd_vram_host_costs c_pre = {};
+        provider->host->costs2(lane, &c_pre);
+        if (c_pre.host_call_us != 200.0) { fail("unmeasured decode lane must report 200.0 us call prior"); }
+
+        // Register only the first 4 experts' weights so experts 0..3 run in-place and 4..7 are copied.
+        if (provider->host->register_host(lane, weights.data, 4 * expert_bytes, error, sizeof(error))) { fail(error); }
+        std::vector<ssd_vram_request> reqs(8);
+        for (int e = 0; e < 8; ++e) { reqs[size_t(e)].expert = e; }
+        std::vector<int> sl(8, -1);
+        const ssd_vram_activation act = { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f };
+        std::vector<float> contrib(8 * size_t(latent), 0.0f);
+
+        // Warm 1-row shape, then measure count=1 and count=4 batches (purely proportional 600 us/expert -> call_us clamps to 0).
+        for (int iter = 0; iter < 4; ++iter) {
+            for (int cnt : { 1, 4 }) {
+                if (provider->format->prepare(lane, reqs.data(), 8, sl.data(), error, sizeof(error))) { fail(error); }
+                if (provider->format->launch(lane, input.data(), size_t(latent) * sizeof(float), &act, error, sizeof(error))) { fail(error); }
+                std::vector<ssd_vram_host_job> jobs;
+                for (int e = 0; e < cnt; ++e) {
+                    const char * base = weights.at(size_t(e) * expert_bytes);
+                    jobs.push_back({ e, e == 0 ? 1.0f : 0.25f * float(e), { base, base + up_bytes, base + 2 * up_bytes } });
+                }
+                int acc = 0;
+                if (provider->host->launch(lane, jobs.data(), int(jobs.size()), &acc, error, sizeof(error)) || !acc) {
+                    fail("1-row zero-intercept decode launch failed");
+                }
+                if (provider->api->finish(lane, contrib.data(), latent, error, sizeof(error))) { fail(error); }
+            }
+        }
+        ssd_vram_host_costs c_post = {};
+        provider->host->costs2(lane, &c_post);
+        std::printf("DECODE_ZERO_CALL_PASS pre_call=%.1f post_call=%.1f post_expert=%.1f\n",
+            c_pre.host_call_us, c_post.host_call_us, c_post.host_expert_us);
+        if (c_post.host_call_us != 0.0 || !(c_post.host_expert_us > 100.0)) {
+            fail("measured decode_call_us == 0.0 must be preserved without injecting phantom 200.0 us prior");
+        }
+        dev.extra_row_delay_us = 0;
+        dev.quad_row_delay = false;
+
+        // Verify all 8 mixed (4 in-place + 4 copied) experts share the single 1-row input accurately.
+        if (provider->format->prepare(lane, reqs.data(), 8, sl.data(), error, sizeof(error))) { fail(error); }
+        if (provider->format->launch(lane, input.data(), size_t(latent) * sizeof(float), &act, error, sizeof(error))) { fail(error); }
+        std::vector<ssd_vram_host_job> all_jobs;
+        std::vector<float> job_w(8);
+        for (int e = 0; e < 8; ++e) {
+            job_w[size_t(e)] = (e == 0) ? 1.0f : 0.1f * float(e + 1);
+            const char * base = weights.at(size_t(e) * expert_bytes);
+            all_jobs.push_back({ e, job_w[size_t(e)], { base, base + up_bytes, base + 2 * up_bytes } });
+        }
+        int acc = 0;
+        if (provider->host->launch(lane, all_jobs.data(), 8, &acc, error, sizeof(error)) || !acc) {
+            fail("8-expert mixed 1-row decode launch failed");
+        }
+        contrib.assign(8 * size_t(latent), -99.0f);
+        if (provider->api->finish(lane, contrib.data(), latent, error, sizeof(error))) { fail(error); }
+        std::vector<float> ref_f32, ref_q8;
+        for (int e = 0; e < 8; ++e) {
+            auto run_ref = [&](bool quantize_act) {
+                std::vector<float> u, g, d, h(hidden), out(size_t(latent), 0.0f);
+                multiply(GGML_TYPE_Q8_0, up[size_t(e)].data(), hidden, latent, input.data(), u, quantize_act);
+                multiply(GGML_TYPE_Q8_0, gate[size_t(e)].data(), hidden, latent, input.data(), g, quantize_act);
+                for (int i = 0; i < hidden; ++i) { h[i] = g[i] / (1.0f + std::exp(-g[i])) * u[i]; }
+                multiply(GGML_TYPE_Q8_0, down[size_t(e)].data(), latent, hidden, h.data(), d, quantize_act);
+                for (int i = 0; i < latent; ++i) { out[size_t(i)] = d[size_t(i)] * job_w[size_t(e)]; }
+                return out;
+            };
+            const auto rf = run_ref(false);
+            const auto rq = run_ref(true);
+            ref_f32.insert(ref_f32.end(), rf.begin(), rf.end());
+            ref_q8.insert(ref_q8.end(), rq.begin(), rq.end());
+        }
+        compare_outputs(contrib, ref_f32, ref_q8, "synthetic 1-row shared-input mixed-inplace");
         if (provider->host->unregister_host(lane, weights.data, error, sizeof(error))) { fail(error); }
         provider->api->destroy(lane);
     }
@@ -1826,7 +1932,7 @@ int main() {
             provider->host->costs2(lane, &dec_costs);
             double res_us = -1.0, host_us = -1.0;
             provider->host->costs(lane, &res_us, &host_us);
-            if (!(dec_costs.host_call_us > 0.0) || !(dec_costs.host_expert_us > 0.0) || !(host_us > 0.0)) {
+            if (dec_costs.host_call_us < 0.0 || !(dec_costs.host_expert_us > 0.0) || !(host_us > 0.0)) {
                 fail("decode host costs must report positive measured timing");
             }
             if (provider->prefill->transient_available(lane)) {

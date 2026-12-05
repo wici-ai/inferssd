@@ -129,6 +129,44 @@ static void placement_contract() {
     check(tail_placed.moved.empty(), "1-token tail pass on non-decode-host UMA must stay on CPU");
     check(near(miss_costs(1, 450.0, 2000.0, true, uma_no_decode.host_expert_us).ram_us, 450.0),
         "non-decode-host UMA miss_costs must use cpu_expert_us");
+
+    // Non-double-scaling of cpu_one_us: when cpu_alone_us is observed (100 us) and subsequent
+    // moved layers raise cpu_expert_us toward cpu_shared_us (200 us), make_table() must keep
+    // cpu_one_us anchored to cpu_alone_us (100 us) so cpu_moved (2.0) is applied exactly once.
+    {
+        decode_learning d;
+        observe_expert(d, {100.0, 40.0, true, false});
+        for (int i = 0; i < 30; ++i) { observe_expert(d, {200.0, 80.0, true, true}); }
+        check(d.cpu_expert_us > 190.0 && near(d.cpu_alone_us, 100.0) && near(d.cpu_shared_us, 200.0),
+            "moved observations raise cpu_expert_us while keeping cpu_alone_us uncontaminated");
+        const auto td = make_table(cost, prior, d, prefill, measured, lane, 1, 0);
+        check(near(td.cpu_one_us, 100.0) && near(td.cpu_moved, 2.0),
+            "make_table must use cpu_alone_us for cpu_one_us to avoid double-scaling by cpu_moved");
+    }
+
+    // Outlier clamping and stale-layer relaxation for cpu_shared_us / cpu_moved:
+    // a single OS preemption spike cannot blow up cpu_moved beyond 3.0 or permanently freeze placement.
+    {
+        decode_learning d;
+        observe_expert(d, {100.0, 40.0, true, false});
+        observe_expert(d, {50000.0, 20000.0, true, true}); // extreme OS jitter outlier
+        check(d.cpu_shared_us <= 400.0 && d.cpu_moved() <= 3.0,
+            "extreme OS jitter outlier must be winsorized and cpu_moved clamped <= 3.0");
+        const double before_relax = d.cpu_shared_us;
+        for (int i = 0; i < 120; ++i) { observe_layer(d, 0, 0, 100.0, 110.0); }
+        check(d.cpu_shared_us < before_relax && d.cpu_shared_us > d.cpu_alone_us,
+            "stale cpu_shared_us without moved observations must relax smoothly toward cpu_alone_us");
+        observe_expert(d, {120.0, 50.0, true, true});
+        check(d.shared_stale_layers == 0, "fresh moved observation must reset stale counter");
+    }
+
+    // NNLS-clamped host_call_us == 0 with positive host_expert_us must preserve 0 (never inject resident_call_us).
+    {
+        lane_measurement zero_call = {15.0, 10.0, 0.0, 25.0, 1, 0, 0, 0, true, true};
+        const auto tz = make_table(cost, prior, decode, prefill, zero_call, uma_lane, 1, 0);
+        check(tz.vector.moved.call_us == 0.0 && tz.vector.moved.expert_us == 25.0,
+            "measured host_call_us==0 with host_expert_us>0 must not fall back to resident_call_us");
+    }
 }
 
 static void calibration_contract() {

@@ -4,6 +4,7 @@
 // tail-first elastic eviction with device/unified filters, allocation-failure rollback, and
 // destructor pointer restoration.
 #include "ssd/expert-homes.h"
+#include "ggml-ssd/place/runtime-policy.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
@@ -419,6 +420,98 @@ void test_eligibility_and_alloc_failure() {
         "failed alloc must keep tensor on host");
 }
 
+void test_uma_coverage_preserving_homing() {
+    constexpr uint64_t MiB = 1ULL << 20;
+    constexpr uint64_t GiB = 1ULL << 30;
+
+    // 1. 4-bit full-fit (19.3 GiB total / 33 GiB host budget): all 41 layers homed.
+    {
+        std::vector<uint64_t> q4(41, 480 * MiB);
+        q4[40] = 560 * MiB; // total ~19.3 GiB
+        const size_t k = ssd::place::uma_homing_prefix(q4, 33 * GiB, 41);
+        require(k == 41, "4-bit full-fit must home all 41/41 layers");
+    }
+
+    // 2. 8-bit near-fit (layers 0..39 = 31.87 GiB, layer 40 MTP = 1.50 GiB -> total 33.38 GiB,
+    //    host budget = 33.06 GiB): K = 40/41 because R(40) = 1.19 GiB >= 0.70 * 1.50 GiB (1.05 GiB).
+    {
+        const uint64_t main_layer = uint64_t(31.87 * double(GiB)) / 40;
+        const uint64_t mtp_layer  = uint64_t(1.50 * double(GiB));
+        std::vector<uint64_t> q8(41, main_layer);
+        q8[40] = mtp_layer;
+        const uint64_t b_host = uint64_t(33.06 * double(GiB));
+        const size_t k = ssd::place::uma_homing_prefix(q8, b_host, 40);
+        require(k == 40, "8-bit near-fit must home 40/41 layers leaving ~79% RAM cache coverage for layer 40");
+        // Verify that if residual drops below 70% of layer 40 (e.g. host budget = 32.80 GiB -> R(40) = 0.93 GiB < 1.05),
+        // prefix smoothly steps down to preserve >= 70% coverage on the unheld tail.
+        const uint64_t tighter = uint64_t(32.80 * double(GiB));
+        const size_t k_tight = ssd::place::uma_homing_prefix(q8, tighter, 40);
+        require(k_tight > 0 && k_tight < 40, "tighter 8-bit budget should step down smoothly below 40");
+        uint64_t added = 0, total = 0;
+        for (size_t i = 0; i < q8.size(); ++i) {
+            total += q8[i];
+            if (i < k_tight) { added += q8[i]; }
+        }
+        require(double(tighter - added) >= 0.70 * double(total - added),
+            "stepped-down 8-bit prefix must still satisfy >= 70% tail coverage");
+    }
+
+    // 3. 16-bit SSD-spilled (61.5 GiB total / 32.5 GiB host budget = 52.8% < 70%): K = 0/41.
+    {
+        std::vector<uint64_t> f16(41, uint64_t(1.50 * double(GiB)));
+        const uint64_t b_host = uint64_t(32.50 * double(GiB));
+        const size_t k = ssd::place::uma_homing_prefix(f16, b_host, 21);
+        require(k == 0, "16-bit SSD-spilled (52.8% < 70%) must home 0/41 layers");
+    }
+
+    // 4. End-to-end integration with llama_expert_homes::plan_hold on a heterogeneous 5-layer UMA model:
+    //    layers 0..3 = 24 KiB each (96 KiB), layer 4 = 48 KiB (total 144 KiB), host budget = 136 KiB -> K = 4/5
+    //    (residual 40 KiB / 48 KiB = 83.3% >= 70%), while host budget = 80 KiB (55.6% < 70%) -> K = 0/5.
+    {
+        mock_gpu_state uma;
+        init_mock_gpu(uma, "MOCK_UMA_ELASTIC", /*unified=*/true, /*host_accessible=*/true);
+        ggml_init_params p{ ggml_tensor_overhead() * 16, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        require(ctx != nullptr, "ggml_init failed");
+        std::vector<ggml_tensor *> ts;
+        for (int il = 0; il < 4; ++il) { ts.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 96)); } // 24 KiB
+        ts.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 192)); // 48 KiB
+        ggml_backend_buffer_t hbuf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type());
+        require(hbuf != nullptr, "host alloc failed");
+
+        llama_expert_homes homes;
+        for (int il = 0; il < 5; ++il) { homes.add_tensor(il, &uma.buft, ts[size_t(il)]); }
+        homes.finish();
+        require(homes.eligible_layers() == 5, "expected 5 eligible layers");
+
+        std::map<ggml_backend_dev_t, size_t> unlimited = { { &uma.dev, SIZE_MAX } };
+        std::vector<uint64_t> layer_bytes;
+        size_t prev = 0;
+        for (size_t k = 1; k <= 5; ++k) {
+            size_t cum = 0;
+            (void) homes.plan_hold(unlimited, SIZE_MAX, k, &cum);
+            layer_bytes.push_back(uint64_t(cum - prev));
+            prev = cum;
+        }
+        const size_t total = homes.unheld_unified_bytes();
+        const size_t near_budget = total - layer_bytes[4] / 6; // fits 4 layers, leaves 5/6 = 83.3% of layer 4
+        std::map<ggml_backend_dev_t, size_t> near_dev = { { &uma.dev, near_budget } };
+        const size_t max_fit = homes.plan_hold(near_dev, SIZE_MAX, 5, nullptr);
+        require(max_fit == 4, "plan_hold should fit 4 layers under near_budget");
+        const size_t add_near = ssd::place::uma_homing_prefix(layer_bytes, near_budget, max_fit);
+        require(add_near == 4, "near-fit UMA model must hold 4/5 layers");
+
+        const size_t spill_budget = total / 2; // 50% < 70%
+        std::map<ggml_backend_dev_t, size_t> spill_dev = { { &uma.dev, spill_budget } };
+        const size_t spill_fit = homes.plan_hold(spill_dev, SIZE_MAX, 5, nullptr);
+        const size_t add_spill = ssd::place::uma_homing_prefix(layer_bytes, spill_budget, spill_fit);
+        require(add_spill == 0, "SSD-spilled UMA model must hold 0/5 layers");
+
+        ggml_backend_buffer_free(hbuf);
+        ggml_free(ctx);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -427,7 +520,8 @@ int main() {
         test_full_fit_and_elastic_eviction(/*unified=*/false, /*host_accessible=*/false, /*with_file=*/true);
         test_full_fit_and_elastic_eviction(/*unified=*/false, /*host_accessible=*/false, /*with_file=*/false);
         test_eligibility_and_alloc_failure();
-        std::printf("expert homes: UMA direct I/O, discrete direct I/O ring, host-copy fallback, eligibility, tail eviction, rollback and teardown passed\n");
+        test_uma_coverage_preserving_homing();
+        std::printf("expert homes: UMA direct I/O, discrete direct I/O ring, host-copy fallback, eligibility, tail eviction, rollback, UMA elastic coverage homing and teardown passed\n");
         return 0;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "test-ssd-expert-homes FAILED: %s\n", e.what());

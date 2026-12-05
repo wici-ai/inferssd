@@ -717,7 +717,11 @@ struct lane {
         std::vector<int32_t> urows;
         std::vector<decode_route> routes;
         std::vector<size_t> route_urow;
+        size_t n_urows = 1;
         size_t copy_bytes = 0;
+        imported_range role_range[3] = {};
+        bool role_in_place[3] = { false, false, false };
+        bool single_row = false;
     };
     struct inflight_decode {
         std::vector<prepared_decode_job> items;
@@ -774,6 +778,7 @@ struct lane {
     std::string decode_failure;
     std::mutex costs_mutex;
     std::deque<decode_sample> decode_samples;
+    bool decode_costs_measured = false;
     double decode_call_us = 0.0, decode_expert_us = 0.0, decode_route_us = 0.0;
     double decode_build_us = 0.0, decode_submit_us = 0.0, decode_compute_us = 0.0, decode_out_us = 0.0, decode_wait_us = 0.0;
     uint64_t decode_batches = 0, decode_experts = 0, decode_total_routes = 0;
@@ -1130,10 +1135,9 @@ struct lane {
     }
     // The range the device can read these bytes in, at an offset it allows (a copy of it); false: they need a copy.
     // The ranges are sorted by base and do not overlap: the read ring's buffers and the RAM cache's slots.
-    bool readable(const void * data, size_t bytes, ggml_type type, imported_range & out) {
+    // Caller must hold imports_mutex.
+    bool readable_locked(const void * data, size_t bytes, size_t align, imported_range & out) const {
         const char * pointer = static_cast<const char *>(data);
-        const size_t align = weight_alignment(type);
-        std::lock_guard<std::mutex> lock(imports_mutex);
         auto after = std::upper_bound(imports.begin(), imports.end(), pointer,
             [](const char * p, const imported_range & r) { return p < r.base; });
         if (after == imports.begin()) { return false; }
@@ -1144,11 +1148,15 @@ struct lane {
         out = range;
         return true;
     }
-    // A weight matrix where it is, when the device can read it there; else a copy in working memory.
-    void place_weights(ggml_tensor * tensor, const void * data, ggml_tallocr & scratch, const work_slot & slot) {
-        const size_t bytes = ggml_nbytes(tensor);
-        imported_range range = {};
-        if (readable(data, bytes, tensor->type, range)) {
+    bool readable(const void * data, size_t bytes, ggml_type type, imported_range & out) {
+        const size_t align = weight_alignment(type);
+        std::lock_guard<std::mutex> lock(imports_mutex);
+        return readable_locked(data, bytes, align, out);
+    }
+    // Bind a weight matrix in place using a pre-resolved import range, or copy into working memory.
+    void place_weights_resolved(ggml_tensor * tensor, const void * data, bool in_place,
+            const imported_range & range, ggml_tallocr & scratch, const work_slot & slot) {
+        if (in_place) {
             const size_t offset = size_t(static_cast<const char *>(data) - range.base);
             if (ggml_backend_tensor_alloc(range.buffer, tensor,
                     static_cast<char *>(ggml_backend_buffer_get_base(range.buffer)) + offset) != GGML_STATUS_SUCCESS) {
@@ -1156,11 +1164,18 @@ struct lane {
             }
             return;
         }
+        const size_t bytes = ggml_nbytes(tensor);
         if (ggml_tallocr_alloc(&scratch, tensor) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("the GPU lane's working memory is too small");
         }
         std::memcpy(slot.host_of(tensor), data, bytes);
         copied_bytes += bytes;
+    }
+    // A weight matrix where it is, when the device can read it there; else a copy in working memory.
+    void place_weights(ggml_tensor * tensor, const void * data, ggml_tallocr & scratch, const work_slot & slot) {
+        imported_range range = {};
+        const bool in_place = readable(data, ggml_nbytes(tensor), tensor->type, range);
+        place_weights_resolved(tensor, data, in_place, range, scratch, slot);
     }
     struct prefill_batch {
         std::vector<size_t> indices;
@@ -1539,16 +1554,25 @@ struct lane {
             ggml_row_size(gate_type, latent) * size_t(hidden),
             ggml_row_size(down_type, hidden) * size_t(latent),
         };
+        const size_t role_align[3] = {
+            weight_alignment(up_type),
+            weight_alignment(gate_type),
+            weight_alignment(down_type),
+        };
         std::vector<prepared_decode_job> items;
         items.reserve(count);
+        // Lock imports_mutex once for the entire decode batch and cache each role's resolved
+        // imported_range inside prepared_decode_job so submit_decode_subbatch() never re-locks or
+        // binary-searches imports per role. (host_unregister() calls drain(), so cached buffers
+        // stay valid until the decode subbatch completes.)
+        std::lock_guard<std::mutex> lock(imports_mutex);
         for (size_t idx = 0; idx < count; ++idx) {
             const auto & job = jobs[idx];
             prepared_decode_job item = {};
             item.job = job;
             if (!decode_multi_row) {
-                item.urows.push_back(0);
-                item.routes.push_back({ job.row, 0, job.weight });
-                item.route_urow.push_back(0);
+                item.single_row = true;
+                item.n_urows = 1;
             } else {
                 const auto & rr = decode_req_routes[size_t(job.row)];
                 if (rr.empty()) { continue; }
@@ -1560,11 +1584,14 @@ struct lane {
                     }
                     item.route_urow.push_back(item.urows.size() - 1);
                 }
+                item.n_urows = item.urows.size();
             }
-            const ggml_type role_types[3] = { up_type, gate_type, down_type };
             for (int role = 0; role < 3; ++role) {
-                imported_range tmp = {};
-                if (!readable(job.role[role], role_nbytes[role], role_types[role], tmp)) { item.copy_bytes += role_nbytes[role]; }
+                if (readable_locked(job.role[role], role_nbytes[role], role_align[role], item.role_range[role])) {
+                    item.role_in_place[role] = true;
+                } else {
+                    item.copy_bytes += role_nbytes[role];
+                }
             }
             items.push_back(std::move(item));
         }
@@ -1577,37 +1604,50 @@ struct lane {
         size_t used_bytes = 0;
         uint64_t sub_rows = 0;
         while (end < items.size()) {
-            const size_t need = items[end].urows.size() * row_bytes() + items[end].copy_bytes +
+            const size_t need = items[end].n_urows * row_bytes() + items[end].copy_bytes +
                 tensors_per_expert * pad;
             if (end > pos && used_bytes + need > work_slots[0].bytes) { break; }
             used_bytes += need;
-            sub_rows += items[end].urows.size();
+            sub_rows += items[end].n_urows;
             ++end;
         }
         const size_t count = end - pos;
+        const bool share_single_input = count > 0 && items[pos].single_row;
         const auto batch_start = lane_clock::now();
-        const size_t nodes = count * tensors_per_expert;
+        const size_t nodes = count * tensors_per_expert + (share_single_input ? 1 : 0);
         ggml_init_params params{ggml_tensor_overhead() * nodes + ggml_graph_overhead_custom(nodes, false), nullptr, true};
         ggml_context * ctx = ggml_init(params);
         if (!ctx) { throw std::runtime_error("the GPU lane cannot build a decode graph"); }
         struct context_guard { ggml_context * c; ~context_guard() { if (c) { ggml_free(c); } } } guard{ctx};
         ggml_cgraph * graph = ggml_new_graph_custom(ctx, nodes, false);
         ggml_tallocr scratch = ggml_tallocr_new(work_slots[0].buffer);
-        std::vector<ggml_tensor *> inputs(count), ups(count), gates(count), acts(count), outputs(count);
+        // For 1-row decode, all experts share one input row tensor (1 alloc + 1 memcpy instead of count copies).
+        ggml_tensor * shared_input = nullptr;
+        if (share_single_input) {
+            shared_input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, 1);
+            if (ggml_tallocr_alloc(&scratch, shared_input) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("the GPU lane's decode working memory is too small");
+            }
+        }
+        std::vector<ggml_tensor *> inputs(share_single_input ? 0 : count), ups(count), gates(count), acts(count), outputs(count);
         for (size_t i = 0; i < count; ++i) {
             const auto & item = items[pos + i];
             ggml_tensor * up = ggml_new_tensor_2d(ctx, up_type, latent, hidden);
             ggml_tensor * gate = ggml_new_tensor_2d(ctx, gate_type, latent, hidden);
             ggml_tensor * down = ggml_new_tensor_2d(ctx, down_type, hidden, latent);
-            place_weights(up, item.job.role[0], scratch, work_slots[0]);
-            place_weights(gate, item.job.role[1], scratch, work_slots[0]);
-            place_weights(down, item.job.role[2], scratch, work_slots[0]);
-            inputs[i] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, int64_t(item.urows.size()));
-            if (ggml_tallocr_alloc(&scratch, inputs[i]) != GGML_STATUS_SUCCESS) {
-                throw std::runtime_error("the GPU lane's decode working memory is too small");
+            place_weights_resolved(up, item.job.role[0], item.role_in_place[0], item.role_range[0], scratch, work_slots[0]);
+            place_weights_resolved(gate, item.job.role[1], item.role_in_place[1], item.role_range[1], scratch, work_slots[0]);
+            place_weights_resolved(down, item.job.role[2], item.role_in_place[2], item.role_range[2], scratch, work_slots[0]);
+            ggml_tensor * inp = shared_input;
+            if (!share_single_input) {
+                inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, int64_t(item.n_urows));
+                if (ggml_tallocr_alloc(&scratch, inp) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("the GPU lane's decode working memory is too small");
+                }
+                inputs[i] = inp;
             }
-            ups[i] = ggml_mul_mat(ctx, up, inputs[i]);
-            gates[i] = ggml_mul_mat(ctx, gate, inputs[i]);
+            ups[i] = ggml_mul_mat(ctx, up, inp);
+            gates[i] = ggml_mul_mat(ctx, gate, inp);
             acts[i] = activate(ctx, gates[i], ups[i], decode_activation);
             outputs[i] = ggml_mul_mat(ctx, down, acts[i]);
         }
@@ -1626,12 +1666,16 @@ struct lane {
             const ggml_status placed = node->view_src ? ggml_backend_view_init(node) : ggml_tallocr_alloc(&scratch, node);
             if (placed != GGML_STATUS_SUCCESS) { throw std::runtime_error("the GPU lane's decode working memory is too small"); }
         }
-        for (size_t i = 0; i < count; ++i) {
-            const auto & item = items[pos + i];
-            char * to = host_of(inputs[i]);
-            for (int32_t row : item.urows) {
-                std::memcpy(to, decode_input_copy.data() + size_t(row) * size_t(latent), row_size);
-                to += row_size;
+        if (share_single_input) {
+            std::memcpy(host_of(shared_input), decode_input_copy.data(), row_size);
+        } else {
+            for (size_t i = 0; i < count; ++i) {
+                const auto & item = items[pos + i];
+                char * to = host_of(inputs[i]);
+                for (int32_t row : item.urows) {
+                    std::memcpy(to, decode_input_copy.data() + size_t(row) * size_t(latent), row_size);
+                    to += row_size;
+                }
             }
         }
         const double build_us = elapsed_us(batch_start);
@@ -1661,6 +1705,16 @@ struct lane {
         for (size_t i = 0; i < count; ++i) {
             const auto & item = in.items[in.pos + i];
             const float * out_base = reinterpret_cast<const float *>(host_of(in.outputs[i]));
+            if (item.single_row) {
+                float * to = decode_out.data() + size_t(item.job.row) * size_t(latent);
+                if (item.job.weight == 1.0f) {
+                    std::memcpy(to, out_base, row_size);
+                } else {
+                    scale_row(to, out_base, latent, item.job.weight);
+                }
+                decode_done[size_t(item.job.row)] = 1;
+                continue;
+            }
             for (size_t k = 0; k < item.routes.size(); ++k) {
                 const auto & r = item.routes[k];
                 const float * from = out_base + item.route_urow[k] * size_t(latent);
@@ -1668,8 +1722,7 @@ struct lane {
                 if (r.weight == 1.0f) {
                     std::memcpy(to, from, row_size);
                 } else {
-                    const float w = r.weight;
-                    for (int c = 0; c < latent; ++c) { to[c] = from[c] * w; }
+                    scale_row(to, from, latent, r.weight);
                 }
                 decode_done[size_t(r.out_route)] = 1;
             }
@@ -1683,7 +1736,7 @@ struct lane {
         auto & known = formats[size_t(current_format)];
         size_t new_shapes = 0;
         for (size_t i = 0; i < count; ++i) {
-            new_shapes += known.warmed.emplace(decode_activation.kind, in.items[in.pos + i].urows.size()).second;
+            new_shapes += known.warmed.emplace(decode_activation.kind, in.items[in.pos + i].n_urows).second;
         }
         if (!new_shapes) {
             const double extra_rows = in.sub_rows > count ? double(in.sub_rows - count) : 0.0;
@@ -1697,6 +1750,7 @@ struct lane {
             decode_call_us = call;
             decode_expert_us = expert;
             decode_route_us = extra;
+            decode_costs_measured = true;
         }
         ++decode_batches;
         decode_experts += count;
@@ -2257,16 +2311,18 @@ struct lane {
     }
     int decode_finish(float * contributions, size_t stride, char * error, size_t error_size) {
         if (!decode_live) { return 0; }
+        decode_live = false;
+        if (!decode_layer_used) { return 0; }
         const auto wait_start = lane_clock::now();
         drain();
-        if (decode_layer_used) { decode_wait_us += elapsed_us(wait_start); }
-        decode_live = false;
+        decode_wait_us += elapsed_us(wait_start);
         decode_layer_used = false;
         if (!decode_failure.empty()) {
             report(error, error_size, decode_failure.c_str());
             decode_failure.clear();
             return 1;
         }
+        if (!contributions) { return 0; }
         const size_t row_bytes_f32 = size_t(latent) * sizeof(float);
         for (size_t r = 0; r < decode_done.size(); ++r) {
             if (!decode_done[r]) { continue; }
@@ -2448,7 +2504,7 @@ void host_costs(void * context, double * resident_us, double * host_us) {
     auto & l = *self(context);
     if (!l.decode_host_enabled) { *host_us = 0.0; return; }
     std::lock_guard<std::mutex> lock(l.costs_mutex);
-    const double base_expert = l.decode_expert_us > 0.0 ? l.decode_expert_us : l.decode_prior_expert_us();
+    const double base_expert = (l.decode_costs_measured && l.decode_expert_us > 0.0) ? l.decode_expert_us : l.decode_prior_expert_us();
     const double extra = (l.decode_live && l.decode_multi_row) ? l.decode_route_us * l.decode_layer_mean_extra_rows : 0.0;
     *host_us = base_expert + extra;
 }
@@ -2493,8 +2549,8 @@ void host_costs2(void * context, ssd_vram_host_costs * costs) {
     auto & l = *self(context);
     if (l.decode_host_enabled) {
         std::lock_guard<std::mutex> lock(l.costs_mutex);
-        costs->host_call_us = l.decode_call_us > 0.0 ? l.decode_call_us : 200.0;
-        const double base_expert = l.decode_expert_us > 0.0 ? l.decode_expert_us : l.decode_prior_expert_us();
+        costs->host_call_us = l.decode_costs_measured ? l.decode_call_us : 200.0;
+        const double base_expert = (l.decode_costs_measured && l.decode_expert_us > 0.0) ? l.decode_expert_us : l.decode_prior_expert_us();
         const double extra = (l.decode_live && l.decode_multi_row) ? l.decode_route_us * l.decode_layer_mean_extra_rows : 0.0;
         costs->host_expert_us = base_expert + extra;
         return;
