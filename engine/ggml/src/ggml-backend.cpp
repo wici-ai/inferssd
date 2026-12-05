@@ -3608,7 +3608,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         ggml_are_same_layout(input, input_cpy) &&
                         ggml_backend_sched_kv_ensure_backend(sched, split_backend_id)) {
                         auto & kv_b = sched->kv_stream->backends[split_backend_id];
-                        const bool is_host_direct = (kv_b.api->flags & GGML_BACKEND_KV_STREAM_FLAG_HOST_DIRECT) != 0;
+                        const bool is_host_direct =
+                            (kv_b.api->flags & GGML_BACKEND_KV_STREAM_FLAG_HOST_DIRECT) != 0 ||
+                            ggml_backend_buft_is_host_accessible(sched->bufts[split_backend_id]);
                         if (!is_host_direct) {
                             ggml_backend_synchronize(input_backend);
                             if (sched->events[split_backend_id][sched->cur_copy] != NULL) {

@@ -1438,3 +1438,128 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
     const float d = __half2float(ggml_cuda_ld_weight<stream>(&bq4->d)) * __low2float(bq8_1[iqs/4].ds);
     return d * sumi;
 }
+
+// Branchless 6-bit scale/min unpacking for Q4_K and Q5_K blocks.
+// j_sc is bq8_offset / 2 in {0, 1, 2, 3}; returns packed bytes [sc0, sc1, m0, m1].
+template <bool stream = false>
+static __device__ __forceinline__ uint32_t load_q45_k_scales_packed(const uint16_t * scales, const int j_sc) {
+    const int hi = j_sc >> 1;
+    const uint16_t s0 = ggml_cuda_ld_weight<stream>(&scales[j_sc - 2*hi]);
+    const uint16_t s1 = ggml_cuda_ld_weight<stream>(&scales[j_sc]);
+    const uint16_t s2 = ggml_cuda_ld_weight<stream>(&scales[j_sc + 2]);
+    const uint16_t a0 = hi ? (((s2 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) : (s0 & 0x3f3f);
+    const uint16_t a1 = hi ? (((s2 >> 4) & 0x0f0f) | ((s1 & 0xc0c0) >> 2)) : (s2 & 0x3f3f);
+    return uint32_t(a0) | (uint32_t(a1) << 16);
+}
+
+// Multi-column hoisted MMVQ dot products (ncols_dst > 1) for Q4_K and Q5_K:
+// Load and unpack each weight block and its 6-bit scales once per row before
+// accumulating across all ncols_dst activation columns. In the per-column helpers,
+// the j < 2 branch and local aux[] array prevent nvcc from CSE-hoisting weight
+// loads across columns; hoisting removes redundant loads/unpacking, reduces
+// register pressure, and enables streaming weight loads (__ldcs on Ampere+)
+// without DRAM refetches.
+
+template <int ncols_dst, bool stream = false>
+static __device__ __forceinline__ void vec_dot_q4_K_q8_1_ncols(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ y, const int kby,
+    const uint32_t stride_col_y, const int kbx, const int iqs, float (&acc)[ncols_dst]) {
+
+    const block_q4_K * bq4_K = (const block_q4_K *) vbq + kbx;
+
+    const int bq8_offset = QR4_K * ((iqs/2) / (QI8_1/2));
+    const int q8_off     = (iqs/2) % 4;
+    const int * q4       = (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * q8_off);
+
+    const int v0 = ggml_cuda_ld_weight<stream>(&q4[0]);
+    const int v1 = ggml_cuda_ld_weight<stream>(&q4[4]);
+    int v0_u[QR4_K];
+    int v1_u[QR4_K];
+#pragma unroll
+    for (int r = 0; r < QR4_K; ++r) {
+        v0_u[r] = (v0 >> (4*r)) & 0x0F0F0F0F;
+        v1_u[r] = (v1 >> (4*r)) & 0x0F0F0F0F;
+    }
+
+    const uint32_t sc_packed = load_q45_k_scales_packed<stream>((const uint16_t *) bq4_K->scales, bq8_offset / 2);
+    const uint8_t sc[QR4_K] = { uint8_t(sc_packed >>  0), uint8_t(sc_packed >>  8) };
+    const uint8_t m[QR4_K]  = { uint8_t(sc_packed >> 16), uint8_t(sc_packed >> 24) };
+    const float2 dm4f       = __half22float2(ggml_cuda_ld_weight<stream>(&bq4_K->dm));
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const block_q8_1 * bq8_1 = &y[j*stride_col_y + kby] + bq8_offset;
+
+        float sumf_d = 0.0f;
+        float sumf_m = 0.0f;
+#pragma unroll
+        for (int r = 0; r < QR4_K; ++r) {
+            const float d8 = __low2float(bq8_1[r].ds);
+            const int * q8 = (const int *) bq8_1[r].qs + q8_off;
+            const int u0   = q8[0];
+            const int u1   = q8[4];
+
+            const int dot1 = ggml_cuda_dp4a(v1_u[r], u1, ggml_cuda_dp4a(v0_u[r], u0, 0));
+            const int dot2 = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, 0));
+
+            sumf_d += d8 * (dot1 * sc[r]);
+            sumf_m += d8 * (dot2 * m[r]);
+        }
+
+        acc[j] += dm4f.x*sumf_d - dm4f.y*sumf_m;
+    }
+}
+
+template <int ncols_dst, bool stream = false>
+static __device__ __forceinline__ void vec_dot_q5_K_q8_1_ncols(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ y, const int kby,
+    const uint32_t stride_col_y, const int kbx, const int iqs, float (&acc)[ncols_dst]) {
+
+    const block_q5_K * bq5_K = (const block_q5_K *) vbq + kbx;
+
+    const int bq8_offset = QR5_K * ((iqs/2) / (QI8_1/2));
+    const int q8_off     = (iqs/2) % 4;
+    const int * ql       = (const int *)(bq5_K->qs + 16 * bq8_offset + 4 * q8_off);
+    const int * qh       = (const int *)(bq5_K->qh + 4 * q8_off);
+
+    const int vl0 = ggml_cuda_ld_weight<stream>(&ql[0]);
+    const int vl1 = ggml_cuda_ld_weight<stream>(&ql[4]);
+    const int vh0 = ggml_cuda_ld_weight<stream>(&qh[0]) >> bq8_offset;
+    const int vh1 = ggml_cuda_ld_weight<stream>(&qh[4]) >> bq8_offset;
+
+    int v0_u[QR5_K];
+    int v1_u[QR5_K];
+#pragma unroll
+    for (int r = 0; r < QR5_K; ++r) {
+        v0_u[r] = ((vl0 >> (4*r)) & 0x0F0F0F0F) | (((vh0 >> r) << 4) & 0x10101010);
+        v1_u[r] = ((vl1 >> (4*r)) & 0x0F0F0F0F) | (((vh1 >> r) << 4) & 0x10101010);
+    }
+
+    const uint32_t sc_packed = load_q45_k_scales_packed<stream>((const uint16_t *) bq5_K->scales, bq8_offset / 2);
+    const uint8_t sc[QR5_K] = { uint8_t(sc_packed >>  0), uint8_t(sc_packed >>  8) };
+    const uint8_t m[QR5_K]  = { uint8_t(sc_packed >> 16), uint8_t(sc_packed >> 24) };
+    const float2 dm5f       = __half22float2(ggml_cuda_ld_weight<stream>(&bq5_K->dm));
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const block_q8_1 * bq8_1 = &y[j*stride_col_y + kby] + bq8_offset;
+
+        float sumf_d = 0.0f;
+        float sumf_m = 0.0f;
+#pragma unroll
+        for (int r = 0; r < QR5_K; ++r) {
+            const float d8 = __low2float(bq8_1[r].ds);
+            const int * q8 = (const int *) bq8_1[r].qs + q8_off;
+            const int u0   = q8[0];
+            const int u1   = q8[4];
+
+            const int dot1 = ggml_cuda_dp4a(v0_u[r], u0, ggml_cuda_dp4a(v1_u[r], u1, 0));
+            const int dot2 = ggml_cuda_dp4a(0x01010101, u0, ggml_cuda_dp4a(0x01010101, u1, 0));
+
+            sumf_d += d8 * (dot1 * sc[r]);
+            sumf_m += d8 * (dot2 * m[r]);
+        }
+
+        acc[j] += dm5f.x*sumf_d - dm5f.y*sumf_m;
+    }
+}

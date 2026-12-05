@@ -806,17 +806,65 @@ bool test_adversarial_and_non_set_rows_writers() {
         ggml_backend_free(cpu);
         return false;
     }
-    const bool ok = check_bitwise_equal(ref_out, gpu_out, "adversarial_and_cpy");
+    // Test 2b: Registry with flags=0 (like Vulkan) exposing a host-accessible iGPU buft
+    // exercises per-device host-direct detection alongside discrete GPUs.
+    auto run_mixed_registry_uma = [&]() -> bool {
+        mock_gpu_state uma_gpu;
+        init_mock_gpu(uma_gpu, cpu, /*host_direct=*/true, /*add_delay=*/false);
+        // Override proc_address to return the flags=0 API (like Vulkan's shared registry)
+        // while keeping ggml_backend_buft_is_host_accessible returning true for this device.
+        uma_gpu.reg.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
+            if (std::strcmp(name, GGML_BACKEND_KV_STREAM_PROC_NAME) == 0) {
+                return (void *) mock_kv_api_discrete;
+            }
+            if (std::strcmp(name, "ggml_backend_buft_is_host_accessible") == 0) {
+                return (void *) mock_buft_is_host_accessible;
+            }
+            return nullptr;
+        };
+        ggml_init_params p_kv = { 64 * 1024, nullptr, true };
+        ggml_context * ctx_kv = ggml_init(p_kv);
+        ggml_tensor * k0 = ggml_new_tensor_2d(ctx_kv, GGML_TYPE_F32, d, n_rows);
+        ggml_backend_buffer_t buf_kv = ggml_backend_alloc_ctx_tensors_from_buft(ctx_kv, ggml_backend_cpu_buffer_type());
+        ggml_backend_buffer_set_usage(buf_kv, GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+        fill_kv_tensor(k0, 777);
+
+        ggml_init_params p_g = { 128 * 1024, nullptr, true };
+        ggml_context * ctx_g = ggml_init(p_g);
+        ggml_tensor * q = ggml_new_tensor_2d(ctx_g, GGML_TYPE_F32, d, 1);
+        ggml_set_input(q);
+        ggml_tensor * o0 = ggml_mul_mat(ctx_g, k0, q);
+        ggml_set_output(o0);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx_g, 32, false);
+        ggml_build_forward_expand(gf, o0);
+
+        ggml_backend_t backends[2] = { &uma_gpu.backend, cpu };
+        ggml_backend_buffer_type_t bufts[2] = { &uma_gpu.buft, ggml_backend_cpu_buffer_type() };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 128, false, true);
+        ggml_backend_sched_set_tensor_backend(sched, o0, &uma_gpu.backend);
+        bool ok_run = ggml_backend_sched_alloc_graph(sched, gf);
+        if (ok_run) {
+            fill_f32_tensor(q, 0.02f, 123);
+            ok_run = (ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS) &&
+                     (uma_gpu.stats.copy_h2d_calls.load() == 1);
+        }
+        ggml_backend_sched_free(sched);
+        ggml_free(ctx_g);
+        ggml_backend_buffer_free(buf_kv);
+        ggml_free(ctx_kv);
+        return ok_run;
+    };
+    const bool ok = check_bitwise_equal(ref_out, gpu_out, "adversarial_and_cpy") && run_mixed_registry_uma();
     ggml_backend_free(cpu);
     return ok;
 }
 
-// Test 3: Real GPU hardware test (CUDA / ROCm / Apple Silicon Metal) when available.
+// Test 3: Real GPU/iGPU hardware test (CUDA / ROCm / Apple Silicon Metal / Vulkan) when available.
 // Uses real FLASH_ATTN_EXT over permuted 4D SSD_KV views + CPU SET_ROWS (exact llama_kv_cache layout).
 bool test_real_gpu_hardware_kv_stream() {
     ggml_backend_load_all();
 
-    ggml_backend_dev_t gpu_dev = nullptr;
+    std::vector<ggml_backend_dev_t> gpu_devs;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         const auto type = ggml_backend_dev_type(dev);
@@ -825,20 +873,16 @@ bool test_real_gpu_hardware_kv_stream() {
         }
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
         if (reg && ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_KV_STREAM_PROC_NAME) != nullptr) {
-            gpu_dev = dev;
-            break;
+            gpu_devs.push_back(dev);
         }
     }
-    if (!gpu_dev) {
+    if (gpu_devs.empty()) {
         return true;
     }
 
-    ggml_backend_t gpu = ggml_backend_dev_init(gpu_dev, nullptr);
     ggml_backend_t cpu = ggml_backend_cpu_init();
     ggml_backend_cpu_set_n_threads(cpu, 2);
-    if (!gpu || !cpu) {
-        if (gpu) { ggml_backend_free(gpu); }
-        if (cpu) { ggml_backend_free(cpu); }
+    if (!cpu) {
         return false;
     }
 
@@ -849,35 +893,92 @@ bool test_real_gpu_hardware_kv_stream() {
     const int64_t n_cells  = 128;
     const int64_t n_kv     = 96;
 
-    ggml_backend_reg_t gpu_reg = ggml_backend_dev_backend_reg(gpu_dev);
-    auto pin_fn = reinterpret_cast<ggml_backend_kv_pin_host_fn>(
-        gpu_reg ? ggml_backend_reg_get_proc_address(gpu_reg, GGML_BACKEND_KV_PIN_HOST_PROC_NAME) : nullptr);
-    auto unpin_fn = reinterpret_cast<ggml_backend_kv_unpin_host_fn>(
-        gpu_reg ? ggml_backend_reg_get_proc_address(gpu_reg, GGML_BACKEND_KV_UNPIN_HOST_PROC_NAME) : nullptr);
+    bool all_ok = true;
+    for (ggml_backend_dev_t gpu_dev : gpu_devs) {
+        ggml_backend_t gpu = ggml_backend_dev_init(gpu_dev, nullptr);
+        if (!gpu) {
+            all_ok = false;
+            break;
+        }
 
-    auto run_hw = [&](int slots_setting, bool pin_host_kv, std::vector<std::vector<float>> & outs) -> bool {
-        char env_buf[16];
-        std::snprintf(env_buf, sizeof(env_buf), "%d", slots_setting);
-        set_env_var("GGML_SCHED_KV_STREAM_SLOTS", env_buf);
+        ggml_backend_reg_t gpu_reg = ggml_backend_dev_backend_reg(gpu_dev);
+        auto pin_fn = reinterpret_cast<ggml_backend_kv_pin_host_fn>(
+            gpu_reg ? ggml_backend_reg_get_proc_address(gpu_reg, GGML_BACKEND_KV_PIN_HOST_PROC_NAME) : nullptr);
+        auto unpin_fn = reinterpret_cast<ggml_backend_kv_unpin_host_fn>(
+            gpu_reg ? ggml_backend_reg_get_proc_address(gpu_reg, GGML_BACKEND_KV_UNPIN_HOST_PROC_NAME) : nullptr);
 
-        ggml_init_params p_kv = { 64 * 1024, nullptr, true };
-        ggml_context * ctx_kv = ggml_init(p_kv);
-        ggml_tensor * k_arr[2];
-        ggml_tensor * v_arr[2];
-        for (int l = 0; l < 2; ++l) {
-            k_arr[l] = ggml_new_tensor_2d(ctx_kv, GGML_TYPE_F16, d_kv, n_cells);
-            v_arr[l] = ggml_new_tensor_2d(ctx_kv, GGML_TYPE_F16, d_kv, n_cells);
-        }
-        ggml_backend_buffer_t buf_kv = ggml_backend_alloc_ctx_tensors_from_buft(ctx_kv, ggml_backend_cpu_buffer_type());
-        ggml_backend_buffer_set_usage(buf_kv, GGML_BACKEND_BUFFER_USAGE_SSD_KV);
-        for (int l = 0; l < 2; ++l) {
-            fill_kv_tensor(k_arr[l], static_cast<size_t>(1000 + l * 50000));
-            fill_kv_tensor(v_arr[l], static_cast<size_t>(25000 + l * 50000));
-        }
-        bool pinned = false;
-        if (pin_host_kv && pin_fn && unpin_fn) {
-            pinned = pin_fn(gpu_dev, ggml_backend_buffer_get_base(buf_kv), ggml_backend_buffer_get_size(buf_kv));
-        }
+        bool any_pinned = false;
+        auto run_hw = [&](int slots_setting, bool pin_host_kv, std::vector<std::vector<float>> & outs) -> bool {
+            char env_buf[16];
+            std::snprintf(env_buf, sizeof(env_buf), "%d", slots_setting);
+            set_env_var("GGML_SCHED_KV_STREAM_SLOTS", env_buf);
+
+            ggml_init_params p_kv = { 64 * 1024, nullptr, true };
+            ggml_context * ctx_kv = ggml_init(p_kv);
+            ggml_tensor * k_arr[2];
+            ggml_tensor * v_arr[2];
+            for (int l = 0; l < 2; ++l) {
+                k_arr[l] = ggml_new_tensor_2d(ctx_kv, GGML_TYPE_F16, d_kv, n_cells);
+                v_arr[l] = ggml_new_tensor_2d(ctx_kv, GGML_TYPE_F16, d_kv, n_cells);
+            }
+            void * aligned_kv_mem = nullptr;
+            ggml_backend_buffer_t buf_kv = nullptr;
+            auto free_kv_mem = [&]() {
+                if (buf_kv) {
+                    ggml_backend_buffer_free(buf_kv);
+                    buf_kv = nullptr;
+                }
+                if (aligned_kv_mem) {
+#ifdef _WIN32
+                    _aligned_free(aligned_kv_mem);
+#else
+                    std::free(aligned_kv_mem);
+#endif
+                    aligned_kv_mem = nullptr;
+                }
+            };
+            if (pin_host_kv) {
+                // Page-aligned host allocation so both CUDA cudaHostRegister and Vulkan
+                // VK_EXT_external_memory_host can import [base, base + size) directly.
+                const size_t t_bytes = (ggml_nbytes(k_arr[0]) + 63u) & ~size_t(63u);
+                const size_t raw_bytes = t_bytes * 4;
+                const size_t page_bytes = (raw_bytes + 4095u) & ~size_t(4095u);
+#ifdef _WIN32
+                aligned_kv_mem = _aligned_malloc(page_bytes, 4096);
+#else
+                if (posix_memalign(&aligned_kv_mem, 4096, page_bytes) != 0) {
+                    aligned_kv_mem = nullptr;
+                }
+#endif
+                if (!aligned_kv_mem) {
+                    ggml_free(ctx_kv);
+                    return false;
+                }
+                std::memset(aligned_kv_mem, 0, page_bytes);
+                buf_kv = ggml_backend_cpu_buffer_from_ptr(aligned_kv_mem, page_bytes);
+                if (!buf_kv) {
+                    free_kv_mem();
+                    ggml_free(ctx_kv);
+                    return false;
+                }
+                char * base = static_cast<char *>(aligned_kv_mem);
+                for (int l = 0; l < 2; ++l) {
+                    ggml_backend_tensor_alloc(buf_kv, k_arr[l], base + (2 * l + 0) * t_bytes);
+                    ggml_backend_tensor_alloc(buf_kv, v_arr[l], base + (2 * l + 1) * t_bytes);
+                }
+            } else {
+                buf_kv = ggml_backend_alloc_ctx_tensors_from_buft(ctx_kv, ggml_backend_cpu_buffer_type());
+            }
+            ggml_backend_buffer_set_usage(buf_kv, GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+            for (int l = 0; l < 2; ++l) {
+                fill_kv_tensor(k_arr[l], static_cast<size_t>(1000 + l * 50000));
+                fill_kv_tensor(v_arr[l], static_cast<size_t>(25000 + l * 50000));
+            }
+            bool pinned = false;
+            if (pin_host_kv && pin_fn && unpin_fn) {
+                pinned = pin_fn(gpu_dev, ggml_backend_buffer_get_base(buf_kv), ggml_backend_buffer_get_size(buf_kv));
+                any_pinned = any_pinned || pinned;
+            }
 
         ggml_init_params p_w = { 64 * 1024, nullptr, true };
         ggml_context * ctx_w = ggml_init(p_w);
@@ -961,7 +1062,7 @@ bool test_real_gpu_hardware_kv_stream() {
             ggml_backend_buffer_free(buf_w);
             ggml_free(ctx_w);
             if (pinned) { unpin_fn(gpu_dev, ggml_backend_buffer_get_base(buf_kv)); }
-            ggml_backend_buffer_free(buf_kv);
+            free_kv_mem();
             ggml_free(ctx_kv);
             return false;
         }
@@ -982,7 +1083,7 @@ bool test_real_gpu_hardware_kv_stream() {
                 ggml_backend_buffer_free(buf_w);
                 ggml_free(ctx_w);
                 if (pinned) { unpin_fn(gpu_dev, ggml_backend_buffer_get_base(buf_kv)); }
-                ggml_backend_buffer_free(buf_kv);
+                free_kv_mem();
                 ggml_free(ctx_kv);
                 return false;
             }
@@ -996,36 +1097,41 @@ bool test_real_gpu_hardware_kv_stream() {
         ggml_backend_buffer_free(buf_w);
         ggml_free(ctx_w);
         if (pinned) { unpin_fn(gpu_dev, ggml_backend_buffer_get_base(buf_kv)); }
-        ggml_backend_buffer_free(buf_kv);
+        free_kv_mem();
         ggml_free(ctx_kv);
         return true;
     };
 
-    std::vector<std::vector<float>> ref_outs, s1_outs, s2_outs, s1_pin_outs, s2_pin_outs;
-    bool ok = run_hw(0, false, ref_outs) &&
-              run_hw(1, false, s1_outs) &&
-              run_hw(2, false, s2_outs) &&
-              run_hw(1, true,  s1_pin_outs) &&
-              run_hw(2, true,  s2_pin_outs);
-    if (ok) {
-        for (size_t p = 0; p < ref_outs.size(); ++p) {
-            if (!check_bitwise_equal(ref_outs[p], s1_outs[p],     "hw_flash_attn_slots1") ||
-                !check_bitwise_equal(ref_outs[p], s2_outs[p],     "hw_flash_attn_slots2") ||
-                !check_bitwise_equal(ref_outs[p], s1_pin_outs[p], "hw_flash_attn_slots1_pinned") ||
-                !check_bitwise_equal(ref_outs[p], s2_pin_outs[p], "hw_flash_attn_slots2_pinned")) {
-                ok = false;
-                break;
+        std::vector<std::vector<float>> ref_outs, s1_outs, s2_outs, s1_pin_outs, s2_pin_outs;
+        bool ok = run_hw(0, false, ref_outs) &&
+                  run_hw(1, false, s1_outs) &&
+                  run_hw(2, false, s2_outs) &&
+                  run_hw(1, true,  s1_pin_outs) &&
+                  run_hw(2, true,  s2_pin_outs);
+        if (ok) {
+            for (size_t p = 0; p < ref_outs.size(); ++p) {
+                if (!check_bitwise_equal(ref_outs[p], s1_outs[p],     "hw_flash_attn_slots1") ||
+                    !check_bitwise_equal(ref_outs[p], s2_outs[p],     "hw_flash_attn_slots2") ||
+                    !check_bitwise_equal(ref_outs[p], s1_pin_outs[p], "hw_flash_attn_slots1_pinned") ||
+                    !check_bitwise_equal(ref_outs[p], s2_pin_outs[p], "hw_flash_attn_slots2_pinned")) {
+                    ok = false;
+                    break;
+                }
             }
         }
-    }
-    if (ok) {
-        std::printf("PASS: hardware kv_stream on %s (FLASH_ATTN_EXT 1-slot & 2-slot bounce+pinned bitwise identical)\n",
-            ggml_backend_dev_name(gpu_dev));
+        if (ok) {
+            std::printf("PASS: hardware kv_stream on %s (FLASH_ATTN_EXT 1-slot & 2-slot bounce+%s bitwise identical)\n",
+                ggml_backend_dev_name(gpu_dev), any_pinned ? "pinned-zc" : "host-direct");
+        }
+        ggml_backend_free(gpu);
+        if (!ok) {
+            all_ok = false;
+            break;
+        }
     }
 
-    ggml_backend_free(gpu);
     ggml_backend_free(cpu);
-    return ok;
+    return all_ok;
 }
 
 } // namespace

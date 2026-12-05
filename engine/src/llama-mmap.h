@@ -28,7 +28,9 @@ struct llama_file {
     void read_raw(void * ptr, size_t len);
     void read_raw_unsafe(void * ptr, size_t len);
     // Positional read; thread-safe across disjoint spans when supports_concurrent_read() is true.
-    void read_raw_at(void * ptr, size_t offset, size_t len);
+    // Optional caller-provided aligned scratch buffer avoids per-call bounce allocations when
+    // read_alignment() > 1 or the destination pointer is not directly DMA-accessible.
+    void read_raw_at(void * ptr, size_t offset, size_t len, void * scratch = nullptr, size_t scratch_size = 0);
     void read_aligned_chunk(void * dest, size_t size);
     uint32_t read_u32();
 

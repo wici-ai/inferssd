@@ -39,9 +39,12 @@ DispatchLoaderDynamic & ggml_vk_default_dispatcher();
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <new>
 #include <tuple>
 #include <vector>
 #include <deque>
@@ -1109,6 +1112,7 @@ struct vk_device_struct {
     std::vector<vk_pipeline_ref> all_pipelines;
 
     std::vector<std::tuple<void*, size_t, vk_buffer>> pinned_memory;
+    std::vector<std::tuple<const void*, size_t, vk_buffer>> kv_pinned_host;
 
     vk::Fence fence;
     vk_buffer sync_staging;
@@ -1137,6 +1141,10 @@ struct vk_device_struct {
         device.destroyFence(fence);
 
         ggml_vk_destroy_buffer(sync_staging);
+        for (auto & entry : kv_pinned_host) {
+            ggml_vk_destroy_buffer(std::get<2>(entry));
+        }
+        kv_pinned_host.clear();
 
         compute_queue.cmd_pool.destroy(device);
         transfer_queue.cmd_pool.destroy(device);
@@ -18277,8 +18285,845 @@ static size_t ggml_backend_vk_ssd_dev_weight_alignment(ggml_backend_dev_t dev, e
     return ggml_vk_mul_mat_src0_alignment(device, type);
 }
 
+struct ggml_vk_kv_copy_pool {
+    static constexpr int kMaxHelpers = 7; // + caller thread = up to 8 threads total
+
+    std::mutex mtx;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::vector<std::thread> threads;
+    bool initialized = false;
+    bool shutdown    = false;
+
+    uint64_t job_gen     = 0;
+    uint8_t * dst        = nullptr;
+    const uint8_t * src  = nullptr;
+    size_t total_bytes   = 0;
+    int n_participants   = 1;
+    int helpers_done     = 0;
+
+    void ensure_init() {
+        if (initialized) {
+            return;
+        }
+        initialized = true;
+        const unsigned hw = std::thread::hardware_concurrency();
+        if (hw < 4) {
+            return;
+        }
+        const int total_threads = std::min<int>(8, std::max<int>(2, static_cast<int>(hw / 4)));
+        const int n_helpers = std::min<int>(kMaxHelpers, total_threads - 1);
+        threads.reserve(static_cast<size_t>(n_helpers));
+        for (int tid = 1; tid <= n_helpers; ++tid) {
+            threads.emplace_back([this, tid]() {
+                uint64_t seen = 0;
+                for (;;) {
+                    uint8_t * local_dst = nullptr;
+                    const uint8_t * local_src = nullptr;
+                    size_t local_total = 0;
+                    int local_parts = 1;
+                    {
+                        std::unique_lock<std::mutex> lock(mtx);
+                        cv_work.wait(lock, [&]() { return shutdown || job_gen != seen; });
+                        if (shutdown) {
+                            return;
+                        }
+                        seen        = job_gen;
+                        local_dst   = dst;
+                        local_src   = src;
+                        local_total = total_bytes;
+                        local_parts = n_participants;
+                    }
+                    if (tid < local_parts) {
+                        const size_t begin = (local_total * static_cast<size_t>(tid)) / static_cast<size_t>(local_parts);
+                        const size_t end   = (local_total * static_cast<size_t>(tid + 1)) / static_cast<size_t>(local_parts);
+                        if (end > begin) {
+                            std::memcpy(local_dst + begin, local_src + begin, end - begin);
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(mtx);
+                        helpers_done++;
+                        if (helpers_done == static_cast<int>(threads.size())) {
+                            cv_done.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    void copy(void * dst_ptr, const void * src_ptr, size_t nbytes, size_t min_parallel_bytes) {
+        if (nbytes < min_parallel_bytes) {
+            std::memcpy(dst_ptr, src_ptr, nbytes);
+            return;
+        }
+        ensure_init();
+        const int n_helpers = static_cast<int>(threads.size());
+        if (n_helpers <= 0) {
+            std::memcpy(dst_ptr, src_ptr, nbytes);
+            return;
+        }
+        const int parts = n_helpers + 1;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            dst            = static_cast<uint8_t *>(dst_ptr);
+            src            = static_cast<const uint8_t *>(src_ptr);
+            total_bytes    = nbytes;
+            n_participants = parts;
+            helpers_done   = 0;
+            job_gen++;
+        }
+        cv_work.notify_all();
+
+        const size_t end0 = nbytes / static_cast<size_t>(parts);
+        if (end0 > 0) {
+            std::memcpy(dst_ptr, src_ptr, end0);
+        }
+
+        std::unique_lock<std::mutex> lock(mtx);
+        cv_done.wait(lock, [&]() { return helpers_done == n_helpers; });
+    }
+
+    ~ggml_vk_kv_copy_pool() {
+        if (threads.empty()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            shutdown = true;
+        }
+        cv_work.notify_all();
+        for (auto & t : threads) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+    }
+};
+
+struct ggml_vk_kv_stream {
+    static constexpr uint64_t kHostDirectTokenBit = 1ULL << 63;
+    static constexpr uint32_t kZeroCopySlots      = 256;
+    static constexpr uint32_t kCopyCmdBufs        = 32;
+    static constexpr uint32_t kCopyBounceSlots    = 4;
+    static constexpr size_t   kCopyBounceBytes    = 16ULL << 20;
+    static constexpr uint32_t kPatchChunks        = 8;
+    static constexpr size_t   kPatchChunkBytes    = 2ULL << 20;
+
+    vk_device device;
+    vk_queue * copy_queue = nullptr;
+    bool prefer_host_direct = false;
+
+    // Monotonic Vulkan 1.2 timeline semaphores (never reset to 0).
+    vk::Semaphore release_sem;
+    vk::Semaphore ready_sem;
+    vk::Semaphore patch_sem;
+    uint64_t release_val     = 0;
+    uint64_t ready_val       = 0;
+    uint64_t patch_val       = 0;
+    uint64_t host_direct_seq = 0;
+
+    // Main-thread reusable no-op command buffer for signaling release_sem when compute_ctx is empty.
+    vk::CommandPool   release_cmd_pool;
+    vk::CommandBuffer release_noop_cmd;
+
+    // Worker-thread private command pool and ring for copy_queue submissions.
+    vk::CommandPool   copy_cmd_pool;
+    vk::CommandBuffer copy_cmd_bufs[kCopyCmdBufs]       = {};
+    uint64_t          copy_cmd_val[kCopyCmdBufs]        = {};
+    uint32_t          copy_cmd_cursor                   = 0;
+    uint64_t          pending_wait_release_val          = 0;
+    bool              batch_used_gpu_copy               = false;
+    bool              pending_zero_copy_in_batch        = false;
+    std::atomic<uint64_t> zero_copy_ready_tokens[kZeroCopySlots] = {};
+
+    // Lazy host-visible coherent bounce ring for worker copy_h2d when not host-direct / not imported.
+    bool      copy_bounce_tried                 = false;
+    size_t    copy_bounce_size                  = 0;
+    uint32_t  copy_bounce_cursor                = 0;
+    vk_buffer copy_bounce[kCopyBounceSlots];
+    uint64_t  copy_bounce_val[kCopyBounceSlots] = {};
+    ggml_vk_kv_copy_pool copy_pool;
+
+    // Lazy host-visible coherent bump-ring for main-thread patch_h2d on discrete GPUs.
+    bool      patch_staging_tried          = false;
+    size_t    patch_chunk_size             = 0;
+    uint32_t  patch_chunk_idx              = 0;
+    size_t    patch_chunk_used             = 0;
+    vk_buffer patch_staging;
+    uint64_t  patch_chunk_val[kPatchChunks] = {};
+};
+
+static bool ggml_vk_kv_wait_sem(const vk_device & dev, vk::Semaphore sem, uint64_t val) {
+    if (!sem || val == 0) {
+        return true;
+    }
+    try {
+        vk::SemaphoreWaitInfo swi({}, 1, &sem, &val);
+        return dev->device.waitSemaphores(swi, UINT64_MAX) == vk::Result::eSuccess;
+    } catch (const vk::SystemError &) {
+        return false;
+    }
+}
+
+static bool ggml_vk_kv_find_pinned_host(const vk_device & dev, const void * src, size_t nbytes,
+        vk_buffer & out_buf, size_t & out_off) {
+    out_buf = nullptr;
+    out_off = 0;
+    if (!dev || !src || nbytes == 0) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> guard(dev->mutex);
+    const uintptr_t s_lo = reinterpret_cast<uintptr_t>(src);
+    const uintptr_t s_hi = s_lo + nbytes;
+    if (s_hi < s_lo) {
+        return false;
+    }
+    for (const auto & entry : dev->kv_pinned_host) {
+        const uintptr_t e_lo = reinterpret_cast<uintptr_t>(std::get<0>(entry));
+        const uintptr_t e_hi = e_lo + std::get<1>(entry);
+        if (s_lo >= e_lo && s_hi <= e_hi) {
+            out_buf = std::get<2>(entry);
+            out_off = static_cast<size_t>(s_lo - e_lo);
+            return out_buf != nullptr;
+        }
+    }
+    return false;
+}
+
+static void ggml_vk_kv_stream_ensure_copy_bounce(ggml_vk_kv_stream * s) {
+    if (s->copy_bounce_tried) {
+        return;
+    }
+    s->copy_bounce_tried = true;
+    ssd::gpu::vk_oom_reclaimer_suppress suppress;
+    const std::vector<vk::MemoryPropertyFlags> host_flags = {
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+    };
+    const size_t candidates[] = { ggml_vk_kv_stream::kCopyBounceBytes, 4ULL << 20, 1ULL << 20 };
+    for (size_t sz : candidates) {
+        bool ok = true;
+        for (uint32_t i = 0; i < ggml_vk_kv_stream::kCopyBounceSlots; ++i) {
+            try {
+                s->copy_bounce[i] = ggml_vk_create_buffer(s->device, sz, host_flags);
+                if (!s->copy_bounce[i] || !s->copy_bounce[i]->ptr) {
+                    ok = false;
+                    break;
+                }
+            } catch (const vk::SystemError &) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            s->copy_bounce_size = sz;
+            return;
+        }
+        for (uint32_t i = 0; i < ggml_vk_kv_stream::kCopyBounceSlots; ++i) {
+            if (s->copy_bounce[i]) {
+                ggml_vk_destroy_buffer(s->copy_bounce[i]);
+            }
+        }
+    }
+}
+
+static void ggml_vk_kv_stream_ensure_patch_staging(ggml_vk_kv_stream * s) {
+    if (s->patch_staging_tried) {
+        return;
+    }
+    s->patch_staging_tried = true;
+    ssd::gpu::vk_oom_reclaimer_suppress suppress;
+    const std::vector<vk::MemoryPropertyFlags> host_flags = {
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+    };
+    const size_t candidates[] = { ggml_vk_kv_stream::kPatchChunkBytes, 512ULL << 10, 128ULL << 10 };
+    for (size_t chunk_sz : candidates) {
+        try {
+            vk_buffer buf = ggml_vk_create_buffer(s->device, chunk_sz * ggml_vk_kv_stream::kPatchChunks, host_flags);
+            if (buf && buf->ptr) {
+                s->patch_staging    = std::move(buf);
+                s->patch_chunk_size = chunk_sz;
+                return;
+            }
+            if (buf) {
+                ggml_vk_destroy_buffer(buf);
+            }
+        } catch (const vk::SystemError &) {
+        }
+    }
+}
+
+static void ggml_backend_vk_kv_stream_destroy(void * stream_ctx) {
+    auto * s = static_cast<ggml_vk_kv_stream *>(stream_ctx);
+    if (!s) {
+        return;
+    }
+    if (s->device) {
+        (void) ggml_vk_kv_wait_sem(s->device, s->ready_sem, s->ready_val);
+        (void) ggml_vk_kv_wait_sem(s->device, s->release_sem, s->release_val);
+        (void) ggml_vk_kv_wait_sem(s->device, s->patch_sem, s->patch_val);
+        if (s->patch_staging && s->patch_chunk_used > 0) {
+            try {
+                std::lock_guard<std::mutex> qguard(queue_mutex);
+                s->device->compute_queue.queue.waitIdle();
+            } catch (const vk::SystemError &) {
+            }
+        }
+
+        for (uint32_t i = 0; i < ggml_vk_kv_stream::kCopyBounceSlots; ++i) {
+            if (s->copy_bounce[i]) {
+                ggml_vk_destroy_buffer(s->copy_bounce[i]);
+            }
+        }
+        if (s->patch_staging) {
+            ggml_vk_destroy_buffer(s->patch_staging);
+        }
+        if (s->copy_cmd_pool) {
+            s->device->device.destroyCommandPool(s->copy_cmd_pool);
+            s->copy_cmd_pool = nullptr;
+        }
+        if (s->release_cmd_pool) {
+            s->device->device.destroyCommandPool(s->release_cmd_pool);
+            s->release_cmd_pool = nullptr;
+        }
+        if (s->release_sem) {
+            s->device->device.destroySemaphore(s->release_sem);
+            s->release_sem = nullptr;
+        }
+        if (s->ready_sem) {
+            s->device->device.destroySemaphore(s->ready_sem);
+            s->ready_sem = nullptr;
+        }
+        if (s->patch_sem) {
+            s->device->device.destroySemaphore(s->patch_sem);
+            s->patch_sem = nullptr;
+        }
+    }
+    delete s;
+}
+
+static void * ggml_backend_vk_kv_stream_create(ggml_backend_t compute_backend, ggml_backend_buffer_type_t buft) {
+    if (!compute_backend || !buft || !ggml_backend_is_vk(compute_backend)) {
+        return nullptr;
+    }
+    if (buft->device != compute_backend->device ||
+        buft->iface.alloc_buffer != ggml_backend_vk_buffer_type_alloc_buffer) {
+        return nullptr;
+    }
+    auto * vk_ctx = static_cast<ggml_backend_vk_context *>(compute_backend->context);
+    if (!vk_ctx || !vk_ctx->device || !vk_ctx->device->support_async) {
+        return nullptr;
+    }
+    auto * s = new (std::nothrow) ggml_vk_kv_stream();
+    if (!s) {
+        return nullptr;
+    }
+    s->device     = vk_ctx->device;
+    s->copy_queue = &s->device->transfer_queue;
+    s->prefer_host_direct =
+        s->device->uma || s->device->prefer_host_memory ||
+        s->device->properties.deviceType == vk::PhysicalDeviceType::eCpu;
+
+    try {
+        vk::SemaphoreTypeCreateInfo tci{ vk::SemaphoreType::eTimeline, 0 };
+        vk::SemaphoreCreateInfo sci{};
+        sci.setPNext(&tci);
+        s->release_sem = s->device->device.createSemaphore(sci);
+        s->ready_sem   = s->device->device.createSemaphore(sci);
+        s->patch_sem   = s->device->device.createSemaphore(sci);
+
+        vk::CommandPoolCreateInfo rel_pci(
+            vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
+            s->device->compute_queue.queue_family_index);
+        s->release_cmd_pool = s->device->device.createCommandPool(rel_pci);
+        auto rel_cmds = s->device->device.allocateCommandBuffers({
+            s->release_cmd_pool, vk::CommandBufferLevel::ePrimary, 1 });
+        s->release_noop_cmd = rel_cmds[0];
+        s->release_noop_cmd.begin({ vk::CommandBufferUsageFlagBits::eSimultaneousUse });
+        s->release_noop_cmd.pipelineBarrier(
+            s->device->compute_queue.stage_flags,
+            vk::PipelineStageFlagBits::eAllCommands,
+            {},
+            { { vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite |
+                vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite,
+                vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite } },
+            {},
+            {});
+        s->release_noop_cmd.end();
+
+        vk::CommandPoolCreateInfo cpy_pci(
+            vk::CommandPoolCreateFlagBits::eTransient | vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
+            s->copy_queue->queue_family_index);
+        s->copy_cmd_pool = s->device->device.createCommandPool(cpy_pci);
+        auto cpy_cmds = s->device->device.allocateCommandBuffers({
+            s->copy_cmd_pool, vk::CommandBufferLevel::ePrimary, ggml_vk_kv_stream::kCopyCmdBufs });
+        for (uint32_t i = 0; i < ggml_vk_kv_stream::kCopyCmdBufs; ++i) {
+            s->copy_cmd_bufs[i] = cpy_cmds[i];
+        }
+    } catch (const vk::SystemError &) {
+        ggml_backend_vk_kv_stream_destroy(s);
+        return nullptr;
+    }
+    return s;
+}
+
+static uint64_t ggml_backend_vk_kv_stream_record_release(void * stream_ctx, ggml_backend_t compute_backend) {
+    auto * s = static_cast<ggml_vk_kv_stream *>(stream_ctx);
+    if (!s || !compute_backend || !ggml_backend_is_vk(compute_backend)) {
+        return 0;
+    }
+    auto * ctx = static_cast<ggml_backend_vk_context *>(compute_backend->context);
+    if (!ctx || ctx->device != s->device) {
+        return 0;
+    }
+    try {
+        ggml_vk_submit_transfer_ctx(ctx);
+        const uint64_t tok = ++s->release_val;
+        if (!ctx->compute_ctx.expired()) {
+            vk_context compute_ctx = ctx->compute_ctx.lock();
+            bool updated = false;
+            for (auto & sig : compute_ctx->s->signal_semaphores) {
+                if (sig.s == s->release_sem) {
+                    sig.value = std::max(sig.value, tok);
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) {
+                compute_ctx->s->signal_semaphores.push_back({ s->release_sem, tok });
+            }
+            ggml_vk_ctx_end(compute_ctx);
+            ggml_vk_submit(compute_ctx, {});
+            ctx->submit_pending = true;
+            ctx->compute_ctx.reset();
+        } else {
+            vk::TimelineSemaphoreSubmitInfo tl_info(0, nullptr, 1, &tok);
+            vk::SubmitInfo si(0, nullptr, nullptr, 1, &s->release_noop_cmd, 1, &s->release_sem);
+            si.setPNext(&tl_info);
+            {
+                std::lock_guard<std::mutex> guard(queue_mutex);
+                s->device->compute_queue.queue.submit({ si }, nullptr);
+            }
+            ctx->submit_pending = true;
+        }
+        return tok;
+    } catch (const vk::SystemError &) {
+        return 0;
+    }
+}
+
+static bool ggml_backend_vk_kv_stream_wait_release(void * stream_ctx, uint64_t release_token) {
+    auto * s = static_cast<ggml_vk_kv_stream *>(stream_ctx);
+    if (!s || release_token == 0) {
+        return true;
+    }
+    if (s->prefer_host_direct) {
+        // Host-direct UMA overwrites shared RAM from the CPU, so wait for GPU compute to finish reading.
+        return ggml_vk_kv_wait_sem(s->device, s->release_sem, release_token);
+    }
+    // Discrete GPU chains copy_queue directly after compute_queue on the GPU via release_sem.
+    s->pending_wait_release_val = std::max(s->pending_wait_release_val, release_token);
+    return true;
+}
+
+static bool ggml_vk_kv_submit_copy_cmd(ggml_vk_kv_stream * s, vk::Buffer src_buf, size_t src_off,
+        vk::Buffer dst_buf, size_t dst_off, size_t nbytes, uint64_t & out_sig_val) {
+    try {
+        const uint32_t cidx = s->copy_cmd_cursor++ % ggml_vk_kv_stream::kCopyCmdBufs;
+        if (s->copy_cmd_val[cidx] != 0) {
+            if (!ggml_vk_kv_wait_sem(s->device, s->ready_sem, s->copy_cmd_val[cidx])) {
+                return false;
+            }
+            s->copy_cmd_val[cidx] = 0;
+        }
+        vk::CommandBuffer cmd = s->copy_cmd_bufs[cidx];
+        cmd.reset();
+        cmd.begin({ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
+        vk::BufferCopy region(src_off, dst_off, nbytes);
+        cmd.copyBuffer(src_buf, dst_buf, { region });
+        cmd.end();
+
+        const uint64_t sig_val = ++s->ready_val;
+        uint64_t wait_val = s->pending_wait_release_val;
+        s->pending_wait_release_val = 0;
+
+        vk::PipelineStageFlags wait_stage = vk::PipelineStageFlagBits::eTransfer;
+        vk::TimelineSemaphoreSubmitInfo tl_info(
+            wait_val ? 1u : 0u, wait_val ? &wait_val : nullptr,
+            1u, &sig_val);
+        vk::SubmitInfo si(
+            wait_val ? 1u : 0u, wait_val ? &s->release_sem : nullptr, wait_val ? &wait_stage : nullptr,
+            1u, &cmd,
+            1u, &s->ready_sem);
+        si.setPNext(&tl_info);
+        {
+            std::lock_guard<std::mutex> guard(queue_mutex);
+            s->copy_queue->queue.submit({ si }, nullptr);
+        }
+        s->copy_cmd_val[cidx] = sig_val;
+        s->batch_used_gpu_copy = true;
+        out_sig_val = sig_val;
+        return true;
+    } catch (const vk::SystemError &) {
+        return false;
+    }
+}
+
+static bool ggml_backend_vk_kv_stream_copy_h2d(void * stream_ctx, struct ggml_tensor * dst, size_t dst_off,
+        const void * src, size_t nbytes) {
+    auto * s = static_cast<ggml_vk_kv_stream *>(stream_ctx);
+    if (!s || !dst || !dst->buffer || !ggml_backend_buffer_is_vk(dst->buffer)) {
+        return false;
+    }
+    if (nbytes == 0) {
+        return true;
+    }
+    if (!src) {
+        return false;
+    }
+    auto * buf_ctx = static_cast<ggml_backend_vk_buffer_context *>(dst->buffer->context);
+    if (!buf_ctx || !buf_ctx->dev_buffer) {
+        return false;
+    }
+    vk_buffer dst_buf = buf_ctx->dev_buffer;
+    const size_t full_dst_off = vk_tensor_offset(dst) + dst->view_offs + dst_off;
+    if (full_dst_off + nbytes > dst_buf->size) {
+        return false;
+    }
+
+    // Integrated GPU / UMA fast path: write directly into coherent host-visible shared memory.
+    const bool is_coherent_mapped = dst_buf->ptr != nullptr &&
+        (dst_buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) &&
+        (dst_buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
+    if (s->prefer_host_direct && is_coherent_mapped) {
+        s->copy_pool.copy(static_cast<uint8_t *>(dst_buf->ptr) + full_dst_off, src, nbytes, 16ULL << 20);
+        return true;
+    }
+
+    // Zero-copy direct async DMA when [src, src + nbytes) is imported via VK_EXT_external_memory_host.
+    vk_buffer pinned_buf;
+    size_t pinned_off = 0;
+    if (ggml_vk_kv_find_pinned_host(s->device, src, nbytes, pinned_buf, pinned_off)) {
+        uint64_t sig_val = 0;
+        if (!ggml_vk_kv_submit_copy_cmd(s, pinned_buf->buffer, pinned_off, dst_buf->buffer, full_dst_off, nbytes, sig_val)) {
+            return false;
+        }
+        s->pending_zero_copy_in_batch = true;
+        return true;
+    }
+
+    // Pipelined host-visible bounce ring fallback for unpinned host RAM / Tier-3 SSD mmap buffers.
+    ggml_vk_kv_stream_ensure_copy_bounce(s);
+    if (s->copy_bounce_size > 0) {
+        const uint8_t * src_base = static_cast<const uint8_t *>(src);
+        size_t off = 0;
+        while (off < nbytes) {
+            const size_t chunk = std::min(s->copy_bounce_size, nbytes - off);
+            const uint32_t slot = s->copy_bounce_cursor++ % ggml_vk_kv_stream::kCopyBounceSlots;
+            if (s->copy_bounce_val[slot] != 0) {
+                if (!ggml_vk_kv_wait_sem(s->device, s->ready_sem, s->copy_bounce_val[slot])) {
+                    return false;
+                }
+                s->copy_bounce_val[slot] = 0;
+            }
+            s->copy_pool.copy(s->copy_bounce[slot]->ptr, src_base + off, chunk, 4ULL << 20);
+            uint64_t sig_val = 0;
+            if (!ggml_vk_kv_submit_copy_cmd(s, s->copy_bounce[slot]->buffer, 0,
+                    dst_buf->buffer, full_dst_off + off, chunk, sig_val)) {
+                return false;
+            }
+            s->copy_bounce_val[slot] = sig_val;
+            off += chunk;
+        }
+        return true;
+    }
+
+    // Last-resort direct coherent write if bounce staging failed on a mapped buffer.
+    if (is_coherent_mapped) {
+        if (s->pending_wait_release_val != 0) {
+            if (!ggml_vk_kv_wait_sem(s->device, s->release_sem, s->pending_wait_release_val)) {
+                return false;
+            }
+            s->pending_wait_release_val = 0;
+        }
+        std::memcpy(static_cast<uint8_t *>(dst_buf->ptr) + full_dst_off, src, nbytes);
+        return true;
+    }
+    return false;
+}
+
+static uint64_t ggml_backend_vk_kv_stream_record_ready(void * stream_ctx) {
+    auto * s = static_cast<ggml_vk_kv_stream *>(stream_ctx);
+    if (!s) {
+        return 0;
+    }
+    const bool used_gpu = s->batch_used_gpu_copy;
+    const bool used_zc  = s->pending_zero_copy_in_batch;
+    s->batch_used_gpu_copy        = false;
+    s->pending_zero_copy_in_batch = false;
+
+    if (!used_gpu) {
+        return ggml_vk_kv_stream::kHostDirectTokenBit | (++s->host_direct_seq);
+    }
+    const uint64_t tok = s->ready_val;
+    const uint32_t slot = static_cast<uint32_t>(tok & (ggml_vk_kv_stream::kZeroCopySlots - 1));
+    s->zero_copy_ready_tokens[slot].store(used_zc ? tok : 0, std::memory_order_release);
+    return tok;
+}
+
+static bool ggml_backend_vk_kv_stream_wait_host_read(void * stream_ctx, uint64_t ready_token) {
+    auto * s = static_cast<ggml_vk_kv_stream *>(stream_ctx);
+    if (!s || ready_token == 0 || (ready_token & ggml_vk_kv_stream::kHostDirectTokenBit) != 0) {
+        return true;
+    }
+    const uint32_t slot = static_cast<uint32_t>(ready_token & (ggml_vk_kv_stream::kZeroCopySlots - 1));
+    if (s->zero_copy_ready_tokens[slot].load(std::memory_order_acquire) != ready_token) {
+        return true;
+    }
+    return ggml_vk_kv_wait_sem(s->device, s->ready_sem, ready_token);
+}
+
+static bool ggml_backend_vk_kv_stream_wait_ready(void * stream_ctx, ggml_backend_t compute_backend, uint64_t ready_token) {
+    auto * s = static_cast<ggml_vk_kv_stream *>(stream_ctx);
+    if (!s || ready_token == 0 || (ready_token & ggml_vk_kv_stream::kHostDirectTokenBit) != 0) {
+        return s != nullptr;
+    }
+    if (!compute_backend || !ggml_backend_is_vk(compute_backend)) {
+        return false;
+    }
+    auto * ctx = static_cast<ggml_backend_vk_context *>(compute_backend->context);
+    if (!ctx || ctx->device != s->device) {
+        return false;
+    }
+    try {
+        vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+        bool updated = false;
+        for (auto & w : compute_ctx->s->wait_semaphores) {
+            if (w.s == s->ready_sem) {
+                w.value = std::max(w.value, ready_token);
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            compute_ctx->s->wait_semaphores.push_back({ s->ready_sem, ready_token });
+        }
+        return true;
+    } catch (const vk::SystemError &) {
+        return false;
+    }
+}
+
+static bool ggml_backend_vk_kv_stream_patch_h2d(void * stream_ctx, ggml_backend_t compute_backend,
+        struct ggml_tensor * dst, size_t dst_off, const void * src, size_t nbytes) {
+    auto * s = static_cast<ggml_vk_kv_stream *>(stream_ctx);
+    if (!s || !compute_backend || !ggml_backend_is_vk(compute_backend) ||
+        !dst || !dst->buffer || !ggml_backend_buffer_is_vk(dst->buffer)) {
+        return false;
+    }
+    if (nbytes == 0) {
+        return true;
+    }
+    if (!src) {
+        return false;
+    }
+    auto * ctx = static_cast<ggml_backend_vk_context *>(compute_backend->context);
+    auto * buf_ctx = static_cast<ggml_backend_vk_buffer_context *>(dst->buffer->context);
+    if (!ctx || ctx->device != s->device || !buf_ctx || !buf_ctx->dev_buffer) {
+        return false;
+    }
+    vk_buffer dst_buf = buf_ctx->dev_buffer;
+    const size_t full_dst_off = vk_tensor_offset(dst) + dst->view_offs + dst_off;
+    if (full_dst_off + nbytes > dst_buf->size) {
+        return false;
+    }
+
+    const bool is_coherent_mapped = dst_buf->ptr != nullptr &&
+        (dst_buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) &&
+        (dst_buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
+    if (s->prefer_host_direct && is_coherent_mapped) {
+        std::memcpy(static_cast<uint8_t *>(dst_buf->ptr) + full_dst_off, src, nbytes);
+        return true;
+    }
+
+    ggml_vk_kv_stream_ensure_patch_staging(s);
+    if (s->patch_staging && s->patch_chunk_size > 0) {
+        try {
+            const uint8_t * src_base = static_cast<const uint8_t *>(src);
+            uint8_t * staging_base   = static_cast<uint8_t *>(s->patch_staging->ptr);
+            size_t off = 0;
+            while (off < nbytes) {
+                const size_t avail = s->patch_chunk_size - s->patch_chunk_used;
+                const size_t chunk = std::min(avail, nbytes - off);
+                if (s->patch_chunk_used == 0 && s->patch_chunk_val[s->patch_chunk_idx] != 0) {
+                    const uint64_t need_val = s->patch_chunk_val[s->patch_chunk_idx];
+                    if (s->device->device.getSemaphoreCounterValue(s->patch_sem) < need_val) {
+                        if (!ctx->compute_ctx.expired()) {
+                            vk_context pending = ctx->compute_ctx.lock();
+                            ggml_vk_ctx_end(pending);
+                            ggml_vk_submit(pending, {});
+                            ctx->submit_pending = true;
+                            ctx->compute_ctx.reset();
+                        }
+                        if (!ggml_vk_kv_wait_sem(s->device, s->patch_sem, need_val)) {
+                            return false;
+                        }
+                    }
+                    s->patch_chunk_val[s->patch_chunk_idx] = 0;
+                }
+                const size_t stage_off = static_cast<size_t>(s->patch_chunk_idx) * s->patch_chunk_size + s->patch_chunk_used;
+                std::memcpy(staging_base + stage_off, src_base + off, chunk);
+
+                vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+                vk::BufferCopy region(stage_off, full_dst_off + off, chunk);
+                compute_ctx->s->buffer->buf.copyBuffer(s->patch_staging->buffer, dst_buf->buffer, { region });
+                ggml_vk_sync_buffers(nullptr, compute_ctx);
+
+                const size_t advance = (chunk + 255u) & ~size_t(255u);
+                s->patch_chunk_used += advance;
+                if (s->patch_chunk_used >= s->patch_chunk_size) {
+                    const uint64_t sig_val = ++s->patch_val;
+                    compute_ctx->s->signal_semaphores.push_back({ s->patch_sem, sig_val });
+                    ggml_vk_ctx_end(compute_ctx);
+                    ggml_vk_submit(compute_ctx, {});
+                    ctx->submit_pending = true;
+                    ctx->compute_ctx.reset();
+                    s->patch_chunk_val[s->patch_chunk_idx] = sig_val;
+                    s->patch_chunk_idx = (s->patch_chunk_idx + 1) % ggml_vk_kv_stream::kPatchChunks;
+                    s->patch_chunk_used = 0;
+                }
+                off += chunk;
+            }
+            return true;
+        } catch (const vk::SystemError &) {
+            return false;
+        }
+    }
+
+    return false;
+}
+
+static void ggml_backend_vk_kv_stream_synchronize(void * stream_ctx) {
+    auto * s = static_cast<ggml_vk_kv_stream *>(stream_ctx);
+    if (!s || !s->device) {
+        return;
+    }
+    (void) ggml_vk_kv_wait_sem(s->device, s->ready_sem, s->ready_val);
+    (void) ggml_vk_kv_wait_sem(s->device, s->release_sem, s->release_val);
+    (void) ggml_vk_kv_wait_sem(s->device, s->patch_sem, s->patch_val);
+    for (uint32_t i = 0; i < ggml_vk_kv_stream::kCopyCmdBufs; ++i) {
+        s->copy_cmd_val[i] = 0;
+    }
+    for (uint32_t i = 0; i < ggml_vk_kv_stream::kCopyBounceSlots; ++i) {
+        s->copy_bounce_val[i] = 0;
+    }
+    for (uint32_t i = 0; i < ggml_vk_kv_stream::kPatchChunks; ++i) {
+        s->patch_chunk_val[i] = 0;
+    }
+    for (uint32_t i = 0; i < ggml_vk_kv_stream::kZeroCopySlots; ++i) {
+        s->zero_copy_ready_tokens[i].store(0, std::memory_order_relaxed);
+    }
+    s->pending_wait_release_val   = 0;
+    s->batch_used_gpu_copy        = false;
+    s->pending_zero_copy_in_batch = false;
+    s->patch_chunk_used           = 0;
+}
+
+static bool ggml_backend_vk_kv_pin_host_rw(ggml_backend_dev_t dev, void * buffer, size_t size) {
+    if (!dev || !dev->context || !buffer || size == 0) {
+        return false;
+    }
+    auto * dev_ctx = static_cast<ggml_backend_vk_device_context *>(dev->context);
+    try {
+        vk_device device = ggml_vk_get_device(dev_ctx->device);
+        if (!device || device->uma || !device->external_memory_host) {
+            return false;
+        }
+        const size_t align = std::max<size_t>(static_cast<size_t>(device->min_imported_host_pointer_alignment), 1);
+        if ((reinterpret_cast<uintptr_t>(buffer) % align) != 0 || (size % align) != 0) {
+            return false;
+        }
+        if (size > device->max_buffer_size || size > device->max_memory_allocation_size) {
+            return false;
+        }
+        vk_buffer buf = ggml_vk_buffer_from_host_ptr(device, buffer, size);
+        if (!buf) {
+            return false;
+        }
+        std::lock_guard<std::recursive_mutex> guard(device->mutex);
+        device->kv_pinned_host.emplace_back(buffer, size, std::move(buf));
+        return true;
+    } catch (const vk::SystemError &) {
+        return false;
+    }
+}
+
+static void ggml_backend_vk_kv_unpin_host_rw(ggml_backend_dev_t dev, void * buffer) {
+    if (!dev || !dev->context || !buffer) {
+        return;
+    }
+    auto * dev_ctx = static_cast<ggml_backend_vk_device_context *>(dev->context);
+    try {
+        vk_device device = ggml_vk_get_device(dev_ctx->device);
+        if (!device) {
+            return;
+        }
+        vk_buffer to_destroy;
+        {
+            std::lock_guard<std::recursive_mutex> guard(device->mutex);
+            for (size_t i = 0; i < device->kv_pinned_host.size(); ++i) {
+                if (std::get<0>(device->kv_pinned_host[i]) == buffer) {
+                    to_destroy = std::move(std::get<2>(device->kv_pinned_host[i]));
+                    device->kv_pinned_host.erase(device->kv_pinned_host.begin() + static_cast<ptrdiff_t>(i));
+                    break;
+                }
+            }
+        }
+        if (to_destroy) {
+            {
+                // Drain compute and transfer queues before releasing imported host memory.
+                std::lock_guard<std::mutex> qguard(queue_mutex);
+                device->device.waitIdle();
+            }
+            ggml_vk_destroy_buffer(to_destroy);
+        }
+    } catch (const vk::SystemError &) {
+    }
+}
+
+static const struct ggml_backend_kv_stream_i * ggml_backend_vk_kv_stream_v1(void) {
+    static const struct ggml_backend_kv_stream_i api = {
+        /* .version        = */ GGML_BACKEND_KV_STREAM_VERSION,
+        /* .size           = */ sizeof(struct ggml_backend_kv_stream_i),
+        /* .flags          = */ 0,
+        /* .create         = */ ggml_backend_vk_kv_stream_create,
+        /* .destroy        = */ ggml_backend_vk_kv_stream_destroy,
+        /* .record_release = */ ggml_backend_vk_kv_stream_record_release,
+        /* .wait_release   = */ ggml_backend_vk_kv_stream_wait_release,
+        /* .copy_h2d       = */ ggml_backend_vk_kv_stream_copy_h2d,
+        /* .record_ready   = */ ggml_backend_vk_kv_stream_record_ready,
+        /* .wait_ready     = */ ggml_backend_vk_kv_stream_wait_ready,
+        /* .wait_host_read = */ ggml_backend_vk_kv_stream_wait_host_read,
+        /* .patch_h2d      = */ ggml_backend_vk_kv_stream_patch_h2d,
+        /* .synchronize    = */ ggml_backend_vk_kv_stream_synchronize,
+    };
+    return &api;
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, GGML_BACKEND_KV_STREAM_PROC_NAME) == 0) {
+        return (void *) ggml_backend_vk_kv_stream_v1;
+    }
+    if (strcmp(name, GGML_BACKEND_KV_PIN_HOST_PROC_NAME) == 0) {
+        return (void *) ggml_backend_vk_kv_pin_host_rw;
+    }
+    if (strcmp(name, GGML_BACKEND_KV_UNPIN_HOST_PROC_NAME) == 0) {
+        return (void *) ggml_backend_vk_kv_unpin_host_rw;
+    }
     if (strcmp(name, "ggml_backend_dev_shader_tensor_limit") == 0) {
         return (void *) ggml_backend_vk_dev_shader_tensor_limit;
     }

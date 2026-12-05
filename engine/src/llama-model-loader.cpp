@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <fstream>
 #include <future>
@@ -28,6 +29,10 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
+
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -1649,10 +1654,6 @@ bool llama_model_loader::load_all_data(
     std::vector<std::vector<llama_file_range>> gpu_dense_ranges(
         drop_gpu_dense_sources ? mappings.size() : 0);
 
-    // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
-    // NVMe raid configurations might require more / larger buffers.
-    constexpr size_t n_buffers = 4;
-
     // Under mmap, a tensor copied into a device buffer was copied from the mapping, whose pages the copy faulted in
     // through the page cache's read-ahead: 0.9 GB/s on a virtio drive that reads 10.5 GB/s direct in 64 MiB reads.
     // Where the files read direct, such tensors take the async uploads below, as without mmap, from handles of their
@@ -1670,13 +1671,24 @@ bool llama_model_loader::load_all_data(
     const llama_files & read_files = use_mmap ? direct_files : files;
 
     size_t alignment = 1;
+    bool all_concurrent_direct = !read_files.empty();
     for (const auto & file : read_files) {
         alignment = std::max(file->read_alignment(), alignment);
+        if (!file->has_direct_io() || !file->supports_concurrent_read()) {
+            all_concurrent_direct = false;
+        }
     }
 
-    // Buffer size: balance between memory usage and I/O efficiency
-    // 64MB works well for NVMe drives
-    const size_t buffer_size = alignment != 1 ? 64 * 1024 * 1024 + 2 * alignment : 1 * 1024 * 1024;
+    // For parallel direct uploads, 8 x 8 MiB pinned staging slots (64 MiB total) keep up to 4 NVMe
+    // reader threads and 4 async H2D uploads overlapped while using 4x less pinned host RAM than
+    // 4 x 64 MiB. Fallback single-threaded uploads retain the legacy 4-slot sizing.
+    constexpr size_t parallel_upload_chunk_bytes = 8 * 1024 * 1024;
+    const bool use_parallel_upload_sizing = all_concurrent_direct && !check_tensors;
+    const size_t n_buffers = use_parallel_upload_sizing ? 8 : 4;
+    const size_t upload_slot_usable_bytes = parallel_upload_chunk_bytes + 2 * alignment;
+    const size_t buffer_size = use_parallel_upload_sizing
+        ? (upload_slot_usable_bytes + alignment)
+        : (alignment != 1 ? 64 * 1024 * 1024 + 2 * alignment : 1 * 1024 * 1024);
 
     std::vector<ggml_backend_buffer_t> host_buffers;
     std::vector<ggml_backend_event_t> events;
@@ -1708,6 +1720,17 @@ bool llama_model_loader::load_all_data(
             return nullptr;
         }
 
+        // Host-accessible device memory (e.g., UMA Vulkan or compact Metal) can receive
+        // parallel direct reads straight into mapped tensor storage without pinned staging
+        // buffers or GPU copy submissions.
+        if (use_mmap && !direct_files.empty() && all_concurrent_direct &&
+                !ggml_backend_buffer_is_host(buf) &&
+                ggml_backend_buffer_is_host_accessible(buf)) {
+            LLAMA_LOG_DEBUG("%s: device %s buffer is host-accessible, skipping async upload staging\n",
+                func, ggml_backend_dev_name(dev));
+            return nullptr;
+        }
+
         ggml_backend_dev_props props;
         ggml_backend_dev_get_props(dev, &props);
         if (!props.caps.async || !props.caps.host_buffer || !props.caps.events) {
@@ -1725,16 +1748,16 @@ bool llama_model_loader::load_all_data(
 
         // If the backend is supported, create pinned memory buffers and events for synchronisation.
         for (size_t idx = 0; idx < n_buffers; ++idx) {
-            auto * buf = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
+            auto * host_buf = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
 
-            if (!buf) {
+            if (!host_buf) {
                 LLAMA_LOG_DEBUG("%s: failed to allocate host buffer for async uploads for device %s\n", func,
                     ggml_backend_dev_name(dev));
                 return nullptr;
             }
 
-            host_buffers.emplace_back(buf);
-            host_ptrs.emplace_back(ggml_backend_buffer_get_base(buf));
+            host_buffers.emplace_back(host_buf);
+            host_ptrs.emplace_back(ggml_backend_buffer_get_base(host_buf));
 
             auto * event = ggml_backend_event_new(dev);
             if (!event) {
@@ -1755,6 +1778,65 @@ bool llama_model_loader::load_all_data(
 
         return backend;
     }(__func__);
+
+    struct upload_resources_guard {
+        std::vector<ggml_backend_event_t> & evs;
+        std::vector<ggml_backend_buffer_t> & bufs;
+        ggml_backend_t & backend;
+        ~upload_resources_guard() {
+            for (auto * event : evs) {
+                ggml_backend_event_synchronize(event);
+                ggml_backend_event_free(event);
+            }
+            evs.clear();
+            for (auto * b : bufs) {
+                ggml_backend_buffer_free(b);
+            }
+            bufs.clear();
+            if (backend) {
+                ggml_backend_free(backend);
+                backend = nullptr;
+            }
+        }
+    } upload_guard{events, host_buffers, upload_backend};
+
+    struct aligned_scratch {
+        void * ptr = nullptr;
+        size_t cap = 0;
+
+        aligned_scratch() = default;
+        aligned_scratch(size_t align, size_t bytes) {
+            if (align <= 1 || bytes == 0) {
+                return;
+            }
+            const size_t aligned_bytes = (bytes + align - 1) & ~(align - 1);
+#if defined(_WIN32)
+            ptr = _aligned_malloc(aligned_bytes, align);
+            if (!ptr) {
+                throw std::runtime_error("failed to allocate aligned direct I/O scratch buffer");
+            }
+#else
+            const int rc = posix_memalign(&ptr, align, aligned_bytes);
+            if (rc != 0) {
+                throw std::runtime_error(format("posix_memalign failed with error %d", rc));
+            }
+#endif
+            cap = aligned_bytes;
+        }
+
+        aligned_scratch(const aligned_scratch &) = delete;
+        aligned_scratch & operator=(const aligned_scratch &) = delete;
+
+        ~aligned_scratch() {
+            if (ptr) {
+#if defined(_WIN32)
+                _aligned_free(ptr);
+#else
+                free(ptr);
+#endif
+            }
+        }
+    };
 
     bool use_direct_copy = false;
     if (use_mmap && !upload_backend && !direct_files.empty() && !check_tensors) {
@@ -1793,7 +1875,22 @@ bool llama_model_loader::load_all_data(
     };
     std::vector<direct_copy_span> direct_copy_spans;
     size_t direct_copy_bytes = 0;
-    constexpr size_t direct_copy_chunk_bytes = 16 * 1024 * 1024;
+    size_t direct_copy_max_alignment = 1;
+    constexpr size_t direct_copy_chunk_bytes_unaligned = 16 * 1024 * 1024;
+    constexpr size_t direct_copy_chunk_bytes_aligned   =  8 * 1024 * 1024;
+    constexpr size_t coalesce_max_gap_bytes            = 64 * 1024;
+
+    struct upload_span {
+        uint16_t      file_idx;
+        size_t        file_offs;
+        ggml_tensor * tensor;
+        size_t        tensor_offs;
+        size_t        len;
+    };
+    std::vector<upload_span> upload_spans;
+    size_t upload_bytes = 0;
+    const bool use_parallel_upload = upload_backend != nullptr && use_parallel_upload_sizing &&
+        host_buffers.size() >= 2 && events.size() == host_buffers.size();
 
     for (struct ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
         const auto * weight = get_weight(ggml_get_name(cur));
@@ -1804,6 +1901,7 @@ bool llama_model_loader::load_all_data(
 
         const size_t n_size = ggml_nbytes(cur);
         bool deferred_direct_copy = false;
+        bool deferred_upload = false;
 
         if (use_mmap && !upload_backend) { // an upload backend is a device buffer's, whose tensors are copied
             const auto & mapping = mappings.at(weight->idx);
@@ -1839,10 +1937,13 @@ bool llama_model_loader::load_all_data(
                     const auto & file = direct_files.at(weight->idx);
                     if (cur->view_src == nullptr && cur->data != nullptr &&
                             ggml_backend_buffer_is_host_accessible(target_buffer) &&
-                            file->has_direct_io() && file->read_alignment() == 1 &&
+                            file->has_direct_io() &&
                             file->supports_concurrent_read()) {
-                        for (size_t copied = 0; copied < n_size; copied += direct_copy_chunk_bytes) {
-                            const size_t chunk = std::min(n_size - copied, direct_copy_chunk_bytes);
+                        const size_t f_align = file->read_alignment();
+                        const size_t chunk_cap = f_align == 1 ? direct_copy_chunk_bytes_unaligned : direct_copy_chunk_bytes_aligned;
+                        direct_copy_max_alignment = std::max(direct_copy_max_alignment, f_align);
+                        for (size_t copied = 0; copied < n_size; copied += chunk_cap) {
+                            const size_t chunk = std::min(n_size - copied, chunk_cap);
                             direct_copy_spans.push_back({
                                 weight->idx,
                                 weight->offs + copied,
@@ -1881,12 +1982,12 @@ bool llama_model_loader::load_all_data(
                 }
             }
         } else {
-            if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
-                return false;
-            }
             const auto & file = read_files.at(weight->idx);
 
             if (ggml_backend_buffer_is_host(cur->buffer)) {
+                if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                    return false;
+                }
                 file->seek(weight->offs, SEEK_SET);
                 file->read_raw(cur->data, n_size);
                 if (check_tensors) {
@@ -1897,58 +1998,80 @@ bool llama_model_loader::load_all_data(
             } else {
                 // If upload_backend is valid load the tensor in chunks to pinned memory and upload the buffers asynchronously to the GPU.
                 if (upload_backend) {
-                    size_t offset = weight->offs;
-                    alignment = file->read_alignment();
-                    size_t aligned_offset = offset & ~(alignment - 1);
-                    size_t offset_from_alignment = offset - aligned_offset;
-                    file->seek(aligned_offset, SEEK_SET);
-
-                    // Calculate aligned read boundaries
-                    size_t read_start = aligned_offset;
-                    size_t read_end = (offset + n_size + alignment - 1) & ~(alignment - 1);
-
-                    size_t bytes_read = 0;
-                    size_t data_read = 0;  // Actual tensor data copied (excluding padding)
-
-                    while (bytes_read < read_end - read_start) {
-                        size_t read_size = std::min<size_t>(buffer_size, read_end - read_start - bytes_read);
-
-                        // Align the destination pointer within the pinned buffer
-                        uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(host_ptrs[buffer_idx]) + alignment - 1) & ~(alignment - 1);
-
-                        // Wait for previous upload to complete before reusing buffer
-                        ggml_backend_event_synchronize(events[buffer_idx]);
-
-                        // Read aligned chunk from file
-                        file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
-
-                        // Calculate actual data portion (excluding alignment padding)
-                        uintptr_t ptr_data = ptr_dest_aligned;
-                        size_t data_to_copy = read_size;
-
-                        // Skip alignment padding at start of first chunk
-                        if (bytes_read == 0) {
-                            ptr_data += offset_from_alignment;
-                            data_to_copy -= offset_from_alignment;
+                    if (use_parallel_upload && file->has_direct_io() && file->supports_concurrent_read()) {
+                        for (size_t copied = 0; copied < n_size; copied += parallel_upload_chunk_bytes) {
+                            const size_t chunk = std::min(n_size - copied, parallel_upload_chunk_bytes);
+                            upload_spans.push_back({
+                                weight->idx,
+                                weight->offs + copied,
+                                cur,
+                                copied,
+                                chunk,
+                            });
                         }
-
-                        // Trim alignment padding at end of last chunk
-                        if (aligned_offset + bytes_read + read_size > offset + n_size) {
-                            data_to_copy -= (read_end - (offset + n_size));
+                        upload_bytes += n_size;
+                        deferred_upload = true;
+                    } else {
+                        if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                            return false;
                         }
+                        size_t offset = weight->offs;
+                        alignment = file->read_alignment();
+                        size_t aligned_offset = offset & ~(alignment - 1);
+                        size_t offset_from_alignment = offset - aligned_offset;
+                        file->seek(aligned_offset, SEEK_SET);
 
-                        // Async upload actual data to GPU
-                        ggml_backend_tensor_set_async(upload_backend, cur,
-                                                      reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
-                        ggml_backend_event_record(events[buffer_idx], upload_backend);
+                        // Calculate aligned read boundaries
+                        size_t read_start = aligned_offset;
+                        size_t read_end = (offset + n_size + alignment - 1) & ~(alignment - 1);
+                        const size_t max_read_chunk = alignment > 1 ? ((buffer_size - alignment) & ~(alignment - 1)) : buffer_size;
 
-                        data_read += data_to_copy;
-                        bytes_read += read_size;
+                        size_t bytes_read = 0;
+                        size_t data_read = 0;  // Actual tensor data copied (excluding padding)
 
-                        ++buffer_idx;
-                        buffer_idx %= n_buffers;
+                        while (bytes_read < read_end - read_start) {
+                            size_t read_size = std::min<size_t>(max_read_chunk, read_end - read_start - bytes_read);
+
+                            // Align the destination pointer within the pinned buffer
+                            uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(host_ptrs[buffer_idx]) + alignment - 1) & ~(alignment - 1);
+
+                            // Wait for previous upload to complete before reusing buffer
+                            ggml_backend_event_synchronize(events[buffer_idx]);
+
+                            // Read aligned chunk from file
+                            file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
+
+                            // Calculate actual data portion (excluding alignment padding)
+                            uintptr_t ptr_data = ptr_dest_aligned;
+                            size_t data_to_copy = read_size;
+
+                            // Skip alignment padding at start of first chunk
+                            if (bytes_read == 0) {
+                                ptr_data += offset_from_alignment;
+                                data_to_copy -= offset_from_alignment;
+                            }
+
+                            // Trim alignment padding at end of last chunk
+                            if (aligned_offset + bytes_read + read_size > offset + n_size) {
+                                data_to_copy -= (read_end - (offset + n_size));
+                            }
+
+                            // Async upload actual data to GPU
+                            ggml_backend_tensor_set_async(upload_backend, cur,
+                                                          reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
+                            ggml_backend_event_record(events[buffer_idx], upload_backend);
+
+                            data_read += data_to_copy;
+                            bytes_read += read_size;
+
+                            ++buffer_idx;
+                            buffer_idx %= host_buffers.size();
+                        }
                     }
                 } else {
+                    if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                        return false;
+                    }
                     read_buf.resize(n_size);
                     file->seek(weight->offs, SEEK_SET);
                     file->read_raw(read_buf.data(), n_size);
@@ -1960,7 +2083,7 @@ bool llama_model_loader::load_all_data(
             }
         }
 
-        if (!deferred_direct_copy) {
+        if (!deferred_direct_copy && !deferred_upload) {
             size_done += n_size;
         }
     }
@@ -1981,49 +2104,263 @@ bool llama_model_loader::load_all_data(
         const auto t_start = std::chrono::steady_clock::now();
         constexpr size_t max_direct_threads = 4;
         const size_t hw_threads = std::max<size_t>(1, static_cast<size_t>(std::thread::hardware_concurrency()));
-        const size_t n_workers = std::min({ max_direct_threads, hw_threads, direct_copy_spans.size() });
 
-        if (n_workers <= 1) {
-            for (const auto & span : direct_copy_spans) {
-                direct_files.at(span.file_idx)->read_raw_at(span.dst, span.file_offs, span.len);
-                size_done += span.len;
-                if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
-                    return false;
+        if (direct_copy_max_alignment == 1) {
+            // Unaligned direct I/O (e.g., macOS F_NOCACHE): zero-copy concurrent pread straight into cur->data.
+            const size_t n_workers = std::min({ max_direct_threads, hw_threads, direct_copy_spans.size() });
+
+            if (n_workers <= 1) {
+                for (const auto & span : direct_copy_spans) {
+                    direct_files.at(span.file_idx)->read_raw_at(span.dst, span.file_offs, span.len);
+                    size_done += span.len;
+                    if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                        return false;
+                    }
                 }
-            }
-        } else {
-            std::atomic<size_t> next_span{0};
-            std::atomic<bool> stop{false};
-            std::mutex state_mutex;
-            std::condition_variable state_cv;
-            size_t bytes_completed = 0;
-            size_t workers_active = 0;
-            std::exception_ptr first_err;
-            std::vector<std::thread> workers;
-            workers.reserve(n_workers);
+            } else {
+                std::atomic<size_t> next_span{0};
+                std::atomic<bool> stop{false};
+                std::mutex state_mutex;
+                std::condition_variable state_cv;
+                size_t bytes_completed = 0;
+                size_t workers_active = 0;
+                std::exception_ptr first_err;
+                std::vector<std::thread> workers;
+                workers.reserve(n_workers);
 
-            struct worker_guard {
-                std::atomic<bool> & stop_flag;
-                std::vector<std::thread> & threads;
-                ~worker_guard() {
-                    stop_flag.store(true, std::memory_order_relaxed);
-                    for (auto & t : threads) {
-                        if (t.joinable()) {
-                            t.join();
+                struct worker_guard {
+                    std::atomic<bool> & stop_flag;
+                    std::vector<std::thread> & threads;
+                    ~worker_guard() {
+                        stop_flag.store(true, std::memory_order_relaxed);
+                        for (auto & t : threads) {
+                            if (t.joinable()) {
+                                t.join();
+                            }
                         }
                     }
-                }
-            } guard{stop, workers};
+                } guard{stop, workers};
 
-            auto run_worker = [&](bool notify_progress) {
-                while (!stop.load(std::memory_order_relaxed)) {
-                    const size_t idx = next_span.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= direct_copy_spans.size()) {
+                auto run_worker = [&](bool notify_progress) {
+                    while (!stop.load(std::memory_order_relaxed)) {
+                        const size_t idx = next_span.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= direct_copy_spans.size()) {
+                            break;
+                        }
+                        const auto & span = direct_copy_spans[idx];
+                        try {
+                            direct_files.at(span.file_idx)->read_raw_at(span.dst, span.file_offs, span.len);
+                        } catch (...) {
+                            {
+                                std::lock_guard<std::mutex> lock(state_mutex);
+                                if (!first_err) {
+                                    first_err = std::current_exception();
+                                }
+                                stop.store(true, std::memory_order_relaxed);
+                            }
+                            if (notify_progress) {
+                                state_cv.notify_one();
+                            }
+                            break;
+                        }
+                        if (notify_progress) {
+                            {
+                                std::lock_guard<std::mutex> lock(state_mutex);
+                                bytes_completed += span.len;
+                            }
+                            state_cv.notify_one();
+                        }
+                    }
+                    if (notify_progress) {
+                        {
+                            std::lock_guard<std::mutex> lock(state_mutex);
+                            --workers_active;
+                        }
+                        state_cv.notify_one();
+                    }
+                };
+
+                bool cancelled = false;
+                if (progress_callback) {
+                    workers_active = n_workers;
+                    for (size_t i = 0; i < n_workers; ++i) {
+                        workers.emplace_back(run_worker, true);
+                    }
+
+                    size_t reported_bytes = 0;
+                    while (true) {
+                        size_t done_now = 0;
+                        bool all_done = false;
+                        bool has_err = false;
+                        {
+                            std::unique_lock<std::mutex> lock(state_mutex);
+                            state_cv.wait(lock, [&] {
+                                return bytes_completed > reported_bytes || workers_active == 0 || first_err != nullptr;
+                            });
+                            done_now = bytes_completed;
+                            all_done = (workers_active == 0);
+                            has_err  = (first_err != nullptr);
+                        }
+                        if (has_err) {
+                            break;
+                        }
+                        if (done_now > reported_bytes) {
+                            size_done += done_now - reported_bytes;
+                            reported_bytes = done_now;
+                            if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                                cancelled = true;
+                                stop.store(true, std::memory_order_relaxed);
+                                break;
+                            }
+                        }
+                        if (all_done) {
+                            break;
+                        }
+                    }
+                } else {
+                    for (size_t i = 1; i < n_workers; ++i) {
+                        workers.emplace_back(run_worker, false);
+                    }
+                    run_worker(false);
+                }
+
+                for (auto & t : workers) {
+                    if (t.joinable()) {
+                        t.join();
+                    }
+                }
+
+                if (first_err) {
+                    std::rethrow_exception(first_err);
+                }
+                if (cancelled) {
+                    return false;
+                }
+                if (!progress_callback) {
+                    size_done += direct_copy_bytes;
+                }
+            }
+
+            const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_start).count();
+            const double gb_per_s = elapsed_ms > 0.0 ? (direct_copy_bytes / 1e9) / (elapsed_ms / 1e3) : 0.0;
+            LLAMA_LOG_INFO("%s: direct zero-copy read %.2f MiB in %.1f ms (%.2f GB/s, %zu threads)\n",
+                __func__, direct_copy_bytes / 1024.0 / 1024.0, elapsed_ms, gb_per_s, n_workers);
+        } else {
+            // Aligned direct I/O into host-accessible GPU memory (e.g., Windows FILE_FLAG_NO_BUFFERING
+            // or Linux O_DIRECT UMA): coalesce nearby spans into <=8 MiB aligned batches per worker.
+            struct direct_copy_batch {
+                uint16_t file_idx;
+                size_t   aligned_start;
+                size_t   valid_end;
+                size_t   span_begin;
+                size_t   span_end;
+                size_t   tensor_bytes;
+            };
+            const size_t batch_scratch_cap = direct_copy_chunk_bytes_aligned + 2 * direct_copy_max_alignment;
+            std::vector<direct_copy_batch> batches;
+            for (size_t i = 0; i < direct_copy_spans.size(); ) {
+                const uint16_t f_idx = direct_copy_spans[i].file_idx;
+                const auto & file = direct_files.at(f_idx);
+                const size_t f_align = file->read_alignment();
+                const size_t mask = f_align - 1;
+                const size_t f_size = file->size();
+
+                const size_t batch_start = direct_copy_spans[i].file_offs & ~mask;
+                size_t raw_end = direct_copy_spans[i].file_offs + direct_copy_spans[i].len;
+                size_t aligned_end = (raw_end + mask) & ~mask;
+                size_t tensor_bytes = direct_copy_spans[i].len;
+                size_t j = i + 1;
+                while (j < direct_copy_spans.size() && direct_copy_spans[j].file_idx == f_idx) {
+                    const auto & next = direct_copy_spans[j];
+                    if (next.file_offs > raw_end && next.file_offs - raw_end > coalesce_max_gap_bytes) {
                         break;
                     }
-                    const auto & span = direct_copy_spans[idx];
+                    const size_t cand_raw_end = std::max(raw_end, next.file_offs + next.len);
+                    const size_t cand_aligned_end = (cand_raw_end + mask) & ~mask;
+                    if (cand_aligned_end - batch_start > batch_scratch_cap) {
+                        break;
+                    }
+                    raw_end = cand_raw_end;
+                    aligned_end = cand_aligned_end;
+                    tensor_bytes += next.len;
+                    ++j;
+                }
+                batches.push_back({
+                    f_idx,
+                    batch_start,
+                    std::min(aligned_end, f_size),
+                    i,
+                    j,
+                    tensor_bytes,
+                });
+                i = j;
+            }
+
+            const size_t n_workers = std::min({ max_direct_threads, hw_threads, batches.size() });
+
+            auto exec_batch = [&](const direct_copy_batch & batch, aligned_scratch & scratch) {
+                const auto & file = direct_files.at(batch.file_idx);
+                const size_t read_len = batch.valid_end - batch.aligned_start;
+                file->read_raw_at(scratch.ptr, batch.aligned_start, read_len);
+                const auto * base = static_cast<const uint8_t *>(scratch.ptr);
+                for (size_t s = batch.span_begin; s < batch.span_end; ++s) {
+                    const auto & span = direct_copy_spans[s];
+                    std::memcpy(span.dst, base + (span.file_offs - batch.aligned_start), span.len);
+                }
+            };
+
+            if (n_workers <= 1) {
+                aligned_scratch scratch(direct_copy_max_alignment, batch_scratch_cap);
+                for (const auto & batch : batches) {
+                    exec_batch(batch, scratch);
+                    size_done += batch.tensor_bytes;
+                    if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                        return false;
+                    }
+                }
+            } else {
+                std::atomic<size_t> next_batch{0};
+                std::atomic<bool> stop{false};
+                std::mutex state_mutex;
+                std::condition_variable state_cv;
+                size_t bytes_completed = 0;
+                size_t workers_active = 0;
+                std::exception_ptr first_err;
+                std::vector<std::thread> workers;
+                workers.reserve(n_workers);
+
+                struct worker_guard {
+                    std::atomic<bool> & stop_flag;
+                    std::vector<std::thread> & threads;
+                    ~worker_guard() {
+                        stop_flag.store(true, std::memory_order_relaxed);
+                        for (auto & t : threads) {
+                            if (t.joinable()) {
+                                t.join();
+                            }
+                        }
+                    }
+                } guard{stop, workers};
+
+                auto run_worker = [&](bool notify_progress) {
                     try {
-                        direct_files.at(span.file_idx)->read_raw_at(span.dst, span.file_offs, span.len);
+                        aligned_scratch scratch(direct_copy_max_alignment, batch_scratch_cap);
+                        while (!stop.load(std::memory_order_relaxed)) {
+                            const size_t idx = next_batch.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= batches.size()) {
+                                break;
+                            }
+                            const auto & batch = batches[idx];
+                            exec_batch(batch, scratch);
+                            if (notify_progress) {
+                                {
+                                    std::lock_guard<std::mutex> lock(state_mutex);
+                                    bytes_completed += batch.tensor_bytes;
+                                }
+                                state_cv.notify_one();
+                            }
+                        }
                     } catch (...) {
                         {
                             std::lock_guard<std::mutex> lock(state_mutex);
@@ -2035,91 +2372,344 @@ bool llama_model_loader::load_all_data(
                         if (notify_progress) {
                             state_cv.notify_one();
                         }
-                        break;
                     }
                     if (notify_progress) {
                         {
                             std::lock_guard<std::mutex> lock(state_mutex);
-                            bytes_completed += span.len;
+                            --workers_active;
                         }
                         state_cv.notify_one();
                     }
-                }
-                if (notify_progress) {
-                    {
-                        std::lock_guard<std::mutex> lock(state_mutex);
-                        --workers_active;
-                    }
-                    state_cv.notify_one();
-                }
-            };
+                };
 
-            bool cancelled = false;
-            if (progress_callback) {
-                workers_active = n_workers;
-                for (size_t i = 0; i < n_workers; ++i) {
-                    workers.emplace_back(run_worker, true);
-                }
+                bool cancelled = false;
+                if (progress_callback) {
+                    workers_active = n_workers;
+                    for (size_t i = 0; i < n_workers; ++i) {
+                        workers.emplace_back(run_worker, true);
+                    }
 
-                size_t reported_bytes = 0;
-                while (true) {
-                    size_t done_now = 0;
-                    bool all_done = false;
-                    bool has_err = false;
-                    {
-                        std::unique_lock<std::mutex> lock(state_mutex);
-                        state_cv.wait(lock, [&] {
-                            return bytes_completed > reported_bytes || workers_active == 0 || first_err != nullptr;
-                        });
-                        done_now = bytes_completed;
-                        all_done = (workers_active == 0);
-                        has_err  = (first_err != nullptr);
-                    }
-                    if (has_err) {
-                        break;
-                    }
-                    if (done_now > reported_bytes) {
-                        size_done += done_now - reported_bytes;
-                        reported_bytes = done_now;
-                        if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
-                            cancelled = true;
-                            stop.store(true, std::memory_order_relaxed);
+                    size_t reported_bytes = 0;
+                    while (true) {
+                        size_t done_now = 0;
+                        bool all_done = false;
+                        bool has_err = false;
+                        {
+                            std::unique_lock<std::mutex> lock(state_mutex);
+                            state_cv.wait(lock, [&] {
+                                return bytes_completed > reported_bytes || workers_active == 0 || first_err != nullptr;
+                            });
+                            done_now = bytes_completed;
+                            all_done = (workers_active == 0);
+                            has_err  = (first_err != nullptr);
+                        }
+                        if (has_err) {
+                            break;
+                        }
+                        if (done_now > reported_bytes) {
+                            size_done += done_now - reported_bytes;
+                            reported_bytes = done_now;
+                            if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                                cancelled = true;
+                                stop.store(true, std::memory_order_relaxed);
+                                break;
+                            }
+                        }
+                        if (all_done) {
                             break;
                         }
                     }
-                    if (all_done) {
-                        break;
+                } else {
+                    for (size_t i = 1; i < n_workers; ++i) {
+                        workers.emplace_back(run_worker, false);
+                    }
+                    run_worker(false);
+                }
+
+                for (auto & t : workers) {
+                    if (t.joinable()) {
+                        t.join();
                     }
                 }
-            } else {
-                for (size_t i = 1; i < n_workers; ++i) {
-                    workers.emplace_back(run_worker, false);
+
+                if (first_err) {
+                    std::rethrow_exception(first_err);
                 }
-                run_worker(false);
+                if (cancelled) {
+                    return false;
+                }
+                if (!progress_callback) {
+                    size_done += direct_copy_bytes;
+                }
             }
 
-            for (auto & t : workers) {
-                if (t.joinable()) {
-                    t.join();
+            const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_start).count();
+            const double gb_per_s = elapsed_ms > 0.0 ? (direct_copy_bytes / 1e9) / (elapsed_ms / 1e3) : 0.0;
+            LLAMA_LOG_INFO("%s: parallel direct read %.2f MiB in %.1f ms (%.2f GB/s, %zu threads, %zu batches)\n",
+                __func__, direct_copy_bytes / 1024.0 / 1024.0, elapsed_ms, gb_per_s, n_workers, batches.size());
+        }
+    }
+
+    if (!upload_spans.empty()) {
+        if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+            return false;
+        }
+
+        std::sort(upload_spans.begin(), upload_spans.end(),
+            [](const upload_span & a, const upload_span & b) {
+                if (a.file_idx != b.file_idx) {
+                    return a.file_idx < b.file_idx;
+                }
+                if (a.file_offs != b.file_offs) {
+                    return a.file_offs < b.file_offs;
+                }
+                return a.tensor_offs < b.tensor_offs;
+            });
+
+        struct upload_batch {
+            uint16_t file_idx;
+            size_t   aligned_start;
+            size_t   valid_end;
+            size_t   span_begin;
+            size_t   span_end;
+            size_t   tensor_bytes;
+        };
+        std::vector<upload_batch> batches;
+        for (size_t i = 0; i < upload_spans.size(); ) {
+            const uint16_t f_idx = upload_spans[i].file_idx;
+            const auto & file = read_files.at(f_idx);
+            const size_t f_align = file->read_alignment();
+            const size_t mask = f_align - 1;
+            const size_t f_size = file->size();
+
+            const size_t batch_start = upload_spans[i].file_offs & ~mask;
+            size_t raw_end = upload_spans[i].file_offs + upload_spans[i].len;
+            size_t aligned_end = (raw_end + mask) & ~mask;
+            size_t tensor_bytes = upload_spans[i].len;
+            size_t j = i + 1;
+            while (j < upload_spans.size() && upload_spans[j].file_idx == f_idx) {
+                const auto & next = upload_spans[j];
+                if (next.file_offs > raw_end && next.file_offs - raw_end > coalesce_max_gap_bytes) {
+                    break;
+                }
+                const size_t cand_raw_end = std::max(raw_end, next.file_offs + next.len);
+                const size_t cand_aligned_end = (cand_raw_end + mask) & ~mask;
+                if (cand_aligned_end - batch_start > upload_slot_usable_bytes) {
+                    break;
+                }
+                raw_end = cand_raw_end;
+                aligned_end = cand_aligned_end;
+                tensor_bytes += next.len;
+                ++j;
+            }
+            batches.push_back({
+                f_idx,
+                batch_start,
+                std::min(aligned_end, f_size),
+                i,
+                j,
+                tensor_bytes,
+            });
+            i = j;
+        }
+
+        const auto t_start = std::chrono::steady_clock::now();
+        constexpr size_t max_upload_threads = 4;
+        const size_t hw_threads = std::max<size_t>(1, static_cast<size_t>(std::thread::hardware_concurrency()));
+        const size_t n_slots = host_buffers.size();
+        const size_t n_workers = std::min({ max_upload_threads, hw_threads, batches.size(), n_slots });
+        const size_t max_inflight = n_slots > n_workers ? (n_slots - n_workers) : std::max<size_t>(1, n_slots - 1);
+
+        struct filled_slot {
+            size_t slot_idx;
+            size_t batch_idx;
+        };
+
+        std::mutex pipe_mutex;
+        std::condition_variable free_cv;
+        std::condition_variable ready_cv;
+        std::deque<size_t> free_slots;
+        for (size_t s = 0; s < n_slots; ++s) {
+            free_slots.push_back(s);
+        }
+        std::deque<filled_slot> ready_slots;
+        size_t next_batch = 0;
+        size_t active_workers = n_workers;
+        bool stop = false;
+        std::exception_ptr first_err;
+        std::vector<std::thread> workers;
+        workers.reserve(n_workers);
+
+        struct upload_worker_guard {
+            std::mutex & mu;
+            std::condition_variable & cv;
+            bool & stop_flag;
+            std::vector<std::thread> & threads;
+            ~upload_worker_guard() {
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    stop_flag = true;
+                }
+                cv.notify_all();
+                for (auto & t : threads) {
+                    if (t.joinable()) {
+                        t.join();
+                    }
                 }
             }
+        } worker_guard{pipe_mutex, free_cv, stop, workers};
 
-            if (first_err) {
-                std::rethrow_exception(first_err);
+        auto upload_worker = [&]() {
+            try {
+                // Demand-paged aligned scratch per worker: untouched (0 physical RSS) when
+                // direct I/O into pinned host_ptrs succeeds, and avoids repeated alloc/free
+                // churn when a driver mapping (e.g., Linux Vulkan VM_PFNMAP) requires bouncing.
+                aligned_scratch scratch(alignment, upload_slot_usable_bytes);
+                while (true) {
+                    size_t slot_idx = 0;
+                    size_t batch_idx = 0;
+                    {
+                        std::unique_lock<std::mutex> lock(pipe_mutex);
+                        free_cv.wait(lock, [&] {
+                            return stop || next_batch >= batches.size() || !free_slots.empty();
+                        });
+                        if (stop || next_batch >= batches.size()) {
+                            break;
+                        }
+                        slot_idx = free_slots.front();
+                        free_slots.pop_front();
+                        batch_idx = next_batch++;
+                    }
+
+                    const auto & batch = batches[batch_idx];
+                    const auto & file = read_files.at(batch.file_idx);
+                    const size_t f_align = file->read_alignment();
+                    const uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(host_ptrs[slot_idx]) + f_align - 1) & ~(f_align - 1);
+                    const size_t read_len = batch.valid_end - batch.aligned_start;
+
+                    file->read_raw_at(reinterpret_cast<void *>(ptr_dest_aligned), batch.aligned_start, read_len, scratch.ptr, scratch.cap);
+
+                    {
+                        std::lock_guard<std::mutex> lock(pipe_mutex);
+                        ready_slots.push_back({ slot_idx, batch_idx });
+                    }
+                    ready_cv.notify_one();
+                }
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lock(pipe_mutex);
+                    if (!first_err) {
+                        first_err = std::current_exception();
+                    }
+                    stop = true;
+                }
+                free_cv.notify_all();
+                ready_cv.notify_one();
             }
-            if (cancelled) {
-                return false;
+            {
+                std::lock_guard<std::mutex> lock(pipe_mutex);
+                --active_workers;
             }
-            if (!progress_callback) {
-                size_done += direct_copy_bytes;
+            ready_cv.notify_one();
+        };
+
+        for (size_t i = 0; i < n_workers; ++i) {
+            workers.emplace_back(upload_worker);
+        }
+
+        std::deque<size_t> inflight_slots;
+        bool cancelled = false;
+        while (true) {
+            filled_slot item{};
+            bool got_item = false;
+            bool has_err = false;
+            {
+                std::unique_lock<std::mutex> lock(pipe_mutex);
+                ready_cv.wait(lock, [&] {
+                    return !ready_slots.empty() || active_workers == 0 || first_err != nullptr;
+                });
+                if (first_err != nullptr) {
+                    has_err = true;
+                } else if (!ready_slots.empty()) {
+                    item = ready_slots.front();
+                    ready_slots.pop_front();
+                    got_item = true;
+                }
             }
+            if (has_err) {
+                {
+                    std::lock_guard<std::mutex> lock(pipe_mutex);
+                    stop = true;
+                }
+                free_cv.notify_all();
+                break;
+            }
+            if (!got_item) {
+                break;
+            }
+
+            const auto & batch = batches[item.batch_idx];
+            const size_t f_align = read_files.at(batch.file_idx)->read_alignment();
+            const uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(host_ptrs[item.slot_idx]) + f_align - 1) & ~(f_align - 1);
+
+            for (size_t s = batch.span_begin; s < batch.span_end; ++s) {
+                const auto & span = upload_spans[s];
+                const size_t off_in_slot = span.file_offs - batch.aligned_start;
+                ggml_backend_tensor_set_async(
+                    upload_backend,
+                    span.tensor,
+                    reinterpret_cast<const uint8_t *>(ptr_dest_aligned) + off_in_slot,
+                    span.tensor_offs,
+                    span.len);
+            }
+            ggml_backend_event_record(events[item.slot_idx], upload_backend);
+            inflight_slots.push_back(item.slot_idx);
+
+            while (inflight_slots.size() > max_inflight) {
+                const size_t done_slot = inflight_slots.front();
+                inflight_slots.pop_front();
+                ggml_backend_event_synchronize(events[done_slot]);
+                {
+                    std::lock_guard<std::mutex> lock(pipe_mutex);
+                    free_slots.push_back(done_slot);
+                }
+                free_cv.notify_one();
+            }
+
+            size_done += batch.tensor_bytes;
+            if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                cancelled = true;
+                {
+                    std::lock_guard<std::mutex> lock(pipe_mutex);
+                    stop = true;
+                }
+                free_cv.notify_all();
+                break;
+            }
+        }
+
+        for (auto & t : workers) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+        for (size_t slot_idx : inflight_slots) {
+            ggml_backend_event_synchronize(events[slot_idx]);
+        }
+
+        if (first_err) {
+            std::rethrow_exception(first_err);
+        }
+        if (cancelled) {
+            return false;
         }
 
         const double elapsed_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_start).count();
-        const double gb_per_s = elapsed_ms > 0.0 ? (direct_copy_bytes / 1e9) / (elapsed_ms / 1e3) : 0.0;
-        LLAMA_LOG_INFO("%s: direct zero-copy read %.2f MiB in %.1f ms (%.2f GB/s, %zu threads)\n",
-            __func__, direct_copy_bytes / 1024.0 / 1024.0, elapsed_ms, gb_per_s, n_workers);
+        const double gb_per_s = elapsed_ms > 0.0 ? (upload_bytes / 1e9) / (elapsed_ms / 1e3) : 0.0;
+        LLAMA_LOG_INFO("%s: parallel direct upload %.2f MiB in %.1f ms (%.2f GB/s, %zu threads, %zu batches)\n",
+            __func__, upload_bytes / 1024.0 / 1024.0, elapsed_ms, gb_per_s, n_workers, batches.size());
     }
 
     // free temporary resources used for async uploads
@@ -2127,10 +2717,15 @@ bool llama_model_loader::load_all_data(
         ggml_backend_event_synchronize(event);
         ggml_backend_event_free(event);
     }
+    events.clear();
     for (auto * buf : host_buffers) {
         ggml_backend_buffer_free(buf);
     }
-    ggml_backend_free(upload_backend);
+    host_buffers.clear();
+    if (upload_backend) {
+        ggml_backend_free(upload_backend);
+        upload_backend = nullptr;
+    }
 
     // check validation results
     bool validation_failed = false;
