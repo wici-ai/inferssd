@@ -52,12 +52,15 @@ int main(int argc, char ** argv) {
         return 0;
     }
     using namespace ssd::settings;
-    assert(registry().size() == 14);
+    assert(registry().size() == 15);
     assert(parse("inferssd-settings 1\nmodel.engram_prefetch=1\nmodel.hc_fused=0\n", "model.ssd"));
     assert(!parse("inferssd-settings 1\nmodel.hc_fused=2\n", "model-invalid.ssd"));
     auto base = parse("", "");
     assert(base);
     assert(*base.value.integer("prefetch.depth") == 64);
+    assert(*base.value.integer("prefill.seed_budget") == 0);
+    auto seeds = parse("inferssd-settings 1\nprefill.seed_budget=4294967296\n", "seeds.ssd");
+    assert(seeds && *seeds.value.integer("prefill.seed_budget") == 4294967296LL);
     assert(base.value.integer("expert.source") == nullptr);
     assert(base.value.paths("kv.spill_directory") && base.value.paths("kv.spill_directory")->empty());
     auto spill = parse("inferssd-settings 1\nkv.spill_directory=[\"C:/Local KV\"]\n", "spill.ssd", {}, "windows");

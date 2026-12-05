@@ -122,14 +122,16 @@ int main() { try {
         const int s7=t.reserve_cold_prefill(r7),s8=t.reserve_cold_prefill(r8);
         require(s7>=0 && s8>=0 && t.free_slots(1)==0 && t.reserve_cold_prefill(r9)<0 && t.reserve_cold_prefill(r5)<0,
                 "a seed took a slot that was not empty");
-        t.publish_cold_prefill(size_t(s7),r7);t.publish_cold_prefill(size_t(s8),r8);
+        t.publish_cold_prefill(size_t(s7),r7,11);t.publish_cold_prefill(size_t(s8),r8,11);
         require(t.slots[size_t(s7)].seed && t.layers[1].counts[7]==0 && t.layers[1].counts[8]==0,"a seed changed decode's counts");
         t.next_token();t.prepare(&r7,1);require(t.hits[0]==s7,"decode missed a published seed");publish(t);
         require(!t.slots[size_t(s7)].seed,"a seed decode selected did not become an ordinary entry");
+        require(t.slots[size_t(s7)].retained_prompt==11,"decode access lost the source of retained weights");
         t.next_token();t.prepare(&r7,1);require(t.hits[0]==s7,"decode missed the former seed");publish(t);
         t.next_token();t.prepare(&r9,1);
         require(t.admissions[0]==s8,"decode did not evict the unused seed first");publish(t);
         require(!t.slots[size_t(s8)].seed,"the slot of an evicted seed is still a seed");
+        require(t.slots[size_t(s8)].retained_prompt==0,"a different expert inherited the evicted seed's reuse credit");
         t.next_token();
         const int s10=t.reserve_cold_prefill(request(1,10));
         require(s10<0,"a seed evicted a decode entry");
@@ -311,6 +313,26 @@ int main() { try {
         for (size_t i=0;i<t.slots.size();++i) { require(t.slot_class(i)==order[i],"the table's classes are not the sequence"); small+=order[i]==0; }
         require(small==4,"six slots of three layers do not give two classes four and two");
         require(t.free_slots(1)==4 && t.free_slots(3)==2,"a layer counts free slots of another class");
+        const auto slots = [&](int layer, size_t cap=6) {
+            return vram_slot_table::prefill_class_slots(layer,cap,t.classes,per_layer,pool_layers);
+        };
+        require(slots(1)==4 && slots(3)==2,"early sizing assigned another class's slots");
+        require(!slots(0),"unknown layer obtained a share of the pool");
+        require(!slots(1,t.classes.size()+1),"slot cap exceeded the complete layout");
+        const auto quota = vram_slot_table::prefill_seed_quota;
+        require(quota(8,2,2,16384,4096)==3,"prompt consumed slots reserved for decode");
+        require(quota(8,2,2,16384,8192)==2,"larger layout exceeded the upload allowance");
+        require(quota(8,2,2,4095,4096)==0,"upload allowance rounded up a slot");
+        require(quota(2,4,1,16384,4096)==1,"a small pool could not seed with decode headroom");
+        const auto amortizes = vram_slot_table::prefill_seed_amortizes_upload;
+        require(!amortizes({}) && !amortizes({0, 0}),"empty routing justified speculative allocation");
+        require(!amortizes({1, 1, 1, 4}),"a hot expert masked a dispersed route union");
+        require(amortizes({1, 1, 2, 4}) && amortizes({0, 2, 2}),"repeated rows did not reach the admission boundary");
+        const auto limit = vram_slot_table::prefill_seed_byte_limit;
+        require(limit(10, 100, 200, 20) == 10,"explicit seed cap did not limit early allocation");
+        require(limit(50, 100, 200, 20) == 25,"decode budget did not limit early allocation");
+        require(limit(50, 100, 31, 20) == 2,"live headroom did not limit early allocation");
+        require(limit(50, 100, 18, 20) == 0,"VRAM reserve underflow allowed early allocation");
         // layer 3's experts take its two slots; layer 1's fill the four small ones, then evict among them though the
         // big ones are free
         t.next_token();
