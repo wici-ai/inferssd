@@ -1149,6 +1149,97 @@ int main() {
         provider->api->destroy(mptier);
     }
 
+    // ---- Test 11: Proactive DEVICE_LOCAL budget admission and elastic OOM reclaim ----
+    // Verifies that discrete Vulkan allocations exceeding free VK_EXT_memory_budget do not
+    // silently spill to host GTT / WDDM shared memory: a disarmed tier rejects the excess
+    // cleanly, whereas an armed prefill tier proactively reclaims elastic blocks before
+    // vkAllocateMemory and regrows once the allocation is released.
+    {
+        ggml_backend_buffer_type_t dev_buft = ggml_backend_dev_buffer_type(device);
+        const size_t buft_max = dev_buft ? ggml_backend_buft_get_max_size(dev_buft) : 0;
+        size_t free_init = 0, total_vram = 0;
+        ggml_backend_dev_memory(device, &free_init, &total_vram);
+        if (dev_buft && buft_max >= (1024ull << 20) && free_init >= (2048ull << 20)) {
+            std::vector<int32_t> big_ids(16);
+            for (int i = 0; i < 16; ++i) { big_ids[size_t(i)] = i; }
+            const declared_layout big_layout = declared_layout::uniform(
+                4096, 2048, 256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, big_ids);
+            ssd::gpu::testing::tier_options rec_opts = opts;
+            rec_opts.safety_mib = 512;
+            rec_opts.margin_mib = 512;
+            rec_opts.low_mib = 256;
+            rec_opts.high_mib = 640;
+            rec_opts.max_slots = 4096;
+            rec_opts.elastic = true;
+            rec_opts.demand_reclaim = true;
+            rec_opts.global = true;
+            rec_opts.keep_across_requests = true;
+
+            void * rtier = provider->testing->create(UINT64_MAX, &rec_opts, err, sizeof(err));
+            if (!rtier) { fail(err); }
+            if (provider->api->declare(rtier, &big_layout.c, err, sizeof(err))) { fail(err); }
+            if (provider->elastic->reserve(rtier, err, sizeof(err))) { fail(err); }
+            // Transition to decode to grow the elastic tier down to safety_mib with reclaimer disarmed.
+            if (provider->elastic->phase_complete(rtier, 1, err, sizeof(err))) { fail(err); }
+
+            int slots_before = 0;
+            if (provider->elastic->preload_slots(rtier, &slots_before, err, sizeof(err))) { fail(err); }
+            size_t free_after_grow = 0, total_after_grow = 0;
+            ggml_backend_dev_memory(device, &free_after_grow, &total_after_grow);
+
+            // Exceed free_after_grow by 512 MiB (> 1 elastic block of ~408 MiB) so reclaiming
+            // frees at least 2 blocks and subsequent decode regrowth stays well above safety_mib.
+            const size_t probe_bytes = ((free_after_grow + (512ull << 20)) / (1ull << 20)) * (1ull << 20);
+            if (slots_before > 32 && probe_bytes <= buft_max) {
+                // 11a: Reclaimer disarmed -> must reject exceeding DEVICE_LOCAL budget instead of spilling to GTT.
+                ggml_backend_buffer_t rejected = ggml_backend_buft_alloc_buffer(dev_buft, probe_bytes);
+                if (rejected) {
+                    ggml_backend_buffer_free(rejected);
+                    provider->api->destroy(rtier);
+                    fail("disarmed Vulkan DEVICE_LOCAL alloc exceeded free budget (silent GTT spillover)");
+                }
+
+                // 11b: Arm prefill reclaimer -> must proactively reclaim elastic blocks and succeed.
+                if (provider->api->begin(rtier, 1, 0, 0, err, sizeof(err))) { fail(err); }
+                ggml_backend_buffer_t admitted = ggml_backend_buft_alloc_buffer(dev_buft, probe_bytes);
+                if (!admitted) {
+                    provider->api->destroy(rtier);
+                    fail("armed Vulkan DEVICE_LOCAL alloc failed to proactively reclaim elastic VRAM");
+                }
+                int slots_after = 0;
+                if (provider->elastic->preload_slots(rtier, &slots_after, err, sizeof(err))) {
+                    ggml_backend_buffer_free(admitted);
+                    provider->api->destroy(rtier);
+                    fail(err);
+                }
+                if (!(slots_after < slots_before)) {
+                    ggml_backend_buffer_free(admitted);
+                    provider->api->destroy(rtier);
+                    fail("armed Vulkan DEVICE_LOCAL alloc succeeded without shrinking elastic slots");
+                }
+
+                // 11c: Release buffer and return to decode -> tier regrows into freed VRAM.
+                ggml_backend_buffer_free(admitted);
+                if (provider->elastic->phase_complete(rtier, 1, err, sizeof(err))) {
+                    provider->api->destroy(rtier);
+                    fail(err);
+                }
+                int slots_regrown = 0;
+                if (provider->elastic->preload_slots(rtier, &slots_regrown, err, sizeof(err))) {
+                    provider->api->destroy(rtier);
+                    fail(err);
+                }
+                if (!(slots_regrown > slots_after)) {
+                    provider->api->destroy(rtier);
+                    fail("elastic Vulkan tier did not regrow after buffer release");
+                }
+                std::printf("  PASS proactive_budget_reclaim (probe=%.0f MiB, free_before=%.0f MiB, slots %d -> %d -> %d)\n",
+                    probe_bytes / 1048576.0, free_after_grow / 1048576.0, slots_before, slots_after, slots_regrown);
+            }
+            provider->api->destroy(rtier);
+        }
+    }
+
     std::printf("VULKAN_VRAM_TIER_PASS prefill_rel_l2=%.6f edge_rel_l2=%.6f copy_gbps=%.2f const8_call_us=%.1f const8_expert_us=%.1f\n",
         pre_err, pre_edge_err, costs.pageable_us_per_mb > 0.0 ? 1e3 / costs.pageable_us_per_mb : 0.0,
         const8_costs.resident_call_us, const8_costs.resident_expert_us);

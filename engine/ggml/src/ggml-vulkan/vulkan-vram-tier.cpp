@@ -1220,9 +1220,10 @@ struct vk_tier {
         const int rows = std::clamp(ntokens, 1, prefill_max_chunk_rows);
         const int x_rows = std::clamp(ntokens, 1, prefill_x_max_rows);
         const int acc_rows = std::clamp(ntokens, 1, prefill_acc_max_rows);
+        const bool need_cpu_in = !gpu_prefill_gather_ok || ntokens > prefill_x_max_rows;
         const bool x_ok = !gpu_prefill_gather_ok || !prefill_x_buf || prefill_x_rows >= x_rows;
         const bool acc_ok = !prefill_acc_buf || prefill_acc_rows >= acc_rows;
-        const bool in_ok = prefill_in_buf != nullptr || (gpu_prefill_gather_ok && prefill_x_buf != nullptr);
+        const bool in_ok = prefill_in_buf != nullptr || (!need_cpu_in && prefill_x_buf != nullptr && ntokens <= prefill_x_rows);
         if (prefill_reserved_rows >= rows && x_ok && acc_ok && in_ok &&
                 prefill_work_buf && prefill_out_buf && prefill_transient_buf) {
             return;
@@ -1244,7 +1245,8 @@ struct vk_tier {
         const size_t max_tslots = buft_max_size / std::max<size_t>(1, stride);
         const size_t want_tslots = std::min<size_t>(8, max_tslots);
         const size_t t_need    = want_tslots * stride;
-        const size_t total_need = work_need + out_need + x_need + acc_need + idx_need + w_need + norm_need + t_need;
+        const size_t total_need = (need_cpu_in ? in_need : 0) + work_need + out_need + x_need + acc_need +
+                                  idx_need + w_need + norm_need + t_need;
 
         free_prefill_buffers();
         make_room_for_bytes(total_need, "prefill_engine");
@@ -1292,9 +1294,10 @@ struct vk_tier {
                 prefill_x_rows = x_rows;
             }
         }
-        // Only allocate CPU-gathered prefill_in_buf eagerly when GPU gather is unavailable;
-        // otherwise allocate it lazily if a pass ever exceeds prefill_x_rows.
-        if (!prefill_x_buf) {
+        // Allocate CPU-gathered prefill_in_buf eagerly when GPU gather is unavailable or when
+        // the reserved pass exceeds prefill_x_rows, so long prefills never attempt a lazy
+        // allocation inside a live layer while VRAM is tight and the reclaimer is disarmed.
+        if (!prefill_x_buf || ntokens > prefill_x_rows) {
             prefill_in_buf = ggml_backend_buft_alloc_buffer(dev_buft, in_need);
             if (!prefill_in_buf) {
                 free_prefill_buffers();

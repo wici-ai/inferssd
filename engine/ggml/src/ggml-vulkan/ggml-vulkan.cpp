@@ -1197,6 +1197,7 @@ struct vk_buffer_struct {
     // the prefix it holds memory for (ggml_vk_buffer_set_committed)
     bool sparse = false;
     uint32_t sparse_memory_type = 0;
+    uint32_t sparse_memory_heap = 0;
     size_t sparse_block = 0;
     size_t committed = 0;
     std::vector<std::pair<vk::DeviceMemory, size_t>> sparse_memory; // each allocation and the bytes it binds
@@ -3050,8 +3051,97 @@ static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDe
     return indices;
 }
 
+static bool ggml_vk_device_local_heap_free(const vk_device & device, uint32_t heap_idx, size_t * free_bytes) {
+    if (!device || device->uma ||
+        device->idx >= vk_instance.device_supports_membudget.size() ||
+        !vk_instance.device_supports_membudget[device->idx]) {
+        return false;
+    }
+
+    vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget_props;
+    vk::PhysicalDeviceMemoryProperties2 mem_props = {};
+    mem_props.pNext = &budget_props;
+    device->physical_device.getMemoryProperties2(&mem_props);
+
+    if (heap_idx >= mem_props.memoryProperties.memoryHeapCount ||
+        heap_idx >= budget_props.heapUsage.size()) {
+        return false;
+    }
+    const vk::MemoryHeap & heap = mem_props.memoryProperties.memoryHeaps[heap_idx];
+    if (!(heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal) || budget_props.heapBudget[heap_idx] == 0) {
+        return false;
+    }
+
+    *free_bytes = budget_props.heapBudget[heap_idx] > budget_props.heapUsage[heap_idx]
+        ? static_cast<size_t>(budget_props.heapBudget[heap_idx] - budget_props.heapUsage[heap_idx])
+        : 0;
+    return true;
+}
+
+// Admit a discrete GPU DEVICE_LOCAL allocation against VK_EXT_memory_budget before calling
+// vkAllocateMemory. Drivers such as Linux AMDGPU/RADV and Windows WDDM silently back excess
+// DEVICE_LOCAL allocations with host system memory (GTT / shared GPU memory) instead of
+// returning VK_ERROR_OUT_OF_DEVICE_MEMORY, bypassing the reactive OOM reclaimer and
+// overcommitting host RAM. Reclaim elastic VRAM blocks proactively until the heap budget
+// covers need_bytes, and reject the DEVICE_LOCAL allocation when strict_budget is set and
+// budget remains insufficient so callers can fall back cleanly (e.g. prefill ubatch refit
+// or explicit sysmem fallback).
+static bool ggml_vk_admit_device_local_alloc(
+        const vk_device & device,
+        uint32_t heap_idx,
+        size_t need_bytes,
+        bool strict_budget,
+        std::unique_lock<std::recursive_mutex> * device_lock = nullptr) {
+    size_t free_bytes = 0;
+    if (!ggml_vk_device_local_heap_free(device, heap_idx, &free_bytes)) {
+        return true;
+    }
+    if (free_bytes >= need_bytes) {
+        return true;
+    }
+
+    const size_t initial_free = free_bytes;
+    size_t total_freed = 0;
+    while (free_bytes < need_bytes) {
+        const size_t prev_free = free_bytes;
+        size_t freed = 0;
+        if (device_lock) {
+            device_lock->unlock();
+        }
+        const int reclaimed = ggml_vk_oom_reclaimer_invoke(device->idx, need_bytes, &freed);
+        if (device_lock) {
+            device_lock->lock();
+        }
+        if (reclaimed <= 0 || freed == 0) {
+            break;
+        }
+        total_freed += freed;
+        GGML_LOG_INFO("ggml_vulkan: device %zu proactively reclaimed %.2f MiB for %.2f MiB allocation (free was %.2f MiB)\n",
+                      device->idx, freed / 1048576.0, need_bytes / 1048576.0, prev_free / 1048576.0);
+        if (!ggml_vk_device_local_heap_free(device, heap_idx, &free_bytes)) {
+            return true;
+        }
+        // Guard against drivers whose VK_EXT_memory_budget usage lags behind vkFreeMemory:
+        // if reported free is unchanged despite freeing bytes, stop once reclaimed bytes cover
+        // the initial deficit and let vkAllocateMemory arbitrate.
+        if (free_bytes == prev_free && total_freed >= need_bytes - initial_free) {
+            return true;
+        }
+    }
+
+    if (free_bytes >= need_bytes) {
+        return true;
+    }
+    if (strict_budget) {
+        GGML_LOG_WARN("ggml_vulkan: device %zu heap %u cannot admit %.2f MiB DEVICE_LOCAL allocation with %.2f MiB free budget\n",
+                      device->idx, heap_idx, need_bytes / 1048576.0, free_bytes / 1048576.0);
+        return false;
+    }
+    return true;
+}
+
 static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std::vector<vk::MemoryPropertyFlags> & req_flags_list,
-                                       void *import_ptr = nullptr) {
+                                       void *import_ptr = nullptr, bool strict_budget = false) {
     VK_LOG_DEBUG("ggml_vk_create_buffer(" << device->name << ", " << size << ", " << to_string(req_flags_list.begin()[0]) << ", " << to_string(req_flags_list.begin()[req_flags_list.size()-1]) << ")");
     if (size > device->max_buffer_size) {
         throw vk::OutOfDeviceMemoryError("Requested buffer size exceeds device buffer size limit");
@@ -3151,6 +3241,7 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         for (;;) {
             bool done = false;
             std::exception_ptr last_err;
+            uint32_t rejected_heap_mask = 0;
             for (auto it = req_flags_list.begin(); it != req_flags_list.end(); it++) {
                 const auto & req_flags = *it;
 
@@ -3162,6 +3253,20 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
                 buf->memory_property_flags = req_flags;
 
                 for (auto mtype_it = memory_type_indices.begin(); mtype_it != memory_type_indices.end(); mtype_it++) {
+                    if (req_flags & vk::MemoryPropertyFlagBits::eDeviceLocal) {
+                        const uint32_t heap_idx = mem_props.memoryTypes[*mtype_it].heapIndex;
+                        if (heap_idx < 32 && (rejected_heap_mask & (1u << heap_idx))) {
+                            last_err = std::make_exception_ptr(vk::OutOfDeviceMemoryError("Insufficient device-local memory budget"));
+                            continue;
+                        }
+                        if (!ggml_vk_admit_device_local_alloc(device, heap_idx, mem_req.size, strict_budget)) {
+                            if (heap_idx < 32) {
+                                rejected_heap_mask |= (1u << heap_idx);
+                            }
+                            last_err = std::make_exception_ptr(vk::OutOfDeviceMemoryError("Insufficient device-local memory budget"));
+                            continue;
+                        }
+                    }
                     try {
                         buf->device_memory = device->device.allocateMemory({ mem_req.size, *mtype_it, &mem_flags_info });
                         done = true;
@@ -3274,10 +3379,10 @@ static std::vector<vk::MemoryPropertyFlags> ggml_vk_device_memory_flags(const vk
              vk::MemoryPropertyFlagBits::eDeviceLocal };
 }
 
-static vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
+static vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size, bool strict_budget = false) {
     vk_buffer buf;
     try {
-        buf = ggml_vk_create_buffer(device, size, ggml_vk_device_memory_flags(device));
+        buf = ggml_vk_create_buffer(device, size, ggml_vk_device_memory_flags(device), nullptr, strict_budget);
     } catch (const vk::SystemError& e) {
         std::cerr << "ggml_vulkan: Device memory allocation of size " << size << " failed." << std::endl;
         std::cerr << "ggml_vulkan: " << e.what() << std::endl;
@@ -3324,6 +3429,7 @@ static vk_buffer ggml_vk_create_buffer_growable(vk_device& device, size_t size) 
 
     buf->sparse = true;
     buf->sparse_memory_type = memory_types.front();
+    buf->sparse_memory_heap = mem_props.memoryTypes[buf->sparse_memory_type].heapIndex;
     buf->sparse_block = mem_req.alignment;
     // reached through the GPU only, whatever the memory type: nothing maps it
     buf->memory_property_flags = vk::MemoryPropertyFlagBits::eDeviceLocal;
@@ -3388,8 +3494,21 @@ static bool ggml_vk_buffer_set_committed(vk_buffer& buf, size_t bytes) {
     }
     vk::DeviceMemory memory;
     for (;;) {
+        const size_t alloc_size = (more + block - 1) / block * block;
+        if (!ggml_vk_admit_device_local_alloc(device, buf->sparse_memory_heap, alloc_size, !device->allow_sysmem_fallback, &guard)) {
+            GGML_LOG_ERROR("ggml_vulkan: no device-local memory budget for %.2f MiB more of a growable buffer\n", alloc_size / 1048576.0);
+            return false;
+        }
+        if (target <= buf->committed) {
+            return true;
+        }
+        more = target - buf->committed;
+        const size_t cur_alloc_size = (more + block - 1) / block * block;
+        if (cur_alloc_size > alloc_size) {
+            continue;
+        }
         try {
-            memory = device->device.allocateMemory({ (more + block - 1) / block * block, buf->sparse_memory_type, &mem_flags_info });
+            memory = device->device.allocateMemory({ cur_alloc_size, buf->sparse_memory_type, &mem_flags_info });
             break;
         } catch (const vk::SystemError& e) {
             size_t freed = 0;
@@ -15504,7 +15623,7 @@ static ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backe
 
     vk_buffer dev_buffer = nullptr;
     try {
-        dev_buffer = ggml_vk_create_buffer_device(ctx->device, size);
+        dev_buffer = ggml_vk_create_buffer_device(ctx->device, size, /*strict_budget=*/true);
     } catch (const vk::SystemError& e) {
         return nullptr;
     }
