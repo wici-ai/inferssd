@@ -55,6 +55,10 @@ UNIFIED_HEADROOM_MIB = 4096
 # grow into. A GPU this launch has to itself keeps nothing back: that memory would
 # only cost expert slots.
 SHARED_GPU_RESERVE_MIB = 1024
+# Proxy fallback for unmeasured 16-bit floating-point CPU formats: BF16 shares F16's 2-byte
+# element width and unquantized ggml CPU kernel class, so profiles captured before BF16 was
+# added to cpuprobe still derive thread placement, cluster pinning, and CPU cost priors.
+CPU_FORMAT_FALLBACK: Mapping[str, str] = {"BF16": "F16"}
 
 
 @dataclass(frozen=True)
@@ -325,11 +329,31 @@ def placement(
         if reads
         else ("every allowed CPU")
     )
-    batch, batch_why = prefill_threads(unpinned, name, most) or (
+    batch_choice = prefill_threads(unpinned, name, most)
+    if batch_choice is None and name in CPU_FORMAT_FALLBACK:
+        proxy = CPU_FORMAT_FALLBACK[name]
+        proxied = prefill_threads(unpinned, proxy, most)
+        if proxied is not None:
+            batch_choice = (
+                proxied[0],
+                f"{proxied[1]} (using {proxy} as proxy for unmeasured {name})",
+            )
+    batch, batch_why = batch_choice or (
         most,
         f"{spare} ({name} not measured at a prompt)",
     )
-    decode, decode_why = decode_threads(unpinned, name, min(MAX_THREADS, len(allowed))) or (
+    decode_fmt = name
+    decode_choice = decode_threads(unpinned, name, min(MAX_THREADS, len(allowed)))
+    if decode_choice is None and name in CPU_FORMAT_FALLBACK:
+        proxy = CPU_FORMAT_FALLBACK[name]
+        proxied = decode_threads(unpinned, proxy, min(MAX_THREADS, len(allowed)))
+        if proxied is not None:
+            decode_fmt = proxy
+            decode_choice = (
+                proxied[0],
+                f"{proxied[1]} (using {proxy} as proxy for unmeasured {name})",
+            )
+    decode, decode_why = decode_choice or (
         most,
         f"{name} not measured at one token",
     )
@@ -347,25 +371,35 @@ def placement(
     shape = f"{len(fast)} performance and {len(slow)} other" if fast and slow else "uniform"
     why = "one CPU cluster"
     if fast and slow:
-        on_fast = pinned_rate(characteristics, name, fast) if fast == sorted(performance) else None
+        proxy_suffix = (
+            f" (using {decode_fmt} as proxy for unmeasured {name})" if decode_fmt != name else ""
+        )
+        on_fast = (
+            pinned_rate(characteristics, decode_fmt, fast) if fast == sorted(performance) else None
+        )
         on_pool = next(
             (
                 one
                 for row in unpinned
-                if row["format"].upper() == name and row["threads"] == decode
+                if row["format"].upper() == decode_fmt and row["threads"] == decode
                 for one, _ in [_rates(row)]
                 if one
             ),
             None,
         )
         if on_fast is None:
-            why = f"no one-token {name} measurement of the performance cluster pinned"
+            why = (
+                f"no one-token {decode_fmt} measurement of the performance cluster pinned"
+                + proxy_suffix
+            )
         elif on_pool is None:
-            why = f"no one-token {name} measurement of {decode} unpinned threads"
+            why = (
+                f"no one-token {decode_fmt} measurement of {decode} unpinned threads" + proxy_suffix
+            )
         elif on_fast <= on_pool:
             why = (
-                f"{decode} unpinned threads stream {name} at one token as fast or faster "
-                f"({on_pool / GB:.1f} against {on_fast / GB:.1f} GB/s pinned)"
+                f"{decode} unpinned threads stream {decode_fmt} at one token as fast or faster "
+                f"({on_pool / GB:.1f} against {on_fast / GB:.1f} GB/s pinned)" + proxy_suffix
             )
         elif fast[-1] > MAX_CPU:
             why = f"the performance CPUs up to CPU {fast[-1]} exceed a CPU mask"
@@ -376,12 +410,12 @@ def placement(
                 for row in characteristics["compute"]["cpu"]
                 if row.get("cpus") == fast[: row["threads"]]
             ]
-            pinned, chosen = decode_threads(prefixes, name, len(fast)) or (len(fast), "")
+            pinned, chosen = decode_threads(prefixes, decode_fmt, len(fast)) or (len(fast), "")
             io = io_cpu(allowed, fast[:pinned], performance) if reads else ()
             reason = (
                 f"decode on the performance cluster {span(fast)}: pinned, one token streams "
-                f"{name} at {on_fast / GB:.1f} GB/s there against {on_pool / GB:.1f} GB/s on "
-                f"{decode} unpinned threads; prefill on {batch} unpinned threads; "
+                f"{decode_fmt} at {on_fast / GB:.1f} GB/s there against {on_pool / GB:.1f} GB/s on "
+                f"{decode} unpinned threads{proxy_suffix}; prefill on {batch} unpinned threads; "
                 + _io_reason(io, reads)
             )
             notes.append("threads: " + reason)
@@ -477,13 +511,25 @@ def cpu_line(
     """
     names = [role.format.upper() for role in experts.roles]
     rows = {(row["format"].upper(), row["threads"]): row for row in _unpinned(characteristics)}
-    missing = sorted(set(names) - {name for name, _ in rows})
+    available = {name for name, _ in rows}
+    resolved: list[str] = []
+    proxied: dict[str, str] = {}
+    missing: set[str] = set()
+    for name in names:
+        if name in available:
+            resolved.append(name)
+        elif CPU_FORMAT_FALLBACK.get(name) in available:
+            proxy = CPU_FORMAT_FALLBACK[name]
+            resolved.append(proxy)
+            proxied[name] = proxy
+        else:
+            missing.add(name)
     if missing:
-        return None, "no CPU compute measurement of " + ", ".join(missing)
+        return None, "no CPU compute measurement of " + ", ".join(sorted(missing))
     measured: dict[int, Rates] = {}
     for count in sorted({count for _, count in rows}):
-        roles = [_rates(rows[name, count]) for name in names if (name, count) in rows]
-        if len(roles) == len(names) and all(one is not None for one, _ in roles):
+        roles = [_rates(rows[name, count]) for name in resolved if (name, count) in rows]
+        if len(roles) == len(resolved) and all(one is not None for one, _ in roles):
             measured[count] = [(one or 0.0, many) for one, many in roles]
 
     def shared(counts: Sequence[int]) -> set[int]:
@@ -523,10 +569,19 @@ def cpu_line(
         if len(pair) == 1
         else f"the {pair[0]}- and {pair[1]}-thread measurements"
     )
+    proxy_note = (
+        " (using "
+        + ", ".join(
+            f"{proxy} as proxy for unmeasured {orig}" for orig, proxy in sorted(proxied.items())
+        )
+        + ")"
+        if proxied
+        else ""
+    )
     why = (
         f"one {'/'.join(names)} expert, latent {experts.up.cols} hidden {experts.up.rows}, "
         f"on {threads} threads ({source}): {one_us:.1f} us at 1 token, "
-        f"{many_us:.1f} us at {tokens} tokens"
+        f"{many_us:.1f} us at {tokens} tokens{proxy_note}"
     )
     if max(fixed, route) > COST_MAX:
         return None, why + ", beyond the cost term range"
@@ -583,8 +638,35 @@ def link_rates(
     characteristics: Characteristics, runtime: RuntimeFacts
 ) -> tuple[dict[str, float], str]:
     """Pinned and pageable host-to-device rates in GB/s at the largest measured copy."""
+    tier = tier_backends(runtime.gpu_backends, characteristics)
+    if not tier:
+        backends = engine_gpu_backends(runtime.gpu_backends, characteristics)
+        lane_gpus = [
+            gpu for gpu in characteristics["identity"]["hard"]["gpus"] if gpu["backend"] in backends
+        ]
+        if len(lane_gpus) == 1:
+            lane_gpu = lane_gpus[0]
+            if lane_gpu.get("vram_bytes", 0) == 0:
+                return {}, f"{lane_gpu['name']} shares host memory: no copy over a link"
+            return (
+                {},
+                f"{lane_gpu['name']} runs on {lane_gpu['backend']}: "
+                "link rates are calibrated at runtime",
+            )
+        if (
+            not lane_gpus
+            and characteristics["memory"].get("unified")
+            and (
+                "Metal" in backends
+                or (
+                    runtime.gpu_backends is None
+                    and characteristics["identity"]["hard"]["platform"] == "darwin"
+                )
+            )
+        ):
+            return {}, "the GPU shares host memory: no copy over a link"
     present = tier_gpus(runtime, characteristics)
-    names = "/".join(tier_backends(runtime.gpu_backends, characteristics)) or "tier"
+    names = "/".join(tier) or "tier"
     if present is None:
         return {}, f"the {names} GPUs could not be read now"
     if len(present) != 1:

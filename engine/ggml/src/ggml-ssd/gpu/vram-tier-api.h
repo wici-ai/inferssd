@@ -343,7 +343,13 @@ struct ssd_vram_host_costs {
     int32_t vector_tokens;                        // grouped prefill passes of at most this many tokens run the vector
                                                   // engine (one call of the layer's residents a token), as decode does
     int32_t in_place_only;                        // in place and nothing else: no device memory to compare with, and
-                                                  // the device must be shown the read ring first (register_host)
+                                                  // the device must be shown the read ring first (register_host);
+                                                  // SSD_VRAM_IN_PLACE_BOUNDED (1) for bounded host imports (Vulkan UMA),
+                                                  // SSD_VRAM_IN_PLACE_PERSISTENT (2) for zero-residency persistent imports (Metal)
+};
+enum {
+    SSD_VRAM_IN_PLACE_BOUNDED    = 1,
+    SSD_VRAM_IN_PLACE_PERSISTENT = 2,
 };
 struct ssd_vram_host_api {
     uint32_t version, size;   // 3

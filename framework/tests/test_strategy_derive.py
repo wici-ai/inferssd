@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from test_strategy_inputs import (
+    BF16,
     F32,
     MXFP4,
     Q3_K,
@@ -1000,3 +1001,108 @@ def test_a_dense_model_keeps_no_io_cpu_and_prices_no_expert(tmp_path):
     assert any(note.startswith("prefill: the launch's batch sizes") for note in s.notes)
     # Decode threads come from the layers' type, as an expert model's come from its experts'.
     assert any("Q8_0" in note for note in s.notes if note.startswith("threads: decode"))
+
+
+def test_bf16_falls_back_to_f16_for_threads_pinning_and_cpu_costs(tmp_path):
+    tensors, kv = moe(
+        "qwen-bf16",
+        layers=4,
+        experts=8,
+        used=2,
+        latent=2048,
+        hidden=1024,
+        gate=BF16,
+        up=BF16,
+        down=BF16,
+    )
+    bf16 = facts_of(tensors, kv, path=str(tmp_path / "bf16.gguf"))
+
+    # Existing Windows Intel Arc iGPU profile has F16 measurements but no BF16 rows yet.
+    c = machine(WINDOWS)
+    assert all(row["format"].upper() != "BF16" for row in c["compute"]["cpu"])
+    s = derive(
+        c, bf16, runtime(range(8), backends=("Vulkan",)), "windows", model_drive_key=drive(c)
+    )
+    terms = costs(s)
+    assert sorted(terms) == ["cpu_fixed_us", "cpu_route_us", "drive_gbps"]
+    assert terms["cpu_fixed_us"] >= 0 and terms["cpu_route_us"] > 0
+    assert s.threads == Threads(8, 7, ())
+    assert any("using F16 as proxy for unmeasured BF16" in note for note in s.notes)
+    assert "using F16 as proxy for unmeasured BF16" in s.settings["place.costs"].reason
+    assert any(
+        "place.costs: link omitted, Intel(R) Graphics shares host memory: no copy over a link"
+        == note
+        for note in s.notes
+    )
+
+    # When pinned P-core F16 streams faster than unpinned F16, BF16 pins decode to P-cores too.
+    pinned_c = copy.deepcopy(c)
+    for row in pinned_c["compute"]["cpu"]:
+        if row["format"].upper() == "F16" and row.get("cpus") == [0, 1, 2, 3]:
+            row["points"][0]["weight_Bps"] = 200e9
+    pinned_s = derive(
+        pinned_c, bf16, runtime(range(8), backends=("Vulkan",)), "windows", model_drive_key=drive(c)
+    )
+    assert pinned_s.threads == Threads(4, 7, (), (0, 1, 2, 3))
+    assert "using F16 as proxy for unmeasured BF16" in pinned_s.settings["cpu.io_cpus"].reason
+
+    # When BF16 itself is measured, derive uses BF16 directly with no F16 proxy note.
+    measured_c = copy.deepcopy(c)
+    for row in list(measured_c["compute"]["cpu"]):
+        if row["format"].upper() == "F16":
+            clone = copy.deepcopy(row)
+            clone["format"] = "BF16"
+            if not clone.get("cpus") and clone["threads"] == 1:
+                clone["points"][0]["weight_Bps"] = 500e9
+            measured_c["compute"]["cpu"].append(clone)
+    measured_s = derive(
+        measured_c,
+        bf16,
+        runtime(range(8), backends=("Vulkan",)),
+        "windows",
+        model_drive_key=drive(c),
+    )
+    assert measured_s.threads == Threads(1, 7, ())
+    assert not any("as proxy for unmeasured BF16" in note for note in measured_s.notes)
+    assert "as proxy for unmeasured BF16" not in measured_s.settings["place.costs"].reason
+
+
+def test_link_rate_notes_distinguish_vulkan_uma_discrete_vulkan_and_metal(models):
+    win = machine(WINDOWS)
+    s_igpu = derive(
+        win,
+        models["dsv"],
+        runtime(range(8), backends=("Vulkan",)),
+        "windows",
+        model_drive_key=drive(win),
+    )
+    assert (
+        "place.costs: link omitted, Intel(R) Graphics shares host memory: no copy over a link"
+        in s_igpu.notes
+    )
+
+    discrete = copy.deepcopy(win)
+    discrete["identity"]["hard"]["gpus"][0]["name"] = "AMD Radeon AI PRO R9700"
+    discrete["identity"]["hard"]["gpus"][0]["vram_bytes"] = 32 << 30
+    s_dgpu = derive(
+        discrete,
+        models["dsv"],
+        runtime(range(8), backends=("Vulkan",)),
+        "windows",
+        model_drive_key=drive(discrete),
+    )
+    assert (
+        "place.costs: link omitted, AMD Radeon AI PRO R9700 runs on Vulkan: "
+        "link rates are calibrated at runtime" in s_dgpu.notes
+    )
+
+    s_cpu = derive(
+        win, models["dsv"], runtime(range(8), backends=()), "windows", model_drive_key=drive(win)
+    )
+    assert "place.costs: link omitted, no tier GPU is usable now" in s_cpu.notes
+
+    mac = machine(MAC)
+    s_mac = derive(mac, models["dsv"], runtime(range(10)), "darwin", model_drive_key=drive(mac))
+    assert (
+        "place.costs: link omitted, the GPU shares host memory: no copy over a link" in s_mac.notes
+    )
