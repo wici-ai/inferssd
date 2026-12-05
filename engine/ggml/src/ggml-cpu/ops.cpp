@@ -5144,6 +5144,13 @@ void ggml_compute_forward_cont(
 
 // ggml_compute_forward_get_rows
 
+static inline void ggml_get_rows_thread_range(int64_t nr, int ith, int nth, int64_t * ir0, int64_t * ir1) {
+    const int64_t q = nr / nth;
+    const int64_t r = nr % nth;
+    *ir0 = q * ith + MIN((int64_t) ith, r);
+    *ir1 = *ir0 + q + (ith < r ? 1 : 0);
+}
+
 static void ggml_compute_forward_get_rows_q(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
@@ -5164,15 +5171,8 @@ static void ggml_compute_forward_get_rows_q(
     assert(nb00 == ggml_type_size(type));
     assert(ggml_nrows(dst) == nr);
 
-    const int ith = params->ith;
-    const int nth = params->nth;
-
-    // rows per thread
-    const int dr = (nr + nth - 1)/nth;
-
-    // row range for this thread
-    const int ir0 = dr*ith;
-    const int ir1 = MIN(ir0 + dr, nr);
+    int64_t ir0, ir1;
+    ggml_get_rows_thread_range(nr, params->ith, params->nth, &ir0, &ir1);
 
     for (int64_t i = ir0; i < ir1; ++i) {
         const int64_t i12 = i/(ne11*ne10);
@@ -5205,15 +5205,8 @@ static void ggml_compute_forward_get_rows_f16(
     assert(nb00 == sizeof(ggml_fp16_t));
     assert(ggml_nrows(dst) == nr);
 
-    const int ith = params->ith;
-    const int nth = params->nth;
-
-    // rows per thread
-    const int dr = (nr + nth - 1)/nth;
-
-    // row range for this thread
-    const int ir0 = dr*ith;
-    const int ir1 = MIN(ir0 + dr, nr);
+    int64_t ir0, ir1;
+    ggml_get_rows_thread_range(nr, params->ith, params->nth, &ir0, &ir1);
 
     for (int64_t i = ir0; i < ir1; ++i) {
         const int64_t i12 = i/(ne11*ne10);
@@ -5246,15 +5239,8 @@ static void ggml_compute_forward_get_rows_bf16(
     assert(nb00 == sizeof(ggml_bf16_t));
     assert(ggml_nrows(dst) == nr);
 
-    const int ith = params->ith;
-    const int nth = params->nth;
-
-    // rows per thread
-    const int dr = (nr + nth - 1)/nth;
-
-    // row range for this thread
-    const int ir0 = dr*ith;
-    const int ir1 = MIN(ir0 + dr, nr);
+    int64_t ir0, ir1;
+    ggml_get_rows_thread_range(nr, params->ith, params->nth, &ir0, &ir1);
 
     for (int64_t i = ir0; i < ir1; ++i) {
         const int64_t i12 = i/(ne11*ne10);
@@ -5287,15 +5273,8 @@ static void ggml_compute_forward_get_rows_f32(
     assert(nb00 == sizeof(float));
     assert(ggml_nrows(dst) == nr);
 
-    const int ith = params->ith;
-    const int nth = params->nth;
-
-    // rows per thread
-    const int dr = (nr + nth - 1)/nth;
-
-    // row range for this thread
-    const int ir0 = dr*ith;
-    const int ir1 = MIN(ir0 + dr, nr);
+    int64_t ir0, ir1;
+    ggml_get_rows_thread_range(nr, params->ith, params->nth, &ir0, &ir1);
 
     for (int64_t i = ir0; i < ir1; ++i) {
         const int64_t i12 = i/(ne11*ne10);

@@ -21,9 +21,13 @@ def _lookup_names(model: Mapping[str, Any]) -> set[str]:
         "position_embd.weight",
         "token_types.weight",
         "markov_w1.weight",
+        "selector_predecessor.weight",
+        "selector_successor.weight",
+        "mask_embd.weight",
     }
-    # A token table doubles as the output projection when the GGUF has no explicit head.
-    if "output.weight" in names:
+    # A token table doubles as the output projection when the GGUF has no explicit head
+    # (except paired dflash models, which borrow the target's output head).
+    if "output.weight" in names or model.get("architecture") == "dflash":
         excluded.add("token_embd.weight")
     for name in names:
         if has_decoder and name.startswith("enc.blk."):

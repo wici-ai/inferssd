@@ -308,6 +308,20 @@ struct llm_build_deepseek : public llm_graph_context {
     llm_build_deepseek(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_dflash : public llm_graph_context {
+    llm_build_dflash(const llama_model & model, const llm_graph_params & params);
+private:
+    ggml_tensor * draft_output_rows(ggml_tensor * hidden);
+    ggml_tensor * build_dspark_input(const llama_model & model, ggml_tensor * tokens, ggml_tensor * embeddings);
+    void          build_dspark_output(
+            const llama_model & model,
+            ggml_tensor * tokens,
+            ggml_tensor * hidden,
+            ggml_tensor * base,
+            ggml_tensor * confidence_hidden = nullptr,
+            ggml_tensor * recurrent_input = nullptr);
+};
+
 struct llm_build_dots1 : public llm_graph_context {
     llm_build_dots1(const llama_model & model, const llm_graph_params & params);
 };
@@ -895,6 +909,7 @@ struct llm_build_qwen4exp : public llm_build_delta_net_base {
                     ggml_tensor * w_down,
                     ggml_tensor * w_up,
                     ggml_tensor * w_inject,
+                    ggml_tensor * w_down_inject,
                     ggml_tensor ** inject,
                             int   il);
 

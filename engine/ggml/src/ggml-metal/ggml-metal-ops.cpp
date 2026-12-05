@@ -1,4 +1,5 @@
 #include "ggml-metal-ops.h"
+#include "ggml-attn-sparse.h"
 
 #include "ggml.h"
 #include "ggml-impl.h"
@@ -2869,7 +2870,7 @@ static int32_t ggml_metal_op_flash_attn_ext_sparse_max(const ggml_tensor * op) {
     }
     const int32_t n_kv_max = ggml_get_op_params_i32(op, 4);
     const int64_t ne11     = op->src[1]->ne[1];
-    if (n_kv_max <= 0 || ne11 < 64 || (int64_t) n_kv_max * 2 > ne11) {
+    if (n_kv_max <= 0 || ne11 < ggml_flash_attn_sparse_min_kv(n_kv_max)) {
         return 0;
     }
     const int64_t ne01      = op->src[0]->ne[1];

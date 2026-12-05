@@ -79,12 +79,12 @@ public:
         mem_attn->set_commit(commit);
         mem_recr->set_commit(commit);
     }
-    bool set_kv_spill(const std::string & directory, uint32_t resident,
-                      const std::function<void(bool)> & synchronize) override {
-        return mem_attn->set_kv_spill(directory, resident, synchronize);
+    bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override {
+        return mem_attn->set_kv_spill(std::move(budget));
     }
     std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override { return mem_attn->kv_stage_bytes(); }
     bool can_spill() const override { return mem_attn->can_spill(); }
+    bool spill_one_device_layer() override { return mem_attn->spill_one_device_layer(); }
     bool cells_short(uint32_t n_tokens) const override { return mem_attn->cells_short(n_tokens); }
     bool reserve_cells(uint32_t n_tokens) override { return mem_attn->reserve_cells(n_tokens); }
     bool fit_cells(uint32_t n_tokens) override { return mem_attn->fit_cells(n_tokens); }

@@ -115,3 +115,10 @@ LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
 LLAMA_API const int32_t * llama_model_target_layer_ids(const struct llama_model * model);
 LLAMA_API uint32_t llama_model_target_layer_ids_n(const struct llama_model * model);
+LLAMA_API uint32_t llama_model_n_embd_inp_enc(const struct llama_model * model);
+LLAMA_API uint32_t llama_model_dflash_block_size(const struct llama_model * model);
+LLAMA_API uint32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
+LLAMA_API bool     llama_model_dflash_is_dspark(const struct llama_model * model);
+LLAMA_API bool     llama_model_dspark_has_confidence(const struct llama_model * model);
+LLAMA_API bool     llama_model_dspark_samples_anchor(const struct llama_model * model);
+LLAMA_API bool     llama_model_dspark_has_markov_context(const struct llama_model * model);

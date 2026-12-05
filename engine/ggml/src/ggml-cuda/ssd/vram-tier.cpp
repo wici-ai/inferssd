@@ -2233,17 +2233,29 @@ struct tier {
             std::fprintf(stderr,"[ssd_vram_host] event=probe_copy bytes=%zu us=%.0f gbs=%.2f\n",bytes,1e3*double(ms),double(bytes)/1e6/double(ms));}
     }
     // The measured lines (ssd_vram_host_costs), mutex held. The residents' call: the least-squares line of its time
-    // against its experts (the residents of a layer vary, 1 to 6 on DeepSeek); before that varies, the shape the
-    // engine has on an RTX 5090 (150 + 20 us an expert, unifybench) at the measured level. A host call runs the same
-    // engine: its own time is the residents' call, and the rest per expert, fitted through the origin (in place the
-    // transfer is in it). On a discrete GPU, the device targets this layer's jobs can take.
+    // against its experts; when the resident count has little spread (e.g. high residency near top-k), anchor the
+    // prior to a fixed GPU call-overhead estimate (~40 us) rather than a fixed per-expert slope, so slower or larger
+    // expert formats do not inflate the intercept into a phantom call cost. A host call runs the same engine: its own
+    // time is the residents' call (bounded below the measured mean host call time), and the rest per expert, fitted
+    // through the origin (in place the transfer is in it). On a discrete GPU, the device targets this layer's jobs can take.
     void costs2(ssd_vram_host_costs & c){
         c={};
         ssd_prefill_fit r;for(const auto & x:resident_calls.s)r.add(x.first,x.second);
-        double a=0,b=0;ssd_prefill_fit_line(r,150.0,20.0,a,b);
+        double a=0,b=0;
+        if(r.n>=1.0){
+            const double mean_x=r.x/r.n,mean_y=std::max(0.0,r.t/r.n);
+            const double call_prior=std::min(40.0,0.5*mean_y);
+            const double slope_prior=mean_x>0.0?std::max(0.0,mean_y-call_prior)/mean_x:20.0;
+            ssd_prefill_fit_line(r,call_prior,slope_prior,a,b);
+        }
         c.resident_call_us=a;c.resident_expert_us=b;
-        double kk=0,ky=0;for(const auto & x:host_calls.s){kk+=x.first*x.first;ky+=x.first*std::max(0.0,x.second-a);}
-        c.host_call_us=host_calls.s.empty()?0.0:a;c.host_expert_us=kk>0?ky/kk:0.0;
+        if(!host_calls.s.empty()){
+            double hy=0;for(const auto & x:host_calls.s)hy+=x.second;
+            const double mean_hy=std::max(0.0,hy/double(host_calls.s.size()));
+            const double ha=a>=mean_hy?0.5*mean_hy:a;
+            double kk=0,ky=0;for(const auto & x:host_calls.s){kk+=x.first*x.first;ky+=x.first*std::max(0.0,x.second-ha);}
+            c.host_call_us=ha;c.host_expert_us=kk>0?ky/kk:0.0;
+        }
         double mb=0,us=0;for(const auto & x:locked_copies.s){mb+=x.first;us+=x.second;}
         c.copy_us_per_mb=host_readable || !(mb>0)?0.0:us/mb;
         double pmb=0,pus=0;for(const auto & x:pageable_copies.s){pmb+=x.first;pus+=x.second;}

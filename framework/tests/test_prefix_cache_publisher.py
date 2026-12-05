@@ -244,3 +244,11 @@ def test_legacy_import_inventory_is_read_at_the_advertised_engine(
     output = capsys.readouterr().out
     listing = json.loads(output.split(f"would write {listing_url}:\n", 1)[1])
     assert listing["files"] == [{**entry, "engines": sorted([later, "b" * 40])}]
+
+
+def test_rejects_non_default_settings_prompt(publisher, tmp_path):
+    fingerprint = b"prefix-cache 1|settings=0123456789abcdef|10:abc|model|build|adapter-cache=1"
+    data = struct.pack("<III", publisher.MAGIC, publisher.VERSION, len(fingerprint))
+    data += fingerprint + struct.pack("<I", 4)
+    with pytest.raises(SystemExit, match="non-default runtime settings"):
+        publisher.prompt_metadata(tmp_path / "settings.prompt", data)

@@ -59,6 +59,11 @@ public:
 
     virtual const uint8_t * read(size_t size) = 0;
     virtual void read_to(void * dst, size_t size) = 0;
+    virtual void skip(size_t size) {
+        if (size > 0) {
+            (void) read(size);
+        }
+    }
 
     // bytes read so far
     virtual size_t n_bytes() = 0;

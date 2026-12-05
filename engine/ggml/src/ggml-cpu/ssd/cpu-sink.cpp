@@ -877,10 +877,11 @@ struct ssd_cpu_sink {
     // copies every RAM expert it runs into its working memory: about 92 GB for a 4,104-token DeepSeek V4.1 prompt on
     // a Mac.
     struct slot_import_state {
-        bool decided = false, enabled = false, report = false;
+        bool decided = false, enabled = false, persistent = false, pass_disabled = false, report = false;
         std::vector<uint8_t> imported;  // per cache entry
-        std::vector<size_t> pass;       // the entries the current pass registered
+        std::vector<size_t> pass;       // the entries the current pass registered (non-persistent backends only)
         uint64_t registered = 0, released = 0, failures = 0;
+        uint64_t pass_released_count = 0, pass_released_bytes = 0;
         double register_us = 0, release_us = 0;
     } slot_imports;
     // A diagnostic switch for A/B runs; on by default.
@@ -2411,8 +2412,11 @@ struct ssd_cpu_sink {
         vram.host_api->costs2(vram.context, &c);
         slot_imports.enabled = host_gpu_enabled && c.in_place && c.in_place_only &&
             cache.page_slots() && uintptr_t(cache.arena) % cache.page_size == 0;
-        GGML_LOG_INFO("[ssd_host_import] reason=decided enabled=%d in_place=%d in_place_only=%d stride=%zu\n",
-            int(slot_imports.enabled), int(c.in_place), int(c.in_place_only), cache.stride);
+        // Backends supporting zero-residency persistent host imports (decode host execution enabled: host_call_us > 0)
+        // keep RAM cache slots mapped until discard/teardown instead of unregistering after every prefill layer.
+        slot_imports.persistent = slot_imports.enabled && c.host_call_us > 0.0;
+        GGML_LOG_INFO("[ssd_host_import] reason=decided enabled=%d persistent=%d in_place=%d in_place_only=%d stride=%zu\n",
+            int(slot_imports.enabled), int(slot_imports.persistent), int(c.in_place), int(c.in_place_only), cache.stride);
     }
     // Ensures a RAM cache slot is persistently registered for zero-copy in-place GPU reads (decode).
     // Unregistered on slot discard (host_unlock / sink_cache::before_discard) and sink teardown (host_lock_stop).
@@ -2438,7 +2442,7 @@ struct ssd_cpu_sink {
     // finish) goes first.
     void slot_import_pass() {
         slot_import_decide();
-        if (!slot_imports.enabled) { return; }
+        if (!slot_imports.enabled || slot_imports.pass_disabled) { return; }
         slot_import_release_pass();
         auto & imported = slot_imports.imported;
         if (imported.size() != cache.entries.size()) { imported.resize(cache.entries.size(), 0); }
@@ -2452,7 +2456,7 @@ struct ssd_cpu_sink {
             if (entry < 0 || size_t(entry) >= imported.size() || imported[size_t(entry)]) { continue; }
             if (vram.register_host(cache.arena + cache.offsets[size_t(entry)], size_t(cache.slot_bytes(size_t(entry))))) {
                 imported[size_t(entry)] = 1;
-                slot_imports.pass.push_back(size_t(entry));
+                if (!slot_imports.persistent) { slot_imports.pass.push_back(size_t(entry)); }
                 ++slot_imports.registered;
             } else {
                 ++slot_imports.failures;
@@ -2461,7 +2465,8 @@ struct ssd_cpu_sink {
         slot_imports.register_us += elapsed_us(start);
         slot_imports.report = true;
     }
-    // Once the pass has finished (the lane no longer reads its slots; they are still leased): its registrations undone.
+    // Once the pass has finished (the lane no longer reads its slots; they are still leased): its registrations undone
+    // on backends whose imports consume device heap / residency budget.
     void slot_import_release_pass() {
         if (slot_imports.pass.empty()) { return; }
         const auto start = sink_clock::now();
@@ -2469,11 +2474,29 @@ struct ssd_cpu_sink {
         for (size_t entry : slot_imports.pass) {
             if (entry >= imported.size() || !imported[entry]) { continue; }  // discarded since (host_unlock)
             imported[entry] = 0;
-            if (vram.unregister_host(cache.arena + cache.offsets[entry])) { ++slot_imports.released; }
-            else { ++slot_imports.failures; }
+            if (vram.unregister_host(cache.arena + cache.offsets[entry])) {
+                ++slot_imports.released;
+                ++slot_imports.pass_released_count;
+                slot_imports.pass_released_bytes += cache.slot_bytes(entry);
+            } else {
+                ++slot_imports.failures;
+            }
         }
         slot_imports.pass.clear();
         slot_imports.release_us += elapsed_us(start);
+        // If per-pass host import + release costs more than ~30 us/MB (<33 GB/s), stop churning per-pass imports
+        // on the main thread and let the lane's double-buffered worker copy into its working buffer asynchronously.
+        if (!slot_imports.persistent && !slot_imports.pass_disabled &&
+                slot_imports.pass_released_count >= 32 && slot_imports.pass_released_bytes > 0) {
+            const double us_per_mb = (slot_imports.register_us + slot_imports.release_us) /
+                (double(slot_imports.pass_released_bytes) / 1e6);
+            if (us_per_mb > 30.0) {
+                slot_imports.pass_disabled = true;
+                GGML_LOG_INFO("[ssd_host_import] reason=slow_pass_import released=%llu bytes=%llu us_per_mb=%.1f\n",
+                    (unsigned long long) slot_imports.pass_released_count,
+                    (unsigned long long) slot_imports.pass_released_bytes, us_per_mb);
+            }
+        }
     }
     // The prompt's registrations so far, once a decode token follows it.
     void slot_import_report(const char * reason) {
@@ -4252,7 +4275,6 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         sink->vram.select_prefill_transient(
             sink->requests, *batch, sink->cache, staging_limit, sink->slots.size(),
             sink->place_table(batch->ntokens, route_bytes));
-        sink->slot_import_pass();
 
         size_t ssd_transient_count = 0;
         for (const auto & request : sink->requests) {
@@ -4357,10 +4379,6 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             if (source.cache_hit >= 0) { ++batch->ram_routes; }
             else { ++batch->ssd_routes; }
         }
-        if (ssd_transient_requests.empty()) {
-            sink->vram.launch_prefill(batch->f32_input, batch->f32_stride, batch->route_request_index,
-                batch->weights, batch->nslots, batch->ntokens, batch->activation);
-        }
         {
             std::lock_guard<std::mutex> lock(sink->io_mutex);
             sink->io_error.clear(); sink->io_cancel = false;
@@ -4368,7 +4386,9 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             if (sink->lookahead_publish(layer, !sink->io_requests.empty())) { sink->io_done = false; sink->io_job = true; }
         }
         sink->io_cv.notify_one();
-        if (streaming_ssd && !ssd_transient_requests.empty()) {
+        // Register RAM cache hits for in-place GPU reads after waking the I/O thread so drive reads overlap registration.
+        sink->slot_import_pass();
+        if (ssd_transient_requests.empty() || streaming_ssd) {
             sink->vram.launch_prefill(batch->f32_input, batch->f32_stride, batch->route_request_index,
                 batch->weights, batch->nslots, batch->ntokens, batch->activation);
         }

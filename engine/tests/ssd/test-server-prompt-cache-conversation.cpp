@@ -1326,6 +1326,105 @@ static void test_prompt_only_fast_path() {
     }
 }
 
+// ChatGPT desktop app 26.1123+ appends a per-account <recommended_plugins> block listing curated plugins not yet
+// installed. Moving it into the user-owned context data tail keeps the preceding developer context (including
+// <multi_agent_role>, <multi_agent_mode>, and Prose detail-mode sections) identical across accounts and compatible
+// with caches built without <recommended_plugins>.
+static void test_responses_recommended_plugins_move() {
+    const std::string app_ctx =
+        "<app-context>\n# Codex desktop context\n- Desktop app.\n\n"
+        "### Non-technical UI\n- The user has requested a non-technical UI.\n\n"
+        "### Inline Code Comments\n- Tight ranges.\n</app-context>";
+    const std::string permissions = "<permissions instructions>\nApproval policy is `never`.\n</permissions instructions>";
+    const std::string deferred    = "<tools>\nDeferred tool namespaces:\n- mcp__node_repl\n</tools>";
+    const std::string multi_role  = "<multi_agent_role>Primary agent.</multi_agent_role>";
+    const std::string multi_mode  = "<multi_agent_mode>Mode rules.</multi_agent_mode>";
+    const std::string rec_a =
+        "<recommended_plugins>\nHere is a list of plugins that are available but not installed.\n\n"
+        "- Alpha (alpha-plugin)\n- Beta (beta-plugin)\n</recommended_plugins>";
+    const std::string rec_b =
+        "<recommended_plugins>\nHere is a list of plugins that are available but not installed.\n\n"
+        "- Gamma (gamma-plugin)\n</recommended_plugins>";
+
+    const auto convert = [&](const std::string & rec) {
+        json dev_parts = json::array({
+            {{"type", "input_text"}, {"text", app_ctx}},
+            {{"type", "input_text"}, {"text", permissions}},
+            {{"type", "input_text"}, {"text", deferred}},
+        });
+        if (!rec.empty()) {
+            dev_parts.push_back({{"type", "input_text"}, {"text", rec}});
+        }
+        return server_chat_convert_responses_to_chatcmpl({
+            {"model", "m"},
+            {"input", json::array({
+                {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", "You are Codex."}}})}},
+                {{"role", "developer"}, {"content", dev_parts}},
+                {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", multi_role}}})}},
+                {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", multi_mode}}})}},
+                {{"role", "user"}, {"content", "hi"}},
+            })},
+        });
+    };
+
+    const json none = convert("");
+    const json with_a = convert(rec_a);
+    const json with_b = convert(rec_b);
+    const std::string ctx_a = with_a.at("messages").at(1).at("content").get<std::string>();
+    require(ctx_a.find(multi_mode) < ctx_a.find("<recommended_plugins>"),
+            "recommended_plugins moves after multi_agent_mode: " + ctx_a);
+    require(ctx_a.find("Non-technical UI") < ctx_a.find("<recommended_plugins>"),
+            "recommended_plugins moves after Prose detail-mode section: " + ctx_a);
+
+    for (const std::string & tmpl : {
+             std::string("{% for message in messages %}<|im_start|>{{ message.role }}\n"
+                         "{% if message.content is string %}{{ message.content }}{% else %}{% for part in message.content %}{{ part.text }}{% endfor %}{% endif %}"
+                         "<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"),
+             std::string("{% for message in messages %}<|turn>{{ message.role }}\n"
+                         "{% if message.content is string %}{{ message.content }}{% else %}{% for part in message.content %}{{ part.text }}{% endfor %}{% endif %}"
+                         "<turn|>\n{% endfor %}{% if add_generation_prompt %}<|turn>model\n{% endif %}"),
+         }) {
+        server_chat_params opt{};
+        opt.use_jinja          = true;
+        opt.prefill_assistant  = true;
+        opt.reasoning_format   = COMMON_REASONING_FORMAT_DEEPSEEK;
+        opt.force_pure_content = true;
+        opt.tmpls = common_chat_templates_init(/* model= */ nullptr, tmpl);
+        const auto parse = [&](json chat) {
+            std::vector<raw_buffer> files;
+            return oaicompat_chat_params_parse(chat, opt, files);
+        };
+        const json p_none = parse(none);
+        const json p_a    = parse(with_a);
+        const json p_b    = parse(with_b);
+        const json pts_none = json_value(p_none, "context_branch_points_chars", json::array());
+        const json pts_a    = json_value(p_a, "context_branch_points_chars", json::array());
+        const json pts_b    = json_value(p_b, "context_branch_points_chars", json::array());
+        require(pts_none.size() == 2 && pts_a == pts_none && pts_b == pts_none,
+                "context branch points match across none / rec_a / rec_b: " + pts_none.dump() + " | " + pts_a.dump());
+        const size_t at = pts_none.at(1).get<size_t>();
+        const std::string s_none = p_none.at("prompt").get<std::string>();
+        const std::string s_a    = p_a.at("prompt").get<std::string>();
+        const std::string s_b    = p_b.at("prompt").get<std::string>();
+        require(s_a.compare(0, at, s_none, 0, at) == 0 && s_b.compare(0, at, s_none, 0, at) == 0,
+                "prompts with/without/different recommended_plugins match up to user-data branch point");
+    }
+
+    // Also starts the user-context system message when <recommended_plugins> is the only user-context developer part.
+    const json rec_only = server_chat_convert_responses_to_chatcmpl({
+        {"model", "m"},
+        {"input", json::array({
+            {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", "You are Codex."}}})}},
+            {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", rec_a}}})}},
+            {{"role", "user"}, {"content", "hi"}},
+        })},
+    });
+    require(rec_only.at("messages").size() == 3 &&
+                rec_only.at("messages").at(0).at("content") == "You are Codex." &&
+                rec_only.at("messages").at(1).at("content") == rec_a,
+            "recommended_plugins alone splits into user context: " + rec_only.dump());
+}
+
 int main() {
     try {
         test_supersedes();
@@ -1343,6 +1442,7 @@ int main() {
         test_chatgpt_project_shares_the_context();
         test_responses_environment_date_at_end();
         test_responses_user_skills_move();
+        test_responses_recommended_plugins_move();
         test_prompt_only_fast_path();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "%s\n", e.what());

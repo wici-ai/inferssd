@@ -10,6 +10,7 @@
 
 // TODO: replace with #include "llama-ext.h" in the future
 #include "../src/llama-arch.h"
+#include "../src/llama-context.h"
 #include "../src/llama-memory-hybrid.h"
 #include "../src/llama-model.h"
 #include "../src/llama-model-loader.h"
@@ -273,6 +274,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK, uint32_t(8));
         // without this the QSA layers fall back to dense and go uncovered
         ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>(n_block, 4));
+        if (n_nextn > 0) {
+            std::vector<uint8_t> rec(n_block, 0);
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                rec[il] = ((il + 1) % 2 != 0) ? 1 : 0;
+            }
+            const LLM_KV kv(arch);
+            gguf_set_arr_data(ms.gguf_ctx, kv(LLM_KV_ATTENTION_RECURRENT_LAYERS).c_str(),
+                              GGUF_TYPE_BOOL, rec.data(), rec.size());
+        }
     }
 
     if (arch == LLM_ARCH_DEEPSEEK41) {
@@ -536,6 +546,9 @@ static bool arch_supported(const llm_arch arch) {
     }
     if (arch == LLM_ARCH_DEEPSEEK2OCR) {
         return false;
+    }
+    if (arch == LLM_ARCH_DFLASH) {
+        return false; // Paired draft model; tested end-to-end with a target in test-qwen4-dspark.
     }
 
     // FIXME some models are segfaulting with WebGPU:
@@ -1243,6 +1256,108 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
                 const bool trunc_invalid = llama_ssd_state_admit(dst.get(), 0, nullptr, truncated.data(), truncated.size(), flags) ==
                                            LLAMA_SSD_STATE_INVALID;
                 ok = ok && admitted && wrong_flags && trunc_invalid;
+            }
+
+            // Verify that a qwen4exp state saved with MTP restores identically into a non-MTP context
+            // (both full state and PARTIAL_ONLY checkpoint, and both flash-attn on/off), while a
+            // non-MTP state is rejected by an MTP context.
+            gguf_context_ptr gguf_mtp = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, n_ctx, 1);
+            auto fill_by_name = [](struct ggml_tensor * t, void * ud) {
+                uint64_t h = 1469598103934665603ULL ^ *(const size_t *) ud;
+                for (const char * p = t->name; *p; ++p) {
+                    h ^= (uint8_t) *p;
+                    h *= 1099511628211ULL;
+                }
+                size_t s = (size_t) h;
+                set_tensor_data(t, &s);
+            };
+            size_t mtp_seed = seed;
+            llama_model_params mp_base = model_params;
+            mp_base.mtp = false;
+            llama_model_params mp_mtp = model_params;
+            mp_mtp.mtp = true;
+            llama_model_ptr m_base(llama_model_init_from_user(gguf_mtp.get(), fill_by_name, &mtp_seed, mp_base));
+            llama_model_ptr m_mtp(llama_model_init_from_user(gguf_mtp.get(), fill_by_name, &mtp_seed, mp_mtp));
+            if (!m_base || !m_mtp || m_base->hparams.n_mtp != 0 || m_mtp->hparams.n_mtp != 1) {
+                throw std::runtime_error("failed to create qwen4exp base/MTP models");
+            }
+            for (const llama_flash_attn_type fa : { LLAMA_FLASH_ATTN_TYPE_ENABLED, LLAMA_FLASH_ATTN_TYPE_DISABLED }) {
+                auto make_pair_ctx = [&](llama_model * m) {
+                    llama_context_params cp = llama_context_default_params();
+                    cp.n_ctx           = n_ctx;
+                    cp.n_batch         = 512;
+                    cp.n_ubatch        = 512;
+                    cp.n_seq_max       = 1;
+                    cp.flash_attn_type = fa;
+                    cp.n_threads       = KEEP_TEST_THREADS;
+                    cp.n_threads_batch = KEEP_TEST_THREADS;
+                    llama_context_ptr c(llama_init_from_model(m, cp));
+                    if (!c) {
+                        throw std::runtime_error("failed to create qwen4exp compat context");
+                    }
+                    return c;
+                };
+                auto c_mtp_src  = make_pair_ctx(m_mtp.get());
+                auto c_mtp_dst  = make_pair_ctx(m_mtp.get());
+                auto c_base_ref = make_pair_ctx(m_base.get());
+                auto c_base_dst = make_pair_ctx(m_base.get());
+
+                decode_at(c_mtp_src.get(), tokens, pos_index, 0, 32);
+                const auto mtp_cp32 = seq_state(c_mtp_src.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                decode_at(c_mtp_src.get(), tokens, pos_index, 32, 64);
+                const auto mtp_full64 = seq_state(c_mtp_src.get(), 0, 0);
+
+                decode_at(c_base_ref.get(), tokens, pos_index, 0, 32);
+                const auto base_cp32 = seq_state(c_base_ref.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                decode_at(c_base_ref.get(), tokens, pos_index, 32, 64);
+                const auto base_full64 = seq_state(c_base_ref.get(), 0, 0);
+                const auto ref_logits  = decode_at(c_base_ref.get(), tokens, pos_index, 64, 65);
+
+                // Non-MTP admits and restores full MTP state bit-identically, producing matching logits.
+                const bool admit_full = llama_ssd_state_admit(c_base_dst.get(), 0, nullptr, mtp_full64.data(), mtp_full64.size(), 0) ==
+                                        LLAMA_SSD_STATE_ADMITTED;
+                const bool set_full   = llama_state_seq_set_data_ext(c_base_dst.get(), mtp_full64.data(), mtp_full64.size(), 0, 0) ==
+                                        mtp_full64.size();
+                const bool full_exact = seq_state(c_base_dst.get(), 0, 0) == base_full64;
+                const auto got_full_logits = decode_at(c_base_dst.get(), tokens, pos_index, 64, 65);
+                float full_max_diff = 0.0f;
+                for (size_t i = 0; i < ref_logits.size(); ++i) {
+                    full_max_diff = std::max(full_max_diff, std::fabs(got_full_logits[i] - ref_logits[i]));
+                }
+                const bool full_logits_ok = full_max_diff < 1e-5f;
+
+                // Non-MTP restores PARTIAL_ONLY MTP checkpoint (at 32), trims KV to 32, replays 32..65 -> identical logits.
+                const bool admit_cp  = llama_ssd_state_admit(c_base_dst.get(), 0, nullptr, mtp_cp32.data(), mtp_cp32.size(),
+                                                             LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == LLAMA_SSD_STATE_ADMITTED;
+                const bool set_cp    = llama_state_seq_set_data_ext(c_base_dst.get(), mtp_cp32.data(), mtp_cp32.size(), 0,
+                                                                    LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == mtp_cp32.size();
+                const bool cp_exact  = seq_state(c_base_dst.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == base_cp32;
+                const bool trimmed32 = llama_memory_seq_rm(llama_get_memory(c_base_dst.get()), 0, 32, -1);
+                decode_at(c_base_dst.get(), tokens, pos_index, 32, 64);
+                const auto got_cp_logits = decode_at(c_base_dst.get(), tokens, pos_index, 64, 65);
+                float max_diff = 0.0f;
+                for (size_t i = 0; i < ref_logits.size(); ++i) {
+                    max_diff = std::max(max_diff, std::fabs(got_cp_logits[i] - ref_logits[i]));
+                }
+                const bool cp_logits_ok = max_diff < 1e-5f;
+
+                // MTP context rejects non-MTP full and partial states.
+                const bool reject_base_full =
+                    llama_ssd_state_admit(c_mtp_dst.get(), 0, nullptr, base_full64.data(), base_full64.size(), 0) == LLAMA_SSD_STATE_INVALID &&
+                    llama_state_seq_set_data_ext(c_mtp_dst.get(), base_full64.data(), base_full64.size(), 0, 0) == 0;
+                const bool reject_base_cp =
+                    llama_ssd_state_admit(c_mtp_dst.get(), 0, nullptr, base_cp32.data(), base_cp32.size(),
+                                          LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == LLAMA_SSD_STATE_INVALID &&
+                    llama_state_seq_set_data_ext(c_mtp_dst.get(), base_cp32.data(), base_cp32.size(), 0,
+                                                 LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0;
+
+                const bool fa_ok = admit_full && set_full && full_exact && full_logits_ok &&
+                                   admit_cp && set_cp && cp_exact && trimmed32 && cp_logits_ok &&
+                                   reject_base_full && reject_base_cp;
+                printf("qwen4exp MTP->base (fa=%d): full=%d/%d full_exact=%d full_max_diff=%.3e cp=%d/%d cp_exact=%d trim=%d max_diff=%.3e reject_base=%d/%d\n",
+                       (int) fa, admit_full, set_full, full_exact, full_max_diff,
+                       admit_cp, set_cp, cp_exact, trimmed32, max_diff, reject_base_full, reject_base_cp);
+                ok = ok && fa_ok;
             }
             // Its indexer follows the bounded export. Its model graph does not keep an in-batch state.
             failures += ok ? 0 : 1;
@@ -3285,7 +3400,39 @@ static std::vector<llm_arch> get_audit_archs(const llm_arch target_arch) {
         LLM_ARCH_MINIMAX_M2,
         LLM_ARCH_STEP35,
         LLM_ARCH_OPENAI_MOE,
+        LLM_ARCH_LLAMA,
+        LLM_ARCH_QWEN3,
+        LLM_ARCH_QWEN3MOE,
+        LLM_ARCH_QWEN35,
+        LLM_ARCH_GLM4_MOE,
+        LLM_ARCH_GEMMA3,
+        LLM_ARCH_GEMMA3N,
+        LLM_ARCH_GEMMA4,
+        LLM_ARCH_MIMO2,
+        LLM_ARCH_NEMOTRON_H_MOE,
     };
+}
+
+// Explicit per-architecture bounds when all layers are offloaded to a single GPU.
+// By default tok_embd stays in host memory (1 leading CPU split + 1 GPU split = 2).
+// Gemma 3n / Gemma 4 also keep per_layer_tok_embd in host memory, hoisted into the same leading CPU split (2 splits).
+// DeepSeek-V4.1 adds 2 mid-graph host-pinned Engram lookups (DSV41_ENGRAM_LAYERS = {1, 3}),
+// each adding a GPU -> CPU -> GPU transition (2 + 2 * 2 = 6 splits).
+static int max_expected_gpu_splits(const llm_arch arch) {
+    if (arch == LLM_ARCH_DEEPSEEK41) {
+        return 2 + 2 * (int) DSV41_ENGRAM_LAYERS.size();
+    }
+    return 2;
+}
+
+static size_t max_expected_cpu_nodes(const llm_arch arch) {
+    if (arch == LLM_ARCH_DEEPSEEK41) {
+        return 1 + DSV41_ENGRAM_LAYERS.size();
+    }
+    if (arch == LLM_ARCH_GEMMA3N || arch == LLM_ARCH_GEMMA4) {
+        return 2; // tok_embd + per_layer_tok_embd
+    }
+    return 1; // tok_embd
 }
 
 static int run_decode_batch(llama_context * lctx, const std::vector<llama_token> & tokens, const uint32_t pos0) {
@@ -3339,6 +3486,8 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
 
     struct audit_state {
         ggml_backend_dev_t gpu_dev = nullptr;
+        llama_context * lctx = nullptr;
+        ggml_backend_dev_t prev_exec_dev = nullptr;
         bool active = false;
         bool dump_ops = false;
         bool saw_fa = false;
@@ -3347,6 +3496,7 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
         std::map<std::string, size_t> all_ops;
         std::map<std::string, size_t> unsupported_ops;
         std::map<std::string, size_t> unexpected_cpu_ops;
+        std::vector<std::string> split_transitions;
     };
 
     auto eval_cb = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
@@ -3357,6 +3507,17 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
         ++st->n_nodes;
         if (t->op == GGML_OP_FLASH_ATTN_EXT) {
             st->saw_fa = true;
+        }
+        ggml_backend_sched_t sched = st->lctx ? st->lctx->get_sched() : nullptr;
+        ggml_backend_t exec_backend = sched ? ggml_backend_sched_get_tensor_backend(sched, t) : nullptr;
+        ggml_backend_dev_t exec_dev = exec_backend ? ggml_backend_get_device(exec_backend) : nullptr;
+        if (!st->dump_ops && exec_dev != nullptr && st->prev_exec_dev != nullptr && exec_dev != st->prev_exec_dev) {
+            st->split_transitions.push_back(
+                std::string(ggml_backend_dev_name(st->prev_exec_dev)) + " -> " +
+                ggml_backend_dev_name(exec_dev) + " @ " + describe_node_signature(t));
+        }
+        if (exec_dev != nullptr) {
+            st->prev_exec_dev = exec_dev;
         }
         if (is_expected_cpu_node(t)) {
             ++st->n_expected_cpu;
@@ -3370,9 +3531,13 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
             ++st->unsupported_ops[describe_node_signature(t)];
             return false;
         }
-        if (t->buffer != nullptr) {
+        if (exec_dev != nullptr) {
+            if (exec_dev != st->gpu_dev) {
+                ++st->unexpected_cpu_ops[describe_node_signature(t)];
+            }
+        } else if (t->buffer != nullptr) {
             ggml_backend_dev_t assigned = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
-            if (assigned != nullptr && assigned != st->gpu_dev) {
+            if (assigned != st->gpu_dev) {
                 ++st->unexpected_cpu_ops[describe_node_signature(t)];
             }
         }
@@ -3383,9 +3548,9 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
     std::map<std::string, std::set<std::string>> global_ops;
 
     if (!dump_ops) {
-        printf("|%14s|%28s|%4s|%4s|%6s|%6s|%6s|%6s|%6s|\n",
-            "Arch", "Device", "FA", "Pass", "Nodes", "ExpCPU", "Unsup", "Split", "Status");
-        printf("|--------------|----------------------------|----|----|------|------|------|------|------|\n");
+        printf("|%14s|%28s|%4s|%4s|%6s|%6s|%6s|%6s|%9s|%6s|\n",
+            "Arch", "Device", "FA", "Pass", "Nodes", "ExpCPU", "Unsup", "CpuOp", "Splits", "Status");
+        printf("|--------------|----------------------------|----|----|------|------|------|------|---------|------|\n");
     }
 
     // Use AUTO in GPU-split mode so synthetic fixtures whose shape intentionally falls outside
@@ -3433,15 +3598,18 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
                     all_ok = false;
                     continue;
                 }
+                st.lctx = lctx.get();
 
                 for (int phase = 0; phase < 2; ++phase) {
                     const char * phase_str = phase == 0 ? "pp64" : "tg1";
+                    st.prev_exec_dev = nullptr;
                     st.saw_fa = false;
                     st.n_nodes = 0;
                     st.n_expected_cpu = 0;
                     st.all_ops.clear();
                     st.unsupported_ops.clear();
                     st.unexpected_cpu_ops.clear();
+                    st.split_transitions.clear();
                     st.active = true;
 
                     const int rc = phase == 0
@@ -3455,6 +3623,10 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
                         break;
                     }
 
+                    const int n_splits = lctx->get_sched() ? ggml_backend_sched_get_n_splits(lctx->get_sched()) : 0;
+                    const int max_splits = max_expected_gpu_splits(arch);
+                    const size_t max_exp_cpu = max_expected_cpu_nodes(arch);
+
                     const char * fa_eff = fa == LLAMA_FLASH_ATTN_TYPE_DISABLED ? "off" : (st.saw_fa ? "on" : "off*");
                     if (dump_ops) {
                         const std::string tag = std::string(llm_arch_name(arch)) + ":" + fa_req + ":" + phase_str;
@@ -3464,11 +3636,16 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
                     } else {
                         const bool fa_required = fa == LLAMA_FLASH_ATTN_TYPE_AUTO &&
                             (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_QWEN4EXP);
-                        const bool ok = st.unsupported_ops.empty() && st.unexpected_cpu_ops.empty() && (!fa_required || st.saw_fa);
+                        const bool splits_ok = n_splits >= 1 && n_splits <= max_splits;
+                        const bool exp_cpu_ok = st.n_expected_cpu <= max_exp_cpu;
+                        const bool ok = st.unsupported_ops.empty() && st.unexpected_cpu_ops.empty() &&
+                                        splits_ok && exp_cpu_ok && (!fa_required || st.saw_fa);
                         if (!ok) {
                             all_ok = false;
                         }
-                        printf("|%14s|%28s|%4s|%4s|%6zu|%6zu|%6zu|%6zu|%6s|\n",
+                        char splits_buf[32];
+                        snprintf(splits_buf, sizeof(splits_buf), "%d/%d", n_splits, max_splits);
+                        printf("|%14s|%28s|%4s|%4s|%6zu|%6zu|%6zu|%6zu|%9s|%6s|\n",
                             llm_arch_name(arch),
                             ggml_backend_dev_description(dev),
                             fa_eff,
@@ -3477,7 +3654,19 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
                             st.n_expected_cpu,
                             st.unsupported_ops.size(),
                             st.unexpected_cpu_ops.size(),
+                            splits_buf,
                             ok ? "OK" : "FAIL");
+                        if (!exp_cpu_ok) {
+                            printf("  EXP_CPU     [%s fa=%s %s]: got %zu host-pinned CPU lookups, expected <= %zu\n",
+                                llm_arch_name(arch), fa_eff, phase_str, st.n_expected_cpu, max_exp_cpu);
+                        }
+                        if (!splits_ok) {
+                            printf("  SPLIT_COUNT [%s fa=%s %s]: got %d splits, expected <= %d\n",
+                                llm_arch_name(arch), fa_eff, phase_str, n_splits, max_splits);
+                            for (const std::string & tr : st.split_transitions) {
+                                printf("    TRANSITION: %s\n", tr.c_str());
+                            }
+                        }
                         if (fa_required && !st.saw_fa) {
                             printf("  FA_FALLBACK [%s %s]: AUTO unexpectedly disabled FLASH_ATTN_EXT\n",
                                 llm_arch_name(arch), phase_str);

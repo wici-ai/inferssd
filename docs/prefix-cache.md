@@ -17,14 +17,23 @@ computes the same values up to rounding, as a GPU and a CPU do, and the server t
 them between its own prompt passes. A prefix cache is a file of a server's prompt cache on disk, whose fingerprint
 is
 
-    prefix-cache 1|<size>:<header hash>,...|<model description>|<build>|adapter-cache=1
+    prefix-cache 1|[settings=<hash>|]<size>:<header hash>,...|<model description>[|mtp=<mtp id>]|<build>|adapter-cache=1
 
-with the size and an FNV-1a hash of the header (the metadata and the tensor list) of each file the model is loaded
-from, the other files of a split model included, and the build that saved it. A server takes a file of its own prompt
-cache only from its own build, and a prefix cache from any build: it compares the fingerprint up to the build. Where
-the files are and when they were written are not in it. A
-state saved with another layout (another KV type, or flash attention on where it was off) fails to restore; the
+with the size and an FNV-1a hash of the header (the metadata and the tensor list) of each base file the model is loaded
+from, the other files of a split model included, an optional `|mtp=<mtp id>` when an MTP head is loaded, and the build
+that saved it. A server takes a file of its own prompt cache only from its own build and exact MTP head, and a prefix
+cache from any build: it compares the base model fingerprint up to `|mtp=` / `|<build>`. For `qwen4exp`, a prefix
+cache saved with an MTP head serves both MTP servers (any MTP quantization of the same base model) and non-MTP servers
+(which validate and skip the trailing MTP KV layer and hidden state in both full states and partial checkpoints); a
+prefix cache saved without MTP is not used by an MTP server. Where the files are and when they were written are not in
+it. A state saved with another layout (another KV type, or flash attention on where it was off) fails to restore; the
 server then leaves that file and processes the prefix itself.
+
+The optional `settings=<hash>|` field binds runtime settings that change computed state values: GGUF metadata
+overrides, RoPE or YaRN parameters, attention type, applied control vectors, quantized KV caches stored without
+Hadamard rotation (`LLAMA_ATTN_ROT_DISABLE`), and LongRoPE short/long factor selection. Default-settings servers omit
+the field, so existing published prefix caches keep their fingerprint. The publisher rejects files carrying
+`settings=`.
 
 Writable prompt caches keep base-model and ordinary LoRA states separate. Reuse with active LoRA requires
 matching adapter contents and exact scales. Active aLoRA states stay local to their slot, where activation
@@ -43,6 +52,13 @@ adapter recomputes the prompt. The server rejects older explicit slot files with
 whose fingerprint is the model's, and looks for a state among them as among its own cached prompts. It never writes,
 removes or evicts them, and they do not count against `--cache-disk-mib`. It reads the directory again when the
 directory changes, so a file that arrives while the server runs serves the next request.
+
+Servers without causal attention (`--attention non-causal` or non-causal models) disable prompt caching, prefix
+caches, context checkpoints, and slot reuse. States whose KV rows were moved by `--context-shift` or `--cache-reuse`
+are not saved to the prompt cache, drop invalidated checkpoints, and restrict subsequent slot reuse to rows that
+remained in place. A `--swa-full` server restoring a compact sliding-window cache validates retained sliding rows
+against the model's SWA mask and falls back to an eligible checkpoint or full prompt evaluation when required rows
+are absent.
 
 `inferssd serve` passes `<cache directory>/prefix-cache/<model>`, beside the prompt caches
 (`<cache directory>/prompts/<model>`), `<model>` being the model's first file name without the shard suffix and

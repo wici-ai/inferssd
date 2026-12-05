@@ -73,7 +73,7 @@ ENTRY = record(
         "server_sha256": TEXT,
         "characteristics_sha256": TEXT,
         "model": array(_file, minimum=1),
-        "head": _file,
+        "head": nullable(_file),
         "arguments": array(TEXT, minimum=1),
         "measured_utc": utc,
         "measurement": MEASUREMENT,
@@ -119,7 +119,7 @@ class Request:
     characteristics_sha256: str  # the machine characteristics the launch was derived from
     settings_sha256: str  # the content of the settings file the command names
     model: tuple[str, ...]  # the model's files
-    head: str  # the MTP head file the command drafts with
+    head: str  # the MTP head file the command drafts with, or "" for an embedded NextN block
     argv: tuple[str, ...]  # the server command, FLAG among its arguments
 
     def arguments(self) -> tuple[str, ...]:
@@ -175,7 +175,7 @@ def identity(request: Request) -> dict[str, Any]:
         "server_sha256": file_sha256(request.argv[0]),
         "characteristics_sha256": request.characteristics_sha256,
         "model": [[path, os.path.getsize(path)] for path in request.model],
-        "head": [request.head, os.path.getsize(request.head)],
+        "head": [request.head, os.path.getsize(request.head)] if request.head else None,
         "arguments": request.stable_arguments(),
     }
     key = hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()

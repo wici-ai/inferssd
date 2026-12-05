@@ -56,6 +56,34 @@ static void test_fit() {
     ssd_prefill_fit_line(dec, 150.0, 20.0, fixed, slope);
     check(near(slope, 45.0, 0.02) && near(fixed, 350.0, 0.02), "moderate-variance decode fit has negligible prior bias");
 
+    // High-residency low-spread decode calls on slow/large-expert Vulkan devices (true ~145 + 50*k):
+    // anchoring the prior to fixed call overhead (~120 us) prevents pinning slope at 20 us and dumping
+    // the excess per-expert cost into a phantom ~400 us intercept, while wide spreads still recover OLS.
+    auto fit_anchored = [](const ssd_prefill_fit & s_in, double call_cap, double & out_fixed, double & out_slope) {
+        const double mean_x = s_in.x / s_in.n;
+        const double mean_y = std::max(0.0, s_in.t / s_in.n);
+        const double call_prior = std::min(call_cap, 0.5 * mean_y);
+        const double slope_prior = mean_x > 0.0 ? std::max(0.0, mean_y - call_prior) / mean_x : 20.0;
+        ssd_prefill_fit_line(s_in, call_prior, slope_prior, out_fixed, out_slope);
+    };
+    ssd_prefill_fit vk_const8;
+    for (int i = 0; i < 64; ++i) { vk_const8.add(8.0, 145.0 + 50.0 * 8.0); }
+    fit_anchored(vk_const8, 120.0, fixed, slope);
+    check(near(fixed, 120.0, 1e-6) && near(slope, (545.0 - 120.0) / 8.0, 1e-6),
+        "data-anchored fixed-overhead prior prevents phantom intercept on constant high-residency decode");
+
+    ssd_prefill_fit vk_narrow78;
+    for (int i = 0; i < 64; ++i) { const double x = (i % 5 == 0) ? 7.0 : 8.0; vk_narrow78.add(x, 145.0 + 50.0 * x); }
+    fit_anchored(vk_narrow78, 120.0, fixed, slope);
+    check(fixed >= 115.0 && fixed <= 155.0 && slope >= 48.0 && slope <= 55.0,
+        "data-anchored fixed-overhead prior tracks narrow high-residency decode slope");
+
+    ssd_prefill_fit vk_spread;
+    for (int i = 0; i < 64; ++i) { const double x = 1.0 + (i % 8); vk_spread.add(x, 145.0 + 50.0 * x); }
+    fit_anchored(vk_spread, 120.0, fixed, slope);
+    check(near(fixed, 145.0, 0.02) && near(slope, 50.0, 0.02),
+        "data-anchored fixed-overhead prior vanishes under wide decode spread");
+
     // The drive's line per layer, read time against MB: 40 warm-up layers of ~190 MB and big layers of ~4.6 GB, a 12 ms
     // queue fill and drain per layer at 7.2 GB/s. The ratio of the sums would give 6.7 GB/s; the line keeps the rate.
     ssd_prefill_fit drive;

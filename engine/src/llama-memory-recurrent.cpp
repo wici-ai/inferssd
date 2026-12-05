@@ -22,6 +22,8 @@
 
 
 
+static constexpr uint32_t RECR_STATE_MTP_SHIFT = 8;
+
 llama_memory_recurrent::llama_memory_recurrent(
         const llama_model & model,
                 ggml_type   type_r,
@@ -30,7 +32,7 @@ llama_memory_recurrent::llama_memory_recurrent(
                  uint32_t   mem_size,
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
-    const layer_filter_cb & filter) : hparams(model.hparams), n_seq_max(n_seq_max) {
+    const layer_filter_cb & filter) : arch(model.arch), hparams(model.hparams), n_seq_max(n_seq_max) {
     const int32_t n_layer = hparams.n_layer;
 
     head = 0;
@@ -852,6 +854,81 @@ void llama_memory_recurrent::state_admit(const llama_state_rows & rows, llama_se
     }
 }
 
+uint32_t llama_memory_recurrent::n_mtp_states() const {
+    uint32_t n = 0;
+    for (const auto * h : h_l) {
+        if (h != nullptr) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+bool llama_memory_recurrent::can_skip_mtp_state(uint32_t saved_n_mtp) const {
+    return arch == LLM_ARCH_QWEN4EXP && n_mtp_states() == 0 && saved_n_mtp == 1 && hparams.n_embd_h() > 0;
+}
+
+void llama_memory_recurrent::state_check_data(llama_state_format_reader & io, uint32_t cell_count) const {
+    const uint32_t s_trans_header = io.next_u32();
+    if ((s_trans_header & 0xFFu) != 0) {
+        throw std::runtime_error("incompatible s transposition");
+    }
+    const uint32_t saved_n_mtp = s_trans_header >> RECR_STATE_MTP_SHIFT;
+    const uint32_t own_n_mtp   = n_mtp_states();
+    const bool     skip_mtp    = saved_n_mtp != own_n_mtp && can_skip_mtp_state(saved_n_mtp);
+    if (saved_n_mtp != own_n_mtp && !skip_mtp) {
+        throw std::runtime_error("mismatched MTP hidden state count");
+    }
+
+    const uint32_t n_layer = hparams.n_layer;
+    io.write(&n_layer, sizeof(n_layer));
+
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if (r_l[il] == nullptr) continue;
+
+        const int32_t r_type_i = (int32_t) r_l[il]->type;
+        io.write(&r_type_i, sizeof(r_type_i));
+
+        const uint64_t r_size_row = ggml_row_size(r_l[il]->type, hparams.n_embd_r());
+        io.write(&r_size_row, sizeof(r_size_row));
+
+        io.write_tensor(nullptr, 0, size_t(cell_count) * r_size_row);
+
+        if (p_l[il] != nullptr) {
+            const uint64_t p_size_row = ggml_row_size(p_l[il]->type, hparams.ple_conv_state());
+            io.write(&p_size_row, sizeof(p_size_row));
+            io.write_tensor(nullptr, 0, size_t(cell_count) * p_size_row);
+        }
+    }
+
+    if (skip_mtp) {
+        const uint64_t h_size_row = ggml_row_size(GGML_TYPE_F32, hparams.n_embd_h());
+        for (uint32_t i = 0; i < saved_n_mtp; ++i) {
+            io.write(&h_size_row, sizeof(h_size_row));
+            io.write_tensor(nullptr, 0, size_t(cell_count) * h_size_row);
+        }
+    } else {
+        for (const auto * h : h_l) {
+            if (h == nullptr) continue;
+            const uint64_t h_size_row = h->nb[1];
+            io.write(&h_size_row, sizeof(h_size_row));
+            io.write_tensor(nullptr, 0, size_t(cell_count) * h_size_row);
+        }
+    }
+
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if (s_l[il] == nullptr) continue;
+
+        const int32_t s_type_i = (int32_t) s_l[il]->type;
+        io.write(&s_type_i, sizeof(s_type_i));
+
+        const uint64_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+        io.write(&s_size_row, sizeof(s_size_row));
+
+        io.write_tensor(nullptr, 0, size_t(cell_count) * s_size_row);
+    }
+}
+
 void llama_memory_recurrent::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
     GGML_UNUSED(flags);
     const uint32_t count = io.next_u32();
@@ -860,7 +937,7 @@ void llama_memory_recurrent::state_check(llama_state_format_reader & io, llama_s
     }
     io.note_rows(this, count);
     io.cells(count, 0, 0);
-    state_write_data(io, { { 0, count } });
+    state_check_data(io, count);
 }
 
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
@@ -1124,10 +1201,11 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
 void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
                                               const std::vector<ggml_tensor *> & r, const std::vector<ggml_tensor *> & s) const {
     const uint32_t s_trans = 0;
+    const uint32_t s_trans_header = (s_trans ? 1u : 0u) | (n_mtp_states() << RECR_STATE_MTP_SHIFT);
     const uint32_t n_layer = hparams.n_layer;
 
-    io.write(&s_trans, sizeof(s_trans));
-    io.write(&n_layer,   sizeof(n_layer));
+    io.write(&s_trans_header, sizeof(s_trans_header));
+    io.write(&n_layer,        sizeof(n_layer));
 
     // Iterate and write all the R tensors first, each row is a cell
     // Get whole range at a time
@@ -1322,10 +1400,10 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
 }
 
 bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell_count) {
-    uint32_t s_trans;
+    uint32_t s_trans_header;
     uint32_t n_layer;
-    io.read_to(&s_trans, sizeof(s_trans));
-    io.read_to(&n_layer, sizeof(n_layer));
+    io.read_to(&s_trans_header, sizeof(s_trans_header));
+    io.read_to(&n_layer,        sizeof(n_layer));
 
     if (n_layer != hparams.n_layer) {
         LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, hparams.n_layer);
@@ -1335,8 +1413,16 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         LLAMA_LOG_ERROR("%s: not enough cells in kv cache to restore state (%u > %u)\n", __func__, cell_count, size);
         return false;
     }
-    if (false != (bool) s_trans) {
+    const uint32_t s_trans     = s_trans_header & 1u;
+    const uint32_t saved_n_mtp = s_trans_header >> RECR_STATE_MTP_SHIFT;
+    if ((s_trans_header & 0xFEu) != 0 || false != (bool) s_trans) {
         LLAMA_LOG_ERROR("%s: incompatible s transposition\n", __func__);
+        return false;
+    }
+    const uint32_t own_n_mtp = n_mtp_states();
+    const bool     skip_mtp  = saved_n_mtp != own_n_mtp && can_skip_mtp_state(saved_n_mtp);
+    if (saved_n_mtp != own_n_mtp && !skip_mtp) {
+        LLAMA_LOG_ERROR("%s: mismatched MTP hidden state count (%u instead of %u)\n", __func__, saved_n_mtp, own_n_mtp);
         return false;
     }
 
@@ -1383,17 +1469,32 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
 
     }
 
-    for (auto * h : h_l) {
-        if (h == nullptr) continue;
-        uint64_t h_size_row_ref;
-        io.read_to(&h_size_row_ref, sizeof(h_size_row_ref));
-        const size_t h_size_row = h->nb[1];
-        if (h_size_row != h_size_row_ref) {
-            LLAMA_LOG_ERROR("%s: mismatched MTP hidden state row size (%zu != %zu)\n", __func__, h_size_row, (size_t) h_size_row_ref);
-            return false;
+    if (skip_mtp) {
+        const size_t h_size_row = ggml_row_size(GGML_TYPE_F32, hparams.n_embd_h());
+        for (uint32_t i = 0; i < saved_n_mtp; ++i) {
+            uint64_t h_size_row_ref;
+            io.read_to(&h_size_row_ref, sizeof(h_size_row_ref));
+            if (h_size_row != h_size_row_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched trailing MTP hidden state row size (%zu != %zu)\n", __func__, h_size_row, (size_t) h_size_row_ref);
+                return false;
+            }
+            if (cell_count) {
+                io.skip(size_t(cell_count) * h_size_row);
+            }
         }
-        if (cell_count) {
-            ggml_backend_tensor_set(h, io.read(cell_count * h_size_row), head * h_size_row, cell_count * h_size_row);
+    } else {
+        for (auto * h : h_l) {
+            if (h == nullptr) continue;
+            uint64_t h_size_row_ref;
+            io.read_to(&h_size_row_ref, sizeof(h_size_row_ref));
+            const size_t h_size_row = h->nb[1];
+            if (h_size_row != h_size_row_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched MTP hidden state row size (%zu != %zu)\n", __func__, h_size_row, (size_t) h_size_row_ref);
+                return false;
+            }
+            if (cell_count) {
+                ggml_backend_tensor_set(h, io.read(cell_count * h_size_row), head * h_size_row, cell_count * h_size_row);
+            }
         }
     }
 

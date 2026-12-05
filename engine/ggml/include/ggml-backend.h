@@ -40,6 +40,7 @@ extern "C" {
     GGML_API size_t                ggml_backend_buft_get_max_size  (ggml_backend_buffer_type_t buft);
     GGML_API size_t                ggml_backend_buft_get_alloc_size(ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor);
     GGML_API bool                  ggml_backend_buft_is_host       (ggml_backend_buffer_type_t buft);
+    GGML_API bool                  ggml_backend_buft_is_host_accessible(ggml_backend_buffer_type_t buft);
     GGML_API ggml_backend_dev_t    ggml_backend_buft_get_device    (ggml_backend_buffer_type_t buft);
 
     //
@@ -63,6 +64,7 @@ extern "C" {
     GGML_API size_t                         ggml_backend_buffer_get_alloc_size(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor);
     GGML_API void                           ggml_backend_buffer_clear         (ggml_backend_buffer_t buffer, uint8_t value);
     GGML_API bool                           ggml_backend_buffer_is_host       (ggml_backend_buffer_t buffer);
+    GGML_API bool                           ggml_backend_buffer_is_host_accessible(ggml_backend_buffer_t buffer);
     GGML_API void                           ggml_backend_buffer_set_usage     (ggml_backend_buffer_t buffer, enum ggml_backend_buffer_usage usage);
     GGML_API enum ggml_backend_buffer_usage ggml_backend_buffer_get_usage     (ggml_backend_buffer_t buffer);
     GGML_API bool                           ggml_backend_tensor_is_ssd_kv     (const struct ggml_tensor * tensor);
@@ -411,6 +413,12 @@ extern "C" {
     // asynchronously while the CPU split runs. Enabled by default; callers whose CPU ops also dispatch
     // work onto the same GPU (such as a VRAM residency tier) can disable it to avoid queue contention.
     GGML_API void                 ggml_backend_sched_set_cpu_gpu_overlap(ggml_backend_sched_t sched, bool enable);
+
+    // Allow GGML_TENSOR_FLAG_INPUT tensors (when n_copies == 1) to be allocated directly in a
+    // host-accessible unified-memory GPU compute buffer instead of staging through a host copy.
+    // Callers enabling this must ensure prior async computes have synchronized before overwriting
+    // graph inputs.
+    GGML_API void                 ggml_backend_sched_set_uma_input_zero_copy(ggml_backend_sched_t sched, bool enable);
 
     //
     // Meta backend

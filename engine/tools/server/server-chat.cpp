@@ -68,11 +68,12 @@ static std::string join_texts(const std::vector<std::string> & texts) {
 // Whether a part of Codex's leading developer messages depends on the user, the computer or the session rather than
 // on the app: its display mode and the folders it may write (app-context), the skills and plugins installed and the
 // account's (skills_instructions), the sandbox and approval settings and the commands approved
-// (permissions instructions), the mode the user chose (collaboration_mode) and the tools the account defers (tools).
+// (permissions instructions), the mode the user chose (collaboration_mode), the tools the account defers (tools), and
+// the plugins not yet installed on the account (recommended_plugins).
 // The app's instructions before the first of them are the same for every user of an app version.
 static bool responses_user_context(const std::string & text) {
     static const char * const tags[] = { "<app-context>", "<skills_instructions>", "<permissions instructions>",
-                                         "<collaboration_mode>", "<tools>" };
+                                         "<collaboration_mode>", "<tools>", "<recommended_plugins>" };
     const size_t start = text.find_first_not_of(" \t\r\n");
     if (start == std::string::npos) {
         return false;
@@ -397,7 +398,8 @@ static void responses_unify_system_skills(std::string & text, const server_app_m
 
 // Takes out of the user's context the data that grows as the user works and returns it, to go at the context's end:
 // the command prefixes the user approved (a list at the end of the permission instructions, one more each time the
-// user allows a command for good) and the tools the account defers (a part of its own). The sections the ChatGPT
+// user allows a command for good), the tools the account defers (a part of its own) and the plugins recommended to the
+// account (<recommended_plugins>, a part of its own). The sections the ChatGPT
 // desktop app adds to its app context when the user picks the detail mode Prose rather than Commands go there too,
 // first: Non-technical UI and Writing blocks, which say how to talk to the user and refer to nothing around them. The
 // section it adds to a chat outside a project, Projectless Chat, which says where that chat keeps its files, opens
@@ -497,7 +499,9 @@ static std::vector<std::string> responses_move_context_data(std::vector<std::str
     }
     for (auto it = context_texts.begin(); it != context_texts.end();) {
         const size_t start = it->find_first_not_of(" \t\r\n");
-        if (start != std::string::npos && it->compare(start, 33, "<tools>\nDeferred tool namespaces:") == 0) {
+        if (start != std::string::npos &&
+                (it->compare(start, 33, "<tools>\nDeferred tool namespaces:") == 0 ||
+                 it->compare(start, 21, "<recommended_plugins>") == 0)) {
             data.push_back(*it);
             it = context_texts.erase(it);
         } else {

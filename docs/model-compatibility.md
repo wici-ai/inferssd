@@ -5,8 +5,8 @@
 
 | InferSSD entry point | Supported models |
 | --- | --- |
-| Download with `inferssd cli -hf` or `inferssd serve -hf` | DeepSeek-V4.1-Flash-1017, Muse-Spark-Open, Qwen3.6-35B-A3B, Qwen3.8 Flash Next and Gemma 4 E4B. The [download catalog](../framework/src/inferssd/app/catalog.py) specifies the repository and the single tested quantization accepted by `-hf` for each. |
-| Stream routed MoE experts from SSD | DeepSeek-V4.1 (`deepseek41`), Muse Spark (`muse-spark`), Qwen3.6-35B-A3B (`qwen35moe`), Qwen3.8 Flash Next (`qwen4exp`) and Kimi K3 text (`kimi-k3`). This path requires separate up, gate and down expert weights in a layout and quantization the executor accepts. [SSD expert adapters](../engine/src/ssd/model-adapter.cpp) |
+| Download with `inferssd cli -hf` or `inferssd serve -hf` | DeepSeek-V4.1-Flash-1017, Muse-Spark-Open, Qwen3.6-35B-A3B, Qwen3.8 Flash Next, Qwen4-35B-A3B and Gemma 4 E4B. The [download catalog](../framework/src/inferssd/app/catalog.py) specifies the repository and the single tested quantization accepted by `-hf` for each. |
+| Stream routed MoE experts from SSD | DeepSeek-V4.1 (`deepseek41`), Muse Spark (`muse-spark`), Qwen3.6-35B-A3B (`qwen35moe`), Qwen3.8 Flash Next and Qwen4-35B-A3B text (`qwen4exp`) and Kimi K3 text (`kimi-k3`). This path requires separate up, gate and down expert weights in a layout and quantization the executor accepts. [SSD expert adapters](../engine/src/ssd/model-adapter.cpp) |
 | Open a local GGUF with `inferssd cli -m` or `inferssd serve -m` | For a split GGUF, pass the first shard. A dense decoder can run without a model profile. When the launcher detects separate routed expert weights, it uses the SSD expert path and requires a supported profile and adapter. For example, `inferssd-server -m` can run a `qwen3moe` model directly using its native graph and in-memory experts. [Launcher rules](../framework/src/inferssd/launch/typed.py) |
 
 ## Native GGUF model families
@@ -37,4 +37,4 @@ The comparison uses InferSSD [`c4dcdb2`](https://github.com/wici-ai/inferssd/tre
 
 ## Multimodal models
 
-The native server accepts a matching projector GGUF with `--mmproj`. Supported image-input families include LLaVA 1.5/1.6, MiniCPM-V, Pixtral, InternVL 2.5/3, Qwen2-VL, Qwen2.5-VL, Qwen3-VL, LFM2-VL and the vision-capable Gemma 3/4 variants. Supported audio-input families include Ultravox 0.5, Voxtral Mini, Qwen2-Audio, Qwen3-ASR and Gemma 4 E2B/E4B. Qwen2.5-Omni supports image and audio input. [InferSSD projector dispatch](../engine/tools/mtmd/clip.cpp) · [llama.cpp multimodal model list](https://github.com/ggml-org/llama.cpp/blob/08dc1cea9e96f2f6fab5ba0dcb29d5f2b802090d/docs/multimodal.md#pre-quantized-models)
+The native server accepts a matching projector GGUF with `--mmproj`. Supported image-input families include LLaVA 1.5/1.6, MiniCPM-V, Pixtral, InternVL 2.5/3, Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen4-35B-A3B (F16 projector), LFM2-VL and the vision-capable Gemma 3/4 variants. Supported audio-input families include Ultravox 0.5, Voxtral Mini, Qwen2-Audio, Qwen3-ASR and Gemma 4 E2B/E4B. Qwen2.5-Omni supports image and audio input. [InferSSD projector dispatch](../engine/tools/mtmd/clip.cpp) · [llama.cpp multimodal model list](https://github.com/ggml-org/llama.cpp/blob/08dc1cea9e96f2f6fab5ba0dcb29d5f2b802090d/docs/multimodal.md#pre-quantized-models)

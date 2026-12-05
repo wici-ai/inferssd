@@ -19,10 +19,15 @@
 //  - explicit reserve: vram.reserve_mib on unified memory, which reserves the same DRAM.
 // The GPU tier of a unified device receives the floor and keeps it, with the RAM cache's uncommitted slots, free.
 //
-// On unified memory MemAvailable also moves with nothing allocated: it keeps back the zones' low watermarks, and the
-// kernel boosts them after fragmenting allocations by up to 1.5 times the high watermark (budget-linux.h).
-// Whoever takes memory up to the floor (the tier's growth, an allocation outside the caches) counts MemAvailable as
-// it reads at the full boost, so that the boost coming back cannot take MemAvailable under the floor.
+// MemAvailable also overstates memory safely allocatable before global OOM in two Linux kernel ways (budget-linux.h):
+//  - CmaFree is counted inside NR_FREE_PAGES (and thus MemAvailable), yet unmovable allocations (page tables, vmalloc,
+//    GPU VM/HMM driver structures) cannot allocate from CMA.
+//  - Watermark boosts raise every zone's min/low/high watermarks by up to 1.5 times its unboosted high watermark after
+//    fragmenting allocations: this reduces MemAvailable's reclaimable terms and pushes min_wmark_pages above the
+//    unboosted high watermark that totalreserve_pages deducted.
+// Whoever takes memory up to the floor (the RAM cache's sizing/load/regrow/admissions, the GPU tier's growth, an
+// allocation outside the caches) counts MemAvailable less CmaFree and at the full watermark boost, on both unified
+// and discrete Linux hosts (whenever the system term binds, e.g. MemoryMax == MemTotal).
 //
 // A prefill reads rows of weights by index straight from the model's file mapping (token embeddings, DeepSeek-V4.1's
 // Engram tables): their pages come into the page cache while it runs, charged to the cgroup, and they must stay there
@@ -149,20 +154,29 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
         return true;
     }
 
-    // MemAvailable from /proc/meminfo.
+    // MemAvailable less CmaFree from /proc/meminfo text.
+    static bool usable_memory_available(const std::string & text, uint64_t & bytes) {
+        if (!field(text, "MemAvailable", bytes)) { return false; }
+        const uint64_t cma = ssd_memory_boost::cma_free(text);
+        bytes -= std::min(bytes, cma);
+        return true;
+    }
+    // MemAvailable less CmaFree from /proc/meminfo.
     bool memory_available(uint64_t & bytes) const {
         std::string text;
-        return get("/proc/meminfo", text) && field(text, "MemAvailable", bytes);
+        return get("/proc/meminfo", text) && usable_memory_available(text, bytes);
     }
-    // Unified memory: MemAvailable as it reads at every zone's largest watermark boost, from the same /proc/meminfo,
-    // and what that keeps back (headroom); elsewhere MemAvailable. An unreadable /proc/zoneinfo or boost factor keeps
-    // nothing back.
+    // MemAvailable less CmaFree as it reads at every zone's largest watermark boost (including boosted min-watermark
+    // excess above unboosted WMARK_HIGH), from the same /proc/meminfo, and what that keeps back (headroom). Applies
+    // on both unified and discrete Linux hosts. An unreadable /proc/zoneinfo or boost factor keeps nothing extra back.
     bool memory_available_at_full_boost(uint64_t & bytes, uint64_t & headroom) const {
         std::string text, zones, factor;
         headroom = 0;
-        if (!get("/proc/meminfo", text) || !field(text, "MemAvailable", bytes)) { return false; }
-        if (unified && get("/proc/zoneinfo", zones) && get("/proc/sys/vm/watermark_boost_factor", factor)) {
-            headroom = std::min(bytes, ssd_memory_boost::headroom(text, zones, factor, page_size));
+        if (!get("/proc/meminfo", text) || !usable_memory_available(text, bytes)) { return false; }
+        if (get("/proc/zoneinfo", zones) && get("/proc/sys/vm/watermark_boost_factor", factor)) {
+            const uint64_t drop = ssd_memory_boost::headroom(text, zones, factor, page_size);
+            const uint64_t excess = ssd_memory_boost::min_watermark_excess(text, zones, factor, page_size);
+            headroom = std::min(bytes, ssd::host::add(drop, excess));
         }
         bytes -= headroom;
         return true;

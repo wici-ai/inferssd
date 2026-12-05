@@ -79,12 +79,14 @@ public:
         kv_base->set_commit(commit);
         kv_swa ->set_commit(commit);
     }
-    bool set_kv_spill(const std::string & directory, uint32_t resident,
-                      const std::function<void(bool)> & synchronize) override {
-        return kv_base->set_kv_spill(directory, resident, synchronize) &&
-               kv_swa->set_kv_spill(directory, resident, synchronize);
+    bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override {
+        return kv_base->set_kv_spill(budget) &&
+               kv_swa->set_kv_spill(budget);
     }
     bool can_spill() const override { return kv_base->can_spill() && kv_swa->can_spill(); }
+    bool spill_one_device_layer() override {
+        return kv_base->spill_one_device_layer() || kv_swa->spill_one_device_layer();
+    }
     std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override {
         auto result = kv_base->kv_stage_bytes();
         for (const auto & [device, bytes] : kv_swa->kv_stage_bytes()) {
