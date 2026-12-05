@@ -856,6 +856,7 @@ struct ggml_backend_sched {
     struct ggml_cgraph * prepared_graph;
     uint64_t prepared_uid;
     bool prepared_reserved;
+    bool prepared_needs_realloc[GGML_SCHED_MAX_BACKENDS];
     // the first pre-allocated tensor the last split could not place: no backend of its buffer runs its op
     const struct ggml_tensor * unplaceable;
 
@@ -2188,10 +2189,11 @@ static void ggml_backend_sched_kv_adjust_sizes(ggml_backend_sched_t sched, size_
     }
 }
 
-static void ggml_backend_sched_kv_alloc_and_bind(ggml_backend_sched_t sched) {
+static bool ggml_backend_sched_kv_alloc_and_bind(ggml_backend_sched_t sched) {
     if (!sched->kv_stream) {
-        return;
+        return false;
     }
+    bool changed = false;
     for (int b = 0; b < sched->n_backends - 1; ++b) {
         auto & kv_b = sched->kv_stream->backends[b];
         if (kv_b.groups.empty() || kv_b.ring_bound) {
@@ -2263,8 +2265,11 @@ static void ggml_backend_sched_kv_alloc_and_bind(ggml_backend_sched_t sched) {
             kv_b.slot_stride      = 0;
             kv_b.needed_ring_size = 0;
             kv_b.has_ready_after  = false;
+        } else {
+            changed = true;
         }
     }
+    return changed;
 }
 
 static void ggml_sched_kv_capture_set_rows(ggml_sched_kv_item & item, const struct ggml_tensor * W) {
@@ -4011,6 +4016,7 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     ggml_backend_sched_kv_clear_plan(sched);
     sched->prepared_graph = nullptr;
     sched->prepared_reserved = false;
+    memset(sched->prepared_needs_realloc, 0, sizeof(sched->prepared_needs_realloc));
     sched->is_split = false;
     if (sched->ssd_hooks) { sched->ssd_hooks->reset(sched->ssd_userdata); }
 
@@ -4093,7 +4099,9 @@ bool ggml_backend_sched_prepare_graph(ggml_backend_sched_t sched, struct ggml_cg
         if (sched->prepared_graph) { ggml_backend_sched_reset(sched); }
         return false;
     }
-    ggml_backend_sched_synchronize(sched);
+    if (sched->n_copies > 1) {
+        ggml_backend_sched_synchronize(sched);
+    }
     // Copies are selected before the sole split and stay fixed through compute.
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
@@ -4101,12 +4109,23 @@ bool ggml_backend_sched_prepare_graph(ggml_backend_sched_t sched, struct ggml_cg
     if (!ggml_backend_sched_placed(sched)) {
         return false;
     }
-    ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph,
-        sched->node_backend_ids, sched->leaf_backend_ids, sizes);
+    memset(sched->prepared_needs_realloc, 0, sizeof(sched->prepared_needs_realloc));
+    ggml_gallocr_probe_n_size(sched->galloc, &sched->graph,
+        sched->node_backend_ids, sched->leaf_backend_ids, sizes, sched->prepared_needs_realloc);
     ggml_backend_sched_kv_adjust_sizes(sched, sizes);
     sched->prepared_graph = graph;
     sched->prepared_uid = graph->uid;
     return true;
+}
+
+bool ggml_backend_sched_prepared_needs_realloc(ggml_backend_sched_t sched, ggml_backend_t backend) {
+    GGML_ASSERT(sched);
+    if (!sched->prepared_graph || !backend) {
+        return false;
+    }
+    const int backend_index = ggml_backend_sched_backend_id(sched, backend);
+    GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
+    return sched->prepared_needs_realloc[backend_index];
 }
 
 static bool ggml_backend_sched_is_prepared(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
@@ -4119,9 +4138,19 @@ bool ggml_backend_sched_reserve_prepared(ggml_backend_sched_t sched, struct ggml
         if (sched->prepared_graph) { ggml_backend_sched_reset(sched); }
         return false;
     }
-    ggml_backend_sched_kv_alloc_and_bind(sched);
-    bool galloc_ok = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+    const bool kv_changed = ggml_backend_sched_kv_alloc_and_bind(sched);
+    bool any_realloc = kv_changed;
+    for (int b = 0; b < sched->n_backends && !any_realloc; ++b) {
+        any_realloc = sched->prepared_needs_realloc[b];
+    }
+    if (any_realloc) {
+        ggml_backend_sched_synchronize(sched);
+    }
+    bool galloc_ok = kv_changed
+        ? ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)
+        : ggml_gallocr_alloc_reserved(sched->galloc);
     if (!galloc_ok && ggml_backend_sched_kv_unbind_and_free_rings(sched)) {
+        ggml_backend_sched_synchronize(sched);
         galloc_ok = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
     }
     if (!galloc_ok || !ggml_backend_sched_reserve_backend_scratch(sched)) {

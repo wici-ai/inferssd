@@ -67,6 +67,8 @@ struct llama_context {
     void sched_reserve();
     // The scheduler and its graphs dropped, a new one reserved on the next sched_reserve().
     void drop_scheduler();
+    uint64_t sched_compute_bytes() const;
+    bool shrink_idle_compute_buffers();
     // A new scheduler and graph results holding graphs of up to `max_nodes` nodes, nothing reserved yet.
     void make_scheduler(size_t max_nodes);
     // A stand-in graph of `ubatch` tokens over `horizon` positions reserved in a new scheduler: false, and none, when it
@@ -380,9 +382,13 @@ private:
     llama_dense_stream_meter dense_stream;
     bool cpu_prefill_actual_shape_enabled = false;
     bool cpu_prefill_actual_shape_active = false;
+    bool cpu_prefill_compute_retained = false;
+    bool cpu_prefill_used_sink = false;
+    bool in_reserve_compute_graph = false;
     bool cpu_prefill_output_sizing_enabled = false;
     uint32_t cpu_prefill_configured_ubatch = 0;
     uint32_t cpu_prefill_selected_ubatch = 0;
+    uint32_t cpu_prefill_buffer_ubatch = 0;
     uint32_t cpu_prefill_graph_granularity = 1;
     // The names of the decode graph's nodes the scheduler runs on a GPU, and nowhere else: a prompt's graph has to run
     // them on the GPU as well (reserve_compute_graph).

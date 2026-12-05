@@ -6090,7 +6090,12 @@ static bool ggml_backend_cuda_graph_reserve(ggml_backend_t backend, ggml_cgraph 
 
     ggml_cuda_pool & pool = cuda_ctx->pool();
     const void * base = pool.base();
+    const size_t aligned_size = ggml_cuda_pool_alloc_size(size);
     const size_t held = pool.capacity();
+    const bool pool_ready = held != SIZE_MAX && (held == aligned_size || (cuda_ctx->pool_hold && held > aligned_size));
+    if (!pool_ready) {
+        ggml_backend_cuda_synchronize(backend);
+    }
     if (!pool.reserve(size, cuda_ctx->pool_hold)) {
         return false;
     }
