@@ -647,3 +647,157 @@ def test_gpu_homed_probe_with_zero_sink_ms_does_not_double_count_experts(tmp_pat
     assert note.startswith("draft head: loaded; ")
     assert "routed experts homed natively on GPU and included in measured step times" in note
     assert "against 14.40 ms without it" in note
+
+
+@linux_launch
+def test_target_gpu_homed_with_cpu_sink_draft_layer_charges_full_draft_step(tmp_path):
+    # Target layers 0..L-1 ran natively on GPU (rows[*].sink_ms == 0), while the tail MTP draft
+    # layer ran on the CPU sink (draft.sink_ms > 0). Launch selection must charge draft.ms
+    # (dense_ms + sink_ms) rather than dropping draft.sink_ms and falsely admitting a slow head.
+    mixed_probe = {
+        "version": 1,
+        "steps": 8,
+        "rows": [
+            {"rows": i + 1, "ms": ms, "sink_ms": 0.0, "dense_ms": ms}
+            for i, ms in enumerate((14.4, 16.7, 20.8, 23.4))
+        ],
+        "draft": {"ms": 18.0, "sink_ms": 16.0, "dense_ms": 2.0},
+    }
+    inputs, spec, adapter, out, head = flash_launch(tmp_path, measured=mixed_probe)
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and "--spec-type" not in result.argv and head not in result.argv
+    note = line["strategy"]["notes"][-1]
+    assert note.startswith(f"draft head: {head} left out; ")
+    assert "and of a draft 18.00" in note
+    assert "draft step includes its CPU-sink routed experts" in note
+
+
+def test_gpu_homed_kept_measurement_avoids_double_counting_and_skips_spilled_budgets(tmp_path):
+    import copy
+
+    gib = 1 << 30
+    qwen4 = next(m for m in catalog.MODELS if "Qwen4-35B-A3B" in m.repo)
+    mac48 = copy.deepcopy(MAC)
+    mac48["memory"]["total_bytes"] = 48 * gib
+    drive = mac48["storage"][0]["drive_key"]
+    cpus = tuple(row["id"] for row in mac48["cpu"]["logical"])
+
+    # Resident 48 GiB budget: measured GPU-homed step (14.66 ms) must not add CPU experts on top.
+    fit_est = decode_estimate(
+        mac48,
+        qwen4.facts,
+        qwen4.dense_read_bytes,
+        RuntimeFacts(cpus, (), 40 * gib),
+        "darwin",
+        drive,
+        measured_dense_ms=14.66,
+        measured_includes_experts=True,
+    )
+    assert fit_est.tokens_per_second == pytest.approx(1e3 / 14.66)
+    assert fit_est.components["dense_ms"] == 14.66
+    assert fit_est.components["cpu_experts_ms"] == 0.0
+    assert fit_est.components["gpu_experts_ms"] == 0.0
+    assert fit_est.components["storage_ms"] == 0.0
+    assert fit_est.components["gpu_hit_fraction"] == 1.0
+    assert fit_est.components["measured_includes_experts"] == 1.0
+    assert routed_ms(fit_est) is None
+
+    # Spilled 8 GiB budget: a kept GPU-homed probe must not be applied or hide SSD spill.
+    spilled_plain = decode_estimate(
+        mac48,
+        qwen4.facts,
+        qwen4.dense_read_bytes,
+        RuntimeFacts(cpus, (), 8 * gib),
+        "darwin",
+        drive,
+    )
+    spilled_with_probe = decode_estimate(
+        mac48,
+        qwen4.facts,
+        qwen4.dense_read_bytes,
+        RuntimeFacts(cpus, (), 8 * gib),
+        "darwin",
+        drive,
+        measured_dense_ms=14.66,
+        measured_includes_experts=True,
+    )
+    assert spilled_with_probe.tokens_per_second == spilled_plain.tokens_per_second
+    assert spilled_with_probe.components["storage_ms"] > 0.0
+    assert "measured_includes_experts" not in spilled_with_probe.components
+    assert any("not applied" in note for note in spilled_with_probe.assumptions)
+
+    # End-to-end profile --show --json with a kept GPU-homed decode-steps.json entry.
+    host, paths, build = machine(tmp_path)
+    profile, runtime = gpu_machine()
+    saved = tmp_path / "machine.json"
+    save(profile, saved)
+    server = build / "bin" / "inferssd-server"
+    server.write_bytes(b"server build")
+    raw = engine_facts(*moe("qwen4exp", layers=2, **FLASH_SHAPE), path=paths[0])
+    exported = tmp_path / "facts.json"
+    exported.write_text(json.dumps(raw))
+    kept = tmp_path / "state" / "inferssd" / decode_steps.FILENAME
+    gpu_homed_measurement = {
+        "version": 1,
+        "steps": 8,
+        "rows": [
+            {"rows": 1, "ms": 14.66, "sink_ms": 0.0, "dense_ms": 14.66},
+            {"rows": 2, "ms": 16.95, "sink_ms": 0.0, "dense_ms": 16.95},
+        ],
+        "draft": {"ms": 2.07, "sink_ms": 0.0, "dense_ms": 2.07},
+    }
+    entry = {
+        "key": "k",
+        "server_sha256": decode_steps.file_sha256(str(server)),
+        "characteristics_sha256": hashlib.sha256(dumps(profile).encode()).hexdigest(),
+        "model": [["/elsewhere/" + Path(paths[0]).name, 1]],
+        "head": None,
+        "arguments": [str(server)],
+        "measured_utc": "2026-12-05T00:00:00Z",
+        "measurement": gpu_homed_measurement,
+    }
+    kept.parent.mkdir(parents=True)
+    kept.write_text(json.dumps({"schema": decode_steps.SCHEMA, "entries": [entry]}))
+    assert decode_steps.step_measurement(
+        decode_steps.kept(kept),
+        entry["server_sha256"],
+        entry["characteristics_sha256"],
+        [paths[0]],
+    ) == (14.66, True)
+    args = ["--show", "--output", str(saved), "--json", "--build", str(build)]
+    args += ["--estimate-facts", str(exported)]
+    (row,) = json.loads(execute(args, host, FakeRunner({}), tmp_path, runtime=runtime)[1][0])[
+        "estimates"
+    ]
+    assert row["decode_tokens_per_second"] == pytest.approx(1e3 / 14.66)
+    assert row["components"]["dense_ms"] == 14.66
+    assert row["components"]["cpu_experts_ms"] == 0.0
+    assert row["components"]["gpu_experts_ms"] == 0.0
+    assert row["components"]["measured_includes_experts"] == 1.0
+
+
+def test_breakeven_acceptance_for_sequential_and_parallel_gpu_homed_drafting():
+    # GPU-homed Qwen4-35B-A3B step timings (rows 1..8) on Apple Silicon / unified GPU.
+    rows = (14.66, 16.95, 21.18, 23.75, 24.88, 26.83, 29.50, 31.38)
+    mtp = drafting(rows[:4], 2.07, None, None, 41, 1, parallel=False)
+    assert mtp.length == 3
+    # At n=3: step_ms = 23.75 + 3 * 2.07 = 29.96 ms; beats 14.66 ms once k > 29.96/14.66 - 1.
+    expected_mtp = (29.96 / 14.66 - 1.0) / 3.0
+    assert mtp.breakeven_acceptance() == pytest.approx(expected_mtp)
+    assert 0.0 < mtp.breakeven_acceptance() < 1.0
+
+    dflash2 = drafting(rows, 3.50, None, None, 40, 0, parallel=True)
+    assert dflash2.length == 7
+    # At n=7: step_ms = 31.38 + 3.50 = 34.88 ms; parallel draft pays once per block.
+    expected_df2 = (34.88 / 14.66 - 1.0) / 7.0
+    assert dflash2.breakeven_acceptance() == pytest.approx(expected_df2)
+    assert dflash2.breakeven_acceptance() < mtp.breakeven_acceptance()
+
+    # A head that cannot beat plain even at 100% acceptance has breakeven >= 1.0.
+    slow = drafting((10.0, 20.0), 5.0, None, None, 40, 1, parallel=False)
+    assert slow.length is None
+    assert slow.breakeven_acceptance() is None
+    assert slow.breakeven_acceptance(1) == pytest.approx((25.0 / 10.0 - 1.0) / 1.0)
+    assert slow.breakeven_acceptance(1) >= 1.0
+    assert slow.breakeven_acceptance(0) is None
+    assert slow.breakeven_acceptance(2) is None

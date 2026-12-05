@@ -233,9 +233,106 @@ static void refit_search_holds_selected() {
     }
 }
 
+static void resident_prefill_ubatch_and_homes_protection() {
+    // Unheld-aware ubatch target: cap causal prompts at 2048 when zero routed layers are unheld,
+    // keep the full configured ubatch whenever any routed layer is unheld or attention is non-causal.
+    require(llama_prefill_target_ubatch(16384, 32768, 1, /*causal=*/true, /*unheld=*/0) == 2048,
+            "fully resident causal long prompt should cap at 2048");
+    require(llama_prefill_target_ubatch(0, 32768, 1, true, 0) == 2048,
+            "unspecified token count with zero unheld layers should cap at 2048");
+    require(llama_prefill_target_ubatch(1024, 32768, 1, true, 0) == 1024,
+            "short resident prompt should keep its exact token count");
+    require(llama_prefill_target_ubatch(16384, 512, 1, true, 0) == 512,
+            "resident cap must not raise a smaller configured ubatch");
+    require(llama_prefill_target_ubatch(16384, 32768, 256, true, 0) == 2048,
+            "resident cap must align with dividing granularity");
+    require(llama_prefill_target_ubatch(16384, 32768, 300, true, 0) == 1800,
+            "resident cap must round down to a granularity multiple");
+    require(llama_prefill_target_ubatch(16384, 32768, 4096, true, 0) == 4096,
+            "resident cap must respect granularity larger than 2048");
+    require(llama_prefill_target_ubatch(16384, 32768, 1, /*causal=*/false, 0) == 16384,
+            "non-causal prompt must never split below requested tokens");
+    require(llama_prefill_target_ubatch(16384, 32768, 1, true, /*unheld=*/1) == 16384,
+            "any unheld routed layer must preserve one-pass ubatch amortization");
+    require(llama_prefill_target_ubatch(16384, 32768, 1, true, /*unheld=*/40) == 16384,
+            "spilled model must preserve full configured ubatch");
+
+    // Refit-before-evict predicate: protect GPU-homed expert layers while a refittable causal prompt
+    // exceeds the 512-token floor, and allow elastic eviction once ubatch <= 512 or outside refit.
+    require(llama_prefill_refit_protects_homes(true, true, true, true, 16384, 1ULL << 30),
+            "16K refittable prompt with homed experts must protect homes");
+    require(llama_prefill_refit_protects_homes(true, true, true, true, 513, 1),
+            "513-token refittable prompt must protect homes");
+    require(!llama_prefill_refit_protects_homes(true, true, true, true, 512, 1ULL << 30),
+            "512-token floor must allow evicting homed experts if needed");
+    require(!llama_prefill_refit_protects_homes(true, true, true, true, 256, 1ULL << 30),
+            "below-floor prompt must allow eviction");
+    require(!llama_prefill_refit_protects_homes(true, true, true, true, 16384, 0),
+            "no held expert bytes needs no homes protection");
+    require(!llama_prefill_refit_protects_homes(false, true, true, true, 16384, 1ULL << 30),
+            "decode step must allow eviction");
+    require(!llama_prefill_refit_protects_homes(true, false, true, true, 16384, 1ULL << 30),
+            "non-actual-shape reserve must allow eviction");
+    require(!llama_prefill_refit_protects_homes(true, true, false, true, 16384, 1ULL << 30),
+            "already-reserved prompt pass must allow eviction");
+    require(!llama_prefill_refit_protects_homes(true, true, true, false, 16384, 1ULL << 30),
+            "non-causal prompt cannot refit smaller ubatch and must allow eviction");
+
+    // End-to-end refit search simulation:
+    // Case A: GPU has room for ubatch <= 2048 alongside 4 homed layers -> shrinks to 2048 with 0 evictions.
+    {
+        size_t held_layers = 4;
+        size_t evictions = 0;
+        const size_t layer_bytes = 512ULL << 20;
+        const size_t base_free = 1024ULL << 20; // fits 2048 tokens (512 KiB/token = 1024 MiB)
+        const uint32_t got = llama_prefill_ubatch_search(16384, 1, [&](uint32_t n) {
+            const size_t need = size_t(n) * (512ULL << 10);
+            const size_t avail = base_free + (4 - held_layers) * layer_bytes;
+            if (need <= avail) {
+                return true;
+            }
+            if (!llama_prefill_refit_protects_homes(true, true, true, true, n, held_layers * layer_bytes) &&
+                    held_layers > 0) {
+                --held_layers;
+                ++evictions;
+                return need <= base_free + (4 - held_layers) * layer_bytes;
+            }
+            return false;
+        });
+        require(got == 2048 && held_layers == 4 && evictions == 0,
+                "refit-first search should shrink oversized prompt to 2048 with zero expert evictions");
+    }
+
+    // Case B: Tight KV cache leaves room for only 128 MiB -> probes > 512 refuse with 0 evictions,
+    // and probe 512 evicts one tail layer to succeed rather than collapsing to ubatch=1.
+    {
+        size_t held_layers = 4;
+        size_t evictions = 0;
+        const size_t layer_bytes = 512ULL << 20;
+        const size_t base_free = 128ULL << 20; // 512 tokens needs 256 MiB -> requires evicting 1 layer
+        const uint32_t got = llama_prefill_ubatch_search(16384, 1, [&](uint32_t n) {
+            const size_t need = size_t(n) * (512ULL << 10);
+            const size_t avail = base_free + (4 - held_layers) * layer_bytes;
+            if (need <= avail) {
+                return true;
+            }
+            if (!llama_prefill_refit_protects_homes(true, true, true, true, n, held_layers * layer_bytes) &&
+                    held_layers > 0) {
+                --held_layers;
+                ++evictions;
+                return need <= base_free + (4 - held_layers) * layer_bytes;
+            }
+            return false;
+        });
+        require(got >= 512 && held_layers == 3 && evictions == 1,
+                "tight KV search should refuse >512 probes without eviction and evict one tail layer at floor");
+    }
+}
+
 int main() {
     cells_partial_insert_oom();
     refit_search_holds_selected();
+    resident_prefill_ubatch_and_homes_protection();
     llama_model model(llama_model_default_params());
     model.hparams = {};
     model.arch = LLM_ARCH_LLAMA;

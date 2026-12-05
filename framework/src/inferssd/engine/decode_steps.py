@@ -229,14 +229,16 @@ def probe(request: Request, path: Path, run: Run) -> Union[dict[str, Any], str]:
     return measured
 
 
-def dense_ms(
+def step_measurement(
     entries: Sequence[Mapping[str, Any]],
     server_sha256: str,
     characteristics_sha256: str,
     model: Sequence[str],
-) -> Optional[float]:
-    """The dense time of a one-row step of MODEL (its files, by name) measured with this server
-    on this machine, by any launch arguments: the latest such measurement's, None without one."""
+) -> Optional[tuple[float, bool]]:
+    """The one-row step time of MODEL (its files, by name) measured with this server on this
+    machine, by any launch arguments: ``(dense_ms, includes_experts)`` for the latest matching
+    measurement, where ``includes_experts`` is true when ``sink_ms == 0`` (all routed layers
+    homed natively on GPU). None without a matching measurement."""
     names = sorted(os.path.basename(path) for path in model)
     matching = [
         entry
@@ -248,4 +250,17 @@ def dense_ms(
     if not matching:
         return None
     latest = max(matching, key=lambda entry: cast(str, entry["measured_utc"]))
-    return cast(float, latest["measurement"]["rows"][0]["dense_ms"])
+    row0 = latest["measurement"]["rows"][0]
+    return cast(float, row0["dense_ms"]), cast(float, row0["sink_ms"]) == 0.0
+
+
+def dense_ms(
+    entries: Sequence[Mapping[str, Any]],
+    server_sha256: str,
+    characteristics_sha256: str,
+    model: Sequence[str],
+) -> Optional[float]:
+    """The dense time of a one-row step of MODEL (its files, by name) measured with this server
+    on this machine, by any launch arguments: the latest such measurement's, None without one."""
+    found = step_measurement(entries, server_sha256, characteristics_sha256, model)
+    return None if found is None else found[0]

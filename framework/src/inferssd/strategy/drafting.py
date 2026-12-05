@@ -40,11 +40,27 @@ class Drafting:
         best = min(range(len(self.costs_ms)), key=lambda index: self.costs_ms[index])
         return best + 1 if self.costs_ms[best] < self.plain_ms else None
 
+    def breakeven_acceptance(self, n: Optional[int] = None) -> Optional[float]:
+        """Minimum mean draft acceptance fraction (accepted / n) at which drafting N tokens
+        beats PLAIN_MS, or None when unavailable. Defaults to the best draft length.
+
+        A verification round of n drafted tokens always pays its full step wall time
+        ``(n + 1) * costs_ms[n - 1]`` and emits ``k + 1`` tokens when ``k`` drafts are accepted,
+        so it beats ``plain_ms`` once ``k > (n + 1) * costs_ms[n - 1] / plain_ms - 1``.
+        Values below 1.0 indicate drafting can beat plain decoding; values >= 1.0 cannot.
+        """
+        chosen = self.length if n is None else n
+        if chosen is None or chosen < 1 or chosen > len(self.costs_ms) or self.plain_ms <= 0:
+            return None
+        step_ms = (chosen + 1) * self.costs_ms[chosen - 1]
+        return max(0.0, (step_ms / self.plain_ms - 1.0) / chosen)
+
 
 def routed_ms(estimate: Estimate) -> Optional[float]:
     """A token's routed experts in a decode estimate: their CPU and GPU work, their copies to the
-    GPU and their reads from the drive; None when the estimate has no rate."""
-    if estimate.tokens_per_second is None:
+    GPU and their reads from the drive; None when the estimate has no rate or when a GPU-homed
+    step measurement already folded routed experts into dense_ms."""
+    if estimate.tokens_per_second is None or estimate.components.get("measured_includes_experts"):
         return None
     parts = estimate.components
     return parts["cpu_experts_ms"] + parts["gpu_experts_ms"] + parts["h2d_ms"] + parts["storage_ms"]

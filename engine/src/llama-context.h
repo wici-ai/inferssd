@@ -43,12 +43,42 @@ struct llama_dense_stream_meter {
     std::string end(const ggml_backend_sched_ssd_copy_stats & now);
 };
 
+// Maximum prompt ubatch targeted by default when every routed expert layer is already resident
+// on GPU (zero unheld routed layers): splitting longer prompts into 2048-token GPU ubatches incurs
+// zero extra disk reads while bounding peak activation buffers on UMA and discrete GPUs.
+constexpr uint32_t LLAMA_PREFILL_RESIDENT_UBATCH_CAP = 2048;
+
+// Minimum prompt ubatch below which an oversized prompt reserve stops refusing in favor of
+// prefill_refit() and may evict tail homed expert layers to fit.
+constexpr uint32_t LLAMA_PREFILL_REFIT_HOMES_FLOOR = 512;
+
 // The ubatch of a request's prefill graph when a graph of the request's own size, target, does not fit (graphs sized
 // to the request).  Every pass of a smaller ubatch reads its layers' experts again, so the search takes the largest
 // size that fits: binary, in steps of the granularity, at least 256 tokens and at most half the target, and ending
 // with one token.  reserve(n): reserve the graph of n tokens.  Returns the selected ubatch, 0 if none fits.  Each
 // reserve replaces the graph the previous one left, so on return the graph reserved is the one of the size returned.
 uint32_t llama_prefill_ubatch_search(uint32_t target, uint32_t granularity, const std::function<bool(uint32_t)> & reserve);
+
+// Prompt ubatch target for actual-shape prefill graphs: rounds `prefill_tokens` up to `granularity`
+// within `configured_ubatch`, and caps causal prompts at LLAMA_PREFILL_RESIDENT_UBATCH_CAP when zero
+// routed expert layers are unheld (no SSD read amortization benefit from oversized single-ubatch passes).
+uint32_t llama_prefill_target_ubatch(
+    uint32_t prefill_tokens,
+    uint32_t configured_ubatch,
+    uint32_t granularity,
+    bool causal_attn,
+    size_t unheld_routed_layers);
+
+// Whether an oversized refittable causal prompt graph reserve should refuse before evicting
+// GPU-homed expert layers so prefill_refit() shrinks ubatch first instead of degrading homed
+// layers to the CPU sink.
+bool llama_prefill_refit_protects_homes(
+    bool prefill,
+    bool actual_shape_active,
+    bool reserve_pending,
+    bool causal_attn,
+    uint32_t ubatch_tokens,
+    size_t held_expert_bytes);
 
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
@@ -340,6 +370,7 @@ private:
     // needs memory, and re-promoted when memory frees again.
     void hold_expert_layers(bool reserve_after = true);
     bool give_expert_layers(ggml_backend_dev_t dev, size_t bytes, bool unified_only = false);
+    bool prefill_refit_protects_homes(bool prefill, uint32_t pass_tokens) const;
     uint64_t expert_homes_generation() const;
     void sync_cpu_sink_layer_priority();
     bool expert_homes_bound = false;
@@ -385,6 +416,7 @@ private:
     bool cpu_prefill_compute_retained = false;
     bool cpu_prefill_used_sink = false;
     bool in_reserve_compute_graph = false;
+    bool in_refittable_prefill_reserve = false;
     bool cpu_prefill_output_sizing_enabled = false;
     uint32_t cpu_prefill_configured_ubatch = 0;
     uint32_t cpu_prefill_selected_ubatch = 0;

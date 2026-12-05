@@ -352,6 +352,76 @@ def test_launch_strategy_compares_paired_and_mtp_and_passes_block_bound(tmp_path
 
 
 @linux_launch
+def test_unified_gpu_homing_rejects_spilling_companion_drafter(tmp_path):
+    # On a unified GPU (GB10-like) where the plain model fits natively in unified memory
+    # (elastic GPU homing), a heavy companion drafter that overflows the unified budget and
+    # pushes routed experts onto CPU/SSD must be priced against GPU-homed plain experts and
+    # rejected.
+    from functools import partial
+
+    from test_decode_profiling import synthetic_row
+
+    from inferssd.launch.prepare import prepare
+    from inferssd.launch.typed import resolve_typed
+    from inferssd.machine.characteristics import dumps as dump_characteristics
+    from inferssd.machine.store import load as load_characteristics
+
+    gib = 1 << 30
+    gb10 = load_characteristics(Path(__file__).parent / "fixtures/machine/linux-arm-gb10.json")
+    gb10["gpus"][0]["decode_compute"] = [
+        synthetic_row("Q8_0", rate=240e9),
+        synthetic_row("Q4_K", rate=240e9),
+        synthetic_row("MXFP4", rate=240e9),
+    ]
+    gb10["memory"]["total_bytes"] = 24 * gib
+    gb10["gpus"][0]["vram_total_bytes"] = 24 * gib
+
+    inputs, spec, adapter, out, drafters, _ = qwen4_paired_launch(
+        tmp_path / "uma-spill",
+        [("dflash2-Qwen4-35B-A3B-Q8_0.gguf", "draft-dflash2", 8)],
+    )
+    dflash2 = drafters["dflash2-Qwen4-35B-A3B-Q8_0.gguf"]
+    # Build a target model whose routed experts (~13.4 GiB) + dense (1 GiB) fit inside
+    # the 24 GiB - 4 GiB unified headroom = 20 GiB room (unified GPU homing), while a heavy
+    # 10 GiB companion overflows unified memory and spills routed experts onto CPU/SSD.
+    big_shape = dict(experts=128, used=8, latent=2048, hidden=1024, gate=8, up=8, down=8)
+    target_facts = recorded_facts(*moe_facts("qwen4exp", layers=16, **big_shape), path=spec.model)
+    target_facts["dense_bytes"] = 1 * gib
+    target_facts["dense_read_bytes"] = 1 * gib
+    adapter.host["model_facts"] = target_facts
+    adapter.host["draft_model_facts"] = {
+        dflash2: companion_recorded(
+            dflash2, kind="draft-dflash2", block_size=8, dense_bytes=10 * gib, lookup_bytes=0
+        )
+    }
+    adapter.host["machine_characteristics"] = dump_characteristics(gb10)
+    adapter.host["model_drive_key"] = gb10["storage"][0]["drive_key"]
+    adapter.host["runtime_facts"] = {
+        "cpus": [row["id"] for row in gb10["cpu"]["logical"]],
+        "gpus": [{"uuid": gb10["gpus"][0]["uuid"], "free_bytes": 24 * gib, "processes": 0}],
+        "available_bytes": 24 * gib,
+    }
+    # Probe for the spilled companion has sink_ms > 0; dense alone looks favorable (4.0 -> 6.8 ms
+    # over 8 rows), but losing unified GPU homing pushes routed experts far above plain_ms.
+    adapter.host["decode_probe"] = {
+        dflash2: probe([4.0, 4.4, 4.8, 5.2, 5.6, 6.0, 6.4, 6.8, 7.2], draft=1.5)
+    }
+    outputs = []
+    result = prepare(
+        inputs,
+        resolver=partial(
+            resolve_typed, spec=spec, platform="linux", directory=str(out), memory=24 * gib
+        ),
+        observe=adapter,
+        emit=outputs.append,
+    )
+    line = [json.loads(o.text) for o in outputs if o.channel == "stdout"][-1]
+    assert result.code == 0 and "--spec-type" not in result.argv and dflash2 not in result.argv
+    note = line["strategy"]["notes"][-1]
+    assert note.startswith(f"draft head: {dflash2} left out; ")
+
+
+@linux_launch
 def test_draft_model_flag_normalizes_into_user_override_handling(tmp_path):
     measured = probe([10.0, 10.4, 10.8, 11.2, 11.6, 12.0, 12.4, 12.8], draft=2.5)
     # --draft-model off normalizes into --spec-type none via user_speculates().

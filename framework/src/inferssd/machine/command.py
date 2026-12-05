@@ -310,11 +310,13 @@ def estimates(
     weights: Optional[DenseWeights] = None,
     target_refusal: Optional[str] = None,
     dense_ms: Callable[[ModelFacts], Optional[float]] = lambda facts: None,
+    measured_step: Optional[Callable[[ModelFacts], Optional[tuple[float, bool]]]] = None,
 ) -> list[tuple[catalog.Model, Estimate]]:
     """Each supported model's decode speed estimate with its shards on DRIVE_KEY.
 
     DENSE_MS is a model's measured dense time of a one-row decode step, where the engine
-    measured one on this machine; it replaces the time a routed model's estimate prices."""
+    measured one on this machine; MEASURED_STEP optionally returns ``(dense_ms, includes_experts)``
+    so GPU-homed probe measurements (``sink_ms == 0``) do not double-count routed experts."""
     if target and target_refusal:
         return [(target, Estimate(None, target_refusal))]
     reason = "pass --model with the directory that holds the models"
@@ -325,10 +327,18 @@ def estimates(
         except UnsupportedPlatform as error:
             reason = str(error)
         else:
-            return [
-                (
-                    model,
-                    decode_estimate(
+
+            def _measured(model_facts: ModelFacts) -> tuple[Optional[float], bool]:
+                if measured_step is not None:
+                    found = measured_step(model_facts)
+                    return (None, False) if found is None else found
+                return dense_ms(model_facts), False
+
+            rows_out: list[tuple[catalog.Model, Estimate]] = []
+            for model in models:
+                if model.facts.experts is not None:
+                    step_ms, includes_experts = _measured(model.facts)
+                    est = decode_estimate(
                         value,
                         model.facts,
                         model.dense_read_bytes,
@@ -338,10 +348,11 @@ def estimates(
                         host_work_bytes=host_work_bytes,
                         gpu_work_bytes=gpu_work_bytes,
                         graph_weights=weights if weights and weights.graph_store_bytes else None,
-                        measured_dense_ms=dense_ms(model.facts),
+                        measured_dense_ms=step_ms,
+                        measured_includes_experts=includes_experts,
                     )
-                    if model.facts.experts is not None
-                    else dense_decode_estimate(
+                else:
+                    est = dense_decode_estimate(
                         value,
                         model.dense_read_bytes,
                         facts,
@@ -351,10 +362,9 @@ def estimates(
                         drive_key=drive_key,
                         host_work_bytes=host_work_bytes,
                         gpu_work_bytes=gpu_work_bytes,
-                    ),
-                )
-                for model in models
-            ]
+                    )
+                rows_out.append((model, est))
+            return rows_out
     return [(model, Estimate(None, reason)) for model in models]
 
 
@@ -568,10 +578,10 @@ def run(
             )
             machine = hashlib.sha256(dumps(value).encode()).hexdigest()
 
-            def dense_ms(facts: ModelFacts) -> Optional[float]:
+            def measured_step(facts: ModelFacts) -> Optional[tuple[float, bool]]:
                 if server is None:
                     return None
-                return decode_steps.dense_ms(kept, server, machine, facts.paths)
+                return decode_steps.step_measurement(kept, server, machine, facts.paths)
 
             rows = estimates(
                 value,
@@ -583,7 +593,7 @@ def run(
                 target=target,
                 weights=weights,
                 target_refusal=target_refusal,
-                dense_ms=dense_ms,
+                measured_step=measured_step,
             )
             if args.json:
                 emit(json.dumps(report(value, path, drive_key, rows), separators=(",", ":")))

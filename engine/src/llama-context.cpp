@@ -764,6 +764,9 @@ llama_context::llama_context(
                 if (shrink_idle_compute_buffers()) {
                     return true;
                 }
+                if (in_refittable_prefill_reserve) {
+                    return false;
+                }
                 return give_expert_layers(nullptr, size_t(std::min<uint64_t>(bytes, SIZE_MAX)), /*unified_only=*/true);
             });
             if (!reg) {
@@ -1544,6 +1547,19 @@ bool llama_context::give_expert_layers(ggml_backend_dev_t dev, size_t bytes, boo
     return true;
 }
 
+bool llama_context::prefill_refit_protects_homes(bool prefill, uint32_t pass_tokens) const {
+    const llama_expert_homes * homes = model.expert_homes();
+    const size_t held_bytes = homes ? homes->held_bytes() : 0;
+    const uint32_t tokens = pass_tokens > 0 ? std::min(cparams.n_ubatch, pass_tokens) : cparams.n_ubatch;
+    return llama_prefill_refit_protects_homes(
+        prefill,
+        cpu_prefill_actual_shape_active,
+        cpu_prefill_reserve_pending,
+        cparams.causal_attn,
+        tokens,
+        held_bytes);
+}
+
 uint32_t llama_context::memory_n_pos() const {
     if (!memory) {
         return 0;
@@ -1768,8 +1784,15 @@ void llama_context::sched_reserve() {
     };
 
     auto reserve_with_recovery = [&](uint32_t nt, uint32_t ns, uint32_t no, bool split_only, size_t * sizes) -> ggml_cgraph * {
+        const bool refit_before_evict = nt > ns && !cpu_sink_decode_active &&
+            prefill_refit_protects_homes(true, nt);
         auto * gf = graph_reserve(nt, ns, no, mctx.get(), split_only, sizes);
         while (!gf && !model.hparams.no_alloc) {
+            if (refit_before_evict) {
+                // Prefer shrinking an oversized prompt ubatch via prefill_refit() over evicting
+                // GPU-homed expert layers or spilling resident KV layers.
+                break;
+            }
             if (cparams.pipeline_parallel) {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
                 cparams.pipeline_parallel = false;
@@ -2031,11 +2054,16 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
                 cpu_prefill_reserve_pending = true;
                 return true;
             }
-            const uint64_t requested = prefill_tokens ? prefill_tokens : cpu_prefill_configured_ubatch;
-            const uint64_t rounded = ((requested + cpu_prefill_graph_granularity - 1) /
-                cpu_prefill_graph_granularity) * cpu_prefill_graph_granularity;
-            const uint32_t target = std::max<uint32_t>(1, std::min<uint64_t>(
-                cpu_prefill_configured_ubatch, rounded));
+            const llama_expert_homes * homes = model.expert_homes();
+            const size_t unheld_routed_layers = homes && homes->total_layers() > 0
+                ? homes->total_layers() - homes->held_layers()
+                : size_t(1);
+            const uint32_t target = llama_prefill_target_ubatch(
+                prefill_tokens,
+                cpu_prefill_configured_ubatch,
+                cpu_prefill_graph_granularity,
+                cparams.causal_attn,
+                unheld_routed_layers);
             // The prompt's own graph is reserved once, by its first ubatch (process_ubatch): the graph built from the
             // prompt, after its input rows' reads are issued (llm_graph_input_i::prefetch). Until then the context
             // keeps the decode graph's scheduler. A graph that does not fit takes a smaller ubatch there, the batch
@@ -4179,11 +4207,20 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         if (admitted) { admitted(); }
         return ggml_backend_sched_reserve(sched.get(), graph);
     }
+    const bool refit_before_evict = prefill_refit_protects_homes(prefill, pass_tokens);
     struct reserve_guard {
-        bool & flag;
-        explicit reserve_guard(bool & f) : flag(f) { flag = true; }
-        ~reserve_guard() { flag = false; }
-    } reserve_active{in_reserve_compute_graph};
+        bool & active;
+        bool & refit_protect;
+        bool prev_refit_protect;
+        reserve_guard(bool & a, bool & rp, bool protect) : active(a), refit_protect(rp), prev_refit_protect(rp) {
+            active = true;
+            refit_protect = protect;
+        }
+        ~reserve_guard() {
+            active = false;
+            refit_protect = prev_refit_protect;
+        }
+    } reserve_active{in_reserve_compute_graph, in_refittable_prefill_reserve, refit_before_evict};
     const uint64_t homes_gen_before = expert_homes_generation();
     ggml_backend_sched_set_auto_reserve(sched.get(), false);
     ggml_backend_sched_set_host_prefault(sched.get(), llama_host_page_size());
@@ -4312,13 +4349,15 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         ggml_backend_dev_memory(dev, &free, &total);
         if (total > 0 && free > total) { free = 0; }
         if (total > 0 && bytes > free) {
-            if (give_expert_layers(dev, size_t(std::min<uint64_t>(bytes - free, SIZE_MAX)))) {
+            if (!refit_before_evict &&
+                    give_expert_layers(dev, size_t(std::min<uint64_t>(bytes - free, SIZE_MAX)))) {
                 room_ticket.cancel();
                 ggml_backend_sched_reset(sched.get());
                 return false;
             }
             LLAMA_LOG_ERROR("%s: %s refused: the graph needs %.1f MiB more of it, %.1f of %.1f MiB are free\n",
                 __func__, ggml_backend_dev_name(dev), bytes / 1048576.0, free / 1048576.0, total / 1048576.0);
+            room_ticket.cancel();
             ggml_backend_sched_reset(sched.get());
             return false;
         }
@@ -4326,19 +4365,20 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     // the room is taken, the pages the graph gathers among it: what reads them may start
     if (admitted) { admitted(); }
     if (!ggml_backend_sched_reserve_prepared(sched.get(), graph)) {
-        bool evicted = false;
-        for (const auto & [dev, need] : device_growth) {
-            if (need > 0 && give_expert_layers(dev, size_t(std::min<uint64_t>(need, SIZE_MAX)))) {
-                evicted = true;
+        if (!refit_before_evict) {
+            bool evicted = false;
+            for (const auto & [dev, need] : device_growth) {
+                if (need > 0 && give_expert_layers(dev, size_t(std::min<uint64_t>(need, SIZE_MAX)))) {
+                    evicted = true;
+                }
             }
+            if (!evicted && device_bytes > 0) {
+                evicted = give_expert_layers(nullptr, size_t(std::min<uint64_t>(device_bytes, SIZE_MAX)));
+            }
+            (void) evicted;
         }
-        if (!evicted && device_bytes > 0) {
-            evicted = give_expert_layers(nullptr, size_t(std::min<uint64_t>(device_bytes, SIZE_MAX)));
-        }
-        if (evicted) {
-            room_ticket.cancel();
-            ggml_backend_sched_reset(sched.get());
-        }
+        room_ticket.cancel();
+        ggml_backend_sched_reset(sched.get());
         return false;
     }
     // New host COMPUTE chunks have already been touched by the allocator.
@@ -4516,6 +4556,35 @@ uint32_t llama_prefill_ubatch_search(uint32_t target, uint32_t granularity, cons
         return 1;
     }
     return 0;
+}
+
+uint32_t llama_prefill_target_ubatch(
+        uint32_t prefill_tokens,
+        uint32_t configured_ubatch,
+        uint32_t granularity,
+        bool causal_attn,
+        size_t unheld_routed_layers) {
+    const uint64_t step = std::max<uint32_t>(1u, granularity);
+    const uint64_t requested = prefill_tokens ? prefill_tokens : configured_ubatch;
+    const uint64_t rounded = ((requested + step - 1) / step) * step;
+    uint64_t bound = configured_ubatch;
+    if (causal_attn && unheld_routed_layers == 0 && bound > LLAMA_PREFILL_RESIDENT_UBATCH_CAP) {
+        const uint64_t cap = std::max<uint64_t>(
+            step, (uint64_t(LLAMA_PREFILL_RESIDENT_UBATCH_CAP) / step) * step);
+        bound = std::min<uint64_t>(bound, cap);
+    }
+    return std::max<uint32_t>(1u, uint32_t(std::min<uint64_t>(bound, rounded)));
+}
+
+bool llama_prefill_refit_protects_homes(
+        bool prefill,
+        bool actual_shape_active,
+        bool reserve_pending,
+        bool causal_attn,
+        uint32_t ubatch_tokens,
+        size_t held_expert_bytes) {
+    return prefill && actual_shape_active && reserve_pending && causal_attn &&
+        held_expert_bytes > 0 && ubatch_tokens > LLAMA_PREFILL_REFIT_HOMES_FLOOR;
 }
 
 llm_graph_params llama_context::graph_params(

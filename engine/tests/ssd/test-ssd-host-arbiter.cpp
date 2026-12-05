@@ -834,6 +834,46 @@ static void homes_device_held_and_reclaimer() {
         "homes: requester::homes did not reclaim tier -> cache without invoking homes_reclaimer");
     hp.cancel();
 
+    // Refittable oversized prompt pass: when homes_reclaimer declines to evict homed layers,
+    // an oversized requester::pass exceeding the cgroup envelope fails cleanly with homes intact,
+    // allowing a refitted smaller pass to succeed without evicting homed layers.
+    {
+        order.clear();
+        c->raw->clear_homes_reclaimer();
+        c->raw->clear_reclaimer();
+        m.limit = 10*GiB; m.current = 4*GiB; m.available = 6*GiB;
+        checked(c->raw->set_homes_device_held(3*GiB));
+        bool protect_homes = true;
+        checked(c->raw->set_homes_reclaimer([&](uint64_t) {
+            order.push_back(4);
+            if (protect_homes) {
+                return false;
+            }
+            checked(c->raw->set_homes_device_held(0));
+            checked(c->raw->note_known_memory_change());
+            m.available += 3*GiB;
+            return true;
+        }));
+        // Oversized 4 GiB prompt compute growth exceeds remaining envelope (10 - 4 - 3 - 0.5 = 2.5 GiB):
+        // homes_reclaimer declines while protect_homes is active -> refused cleanly with 3 GiB homes intact!
+        auto big = c->take(0, 4*GiB, requester::pass, false, allocation_class::tracked);
+        require(!big && order == std::vector<int>({4}) && c->state().device_held == 3*GiB,
+            "homes: protected oversized pass evicted homed layers or was unexpectedly admitted");
+        // Refitted 1 GiB prompt compute growth fits with all 3 GiB homed layers still intact.
+        order.clear();
+        auto small = c->take(0, 1*GiB, requester::pass, false, allocation_class::tracked);
+        require(bool(small) && order.empty() && c->state().device_held == 3*GiB,
+            "homes: refitted smaller pass did not succeed with intact homes");
+        small.cancel();
+        // Once protection lifts (ubatch <= 512 floor or KV growth), homes_reclaimer evicts and admits.
+        protect_homes = false;
+        auto floor_pass = c->take(0, 4*GiB, requester::pass, false, allocation_class::tracked);
+        require(bool(floor_pass) && order == std::vector<int>({4}) && c->state().device_held == 0,
+            "homes: unprotected pass did not reclaim homes to fit");
+        floor_pass.cancel();
+        m.limit = 16*GiB; m.current = 4*GiB; m.available = 8*GiB;
+    }
+
     // Clearing homes reclaimer prevents further calls.
     order.clear();
     c->raw->clear_homes_reclaimer();
