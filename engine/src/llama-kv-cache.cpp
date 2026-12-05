@@ -2272,7 +2272,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
             cells.pos_set(idx, ubatch.pos[i]);
 
-            if (ubatch.is_pos_2d() || ubatch.token) {
+            if (ubatch.is_pos_2d() || ubatch.token || hparams.ple_n_heads > 0) {
                 llama_kv_cell_ext ext;
 
                 if (ubatch.is_pos_2d()) {
@@ -2281,9 +2281,16 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                 }
 
                 // the token id is kept for n-gram input embeddings (see get_prev_tokens())
-                // an embd ubatch (multimodal input) has no token ids and keeps LLAMA_TOKEN_NULL
                 if (ubatch.token) {
                     ext.tok = ubatch.token[i];
+                } else if (hparams.ple_n_heads > 0) {
+                    // an embd ubatch (multimodal input) has no token ids: with PLE n-gram embeddings its cells hold
+                    // the image token (EOS if the file names none), the id llm_graph_input_ple hashes for the image's
+                    // own rows, so the n-grams that reach back into an image run on through it (llama.cpp
+                    // 6c84c7d5d8); other embd ubatches keep LLAMA_TOKEN_NULL
+                    ext.tok = hparams.ple_image_token_id != 0
+                        ? (llama_token) hparams.ple_image_token_id
+                        : (llama_token) hparams.ple_eos_token_id;
                 }
 
                 cells.ext_set(idx, ext);
