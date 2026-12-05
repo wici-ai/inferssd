@@ -974,7 +974,7 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(
     // the channels must match how load_arch_tensors sizes wqkv, not ssm_d_inner
     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
 
-    ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
+    ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, mctx_cur->get_r_keep(il), qkv_mixed,
             conv_kernel_size - 1, conv_channels, il);
 
     ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
@@ -1031,7 +1031,9 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(
     cb(v_conv, "v_conv_predelta", il);
 
     std::pair<ggml_tensor *, ggml_tensor *> attn_out = { nullptr, nullptr };
-    if (keeps_planes()) {
+    if (inp->keep >= 0) {
+        attn_out = build_delta_net_keep(inp, q_conv, k_conv, v_conv, gate, beta, state, il);
+    } else if (keeps_planes()) {
         attn_out = build_delta_net_planes(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
     } else if (n_seq_tokens == 1 && cparams.fused_gdn_ar && cparams.offload_kqv && ssm_states_all->type == GGML_TYPE_F32) {
         // Single-token decode: write the updated state directly into ssm_states_all (plane 0) to skip the state cpy.
@@ -1253,6 +1255,7 @@ void llm_graph_input_ple::compute_rows(const llama_ubatch * ubatch) {
 ggml_tensor * llm_build_qwen4exp::build_conv_state_at(
         llm_graph_input_rs * inp,
         ggml_tensor *        conv_states_all,
+        ggml_tensor *        conv_keep,
         ggml_tensor *        x,
         int64_t              state_cols,
         int64_t              channels,
@@ -1293,6 +1296,8 @@ ggml_tensor * llm_build_qwen4exp::build_conv_state_at(
             kv_head * row_size);
 
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, dst));
+    // a requested state inside the ubatch: the conv history there (llama_state_seq_keep_at)
+    build_conv_keep_at(inp, conv_keep, conv_input, state_cols, channels);
     // a draft's verification leaves its earlier tokens' histories as rollback planes
     build_conv_planes(inp, conv_states_all, conv_input, state_cols, channels);
 
@@ -1347,11 +1352,20 @@ ggml_tensor * llm_build_qwen4exp::build_mtp_h_prev(
     const size_t row_size = states_all->nb[1];
 
     // plane j: the state j tokens before the ubatch's last
-    const int64_t n_planes = keeps_planes() ? n_seq_tokens : 1;
+    const int64_t n_planes = (keeps_planes() && inp->keep < 0) ? n_seq_tokens : 1;
     for (int64_t j = 0; j < n_planes; ++j) {
         ggml_tensor * src = ggml_view_2d(ctx0, rows, n_h, n_seqs, rows->nb[2], (n_seq_tokens - j) * rows->nb[1]);
         ggml_tensor * dst = ggml_view_2d(ctx0, states_all, n_h, n_seqs, row_size, (size_t(j) * size + head) * row_size);
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
+    }
+
+    if (inp->keep >= 0) {
+        const int64_t n_keep = inp->keep;
+        GGML_ASSERT(n_seqs == 1 && n_keep > 0 && n_keep <= n_seq_tokens);
+        ggml_tensor * kept = inp->mctx->get_h_keep(il);
+        GGML_ASSERT(kept != nullptr);
+        ggml_tensor * src = ggml_view_2d(ctx0, rows, n_h, 1, rows->nb[2], n_keep * rows->nb[1]);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, kept));
     }
 
     ggml_tensor * h_prev = ggml_view_3d(ctx0, rows, n_h, n_seq_tokens, n_seqs, rows->nb[1], rows->nb[2], 0);
@@ -1563,7 +1577,7 @@ ggml_tensor * llm_build_qwen4exp::build_ple(
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
     // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
-    ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),
+    ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il), inp->mctx->get_p_keep(il),
             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
             hist, hc_dim, il);
 

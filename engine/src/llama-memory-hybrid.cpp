@@ -240,6 +240,10 @@ void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
     mem_recr->state_read(io, seq_id, flags);
 }
 
+bool llama_memory_hybrid::state_can_keep_at() const {
+    return mem_recr->state_can_keep_at();
+}
+
 bool llama_memory_hybrid::state_keep_at(llama_seq_id seq_id, llama_pos n_tokens) {
     return mem_recr->state_keep_at(seq_id, n_tokens);
 }

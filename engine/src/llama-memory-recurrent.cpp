@@ -80,11 +80,12 @@ llama_memory_recurrent::llama_memory_recurrent(
     p_l.resize(n_layer);
     r_l.resize(n_layer);
     s_l.resize(n_layer);
+    p_keep.assign(n_layer, nullptr);
     r_keep.assign(n_layer, nullptr);
     s_keep.assign(n_layer, nullptr);
-    keep_supported = (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_QWEN35 ||
-                      model.arch == LLM_ARCH_QWEN35MOE) &&
-                     hparams.ple_conv_state() == 0 && hparams.n_mtp == 0;
+    h_keep.assign(hparams.n_layer_all(), nullptr);
+    keep_supported = model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_QWEN35 ||
+                     model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
 
     for (int i = 0; i < n_layer; i++) {
         if (filter && !filter(i)) {
@@ -558,6 +559,9 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
 bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
     const uint32_t n_seq_tokens = ubatch.n_seq_tokens;
     const uint32_t n_seqs       = ubatch.n_seqs;
+    // Evaluate before mutating cells: a ubatch that keeps an in-batch state takes the keep path
+    // instead of writing rollback planes, so its cell cannot advertise rollback planes.
+    const bool keep_in_ubatch = keep_index(ubatch) >= 0;
 
     // if we have enough unused cells before the current head ->
     //   better to start searching from the beginning of the cache, hoping to fill it
@@ -718,8 +722,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 __func__, last_pos, cell.pos, ubatch.seq_id[i][0], n_seq_tokens);
         }
         cell.pos = last_pos;
-        // the graph writes the planes of a short ubatch (a draft's verification): its rows can roll back
-        cell.rs_max = keeps_planes(n_seq_tokens) ? n_seq_tokens - 1 : 0;
+        // the graph writes the planes of a short ubatch (a draft's verification) unless it keeps an in-batch state
+        cell.rs_max = (keeps_planes(n_seq_tokens) && !keep_in_ubatch) ? n_seq_tokens - 1 : 0;
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
             const llama_seq_id seq_id = ubatch.seq_id[i][j];
@@ -1047,26 +1051,55 @@ bool llama_memory_recurrent::alloc_keep() {
         return false;
     }
     // Prepare one row per state on its original backend. Publish the rows together after their buffers are admitted.
-    decltype(r_keep) r(r_l.size());
-    decltype(s_keep) s(s_l.size());
+    decltype(p_keep) p(p_l.size(), nullptr);
+    decltype(h_keep) h(h_l.size(), nullptr);
+    decltype(r_keep) r(r_l.size(), nullptr);
+    decltype(s_keep) s(s_l.size(), nullptr);
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctxs;
+    const auto ensure_ctx = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto & ctx = ctxs[buft];
+        if (!ctx) {
+            const size_t n_tensors = 3 * r_l.size() + h_l.size();
+            ctx.reset(ggml_init({ n_tensors * ggml_tensor_overhead(), nullptr, true }));
+        }
+        return ctx.get();
+    };
     const auto prepare = [&]() {
+        p.assign(p_l.size(), nullptr);
+        h.assign(h_l.size(), nullptr);
+        r.assign(r_l.size(), nullptr);
+        s.assign(s_l.size(), nullptr);
         for (size_t il = 0; il < r_l.size(); ++il) {
             if (!r_l[il] || !s_l[il]) {
                 continue;
             }
-            auto buft = ggml_backend_buffer_get_type(r_l[il]->buffer);
-            auto & ctx = ctxs[buft];
+            ggml_context * ctx = ensure_ctx(ggml_backend_buffer_get_type(r_l[il]->buffer));
             if (!ctx) {
-                ctx.reset(ggml_init({ 2 * r_l.size() * ggml_tensor_overhead(), nullptr, true }));
-                if (!ctx) {
-                    return false;
-                }
+                return false;
             }
-            r[il] = ggml_new_tensor_2d(ctx.get(), r_l[il]->type, hparams.n_embd_r(), 1);
-            s[il] = ggml_new_tensor_2d(ctx.get(), s_l[il]->type, hparams.n_embd_s(), 1);
+            r[il] = ggml_new_tensor_2d(ctx, r_l[il]->type, hparams.n_embd_r(), 1);
+            s[il] = ggml_new_tensor_2d(ctx, s_l[il]->type, hparams.n_embd_s(), 1);
             ggml_format_name(r[il], "cache_r_keep_l%zu", il);
             ggml_format_name(s[il], "cache_s_keep_l%zu", il);
+            if (p_l[il] != nullptr) {
+                ggml_context * pctx = ensure_ctx(ggml_backend_buffer_get_type(p_l[il]->buffer));
+                if (!pctx) {
+                    return false;
+                }
+                p[il] = ggml_new_tensor_2d(pctx, p_l[il]->type, hparams.ple_conv_state(), 1);
+                ggml_format_name(p[il], "cache_ple_r_keep_l%zu", il);
+            }
+        }
+        for (size_t il = 0; il < h_l.size(); ++il) {
+            if (!h_l[il]) {
+                continue;
+            }
+            ggml_context * ctx = ensure_ctx(ggml_backend_buffer_get_type(h_l[il]->buffer));
+            if (!ctx) {
+                return false;
+            }
+            h[il] = ggml_new_tensor_2d(ctx, h_l[il]->type, hparams.n_embd_h(), 1);
+            ggml_format_name(h[il], "cache_mtp_h_keep_l%zu", il);
         }
         return true;
     };
@@ -1093,6 +1126,8 @@ bool llama_memory_recurrent::alloc_keep() {
                     ggml_backend_buffer_get_size(buf.get())/1024.0/1024.0);
             bufs.emplace_back(std::move(ctx), std::move(buf));
         }
+        p_keep = std::move(p);
+        h_keep = std::move(h);
         r_keep = std::move(r);
         s_keep = std::move(s);
         keep_bufs = std::move(bufs);
@@ -1125,6 +1160,10 @@ void llama_memory_recurrent::keep_moved(llama_pos from, llama_pos to) {
     }
 }
 
+bool llama_memory_recurrent::state_can_keep_at() const {
+    return keep_supported && !hparams.no_alloc;
+}
+
 bool llama_memory_recurrent::state_keep_at(llama_seq_id seq_id, llama_pos n_tokens) {
     if (!keep_supported || seq_id < 0 || (uint32_t) seq_id >= size || n_tokens <= 0 || !alloc_keep()) {
         return false;
@@ -1135,7 +1174,7 @@ bool llama_memory_recurrent::state_keep_at(llama_seq_id seq_id, llama_pos n_toke
 
 int64_t llama_memory_recurrent::keep_index(const llama_ubatch & ubatch) const {
     if (keep.seq_id < 0 || keep.kept || ubatch.n_seqs != 1 || ubatch.pos == nullptr || ubatch.n_seq_id == nullptr ||
-            ubatch.n_seq_id[0] != 1 || ubatch.seq_id[0][0] != keep.seq_id || keeps_planes(ubatch.n_seq_tokens)) {
+            ubatch.n_seq_id[0] != 1 || ubatch.seq_id[0][0] != keep.seq_id) {
         return -1;
     }
     // the tokens before the place: whether they are the sequence's first n_tokens, at positions 0 .. n_tokens - 1,
@@ -1170,7 +1209,7 @@ void llama_memory_recurrent::state_write_at(llama_io_write_i & io, llama_seq_id 
     io.write(&cell_count, sizeof(cell_count));
     io.write(&pos,        sizeof(pos));
     io.write(&n_seq_id,   sizeof(n_seq_id));
-    state_write_data(io, { { 0, 1 } }, r_keep, s_keep);
+    state_write_data(io, { { 0, 1 } }, r_keep, p_keep, h_keep, s_keep);
 }
 
 void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id) const {
@@ -1193,13 +1232,13 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
 }
 
 void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
-    state_write_data(io, cell_ranges, r_l, s_l);
+    state_write_data(io, cell_ranges, r_l, p_l, h_l, s_l);
 }
 
-// the rows of `r` and `s` in cell_ranges (those of r_l and s_l, or the kept state's), with the PLE histories and the
-// MTP head's hidden states of the same rows
+// the rows of `r`, `p`, `h` and `s` in cell_ranges (those of *_l, or the kept state's)
 void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
-                                              const std::vector<ggml_tensor *> & r, const std::vector<ggml_tensor *> & s) const {
+                                              const std::vector<ggml_tensor *> & r, const std::vector<ggml_tensor *> & p,
+                                              const std::vector<ggml_tensor *> & h, const std::vector<ggml_tensor *> & s) const {
     const uint32_t s_trans = 0;
     const uint32_t s_trans_header = (s_trans ? 1u : 0u) | (n_mtp_states() << RECR_STATE_MTP_SHIFT);
     const uint32_t n_layer = hparams.n_layer;
@@ -1228,25 +1267,25 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             io.write_tensor(r[il], range.first * r_size_row, buf_size);
         }
         // PLE history accompanies the GDN row.
-        if (p_l[il] != nullptr) {
-            const uint64_t p_size_row = ggml_row_size(p_l[il]->type, hparams.ple_conv_state());
+        if (p[il] != nullptr) {
+            const uint64_t p_size_row = ggml_row_size(p[il]->type, hparams.ple_conv_state());
             io.write(&p_size_row, sizeof(p_size_row));
 
             for (const auto & range : cell_ranges) {
                 const size_t range_size = range.second - range.first;
-                io.write_tensor(p_l[il], range.first * p_size_row, range_size * p_size_row);
+                io.write_tensor(p[il], range.first * p_size_row, range_size * p_size_row);
             }
         }
 
     }
 
     // the MTP head's hidden states
-    for (const auto * h : h_l) {
-        if (h == nullptr) continue;
-        const uint64_t h_size_row = h->nb[1];
+    for (const auto * h_t : h) {
+        if (h_t == nullptr) continue;
+        const uint64_t h_size_row = h_t->nb[1];
         io.write(&h_size_row, sizeof(h_size_row));
         for (const auto & range : cell_ranges) {
-            io.write_tensor(h, range.first * h_size_row, (range.second - range.first) * h_size_row);
+            io.write_tensor(h_t, range.first * h_size_row, (range.second - range.first) * h_size_row);
         }
     }
 
@@ -1665,6 +1704,14 @@ uint32_t llama_memory_recurrent_context::get_size() const {
 
 int64_t llama_memory_recurrent_context::get_keep() const {
     return is_full ? -1 : keep_cur;
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_p_keep(int32_t il) const {
+    return mem->p_keep[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_h_keep(int32_t il) const {
+    return mem->h_keep.at(il);
 }
 
 ggml_tensor * llama_memory_recurrent_context::get_r_keep(int32_t il) const {

@@ -8586,17 +8586,21 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
                 // flat [ple_head_dim, n_rows] gather target; n_rows is padded, so read it back
                 if (hparams.ple_n_heads > 0) {
-                    const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
-                    const auto & ple_w = ml.require_weight(ple_name.c_str());
-                    const int64_t ple_rows = ple_w.tensor->ne[1];
-
-                    ml.mark_ple_lazy(ple_w);
-
-                    // sanity check
+                    int64_t ple_rows = 0;
                     for (uint32_t h = 0; h < hparams.ple_n_heads; ++h) {
-                        if ((int64_t) hparams.ple_head_offsets[h] + hparams.ple_head_vocab_sizes[h] > ple_rows) {
-                            throw std::runtime_error(format("PLE head %u range exceeds the %" PRId64 " table rows", h, ple_rows));
+                        ple_rows = std::max<int64_t>(ple_rows, (int64_t) hparams.ple_head_offsets[h] + hparams.ple_head_vocab_sizes[h]);
+                    }
+                    const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
+                    if (const auto * ple_w = ml.get_weight(ple_name.c_str())) {
+                        for (uint32_t h = 0; h < hparams.ple_n_heads; ++h) {
+                            if ((int64_t) hparams.ple_head_offsets[h] + hparams.ple_head_vocab_sizes[h] > ple_w->tensor->ne[1]) {
+                                throw std::runtime_error(format("PLE head %u range exceeds the %" PRId64 " table rows", h, ple_w->tensor->ne[1]));
+                            }
                         }
+                        ple_rows = ple_w->tensor->ne[1];
+                        ml.mark_ple_lazy(*ple_w);
+                    } else if (!ml.files.empty()) {
+                        ml.require_weight(ple_name.c_str());
                     }
                     per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
                                                        { hparams.ple_head_dim, ple_rows }, 0);

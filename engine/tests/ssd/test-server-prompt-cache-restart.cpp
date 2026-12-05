@@ -343,14 +343,180 @@ static void test_invoked_prewarm(common_params params, const fs::path & work) {
             "aLoRA completion must observe the active adapter after prewarm");
 }
 
+static bool wait_for_prompt_file(const fs::path & cache, std::chrono::milliseconds timeout = 5000ms) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (has_prompt_file(cache)) {
+            return true;
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+    return has_prompt_file(cache);
+}
+
 static void save_completed_prefix(const common_params & params, std::optional<float> scale = {}) {
     const fs::path cache = params.cache_disk;
     require(fs::create_directory(cache), "could not create prompt-cache directory");
     server_run original(params);
     first_token(original.server, llama_tokens(prefix_tokens, base_token), scale, -1, 0, 0);
-    // A disjoint request reuses the one idle slot and saves its completed state to disk.
+    // A disjoint request reuses the one idle slot and enqueues saving its completed state to disk asynchronously.
     first_token(original.server, llama_tokens(prefix_tokens, 3 + 'x'), scale, -1, 0, 0);
-    require(has_prompt_file(cache), "the completed prefix was not saved on slot reuse");
+    require(wait_for_prompt_file(cache), "the completed prefix was not saved on slot reuse");
+}
+
+static void test_async_disk_write_ram_hit_and_eviction(common_params params, const fs::path & work) {
+    const fs::path dir = work / "async-disk-cache";
+    require(fs::create_directory(dir), "could not create async disk cache directory");
+    params.cache_disk.clear();
+    params.cache_ram_mib = 0;
+
+    auto runtime = common_init_from_params(params);
+    auto * ctx = runtime->context();
+    require(ctx != nullptr, "could not create context for async disk cache test");
+
+    const auto decode_tokens = [&](const llama_tokens & toks, int start = 0) {
+        auto batch = llama_batch_init((int) toks.size() - start, 0, 1);
+        for (size_t i = start; i < toks.size(); ++i) {
+            common_batch_add(batch, toks[i], (llama_pos) i, { 0 }, i + 1 == toks.size());
+        }
+        const int res = llama_decode(ctx, batch);
+        llama_batch_free(batch);
+        require(res == 0, "could not decode tokens for async disk cache test");
+    };
+
+    const std::string fp = "prefix-cache 1|async-test-model|build 1|adapter-cache=1";
+    const llama_tokens toks_a(prefix_tokens, base_token);
+    llama_tokens toks_b = toks_a;
+    toks_b.insert(toks_b.end(), 16, 3 + 'm');
+
+    {
+        server_prompt_cache cache(4, 0);
+        cache.use_dir(dir.string(), fp);
+
+        // 1) Async save makes entry immediately restorable from RAM even before disk flush, then persists to disk.
+        decode_tokens(toks_a);
+        server_prompt pa;
+        pa.tokens = server_tokens(toks_a, false);
+        pa.adapter_key = std::string{};
+        pa.n_conversation = prefix_tokens;
+        require(cache.save(pa, true, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART, /*with_kept=*/false, /*async_disk=*/true),
+                "async disk save must succeed");
+        require(cache.has_cached(pa, COMMON_CONTEXT_SEQ_RM_TYPE_PART, ctx),
+                "async disk entry must be immediately visible in has_cached");
+
+        // Restore immediately while write may still be in flight.
+        llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1);
+        server_prompt restored;
+        restored.adapter_key = std::string{};
+        require(cache.load(restored, server_tokens(toks_b, false), 0, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART),
+                "async disk entry must be restorable directly from RAM or disk without race");
+        require(restored.n_tokens() == prefix_tokens, "restored token count must match saved prefix");
+
+        cache.flush_pending_writes();
+        require(has_prompt_file(dir), "flush_pending_writes must persist the .prompt file");
+        for (const auto & s : cache.states) {
+            require(s.pending_write_id == 0 && s.data.empty(),
+                    "completed async disk entries must clear in-RAM state buffers");
+        }
+        for (const auto & e : fs::directory_iterator(dir)) {
+            require(e.path().extension() != ".tmp", "no .tmp files may remain after async flush");
+        }
+
+        // 2) Superseded entry: saving longer extension defers unlinking the shorter file until rename succeeds.
+        decode_tokens(toks_b, prefix_tokens);
+        server_prompt pb;
+        pb.tokens = server_tokens(toks_b, false);
+        pb.adapter_key = std::string{};
+        pb.n_conversation = prefix_tokens;
+        require(cache.save(pb, true, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART, /*with_kept=*/false, /*async_disk=*/true),
+                "async superseded save must succeed");
+        cache.flush_pending_writes();
+        size_t prompt_files = 0;
+        for (const auto & e : fs::directory_iterator(dir)) {
+            if (e.path().extension() == ".prompt") {
+                ++prompt_files;
+            }
+            require(e.path().extension() != ".tmp", "no .tmp files may remain after superseded flush");
+        }
+        require(prompt_files == 1 && cache.states.size() == 1 && cache.states.front().n_tokens() == (int) toks_b.size(),
+                "superseded .prompt file must be unlinked once the replacement finishes writing");
+
+        // 3) Evicting an in-flight async entry via update() marks it abandoned and leaves no stray .prompt or .tmp file.
+        llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1);
+        const llama_tokens toks_c(prefix_tokens, 3 + 'z');
+        decode_tokens(toks_c);
+        server_prompt pc;
+        pc.tokens = server_tokens(toks_c, false);
+        pc.adapter_key = std::string{};
+        require(cache.save(pc, true, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART, /*with_kept=*/false, /*async_disk=*/true),
+                "third async save must succeed");
+        llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1);
+        const llama_tokens toks_d = toks_b;
+        decode_tokens(toks_d);
+        server_prompt pd;
+        pd.tokens = server_tokens(toks_d, false);
+        pd.adapter_key = std::string{};
+        pd.n_conversation = prefix_tokens;
+        cache.limit_size = 1;
+        cache.update(); // evicts pb, leaving pc
+        // Re-save pd (now newest) and evict pc immediately while pc's async write may still be in flight.
+        require(cache.save(pd, true, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART, /*with_kept=*/false, /*async_disk=*/true),
+                "replacement async save must succeed");
+        cache.update(); // evicts pc, leaving only pd
+        cache.flush_pending_writes();
+        prompt_files = 0;
+        for (const auto & e : fs::directory_iterator(dir)) {
+            if (e.path().extension() == ".prompt") {
+                ++prompt_files;
+            }
+            require(e.path().extension() != ".tmp", "no .tmp files may remain after abandoned async write");
+        }
+        require(prompt_files == 1 && cache.states.size() == 1 && cache.states.front().n_tokens() == (int) toks_b.size(),
+                "evicted async write must leave only the surviving entry on disk");
+    }
+
+    // 4) Reloading the directory after restart sees the persisted extension cleanly.
+    {
+        server_prompt_cache reloaded(4, 0);
+        reloaded.use_dir(dir.string(), fp);
+        require(reloaded.states.size() == 1 && reloaded.states.front().n_tokens() == (int) toks_b.size(),
+                "reloaded cache must find the async-persisted prompt");
+    }
+
+    // 5) Idle RAM-staging (disk mode) and idle RAM-cache pre-save (RAM mode) end-to-end via server_run.
+    {
+        common_params ram_p = params;
+        ram_p.cache_disk.clear();
+        ram_p.cache_ram_mib = 4;
+        server_run run(ram_p);
+        const llama_tokens p1 = llama_tokens(prefix_tokens, base_token);
+        const llama_tokens p2 = llama_tokens(prefix_tokens, 3 + 'x');
+        require_completion(first_token(run.server, p1, {}, -1, 0, 0), 0, base_token, "RAM mode cold p1 failed");
+        std::this_thread::sleep_for(30ms); // let on_idle() pre-save p1 into RAM cache
+        require_completion(first_token(run.server, p2, {}, -1, 0, 0), 0, base_token, "RAM mode cold p2 failed");
+        std::this_thread::sleep_for(30ms); // let on_idle() pre-save p2 into RAM cache
+        // Returning to p1 must hit the idle-saved RAM cache entry!
+        require_completion(first_token(run.server, make_prompt(3 + 'y'), {}, -1, 0, 0), prefix_tokens, base_token,
+                           "RAM mode idle pre-save must serve subsequent p1 hit");
+    }
+    {
+        const fs::path idle_disk = work / "idle-stage-disk";
+        require(fs::create_directory(idle_disk), "could not create idle staging disk dir");
+        common_params disk_p = params;
+        disk_p.cache_disk = idle_disk.string();
+        server_run run(disk_p);
+        const llama_tokens p1 = llama_tokens(prefix_tokens, base_token);
+        const llama_tokens p2 = llama_tokens(prefix_tokens, 3 + 'x');
+        require_completion(first_token(run.server, p1, {}, -1, 0, 0), 0, base_token, "disk mode cold p1 failed");
+        std::this_thread::sleep_for(30ms); // let on_idle() RAM-stage p1 (must NOT write to disk!)
+        require(!has_prompt_file(idle_disk), "idle RAM-staging in disk mode must not write .prompt before displacement");
+        // Displacing p1 with p2 uses the staged RAM buffer and enqueues async disk write.
+        require_completion(first_token(run.server, p2, {}, -1, 0, 0), 0, base_token, "disk mode cold p2 failed");
+        // Immediately returning to p1 hits either RAM or disk cleanly.
+        require_completion(first_token(run.server, make_prompt(3 + 'y'), {}, -1, 0, 0), prefix_tokens, base_token,
+                           "disk mode staged displacement must restore p1 cleanly");
+        require(wait_for_prompt_file(idle_disk), "disk mode staged displacement must persist .prompt asynchronously");
+    }
 }
 
 static void test_cold_state_format(common_params params) {
@@ -1106,6 +1272,7 @@ static void test_restart(const fs::path & work) {
     test_swa_full_restores_compact_swa_cache(work);
     test_settings_binding_and_writable_replacement(params, work);
     test_cross_build_writable_restart(params, work);
+    test_async_disk_write_ram_hit_and_eviction(params, work);
     save_completed_prefix(params);
     require_completion(first_token(params), prefix_tokens, base_token,
             "restart did not restore the exact shared prefix for a different suffix");

@@ -11,8 +11,11 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <initializer_list>
 #include <list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -73,6 +76,128 @@ bool operator!=(const server_state_allocator<T> &, const server_state_allocator<
 
 using server_state_bytes = std::vector<uint8_t, server_state_allocator<uint8_t>>;
 
+// Copy-on-write shared buffer for serialized state/checkpoint bytes.
+// Copying shares the immutable server_state_bytes in O(1) without duplicating tens of MiB;
+// mutating calls detach when shared so background disk writers can safely read concurrently.
+struct server_state_buffer {
+    std::shared_ptr<server_state_bytes> ptr;
+
+    server_state_buffer() = default;
+    server_state_buffer(server_state_bytes && bytes) {
+        if (!bytes.empty()) {
+            ptr = std::make_shared<server_state_bytes>(std::move(bytes));
+        }
+    }
+    server_state_buffer(const server_state_bytes & bytes) {
+        if (!bytes.empty()) {
+            ptr = std::make_shared<server_state_bytes>(bytes);
+        }
+    }
+    explicit server_state_buffer(std::shared_ptr<server_state_bytes> p) : ptr(std::move(p)) {
+        if (ptr && ptr->empty()) {
+            ptr.reset();
+        }
+    }
+    explicit server_state_buffer(size_t n) {
+        if (n > 0) {
+            ptr = std::make_shared<server_state_bytes>(n);
+        }
+    }
+    server_state_buffer(std::initializer_list<uint8_t> init) {
+        if (init.size() > 0) {
+            ptr = std::make_shared<server_state_bytes>(init);
+        }
+    }
+
+    bool empty() const noexcept {
+        return !ptr || ptr->empty();
+    }
+
+    size_t size() const noexcept {
+        return ptr ? ptr->size() : 0;
+    }
+
+    const uint8_t * cdata() const noexcept {
+        return ptr ? ptr->data() : nullptr;
+    }
+
+    const uint8_t * data() const noexcept {
+        return cdata();
+    }
+
+    uint8_t * data() {
+        if (!ptr) {
+            return nullptr;
+        }
+        detach();
+        return ptr->data();
+    }
+
+    void resize(size_t n) {
+        if (n == 0) {
+            ptr.reset();
+            return;
+        }
+        if (!ptr) {
+            ptr = std::make_shared<server_state_bytes>(n);
+            return;
+        }
+        detach();
+        ptr->resize(n);
+    }
+
+    void clear() noexcept {
+        ptr.reset();
+    }
+
+    template <typename It>
+    void assign(It first, It last) {
+        if (first == last) {
+            ptr.reset();
+            return;
+        }
+        ptr = std::make_shared<server_state_bytes>(first, last);
+    }
+
+    void swap(server_state_buffer & other) noexcept {
+        ptr.swap(other.ptr);
+    }
+
+    std::shared_ptr<const server_state_bytes> share() const noexcept {
+        return ptr;
+    }
+
+    bool shares_storage_with(const server_state_buffer & other) const noexcept {
+        return ptr && ptr == other.ptr;
+    }
+
+    const uint8_t * begin() const noexcept { return cdata(); }
+    const uint8_t * end()   const noexcept { return cdata() ? cdata() + size() : nullptr; }
+
+    bool operator==(const server_state_bytes & rhs) const noexcept {
+        return size() == rhs.size() && (size() == 0 || std::memcmp(cdata(), rhs.data(), size()) == 0);
+    }
+    bool operator!=(const server_state_bytes & rhs) const noexcept {
+        return !(*this == rhs);
+    }
+    bool operator==(const server_state_buffer & rhs) const noexcept {
+        if (ptr == rhs.ptr) {
+            return true;
+        }
+        return size() == rhs.size() && (size() == 0 || std::memcmp(cdata(), rhs.cdata(), size()) == 0);
+    }
+    bool operator!=(const server_state_buffer & rhs) const noexcept {
+        return !(*this == rhs);
+    }
+
+private:
+    void detach() {
+        if (ptr && ptr.use_count() > 1) {
+            ptr = std::make_shared<server_state_bytes>(*ptr);
+        }
+    }
+};
+
 // A request the server is reading, rendering or answering: the prompt cache adds a kept checkpoint to a file
 // (server_prompt_cache::fill_kept) only while there is none and no slot is processing. Each response of the HTTP
 // routes holds one.
@@ -89,7 +214,7 @@ struct server_prompt_checkpoint {
 
     int64_t n_tokens;
 
-    server_state_bytes data;
+    server_state_buffer data;
 
     // a checkpoint of a prompt the cache keeps on disk has its data in the prompt's file instead
     size_t file_offset = 0;
@@ -101,6 +226,11 @@ struct server_prompt_checkpoint {
     // memory's kept state; the file of a prefix the slot keeps gets it afterwards, while the server is idle
     // (server_prompt_cache::fill_kept).
     bool kept = false;
+
+    // True for an in-batch end checkpoint (n_prompt - 4) captured via llama_state_seq_keep_at:
+    // stays GPU-resident during TTFT (0 ms D2H copy) and is materialized into a regular host checkpoint
+    // (clearing kept and materialize_on_save) before prompt_save(), idle staging, or another keep_at.
+    bool materialize_on_save = false;
 
     bool in_memory() const {
         return kept && data.empty();
@@ -122,13 +252,14 @@ struct server_prompt_checkpoint {
         file_offset = 0;
         file_size   = 0;
         kept        = false;
+        materialize_on_save = false;
     }
 };
 
 struct server_prompt {
     server_tokens tokens;
 
-    server_state_bytes data;
+    server_state_buffer data;
 
     std::list<server_prompt_checkpoint> checkpoints;
 
@@ -136,6 +267,11 @@ struct server_prompt {
     std::string file;
     size_t      file_data_offset = 0;
     size_t      file_data_size   = 0;
+
+    // Non-zero while an async disk save of this entry is still in flight on the background writer thread.
+    // While non-zero, `data` (and checkpoint `data`) holds the immutable serialized bytes in RAM so reads
+    // hit directly from RAM with zero disk wait.
+    uint64_t    pending_write_id = 0;
 
     // how many of the tokens every state of this prompt's conversation starts with: the prefix other conversations
     // share (the leading system messages and tools) and the user messages before the first reply; 0 if unknown
@@ -188,6 +324,7 @@ struct server_prompt {
             file,
             file_data_offset,
             file_data_size,
+            0,
             n_conversation,
             read_only,
             n_in_place,
@@ -302,9 +439,9 @@ inline bool server_prompt_save_before_switch(float f_keep, common_context_seq_rm
 // the last of those in the user's context inside it when it can (llama_state_seq_keep_at,
 // server_prompt_points::context_branch_in).
 inline bool server_prompt_batch_stops(int64_t n_done, int64_t n_prompt, const server_prompt_points & points,
-                                      int64_t n_batch, bool at_branch = false) {
+                                      int64_t n_batch, bool at_branch = false, bool stop_at_end = true) {
     const int64_t n_end = n_prompt - std::min<int64_t>(n_batch, 4);
-    return n_done == n_end ||
+    return (stop_at_end && n_done == n_end && n_end >= 64) ||
            (n_done >= 64 && n_done < n_end && (at_branch ? points.has(n_done) : points.kept(n_done)));
 }
 
@@ -411,13 +548,25 @@ struct server_prompt_cache {
     // The state is the current one (current = true) or the one the sequence had after prompt.tokens, which needs a
     // memory that can save an earlier state (llama_state_seq_can_save_at). A checkpoint at a state the memory kept is
     // left out; the file of a prefix the slot keeps (with_kept) gets it later, while the server is idle (fill_kept).
-    void save(
+    bool save(
             const server_prompt        & prompt,
             bool                         current,
             llama_context              * ctx,
             int32_t                      id_slot,
             common_context_seq_rm_type   seq_rm_type,
-            bool                         with_kept = false);
+            bool                         with_kept = false,
+            bool                         async_disk = false,
+            const server_state_buffer  * staged_data = nullptr,
+            const std::list<server_prompt_checkpoint> * staged_checkpoints = nullptr);
+
+    // Whether `prompt` is already restorable from the cache (thread-safe index query).
+    bool has_cached(
+            const server_prompt        & prompt,
+            common_context_seq_rm_type   seq_rm_type,
+            const llama_context        * ctx = nullptr);
+
+    // Block until all queued async full-file disk writes finish (must not be called while holding index_mutex).
+    void flush_pending_writes();
 
     // Load into the slot the cached state that lets it skip the most of `tokens_new`, if that is more than
     // `n_reuse_slot`, the number of tokens the slot can already reuse.
@@ -457,22 +606,42 @@ private:
         int32_t            id_slot  = -1;
         server_prompt_checkpoint checkpoint; // the kept state's place (pos_min, pos_max, n_tokens)
         size_t             size   = 0;
-        server_state_bytes data;            // the state, taken from the memory
+        server_state_buffer data;           // the state, taken from the memory
         std::string        tmp;             // the file with the checkpoint, so far
         bool               taken     = false; // data holds the state
         bool               abandoned = false; // a newer state took its place, or the cache removed the file
     };
-    std::list<kept_file>    kept_files;     // the writer erases one once it is done with it
-    std::mutex              kept_mutex;     // after index_mutex, where both are taken
-    std::condition_variable kept_cv;
-    std::thread             kept_writer;
-    bool                    kept_stop  = false;
-    bool                    kept_idle  = true;
-    uint64_t                kept_count = 0;
+    struct pending_disk_checkpoint {
+        llama_pos           pos_min  = 0;
+        llama_pos           pos_max  = 0;
+        int64_t             n_tokens = 0;
+        server_state_buffer data;
+    };
+    struct pending_disk_write {
+        uint64_t                             id = 0;
+        std::string                          path;
+        std::string                          tmp;
+        std::string                          file_fingerprint;
+        llama_tokens                         tokens;
+        server_state_buffer                  state_data;
+        std::vector<pending_disk_checkpoint> checkpoints;
+        std::vector<std::string>             superseded_files; // accessed under kept_mutex
+        bool                                 abandoned = false;
+    };
+    std::list<kept_file>          kept_files;     // the writer erases one once it is done with it
+    std::list<pending_disk_write> pending_writes; // full-file disk saves serviced immediately on the writer thread
+    std::mutex                    kept_mutex;     // after index_mutex, where both are taken
+    std::condition_variable       kept_cv;
+    std::thread                   kept_writer;
+    bool                          kept_stop  = false;
+    bool                          kept_idle  = true;
+    uint64_t                      kept_count = 0;
+    uint64_t                      pending_write_seq = 0;
     // the index (states) and its limits: the public calls and the writer's last step take it
     mutable std::recursive_mutex index_mutex;
     void write_kept();     // the writer thread
     bool add_kept(kept_file & kept, std::unique_lock<std::mutex> & lock); // the writer's work on one file
+    void write_pending_disk(pending_disk_write & job, std::unique_lock<std::mutex> & lock);
 
     friend struct server_prompt_cache_testing; // Explicit metadata-only unit fixture; no production admission shortcut.
     // the cached prompt that lets the slot skip the most of tokens_new, if more than n_reuse_slot (end() if none),

@@ -122,3 +122,6 @@ LLAMA_API bool     llama_model_dflash_is_dspark(const struct llama_model * model
 LLAMA_API bool     llama_model_dspark_has_confidence(const struct llama_model * model);
 LLAMA_API bool     llama_model_dspark_samples_anchor(const struct llama_model * model);
 LLAMA_API bool     llama_model_dspark_has_markov_context(const struct llama_model * model);
+
+// Whether llama_state_seq_keep_at() is supported by this context's memory and model graph.
+LLAMA_API bool     llama_state_seq_can_keep_at(const struct llama_context * ctx);

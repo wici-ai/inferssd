@@ -120,7 +120,14 @@ struct llm_build_delta_net_base : public llm_graph_context {
                        int   il);
 
     // For such a ubatch, the conv history after its first k tokens, the last state_cols inputs before token k (columns
-    // k .. k + state_cols - 1 of conv_input), copied into the memory's kept row.
+    // k .. k + state_cols - 1 of conv_input), copied into dst_keep (or the memory's kept r_keep row).
+    void build_conv_keep_at(
+        llm_graph_input_rs * inp,
+               ggml_tensor * dst_keep,
+               ggml_tensor * conv_input,
+                   int64_t   state_cols,
+                   int64_t   channels) const;
+
     void build_conv_keep(
         llm_graph_input_rs * inp,
                ggml_tensor * conv_input,
@@ -975,6 +982,7 @@ struct llm_build_qwen4exp : public llm_build_delta_net_base {
         ggml_tensor * build_conv_state_at(
              llm_graph_input_rs * inp,
                     ggml_tensor * conv_states_all,
+                    ggml_tensor * conv_keep,
                     ggml_tensor * x,
                         int64_t   state_cols,
                         int64_t   channels,

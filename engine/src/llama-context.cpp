@@ -5004,7 +5004,12 @@ private:
 class llama_io_write_buffer : public llama_io_write_i {
 public:
     llama_io_write_buffer(
-            uint8_t * p, size_t len) : ptr(p), buf_size(len) {}
+            uint8_t * p, size_t len, const std::vector<ggml_backend_ptr> * backends = nullptr)
+        : ptr(p), buf_size(len), backends(backends) {}
+
+    ~llama_io_write_buffer() {
+        flush();
+    }
 
     void write(const void * src, size_t size) override {
         if (size > buf_size) {
@@ -5020,10 +5025,27 @@ public:
         if (size > buf_size) {
             throw std::runtime_error("unexpectedly reached end of buffer");
         }
-        ggml_backend_tensor_get(tensor, ptr, offset, size);
+        // Batch non-host D2H transfers asynchronously into the pre-sized contiguous output buffer
+        // and synchronize each touched backend once in flush(), eliminating per-tensor sync stalls.
+        ggml_backend_t async_backend = find_async_backend(tensor, size);
+        if (async_backend != nullptr) {
+            ggml_backend_tensor_get_async(async_backend, tensor, ptr, offset, size);
+            if (std::find(touched_backends.begin(), touched_backends.end(), async_backend) == touched_backends.end()) {
+                touched_backends.push_back(async_backend);
+            }
+        } else {
+            ggml_backend_tensor_get(tensor, ptr, offset, size);
+        }
         ptr += size;
         size_written += size;
         buf_size -= size;
+    }
+
+    void flush() {
+        for (ggml_backend_t backend : touched_backends) {
+            ggml_backend_synchronize(backend);
+        }
+        touched_backends.clear();
     }
 
     size_t n_bytes() override {
@@ -5031,9 +5053,29 @@ public:
     }
 
 private:
+    ggml_backend_t find_async_backend(const ggml_tensor * tensor, size_t size) const {
+        if (size == 0 || backends == nullptr || tensor == nullptr || tensor->view_src != nullptr) {
+            return nullptr;
+        }
+        ggml_backend_buffer_t buf = tensor->buffer;
+        if (buf == nullptr || ggml_backend_buffer_is_host(buf)) {
+            return nullptr;
+        }
+        const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+        for (const auto & b : *backends) {
+            ggml_backend_t backend = b.get();
+            if (backend != nullptr && ggml_backend_get_default_buffer_type(backend) == buft) {
+                return backend;
+            }
+        }
+        return nullptr;
+    }
+
     uint8_t * ptr;
     size_t buf_size = 0;
     size_t size_written = 0;
+    const std::vector<ggml_backend_ptr> * backends = nullptr;
+    std::vector<ggml_backend_t> touched_backends;
 };
 
 class llama_io_read_buffer : public llama_io_read_i {
@@ -5225,9 +5267,11 @@ size_t llama_context::state_get_size() {
 }
 
 size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
-    llama_io_write_buffer io(dst, size);
+    llama_io_write_buffer io(dst, size, &backends);
     try {
-        return state_write_data(io);
+        const size_t n = state_write_data(io);
+        io.flush();
+        return n;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
         return 0;
@@ -5255,9 +5299,11 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
 }
 
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
-    llama_io_write_buffer io(dst, size);
+    llama_io_write_buffer io(dst, size, &backends);
     try {
-        return state_seq_write_data(io, seq_id, flags);
+        const size_t n = state_seq_write_data(io, seq_id, flags);
+        io.flush();
+        return n;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
         return 0;
@@ -5276,6 +5322,10 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
 
 uint32_t llama_context::state_seq_at_align() {
     return memory ? memory->state_write_at_align() : 0;
+}
+
+bool llama_context::state_seq_can_keep_at() const {
+    return memory && memory->state_can_keep_at();
 }
 
 bool llama_context::state_seq_keep_at(llama_seq_id seq_id, int32_t n_tokens) {
@@ -5301,9 +5351,11 @@ size_t llama_context::state_seq_get_size_at(llama_seq_id seq_id, llama_state_seq
 }
 
 size_t llama_context::state_seq_get_data_at(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags, int32_t n_tokens) {
-    llama_io_write_buffer io(dst, size);
+    llama_io_write_buffer io(dst, size, &backends);
     try {
-        return state_seq_write_data(io, seq_id, flags, n_tokens);
+        const size_t n = state_seq_write_data(io, seq_id, flags, n_tokens);
+        io.flush();
+        return n;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
         return 0;
@@ -6459,6 +6511,10 @@ uint32_t llama_state_seq_at_align(llama_context * ctx) {
 
 bool llama_state_seq_can_save_at(llama_context * ctx, llama_seq_id seq_id, int32_t n_tokens) {
     return ctx->state_seq_can_save_at(seq_id, n_tokens);
+}
+
+bool llama_state_seq_can_keep_at(const llama_context * ctx) {
+    return ctx && ctx->state_seq_can_keep_at();
 }
 
 bool llama_state_seq_keep_at(llama_context * ctx, llama_seq_id seq_id, int32_t n_tokens) {

@@ -352,6 +352,7 @@ struct server_slot {
         int32_t row_end = -1;
         int64_t n_kept = 0;
         int32_t kept_row_end = -1;
+        bool    kept_materialize_on_save = false;
     } prompt_batch;
 
     // generation props
@@ -385,10 +386,53 @@ struct server_slot {
     slot_state state = SLOT_STATE_IDLE;
 
     server_prompt prompt;
-    void prompt_save(server_prompt_cache & prompt_cache) const {
+
+    // Idle RAM-staging / prompt-cache tracking:
+    // - prompt_saved: true when this slot's current state was saved into RAM prompt_cache while idle.
+    // - staged: optional RAM snapshot extracted while idle in disk cache mode so slot eviction skips D2H.
+    // Any mutation of slot.prompt or slot.ctx state for slot.id MUST call invalidate_prompt_stage().
+    bool     prompt_saved   = false;
+    uint64_t prompt_version = 0;
+
+    struct staged_prompt_state {
+        server_state_buffer                 data;
+        std::list<server_prompt_checkpoint> checkpoints;
+        int64_t                             n_tokens = 0;
+        uint64_t                            version  = 0;
+
+        bool valid(int64_t cur_n_tokens, uint64_t cur_version) const noexcept {
+            return !data.empty() && n_tokens == cur_n_tokens && version == cur_version;
+        }
+        void clear() noexcept {
+            data.clear();
+            checkpoints.clear();
+            n_tokens = 0;
+            version  = 0;
+        }
+    } staged;
+
+    void invalidate_prompt_stage() {
+        const bool had_staged = !staged.data.empty();
+        prompt_saved = false;
+        ++prompt_version;
+        staged.clear();
+        if (had_staged && ctx) {
+            llama_ssd_host_note_memory_change(ctx);
+        }
+    }
+
+    bool prompt_save(server_prompt_cache & prompt_cache, bool async_disk = false) {
         GGML_ASSERT(prompt.data.size() == 0);
 
-        prompt_cache.save(prompt, true, ctx, id, cache_seq_rm_type);
+        const bool use_staged = staged.valid(prompt.n_tokens(), prompt_version);
+        const bool saved = prompt_cache.save(
+                prompt, true, ctx, id, cache_seq_rm_type, /*with_kept=*/false, async_disk,
+                use_staged ? &staged.data : nullptr,
+                use_staged ? &staged.checkpoints : nullptr);
+        if (use_staged && saved) {
+            staged.clear();
+        }
+        return saved;
     }
 
     // how many tokens of `tokens` the slot's own state lets it skip (a state that cannot be rolled back is reused up
@@ -406,6 +450,7 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, bool prewarm) {
+        invalidate_prompt_stage();
         bool res = prompt_cache.load(prompt, tokens, prompt_reuse(tokens, prewarm), ctx, id, cache_seq_rm_type, prewarm);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
@@ -422,6 +467,7 @@ struct server_slot {
 
         SLT_INF(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
+        invalidate_prompt_stage();
         llama_memory_seq_rm(llama_get_memory(ctx), id, -1, -1);
         prompt.tokens.clear();
         prompt.n_in_place = -1;
@@ -524,6 +570,7 @@ struct server_slot {
 
         // clear alora start
         alora_invocation_start = -1;
+        invalidate_prompt_stage();
     }
 
     void init_sampler() const {
@@ -729,6 +776,7 @@ struct server_slot {
 
         prompt.tokens.push_back(sampled);
         prompt.tokens.insert(spec_draft);
+        invalidate_prompt_stage();
     }
 
     // Report request_end for the request opened at launch, exactly once, whatever ends it: completion, an error, a
@@ -764,6 +812,7 @@ struct server_slot {
         end_request();
         prompt_batch.row_end = -1;
         prompt_batch.n_kept  = 0;
+        prompt_batch.kept_materialize_on_save = false;
         collect_usage();
 
         if (is_processing()) {
@@ -918,6 +967,7 @@ struct server_slot {
 
         other.prompt = prompt.clone();
         other.prompt_alora_invocation_start = prompt_alora_invocation_start;
+        other.invalidate_prompt_stage();
         other.init_sampler();
     }
 };
@@ -1094,6 +1144,16 @@ private:
     bool sleeping = false;
 
     void destroy() {
+        for (server_slot & slot : slots) {
+            slot.invalidate_prompt_stage();
+            if (slot.can_speculate()) {
+                slot.spec.reset();
+            }
+        }
+        if (ctx) {
+            release_state_spares();
+        }
+
         llama_init.reset();
 
         threadpool.reset();
@@ -1104,12 +1164,6 @@ private:
 
         mtmd_free(mctx);
         mctx = nullptr;
-
-        for (server_slot & slot : slots) {
-            if (slot.can_speculate()) {
-                slot.spec.reset();
-            }
-        }
 
         llama_batch_free(batch);
     }
@@ -1216,7 +1270,11 @@ private:
         }
         SLT_INF(slot, "%s", "saving idle slot to prompt cache\n");
         SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
-        slot.prompt_save(*prompt_cache);
+        if (!(!prompt_cache->on_disk() && slot.prompt_saved &&
+                prompt_cache->has_cached(slot.prompt, slot.cache_seq_rm_type))) {
+            materialize_slot_end_checkpoints(slot);
+            slot.prompt_save(*prompt_cache, /*async_disk=*/false);
+        }
         slot.prompt_clear(false);
         llama_ssd_host_note_memory_change(ctx);
         prompt_cache->update();
@@ -1235,12 +1293,14 @@ private:
                 continue;
             }
             SLT_INF(slot, "keeping the slot's state of %d tokens in the prompt cache\n", slot.prompt.n_tokens());
-            slot.prompt_save(*prompt_cache);
+            materialize_slot_end_checkpoints(slot);
+            slot.prompt_save(*prompt_cache, /*async_disk=*/false);
             saved = true;
         }
         if (saved) {
             prompt_cache->update();
         }
+        prompt_cache->flush_pending_writes();
     }
 
     void handle_sleeping_state(bool new_state) {
@@ -1636,6 +1696,9 @@ private:
         queue_tasks.on_update_slots([this]() {
             update_slots();
         });
+        queue_tasks.on_idle([this]() {
+            on_idle();
+        });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
         });
@@ -1873,7 +1936,12 @@ private:
                 // don't save the slot's state if its context is empty
                 const bool displacing = task.prewarm && tokens.get_common_prefix(task.tokens) < tokens.size();
                 if ((update_cache || adapter_change || displacing) && !tokens.empty()) {
-                    ret->prompt_save(*prompt_cache);
+                    const bool already_saved_in_ram = !prompt_cache->on_disk() && ret->prompt_saved &&
+                        prompt_cache->has_cached(ret->prompt, ret->cache_seq_rm_type);
+                    if (!already_saved_in_ram) {
+                        materialize_slot_end_checkpoints(*ret);
+                        ret->prompt_save(*prompt_cache, /*async_disk=*/true);
+                    }
                 }
 
                 if (adapter_change) {
@@ -2068,6 +2136,7 @@ private:
         slot.state = slot.task->is_child()
             ? SLOT_STATE_WAIT_OTHER // wait for the parent to process prompt
             : SLOT_STATE_STARTED;
+        slot.invalidate_prompt_stage();
 
         // reset server kill-switch counter
         n_empty_consecutive = 0;
@@ -2637,11 +2706,13 @@ private:
     }
 
     // A checkpoint at the state the memory kept inside the decoded batch (prompt_batch.n_kept). The memory holds it:
-    // the slot takes it into host memory only when it uses it (take_kept_checkpoint), so that a prompt that no later
-    // one parts from there pays nothing for it.
+    // the slot takes it into host memory only when it uses it (take_kept_checkpoint), or before saving/evicting when
+    // materialize_on_save is set (in-batch end checkpoint), so TTFT pays nothing for it.
     void checkpoint_kept_state(server_slot & slot) {
         const int64_t n = slot.prompt_batch.n_kept;
+        const bool materialize_on_save = slot.prompt_batch.kept_materialize_on_save;
         slot.prompt_batch.n_kept = 0;
+        slot.prompt_batch.kept_materialize_on_save = false;
         if (!llama_state_seq_can_save_at(ctx, slot.id, n)) {
             SLT_WRN(slot, "cannot save the state after %" PRId64 " tokens\n", n);
             return;
@@ -2649,12 +2720,17 @@ private:
         // the memory keeps one state: the slot's checkpoints at the ones it kept before are gone (another slot's go
         // before that slot is ranked, drop_lost_kept_checkpoints)
         drop_lost_kept_checkpoints(slot);
+        if (std::any_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+                [&](const server_prompt_checkpoint & cp) { return cp.n_tokens == n; })) {
+            return;
+        }
         if (checkpoint_room(slot, 0, n)) {
             server_prompt_checkpoint checkpoint = {};
-            checkpoint.pos_min   = (llama_pos) n - 1;
-            checkpoint.pos_max   = (llama_pos) n - 1;
-            checkpoint.n_tokens  = n;
-            checkpoint.kept      = true;
+            checkpoint.pos_min             = (llama_pos) n - 1;
+            checkpoint.pos_max             = (llama_pos) n - 1;
+            checkpoint.n_tokens            = n;
+            checkpoint.kept                = true;
+            checkpoint.materialize_on_save = materialize_on_save;
             add_checkpoint(slot, std::move(checkpoint));
         }
     }
@@ -2676,8 +2752,126 @@ private:
         auto taken = server_get_checkpoint_at(ctx, slot.id, n, checkpoint.pos_min);
         reservation.commit();
         checkpoint.data = std::move(taken.data);
+        if (checkpoint.materialize_on_save) {
+            checkpoint.kept = false;
+            checkpoint.materialize_on_save = false;
+        }
+        slot.invalidate_prompt_stage();
         llama_ssd_host_note_memory_change(ctx);
         return true;
+    }
+
+    // Materialize GPU-held end checkpoints (materialize_on_save) into host RAM before saving the slot or before
+    // another batch arms llama_state_seq_keep_at(). Leaves context_branch checkpoints (materialize_on_save == false)
+    // untouched so their existing kept-checkpoint lifecycle stays unchanged.
+    void materialize_slot_end_checkpoints(server_slot & slot) {
+        auto & checkpoints = slot.prompt.checkpoints;
+        for (auto it = checkpoints.begin(); it != checkpoints.end();) {
+            if (it->materialize_on_save && it->in_memory()) {
+                if (take_kept_checkpoint(slot, *it)) {
+                    ++it;
+                } else {
+                    SLT_WRN(slot, "dropped an unmaterialized end checkpoint the memory no longer holds (n_tokens = %" PRId64 ")\n", it->n_tokens);
+                    it = checkpoints.erase(it);
+                    slot.invalidate_prompt_stage();
+                }
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void materialize_all_end_checkpoints() {
+        for (auto & slot : slots) {
+            materialize_slot_end_checkpoints(slot);
+        }
+    }
+
+    void stage_slot_prompt(server_slot & slot) {
+        if (!prompt_cache || !prompt_cache->on_disk() || slot.is_processing() ||
+                slot.prompt.n_tokens() == 0 || slot.prompt.tokens.has_mtmd ||
+                !slot.prompt.rows_in_place() || !slot.prompt.adapter_key) {
+            return;
+        }
+        if (slot.task_prev && slot.task_prev->type != SERVER_TASK_TYPE_COMPLETION) {
+            return;
+        }
+        if (slot.staged.valid(slot.prompt.n_tokens(), slot.prompt_version)) {
+            return;
+        }
+        drop_lost_kept_checkpoints(slot);
+        materialize_slot_end_checkpoints(slot);
+        if (prompt_cache->has_cached(slot.prompt, slot.cache_seq_rm_type)) {
+            return;
+        }
+        const size_t state_size = llama_state_seq_get_size_ext(ctx, slot.id, 0);
+        if (state_size == 0) {
+            return;
+        }
+        server_ssd_memory_change changes(ctx);
+        server_ssd_reservation reservation = server_state_reserve(ctx, state_size);
+        if (!reservation) {
+            return;
+        }
+        server_state_bytes state_data;
+        try {
+            state_data.resize(state_size);
+        } catch (const std::bad_alloc &) {
+            return;
+        }
+        const size_t n_written = llama_state_seq_get_data_ext(ctx, state_data.data(), state_data.size(), slot.id, 0);
+        if (n_written != state_size) {
+            return;
+        }
+        reservation.commit();
+        slot.staged.data        = server_state_buffer(std::move(state_data));
+        slot.staged.checkpoints = slot.prompt.checkpoints;
+        slot.staged.n_tokens    = slot.prompt.n_tokens();
+        slot.staged.version     = slot.prompt_version;
+        SLT_DBG(slot, "staged idle prompt state in RAM (n_tokens = %d, size = %.3f MiB)\n",
+                slot.prompt.n_tokens(), state_size / (1024.0 * 1024.0));
+    }
+
+    void on_idle() {
+        if (sleeping || !ctx) {
+            return;
+        }
+        for (const auto & slot : slots) {
+            if (slot.is_processing()) {
+                return;
+            }
+        }
+        if (prompt_cache) {
+            if (!prompt_cache->on_disk()) {
+                bool saved_any = false;
+                for (auto & slot : slots) {
+                    if (slot.prompt.n_tokens() == 0 || slot.prompt.tokens.has_mtmd || !slot.prompt.rows_in_place()) {
+                        continue;
+                    }
+                    if (slot.task_prev && slot.task_prev->type != SERVER_TASK_TYPE_COMPLETION) {
+                        continue;
+                    }
+                    if (slot.prompt_saved && prompt_cache->has_cached(slot.prompt, slot.cache_seq_rm_type)) {
+                        continue;
+                    }
+                    drop_lost_kept_checkpoints(slot);
+                    materialize_slot_end_checkpoints(slot);
+                    if (slot.prompt_save(*prompt_cache, /*async_disk=*/false)) {
+                        slot.prompt_saved = true;
+                        saved_any = true;
+                    }
+                }
+                if (saved_any) {
+                    llama_ssd_host_note_memory_change(ctx);
+                    prompt_cache->update();
+                }
+            } else {
+                for (auto & slot : slots) {
+                    stage_slot_prompt(slot);
+                }
+            }
+        }
+        release_state_spares();
     }
 
     // The slot's checkpoints at a state the memory kept that the memory no longer holds (llama_state_seq_can_save_at,
@@ -2688,6 +2882,7 @@ private:
             if (it->in_memory() && !llama_state_seq_can_save_at(ctx, slot.id, it->n_tokens)) {
                 SLT_WRN(slot, "dropped a context checkpoint the memory no longer holds (n_tokens = %" PRId64 ")\n", it->n_tokens);
                 it = checkpoints.erase(it);
+                slot.invalidate_prompt_stage();
             } else {
                 ++it;
             }
@@ -2709,6 +2904,7 @@ private:
             }
             SLT_WRN(slot, "dropped a context checkpoint the memory no longer holds (n_tokens = %" PRId64 ")\n", it->n_tokens);
             it = checkpoints.erase(it);
+            slot.invalidate_prompt_stage();
         }
         return nullptr;
     }
@@ -2721,6 +2917,7 @@ private:
         if (!prompt_cache || !slot.prompt.adapter_key) {
             return;
         }
+        materialize_slot_end_checkpoints(slot);
         server_prompt prefix;
         prefix.adapter_key = slot.prompt.adapter_key;
         prefix.tokens = slot.prompt.tokens.clone();
@@ -2755,6 +2952,7 @@ private:
                     why, it->pos_min, it->pos_max, it->n_tokens, (float) it->data.size() / 1024 / 1024);
             llama_ssd_host_note_memory_change(ctx);
             checkpoints.erase(it);
+            slot.invalidate_prompt_stage();
         };
         static const server_prompt_points no_points;
         const server_prompt_points & points = slot.task ? slot.task->points : no_points;
@@ -2777,6 +2975,7 @@ private:
 
     void add_checkpoint(server_slot & slot, server_prompt_checkpoint && checkpoint) {
         const auto & cur = slot.prompt.checkpoints.emplace_back(std::move(checkpoint));
+        slot.invalidate_prompt_stage();
 
         SLT_WRN(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB%s)\n",
@@ -2796,9 +2995,12 @@ private:
         GGML_ASSERT(!slot.spec_ckpt.empty());
         GGML_ASSERT(!accepted.empty());
 
+        materialize_slot_end_checkpoints(slot);
+        slot.invalidate_prompt_stage();
+
         const auto & ckpt = slot.spec_ckpt;
         const size_t restored = llama_state_seq_set_data_ext(
-            slot.ctx, ckpt.data.data(), ckpt.size(), slot.id,
+            slot.ctx, ckpt.data.cdata(), ckpt.size(), slot.id,
             LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         if (restored != ckpt.size()) {
             SLT_ERR(slot,
@@ -3160,6 +3362,7 @@ private:
                     slot->prompt_alora_invocation_start = -1;
                     slot->prompt.checkpoints.clear();
                     slot->prompt.n_conversation = 0;
+                    slot->invalidate_prompt_stage();
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -3266,7 +3469,6 @@ private:
 
             if (all_idle) {
                 SRV_INF("%s", "all slots are idle\n");
-                release_state_spares();
                 if (prompt_cache) {
                     prompt_cache->set_idle(true);
                 }
@@ -3353,6 +3555,7 @@ private:
                         // A later prompt cannot infer the original aLoRA boundary from shifted tokens.
                         slot.prompt_alora_invocation_start = 0;
                     }
+                    slot.invalidate_prompt_stage();
                 }
 
                 slot.truncated = true;
@@ -3395,6 +3598,7 @@ private:
 
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.n_tokens == 0) {
+            bool force_single_slot_batch = false;
             for (auto & slot : slots) {
                 if (!slot.is_processing()) {
                     continue;
@@ -3567,6 +3771,7 @@ private:
 
                                     if (n_past > n_past_common) {
                                         slot.prompt.n_in_place = n_past_common;
+                                        slot.invalidate_prompt_stage();
                                     }
                                     SLT_DBG(slot, "after context reuse, new n_past = %d\n", n_past);
                                 }
@@ -3676,7 +3881,8 @@ private:
                                     if (!do_reset) {
                                         // restore the context checkpoint
                                         const size_t checkpoint_size = it->data.size();
-                                        const size_t n = llama_state_seq_set_data_ext(ctx, it->data.data(), checkpoint_size, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                        const size_t n = llama_state_seq_set_data_ext(ctx, it->data.cdata(), checkpoint_size, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                        slot.invalidate_prompt_stage();
 
                                         if (n != checkpoint_size) {
                                             SLT_ERR(slot, "failed to restore context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, (float) checkpoint_size / 1024 / 1024);
@@ -3706,6 +3912,7 @@ private:
                                         SLT_WRN(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.data.size() / 1024 / 1024);
                                         llama_ssd_host_note_memory_change(ctx);
                                         it = slot.prompt.checkpoints.erase(it);
+                                        slot.invalidate_prompt_stage();
                                     } else {
                                         ++it;
                                     }
@@ -3724,6 +3931,7 @@ private:
                         slot.n_prompt_tokens_processed = 0;
 
                         slot.prompt.tokens.keep_first(n_past);
+                        slot.invalidate_prompt_stage();
                         if (slot.prompt.rows_in_place()) {
                             slot.prompt.n_in_place = -1;
                         }
@@ -3756,6 +3964,7 @@ private:
 
                     SLT_INF(slot, "n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
+                    slot.invalidate_prompt_stage();
                     if (!llama_memory_seq_rm(llama_get_memory(ctx), slot.id, p0, -1)) {
                         bool restored = false;
 
@@ -3767,7 +3976,7 @@ private:
 
                             if (checkpoint != nullptr) {
                                 const size_t checkpoint_size = checkpoint->data.size();
-                                const size_t n = llama_state_seq_set_data_ext(ctx, checkpoint->data.data(), checkpoint_size, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                const size_t n = llama_state_seq_set_data_ext(ctx, checkpoint->data.cdata(), checkpoint_size, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 
                                 if (n == checkpoint_size) {
                                     slot.prompt.tokens.keep_first(checkpoint->n_tokens);
@@ -3878,12 +4087,23 @@ private:
                             slot.prompt.tokens.push_back(chunk.get()); // copy
                         }
 
+                        slot.invalidate_prompt_stage();
                         has_mtmd = true;
                     }
 
+                    // For recurrent/hybrid memories supporting in-batch keep_at, avoid splitting the final 4 tokens
+                    // into a second pass over weights just to capture the end-of-prompt checkpoint at n_end.
+                    const int64_t n_prompt     = slot.task->n_tokens();
+                    const int64_t n_end        = n_prompt - std::min<int64_t>(n_batch, 4);
+                    const int64_t n_slot_start = slot.prompt.n_tokens();
+                    const bool    want_keep_end =
+                        do_checkpoint && !has_mtmd && !input_tokens.has_mtmd && !slot.prompt.tokens.has_mtmd &&
+                        n_tokens_prev == 0 && n_end >= 64 && n_end > n_slot_start &&
+                        llama_state_seq_can_keep_at(ctx);
+
                     // add prompt tokens for processing in the current batch
                     bool past_point = false;
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.n_tokens < n_batch) {
+                    while (slot.prompt.n_tokens() < n_prompt && batch.n_tokens < n_batch) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -3913,9 +4133,10 @@ private:
                         // (ggml-org/llama.cpp#20288), for a checkpoint that the end one replaces at once with
                         // --ctx-checkpoints 1; each extra prompt batch streams the experts again.
                         if (slot.prompt.n_tokens() == persist_at ||
-                            (do_checkpoint && server_prompt_batch_stops(slot.prompt.n_tokens(), slot.task->n_tokens(),
+                            (do_checkpoint && server_prompt_batch_stops(slot.prompt.n_tokens(), n_prompt,
                                                                         slot.task->points, n_batch,
-                                                                        params_base.checkpoint_branch_points))) {
+                                                                        params_base.checkpoint_branch_points,
+                                                                        /*stop_at_end=*/!want_keep_end))) {
                             break;
                         }
                         // A memory checkpointed after the batch keeps a point's state only while the ubatch that went
@@ -3929,7 +4150,10 @@ private:
                     }
 
                     // the number of tokens added to the batch for the current slot
-                    const auto n_tokens_cur = batch.n_tokens - n_tokens_prev;
+                    auto n_tokens_cur = batch.n_tokens - n_tokens_prev;
+                    if (n_tokens_cur > 0) {
+                        slot.invalidate_prompt_stage();
+                    }
 
                     // the batch starts at one of the prompt's points, where the one before it stopped; at the end
                     // of the shared or the context prefix, the state goes to the prompt cache too
@@ -3937,25 +4161,72 @@ private:
                     const bool    at_point      = do_checkpoint && n_batch_start >= 64 && slot.task->points.has(n_batch_start);
                     const int64_t n_at_shared   = at_point && slot.task->points.kept(n_batch_start) ? n_batch_start : 0;
 
+                    const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx), slot.id);
+                    const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx), slot.id);
+
+                    // Save the shared/context prefix BEFORE arming keep_at for this batch so any GPU-held
+                    // context_branch checkpoint from the previous batch is queued and filled before keep is reused.
+                    if (n_at_shared > 0 && n_at_shared != persist_at &&
+                        slot.n_prompt_tokens_cache < n_at_shared && pos_min >= 0 && !has_mtmd) {
+                        keep_shared_prefix(slot, n_at_shared, true);
+                    }
+
+                    auto trim_to_end = [&]() {
+                        const int64_t trim = slot.prompt.n_tokens() - n_end;
+                        batch.n_tokens -= trim;
+                        slot.prompt.tokens.keep_first(n_end);
+                        slot.n_prompt_tokens_processed -= trim;
+                        n_tokens_cur = batch.n_tokens - n_tokens_prev;
+                    };
+
+                    // A memory checkpointed only between batches does not stop the batch where the user's context
+                    // parts (another mode, commands the user approved), or at n_end (final 4 tokens), which would
+                    // cost a pass over the weights: it keeps the state there inside the batch when it can.
+                    slot.prompt_batch.n_kept = 0;
+                    slot.prompt_batch.kept_materialize_on_save = false;
+                    if (want_keep_end && slot.prompt.n_tokens() > n_end && n_batch_start < n_end) {
+                        const int64_t n_ctx_branch = slot.task->points.context_branch_in(n_batch_start, slot.prompt.n_tokens());
+                        if (n_ctx_branch >= 64) {
+                            // A context_branch point also falls in this batch; fall back to stopping at n_end so
+                            // this batch keeps n_ctx_branch in-batch and the next batch checkpoints n_end.
+                            trim_to_end();
+                        } else {
+                            if (prompt_cache) {
+                                prompt_cache->fill_kept(ctx, -1);
+                            }
+                            materialize_all_end_checkpoints();
+                            if (llama_state_seq_keep_at(ctx, slot.id, n_end)) {
+                                slot.prompt_batch.n_kept                   = n_end;
+                                slot.prompt_batch.kept_row_end             = batch.n_tokens;
+                                slot.prompt_batch.kept_materialize_on_save = true;
+                                force_single_slot_batch                    = true;
+                            } else {
+                                trim_to_end();
+                            }
+                        }
+                    }
+                    if (slot.prompt_batch.n_kept == 0 && do_checkpoint && n_tokens_cur > 0 && !has_mtmd) {
+                        const int64_t n_kept = slot.task->points.context_branch_in(n_batch_start, slot.prompt.n_tokens());
+                        if (n_kept >= 64) {
+                            if (prompt_cache) {
+                                prompt_cache->fill_kept(ctx, -1);
+                            }
+                            materialize_all_end_checkpoints();
+                            if (llama_state_seq_keep_at(ctx, slot.id, n_kept)) {
+                                slot.prompt_batch.n_kept                   = n_kept;
+                                slot.prompt_batch.kept_row_end             = batch.n_tokens;
+                                slot.prompt_batch.kept_materialize_on_save = false;
+                                if (n_tokens_prev == 0) {
+                                    force_single_slot_batch = true;
+                                }
+                            }
+                        }
+                    }
+
                     if ((checkpoint_after_decode || slot.prompt.n_tokens() == persist_at) && n_tokens_cur > 0 && !has_mtmd) {
                         slot.prompt_batch.n0      = slot.prompt.n_tokens() - n_tokens_cur;
                         slot.prompt_batch.n1      = slot.prompt.n_tokens();
                         slot.prompt_batch.row_end = batch.n_tokens;
-                    }
-
-                    // A memory checkpointed only between batches does not stop the batch where the user's context
-                    // parts (another mode, commands the user approved), which would cost a pass over the weights: it
-                    // keeps the state there inside the batch when it can.
-                    slot.prompt_batch.n_kept = 0;
-                    if (do_checkpoint && n_tokens_cur > 0 && !has_mtmd) {
-                        const int64_t n_kept = slot.task->points.context_branch_in(n_batch_start, slot.prompt.n_tokens());
-                        if (n_kept >= 64 && prompt_cache) {
-                            prompt_cache->fill_kept(ctx, -1);
-                        }
-                        if (n_kept >= 64 && llama_state_seq_keep_at(ctx, slot.id, n_kept)) {
-                            slot.prompt_batch.n_kept       = n_kept;
-                            slot.prompt_batch.kept_row_end = batch.n_tokens;
-                        }
                     }
 
                     // entire prompt has been processed
@@ -3997,9 +4268,6 @@ private:
                         SLT_INF(slot, "prompt processing progress, n_tokens = %d, batch.n_tokens = %d, progress = %f\n", slot.prompt.n_tokens(), batch.n_tokens, (float) slot.prompt.n_tokens() / slot.task->n_tokens());
                     }
 
-                    const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx), slot.id);
-                    const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx), slot.id);
-
                     // no need for empty or small checkpoints
                     do_checkpoint = do_checkpoint && (pos_min >= 0 && slot.prompt.n_tokens() >= 64);
 
@@ -4018,16 +4286,15 @@ private:
                         [&](const server_prompt_checkpoint & cp) { return cp.n_tokens == slot.prompt.n_tokens() - n_tokens_cur; });
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
+                    // Skip a non-point pre-batch checkpoint that an in-batch end checkpoint will immediately evict.
+                    if (!at_point && slot.prompt_batch.kept_materialize_on_save && params_base.n_ctx_checkpoints == 1) {
+                        do_checkpoint = false;
+                    }
+
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
-                    }
-                    // The state is still the one after the shared or the context prefix, computed by this task
-                    // rather than reused (the prompt cache holds those already).
-                    if (n_at_shared > 0 && n_at_shared != persist_at &&
-                        slot.n_prompt_tokens_cache < n_at_shared && pos_min >= 0 && !has_mtmd) {
-                        keep_shared_prefix(slot, n_at_shared, true);
                     }
                 }
 
@@ -4035,7 +4302,7 @@ private:
                     slot_batched = &slot;
                 }
 
-                if (batch.n_tokens >= n_batch) {
+                if (batch.n_tokens >= n_batch || force_single_slot_batch) {
                     break;
                 }
             }
@@ -4144,6 +4411,9 @@ private:
 
 
             for (auto & slot : slots) {
+                if (slot.is_processing()) {
+                    slot.invalidate_prompt_stage();
+                }
                 if (slot.can_speculate() &&
                     !common_speculative_process(slot.spec.get(), batch_view, slot.id)) {
                     throw std::runtime_error("failed to process target-conditioned speculative batch");
@@ -4465,6 +4735,7 @@ private:
                 SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
                 llama_memory_seq_rm(llama_get_memory(slot.ctx), slot.id, slot.prompt.tokens.pos_next(), -1);
+                slot.invalidate_prompt_stage();
 
                 for (size_t i = 0; i < ids.size(); ++i) {
                     completion_token_output result;
@@ -4500,9 +4771,6 @@ private:
             if (prompt_cache && !slot.is_processing()) {
                 prompt_cache->fill_kept(ctx, slot.id);
             }
-        }
-        if (!processing) {
-            release_state_spares();
         }
         if (prompt_cache) {
             prompt_cache->set_idle(!processing);

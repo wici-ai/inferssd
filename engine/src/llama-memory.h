@@ -275,6 +275,10 @@ struct llama_memory_i {
     // A memory that cannot rebuild an earlier state can keep the one the next batch goes past when asked before it:
     // the state after the sequence's first n_tokens tokens, which state_can_write_at() and state_write_at() then
     // take. One at a time; false when the memory cannot (see llama_state_seq_keep_at).
+    virtual bool state_can_keep_at() const {
+        return false;
+    }
+
     virtual bool state_keep_at(llama_seq_id seq_id, llama_pos n_tokens) {
         GGML_UNUSED(seq_id);
         GGML_UNUSED(n_tokens);

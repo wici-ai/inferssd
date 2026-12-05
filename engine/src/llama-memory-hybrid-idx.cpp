@@ -958,9 +958,10 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                     nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].second);
                 }
                 nrep[i_new] = rep_g;
-                // a pooled key is rotated to the M-RoPE position of its first member
+                // a pooled key is rotated to the M-RoPE position of its first member; read ext from the
+                // mirrored attention cache (mem_idx disables rope_type so it does not serialize 2D ext)
                 const uint32_t c = sq.cells[j].second;
-                const auto &   e = mem->get_mem_idx()->get_cells(s).ext_get(c);
+                const auto &   e = mem->get_mem_attn()->get_cells(sq.strm).ext_get(c);
                 npos[0*n_new_g + i_new] = sq.cells[j].first;
                 npos[1*n_new_g + i_new] = e.y;
                 npos[2*n_new_g + i_new] = e.x;

@@ -1212,11 +1212,16 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
 
         if (arch == LLM_ARCH_LLAMA) {
             llama_context_ptr lctx = make_ctx(512);
-            ok = !llama_state_seq_keep_at(lctx.get(), 0, 177);
+            ok = !llama_state_seq_can_keep_at(lctx.get()) && !llama_state_seq_keep_at(lctx.get(), 0, 177);
             LOG_INF("%s: %s: request refused: %s\n", __func__, name.c_str(), ok ? "yes" : "no");
             printf("%s: %s: %s\n", __func__, name.c_str(), ok ? "OK" : "FAIL");
             failures += ok ? 0 : 1;
             continue;
+        }
+
+        {
+            llama_context_ptr probe = make_ctx(512);
+            ok = ok && llama_state_seq_can_keep_at(probe.get());
         }
 
         // Restoring a partial checkpoint replaces only the recurrence. A numbered full export must pair
@@ -1359,9 +1364,121 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
                        admit_cp, set_cp, cp_exact, trimmed32, max_diff, reject_base_full, reject_base_cp);
                 ok = ok && fa_ok;
             }
-            // Its indexer follows the bounded export. Its model graph does not keep an in-batch state.
-            failures += ok ? 0 : 1;
-            continue;
+
+            // Verify byte-exact in-batch keep_at for qwen4exp with BOTH PLE and MTP enabled, plus short-ubatch
+            // keeps_planes() collision safety (n_rs_seq = 4) and full-clear zeroing of r_keep/p_keep/h_keep/s_keep.
+            {
+                gguf_context_ptr gguf_ple_mtp = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, n_ctx, 1);
+                {
+                    const LLM_KV kv(LLM_ARCH_QWEN4EXP);
+                    const std::vector<uint32_t> ple_layers = { 0 };
+                    const std::vector<uint64_t> ple_mults  = { 23703573157769ULL, 20109073645365ULL, 8052911324071ULL };
+                    const std::vector<uint64_t> ple_mods   = { 17, 19, 23, 29 };
+                    const std::vector<uint64_t> ple_offs   = { 0, 17, 36, 59 };
+                    gguf_set_arr_data(gguf_ple_mtp.get(), kv(LLM_KV_PLE_LAYERS).c_str(),            GGUF_TYPE_UINT32, ple_layers.data(), ple_layers.size());
+                    gguf_set_val_u32 (gguf_ple_mtp.get(), kv(LLM_KV_PLE_NGRAM_SIZE).c_str(),        3);
+                    gguf_set_val_u32 (gguf_ple_mtp.get(), kv(LLM_KV_PLE_HEADS_PER_NGRAM).c_str(),   2);
+                    gguf_set_val_u32 (gguf_ple_mtp.get(), kv(LLM_KV_PLE_CONV_KERNEL).c_str(),       4);
+                    gguf_set_val_u32 (gguf_ple_mtp.get(), kv(LLM_KV_PLE_EOS_TOKEN_ID).c_str(),      127);
+                    gguf_set_val_u32 (gguf_ple_mtp.get(), kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER).c_str(), 64);
+                    gguf_set_arr_data(gguf_ple_mtp.get(), kv(LLM_KV_PLE_LAYER_MULTIPLIERS).c_str(), GGUF_TYPE_UINT64, ple_mults.data(), ple_mults.size());
+                    gguf_set_arr_data(gguf_ple_mtp.get(), kv(LLM_KV_PLE_HEAD_VOCAB_SIZES).c_str(),  GGUF_TYPE_UINT64, ple_mods.data(),  ple_mods.size());
+                    gguf_set_arr_data(gguf_ple_mtp.get(), kv(LLM_KV_PLE_HEAD_OFFSETS).c_str(),      GGUF_TYPE_UINT64, ple_offs.data(),  ple_offs.size());
+                }
+
+                size_t ple_seed = seed + 7;
+                llama_model_ptr m_ple_mtp(llama_model_init_from_user(gguf_ple_mtp.get(), fill_by_name, &ple_seed, mp_mtp));
+                if (!m_ple_mtp || m_ple_mtp->hparams.ple_conv_state() == 0 || m_ple_mtp->hparams.n_mtp != 1) {
+                    throw std::runtime_error("failed to create qwen4exp PLE+MTP model");
+                }
+                auto make_ple_mtp_ctx = [&](uint32_t n_ubatch, uint32_t n_rs_seq = 0) {
+                    llama_context_params cp = llama_context_default_params();
+                    cp.n_ctx           = n_ctx;
+                    cp.n_batch         = 512;
+                    cp.n_ubatch        = n_ubatch;
+                    cp.n_seq_max       = 1;
+                    cp.n_rs_seq        = n_rs_seq;
+                    cp.n_threads       = KEEP_TEST_THREADS;
+                    cp.n_threads_batch = KEEP_TEST_THREADS;
+                    llama_context_ptr c(llama_init_from_model(m_ple_mtp.get(), cp));
+                    if (!c) {
+                        throw std::runtime_error("failed to create qwen4exp PLE+MTP context");
+                    }
+                    return c;
+                };
+
+                bool ple_mtp_ok = true;
+                for (const auto & [n_ubatch, k] : std::vector<std::pair<uint32_t, uint32_t>>{ { 512, 177 }, { 128, 177 } }) {
+                    auto c_kept = make_ple_mtp_ctx(n_ubatch, 4);
+                    auto c_ref  = make_ple_mtp_ctx(n_ubatch, 4);
+                    const bool can_keep = llama_state_seq_can_keep_at(c_kept.get());
+                    const bool asked    = llama_state_seq_keep_at(c_kept.get(), 0, k);
+                    decode_at(c_kept.get(), tokens, pos_index, 0, n);
+                    const bool can_save = llama_state_seq_can_save_at(c_kept.get(), 0, k);
+                    const auto kept_partial = state_at(c_kept.get(), k, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    const auto kept_full    = state_at(c_kept.get(), k, 0);
+
+                    decode_at(c_ref.get(), tokens, pos_index, 0, k);
+                    const auto ref_partial = state_at(c_ref.get(), k, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    const auto ref_full    = state_at(c_ref.get(), k, 0);
+
+                    const bool exact = can_keep && asked && can_save &&
+                                       kept_partial == ref_partial && kept_full == ref_full;
+
+                    // Full clear must zero r_keep, p_keep, h_keep, and s_keep.
+                    const auto * recurrent = static_cast<llama_memory_hybrid *>(llama_get_memory(c_kept.get()))->get_mem_recr();
+                    const auto nonzero_all = [&]() {
+                        size_t count = 0;
+                        for (const auto * rows : { &recurrent->r_keep, &recurrent->p_keep, &recurrent->h_keep, &recurrent->s_keep }) {
+                            for (const auto * row : *rows) {
+                                if (row) {
+                                    std::vector<uint8_t> bytes(ggml_nbytes(row));
+                                    ggml_backend_tensor_get(row, bytes.data(), 0, bytes.size());
+                                    count += std::count_if(bytes.begin(), bytes.end(), [](uint8_t b) { return b != 0; });
+                                }
+                            }
+                        }
+                        return count;
+                    };
+                    const size_t before_clear = nonzero_all();
+                    llama_memory_clear(llama_get_memory(c_kept.get()), true);
+                    const size_t after_clear = nonzero_all();
+                    const bool clear_ok = before_clear > 0 && after_clear == 0;
+                    printf("qwen4exp PLE+MTP keep_at (ubatch=%u, k=%u): exact=%d clear=%zu->%zu\n",
+                           n_ubatch, k, exact, before_clear, after_clear);
+                    ple_mtp_ok = ple_mtp_ok && exact && clear_ok;
+                }
+
+                // Short follow-up prefill (n_seq_tokens = 5 <= 1 + n_rs_seq = 5) with keep_at armed:
+                // keep_at must take precedence over keeps_planes() and match the 2-pass reference byte-for-byte.
+                {
+                    auto c_short = make_ple_mtp_ctx(512, 4);
+                    auto c_ref   = make_ple_mtp_ctx(512, 4);
+                    decode_at(c_short.get(), tokens, pos_index, 0, 100);
+                    const bool asked = llama_state_seq_keep_at(c_short.get(), 0, 102);
+                    decode_at(c_short.get(), tokens, pos_index, 100, 105);
+                    const bool can_save = llama_state_seq_can_save_at(c_short.get(), 0, 102);
+                    const auto short_partial = state_at(c_short.get(), 102, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    const auto short_full    = state_at(c_short.get(), 102, 0);
+                    // Because keep_in_ubatch suppressed rollback planes (cell.rs_max == 0), partial rollback must fail
+                    // and leave the kept state intact.
+                    const bool no_planes = !llama_memory_seq_rm(llama_get_memory(c_short.get()), 0, 104, -1);
+                    const bool still_ok  = llama_state_seq_can_save_at(c_short.get(), 0, 102) &&
+                                           state_at(c_short.get(), 102, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == short_partial;
+
+                    decode_at(c_ref.get(), tokens, pos_index, 0, 100);
+                    decode_at(c_ref.get(), tokens, pos_index, 100, 102);
+                    const auto ref_partial = state_at(c_ref.get(), 102, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    const auto ref_full    = state_at(c_ref.get(), 102, 0);
+
+                    const bool short_ok = asked && can_save && short_partial == ref_partial &&
+                                          short_full == ref_full && no_planes && still_ok;
+                    printf("qwen4exp PLE+MTP short-ubatch keep_at (n_rs_seq=4, 5 tokens): ok=%d no_planes=%d\n",
+                           short_ok, no_planes);
+                    ple_mtp_ok = ple_mtp_ok && short_ok;
+                }
+                ok = ok && ple_mtp_ok;
+            }
         }
 
         if (arch == LLM_ARCH_QWEN35MOE) {
@@ -1433,7 +1550,7 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
             const auto * recurrent = static_cast<llama_memory_hybrid *>(mem)->get_mem_recr();
             const auto nonzero_bytes = [&]() {
                 size_t count = 0;
-                for (const auto * rows : { &recurrent->r_keep, &recurrent->s_keep }) {
+                for (const auto * rows : { &recurrent->r_keep, &recurrent->p_keep, &recurrent->h_keep, &recurrent->s_keep }) {
                     for (const auto * row : *rows) {
                         if (row) {
                             std::vector<uint8_t> bytes(ggml_nbytes(row));
@@ -1576,7 +1693,7 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
             ok = ok && same;
         }
 
-        if (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE) {
+        if (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP) {
             // M-RoPE positions that jump by 20 after token `at`: before k in the ubatch that keeps the state (the
             // only one) or in an earlier ubatch, the state is not kept; after k, it is the reference's. Nor is the
             // state after k tokens whose last position the tokens after them repeat, kept or current.
@@ -1752,7 +1869,7 @@ static int test_keep_random(const ggml_log_level log_level) {
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
 
     int failures = 0;
-    for (const llm_arch arch : { LLM_ARCH_QWEN35, LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN3NEXT }) {
+    for (const llm_arch arch : { LLM_ARCH_QWEN35, LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN3NEXT, LLM_ARCH_QWEN4EXP }) {
         const bool mrope = arch != LLM_ARCH_QWEN3NEXT;
         gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe_mandatory(arch), n_ctx);
         llama_model_params model_params = llama_model_default_params();
@@ -2140,7 +2257,7 @@ static int test_keep_random(const ggml_log_level log_level) {
                     keep = {};
                     const auto * recurrent = static_cast<llama_memory_hybrid *>(mem)->get_mem_recr();
                     size_t nonzero = 0;
-                    for (const auto * rows : { &recurrent->r_keep, &recurrent->s_keep }) {
+                    for (const auto * rows : { &recurrent->r_keep, &recurrent->p_keep, &recurrent->h_keep, &recurrent->s_keep }) {
                         for (const auto * row : *rows) {
                             if (row) {
                                 std::vector<uint8_t> bytes(ggml_nbytes(row));
@@ -2208,8 +2325,12 @@ static int test_keep_random(const ggml_log_level log_level) {
                                 last = cell;
                             }
                         }
-                        const llama_state_seq_flags flags = in_order ? 0 : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
-                        n_whole += in_order ? 1 : 0;
+                        // For qwen4exp's k-pool indexer, dead pooled halves of non-rep cells serve as pad scatter
+                        // targets that depend on other sequences' occupancy; compare the recurrent state byte-for-byte
+                        // while still restoring the full state (`whole`) and verifying bit-exact next-token logits.
+                        const bool exact_whole = in_order && arch != LLM_ARCH_QWEN4EXP;
+                        const llama_state_seq_flags flags = exact_whole ? 0 : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+                        n_whole += exact_whole ? 1 : 0;
                         const auto state_of = [&](llama_context * lctx, int32_t at, llama_state_seq_flags f) {
                             std::vector<uint8_t> ret(llama_state_seq_get_size_at(lctx, c, f, at));
                             if (ret.empty() || llama_state_seq_get_data_at(lctx, ret.data(), ret.size(), c, f, at) != ret.size()) {

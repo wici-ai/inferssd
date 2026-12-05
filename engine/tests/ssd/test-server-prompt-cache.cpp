@@ -1131,6 +1131,85 @@ static void test_writable_cross_build_fingerprint() {
     }
 }
 
+static void test_prompt_batches_stop_at_end_toggle() {
+    const server_prompt_points points = shared_at(200, 300);
+    // With stop_at_end = false (in-batch keep_at for n_end), batches still stop at shared/context prefixes
+    // but do NOT split the final 4 tokens into a separate pass.
+    auto batches_no_end = [&](int64_t start, int64_t n_prompt, const server_prompt_points & pts, int32_t n_batch) {
+        std::vector<int64_t> out;
+        for (int64_t done = start; done < n_prompt;) {
+            int64_t cur = 0;
+            while (done < n_prompt && cur < n_batch) {
+                ++done;
+                ++cur;
+                if (server_prompt_batch_stops(done, n_prompt, pts, n_batch, false, /*stop_at_end=*/false)) {
+                    break;
+                }
+            }
+            out.push_back(cur);
+        }
+        return out;
+    };
+    require(batches_no_end(0, 461, shared_at(0), 512) == std::vector<int64_t>({ 461 }),
+            "stop_at_end=false keeps a 461-token prompt in a single batch");
+    require(batches_no_end(0, 461, points, 512) == std::vector<int64_t>({ 200, 100, 161 }),
+            "stop_at_end=false still stops at shared/context prefixes but not at n_end");
+    // Short prompts (< 68 tokens -> n_end < 64) never split at n_end even with stop_at_end = true.
+    require(prompt_batches(0, 66, shared_at(0), 512) == std::vector<int64_t>({ 66 }),
+            "prompts with n_end < 64 must not split before the last 4 tokens");
+    require(prompt_batches(0, 68, shared_at(0), 512) == std::vector<int64_t>({ 64, 4 }),
+            "prompts with n_end == 64 still split when stop_at_end = true");
+}
+
+static void test_state_bytes_relaxed_reuse_and_cow_buffer() {
+    server_state_bytes_release();
+    // 10 MiB block freed, then reused by 8 MiB (within 25%: 10 - 8 <= 8 >> 2 == 2 MiB),
+    // while preserving logical size() == 8 MiB and full 10 MiB mapped length on return.
+    const size_t len_10 = size_t(10) << 20;
+    const size_t len_8  = size_t(8)  << 20;
+    const size_t len_6  = size_t(6)  << 20;
+    const uint8_t * ptr_10 = nullptr;
+    {
+        server_state_bytes a(len_10);
+        ptr_10 = a.data();
+    }
+    {
+        // 6 MiB is outside 25% of 6 MiB (10 - 6 = 4 > 1.5 MiB): must NOT reuse the 10 MiB block.
+        server_state_bytes too_small(len_6);
+        require(too_small.data() != ptr_10, "a block >25% larger than requested must not be reused");
+    }
+    {
+        server_state_bytes reused(len_8);
+        require(reused.data() == ptr_10, "a spare block within +25% must be reused");
+        require(reused.size() == len_8, "reused spare block must preserve logical size()");
+    }
+    {
+        // Returning the 8 MiB vector must put the full 10 MiB block back so 10 MiB reuses it again.
+        server_state_bytes full_again(len_10);
+        require(full_again.data() == ptr_10, "returning a partially-used spare must keep its full mapped length");
+    }
+    require(server_state_bytes_release() >= len_10 + len_6, "release must unmap all relaxed spare blocks");
+    require(server_state_bytes_release() == 0, "no spares left after release");
+
+    // Copy-on-write server_state_buffer: copy is O(1) shared, mutation detaches cleanly.
+    server_state_buffer buf1;
+    buf1 = { 1, 2, 3, 4 };
+    server_state_buffer buf2 = buf1;
+    require(buf1.cdata() == buf2.cdata(), "copying server_state_buffer must share underlying storage");
+    require(buf1.size() == 4 && buf2.size() == 4, "shared buffer size must match");
+    buf2.data()[0] = 99;
+    require(buf1.cdata() != buf2.cdata(), "mutable data() access must detach shared buffer");
+    require(buf1.cdata()[0] == 1 && buf2.cdata()[0] == 99, "detaching must preserve original contents");
+
+    // server_prompt::clone() shares checkpoint buffers without deep copying.
+    server_prompt p = make_prompt({ 1, 2, 3, 4 });
+    add_checkpoint(p, 2);
+    server_prompt p_copy = p.clone();
+    require(p_copy.checkpoints.size() == 1 &&
+            p_copy.checkpoints.front().data.cdata() == p.checkpoints.front().data.cdata(),
+            "server_prompt::clone() must share checkpoint buffers zero-copy");
+}
+
 static void test_moved_rows_are_not_saved() {
     server_prompt moved = make_prompt({ 1, 2, 3, 4 });
     moved.n_in_place = 2;
@@ -1183,6 +1262,8 @@ int main() {
     test_settings_identity();
     test_prefix_dir_mtp_compatibility();
     test_writable_cross_build_fingerprint();
+    test_prompt_batches_stop_at_end_toggle();
+    test_state_bytes_relaxed_reuse_and_cow_buffer();
     test_moved_rows_are_not_saved();
 
     return 0;

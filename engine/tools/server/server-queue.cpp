@@ -168,10 +168,18 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         }
 
         QUE_DBG("%s", "waiting for new tasks\n");
+        bool idle_notified = false;
         while (true) {
             std::unique_lock<std::mutex> lock(mutex_tasks);
             if (!running || !queue_tasks.empty()) {
                 break; // go back to process new tasks or terminate
+            }
+
+            if (!idle_notified && callback_on_idle) {
+                idle_notified = true;
+                lock.unlock();
+                callback_on_idle();
+                continue; // re-check running and queue_tasks before sleeping or waiting
             }
 
             // no tasks, check for sleeping state

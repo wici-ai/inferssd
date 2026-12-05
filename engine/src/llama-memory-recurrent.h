@@ -72,14 +72,15 @@ public:
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
     // A state kept inside a ubatch (state_keep_at): the graph of the ubatch that goes past the requested place runs
-    // the recurrence up to it and on from it, and copies the state there into the r_keep and s_keep rows, so the
+    // the recurrence up to it and on from it, and copies the state there into the *_keep rows, so the
     // prompt is checkpointed there without ending a batch. Only where the model's graph does it (keep_supported).
+    bool state_can_keep_at() const override;
     bool state_keep_at(llama_seq_id seq_id, llama_pos n_tokens) override;
     bool state_can_write_at(llama_seq_id seq_id, llama_pos n_tokens) const override;
     void state_write_at(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, llama_pos n_tokens) const override;
 
     // Where the ubatch keeps the requested state: the number of its tokens before that place (1 .. n_seq_tokens), -1
-    // if it keeps none (no request, another sequence, a ubatch of several sequences or one that writes the planes).
+    // if it keeps none (no request, another sequence, or a ubatch of several sequences).
     int64_t keep_index(const llama_ubatch & ubatch) const;
 
     // The kept state for (seq_id, n_tokens) is valid while the cells it is made of are what they were when the graph
@@ -103,7 +104,9 @@ public:
     };
     keep_request keep;
 
-    // per layer, one row each: the kept conv and recurrent states (allocated at the first request)
+    // per layer, one row each: the kept MTP hidden, PLE conv, GDN conv and recurrent states (allocated at the first request)
+    std::vector<ggml_tensor *> h_keep;
+    std::vector<ggml_tensor *> p_keep;
     std::vector<ggml_tensor *> r_keep;
     std::vector<ggml_tensor *> s_keep;
 
@@ -184,8 +187,8 @@ private:
 
     const uint32_t n_seq_max = 1;
 
-    // the graphs of the model keep a requested state inside a ubatch: the gated delta net layers of Qwen3-Next and
-    // Qwen3.6, without the conv history of per-layer embeddings or an MTP head's hidden state, which they do not keep
+    // the graphs of the model keep a requested state inside a ubatch: the gated delta net layers of Qwen3-Next,
+    // Qwen3.5, Qwen3.5-MoE, and Qwen4 (including PLE conv histories and MTP hidden states)
     bool keep_supported = false;
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
@@ -207,7 +210,8 @@ private:
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
     void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
-                          const std::vector<ggml_tensor *> & r, const std::vector<ggml_tensor *> & s) const;
+                          const std::vector<ggml_tensor *> & r, const std::vector<ggml_tensor *> & p,
+                          const std::vector<ggml_tensor *> & h, const std::vector<ggml_tensor *> & s) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
@@ -255,6 +259,8 @@ public:
     // where the current ubatch keeps the requested state (llama_memory_recurrent::keep_index), -1 for none, and the
     // rows it keeps it in
     int64_t       get_keep() const;
+    ggml_tensor * get_p_keep(int32_t il) const;
+    ggml_tensor * get_h_keep(int32_t il) const;
     ggml_tensor * get_r_keep(int32_t il) const;
     ggml_tensor * get_s_keep(int32_t il) const;
 
