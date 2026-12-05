@@ -12,10 +12,19 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <map>
 #include <cinttypes>
+
+static bool common_speculative_graph_reuse_enabled() {
+    static const bool enabled = []() {
+        const char * val = std::getenv("LLAMA_GRAPH_REUSE_DISABLE");
+        return val == nullptr || std::atoi(val) == 0;
+    }();
+    return enabled;
+}
 
 #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
@@ -148,6 +157,9 @@ struct common_speculative_state {
     int64_t t_begin_us  = 0; // total time spent in refresh of this implementation in microseconds.
     int64_t t_draft_us  = 0; // total time spent in generating drafts in this implementation in microseconds.
     int64_t t_accept_us = 0; // total time spent in accumulation of this implementation in microseconds.
+
+    bool last_draft_graph_rebuilt   = false;
+    bool last_process_graph_rebuilt = false;
 
     common_speculative_state(enum common_speculative_type type) : type(type) {}
 
@@ -732,6 +744,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
     void begin(const llama_tokens &) override {}
 
     bool process(const llama_batch & batch, llama_seq_id target_seq_id) override {
+        last_process_graph_rebuilt = false;
         std::vector<int32_t> rows;
         for (int32_t i = 0; i < batch.n_tokens; ++i) {
             if (!batch.seq_id) {
@@ -797,8 +810,13 @@ struct common_speculative_state_dflash : public common_speculative_state {
                             layers[j] + (size_t) row * hidden, (size_t) hidden * sizeof(float));
                 }
             }
+            const bool track_reuse = common_speculative_graph_reuse_enabled();
+            const int32_t n_reused_before = track_reuse ? llama_perf_context(ctx).n_reused : 0;
             if (llama_decode(ctx, inject) != 0) {
                 return false;
+            }
+            if (track_reuse && llama_perf_context(ctx).n_reused == n_reused_before) {
+                last_process_graph_rebuilt = true;
             }
             n_ingest_tokens += (size_t) inject.n_tokens;
             begin += inject.n_tokens;
@@ -818,6 +836,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
 
     void draft(const common_params_speculative & params, const llama_tokens & prompt,
             llama_token last, llama_tokens & result) override {
+        last_draft_graph_rebuilt = false;
         auto * ctx = draft_context.get();
         auto * mem = llama_get_memory(ctx);
         const llama_pos start = (llama_pos) prompt.size();
@@ -835,8 +854,13 @@ struct common_speculative_state_dflash : public common_speculative_state {
             common_batch_add(noise, i == 0 ? last : mask, start + i, { 0 }, !selector_top_k && !dspark && i != 0);
         }
 
+        const bool track_reuse = common_speculative_graph_reuse_enabled();
+        const int32_t n_reused_before = track_reuse ? llama_perf_context(ctx).n_reused : 0;
         const int rc = llama_decode(ctx, noise);
         if (rc == 0) {
+            if (track_reuse && llama_perf_context(ctx).n_reused == n_reused_before) {
+                last_draft_graph_rebuilt = true;
+            }
             llama_synchronize(ctx);
         }
         if (rc == 0 && dspark) {
@@ -930,7 +954,7 @@ struct common_speculative_state_eagle3 : public common_speculative_state {
 };
 
 bool common_speculative_mtp_step(llama_context * ctx, llama_batch & batch, std::vector<float> & h, llama_token token,
-        llama_pos pos, llama_seq_id seq_id, llama_token & best, double & p) {
+        llama_pos pos, llama_seq_id seq_id, llama_token & best, double & p, bool need_prob) {
     common_batch_clear(batch);
     common_batch_add(batch, token, pos, { seq_id }, true);
     if (llama_decode_mtp(ctx, batch, h.data()) != 0) {
@@ -938,19 +962,39 @@ bool common_speculative_mtp_step(llama_context * ctx, llama_batch & batch, std::
         return false;
     }
 
-    // greedy: the most likely token, and how sure the head is of it
+    // greedy: the most likely token, and (when requested) how sure the head is of it
     const float * logits = llama_get_logits_ith(ctx, 0);
     const float * h_next = llama_get_embeddings_nextn_ith(ctx, 0);
     if (logits == nullptr || h_next == nullptr) {
         return false;
     }
     const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
-    best = (llama_token) (std::max_element(logits, logits + n_vocab) - logits);
-    double sum = 0.0;
-    for (int32_t t = 0; t < n_vocab; ++t) {
-        sum += std::exp((double) logits[t] - (double) logits[best]);
+    if (n_vocab <= 0) {
+        return false;
     }
-    p = 1.0 / sum;
+    int32_t best_id = 0;
+    float   best_v  = logits[0];
+    for (int32_t t = 1; t < n_vocab; ++t) {
+        if (logits[t] > best_v) {
+            best_v  = logits[t];
+            best_id = t;
+        }
+    }
+    best = (llama_token) best_id;
+    if (!need_prob) {
+        p = 1.0;
+    } else {
+        // Single-precision expf accumulated in double; skip the negligible tail (< exp(-25) ≈ 1.4e-11)
+        // to avoid redundant transcendental evaluations across large vocabularies.
+        double sum = 0.0;
+        for (int32_t t = 0; t < n_vocab; ++t) {
+            const float d = logits[t] - best_v;
+            if (d > -25.0f) {
+                sum += (double) std::exp(d);
+            }
+        }
+        p = sum > 0.0 ? 1.0 / sum : 0.0;
+    }
     h.assign(h_next, h_next + h.size());
     return true;
 }
@@ -1025,6 +1069,7 @@ struct common_speculative_state_draft_mtp : public common_speculative_state {
             const llama_tokens & prompt_tgt,
             llama_token id_last,
             llama_tokens & result) override {
+        last_draft_graph_rebuilt = false;
         // the target's last kept position: the head's first step reads its hidden state
         const llama_pos pos_last = (llama_pos) prompt_tgt.size() - 1;
         const auto it = std::find(h_pos.begin(), h_pos.end(), pos_last);
@@ -1034,17 +1079,27 @@ struct common_speculative_state_draft_mtp : public common_speculative_state {
         const size_t row = (size_t) std::distance(h_pos.begin(), it);
         h_step.assign(h_rows.begin() + row * n_embd_h, h_rows.begin() + (row + 1) * n_embd_h);
 
+        const float p_min = params.draft.p_min_explicit ? params.draft.p_min : 0.0f;
+        const bool track_reuse = common_speculative_graph_reuse_enabled();
         llama_token tok = id_last;
         for (int32_t k = 0; k < params.draft.n_max; ++k) {
-            // greedy, while the head is sure enough of its token
+            // greedy; only compute softmax when an explicit p_min can gate drafting step k + 1.
+            // Once step k has run, always keep its token and only use p < p_min to stop step k + 1.
+            const bool need_prob = p_min > 0.0f && k + 1 < params.draft.n_max;
+            const int32_t n_reused_before = track_reuse ? llama_perf_context(ctx).n_reused : 0;
             llama_token best;
-            double p;
-            if (!common_speculative_mtp_step(ctx, batch, h_step, tok, pos_last + 1 + k, seq_id, best, p) ||
-                    p < params.draft.p_min) {
+            double p = 1.0;
+            if (!common_speculative_mtp_step(ctx, batch, h_step, tok, pos_last + 1 + k, seq_id, best, p, need_prob)) {
                 break;
+            }
+            if (track_reuse && llama_perf_context(ctx).n_reused == n_reused_before) {
+                last_draft_graph_rebuilt = true;
             }
             result.push_back(best);
             tok = best;
+            if (need_prob && p < p_min) {
+                break;
+            }
         }
 
         // the steps' rows leave the head's cache: the target's verification writes the rows of the tokens it keeps
@@ -1491,6 +1546,21 @@ bool common_speculative_curr_is_adaptive(const common_speculative * spec) {
     return spec && spec->curr_impl && common_speculative_type_is_adaptive(spec->curr_impl->type);
 }
 
+bool common_speculative_last_graph_rebuilt(const common_speculative * spec) {
+    if (!spec) {
+        return false;
+    }
+    if (spec->curr_impl && spec->curr_impl->last_draft_graph_rebuilt) {
+        return true;
+    }
+    for (const auto & impl : spec->impls) {
+        if (common_speculative_type_is_adaptive(impl->type) && impl->last_process_graph_rebuilt) {
+            return true;
+        }
+    }
+    return false;
+}
+
 llama_context_params common_speculative_paired_context(
         llama_context_params cparams,
         llama_context      * target) {
@@ -1851,7 +1921,7 @@ llama_tokens common_speculative_draft(
         }
 
         if (is_adaptive && chosen_len > 0) {
-            adapt->on_empty(chosen_len, impl_draft_ms);
+            adapt->on_empty(chosen_len, impl_draft_ms, impl->last_draft_graph_rebuilt);
         }
     }
 
@@ -1905,10 +1975,23 @@ int32_t common_speculative_n_min(const common_speculative * spec, const common_p
     return n_min;
 }
 
-static void common_speculative_adapt_add(common_speculative_adapt & a, int n, double ms, double tokens) {
-    const bool measured = n == a.last;
+static void common_speculative_adapt_add(
+        common_speculative_adapt & a, int n, double ms, double tokens, bool graph_rebuilt) {
+    const bool same_len = n == a.last;
     a.last = n;
-    if (!measured || n < 0 || ms <= 0.0) {
+    if (!same_len) {
+        a.rebuild_skips = 0;
+        return;
+    }
+    if (graph_rebuilt) {
+        if (a.rebuild_skips < common_speculative_adapt::max_rebuild_skips) {
+            ++a.rebuild_skips;
+            return;
+        }
+    } else {
+        a.rebuild_skips = 0;
+    }
+    if (n < 0 || ms <= 0.0) {
         return;
     }
     if (a.t_len.size() <= size_t(n)) {
@@ -1922,22 +2005,26 @@ static void common_speculative_adapt_add(common_speculative_adapt & a, int n, do
     a.n_len[n] += w * (tokens - a.n_len[n]);
 }
 
-void common_speculative_adapt::on_plain(double ms) {
+void common_speculative_adapt::on_plain(double ms, bool graph_rebuilt) {
     const int n = pending >= 0 ? pending : 0;
-    common_speculative_adapt_add(*this, n, ms + (pending >= 0 ? pending_ms : 0.0), 1.0);
+    const bool rebuilt = graph_rebuilt || (pending >= 0 && pending_rebuilt);
+    common_speculative_adapt_add(*this, n, ms + (pending >= 0 ? pending_ms : 0.0), 1.0, rebuilt);
     pending = -1;
     pending_ms = 0.0;
+    pending_rebuilt = false;
 }
 
-void common_speculative_adapt::on_empty(int n_len, double draft_ms) {
+void common_speculative_adapt::on_empty(int n_len, double draft_ms, bool graph_rebuilt) {
     pending = n_len;
     pending_ms = draft_ms;
+    pending_rebuilt = graph_rebuilt;
 }
 
-void common_speculative_adapt::on_block(int n_len, int n_accepted, double ms) {
-    common_speculative_adapt_add(*this, n_len, ms, 1.0 + n_accepted);
+void common_speculative_adapt::on_block(int n_len, int n_accepted, double ms, bool graph_rebuilt) {
+    common_speculative_adapt_add(*this, n_len, ms, 1.0 + n_accepted, graph_rebuilt);
     pending = -1;
     pending_ms = 0.0;
+    pending_rebuilt = false;
 }
 
 double common_speculative_adapt::rate_of(int n) const {

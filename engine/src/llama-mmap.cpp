@@ -1496,6 +1496,18 @@ bool llama_prefetch_rows(const void * table, size_t row_bytes, int64_t n_rows, c
         i = j;
     }
     if (runs.empty()) { return true; }
+#if defined(__APPLE__)
+    // On Darwin/XNU, each madvise(MADV_WILLNEED) call acquires vm_map locks on a single background
+    // thread. During large scattered prefills (e.g. 7,000-42,000 disjoint PLE hash rows), thousands
+    // of sequential madvise syscalls contend with concurrent GET_ROWS faulting threads and stall
+    // subsequent decode prefetches in the queue, while the parallel worker threads already saturate
+    // NVMe queue depth via concurrent faults. Keep prefetch active for small decode / speculative
+    // batches and coalesced contiguous runs.
+    constexpr size_t k_darwin_max_madvise_runs = 256;
+    if (runs.size() > k_darwin_max_madvise_runs) {
+        return true;
+    }
+#endif
 #if defined(_WIN32) && _WIN32_WINNT < 0x602
     return false;
 #else
