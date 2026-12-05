@@ -182,7 +182,7 @@ public:
 
     void set_commit(const commit_cb & commit) override;
     bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override;
-    std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override;
+    std::map<ggml_backend_dev_t, size_t> kv_stage_bytes(uint32_t * context_limit = nullptr) const override;
     // a cache that grows (or would, sized with no_alloc) can spill layers as it grows past memory
     bool can_spill() const override { return get_can_grow(); }
     bool spill_one_device_layer() override;

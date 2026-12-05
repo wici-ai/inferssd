@@ -86,10 +86,10 @@ bool llama_memory_hybrid_idx::set_kv_spill(std::shared_ptr<llama_kv_spill_budget
            (!mem_idx || mem_idx->set_kv_spill(std::move(budget)));
 }
 
-std::map<ggml_backend_dev_t, size_t> llama_memory_hybrid_idx::kv_stage_bytes() const {
-    auto result = llama_memory_hybrid::kv_stage_bytes();
+std::map<ggml_backend_dev_t, size_t> llama_memory_hybrid_idx::kv_stage_bytes(uint32_t * context_limit) const {
+    auto result = llama_memory_hybrid::kv_stage_bytes(context_limit);
     if (mem_idx) {
-        for (const auto & [device, bytes] : mem_idx->kv_stage_bytes()) {
+        for (const auto & [device, bytes] : mem_idx->kv_stage_bytes(context_limit)) {
             result[device] += bytes;
         }
     }

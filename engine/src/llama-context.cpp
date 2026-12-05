@@ -498,7 +498,7 @@ llama_context::llama_context(
         const bool host_spill_candidate = ssd_runtime && cparams.n_seq_max == 1 &&
             has_discrete_gpu && cparams.n_ctx > llama_kv_cache::n_grow_default;
         if (fit_requested || !spill_directory.empty() || host_spill_candidate) {
-            const uint32_t fitted = fit_context(params_mem, spill_directory, spill_budget);
+            const uint32_t fitted = fit_context(params_mem, spill_directory, spill_budget, fit_requested);
             const bool clamp_explicit_ssd = !spill_directory.empty() && spill_budget != nullptr && spill_budget->resident_cells > 0;
             if (fitted && fitted < cparams.n_ctx && (fit_requested || clamp_explicit_ssd)) {
                 cparams.n_ctx = cparams.n_ctx_seq = fitted;
@@ -842,7 +842,7 @@ llama_memory_context_ptr llama_context::memory_init_reserve() {
 // builds it, its tensors sized and no memory taken.
 static std::map<ggml_backend_buffer_type_t, size_t> llama_memory_size(const llama_model & model,
         const llama_memory_params & params_mem, llama_cparams cparams, uint32_t n, bool * can_grow = nullptr,
-        std::map<ggml_backend_dev_t, size_t> * staging = nullptr, bool * can_spill = nullptr) {
+        std::map<ggml_backend_dev_t, size_t> * staging = nullptr, bool * can_spill = nullptr, uint32_t * context_limit = nullptr) {
     cparams.n_ctx = cparams.n_ctx_seq = n;
     cparams.n_batch = std::min(cparams.n_batch, n);
     cparams.n_ubatch = std::min(cparams.n_ubatch, n);
@@ -860,7 +860,7 @@ static std::map<ggml_backend_buffer_type_t, size_t> llama_memory_size(const llam
             *can_grow = memory && memory->get_can_grow();
         }
         if (staging && memory) {
-            *staging = memory->kv_stage_bytes();
+            *staging = memory->kv_stage_bytes(context_limit);
         }
         if (can_spill) {
             *can_spill = memory && memory->can_spill();
@@ -874,7 +874,7 @@ static std::map<ggml_backend_buffer_type_t, size_t> llama_memory_size(const llam
 }
 
 uint32_t llama_context::fit_context(const llama_memory_params & params_mem, const std::string & spill_directory,
-                                    std::shared_ptr<llama_kv_spill_budget> & spill_budget) const {
+                                    std::shared_ptr<llama_kv_spill_budget> & spill_budget, bool fit_requested) const {
     constexpr uint32_t step = 8192;
     const uint32_t n_train = model.hparams.n_ctx_train;
     if (n_train <= step || !ssd_runtime || !ssd_runtime->host) {
@@ -883,12 +883,24 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
     std::map<ggml_backend_buffer_type_t, size_t> small, large;
     std::map<ggml_backend_dev_t, size_t> staging;
     bool can_grow = false, can_spill = false;
+    uint32_t backend_limit = n_train;
     try {
         small = llama_memory_size(model, params_mem, cparams, step);
-        large = llama_memory_size(model, params_mem, cparams, n_train, &can_grow, &staging, &can_spill);
+        large = llama_memory_size(model, params_mem, cparams, n_train, &can_grow, &staging, &can_spill, &backend_limit);
     } catch (const std::exception & error) {
         LLAMA_LOG_WARN("%s: cannot size the KV cache: %s\n", __func__, error.what());
         return 0;
+    }
+    const uint32_t fit_limit = backend_limit - backend_limit % step;
+    if (backend_limit < n_train) {
+        if ((!fit_requested && cparams.n_ctx > backend_limit) || (fit_requested && fit_limit < step)) {
+            throw std::runtime_error(format("the backend's KV tensor limit allows at most %u context cells; requested %u",
+                                            backend_limit - backend_limit % 256, cparams.n_ctx));
+        }
+        if (fit_requested) {
+            LLAMA_LOG_INFO("%s: backend KV tensor limit caps the fitted context at %u of %u trained cells\n",
+                           __func__, fit_limit, n_train);
+        }
     }
     // The room the expert caches would otherwise take: host memory (with a device's that is the host's) as the host
     // arbiter measures it, and each device's free memory less vram.reserve_mib. A device that shares the host's memory
@@ -896,7 +908,7 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
     const auto measured = ssd_runtime->host->measure(0);
     if (!measured) {
         LLAMA_LOG_WARN("%s: cannot measure host memory: %s\n", __func__, measured.error.c_str());
-        return 0;
+        return fit_requested && backend_limit < n_train ? fit_limit : 0;
     }
     const auto * reserve_mib = ssd_runtime->settings.integer("vram.reserve_mib");
     const uint64_t reserve = reserve_mib ? uint64_t(*reserve_mib) << 20 : 0;
@@ -949,7 +961,7 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
     // holds all of them from the start, taking memory the expert caches would use before any conversation needs it:
     // it holds no more than most conversations reach.
     constexpr uint32_t n_allocated_at_once = 32768;
-    uint32_t n = can_grow ? n_train - n_train % step : std::min(n_train - n_train % step, n_allocated_at_once);
+    uint32_t n = can_grow ? fit_limit : std::min(fit_limit, n_allocated_at_once);
     while (n > step && !fits(n)) {
         n -= step;
     }
@@ -1048,7 +1060,7 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
             return host_scratch <= host.room && backing <= double(disk.available);
         };
 
-        const uint32_t target = std::min(cparams.n_ctx, n_train);
+        const uint32_t target = std::min(cparams.n_ctx, fit_requested && backend_limit < n_train ? fit_limit : n_train);
         uint32_t logical = target;
         while (logical > n && !host_spill_fits(logical) && !ssd_spill_fits(logical)) {
             logical = logical > step ? logical - step : 0;

@@ -708,15 +708,30 @@ bool llama_kv_cache::set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget)
     return true;
 }
 
-std::map<ggml_backend_dev_t, size_t> llama_kv_cache::kv_stage_bytes() const {
+std::map<ggml_backend_dev_t, size_t> llama_kv_cache::kv_stage_bytes(uint32_t * context_limit) const {
     std::map<ggml_backend_dev_t, size_t> result;
     for (const auto & layer : layers) {
         const auto * k = layer.k_store.t;
         const auto * v = layer.v_store.t;
         auto * dev = ggml_backend_buft_get_device(layer.k_store.buft);
         if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
-            const size_t bytes = ggml_nbytes(k) + (v ? ggml_nbytes(v) : 0);
-            result[dev] = std::max(result[dev], bytes);
+            const size_t k_bytes = ggml_nbytes(k);
+            const size_t v_bytes = v ? ggml_nbytes(v) : 0;
+            result[dev] = std::max(result[dev], k_bytes + v_bytes);
+            if (context_limit) {
+                const auto reg = ggml_backend_dev_backend_reg(dev);
+                auto * limit = reg ? (size_t (*)(ggml_backend_dev_t))
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_shader_tensor_limit") : nullptr;
+                if (limit) {
+                    const size_t max_bytes = limit(dev);
+                    const size_t tensor_bytes = std::max(k_bytes, v_bytes);
+                    if (tensor_bytes > max_bytes) {
+                        // SET_ROWS binds the full K or V tensor, even when only a few cache cells are backed.
+                        const size_t bytes_per_cell = tensor_bytes / k->ne[1];
+                        *context_limit = std::min(*context_limit, uint32_t(max_bytes / bytes_per_cell));
+                    }
+                }
+            }
         }
     }
     return result;

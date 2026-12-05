@@ -82,7 +82,9 @@ public:
     bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override {
         return mem_attn->set_kv_spill(std::move(budget));
     }
-    std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override { return mem_attn->kv_stage_bytes(); }
+    std::map<ggml_backend_dev_t, size_t> kv_stage_bytes(uint32_t * context_limit = nullptr) const override {
+        return mem_attn->kv_stage_bytes(context_limit);
+    }
     bool can_spill() const override { return mem_attn->can_spill(); }
     bool spill_one_device_layer() override { return mem_attn->spill_one_device_layer(); }
     bool cells_short(uint32_t n_tokens) const override { return mem_attn->cells_short(n_tokens); }

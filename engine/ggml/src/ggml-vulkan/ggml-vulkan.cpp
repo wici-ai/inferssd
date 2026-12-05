@@ -17255,6 +17255,16 @@ static ggml_backend_t ggml_backend_vk_device_init(ggml_backend_dev_t dev, const 
     return ggml_backend_vk_init(ctx->device);
 }
 
+static size_t ggml_vk_shader_tensor_limit(const vk_device & device) {
+    return device->shader_64b_indexing ? device->max_buffer_size :
+        std::min(device->max_buffer_size, uint64_t{device->properties.limits.maxStorageBufferRange});
+}
+
+static size_t ggml_backend_vk_dev_shader_tensor_limit(ggml_backend_dev_t dev) {
+    auto * ctx = static_cast<ggml_backend_vk_device_context *>(dev->context);
+    return ggml_vk_shader_tensor_limit(ggml_vk_get_device(ctx->device));
+}
+
 static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
     const vk_device& device = ggml_vk_get_device(ctx->device);
@@ -17263,17 +17273,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                           device->shader_int64 && device->buffer_device_address;
 
     auto const & tensor_size_supported = [&](size_t tensor_size) {
-        if (tensor_size > device->max_buffer_size) {
-            return false;
-        }
-        // For im2col shaders using BDA, maxStorageBufferRange limit doesn't apply.
-        // If shader64BitIndexing is enabled, maxStorageBufferRange limit doesn't apply.
-        if (!uses_bda && !device->shader_64b_indexing) {
-            if (tensor_size > device->properties.limits.maxStorageBufferRange) {
-                return false;
-            }
-        }
-        return true;
+        // Im2col shaders using BDA do not bind a storage buffer descriptor.
+        return tensor_size <= (uses_bda ? device->max_buffer_size : ggml_vk_shader_tensor_limit(device));
     };
     // An op that runs no shader (a leaf, a view) binds nothing: only a buffer has to hold it.
     if (ggml_op_is_empty(op->op)) {
@@ -18278,6 +18279,9 @@ static size_t ggml_backend_vk_ssd_dev_weight_alignment(ggml_backend_dev_t dev, e
 
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_dev_shader_tensor_limit") == 0) {
+        return (void *) ggml_backend_vk_dev_shader_tensor_limit;
+    }
     if (strcmp(name, "ggml_backend_buft_is_host_accessible") == 0) {
         return (void *) ggml_backend_vk_buft_is_host_accessible;
     }

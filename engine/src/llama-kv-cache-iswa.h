@@ -87,9 +87,9 @@ public:
     bool spill_one_device_layer() override {
         return kv_base->spill_one_device_layer() || kv_swa->spill_one_device_layer();
     }
-    std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override {
-        auto result = kv_base->kv_stage_bytes();
-        for (const auto & [device, bytes] : kv_swa->kv_stage_bytes()) {
+    std::map<ggml_backend_dev_t, size_t> kv_stage_bytes(uint32_t * context_limit = nullptr) const override {
+        auto result = kv_base->kv_stage_bytes(context_limit);
+        for (const auto & [device, bytes] : kv_swa->kv_stage_bytes(context_limit)) {
             result[device] = std::max(result[device], bytes);
         }
         return result;

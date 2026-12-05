@@ -221,7 +221,11 @@ struct llama_memory_i {
         (void) budget;
         return false;
     }
-    virtual std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const { return {}; }
+    // Optionally lower the context limit when a full KV tensor cannot be bound by its backend's shader.
+    virtual std::map<ggml_backend_dev_t, size_t> kv_stage_bytes(uint32_t * context_limit = nullptr) const {
+        (void) context_limit;
+        return {};
+    }
     // whether set_kv_spill can move the memory's growing cells to the SSD: context fitting admits a context past
     // memory only for a memory that can (a cache without it keeps the context that fits memory)
     virtual bool can_spill() const { return false; }
