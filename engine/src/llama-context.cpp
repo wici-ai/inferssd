@@ -488,6 +488,14 @@ llama_context::llama_context(
             /*.swa_full =*/ params.swa_full,
         };
 
+        auto apply_n_ctx_seq = [&](uint32_t new_n_ctx_seq) {
+            cparams.n_ctx_seq = new_n_ctx_seq;
+            cparams.n_ctx     = cparams.kv_unified ? new_n_ctx_seq : new_n_ctx_seq * cparams.n_seq_max;
+            cparams.n_batch   = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
+            cparams.n_ubatch  = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+            if (cpu_prefill_actual_shape_enabled) { cpu_prefill_configured_ubatch = cparams.n_ubatch; }
+        };
+
         // n_ctx 0 in an SSD context: the largest context whose KV cache fits memory when full, with routed experts or
         // without (the expert caches and the layers a GPU holds give it room as it grows). On a discrete GPU with
         // growable host buffers, overflow layers can spill to host RAM automatically; with kv.spill_directory, overflow
@@ -497,18 +505,49 @@ llama_context::llama_context(
                 [](const auto & dev) { return dev.dev && !ssd::gpu::shares_host_memory(dev.dev); });
         const bool host_spill_candidate = ssd_runtime && cparams.n_seq_max == 1 &&
             has_discrete_gpu && cparams.n_ctx > llama_kv_cache::n_grow_default;
+        bool backend_limit_checked = false;
         if (fit_requested || !spill_directory.empty() || host_spill_candidate) {
-            const uint32_t fitted = fit_context(params_mem, spill_directory, spill_budget);
+            const uint32_t fitted = fit_context(params_mem, spill_directory, spill_budget, fit_requested, &backend_limit_checked);
             const bool clamp_explicit_ssd = !spill_directory.empty() && spill_budget != nullptr && spill_budget->resident_cells > 0;
             if (fitted && fitted < cparams.n_ctx && (fit_requested || clamp_explicit_ssd)) {
-                cparams.n_ctx = cparams.n_ctx_seq = fitted;
-                cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
-                cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
-                if (cpu_prefill_actual_shape_enabled) { cpu_prefill_configured_ubatch = cparams.n_ubatch; }
+                apply_n_ctx_seq(fitted);
             }
             if (fit_requested || !spill_directory.empty() || spill_budget) {
                 LLAMA_LOG_INFO("%s: n_ctx = %u, what memory holds of the trained %u (n_batch = %u, n_ubatch = %u)\n",
                         __func__, cparams.n_ctx, hparams.n_ctx_train, cparams.n_batch, cparams.n_ubatch);
+            }
+        }
+        if (!backend_limit_checked) {
+            uint32_t backend_limit = UINT32_MAX;
+            try {
+                auto & no_alloc = const_cast<llama_hparams &>(model.hparams).no_alloc;
+                const bool saved = no_alloc;
+                no_alloc = true;
+                try {
+                    std::unique_ptr<llama_memory_i> probe(model.create_memory(params_mem, cparams));
+                    if (probe) {
+                        backend_limit = probe->max_context_cells();
+                    }
+                } catch (...) {
+                    no_alloc = saved;
+                    throw;
+                }
+                no_alloc = saved;
+            } catch (const std::exception & error) {
+                LLAMA_LOG_WARN("%s: cannot query backend KV tensor limit: %s\n", __func__, error.what());
+            }
+            if (backend_limit < UINT32_MAX && cparams.n_ctx_seq > backend_limit) {
+                const uint32_t aligned_limit = backend_limit - backend_limit % 256;
+                if (params.n_ctx == 0 && aligned_limit >= 256) {
+                    const uint32_t prev_seq = cparams.n_ctx_seq;
+                    apply_n_ctx_seq(aligned_limit);
+                    LLAMA_LOG_INFO("%s: backend KV tensor limit caps n_ctx_seq from %u to %u (n_ctx = %u, n_batch = %u, n_ubatch = %u)\n",
+                            __func__, prev_seq, cparams.n_ctx_seq, cparams.n_ctx, cparams.n_batch, cparams.n_ubatch);
+                } else {
+                    throw std::runtime_error(format(
+                            "the backend's KV tensor limit allows at most %u context cells per sequence; requested %u",
+                            aligned_limit, cparams.n_ctx_seq));
+                }
             }
         }
 
@@ -842,7 +881,8 @@ llama_memory_context_ptr llama_context::memory_init_reserve() {
 // builds it, its tensors sized and no memory taken.
 static std::map<ggml_backend_buffer_type_t, size_t> llama_memory_size(const llama_model & model,
         const llama_memory_params & params_mem, llama_cparams cparams, uint32_t n, bool * can_grow = nullptr,
-        std::map<ggml_backend_dev_t, size_t> * staging = nullptr, bool * can_spill = nullptr) {
+        std::map<ggml_backend_dev_t, size_t> * staging = nullptr, bool * can_spill = nullptr,
+        uint32_t * max_cells = nullptr) {
     cparams.n_ctx = cparams.n_ctx_seq = n;
     cparams.n_batch = std::min(cparams.n_batch, n);
     cparams.n_ubatch = std::min(cparams.n_ubatch, n);
@@ -865,6 +905,9 @@ static std::map<ggml_backend_buffer_type_t, size_t> llama_memory_size(const llam
         if (can_spill) {
             *can_spill = memory && memory->can_spill();
         }
+        if (max_cells && memory) {
+            *max_cells = memory->max_context_cells();
+        }
     } catch (...) {
         hparams.no_alloc = no_alloc;
         throw;
@@ -874,7 +917,8 @@ static std::map<ggml_backend_buffer_type_t, size_t> llama_memory_size(const llam
 }
 
 uint32_t llama_context::fit_context(const llama_memory_params & params_mem, const std::string & spill_directory,
-                                    std::shared_ptr<llama_kv_spill_budget> & spill_budget) const {
+                                    std::shared_ptr<llama_kv_spill_budget> & spill_budget,
+                                    bool fit_requested, bool * backend_limit_checked) const {
     constexpr uint32_t step = 8192;
     const uint32_t n_train = model.hparams.n_ctx_train;
     if (n_train <= step || !ssd_runtime || !ssd_runtime->host) {
@@ -883,12 +927,30 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
     std::map<ggml_backend_buffer_type_t, size_t> small, large;
     std::map<ggml_backend_dev_t, size_t> staging;
     bool can_grow = false, can_spill = false;
+    uint32_t backend_limit = UINT32_MAX;
     try {
         small = llama_memory_size(model, params_mem, cparams, step);
-        large = llama_memory_size(model, params_mem, cparams, n_train, &can_grow, &staging, &can_spill);
+        large = llama_memory_size(model, params_mem, cparams, n_train, &can_grow, &staging, &can_spill, &backend_limit);
     } catch (const std::exception & error) {
         LLAMA_LOG_WARN("%s: cannot size the KV cache: %s\n", __func__, error.what());
         return 0;
+    }
+    if (backend_limit_checked && (fit_requested || cparams.n_ctx_seq <= n_train)) {
+        *backend_limit_checked = true;
+    }
+    const uint32_t aligned_limit = backend_limit < UINT32_MAX ? (backend_limit - backend_limit % 256) : UINT32_MAX;
+    const uint32_t max_train = std::min(n_train, backend_limit);
+    const uint32_t fit_limit = max_train >= step ? (max_train - max_train % step) : (max_train - max_train % 256);
+    if (backend_limit < UINT32_MAX) {
+        if ((!fit_requested && cparams.n_ctx_seq > backend_limit) || (fit_requested && fit_limit < 256)) {
+            throw std::runtime_error(format(
+                    "the backend's KV tensor limit allows at most %u context cells per sequence; requested %u",
+                    aligned_limit, cparams.n_ctx_seq));
+        }
+        if (fit_requested && backend_limit < cparams.n_ctx_seq) {
+            LLAMA_LOG_INFO("%s: backend KV tensor limit caps the fitted context at %u of %u trained cells\n",
+                           __func__, fit_limit, n_train);
+        }
     }
     // The room the expert caches would otherwise take: host memory (with a device's that is the host's) as the host
     // arbiter measures it, and each device's free memory less vram.reserve_mib. A device that shares the host's memory
@@ -896,7 +958,7 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
     const auto measured = ssd_runtime->host->measure(0);
     if (!measured) {
         LLAMA_LOG_WARN("%s: cannot measure host memory: %s\n", __func__, measured.error.c_str());
-        return 0;
+        return fit_requested && backend_limit < cparams.n_ctx_seq ? fit_limit : 0;
     }
     const auto * reserve_mib = ssd_runtime->settings.integer("vram.reserve_mib");
     const uint64_t reserve = reserve_mib ? uint64_t(*reserve_mib) << 20 : 0;
@@ -949,9 +1011,15 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
     // holds all of them from the start, taking memory the expert caches would use before any conversation needs it:
     // it holds no more than most conversations reach.
     constexpr uint32_t n_allocated_at_once = 32768;
-    uint32_t n = can_grow ? n_train - n_train % step : std::min(n_train - n_train % step, n_allocated_at_once);
-    while (n > step && !fits(n)) {
-        n -= step;
+    uint32_t n = can_grow ? fit_limit : std::min(fit_limit, n_allocated_at_once);
+    if (n >= step) {
+        while (n > step && !fits(n)) {
+            n -= step;
+        }
+    } else {
+        while (n > 256 && !fits(n)) {
+            n -= 256;
+        }
     }
     if (!can_grow) {
         LLAMA_LOG_INFO("%s: the KV cache allocates every cell at once: at most %u cells\n", __func__, n_allocated_at_once);
@@ -1048,7 +1116,7 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
             return host_scratch <= host.room && backing <= double(disk.available);
         };
 
-        const uint32_t target = std::min(cparams.n_ctx, n_train);
+        const uint32_t target = std::min(cparams.n_ctx, fit_requested && backend_limit < cparams.n_ctx_seq ? fit_limit : n_train);
         uint32_t logical = target;
         while (logical > n && !host_spill_fits(logical) && !ssd_spill_fits(logical)) {
             logical = logical > step ? logical - step : 0;

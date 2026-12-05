@@ -1239,9 +1239,18 @@ static const struct ggml_backend_kv_stream_i * ggml_backend_metal_kv_stream_v1(v
     return &api;
 }
 
+static size_t ggml_backend_metal_dev_shader_tensor_limit(ggml_backend_dev_t dev) {
+    ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
+    const size_t max_size = ggml_metal_device_get_props(ctx_dev)->max_buffer_size;
+    return max_size > 0 ? max_size : SIZE_MAX;
+}
+
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, GGML_BACKEND_KV_STREAM_PROC_NAME) == 0) {
         return (void *)ggml_backend_metal_kv_stream_v1;
+    }
+    if (strcmp(name, GGML_BACKEND_DEV_SHADER_TENSOR_LIMIT_PROC_NAME) == 0) {
+        return (void *)ggml_backend_metal_dev_shader_tensor_limit;
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;

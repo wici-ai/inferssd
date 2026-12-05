@@ -1406,6 +1406,27 @@ void llama_kv_cache_dsv4::set_commit(const commit_cb & commit) {
     kv_lid->set_commit(commit);
 }
 
+uint32_t llama_kv_cache_dsv4::max_context_cells() const {
+    uint32_t limit = kv_raw ? kv_raw->max_context_cells() : UINT32_MAX;
+    auto apply_comp = [&](const llama_kv_cache * comp, uint32_t ratio) {
+        if (!comp || ratio == 0) {
+            return;
+        }
+        const uint32_t max_comp = comp->max_context_cells();
+        if (max_comp == UINT32_MAX) {
+            return;
+        }
+        // Compressed caches pad dsv4_comp_size(kv_size, ratio) up to a multiple of 256.
+        const uint32_t aligned = max_comp - max_comp % 256;
+        const uint64_t logical = uint64_t(aligned) * ratio;
+        limit = std::min<uint32_t>(limit, logical > UINT32_MAX ? UINT32_MAX : uint32_t(logical));
+    };
+    apply_comp(kv_csa.get(), ratio_kv);
+    apply_comp(kv_lid.get(), ratio_kv);
+    apply_comp(kv_hca.get(), hca_state ? hca_state->get_ratio() : 0);
+    return limit;
+}
+
 // The rows for the positions the sequences reach with n_tokens more tokens, rounded as the raw cache rounds its cells,
 // and one past them: a plan parks the rows of padding blocks in a stream's last cell (dsv4_build_comp_plan).
 uint32_t llama_kv_cache_dsv4::comp_cells(uint32_t n_tokens, uint32_t ratio) const {

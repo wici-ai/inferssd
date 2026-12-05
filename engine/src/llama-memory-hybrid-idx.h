@@ -79,6 +79,7 @@ public:
     void set_commit(const commit_cb & commit) override;
     bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override;
     std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override;
+    uint32_t max_context_cells() const override;
     bool can_spill() const override {
         return llama_memory_hybrid::can_spill() && (!mem_idx || mem_idx->can_spill());
     }

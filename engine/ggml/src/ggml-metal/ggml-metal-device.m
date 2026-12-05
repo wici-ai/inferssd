@@ -1037,6 +1037,19 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
     const bool has_simdgroup_reduction = dev->props.has_simdgroup_reduction;
     const bool has_bfloat              = dev->props.has_bfloat;
 
+    // A compute shader binds each tensor through a single MTLBuffer, bounded by maxBufferLength.
+    if (!ggml_op_is_empty(op->op) && dev->props.max_buffer_size > 0) {
+        const size_t max_size = dev->props.max_buffer_size;
+        if (ggml_nbytes(op) > max_size) {
+            return false;
+        }
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            if (op->src[i] != NULL && ggml_nbytes(op->src[i]) > max_size) {
+                return false;
+            }
+        }
+    }
+
     if (!has_bfloat) {
         if (op->type == GGML_TYPE_BF16) {
             return false;

@@ -165,6 +165,8 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    uint32_t max_context_cells() const override;
+
     void set_commit(const commit_cb & commit) override;
     bool cells_short(uint32_t n_tokens) const override;
     bool reserve_cells(uint32_t n_tokens) override;

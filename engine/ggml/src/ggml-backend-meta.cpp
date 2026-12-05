@@ -196,6 +196,21 @@ static bool ggml_backend_dev_is_meta(ggml_backend_dev_t dev) {
     return dev != nullptr && dev->iface.get_name == ggml_backend_meta_device_iface.get_name;
 }
 
+bool ggml_backend_meta_dev_shader_tensor_limit(ggml_backend_dev_t device, size_t * limit) {
+    if (!ggml_backend_dev_is_meta(device)) {
+        return false;
+    }
+    const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) device->context;
+    size_t min_limit = SIZE_MAX;
+    for (ggml_backend_dev_t simple_dev : meta_dev_ctx->simple_devs) {
+        min_limit = std::min(min_limit, ggml_backend_dev_shader_tensor_limit(simple_dev));
+    }
+    if (limit != nullptr) {
+        *limit = min_limit;
+    }
+    return true;
+}
+
 static size_t ggml_backend_meta_dev_n_devs(ggml_backend_dev_t meta_dev) {
     GGML_ASSERT(ggml_backend_dev_is_meta(meta_dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) meta_dev->context;

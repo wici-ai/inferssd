@@ -291,6 +291,9 @@ extern "C" {
     typedef bool (*ggml_backend_kv_pin_host_fn)(ggml_backend_dev_t dev, void * buffer, size_t size);
     typedef void (*ggml_backend_kv_unpin_host_fn)(ggml_backend_dev_t dev, void * buffer);
 
+    // Internal helper implemented by ggml-backend-meta.cpp for querying tensor limits on meta devices.
+    bool ggml_backend_meta_dev_shader_tensor_limit(ggml_backend_dev_t device, size_t * limit);
+
     // Add backend dynamic loading support to the backend
 
     // Initialize the backend

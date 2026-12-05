@@ -5231,11 +5231,20 @@ static ggml_backend_dev_t ggml_backend_sycl_reg_get_device(ggml_backend_reg_t re
     return ctx->devices[index];
 }
 
+static size_t ggml_backend_sycl_dev_shader_tensor_limit(ggml_backend_dev_t dev) {
+    auto * sycl_ctx = (ggml_backend_sycl_device_context *) dev->context;
+    const size_t max_alloc = dpct::dev_mgr::instance().get_device(sycl_ctx->device).get_max_mem_alloc_size();
+    return max_alloc > 0 ? max_alloc : SIZE_MAX;
+}
+
 static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, const char *name) {
     GGML_UNUSED(reg);
 
     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
         return (void *)ggml_backend_sycl_split_buffer_type;
+    }
+    if (strcmp(name, GGML_BACKEND_DEV_SHADER_TENSOR_LIMIT_PROC_NAME) == 0) {
+        return (void *)ggml_backend_sycl_dev_shader_tensor_limit;
     }
 
     // SYCL doesn't support registering host memory, left here for reference

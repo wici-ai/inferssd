@@ -692,6 +692,23 @@ bool ggml_backend_dev_offload_op(ggml_backend_dev_t device, const struct ggml_te
     return false;
 }
 
+size_t ggml_backend_dev_shader_tensor_limit(ggml_backend_dev_t device) {
+    if (device == NULL || ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return SIZE_MAX;
+    }
+    size_t meta_limit = SIZE_MAX;
+    if (ggml_backend_meta_dev_shader_tensor_limit(device, &meta_limit)) {
+        return meta_limit;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(device);
+    if (reg == NULL) {
+        return SIZE_MAX;
+    }
+    auto * limit_fn = (ggml_backend_dev_shader_tensor_limit_t)
+        ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_DEV_SHADER_TENSOR_LIMIT_PROC_NAME);
+    return limit_fn != NULL ? limit_fn(device) : SIZE_MAX;
+}
+
 // Backend (reg)
 
 const char * ggml_backend_reg_name(ggml_backend_reg_t reg) {

@@ -194,6 +194,8 @@ extern "C" {
     GGML_API bool                          ggml_backend_dev_supports_op(ggml_backend_dev_t device, const struct ggml_tensor * op);
     GGML_API bool                          ggml_backend_dev_supports_buft(ggml_backend_dev_t device, ggml_backend_buffer_type_t buft);
     GGML_API bool                          ggml_backend_dev_offload_op(ggml_backend_dev_t device, const struct ggml_tensor * op);
+    // Maximum byte size of a single tensor that a compute shader on this device can bind/address (SIZE_MAX if unbounded)
+    GGML_API size_t                        ggml_backend_dev_shader_tensor_limit(ggml_backend_dev_t device);
 
     //
     // Backend (reg)
@@ -225,6 +227,9 @@ extern "C" {
         const char * value;
     };
     typedef struct ggml_backend_feature * (*ggml_backend_get_features_t)(ggml_backend_reg_t reg);
+    // Optional per-device maximum byte size of a single tensor bound to a shader
+    #define GGML_BACKEND_DEV_SHADER_TENSOR_LIMIT_PROC_NAME "ggml_backend_dev_shader_tensor_limit"
+    typedef size_t (*ggml_backend_dev_shader_tensor_limit_t)(ggml_backend_dev_t device);
 
     //
     // Backend registry

@@ -237,12 +237,12 @@ static __global__ void flash_attn_ext_vec(
     }
 
     const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
-    K     += blockIdx.y*nthreads * nb11;
-    V     += blockIdx.y*nthreads * nb21;
-    maskh += blockIdx.y*nthreads;
+    K     += int64_t(blockIdx.y)*nthreads * nb11;
+    V     += int64_t(blockIdx.y)*nthreads * nb21;
+    maskh += int64_t(blockIdx.y)*nthreads;
     for (int k_VKQ_0 = blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
              // Increment pointers after each loop:
-             K += gridDim.y*nthreads*nb11, V += gridDim.y*nthreads*nb21, maskh += gridDim.y*nthreads) {
+             K += int64_t(gridDim.y)*nthreads*nb11, V += int64_t(gridDim.y)*nthreads*nb21, maskh += int64_t(gridDim.y)*nthreads) {
 
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]; // KQ in registers.

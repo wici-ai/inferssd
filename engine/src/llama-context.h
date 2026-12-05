@@ -319,7 +319,8 @@ private:
     // The context, a multiple of 8192 up to the trained one, whose KV cache fits memory (resident, plus
     // layer-wise host RAM spill on discrete GPUs and optional SSD spill via kv.spill_directory).
     uint32_t fit_context(const llama_memory_params & params_mem, const std::string & spill_directory,
-                         std::shared_ptr<llama_kv_spill_budget> & spill_budget) const;
+                         std::shared_ptr<llama_kv_spill_budget> & spill_budget,
+                         bool fit_requested, bool * backend_limit_checked = nullptr) const;
     std::shared_ptr<llama_kv_spill_budget> kv_spill_budget;
     std::map<ggml_backend_dev_t, size_t> kv_base_compute_bytes;
     uint32_t kv_spilled_layers = 0;

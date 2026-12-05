@@ -94,6 +94,14 @@ public:
         }
         return result;
     }
+    uint32_t max_context_cells() const override {
+        uint32_t limit = kv_base->max_context_cells();
+        const uint32_t swa_limit = kv_swa->max_context_cells();
+        if (swa_full || swa_limit < kv_swa->get_size_max()) {
+            limit = std::min(limit, swa_limit);
+        }
+        return limit;
+    }
     bool cells_short(uint32_t n_tokens) const override {
         return kv_base->cells_short(n_tokens) || kv_swa->cells_short(n_tokens);
     }
@@ -136,6 +144,7 @@ private:
     const llama_hparams & hparams;
 
     const bool unified;
+    const bool swa_full;
 
     std::unique_ptr<llama_kv_cache> kv_base;
     std::unique_ptr<llama_kv_cache> kv_swa;

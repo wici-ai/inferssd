@@ -722,6 +722,30 @@ std::map<ggml_backend_dev_t, size_t> llama_kv_cache::kv_stage_bytes() const {
     return result;
 }
 
+uint32_t llama_kv_cache::max_context_cells() const {
+    uint32_t limit = UINT32_MAX;
+    for (const auto & layer : layers) {
+        for (const kv_store * store : { &layer.k_store, &layer.v_store }) {
+            if (store->name.empty() || !store->t) {
+                continue;
+            }
+            auto * dev = ggml_backend_buft_get_device(store->buft);
+            const size_t max_bytes = ggml_backend_dev_shader_tensor_limit(dev);
+            if (max_bytes == SIZE_MAX) {
+                continue;
+            }
+            // SET_ROWS and attention kernels bind a layer's full K or V tensor (ne0 x size_max x n_stream).
+            const size_t bytes_per_cell = ggml_row_size(store->type, store->ne0) * size_t(n_stream);
+            if (bytes_per_cell == 0) {
+                continue;
+            }
+            const uint64_t cells = max_bytes / bytes_per_cell;
+            limit = std::min<uint32_t>(limit, cells > UINT32_MAX ? UINT32_MAX : uint32_t(cells));
+        }
+    }
+    return limit;
+}
+
 bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, uint32_t n_old, uint32_t n_target,
                                        bool restoring, bool allow_ssd_fallback) {
     if (!spill_budget || moves.empty()) {

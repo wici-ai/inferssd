@@ -3764,6 +3764,17 @@ static bool ggml_webgpu_supported_qtype(ggml_type type) {
     }
 }
 
+static size_t ggml_webgpu_shader_tensor_limit(const ggml_backend_webgpu_device_context * ctx) {
+    const auto & limits = ctx->webgpu_global_ctx->capabilities.limits;
+    const uint64_t limit = std::min<uint64_t>(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
+    return static_cast<size_t>(std::min<uint64_t>(limit, SIZE_MAX));
+}
+
+static size_t ggml_backend_webgpu_dev_shader_tensor_limit(ggml_backend_dev_t dev) {
+    auto * ctx = static_cast<ggml_backend_webgpu_device_context *>(dev->context);
+    return ggml_webgpu_shader_tensor_limit(ctx);
+}
+
 static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_webgpu_device_context * ctx = static_cast<ggml_backend_webgpu_device_context *>(dev->context);
 
@@ -3771,13 +3782,19 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
     ggml_tensor * src1 = op->src[1];
     ggml_tensor * src2 = op->src[2];
 
-    // on smaller devices (or CI), tensors may be larger than the max storage buffer size
-    if (ggml_nbytes(op) > ctx->webgpu_global_ctx->capabilities.limits.maxStorageBufferBindingSize ||
-        (src0 != nullptr &&
-         ggml_nbytes(src0) > ctx->webgpu_global_ctx->capabilities.limits.maxStorageBufferBindingSize) ||
-        (src1 != nullptr &&
-         ggml_nbytes(src1) > ctx->webgpu_global_ctx->capabilities.limits.maxStorageBufferBindingSize)) {
+    if (ggml_op_is_empty(op->op)) {
+        return ggml_nbytes(op) <= ctx->webgpu_global_ctx->capabilities.limits.maxBufferSize;
+    }
+
+    // on smaller devices (or CI), tensors may be larger than the max storage buffer binding size
+    const size_t max_size = ggml_webgpu_shader_tensor_limit(ctx);
+    if (ggml_nbytes(op) > max_size) {
         return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] != nullptr && ggml_nbytes(op->src[i]) > max_size) {
+            return false;
+        }
     }
 
     bool supports_op = false;
@@ -4180,11 +4197,19 @@ static ggml_backend_dev_t ggml_backend_webgpu_reg_get_device(ggml_backend_reg_t 
     return &device;
 }
 
+static void * ggml_backend_webgpu_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    GGML_UNUSED(reg);
+    if (strcmp(name, GGML_BACKEND_DEV_SHADER_TENSOR_LIMIT_PROC_NAME) == 0) {
+        return (void *) ggml_backend_webgpu_dev_shader_tensor_limit;
+    }
+    return NULL;
+}
+
 static const struct ggml_backend_reg_i ggml_backend_webgpu_reg_i = {
     /* .get_name         = */ ggml_backend_webgpu_reg_get_name,
     /* .get_device_count = */ ggml_backend_webgpu_reg_get_device_count,
     /* .get_device       = */ ggml_backend_webgpu_reg_get_device,
-    /* .get_proc_address = */ NULL,
+    /* .get_proc_address = */ ggml_backend_webgpu_reg_get_proc_address,
 };
 
 /* End GGML Backend Registration Interface */

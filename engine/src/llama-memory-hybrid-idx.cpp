@@ -96,6 +96,11 @@ std::map<ggml_backend_dev_t, size_t> llama_memory_hybrid_idx::kv_stage_bytes() c
     return result;
 }
 
+uint32_t llama_memory_hybrid_idx::max_context_cells() const {
+    return std::min(llama_memory_hybrid::max_context_cells(),
+                    mem_idx ? mem_idx->max_context_cells() : UINT32_MAX);
+}
+
 bool llama_memory_hybrid_idx::cells_short(uint32_t n_tokens) const {
     return llama_memory_hybrid::cells_short(n_tokens) || (mem_idx && mem_idx->cells_short(n_tokens));
 }

@@ -222,6 +222,9 @@ struct llama_memory_i {
         return false;
     }
     virtual std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const { return {}; }
+    // Maximum context cells per sequence that every non-CPU backend holding this memory's tensors
+    // can bind in a single shader invocation. Returns UINT32_MAX when unbounded.
+    virtual uint32_t max_context_cells() const { return UINT32_MAX; }
     // whether set_kv_spill can move the memory's growing cells to the SSD: context fitting admits a context past
     // memory only for a memory that can (a cache without it keeps the context that fits memory)
     virtual bool can_spill() const { return false; }
