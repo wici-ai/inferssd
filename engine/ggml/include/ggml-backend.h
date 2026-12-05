@@ -370,6 +370,13 @@ extern "C" {
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
+
+    // Zero-VRAM multi-shape graph plan cache: detach or swap the CPU-side split plan of an
+    // allocated graph while sharing the scheduler's reserved compute buffers.
+    typedef struct ggml_backend_sched_plan * ggml_backend_sched_plan_t;
+    GGML_API ggml_backend_sched_plan_t ggml_backend_sched_plan_detach(ggml_backend_sched_t sched);
+    GGML_API bool                      ggml_backend_sched_plan_swap(ggml_backend_sched_t sched, ggml_backend_sched_plan_t plan);
+    GGML_API void                      ggml_backend_sched_plan_free(ggml_backend_sched_plan_t plan);
     GGML_API void                 ggml_backend_sched_ssd_set_profile_phase(ggml_backend_sched_t sched, int phase);
     GGML_API void                 ggml_backend_sched_ssd_set_dense_decode(ggml_backend_sched_t sched, bool decode);
     // The copies of this context's streamed weights (counters survive graph rebuilds): tensors, bytes, the host time in

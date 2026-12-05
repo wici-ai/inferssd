@@ -573,6 +573,7 @@ llama_context::llama_context(
                     ggml_backend_sched_reset(sched.get());
                 }
                 if (gf_res_prev) { gf_res_prev->reset(); }
+                clear_gf_cache();
                 sched_need_reserve = true;
                 // Where decode runs each node was recorded for the cache's old storage: a spilled layer is written on
                 // the CPU and read through staging, a restored one on its device again. A prompt graph is compared with
@@ -814,6 +815,8 @@ llama_context::~llama_context() {
     if (ssd_runtime && ssd_runtime->host) {
         ssd_runtime->host->clear_homes_reclaimer();
     }
+    if (sched) { synchronize(); }
+    clear_gf_cache();
     if (expert_homes_bound && model.expert_homes()) {
         if (sched) { synchronize(); }
         (void) model.expert_homes()->give_back(nullptr, SIZE_MAX);
@@ -1262,6 +1265,7 @@ void llama_context::hold_dense_layers() {
             homes->pinned_bytes() / 1073741824.0, free / 1073741824.0, keep / 1073741824.0);
     // the graph reserved before read the matrices in host memory and placed their copies in the ring just freed
     if (gf_res_prev) { gf_res_prev->reset(); }
+    clear_gf_cache();
     decode_gpu_nodes.clear();
     sched_need_reserve = true;
     sched_reserve();
@@ -1289,6 +1293,7 @@ bool llama_context::give_dense_layers(size_t bytes) {
             homes->pinned_bytes() / 1073741824.0);
     // the graphs split before read the given-back matrices in the device
     if (gf_res_prev) { gf_res_prev->reset(); }
+    clear_gf_cache();
     decode_gpu_nodes.clear();
     sched_need_reserve = true;
     return true;
@@ -1315,8 +1320,11 @@ void llama_context::pin_dense_layers() {
         pinned += bytes;
     }
     // the graphs split before stream the matrices from where they were
-    if (pinned && gf_res_prev) {
-        gf_res_prev->reset();
+    if (pinned) {
+        if (gf_res_prev) {
+            gf_res_prev->reset();
+        }
+        clear_gf_cache();
     }
 }
 
@@ -1510,6 +1518,7 @@ void llama_context::hold_expert_layers(bool reserve_after) {
         if (gf_res_prev) {
             gf_res_prev->reset();
         }
+        clear_gf_cache();
         decode_gpu_nodes.clear();
         sched_need_reserve = true;
         if (reserve_after) {
@@ -1539,6 +1548,7 @@ bool llama_context::give_expert_layers(ggml_backend_dev_t dev, size_t bytes, boo
     // Do not call sync_cpu_sink_layer_priority() here: give_expert_layers() may be invoked from
     // the host arbiter's homes_reclaimer while cpu_sink_runtime->mutex is already held by take_room().
     // Layer priority is synchronized outside that lock right before sink initialization.
+    clear_gf_cache();
     decode_gpu_nodes.clear();
     sched_need_reserve = true;
     return true;
@@ -1981,6 +1991,7 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
         if (memory->get_generation() != generation) {
             host_note_memory_change();
             if (gf_res_prev) { gf_res_prev->reset(); }
+            clear_gf_cache();
         }
         if (!fitted) {
             LLAMA_LOG_ERROR("%s: no memory for the KV cache of %u more tokens\n", __func__, prefill_tokens);
@@ -2147,6 +2158,7 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
 }
 
 void llama_context::make_scheduler(size_t max_nodes) {
+    clear_gf_cache();
     gf_res_prev.reset(new llm_graph_result(max_nodes));
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
 
@@ -2164,6 +2176,7 @@ void llama_context::drop_scheduler() {
         synchronize();
         dense_graph_cache_end_phase();
     }
+    clear_gf_cache();
     gf_res_prev.reset();
     gf_res_reserve.reset();
     sched.reset();
@@ -2315,6 +2328,7 @@ bool llama_context::memory_update(bool optimize) {
             sched_reserve();
         }
         gf_res_prev->reset();
+        clear_gf_cache();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -2661,6 +2675,7 @@ void llama_context::set_embeddings(bool value) {
             synchronize();
             dense_graph_cache_end_phase();
         }
+        clear_gf_cache();
         gf_res_prev.reset();
         gf_res_reserve.reset();
         sched.reset();
@@ -2711,6 +2726,13 @@ void llama_context::set_warmup(bool value) {
     }
 
     cparams.warmup = value;
+
+    // Warmup graphs route every token to every MoE expert; never retain or reuse them
+    // across warmup mode transitions.
+    if (gf_res_prev) {
+        gf_res_prev->reset();
+    }
+    clear_gf_cache();
 
     // warmups are usually with small batches, so no need to reserve
     //sched_need_reserve = true;
@@ -2868,60 +2890,124 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else {
-        bool allocated = false;
-        for (;;) {
-            const uint64_t homes_gen = expert_homes_generation();
-            const auto gparams = graph_params(res, ubatch, mctx, gtype);
+        bool cache_hit = false;
+        // Multi-shape graph plan cache: allow uniformly on bare/draft small graphs and on
+        // deferred-expert decode graphs (excluding deferred-expert prefill passes, which must run
+        // reserve_compute_graph for prefill workspace / host page admission).
+        const bool can_use_gf_cache =
+            !graph_reuse_disable && !cparams.pipeline_parallel && !cparams.warmup &&
+            !(cpu_sink_runtime && prompt_pass) && ubatch.n_tokens <= GF_CACHE_MAX_TOKENS;
+        if (can_use_gf_cache && !gf_cache.empty()) {
+            for (size_t ci = gf_cache.size(); ci-- > 0;) {
+                if (gf_cache[ci].res->can_reuse(gparams_check)) {
+                    // Synchronize before switching to another plan that shares sched->galloc buffers.
+                    ggml_backend_sched_synchronize(sched.get());
+                    if (ggml_backend_sched_plan_swap(sched.get(), gf_cache[ci].plan)) {
+                        std::swap(gf_res_prev, gf_cache[ci].res);
+                        std::swap(gf_res_prev_n_tokens, gf_cache[ci].n_tokens);
+                        if (gf_cache[ci].n_tokens == 0 || gf_cache[ci].n_tokens > GF_CACHE_MAX_TOKENS) {
+                            gf_cache.erase(gf_cache.begin() + (ptrdiff_t) ci);
+                        } else if (ci + 1 < gf_cache.size()) {
+                            cached_graph_entry tmp = std::move(gf_cache[ci]);
+                            gf_cache.erase(gf_cache.begin() + (ptrdiff_t) ci);
+                            gf_cache.push_back(std::move(tmp));
+                        }
+                        res = gf_res_prev.get();
+                        gf  = res->get_gf();
+                        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+                        res->prefetch_inputs(&ubatch);
+                        n_reused++;
+                        cache_hit = true;
+                    } else {
+                        clear_gf_cache();
+                    }
+                    break;
+                }
+            }
+        }
 
-            res->reset();
-
-            ggml_backend_sched_reset(sched.get());
-            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
-
-            //const auto t_start_us = ggml_time_us();
-
-            gf = model.build_graph(gparams);
-
-            //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
-
-            if (!gf) {
-                LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
-                ret = GGML_STATUS_FAILED;
-                return nullptr;
+        if (!cache_hit) {
+            const bool can_detach_prev =
+                !graph_reuse_disable && !cparams.pipeline_parallel && !cparams.warmup &&
+                gf_res_prev_n_tokens > 0 && gf_res_prev_n_tokens <= GF_CACHE_MAX_TOKENS;
+            if (can_detach_prev) {
+                ggml_backend_sched_synchronize(sched.get());
+                if (ggml_backend_sched_plan_t detached = ggml_backend_sched_plan_detach(sched.get())) {
+                    size_t max_entries = GF_CACHE_MAX_ENTRIES;
+                    for (ggml_backend_buffer_type_t buft : backend_buft) {
+                        if (!ggml_backend_buft_is_host(buft) && !ggml_backend_buft_is_host_accessible(buft)) {
+                            max_entries = GF_CACHE_MAX_ENTRIES_DISCRETE;
+                            break;
+                        }
+                    }
+                    while (gf_cache.size() >= max_entries) {
+                        gf_cache.erase(gf_cache.begin());
+                    }
+                    gf_cache.emplace_back(std::move(gf_res_prev), detached, gf_res_prev_n_tokens);
+                    gf_res_prev.reset(new llm_graph_result(sched_max_nodes));
+                    gf_res_prev_n_tokens = 0;
+                    res = gf_res_prev.get();
+                }
             }
 
-            // The managed scheduler cannot grow implicitly. Reserve the real graph
-            // under the same admission path used for worst-case load-time graphs.
-            // The input rows' reads go out once the graph has its room and before its buffers are allocated: the rows
-            // land in room the caches gave back, and the reads overlap the allocation.
-            const auto prefetch = [&]() { res->prefetch_inputs(&ubatch); };
-            if (cpu_sink_runtime) {
-                allocated = reserve_compute_graph(gf, prompt_pass, prefetch,
-                        prompt_pass && cpu_prefill_reserve_pending ? ubatch.n_tokens : 0, res) &&
-                    ggml_backend_sched_alloc_prepared(sched.get(), gf);
-            } else {
-                prefetch();
-                allocated = ggml_backend_sched_alloc_graph(sched.get(), gf);
-            }
-            if (allocated) {
+            bool allocated = false;
+            for (;;) {
+                const uint64_t homes_gen = expert_homes_generation();
+                const auto gparams = graph_params(res, ubatch, mctx, gtype);
+
+                res->reset();
+                gf_res_prev_n_tokens = 0;
+
+                ggml_backend_sched_reset(sched.get());
+                ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+                //const auto t_start_us = ggml_time_us();
+
+                gf = model.build_graph(gparams);
+
+                //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+
+                if (!gf) {
+                    LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
+                    ret = GGML_STATUS_FAILED;
+                    return nullptr;
+                }
+
+                // The managed scheduler cannot grow implicitly. Reserve the real graph
+                // under the same admission path used for worst-case load-time graphs.
+                // The input rows' reads go out once the graph has its room and before its buffers are allocated: the rows
+                // land in room the caches gave back, and the reads overlap the allocation.
+                const auto prefetch = [&]() { res->prefetch_inputs(&ubatch); };
+                if (cpu_sink_runtime) {
+                    allocated = reserve_compute_graph(gf, prompt_pass, prefetch,
+                            prompt_pass && cpu_prefill_reserve_pending ? ubatch.n_tokens : 0, res) &&
+                        ggml_backend_sched_alloc_prepared(sched.get(), gf);
+                } else {
+                    prefetch();
+                    allocated = ggml_backend_sched_alloc_graph(sched.get(), gf);
+                }
+                if (allocated) {
+                    break;
+                }
+                if (expert_homes_generation() != homes_gen) {
+                    // Evicted held expert layers during reservation; rebuild so evicted layers route via cpu_sink.
+                    continue;
+                }
                 break;
             }
-            if (expert_homes_generation() != homes_gen) {
-                // Evicted held expert layers during reservation; rebuild so evicted layers route via cpu_sink.
-                continue;
+            if (!allocated) {
+                LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+                // A refused graph is still parameterized but has no valid storage.
+                // Drain before dropping metadata and prevent same-shape reuse on a
+                // later request after resource pressure has been relieved.
+                ggml_backend_sched_synchronize(sched.get());
+                ggml_backend_sched_reset(sched.get());
+                res->reset();
+                clear_gf_cache();
+                ret = GGML_STATUS_ALLOC_FAILED;
+                return nullptr;
             }
-            break;
-        }
-        if (!allocated) {
-            LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
-            // A refused graph is still parameterized but has no valid storage.
-            // Drain before dropping metadata and prevent same-shape reuse on a
-            // later request after resource pressure has been relieved.
-            ggml_backend_sched_synchronize(sched.get());
-            ggml_backend_sched_reset(sched.get());
-            res->reset();
-            ret = GGML_STATUS_ALLOC_FAILED;
-            return nullptr;
+            gf_res_prev_n_tokens = can_use_gf_cache ? ubatch.n_tokens : 0;
         }
     }
     if (!cpu_sink_decode_active && !res->cpu_sink_nodes.empty()) {
@@ -4381,6 +4467,7 @@ ggml_cgraph * llama_context::graph_reserve(
 
     // when the scheduler is reset, we cannot reuse the old graph, so we reset the previous graph result to prevent that
     gf_res_prev->reset();
+    clear_gf_cache();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -5405,6 +5492,7 @@ void llama_context::opt_epoch_iter(
             const auto gparams = graph_params(res, ubatch, mctx.get(), LLM_GRAPH_TYPE_DEFAULT);
 
             res->reset();
+            clear_gf_cache();
 
             auto * gf = model.build_graph(gparams);
 
@@ -6259,6 +6347,7 @@ void llama_context::discard_failed_graph() noexcept {
         ggml_backend_sched_reset(sched.get());
     }
     if (gf_res_prev) { gf_res_prev->reset(); }
+    clear_gf_cache();
     if (gf_res_reserve) { gf_res_reserve->reset(); }
     sched_need_reserve = true;
 }

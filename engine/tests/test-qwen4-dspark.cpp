@@ -1514,6 +1514,113 @@ bool test_multiseq_layer_inp_order(
     return ok;
 }
 
+bool test_warmup_and_gf_cache_moe_parity(const char * label, llama_model * tgt_model, int32_t ngl) {
+    auto make_ctx = [&]() {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx     = 256;
+        cp.n_batch   = 64;
+        cp.n_ubatch  = 64;
+        cp.n_seq_max = 1;
+        cp.n_threads = 2;
+        cp.n_threads_batch = 2;
+        cp.flash_attn_type = ngl > 0 ? LLAMA_FLASH_ATTN_TYPE_AUTO : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        return std::unique_ptr<llama_context, decltype(&llama_free)>(
+                llama_init_from_model(tgt_model, cp), llama_free);
+    };
+
+    auto decode_tokens = [](llama_context * ctx, const std::vector<llama_token> & toks, llama_pos pos0) -> bool {
+        llama_batch b = llama_batch_init((int32_t) toks.size(), 0, 1);
+        for (size_t i = 0; i < toks.size(); ++i) {
+            common_batch_add(b, toks[i], pos0 + (llama_pos) i, { 0 }, i + 1 == toks.size());
+        }
+        const int rc = llama_decode(ctx, b);
+        llama_batch_free(b);
+        return rc == 0;
+    };
+
+    const std::vector<llama_token> prompt = { 1, 2, 3, 4, 5, 6 };
+
+    // Reference context: never ran warmup.
+    auto ctx_ref = make_ctx();
+    if (!ctx_ref || !decode_tokens(ctx_ref.get(), prompt, 0) || !decode_tokens(ctx_ref.get(), { 7 }, (llama_pos) prompt.size())) {
+        std::fprintf(stderr, "[%s] reference decode failed\n", label);
+        return false;
+    }
+    const float * ref_logits_ptr = llama_get_logits_ith(ctx_ref.get(), 0);
+    if (!ref_logits_ptr) {
+        std::fprintf(stderr, "[%s] missing reference logits\n", label);
+        return false;
+    }
+    std::vector<float> ref_logits(ref_logits_ptr, ref_logits_ptr + kVocab);
+
+    // Warmup context: run 1-token warmup (routes all experts), clear memory, disable warmup,
+    // decode the multi-token prompt (which would detach the 1-token warmup graph into gf_cache
+    // if warmup weren't excluded/cleared), then decode the 1-token step and verify exact parity.
+    auto ctx_warm = make_ctx();
+    if (!ctx_warm) {
+        std::fprintf(stderr, "[%s] warmup context init failed\n", label);
+        return false;
+    }
+    llama_set_warmup(ctx_warm.get(), true);
+    if (!decode_tokens(ctx_warm.get(), { kEosToken }, 0)) {
+        std::fprintf(stderr, "[%s] warmup decode failed\n", label);
+        return false;
+    }
+    llama_memory_clear(llama_get_memory(ctx_warm.get()), true);
+    llama_synchronize(ctx_warm.get());
+    llama_set_warmup(ctx_warm.get(), false);
+
+    if (!decode_tokens(ctx_warm.get(), prompt, 0) || !decode_tokens(ctx_warm.get(), { 7 }, (llama_pos) prompt.size())) {
+        std::fprintf(stderr, "[%s] post-warmup decode failed\n", label);
+        return false;
+    }
+    const float * warm_logits = llama_get_logits_ith(ctx_warm.get(), 0);
+    if (!warm_logits) {
+        std::fprintf(stderr, "[%s] missing post-warmup logits\n", label);
+        return false;
+    }
+    float max_diff = 0.0f;
+    for (int32_t i = 0; i < kVocab; ++i) {
+        max_diff = std::max(max_diff, std::fabs(ref_logits[i] - warm_logits[i]));
+    }
+    if (!(max_diff < 1e-4f)) {
+        std::fprintf(stderr, "[%s] post-warmup 1-token decode diverged from reference (max_diff=%g)\n", label, max_diff);
+        return false;
+    }
+
+    // Exercise multi-shape gf_cache alternating decode (n=1, 3, 2, 1) and compare to reference.
+    const std::vector<llama_token> step_a = { 8, 9, 10 };
+    const std::vector<llama_token> step_b = { 11, 12 };
+    const std::vector<llama_token> step_c = { 13 };
+    llama_pos pos = (llama_pos) prompt.size() + 1;
+    if (!decode_tokens(ctx_ref.get(), step_a, pos) || !decode_tokens(ctx_warm.get(), step_a, pos)) {
+        std::fprintf(stderr, "[%s] multi-shape step_a failed\n", label);
+        return false;
+    }
+    pos += (llama_pos) step_a.size();
+    if (!decode_tokens(ctx_ref.get(), step_b, pos) || !decode_tokens(ctx_warm.get(), step_b, pos)) {
+        std::fprintf(stderr, "[%s] multi-shape step_b failed\n", label);
+        return false;
+    }
+    pos += (llama_pos) step_b.size();
+    if (!decode_tokens(ctx_ref.get(), step_c, pos) || !decode_tokens(ctx_warm.get(), step_c, pos)) {
+        std::fprintf(stderr, "[%s] multi-shape step_c failed\n", label);
+        return false;
+    }
+    const float * ref_final  = llama_get_logits_ith(ctx_ref.get(), 0);
+    const float * warm_final = llama_get_logits_ith(ctx_warm.get(), 0);
+    float final_diff = 0.0f;
+    for (int32_t i = 0; i < kVocab; ++i) {
+        final_diff = std::max(final_diff, std::fabs(ref_final[i] - warm_final[i]));
+    }
+    if (!(final_diff < 1e-4f)) {
+        std::fprintf(stderr, "[%s] multi-shape gf_cache decode diverged (max_diff=%g)\n", label, final_diff);
+        return false;
+    }
+    std::fprintf(stderr, "[%s] OK (warmup_diff=%g, gf_cache_diff=%g)\n", label, max_diff, final_diff);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1611,6 +1718,10 @@ int main() {
         ok = ok && test_multiseq_layer_inp_order(
                 ("multiseq-layer-inp-order-" + tag).c_str(),
                 tgt_model, dflash2_path, ngl);
+
+        ok = ok && test_warmup_and_gf_cache_moe_parity(
+                ("warmup-gf-cache-moe-parity-" + tag).c_str(),
+                tgt_model, ngl);
 
         llama_model_free(tgt_model);
 

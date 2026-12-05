@@ -503,6 +503,7 @@ struct node_alloc {
 struct ggml_gallocr {
     size_t host_prefault_page_size;
     bool auto_reserve;
+    uint64_t buffer_epoch;
     ggml_backend_buffer_type_t * bufts; // [n_buffers]
     struct vbuffer ** buffers; // [n_buffers]
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
@@ -1315,6 +1316,7 @@ static bool ggml_gallocr_commit_buffers(ggml_gallocr_t galloc, bool no_alloc) {
         size_t new_size = 0;
         bool realloc = ggml_gallocr_buffer_needs_realloc(galloc, i, &new_size);
         if (realloc) {
+            galloc->buffer_epoch++;
 #ifndef NDEBUG
             {
                 size_t cur_size = galloc->buffers[i] ? ggml_vbuffer_size(galloc->buffers[i]) : 0;
@@ -1555,6 +1557,27 @@ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     }
 
     return ggml_vbuffer_size(galloc->buffers[buffer_id]);
+}
+
+uint64_t ggml_gallocr_get_buffer_epoch(ggml_gallocr_t galloc) {
+    GGML_ASSERT(galloc);
+    return galloc->buffer_epoch;
+}
+
+bool ggml_gallocr_buffers_stateless(ggml_gallocr_t galloc) {
+    GGML_ASSERT(galloc);
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        struct vbuffer * buf = galloc->buffers[i];
+        if (buf == NULL) {
+            continue;
+        }
+        for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS && buf->chunks[c]; ++c) {
+            if (buf->chunks[c]->iface.init_tensor != NULL || buf->chunks[c]->iface.reset != NULL) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // utils

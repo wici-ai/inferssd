@@ -778,6 +778,7 @@ struct llm_graph_params {
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.embeddings_layer_inp    == other.cparams.embeddings_layer_inp    &&
             cparams.causal_attn == other.cparams.causal_attn &&
+            cparams.warmup      == other.cparams.warmup      &&
             arch  == other.arch  &&
             gtype == other.gtype &&
             n_ctx_reserve == other.n_ctx_reserve &&

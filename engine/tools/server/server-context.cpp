@@ -4302,36 +4302,41 @@ private:
 
                     GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
 
-                    llama_tokens verifier_argmax;
-                    verifier_argmax.reserve(slot.spec_i_batch.size());
-                    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
-                    for (const int32_t i_batch : slot.spec_i_batch) {
-                        const float * logits = llama_get_logits_ith(slot.ctx, i_batch);
-                        if (logits == nullptr) {
-                            verifier_argmax.push_back(LLAMA_TOKEN_NULL);
-                            continue;
-                        }
-                        verifier_argmax.push_back((llama_token) std::distance(
-                            logits, std::max_element(logits, logits + n_vocab)));
-                    }
-
                     // The rows are sampled in order, as common_sampler_sample_and_accept_n does, up to the first that
                     // rejects its draft token. A request that asks for probabilities gets each kept token's from its
                     // own row, as a step without drafts reports them: taken as the row is sampled, before the sampler
                     // samples the next row and before a recomputation decodes again.
                     const bool spec_with_probs = slot.task->params.sampling.n_probs > 0;
+                    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
                     llama_tokens accepted;
                     accepted.reserve(slot.spec_i_batch.size());
+                    llama_tokens verifier_argmax;
+                    verifier_argmax.reserve(slot.spec_i_batch.size());
                     for (size_t i = 0; i < slot.spec_i_batch.size(); ++i) {
-                        const llama_token id = common_sampler_sample(slot.smpl.get(), slot.ctx, slot.spec_i_batch[i]);
+                        const int32_t i_batch = slot.spec_i_batch[i];
+                        const llama_token id = common_sampler_sample(slot.smpl.get(), slot.ctx, i_batch);
                         common_sampler_accept(slot.smpl.get(), id, true);
                         accepted.push_back(id);
+                        // Compute verifier argmax only for sampled rows (skip rejected rows).
+                        if (const float * logits = llama_get_logits_ith(slot.ctx, i_batch)) {
+                            int32_t best = 0;
+                            float best_v = logits[0];
+                            for (int32_t v = 1; v < n_vocab; ++v) {
+                                if (logits[v] > best_v) {
+                                    best_v = logits[v];
+                                    best = v;
+                                }
+                            }
+                            verifier_argmax.push_back((llama_token) best);
+                        } else {
+                            verifier_argmax.push_back(LLAMA_TOKEN_NULL);
+                        }
                         if (spec_with_probs) {
                             completion_token_output row;
                             row.tok = id;
                             row.prob = 1.0f;
                             populate_token_probs(slot, row, slot.task->params.post_sampling_probs, params_base.special,
-                                    slot.spec_i_batch[i]);
+                                    i_batch);
                             spec_probs.push_back(std::move(row));
                         }
                         if (i == n_draft || slot.spec_draft[i] != id) {

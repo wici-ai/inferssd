@@ -470,9 +470,10 @@ void llm_build_delta_net_base::build_conv_planes(
         ggml_tensor * window = ggml_view_3d(ctx0, conv_input, state_cols, channels, n_seqs,
                 conv_input->nb[1], conv_input->nb[2],
                 ggml_row_size(conv_input->type, conv_input->ne[0] - state_cols - j));
-        ggml_tensor * dst = ggml_view_2d(ctx0, states_all, state_cols * channels, n_seqs, row_size,
+        ggml_tensor * dst = ggml_view_3d(ctx0, states_all, state_cols, channels, n_seqs,
+                ggml_row_size(states_all->type, state_cols), row_size,
                 (size_t(j) * size + head) * row_size);
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_cont(ctx0, window), dst));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, window, dst));
     }
 }
 
