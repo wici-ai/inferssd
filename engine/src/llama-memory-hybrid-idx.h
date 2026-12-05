@@ -74,6 +74,7 @@ public:
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown_dynamic_q8() const override;
 
     // the attention cache's cells, and the indexer's with them (idx_follow)
     void set_commit(const commit_cb & commit) override;

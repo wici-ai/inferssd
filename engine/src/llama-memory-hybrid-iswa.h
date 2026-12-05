@@ -69,6 +69,7 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown_dynamic_q8() const override;
 
     void set_commit(const commit_cb & commit) override { mem_attn->set_commit(commit); }
     bool set_kv_spill(std::shared_ptr<llama_kv_spill_budget> budget) override {

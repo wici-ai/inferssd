@@ -173,6 +173,7 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown_dynamic_q8() const override;
 
     enum class kv_tier : uint8_t {
         RESIDENT, // layer's original home growable buffer (VRAM / UMA / CPU)
@@ -197,6 +198,11 @@ public:
     kv_tier  get_layer_tier(int32_t il) const;
     uint32_t get_n_layers_in_tier(kv_tier tier) const;
     bool     has_ssd_backing() const;
+    bool     is_layer_quantized(int32_t il) const;
+    uint32_t get_n_layers_quantized() const;
+    bool     get_can_dynamic_q8() const;
+    ggml_type get_layer_type_k(int32_t il) const;
+    ggml_type get_layer_type_v(int32_t il) const;
 
     // whether every stream holding n cells needs more than it has allocated
     bool needs_cells(uint32_t n) const;
@@ -270,6 +276,8 @@ public:
     struct metadata_undo {
         std::vector<uint32_t> heads;
         std::vector<std::pair<uint32_t, llama_kv_cells::metadata_undo>> streams;
+        bool cells_ever_applied = false;
+        bool cells_emptied      = false;
     };
     // Captures written cells AND old cells purged by SWA overwrite. No tensor data.
     std::unique_ptr<metadata_undo> save_ubatch_metadata(const slot_info & sinfo) const;
@@ -461,6 +469,7 @@ private:
         kv_store v_store;
 
         kv_tier tier = kv_tier::RESIDENT;
+        bool quantized = false; // dynamically compressed from F16 -> Q8_0 (+Hadamard)
         uint32_t n_committed = 0; // committed cells in RAM/VRAM (0 while in SSD tier)
         uint32_t reuse_count = 1; // model layers referencing this storage (1 = unshared)
         ggml_backend_dev_t home_dev = nullptr;
@@ -471,6 +480,9 @@ private:
         size_t ssd_v_offset = 0;
         size_t ssd_v_size = 0;
     };
+
+    const ggml_type orig_type_k;
+    const ggml_type orig_type_v;
 
     bool v_trans = true;  // the value tensor is transposed
 
@@ -486,6 +498,11 @@ private:
     // env: LLAMA_ATTN_ROT_DISABLE
     bool attn_rot_k = false;
     bool attn_rot_v = false;
+
+    // runtime VRAM F16 -> VRAM Q8_0 (+Hadamard) eligibility (env opt-out: LLAMA_KV_DYNAMIC_Q8=0)
+    bool dynamic_q8_eligible = false;
+    bool cells_ever_applied  = false;
+    bool cells_emptied       = false;
 
     // if all layers participating in the cache have constant head size, the value is stored here
     // otherwise the value is -1
@@ -534,20 +551,37 @@ private:
     bool layer_is_discrete(const kv_layer & layer) const;
     bool layer_can_host_spill(const kv_layer & layer) const;
     bool can_ssd_spill() const;
+    bool can_dynamic_q8() const;
+    int64_t dynamic_nrot_k() const;
+    int64_t dynamic_nrot_v() const;
+    size_t layer_q8_row_bytes(const kv_layer & layer) const;
+    size_t layer_f16_row_bytes(const kv_layer & layer) const;
+    void ensure_attn_rot(bool want_k, bool want_v);
+    void release_attn_rot();
     size_t layer_device_bytes(const kv_layer & layer, kv_tier tier, uint32_t cells) const;
     size_t layer_host_bytes(const kv_layer & layer, kv_tier tier, uint32_t cells) const;
     size_t device_stage_reserve(ggml_backend_dev_t dev, uint32_t n) const;
     size_t host_stage_reserve(uint32_t n, ggml_backend_dev_t extra_spilled_dev = nullptr) const;
+    void budget_account_row_bytes(const kv_layer & layer,
+                                  kv_tier old_tier, uint32_t old_cells, size_t old_row_bytes,
+                                  kv_tier new_tier, uint32_t new_cells, size_t new_row_bytes);
     void budget_account(const kv_layer & layer, kv_tier old_tier, uint32_t old_cells,
                         kv_tier new_tier, uint32_t new_cells);
     void rebind_layer_views(kv_layer & layer);
+    void rebuild_store_ssd(kv_store & store, ggml_type new_type, void * addr, ggml_backend_buffer_ptr & ssd_buf) const;
     bool ensure_ssd_backing();
     void maybe_release_ssd_backing();
 
     struct layer_move {
-        size_t idx;
+        size_t  idx;
         kv_tier target;
+        bool    quantize = false; // convert F16 -> Hadamard Q8_0 during this move
     };
+    // Compresses eligible RESIDENT F16 layers in-place to RESIDENT Q8_0 (+Hadamard),
+    // freeing old F16 buffers before allocating smaller Q8_0 buffers to avoid OOM spikes.
+    bool compress_layers_to_q8(const std::vector<size_t> & idxs, bool restoring);
+    // Restores dynamically compressed Q8_0 layers back to original F16 when cache is empty.
+    void restore_dynamic_q8_layers(bool zero_data);
     // Moves the requested layers to their target tiers, preserving min(n_old, n_target) cells.
     // Returns true if every requested layer transitioned (HOST moves may fall back to SSD if
     // allow_ssd_fallback is true and host allocation is refused).
@@ -669,6 +703,7 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    uint32_t get_generation() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;

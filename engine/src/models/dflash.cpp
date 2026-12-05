@@ -426,8 +426,8 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
             const auto * cache = attn ? attn->mctx : (sliding ? attn_swa->mctx->get_swa() : attn_swa->mctx->get_base());
             auto * rows_k = attn ? attn->get_k_idxs() : (sliding ? attn_swa->get_k_idxs_swa() : attn_swa->get_k_idxs());
             auto * rows_v = attn ? attn->get_v_idxs() : (sliding ? attn_swa->get_v_idxs_swa() : attn_swa->get_v_idxs());
-            auto * rot_k  = attn ? attn->self_k_rot   : (sliding ? attn_swa->self_k_rot_swa   : attn_swa->self_k_rot);
-            auto * rot_v  = attn ? attn->self_v_rot   : (sliding ? attn_swa->self_v_rot_swa   : attn_swa->self_v_rot);
+            auto * rot_k  = cache->get_k_rot(il);
+            auto * rot_v  = cache->get_v_rot(il);
             if (rot_k) {
                 K = dflash_mul_mat_aux(ctx0, K, rot_k);
             }

@@ -519,8 +519,12 @@ llama_context::llama_context(
                 [](const auto & dev) { return dev.dev && !ssd::gpu::shares_host_memory(dev.dev); });
         const bool host_spill_candidate = ssd_runtime && cparams.n_seq_max == 1 &&
             has_discrete_gpu && cparams.n_ctx > llama_kv_cache::n_grow_default;
+        const bool dynamic_q8_candidate = ssd_runtime && cparams.n_seq_max == 1 &&
+            cparams.flash_attn &&
+            params_mem.type_k == GGML_TYPE_F16 && params_mem.type_v == GGML_TYPE_F16 &&
+            cparams.n_ctx > llama_kv_cache::n_grow_default;
         bool backend_limit_checked = false;
-        if (fit_requested || !spill_directory.empty() || host_spill_candidate) {
+        if (fit_requested || !spill_directory.empty() || host_spill_candidate || dynamic_q8_candidate) {
             const uint32_t fitted = fit_context(params_mem, spill_directory, spill_budget, fit_requested, &backend_limit_checked);
             const bool clamp_explicit_ssd = !spill_directory.empty() && spill_budget != nullptr && spill_budget->resident_cells > 0;
             if (fitted && fitted < cparams.n_ctx && (fit_requested || clamp_explicit_ssd)) {
@@ -730,6 +734,9 @@ llama_context::llama_context(
         // Calibrate per-device KV spill budgets against the baseline GPU compute buffer and dense-stream ring
         // now that the initial graph has been reserved, so resident KV layers never starve future graph reserves.
         if (kv_spill_budget) {
+            if (!cparams.flash_attn) {
+                kv_spill_budget->dynamic_q8 = false;
+            }
             llama_dense_homes * homes = model.dense_homes();
             const size_t dense_ring = homes && !homes->empty() && ssd_runtime && ssd_runtime->services.gpu_transport
                 ? ssd::stream::runtime::ring_bytes_for(homes->largest()) + homes->largest_f16()
@@ -939,7 +946,8 @@ llama_memory_context_ptr llama_context::memory_init_reserve() {
 static std::map<ggml_backend_buffer_type_t, size_t> llama_memory_size(const llama_model & model,
         const llama_memory_params & params_mem, llama_cparams cparams, uint32_t n, bool * can_grow = nullptr,
         std::map<ggml_backend_dev_t, size_t> * staging = nullptr, bool * can_spill = nullptr,
-        uint32_t * max_cells = nullptr) {
+        uint32_t * max_cells = nullptr,
+        std::map<ggml_backend_buffer_type_t, size_t> * sizes_q8 = nullptr) {
     cparams.n_ctx = cparams.n_ctx_seq = n;
     cparams.n_batch = std::min(cparams.n_batch, n);
     cparams.n_ubatch = std::min(cparams.n_ubatch, n);
@@ -952,6 +960,9 @@ static std::map<ggml_backend_buffer_type_t, size_t> llama_memory_size(const llam
         // read while no_alloc holds: the sizes come from the tensors, not the placeholder buffers
         if (memory) {
             sizes = memory->memory_breakdown();
+        }
+        if (sizes_q8 && memory) {
+            *sizes_q8 = memory->memory_breakdown_dynamic_q8();
         }
         if (can_grow) {
             *can_grow = memory && memory->get_can_grow();
@@ -981,13 +992,13 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
     if (n_train <= step || !ssd_runtime || !ssd_runtime->host) {
         return 0;
     }
-    std::map<ggml_backend_buffer_type_t, size_t> small, large;
+    std::map<ggml_backend_buffer_type_t, size_t> small, large, small_q8, large_q8;
     std::map<ggml_backend_dev_t, size_t> staging;
     bool can_grow = false, can_spill = false;
     uint32_t backend_limit = UINT32_MAX;
     try {
-        small = llama_memory_size(model, params_mem, cparams, step);
-        large = llama_memory_size(model, params_mem, cparams, n_train, &can_grow, &staging, &can_spill, &backend_limit);
+        small = llama_memory_size(model, params_mem, cparams, step, nullptr, nullptr, nullptr, nullptr, &small_q8);
+        large = llama_memory_size(model, params_mem, cparams, n_train, &can_grow, &staging, &can_spill, &backend_limit, &large_q8);
     } catch (const std::exception & error) {
         LLAMA_LOG_WARN("%s: cannot size the KV cache: %s\n", __func__, error.what());
         return 0;
@@ -1109,8 +1120,37 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
         }
     }
     const bool can_host_spill = has_discrete_gpu && host_buft != nullptr;
+    const bool has_dynamic_q8 = cparams.flash_attn && !large_q8.empty();
 
-    if ((can_host_spill || !spill_directory.empty()) && can_grow && can_spill) {
+    term host_q8;
+    host_q8.room = host.room;
+    std::map<ggml_backend_dev_t, term> devices_q8;
+    if (has_dynamic_q8) {
+        for (const auto & [buft, bytes] : large_q8) {
+            const double at_small = small_q8.count(buft) ? double(small_q8.at(buft)) : 0.0;
+            const double cell = (double(bytes) - at_small) / double(n_train - step);
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+            const bool device = dev && !ggml_backend_buft_is_host(buft);
+            const bool shared = device && ssd::gpu::shares_host_memory(dev);
+            std::vector<term *> terms;
+            if (!device || shared) {
+                terms.push_back(&host_q8);
+            }
+            if (device) {
+                auto inserted = devices_q8.emplace(dev, term{});
+                if (inserted.second) {
+                    inserted.first->second.room = device_room(dev);
+                }
+                terms.push_back(&inserted.first->second);
+            }
+            for (term * t : terms) {
+                t->fixed += at_small - cell*step;
+                t->cell  += cell;
+            }
+        }
+    }
+
+    if ((can_host_spill || !spill_directory.empty() || has_dynamic_q8) && can_grow && can_spill) {
         std::filesystem::space_info disk{};
         double small_bytes = 0;
         double large_bytes = 0;
@@ -1127,8 +1167,28 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
             }
         }
 
+        // Dynamic layer-wise VRAM F16 -> VRAM Q8_0 (+Hadamard): keeps every layer resident on its home
+        // device with zero staging reserve while nearly doubling resident context capacity.
+        const auto q8_resident_fits = [&](uint32_t logical) {
+            if (!has_dynamic_q8) {
+                return false;
+            }
+            const auto holds = [logical](const term & t) { return t.fixed + t.cell*logical <= t.room; };
+            if (!holds(host_q8)) {
+                return false;
+            }
+            for (const auto & device : devices_q8) {
+                if (!holds(device.second)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
         // Layer-wise spill to Host RAM on discrete GPUs: keep as many layers as fit in VRAM (minus one
         // staging layer and decode's mask row) and hold the overflow layers in growable host RAM.
+        const auto & eff_devices = has_dynamic_q8 ? devices_q8 : devices;
+        const term & eff_host    = has_dynamic_q8 ? host_q8 : host;
         const auto host_spill_fits = [&](uint32_t logical) {
             if (!can_host_spill) {
                 return false;
@@ -1136,7 +1196,7 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
             const double mask = double(logical)*sizeof(float);
             double host_overflow = 0.0;
             bool any_spilled = false;
-            for (const auto & [dev, t] : devices) {
+            for (const auto & [dev, t] : eff_devices) {
                 if (ssd::gpu::shares_host_memory(dev)) {
                     if (t.fixed + t.cell*logical > t.room) { return false; }
                     continue;
@@ -1156,9 +1216,9 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
                 host_overflow += std::max(0.0, dev_growing - kept_in_vram);
                 any_spilled = true;
             }
-            const double host_fixed = std::max(0.0, host.fixed);
-            const double host_needed = host_fixed + host.cell*logical + host_overflow + (any_spilled ? mask : 0.0);
-            return host_needed <= host.room;
+            const double host_fixed = std::max(0.0, eff_host.fixed);
+            const double host_needed = host_fixed + eff_host.cell*logical + host_overflow + (any_spilled ? mask : 0.0);
+            return host_needed <= eff_host.room;
         };
 
         // Layer-wise spill to SSD: keep as many layers as fit in VRAM and host RAM, backing only the
@@ -1183,18 +1243,19 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
 
         const uint32_t target = std::min(cparams.n_ctx, fit_requested && backend_limit < cparams.n_ctx_seq ? fit_limit : n_train);
         uint32_t logical = target > step ? target : n;
-        while (logical > n && !host_spill_fits(logical) && !ssd_spill_fits(logical)) {
+        while (logical > n && !q8_resident_fits(logical) && !host_spill_fits(logical) && !ssd_spill_fits(logical)) {
             logical = logical > step ? logical - step : 0;
         }
-        // Always arm a spill budget on discrete GPUs (or when kv.spill_directory is set) even when
-        // pre-reserve `fit_context` believes `n` fits in VRAM: post-reserve compute/dense-ring overhead
-        // or concurrent GPU allocations can narrow the live margin, and reactive/budgeted layer spill
-        // prevents OOM with zero overhead when all layers stay resident.
-        if (logical > n || can_host_spill || !spill_directory.empty()) {
+        // Always arm a spill budget on discrete GPUs (or when kv.spill_directory is set, or dynamic Q8_0 is
+        // eligible) even when pre-reserve `fit_context` believes `n` fits in VRAM: post-reserve compute/dense-ring
+        // overhead or concurrent GPU allocations can narrow the live margin, and reactive/budgeted compression/spill
+        // prevents OOM with zero overhead when all layers stay resident in F16.
+        if (logical > n || can_host_spill || !spill_directory.empty() || has_dynamic_q8) {
             auto budget = std::make_shared<llama_kv_spill_budget>();
             budget->spill_directory = spill_directory;
             budget->host_spill      = can_host_spill;
             budget->host_buft       = can_host_spill ? host_buft : nullptr;
+            budget->dynamic_q8      = has_dynamic_q8;
             budget->resident_cells  = logical > n ? n : 0;
             const double host_fixed = std::max(0.0, host.fixed);
             budget->host_limit      = host.room > host_fixed ? size_t(host.room - host_fixed) : 0;
@@ -1210,10 +1271,14 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
             }
             spill_budget = std::move(budget);
             if (logical > n) {
-                const char * kind = spill_directory.empty()
-                    ? "host-RAM"
-                    : (can_host_spill ? "host-RAM + SSD" : "SSD");
-                LLAMA_LOG_INFO("%s: %u logical cells, %u resident cells before layer-wise %s KV spill\n",
+                const char * kind = q8_resident_fits(logical)
+                    ? "dynamic Q8_0"
+                    : (spill_directory.empty()
+                        ? (has_dynamic_q8 ? "dynamic Q8_0 + host-RAM" : "host-RAM")
+                        : (can_host_spill
+                            ? (has_dynamic_q8 ? "dynamic Q8_0 + host-RAM + SSD" : "host-RAM + SSD")
+                            : (has_dynamic_q8 ? "dynamic Q8_0 + SSD" : "SSD")));
+                LLAMA_LOG_INFO("%s: %u logical cells, %u resident cells before layer-wise %s KV tiering\n",
                         __func__, logical, n, kind);
                 return logical;
             }
@@ -1677,6 +1742,9 @@ void llama_context::sched_reserve() {
         }
 
         cparams.auto_fa = false;
+        if (kv_spill_budget && !cparams.flash_attn) {
+            kv_spill_budget->dynamic_q8 = false;
+        }
     }
 
     if (cparams.auto_fgdn) {

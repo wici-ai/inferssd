@@ -575,6 +575,7 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
 
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+    res &= self_generation == mctx->get_generation();
 
     res &= can_reuse_kq_mask(self_kq_mask, self_n_kv, mctx, params.ubatch, params.cparams, params.arch, params.sched);
 
@@ -595,6 +596,7 @@ bool llm_graph_input_attn_k::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
+    res &= self_generation == mctx->get_generation();
 
     res &= can_reuse_kq_mask(self_kq_mask, self_n_kv, mctx, params.ubatch, params.cparams, params.arch, params.sched);
 
@@ -650,6 +652,8 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
 
     res &= self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
   //res &= self_v_idxs_swa->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+    res &= self_generation     == mctx->get_base()->get_generation();
+    res &= self_generation_swa == mctx->get_swa()->get_generation();
 
     res &= can_reuse_kq_mask(self_kq_mask,     self_n_kv,     mctx->get_base(), params.ubatch, params.cparams, params.arch, params.sched);
     res &= can_reuse_kq_mask(self_kq_mask_swa, self_n_kv_swa, mctx->get_swa(),  params.ubatch, params.cparams, params.arch, params.sched);
@@ -1024,6 +1028,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+    res &= inp_attn->self_generation == mctx->get_attn()->get_generation();
 
     res &= can_reuse_kq_mask(inp_attn->self_kq_mask, inp_attn->self_n_kv, mctx->get_attn(), params.ubatch, params.cparams, params.arch, params.sched);
 
@@ -1068,6 +1073,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
     res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
+    res &= inp_attn->self_generation == mctx->get_attn()->get_generation();
 
     res &= can_reuse_kq_mask(inp_attn->self_kq_mask, inp_attn->self_n_kv, mctx->get_attn(), params.ubatch, params.cparams, params.arch, params.sched);
 
@@ -1144,6 +1150,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
         res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
       //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+        res &= inp_attn->self_generation == attn_ctx->get_base()->get_generation();
 
         res &= can_reuse_kq_mask(inp_attn->self_kq_mask, inp_attn->self_n_kv, attn_ctx->get_base(), params.ubatch, params.cparams, params.arch, params.sched);
     }
@@ -1152,6 +1159,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
         res &= inp_attn->self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
       //res &= inp_attn->self_v_idxs_swa->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+        res &= inp_attn->self_generation_swa == attn_ctx->get_swa()->get_generation();
 
         res &= can_reuse_kq_mask(inp_attn->self_kq_mask_swa, inp_attn->self_n_kv_swa, attn_ctx->get_swa(), params.ubatch, params.cparams, params.arch, params.sched);
     }
@@ -3073,6 +3081,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_kq_mask = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams, arch, sched);
         inp->self_kq_mask_cnv = inp->self_kq_mask;
         inp->self_n_kv = mctx_cur->get_n_kv();
+        inp->self_generation = mctx_cur->get_generation();
     }
 
     inp->self_k_rot = mctx_cur->build_input_k_rot(ctx0);
@@ -3186,6 +3195,7 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
         inp->self_kq_mask = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams, arch, sched);
         inp->self_kq_mask_cnv = inp->self_kq_mask;
         inp->self_n_kv = mctx_cur->get_n_kv();
+        inp->self_generation = mctx_cur->get_generation();
     }
 
     return inp;
@@ -3418,6 +3428,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_kq_mask = build_attn_inp_kq_mask(ctx0, mctx_cur->get_base(), ubatch, cparams, arch, sched);
         inp->self_kq_mask_cnv = inp->self_kq_mask;
         inp->self_n_kv = mctx_cur->get_base()->get_n_kv();
+        inp->self_generation = mctx_cur->get_base()->get_generation();
     }
 
     {
@@ -3429,6 +3440,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_kq_mask_swa = build_attn_inp_kq_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams, arch, sched);
         inp->self_kq_mask_swa_cnv = inp->self_kq_mask_swa;
         inp->self_n_kv_swa = mctx_cur->get_swa()->get_n_kv();
+        inp->self_generation_swa = mctx_cur->get_swa()->get_generation();
     }
 
     inp->self_k_rot = mctx_cur->get_base()->build_input_k_rot(ctx0);
@@ -3648,6 +3660,7 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
         inp_attn->self_kq_mask = build_attn_inp_kq_mask(ctx0, attn_ctx->get_base(), ubatch, cparams, arch, sched);
         inp_attn->self_kq_mask_cnv = inp_attn->self_kq_mask;
         inp_attn->self_n_kv = attn_ctx->get_base()->get_n_kv();
+        inp_attn->self_generation = attn_ctx->get_base()->get_generation();
     }
 
     {
@@ -3657,7 +3670,14 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
         inp_attn->self_kq_mask_swa = build_attn_inp_kq_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams, arch, sched);
         inp_attn->self_kq_mask_swa_cnv = inp_attn->self_kq_mask_swa;
         inp_attn->self_n_kv_swa = attn_ctx->get_swa()->get_n_kv();
+        inp_attn->self_generation_swa = attn_ctx->get_swa()->get_generation();
     }
+
+    inp_attn->self_k_rot = attn_ctx->get_base()->build_input_k_rot(ctx0);
+    inp_attn->self_v_rot = attn_ctx->get_base()->build_input_v_rot(ctx0);
+
+    inp_attn->self_k_rot_swa = attn_ctx->get_swa()->build_input_k_rot(ctx0);
+    inp_attn->self_v_rot_swa = attn_ctx->get_swa()->build_input_v_rot(ctx0);
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 

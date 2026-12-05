@@ -31,6 +31,9 @@ struct llama_kv_spill_budget {
     bool host_spill = false;
     ggml_backend_buffer_type_t host_buft = nullptr;
     uint32_t resident_cells = 0;
+    // Allow runtime VRAM F16 -> VRAM Q8_0 (+Hadamard) compression for eligible layers before spilling.
+    // Requires FlashAttention (updated in llama_context::sched_reserve once auto_fa resolves).
+    bool dynamic_q8 = true;
 
     // Available bytes for growable KV caches, net of fixed non-spillable state.
     size_t host_limit = 0;
@@ -203,6 +206,9 @@ struct llama_memory_i {
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
+    // Projected memory breakdown if all dynamic-Q8-eligible layers are compressed to Q8_0.
+    // Returns an empty map when dynamic Q8 is not eligible.
+    virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown_dynamic_q8() const { return {}; }
 
     //
     // cells allocated as they are used (llama_kv_cache)

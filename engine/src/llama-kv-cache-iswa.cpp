@@ -144,6 +144,19 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
     return mb;
 }
 
+std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdown_dynamic_q8() const {
+    auto mb_base = kv_base->memory_breakdown_dynamic_q8();
+    auto mb_swa  = kv_swa->memory_breakdown_dynamic_q8();
+    if (mb_base.empty() && mb_swa.empty()) {
+        return {};
+    }
+    std::map<ggml_backend_buffer_type_t, size_t> mb = mb_base.empty() ? kv_base->memory_breakdown() : std::move(mb_base);
+    for (const auto & buft_size : (mb_swa.empty() ? kv_swa->memory_breakdown() : mb_swa)) {
+        mb[buft_size.first] += buft_size.second;
+    }
+    return mb;
+}
+
 llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     GGML_UNUSED(embd_all);
 

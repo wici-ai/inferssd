@@ -344,6 +344,21 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
     return mb;
 }
 
+std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_breakdown_dynamic_q8() const {
+    std::map<ggml_backend_buffer_type_t, size_t> mb = llama_memory_hybrid::memory_breakdown_dynamic_q8();
+    if (mb.empty()) {
+        return {};
+    }
+
+    if (mem_idx) {
+        for (const auto & buft_size : mem_idx->memory_breakdown()) {
+            mb[buft_size.first] += buft_size.second;
+        }
+    }
+
+    return mb;
+}
+
 void llama_memory_hybrid_idx::state_admit(const llama_state_rows & rows, llama_seq_id dest) {
     llama_memory_hybrid::state_admit(rows, dest);
     if (rows.count(mem_idx.get()) && !idx_follow(true)) {

@@ -500,6 +500,13 @@ if (TARGET ggml-cpu)
         add_test(NAME ssd_kv_spill COMMAND test-ssd-kv-spill)
         inferssd_ci_test(test-ssd-kv-spill ssd_kv_spill)
 
+        add_executable(test-ssd-kv-dynamic-q8 ssd/test-kv-dynamic-q8.cpp)
+        target_compile_features(test-ssd-kv-dynamic-q8 PRIVATE cxx_std_17)
+        target_include_directories(test-ssd-kv-dynamic-q8 PRIVATE ../src ../ggml/src)
+        target_link_libraries(test-ssd-kv-dynamic-q8 PRIVATE llama)
+        add_test(NAME ssd_kv_dynamic_q8 COMMAND test-ssd-kv-dynamic-q8)
+        inferssd_ci_test(test-ssd-kv-dynamic-q8 ssd_kv_dynamic_q8)
+
         add_executable(test-ssd-kv-tensor-limit ssd/test-kv-tensor-limit.cpp)
         target_compile_features(test-ssd-kv-tensor-limit PRIVATE cxx_std_17)
         target_include_directories(test-ssd-kv-tensor-limit PRIVATE ../src ../ggml/src)
