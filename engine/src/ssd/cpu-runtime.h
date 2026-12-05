@@ -384,6 +384,14 @@ struct llama_ssd_cpu_sink_runtime {
         return true;
     }
 
+    // Release any GPU working memory held for a prompt pass (for example between prefill_refit probes or on failure).
+    void release_pass() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!sink || !vram_budget) { return; }
+        char error[512] = {};
+        (void) cpu_api->vram_reserve_pass(sink, 0, error, sizeof(error));
+    }
+
     // A prompt graph of `tokens` tokens that has its memory: the CPU workspace its routed layers need, held at that
     // size (ssd_cpu_prefill_reserve), as the pass's first layer would take it. False refuses the graph.
     bool reserve_workspace(uint32_t tokens, const llama_ssd_prefill_pass & pass) {
@@ -394,6 +402,7 @@ struct llama_ssd_cpu_sink_runtime {
         uint64_t held = 0;
         if (!prefill.reserve(prefill.context, int(std::min<uint32_t>(tokens, uint32_t(std::numeric_limits<int>::max()))),
                 pass.slots, pass.swiglu, pass.post_exp_norm, &held, error, sizeof(error))) {
+            prefill_workspace = 0;
             GGML_LOG_INFO("[ssd_cpu_prefill] a pass of %u tokens cannot have its workspace: %s\n", tokens, error);
             return false;
         }
@@ -403,6 +412,18 @@ struct llama_ssd_cpu_sink_runtime {
             prefill_workspace = held;
         }
         return true;
+    }
+
+    // Release any CPU prefill workspace held for a prompt pass back to the OS immediately.
+    void release_workspace() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (prefill.context && prefill.release) {
+            prefill.release(prefill.context);
+        }
+        if (prefill_workspace != 0) {
+            GGML_LOG_INFO("[ssd_cpu_prefill] event=workspace_release bytes=%" PRIu64 "\n", prefill_workspace);
+            prefill_workspace = 0;
+        }
     }
 
     bool phase_complete(bool decode) {
@@ -487,8 +508,17 @@ struct llama_ssd_executor_group {
     }
 
     bool reserve_pass(uint32_t tokens) {
-        for (auto & executor : executors) { if (!executor->reserve_pass(tokens)) { return false; } }
+        for (auto & executor : executors) {
+            if (!executor->reserve_pass(tokens)) {
+                release_pass();
+                return false;
+            }
+        }
         return true;
+    }
+
+    void release_pass() {
+        for (auto & executor : executors) { executor->release_pass(); }
     }
 
     // A prompt graph's CPU workspace (llama_ssd_cpu_sink_runtime::reserve_workspace): each executor's, for the sink
@@ -503,9 +533,16 @@ struct llama_ssd_executor_group {
                 pass.swiglu = pass.swiglu || node->activation.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU;
                 pass.post_exp_norm = pass.post_exp_norm || node->post_exp_norm;
             }
-            if (!executor->reserve_workspace(tokens, pass)) { return false; }
+            if (!executor->reserve_workspace(tokens, pass)) {
+                release_workspace();
+                return false;
+            }
         }
         return true;
+    }
+
+    void release_workspace() {
+        for (auto & executor : executors) { executor->release_workspace(); }
     }
 
     void reserve_tier(ggml_backend_reg_t registry, int experts_used) {

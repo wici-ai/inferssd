@@ -212,13 +212,13 @@ static void recurrent_and_hybrid_undo(llama_model & model) {
 }
 
 // The refit's ubatch search, whatever probe it ends on: the graph left reserved is the one of the size it returns.
-// 48040 tokens with 25856 fitting ends on a refused probe (26112), as DeepSeek-V4.1 did on a 48 GB Mac, so 25856 is
-// reserved again; 35418 with 18432 fitting ends on 18432 itself. A refused second reserve selects nothing.
+// Under live non-monotonic OS/device memory, if re-reserving the discovered ceiling fails, search falls back downward
+// to the largest size that still fits (or 0 if nothing fits) instead of failing immediately.
 static void refit_search_holds_selected() {
     struct search_case { uint32_t target, fits; bool again; uint32_t expect; const char * name; };
     for (const auto & c : {search_case{48040, 25856, true, 25856, "ends refused"},
                            search_case{35418, 18432, true, 18432, "ends accepted"},
-                           search_case{48040, 25856, false, 0, "second reserve refused"}}) {
+                           search_case{48040, 25856, false, 25600, "second reserve refused falls back"}}) {
         uint32_t held = 0, last = 0;
         bool reserved_fits = false;
         const uint32_t got = llama_prefill_ubatch_search(c.target, 1, [&](uint32_t n) {
@@ -230,6 +230,73 @@ static void refit_search_holds_selected() {
         });
         require_named(got == c.expect, c.name, "search selected another size");
         require_named(got == 0 || (held == got && last == got), c.name, "the graph held is not the selected size's");
+    }
+
+    // Non-monotonic headroom drop mid-search: ceiling drops from 25856 to 12000 once 25856 is probed.
+    {
+        uint32_t limit = 25856, held = 0, last = 0;
+        bool dropped = false;
+        const uint32_t got = llama_prefill_ubatch_search(48040, 1, [&](uint32_t n) {
+            const bool ok = n <= limit;
+            if (ok && n == 25856 && !dropped) {
+                limit = 12000;
+                dropped = true;
+            }
+            held = ok ? n : 0;
+            last = n;
+            return ok;
+        });
+        require_named(got == 11776, "mid-search drop", "search did not converge to dropped ceiling");
+        require_named(held == got && last == got, "mid-search drop", "held reservation mismatch");
+    }
+
+    // Non-monotonic total exhaustion: after initial ceiling succeeds, even ubatch=1 refuses.
+    {
+        uint32_t limit = 25856, held = 0;
+        bool dropped = false;
+        const uint32_t got = llama_prefill_ubatch_search(48040, 1, [&](uint32_t n) {
+            const bool ok = n <= limit;
+            if (ok && n == 25856 && !dropped) {
+                limit = 0;
+                dropped = true;
+            }
+            held = ok ? n : 0;
+            return ok;
+        });
+        require_named(got == 0 && held == 0, "total exhaustion", "expected 0 when all smaller sizes fail");
+    }
+
+    // Non-monotonic drop down to 1-token fallback.
+    {
+        uint32_t limit = 25856, held = 0, last = 0;
+        bool dropped = false;
+        const uint32_t got = llama_prefill_ubatch_search(48040, 1, [&](uint32_t n) {
+            const bool ok = n <= limit;
+            if (ok && n == 25856 && !dropped) {
+                limit = 1;
+                dropped = true;
+            }
+            held = ok ? n : 0;
+            last = n;
+            return ok;
+        });
+        require_named(got == 1 && held == 1 && last == 1, "drop to 1-token", "failed to fall back to 1 token");
+    }
+
+    // Continuous adversarial headroom drain on every probe: must terminate in O(log target) probes
+    // and hold the returned size.
+    {
+        uint32_t limit = 30000, held = 0, last = 0, probes = 0;
+        const uint32_t got = llama_prefill_ubatch_search(65536, 1, [&](uint32_t n) {
+            ++probes;
+            const bool ok = n <= limit;
+            limit = limit > 800 ? limit - 800 : 1024;
+            held = ok ? n : 0;
+            last = n;
+            return ok;
+        });
+        require_named(got > 0 && held == got && last == got, "continuous drain", "did not hold returned size");
+        require_named(probes <= 48, "continuous drain", "probe count was not O(log target)");
     }
 }
 

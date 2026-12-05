@@ -586,36 +586,63 @@ struct lane {
     }
     // One working-memory buffer: prefers zero-residency host import (Metal), then buffer_from_host_ptr (Vulkan with
     // VK_EXT_external_memory_host), and finally falls back to a directly allocated host-accessible unified buffer
-    // (Vulkan UMA devices without external_memory_host).
+    // (Vulkan UMA devices without external_memory_host). Backed by direct OS VM mappings (arena_reserve/arena_release)
+    // rather than malloc so releasing returns touched pages immediately to the OS (and macOS phys_footprint).
     struct work_slot {
+        void * raw_alloc = nullptr;
+        size_t raw_bytes = 0;
         void * host_alloc = nullptr;
         size_t bytes = 0;
         ggml_backend_buffer_t buffer = nullptr;
         char * base = nullptr;
         char * host = nullptr;
 
-        void release() {
+        void release(ssd::host::context_client * host_client = nullptr) {
+            const bool had = buffer != nullptr || raw_alloc != nullptr;
             if (buffer) { ggml_backend_buffer_free(buffer); buffer = nullptr; }
-            if (host_alloc) { ssd::platform::aligned_free(host_alloc); host_alloc = nullptr; }
+            if (raw_alloc) { ssd::platform::arena_release(raw_alloc, raw_bytes); raw_alloc = nullptr; raw_bytes = 0; }
+            host_alloc = nullptr;
             bytes = 0; base = nullptr; host = nullptr;
+            if (had && host_client) { (void) host_client->note_known_memory_change(); }
         }
-        void alloc(ggml_backend_dev_t dev, import_fn no_res, ssd::host::context_client * host_client, size_t needed) {
+        void alloc(ggml_backend_dev_t dev, import_fn no_res, ssd::host::context_client * host_client, size_t needed,
+                ssd::host::requester who = ssd::host::requester::outside) {
             if (bytes >= needed && buffer) { return; }
-            release();
-            auto ticket = host_client ? host_client->take(needed, 0, ssd::host::requester::outside, false,
+            release(host_client);
+            auto ticket = host_client ? host_client->take(needed, 0, who, false,
                 ssd::host::allocation_class::tracked) : ssd::result<ssd::host::allocation_ticket>{};
             if (host_client && !ticket) { throw std::runtime_error(ticket.error); }
             if (!device_has_memory(dev, needed)) {
                 throw std::runtime_error("device working set refused the GPU lane's working memory");
             }
-            void * mem = ssd::platform::aligned_alloc_bytes(work_alignment, needed);
+            const size_t page = ssd::platform::page_size();
+            const size_t pad = work_alignment > page ? work_alignment : 0;
+            void * raw = nullptr;
+            size_t map_bytes = 0;
+            void * mem = nullptr;
+            if (needed <= std::numeric_limits<size_t>::max() - pad) {
+                map_bytes = needed + pad;
+                raw = ssd::platform::arena_reserve(map_bytes, nullptr, 0);
+                if (raw) {
+                    const uintptr_t aligned = (uintptr_t(raw) + work_alignment - 1) & ~(uintptr_t(work_alignment) - 1);
+                    mem = reinterpret_cast<void *>(aligned);
+                    if (!ssd::platform::arena_commit(mem, needed)) {
+                        ssd::platform::arena_release(raw, map_bytes);
+                        raw = nullptr;
+                        map_bytes = 0;
+                        mem = nullptr;
+                    }
+                }
+            }
             const bool mem_ok = mem != nullptr;
             ggml_backend_buffer_t buf = nullptr;
             if (mem) {
                 buf = no_res ? no_res(dev, mem, needed, needed)
                              : ggml_backend_dev_buffer_from_host_ptr(dev, mem, needed, needed);
                 if (!buf) {
-                    ssd::platform::aligned_free(mem);
+                    ssd::platform::arena_release(raw, map_bytes);
+                    raw = nullptr;
+                    map_bytes = 0;
                     mem = nullptr;
                 }
             }
@@ -633,7 +660,15 @@ struct lane {
                 throw std::runtime_error(mem_ok ? "the GPU cannot read the lane's working memory in place"
                                                 : "the GPU lane cannot allocate its working memory");
             }
+            // Touch every page before committing the host ticket so OS memory accounting (such as
+            // macOS phys_footprint and Linux RSS) reflects the lane's working slots immediately and
+            // subsequent graph/workspace admission cannot overcommit unified memory.
+            if (mem && host_client) {
+                (void) ssd::platform::arena_populate(mem, needed);
+            }
             if (host_client) { ticket.value.commit(); }
+            raw_alloc = raw;
+            raw_bytes = raw ? map_bytes : 0;
             host_alloc = mem;
             buffer = buf;
             bytes = needed;
@@ -848,9 +883,9 @@ struct lane {
         }
     }
     void release_work() {
-        work_slots[0].release();
-        work_slots[1].release();
-        pass_shared.release();
+        work_slots[0].release(host);
+        work_slots[1].release(host);
+        pass_shared.release(host);
         pass_ready = false;
         pass_tokens = 0;
         decode_work_ready = false;
@@ -933,12 +968,12 @@ struct lane {
         // device working-set and host-budget checks see only the memory this trial actually needs.
         if (shrink) {
             if (work_slots[0].bytes > target_slot) {
-                work_slots[0].release();
-                work_slots[1].release();
-                pass_shared.release();
+                work_slots[0].release(host);
+                work_slots[1].release(host);
+                pass_shared.release(host);
             } else {
-                if (work_slots[1].bytes > target_slot) { work_slots[1].release(); }
-                if (pass_shared.bytes > shared_needed) { pass_shared.release(); }
+                if (work_slots[1].bytes > target_slot) { work_slots[1].release(host); }
+                if (pass_shared.bytes > shared_needed) { pass_shared.release(host); }
             }
         }
 
@@ -947,13 +982,13 @@ struct lane {
         try {
             if (work_slots[0].bytes < target_slot) {
                 // Free optional secondary buffers first so slot 0 gets first claim on the host budget and working set.
-                work_slots[1].release();
-                pass_shared.release();
+                work_slots[1].release(host);
+                pass_shared.release(host);
                 try {
-                    work_slots[0].alloc(device, import_no_res, host, target_slot);
+                    work_slots[0].alloc(device, import_no_res, host, target_slot, ssd::host::requester::pass);
                 } catch (const std::exception &) {
                     if (min_slot < target_slot) {
-                        work_slots[0].alloc(device, import_no_res, host, min_slot);
+                        work_slots[0].alloc(device, import_no_res, host, min_slot, ssd::host::requester::pass);
                     } else {
                         throw;
                     }
@@ -968,17 +1003,17 @@ struct lane {
         // Optional shared input/post-norm buffer for GPU-side get_rows and post_norm.
         if (any_can_get_rows || any_can_post_norm) {
             try {
-                pass_shared.alloc(device, import_no_res, host, shared_needed);
+                pass_shared.alloc(device, import_no_res, host, shared_needed, ssd::host::requester::pass);
             } catch (const std::exception &) {
-                pass_shared.release();
+                pass_shared.release(host);
             }
         }
         // Optional second ping-pong slot for overlapping GPU compute of batch k with CPU prep/add of batch k+1/k-1.
         if (work_slots[0].bytes >= target_slot) {
             try {
-                work_slots[1].alloc(device, import_no_res, host, target_slot);
+                work_slots[1].alloc(device, import_no_res, host, target_slot, ssd::host::requester::pass);
             } catch (const std::exception &) {
-                work_slots[1].release();
+                work_slots[1].release(host);
             }
         }
     }

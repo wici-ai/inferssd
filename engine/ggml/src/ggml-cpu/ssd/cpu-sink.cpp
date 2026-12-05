@@ -4324,6 +4324,12 @@ void ssd_cpu_sink_host_grow(struct ssd_cpu_sink * sink, uint64_t bytes, const st
     ticket.value.commit();
 }
 
+void ssd_cpu_sink_host_note_change(struct ssd_cpu_sink * sink) noexcept {
+    if (sink && sink->cache.ledger.client) {
+        (void) sink->cache.ledger.client->note_known_memory_change();
+    }
+}
+
 bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const int32_t * ids, int nexperts,
         struct ssd_cpu_sink_prefill_batch * batch,
         ssd_cpu_sink_consumer_fn consumer, void * userdata,

@@ -1,5 +1,6 @@
 #include "ssd/cpu-prefill.h"
 #include "ssd/cpu-sink-internal.h"
+#include "ggml-ssd/platform/memory.h"
 #include "../quants.h"
 #include "../vec.h"
 #include "../../ggml-impl.h"
@@ -14,6 +15,7 @@
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -80,6 +82,66 @@ struct prefill_group {
     std::vector<prefill_column> columns;
 };
 
+// OS VM-backed workspace buffer: releasing returns physical pages directly to the OS
+// (munmap / VirtualFree) so process memory accounting (notably macOS phys_footprint, where
+// libmalloc retains freed large allocations) reflects the drop immediately.
+template<class T>
+struct prefill_vm_buffer {
+    T * ptr = nullptr;
+    size_t count = 0;
+    size_t mapped_bytes = 0;
+
+    prefill_vm_buffer() = default;
+    ~prefill_vm_buffer() { (void) release(); }
+    prefill_vm_buffer(const prefill_vm_buffer &) = delete;
+    prefill_vm_buffer & operator=(const prefill_vm_buffer &) = delete;
+
+    T * data() noexcept { return ptr; }
+    const T * data() const noexcept { return ptr; }
+    T & operator[](size_t i) noexcept { return ptr[i]; }
+    const T & operator[](size_t i) const noexcept { return ptr[i]; }
+    size_t capacity() const noexcept { return count; }
+
+    bool release() noexcept {
+        if (!ptr) { return false; }
+        ssd::platform::arena_release(ptr, mapped_bytes);
+        ptr = nullptr;
+        count = 0;
+        mapped_bytes = 0;
+        return true;
+    }
+
+    static size_t aligned_bytes(size_t elements) {
+        if (!elements) { return 0; }
+        if (elements > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw std::bad_alloc();
+        }
+        const size_t raw = elements * sizeof(T);
+        const size_t page = ssd::platform::page_size();
+        if (raw > std::numeric_limits<size_t>::max() - (page - 1)) {
+            throw std::bad_alloc();
+        }
+        return (raw + page - 1) & ~(page - 1);
+    }
+
+    void allocate(size_t elements) {
+        (void) release();
+        if (!elements) { return; }
+        const size_t bytes = aligned_bytes(elements);
+        std::string why;
+        void * mem = ssd::platform::arena_reserve(bytes, nullptr, 0, &why);
+        if (!mem) { throw std::runtime_error(why.empty() ? "CPU prefill workspace reserve failed" : why); }
+        if (!ssd::platform::arena_commit(mem, bytes)) {
+            ssd::platform::arena_release(mem, bytes);
+            throw std::bad_alloc();
+        }
+        ssd::platform::arena_populate(mem, bytes);
+        ptr = static_cast<T *>(mem);
+        count = elements;
+        mapped_bytes = bytes;
+    }
+};
+
 } // namespace
 
 struct ssd_cpu_prefill {
@@ -91,8 +153,8 @@ struct ssd_cpu_prefill {
     std::vector<int32_t> route_request_index;
     std::vector<uint8_t> consumed; // groups the CPU computed; the GPU tier added the others into output
     // activation_up: SWIGLU's u beside g in activation until the chunk is gated
-    std::vector<float> activation, activation_up, routed_output, post_exp_output;
-    std::vector<uint8_t> quant_input, quant_hidden;
+    prefill_vm_buffer<float> activation, activation_up, routed_output, post_exp_output;
+    prefill_vm_buffer<uint8_t> quant_input, quant_hidden;
     // up and gate may be of different types, each with its own vec_dot, against one quantized input
     ggml_vec_dot_t dot_up = nullptr, dot_gate = nullptr, dot_down = nullptr;
     ggml_from_float_t quantize_input = nullptr, quantize_hidden = nullptr;
@@ -143,27 +205,74 @@ struct ssd_cpu_prefill {
         };
     }
 
+    // Release every VM-backed workspace buffer back to the OS immediately.
+    void release_workspace(bool clear_routing) noexcept {
+        bool freed = false;
+        freed |= activation.release();
+        freed |= activation_up.release();
+        freed |= post_exp_output.release();
+        freed |= routed_output.release();
+        freed |= quant_hidden.release();
+        freed |= quant_input.release();
+        if (clear_routing) {
+            std::vector<prefill_group>().swap(groups);
+            std::vector<int32_t>().swap(expert_ids);
+            std::vector<int32_t>().swap(group_of_expert);
+            std::vector<int32_t>().swap(route_request_index);
+            std::vector<uint8_t>().swap(consumed);
+        }
+        if (freed) { ssd_cpu_sink_host_note_change(sink); }
+    }
+
     // The workspace at `sizes`, as host memory outside the caches: the sink's host-memory ledger makes room for what
-    // it adds before any read and refuses only what the envelope cannot hold. A buffer that grows is replaced whole,
-    // the old one alive until the new one holds its values, so each is priced at its new size. `exact` gives back
-    // what a buffer holds beyond its size first, for a pass reserved with its graph (ssd::host::requester::pass).
+    // it adds before any read and refuses only what the envelope cannot hold. Any buffer that changes size is unmapped
+    // first so old and new mappings never coexist and the ledger sees the returned OS memory immediately. `exact`
+    // matches each buffer's size exactly (shrinking oversized ones too), for a pass reserved with its graph
+    // (ssd::host::requester::pass).
     void hold(const workspace_sizes & sizes, bool exact) {
-        std::vector<float> * floats[] = { &activation, &activation_up, &post_exp_output, &routed_output };
-        std::vector<uint8_t> * bytes[] = { &quant_hidden, &quant_input };
+        prefill_vm_buffer<float> * floats[] = { &activation, &activation_up, &post_exp_output, &routed_output };
+        prefill_vm_buffer<uint8_t> * bytes[] = { &quant_hidden, &quant_input };
+        bool replace_f[4] = {};
+        bool replace_b[2] = {};
+        bool freed = false;
         uint64_t growth = 0;
+        const auto add_growth = [&](size_t add_bytes) {
+            if (add_bytes > std::numeric_limits<uint64_t>::max() - growth) { throw std::bad_alloc(); }
+            growth += uint64_t(add_bytes);
+        };
         for (size_t i = 0; i < 4; ++i) {
-            if (exact && floats[i]->capacity() > sizes.floats[i]) { std::vector<float>().swap(*floats[i]); }
-            if (sizes.floats[i] > floats[i]->capacity()) { growth += uint64_t(sizes.floats[i]) * sizeof(float); }
+            const bool change = exact ? floats[i]->capacity() != sizes.floats[i] : sizes.floats[i] > floats[i]->capacity();
+            if (change) {
+                freed |= floats[i]->release();
+                replace_f[i] = sizes.floats[i] > 0;
+                if (replace_f[i]) { add_growth(prefill_vm_buffer<float>::aligned_bytes(sizes.floats[i])); }
+            }
         }
         for (size_t i = 0; i < 2; ++i) {
-            if (exact && bytes[i]->capacity() > sizes.bytes[i]) { std::vector<uint8_t>().swap(*bytes[i]); }
-            if (sizes.bytes[i] > bytes[i]->capacity()) { growth += uint64_t(sizes.bytes[i]); }
+            const bool change = exact ? bytes[i]->capacity() != sizes.bytes[i] : sizes.bytes[i] > bytes[i]->capacity();
+            if (change) {
+                freed |= bytes[i]->release();
+                replace_b[i] = sizes.bytes[i] > 0;
+                if (replace_b[i]) { add_growth(prefill_vm_buffer<uint8_t>::aligned_bytes(sizes.bytes[i])); }
+            }
         }
-        ssd_cpu_sink_host_grow(sink, growth, [&] {
-            // reserve allocates exactly the priced size; resize then writes every new element
-            for (size_t i = 0; i < 4; ++i) { floats[i]->reserve(sizes.floats[i]); floats[i]->resize(sizes.floats[i]); }
-            for (size_t i = 0; i < 2; ++i) { bytes[i]->reserve(sizes.bytes[i]); bytes[i]->resize(sizes.bytes[i]); }
-        }, exact);
+        if (freed) { ssd_cpu_sink_host_note_change(sink); }
+        try {
+            ssd_cpu_sink_host_grow(sink, growth, [&] {
+                for (size_t i = 0; i < 4; ++i) { if (replace_f[i]) { floats[i]->allocate(sizes.floats[i]); } }
+                for (size_t i = 0; i < 2; ++i) { if (replace_b[i]) { bytes[i]->allocate(sizes.bytes[i]); } }
+            }, exact);
+        } catch (...) {
+            if (exact) {
+                release_workspace(false);
+            } else {
+                bool rolled_back = false;
+                for (size_t i = 0; i < 4; ++i) { if (replace_f[i]) { rolled_back |= floats[i]->release(); } }
+                for (size_t i = 0; i < 2; ++i) { if (replace_b[i]) { rolled_back |= bytes[i]->release(); } }
+                if (rolled_back) { ssd_cpu_sink_host_note_change(sink); }
+            }
+            throw;
+        }
     }
 
     // Before a prompt pass of `ntokens` tokens: the workspace the pass can need on any of the sink's routed layers,
@@ -482,6 +591,12 @@ extern "C" bool ssd_cpu_prefill_reserve(struct ssd_cpu_prefill * prefill, int nt
         prefill_error(error, error_size, e.what());
         return false;
     }
+}
+
+extern "C" void ssd_cpu_prefill_release(struct ssd_cpu_prefill * prefill) {
+    if (!prefill) { return; }
+    std::lock_guard<std::mutex> serial(prefill->mutex);
+    prefill->release_workspace(true);
 }
 
 extern "C" bool ssd_cpu_prefill_run_activation(

@@ -299,9 +299,10 @@ struct ssd_vram_elastic_api {
                    const void * down, int * copied, char * error, size_t error_size);
     // A prompt graph of `tokens` tokens being reserved, before it takes its room and while the tier can still give
     // memory back: the working memory a pass of that many tokens cannot run without, held at exactly that size (what
-    // a larger graph reserved before is given back). A failure refuses the graph, so the prompt takes a smaller ubatch
-    // instead of a pass that cannot get its memory. Memory a pass can do without (it runs on the CPU then) is not
-    // taken here.
+    // a larger graph reserved before is given back). `tokens == 0` releases any reserved pass working memory back to
+    // the OS/device (for example between prefill_refit probes or after a refused graph reserve). A failure refuses the
+    // graph, so the prompt takes a smaller ubatch instead of a pass that cannot get its memory. Memory a pass can do
+    // without (it runs on the CPU then) is not taken here.
     int (*reserve_pass)(void * context, int tokens, char * error, size_t error_size);
 };
 // Optional decode extension: the GPU computes experts that sit in host memory (a RAM cache slot or a ring

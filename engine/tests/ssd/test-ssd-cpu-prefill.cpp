@@ -7,6 +7,7 @@
 #include "ssd/cpu-sink.h"
 #include "ssd/cpu-prefill.h"
 #include "ggml-ssd/gpu/provider.h"
+#include "ggml-ssd/host/arbiter.h"
 #include <set>
 #include <limits>
 #include <algorithm>
@@ -547,6 +548,18 @@ static void synthetic_tests(fixture_inputs & inputs, int threads, int depth) {
         uint64_t after = 0;
         require(ssd_cpu_prefill_reserve(r.prefill.get(), 25, 8, false, false, &after, error, sizeof(error)), error);
         require(after == held, "reserved_pass: a run of the reserved pass grew its workspace");
+        // Explicit release returns VM-backed workspace buffers immediately, and subsequent reserve + run recovers cleanly.
+        ssd_cpu_prefill_release(nullptr);
+        ssd_cpu_prefill_release(r.prefill.get());
+        require(ssd_cpu_prefill_reserve(r.prefill.get(), 48, 8, true, true, &after, error, sizeof(error)), error);
+        const uint64_t expected_48 =
+            48ull * (uint64_t(small.hidden) * 2 + uint64_t(small.latent) + 8ull * small.latent) * sizeof(float) +
+            48ull * (ggml_row_size(quantized, small.hidden) + ggml_row_size(quantized, small.latent));
+        require(after == expected_48, "reserve_48x8 after release: workspace size mismatch");
+        require(ssd_cpu_prefill_reserve(r.prefill.get(), 25, 8, false, false, &after, error, sizeof(error)), error);
+        require(after == held, "reserve_25x8 after grow: shrink mismatch");
+        compare_case(inputs, "reserved_pass_ub25_after_release", small, r, 1, synthetic_batch(small, 25));
+        ssd_cpu_prefill_release(r.prefill.get());
         require(!ssd_cpu_prefill_reserve(r.prefill.get(), 0, 8, false, false, &after, error, sizeof(error)) &&
             !ssd_cpu_prefill_reserve(r.prefill.get(), 25, 17, false, false, &after, error, sizeof(error)) &&
             !ssd_cpu_prefill_reserve(nullptr, 25, 8, false, false, &after, error, sizeof(error)),
@@ -554,6 +567,54 @@ static void synthetic_tests(fixture_inputs & inputs, int threads, int depth) {
         std::printf("RESERVE case=pass_workspace held_64x16=%llu held_25x8=%llu status=PASS\n",
             (unsigned long long) workspace(64, 16), (unsigned long long) held);
     }
+#if defined(__linux__)
+    {
+        // Tight host envelope + pending compute ticket:
+        //  - ssd_cpu_prefill_reserve prices the workspace alongside an open pending ticket (matching reserve_compute_graph);
+        //  - a refused reserve releases any previous oversized workspace rather than retaining it;
+        //  - ssd_cpu_prefill_release notifies note_known_memory_change (invalidating an open margin interval).
+        constexpr uint64_t MiB = 1ull << 20;
+        uint64_t cgroup_limit = 600 * MiB;
+        uint64_t cgroup_current = 0;
+        auto owner = std::make_shared<ssd::host::process_arbiter>([&](const std::string & path, std::string & out) -> bool {
+            if (path == "/proc/self/cgroup") { out = "0::/test\n"; return true; }
+            if (path == "/sys/fs/cgroup/test/memory.max") { out = std::to_string(cgroup_limit) + "\n"; return true; }
+            if (path == "/sys/fs/cgroup/test/memory.current") { out = std::to_string(cgroup_current) + "\n"; return true; }
+            if (path == "/sys/fs/cgroup/test/memory.stat") { out = "file 0\ninactive_file 0\nactive_file 0\n"; return true; }
+            if (path == "/sys/fs/cgroup/memory.max") { out = "max\n"; return true; }
+            if (path == "/proc/meminfo") { out = "MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n"; return true; }
+            if (path == "/proc/sys/vm/watermark_boost_factor") { out = "0\n"; return true; }
+            if (path == "/proc/zoneinfo") { out = "Node 0, zone Normal\n  pages high 100\n"; return true; }
+            return false;
+        });
+        auto made = owner->make_client();
+        require(bool(made), "budget test client failed: " + made.error);
+        auto client = std::move(made.value);
+        fixture_inputs tight = inputs;
+        tight.runtime.host = client.get();
+        executor r(tight, small, threads, depth);
+        char error[512] = {};
+        uint64_t held = 0;
+        // 600 MiB limit - 512 MiB reserve = 88 MiB envelope surplus: 64x16 workspace (~2.5 MiB) fits.
+        require(ssd_cpu_prefill_reserve(r.prefill.get(), 64, 16, false, false, &held, error, sizeof(error)), error);
+        require(held > 0, "tight_budget: expected non-zero held workspace");
+        // Hold an 86 MiB pending ticket (simulating compute graph room_ticket): only 2 MiB remains below reserve,
+        // so a 256x16 (~10 MiB) workspace reserve must be refused AND release the previous 64x16 workspace.
+        auto pending_graph = client->take(86 * MiB, 0, ssd::host::requester::outside);
+        require(bool(pending_graph), "tight_budget: pending graph ticket failed: " + pending_graph.error);
+        uint64_t refused_held = 12345;
+        require(!ssd_cpu_prefill_reserve(r.prefill.get(), 256, 16, false, false, &refused_held, error, sizeof(error)),
+            "tight_budget: oversized workspace was admitted alongside pending graph ticket");
+        require(refused_held == 0, "tight_budget: refused reserve did not zero held_bytes");
+        // Cancel pending ticket: smaller pass now fits and runs cleanly.
+        pending_graph.value.cancel();
+        require(ssd_cpu_prefill_reserve(r.prefill.get(), 25, 8, false, false, &held, error, sizeof(error)), error);
+        require(held > 0, "tight_budget: smaller reserve failed after pending ticket cancel");
+        compare_case(tight, "tight_budget_after_refusal", small, r, 1, synthetic_batch(small, 25));
+        ssd_cpu_prefill_release(r.prefill.get());
+        std::printf("RESERVE case=tight_budget_pending_ticket status=PASS\n");
+    }
+#endif
 
     auto bad = synthetic_batch(small, 2);
     bad.ids[0] = small.experts; fail_case(inputs, "out_of_range_id", small, e, bad);

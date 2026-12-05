@@ -1127,7 +1127,12 @@ struct tier {
     // reserved at the pass's first layer instead, after the graph has taken what was free, they can find none left.
     // Held at exactly this size: a smaller ubatch tried after a larger one was refused gives the larger's rows back.
     void reserve_prefill_pass(int ntokens){
-        if(ntokens<1)throw std::runtime_error("invalid grouped prefill pass reserve");
+        if(ntokens<0)throw std::runtime_error("invalid grouped prefill pass reserve");
+        if(ntokens==0){
+            group_wanted_rows=0;
+            if(group && group_rows>0){drain();release_group();}
+            return;
+        }
         const int rows=ntokens>vector_tokens?ntokens:0;
         if(group && group_rows>rows){drain();release_group();}
         reserve_prefill_engine(ntokens);

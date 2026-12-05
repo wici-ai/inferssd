@@ -87,6 +87,7 @@ void ssd_cpu_sink_parallel(struct ssd_cpu_sink * sink,
 // prompt pass reserved with its graph (pass), whose refusal gives the prompt a smaller pass (ssd::host::requester).
 void ssd_cpu_sink_host_grow(struct ssd_cpu_sink * sink, uint64_t bytes, const std::function<void()> & grow,
         bool pass = false);
+void ssd_cpu_sink_host_note_change(struct ssd_cpu_sink * sink) noexcept;
 void ssd_cpu_sink_parallel_last(struct ssd_cpu_sink * sink,
         ssd_cpu_sink_parallel_fn function, void * userdata);
 bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const int32_t * ids, int nexperts,

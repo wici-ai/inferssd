@@ -846,9 +846,6 @@ public:
 
     ggml_context_ptr ctx_compute;
 
-    // memory buffers used to evaluate the model
-    std::vector<uint8_t> buf_compute_meta;
-
     ggml_cgraph * gf;
 
     int64_t max_nodes;

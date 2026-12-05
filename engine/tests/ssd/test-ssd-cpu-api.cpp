@@ -42,6 +42,9 @@ int main() {
     changed = *api;
     changed.run_rows = nullptr;
     if (ssd::cpu::valid(&changed)) { return 10; }
+    changed = *api;
+    changed.prefill_release = nullptr;
+    if (ssd::cpu::valid(&changed)) { return 11; }
     std::puts("CPU_EXECUTOR_REGISTRY_ABI_PASS");
     return 0;
 }

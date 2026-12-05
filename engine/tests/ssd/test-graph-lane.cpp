@@ -11,6 +11,7 @@
 #include "gpu/graph-lane.h"
 #endif
 #include "gpu/provider.h"
+#include "host/arbiter.h"
 #include "platform/memory.h"
 #include "runtime-services.h"
 
@@ -1178,6 +1179,16 @@ void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
         if (dev.allocated_mem != small_alloc) {
             fail("reserve_accumulate allocated extra device memory after reserve_pass");
         }
+        // reserve_pass(0) explicitly releases all pass working memory (used between prefill_refit probes and on failure).
+        if (provider->elastic->reserve_pass(lane, 0, error, sizeof(error))) { fail(error); }
+        if (provider->prefill->transient_available(lane)) {
+            fail("reserve_pass(0) left lane marked pass_ready");
+        }
+        if (dev.allocated_mem != 0) { fail("reserve_pass(0) leaked device working memory"); }
+        if (provider->elastic->reserve_pass(lane, tokens, error, sizeof(error))) { fail(error); }
+        if (!provider->prefill->transient_available(lane) || dev.allocated_mem != small_alloc) {
+            fail("reserve_pass did not recover cleanly after reserve_pass(0)");
+        }
         if (provider->elastic->phase_complete(lane, 1, error, sizeof(error))) { fail(error); }
         if (dev.allocated_mem != 0) { fail("phase_complete(decode=1) leaked device working memory"); }
 
@@ -1213,6 +1224,64 @@ void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
         if (provider->host->unregister_host(lane, import_a.data, error, sizeof(error)) != 0) {
             fail("host_unregister failed");
         }
+#if defined(__linux__)
+        // 9e. Host envelope reserve enforcement (requester::pass) and note_known_memory_change on release:
+        //     when envelope surplus below the 512 MiB reserve is 0 (even though raw limit still has room),
+        //     reserve_pass degrades cleanly to CPU without allocating working slots.
+        {
+            constexpr uint64_t MiB = 1ull << 20;
+            uint64_t cgroup_limit = 512 * MiB; // 0 bytes above 512 MiB reserve
+            auto owner = std::make_shared<ssd::host::process_arbiter>([&](const std::string & path, std::string & out) -> bool {
+                if (path == "/proc/self/cgroup") { out = "0::/lane\n"; return true; }
+                if (path == "/sys/fs/cgroup/lane/memory.max") { out = std::to_string(cgroup_limit) + "\n"; return true; }
+                if (path == "/sys/fs/cgroup/lane/memory.current") { out = "0\n"; return true; }
+                if (path == "/sys/fs/cgroup/lane/memory.stat") { out = "file 0\ninactive_file 0\nactive_file 0\n"; return true; }
+                if (path == "/sys/fs/cgroup/memory.max") { out = "max\n"; return true; }
+                if (path == "/proc/meminfo") { out = "MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n"; return true; }
+                if (path == "/proc/sys/vm/watermark_boost_factor") { out = "0\n"; return true; }
+                if (path == "/proc/zoneinfo") { out = "Node 0, zone Normal\n  pages high 100\n"; return true; }
+                return false;
+            });
+            auto made = owner->make_client();
+            if (!made) { fail("host arbiter client creation failed"); }
+            auto client = std::move(made.value);
+            ssd::host::client_config cfg;
+            cfg.unified = true;
+            if (!client->configure(cfg)) { fail("host arbiter configure failed"); }
+
+            dev.total_mem = size_t(256) << 20;
+            ssd::runtime_services host_services;
+            host_services.gpu_device = ord;
+            host_services.host = client.get();
+            void * hlane = provider->settings->create(nullptr, &host_services, error, sizeof(error));
+            if (!hlane) { fail(error); }
+            if (provider->api->declare(hlane, &lay.c, error, sizeof(error))) { fail(error); }
+            if (provider->prefill->prepare(hlane, reqs.data(), 2, sl.data(), error, sizeof(error))) { fail(error); }
+
+            // At 512 MiB limit (0 envelope surplus above 512 MiB reserve), requester::pass must refuse.
+            if (provider->elastic->reserve_pass(hlane, tokens, error, sizeof(error))) { fail(error); }
+            if (provider->prefill->transient_available(hlane) || dev.allocated_mem != 0) {
+                fail("reserve_pass ignored host envelope reserve (requester::pass)");
+            }
+            // Raising limit to 768 MiB (256 MiB envelope surplus) allows reserve_pass; reserve_pass(0) releases
+            // working slots and notifies note_known_memory_change (marking an open margin interval as overlapped).
+            cgroup_limit = 768 * MiB;
+            if (provider->elastic->reserve_pass(hlane, tokens, error, sizeof(error))) { fail(error); }
+            if (!provider->prefill->transient_available(hlane) || dev.allocated_mem == 0) {
+                fail("reserve_pass failed once host envelope had surplus");
+            }
+            if (!client->begin_interval(0)) { fail("begin_interval failed"); }
+            if (provider->elastic->reserve_pass(hlane, 0, error, sizeof(error))) { fail(error); }
+            if (dev.allocated_mem != 0) { fail("reserve_pass(0) leaked device memory with host client"); }
+            uint64_t untracked = 0;
+            (void) client->end_interval(true, 0, untracked);
+            auto snap = client->state();
+            if (!snap || snap.value.overlap_skips == 0) {
+                fail("reserve_pass(0) did not notify host arbiter of memory release");
+            }
+            provider->api->destroy(hlane);
+        }
+#endif
         if (dev.allocated_mem != 0) { fail("host_unregister did not release device memory"); }
         if (provider->host->register_host(lane, import_b.data, import_bytes, error, sizeof(error)) != 0) {
             fail("second host_register failed after room was freed");

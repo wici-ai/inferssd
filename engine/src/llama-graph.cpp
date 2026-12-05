@@ -1242,15 +1242,20 @@ void llm_graph_result::reset() {
 
     inputs.clear();
 
-    buf_compute_meta.resize(ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false));
-
-    ggml_init_params params = {
-        /*.mem_size   =*/ buf_compute_meta.size(),
-        /*.mem_buffer =*/ buf_compute_meta.data(),
-        /*.no_alloc   =*/ true,
-    };
-
-    ctx_compute.reset(ggml_init(params));
+    if (!ctx_compute) {
+        // Let ggml_init own the metadata buffer via ggml_aligned_malloc/ggml_aligned_free
+        // (vm_allocate/vm_deallocate on macOS) so large graph metadata never zero-fills unused
+        // slots or lingers in the heap allocator's free cache after scheduler teardown.
+        const size_t mem_size = ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        ggml_init_params init_params = {
+            /*.mem_size   =*/ mem_size,
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ctx_compute.reset(ggml_init(init_params));
+    } else {
+        ggml_reset(ctx_compute.get());
+    }
 
     gf = ggml_new_graph_custom(ctx_compute.get(), max_nodes, false);
 }

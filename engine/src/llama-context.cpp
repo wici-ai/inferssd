@@ -2088,6 +2088,10 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
             const size_t prompt_nodes = graph_max_nodes(target);
             if (!sched || sched_max_nodes < prompt_nodes) {
                 drop_scheduler();
+                if (cpu_sink_runtime) {
+                    cpu_sink_runtime->release_workspace();
+                    cpu_sink_runtime->release_pass();
+                }
                 make_scheduler(prompt_nodes);
                 sched_need_reserve = false;
             } else {
@@ -2114,9 +2118,15 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
         }
 
         if (!cpu_prefill_actual_shape_active) {
+            if (cpu_sink_runtime) {
+                cpu_sink_runtime->release_workspace();
+            }
             const bool reserved = !phase_changed || reserve_ubatch(1);
             const bool vram_complete = complete_vram_phase(reserved);
             return decode_reserved(reserved && vram_complete);
+        }
+        if (cpu_sink_runtime) {
+            cpu_sink_runtime->release_workspace();
         }
         const uint32_t released = cpu_prefill_selected_ubatch;
         const uint64_t compute_bytes = sched_compute_bytes();
@@ -2180,6 +2190,9 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
         return decode_reserved(graph_restored && vram_complete);
     }
 
+    if (!active && cpu_sink_runtime) {
+        cpu_sink_runtime->release_workspace();
+    }
     const bool reserved = !phase_changed || reserve_ubatch(cparams.n_ubatch);
     const bool vram_complete = complete_vram_phase(reserved && !active);
     return decode_reserved(reserved && vram_complete);
@@ -2200,6 +2213,7 @@ void llama_context::make_scheduler(size_t max_nodes) {
 }
 
 void llama_context::drop_scheduler() {
+    const bool had_sched = sched != nullptr;
     if (sched) {
         synchronize();
         dense_graph_cache_end_phase();
@@ -2211,6 +2225,9 @@ void llama_context::drop_scheduler() {
     sched_need_reserve = true;
     cpu_prefill_compute_retained = false;
     cpu_prefill_buffer_ubatch = 0;
+    if (had_sched) {
+        host_note_memory_change();
+    }
 }
 
 uint64_t llama_context::sched_compute_bytes() const {
@@ -2231,7 +2248,6 @@ bool llama_context::shrink_idle_compute_buffers() {
     const uint64_t bytes = sched_compute_bytes();
     drop_scheduler();
     if (bytes > 0) {
-        host_note_memory_change();
         LLAMA_LOG_INFO("[ssd_cpu_prefill_graph] event=reclaim_compute freed_mib=%.1f\n", bytes / 1048576.0);
     }
     return bytes > 0;
@@ -2240,6 +2256,10 @@ bool llama_context::shrink_idle_compute_buffers() {
 bool llama_context::reserve_graph_ubatch(uint32_t ubatch, uint32_t horizon) {
     cparams.n_ubatch = ubatch;
     drop_scheduler();
+    if (cpu_sink_runtime) {
+        cpu_sink_runtime->release_workspace();
+        cpu_sink_runtime->release_pass();
+    }
     if (cpu_prefill_output_sizing_enabled) {
         sched_reserve_n_outputs = cparams.n_seq_max;
     }
@@ -2253,6 +2273,10 @@ bool llama_context::reserve_graph_ubatch(uint32_t ubatch, uint32_t horizon) {
         LLAMA_LOG_ERROR("%s: graph reserve failed for ubatch=%u with unknown error\n", __func__, ubatch);
     }
     drop_scheduler();
+    if (cpu_sink_runtime) {
+        cpu_sink_runtime->release_workspace();
+        cpu_sink_runtime->release_pass();
+    }
     return false;
 }
 
@@ -3032,6 +3056,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 ggml_backend_sched_reset(sched.get());
                 res->reset();
                 clear_gf_cache();
+                if (prompt_pass && cpu_prefill_reserve_pending && cpu_sink_runtime) {
+                    cpu_sink_runtime->release_workspace();
+                    cpu_sink_runtime->release_pass();
+                }
                 ret = GGML_STATUS_ALLOC_FAILED;
                 return nullptr;
             }
@@ -4246,6 +4274,11 @@ void llama_context::output_reorder() {
 uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_KIMI_K3 ||
         model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) {
+        // Fused chunked Gated Delta Net builds O(1) graph nodes per layer regardless of n_tokens; only the
+        // unfused chunk loop scales linearly with n_tokens.
+        if (cparams.fused_gdn_ch && !cparams.auto_fgdn) {
+            return std::max<uint32_t>(1024u, 32u * model.n_tensors());
+        }
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
     if (model.arch == LLM_ARCH_DEEPSEEK41) {
@@ -4357,7 +4390,21 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     // A pass that cannot have it refuses the graph, and the prompt takes a smaller ubatch (prefill_refit).
     // Skip when every routed layer in this pass runs natively on the GPU (no CPU-sink nodes).
     const bool has_sink_nodes = !pass_graph || !pass_graph->cpu_sink_nodes.empty();
-    if (prefill && pass_tokens > 1 && has_sink_nodes) {
+    const bool want_pass = prefill && pass_tokens > 1 && has_sink_nodes;
+    const bool want_workspace = prefill && pass_tokens > 1 && pass_graph && !pass_graph->cpu_sink_nodes.empty();
+    bool pass_reserved = false;
+    bool workspace_reserved = false;
+    auto rollback_pass = [&]() {
+        if (workspace_reserved) {
+            cpu_sink_runtime->release_workspace();
+            workspace_reserved = false;
+        }
+        if (pass_reserved) {
+            cpu_sink_runtime->release_pass();
+            pass_reserved = false;
+        }
+    };
+    if (want_pass) {
         if (backend_cpu) {
             sync_cpu_sink_layer_priority();
             cpu_sink_runtime->prepare_graph(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu)));
@@ -4366,7 +4413,9 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
             ggml_backend_sched_reset(sched.get());
             return false;
         }
+        pass_reserved = true;
         if (expert_homes_generation() != homes_gen_before) {
+            rollback_pass();
             ggml_backend_sched_reset(sched.get());
             return false;
         }
@@ -4386,6 +4435,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
             const bool host = ggml_backend_buft_is_host(backend_buft[i]);
             auto & bytes = host ? host_bytes : device_bytes;
             if (required[i] > UINT64_MAX - bytes) {
+                rollback_pass();
                 ggml_backend_sched_reset(sched.get());
                 return false;
             }
@@ -4414,6 +4464,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
                     "of the limits, %.1f MiB left in the envelope): %s\n", __func__, host_bytes/1048576.0,
                     device_bytes/1048576.0, observed.limits_shortage/1048576.0, observed.cgroup_surplus/1048576.0,
                     room.error.c_str());
+            rollback_pass();
             ggml_backend_sched_reset(sched.get());
             return false;
         }
@@ -4422,6 +4473,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     if (expert_homes_generation() != homes_gen_before) {
         // The host reclaimer evicted held expert layers; rebuild the graph so evicted layers route via cpu_sink.
         room_ticket.cancel();
+        rollback_pass();
         ggml_backend_sched_reset(sched.get());
         return false;
     }
@@ -4430,20 +4482,53 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     // through. So the graph's growth on such a device fits what the device reports free, once the host's room is taken
     // (where the GPU tier is on unified memory, it has given back its blocks by then); if homed expert layers occupy
     // the working set, give back tail layers and have the caller rebuild. A discrete device's allocation fails below.
+    const uint64_t gpu_reserve = ssd_runtime ? ssd_runtime->services.gpu_reserve_bytes : 0;
     for (const auto & [dev, bytes] : shared_bytes) {
         size_t free = 0, total = 0;
         ggml_backend_dev_memory(dev, &free, &total);
         if (total > 0 && free > total) { free = 0; }
-        if (total > 0 && bytes > free) {
+        // Keep runtime headroom inside a unified-memory GPU's working set (such as Metal's
+        // recommendedMaxWorkingSetSize) for command buffers, residency sets, and in-flight
+        // host-memory imports so execution cannot hit command-buffer OOM.
+        const uint64_t runtime_headroom = (prefill && total > 0)
+            ? std::min<uint64_t>(512ULL << 20, total / 16)
+            : 0;
+        const uint64_t keep = gpu_reserve > UINT64_MAX - runtime_headroom
+            ? UINT64_MAX
+            : gpu_reserve + runtime_headroom;
+        const uint64_t avail = free > keep ? free - keep : 0;
+        if (total > 0 && bytes > avail) {
             if (!refit_before_evict &&
-                    give_expert_layers(dev, size_t(std::min<uint64_t>(bytes - free, SIZE_MAX)))) {
+                    give_expert_layers(dev, size_t(std::min<uint64_t>(bytes - avail, SIZE_MAX)))) {
                 room_ticket.cancel();
+                rollback_pass();
                 ggml_backend_sched_reset(sched.get());
                 return false;
             }
-            LLAMA_LOG_ERROR("%s: %s refused: the graph needs %.1f MiB more of it, %.1f of %.1f MiB are free\n",
-                __func__, ggml_backend_dev_name(dev), bytes / 1048576.0, free / 1048576.0, total / 1048576.0);
+            LLAMA_LOG_ERROR("%s: %s refused: the graph needs %.1f MiB more of it, %.1f of %.1f MiB are free (keeping %.1f MiB headroom)\n",
+                __func__, ggml_backend_dev_name(dev), bytes / 1048576.0, free / 1048576.0, total / 1048576.0, keep / 1048576.0);
             room_ticket.cancel();
+            rollback_pass();
+            ggml_backend_sched_reset(sched.get());
+            return false;
+        }
+    }
+    // Reserve the pass's CPU workspace while room_ticket is still pending and before ggml_backend_sched_reserve_prepared
+    // allocates/faults compute buffers: the host arbiter then prices the graph compute buffers and CPU workspace
+    // together without double-counting, avoids overcommitting unified memory against lazily-faulted GPU compute buffers,
+    // and refuses an oversized pass before touching compute allocations or starting input prefetches.
+    GGML_ASSERT(!prefill || pass_tokens <= 1 || pass_graph);
+    if (want_workspace) {
+        if (!cpu_sink_runtime->reserve_workspace(pass_tokens, pass_graph->cpu_sink_nodes)) {
+            room_ticket.cancel();
+            rollback_pass();
+            ggml_backend_sched_reset(sched.get());
+            return false;
+        }
+        workspace_reserved = true;
+        if (expert_homes_generation() != homes_gen_before) {
+            room_ticket.cancel();
+            rollback_pass();
             ggml_backend_sched_reset(sched.get());
             return false;
         }
@@ -4464,25 +4549,12 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
             (void) evicted;
         }
         room_ticket.cancel();
+        rollback_pass();
         ggml_backend_sched_reset(sched.get());
         return false;
     }
     // New host COMPUTE chunks have already been touched by the allocator.
     room_ticket.commit();
-    // The pass's CPU workspace (each route's output and the quantized rows of its routed layers), taken where its
-    // first layer took it, after the graph, but before the pass starts: a pass that cannot have it refuses the
-    // graph, and the prompt takes a smaller ubatch (prefill_refit), where the sink used to abort the run there.
-    GGML_ASSERT(!prefill || pass_tokens <= 1 || pass_graph);
-    if (prefill && pass_tokens > 1 && pass_graph && !pass_graph->cpu_sink_nodes.empty()) {
-        if (!cpu_sink_runtime->reserve_workspace(pass_tokens, pass_graph->cpu_sink_nodes)) {
-            ggml_backend_sched_reset(sched.get());
-            return false;
-        }
-        if (expert_homes_generation() != homes_gen_before) {
-            ggml_backend_sched_reset(sched.get());
-            return false;
-        }
-    }
     return true;
 }
 
@@ -4625,19 +4697,37 @@ uint32_t llama_prefill_ubatch_search(uint32_t target, uint32_t granularity, cons
     uint32_t lo = 0, found = 0, failed = target;
     // whether the last reserve was the one of found: a refused probe after it left no graph
     bool holds_found = false;
-    while (failed > lo + step) {
-        uint32_t probe = lo + (failed - lo) / 2;
-        probe = std::max(lo + step, probe - probe % step);
-        if (probe >= failed) { break; }
-        holds_found = reserve(probe);
-        if (holds_found) {
-            lo = found = probe;
-        } else {
-            failed = probe;
+    uint32_t recheck_failures = 0;
+    for (;;) {
+        while (failed > lo + step) {
+            uint32_t probe = lo + (failed - lo) / 2;
+            probe = std::max(lo + step, probe - probe % step);
+            if (probe >= failed) { break; }
+            holds_found = reserve(probe);
+            if (holds_found) {
+                lo = found = probe;
+                if (recheck_failures >= 2) {
+                    // Under continuous external memory pressure, stop climbing after repeated re-check
+                    // failures and keep the first lower probe that holds a valid reservation.
+                    return found;
+                }
+            } else {
+                failed = probe;
+            }
         }
-    }
-    if (found) {
-        return holds_found || reserve(found) ? found : 0;
+        if (!found) {
+            break;
+        }
+        if (holds_found || reserve(found)) {
+            return found;
+        }
+        // Live OS/device memory is non-monotonic: if re-reserving `found` fails, treat it as a new
+        // upper bound and search downward rather than aborting immediately.
+        ++recheck_failures;
+        failed = found;
+        lo = 0;
+        found = 0;
+        holds_found = false;
     }
     if (failed > 1 && reserve(1)) {
         return 1;

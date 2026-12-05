@@ -2182,9 +2182,11 @@ static void ggml_backend_sched_kv_adjust_sizes(ggml_backend_sched_t sched, size_
         const auto & kv_b = sched->kv_stream->backends[b];
         if (kv_b.ring_bound || kv_b.groups.empty()) {
             sizes[b] += kv_b.ring_size;
-        } else if (kv_b.n_slots > 1) {
-            // Unbound dry-run in galloc already included ~1 slot_stride for input_cpy.
-            sizes[b] += static_cast<size_t>(kv_b.n_slots - 1) * kv_b.slot_stride;
+        } else {
+            // An unbound dry-run in galloc may overlap input_cpy with a larger peak tensor
+            // elsewhere in the graph (such as prefill attention/FFN), so binding the separate
+            // KV ring buffer can add up to the full ring allocation on top of galloc.
+            sizes[b] += std::max(kv_b.ring_size, kv_b.needed_ring_size);
         }
     }
 }

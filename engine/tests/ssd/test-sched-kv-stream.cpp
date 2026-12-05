@@ -1134,6 +1134,81 @@ bool test_real_gpu_hardware_kv_stream() {
     return all_ok;
 }
 
+// Verify that ggml_backend_sched_prepare_graph accounts for an unbound 1-slot KV ring
+// even when another compute tensor in the graph is larger than the ring slot (so the
+// unbound galloc dry-run overlaps input_cpy with the larger peak and would otherwise
+// under-report required GPU bytes by a full KV ring slot).
+static bool test_prepare_size_includes_unbound_kv_ring() {
+    set_env_var("GGML_SCHED_KV_STREAM_SLOTS", "1");
+
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    ggml_backend_cpu_set_n_threads(cpu, 2);
+
+    mock_gpu_state gpu;
+    init_mock_gpu(gpu, cpu, /*host_direct=*/false, /*add_delay=*/false);
+
+    // 1 MiB KV tensor (256 x 1024 x f32) + 2 MiB unrelated GPU compute tensor.
+    const int64_t kv_d = 256;
+    const int64_t kv_rows = 1024;
+    const int64_t big_n = 512 * 1024; // 2 MiB f32
+
+    ggml_init_params p_kv = { 64 * 1024, nullptr, true };
+    ggml_context * ctx_kv = ggml_init(p_kv);
+    ggml_tensor * k0 = ggml_new_tensor_2d(ctx_kv, GGML_TYPE_F32, kv_d, kv_rows);
+    ggml_backend_buffer_t buf_kv = ggml_backend_alloc_ctx_tensors_from_buft(ctx_kv, ggml_backend_cpu_buffer_type());
+    ggml_backend_buffer_set_usage(buf_kv, GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+    fill_kv_tensor(k0, 7);
+
+    ggml_init_params p_g = { 256 * 1024, nullptr, true };
+    ggml_context * ctx_g = ggml_init(p_g);
+    ggml_tensor * q = ggml_new_tensor_2d(ctx_g, GGML_TYPE_F32, kv_d, 1);
+    ggml_tensor * big_a = ggml_new_tensor_1d(ctx_g, GGML_TYPE_F32, big_n);
+    ggml_tensor * big_b = ggml_new_tensor_1d(ctx_g, GGML_TYPE_F32, big_n);
+    ggml_set_input(q);
+    ggml_set_input(big_a);
+    ggml_set_input(big_b);
+
+    ggml_tensor * kv_out = ggml_mul_mat(ctx_g, k0, q);
+    ggml_tensor * big_out = ggml_add(ctx_g, big_a, big_b);
+    ggml_set_output(kv_out);
+    ggml_set_output(big_out);
+
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx_g, 64, false);
+    ggml_build_forward_expand(gf, kv_out);
+    ggml_build_forward_expand(gf, big_out);
+
+    ggml_backend_t backends[2] = { &gpu.backend, cpu };
+    ggml_backend_buffer_type_t bufts[2] = { &gpu.buft, ggml_backend_cpu_buffer_type() };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 256, false, true);
+    ggml_backend_sched_set_tensor_backend(sched, kv_out, &gpu.backend);
+    ggml_backend_sched_set_tensor_backend(sched, big_out, &gpu.backend);
+
+    size_t req_sizes[2] = { 0, 0 };
+    bool ok = ggml_backend_sched_prepare_graph(sched, gf, req_sizes) &&
+              ggml_backend_sched_reserve_prepared(sched, gf);
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: prepare/reserve failed in unbound KV ring sizing test\n");
+    } else {
+        const size_t actual_gpu_bytes = ggml_backend_sched_get_buffer_size(sched, &gpu.backend);
+        if (actual_gpu_bytes > req_sizes[0]) {
+            std::fprintf(stderr,
+                "FAIL: prepare_graph under-reported unbound 1-slot KV ring: req=%zu < actual=%zu\n",
+                req_sizes[0], actual_gpu_bytes);
+            ok = false;
+        } else {
+            std::printf("PASS: prepare_graph unbound 1-slot KV ring sizing (req=%zu >= actual=%zu)\n",
+                req_sizes[0], actual_gpu_bytes);
+        }
+    }
+
+    ggml_backend_sched_free(sched);
+    ggml_free(ctx_g);
+    ggml_backend_buffer_free(buf_kv);
+    ggml_free(ctx_kv);
+    ggml_backend_free(cpu);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -1144,6 +1219,7 @@ int main() {
     if (!test_multi_layer_set_rows_and_reuse(/*host_direct=*/false, 1, GGML_TYPE_Q8_0)) { return 1; }
     if (!test_multi_layer_set_rows_and_reuse(/*host_direct=*/true,  1, GGML_TYPE_Q8_0)) { return 1; }
     if (!test_adversarial_and_non_set_rows_writers()) { return 1; }
+    if (!test_prepare_size_includes_unbound_kv_ring()) { return 1; }
     if (!test_real_gpu_hardware_kv_stream()) { return 1; }
     set_env_var("GGML_SCHED_KV_STREAM_SLOTS", nullptr);
     std::printf("PASS: test-sched-kv-stream\n");

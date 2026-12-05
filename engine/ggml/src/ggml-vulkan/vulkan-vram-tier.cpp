@@ -2797,7 +2797,13 @@ struct vk_tier {
     }
 
     void reserve_prefill_pass(int ntokens) {
-        if (ntokens < 1) { throw std::runtime_error("invalid Vulkan grouped prefill pass reserve"); }
+        if (ntokens < 0) { throw std::runtime_error("invalid Vulkan grouped prefill pass reserve"); }
+        if (ntokens == 0) {
+            prefill_wanted_rows = 0;
+            drain();
+            free_prefill_buffers();
+            return;
+        }
         if (prefill_reserved_rows > std::min(ntokens, prefill_max_chunk_rows) ||
                 prefill_x_rows > std::min(ntokens, prefill_x_max_rows) ||
                 prefill_acc_rows > std::min(ntokens, prefill_acc_max_rows)) {
