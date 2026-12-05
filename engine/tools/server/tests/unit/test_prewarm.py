@@ -6,6 +6,23 @@ import pytest
 from utils import ServerPreset
 
 
+def test_zero_token_chat_completion_reuses_prefilled_prompt():
+    server = ServerPreset.tinyllama2()
+    server.n_slots = 1
+    server.start()
+    messages = [{"role": "user", "content": "Tell me a short story."}]
+
+    warm = server.make_request("POST", "/v1/chat/completions", data={"messages": messages, "n_predict": 0}, timeout=5)
+    assert warm.status_code == 200
+    assert warm.body["usage"]["prompt_tokens"] > 0
+    assert warm.body["usage"]["completion_tokens"] == 0
+
+    reply = server.make_request("POST", "/v1/chat/completions", data={"messages": messages, "n_predict": 1}, timeout=5)
+    assert reply.status_code == 200
+    assert reply.body["usage"]["completion_tokens"] == 1
+    assert reply.body["usage"]["prompt_tokens_details"]["cached_tokens"] > 0
+
+
 @pytest.mark.parametrize("foreground", [False, True])
 def test_prewarm_paused_job_can_resume_or_yield(foreground):
     server = ServerPreset.tinyllama2()

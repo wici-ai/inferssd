@@ -3210,7 +3210,6 @@ private:
     void update_slots() {
         using clock = std::chrono::steady_clock;
         server_slot * prewarm = nullptr;
-        bool foreground = false;
         // check if all slots are idle
         {
             bool all_idle = true;
@@ -3218,10 +3217,11 @@ private:
             for (auto & slot : slots) {
                 if (slot.is_processing()) {
                     all_idle = false;
-                    foreground = foreground || !slot.task->background_prewarm;
-                    if (slot.task->background_prewarm && !slot.task->prewarm_id.empty()) {
+                    // Background prewarm is only admitted while every slot is idle.
+                    if (!slot.task->prewarm_id.empty()) {
                         prewarm = &slot;
                     }
+                    break;
                 }
             }
 
@@ -3236,9 +3236,6 @@ private:
             }
         }
 
-        if (foreground) {
-            prewarm = nullptr;
-        }
         const auto batch_start = clock::now();
         if (prewarm && prewarm->prewarm_duty < 100) {
             auto ready_at = clock::time_point::max();
@@ -4210,17 +4207,21 @@ private:
                         slot.i_batch = -1;
                         continue;
                     }
-                    if (slot.task->background_prewarm) {
+                    if (slot.task->params.n_predict == 0) {
                         llama_synchronize(slot.ctx);
                         slot.t_start_generation = ggml_time_us();
                         slot.t_prompt_processing = (slot.t_start_generation - slot.t_start_process_prompt) / 1e3;
                         slot.t_token_generation = 0;
-                        if (prompt_cache) {
-                            slot.prompt_save(*prompt_cache);
-                            prompt_cache->update();
+                        slot.stop = STOP_TYPE_LIMIT;
+                        metrics.on_prompt_eval(slot);
+                        if (slot.task->background_prewarm) {
+                            if (prompt_cache) {
+                                slot.prompt_save(*prompt_cache);
+                                prompt_cache->update();
+                            }
+                            SLT_INF(slot, "prewarm done, prompt tokens = %d, evaluated = %d, cache hits = %d\n",
+                                    slot.task->n_tokens(), slot.n_prompt_tokens_processed, slot.n_prompt_tokens_cache);
                         }
-                        SLT_INF(slot, "prewarm done, prompt tokens = %d, evaluated = %d, cache hits = %d\n",
-                                slot.task->n_tokens(), slot.n_prompt_tokens_processed, slot.n_prompt_tokens_cache);
                         send_final_response(slot);
                         slot.release();
                         slot.i_batch = -1;
