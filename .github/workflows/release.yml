@@ -1,7 +1,8 @@
 name: Release
 
-# Releases main's head as its version, <yymmdd>.<build> (261119.300): the checked macOS and Windows
-# (Vulkan and CUDA) packages of one commit, signed. Each reaches the CDN and the installers' package
+# Releases a commit of main, its head unless revision names an earlier one, as its version,
+# <yymmdd>.<build> (261119.300): the checked macOS and Windows (Vulkan and CUDA) packages of one
+# commit, signed. Each reaches the CDN and the installers' package
 # list, which the desktop app follows, as soon as it is checked, not when the slowest is; then one
 # GitHub release holds them all and tags the commit with the version. Every published package is a
 # release's. The Linux CUDA image of the same commit goes to ghcr.io on its own. See
@@ -15,6 +16,12 @@ on:
           only the CDN and its package lists, which the installers on main and the desktop app read.
         type: boolean
         default: true
+      revision:
+        description: >-
+          The commit of main to release, when it is not main's head: a commit merged before later
+          ones that are not to ship yet. Empty releases main's head.
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -41,20 +48,26 @@ jobs:
       - name: Name the version
         id: version
         shell: bash
+        env:
+          REVISION: ${{ inputs.revision }}
         run: |
           set -euo pipefail
           if [ "$GITHUB_REF" != refs/heads/main ]; then
             echo '::error::A release is made from main.'
             exit 1
           fi
-          revision=$(git rev-parse HEAD)
+          revision=$(git rev-parse --verify "${REVISION:-HEAD}^{commit}")
+          if ! git merge-base --is-ancestor "$revision" HEAD; then
+            echo "::error::$REVISION is not a commit of main."
+            exit 1
+          fi
           # The commit's day (UTC) and main's commit count, as scripts/engine-resources.py names
           # every build; the release's tag is the version.
-          tag="$(TZ=UTC git show -s --format=%cd --date=format-local:%y%m%d HEAD).$(git rev-list --count HEAD)"
-          # The release before it: the nearest tag in main's history, of either form.
-          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --match '[0-9][0-9][0-9][0-9][0-9][0-9].[0-9]*' HEAD)
+          tag="$(TZ=UTC git show -s --format=%cd --date=format-local:%y%m%d "$revision").$(git rev-list --count "$revision")"
+          # The release before it: the nearest tag in the commit's history, of either form.
+          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --match '[0-9][0-9][0-9][0-9][0-9][0-9].[0-9]*' "$revision")
           if [ "$(git rev-parse "$previous^{commit}")" = "$revision" ]; then
-            echo "::error::main has not changed since $previous."
+            echo "::error::$revision is already released as $previous."
             exit 1
           fi
           # Before any package is published: a version that is already a tag is not released again.
