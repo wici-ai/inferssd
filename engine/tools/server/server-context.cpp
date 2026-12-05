@@ -55,6 +55,7 @@
 using json = nlohmann::ordered_json;
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+static constexpr int PREWARM_BATCH_TOKENS = 256;
 
 // Keep the adapter and model identity attached to the native sequence file. The
 // native reader leaves trailing bytes unread, so its state format stays intact.
@@ -2841,8 +2842,22 @@ private:
             case SERVER_TASK_TYPE_EMBEDDING:
             case SERVER_TASK_TYPE_RERANK:
                 {
-
-
+                    if (task.background_prewarm) {
+                        if (queue_tasks.queue_tasks_deferred_size() > 0 ||
+                                std::any_of(slots.begin(), slots.end(), [](const auto & slot) { return slot.is_processing(); })) {
+                            send_error(task, "The engine is busy with another request.", ERROR_TYPE_UNAVAILABLE);
+                            break;
+                        }
+                    } else {
+                        for (auto & slot : slots) {
+                            if (slot.is_processing() && slot.task->background_prewarm) {
+                                send_error(slot, "Prewarm stopped for a foreground request.", ERROR_TYPE_UNAVAILABLE);
+                                llama_synchronize(slot.ctx);
+                                slot.prompt_clear(true);
+                                slot.release();
+                            }
+                        }
+                    }
                     // special case: if input is provided via CLI, tokenize it first
                     // otherwise, no need to tokenize as it's already done inside the HTTP thread
                     if (task.cli) {
@@ -2914,6 +2929,10 @@ private:
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
+                            if (slot.task->background_prewarm) {
+                                llama_synchronize(slot.ctx);
+                                slot.prompt_clear(true);
+                            }
                             slot.release();
                             break;
                         }
@@ -3718,8 +3737,11 @@ private:
                     // Reserve only after the remaining prompt length is final.
                     if (slot.task->need_sampling()) {
                         const uint32_t prompt_tokens = static_cast<uint32_t>(slot.task->n_tokens());
-                        const uint32_t prefill_tokens = prompt_tokens -
+                        uint32_t prefill_tokens = prompt_tokens -
                             static_cast<uint32_t>(slot.prompt.n_tokens());
+                        if (slot.task->background_prewarm) {
+                            prefill_tokens = std::min(prefill_tokens, uint32_t(PREWARM_BATCH_TOKENS));
+                        }
                         if (!server_moe_workspace_transition(
                                 slot.ctx, "request_begin", slot.task->id, prompt_tokens, prefill_tokens)) {
                             send_error(slot, "failed to prepare GPU memory for prompt processing", ERROR_TYPE_SERVER);
@@ -3802,7 +3824,9 @@ private:
 
                     // add prompt tokens for processing in the current batch
                     bool past_point = false;
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.n_tokens < n_batch) {
+                    const int32_t prompt_batch_limit = slot.task->background_prewarm
+                        ? std::min(n_batch, batch.n_tokens + PREWARM_BATCH_TOKENS) : n_batch;
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.n_tokens < prompt_batch_limit) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -4136,6 +4160,22 @@ private:
                     if (!server_moe_phase_report(
                             slot.ctx, "prefill_done", slot.task ? slot.task->id : -1)) {
                         send_error(slot, "failed to restore decode memory after prompt processing", ERROR_TYPE_SERVER);
+                        slot.release();
+                        slot.i_batch = -1;
+                        continue;
+                    }
+                    if (slot.task->background_prewarm) {
+                        llama_synchronize(slot.ctx);
+                        slot.t_start_generation = ggml_time_us();
+                        slot.t_prompt_processing = (slot.t_start_generation - slot.t_start_process_prompt) / 1e3;
+                        slot.t_token_generation = 0;
+                        if (prompt_cache) {
+                            slot.prompt_save(*prompt_cache);
+                            prompt_cache->update();
+                        }
+                        SLT_INF(slot, "prewarm done, prompt tokens = %d, evaluated = %d, cache hits = %d\n",
+                                slot.task->n_tokens(), slot.n_prompt_tokens_processed, slot.n_prompt_tokens_cache);
+                        send_final_response(slot);
                         slot.release();
                         slot.i_batch = -1;
                         continue;
@@ -4542,7 +4582,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            server_usage_request_ptr usage) {
+            server_usage_request_ptr usage,
+            bool background_prewarm) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -4592,12 +4633,19 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true);
         }
 
+        if (background_prewarm && (inputs.size() != 1 || inputs[0].empty() || !inputs[0].get_tokens_if_text_only())) {
+            res->error(format_error_response("Prewarm requires one nonempty text prompt.",
+                                              ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
 
         for (size_t i = 0; i < inputs.size(); i++) {
             server_task task = server_task(type);
 
             task.id = rd.get_new_id();
+            task.background_prewarm = background_prewarm;
 
             task.tokens = std::move(inputs[i]);
             task.points = points;
@@ -4610,6 +4658,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     data);
             task.id_slot = json_value(data, "id_slot", -1);
             task.usage   = usage;
+            if (background_prewarm) {
+                task.id_slot = -1;
+                task.params.n_predict = 0;
+            }
 
             // OAI-compat
             task.params.res_type          = res_type;
@@ -4652,6 +4704,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             return res;
         } else {
             set_outcome(SERVER_USAGE_COMPLETED);
+            if (background_prewarm) {
+                res->ok({{"status", "warmed"}});
+                return res;
+            }
             json arr = json::array();
             for (auto & res : all_results.results) {
                 GGML_ASSERT(dynamic_cast<server_task_result_cmpl_final*>(res.get()) != nullptr);
@@ -4837,6 +4893,38 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
           queue_tasks(ctx_server.impl->queue_tasks),
           queue_results(ctx_server.impl->queue_results) {
     init_routes();
+}
+
+static bool prewarm_text_messages(const json & messages, bool responses) {
+    if (responses && messages.is_string()) {
+        return true;
+    }
+    if (!messages.is_array() || messages.empty()) {
+        return false;
+    }
+    for (const auto & message : messages) {
+        if (!message.is_object() || !message.contains("role") || !message["role"].is_string() || !message.contains("content")) {
+            return false;
+        }
+        const auto & content = message["content"];
+        if (content.is_string()) {
+            continue;
+        }
+        if (!content.is_array()) {
+            return false;
+        }
+        for (const auto & part : content) {
+            if (!part.is_object() || !part.contains("type") || !part["type"].is_string() ||
+                    !part.contains("text") || !part["text"].is_string()) {
+                return false;
+            }
+            const auto & type = part["type"];
+            if (responses ? (type != "input_text" && type != "output_text") : type != "text") {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 void server_routes::init_routes() {
@@ -5283,6 +5371,48 @@ void server_routes::init_routes() {
             TASK_RESPONSE_TYPE_OAI_RESP,
             usage);
         });
+    };
+
+    this->post_prewarm = [this](const server_http_req & req) {
+        auto res = create_response(true);
+        const auto request = json::parse(req.body);
+        const bool responses = request.contains("responses");
+        const bool chat = request.contains("chat");
+        if (request.is_object() && !responses && !chat && request.contains("sha256") && request["sha256"].is_string()) {
+            const auto & digest = request["sha256"].get_ref<const std::string &>();
+            if (digest.size() == 64 && digest.find_first_not_of("0123456789abcdef") == std::string::npos) {
+                // A digest can identify a downloaded cache but is not a prompt recipe to evaluate.
+                res->status = 204;
+                return res;
+            }
+        }
+        if (!request.is_object() || responses == chat) {
+            res->error(format_error_response("Prewarm requires one chat or Responses recipe.", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const auto & recipe = request[responses ? "responses" : "chat"];
+        const char * prompt_key = responses ? "input" : "messages";
+        if (!recipe.is_object() || !recipe.contains(prompt_key) || !prewarm_text_messages(recipe[prompt_key], responses)) {
+            res->error(format_error_response("Prewarm requires a text-only prompt recipe.", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        json body = {{prompt_key, recipe[prompt_key]}};
+        if (recipe.contains("tools")) {
+            body["tools"] = recipe["tools"];
+        }
+        if (responses) {
+            body = server_chat_convert_responses_to_chatcmpl(body, json_value(request, "user_agent", user_agent_of(req)));
+        } else if (recipe.contains("reasoning_effort")) {
+            body["reasoning_effort"] = recipe["reasoning_effort"];
+        }
+        body["stream"] = false;
+        body["cache_prompt"] = true;
+        body["n"] = 1;
+        std::vector<raw_buffer> files;
+        const json parsed = oaicompat_chat_params_parse(body, meta->chat_params, files);
+        return handle_completions_impl(req, SERVER_TASK_TYPE_COMPLETION, parsed, files, TASK_RESPONSE_TYPE_OAI_CHAT,
+                                       nullptr, true);
     };
 
     this->post_transcriptions_oai = [this](const server_http_req & req) {
