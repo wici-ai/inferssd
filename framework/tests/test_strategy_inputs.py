@@ -607,3 +607,23 @@ def test_darwin_runtime_facts(tmp_path):
 )
 def test_visible_gpus(value, expected):
     assert visible_gpus([(0, "GPU-a1"), (1, "GPU-b2")], value) == expected
+
+
+@pytest.mark.parametrize(
+    "metadata, expected",
+    [
+        ({"general.basename": "Qwen4", "general.name": "custom"}, "Qwen4"),
+        ({"general.name": "Qwen4 35B A3B"}, "Qwen4 35B A3B"),
+        ({"general.basename": " ", "general.name": "Qwen4"}, "Qwen4"),
+        ({"general.basename": 4, "general.name": None}, None),
+        ({}, None),
+    ],
+)
+def test_model_identity_survives_facts_recording(metadata, expected):
+    raw = json.loads(ENGINE_FIXTURE.read_text())
+    raw["metadata"].pop("general.name", None)
+    raw["metadata"].pop("general.basename", None)
+    raw["metadata"].update(metadata)
+    facts = facts_from_engine(raw)
+    assert facts.model_name == expected
+    assert model_facts_from(model_facts_json(facts)) == facts

@@ -135,6 +135,8 @@ class ModelFacts:
     # Supported draft block bound (tokens per step) and resolved --spec-type for a paired drafter.
     draft_max_tokens: int = 0
     draft_spec_type: Optional[str] = None
+    # GGUF general.basename (or general.name), independent of the local filename.
+    model_name: Optional[str] = None
 
     @property
     def cpu_format(self) -> str:
@@ -270,6 +272,15 @@ def facts_from_engine(model: Mapping[str, Any]) -> ModelFacts:
         if isinstance(metadata, Mapping)
         else None
     )
+    meta = metadata if isinstance(metadata, Mapping) else {}
+    model_name = next(
+        (
+            value.strip()
+            for key in ("general.basename", "general.name")
+            if isinstance(value := meta.get(key), str) and value.strip()
+        ),
+        None,
+    )
     embedded_draft = (
         nextn if isinstance(nextn, int) and not isinstance(nextn, bool) and nextn > 0 else 0
     )
@@ -308,6 +319,7 @@ def facts_from_engine(model: Mapping[str, Any]) -> ModelFacts:
         embedded_draft_layers=embedded_draft,
         draft_max_tokens=draft_max_tokens,
         draft_spec_type=draft_spec_type,
+        model_name=model_name,
     )
 
 
@@ -341,6 +353,7 @@ def combine_paired_facts(target: ModelFacts, companion: ModelFacts) -> ModelFact
         dense_read_bytes=target_read + companion_read,
         draft_max_tokens=companion.draft_max_tokens,
         draft_spec_type=companion.draft_spec_type,
+        model_name=target.model_name,
     )
 
 
@@ -393,6 +406,7 @@ MODEL_RECORD = record(
         "dense_read_bytes": COUNT,
         "draft_max_tokens": POSITIVE,
         "draft_spec_type": TEXT,
+        "model_name": TEXT,
     },
 )
 
@@ -419,6 +433,7 @@ def model_facts_json(facts: ModelFacts) -> dict[str, object]:
         ),
         **({"draft_max_tokens": facts.draft_max_tokens} if facts.draft_max_tokens else {}),
         **({"draft_spec_type": facts.draft_spec_type} if facts.draft_spec_type is not None else {}),
+        **({"model_name": facts.model_name} if facts.model_name is not None else {}),
         "experts": None
         if experts is None
         else {
@@ -497,6 +512,7 @@ def model_facts_from(value: object) -> ModelFacts:
         dense_read_bytes=item.get("dense_read_bytes"),
         draft_max_tokens=item.get("draft_max_tokens", 0),
         draft_spec_type=item.get("draft_spec_type"),
+        model_name=item.get("model_name"),
     )
 
 

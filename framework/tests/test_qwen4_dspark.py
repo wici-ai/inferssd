@@ -11,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from test_draft_head import FLASH_SHAPE, NEVER, PAYS, Files, linux_launch, probe, touch
+from test_draft_head import FLASH_SHAPE, NEVER, PAYS, Files, asked, linux_launch, probe, touch
 from test_launch_strategy import native, resolved, strategic
 from test_strategy_inputs import EngineHost, recorded_facts
 from test_strategy_inputs import moe as moe_facts
@@ -19,6 +19,7 @@ from test_strategy_inputs import moe as moe_facts
 from inferssd.app import command as app_command
 from inferssd.launch import typed_command
 from inferssd.launch.live import LiveArtifacts
+from inferssd.launch.recorded import RecordedArtifacts
 from inferssd.launch.typed import (
     PAIRED_DRAFT_ARCHITECTURES,
     paired_draft_kind,
@@ -206,10 +207,12 @@ def test_companion_facts_exclude_lookup_tables_and_count_borrowed_weights_once(t
     target = model_facts_from(
         recorded_facts(*moe_facts("qwen4exp", layers=2, **FLASH_SHAPE), path=str(tmp_path / QWEN4))
     )
+    target = replace(target, model_name="Qwen4-35B-A3B")
     target_read = target.dense_bytes if target.dense_read_bytes is None else target.dense_read_bytes
     combined = combine_paired_facts(target, comp_facts)
     assert combined.dense_bytes == target.dense_bytes + comp_facts.dense_bytes
     assert combined.dense_read_bytes == target_read + (4096 + 256)
+    assert combined.model_name == target.model_name
     assert combined.draft_layers == 0
     assert combined.draft_max_tokens == 8
     assert combined.draft_spec_type == "draft-dspark"
@@ -273,8 +276,8 @@ def qwen4_paired_launch(
 
 
 @linux_launch
-def test_launch_strategy_compares_paired_and_mtp_and_passes_block_bound(tmp_path):
-    # DSpark beats MTP on cost -> DSpark wins and launches with its supported block bound (8),
+def test_launch_strategy_keeps_paired_drafters_and_leaves_qwen4_mtp_opt_in(tmp_path):
+    # DSpark remains automatic and launches with its supported block bound (8),
     # even when the all-accepted optimum is shorter (e.g. 5), leaving runtime length to spec_adapt.
     dspark_probe = probe([10.0, 10.2, 10.4, 10.6, 10.8, 11.0, 20.0, 30.0, 40.0], draft=1.5)
     mtp_probe = probe([10.0, 10.6, 11.2, 11.8], draft=2.0)
@@ -300,9 +303,9 @@ def test_launch_strategy_compares_paired_and_mtp_and_passes_block_bound(tmp_path
     assert native(out, spec).at("expert.source").value == (spec.model,)
     assert any("draft head: loaded;" in note for note in line["strategy"]["notes"])
 
-    # When the paired drafter's probe fails, strategy falls back to evaluating MTP.
+    # A failed paired probe must not silently enable Qwen4 MTP.
     inputs, spec, adapter, out, drafters, mtp_path = qwen4_paired_launch(
-        tmp_path / "fallback-mtp",
+        tmp_path / "failed-paired",
         [("dflash2-Qwen4-35B-A3B-Q8_0.gguf", "draft-dflash2", 8)],
         also_mtp=True,
     )
@@ -311,16 +314,10 @@ def test_launch_strategy_compares_paired_and_mtp_and_passes_block_bound(tmp_path
     result, line, _ = resolved(inputs, spec, adapter, out)
     assert result.code == 0
     argv = list(result.argv)
-    start = argv.index("--spec-type")
-    assert argv[start : start + 6] == [
-        "--spec-type",
-        "draft-mtp",
-        "--spec-draft-model",
-        mtp_path,
-        "--spec-draft-n-max",
-        "3",
-    ]
-    assert native(out, spec).at("expert.source").value == (spec.model, mtp_path)
+    assert "--spec-type" not in argv and mtp_path not in argv
+    assert native(out, spec).at("expert.source").value == (spec.model,)
+    assert any("Qwen4 MTP is opt-in" in note for note in line["strategy"]["notes"])
+    assert len(asked(result, "decode_probe")) == 1
     assert any("probe failed" in note for note in line["strategy"]["notes"])
 
     # When both DSpark and DFlash2 exist, strategy chooses by measured cost, not filename order.
@@ -349,6 +346,58 @@ def test_launch_strategy_compares_paired_and_mtp_and_passes_block_bound(tmp_path
         "--spec-draft-n-max",
         "15",
     ]
+
+
+@linux_launch
+@pytest.mark.parametrize("embedded", [False, True])
+@pytest.mark.parametrize("override", ["default", "cli", "environment"])
+def test_qwen4_mtp_requires_opt_in_even_with_a_favorable_probe(tmp_path, embedded, override):
+    inputs, spec, adapter, out, _, head = qwen4_paired_launch(
+        tmp_path, also_mtp=not embedded, measured=PAYS
+    )
+    if embedded:
+        adapter.host["model_facts"] = dict(adapter.host["model_facts"], embedded_draft_layers=1)
+    extra = ("--spec-type", "draft-mtp")
+    if head:
+        extra += ("--spec-draft-model", head)
+    if override == "cli":
+        inputs = replace(inputs, extra=extra)
+        adapter = RecordedArtifacts(inputs, adapter.host)
+    elif override == "environment":
+        env = inputs.environment + (("LLAMA_ARG_SPEC_TYPE", "draft-mtp"),)
+        if head:
+            env += (("LLAMA_ARG_MODEL_DRAFT", head),)
+        inputs = replace(inputs, environment=env)
+        adapter = RecordedArtifacts(inputs, adapter.host)
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0
+    assert not asked(result, "draft_model_facts") and not asked(result, "decode_probe")
+    if override == "default":
+        assert "--spec-type" not in result.argv
+        assert any("Qwen4 MTP is opt-in" in note for note in line["strategy"]["notes"])
+        assert native(out, spec).at("expert.source").value == (spec.model,)
+    else:
+        assert (
+            line["strategy"]["notes"][-1] == "draft head: the user configures speculative decoding"
+        )
+        if override == "cli":
+            assert tuple(result.argv[-len(extra) :]) == extra
+
+
+@linux_launch
+def test_renamed_qwen4_still_leaves_embedded_mtp_unloaded(tmp_path):
+    inputs, spec, adapter, out, _, _ = qwen4_paired_launch(tmp_path, measured=PAYS)
+    renamed = touch(tmp_path / "model.gguf")
+    adapter.host["model_facts"] = dict(
+        adapter.host["model_facts"],
+        paths=[renamed],
+        model_name="Qwen4-35B-A3B",
+        embedded_draft_layers=1,
+    )
+    result, line, _ = resolved(inputs, replace(spec, model=renamed), adapter, out)
+    assert result.code == 0 and "--spec-type" not in result.argv
+    assert any("Qwen4 MTP is opt-in" in note for note in line["strategy"]["notes"])
+    assert not asked(result, "draft_model_facts") and not asked(result, "decode_probe")
 
 
 @linux_launch
