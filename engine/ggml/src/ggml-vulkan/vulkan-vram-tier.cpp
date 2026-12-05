@@ -3893,7 +3893,10 @@ void * create_test_tier(uint64_t bytes, const tier_options * options, char * err
     }
 }
 
-bool vk_device_is_unified(int) { return false; }
+bool vk_device_is_unified(int index) {
+    ggml_backend_dev_t dev = vk_device_from_index(index);
+    return dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+}
 bool vk_attach_services(ggml_backend_t, const runtime_services *, char *, size_t) noexcept { return true; }
 void * vk_no_stream(ggml_backend_t) { return nullptr; }
 

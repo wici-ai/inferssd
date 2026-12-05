@@ -1022,7 +1022,7 @@ static void cache_prefill_read_tests(fixture_inputs & inputs, int threads, int d
                 *c = {};
                 c->vector_tokens = 1;
                 c->in_place = 1;
-                c->in_place_only = 1;
+                c->in_place_only = SSD_VRAM_IN_PLACE_PERSISTENT;
                 c->host_call_us = 0.0; // NNLS-clamped 0 must still be recognized as persistent
                 c->host_expert_us = 25.0;
             } };

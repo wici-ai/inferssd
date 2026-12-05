@@ -118,6 +118,7 @@ struct fake_uma_device {
     ggml_backend_reg         reg{};
     ggml_backend_device      device{};
     ggml_backend_buffer_type buft{};
+    enum ggml_backend_dev_type dev_type          = GGML_BACKEND_DEVICE_TYPE_IGPU;
     bool                     allow_no_res_import = false;
     bool                     disable_post_norm   = false;
     bool                     allow_host_ptr      = false;
@@ -251,13 +252,16 @@ void fake_uma_dev_mem(ggml_backend_dev_t dev, size_t * free, size_t * total) {
     *total = limit;
     *free  = used < limit ? limit - used : 0;
 }
-enum ggml_backend_dev_type fake_uma_dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_IGPU; }
+enum ggml_backend_dev_type fake_uma_dev_type(ggml_backend_dev_t dev) {
+    auto * st = dev ? static_cast<fake_uma_device *>(dev->context) : nullptr;
+    return st ? st->dev_type : GGML_BACKEND_DEVICE_TYPE_IGPU;
+}
 void fake_uma_dev_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
     auto * st = static_cast<fake_uma_device *>(dev->context);
     *props = {};
     props->name = fake_uma_dev_name(dev);
     props->description = fake_uma_dev_desc(dev);
-    props->type = GGML_BACKEND_DEVICE_TYPE_IGPU;
+    props->type = fake_uma_dev_type(dev);
     fake_uma_dev_mem(dev, &props->memory_free, &props->memory_total);
     props->caps.async = true;
     props->caps.buffer_from_host_ptr = st ? st->allow_host_ptr : false;
@@ -357,8 +361,10 @@ ggml_backend_t fake_uma_dev_init(ggml_backend_dev_t dev, const char *) {
     return new ggml_backend{ &guid, iface, dev, ctx };
 }
 void init_fake_uma_device(fake_uma_device & st, bool allow_no_res, int extra_row_delay_us = 0,
-        bool allow_host_ptr = false, size_t alignment = 32, bool expose_weight_align = false) {
+        bool allow_host_ptr = false, size_t alignment = 32, bool expose_weight_align = false,
+        enum ggml_backend_dev_type dev_type = GGML_BACKEND_DEVICE_TYPE_IGPU) {
     st = {};
+    st.dev_type = dev_type;
     st.allow_no_res_import = allow_no_res;
     st.allow_host_ptr = allow_host_ptr;
     st.expose_weight_align = expose_weight_align;
@@ -1410,7 +1416,7 @@ void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
         std::printf("UMA_WORKING_SET_PASS large=%zu small=%zu single_cap=%zu\n", large_alloc, small_alloc, tight_single);
     }
 
-    // 10. Prefill calibration & 1-token tail contract on a non-decode-host UMA device (Vulkan UMA):
+    // 10. Prefill calibration & 1-token tail contract on a non-decode-host device (discrete graph lane):
     //     1. prefill_lane_info() and host_costs2() both report vector_tokens == 1.
     //     2. Large row counts (> 16) share shader-dispatch buckets (e.g. 70 and 90 both in bucket 128), so the second
     //        pass calibrates immediately without false cold skips.
@@ -1419,11 +1425,13 @@ void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
     //     4. A mixed cold+warm pass sets engine_overhead_us explicitly so cold batch compute never leaks into overhead.
     {
         fake_uma_device dev;
-        init_fake_uma_device(dev, /*allow_no_res=*/false, /*extra_row_delay_us=*/250, /*allow_host_ptr=*/true);
+        init_fake_uma_device(dev, /*allow_no_res=*/false, /*extra_row_delay_us=*/250, /*allow_host_ptr=*/true,
+            /*alignment=*/32, /*expose_weight_align=*/false, GGML_BACKEND_DEVICE_TYPE_GPU);
         ggml_backend_t probe = ggml_backend_dev_init(&dev.device, nullptr);
         const int ord = provider->device_ordinal(probe);
         ggml_backend_free(probe);
-        if (ord < 0) { fail("synthetic prefill calibration UMA device rejected"); }
+        if (ord < 0) { fail("synthetic prefill calibration device rejected"); }
+        if (provider->device_is_unified(ord)) { fail("discrete fake device must not report unified"); }
 
         ssd::runtime_services services;
         services.gpu = provider;
@@ -1507,6 +1515,137 @@ void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
         provider->api->destroy(lane);
         std::printf("UMA_PREFILL_CAL_TAIL_PASS eng_ovh_us=%.1f raw_residual_us=%.1f\n",
             st.engine_overhead_us, leaked_without_fix);
+    }
+
+    // 11. Non-persistent UMA iGPU decode host execution (Vulkan UMA contract):
+    //     1. Reports device_is_unified == true, in_place == 1, in_place_only == SSD_VRAM_IN_PLACE_BOUNDED,
+    //        and positive decode priors (host_call_us > 0, host_expert_us < 1e6).
+    //     2. Executes 1-row unregistered weights via async worker copy into work_slots[0] (single batched graph)
+    //        with exact numerical parity and zero in-place weight hits.
+    //     3. Executes 1-row and 4-row registered weights in place without copying, calibrates decode costs, and
+    //        releases all device allocations cleanly on unregister + phase_complete.
+    {
+        fake_uma_device dev;
+        init_fake_uma_device(dev, /*allow_no_res=*/false, /*extra_row_delay_us=*/100, /*allow_host_ptr=*/true);
+        dev.track_range_lo = weights.at(0);
+        dev.track_range_hi = weights.at(4 * expert_bytes);
+        ggml_backend_t probe = ggml_backend_dev_init(&dev.device, nullptr);
+        const int ord = provider->device_ordinal(probe);
+        ggml_backend_free(probe);
+        if (ord < 0 || !provider->device_is_unified(ord)) {
+            fail("synthetic Vulkan UMA iGPU device must be accepted and report unified");
+        }
+
+        ssd::runtime_services services;
+        services.gpu = provider;
+        services.gpu_device = ord;
+        char error[512] = {};
+        void * lane = provider->settings->create(nullptr, &services, error, sizeof(error));
+        if (!lane) { fail(error); }
+        const declared_layout lay(latent, hidden, 4, { { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 } });
+        if (provider->api->declare(lane, &lay.c, error, sizeof(error))) { fail(error); }
+
+        ssd_vram_host_costs c0 = {};
+        provider->host->costs2(lane, &c0);
+        if (!c0.in_place || c0.in_place_only != SSD_VRAM_IN_PLACE_BOUNDED ||
+                !(c0.host_call_us > 0.0) || !(c0.host_expert_us > 0.0 && c0.host_expert_us < 1e6)) {
+            fail("Vulkan UMA iGPU lane must report SSD_VRAM_IN_PLACE_BOUNDED with active decode priors");
+        }
+
+        std::vector<ssd_vram_request> reqs(4);
+        std::vector<int> sl(4, -1);
+        const ssd_vram_activation act = { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f };
+
+        // 11a. Unregistered 1-row batch of 4 experts -> async worker copy into work_slots[0] in a single graph.
+        const int launches_before = dev.graph_launches;
+        if (provider->format->prepare(lane, reqs.data(), 4, sl.data(), error, sizeof(error))) { fail(error); }
+        if (provider->format->launch(lane, input.data(), size_t(latent) * sizeof(float), &act, error, sizeof(error))) { fail(error); }
+        if (!provider->host->available(lane)) { fail("Vulkan UMA decode host lane not available after launch"); }
+        std::vector<ssd_vram_host_job> jobs;
+        const float w1[4] = { 0.4f, 0.3f, 0.2f, 0.1f };
+        for (int e = 0; e < 4; ++e) {
+            const char * base = weights.at(size_t(e) * expert_bytes);
+            jobs.push_back({ e, w1[e], { base, base + up_bytes, base + 2 * up_bytes } });
+        }
+        int acc = 0;
+        if (provider->host->launch(lane, jobs.data(), int(jobs.size()), &acc, error, sizeof(error)) || !acc) {
+            fail("Vulkan UMA copied 1-row decode launch failed");
+        }
+        std::vector<float> contrib(size_t(4) * latent, 0.0f);
+        if (provider->api->finish(lane, contrib.data(), latent, error, sizeof(error))) { fail(error); }
+        if (dev.graph_launches != launches_before + 1) {
+            fail("Vulkan UMA 4-expert copied decode batch should fit in one graph launch");
+        }
+        if (dev.in_place_weights != 0) {
+            fail("unregistered Vulkan UMA decode weights must copy rather than bind in place");
+        }
+        std::vector<float> got_sum(size_t(latent), 0.0f);
+        for (int e = 0; e < 4; ++e) {
+            for (int c = 0; c < latent; ++c) { got_sum[size_t(c)] += contrib[size_t(e) * latent + size_t(c)]; }
+        }
+        std::vector<int32_t> rt1(size_t(tokens) * 4, -1);
+        std::vector<float> rw1(size_t(tokens) * 4, 0.0f);
+        for (int e = 0; e < 4; ++e) { rt1[size_t(e)] = e; rw1[size_t(e)] = w1[e]; }
+        const auto exp1_f32 = ref_pass(rt1, rw1, 4, false, false);
+        const auto exp1_q8  = ref_pass(rt1, rw1, 4, false, true);
+        compare_outputs(got_sum,
+            std::vector<float>(exp1_f32.begin(), exp1_f32.begin() + latent),
+            std::vector<float>(exp1_q8.begin(), exp1_q8.begin() + latent),
+            "vulkan-uma 1-row copied decode");
+
+        // 11b. Registered in-place 1-row and 4-row decode + rolling cost calibration.
+        if (provider->host->register_host(lane, weights.data, 4 * expert_bytes, error, sizeof(error))) { fail(error); }
+        for (int iter = 0; iter < 3; ++iter) {
+            if (provider->format->prepare(lane, reqs.data(), 4, sl.data(), error, sizeof(error))) { fail(error); }
+            if (provider->format->launch(lane, input.data(), size_t(latent) * sizeof(float), &act, error, sizeof(error))) { fail(error); }
+            if (provider->host->launch(lane, jobs.data(), int(jobs.size()), &acc, error, sizeof(error)) || !acc) {
+                fail("Vulkan UMA in-place 1-row decode launch failed");
+            }
+            if (provider->api->finish(lane, contrib.data(), latent, error, sizeof(error))) { fail(error); }
+        }
+        if (dev.in_place_weights == 0) {
+            fail("registered Vulkan UMA decode weights did not bind in place");
+        }
+        const std::vector<int32_t> m_req = { 0, 1, 2, 3,  0, 1, 2, 3,  0, 1, 2, 3,  0, 1, 2, 3 };
+        const std::vector<int32_t> m_row = { 0, 0, 0, 0,  1, 1, 1, 1,  2, 2, 2, 2,  3, 3, 3, 3 };
+        const std::vector<float>   m_w(16, 0.25f);
+        std::vector<float> m_contrib(size_t(16) * latent, 0.0f);
+        if (provider->format->prepare_rows(lane, reqs.data(), 4, 4, sl.data(), error, sizeof(error))) { fail(error); }
+        if (provider->format->launch_rows(lane, input.data(), size_t(latent) * sizeof(float),
+                m_req.data(), m_row.data(), m_w.data(), int(m_req.size()), &act, error, sizeof(error))) { fail(error); }
+        if (provider->host->launch(lane, jobs.data(), int(jobs.size()), &acc, error, sizeof(error)) || !acc) {
+            fail("Vulkan UMA in-place 4-row decode launch failed");
+        }
+        if (provider->api->finish(lane, m_contrib.data(), latent, error, sizeof(error))) { fail(error); }
+        std::vector<float> got4(size_t(4) * latent, 0.0f);
+        for (size_t k = 0; k < m_req.size(); ++k) {
+            for (int c = 0; c < latent; ++c) {
+                got4[size_t(m_row[k]) * latent + size_t(c)] += m_contrib[k * latent + size_t(c)];
+            }
+        }
+        std::vector<int32_t> rt4(size_t(tokens) * 4, -1);
+        std::vector<float> rw4(size_t(tokens) * 4, 0.0f);
+        for (int t = 0; t < 4; ++t) {
+            for (int e = 0; e < 4; ++e) { rt4[size_t(t) * 4 + size_t(e)] = e; rw4[size_t(t) * 4 + size_t(e)] = 0.25f; }
+        }
+        const auto exp4_f32 = ref_pass(rt4, rw4, 4, false, false);
+        const auto exp4_q8  = ref_pass(rt4, rw4, 4, false, true);
+        compare_outputs(got4,
+            std::vector<float>(exp4_f32.begin(), exp4_f32.begin() + 4 * latent),
+            std::vector<float>(exp4_q8.begin(), exp4_q8.begin() + 4 * latent),
+            "vulkan-uma 4-row in-place decode");
+
+        ssd_vram_host_costs c1 = {};
+        provider->host->costs2(lane, &c1);
+        if (c1.host_call_us < 0.0 || !(c1.host_expert_us > 0.0 && c1.host_expert_us < 1e6)) {
+            fail("Vulkan UMA decode calibration did not report valid finite costs");
+        }
+        if (provider->host->unregister_host(lane, weights.data, error, sizeof(error))) { fail(error); }
+        if (provider->elastic->phase_complete(lane, 1, error, sizeof(error))) { fail(error); }
+        if (dev.allocated_mem != 0) { fail("Vulkan UMA decode leaked device working memory"); }
+        provider->api->destroy(lane);
+        std::printf("UMA_VULKAN_DECODE_HOST_PASS call_us=%.1f expert_us=%.1f in_place=%d\n",
+            c1.host_call_us, c1.host_expert_us, dev.in_place_weights);
     }
 }
 } // namespace
@@ -1875,10 +2014,10 @@ int main() {
             const ssd_vram_activation dec_situ = { SSD_VRAM_ACTIVATION_SITU, beta, linear_beta, 0.0f };
             run_decode_one(dec_situ, "decode 1-row copied situ", false);
 
-            // Persistent in-place registration + multi-row speculative decode (4 rows, mixed 1..4 routes/expert,
-            // duplicate expert on same input row, two separate host_launch batches, CPU-kept experts preserved).
-            if (provider->host->register_host(lane, weights.data, weights.bytes, error, sizeof(error))) { fail(error); }
-            run_decode_one(dec_swiglu, "decode 1-row in-place swiglu", true);
+            // In-place registration (when supported by the driver) + multi-row speculative decode (4 rows, mixed
+            // 1..4 routes/expert, duplicate expert on same input row, two separate host_launch batches, CPU-kept preserved).
+            const bool registered = provider->host->register_host(lane, weights.data, weights.bytes, error, sizeof(error)) == 0;
+            run_decode_one(dec_swiglu, registered ? "decode 1-row in-place swiglu" : "decode 1-row copied swiglu repeat", true);
 
             const std::vector<int32_t> m_req = { 0, 1, 2, 7,   0, 1, 3, 6,   0, 3, 3, 4,   0, 1, 2, 5 };
             const std::vector<int32_t> m_row = { 0, 0, 0, 0,   1, 1, 1, 1,   2, 2, 2, 2,   3, 3, 3, 3 };
@@ -1938,8 +2077,9 @@ int main() {
             if (provider->prefill->transient_available(lane)) {
                 fail("decode working memory must not mark prefill pass ready");
             }
-            if (provider->host->unregister_host(lane, weights.data, error, sizeof(error))) { fail(error); }
-            std::printf("DECODE_HOST_PASS call_us=%.1f expert_us=%.1f\n", dec_costs.host_call_us, dec_costs.host_expert_us);
+            if (registered && provider->host->unregister_host(lane, weights.data, error, sizeof(error))) { fail(error); }
+            std::printf("DECODE_HOST_PASS call_us=%.1f expert_us=%.1f in_place=%d\n",
+                dec_costs.host_call_us, dec_costs.host_expert_us, int(registered));
         }
     }
     provider->api->destroy(lane);

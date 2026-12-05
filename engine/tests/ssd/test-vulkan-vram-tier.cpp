@@ -133,16 +133,37 @@ int main() {
     const ssd::gpu::provider_v1 * provider = nullptr;
     ggml_backend_dev_t device = nullptr;
     int ordinal = -1;
-    for (size_t r = 0; r < ggml_backend_reg_count() && !provider; ++r) {
+    int unified_checked = 0;
+    for (size_t r = 0; r < ggml_backend_reg_count(); ++r) {
         ggml_backend_reg_t reg = ggml_backend_reg_get(r);
         const auto get_dev = reinterpret_cast<ssd::gpu::get_dev_provider_v1>(
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_provider_v1"));
         if (!get_dev) { continue; }
+        const bool is_vk_reg = std::strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0;
         for (size_t d = 0; d < ggml_backend_reg_dev_count(reg); ++d) {
             ggml_backend_dev_t cand = ggml_backend_reg_dev_get(reg, d);
-            if (ggml_backend_dev_type(cand) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+            const auto dev_type = ggml_backend_dev_type(cand);
             const ssd::gpu::provider_v1 * p = get_dev(cand);
-            if (!p || !p->residency || !p->format || !p->prefill || !p->elastic || !p->deferred || !p->testing) {
+            if (!p) { continue; }
+            if (is_vk_reg && (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+                ggml_backend_t check_be = ggml_backend_dev_init(cand, nullptr);
+                if (check_be) {
+                    const int ord = p->device_ordinal(check_be);
+                    ggml_backend_free(check_be);
+                    if (ord >= 0) {
+                        const bool want_unified = dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+                        if (p->device_is_unified(ord) != want_unified) {
+                            fail("Vulkan provider device_is_unified mismatch for device type");
+                        }
+                        if (p->device_is_unified(-1) || p->device_is_unified(9999)) {
+                            fail("Vulkan provider device_is_unified must return false for invalid ordinals");
+                        }
+                        ++unified_checked;
+                    }
+                }
+            }
+            if (provider || dev_type != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+            if (!p->residency || !p->format || !p->prefill || !p->elastic || !p->deferred || !p->testing) {
                 continue;
             }
             ggml_backend_t backend = ggml_backend_dev_init(cand, nullptr);
@@ -150,12 +171,23 @@ int main() {
             const int ord = p->device_ordinal(backend);
             ggml_backend_free(backend);
             if (ord >= 0 && !p->device_is_unified(ord)) {
+                if (is_vk_reg) {
+                    // Verify vulkan_vram_tier_provider's vk_device_is_unified matches every Vulkan device ordinal.
+                    for (size_t k = 0; k < ggml_backend_reg_dev_count(reg); ++k) {
+                        const bool want = ggml_backend_dev_type(ggml_backend_reg_dev_get(reg, k)) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+                        if (p->device_is_unified(int(k)) != want) {
+                            fail("vk_device_is_unified disagreed with Vulkan device type");
+                        }
+                    }
+                }
                 provider = p;
                 device = cand;
                 ordinal = ord;
-                break;
             }
         }
+    }
+    if (unified_checked > 0) {
+        std::printf("VULKAN_UNIFIED_CHECK_PASS devices=%d\n", unified_checked);
     }
     if (!provider) {
         std::printf("VULKAN_VRAM_TIER_SKIP no discrete Vulkan GPU available\n");

@@ -583,8 +583,37 @@ def link_rates(
     characteristics: Characteristics, runtime: RuntimeFacts
 ) -> tuple[dict[str, float], str]:
     """Pinned and pageable host-to-device rates in GB/s at the largest measured copy."""
+    tier = tier_backends(runtime.gpu_backends, characteristics)
+    if not tier:
+        backends = engine_gpu_backends(runtime.gpu_backends, characteristics)
+        hard_gpus = characteristics["identity"]["hard"]["gpus"]
+        lane_gpus = [gpu for gpu in hard_gpus if gpu["backend"] in backends]
+        if len(hard_gpus) == 1 and len(lane_gpus) == 1:
+            lane_gpu = lane_gpus[0]
+            if lane_gpu.get("vram_bytes", 0) == 0 or characteristics["memory"].get("unified"):
+                return {}, f"{lane_gpu['name']} shares host memory: no copy over a link"
+            return (
+                {},
+                f"{lane_gpu['name']} runs on {lane_gpu['backend']}: "
+                "link rates are calibrated at runtime",
+            )
+        if (
+            not hard_gpus
+            and characteristics["memory"].get("unified")
+            and (
+                "Metal" in backends
+                or (
+                    runtime.gpu_backends is None
+                    and characteristics["identity"]["hard"]["platform"] == "darwin"
+                )
+            )
+        ):
+            return {}, "the GPU shares host memory: no copy over a link"
+        if backends:
+            names = "/".join(sorted(backends))
+            return {}, f"{names} link rates are calibrated at runtime"
     present = tier_gpus(runtime, characteristics)
-    names = "/".join(tier_backends(runtime.gpu_backends, characteristics)) or "tier"
+    names = "/".join(tier) or "tier"
     if present is None:
         return {}, f"the {names} GPUs could not be read now"
     if len(present) != 1:

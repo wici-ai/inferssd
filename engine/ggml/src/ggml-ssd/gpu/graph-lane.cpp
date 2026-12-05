@@ -921,22 +921,42 @@ struct lane {
         return align_up(bytes, work_alignment);
     }
     double decode_prior_expert_us() const {
-        // Conservative unified-memory read prior (~200 GB/s = 5 us/MB); do not reuse prefill's last_fixed_us because
-        // short tail prefill passes have no call_us intercept and absorb command-buffer overhead into last_fixed_us.
-        return std::max(10.0, double(largest_expert) / 1e6 * 5.0);
+        // Conservative unified-memory read prior (Metal ~200 GB/s = 5 us/MB; Vulkan UMA iGPU ~83 GB/s = 12 us/MB);
+        // do not reuse prefill's last_fixed_us because short tail prefill passes have no call_us intercept and
+        // absorb command-buffer overhead into last_fixed_us.
+        const double us_per_mb = import_no_res != nullptr ? 5.0 : 12.0;
+        return std::max(10.0, double(largest_expert) / 1e6 * us_per_mb);
     }
-    size_t decode_work_needed(int rows, size_t max_experts) const {
+    size_t decode_work_needed(int rows, size_t max_experts, size_t copy_experts) const {
         const size_t rows_cap = size_t(std::max(64, rows));
         const size_t experts_cap = std::max<size_t>(32, max_experts);
         const size_t padding = experts_cap * tensors_per_expert * std::max<size_t>(tensor_alignment, 64);
-        const size_t bytes = rows_cap * row_bytes() + size_t(2) * largest_expert + padding;
+        const size_t bytes = rows_cap * row_bytes() + copy_experts * largest_expert + padding;
         return align_up(bytes, work_alignment);
     }
     void ensure_decode_work(int rows, size_t max_experts) {
         decode_work_ready = false;
         if (!decode_host_enabled || !format_known || !usable || !largest_expert || rows <= 0) { return; }
+        // Persistent zero-residency backends (Metal) almost never copy weights into work_slots[0], so 2 experts
+        // of copy headroom suffices. Non-persistent UMA backends (Vulkan) may copy several unimported RAM experts
+        // in one decode batch; size work_slots[0] to pack up to 8 experts (capped at ~96 MiB of weight copies)
+        // so a whole layer's GPU batch launches in a single graph, falling back to 2 experts if memory is tight.
+        const size_t target_copy = import_no_res != nullptr
+            ? size_t(2)
+            : std::min<size_t>(std::max<size_t>(2, max_experts),
+                  std::min<size_t>(8, std::max<size_t>(2, (size_t(96) << 20) / std::max<size_t>(1, largest_expert))));
+        const size_t target_bytes = decode_work_needed(rows, max_experts, target_copy);
+        const size_t min_bytes = decode_work_needed(rows, max_experts, 2);
         try {
-            work_slots[0].alloc(device, import_no_res, host, decode_work_needed(rows, max_experts));
+            try {
+                work_slots[0].alloc(device, import_no_res, host, target_bytes);
+            } catch (const std::exception &) {
+                if (min_bytes < target_bytes) {
+                    work_slots[0].alloc(device, import_no_res, host, min_bytes);
+                } else {
+                    throw;
+                }
+            }
             decode_work_ready = true;
         } catch (const std::exception & e) {
             GGML_LOG_INFO("[graph_lane] decode stays on the CPU: %s\n", e.what());
@@ -2289,15 +2309,32 @@ struct lane {
                 } guard{this, handed_off};
                 auto items = prepare_decode_items(jobs, size_t(count));
                 if (!items.empty()) {
-                    inflight_decode local;
-                    submit_decode_subbatch(items, 0, local);
-                    local.items = std::move(items);
-                    {
-                        std::lock_guard<std::mutex> lock(work_mutex);
-                        decode_inflight = std::move(local);
-                        handed_off = true;
+                    bool needs_copy = false;
+                    for (const auto & item : items) {
+                        if (item.copy_bytes > 0) { needs_copy = true; break; }
                     }
-                    work_cv.notify_one();
+                    if (needs_copy) {
+                        // Weight copies into work_slots[0] take ~50-100 us per expert on non-persistent UMA backends
+                        // (Vulkan); run them and the graph submit on the worker thread so the CPU sink starts its
+                        // experts immediately in parallel.
+                        {
+                            std::lock_guard<std::mutex> lock(work_mutex);
+                            decode_queue.push_front({ std::vector<ssd_vram_host_job>(jobs, jobs + count) });
+                            worker_busy = false;
+                            handed_off = true;
+                        }
+                        work_cv.notify_one();
+                    } else {
+                        inflight_decode local;
+                        submit_decode_subbatch(items, 0, local);
+                        local.items = std::move(items);
+                        {
+                            std::lock_guard<std::mutex> lock(work_mutex);
+                            decode_inflight = std::move(local);
+                            handed_off = true;
+                        }
+                        work_cv.notify_one();
+                    }
                 }
             } else {
                 work_cv.notify_one();
@@ -2353,6 +2390,40 @@ int device_ordinal(ggml_backend_t backend) {
     return int(devices.size()) - 1;
 }
 
+// Whether a device can run decode host-GPU jobs via work_slots[0] without resident VRAM caching:
+// - Metal (import_no_res != nullptr): zero-residency persistent host imports;
+// - Vulkan / UMA integrated GPUs (shares_host_memory): either host-accessible unified buffers or
+//   device buffer_from_host_ptr (VK_EXT_external_memory_host).
+bool can_decode_host(ggml_backend_dev_t device, lane::import_fn import_no_res) {
+    if (import_no_res != nullptr) { return true; }
+    if (!shares_host_memory(device)) { return false; }
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(device);
+    if (buft && ggml_backend_buft_is_host_accessible(buft)) { return true; }
+    ggml_backend_dev_props props = {};
+    ggml_backend_dev_get_props(device, &props);
+    if (props.caps.buffer_from_host_ptr) { return true; }
+    // Backends such as Vulkan may implement buffer_from_host_ptr (VK_EXT_external_memory_host) while leaving
+    // props.caps.buffer_from_host_ptr false to avoid generic mmap weight imports; probe one aligned block.
+    const size_t page = ssd::platform::page_size();
+    const size_t probe_bytes = std::max<size_t>(page, work_alignment);
+    const size_t pad = work_alignment > page ? work_alignment : 0;
+    const size_t map_bytes = probe_bytes + pad;
+    void * raw = ssd::platform::arena_reserve(map_bytes, nullptr, 0);
+    if (!raw) { return false; }
+    const uintptr_t aligned = (uintptr_t(raw) + work_alignment - 1) & ~(uintptr_t(work_alignment) - 1);
+    void * mem = reinterpret_cast<void *>(aligned);
+    bool ok = false;
+    if (ssd::platform::arena_commit(mem, probe_bytes)) {
+        ggml_backend_buffer_t buf = ggml_backend_dev_buffer_from_host_ptr(device, mem, probe_bytes, probe_bytes);
+        if (buf) {
+            ggml_backend_buffer_free(buf);
+            ok = true;
+        }
+    }
+    ssd::platform::arena_release(raw, map_bytes);
+    return ok;
+}
+
 void * create_lane(const settings::snapshot *, const runtime_services * services, char * error, size_t error_size) noexcept {
     try {
         ggml_backend_dev_t device;
@@ -2371,9 +2442,7 @@ void * create_lane(const settings::snapshot *, const runtime_services * services
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_buffer_from_host_ptr")) : nullptr;
         created->weight_align = reg ? reinterpret_cast<lane::weight_align_fn>(
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_weight_alignment")) : nullptr;
-        // Enable decode host-GPU execution only on backends supporting zero-residency persistent host imports (Metal).
-        // Backends where host imports consume device heap / residency budget keep decode on the CPU.
-        created->decode_host_enabled = created->import_no_res != nullptr;
+        created->decode_host_enabled = can_decode_host(device, created->import_no_res);
         // Its own backend: the lane's worker runs while the context's graph waits for the sink.
         created->backend = ggml_backend_dev_init(device, nullptr);
         if (!created->backend) { throw std::runtime_error("the GPU lane cannot open its device"); }
@@ -2545,8 +2614,8 @@ void host_costs2(void * context, ssd_vram_host_costs * costs) {
     *costs = {};
     costs->vector_tokens = 1;
     costs->in_place = 1;
-    costs->in_place_only = 1;
     auto & l = *self(context);
+    costs->in_place_only = l.import_no_res != nullptr ? SSD_VRAM_IN_PLACE_PERSISTENT : SSD_VRAM_IN_PLACE_BOUNDED;
     if (l.decode_host_enabled) {
         std::lock_guard<std::mutex> lock(l.costs_mutex);
         costs->host_call_us = l.decode_costs_measured ? l.decode_call_us : 200.0;
