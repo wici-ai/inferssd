@@ -1007,6 +1007,10 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
     struct term { double fixed = 0, cell = 0, room = 0; };
     term host;
     host.room = double(measured.value.surplus());
+    // For SSD-backed KV spill, staging one layer and decode's mask row is working scratch the context needs,
+    // not an optional cache: bound it by this process's own envelope rather than transient system-wide
+    // available memory above the floor, which other processes or page cache can push to 0 at model load.
+    const double host_ssd_room = double(measured.value.envelope_surplus());
     std::map<ggml_backend_dev_t, term> devices;
     for (const auto & [buft, bytes] : large) {
         const double at_small = small.count(buft) ? double(small.at(buft)) : 0.0;
@@ -1061,6 +1065,9 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
     }
     LLAMA_LOG_INFO("%s: %u cells of the trained %u fit: host %.0f + %.4f MiB a cell in %.0f MiB",
             __func__, n, n_train, host.fixed/1048576.0, host.cell/1048576.0, host.room/1048576.0);
+    if (!spill_directory.empty() && host_ssd_room > host.room) {
+        LLAMA_LOG_CONT(" (envelope %.0f MiB)", host_ssd_room/1048576.0);
+    }
     for (const auto & device : devices) {
         LLAMA_LOG_CONT(", %s %.0f + %.4f MiB a cell in %.0f MiB", ggml_backend_dev_name(device.first),
                 device.second.fixed/1048576.0, device.second.cell/1048576.0, device.second.room/1048576.0);
@@ -1081,7 +1088,7 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
     }
     const bool can_host_spill = has_discrete_gpu && host_buft != nullptr;
 
-    if ((can_host_spill || !spill_directory.empty()) && can_grow && can_spill && fits(n)) {
+    if ((can_host_spill || !spill_directory.empty()) && can_grow && can_spill) {
         std::filesystem::space_info disk{};
         double small_bytes = 0;
         double large_bytes = 0;
@@ -1140,19 +1147,20 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
                 return false;
             }
             const double mask = double(logical)*sizeof(float);
-            double host_scratch = host.fixed + mask;
+            double host_scratch = std::max(0.0, host.fixed) + mask;
             for (const auto & [dev, bytes] : staging) {
                 const double layer = double(bytes)*logical/n_train;
-                const double dev_fixed = devices.count(dev) ? devices.at(dev).fixed : 0.0;
+                const double dev_fixed = devices.count(dev) ? std::max(0.0, devices.at(dev).fixed) : 0.0;
                 if (dev_fixed + layer + mask > device_room(dev)) { return false; }
                 if (ssd::gpu::shares_host_memory(dev)) { host_scratch += layer + mask; }
             }
-            const double backing = small_bytes + (large_bytes - small_bytes)*(logical - step)/(n_train - step);
-            return host_scratch <= host.room && backing <= double(disk.available);
+            const double backing = std::max(0.0,
+                    small_bytes + (large_bytes - small_bytes)*(double(logical) - double(step))/double(n_train - step));
+            return host_scratch <= host_ssd_room && backing <= double(disk.available);
         };
 
         const uint32_t target = std::min(cparams.n_ctx, fit_requested && backend_limit < cparams.n_ctx_seq ? fit_limit : n_train);
-        uint32_t logical = target;
+        uint32_t logical = target > step ? target : n;
         while (logical > n && !host_spill_fits(logical) && !ssd_spill_fits(logical)) {
             logical = logical > step ? logical - step : 0;
         }

@@ -8,14 +8,20 @@
 // 6. Scheduler graph execution over mixed resident + host-spilled + SSD-spilled layers.
 // 7. Shared spill budget across two sub-caches (hot indexer + bulky attention) and teardown accounting.
 // 8. Real discrete GPU hardware path (when a growable non-host GPU backend such as CUDA is present).
+// 9. End-to-end fit_context SSD spill admission when transient system surplus is 0 (!fits(8192)).
 
+#include "llama-context.h"
 #include "llama-kv-cache.h"
 #include "llama-model.h"
+#include "llama-model-saver.h"
+#include "llama-ssd.h"
+#include "llama.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
+#include "gguf.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -741,6 +747,285 @@ bool test_real_gpu_three_tier_and_graph(ggml_backend_t cpu, ggml_backend_dev_t g
     return ok;
 }
 
+// A fake GPU device (either unified IGPU or discrete GPU) backed by CPU execution and growable buffers,
+// with configurable reported free VRAM for end-to-end llama_context::fit_context tests.
+struct fake_fit_gpu {
+    std::string name;
+    enum ggml_backend_dev_type type = GGML_BACKEND_DEVICE_TYPE_IGPU;
+    size_t free_vram  = size_t(256) << 20;
+    size_t total_vram = size_t(256) << 20;
+
+    ggml_backend_buffer_type buft          = {};
+    ggml_backend_buffer_type growable_buft = {};
+    ggml_backend_reg         reg           = {};
+    ggml_backend_device      device        = {};
+
+    ggml_backend_dev_t cpu_dev = nullptr;
+    ggml_backend_reg_t cpu_reg = nullptr;
+
+    static bool (*s_cpu_set_committed)(ggml_backend_buffer_t, size_t);
+    static size_t (*s_cpu_get_committed)(ggml_backend_buffer_t);
+
+    static fake_fit_gpu * from_dev(ggml_backend_dev_t dev) { return static_cast<fake_fit_gpu *>(dev->context); }
+    static fake_fit_gpu * from_reg(ggml_backend_reg_t reg) { return static_cast<fake_fit_gpu *>(reg->context); }
+
+    static bool is_host_false(ggml_backend_buffer_type_t) { return false; }
+    static const char * dev_name(ggml_backend_dev_t dev) { return from_dev(dev)->name.c_str(); }
+    static const char * dev_desc(ggml_backend_dev_t dev) { return from_dev(dev)->name.c_str(); }
+    static enum ggml_backend_dev_type dev_type(ggml_backend_dev_t dev) { return from_dev(dev)->type; }
+    static void dev_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
+        auto * self = from_dev(dev);
+        *free  = self->free_vram;
+        *total = self->total_vram;
+    }
+    static void dev_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
+        *props = {};
+        props->name        = dev_name(dev);
+        props->description = dev_desc(dev);
+        props->type        = dev_type(dev);
+        dev_memory(dev, &props->memory_free, &props->memory_total);
+    }
+    static ggml_backend_t dev_init_backend(ggml_backend_dev_t dev, const char *) {
+        ggml_backend_t b = ggml_backend_cpu_init();
+        if (b) { b->device = dev; }
+        return b;
+    }
+    static ggml_backend_buffer_type_t dev_get_buft(ggml_backend_dev_t dev) { return &from_dev(dev)->buft; }
+    static bool dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t b) {
+        auto * self = from_dev(dev);
+        return b == &self->buft || b == &self->growable_buft;
+    }
+    static bool dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+        return from_dev(dev)->cpu_dev->iface.supports_op(from_dev(dev)->cpu_dev, op);
+    }
+    static bool dev_offload_op(ggml_backend_dev_t, const ggml_tensor *) { return true; }
+    static size_t reg_dev_count(ggml_backend_reg_t) { return 1; }
+    static ggml_backend_dev_t reg_dev_get(ggml_backend_reg_t reg, size_t idx) {
+        return idx == 0 ? &from_reg(reg)->device : nullptr;
+    }
+    static const char * reg_name(ggml_backend_reg_t reg) { return from_reg(reg)->name.c_str(); }
+    static ggml_backend_buffer_type_t get_growable_buft(ggml_backend_dev_t dev) {
+        return &from_dev(dev)->growable_buft;
+    }
+    static bool set_committed(ggml_backend_buffer_t buf, size_t bytes) {
+        return s_cpu_set_committed ? s_cpu_set_committed(buf, bytes) : false;
+    }
+    static size_t get_committed(ggml_backend_buffer_t buf) {
+        return s_cpu_get_committed ? s_cpu_get_committed(buf) : 0;
+    }
+    static void * reg_get_proc_address(ggml_backend_reg_t, const char * proc) {
+        if (std::strcmp(proc, "ggml_backend_dev_buffer_type_growable") == 0) {
+            return reinterpret_cast<void *>(&get_growable_buft);
+        }
+        if (std::strcmp(proc, "ggml_backend_buffer_set_committed") == 0) {
+            return reinterpret_cast<void *>(&set_committed);
+        }
+        if (std::strcmp(proc, "ggml_backend_buffer_get_committed") == 0) {
+            return reinterpret_cast<void *>(&get_committed);
+        }
+        return nullptr;
+    }
+
+    fake_fit_gpu(std::string dev_name_in, enum ggml_backend_dev_type dev_type_in, size_t free_bytes, size_t total_bytes)
+        : name(std::move(dev_name_in)), type(dev_type_in), free_vram(free_bytes), total_vram(total_bytes) {
+        cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
+        ggml_backend_buffer_type_t cpu_growable = llama_kv_growable_buft(cpu_dev);
+        if (cpu_growable && !s_cpu_set_committed) {
+            s_cpu_set_committed = reinterpret_cast<bool (*)(ggml_backend_buffer_t, size_t)>(
+                ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_buffer_set_committed"));
+            s_cpu_get_committed = reinterpret_cast<size_t (*)(ggml_backend_buffer_t)>(
+                ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_buffer_get_committed"));
+        }
+
+        buft = *ggml_backend_cpu_buffer_type();
+        buft.iface.is_host = is_host_false;
+        buft.device = &device;
+
+        growable_buft = *cpu_growable;
+        growable_buft.iface.is_host = is_host_false;
+        growable_buft.device = &device;
+
+        reg = *cpu_reg;
+        reg.iface.get_name         = reg_name;
+        reg.iface.get_device_count = reg_dev_count;
+        reg.iface.get_device       = reg_dev_get;
+        reg.iface.get_proc_address = reg_get_proc_address;
+        reg.context = this;
+
+        device = *cpu_dev;
+        device.reg                   = &reg;
+        device.context               = this;
+        device.iface.get_name        = dev_name;
+        device.iface.get_description = dev_desc;
+        device.iface.get_memory      = dev_memory;
+        device.iface.get_type        = dev_type;
+        device.iface.get_props       = dev_props;
+        device.iface.init_backend    = dev_init_backend;
+        device.iface.get_buffer_type = dev_get_buft;
+        device.iface.supports_buft   = dev_supports_buft;
+        device.iface.supports_op     = dev_supports_op;
+        device.iface.offload_op      = dev_offload_op;
+    }
+};
+
+bool (*fake_fit_gpu::s_cpu_set_committed)(ggml_backend_buffer_t, size_t) = nullptr;
+size_t (*fake_fit_gpu::s_cpu_get_committed)(ggml_backend_buffer_t) = nullptr;
+
+void zero_init_tensor(ggml_tensor * t, void *) {
+    const size_t nbytes = ggml_nbytes(t);
+    std::vector<uint8_t> zeros(nbytes, 0);
+    ggml_backend_tensor_set(t, zeros.data(), 0, nbytes);
+}
+
+std::unique_ptr<llama_model, decltype(&llama_model_free)> make_real_tiny_llama(
+        ggml_backend_dev_t dev, uint32_t layers_count, uint32_t n_ctx_train) {
+    // n_head_kv=2, head_dim=64, F16 K+V -> 512 B/cell/layer (16 MiB/layer at 32768 cells).
+    gguf_context_ptr gguf(gguf_init_empty());
+    llama_model_saver ms(LLM_ARCH_LLAMA, gguf.get());
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_LLAMA));
+    ms.add_kv(LLM_KV_VOCAB_SIZE,                  uint32_t(64));
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,              n_ctx_train);
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            uint32_t(128));
+    ms.add_kv(LLM_KV_BLOCK_COUNT,                 layers_count);
+    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         uint32_t(192));
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        uint32_t(2));
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     uint32_t(2));
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+    ms.add_kv(LLM_KV_TOKENIZER_MODEL,             "no_vocab");
+
+    llama_model_params mparams = llama_model_default_params();
+    ggml_backend_dev_t devs[2] = { dev, nullptr };
+    mparams.devices = devs;
+    mparams.n_gpu_layers = 999;
+
+    return std::unique_ptr<llama_model, decltype(&llama_model_free)>(
+        llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mparams),
+        llama_model_free);
+}
+
+// Test 9: End-to-end fit_context SSD KV spill admission when transient system surplus is 0 (!fits(8192)).
+bool test_fit_context_ssd_spill_under_system_pressure(const std::filesystem::path & directory) {
+    constexpr uint32_t n_train = 32768;
+    bool ok = true;
+
+    auto make_opts = [&](bool with_spill, bool force_zero_surplus) {
+        char err[256] = {};
+        std::string spill_json = "[\"" + directory.u8string() + "\"]";
+        std::vector<llama_ssd_override> ovs;
+        if (with_spill) {
+            ovs.push_back({ "kv.spill_directory", spill_json.c_str() });
+        }
+        if (force_zero_surplus) {
+            // Setting host.headroom_mib to 1 TiB pushes the system term's floor above available memory so
+            // measured.surplus() == 0 (!fits(8192)), while leaving the process envelope reserve unchanged.
+            ovs.push_back({ "host.headroom_mib", "1048576" });
+        }
+        return std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)>(
+            llama_ssd_options_create(nullptr, ovs.empty() ? nullptr : ovs.data(), ovs.size(), nullptr, err, sizeof(err)),
+            llama_ssd_options_free);
+    };
+
+    auto base_cparams = [](const llama_ssd_options * opts) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_batch         = 512;
+        cp.n_ubatch        = 512;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        cp.ssd_options     = opts;
+        return cp;
+    };
+
+    // 9a. Unified-memory GPU + transient system_surplus == 0 + kv.spill_directory:
+    //     must admit full n_ctx_train (32768) via SSD KV spill instead of clamping to 8192,
+    //     and growing past 8192 must spill cleanly to SSD with host_limit == 0.
+    {
+        fake_fit_gpu igpu("FakeUnifiedGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(256) << 20, size_t(256) << 20);
+        auto model = make_real_tiny_llama(&igpu.device, 4, n_train);
+        auto opts  = make_opts(/*with_spill=*/true, /*force_zero_surplus=*/true);
+        ok = require(model != nullptr && opts != nullptr, "9a: unified model and SSD options created") && ok;
+        if (model && opts) {
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), base_cparams(opts.get())), llama_free);
+            ok = require(ctx != nullptr, "9a: context created under system_surplus == 0 with spill dir") && ok;
+            if (ctx) {
+                ok = require(llama_n_ctx(ctx.get()) == n_train,
+                             "9a: fit_context admitted full trained context (32768) via SSD spill") && ok;
+                auto * kv = dynamic_cast<llama_kv_cache *>(ctx->get_memory());
+                ok = require(kv != nullptr, "9a: context memory is llama_kv_cache") && ok;
+                if (kv) {
+                    ok = require(kv->grow_cells(16384) && kv->get_size() == 16384,
+                                 "9a: KV cache grew past 8192 cells") && ok;
+                    ok = require(kv->has_ssd_backing() &&
+                                 kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::SSD) == 4,
+                                 "9a: all layers spilled to SSD when host_limit == 0") && ok;
+                }
+            }
+        }
+    }
+
+    // 9b. Same unified-memory GPU + transient system_surplus == 0 WITHOUT kv.spill_directory:
+    //     must still clamp conservatively to 8192.
+    {
+        fake_fit_gpu igpu("FakeUnifiedGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(256) << 20, size_t(256) << 20);
+        auto model = make_real_tiny_llama(&igpu.device, 4, n_train);
+        auto opts  = make_opts(/*with_spill=*/false, /*force_zero_surplus=*/true);
+        ok = require(model != nullptr && opts != nullptr, "9b: unified model and no-spill SSD options created") && ok;
+        if (model && opts) {
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), base_cparams(opts.get())), llama_free);
+            ok = require(ctx != nullptr, "9b: context created without spill dir") && ok;
+            if (ctx) {
+                ok = require(llama_n_ctx(ctx.get()) == 8192,
+                             "9b: without spill dir, fit_context still clamps to 8192") && ok;
+            }
+        }
+    }
+
+    // 9c. Unified-memory GPU + transient system_surplus == 0 + kv.spill_directory + tight device staging room:
+    //     12 MiB fits single-layer staging + mask at 16384 (~8.06 MiB) but NOT at 32768 (~16.13 MiB).
+    {
+        fake_fit_gpu igpu("FakeTightUnifiedGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(12) << 20, size_t(256) << 20);
+        auto model = make_real_tiny_llama(&igpu.device, 4, n_train);
+        auto opts  = make_opts(/*with_spill=*/true, /*force_zero_surplus=*/true);
+        ok = require(model != nullptr && opts != nullptr, "9c: tight unified model and SSD options created") && ok;
+        if (model && opts) {
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), base_cparams(opts.get())), llama_free);
+            ok = require(ctx != nullptr, "9c: context created with tight device staging room") && ok;
+            if (ctx) {
+                ok = require(llama_n_ctx(ctx.get()) == 16384,
+                             "9c: device staging room still caps logical context at 16384") && ok;
+            }
+        }
+    }
+
+    // 9d. Discrete GPU where device_room (24 MiB) < all 8 layers at 8192 cells (32 MiB, so !fits(8192) on device),
+    //     yet holds 1-layer staging + mask at 32768 cells (~16.13 MiB), with kv.spill_directory:
+    //     must still admit 32768 via SSD KV spill instead of skipping spill on !fits(8192).
+    {
+        fake_fit_gpu dgpu("FakeTightDiscreteGPU", GGML_BACKEND_DEVICE_TYPE_GPU, size_t(24) << 20, size_t(256) << 20);
+        auto model = make_real_tiny_llama(&dgpu.device, 8, n_train);
+        auto opts  = make_opts(/*with_spill=*/true, /*force_zero_surplus=*/false);
+        ok = require(model != nullptr && opts != nullptr, "9d: discrete model and SSD options created") && ok;
+        if (model && opts) {
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), base_cparams(opts.get())), llama_free);
+            ok = require(ctx != nullptr, "9d: discrete context created when !fits(8192) on device") && ok;
+            if (ctx) {
+                ok = require(llama_n_ctx(ctx.get()) == n_train,
+                             "9d: discrete GPU with tight VRAM still admits 32768 via SSD spill") && ok;
+            }
+        }
+    }
+
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -767,6 +1052,7 @@ int main() {
         ok = test_reused_layer_priority(directory) && ok;
         ok = test_mixed_tier_scheduler_graph(cpu, gpu, directory) && ok;
         ok = test_shared_multi_cache_budget(cpu, gpu, directory) && ok;
+        ok = test_fit_context_ssd_spill_under_system_pressure(directory) && ok;
         for (size_t i = 0; i < ggml_backend_dev_count() && ok; ++i) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(i);
             if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {

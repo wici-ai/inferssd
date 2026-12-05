@@ -40,6 +40,14 @@ struct room {
         if (system) { value = std::min(value, system_surplus); }
         return value;
     }
+    // What this process's own envelope leaves (keeping the reserve free), ignoring transient system-wide
+    // memory pressure above the floor. On an unbounded host with no finite envelope (Linux without a cgroup
+    // memory.max), falls back to available memory; when the envelope is unreadable, falls back to surplus().
+    [[nodiscard]] uint64_t envelope_surplus() const noexcept {
+        if (cgroup != room_unreadable) { return cgroup_surplus; }
+        if (limits == room_ok && system) { return available; }
+        return surplus();
+    }
     // The limits themselves: room_ok when every finite limit holds `extra` (also when none applies), room_pressure
     // with what the tightest one lacks, room_unreadable when a limit that applies cannot be read.
     room_state limits = room_unreadable;

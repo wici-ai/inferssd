@@ -857,6 +857,65 @@ static void homes_device_held_and_reclaimer() {
     dt.cancel();
 }
 
+static void envelope_surplus_terms() {
+    // Direct truth-table checks on room::envelope_surplus():
+    {
+        // Finite envelope has ample room, but transient system pressure pushes surplus() to 0.
+        room r;
+        r.cgroup = room_ok; r.cgroup_surplus = 10 * GiB; r.limits = room_ok;
+        r.system = true; r.available = 200 * MiB; r.floor = 512 * MiB;
+        r.system_shortage = 312 * MiB; r.system_surplus = 0;
+        require(r.surplus() == 0, "envelope_surplus: expected surplus() == 0 under system shortage");
+        require(r.envelope_surplus() == 10 * GiB, "envelope_surplus: must keep finite cgroup_surplus under system pressure");
+    }
+    {
+        // Finite envelope exhausted (e.g. tight host.budget_mib or cgroup memory.max): must return 0 even with ample system RAM.
+        room r;
+        r.cgroup = room_pressure; r.cgroup_shortage = 128 * MiB; r.cgroup_surplus = 0; r.limits = room_pressure;
+        r.system = true; r.available = 32 * GiB; r.floor = 512 * MiB; r.system_surplus = 31 * GiB;
+        require(r.surplus() == 0, "envelope_surplus: expected surplus() == 0 under cgroup pressure");
+        require(r.envelope_surplus() == 0, "envelope_surplus: must respect exhausted finite envelope");
+    }
+    {
+        // Unbounded host (no finite cgroup memory.max): falls back to available memory when available < floor.
+        room r;
+        r.cgroup = room_unreadable; r.limits = room_ok;
+        r.system = true; r.available = 400 * MiB; r.floor = 512 * MiB;
+        r.system_shortage = 112 * MiB; r.system_surplus = 0;
+        require(r.surplus() == 0, "envelope_surplus: expected surplus() == 0 on unbounded host below floor");
+        require(r.envelope_surplus() == 400 * MiB, "envelope_surplus: unbounded host must fall back to available memory");
+    }
+    {
+        // Unreadable envelope and limits: falls back conservatively to surplus().
+        room r;
+        r.cgroup = room_unreadable; r.limits = room_unreadable;
+        r.system = true; r.available = 400 * MiB; r.floor = 512 * MiB;
+        r.system_shortage = 112 * MiB; r.system_surplus = 0;
+        require(r.envelope_surplus() == 0, "envelope_surplus: unreadable limits must fall back to surplus()");
+    }
+
+    // End-to-end process_arbiter measurement with injected cgroup + low MemAvailable.
+    files f;
+    f.limit = 16 * GiB;
+    f.current = 5 * GiB;
+    f.available = 256 * MiB; // below 512 MiB floor -> system_shortage > 0 -> surplus() == 0
+    auto owner = std::make_shared<test_owner>(f.reader());
+    auto c = owner->make_client();
+    c->configure(config(true));
+    const room under_sys_pressure = c->measure(0);
+    require(under_sys_pressure.surplus() == 0, "arbiter envelope_surplus: expected 0 surplus under system pressure");
+    require(under_sys_pressure.envelope_surplus() == 16 * GiB - 5 * GiB - 512 * MiB,
+        "arbiter envelope_surplus: expected full finite envelope minus reserve");
+
+    // Exhausting memory.max drops envelope_surplus() to 0 even when MemAvailable is abundant.
+    f.limit = 5 * GiB;
+    f.current = 5 * GiB;
+    f.available = 32 * GiB;
+    const room under_env_pressure = c->measure(0);
+    require(under_env_pressure.surplus() == 0 && under_env_pressure.envelope_surplus() == 0,
+        "arbiter envelope_surplus: exhausted cgroup limit must return 0");
+}
+
 int main() {
     try {
         serial_equivalence(); holds_and_pending(); races_and_reclaim(); process_reserves_and_rollback();
@@ -864,6 +923,7 @@ int main() {
         result_errors_and_tracked_allocations(); unified_device_held(); reclaim_order(); needed_allocations();
         pass_while_others_take_memory(); margin_learning(); zero_takes_measure_nothing(); cache_load_at_full_boost();
         discrete_cma_and_boost_oom_guard(); gpus_in_use(); homes_device_held_and_reclaimer();
-        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard and the GPUs in use passed\n";
+        envelope_surplus_terms();
+        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard, the GPUs in use and envelope surplus passed\n";
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }
