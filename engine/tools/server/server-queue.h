@@ -2,6 +2,7 @@
 
 #include "server-task.h"
 
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -55,6 +56,9 @@ public:
         std::unique_lock<std::mutex> lock(mutex_tasks);
         return sleeping;
     }
+
+    // Block until a posted task or shutdown, or return false at a background work deadline.
+    bool wait_for_task_until(std::chrono::steady_clock::time_point deadline);
 
     // end the start_loop routine
     void terminate();

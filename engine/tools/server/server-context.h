@@ -125,6 +125,8 @@ struct server_routes {
     server_http_context::handler_t post_completions_oai;
     server_http_context::handler_t post_chat_completions;
     server_http_context::handler_t post_responses_oai;
+    server_http_context::handler_t post_prewarm;
+    server_http_context::handler_t post_prewarm_control;
     server_http_context::handler_t post_transcriptions_oai;
     server_http_context::handler_t post_anthropic_messages;
     server_http_context::handler_t post_anthropic_count_tokens;
@@ -145,7 +147,10 @@ private:
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            server_usage_request_ptr usage = nullptr);
+            server_usage_request_ptr usage = nullptr,
+            bool background_prewarm = false,
+            std::string prewarm_id = {},
+            double prewarm_duty = 100);
     // the usage record of a request to a counted route, or nullptr when usage events are off
     server_usage_request_ptr begin_usage(const server_http_req & req) const;
     // Runs a counted route with its usage record. A reason it throws is kept on the record before it goes on
