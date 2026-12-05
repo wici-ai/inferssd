@@ -964,6 +964,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_multi_add_rms[MAX_FUSED_ADDS];
 
     vk_pipeline pipeline_add_id_f32;
+    vk_pipeline pipeline_prefill_scatter_add_f32;
+    vk_pipeline pipeline_prefill_scatter_add_norm_f32;
 
     vk_pipeline pipeline_concat_f32, pipeline_concat_f16, pipeline_concat_i32;
     vk_pipeline pipeline_concat_transpose_16, pipeline_concat_transpose_32;
@@ -1601,6 +1603,13 @@ struct vk_op_add_id_push_constants {
     uint32_t s02;
     uint32_t s11;
     uint32_t s21;
+};
+
+struct vk_op_prefill_scatter_push_constants {
+    uint32_t latent;
+    uint32_t nr;
+    float eps;
+    uint32_t unused;
 };
 
 struct vk_op_diag_mask_push_constants {
@@ -5121,6 +5130,8 @@ static void ggml_vk_load_shaders(vk_device& device) {
     }
 
     ggml_vk_create_pipeline(device, device->pipeline_add_id_f32, "add_id_f32", add_id_f32_len, add_id_f32_data, "main", 4, sizeof(vk_op_add_id_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_prefill_scatter_add_f32, "prefill_scatter_add_f32", prefill_scatter_add_f32_len, prefill_scatter_add_f32_data, "main", 4, sizeof(vk_op_prefill_scatter_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_prefill_scatter_add_norm_f32, "prefill_scatter_add_norm_f32", prefill_scatter_add_norm_f32_len, prefill_scatter_add_norm_f32_data, "main", 5, sizeof(vk_op_prefill_scatter_push_constants), {1, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_acc_f32, "acc_f32", acc_f32_len, acc_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {0, 1}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_set_f32, "set_f32", acc_f32_len, acc_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {0, 0}, 1);
@@ -18266,6 +18277,128 @@ bool vk_device_is_rebar(int index) {
         return false;
     }
     return ggml_vk_get_device(static_cast<size_t>(index))->rebar;
+}
+
+bool vk_prefill_zero_async(ggml_backend_t backend, ggml_backend_buffer_t buf, size_t offset, size_t size) {
+    if (!backend || !ggml_backend_is_vk(backend) || !buf || !ggml_backend_buffer_is_vk(buf)) {
+        return false;
+    }
+    if (size == 0) {
+        return true;
+    }
+    auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
+    auto * buf_ctx = static_cast<ggml_backend_vk_buffer_context *>(buf->context);
+    if (!ctx || !buf_ctx || !buf_ctx->dev_buffer || offset + size > buf_ctx->dev_buffer->size ||
+            (offset & 3u) != 0 || (size & 3u) != 0) {
+        return false;
+    }
+    ggml_vk_submit_transfer_ctx(ctx);
+    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+    ggml_vk_sync_buffers(ctx, compute_ctx);
+    ggml_vk_buffer_memset_async(compute_ctx, buf_ctx->dev_buffer, offset, 0, size);
+    ggml_vk_sync_buffers(ctx, compute_ctx);
+    return true;
+}
+
+bool vk_prefill_scatter_add_async(ggml_backend_t backend,
+                                  ggml_backend_buffer_t down_buf,
+                                  ggml_backend_buffer_t idx_buf,
+                                  ggml_backend_buffer_t w_buf,
+                                  ggml_backend_buffer_t norm_buf,
+                                  ggml_backend_buffer_t acc_buf,
+                                  uint32_t latent,
+                                  float post_norm_eps,
+                                  const vk_prefill_scatter_item * items,
+                                  size_t count) {
+    if (!backend || !ggml_backend_is_vk(backend) || !down_buf || !idx_buf || !w_buf || !acc_buf ||
+            !ggml_backend_buffer_is_vk(down_buf) || !ggml_backend_buffer_is_vk(idx_buf) ||
+            !ggml_backend_buffer_is_vk(w_buf) || !ggml_backend_buffer_is_vk(acc_buf) ||
+            (norm_buf && !ggml_backend_buffer_is_vk(norm_buf)) ||
+            latent == 0 || (count && !items)) {
+        return false;
+    }
+    uint32_t active = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (items[i].nr > 0) {
+            ++active;
+        }
+    }
+    if (active == 0) {
+        return true;
+    }
+    auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
+    if (!ctx || !ctx->device) {
+        return false;
+    }
+    vk_pipeline pipeline = norm_buf
+        ? ctx->device->pipeline_prefill_scatter_add_norm_f32
+        : ctx->device->pipeline_prefill_scatter_add_f32;
+    if (!pipeline) {
+        return false;
+    }
+    vk_buffer d_down = static_cast<ggml_backend_vk_buffer_context *>(down_buf->context)->dev_buffer;
+    vk_buffer d_idx  = static_cast<ggml_backend_vk_buffer_context *>(idx_buf->context)->dev_buffer;
+    vk_buffer d_w    = static_cast<ggml_backend_vk_buffer_context *>(w_buf->context)->dev_buffer;
+    vk_buffer d_acc  = static_cast<ggml_backend_vk_buffer_context *>(acc_buf->context)->dev_buffer;
+    vk_buffer d_norm = norm_buf
+        ? static_cast<ggml_backend_vk_buffer_context *>(norm_buf->context)->dev_buffer
+        : nullptr;
+    if (!d_down || !d_idx || !d_w || !d_acc || (norm_buf && !d_norm)) {
+        return false;
+    }
+
+    const size_t align_mask = ctx->device->properties.limits.minStorageBufferOffsetAlignment - 1;
+    const size_t norm_bytes = size_t(latent) * sizeof(float);
+    if (norm_buf && norm_bytes > d_norm->size) {
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (items[i].nr == 0) {
+            continue;
+        }
+        const size_t down_bytes = size_t(items[i].nr) * size_t(latent) * sizeof(float);
+        const size_t idx_bytes  = size_t(items[i].nr) * sizeof(int32_t);
+        const size_t w_bytes    = size_t(items[i].nr) * sizeof(float);
+        if ((items[i].down_offset & align_mask) != 0 ||
+            (items[i].idx_offset & align_mask) != 0 ||
+            (items[i].w_offset & align_mask) != 0 ||
+            items[i].down_offset + down_bytes > d_down->size ||
+            items[i].idx_offset + idx_bytes > d_idx->size ||
+            items[i].w_offset + w_bytes > d_w->size) {
+            return false;
+        }
+    }
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, active);
+    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+    const vk_subbuffer acc_sub = ggml_vk_subbuffer(ctx, d_acc, 0);
+    const vk_subbuffer norm_sub = norm_buf ? vk_subbuffer{ d_norm, 0, norm_bytes } : vk_subbuffer{};
+    const uint32_t max_wg_x = ctx->device->properties.limits.maxComputeWorkGroupCount[0];
+    const uint32_t max_wg_y = ctx->device->properties.limits.maxComputeWorkGroupCount[1];
+
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t nr = items[i].nr;
+        if (nr == 0) {
+            continue;
+        }
+        // Barrier before the first dispatch waits for the preceding graph's down_buf writes;
+        // barriers between experts enforce deterministic per-row accumulation order into acc_buf.
+        ggml_vk_sync_buffers(ctx, compute_ctx);
+        const vk_subbuffer down_sub{ d_down, items[i].down_offset, size_t(nr) * size_t(latent) * sizeof(float) };
+        const vk_subbuffer idx_sub { d_idx,  items[i].idx_offset,  size_t(nr) * sizeof(int32_t) };
+        const vk_subbuffer w_sub   { d_w,    items[i].w_offset,    size_t(nr) * sizeof(float) };
+        const vk_op_prefill_scatter_push_constants pc{ latent, nr, post_norm_eps, 0u };
+        if (norm_buf) {
+            const uint32_t wg_x = std::min(nr, max_wg_x);
+            ggml_vk_dispatch_pipeline(ctx, compute_ctx, pipeline,
+                { down_sub, idx_sub, w_sub, norm_sub, acc_sub }, pc, { wg_x, 1, 1 });
+        } else {
+            const uint32_t wg_y = std::min(nr, max_wg_y);
+            ggml_vk_dispatch_pipeline(ctx, compute_ctx, pipeline,
+                { down_sub, idx_sub, w_sub, acc_sub }, pc, { latent, wg_y, 1 });
+        }
+    }
+    return true;
 }
 }} // namespace ssd::gpu
 

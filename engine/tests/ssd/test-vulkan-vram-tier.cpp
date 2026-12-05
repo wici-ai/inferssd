@@ -772,8 +772,385 @@ int main() {
         provider->api->destroy(ctier);
     }
 
-    std::printf("VULKAN_VRAM_TIER_PASS prefill_rel_l2=%.6f copy_gbps=%.2f const8_call_us=%.1f const8_expert_us=%.1f\n",
-        pre_err, costs.pageable_us_per_mb > 0.0 ? 1e3 / costs.pageable_us_per_mb : 0.0,
+    // ---- Test 9: Multi-layer GPU prefill accumulation edge cases (duplicate routes, 0-route rows,
+    //              non-zero CPU output preservation, sparse compaction, zero-GPU-route layer, cancel/reuse) ----
+    double pre_edge_err = 0.0;
+    {
+        ssd::gpu::testing::tier_options edge_opts = opts;
+        edge_opts.max_slots = 16;
+        void * etier = provider->testing->create(64ull << 20, &edge_opts, err, sizeof(err));
+        if (!etier) { fail(err); }
+        if (provider->api->declare(etier, &layout.c, err, sizeof(err))) { fail(err); }
+
+        // Preload 2 experts on layer 0 and 1 expert on layer 1 so we have resident hits across layers.
+        if (provider->api->begin(etier, 1, 1, 1, err, sizeof(err))) { fail(err); }
+        ssd_vram_request init_l0[2] = {
+            make_request(0, 0, 0.5f, up0_bytes, gate0_bytes, down0_bytes),
+            make_request(0, 1, 0.5f, up0_bytes, gate0_bytes, down0_bytes),
+        };
+        int islots[2] = {};
+        if (provider->format->prepare(etier, init_l0, 2, islots, err, sizeof(err))) { fail(err); }
+        for (int e = 0; e < 2; ++e) {
+            if (provider->api->admit(etier, &init_l0[e], role0(e, 0), role0(e, 1), role0(e, 2), 0, err, sizeof(err))) {
+                fail(err);
+            }
+        }
+        std::vector<float> dummy_out(2 * size_t(latent), 0.0f);
+        if (provider->api->finish(etier, dummy_out.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+
+        if (provider->api->begin(etier, 1, 2, 1, err, sizeof(err))) { fail(err); }
+        ssd_vram_request init_l1 = make_request(1, 0, 1.0f, up1_bytes, gate1_bytes, down1_bytes);
+        int islot1 = -1;
+        if (provider->format->prepare(etier, &init_l1, 1, &islot1, err, sizeof(err))) { fail(err); }
+        if (provider->api->admit(etier, &init_l1, role1(0, 0), role1(0, 1), role1(0, 2), 0, err, sizeof(err))) {
+            fail(err);
+        }
+        if (provider->api->finish(etier, dummy_out.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+
+        // Enter retained prefill phase.
+        if (provider->api->begin(etier, 1, 0, 0, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->reserve_pass(etier, tokens, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->reserve_accumulate(etier, tokens, err, sizeof(err))) { fail(err); }
+
+        // 9a: Layer 0 without post_norm, SWIGLU_CLAMP, 0-route rows, duplicate (tok, expert) routes,
+        // and non-zero pre-existing CPU output values.
+        std::vector<int> eslots(experts, -1);
+        if (provider->prefill->prepare(etier, pre_reqs.data(), experts, eslots.data(), err, sizeof(err))) { fail(err); }
+        if (eslots[0] < 0 || eslots[1] < 0) { fail("expected prefill resident hits in edge test 9a"); }
+
+        std::vector<int32_t> routes_9a(size_t(tokens) * nslots, -1);
+        std::vector<float>   weights_9a(size_t(tokens) * nslots, 0.0f);
+        std::vector<uint8_t> untouched_9a(size_t(tokens), 0);
+        for (int t = 0; t < tokens; ++t) {
+            if (t == 0 || t == 1 || t == 17 || t == tokens - 1) {
+                untouched_9a[size_t(t)] = 1;
+                // Mix of -1 and CPU-only expert 15 (not resident, not transient).
+                routes_9a[size_t(t) * nslots + 0] = (t == 17) ? 15 : -1;
+                weights_9a[size_t(t) * nslots + 0] = 0.5f;
+                continue;
+            }
+            if (t == 5) {
+                // Duplicate resident expert 0 on the same token.
+                routes_9a[size_t(t) * nslots + 0] = 0; weights_9a[size_t(t) * nslots + 0] = 0.25f;
+                routes_9a[size_t(t) * nslots + 1] = 0; weights_9a[size_t(t) * nslots + 1] = 0.35f;
+                routes_9a[size_t(t) * nslots + 2] = 4; weights_9a[size_t(t) * nslots + 2] = 0.40f;
+            } else if (t == 6) {
+                // Duplicate transient expert 4 on the same token.
+                routes_9a[size_t(t) * nslots + 0] = 4; weights_9a[size_t(t) * nslots + 0] = 0.30f;
+                routes_9a[size_t(t) * nslots + 1] = 4; weights_9a[size_t(t) * nslots + 1] = 0.20f;
+                routes_9a[size_t(t) * nslots + 2] = 1; weights_9a[size_t(t) * nslots + 2] = 0.50f;
+            } else {
+                const int gpu_pool[4] = { 0, 1, 4, 5 };
+                for (int s = 0; s < nslots; ++s) {
+                    routes_9a[size_t(t) * nslots + size_t(s)] = gpu_pool[(t + s) % 4];
+                    weights_9a[size_t(t) * nslots + size_t(s)] = 0.2f + 0.15f * float(s);
+                }
+            }
+        }
+        ssd_vram_prefill_transient trans_9a[2] = {
+            { 4, SSD_VRAM_PREFILL_TRANSIENT_RAM, { role0(4, 0), role0(4, 1), role0(4, 2) }, nullptr, nullptr },
+            { 5, SSD_VRAM_PREFILL_TRANSIENT_RAM, { role0(5, 0), role0(5, 1), role0(5, 2) }, nullptr, nullptr },
+        };
+        const ssd_vram_prefill_launch opts_9a = {
+            { SSD_VRAM_ACTIVATION_SWIGLU_CLAMP, 0.0f, 0.0f, limit },
+            nullptr, 0.0f, 0
+        };
+        if (provider->prefill->launch(etier, x_input.data(), size_t(latent) * sizeof(float),
+                routes_9a.data(), weights_9a.data(), nslots, tokens, trans_9a, 2, &opts_9a, err, sizeof(err))) {
+            fail(err);
+        }
+        std::vector<float> base_out(size_t(tokens) * latent);
+        for (int t = 0; t < tokens; ++t) {
+            for (int c = 0; c < latent; ++c) {
+                base_out[size_t(t) * latent + size_t(c)] = 0.5f + 0.01f * float(t) - 0.0005f * float(c);
+            }
+        }
+        std::vector<float> out_9a = base_out;
+        ssd_vram_prefill_stats st_9a = {};
+        if (provider->prefill->finish(etier, out_9a.data(), size_t(latent), &st_9a, err, sizeof(err))) { fail(err); }
+
+        std::vector<float> ref_9a_f32 = base_out;
+        std::vector<float> ref_9a_q8  = base_out;
+        for (int t = 0; t < tokens; ++t) {
+            if (untouched_9a[size_t(t)]) {
+                for (int c = 0; c < latent; ++c) {
+                    if (out_9a[size_t(t) * latent + size_t(c)] != base_out[size_t(t) * latent + size_t(c)]) {
+                        fail("0-route token row was modified in prefill 9a");
+                    }
+                }
+                continue;
+            }
+            for (int s = 0; s < nslots; ++s) {
+                const int e = routes_9a[size_t(t) * nslots + size_t(s)];
+                const float w = weights_9a[size_t(t) * nslots + size_t(s)];
+                if (e < 0 || e == 15) { continue; }
+                std::vector<float> df, dq;
+                expert_ref(up0[size_t(e)], gate0[size_t(e)], down0[size_t(e)], x_input.data() + size_t(t) * latent,
+                    SSD_VRAM_ACTIVATION_SWIGLU_CLAMP, limit, 0, 0, nullptr, 0, df, false);
+                expert_ref(up0[size_t(e)], gate0[size_t(e)], down0[size_t(e)], x_input.data() + size_t(t) * latent,
+                    SSD_VRAM_ACTIVATION_SWIGLU_CLAMP, limit, 0, 0, nullptr, 0, dq, true);
+                for (int c = 0; c < latent; ++c) {
+                    ref_9a_f32[size_t(t) * latent + size_t(c)] += df[size_t(c)] * w;
+                    ref_9a_q8[size_t(t) * latent + size_t(c)]  += dq[size_t(c)] * w;
+                }
+            }
+        }
+        const double err_9a = std::min(
+            rel_l2(out_9a.data(), ref_9a_f32.data(), ref_9a_f32.size()),
+            rel_l2(out_9a.data(), ref_9a_q8.data(), ref_9a_q8.size()));
+        if (err_9a > 5e-3) {
+            std::fprintf(stderr, "prefill 9a (dup/0-route/no-norm/clamp) rel_l2=%g\n", err_9a);
+            fail("prefill edge test 9a numerical mismatch");
+        }
+        pre_edge_err = std::max(pre_edge_err, err_9a);
+
+        // 9b: Layer 1 (Q4_K/Q4_K/Q8_0) sparse GPU routing (12/48 = 25% active -> triggers compaction) + post_norm ON.
+        std::vector<ssd_vram_request> l1_pre_reqs(experts);
+        for (int e = 0; e < experts; ++e) {
+            l1_pre_reqs[size_t(e)] = make_request(1, e, 1.0f, up1_bytes, gate1_bytes, down1_bytes);
+        }
+        std::vector<int> eslots_l1(experts, -1);
+        if (provider->prefill->prepare(etier, l1_pre_reqs.data(), experts, eslots_l1.data(), err, sizeof(err))) { fail(err); }
+        if (eslots_l1[0] < 0) { fail("expected layer 1 resident hit in edge test 9b"); }
+
+        std::vector<int32_t> routes_9b(size_t(tokens) * nslots, -1);
+        std::vector<float>   weights_9b(size_t(tokens) * nslots, 0.0f);
+        for (int t = 0; t < tokens; ++t) {
+            if (t % 4 != 1) { continue; } // 12 active tokens out of 48 (< 75% threshold)
+            routes_9b[size_t(t) * nslots + 0] = 0; weights_9b[size_t(t) * nslots + 0] = 0.6f;
+            routes_9b[size_t(t) * nslots + 1] = 2; weights_9b[size_t(t) * nslots + 1] = 0.4f;
+        }
+        ssd_vram_prefill_transient trans_9b = {
+            2, SSD_VRAM_PREFILL_TRANSIENT_RAM, { role1(2, 0), role1(2, 1), role1(2, 2) }, nullptr, nullptr
+        };
+        if (provider->prefill->launch(etier, x_input.data(), size_t(latent) * sizeof(float),
+                routes_9b.data(), weights_9b.data(), nslots, tokens, &trans_9b, 1, &pre_opts, err, sizeof(err))) {
+            fail(err);
+        }
+        std::vector<float> out_9b = base_out;
+        ssd_vram_prefill_stats st_9b = {};
+        if (provider->prefill->finish(etier, out_9b.data(), size_t(latent), &st_9b, err, sizeof(err))) { fail(err); }
+
+        std::vector<float> ref_9b_f32 = base_out;
+        std::vector<float> ref_9b_q8  = base_out;
+        for (int t = 0; t < tokens; ++t) {
+            if (t % 4 != 1) {
+                for (int c = 0; c < latent; ++c) {
+                    if (out_9b[size_t(t) * latent + size_t(c)] != base_out[size_t(t) * latent + size_t(c)]) {
+                        fail("inactive token row was modified in sparse compacted prefill 9b");
+                    }
+                }
+                continue;
+            }
+            const int es[2] = { 0, 2 };
+            const float ws[2] = { 0.6f, 0.4f };
+            for (int k = 0; k < 2; ++k) {
+                std::vector<float> df, dq;
+                expert_ref(up1[size_t(es[k])], gate1[size_t(es[k])], down1[size_t(es[k])], x_input.data() + size_t(t) * latent,
+                    SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, &post_norm, post_norm_eps, df, false);
+                expert_ref(up1[size_t(es[k])], gate1[size_t(es[k])], down1[size_t(es[k])], x_input.data() + size_t(t) * latent,
+                    SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, &post_norm, post_norm_eps, dq, true);
+                for (int c = 0; c < latent; ++c) {
+                    ref_9b_f32[size_t(t) * latent + size_t(c)] += df[size_t(c)] * ws[k];
+                    ref_9b_q8[size_t(t) * latent + size_t(c)]  += dq[size_t(c)] * ws[k];
+                }
+            }
+        }
+        const double err_9b = std::min(
+            rel_l2(out_9b.data(), ref_9b_f32.data(), ref_9b_f32.size()),
+            rel_l2(out_9b.data(), ref_9b_q8.data(), ref_9b_q8.size()));
+        if (err_9b > 2e-2) {
+            std::fprintf(stderr, "prefill 9b (sparse compact + post_norm + Q4_K) rel_l2=%g\n", err_9b);
+            fail("prefill edge test 9b numerical mismatch");
+        }
+
+        // 9c: Zero-GPU-route layer with SSD transient stage credit drain.
+        if (provider->prefill->prepare(etier, pre_reqs.data(), experts, eslots.data(), err, sizeof(err))) { fail(err); }
+        std::vector<int32_t> empty_routes(size_t(tokens) * nslots, -1);
+        std::vector<float>   empty_weights(size_t(tokens) * nslots, 0.0f);
+        stage_tracker empty_tracker;
+        ssd_vram_prefill_transient empty_ssd = {
+            6, SSD_VRAM_PREFILL_TRANSIENT_SSD, { role0(6, 0), role0(6, 1), role0(6, 2) },
+            stage_tracker::call, &empty_tracker
+        };
+        if (provider->prefill->launch(etier, x_input.data(), size_t(latent) * sizeof(float),
+                empty_routes.data(), empty_weights.data(), nslots, tokens, &empty_ssd, 1, &opts_9a, err, sizeof(err))) {
+            fail(err);
+        }
+        std::vector<float> out_9c = base_out;
+        if (provider->prefill->finish(etier, out_9c.data(), size_t(latent), nullptr, err, sizeof(err))) { fail(err); }
+        if (empty_tracker.released != 1) { fail("zero-GPU-route prefill failed to release SSD stage credit"); }
+        if (out_9c != base_out) { fail("zero-GPU-route prefill modified output buffer"); }
+
+        // 9d: cancel() cleanup followed by a valid prefill pass.
+        if (provider->prefill->prepare(etier, pre_reqs.data(), experts, eslots.data(), err, sizeof(err))) { fail(err); }
+        if (provider->prefill->launch(etier, x_input.data(), size_t(latent) * sizeof(float),
+                routes_9a.data(), weights_9a.data(), nslots, tokens, trans_9a, 2, &opts_9a, err, sizeof(err))) {
+            fail(err);
+        }
+        if (provider->prefill->cancel(etier, err, sizeof(err))) { fail(err); }
+
+        if (provider->prefill->prepare(etier, pre_reqs.data(), experts, eslots.data(), err, sizeof(err))) { fail(err); }
+        if (provider->prefill->launch(etier, x_input.data(), size_t(latent) * sizeof(float),
+                routes_9a.data(), weights_9a.data(), nslots, tokens, trans_9a, 2, &opts_9a, err, sizeof(err))) {
+            fail(err);
+        }
+        std::vector<float> out_9d = base_out;
+        if (provider->prefill->finish(etier, out_9d.data(), size_t(latent), nullptr, err, sizeof(err))) { fail(err); }
+        const double err_9d = std::min(
+            rel_l2(out_9d.data(), ref_9a_f32.data(), ref_9a_f32.size()),
+            rel_l2(out_9d.data(), ref_9a_q8.data(), ref_9a_q8.size()));
+        if (err_9d > 5e-3) {
+            std::fprintf(stderr, "prefill 9d (post-cancel reuse) rel_l2=%g\n", err_9d);
+            fail("prefill post-cancel reuse numerical mismatch");
+        }
+
+        // ---- Test 10a: Large n_tokens (> prefill_max_chunk_rows = 2048) chunked GPU scatter-add ----
+        constexpr int big_tokens = 2200;
+        constexpr int uniq_x = 16;
+        if (provider->elastic->reserve_pass(etier, big_tokens, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->reserve_accumulate(etier, big_tokens, err, sizeof(err))) { fail(err); }
+        if (provider->prefill->prepare(etier, pre_reqs.data(), experts, eslots.data(), err, sizeof(err))) { fail(err); }
+
+        std::vector<float> big_x(size_t(big_tokens) * latent);
+        for (int t = 0; t < big_tokens; ++t) {
+            std::memcpy(big_x.data() + size_t(t) * latent,
+                x_input.data() + size_t(t % uniq_x) * latent, size_t(latent) * sizeof(float));
+        }
+        std::vector<int32_t> big_routes(size_t(big_tokens) * 2, -1);
+        std::vector<float>   big_weights(size_t(big_tokens) * 2, 0.0f);
+        for (int t = 0; t < big_tokens; ++t) {
+            big_routes[size_t(t) * 2 + 0]  = 0; // resident expert 0 sees all 2200 tokens (> 2048 chunk limit)
+            big_weights[size_t(t) * 2 + 0] = 0.3f + 0.0002f * float(t % 500);
+            big_routes[size_t(t) * 2 + 1]  = 4; // RAM transient expert 4 also sees all 2200 tokens
+            big_weights[size_t(t) * 2 + 1] = 0.7f - 0.0002f * float(t % 500);
+        }
+        ssd_vram_prefill_transient big_trans = {
+            4, SSD_VRAM_PREFILL_TRANSIENT_RAM, { role0(4, 0), role0(4, 1), role0(4, 2) }, nullptr, nullptr
+        };
+        const ssd_vram_prefill_launch opts_10a = {
+            { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f },
+            nullptr, 0.0f, 0
+        };
+        if (provider->prefill->launch(etier, big_x.data(), size_t(latent) * sizeof(float),
+                big_routes.data(), big_weights.data(), 2, big_tokens, &big_trans, 1, &opts_10a, err, sizeof(err))) {
+            fail(err);
+        }
+        std::vector<float> big_out(size_t(big_tokens) * latent, 0.0f);
+        if (provider->prefill->finish(etier, big_out.data(), size_t(latent), nullptr, err, sizeof(err))) { fail(err); }
+
+        std::array<std::vector<float>, uniq_x> e0_f32, e0_q8, e4_f32, e4_q8;
+        for (int u = 0; u < uniq_x; ++u) {
+            expert_ref(up0[0], gate0[0], down0[0], x_input.data() + size_t(u) * latent,
+                SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, nullptr, 0, e0_f32[size_t(u)], false);
+            expert_ref(up0[0], gate0[0], down0[0], x_input.data() + size_t(u) * latent,
+                SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, nullptr, 0, e0_q8[size_t(u)], true);
+            expert_ref(up0[4], gate0[4], down0[4], x_input.data() + size_t(u) * latent,
+                SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, nullptr, 0, e4_f32[size_t(u)], false);
+            expert_ref(up0[4], gate0[4], down0[4], x_input.data() + size_t(u) * latent,
+                SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, nullptr, 0, e4_q8[size_t(u)], true);
+        }
+        std::vector<float> big_ref_f32(size_t(big_tokens) * latent, 0.0f);
+        std::vector<float> big_ref_q8(size_t(big_tokens) * latent, 0.0f);
+        for (int t = 0; t < big_tokens; ++t) {
+            const size_t u = size_t(t % uniq_x);
+            const float w0 = big_weights[size_t(t) * 2 + 0];
+            const float w4 = big_weights[size_t(t) * 2 + 1];
+            for (int c = 0; c < latent; ++c) {
+                big_ref_f32[size_t(t) * latent + size_t(c)] = e0_f32[u][size_t(c)] * w0 + e4_f32[u][size_t(c)] * w4;
+                big_ref_q8[size_t(t) * latent + size_t(c)]  = e0_q8[u][size_t(c)]  * w0 + e4_q8[u][size_t(c)]  * w4;
+            }
+        }
+        const double err_10a = std::min(
+            rel_l2(big_out.data(), big_ref_f32.data(), big_ref_f32.size()),
+            rel_l2(big_out.data(), big_ref_q8.data(), big_ref_q8.size()));
+        if (err_10a > 5e-3) {
+            std::fprintf(stderr, "prefill 10a (2200-token chunked GPU accum) rel_l2=%g\n", err_10a);
+            fail("large-token chunked prefill numerical mismatch");
+        }
+        pre_edge_err = std::max(pre_edge_err, err_10a);
+        provider->api->destroy(etier);
+    }
+
+    // ---- Test 10b: Unfused mixed-quant (up != gate) grouped prefill with GPU scatter-add ----
+    {
+        const size_t mix_up_bytes   = ggml_row_size(GGML_TYPE_Q4_K, latent) * hidden;
+        const size_t mix_gate_bytes = ggml_row_size(GGML_TYPE_Q8_0, latent) * hidden;
+        const size_t mix_down_bytes = ggml_row_size(GGML_TYPE_Q8_0, hidden) * latent;
+        const size_t mix_exp_bytes  = mix_up_bytes + mix_gate_bytes + mix_down_bytes;
+        std::vector<uint8_t> mix_weights(2 * mix_exp_bytes);
+        for (int e = 0; e < 2; ++e) {
+            uint8_t * base = mix_weights.data() + size_t(e) * mix_exp_bytes;
+            std::memcpy(base, weights1.data() + size_t(e) * exp1_bytes, mix_up_bytes);
+            std::memcpy(base + mix_up_bytes, weights0.data() + size_t(e) * exp0_bytes + up0_bytes, mix_gate_bytes);
+            std::memcpy(base + mix_up_bytes + mix_gate_bytes, weights0.data() + size_t(e) * exp0_bytes + up0_bytes + gate0_bytes, mix_down_bytes);
+        }
+        const declared_layout mix_layout(latent, hidden, 2, {
+            { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
+        });
+        ssd::gpu::testing::tier_options mix_opts = opts;
+        mix_opts.max_slots = 4;
+        void * mptier = provider->testing->create(64ull << 20, &mix_opts, err, sizeof(err));
+        if (!mptier) { fail(err); }
+        if (provider->api->declare(mptier, &mix_layout.c, err, sizeof(err))) { fail(err); }
+
+        std::vector<ssd_vram_request> mreqs = {
+            make_request(0, 0, 0.7f, mix_up_bytes, mix_gate_bytes, mix_down_bytes),
+            make_request(0, 1, 0.3f, mix_up_bytes, mix_gate_bytes, mix_down_bytes),
+        };
+        if (provider->api->begin(mptier, 1, 0, 0, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->reserve_pass(mptier, tokens, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->reserve_accumulate(mptier, tokens, err, sizeof(err))) { fail(err); }
+        std::vector<int> mslots(2, -1);
+        if (provider->prefill->prepare(mptier, mreqs.data(), 2, mslots.data(), err, sizeof(err))) { fail(err); }
+
+        std::vector<int32_t> mroutes(size_t(tokens) * 2, -1);
+        std::vector<float>   mweights(size_t(tokens) * 2, 0.0f);
+        for (int t = 0; t < tokens; ++t) {
+            mroutes[size_t(t) * 2 + 0] = 0; mweights[size_t(t) * 2 + 0] = 0.65f;
+            mroutes[size_t(t) * 2 + 1] = 1; mweights[size_t(t) * 2 + 1] = 0.35f;
+        }
+        const uint8_t * b0 = mix_weights.data();
+        const uint8_t * b1 = mix_weights.data() + mix_exp_bytes;
+        ssd_vram_prefill_transient mtrans[2] = {
+            { 0, SSD_VRAM_PREFILL_TRANSIENT_RAM, { b0, b0 + mix_up_bytes, b0 + mix_up_bytes + mix_gate_bytes }, nullptr, nullptr },
+            { 1, SSD_VRAM_PREFILL_TRANSIENT_RAM, { b1, b1 + mix_up_bytes, b1 + mix_up_bytes + mix_gate_bytes }, nullptr, nullptr },
+        };
+        if (provider->prefill->launch(mptier, x_input.data(), size_t(latent) * sizeof(float),
+                mroutes.data(), mweights.data(), 2, tokens, mtrans, 2, &pre_opts, err, sizeof(err))) {
+            fail(err);
+        }
+        std::vector<float> mpout(size_t(tokens) * latent, 0.0f);
+        if (provider->prefill->finish(mptier, mpout.data(), size_t(latent), nullptr, err, sizeof(err))) { fail(err); }
+
+        std::vector<float> mref_f32(size_t(tokens) * latent, 0.0f);
+        std::vector<float> mref_q8(size_t(tokens) * latent, 0.0f);
+        for (int t = 0; t < tokens; ++t) {
+            for (int e = 0; e < 2; ++e) {
+                const float w = mweights[size_t(t) * 2 + size_t(e)];
+                std::vector<float> df, dq;
+                expert_ref(up1[size_t(e)], gate0[size_t(e)], down0[size_t(e)], x_input.data() + size_t(t) * latent,
+                    SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, &post_norm, post_norm_eps, df, false);
+                expert_ref(up1[size_t(e)], gate0[size_t(e)], down0[size_t(e)], x_input.data() + size_t(t) * latent,
+                    SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, &post_norm, post_norm_eps, dq, true);
+                for (int c = 0; c < latent; ++c) {
+                    mref_f32[size_t(t) * latent + size_t(c)] += df[size_t(c)] * w;
+                    mref_q8[size_t(t) * latent + size_t(c)]  += dq[size_t(c)] * w;
+                }
+            }
+        }
+        const double err_10b = std::min(
+            rel_l2(mpout.data(), mref_f32.data(), mref_f32.size()),
+            rel_l2(mpout.data(), mref_q8.data(), mref_q8.size()));
+        if (err_10b > 2e-2) {
+            std::fprintf(stderr, "prefill 10b (unfused mixed-quant GPU accum) rel_l2=%g\n", err_10b);
+            fail("unfused mixed-quant prefill numerical mismatch");
+        }
+        provider->api->destroy(mptier);
+    }
+
+    std::printf("VULKAN_VRAM_TIER_PASS prefill_rel_l2=%.6f edge_rel_l2=%.6f copy_gbps=%.2f const8_call_us=%.1f const8_expert_us=%.1f\n",
+        pre_err, pre_edge_err, costs.pageable_us_per_mb > 0.0 ? 1e3 / costs.pageable_us_per_mb : 0.0,
         const8_costs.resident_call_us, const8_costs.resident_expert_us);
     return 0;
 }

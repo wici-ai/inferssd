@@ -62,14 +62,21 @@ void set_error(char * error, size_t size, const char * message) {
     if (error && size) { std::snprintf(error, size, "%s", message ? message : "unknown error"); }
 }
 
+#if defined(_MSC_VER)
+#define SSD_VK_RESTRICT __restrict
+#else
+#define SSD_VK_RESTRICT __restrict__
+#endif
+
 // Upper bound on tensors created per expert in a single ggml_cgraph:
 // 3 weights + idx + get_rows + 3 mul_mat + up to 10 activation nodes +
 // post_norm mul/rms_norm + weight mul = ~22.
 constexpr size_t tensors_per_expert = 32;
 constexpr size_t decode_resident_batch_max = 256;
 constexpr size_t prefill_resident_batch_experts = 16;
-constexpr int    prefill_max_chunk_rows = 2048;
-constexpr int    prefill_x_max_rows = 4096;
+constexpr int    prefill_max_chunk_rows = 1536;
+constexpr int    prefill_x_max_rows = 8192;
+constexpr int    prefill_acc_max_rows = 8192;
 
 // Batch linear regression y = c * fixed + r * route for grouped prefill calibration.
 struct batch_fit {
@@ -213,18 +220,21 @@ struct vk_tier {
     bool gpu_prefill_post_ok = false;
     ggml_backend_buffer_t prefill_in_buf = nullptr;
     ggml_backend_buffer_t prefill_x_buf = nullptr;
+    ggml_backend_buffer_t prefill_acc_buf = nullptr;
     ggml_backend_buffer_t prefill_idx_buf = nullptr;
     ggml_backend_buffer_t prefill_w_buf = nullptr;
     ggml_backend_buffer_t prefill_norm_buf = nullptr;
     ggml_backend_buffer_t prefill_work_buf = nullptr;
     ggml_backend_buffer_t prefill_out_buf = nullptr;
+    ggml_backend_buffer_t prefill_pinned_buf = nullptr;
     ggml_backend_buffer_t prefill_transient_buf = nullptr;
-    size_t prefill_in_bytes = 0, prefill_x_bytes = 0, prefill_idx_bytes = 0;
+    size_t prefill_in_bytes = 0, prefill_x_bytes = 0, prefill_acc_bytes = 0, prefill_idx_bytes = 0;
     size_t prefill_w_bytes = 0, prefill_norm_bytes = 0;
     size_t prefill_work_bytes = 0, prefill_out_bytes = 0;
+    size_t prefill_pinned_bytes = 0;
     size_t prefill_transient_bytes = 0, prefill_transient_slots = 0;
     size_t prefill_transient_banks = 0, prefill_transient_bank_slots = 0;
-    int    prefill_reserved_rows = 0, prefill_x_rows = 0, prefill_wanted_rows = 0;
+    int    prefill_reserved_rows = 0, prefill_x_rows = 0, prefill_acc_rows = 0, prefill_wanted_rows = 0;
     std::vector<uint8_t> prefill_graph_mem;
     std::vector<uint8_t> prefill_host_in;
     std::vector<uint8_t> prefill_host_idx;
@@ -234,6 +244,9 @@ struct vk_tier {
     bool     prefill_transient_phase = true;
     bool     prefill_live = false;
     bool     prefill_launched = false;
+    bool     prefill_input_in_pinned = false;
+    bool     prefill_used_gpu_acc = false;
+    bool     prefill_acc_compact = false;
     uint64_t prefill_generation = 0;
     int      prefill_nslots = 0, prefill_ntokens = 0;
     size_t   prefill_input_stride = 0;
@@ -245,9 +258,13 @@ struct vk_tier {
     ssd_vram_activation  prefill_activation = {};
     std::vector<float>   prefill_post_norm;
     float                prefill_post_norm_eps = 0.0f;
+    std::vector<int32_t> prefill_active_tokens;
     std::vector<float>   prefill_accumulator;
     std::vector<uint8_t> prefill_touched;
     ssd_vram_prefill_stats prefill_job_stats = {};
+    uint64_t prefill_layers_total = 0, prefill_batches_total = 0;
+    double   prefill_x_up_us_total = 0, prefill_fill_us_total = 0, prefill_comp_us_total = 0;
+    double   prefill_d2h_us_total = 0, prefill_cpu_add_us_total = 0, prefill_out_add_us_total = 0;
 
     // Prefill seeding (ssd_vram_prefill_api v10).
     struct pending_seed {
@@ -549,7 +566,9 @@ struct vk_tier {
         }
         GGML_LOG_INFO("[ssd_vk_vram] reason=%s device=%d rebar=%d slots=%zu blocks=%zu capacity_bytes=%llu "
             "hits=%llu cpu_requests=%llu uploads=%llu upload_bytes=%llu upload_us=%.0f compute_us=%.0f "
-            "evictions=%llu admitted=%llu compaction_moves=%llu resident_call_us=%.1f resident_expert_us=%.1f\n",
+            "evictions=%llu admitted=%llu compaction_moves=%llu resident_call_us=%.1f resident_expert_us=%.1f "
+            "prefill_layers=%llu prefill_batches=%llu prefill_x_up_ms=%.1f prefill_fill_ms=%.1f "
+            "prefill_comp_ms=%.1f prefill_d2h_ms=%.1f prefill_cpu_add_ms=%.1f prefill_out_add_ms=%.1f\n",
             reason, device, int(is_rebar), slot_locations.size(), blocks.size(),
             (unsigned long long) capacity_bytes, (unsigned long long) gpu_hits,
             (unsigned long long) cpu_requests, (unsigned long long) uploads,
@@ -557,7 +576,10 @@ struct vk_tier {
             (unsigned long long) (table ? table->evictions : 0),
             (unsigned long long) (table ? table->admitted : 0),
             (unsigned long long) compaction_moves,
-            c.resident_call_us, c.resident_expert_us);
+            c.resident_call_us, c.resident_expert_us,
+            (unsigned long long) prefill_layers_total, (unsigned long long) prefill_batches_total,
+            prefill_x_up_us_total / 1e3, prefill_fill_us_total / 1e3, prefill_comp_us_total / 1e3,
+            prefill_d2h_us_total / 1e3, prefill_cpu_add_us_total / 1e3, prefill_out_add_us_total / 1e3);
     }
 
     // ---- Layout declaration & op support check ----
@@ -1158,16 +1180,27 @@ struct vk_tier {
     }
 
     void free_prefill_buffers() {
-        if (prefill_in_buf)        { ggml_backend_buffer_free(prefill_in_buf);        prefill_in_buf = nullptr;        prefill_in_bytes = 0; }
-        if (prefill_x_buf)         { ggml_backend_buffer_free(prefill_x_buf);         prefill_x_buf = nullptr;         prefill_x_bytes = 0; }
-        if (prefill_idx_buf)       { ggml_backend_buffer_free(prefill_idx_buf);       prefill_idx_buf = nullptr;       prefill_idx_bytes = 0; }
-        if (prefill_w_buf)         { ggml_backend_buffer_free(prefill_w_buf);         prefill_w_buf = nullptr;         prefill_w_bytes = 0; }
-        if (prefill_norm_buf)      { ggml_backend_buffer_free(prefill_norm_buf);      prefill_norm_buf = nullptr;      prefill_norm_bytes = 0; }
-        if (prefill_work_buf)      { ggml_backend_buffer_free(prefill_work_buf);      prefill_work_buf = nullptr;      prefill_work_bytes = 0; }
-        if (prefill_out_buf)       { ggml_backend_buffer_free(prefill_out_buf);       prefill_out_buf = nullptr;       prefill_out_bytes = 0; }
-        if (prefill_transient_buf) { ggml_backend_buffer_free(prefill_transient_buf); prefill_transient_buf = nullptr; prefill_transient_bytes = 0; prefill_transient_slots = 0; prefill_transient_banks = 0; prefill_transient_bank_slots = 0; }
+        if (prefill_in_buf)         { ggml_backend_buffer_free(prefill_in_buf);         prefill_in_buf = nullptr;         prefill_in_bytes = 0; }
+        if (prefill_x_buf)          { ggml_backend_buffer_free(prefill_x_buf);          prefill_x_buf = nullptr;          prefill_x_bytes = 0; }
+        if (prefill_acc_buf)        { ggml_backend_buffer_free(prefill_acc_buf);        prefill_acc_buf = nullptr;        prefill_acc_bytes = 0; }
+        if (prefill_idx_buf)        { ggml_backend_buffer_free(prefill_idx_buf);        prefill_idx_buf = nullptr;        prefill_idx_bytes = 0; }
+        if (prefill_w_buf)          { ggml_backend_buffer_free(prefill_w_buf);          prefill_w_buf = nullptr;          prefill_w_bytes = 0; }
+        if (prefill_norm_buf)       { ggml_backend_buffer_free(prefill_norm_buf);       prefill_norm_buf = nullptr;       prefill_norm_bytes = 0; }
+        if (prefill_work_buf)       { ggml_backend_buffer_free(prefill_work_buf);       prefill_work_buf = nullptr;       prefill_work_bytes = 0; }
+        if (prefill_out_buf)        { ggml_backend_buffer_free(prefill_out_buf);        prefill_out_buf = nullptr;        prefill_out_bytes = 0; }
+        if (prefill_pinned_buf)     { ggml_backend_buffer_free(prefill_pinned_buf);     prefill_pinned_buf = nullptr;     prefill_pinned_bytes = 0; }
+        if (prefill_transient_buf)  { ggml_backend_buffer_free(prefill_transient_buf);  prefill_transient_buf = nullptr;  prefill_transient_bytes = 0; prefill_transient_slots = 0; prefill_transient_banks = 0; prefill_transient_bank_slots = 0; }
         prefill_reserved_rows = 0;
         prefill_x_rows = 0;
+        prefill_acc_rows = 0;
+    }
+
+    float * prefill_acc_host_ptr(size_t need_bytes) {
+        if (prefill_pinned_buf && prefill_pinned_bytes >= need_bytes) {
+            return static_cast<float *>(ggml_backend_buffer_get_base(prefill_pinned_buf));
+        }
+        if (prefill_host_out.size() < need_bytes) { prefill_host_out.resize(need_bytes); }
+        return reinterpret_cast<float *>(prefill_host_out.data());
     }
 
     void make_room_for_bytes(size_t need, const char * reason) {
@@ -1186,25 +1219,32 @@ struct vk_tier {
         if (!backend_ready || formats.empty() || !stride) { return; }
         const int rows = std::clamp(ntokens, 1, prefill_max_chunk_rows);
         const int x_rows = std::clamp(ntokens, 1, prefill_x_max_rows);
-        if (prefill_reserved_rows >= rows && prefill_x_rows >= x_rows &&
-                prefill_in_buf && prefill_work_buf && prefill_out_buf && prefill_transient_buf) {
+        const int acc_rows = std::clamp(ntokens, 1, prefill_acc_max_rows);
+        const bool x_ok = !gpu_prefill_gather_ok || !prefill_x_buf || prefill_x_rows >= x_rows;
+        const bool acc_ok = !prefill_acc_buf || prefill_acc_rows >= acc_rows;
+        const bool in_ok = prefill_in_buf != nullptr || (gpu_prefill_gather_ok && prefill_x_buf != nullptr);
+        if (prefill_reserved_rows >= rows && x_ok && acc_ok && in_ok &&
+                prefill_work_buf && prefill_out_buf && prefill_transient_buf) {
             return;
         }
         drain();
         const size_t row_bytes = align_up(size_t(latent) * sizeof(float), dev_alignment);
         const size_t max_experts = std::max<size_t>(prefill_resident_batch_experts, 8);
         const size_t in_need   = size_t(rows) * row_bytes + max_experts * dev_alignment;
-        const size_t work_need = size_t(rows) * (size_t(6) * size_t(hidden) + size_t(latent)) * sizeof(float) +
+        // Default scratch fits fused SWIGLU (get_rows + up_gate + act = 3*hidden + latent);
+        // activations that need extra temporaries (SWIGLU_CLAMP, SITU, unfused) grow prefill_work_buf lazily.
+        const size_t work_need = size_t(rows) * (size_t(3) * size_t(hidden) + size_t(latent)) * sizeof(float) +
                                  max_experts * tensors_per_expert * dev_alignment;
         const size_t out_need  = size_t(rows) * row_bytes + max_experts * dev_alignment;
         const size_t x_need    = align_up(size_t(x_rows) * size_t(latent) * sizeof(float), dev_alignment);
+        const size_t acc_need  = align_up(size_t(acc_rows) * size_t(latent) * sizeof(float), dev_alignment);
         const size_t idx_need  = align_up(size_t(rows) * sizeof(int32_t) + max_experts * dev_alignment, dev_alignment);
         const size_t w_need    = align_up(size_t(rows) * sizeof(float) + max_experts * dev_alignment, dev_alignment);
         const size_t norm_need = align_up(size_t(latent) * sizeof(float), dev_alignment);
         const size_t max_tslots = buft_max_size / std::max<size_t>(1, stride);
         const size_t want_tslots = std::min<size_t>(8, max_tslots);
         const size_t t_need    = want_tslots * stride;
-        const size_t total_need = in_need + work_need + out_need + x_need + idx_need + w_need + norm_need + t_need;
+        const size_t total_need = work_need + out_need + x_need + acc_need + idx_need + w_need + norm_need + t_need;
 
         free_prefill_buffers();
         make_room_for_bytes(total_need, "prefill_engine");
@@ -1226,40 +1266,66 @@ struct vk_tier {
             }
         } guard{ this, prev_armed };
 
-        prefill_in_buf   = ggml_backend_buft_alloc_buffer(dev_buft, in_need);
         prefill_work_buf = ggml_backend_buft_alloc_buffer(dev_buft, work_need);
         prefill_out_buf  = ggml_backend_buft_alloc_buffer(dev_buft, out_need);
-        if (!prefill_in_buf || !prefill_work_buf || !prefill_out_buf) {
+        if (!prefill_work_buf || !prefill_out_buf) {
             free_prefill_buffers();
             throw std::runtime_error("Vulkan VRAM tier cannot allocate prefill working buffers");
         }
-        prefill_in_bytes = in_need;
         prefill_work_bytes = work_need;
         prefill_out_bytes = out_need;
         prefill_reserved_rows = rows;
 
-        // Best-effort GPU gather & post-norm buffers (fall back cleanly to CPU path if unavailable).
-        if (gpu_prefill_gather_ok && x_need <= buft_max_size) {
+        // Best-effort index, route-weight, and post-norm metadata buffers (used by both GPU gather and GPU scatter-add).
+        prefill_idx_buf = ggml_backend_buft_alloc_buffer(dev_buft, idx_need);
+        if (prefill_idx_buf) { prefill_idx_bytes = idx_need; }
+        prefill_w_buf = ggml_backend_buft_alloc_buffer(dev_buft, w_need);
+        if (prefill_w_buf) { prefill_w_bytes = w_need; }
+        prefill_norm_buf = ggml_backend_buft_alloc_buffer(dev_buft, norm_need);
+        if (prefill_norm_buf) { prefill_norm_bytes = norm_need; }
+
+        // Best-effort GPU input gather & device-resident FP32 accumulator (fall back cleanly to CPU path if unavailable).
+        if (gpu_prefill_gather_ok && prefill_idx_buf && x_need <= buft_max_size) {
             prefill_x_buf = ggml_backend_buft_alloc_buffer(dev_buft, x_need);
-            prefill_idx_buf = ggml_backend_buft_alloc_buffer(dev_buft, idx_need);
-            if (prefill_x_buf && prefill_idx_buf) {
+            if (prefill_x_buf) {
                 prefill_x_bytes = x_need;
-                prefill_idx_bytes = idx_need;
                 prefill_x_rows = x_rows;
-            } else {
-                if (prefill_x_buf)   { ggml_backend_buffer_free(prefill_x_buf);   prefill_x_buf = nullptr; }
-                if (prefill_idx_buf) { ggml_backend_buffer_free(prefill_idx_buf); prefill_idx_buf = nullptr; }
             }
         }
-        if (gpu_prefill_post_ok) {
-            prefill_w_buf = ggml_backend_buft_alloc_buffer(dev_buft, w_need);
-            prefill_norm_buf = ggml_backend_buft_alloc_buffer(dev_buft, norm_need);
-            if (prefill_w_buf && prefill_norm_buf) {
-                prefill_w_bytes = w_need;
-                prefill_norm_bytes = norm_need;
-            } else {
-                if (prefill_w_buf)    { ggml_backend_buffer_free(prefill_w_buf);    prefill_w_buf = nullptr; }
-                if (prefill_norm_buf) { ggml_backend_buffer_free(prefill_norm_buf); prefill_norm_buf = nullptr; }
+        // Only allocate CPU-gathered prefill_in_buf eagerly when GPU gather is unavailable;
+        // otherwise allocate it lazily if a pass ever exceeds prefill_x_rows.
+        if (!prefill_x_buf) {
+            prefill_in_buf = ggml_backend_buft_alloc_buffer(dev_buft, in_need);
+            if (!prefill_in_buf) {
+                free_prefill_buffers();
+                throw std::runtime_error("Vulkan VRAM tier cannot allocate prefill input buffer");
+            }
+            prefill_in_bytes = in_need;
+        }
+        if (prefill_idx_buf && prefill_w_buf && acc_need <= buft_max_size) {
+            prefill_acc_buf = ggml_backend_buft_alloc_buffer(dev_buft, acc_need);
+            if (prefill_acc_buf) {
+                prefill_acc_bytes = acc_need;
+                prefill_acc_rows = acc_rows;
+            }
+        }
+
+        // Single shared pinned Vulkan host buffer on device 0 for layer X H2D (layer start) and
+        // accumulator D2H (layer end); their lifetimes never overlap.
+        const size_t pin_need = std::max(prefill_x_bytes, prefill_acc_bytes);
+        if (device == 0 && pin_need > 0) {
+            if (ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev)) {
+                const size_t host_max = ggml_backend_buft_get_max_size(host_buft);
+                if (pin_need <= host_max) {
+                    if (ggml_backend_buffer_t pin = ggml_backend_buft_alloc_buffer(host_buft, pin_need)) {
+                        if (ggml_backend_buffer_get_base(pin)) {
+                            prefill_pinned_buf = pin;
+                            prefill_pinned_bytes = pin_need;
+                        } else {
+                            ggml_backend_buffer_free(pin);
+                        }
+                    }
+                }
             }
         }
 
@@ -1276,12 +1342,15 @@ struct vk_tier {
                 break;
             }
         }
-        GGML_LOG_INFO("[ssd_vram_prefill_engine] backend=vulkan reserved_rows=%d x_rows=%d work_bytes=%zu "
-            "transient_banks=%zu transient_slots=%zu transient_bytes=%zu gpu_gather=%d gpu_post=%d\n",
-            prefill_reserved_rows, prefill_x_rows,
-            prefill_in_bytes + prefill_work_bytes + prefill_out_bytes + prefill_x_bytes + prefill_idx_bytes + prefill_w_bytes + prefill_norm_bytes,
+        GGML_LOG_INFO("[ssd_vram_prefill_engine] backend=vulkan reserved_rows=%d x_rows=%d acc_rows=%d work_bytes=%zu "
+            "transient_banks=%zu transient_slots=%zu transient_bytes=%zu gpu_gather=%d gpu_acc=%d gpu_post=%d "
+            "pinned_io=%d\n",
+            prefill_reserved_rows, prefill_x_rows, prefill_acc_rows,
+            prefill_in_bytes + prefill_work_bytes + prefill_out_bytes + prefill_x_bytes + prefill_acc_bytes +
+                prefill_idx_bytes + prefill_w_bytes + prefill_norm_bytes,
             prefill_transient_banks, prefill_transient_slots, prefill_transient_bytes,
-            int(prefill_x_buf != nullptr), int(prefill_w_buf != nullptr));
+            int(prefill_x_buf != nullptr), int(prefill_acc_buf != nullptr), int(prefill_w_buf != nullptr),
+            int(prefill_pinned_buf != nullptr));
     }
 
     // ---- Backend & Storage Initialization ----
@@ -1640,7 +1709,8 @@ struct vk_tier {
 
     void run_prefill_batch(const prefill_expert_job * batch, size_t count,
                            const size_t * row_starts, const size_t * row_counts,
-                           batch_fit & fit, bool gpu_gather_ready, bool gpu_post_ready) {
+                           batch_fit & fit, bool gpu_gather_ready, bool gpu_acc_ready,
+                           bool gpu_post_ready, int acc_rows) {
         if (!count) { return; }
         const auto fill_start = clock_type::now();
         expert_format & fmt = formats.at(cur);
@@ -1654,9 +1724,10 @@ struct vk_tier {
         struct ctx_guard { ggml_context * c; ~ctx_guard() { ggml_free(c); } } owner{ ctx };
 
         ggml_cgraph * graph = ggml_new_graph_custom(ctx, nodes, false);
-        char * in_base  = static_cast<char *>(ggml_backend_buffer_get_base(prefill_in_buf));
-        char * idx_base = gpu_gather_ready ? static_cast<char *>(ggml_backend_buffer_get_base(prefill_idx_buf)) : nullptr;
-        char * w_base   = gpu_post_ready ? static_cast<char *>(ggml_backend_buffer_get_base(prefill_w_buf)) : nullptr;
+        const bool need_idx = gpu_gather_ready || gpu_acc_ready;
+        const bool need_w   = gpu_acc_ready || gpu_post_ready;
+        char * idx_base = need_idx ? static_cast<char *>(ggml_backend_buffer_get_base(prefill_idx_buf)) : nullptr;
+        char * w_base   = need_w   ? static_cast<char *>(ggml_backend_buffer_get_base(prefill_w_buf))   : nullptr;
         char * out_base = static_cast<char *>(ggml_backend_buffer_get_base(prefill_out_buf));
 
         const size_t row_f32_bytes = size_t(latent) * sizeof(float);
@@ -1667,38 +1738,52 @@ struct vk_tier {
             const size_t nr = row_counts[i];
             batch_rows += nr;
             const size_t g_bytes = nr * row_f32_bytes;
-            if (gpu_gather_ready) {
+            if (need_idx) {
                 idx_offsets[i] = idx_cursor;
                 idx_cursor = align_up(idx_cursor + nr * sizeof(int32_t), dev_alignment);
-            } else {
+            }
+            if (!gpu_gather_ready) {
                 in_offsets[i] = in_cursor;
                 in_cursor = align_up(in_cursor + g_bytes, dev_alignment);
             }
-            if (gpu_post_ready) {
+            if (need_w) {
                 w_offsets[i] = w_cursor;
                 w_cursor = align_up(w_cursor + nr * sizeof(float), dev_alignment);
             }
             out_offsets[i] = out_cursor;
             out_cursor = align_up(out_cursor + g_bytes, dev_alignment);
         }
-        if (gpu_gather_ready) {
-            if (prefill_host_idx.size() < idx_cursor) { prefill_host_idx.resize(idx_cursor); }
-        } else {
-            if (prefill_host_in.size() < in_cursor) { prefill_host_in.resize(in_cursor); }
+        if (!gpu_gather_ready && (!prefill_in_buf || prefill_in_bytes < in_cursor)) {
+            if (prefill_in_buf) { ggml_backend_buffer_free(prefill_in_buf); prefill_in_buf = nullptr; prefill_in_bytes = 0; }
+            const size_t row_bytes = align_up(row_f32_bytes, dev_alignment);
+            const size_t max_experts = std::max<size_t>(prefill_resident_batch_experts, 8);
+            const size_t alloc_in = std::max(in_cursor, size_t(prefill_reserved_rows) * row_bytes + max_experts * dev_alignment);
+            prefill_in_buf = ggml_backend_buft_alloc_buffer(dev_buft, alloc_in);
+            if (!prefill_in_buf) {
+                throw std::runtime_error("Vulkan VRAM tier cannot lazily allocate prefill input buffer");
+            }
+            prefill_in_bytes = alloc_in;
         }
-        if (gpu_post_ready && prefill_host_w.size() < w_cursor) { prefill_host_w.resize(w_cursor); }
-        if (prefill_host_out.size() < out_cursor) { prefill_host_out.resize(out_cursor); }
+        char * in_base = !gpu_gather_ready ? static_cast<char *>(ggml_backend_buffer_get_base(prefill_in_buf)) : nullptr;
+        if (need_idx && prefill_host_idx.size() < idx_cursor) { prefill_host_idx.resize(idx_cursor); }
+        if (!gpu_gather_ready && prefill_host_in.size() < in_cursor) { prefill_host_in.resize(in_cursor); }
+        if (need_w && prefill_host_w.size() < w_cursor) { prefill_host_w.resize(w_cursor); }
+        if (!gpu_acc_ready && prefill_host_out.size() < out_cursor) { prefill_host_out.resize(out_cursor); }
+
+        const uint8_t * in_src = prefill_input_in_pinned && prefill_pinned_buf
+            ? static_cast<const uint8_t *>(ggml_backend_buffer_get_base(prefill_pinned_buf))
+            : prefill_input.data();
 
         ggml_tensor * x_all = nullptr;
         if (gpu_gather_ready) {
-            x_all = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, prefill_ntokens);
+            x_all = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, acc_rows);
             if (ggml_backend_tensor_alloc(prefill_x_buf, x_all,
                     ggml_backend_buffer_get_base(prefill_x_buf)) != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("Vulkan VRAM tier cannot bind prefill X buffer");
             }
         }
         ggml_tensor * norm_w = nullptr;
-        if (gpu_post_ready && !prefill_post_norm.empty()) {
+        if (!gpu_acc_ready && gpu_post_ready && !prefill_post_norm.empty()) {
             norm_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, 1);
             if (ggml_backend_tensor_alloc(prefill_norm_buf, norm_w,
                     ggml_backend_buffer_get_base(prefill_norm_buf)) != GGML_STATUS_SUCCESS) {
@@ -1706,49 +1791,107 @@ struct vk_tier {
             }
         }
 
-        std::vector<ggml_tensor *> down_outputs(count);
+        const bool can_fuse_up_gate =
+            fmt.type[0] == fmt.type[1] &&
+            fmt.role_offset[1] == fmt.role_offset[0] + fmt.payload[0] &&
+            fmt.payload[0] == ggml_row_size(ggml_type(fmt.type[0]), latent) * size_t(hidden) &&
+            fmt.payload[1] == fmt.payload[0];
+
+        std::vector<ggml_tensor *> x_nodes(count, nullptr);
+        std::vector<ggml_tensor *> ug_nodes;
+        std::vector<ggml_tensor *> up_nodes;
+        std::vector<ggml_tensor *> gate_nodes;
+        std::vector<ggml_tensor *> act_nodes(count, nullptr);
+        std::vector<ggml_tensor *> down_outputs(count, nullptr);
+        std::vector<ggml_tensor *> post_outputs;
+        if (can_fuse_up_gate) {
+            ug_nodes.resize(count, nullptr);
+        } else {
+            up_nodes.resize(count, nullptr);
+            gate_nodes.resize(count, nullptr);
+        }
+        if (!gpu_acc_ready && gpu_post_ready) {
+            post_outputs.resize(count, nullptr);
+        }
+
         for (size_t i = 0; i < count; ++i) {
             const auto & job = batch[i];
             const size_t first_row = row_starts[i];
             const size_t nr = row_counts[i];
 
-            ggml_tensor * up   = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[0]), latent, hidden);
-            ggml_tensor * gate = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[1]), latent, hidden);
-            ggml_tensor * down = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[2]), hidden, latent);
-            bind_expert_weights(job.loc, fmt, up, gate, down);
+            if (need_idx) {
+                std::memcpy(prefill_host_idx.data() + idx_offsets[i],
+                    job.rows.data() + first_row, nr * sizeof(int32_t));
+            }
+            if (need_w) {
+                std::memcpy(prefill_host_w.data() + w_offsets[i],
+                    job.weights.data() + first_row, nr * sizeof(float));
+            }
 
             ggml_tensor * x = nullptr;
             if (gpu_gather_ready) {
-                std::memcpy(prefill_host_idx.data() + idx_offsets[i],
-                    job.rows.data() + first_row, nr * sizeof(int32_t));
-                ggml_tensor * idx_i = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, int64_t(nr));
-                if (ggml_backend_tensor_alloc(prefill_idx_buf, idx_i, idx_base + idx_offsets[i]) != GGML_STATUS_SUCCESS) {
-                    throw std::runtime_error("Vulkan VRAM tier cannot bind prefill index tensor");
+                if (nr == size_t(acc_rows) && first_row == 0) {
+                    x = x_all;
+                } else {
+                    ggml_tensor * idx_i = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, int64_t(nr));
+                    if (ggml_backend_tensor_alloc(prefill_idx_buf, idx_i, idx_base + idx_offsets[i]) != GGML_STATUS_SUCCESS) {
+                        throw std::runtime_error("Vulkan VRAM tier cannot bind prefill index tensor");
+                    }
+                    x = ggml_get_rows(ctx, x_all, idx_i);
                 }
-                x = ggml_get_rows(ctx, x_all, idx_i);
             } else {
                 char * dst_in = reinterpret_cast<char *>(prefill_host_in.data()) + in_offsets[i];
                 for (size_t r = 0; r < nr; ++r) {
                     const int32_t tok = job.rows[first_row + r];
                     std::memcpy(dst_in + r * row_f32_bytes,
-                        prefill_input.data() + size_t(tok) * prefill_input_stride, row_f32_bytes);
+                        in_src + size_t(tok) * prefill_input_stride, row_f32_bytes);
                 }
                 x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, int64_t(nr));
                 if (ggml_backend_tensor_alloc(prefill_in_buf, x, in_base + in_offsets[i]) != GGML_STATUS_SUCCESS) {
                     throw std::runtime_error("Vulkan VRAM tier cannot bind prefill input tensor");
                 }
             }
+            x_nodes[i] = x;
 
-            ggml_tensor * u = ggml_mul_mat(ctx, up, x);
-            ggml_tensor * gt = ggml_mul_mat(ctx, gate, x);
-            ggml_tensor * act = activate(ctx, gt, u, prefill_activation);
-            ggml_tensor * down_out = ggml_mul_mat(ctx, down, act);
-            down_outputs[i] = down_out;
+            char * w_loc_base = static_cast<char *>(ggml_backend_buffer_get_base(job.loc.buffer));
+            ggml_tensor * down = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[2]), hidden, latent);
+            if (can_fuse_up_gate) {
+                ggml_tensor * up_gate = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[0]), latent, 2 * hidden);
+                if (ggml_backend_tensor_alloc(job.loc.buffer, up_gate,
+                        w_loc_base + job.loc.offset + fmt.role_offset[0]) != GGML_STATUS_SUCCESS ||
+                    ggml_backend_tensor_alloc(job.loc.buffer, down,
+                        w_loc_base + job.loc.offset + fmt.role_offset[2]) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("Vulkan VRAM tier cannot bind fused prefill expert weight tensor");
+                }
+                ggml_tensor * ug = ggml_mul_mat(ctx, up_gate, x);
+                ug_nodes[i] = ug;
 
-            ggml_tensor * out_node = down_out;
-            if (gpu_post_ready) {
-                std::memcpy(prefill_host_w.data() + w_offsets[i],
-                    job.weights.data() + first_row, nr * sizeof(float));
+                ggml_tensor * act = nullptr;
+                if (prefill_activation.kind == SSD_VRAM_ACTIVATION_SWIGLU) {
+                    ggml_tensor * fused = ggml_swiglu_swapped(ctx, ug);
+                    if (ggml_backend_dev_supports_op(dev, fused)) {
+                        act = fused;
+                    }
+                }
+                if (!act) {
+                    ggml_tensor * u  = ggml_view_2d(ctx, ug, hidden, int64_t(nr), ug->nb[1], 0);
+                    ggml_tensor * gt = ggml_view_2d(ctx, ug, hidden, int64_t(nr), ug->nb[1], size_t(hidden) * sizeof(float));
+                    act = activate(ctx, gt, u, prefill_activation);
+                }
+                act_nodes[i] = act;
+            } else {
+                ggml_tensor * up   = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[0]), latent, hidden);
+                ggml_tensor * gate = ggml_new_tensor_2d(ctx, ggml_type(fmt.type[1]), latent, hidden);
+                bind_expert_weights(job.loc, fmt, up, gate, down);
+                up_nodes[i]   = ggml_mul_mat(ctx, up, x);
+                gate_nodes[i] = ggml_mul_mat(ctx, gate, x);
+                act_nodes[i]  = activate(ctx, gate_nodes[i], up_nodes[i], prefill_activation);
+            }
+
+            down_outputs[i] = ggml_mul_mat(ctx, down, act_nodes[i]);
+
+            if (!gpu_acc_ready && gpu_post_ready) {
+                ggml_tensor * out_node = down_outputs[i];
                 ggml_tensor * w_i = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, int64_t(nr));
                 if (ggml_backend_tensor_alloc(prefill_w_buf, w_i, w_base + w_offsets[i]) != GGML_STATUS_SUCCESS) {
                     throw std::runtime_error("Vulkan VRAM tier cannot bind prefill weight tensor");
@@ -1758,8 +1901,28 @@ struct vk_tier {
                     out_node = ggml_rms_norm_inplace(ctx, out_node, prefill_post_norm_eps);
                 }
                 out_node = ggml_mul_inplace(ctx, out_node, w_i);
+                post_outputs[i] = out_node;
             }
-            ggml_build_forward_expand(graph, out_node);
+        }
+
+        // Breadth-first wave expansion across batched experts minimizes GPU barriers between independent dispatches.
+        if (gpu_gather_ready) {
+            for (size_t i = 0; i < count; ++i) {
+                if (x_nodes[i] != x_all) { ggml_build_forward_expand(graph, x_nodes[i]); }
+            }
+        }
+        if (can_fuse_up_gate) {
+            for (size_t i = 0; i < count; ++i) { ggml_build_forward_expand(graph, ug_nodes[i]); }
+        } else {
+            for (size_t i = 0; i < count; ++i) {
+                ggml_build_forward_expand(graph, up_nodes[i]);
+                ggml_build_forward_expand(graph, gate_nodes[i]);
+            }
+        }
+        for (size_t i = 0; i < count; ++i) { ggml_build_forward_expand(graph, act_nodes[i]); }
+        for (size_t i = 0; i < count; ++i) { ggml_build_forward_expand(graph, down_outputs[i]); }
+        if (!gpu_acc_ready && gpu_post_ready) {
+            for (size_t i = 0; i < count; ++i) { ggml_build_forward_expand(graph, post_outputs[i]); }
         }
 
         for (size_t i = 0; i < count; ++i) {
@@ -1767,6 +1930,27 @@ struct vk_tier {
                     out_base + out_offsets[i]) != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("Vulkan VRAM tier cannot bind prefill output tensor");
             }
+        }
+        size_t need_work = 0;
+        for (int n = 0; n < ggml_graph_n_nodes(graph); ++n) {
+            ggml_tensor * node = ggml_graph_node(graph, n);
+            if (node->buffer || node->view_src) { continue; }
+            need_work = align_up(need_work + ggml_backend_buft_get_alloc_size(dev_buft, node), dev_alignment);
+        }
+        if (need_work > prefill_work_bytes) {
+            const size_t max_experts = std::max<size_t>(prefill_resident_batch_experts, 8);
+            const size_t grow_work = std::max(need_work,
+                size_t(prefill_reserved_rows) * (size_t(6) * size_t(hidden) + size_t(latent)) * sizeof(float) +
+                max_experts * tensors_per_expert * dev_alignment);
+            ggml_backend_buffer_free(prefill_work_buf);
+            prefill_work_buf = nullptr;
+            prefill_work_bytes = 0;
+            ggml_backend_buffer_t grown = ggml_backend_buft_alloc_buffer(dev_buft, grow_work);
+            if (!grown) {
+                throw std::runtime_error("Vulkan VRAM tier cannot grow prefill working buffer");
+            }
+            prefill_work_buf = grown;
+            prefill_work_bytes = grow_work;
         }
         ggml_tallocr scratch = ggml_tallocr_new(prefill_work_buf);
         for (int n = 0; n < ggml_graph_n_nodes(graph); ++n) {
@@ -1780,45 +1964,66 @@ struct vk_tier {
             }
         }
 
-        if (gpu_gather_ready) {
+        if (need_idx && idx_cursor > 0) {
             write_buffer(prefill_idx_buf, 0, prefill_host_idx.data(), idx_cursor);
-        } else {
+        }
+        if (!gpu_gather_ready && in_cursor > 0) {
             write_buffer(prefill_in_buf, 0, prefill_host_in.data(), in_cursor);
         }
-        if (gpu_post_ready) {
+        if (need_w && w_cursor > 0) {
             write_buffer(prefill_w_buf, 0, prefill_host_w.data(), w_cursor);
         }
         const double fill_us = micros(fill_start);
 
         const auto compute_start = clock_type::now();
-        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
-            throw std::runtime_error("Vulkan VRAM tier prefill graph execution failed");
+        if (gpu_acc_ready) {
+            if (ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("Vulkan VRAM tier prefill graph execution failed");
+            }
+            std::vector<vk_prefill_scatter_item> scatter(count);
+            for (size_t i = 0; i < count; ++i) {
+                scatter[i] = { out_offsets[i], idx_offsets[i], w_offsets[i], uint32_t(row_counts[i]) };
+            }
+            ggml_backend_buffer_t norm_b = prefill_post_norm.empty() ? nullptr : prefill_norm_buf;
+            if (!vk_prefill_scatter_add_async(backend, prefill_out_buf, prefill_idx_buf, prefill_w_buf,
+                    norm_b, prefill_acc_buf, uint32_t(latent), prefill_post_norm_eps,
+                    scatter.data(), count)) {
+                throw std::runtime_error("Vulkan VRAM tier prefill GPU scatter-add failed");
+            }
+            ggml_backend_synchronize(backend);
+        } else {
+            if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("Vulkan VRAM tier prefill graph execution failed");
+            }
         }
         const double comp_us = micros(compute_start);
 
-        const auto add_start = clock_type::now();
-        read_buffer(prefill_out_buf, 0, prefill_host_out.data(), out_cursor);
-        for (size_t i = 0; i < count; ++i) {
-            const auto & job = batch[i];
-            const size_t first_row = row_starts[i];
-            const size_t nr = row_counts[i];
-            float * from = reinterpret_cast<float *>(prefill_host_out.data() + out_offsets[i]);
-            for (size_t r = 0; r < nr; ++r, from += latent) {
-                const size_t tok = size_t(job.rows[first_row + r]);
-                float * to = prefill_accumulator.data() + tok * size_t(latent);
-                prefill_touched[tok] = 1;
-                if (gpu_post_ready) {
-                    for (int c = 0; c < latent; ++c) { to[c] += from[c]; }
-                } else {
-                    if (!prefill_post_norm.empty()) {
-                        apply_post_norm(from, latent, prefill_post_norm, prefill_post_norm_eps);
+        double add_us = 0.0;
+        if (!gpu_acc_ready) {
+            const auto add_start = clock_type::now();
+            read_buffer(prefill_out_buf, 0, prefill_host_out.data(), out_cursor);
+            for (size_t i = 0; i < count; ++i) {
+                const auto & job = batch[i];
+                const size_t first_row = row_starts[i];
+                const size_t nr = row_counts[i];
+                float * from = reinterpret_cast<float *>(prefill_host_out.data() + out_offsets[i]);
+                for (size_t r = 0; r < nr; ++r, from += latent) {
+                    const size_t tok = size_t(job.rows[first_row + r]);
+                    float * SSD_VK_RESTRICT to = prefill_accumulator.data() + tok * size_t(latent);
+                    prefill_touched[tok] = 1;
+                    if (gpu_post_ready) {
+                        for (int c = 0; c < latent; ++c) { to[c] += from[c]; }
+                    } else {
+                        if (!prefill_post_norm.empty()) {
+                            apply_post_norm(from, latent, prefill_post_norm, prefill_post_norm_eps);
+                        }
+                        const float w = job.weights[first_row + r];
+                        for (int c = 0; c < latent; ++c) { to[c] += from[c] * w; }
                     }
-                    const float w = job.weights[first_row + r];
-                    for (int c = 0; c < latent; ++c) { to[c] += from[c] * w; }
                 }
             }
+            add_us = micros(add_start);
         }
-        const double add_us = micros(add_start);
 
         size_t new_shapes = 0;
         const auto shape_bucket = [](size_t nr) -> size_t {
@@ -1837,6 +2042,10 @@ struct vk_tier {
             }
         }
         prefill_job_stats.engine_overhead_us += fill_us + add_us;
+        ++prefill_batches_total;
+        prefill_fill_us_total += fill_us;
+        prefill_comp_us_total += comp_us;
+        prefill_cpu_add_us_total += add_us;
         {
             std::lock_guard<std::mutex> lock(mutex);
             compute_us += comp_us;
@@ -1844,11 +2053,12 @@ struct vk_tier {
     }
 
     void run_single_job_chunked(const prefill_expert_job & job, batch_fit & fit,
-                                bool gpu_gather_ready, bool gpu_post_ready) {
+                                bool gpu_gather_ready, bool gpu_acc_ready,
+                                bool gpu_post_ready, int acc_rows) {
         const size_t limit = size_t(prefill_reserved_rows);
         for (size_t offset = 0; offset < job.rows.size(); offset += limit) {
             const size_t nr = std::min(limit, job.rows.size() - offset);
-            run_prefill_batch(&job, 1, &offset, &nr, fit, gpu_gather_ready, gpu_post_ready);
+            run_prefill_batch(&job, 1, &offset, &nr, fit, gpu_gather_ready, gpu_acc_ready, gpu_post_ready, acc_rows);
         }
     }
 
@@ -1871,12 +2081,13 @@ struct vk_tier {
     }
 
     void wait_prefill_stage(std::vector<prefill_expert_job> & jobs_out, size_t & consumed_out,
-                            std::string & err_out) {
+                            std::string & err_out, double & read_wait_out) {
         std::unique_lock<std::mutex> lock(mutex);
         cv.wait(lock, [&] { return !prefill_stage.active || prefill_stage.done || stopping; });
         jobs_out = std::move(prefill_stage.jobs);
         consumed_out = prefill_stage.consumed;
         err_out = std::move(prefill_stage.error);
+        read_wait_out = prefill_stage.read_wait_us;
         prefill_job_stats.read_wait_us += prefill_stage.read_wait_us;
         prefill_job_stats.transient_upload_bytes += prefill_stage.upload_bytes;
         prefill_job_stats.transient_upload_us += prefill_stage.upload_us;
@@ -1974,17 +2185,31 @@ struct vk_tier {
 
     void run_prefill_worker() {
         const auto worker_start = clock_type::now();
+        ++prefill_layers_total;
         const size_t n_requests = prefill_slots.size();
         const expert_format & fmt = now();
 
-        // Build per-request token/weight lists (merging duplicate routes of the same token).
+        // Mark which requests execute on the GPU (resident hits or scheduled transients).
+        std::vector<uint8_t> is_gpu_req(n_requests, 0);
+        for (size_t req = 0; req < n_requests; ++req) {
+            if (prefill_slots[req] >= 0) { is_gpu_req[req] = 1; }
+        }
+        for (const auto & item : prefill_transient) {
+            if (item.request_index >= 0 && size_t(item.request_index) < n_requests) {
+                is_gpu_req[size_t(item.request_index)] = 1;
+            }
+        }
+
+        // Build per-request token/weight lists (merging duplicate routes of the same token)
+        // and track which tokens receive any GPU contribution.
         std::vector<std::vector<int32_t>> req_rows(n_requests);
         std::vector<std::vector<float>>   req_weights(n_requests);
+        size_t n_active = 0;
         for (int tok = 0; tok < prefill_ntokens; ++tok) {
             for (int s = 0; s < prefill_nslots; ++s) {
                 const size_t route = size_t(tok) * size_t(prefill_nslots) + size_t(s);
                 const int32_t req = prefill_routes[route];
-                if (req < 0 || size_t(req) >= n_requests) { continue; }
+                if (req < 0 || size_t(req) >= n_requests || !is_gpu_req[size_t(req)]) { continue; }
                 auto & rr = req_rows[size_t(req)];
                 auto & rw = req_weights[size_t(req)];
                 if (!rr.empty() && rr.back() == tok) {
@@ -1992,6 +2217,10 @@ struct vk_tier {
                 } else {
                     rr.push_back(tok);
                     rw.push_back(prefill_weights[route]);
+                }
+                if (!prefill_touched[size_t(tok)]) {
+                    prefill_touched[size_t(tok)] = 1;
+                    ++n_active;
                 }
             }
         }
@@ -2025,24 +2254,58 @@ struct vk_tier {
             }
         } guard{ this, &next };
 
-        // Upload X_all and post_norm once per layer for GPU gather & fused post-norm/weight scaling.
-        bool gpu_gather_ready = false;
-        if (gpu_prefill_gather_ok && prefill_x_buf && prefill_idx_buf && prefill_ntokens <= prefill_x_rows) {
-            const auto x_up_start = clock_type::now();
-            write_buffer(prefill_x_buf, 0, prefill_input.data(),
-                size_t(prefill_ntokens) * size_t(latent) * sizeof(float));
-            prefill_job_stats.engine_overhead_us += micros(x_up_start);
-            gpu_gather_ready = true;
-        }
-        bool gpu_post_ready = false;
-        if (gpu_prefill_post_ok && prefill_w_buf && (prefill_post_norm.empty() || prefill_norm_buf)) {
-            if (!prefill_post_norm.empty()) {
-                const auto n_up_start = clock_type::now();
-                write_buffer(prefill_norm_buf, 0, prefill_post_norm.data(),
-                    size_t(latent) * sizeof(float));
-                prefill_job_stats.engine_overhead_us += micros(n_up_start);
+        // Compact active GPU tokens when the layer is sparse (<75% active) or when full ntokens
+        // exceeds the device accumulator capacity while active tokens still fit.
+        const bool acc_buffers_ok = prefill_acc_buf != nullptr && prefill_idx_buf != nullptr &&
+                                    prefill_w_buf != nullptr && (prefill_post_norm.empty() || prefill_norm_buf != nullptr);
+        const bool can_acc_full = acc_buffers_ok && prefill_ntokens <= prefill_acc_rows;
+        const bool can_acc_compact = acc_buffers_ok && int(n_active) <= prefill_acc_rows;
+        const bool compact = n_active > 0 && can_acc_compact &&
+                             (!can_acc_full || n_active * 4 < size_t(prefill_ntokens) * 3);
+
+        prefill_active_tokens.clear();
+        prefill_used_gpu_acc = false;
+        prefill_acc_compact = false;
+        int acc_rows = prefill_ntokens;
+        uint8_t * in_buf_ptr = prefill_input_in_pinned && prefill_pinned_buf
+            ? static_cast<uint8_t *>(ggml_backend_buffer_get_base(prefill_pinned_buf))
+            : prefill_input.data();
+
+        if (compact) {
+            const auto compact_start = clock_type::now();
+            prefill_active_tokens.reserve(n_active);
+            std::vector<int32_t> tok_to_dense(size_t(prefill_ntokens), -1);
+            for (int tok = 0; tok < prefill_ntokens; ++tok) {
+                if (!prefill_touched[size_t(tok)]) { continue; }
+                tok_to_dense[size_t(tok)] = int32_t(prefill_active_tokens.size());
+                prefill_active_tokens.push_back(tok);
             }
-            gpu_post_ready = true;
+            for (size_t req = 0; req < n_requests; ++req) {
+                if (!is_gpu_req[req]) { continue; }
+                for (int32_t & tok : req_rows[req]) { tok = tok_to_dense[size_t(tok)]; }
+            }
+            // In-place forward pack: active[i] >= i for every i, so source and destination never alias unread rows.
+            const size_t row_bytes = size_t(latent) * sizeof(float);
+            for (size_t i = 0; i < prefill_active_tokens.size(); ++i) {
+                const size_t src_tok = size_t(prefill_active_tokens[i]);
+                if (src_tok != i) {
+                    std::memcpy(in_buf_ptr + i * row_bytes, in_buf_ptr + src_tok * prefill_input_stride, row_bytes);
+                }
+            }
+            acc_rows = int(prefill_active_tokens.size());
+            const double compact_us = micros(compact_start);
+            prefill_job_stats.engine_overhead_us += compact_us;
+            prefill_x_up_us_total += compact_us;
+        }
+
+        const bool gpu_acc_ready = n_active > 0 && acc_buffers_ok && acc_rows <= prefill_acc_rows;
+        const bool gpu_gather_ready = n_active > 0 && gpu_prefill_gather_ok && prefill_x_buf &&
+                                      prefill_idx_buf && acc_rows <= prefill_x_rows;
+        const bool gpu_post_ready = gpu_prefill_post_ok && prefill_w_buf &&
+                                    (prefill_post_norm.empty() || prefill_norm_buf);
+
+        if (!gpu_acc_ready && n_active > 0) {
+            prefill_accumulator.assign(size_t(prefill_ntokens) * size_t(latent), 0.0f);
         }
 
         batch_fit fit;
@@ -2058,7 +2321,7 @@ struct vk_tier {
             });
         }
 
-        // Kick off Bank 0 transient upload on upload_thread while worker computes resident hits.
+        // Kick off Bank 0 transient upload on upload_thread right away so H2D staging overlaps setup & residents.
         bool staged_in_flight = false;
         int cur_bank = 0;
         if (!prefill_transient.empty() && prefill_transient_banks >= 2 && prefill_transient_bank_slots >= 1) {
@@ -2067,11 +2330,53 @@ struct vk_tier {
         }
 
         std::string local_failure;
+        // One-time per-layer GPU setup: upload X_all, optional post_norm, and asynchronously zero device accumulator.
+        if (n_active > 0) {
+            try {
+                if (gpu_gather_ready) {
+                    const auto x_up_start = clock_type::now();
+                    const size_t x_bytes = size_t(acc_rows) * size_t(latent) * sizeof(float);
+                    if (prefill_input_in_pinned && prefill_pinned_buf) {
+                        ggml_tensor x_blob = {};
+                        x_blob.type = GGML_TYPE_I8;
+                        x_blob.ne[0] = int64_t(x_bytes); x_blob.ne[1] = 1; x_blob.ne[2] = 1; x_blob.ne[3] = 1;
+                        x_blob.nb[0] = 1; x_blob.nb[1] = x_bytes; x_blob.nb[2] = x_bytes; x_blob.nb[3] = x_bytes;
+                        char * x_base = static_cast<char *>(ggml_backend_buffer_get_base(prefill_x_buf));
+                        if (ggml_backend_tensor_alloc(prefill_x_buf, &x_blob, x_base) != GGML_STATUS_SUCCESS) {
+                            throw std::runtime_error("Vulkan VRAM tier cannot bind prefill X upload tensor");
+                        }
+                        ggml_backend_tensor_set_async(backend, &x_blob, in_buf_ptr, 0, x_bytes);
+                    } else {
+                        write_buffer(prefill_x_buf, 0, in_buf_ptr, x_bytes);
+                    }
+                    const double x_up_us = micros(x_up_start);
+                    prefill_job_stats.engine_overhead_us += x_up_us;
+                    prefill_x_up_us_total += x_up_us;
+                }
+                if ((gpu_acc_ready || gpu_post_ready) && !prefill_post_norm.empty()) {
+                    const auto n_up_start = clock_type::now();
+                    write_buffer(prefill_norm_buf, 0, prefill_post_norm.data(),
+                        size_t(latent) * sizeof(float));
+                    const double n_up_us = micros(n_up_start);
+                    prefill_job_stats.engine_overhead_us += n_up_us;
+                    prefill_x_up_us_total += n_up_us;
+                }
+                if (gpu_acc_ready) {
+                    const size_t acc_bytes = size_t(acc_rows) * size_t(latent) * sizeof(float);
+                    if (!vk_prefill_zero_async(backend, prefill_acc_buf, 0, acc_bytes)) {
+                        throw std::runtime_error("Vulkan VRAM tier cannot zero prefill GPU accumulator");
+                    }
+                }
+            } catch (const std::exception & e) {
+                local_failure = e.what();
+            }
+        }
+
         // 1. Resident VRAM hits (already in VRAM, zero upload, batched for low submit overhead).
         for (size_t i = 0; i < residents.size() && local_failure.empty();) {
             try {
                 if (residents[i].rows.size() > row_limit) {
-                    run_single_job_chunked(residents[i], fit, gpu_gather_ready, gpu_post_ready);
+                    run_single_job_chunked(residents[i], fit, gpu_gather_ready, gpu_acc_ready, gpu_post_ready, acc_rows);
                     ++i;
                     continue;
                 }
@@ -2084,7 +2389,7 @@ struct vk_tier {
                 std::vector<size_t> starts(count, 0), counts(count);
                 for (size_t k = 0; k < count; ++k) { counts[k] = residents[i + k].rows.size(); }
                 run_prefill_batch(&residents[i], count, starts.data(), counts.data(), fit,
-                    gpu_gather_ready, gpu_post_ready);
+                    gpu_gather_ready, gpu_acc_ready, gpu_post_ready, acc_rows);
                 i += count;
             } catch (const std::exception & e) {
                 local_failure = e.what();
@@ -2096,7 +2401,11 @@ struct vk_tier {
             std::vector<prefill_expert_job> tjobs;
             size_t consumed = 0;
             std::string stage_err;
-            wait_prefill_stage(tjobs, consumed, stage_err);
+            double stage_read_wait_us = 0.0;
+            const auto wait_start = clock_type::now();
+            wait_prefill_stage(tjobs, consumed, stage_err, stage_read_wait_us);
+            const double wait_wall_us = micros(wait_start);
+            prefill_job_stats.transient_wait_us += std::max(0.0, wait_wall_us - stage_read_wait_us);
             staged_in_flight = false;
             if (!stage_err.empty() && local_failure.empty()) { local_failure = std::move(stage_err); }
             next += consumed;
@@ -2110,12 +2419,12 @@ struct vk_tier {
             if (local_failure.empty() && !tjobs.empty()) {
                 try {
                     if (tjobs.size() == 1 && tjobs[0].rows.size() > row_limit) {
-                        run_single_job_chunked(tjobs[0], fit, gpu_gather_ready, gpu_post_ready);
+                        run_single_job_chunked(tjobs[0], fit, gpu_gather_ready, gpu_acc_ready, gpu_post_ready, acc_rows);
                     } else {
                         std::vector<size_t> starts(tjobs.size(), 0), counts(tjobs.size());
                         for (size_t k = 0; k < tjobs.size(); ++k) { counts[k] = tjobs[k].rows.size(); }
                         run_prefill_batch(tjobs.data(), tjobs.size(), starts.data(), counts.data(), fit,
-                            gpu_gather_ready, gpu_post_ready);
+                            gpu_gather_ready, gpu_acc_ready, gpu_post_ready, acc_rows);
                     }
                 } catch (const std::exception & e) {
                     if (local_failure.empty()) { local_failure = e.what(); }
@@ -2131,6 +2440,28 @@ struct vk_tier {
                 (void) item.stage(item.stage_context, item.request_index, 0);
                 item.stage(item.stage_context, item.request_index, 1);
             }
+        }
+
+        // Single per-layer D2H readback of the accumulated [latent, acc_rows] GPU buffer.
+        // read_buffer() with a pinned host destination uses zero-copy DMA on the Vulkan
+        // transfer queue (faster than compute-queue get_tensor_async on discrete GPUs).
+        if (gpu_acc_ready && local_failure.empty() && n_active > 0) {
+            try {
+                const auto d2h_start = clock_type::now();
+                const size_t acc_bytes = size_t(acc_rows) * size_t(latent) * sizeof(float);
+                float * host_acc = prefill_acc_host_ptr(acc_bytes);
+                ggml_backend_synchronize(backend);
+                read_buffer(prefill_acc_buf, 0, host_acc, acc_bytes);
+                const double d2h_us = micros(d2h_start);
+                prefill_job_stats.engine_overhead_us += d2h_us;
+                prefill_d2h_us_total += d2h_us;
+                prefill_used_gpu_acc = true;
+                prefill_acc_compact = compact;
+            } catch (const std::exception & e) {
+                local_failure = e.what();
+            }
+        } else if (!local_failure.empty() && backend) {
+            ggml_backend_synchronize(backend);
         }
 
         double fixed = 0.0, route_slope = 0.0;
@@ -2465,7 +2796,8 @@ struct vk_tier {
     void reserve_prefill_pass(int ntokens) {
         if (ntokens < 1) { throw std::runtime_error("invalid Vulkan grouped prefill pass reserve"); }
         if (prefill_reserved_rows > std::min(ntokens, prefill_max_chunk_rows) ||
-                prefill_x_rows > std::min(ntokens, prefill_x_max_rows)) {
+                prefill_x_rows > std::min(ntokens, prefill_x_max_rows) ||
+                prefill_acc_rows > std::min(ntokens, prefill_acc_max_rows)) {
             drain();
             free_prefill_buffers();
         }
@@ -2539,12 +2871,16 @@ struct vk_tier {
         pending_uploads.clear();
         adopt_next_decode = false;
         prefill_live = false;
+        prefill_input_in_pinned = false;
+        prefill_used_gpu_acc = false;
+        prefill_acc_compact = false;
         prefill_generation = 0;
         prefill_slots.clear();
         prefill_input.clear();
         prefill_routes.clear();
         prefill_weights.clear();
         prefill_transient.clear();
+        prefill_active_tokens.clear();
         prefill_accumulator.clear();
         prefill_touched.clear();
         prefill_job_stats = {};
@@ -2826,7 +3162,8 @@ struct vk_tier {
         }
         if (prefill_wanted_rows > 0 &&
                 (prefill_reserved_rows < std::min(prefill_wanted_rows, prefill_max_chunk_rows) ||
-                 (gpu_prefill_gather_ok && prefill_x_rows < std::min(prefill_wanted_rows, prefill_x_max_rows)))) {
+                 (gpu_prefill_gather_ok && prefill_x_buf && prefill_x_rows < std::min(prefill_wanted_rows, prefill_x_max_rows)) ||
+                 (prefill_acc_buf && prefill_acc_rows < std::min(prefill_wanted_rows, prefill_acc_max_rows)))) {
             reserve_prefill_buffers(prefill_wanted_rows);
         }
         prefill_slots.resize(size_t(count));
@@ -2855,7 +3192,8 @@ struct vk_tier {
     }
 
     int transient_prefill_available() const {
-        return backend_ready && prefill_in_buf && prefill_work_buf && prefill_out_buf &&
+        return backend_ready && (prefill_in_buf || (gpu_prefill_gather_ok && prefill_x_buf)) &&
+               prefill_work_buf && prefill_out_buf &&
                prefill_transient_buf && prefill_transient_slots >= 2 &&
                prefill_transient_banks >= 2 && prefill_transient_bank_slots >= 1;
     }
@@ -2867,10 +3205,11 @@ struct vk_tier {
         l.in_place = 0;
         l.post_norm = 1;
         l.vector_tokens = vector_tokens;
+        l.route_bytes = sizeof(int32_t) + sizeof(float);
         l.token_bytes = uint64_t(latent) * sizeof(float);
         l.output_bytes = uint64_t(latent) * sizeof(float);
         l.fixed_bytes = prefill_transient_bytes;
-        l.bytes_per_token = uint64_t(3 * latent + 6 * hidden) * sizeof(float);
+        l.bytes_per_token = uint64_t(2 * latent) * sizeof(float);
     }
 
     void launch_prefill(const void * q, size_t input_stride, const int32_t * routes, const float * weights,
@@ -2923,9 +3262,11 @@ struct vk_tier {
                 }
             }
         }
-        if (!prefill_in_buf || !prefill_work_buf || !prefill_out_buf ||
+        if ((!(prefill_in_buf || (gpu_prefill_gather_ok && prefill_x_buf))) ||
+                !prefill_work_buf || !prefill_out_buf ||
                 prefill_reserved_rows < std::min(ntokens, prefill_max_chunk_rows) ||
-                (gpu_prefill_gather_ok && prefill_x_buf && prefill_x_rows < std::min(ntokens, prefill_x_max_rows))) {
+                (gpu_prefill_gather_ok && prefill_x_buf && prefill_x_rows < std::min(ntokens, prefill_x_max_rows)) ||
+                (prefill_acc_buf && prefill_acc_rows < std::min(ntokens, prefill_acc_max_rows))) {
             reserve_prefill_buffers(ntokens);
         }
         {
@@ -2933,8 +3274,16 @@ struct vk_tier {
             if (!done || prefill_launched) { throw std::runtime_error("Vulkan GPU prefill job already outstanding"); }
             failure.clear();
         }
-        prefill_input.assign(static_cast<const uint8_t *>(q),
-            static_cast<const uint8_t *>(q) + size_t(ntokens) * input_stride);
+        const size_t x_bytes = size_t(ntokens) * input_stride;
+        if (prefill_pinned_buf && prefill_pinned_bytes >= x_bytes) {
+            std::memcpy(ggml_backend_buffer_get_base(prefill_pinned_buf), q, x_bytes);
+            prefill_input_in_pinned = true;
+            prefill_input.clear();
+        } else {
+            prefill_input.assign(static_cast<const uint8_t *>(q),
+                static_cast<const uint8_t *>(q) + x_bytes);
+            prefill_input_in_pinned = false;
+        }
         prefill_routes.assign(routes, routes + route_count);
         prefill_weights.assign(weights, weights + route_count);
         prefill_transient.clear();
@@ -2949,7 +3298,9 @@ struct vk_tier {
         } else {
             prefill_post_norm.clear();
         }
-        prefill_accumulator.assign(size_t(ntokens) * size_t(latent), 0.0f);
+        prefill_used_gpu_acc = false;
+        prefill_acc_compact = false;
+        prefill_active_tokens.clear();
         prefill_touched.assign(size_t(ntokens), 0);
 
         prefill_job_stats = {};
@@ -2993,13 +3344,58 @@ struct vk_tier {
             throw std::runtime_error("Vulkan grouped-prefill output geometry");
         }
         const auto add_start = clock_type::now();
-        for (int tok = 0; tok < prefill_ntokens; ++tok) {
-            if (!prefill_touched[size_t(tok)]) { continue; }
-            float * dst = output + size_t(tok) * output_stride;
-            const float * src = prefill_accumulator.data() + size_t(tok) * size_t(latent);
-            for (int c = 0; c < latent; ++c) { dst[c] += src[c]; }
+        auto run_parallel_add = [&](size_t total_items, auto && fn) {
+            constexpr size_t min_parallel_items = 256;
+            const size_t n_threads = total_items >= min_parallel_items ? 4 : 1;
+            if (n_threads <= 1) {
+                fn(0, total_items);
+                return;
+            }
+            const size_t chunk = (total_items + n_threads - 1) / n_threads;
+            std::vector<std::thread> helpers;
+            helpers.reserve(n_threads - 1);
+            for (size_t t = 1; t < n_threads; ++t) {
+                const size_t begin = t * chunk;
+                if (begin >= total_items) { break; }
+                const size_t end = std::min(total_items, begin + chunk);
+                helpers.emplace_back([&, begin, end] { fn(begin, end); });
+            }
+            fn(0, std::min(total_items, chunk));
+            for (auto & th : helpers) { th.join(); }
+        };
+        if (prefill_used_gpu_acc) {
+            const float * src_base = prefill_acc_host_ptr(0);
+            if (prefill_acc_compact) {
+                run_parallel_add(prefill_active_tokens.size(), [&](size_t begin, size_t end) {
+                    for (size_t i = begin; i < end; ++i) {
+                        const size_t tok = size_t(prefill_active_tokens[i]);
+                        float * SSD_VK_RESTRICT dst = output + tok * output_stride;
+                        const float * SSD_VK_RESTRICT src = src_base + i * size_t(latent);
+                        for (int c = 0; c < latent; ++c) { dst[c] += src[c]; }
+                    }
+                });
+            } else {
+                run_parallel_add(size_t(prefill_ntokens), [&](size_t begin, size_t end) {
+                    for (size_t tok = begin; tok < end; ++tok) {
+                        if (!prefill_touched[tok]) { continue; }
+                        float * SSD_VK_RESTRICT dst = output + tok * output_stride;
+                        const float * SSD_VK_RESTRICT src = src_base + tok * size_t(latent);
+                        for (int c = 0; c < latent; ++c) { dst[c] += src[c]; }
+                    }
+                });
+            }
+        } else if (!prefill_accumulator.empty()) {
+            run_parallel_add(size_t(prefill_ntokens), [&](size_t begin, size_t end) {
+                for (size_t tok = begin; tok < end; ++tok) {
+                    if (!prefill_touched[tok]) { continue; }
+                    float * SSD_VK_RESTRICT dst = output + tok * output_stride;
+                    const float * SSD_VK_RESTRICT src = prefill_accumulator.data() + tok * size_t(latent);
+                    for (int c = 0; c < latent; ++c) { dst[c] += src[c]; }
+                }
+            });
         }
         prefill_job_stats.output_add_us = micros(add_start);
+        prefill_out_add_us_total += prefill_job_stats.output_add_us;
         if (prefill_generation) { table->release_ready(prefill_generation); }
         if (stats) { *stats = prefill_job_stats; }
         {
@@ -3008,12 +3404,16 @@ struct vk_tier {
         }
         drain_seeds();
         prefill_live = false;
+        prefill_input_in_pinned = false;
+        prefill_used_gpu_acc = false;
+        prefill_acc_compact = false;
         prefill_generation = 0;
         prefill_slots.clear();
         prefill_input.clear();
         prefill_routes.clear();
         prefill_weights.clear();
         prefill_transient.clear();
+        prefill_active_tokens.clear();
         sink_seed_slot.clear();
         sink_seed_pending.clear();
     }
@@ -3035,12 +3435,16 @@ struct vk_tier {
         }
         if (table && prefill_generation) { table->release_ready(prefill_generation); }
         prefill_live = false;
+        prefill_input_in_pinned = false;
+        prefill_used_gpu_acc = false;
+        prefill_acc_compact = false;
         prefill_generation = 0;
         prefill_slots.clear();
         prefill_input.clear();
         prefill_routes.clear();
         prefill_weights.clear();
         prefill_transient.clear();
+        prefill_active_tokens.clear();
         sink_seed_slot.clear();
         sink_seed_pending.clear();
     }
