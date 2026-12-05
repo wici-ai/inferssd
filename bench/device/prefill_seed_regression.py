@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Run the prefill seed regression on an exclusively reserved CUDA or ROCm device."""
 
 import argparse
@@ -12,18 +13,16 @@ import time
 import urllib.error
 import urllib.request
 
-from prefill_seed_gate import evaluate
+from prefill_seed_gate import early_allocations, evaluate
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import stream_chat
 
 
 def cases():
-    for rows in (16, 32):
+    for rows in (8, 16, 32):
         for tag in ("off-first", "on-first", "on-reverse", "off-reverse"):
             yield rows, tag, tag.startswith("on-")
-    yield 8, "off-first", False
-    yield 8, "on-first", True
     for rows in (16, 32):
         yield rows, "fixed-off", False
         yield rows, "fixed-on", True
@@ -68,6 +67,7 @@ def completion(url, prompt, target, timeout):
 
 def phases(trace):
     phases = {name: {"read_bytes": 0} for name in ("prefill", "decode")}
+    first_group_rows = None
     seen = set()
     for line in trace:
         event = json.loads(line)
@@ -75,18 +75,13 @@ def phases(trace):
             name = "decode" if event["decode"] else "prefill"
             seen.add(name)
             phases[name]["read_bytes"] += event["read_bytes"]
+        elif event["ev"] == "ssd.prefill.layer" and first_group_rows is None and "decode" not in seen:
+            first_group_rows = event["n_tokens"]
     if seen != phases.keys():
         raise RuntimeError("request lacks prefill or decode I/O telemetry")
-    return phases
-
-
-def early_allocations(log):
-    _, present, prompt_log = log.partition("new prompt,")
-    prefill_end = re.search(r"\[ssd_vram_prefill_scratch\] status=released [^\r\n]+ phase=decode", prompt_log)
-    if not present or prefill_end is None:
-        raise RuntimeError("server log lacks the first prefill-to-decode boundary")
-    return [list(map(int, row)) for row in re.findall(
-        r"reason=allocated .*?capacity_bytes=(\d+) slots=(\d+)", prompt_log[:prefill_end.start()])]
+    if first_group_rows is None:
+        raise RuntimeError("request lacks grouped prefill telemetry")
+    return phases, first_group_rows
 
 
 def run_arm(args, arm, settings, prompt, enabled, targets):
@@ -102,6 +97,7 @@ def run_arm(args, arm, settings, prompt, enabled, targets):
                "-t", str(args.threads), "-tb", str(args.threads), "--device", args.device, "-ngl", "all",
                "--ssd-settings", config, "--ssd-telemetry", telemetry, "--defer-experts"]
     requests = []
+    first_group_rows = None
     with log.open("wb") as output:
         server = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
         try:
@@ -110,7 +106,9 @@ def run_arm(args, arm, settings, prompt, enabled, targets):
                 events.seek(0, 2)
                 for target in targets or [None] * 3:
                     result = completion(url, prompt, target, args.timeout)
-                    result["phases"] = phases(events)
+                    result["phases"], group_rows = phases(events)
+                    if not requests:
+                        first_group_rows = group_rows
                     requests.append(result)
         finally:
             server.terminate()
@@ -129,7 +127,7 @@ def run_arm(args, arm, settings, prompt, enabled, targets):
     return {"requests": requests, "context": args.context, "prompt": prompt, "fixed_targets": targets,
             "page_accounting": [list(map(int, row)) for row in accounting],
             "reuse": [list(map(int, row)) for row in reuse], "decode_slots": list(map(int, slots)),
-            "early_allocations": early_allocations(text)}
+            "early_allocations": early_allocations(text), "first_group_rows": first_group_rows}
 
 
 def main():

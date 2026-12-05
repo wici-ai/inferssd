@@ -487,6 +487,9 @@ public:
         for(size_t i=l.begin;i<l.begin+l.count;++i) {
             auto & e=slots[i];
             if(!available(e,layer) || !fits(i,request.layer))continue;
+            // Leave the entry untouched if the key's index cannot grow.
+            auto & index=layers[size_t(request.layer)].keyed[size_t(request.expert)];
+            index.reserve(index.size()+1);
             change(e,[&](entry & x){evictions+=x.valid;x={};x.key=request;x.keyed=true;x.touched=++clock;x.uploading=true;x.seed=seed;x.preloaded=!seed;});
             return int(i);
         }

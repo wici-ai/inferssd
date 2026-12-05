@@ -63,15 +63,19 @@ the starting size. To keep part of a card for something else, set one of these
 rather than a smaller budget.
 
 A positive `prefill.seed_budget` lets a discrete CUDA or ROCm device with
-an explicit `vram.budget` reserve a small expert pool during its first
-grouped batch of at least 16 rows that routes each distinct expert at least
-twice on average. The prompt workspace is reserved first.
+an explicit `vram.budget` retain weights already transferred for GPU prefill
+on the first prompt. The first grouped batch must contain at least 16 rows and
+route each distinct expert twice on average. The prompt workspace and GPU
+placement are established before the tier allocates blocks. It adds blocks
+only when selected uploads serve at least two rows and need space.
 The page-rounded allocation fits within the seed allowance, one quarter
 of the normal byte budget, and one quarter of the free memory above the
 VRAM reserve. The normal upload for a selected repeated GPU expert lands
 in its retained slot. CPU and in-place experts issue no additional upload.
-The retained slots enter placement at the first decode step.
-The first decode step sizes the normal pool after releasing the prompt workspace. Zero,
+The retained slots enter placement at the first decode step, when the tier
+also sizes the normal pool after releasing the prompt workspace. Decode
+admission uses its ordinary startup estimate until it measures a resident
+admitted during decode. Zero,
 shorter first batches, automatic pools and subsequent requests use ordinary
 expert caching.
 
@@ -80,10 +84,12 @@ regression suite for this option. It uses one fixed context for all runs and
 checks the page-rounded pool, a fixed-token comparison, and each request of a
 natural-generation crossover. The report keeps each timing. A single-order
 slowdown needs a baseline run with the same complete token history and
-comparable cost. Repeated slowdowns fail. Supply same-model prompt IDs for three cases
-with 8, 16 and 32 rows. The profile expects the first two to decline early
-allocation and the third to retain and later reuse weights. Use a device with
-enough headroom for the chosen explicit budget and context.
+comparable cost. On the active case, if both orders match the complete token
+history through request two, a second-request TTFT increase beyond 5% and
+50 ms in both orders fails. Supply same-model prompt IDs for three cases with
+8, 16 and 32 rows. The profile expects the first two to decline early
+allocation and the third to retain and later reuse weights. Use a device
+with enough headroom for the chosen explicit budget and context.
 
 `kv.spill_directory` accepts one existing local SSD directory. With a growable attention
 cache and one sequence, context fitting admits a larger logical window when the SSD

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Gate bounded prefill seeding using natural ABBA and fixed-token device runs."""
 
 import argparse
 import json
 import math
 from pathlib import Path
+import re
 from statistics import median
 
 
@@ -16,6 +18,32 @@ LIMITS = {
     "prefill_bytes": (0.08, 8 << 20),
     "decode_bytes": (0.20, 32 << 20),
 }
+REUSE_TTFT_LIMIT = (0.05, 0.05)
+
+
+def early_allocations(log):
+    _, present, prompt_log = log.partition("new prompt,")
+    prefill_end = re.search(r"\[ssd_vram_prefill_scratch\] status=released [^\r\n]+ phase=decode", prompt_log)
+    if not present or prefill_end is None:
+        raise RuntimeError("server log lacks the first prefill-to-decode boundary")
+    prefill = prompt_log[:prefill_end.start()]
+    allocations = [list(map(int, row)) for row in re.findall(
+        r"reason=allocated .*?capacity_bytes=(\d+) slots=(\d+)", prefill)]
+    peak_slots = peak_bytes = peak_charge = 0
+    for slots, logical, charged in re.findall(
+            r"\[ssd_prefill_seed_grow\] slots=(\d+) bytes=(\d+) charged=(\d+)", prefill):
+        slots, logical, charged = map(int, (slots, logical, charged))
+        if not (slots > peak_slots and logical > peak_bytes and charged > peak_charge and logical <= charged):
+            raise RuntimeError("invalid cumulative prefill pool growth")
+        peak_slots, peak_bytes, peak_charge = slots, logical, charged
+    if peak_slots:
+        charges = re.findall(r"\[ssd_prefill_seed_trial\] rows=\d+ slots=\d+ bytes=\d+ charged=(\d+)\b", prefill)
+        if len(charges) != 1:
+            raise RuntimeError("incremental prefill pool lacks one accounting summary before decode")
+        if int(charges[0]) != peak_charge:
+            raise RuntimeError(f"prefill pool reported page charge {charges[0]} differs from observed {peak_charge}")
+        allocations.append([peak_bytes, peak_slots])
+    return allocations
 
 
 def metrics(request):
@@ -25,23 +53,35 @@ def metrics(request):
     }
 
 
-def compare(pairs, scenario, failures):
+def slower_than(base, candidate, limits):
+    relative, absolute = limits
+    return candidate > base + max(base * relative, absolute)
+
+
+def compare(pairs, scenario, failures, *, check_reuse_ttft=False):
     output = []
     for index in range(3):
         before = [metrics(a["requests"][index]) for a, _ in pairs]
         after = [metrics(b["requests"][index]) for _, b in pairs]
         histories = [([r["tokens"] for r in a["requests"][:index + 1]],
                       [r["tokens"] for r in b["requests"][:index + 1]]) for a, b in pairs]
-        for name, (relative, absolute) in LIMITS.items():
-            def within(base, candidate):
-                return candidate <= base + max(base * relative, absolute)
-
+        # Tighter TTFT tolerance for the request that first reuses seeded
+        # weights. Both orders must reproduce their prior and current output.
+        matched_reuse = check_reuse_ttft and index == 1 and len(pairs) == 2 and all(a == b for a, b in histories)
+        for name, limits in LIMITS.items():
+            recurring_reuse_slowdown = matched_reuse and name == "ttft" and all(
+                slower_than(a[name], b[name], REUSE_TTFT_LIMIT) for a, b in zip(before, after))
+            if recurring_reuse_slowdown:
+                limits = REUSE_TTFT_LIMIT
+            relative, absolute = limits
             base = median([row[name] for row in before])
             candidate = median([row[name] for row in after])
-            slower = [i for i, (a, b) in enumerate(zip(before, after)) if not within(a[name], b[name])]
+            slower = [i for i, (a, b) in enumerate(zip(before, after)) if slower_than(a[name], b[name], limits)]
             row = {"scenario": scenario, "request": index + 1, "metric": name,
                    "base": base, "candidate": candidate, "limit": base + max(base * relative, absolute),
                    "paired": [[a[name], b[name]] for a, b in zip(before, after)]}
+            if recurring_reuse_slowdown:
+                row["matched_reuse_ttft"] = True
             output.append(row)
             if not slower:
                 continue
@@ -53,7 +93,8 @@ def compare(pairs, scenario, failures):
             if len(slower) < len(pairs):
                 for order in slower:
                     for control, (history, _) in enumerate(histories):
-                        if control != order and history == histories[order][1] and within(before[control][name], after[order][name]):
+                        if (control != order and history == histories[order][1]
+                                and not slower_than(before[control][name], after[order][name], limits)):
                             corroborated.append({"order": order, "baseline_order": control})
                             break
             if len(corroborated) != len(slower):
@@ -77,8 +118,12 @@ def evaluate(receipt, context, budget):
                 raise ValueError(f"natural generation used a fixed output for {rows} rows")
             if arm["context"] != context or len(arm["requests"]) != 3:
                 raise ValueError(f"unexpected context or request count for {rows} rows")
-            if not arm["decode_slots"] or not all(n > 0 for n in arm["decode_slots"]):
-                raise ValueError(f"missing decode capacity for {rows} rows")
+            first_group_rows = arm["first_group_rows"]
+            if type(first_group_rows) is not int or not 1 < first_group_rows <= rows:
+                raise ValueError(f"invalid first prefill group for {rows} rows")
+            decode_slots = arm["decode_slots"]
+            if len(decode_slots) != len(arm["requests"]) or not all(type(n) is int and n > 0 for n in decode_slots):
+                raise ValueError(f"expected one positive decode capacity record per request for {rows} rows")
             for request in arm["requests"]:
                 if len(request["tokens"]) != 16:
                     raise ValueError(f"incomplete decode for {rows} rows")
@@ -89,28 +134,33 @@ def evaluate(receipt, context, budget):
                     raise ValueError(f"invalid request boundaries for {rows} rows")
         if before["decode_slots"] != after["decode_slots"]:
             failures.append({"scenario": f"{rows} {on}", "error": "decode capacity changed"})
-        if before["page_accounting"] or before["early_allocations"]:
-            raise ValueError(f"the disabled arm opened a speculative pool for {rows} rows")
+        if before["page_accounting"] or before["early_allocations"] or before["reuse"]:
+            raise ValueError(f"the disabled arm reported speculative prefill allocation or reuse for {rows} rows")
         if active:
             if len(after["page_accounting"]) != 1:
                 raise ValueError(f"missing page accounting for an eligible {rows}-row prompt")
             logged_rows, slots, logical, charged, cap, amortized = after["page_accounting"][0]
-            if logged_rows != rows or not 0 < logical <= charged <= cap <= budget or after["early_allocations"] != [[logical, slots]]:
+            if logged_rows != after["first_group_rows"]:
+                failures.append({"scenario": f"{rows} {on}", "error": "prefill pool rows differed from the first measured group"})
+            if not 0 < logical <= charged <= cap <= budget:
                 failures.append({"scenario": f"{rows} {on}", "error": "prefill pool exceeded its page budget"})
-            if not slots or not amortized or not any(x[2] > 0 for x in after["reuse"]):
+            if slots <= 0 or after["early_allocations"] != [[logical, slots]]:
+                failures.append({"scenario": f"{rows} {on}", "error": "prefill pool allocation differed from its logged bytes and slots"})
+            if not amortized or not any(x[2] > 0 for x in after["reuse"]):
                 failures.append({"scenario": f"{rows} {on}", "error": "eligible pool did not retain and reuse weights"})
         elif after["page_accounting"] or after["early_allocations"] or after["reuse"]:
             failures.append({"scenario": f"{rows} {on}", "error": "ineligible prompt opened a pool"})
         return before, after
 
-    pair(8, "off-first", "on-first", False)
-    for rows, active in ((16, False), (32, True)):
+    for rows, active in ((8, False), (16, False), (32, True)):
         natural = [pair(rows, "off-" + order, "on-" + order, active) for order in ("first", "reverse")]
         if natural[0][0]["prompt"] != natural[1][0]["prompt"]:
             raise ValueError(f"natural orders used different {rows}-row prompts")
         # Compare each request position across both orders. Improvements in an
         # earlier request cannot conceal a regression in a later request.
-        measurements += compare(natural, f"{rows} natural", failures)
+        measurements += compare(natural, f"{rows} natural", failures, check_reuse_ttft=active)
+        if rows == 8:
+            continue
         fixed = pair(rows, "fixed-off", "fixed-on", active)
         if any(arm["prompt"] != natural[0][0]["prompt"] for arm in fixed):
             raise ValueError(f"fixed-output comparison changed its {rows}-row prompt")
