@@ -700,6 +700,14 @@ static ggml_tensor * dsv4_build_raw_kq_mask(
     return res;
 }
 
+static bool llama_fa_sparse_idx_enabled() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_FA_SPARSE_IDX");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
+}
+
 static bool dsv4_can_reuse_raw_kq_mask(
         ggml_tensor * kq_mask,
         const llama_kv_cache_dsv4_raw_context * mctx,
@@ -866,6 +874,10 @@ void llm_graph_input_dsv4_raw::set_input(const llama_ubatch * ubatch) {
         mctx->set_input_kq_mask(self_kq_mask, ubatch, cparams.causal_attn);
     }
 
+    if (self_kq_raw_idxs && self_kq_raw_idxs->buffer) {
+        mctx->set_input_kq_raw_idxs(self_kq_raw_idxs, ubatch, cparams.causal_attn);
+    }
+
     // fork: also guard on the buffer (an unused rotation input is not allocated)
     if (self_k_rot && self_k_rot->buffer) {
         mctx->set_input_k_rot(self_k_rot);
@@ -919,6 +931,15 @@ bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
     }
     if (inp_raw->self_kq_mask && inp_raw->self_kq_mask->buffer) {
         res &= dsv4_can_reuse_raw_kq_mask(inp_raw->self_kq_mask, raw_ctx, params.ubatch, n_stream);
+    }
+    if (inp_raw->self_kq_raw_idxs && inp_raw->self_kq_raw_idxs->buffer) {
+        const int64_t n_raw     = raw_ctx->get_n_kv();
+        const int64_t n_raw_max = std::min<int64_t>(n_raw, params.hparams.n_swa);
+        res &= (inp_raw->self_kq_raw_n_kv == n_raw);
+        res &= (inp_raw->self_kq_raw_idxs->ne[0] == n_raw_max);
+        res &= (inp_raw->self_kq_raw_idxs->ne[1] == params.ubatch.n_tokens / n_stream);
+        res &= (inp_raw->self_kq_raw_idxs->ne[2] == 1);
+        res &= (inp_raw->self_kq_raw_idxs->ne[3] == n_stream);
     }
 
     res &= dsv4_can_reuse_comp_input(inp_csa, plan_csa, params.ubatch.n_tokens, n_stream);
@@ -2722,6 +2743,60 @@ ggml_tensor * llm_graph_context::build_pos_bias(ggml_tensor * pos_bucket, ggml_t
     return pos_bias;
 }
 
+bool llm_graph_context::can_use_fa_sparse_idx(
+        ggml_backend_dev_t dev,
+        int64_t   dk,
+        int64_t   dv,
+        int64_t   n_q,
+        int64_t   n_kv,
+        int64_t   n_h,
+        int64_t   n_h_kv,
+        int64_t   n_stream,
+        int64_t   n_idx,
+        ggml_type type_k,
+        ggml_type type_v,
+        bool      has_sinks) const {
+    if (!llama_fa_sparse_idx_enabled() || !cparams.flash_attn || hparams.f_max_alibi_bias != 0.0f) {
+        return false;
+    }
+    if (dk <= 0 || dv <= 0 || n_q <= 0 || n_kv <= 0 || n_h <= 0 || n_h_kv <= 0 || n_stream <= 0 || n_idx <= 0) {
+        return false;
+    }
+
+    ggml_backend_dev_t target_dev = dev;
+    if (!cparams.offload_kqv && backend_cpu != nullptr) {
+        target_dev = ggml_backend_get_device(backend_cpu);
+    }
+    if (target_dev == nullptr) {
+        return false;
+    }
+
+    // match build_attn_mha's F32 -> F16 cast for FlashAttention K/V
+    const ggml_type eff_k = type_k == GGML_TYPE_F32 ? GGML_TYPE_F16 : type_k;
+    const ggml_type eff_v = type_v == GGML_TYPE_F32 ? GGML_TYPE_F16 : type_v;
+
+    alignas(GGML_MEM_ALIGN) char buf[16 * 1024];
+    ggml_init_params p = { sizeof(buf), buf, true };
+    ggml_context * probe_ctx = ggml_init(p);
+
+    ggml_tensor * q    = ggml_new_tensor_4d(probe_ctx, GGML_TYPE_F32, dk, n_q, n_h, n_stream);
+    ggml_tensor * k    = ggml_new_tensor_4d(probe_ctx, eff_k,         dk, n_kv, n_h_kv, n_stream);
+    ggml_tensor * v    = ggml_new_tensor_4d(probe_ctx, eff_v,         dv, n_kv, n_h_kv, n_stream);
+    ggml_tensor * mask = ggml_new_tensor_4d(probe_ctx, GGML_TYPE_I32, n_idx, n_q, 1, n_stream);
+    ggml_tensor * sinks = has_sinks ? ggml_new_tensor_1d(probe_ctx, GGML_TYPE_F32, n_h) : nullptr;
+
+    ggml_tensor * fa = ggml_flash_attn_ext(probe_ctx, q, k, v, mask, 1.0f, 0.0f,
+            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+    ggml_flash_attn_ext_add_sinks(fa, sinks);
+    ggml_flash_attn_ext_set_mask_mode(fa, GGML_FLASH_ATTN_MASK_SPARSE_IDX);
+    ggml_flash_attn_ext_set_n_kv_max(fa, static_cast<int32_t>(n_idx));
+    ggml_flash_attn_ext_set_prec(fa, GGML_PREC_F32);
+
+    const bool supported = ggml_backend_dev_supports_op(target_dev, fa);
+    ggml_free(probe_ctx);
+    return supported;
+}
+
 ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * q,
          ggml_tensor * k,
@@ -2795,6 +2870,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
         if (n_kv_max > 0) {
+            if (kq_mask && kq_mask->type == GGML_TYPE_I32) {
+                ggml_flash_attn_ext_set_mask_mode(cur, GGML_FLASH_ATTN_MASK_SPARSE_IDX);
+            }
             // the mask keeps at most n_kv_max finite entries per query (sparse K/V set)
             ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         }
@@ -3364,6 +3442,20 @@ llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4() const {
     inp_raw->self_k_idxs = raw_ctx->build_input_k_idxs(ctx0, ubatch);
     inp_raw->self_kq_mask = dsv4_build_raw_kq_mask(ctx0, raw_ctx, ubatch, cparams, n_stream);
     inp_raw->self_kq_mask_cnv = inp_raw->self_kq_mask;
+    inp_raw->self_kq_raw_n_kv = raw_ctx->get_n_kv();
+
+    if (llama_fa_sparse_idx_enabled() &&
+            cparams.flash_attn && cparams.causal_attn &&
+            hparams.swa_type == LLAMA_SWA_TYPE_STANDARD && hparams.n_swa > 0 &&
+            !hparams.use_alibi && hparams.f_max_alibi_bias == 0.0f &&
+            !ubatch.is_pos_2d()) {
+        const int64_t n_raw_max = std::min<int64_t>(raw_ctx->get_n_kv(), hparams.n_swa);
+        if (n_raw_max > 0) {
+            inp_raw->self_kq_raw_idxs = ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, n_raw_max, ubatch.n_tokens / n_stream, 1, n_stream);
+            ggml_set_input(inp_raw->self_kq_raw_idxs);
+            ggml_set_name(inp_raw->self_kq_raw_idxs, "attn_inp_kq_raw_idxs");
+        }
+    }
 
     inp_raw->self_k_rot = raw_ctx->build_input_k_rot(ctx0);
     auto inp = std::make_unique<llm_graph_input_dsv4>(cparams, std::move(inp_raw), mctx_cur);

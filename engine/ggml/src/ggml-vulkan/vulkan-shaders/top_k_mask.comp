@@ -10,10 +10,15 @@ layout (binding = 1) readonly buffer K { int    data_k[]; };
 layout (binding = 2) readonly buffer S { float  data_s[]; };
 layout (binding = 3) readonly buffer B { int    data_b[]; };
 layout (binding = 4) readonly buffer E { int    data_e[]; };
+#ifdef TOP_K_IDX
+layout (binding = 5) writeonly buffer D { int data_d[]; };
+#else
 layout (binding = 5) coherent writeonly buffer D { D_TYPE data_d[]; };
+#endif
 
 layout (push_constant) uniform parameter {
     uint n_kv;
+    uint idx_offset;
     uint ne1;
     uint ne2;
     uint nrows;
@@ -56,8 +61,10 @@ void main() {
 
     const bool has_score  = (p.flags & 1u) != 0u;
     const bool has_blocks = (p.flags & 2u) != 0u;
+    const bool has_mask   = (p.flags & 4u) != 0u;
 
-    const float ninf_f = uintBitsToFloat(0xFF800000u);
+    const float ninf_f    = uintBitsToFloat(0xFF800000u);
+    const float neg_limit = uintBitsToFloat(0xFEFFFFFFu);
 
     const uint tid = gl_LocalInvocationID.x;
     const uint ntg = gl_WorkGroupSize.x;
@@ -73,6 +80,46 @@ void main() {
         const uint score_row = off_s + i1 * p.ss1 + i2 * p.ss2 + i3 * p.ss3;
         const uint extra_row = off_e + i1 * p.se1 + i2 * p.se2 + i3 * p.se3;
 
+#ifdef TOP_K_IDX
+        const uint n_picked   = p.n_top * p.n_blk;
+        const uint n_out      = n_picked + p.n_extra;
+        const uint n_kv_total = p.idx_offset + p.n_kv;
+
+        for (uint i = tid; i < n_out; i += ntg) {
+            if (i >= n_picked) {
+                const int c = data_e[extra_row + (i - n_picked)];
+                data_d[dst_row + i] = (c >= 0 && uint(c) < n_kv_total) ? c : -1;
+                continue;
+            }
+
+            const uint j = has_blocks ? (i / p.n_blk) : i;
+            const uint k = has_blocks ? (i % p.n_blk) : 0u;
+
+            const int pick = data_k[top_k_row + j];
+            if (pick < 0 || uint(pick) >= p.n_pick) {
+                data_d[dst_row + i] = -1;
+                continue;
+            }
+            if (has_score) {
+                const float s = data_s[score_row + uint(pick)];
+                if (!(s > ninf_f)) {
+                    data_d[dst_row + i] = -1;
+                    continue;
+                }
+            }
+
+            const int c = has_blocks ? data_b[off_b + uint(pick) * p.sb1 + k] : pick;
+            if (c < 0 || uint(c) >= p.n_kv) {
+                data_d[dst_row + i] = -1;
+                continue;
+            }
+            if (has_mask && !(float(data_m[mask_row + uint(c)]) > neg_limit)) {
+                data_d[dst_row + i] = -1;
+                continue;
+            }
+            data_d[dst_row + i] = c + int(p.idx_offset);
+        }
+#else
         for (uint c = tid; c < p.n_kv; c += ntg) {
             data_d[dst_row + c] = D_TYPE(ninf_f);
         }
@@ -116,5 +163,6 @@ void main() {
         }
 
         barrier();
+#endif
     }
 }

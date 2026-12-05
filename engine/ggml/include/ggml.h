@@ -2499,8 +2499,9 @@ extern "C" {
     //   ne3    % ne33      == 0
     //
     enum ggml_flash_attn_mask_mode {
-        GGML_FLASH_ATTN_MASK_DENSE = 0, // F16 [n_kv, n_batch_pad, ne32, ne33]
-        GGML_FLASH_ATTN_MASK_RANGE = 1, // I32 [2,    n_batch_pad, 1,    ne33] storing (lo, hi)
+        GGML_FLASH_ATTN_MASK_DENSE      = 0, // F16 [n_kv,  n_batch_pad, ne32, ne33]
+        GGML_FLASH_ATTN_MASK_RANGE      = 1, // I32 [2,     n_batch_pad, 1,    ne33] storing (lo, hi)
+        GGML_FLASH_ATTN_MASK_SPARSE_IDX = 2, // I32 [n_idx, n_batch_pad, 1,    ne33] storing distinct KV indices in [0, n_kv); out-of-range skipped
     };
 
     GGML_API struct ggml_tensor * ggml_flash_attn_ext(
@@ -2523,9 +2524,13 @@ extern "C" {
     GGML_API enum ggml_flash_attn_mask_mode ggml_flash_attn_ext_get_mask_mode(
             const struct ggml_tensor * a);
 
+    GGML_API void ggml_flash_attn_ext_set_mask_mode(
+            struct ggml_tensor           * a,
+            enum ggml_flash_attn_mask_mode mode);
+
     // Use finite mask entries as a sparse K/V set. Set 0 to disable.
     // n_kv_max must bound the number of finite entries in every mask row.
-    // stored in op_params[4]; note: currently informational only, the kernels do not read it
+    // stored in op_params[4]
     GGML_API void ggml_flash_attn_ext_set_n_kv_max(
             struct ggml_tensor * a,
             int32_t              n_kv_max);
@@ -2723,6 +2728,27 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // compact top-k sparse attention indices: emit selected KV indices directly as I32 without materializing a dense mask
+    //
+    // top_k:      [n_top,   ne1, ne2, ne3] i32, picks of each row (src[0])
+    // mask:       [n_kv,    m1,  m2,  m3]  f16 or f32, can be NULL (src[1]): cell c is live iff mask[c, i % m] > -FLT_MAX/2
+    // score:      [n_pick,  ne1, ne2, ne3] f32, can be NULL (src[2]): pick p is live iff score[p, i] > -inf
+    // blocks:     [n_blk,   n_pick]        i32, can be NULL (src[3]): member cells of each pick, else pick is a cell
+    // extra:      [n_extra, ne1, ne2, ne3] i32, can be NULL (src[4]): extra cells copied verbatim without idx_offset
+    // n_kv:       valid range upper bound for picked cells (must equal mask->ne[0] when mask != NULL)
+    // idx_offset: added to valid picked cells (not to extra cells)
+    // res:        [n_top*n_blk + n_extra, ne1, ne2, ne3] i32 (op = GGML_OP_TOP_K_MASK), invalid slots set to -1
+    //
+    GGML_API struct ggml_tensor * ggml_top_k_idx(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra,
+            int32_t               n_kv,
+            int32_t               idx_offset);
 
     // custom operators
 

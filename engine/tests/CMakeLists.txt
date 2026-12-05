@@ -1074,6 +1074,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         target_compile_features(test-kv-range-mask PRIVATE cxx_std_17)
         add_test(NAME kv_range_mask COMMAND test-kv-range-mask)
         inferssd_ci_test(test-kv-range-mask kv_range_mask)
+
+        add_executable(test-fa-sparse-idx ssd/test-fa-sparse-idx.cpp)
+        target_include_directories(test-fa-sparse-idx PRIVATE ../src ../ggml/src)
+        target_link_libraries(test-fa-sparse-idx PRIVATE llama ggml-cpu)
+        target_compile_features(test-fa-sparse-idx PRIVATE cxx_std_17)
+        add_test(NAME fa_sparse_idx COMMAND test-fa-sparse-idx)
+        inferssd_ci_test(test-fa-sparse-idx fa_sparse_idx)
     endif()
     llama_build_and_test(ssd/test-kimi-deepseek2-guards.cpp)
     target_include_directories(test-kimi-deepseek2-guards PRIVATE

@@ -384,6 +384,7 @@ typedef struct {
 typedef struct {
     int32_t  ne01;
     int32_t  ne11;
+    int32_t  ne30;
     int32_t  ne32;
     int32_t  ne33;
     uint64_t nb31;
@@ -1212,6 +1213,7 @@ typedef struct {
 
 typedef struct {
      int64_t n_kv;
+     int64_t idx_offset;
      int64_t ne1;
      int64_t ne2;
      int64_t m1;
@@ -1243,6 +1245,8 @@ typedef struct {
     uint64_t nb_e3;
     uint32_t has_score;
     uint32_t has_blocks;
+    uint32_t has_mask;
+    uint32_t mask_is_f16;
 } ggml_metal_kargs_top_k_mask;
 
 typedef struct {

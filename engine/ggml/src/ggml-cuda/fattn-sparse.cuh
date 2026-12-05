@@ -5,12 +5,31 @@
 
 static constexpr size_t GGML_CUDA_FA_SPARSE_MAX_BYTES = 256ull * 1024ull * 1024ull;
 
-// Returns the finite-entry upper bound n_kv_max when sparse mask compaction applies, or 0 for dense execution.
+// Returns the finite-entry upper bound n_kv_max when sparse execution applies, or 0 for dense execution.
 static inline int32_t ggml_cuda_flash_attn_sparse_n_kv_max(const ggml_tensor * dst) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * mask = dst->src[3];
-    if (!mask || mask->type != GGML_TYPE_F16 || mask->ne[2] != 1) {
+    if (!mask || mask->ne[2] != 1) {
+        return 0;
+    }
+    const enum ggml_flash_attn_mask_mode mask_mode = ggml_flash_attn_ext_get_mask_mode(dst);
+    if (mask_mode == GGML_FLASH_ATTN_MASK_SPARSE_IDX) {
+        if (mask->type != GGML_TYPE_I32 || mask->ne[0] < 1 || Q->ne[1] <= 0 || mask->ne[3] <= 0) {
+            return 0;
+        }
+        int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+        if (n_kv_max <= 0 || n_kv_max > mask->ne[0]) {
+            n_kv_max = (int32_t) mask->ne[0];
+        }
+        const int64_t sp_stride = GGML_PAD((int64_t) n_kv_max, 128);
+        const size_t  one_row_bytes = size_t(32 + sp_stride) * sizeof(int32_t);
+        if (one_row_bytes > GGML_CUDA_FA_SPARSE_MAX_BYTES) {
+            return 0;
+        }
+        return n_kv_max;
+    }
+    if (mask_mode != GGML_FLASH_ATTN_MASK_DENSE || mask->type != GGML_TYPE_F16) {
         return 0;
     }
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
@@ -114,7 +133,7 @@ static __global__ void flash_attn_stream_k_fixup_uniform_sparse(
         max_val = max_val_new;
     }
 
-    *dst = dst_val / rowsum;
+    *dst = rowsum == 0.0f ? 0.0f : (dst_val / rowsum);
 }
 
 template <int D, int ncols1, int ncols2>
@@ -210,7 +229,7 @@ static __global__ void flash_attn_stream_k_fixup_general_sparse(
         kbc_stop = kbc;
     }
 
-    *dst = dst_val / rowsum;
+    *dst = rowsum == 0.0f ? 0.0f : (dst_val / rowsum);
 }
 
 template <int DV, int ncols1, int ncols2>
@@ -230,9 +249,10 @@ void launch_fattn_sparse_mma(
 
     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
 
+    const bool is_sparse_idx = mask && ggml_flash_attn_ext_get_mask_mode(dst) == GGML_FLASH_ATTN_MASK_SPARSE_IDX;
     GGML_ASSERT(Q->type == GGML_TYPE_F32);
     GGML_ASSERT(KQV->type == GGML_TYPE_F32);
-    GGML_ASSERT(mask && mask->type == GGML_TYPE_F16 && mask->ne[2] == 1);
+    GGML_ASSERT(mask && (is_sparse_idx ? mask->type == GGML_TYPE_I32 : mask->type == GGML_TYPE_F16) && mask->ne[2] == 1);
 
     const int32_t n_kv_max   = ggml_cuda_flash_attn_sparse_n_kv_max(dst);
     GGML_ASSERT(n_kv_max > 0);
@@ -240,7 +260,7 @@ void launch_fattn_sparse_mma(
     const int64_t n_rows     = Q->ne[1] * mask->ne[3];
     const int64_t count_ints = GGML_PAD(n_rows, 32);
     const size_t  sp_buf_el  = size_t(count_ints + n_rows * sp_stride);
-    const size_t  sp_mask_el = size_t(n_rows * sp_stride);
+    const size_t  sp_mask_el = is_sparse_idx ? 0 : size_t(n_rows * sp_stride);
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
@@ -328,11 +348,15 @@ void launch_fattn_sparse_mma(
 
     if (pool_size_query) {
         counted(sp_buf_el  * sizeof(int32_t));
-        counted(sp_mask_el * sizeof(half));
+        if (!is_sparse_idx) {
+            counted(sp_mask_el * sizeof(half));
+        }
     } else {
         sp_buf.alloc(sp_buf_el);
-        sp_mask.alloc(sp_mask_el);
-        ggml_cuda_flash_attn_sparse_compact(Q, K, mask, sp_buf.ptr, sp_mask.ptr, n_kv_max, sp_stride, main_stream);
+        if (!is_sparse_idx) {
+            sp_mask.alloc(sp_mask_el);
+        }
+        ggml_cuda_flash_attn_sparse_compact(Q, K, mask, sp_buf.ptr, is_sparse_idx ? nullptr : sp_mask.ptr, n_kv_max, sp_stride, main_stream);
     }
 
     const int ntiles_x     = (int) Q->ne[1];
@@ -402,7 +426,7 @@ void launch_fattn_sparse_mma(
         (const char *) Q->data,
         K_data,
         V_data,
-        (const char *) sp_mask.ptr,
+        (const char *) (is_sparse_idx ? nullptr : sp_mask.ptr),
         sinks ? ((const char *) sinks->data) : nullptr,
         sp_buf.ptr,
         (float *) KQV->data, dst_tmp_meta.ptr,

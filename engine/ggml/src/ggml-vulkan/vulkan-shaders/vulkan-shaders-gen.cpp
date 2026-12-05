@@ -813,6 +813,7 @@ void process_shaders() {
 
     string_to_spv("fa_mask_opt", "flash_attn_mask_opt.comp", {});
     string_to_spv("fa_sparse_idx", "flash_attn_sparse_idx.comp", {});
+    string_to_spv("fa_sparse_idx_i32", "flash_attn_sparse_idx.comp", {{"SPARSE_IDX_I32", "1"}});
 
     string_to_spv("quantize_q8_1", "quantize_q8_1.comp", {});
     string_to_spv("quantize_q8_1_subgroup", "quantize_q8_1.comp", {{"USE_SUBGROUPS", "1"}});
@@ -932,6 +933,8 @@ void process_shaders() {
     string_to_spv("row_mask_f16", "row_mask.comp", {{"A_TYPE", "int"}, {"D_TYPE", "float16_t"}});
     string_to_spv("top_k_mask_f32", "top_k_mask.comp", {{"D_TYPE", "float"}});
     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"D_TYPE", "float16_t"}});
+    string_to_spv("top_k_idx_f32", "top_k_mask.comp", {{"D_TYPE", "float"}, {"TOP_K_IDX", "1"}});
+    string_to_spv("top_k_idx_f16", "top_k_mask.comp", {{"D_TYPE", "float16_t"}, {"TOP_K_IDX", "1"}});
     string_to_spv("lightning_indexer_vec_f32",  "lightning_indexer_vec.comp",  {{"DATA_K_F32",  "1"}});
     string_to_spv("lightning_indexer_vec_f16",  "lightning_indexer_vec.comp",  {{"DATA_K_F16",  "1"}});
     string_to_spv("lightning_indexer_vec_bf16", "lightning_indexer_vec.comp",  {{"DATA_K_BF16", "1"}});

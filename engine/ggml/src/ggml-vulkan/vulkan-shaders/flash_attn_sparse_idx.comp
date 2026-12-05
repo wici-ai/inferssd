@@ -1,7 +1,9 @@
 #version 450
 
 #extension GL_EXT_control_flow_attributes : enable
+#ifndef SPARSE_IDX_I32
 #extension GL_EXT_shader_16bit_storage : enable
+#endif
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
 layout (constant_id = 0) const uint BLOCK_SIZE = 256;
@@ -9,8 +11,13 @@ layout (constant_id = 1) const uint NUM_SUBGROUPS = 8;
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef SPARSE_IDX_I32
+layout (binding = 0) readonly buffer A {int data_a[];};
+layout (binding = 0) readonly buffer Av4 {ivec4 data_av4[];};
+#else
 layout (binding = 0) readonly buffer A {float16_t data_a[];};
 layout (binding = 0) readonly buffer Av4 {f16vec4 data_av4[];};
+#endif
 layout (binding = 1) writeonly buffer D {uint data_d[];};
 
 layout (push_constant) uniform parameter {
@@ -22,6 +29,7 @@ layout (push_constant) uniform parameter {
     uint nbm3;
     uint n_kv_max;
     uint sp_stride;
+    uint idx_len;
 } p;
 
 shared uint sg_totals[NUM_SUBGROUPS];
@@ -50,6 +58,75 @@ void main() {
     const uint STEP = BLOCK_SIZE * 8u;
     uint total = 0u;
 
+#ifdef SPARSE_IDX_I32
+    for (uint base = 0u; base < p.idx_len; base += STEP) {
+        const uint j0 = base + tid * 8u;
+        int vals[8];
+        uint bits = 0u;
+
+        if (aligned4 && j0 + 8u <= p.idx_len) {
+            const uint v4_base = (row_off + j0) >> 2u;
+            const ivec4 v0 = data_av4[v4_base];
+            const ivec4 v1 = data_av4[v4_base + 1u];
+            vals[0] = v0.x; vals[1] = v0.y; vals[2] = v0.z; vals[3] = v0.w;
+            vals[4] = v1.x; vals[5] = v1.y; vals[6] = v1.z; vals[7] = v1.w;
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                if (vals[e] >= 0 && uint(vals[e]) < p.kv_len) {
+                    bits |= (1u << e);
+                }
+            }
+        } else {
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                if (j0 + e < p.idx_len) {
+                    vals[e] = data_a[row_off + j0 + e];
+                    if (vals[e] >= 0 && uint(vals[e]) < p.kv_len) {
+                        bits |= (1u << e);
+                    }
+                }
+            }
+        }
+
+        const uint k      = uint(bitCount(bits));
+        const uint sg_off = subgroupExclusiveAdd(k);
+        const uint sg_sum = subgroupAdd(k);
+
+        if (gl_SubgroupInvocationID == 0u) {
+            sg_totals[gl_SubgroupID] = sg_sum;
+        }
+        barrier();
+
+        if (gl_SubgroupID == 0u) {
+            const uint val = gl_SubgroupInvocationID < NUM_SUBGROUPS ? sg_totals[gl_SubgroupInvocationID] : 0u;
+            const uint off = subgroupExclusiveAdd(val);
+            const uint tot = subgroupAdd(val);
+            if (gl_SubgroupInvocationID < NUM_SUBGROUPS) {
+                sg_offsets[gl_SubgroupInvocationID] = off;
+            }
+            if (gl_SubgroupInvocationID == 0u) {
+                chunk_total = tot;
+            }
+        }
+        barrier();
+
+        const uint tot = chunk_total;
+        if (bits != 0u) {
+            uint pos = total + sg_offsets[gl_SubgroupID] + sg_off;
+            while (bits != 0u) {
+                const uint b = uint(findLSB(bits));
+                if (pos < p.n_kv_max) {
+                    data_d[out_base + 4u + pos] = uint(vals[b]);
+                }
+                ++pos;
+                bits &= bits - 1u;
+            }
+        }
+
+        total += tot;
+        if (total >= p.n_kv_max) {
+            break;
+        }
+    }
+#else
     for (uint base = 0u; base < p.kv_len; base += STEP) {
         const uint j0 = base + tid * 8u;
         uint bits = 0u;
@@ -114,6 +191,7 @@ void main() {
             break;
         }
     }
+#endif
 
     if (tid == 0u) {
         data_d[out_base] = min(total, p.n_kv_max);

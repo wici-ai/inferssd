@@ -253,7 +253,7 @@ void main() {
                 if (j * Bc + idx < sp_nkv) {
                     const uint32_t raw_kv = data_mask_opt[sp_base + 4u + j * Bc + idx];
                     sp_idx_sh[idx] = raw_kv;
-                    sp_mask_sh[idx] = data_m[m_offset + raw_kv];
+                    sp_mask_sh[idx] = SPARSE_IDX_MASK ? float16_t(0.0) : data_m[m_offset + raw_kv];
                 } else {
                     sp_idx_sh[idx] = 0u;
                     sp_mask_sh[idx] = float16_t(0.0);

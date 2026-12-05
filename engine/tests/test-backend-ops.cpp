@@ -6614,6 +6614,133 @@ struct test_top_k_mask : public test_case {
     }
 };
 
+// GGML_OP_TOP_K_MASK (I32 direct sparse index output via ggml_top_k_idx)
+struct test_top_k_idx : public test_case {
+    const ggml_type mask_type;
+    const int64_t n_kv;
+    const int64_t n_blk;      // 0: no blocks, a pick is a cell
+    const int64_t n_pick;     // number of blocks, ignored without blocks
+    const int64_t n_top;
+    const int64_t n_extra;    // 0: no extra cells
+    const bool    score;      // false: every pick is live
+    const bool    has_mask;   // false: no mask filtering (Qwen4 QSA)
+    const int32_t idx_offset; // added to emitted top_k cell indices (DeepSeek-V4.1)
+    const int64_t nb;         // rows per stream
+    const int64_t nh;         // rows of top_k per mask row, broadcast over ne2
+    const int64_t ns;         // streams
+    const bool    bcast;      // one mask row for all rows and streams
+
+    std::string vars() override {
+        return VARS_TO_STR13(mask_type, n_kv, n_blk, n_pick, n_top, n_extra, score, has_mask, idx_offset, nb, nh, ns, bcast);
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    size_t op_size(ggml_tensor * t) override {
+        const size_t nc = std::max<int64_t>(n_blk, 1);
+        const size_t tm = has_mask ? ggml_type_size(mask_type) : 0;
+        return ggml_nbytes(t) + nb*nh*ns*(n_top*(sizeof(int32_t) + (score ? sizeof(float) : 0) + nc*(sizeof(int32_t) + tm)) + n_extra*sizeof(int32_t));
+    }
+
+    test_top_k_idx(ggml_type mask_type = GGML_TYPE_F16, int64_t n_kv = 256, int64_t n_blk = 4, int64_t n_pick = 64,
+            int64_t n_top = 16, int64_t n_extra = 3, bool score = true, bool has_mask = false, int32_t idx_offset = 0,
+            int64_t nb = 32, int64_t nh = 1, int64_t ns = 1, bool bcast = false)
+        : mask_type(mask_type), n_kv(n_kv), n_blk(n_blk), n_pick(n_blk ? n_pick : n_kv), n_top(n_top), n_extra(n_extra),
+          score(score), has_mask(has_mask), idx_offset(idx_offset), nb(nb), nh(nh), ns(ns), bcast(bcast) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * m = nullptr;
+        if (has_mask) {
+            m = bcast ? ggml_new_tensor_1d(ctx, mask_type, n_kv) : ggml_new_tensor_4d(ctx, mask_type, n_kv, nb, 1, ns);
+            ggml_set_name(m, "m");
+        }
+
+        ggml_tensor * top_k = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top, nb, nh, ns);
+        ggml_set_name(top_k, "top_k");
+
+        ggml_tensor * s = nullptr;
+        if (score) {
+            s = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_pick, nb, nh, ns);
+            ggml_set_name(s, "score");
+        }
+
+        ggml_tensor * blocks = nullptr;
+        if (n_blk > 0) {
+            blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pick);
+            ggml_set_name(blocks, "blocks");
+        }
+
+        ggml_tensor * extra = nullptr;
+        if (n_extra > 0) {
+            extra = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_extra, nb, nh, ns);
+            ggml_set_name(extra, "extra");
+        }
+
+        ggml_tensor * out = ggml_top_k_idx(ctx, top_k, m, s, blocks, extra, (int32_t) n_kv, idx_offset);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x5A1D);
+
+        auto init_cells = [&](ggml_tensor * t, int64_t limit) {
+            std::vector<int32_t> data(ggml_nelements(t));
+            std::uniform_int_distribution<int32_t> cell(0, std::max<int32_t>(0, (int32_t) limit - 1));
+            for (auto & c : data) {
+                const uint32_t r = gen() % 16;
+                c = (limit <= 0 || r == 1) ? -1 : (r == 0 ? (int32_t) limit : cell(gen));
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+        };
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                if (mask_type == GGML_TYPE_F16) {
+                    init_tensor_kq_mask(t);
+                } else {
+                    std::vector<float> data(ggml_nelements(t));
+                    std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+                    for (auto & v : data) {
+                        v = gen() % 4 == 0 ? -INFINITY : dis(gen);
+                    }
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+                }
+            } else if (strcmp(t->name, "score") == 0) {
+                std::vector<float> data(ggml_nelements(t));
+                std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+                for (auto & v : data) {
+                    v = gen() % 4 == 0 ? -INFINITY : dis(gen);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (strcmp(t->name, "top_k") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                std::vector<int32_t> order(std::max<int64_t>(n_pick, 1));
+                for (int64_t r = 0; r < ggml_nrows(t); ++r) {
+                    for (int64_t i = 0; i < n_pick; ++i) {
+                        order[i] = (int32_t) i;
+                    }
+                    std::shuffle(order.begin(), order.begin() + n_pick, gen);
+                    for (int64_t j = 0; j < n_top; ++j) {
+                        const bool out = n_pick == 0 || (j == 0 && r % 5 == 0);
+                        data[r*n_top + j] = out ? (r % 2 ? -1 : (int32_t) n_pick) : order[j % n_pick];
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "blocks") == 0) {
+                init_cells(t, n_kv);
+            } else if (strcmp(t->name, "extra") == 0) {
+                init_cells(t, idx_offset > 0 ? idx_offset : n_kv);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_MEAN
 struct test_mean : public test_case {
     const ggml_type type;
@@ -7088,6 +7215,7 @@ struct test_flash_attn_ext : public test_case {
     std::array<int32_t, 4> permute;
     const int32_t n_kv_max;
     const int32_t range_mask; // 0 = dense F16, 1 = range I32 [2, nb, 1, nr3], 2 = range I32 broadcast [2, nb, 1, 1]
+    const int32_t sparse_idx; // 0 = off, >0 = sparse_idx I32 [sparse_idx, nb, 1, nr3], <0 = broadcast [-sparse_idx, nb, 1, 1]
 
     std::string vars() override {
         std::string s = VARS_TO_STR13(hsk, hsv, nh, nr23, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_KV, permute);
@@ -7096,6 +7224,9 @@ struct test_flash_attn_ext : public test_case {
         }
         if (range_mask > 0) {
             s += ",range_mask=" + std::to_string(range_mask);
+        }
+        if (sparse_idx != 0) {
+            s += ",sparse_idx=" + std::to_string(sparse_idx);
         }
         return s;
     }
@@ -7113,8 +7244,9 @@ struct test_flash_attn_ext : public test_case {
 
     test_flash_attn_ext(int64_t hsk = 128, int64_t hsv = 128, int64_t nh = 32, std::array<int64_t, 2> nr23 = {1, 1}, int64_t kv = 96, int64_t nb = 8,
                         bool mask = true, bool sinks = false, float max_bias = 0.0f, float logit_softcap = 0.0f, ggml_prec prec = GGML_PREC_F32,
-                        ggml_type type_KV = GGML_TYPE_F16, std::array<int32_t, 4> permute = {0, 1, 2, 3}, int32_t n_kv_max = 0, int32_t range_mask = 0)
-        : hsk(hsk), hsv(hsv), nh(nh), nr23(nr23), kv(kv), nb(nb), mask(mask), sinks(sinks), max_bias(max_bias), logit_softcap(logit_softcap), prec(prec), type_KV(type_KV), permute(permute), n_kv_max(n_kv_max), range_mask(range_mask) {}
+                        ggml_type type_KV = GGML_TYPE_F16, std::array<int32_t, 4> permute = {0, 1, 2, 3}, int32_t n_kv_max = 0, int32_t range_mask = 0,
+                        int32_t sparse_idx = 0)
+        : hsk(hsk), hsv(hsv), nh(nh), nr23(nr23), kv(kv), nb(nb), mask(mask), sinks(sinks), max_bias(max_bias), logit_softcap(logit_softcap), prec(prec), type_KV(type_KV), permute(permute), n_kv_max(n_kv_max), range_mask(range_mask), sparse_idx(sparse_idx) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t hsk_padded = GGML_PAD(hsk, ggml_blck_size(type_KV));
@@ -7162,7 +7294,11 @@ struct test_flash_attn_ext : public test_case {
 
         ggml_tensor * m = nullptr;
         if (mask) {
-            if (range_mask > 0) {
+            if (sparse_idx != 0) {
+                const int64_t m_ne0 = std::abs(sparse_idx);
+                const int64_t m_ne3 = (sparse_idx < 0) ? 1 : nr23[1];
+                m = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, m_ne0, nb, 1, m_ne3);
+            } else if (range_mask > 0) {
                 const int64_t m_ne3 = (range_mask == 2) ? 1 : nr23[1];
                 m = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, nb, 1, m_ne3);
             } else {
@@ -7180,6 +7316,9 @@ struct test_flash_attn_ext : public test_case {
         ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
         ggml_flash_attn_ext_add_sinks(out, s);
         ggml_flash_attn_ext_set_prec (out, prec);
+        if (sparse_idx != 0) {
+            ggml_flash_attn_ext_set_mask_mode(out, GGML_FLASH_ATTN_MASK_SPARSE_IDX);
+        }
         if (n_kv_max > 0) {
             ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
         }
@@ -7194,7 +7333,48 @@ struct test_flash_attn_ext : public test_case {
                 // make the sink values more noticeable in order to trigger a test failure when the implementation is wrong
                 init_tensor_uniform(t, -10.0f, 10.0f);
             } else if (strcmp(t->name, "m") == 0) {
-                if (range_mask > 0) {
+                if (sparse_idx != 0) {
+                    const int64_t n_idx     = t->ne[0];
+                    const int64_t n_rows    = t->ne[1];
+                    const int64_t n_streams = t->ne[3];
+                    const int64_t cap       = (n_kv_max > 0 && n_kv_max < n_idx) ? n_kv_max : n_idx;
+                    std::mt19937 gen(0x5F1D + (uint32_t) (kv * 31 + nb * 17 + n_idx));
+                    std::vector<int32_t> buf(ggml_nelements(t), -1);
+                    std::vector<int32_t> perm(kv);
+                    for (int64_t i = 0; i < kv; ++i) {
+                        perm[i] = (int32_t) i;
+                    }
+                    for (int64_t s = 0; s < n_streams; ++s) {
+                        for (int64_t r = 0; r < n_rows; ++r) {
+                            int32_t * row = buf.data() + (s * n_rows + r) * n_idx;
+                            // Exercise an empty row (all -1) when nb >= 4 (both with and without sinks)
+                            if (n_rows >= 4 && r == 0) {
+                                continue;
+                            }
+                            const int64_t max_valid = std::min<int64_t>(kv, cap);
+                            int64_t keep = max_valid;
+                            if (max_valid > 1 && r > 1) {
+                                keep = 1 + ((r * 19 + s * 11) % max_valid);
+                            }
+                            // Partial shuffle for distinct unordered KV indices in O(keep)
+                            for (int64_t k = 0; k < keep; ++k) {
+                                std::uniform_int_distribution<int64_t> d(k, kv - 1);
+                                std::swap(perm[k], perm[d(gen)]);
+                            }
+                            // Interleave valid indices with -1 and >= kv sentinels across [0, n_idx)
+                            const int64_t stride = std::max<int64_t>(1, n_idx / std::max<int64_t>(keep, 1));
+                            int64_t placed = 0;
+                            for (int64_t j = 0; j < n_idx && placed < keep; ++j) {
+                                if ((j % stride) == 0 || (n_idx - j) <= (keep - placed)) {
+                                    row[j] = perm[placed++];
+                                } else if ((j + r) % 7 == 0) {
+                                    row[j] = (int32_t) (kv + (j % 5));
+                                }
+                            }
+                        }
+                    }
+                    ggml_backend_tensor_set(t, buf.data(), 0, ggml_nbytes(t));
+                } else if (range_mask > 0) {
                     const int64_t n_streams = t->ne[3];
                     const int64_t n_rows    = t->ne[1];
                     std::vector<int32_t> buf(ggml_nelements(t), 0);
@@ -9725,6 +9905,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
     }
 
+    // GGML_OP_TOP_K_MASK I32 output (ggml_top_k_idx) for Qwen4 QSA & DeepSeek-V4.1
+    // Qwen4 QSA pattern: blocks + score + extra, no mask, idx_offset = 0
+    test_cases.emplace_back(new test_top_k_idx(GGML_TYPE_F16,  256, 4,   64,  16,  3, true,  false,   0,  1, 1, 1, false));
+    test_cases.emplace_back(new test_top_k_idx(GGML_TYPE_F16, 1001, 4,   70,  16,  3, true,  false,   0,  7, 1, 1, false));
+    test_cases.emplace_back(new test_top_k_idx(GGML_TYPE_F16, 4096, 4, 1024, 512,  3, true,  false,   0, 64, 1, 2, false));
+    test_cases.emplace_back(new test_top_k_idx(GGML_TYPE_F16,  512, 8,   16,  32,  7, true,  false,   0,  5, 1, 4, false));
+    test_cases.emplace_back(new test_top_k_idx(GGML_TYPE_F16,  256, 4,   64,  16,  0, false, false,   0, 32, 1, 1, false));
+    // DeepSeek-V4.1 pattern: F16/F32 mask + extra raw_idxs + idx_offset = n_raw, no blocks/score
+    for (ggml_type mtype : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_top_k_idx(mtype,  256, 0,  0, 16,  0, false, true,   0, 32, 1, 1, false));
+        test_cases.emplace_back(new test_top_k_idx(mtype, 1001, 0,  0, 64, 32, false, true,  64,  1, 1, 1, false));
+        test_cases.emplace_back(new test_top_k_idx(mtype, 1001, 0,  0, 64, 32, false, true, 512,  7, 1, 3, false));
+        test_cases.emplace_back(new test_top_k_idx(mtype,  512, 0,  0, 32,  5, true,  true, 128,  9, 1, 1, false));
+        test_cases.emplace_back(new test_top_k_idx(mtype,  512, 4, 32, 16,  7, true,  true,  17,  5, 2, 4, true));
+        test_cases.emplace_back(new test_top_k_idx(mtype,    0, 0,  0,  4, 16, false, false, 32,  8, 1, 1, false));
+    }
+
     // lightning indexer, including the few heads of the QSA indexer
     for (int bs : { 1, 512 }) {
         for (int nh : { 4, 32, 64 }) {
@@ -9931,6 +10128,35 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1},  512,   1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1},  512,  64, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1}, 1024, 130, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
+
+    // Direct sparse index mask FLASH_ATTN_EXT (GGML_FLASH_ATTN_MASK_SPARSE_IDX, I32 [n_idx, nb, 1, ne3]):
+    // covers n_idx == 2 disambiguation from RANGE, small kv < sparse_min_kv, large n_idx > 2048 (multi-pass compaction),
+    // empty rows (with & without sinks), Qwen4 QSA (256/256), DeepSeek-V4.1 MLA (576/512 V_is_K_view + sinks),
+    // quantized/F32/BF16 KV, softcap, multi-stream (per-stream & broadcast), permuted layout, n_kv_max < n_idx, and multi-range nb >= 128.
+    test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {  1, 1},   13,   1, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3},    0, 0,    2));
+    test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {  1, 1},   77,   7, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3},    0, 0,    2));
+    test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {  4, 3},  300,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   48));
+    test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {  4, 3},  300,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,  -48));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  1, 1},   64,  16, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3},    0, 0,   40));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  4, 1},  512,   1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   64));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  4, 1},  512,  64, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},   48, 0,   72));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  1, 1},  512,  24, true, false, 0.0f, 30.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3},    0, 0,   48));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  8, 1},  512, 130, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   70));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  1, 1},  512, 200, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3},    0, 0,   64));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  4, 1},  512,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},    0, 0,   70));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  4, 1},  512,  16, true, false, 0.0f,  0.0f, GGML_PREC_DEFAULT, GGML_TYPE_Q4_0, {0, 2, 1, 3},    0, 0,   70));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  1, 1},  113,  16, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F32,  {0, 1, 2, 3},    0, 0,   48));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  1, 1},  256,  16, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_BF16, {0, 1, 2, 3},    0, 0,   64));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1},  512,   1, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   70));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1},  512,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   70));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1},  512,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},    0, 0,   70));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 16, 1}, 3072,   4, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0, 2051));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 16, 1},  512,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   64));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1},  512,   1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   64));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1},  512,  24, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   64));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {128, 1}, 1024,   1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,  130));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {128, 1}, 1024,  20, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,  130));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1}, 3072,   4, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0, 2560));
 
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {   10, 5, 4, 3}));
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {30000, 1, 1, 1}));
@@ -10241,8 +10467,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (int nb : { 1, 128 }) {
             // DeepSeek-V4.1 MLA sparse attention (DK=576, DV=512, 128 Q heads / 1 KV head)
             test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {128, 1}, kv, nb, true, true,  0, 0, GGML_PREC_F32, GGML_TYPE_F16, {0, 1, 2, 3}, 2048));
+            test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {128, 1}, kv, nb, true, true,  0, 0, GGML_PREC_F32, GGML_TYPE_F16, {0, 2, 1, 3}, 2048, 0, 2048));
             // Qwen3.8 QSA sparse attention (DK=256, DV=256, 32 Q heads / 2 KV heads)
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 16, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, {0, 1, 2, 3}, 2048));
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 16, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, {0, 2, 1, 3}, 2048, 0, 2048));
         }
     }
 

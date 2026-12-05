@@ -8789,7 +8789,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     GGML_ASSERT((v->type == GGML_TYPE_F32 || v_to_float  ) && "fattn: unsupported V-type");
 
     int ith = params->ith;
-    const bool is_range_mask = mask && ggml_flash_attn_ext_get_mask_mode(dst) == GGML_FLASH_ATTN_MASK_RANGE;
+    const enum ggml_flash_attn_mask_mode mask_mode = mask ? ggml_flash_attn_ext_get_mask_mode(dst) : GGML_FLASH_ATTN_MASK_DENSE;
+    const bool is_range_mask = mask_mode == GGML_FLASH_ATTN_MASK_RANGE;
+    const bool is_sparse_idx = mask_mode == GGML_FLASH_ATTN_MASK_SPARSE_IDX;
+    const int32_t n_kv_max   = is_sparse_idx ? ggml_get_op_params_i32(dst, 4) : 0;
 
     for (int ir = ir0; ir < ir1; ++ir) {
         // q indices
@@ -8814,7 +8817,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             memset(VKQ32, 0, DV*sizeof(float));
         }
 
-        const ggml_fp16_t * mp = (mask && !is_range_mask) ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
+        const ggml_fp16_t * mp = (mask && !is_range_mask && !is_sparse_idx) ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
+        const int32_t     * sp = is_sparse_idx ? (const int32_t *)((const char *) mask->data + iq1*mask->nb[1] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
 
         int64_t ic_lo = ic_start;
         int64_t ic_hi = ic_end;
@@ -8839,7 +8843,19 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // loop over n_kv and n_head_kv
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
-        for (int64_t ic = ic_lo; ic < ic_hi; ++ic) {
+        int64_t valid_seen = 0;
+        for (int64_t is = ic_lo; is < ic_hi; ++is) {
+            int64_t ic = is;
+            if (is_sparse_idx) {
+                ic = (int64_t) sp[is];
+                if (ic < 0 || ic >= nek1) {
+                    continue;
+                }
+                if (n_kv_max > 0 && valid_seen >= n_kv_max) {
+                    break;
+                }
+                ++valid_seen;
+            }
             const float mv = mp ? slope*GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
             if (mv == -INFINITY) {
                 continue;
@@ -9293,7 +9309,8 @@ static void ggml_flash_attn_ext_reduce_partials(
         const ggml_compute_params * params,
         ggml_tensor * dst,
         const int64_t n_chunks,
-        const int64_t chunk_size) {
+        const int64_t chunk_size,
+        const int64_t kv_loop_len) {
 
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
@@ -9301,7 +9318,6 @@ static void ggml_flash_attn_ext_reduce_partials(
 
     const int64_t DK        = k->ne[0];
     const int64_t DV        = v->ne[0];
-    const int64_t nek1      = k->ne[1];
     const int64_t n_q_heads = q->ne[2];
 
     const int ith = params->ith;
@@ -9329,7 +9345,7 @@ static void ggml_flash_attn_ext_reduce_partials(
         // Combine partials from all chunks
         for (int64_t chunk_idx = 0; chunk_idx < n_chunks; ++chunk_idx) {
             const int64_t ic_start = chunk_idx * chunk_size;
-            if (ic_start >= nek1) continue;
+            if (ic_start >= kv_loop_len) continue;
 
             const float * partial   = partials_base + (q_head * n_chunks + chunk_idx) * partial_size;
             const float   M_chunk   = partial[0];
@@ -9407,23 +9423,28 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     // When use_ref is set, force the vec-only reference implementation (no tiling, no KV-chunking)
     const bool use_ref = params->use_ref;
 
+    const bool is_sparse_idx = dst->src[3] != NULL && ggml_flash_attn_ext_get_mask_mode(dst) == GGML_FLASH_ATTN_MASK_SPARSE_IDX;
+    const int32_t n_kv_max   = is_sparse_idx ? ggml_get_op_params_i32(dst, 4) : 0;
+    const int64_t kv_loop_len = is_sparse_idx ? dst->src[3]->ne[0] : nek1;
+
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    const bool use_split_kv_path = !use_ref && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+    const bool use_split_kv_path = !use_ref && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) &&
+        q->type == GGML_TYPE_F32 && kv_loop_len >= 512 && (!is_sparse_idx || n_kv_max <= 0 || n_kv_max >= kv_loop_len);
 
     if (use_split_kv_path) {
-        const int64_t chunk_size = (nek1 + nth - 1) / nth;
+        const int64_t chunk_size = (kv_loop_len + nth - 1) / nth;
 
         // Partials buffer layout: [q_head][kv_chunk][M, S, VKQ]
         const int64_t partial_size  = 2 + DV;
         float *       partials_base = (float *) params->wdata + nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
 
         const int64_t ic_start = ith * chunk_size;
-        const int64_t ic_end   = std::min(ic_start + chunk_size, nek1);
+        const int64_t ic_end   = std::min(ic_start + chunk_size, kv_loop_len);
 
         const int64_t partial_stride = nth * partial_size;
         float *       chunk_partials = partials_base + ith * partial_size;
 
-        if (ic_start < nek1) {
+        if (ic_start < kv_loop_len) {
             for (int64_t q_head = 0; q_head < neq2; q_head++) {
                 ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                     params, dst, q_head, q_head + 1, ic_start, ic_end,
@@ -9438,7 +9459,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         }
 
         ggml_barrier(params->threadpool);
-        ggml_flash_attn_ext_reduce_partials(params, dst, nth, chunk_size);
+        ggml_flash_attn_ext_reduce_partials(params, dst, nth, chunk_size, kv_loop_len);
     } else {
 
         // total rows in q
@@ -9465,7 +9486,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t dr = (nr + nchunk - 1) / nchunk;
 
         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
-        bool use_tiled = !use_ref &&
+        bool use_tiled = !use_ref && !is_sparse_idx &&
                                (q->type == GGML_TYPE_F32 &&
                                 kv_is_f32_or_f16 &&
                                 k->type == v->type &&
@@ -9482,7 +9503,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             if (use_tiled) {
                 ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);
             } else {
-                ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, nek1, nullptr, 0);
+                ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, kv_loop_len, nullptr, 0);
             }
 
             current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
@@ -11330,6 +11351,87 @@ void ggml_compute_forward_lightning_indexer(
 void ggml_compute_forward_top_k_mask(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+    if (dst->type == GGML_TYPE_I32) {
+        const ggml_tensor * top_k  = dst->src[0];
+        const ggml_tensor * mask   = dst->src[1];
+        const ggml_tensor * score  = dst->src[2];
+        const ggml_tensor * blocks = dst->src[3];
+        const ggml_tensor * extra  = dst->src[4];
+
+        GGML_ASSERT(dst->nb[0] == sizeof(int32_t));
+
+        const int64_t n_kv       = (int64_t) ggml_get_op_params_i32(dst, 0);
+        const int64_t idx_offset = (int64_t) ggml_get_op_params_i32(dst, 1);
+        const int64_t n_kv_total = idx_offset + n_kv;
+        const int64_t ne1        = dst->ne[1];
+        const int64_t ne2        = dst->ne[2];
+        const int64_t n_rows     = ggml_nrows(dst);
+        const int64_t n_top      = top_k->ne[0];
+        const int64_t n_blk      = blocks ? blocks->ne[0] : 1;
+        const int64_t n_pick     = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
+        const int64_t n_extra    = extra  ? extra->ne[0]  : 0;
+
+        constexpr float neg_limit = -FLT_MAX * 0.5f;
+
+        const int ith = params->ith;
+        const int nth = params->nth;
+
+        for (int64_t ir = ith; ir < n_rows; ir += nth) {
+            const int64_t i1 = ir % ne1;
+            const int64_t i2 = (ir / ne1) % ne2;
+            const int64_t i3 = ir / (ne1*ne2);
+
+            const char * mask_row = mask
+                ? (const char *) mask->data + (i1 % mask->ne[1])*mask->nb[1] + (i2 % mask->ne[2])*mask->nb[2] + (i3 % mask->ne[3])*mask->nb[3]
+                : NULL;
+            int32_t * dst_row = (int32_t *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
+            const char * top_k_row = (const char *) top_k->data + i1*top_k->nb[1] + i2*top_k->nb[2] + i3*top_k->nb[3];
+
+            auto mask_ok = [&](int32_t c) -> bool {
+                if (!mask_row) {
+                    return true;
+                }
+                const float mv = mask->type == GGML_TYPE_F16
+                    ? GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) mask_row)[c])
+                    : ((const float *) mask_row)[c];
+                return mv > neg_limit;
+            };
+
+            for (int64_t j = 0; j < n_top; ++j) {
+                const int32_t p = *(const int32_t *) (top_k_row + j*top_k->nb[0]);
+                bool live = (p >= 0 && p < n_pick);
+                if (live && score) {
+                    const float s = *(const float *) ((const char *) score->data
+                        + p*score->nb[0] + i1*score->nb[1] + i2*score->nb[2] + i3*score->nb[3]);
+                    live = (s > -INFINITY);
+                }
+                if (!blocks) {
+                    dst_row[j] = (live && p < n_kv && mask_ok(p)) ? (int32_t) (p + idx_offset) : -1;
+                    continue;
+                }
+                for (int64_t k = 0; k < n_blk; ++k) {
+                    int32_t out = -1;
+                    if (live) {
+                        const int32_t c = *(const int32_t *) ((const char *) blocks->data + k*blocks->nb[0] + p*blocks->nb[1]);
+                        if (c >= 0 && c < n_kv && mask_ok(c)) {
+                            out = (int32_t) (c + idx_offset);
+                        }
+                    }
+                    dst_row[j*n_blk + k] = out;
+                }
+            }
+
+            if (extra) {
+                const char * extra_row = (const char *) extra->data + i1*extra->nb[1] + i2*extra->nb[2] + i3*extra->nb[3];
+                for (int64_t j = 0; j < n_extra; ++j) {
+                    const int32_t c = *(const int32_t *) (extra_row + j*extra->nb[0]);
+                    dst_row[n_top*n_blk + j] = (c >= 0 && c < n_kv_total) ? c : -1;
+                }
+            }
+        }
+        return;
+    }
+
     const ggml_tensor * mask   = dst->src[0];
     const ggml_tensor * top_k  = dst->src[1];
     const ggml_tensor * score  = dst->src[2];

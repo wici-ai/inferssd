@@ -291,12 +291,14 @@ private:
     ggml_tensor * build_attention_tail(ggml_tensor * out, ggml_tensor * inp_pos, int64_t nt, int il) const;
     ggml_tensor * build_indexer_mask(llm_graph_input_dsv4 * inp_dsv4, const llm_graph_input_dsv4::comp_input & inp_comp,
                                      ggml_tensor * qr, ggml_tensor * cur, ggml_tensor * inp_pos, int64_t * n_top_k,
-                                     int il) const;
+                                     bool use_sparse_idx, int il) const;
     ggml_tensor * build_attention_v41(llm_graph_input_dsv4 * inp_dsv4, ggml_tensor * cur, ggml_tensor * inp_pos, int il) const;
 
-    // top-k masks published by the index sources of this graph, for the layers that read them
+    // top-k masks (dense F16 or compact I32 sparse indices) published by index sources for reader layers
     mutable std::array<ggml_tensor *, LLAMA_MAX_LAYERS> top_k_masks = {};
     mutable std::array<int64_t, LLAMA_MAX_LAYERS>       top_k_counts = {};
+    // true for index source layers whose entire source+reader group supports direct I32 sparse indices
+    std::array<bool, LLAMA_MAX_LAYERS>                  sparse_idx_sources = {};
     // the candidate source's block scores for all queries of the ubatch, and the candidate blocks picked from them
     mutable ggml_tensor * candidate_scores = nullptr;
     mutable ggml_tensor * candidate_blocks = nullptr;

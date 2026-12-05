@@ -5627,8 +5627,8 @@ struct ggml_tensor * ggml_flash_attn_ext(
         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
 
         if (mask->type == GGML_TYPE_I32) {
-            mask_mode = GGML_FLASH_ATTN_MASK_RANGE;
-            GGML_ASSERT(mask->ne[0] == 2);
+            mask_mode = mask->ne[0] == 2 ? GGML_FLASH_ATTN_MASK_RANGE : GGML_FLASH_ATTN_MASK_SPARSE_IDX;
+            GGML_ASSERT(mask->ne[0] >= 1);
             GGML_ASSERT(mask->ne[1] >= q->ne[1]);
             GGML_ASSERT(mask->ne[2] == 1);
             GGML_ASSERT(max_bias == 0.0f);
@@ -5650,6 +5650,10 @@ struct ggml_tensor * ggml_flash_attn_ext(
 
     float params[] = { scale, max_bias, logit_softcap };
     ggml_set_op_params(result, params, sizeof(params));
+    if (mask_mode == GGML_FLASH_ATTN_MASK_SPARSE_IDX) {
+        GGML_ASSERT(mask->ne[0] <= INT32_MAX);
+        ggml_set_op_params_i32(result, 4, (int32_t) mask->ne[0]);
+    }
     ggml_set_op_params_i32(result, 5, (int32_t) mask_mode);
 
     result->op     = GGML_OP_FLASH_ATTN_EXT;
@@ -5685,6 +5689,31 @@ enum ggml_flash_attn_mask_mode ggml_flash_attn_ext_get_mask_mode(
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
 
     return (enum ggml_flash_attn_mask_mode) ggml_get_op_params_i32(a, 5);
+}
+
+void ggml_flash_attn_ext_set_mask_mode(
+        struct ggml_tensor           * a,
+        enum ggml_flash_attn_mask_mode mode) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+
+    const struct ggml_tensor * mask = a->src[3];
+    float max_bias = 0.0f;
+    memcpy(&max_bias, (const float *) a->op_params + 1, sizeof(max_bias));
+
+    if (mode == GGML_FLASH_ATTN_MASK_DENSE) {
+        GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+    } else if (mode == GGML_FLASH_ATTN_MASK_RANGE) {
+        GGML_ASSERT(mask && mask->type == GGML_TYPE_I32 && mask->ne[0] == 2 && mask->ne[2] == 1 && max_bias == 0.0f);
+    } else if (mode == GGML_FLASH_ATTN_MASK_SPARSE_IDX) {
+        GGML_ASSERT(mask && mask->type == GGML_TYPE_I32 && mask->ne[0] >= 1 && mask->ne[0] <= INT32_MAX && mask->ne[2] == 1 && max_bias == 0.0f);
+        if (ggml_get_op_params_i32(a, 4) == 0) {
+            ggml_set_op_params_i32(a, 4, (int32_t) mask->ne[0]);
+        }
+    } else {
+        GGML_ABORT("invalid flash_attn_ext mask mode");
+    }
+
+    ggml_set_op_params_i32(a, 5, (int32_t) mode);
 }
 
 void ggml_flash_attn_ext_set_n_kv_max(
@@ -6639,6 +6668,63 @@ struct ggml_tensor * ggml_top_k_mask(
     result->op     = GGML_OP_TOP_K_MASK;
     result->src[0] = mask;
     result->src[1] = top_k;
+    result->src[2] = score;
+    result->src[3] = blocks;
+    result->src[4] = extra;
+
+    return result;
+}
+
+// ggml_top_k_idx
+
+struct ggml_tensor * ggml_top_k_idx(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * top_k,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * score,
+        struct ggml_tensor  * blocks,
+        struct ggml_tensor  * extra,
+        int32_t               n_kv,
+        int32_t               idx_offset) {
+    GGML_ASSERT(top_k != NULL && top_k->type == GGML_TYPE_I32);
+    GGML_ASSERT(n_kv >= 0 && idx_offset >= 0);
+
+    if (mask) {
+        GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+        GGML_ASSERT(mask->nb[0] == ggml_type_size(mask->type));
+        GGML_ASSERT(mask->ne[0] == (int64_t) n_kv);
+        GGML_ASSERT(top_k->ne[1] % mask->ne[1] == 0 && top_k->ne[2] % mask->ne[2] == 0 && top_k->ne[3] % mask->ne[3] == 0);
+    }
+
+    if (score) {
+        GGML_ASSERT(score->type == GGML_TYPE_F32);
+        GGML_ASSERT(score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3]);
+    }
+
+    if (blocks) {
+        GGML_ASSERT(blocks->type == GGML_TYPE_I32);
+        GGML_ASSERT(blocks->ne[2] == 1 && blocks->ne[3] == 1);
+        GGML_ASSERT(!score || blocks->ne[1] == score->ne[0]);
+    }
+
+    if (extra) {
+        GGML_ASSERT(extra->type == GGML_TYPE_I32);
+        GGML_ASSERT(extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]);
+    }
+
+    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_extra = extra  ? extra->ne[0]  : 0;
+    const int64_t n_out   = top_k->ne[0]*n_blk + n_extra;
+    GGML_ASSERT(n_out > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_out, top_k->ne[1], top_k->ne[2], top_k->ne[3]);
+
+    ggml_set_op_params_i32(result, 0, n_kv);
+    ggml_set_op_params_i32(result, 1, idx_offset);
+
+    result->op     = GGML_OP_TOP_K_MASK;
+    result->src[0] = top_k;
+    result->src[1] = mask;
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;

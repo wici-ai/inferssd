@@ -507,6 +507,23 @@ ggml_tensor * llm_build_qwen4exp::build_qsa_sel(
     // all retained cells are in the token's sequence, so the kq_mask is not needed
     GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
+    const int64_t n_stream = mctx_hyb->get_n_stream();
+    const ggml_type type_k = mctx_hyb->get_attn()->get_k(ctx0, il)->type;
+    const ggml_type type_v = mctx_hyb->get_attn()->get_v(ctx0, il)->type;
+    if (can_use_fa_sparse_idx(model.dev_layer(il),
+            hparams.n_embd_head_k(), hparams.n_embd_head_v(),
+            n_tokens/n_stream, inp_kpool->n_kv,
+            hparams.n_head(il), hparams.n_head_kv(il), n_stream,
+            inp_kpool->n_sel, type_k, type_v, false)) {
+        ggml_tensor * sel_idx = ggml_top_k_idx(
+                ctx0, top_k, nullptr, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+                (int32_t) inp_kpool->n_kv, 0); // [n_sel, n_tokens] I32
+        if (fused_supported(sel_idx, il)) {
+            cb(sel_idx, "indexer_sel", il);
+            return sel_idx;
+        }
+    }
+
     ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
     ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
     if (fused_supported(sel, il)) {
@@ -611,7 +628,7 @@ ggml_tensor * llm_build_qwen4exp::build_attn_qsa(
 
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
-    GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+    GGML_ASSERT((sel->type == GGML_TYPE_I32 ? sel->ne[0] == n_sel : sel->ne[0] == k->ne[2]) && sel->ne[1] % n_stream == 0);
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     cb(sel, "kq_mask_qsa", il);
 

@@ -334,9 +334,45 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
+    const enum ggml_flash_attn_mask_mode mask_mode = mask ? ggml_flash_attn_ext_get_mask_mode(KQV) : GGML_FLASH_ATTN_MASK_DENSE;
+    const bool is_range_mask = mask_mode == GGML_FLASH_ATTN_MASK_RANGE;
+    const bool is_sparse_idx = mask_mode == GGML_FLASH_ATTN_MASK_SPARSE_IDX;
+
+    if (is_sparse_idx) {
+        if (!mask || mask->type != GGML_TYPE_I32 || mask->ne[0] < 1 || mask->ne[2] != 1 || max_bias != 0.0f) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        if (Q->type != GGML_TYPE_F32 || KQV->type != GGML_TYPE_F32 ||
+                Q->ne[0] <= 0 || Q->ne[0] > 576 || Q->ne[0] % 2 != 0 ||
+                V->ne[0] <= 0 || V->ne[0] > 512 || V->ne[0] % 2 != 0) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        auto kv_type_ok = [](ggml_type t) {
+            switch (t) {
+                case GGML_TYPE_F32:
+                case GGML_TYPE_F16:
+                case GGML_TYPE_BF16:
+                case GGML_TYPE_Q4_0:
+                case GGML_TYPE_Q4_1:
+                case GGML_TYPE_Q5_0:
+                case GGML_TYPE_Q5_1:
+                case GGML_TYPE_Q8_0:
+                    return true;
+                default:
+                    return false;
+            }
+        };
+        if (!kv_type_ok(K->type) || !kv_type_ok(V->type)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        if (ggml_cuda_flash_attn_sparse_n_kv_max(dst) <= 0) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        return BEST_FATTN_KERNEL_TILE;
+    }
+
     // The effective batch size for the kernel can be increased by gqa_ratio.
     // The kernel versions without this optimization are also used for ALiBi, if there is no mask, or if the KV cache is not padded,
-    const bool is_range_mask = mask && ggml_flash_attn_ext_get_mask_mode(KQV) == GGML_FLASH_ATTN_MASK_RANGE;
     bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type) || (t == mask && is_range_mask)) {
@@ -521,7 +557,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return BEST_FATTN_KERNEL_TILE;
 }
 
-static void ggml_cuda_flash_attn_ext_sparse(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static void ggml_cuda_flash_attn_ext_sparse_single(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const ggml_tensor * KQV = dst;
     const ggml_tensor * Q   = dst->src[0];
@@ -612,6 +648,70 @@ static void ggml_cuda_flash_attn_ext_sparse(ggml_backend_cuda_context & ctx, ggm
     }
 
     ggml_cuda_flash_attn_ext_sparse_fallback(ctx, dst);
+}
+
+static void ggml_cuda_flash_attn_ext_sparse(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    const bool is_sparse_idx = mask && ggml_flash_attn_ext_get_mask_mode(dst) == GGML_FLASH_ATTN_MASK_SPARSE_IDX;
+
+    if (is_sparse_idx) {
+        const int32_t n_kv_max   = ggml_cuda_flash_attn_sparse_n_kv_max(dst);
+        const int64_t sp_stride  = GGML_PAD((int64_t) n_kv_max, 128);
+        const int64_t n_rows     = Q->ne[1] * mask->ne[3];
+        const int64_t count_ints = GGML_PAD(n_rows, 32);
+        const size_t  idx_bytes  = size_t(count_ints + n_rows * sp_stride) * sizeof(int32_t);
+
+        if (idx_bytes > GGML_CUDA_FA_SPARSE_MAX_BYTES) {
+            const int64_t max_rows_fit = (int64_t) ((GGML_CUDA_FA_SPARSE_MAX_BYTES / sizeof(int32_t) - 32) / (size_t) sp_stride);
+            const int64_t chunk_rows   = std::max<int64_t>(1, max_rows_fit);
+
+            auto slice_dim = [](const ggml_tensor * t, int dim, int64_t off, int64_t len) -> ggml_tensor {
+                ggml_tensor s = *t;
+                const size_t boff = (size_t) off * t->nb[dim];
+                s.ne[dim] = len;
+                s.data = (char *) t->data + boff;
+                if (t->view_src) {
+                    s.view_offs += boff;
+                }
+                return s;
+            };
+
+            for (int64_t is = 0; is < Q->ne[3]; ++is) {
+                ggml_tensor q_s = Q->ne[3] > 1 ? slice_dim(Q, 3, is, 1) : *Q;
+                ggml_tensor k_s = K->ne[3] > 1 ? slice_dim(K, 3, is, 1) : *K;
+                ggml_tensor v_s = V->ne[3] > 1 ? slice_dim(V, 3, is, 1) : *V;
+                ggml_tensor m_s = mask->ne[3] > 1 ? slice_dim(mask, 3, is % mask->ne[3], 1) : *mask;
+                ggml_tensor d_s = dst->ne[3] > 1 ? slice_dim(dst, 3, is, 1) : *dst;
+
+                if (V == K) {
+                    v_s = k_s;
+                } else if (V->view_src == K) {
+                    v_s.view_src = &k_s;
+                }
+
+                for (int64_t r0 = 0; r0 < Q->ne[1]; r0 += chunk_rows) {
+                    const int64_t rows = std::min(chunk_rows, Q->ne[1] - r0);
+                    ggml_tensor q_r = slice_dim(&q_s, 1, r0, rows);
+                    ggml_tensor m_r = slice_dim(&m_s, 1, r0, rows);
+                    ggml_tensor d_r = slice_dim(&d_s, 2, r0, rows);
+                    d_r.src[0] = &q_r;
+                    d_r.src[1] = &k_s;
+                    d_r.src[2] = (V == K) ? &k_s : &v_s;
+                    d_r.src[3] = &m_r;
+                    ggml_cuda_flash_attn_ext_sparse_single(ctx, &d_r);
+                    if (ggml_cuda_fattn_pool_size_query != nullptr) {
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    ggml_cuda_flash_attn_ext_sparse_single(ctx, dst);
 }
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

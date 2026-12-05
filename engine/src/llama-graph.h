@@ -467,12 +467,15 @@ public:
 
     ggml_tensor * get_k_idxs() const { return self_k_idxs; }
     ggml_tensor * get_kq_mask() const { return self_kq_mask_cnv; }
+    ggml_tensor * get_kq_raw_idxs() const { return self_kq_raw_idxs; }
 
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
 
     // fork: the mask is filled as F32 (llama_kv_cache::set_input_kq_mask) and cast to F16 for flash attention
     ggml_tensor * self_kq_mask     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_cnv = nullptr; //     [n_kv, n_batch/n_stream, 1, n_stream] (F16 with flash attention)
+    ggml_tensor * self_kq_raw_idxs = nullptr; // I32 [min(n_kv, n_swa), n_batch/n_stream, 1, n_stream] (sparse_idx)
+    int64_t       self_kq_raw_n_kv = 0;       // n_kv of raw cache when graph was built (embedded as idx_offset)
 
     ggml_tensor * self_k_rot = nullptr;
 
@@ -1097,6 +1100,21 @@ struct llm_graph_context {
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                   float   kq_scale,
                     int   il) const;
+
+    // true when the layer's attention device supports GGML_FLASH_ATTN_MASK_SPARSE_IDX for the given shapes/types
+    bool can_use_fa_sparse_idx(
+            ggml_backend_dev_t dev,
+            int64_t   dk,
+            int64_t   dv,
+            int64_t   n_q,
+            int64_t   n_kv,
+            int64_t   n_h,
+            int64_t   n_h_kv,
+            int64_t   n_stream,
+            int64_t   n_idx,
+            ggml_type type_k,
+            ggml_type type_v,
+            bool      has_sinks) const;
 
     // same as above, plus n_kv_max: when > 0, the flash attention op is told that the mask keeps at most
     // n_kv_max finite entries per query (sparse K/V set, see ggml_flash_attn_ext_set_n_kv_max)

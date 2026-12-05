@@ -1182,6 +1182,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return op->src[0]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op) &&
                 (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
         case GGML_OP_TOP_K_MASK:
+            if (op->type == GGML_TYPE_I32) {
+                return op->src[0]->type == GGML_TYPE_I32 &&
+                    op->nb[0] == sizeof(int32_t) &&
+                    (op->src[1] == NULL ||
+                     ((op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_F32) &&
+                      op->src[1]->nb[0] == ggml_type_size(op->src[1]->type)));
+            }
             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
                 op->src[0]->type == op->type &&
                 op->src[0]->nb[0] == ggml_type_size(op->type) &&
@@ -1262,9 +1269,31 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 return false;
             }
             if (op->src[3]) {
-                const bool is_range = ggml_flash_attn_ext_get_mask_mode(op) == GGML_FLASH_ATTN_MASK_RANGE;
-                if (is_range ? (op->src[3]->type != GGML_TYPE_I32 || op->src[3]->ne[0] != 2 || op->src[3]->ne[2] != 1)
-                             : (op->src[3]->type != GGML_TYPE_F16)) {
+                const enum ggml_flash_attn_mask_mode mode = ggml_flash_attn_ext_get_mask_mode(op);
+                if (mode == GGML_FLASH_ATTN_MASK_RANGE) {
+                    if (op->src[3]->type != GGML_TYPE_I32 || op->src[3]->ne[0] != 2 || op->src[3]->ne[2] != 1) {
+                        return false;
+                    }
+                } else if (mode == GGML_FLASH_ATTN_MASK_SPARSE_IDX) {
+                    if (op->src[3]->type != GGML_TYPE_I32 || op->src[3]->ne[0] < 1 || op->src[3]->ne[2] != 1) {
+                        return false;
+                    }
+                    // sparse_idx has no dense fallback: require vec-compatible head dims (covers all 32..576 % 32 == 0)
+                    if (op->src[0]->ne[0] % 32 != 0 || op->src[2]->ne[0] % 32 != 0 || op->src[1]->ne[0] < op->src[2]->ne[0]) {
+                        return false;
+                    }
+                    int32_t sp_max = ggml_get_op_params_i32(op, 4);
+                    if (sp_max <= 0 || sp_max > op->src[3]->ne[0]) {
+                        sp_max = (int32_t) op->src[3]->ne[0];
+                    }
+                    const int64_t sp_stride = GGML_PAD((int64_t) sp_max + 4, 4);
+                    const bool can_chunk = op->src[0]->ne[3] == 1 && op->ne[3] == 1 && op->src[3]->ne[2] == 1 && op->src[3]->ne[3] == 1;
+                    const int64_t sp_rows = can_chunk ? 32 : op->src[0]->ne[1];
+                    const uint64_t sp_bytes = (uint64_t) sp_rows * (uint64_t) op->src[3]->ne[3] * (uint64_t) sp_stride * sizeof(int32_t);
+                    if (sp_bytes > 256ULL * 1024 * 1024) {
+                        return false;
+                    }
+                } else if (op->src[3]->type != GGML_TYPE_F16) {
                     return false;
                 }
             }
