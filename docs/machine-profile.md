@@ -122,7 +122,12 @@ memory, the available memory) to choose:
   length that pays as it runs, down to none. A request picks from `speculative.n_min` (0 by
   default) to `speculative.n_max` tokens a step; the two equal fix the length, so the drafts
   do not depend on how long the steps take. A `--spec-*` option of yours leaves speculative
-  decoding to you, and nothing is measured.
+  decoding to you, and nothing is measured. Qwen4 MTP (embedded or external) is
+  opt-in: automatic launch leaves its MTP head unloaded, since a favorable probe
+  can still produce slower end-to-end decoding. Enable it explicitly with
+  `inferssd launch MODEL -- --spec-type draft-mtp`; for a separate MTP head, also
+  pass `--spec-draft-model HEAD` after `--`. Paired DSpark, DFlash and DFlash2
+  discovery and selection are unchanged.
 
 Without a measurement of the model's weight format, both pools take every
 allowed CPU but one.

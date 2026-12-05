@@ -36,6 +36,7 @@ from inferssd.strategy.inputs import (
     model_facts_from,
     model_facts_json,
 )
+from inferssd.strategy.launch import qwen4_mtp_opt_in
 from inferssd.strategy.weights import dense_weights
 
 FLASH = "Qwen3.8-Flash-Next-IQ4_XS-00001-of-00003.gguf"
@@ -624,3 +625,29 @@ def test_embedded_head_facts_and_probe_round_trip(tmp_path):
         )
         == PAYS["rows"][0]["dense_ms"]
     )
+
+
+@pytest.mark.parametrize(
+    "name, path, architecture, expected",
+    [
+        ("Qwen4", "/models/renamed.gguf", "qwen4exp", True),
+        ("Qwen4 35B A3B", "/models/model.gguf", "qwen4exp", True),
+        ("Qwen3.8-Flash-Next", "/models/Qwen4.gguf", "qwen4exp", False),
+        (None, "/models/Qwen4-35B-A3B.gguf", "qwen4exp", True),
+        (None, r"C:\models\Qwen4-35B-A3B.gguf", "qwen4exp", True),
+        (None, "/models/Qwen3.8-Flash-Next.gguf", "qwen4exp", False),
+        ("Qwen40", "/models/model.gguf", "qwen4exp", False),
+        ("Qwen4", "/models/model.gguf", "other", False),
+    ],
+)
+def test_qwen4_policy_uses_model_identity_not_shared_architecture(
+    tmp_path, name, path, architecture, expected
+):
+    _, _, adapter, _, _ = flash_launch(tmp_path)
+    facts = replace(
+        model_facts_from(adapter.host["model_facts"]),
+        model_name=name,
+        paths=(path,),
+        architecture=architecture,
+    )
+    assert qwen4_mtp_opt_in(facts) is expected

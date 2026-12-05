@@ -17,8 +17,10 @@ with the head only where drafting can be faster on this machine
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from pathlib import PureWindowsPath
 from typing import Any, Optional, Union, cast
 
 from inferssd.configuration.settings import Snapshot
@@ -83,6 +85,18 @@ SPEC_OPTIONS = ("--spec-", "-md", "--model-draft", "--draft")
 def user_speculates(extra: Sequence[str], environment: Mapping[str, str]) -> bool:
     return any(argument.split("=", 1)[0].startswith(SPEC_OPTIONS) for argument in extra) or any(
         key.startswith("LLAMA_ARG_SPEC") for key in environment
+    )
+
+
+def qwen4_mtp_opt_in(model: ModelFacts) -> bool:
+    """Qwen4 MTP is opt-in; Qwen3.8 shares its architecture but keeps its policy.
+
+    Prefer GGUF identity so renaming a file does not change policy. Older recordings
+    and GGUFs without a name fall back to the first shard's basename.
+    """
+    name = model.model_name or PureWindowsPath(model.paths[0]).name
+    return model.architecture == "qwen4exp" and bool(
+        re.search(r"(?:^|[^a-z0-9])qwen4(?:$|[^a-z0-9])", name, re.IGNORECASE)
     )
 
 
@@ -236,6 +250,11 @@ def plan(
     for candidate in candidates:
         head = candidate.head
         label = head or "embedded"
+        if not candidate.parallel and qwen4_mtp_opt_in(model):
+            rejections.append(
+                f"draft head: {label} left out; Qwen4 MTP is opt-in (--spec-type draft-mtp)"
+            )
+            continue
         facts = draft_head.facts(candidate)
         if isinstance(facts, str):
             rejections.append(f"draft head: {label} left out; the engine read no facts: {facts}")
