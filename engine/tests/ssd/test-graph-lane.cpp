@@ -128,6 +128,8 @@ struct fake_uma_device {
     int                      buft_allocs         = 0;
     int                      graph_launches      = 0;
     int                      in_place_weights    = 0;
+    size_t                   total_mem           = size_t(4) << 30;
+    size_t                   allocated_mem       = 0;
 };
 
 struct fake_uma_backend_ctx {
@@ -147,9 +149,18 @@ bool fake_uma_buft_is_host_accessible(ggml_backend_buffer_type_t buft) {
     return st && buft == &st->buft;
 }
 void fake_uma_buf_free_owned(ggml_backend_buffer_t buffer) {
+    if (buffer->buft && buffer->buft->context) {
+        auto * st = static_cast<fake_uma_device *>(buffer->buft->context);
+        st->allocated_mem = st->allocated_mem >= buffer->size ? st->allocated_mem - buffer->size : 0;
+    }
     ssd::platform::aligned_free(buffer->context);
 }
-void fake_uma_buf_free_borrowed(ggml_backend_buffer_t) {}
+void fake_uma_buf_free_borrowed(ggml_backend_buffer_t buffer) {
+    if (buffer->buft && buffer->buft->context) {
+        auto * st = static_cast<fake_uma_device *>(buffer->buft->context);
+        st->allocated_mem = st->allocated_mem >= buffer->size ? st->allocated_mem - buffer->size : 0;
+    }
+}
 void * fake_uma_buf_get_base(ggml_backend_buffer_t buffer) { return buffer->context; }
 void fake_uma_buf_memset(ggml_backend_buffer_t, ggml_tensor * t, uint8_t v, size_t offs, size_t size) {
     std::memset(static_cast<char *>(t->data) + offs, v, size);
@@ -169,6 +180,7 @@ ggml_backend_buffer_t fake_uma_buft_alloc(ggml_backend_buffer_type_t buft, size_
     void * data = ssd::platform::aligned_alloc_bytes(4096, alloc_size);
     if (!data) { return nullptr; }
     ++st->buft_allocs;
+    st->allocated_mem += size;
     static const ggml_backend_buffer_i iface = {
         /* .free_buffer   = */ fake_uma_buf_free_owned,
         /* .get_base      = */ fake_uma_buf_get_base,
@@ -186,6 +198,7 @@ ggml_backend_buffer_t fake_uma_buft_alloc(ggml_backend_buffer_type_t buft, size_
 }
 ggml_backend_buffer_t fake_uma_import_no_res(ggml_backend_dev_t dev, void * ptr, size_t size, size_t) {
     auto * st = static_cast<fake_uma_device *>(dev->context);
+    st->allocated_mem += size;
     static const ggml_backend_buffer_i iface = {
         /* .free_buffer   = */ fake_uma_buf_free_borrowed,
         /* .get_base      = */ fake_uma_buf_get_base,
@@ -229,9 +242,12 @@ bool fake_uma_buft_is_host(ggml_backend_buffer_type_t) { return false; }
 
 const char * fake_uma_dev_name(ggml_backend_dev_t) { return "fake_UMA0"; }
 const char * fake_uma_dev_desc(ggml_backend_dev_t) { return "Fake UMA iGPU"; }
-void fake_uma_dev_mem(ggml_backend_dev_t, size_t * free, size_t * total) {
-    *free = size_t(4) << 30;
-    *total = size_t(4) << 30;
+void fake_uma_dev_mem(ggml_backend_dev_t dev, size_t * free, size_t * total) {
+    auto * st = dev ? static_cast<fake_uma_device *>(dev->context) : nullptr;
+    const size_t limit = st ? st->total_mem : (size_t(4) << 30);
+    const size_t used  = st ? st->allocated_mem : 0;
+    *total = limit;
+    *free  = used < limit ? limit - used : 0;
 }
 enum ggml_backend_dev_type fake_uma_dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_IGPU; }
 void fake_uma_dev_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
@@ -1117,6 +1133,106 @@ void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
         provider->api->destroy(lane);
         std::printf("UMA_SUBALIGN_PASS in_place=%d\n", dev.in_place_weights);
     }
+
+    // 9. Device working-set enforcement (Metal recommendedMaxWorkingSetSize regression):
+    //    - elastic_reserve_pass reserves upfront and shrinks on smaller prefill_refit retries;
+    //    - elastic_reserve_accumulate after reserve_pass allocates nothing additional;
+    //    - tight working set degrades cleanly double-buffered -> single-buffered -> CPU fallback without overflow;
+    //    - host_register refuses imports that would exceed the device working set.
+    {
+        fake_uma_device dev;
+        dev.total_mem = size_t(256) << 20;
+        init_fake_uma_device(dev, /*allow_no_res=*/true);
+        ggml_backend_t backend = fake_uma_dev_init(&dev.device, nullptr);
+        const int ord = provider->device_ordinal(backend);
+        ggml_backend_free(backend);
+        if (ord < 0) { fail("working-set fake UMA device_ordinal failed"); }
+
+        ssd::runtime_services services;
+        services.gpu_device = ord;
+        char error[512] = {};
+        void * lane = provider->settings->create(nullptr, &services, error, sizeof(error));
+        if (!lane) { fail(error); }
+
+        const declared_layout lay(latent, hidden, 2, { { GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32 } });
+        if (provider->api->declare(lane, &lay.c, error, sizeof(error))) { fail(error); }
+        std::vector<ssd_vram_request> reqs(2);
+        std::vector<int> sl(2, -1);
+        if (provider->prefill->prepare(lane, reqs.data(), 2, sl.data(), error, sizeof(error))) { fail(error); }
+
+        // 9a. Upfront reservation in elastic_reserve_pass + shrink on smaller prefill_refit retry.
+        if (provider->elastic->reserve_pass(lane, 2048, error, sizeof(error))) { fail(error); }
+        if (!provider->prefill->transient_available(lane)) { fail("reserve_pass did not reserve lane working memory"); }
+        const size_t large_alloc = dev.allocated_mem;
+        if (large_alloc == 0) { fail("reserve_pass did not allocate device working memory"); }
+
+        if (provider->elastic->reserve_pass(lane, tokens, error, sizeof(error))) { fail(error); }
+        if (!provider->prefill->transient_available(lane)) { fail("smaller reserve_pass did not keep lane available"); }
+        const size_t small_alloc = dev.allocated_mem;
+        if (!(small_alloc > 0 && small_alloc < large_alloc)) {
+            fail("smaller reserve_pass did not shrink oversized working slots");
+        }
+        // Subsequent reserve_accumulate for the same (or smaller) pass must not allocate additional working memory.
+        if (provider->elastic->reserve_accumulate(lane, tokens, error, sizeof(error))) { fail(error); }
+        if (dev.allocated_mem != small_alloc) {
+            fail("reserve_accumulate allocated extra device memory after reserve_pass");
+        }
+        if (provider->elastic->phase_complete(lane, 1, error, sizeof(error))) { fail(error); }
+        if (dev.allocated_mem != 0) { fail("phase_complete(decode=1) leaked device working memory"); }
+
+        // 9b. Tight working set that fits one slot + pass_shared, but NOT the second ping-pong slot:
+        //     must stay <= total_mem and still compute exact single-buffered outputs.
+        const size_t tight_single = (small_alloc * 2) / 3;
+        dev.total_mem = tight_single;
+        if (provider->elastic->reserve_pass(lane, tokens, error, sizeof(error))) { fail(error); }
+        if (!provider->prefill->transient_available(lane)) { fail("single-slot working set should stay available"); }
+        if (dev.allocated_mem == 0 || dev.allocated_mem > dev.total_mem) {
+            fail("single-slot degradation exceeded device working set");
+        }
+        if (provider->elastic->phase_complete(lane, 1, error, sizeof(error))) { fail(error); }
+
+        // 9c. Working set too small for even min_slot: must degrade cleanly to CPU without overflowing or failing.
+        dev.total_mem = size_t(64) << 10; // 64 KiB
+        if (provider->elastic->reserve_pass(lane, tokens, error, sizeof(error))) { fail(error); }
+        if (provider->prefill->transient_available(lane)) { fail("lane should fall back to CPU when working set is full"); }
+        if (dev.allocated_mem != 0) { fail("refused reserve_pass left allocated device memory"); }
+
+        // 9d. host_register must refuse imports exceeding the device working set and succeed once room returns.
+        const size_t import_bytes = size_t(1) << 20;
+        memory import_a(import_bytes), import_b(import_bytes);
+        dev.total_mem = import_bytes + (size_t(256) << 10);
+        if (provider->host->register_host(lane, import_a.data, import_bytes, error, sizeof(error)) != 0) {
+            fail("first host_register within working set failed");
+        }
+        if (dev.allocated_mem != import_bytes) { fail("first host_register did not account device memory"); }
+        if (provider->host->register_host(lane, import_b.data, import_bytes, error, sizeof(error)) == 0) {
+            fail("second host_register exceeded device working set instead of refusing");
+        }
+        if (dev.allocated_mem != import_bytes) { fail("refused host_register altered device memory"); }
+        if (provider->host->unregister_host(lane, import_a.data, error, sizeof(error)) != 0) {
+            fail("host_unregister failed");
+        }
+        if (dev.allocated_mem != 0) { fail("host_unregister did not release device memory"); }
+        if (provider->host->register_host(lane, import_b.data, import_bytes, error, sizeof(error)) != 0) {
+            fail("second host_register failed after room was freed");
+        }
+        if (provider->host->unregister_host(lane, import_b.data, error, sizeof(error)) != 0) { fail(error); }
+
+        // 9e. Decode work allocation under tiny working set must stay on CPU without failing or overflowing.
+        dev.total_mem = size_t(64) << 10;
+        if (provider->format->prepare(lane, reqs.data(), 2, sl.data(), error, sizeof(error))) { fail(error); }
+        ssd_vram_activation act = { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f };
+        if (provider->format->launch(lane, input.data(), size_t(latent) * sizeof(float), &act, error, sizeof(error))) {
+            fail(error);
+        }
+        if (provider->host->available(lane) != 0) { fail("decode host lane should stay on CPU when working set is full"); }
+        if (dev.allocated_mem != 0) { fail("refused decode work left allocated device memory"); }
+        std::vector<float> dec_out(size_t(latent), 0.0f);
+        if (provider->api->finish(lane, dec_out.data(), latent, error, sizeof(error))) { fail(error); }
+
+        provider->api->destroy(lane);
+        std::printf("UMA_WORKING_SET_PASS large=%zu small=%zu single_cap=%zu\n", large_alloc, small_alloc, tight_single);
+    }
 }
 } // namespace
 
@@ -1246,11 +1362,12 @@ int main() {
         return 0;
     }
     if (provider->prefill->transient_available(lane)) { fail("no expert may move before the pass reserved its memory"); }
-    // the lane's working memory is optional, so a prompt graph's reserve holds none of it for the pass
+    // The prompt graph's reserve holds the lane's working memory upfront so unified-memory working-set checks account
+    // for it alongside the main compute graph, and a subsequent reserve_accumulate reuses it without reallocating.
     if (provider->elastic->reserve_pass(lane, tokens, error, sizeof(error))) { fail(error); }
-    if (provider->prefill->transient_available(lane)) { fail("a prompt graph's reserve took the lane's optional memory"); }
+    if (!provider->prefill->transient_available(lane)) { fail("reserve_pass did not reserve the lane's working memory"); }
     if (provider->elastic->reserve_accumulate(lane, tokens, error, sizeof(error))) { fail(error); }
-    if (!provider->prefill->transient_available(lane)) { fail("the pass's memory was not reserved"); }
+    if (!provider->prefill->transient_available(lane)) { fail("the pass's memory did not stay reserved"); }
 
     ssd_vram_prefill_launch options = { { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f }, nullptr, 0.0f, 1 };
     const auto run = [&](stage_state * stage, std::vector<float> & output, ssd_vram_prefill_stats & stats, int count = experts) {

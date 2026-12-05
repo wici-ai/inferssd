@@ -573,6 +573,17 @@ struct lane {
     size_t tensor_alignment = 1;
     std::mutex imports_mutex;
     std::vector<imported_range> imports;
+    // Unified-memory GPU backends (notably Metal's recommendedMaxWorkingSetSize) allow allocating buffers past their
+    // working-set limit and only fail later when a command buffer runs (kIOGPUCommandBufferCallbackErrorOutOfMemory).
+    // Check the device's own reported free memory before binding new working slots or host-memory imports.
+    static bool device_has_memory(ggml_backend_dev_t dev, size_t needed) {
+        if (!dev || !needed) { return true; }
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        if (total == 0) { return true; }
+        if (free > total) { free = 0; }
+        return needed <= free;
+    }
     // One working-memory buffer: prefers zero-residency host import (Metal), then buffer_from_host_ptr (Vulkan with
     // VK_EXT_external_memory_host), and finally falls back to a directly allocated host-accessible unified buffer
     // (Vulkan UMA devices without external_memory_host).
@@ -594,6 +605,9 @@ struct lane {
             auto ticket = host_client ? host_client->take(needed, 0, ssd::host::requester::outside, false,
                 ssd::host::allocation_class::tracked) : ssd::result<ssd::host::allocation_ticket>{};
             if (host_client && !ticket) { throw std::runtime_error(ticket.error); }
+            if (!device_has_memory(dev, needed)) {
+                throw std::runtime_error("device working set refused the GPU lane's working memory");
+            }
             void * mem = ssd::platform::aligned_alloc_bytes(work_alignment, needed);
             const bool mem_ok = mem != nullptr;
             ggml_backend_buffer_t buf = nullptr;
@@ -838,6 +852,7 @@ struct lane {
         work_slots[1].release();
         pass_shared.release();
         pass_ready = false;
+        pass_tokens = 0;
         decode_work_ready = false;
     }
     size_t expert_bytes(ggml_type up, ggml_type gate, ggml_type down) const {
@@ -889,12 +904,15 @@ struct lane {
     }
     // Before a pass's reads, the one point where the host budget can make room: no layer holds a lease. Sized for every
     // format the device runs (the layer about to be prepared may be any of them). The lane is optional, so a refusal
-    // leaves this pass to the CPU and fails nothing; if the host budget can afford only one slot, prefill degrades
-    // cleanly to single-buffered execution rather than falling back to the CPU.
-    void reserve_pass(int tokens) {
+    // leaves this pass to the CPU and fails nothing; if the host budget or device working set can afford only one slot,
+    // prefill degrades cleanly to single-buffered execution rather than falling back to the CPU.
+    void reserve_pass(int tokens, bool shrink = false) {
         drain();
-        pass_ready = false;
-        if (!format_known || !largest_expert || tokens <= 0) { return; }
+        if (!format_known || !largest_expert || tokens <= 0) {
+            if (shrink) { release_work(); }
+            else { pass_ready = false; }
+            return;
+        }
         // Zero-residency in-place backends (Metal) almost never copy weights into working slots, so 2 experts of
         // fallback copy headroom suffices; backends that copy unaligned weights size copy space to pack 4-8 experts.
         const size_t copy_cap = import_no_res != nullptr
@@ -902,9 +920,33 @@ struct lane {
             : (tokens <= 256 ? batch_experts : std::max<size_t>(4, batch_experts / 2));
         const size_t target_slot = prefill_slot_bytes(tokens, copy_cap);
         const size_t min_slot = min_prefill_slot_bytes(tokens);
+        const size_t shared_needed = pass_shared_bytes(tokens);
+
+        // Already reserved for at least `tokens` (for example, by elastic_reserve_pass during graph reservation, or by
+        // an earlier larger ubatch in the same prompt): keep the working memory in place without re-allocating after
+        // the main compute graph has already taken its share of the device working set.
+        if (!shrink && pass_ready && pass_tokens >= tokens && work_slots[0].buffer && work_slots[0].bytes >= min_slot) {
+            return;
+        }
+
+        // During graph reservation / prefill_refit, a smaller trial must give back oversized working slots so the
+        // device working-set and host-budget checks see only the memory this trial actually needs.
+        if (shrink) {
+            if (work_slots[0].bytes > target_slot) {
+                work_slots[0].release();
+                work_slots[1].release();
+                pass_shared.release();
+            } else {
+                if (work_slots[1].bytes > target_slot) { work_slots[1].release(); }
+                if (pass_shared.bytes > shared_needed) { pass_shared.release(); }
+            }
+        }
+
+        pass_ready = false;
+        pass_tokens = 0;
         try {
             if (work_slots[0].bytes < target_slot) {
-                // Free optional secondary buffers first so slot 0 gets first claim on the host budget.
+                // Free optional secondary buffers first so slot 0 gets first claim on the host budget and working set.
                 work_slots[1].release();
                 pass_shared.release();
                 try {
@@ -926,7 +968,7 @@ struct lane {
         // Optional shared input/post-norm buffer for GPU-side get_rows and post_norm.
         if (any_can_get_rows || any_can_post_norm) {
             try {
-                pass_shared.alloc(device, import_no_res, host, pass_shared_bytes(tokens));
+                pass_shared.alloc(device, import_no_res, host, shared_needed);
             } catch (const std::exception &) {
                 pass_shared.release();
             }
@@ -2317,7 +2359,7 @@ int elastic_phase_complete(void * context, int decode, char *, size_t) {
     return 0;
 }
 int elastic_reserve_accumulate(void * context, int tokens, char *, size_t) {
-    self(context)->reserve_pass(tokens);
+    self(context)->reserve_pass(tokens, /*shrink=*/false);
     return 0;
 }
 // The formats are the declared layout's: nothing to take at load.
@@ -2328,9 +2370,13 @@ int elastic_preload(void *, const ssd_vram_request *, const void *, const void *
     *copied = 0;
     return 0;
 }
-// The lane's working memory is optional (a pass it cannot have runs on the CPU, reserve_pass): nothing a pass cannot
-// run without, so nothing to hold with the prompt's graph.
-int elastic_reserve_pass(void *, int, char *, size_t) { return 0; }
+// Reserve the lane's working memory during prompt graph reservation so unified-memory device working-set and host
+// budget checks account for it alongside the main compute graph, and shrink oversized slots on smaller prefill_refit
+// retries. The lane remains optional (a refusal leaves pass_ready = false and returns 0 so the CPU handles the pass).
+int elastic_reserve_pass(void * context, int tokens, char *, size_t) {
+    self(context)->reserve_pass(tokens, /*shrink=*/true);
+    return 0;
+}
 const ssd_vram_elastic_api elastic_table = { 8, sizeof(ssd_vram_elastic_api), elastic_phase_complete, elastic_reserve_accumulate,
     elastic_reserve, elastic_preload_slots, elastic_preload, elastic_reserve_pass };
 
@@ -2355,6 +2401,10 @@ void host_costs(void * context, double * resident_us, double * host_us) {
 // set), else buffer_from_host_ptr.
 int host_register(void * context, const void * pointer, size_t bytes, char * error, size_t error_size) {
     auto & l = *self(context);
+    if (!lane::device_has_memory(l.device, bytes)) {
+        report(error, error_size, "device working set has no room for host import");
+        return 1;
+    }
     void * memory = const_cast<void *>(pointer);
     ggml_backend_buffer_t buffer = l.import_no_res ? l.import_no_res(l.device, memory, bytes, bytes)
                                                    : ggml_backend_dev_buffer_from_host_ptr(l.device, memory, bytes, bytes);

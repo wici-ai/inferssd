@@ -884,6 +884,7 @@ struct ssd_cpu_sink {
         uint64_t pass_released_count = 0, pass_released_bytes = 0;
         double register_us = 0, release_us = 0;
     } slot_imports;
+    int last_reserve_pass_tokens = 0;
     // A diagnostic switch for A/B runs; on by default.
     const bool host_gpu_enabled = true;
     std::vector<uint8_t> staged_quant_hidden;
@@ -2496,6 +2497,29 @@ struct ssd_cpu_sink {
                     (unsigned long long) slot_imports.pass_released_count,
                     (unsigned long long) slot_imports.pass_released_bytes, us_per_mb);
             }
+        }
+    }
+    // Unregister every RAM cache slot currently mapped for in-place GPU reads (used when prefill_refit shrinks a
+    // prompt ubatch under device working-set pressure, reclaiming GPU working set without evicting the RAM cache).
+    void slot_import_release_all() {
+        slot_import_release_pass();
+        if (!cache.arena || slot_imports.imported.empty()) { return; }
+        const auto start = sink_clock::now();
+        auto & imported = slot_imports.imported;
+        size_t count = 0;
+        for (size_t s = 0; s < imported.size(); ++s) {
+            if (!imported[s]) { continue; }
+            imported[s] = 0;
+            if (vram.unregister_host(cache.arena + cache.offsets[s])) {
+                ++slot_imports.released;
+                ++count;
+            } else {
+                ++slot_imports.failures;
+            }
+        }
+        if (count) {
+            slot_imports.release_us += elapsed_us(start);
+            slot_imports.report = true;
         }
     }
     // The prompt's registrations so far, once a decode token follows it.
@@ -4786,6 +4810,7 @@ extern "C" bool ssd_cpu_sink_vram_phase_complete(
     if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
     try {
+        if (decode) { sink->last_reserve_pass_tokens = 0; }
         sink->vram.phase_complete(decode);
         return true;
     } catch (const std::exception & e) {
@@ -4808,7 +4833,16 @@ extern "C" bool ssd_cpu_sink_vram_reserve_pass(
     sink_error(error, error_size, "");
     if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
-    try { sink->vram.reserve_pass(tokens); return true; }
+    try {
+        // When prefill_refit retries a smaller ubatch after a graph refusal, release idle persistent RAM-cache
+        // host imports first so their device working-set footprint is returned without evicting the RAM cache.
+        if (sink->slot_imports.persistent && sink->last_reserve_pass_tokens > 0 && tokens < sink->last_reserve_pass_tokens) {
+            sink->slot_import_release_all();
+        }
+        sink->last_reserve_pass_tokens = tokens;
+        sink->vram.reserve_pass(tokens);
+        return true;
+    }
     catch (const std::exception & e) { sink_error(error, error_size, e.what()); return false; }
 }
 
