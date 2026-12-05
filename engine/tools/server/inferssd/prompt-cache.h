@@ -368,8 +368,9 @@ struct server_prompt_cache {
     ~server_prompt_cache();
 
     // Keep the prompts in files under `dir` instead of in memory. They outlive the server: prompts saved by a server
-    // with the same fingerprint (model file, build) are found again on start, other files are removed. Loading a
-    // prompt leaves its file in place, so a shared prefix serves every conversation that starts with it.
+    // for the same model, runtime settings, exact MTP head and adapter provenance are found again on start across
+    // compatible engine builds, while incompatible or foreign files are removed. Loading a prompt leaves its file in
+    // place, so a shared prefix serves every conversation that starts with it.
     void use_dir(const std::string & dir, const std::string & fingerprint);
 
     bool on_disk() const {
@@ -490,7 +491,8 @@ private:
     void remove_obsolete(const server_prompt & prompt, common_context_seq_rm_type seq_rm_type);
     // removes the states `prompt` supersedes, except `saved`, the cache's own entry of it
     void remove_superseded(const server_prompt & prompt, const server_prompt * saved);
-    bool contains(const server_prompt & prompt, common_context_seq_rm_type seq_rm_type);
+    bool contains(const server_prompt & prompt, common_context_seq_rm_type seq_rm_type,
+                  const llama_context * ctx = nullptr);
     void remove(std::list<server_prompt>::iterator it);
     // reads the prefix cache directory again if it changed since the last read
     void scan_prefix_dir();

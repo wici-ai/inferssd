@@ -1140,8 +1140,9 @@ private:
         return settings.empty() ? "" : "settings=" + settings + "|";
     }
 
-    // What a cached state on disk depends on besides its tokens: the model, settings, and the build that computed it.
-    // A file of the cache is a prefix cache for another build (prefix_cache_fingerprint is the start of its fingerprint).
+    // What a cached state on disk records besides its tokens: the model, settings, and the build that computed it.
+    // A portable GGUF cache file can be reused across compatible engine builds (exact model, settings, MTP head, and
+    // adapter provenance still match; binary layout is validated before restore), and serves as a prefix cache too.
     std::string prompt_cache_fingerprint(const std::string & model_fp) const {
         // Legacy writable states did not identify their adapters, including
         // states from a binary with an unknown build revision.

@@ -280,6 +280,42 @@ static constexpr uint32_t SERVER_PROMPT_FILE_VERSION = 1;
 static constexpr char SERVER_PROMPT_ADAPTER_TAG[] = "|lora=";
 static constexpr char SERVER_PROMPT_MTP_TAG[] = "|mtp=";
 static constexpr char SERVER_PROMPT_BASE_PROVENANCE[] = "|adapter-cache=1";
+static constexpr char SERVER_PROMPT_PORTABLE_PREFIX[] = "prefix-cache 1|";
+
+// Extract the build-independent key from a portable adapter-aware writable fingerprint:
+//   prefix-cache 1|[settings=<hash>|]<files>|<desc>[|mtp=<id>]|<build>|adapter-cache=1
+// Returns empty when fp is not a portable writable fingerprint.
+static std::string_view server_prompt_writable_model_key(std::string_view fp) {
+    constexpr size_t prefix_len = sizeof(SERVER_PROMPT_PORTABLE_PREFIX) - 1;
+    constexpr size_t suffix_len = sizeof(SERVER_PROMPT_BASE_PROVENANCE) - 1;
+    if (fp.size() <= prefix_len + suffix_len ||
+            fp.substr(0, prefix_len) != SERVER_PROMPT_PORTABLE_PREFIX ||
+            fp.substr(fp.size() - suffix_len) != SERVER_PROMPT_BASE_PROVENANCE) {
+        return {};
+    }
+    const std::string_view body = fp.substr(0, fp.size() - suffix_len);
+    const size_t sep = body.rfind('|');
+    if (sep == std::string_view::npos || sep <= prefix_len) {
+        return {};
+    }
+    const std::string_view build = body.substr(sep + 1);
+    if (build.empty() || build.substr(0, 4) == "mtp=" || build.substr(0, 9) == "settings=") {
+        return {};
+    }
+    return body.substr(0, sep);
+}
+
+// Writable prompt caches require exact model identity, runtime settings, MTP head, adapter
+// provenance (|adapter-cache=1), and LoRA adapter key (stripped before matching), while allowing
+// reuse across compatible engine builds (binary layout is still validated before restore).
+static bool server_prompt_writable_fingerprint_matches(const std::string & fp, const std::string & fingerprint) {
+    if (fp == fingerprint) {
+        return true;
+    }
+    const std::string_view file_key = server_prompt_writable_model_key(fp);
+    const std::string_view srv_key  = server_prompt_writable_model_key(fingerprint);
+    return !file_key.empty() && file_key == srv_key;
+}
 
 // Portable prefix caches record optional MTP state as |mtp=<id> between the base model description
 // and the build string: <base>[|mtp=<id>]|<build>|adapter-cache=1.
@@ -303,6 +339,8 @@ static bool server_prompt_prefix_fingerprint_matches(const std::string & fp, con
     return !server_has_mtp || file_has_mtp;
 }
 static void server_fnv1a(uint64_t & hash, const char * data, size_t size);
+static bool server_prompt_compatible(server_prompt & entry, const server_prompt_checkpoint * checkpoint,
+                                     const llama_context * ctx, FILE * file);
 
 static bool server_prompt_fwrite(FILE * f, const void * src, size_t size) {
     return size == 0 || std::fwrite(src, 1, size, f) == size;
@@ -440,7 +478,7 @@ static bool server_prompt_read_header(FILE * f, const std::string & fingerprint,
         fp.resize(adapter);
     }
     const bool same = prefix ? server_prompt_prefix_fingerprint_matches(fp, fingerprint)
-                             : fp == fingerprint;
+                             : server_prompt_writable_fingerprint_matches(fp, fingerprint);
     if (!same || (prefix && !string_ends_with(fp, SERVER_PROMPT_BASE_PROVENANCE) &&
                   !server_prompt_is_published_legacy(f, file_size))) {
         return false;
@@ -605,7 +643,7 @@ void server_prompt_cache::use_dir(const std::string & dir, const std::string & f
             std::fclose(f);
         }
         if (!ok) {
-            SRV_WRN(" - removing cached prompt %s: other model, build or format\n", path.c_str());
+            SRV_WRN(" - removing cached prompt %s: other model, settings or format\n", path.c_str());
             std::filesystem::remove(entry.path(), ec);
             continue;
         }
@@ -710,13 +748,29 @@ void server_prompt_cache::scan_prefix_dir() {
     SRV_WRN("prefix caches in %s: %zu found\n", prefix_dir.c_str(), n_found);
 }
 
-bool server_prompt_cache::contains(const server_prompt & prompt, common_context_seq_rm_type seq_rm_type) {
+bool server_prompt_cache::contains(const server_prompt & prompt, common_context_seq_rm_type seq_rm_type,
+                                   const llama_context * ctx) {
     for (auto it = states.begin(); it != states.end(); ++it) {
         if (!prompt.adapter_key || it->adapter_key != prompt.adapter_key) {
             continue;
         }
         const int lcp = it->tokens.get_common_prefix(prompt.tokens);
         if (lcp == (int) prompt.tokens.size() && server_prompt_can_restore_prefix(*it, prompt.n_tokens(), seq_rm_type)) {
+            if (ctx != nullptr && !it->file.empty()) {
+                const server_prompt_checkpoint * cp = nullptr;
+                if (seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL && prompt.n_tokens() < it->n_tokens()) {
+                    for (const auto & checkpoint : it->checkpoints) {
+                        if (!checkpoint.kept && !checkpoint.empty() && checkpoint.n_tokens == prompt.n_tokens()) {
+                            cp = &checkpoint;
+                            break;
+                        }
+                    }
+                }
+                server_prompt_file file(ssd::platform::open_stream(it->file.c_str()), server_prompt_file_close);
+                if (!server_prompt_compatible(*it, cp, ctx, file.get())) {
+                    continue;
+                }
+            }
             states.splice(states.end(), states, it);
             if (!states.back().file.empty() && !states.back().read_only) {
                 server_prompt_file_touch(states.back().file);
@@ -798,7 +852,7 @@ void server_prompt_cache::save(
     server_ssd_memory_change budget_changes(ctx);
     const int32_t n_state = current ? -1 : prompt.n_tokens();
 
-    if (contains(prompt, seq_rm_type)) {
+    if (contains(prompt, seq_rm_type, ctx)) {
         SRV_WRN("%s", " - prompt is already in the cache, skipping\n");
         return;
     }
@@ -984,6 +1038,13 @@ void server_prompt_cache::save(
         return;
     }
 
+    for (auto it = states.begin(); it != states.end();) {
+        if (!it->read_only && it->file == path) {
+            it = states.erase(it);
+        } else {
+            ++it;
+        }
+    }
     states.push_back(std::move(entry));
 
     // only now that the new state is on disk

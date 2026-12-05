@@ -21,8 +21,10 @@ is
 
 with the size and an FNV-1a hash of the header (the metadata and the tensor list) of each base file the model is loaded
 from, the other files of a split model included, an optional `|mtp=<mtp id>` when an MTP head is loaded, and the build
-that saved it. A server takes a file of its own prompt cache only from its own build and exact MTP head, and a prefix
-cache from any build: it compares the base model fingerprint up to `|mtp=` / `|<build>`. For `qwen4exp`, a prefix
+that saved it. A server reuses files of its own writable prompt cache across compatible engine builds when the base
+model identity, runtime settings, exact MTP head, and adapter provenance (`|adapter-cache=1`, plus exact `|lora=` key
+for adapted states) match, validating binary state layout before restoring. For read-only prefix caches, it compares the
+base model fingerprint up to `|mtp=` / `|<build>`. For `qwen4exp`, a prefix
 cache saved with an MTP head serves both MTP servers (any MTP quantization of the same base model) and non-MTP servers
 (which validate and skip the trailing MTP KV layer and hidden state in both full states and partial checkpoints); a
 prefix cache saved without MTP is not used by an MTP server. Where the files are and when they were written are not in

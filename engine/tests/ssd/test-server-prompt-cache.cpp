@@ -1028,7 +1028,7 @@ static void test_prefix_dir_mtp_compatibility() {
                 "MTP server accepts MTP prefix cache made with another MTP quant of the same base model");
     }
 
-    // Writable prompt cache stays strict on the exact MTP head and build.
+    // Writable prompt cache stays strict on the exact MTP head (while allowing compatible engine builds).
     {
         const auto wdir = fresh_dir("inferssd-test-writable-mtp");
         write_prompt_file((wdir / "mtp_a.prompt").string(), mtp_a + "|build 1|adapter-cache=1",
@@ -1040,6 +1040,95 @@ static void test_prefix_dir_mtp_compatibility() {
     }
 
     std::filesystem::remove_all(dir);
+}
+
+static void test_writable_cross_build_fingerprint() {
+    const std::string base      = "prefix-cache 1|100:aaaaaaaaaaaaaaaa|qwen4 35B Q4_K";
+    const std::string settings  = "prefix-cache 1|settings=1234567890abcdef|100:aaaaaaaaaaaaaaaa|qwen4 35B Q4_K";
+    const std::string other     = "prefix-cache 1|200:bbbbbbbbbbbbbbbb|qwen4 35B Q4_K";
+    const std::string mtp_a     = base + "|mtp=300:cccccccccccccccc";
+    const std::string mtp_b     = base + "|mtp=400:dddddddddddddddd";
+    const std::string build_old = "261204.481-bad24ac4";
+    const std::string build_new = "261205.500-9451253a";
+
+    // Portable writable caches reuse across engine builds when model, settings, MTP and provenance match.
+    {
+        const auto dir = fresh_dir("inferssd-test-writable-cross-build");
+        write_prompt_file((dir / "base_old.prompt").string(), base + "|" + build_old + "|adapter-cache=1",
+                          { 1, 2, 3 }, 64);
+        write_prompt_file((dir / "lora_old.prompt").string(),
+                          base + "|" + build_old + "|adapter-cache=1|lora=0123456789abcdef",
+                          { 1, 2, 3, 4 }, 64);
+        write_prompt_file((dir / "settings_old.prompt").string(), settings + "|" + build_old + "|adapter-cache=1",
+                          { 5, 6, 7 }, 64);
+        write_prompt_file((dir / "other_model.prompt").string(), other + "|" + build_old + "|adapter-cache=1",
+                          { 8, 9, 10 }, 64);
+        write_prompt_file((dir / "mtp_a_old.prompt").string(), mtp_a + "|" + build_old + "|adapter-cache=1",
+                          { 11, 12, 13 }, 64);
+        write_prompt_file((dir / "legacy_old.prompt").string(), base + "|" + build_old,
+                          { 14, 15, 16 }, 64);
+        write_prompt_file((dir / "bad_prov.prompt").string(), base + "|" + build_old + "|adapter-cache=0",
+                          { 17, 18, 19 }, 64);
+        write_prompt_file((dir / "missing_build_mtp.prompt").string(), mtp_a + "|adapter-cache=1",
+                          { 20, 21, 22 }, 64);
+
+        {
+            server_prompt_cache cache(4, 0);
+            cache.use_dir(dir.string(), base + "|" + build_new + "|adapter-cache=1");
+            require(cache.states.size() == 2,
+                    "cross-build writable cache must keep matching base and LoRA files only");
+            require(std::filesystem::exists(dir / "base_old.prompt") &&
+                    std::filesystem::exists(dir / "lora_old.prompt"),
+                    "matching cross-build files must stay on disk");
+            require(!std::filesystem::exists(dir / "settings_old.prompt") &&
+                    !std::filesystem::exists(dir / "other_model.prompt") &&
+                    !std::filesystem::exists(dir / "mtp_a_old.prompt") &&
+                    !std::filesystem::exists(dir / "legacy_old.prompt") &&
+                    !std::filesystem::exists(dir / "bad_prov.prompt") &&
+                    !std::filesystem::exists(dir / "missing_build_mtp.prompt"),
+                    "mismatched settings, model, MTP, legacy, or malformed files must be removed");
+            require(server_prompt_cache_testing::contains(cache, make_prompt({ 1, 2, 3 }), COMMON_CONTEXT_SEQ_RM_TYPE_FULL),
+                    "cross-build base prompt must stay accessible to base requests");
+            auto adapted = make_prompt({ 1, 2, 3, 4 });
+            adapted.adapter_key = "0123456789abcdef";
+            require(server_prompt_cache_testing::contains(cache, adapted, COMMON_CONTEXT_SEQ_RM_TYPE_FULL),
+                    "cross-build LoRA prompt must stay accessible to matching adapter requests");
+            require(!server_prompt_cache_testing::contains(cache, make_prompt({ 1, 2, 3, 4 }), COMMON_CONTEXT_SEQ_RM_TYPE_FULL),
+                    "cross-build LoRA prompt must remain isolated from base requests");
+        }
+        std::filesystem::remove_all(dir);
+    }
+
+    // Matching exact |mtp=<id> also reuses across builds, while a different MTP head or non-MTP file is rejected.
+    {
+        const auto dir = fresh_dir("inferssd-test-writable-cross-build-mtp");
+        write_prompt_file((dir / "mtp_a_old.prompt").string(), mtp_a + "|" + build_old + "|adapter-cache=1",
+                          { 1, 2, 3 }, 64);
+        write_prompt_file((dir / "mtp_b_old.prompt").string(), mtp_b + "|" + build_old + "|adapter-cache=1",
+                          { 4, 5, 6 }, 64);
+        write_prompt_file((dir / "base_old.prompt").string(), base + "|" + build_old + "|adapter-cache=1",
+                          { 7, 8, 9 }, 64);
+        {
+            server_prompt_cache cache(4, 0);
+            cache.use_dir(dir.string(), mtp_a + "|" + build_new + "|adapter-cache=1");
+            require(cache.states.size() == 1 && cache.states.front().file == (dir / "mtp_a_old.prompt").string(),
+                    "cross-build MTP writable cache must reuse only the exact same MTP head");
+        }
+        std::filesystem::remove_all(dir);
+    }
+
+    // Non-portable (non-GGUF fallback) fingerprints continue to require an exact match.
+    {
+        const auto dir = fresh_dir("inferssd-test-writable-nonportable-build");
+        write_prompt_file((dir / "fallback.prompt").string(),
+                          build_old + "|/model.bin|1234|5678|desc|adapter-cache=1", { 1, 2, 3 }, 64);
+        {
+            server_prompt_cache cache(4, 0);
+            cache.use_dir(dir.string(), build_new + "|/model.bin|1234|5678|desc|adapter-cache=1");
+            require(cache.states.empty(), "non-portable fallback fingerprints must still require exact build match");
+        }
+        std::filesystem::remove_all(dir);
+    }
 }
 
 static void test_moved_rows_are_not_saved() {
@@ -1093,6 +1182,7 @@ int main() {
     test_full_removal_only_removes_obsolete_shorter_with_checkpoint();
     test_settings_identity();
     test_prefix_dir_mtp_compatibility();
+    test_writable_cross_build_fingerprint();
     test_moved_rows_are_not_saved();
 
     return 0;

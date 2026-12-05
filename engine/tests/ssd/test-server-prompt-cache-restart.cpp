@@ -1010,6 +1010,72 @@ static void test_settings_binding_and_writable_replacement(common_params params,
     }
 }
 
+// Rewrites the |<build>| segment inside a portable writable .prompt file to simulate an earlier engine build.
+static void rewrite_prompt_build(const fs::path & path, const std::string & new_build) {
+    std::ifstream in(path, std::ios::binary);
+    require(bool(in), "could not open prompt file for build rewrite");
+    std::vector<uint8_t> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    require(raw.size() >= 3 * sizeof(uint32_t), "prompt file too small for header");
+    uint32_t n_fp = 0;
+    std::memcpy(&n_fp, raw.data() + 2 * sizeof(uint32_t), sizeof(n_fp));
+    require(raw.size() >= 3 * sizeof(uint32_t) + n_fp, "prompt file truncated in fingerprint");
+    const std::string old_fp(reinterpret_cast<const char *>(raw.data() + 3 * sizeof(uint32_t)), n_fp);
+    constexpr char prov[] = "|adapter-cache=1";
+    const size_t prov_pos = old_fp.rfind(prov);
+    require(prov_pos != std::string::npos && prov_pos > 0, "expected portable adapter-aware fingerprint");
+    const size_t build_sep = old_fp.rfind('|', prov_pos - 1);
+    require(build_sep != std::string::npos, "expected build separator in fingerprint");
+    const std::string new_fp = old_fp.substr(0, build_sep + 1) + new_build + old_fp.substr(prov_pos);
+    const uint32_t new_n_fp = static_cast<uint32_t>(new_fp.size());
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char *>(raw.data()), 2 * sizeof(uint32_t));
+    out.write(reinterpret_cast<const char *>(&new_n_fp), sizeof(new_n_fp));
+    out.write(new_fp.data(), new_fp.size());
+    out.write(reinterpret_cast<const char *>(raw.data() + 3 * sizeof(uint32_t) + n_fp),
+              raw.size() - (3 * sizeof(uint32_t) + n_fp));
+    out.close();
+    require(bool(out), "failed to write build-rewritten prompt file");
+}
+
+static void test_cross_build_writable_restart(common_params params, const fs::path & work) {
+    const fs::path cross_dir = work / "cross-build-cache";
+    params.cache_disk = cross_dir.string();
+    save_completed_prefix(params);
+
+    fs::path prompt_file;
+    for (const auto & item : fs::directory_iterator(cross_dir)) {
+        if (item.path().extension() == ".prompt") {
+            prompt_file = item.path();
+            break;
+        }
+    }
+    require(!prompt_file.empty(), "expected a saved prompt file for cross-build restart test");
+    rewrite_prompt_build(prompt_file, "261204.481-00000000");
+
+    // 1. Compatible state from another build must restore cleanly without recomputing the prefix.
+    require_completion(first_token(params), prefix_tokens, base_token,
+            "writable disk cache must reuse a compatible state saved by another engine build");
+
+    // 2. An incompatible KV layout from another build (e.g. Q8_0 vs F16) must fall back cleanly AND
+    //    allow the server to save a fresh compatible state without being blocked by the incompatible entry.
+    common_params q8_params = params;
+    q8_params.cache_type_k = GGML_TYPE_Q8_0;
+    {
+        server_run run(q8_params);
+        const auto cold = first_token(run.server);
+        require(cold.cached == 0, "incompatible KV type from another build must not be restored");
+    }
+    // The cold run saved a compatible Q8_0 state (at shared prefix), so the next restart must hit.
+    {
+        server_run run(q8_params);
+        const auto warm = first_token(run.server);
+        require(warm.cached == prefix_tokens,
+                "saving a fresh compatible state must not be blocked by an earlier incompatible build entry");
+    }
+}
+
 static void test_restart(const fs::path & work) {
     const fs::path model = work / "model.gguf";
     const fs::path cache = work / "cache";
@@ -1039,6 +1105,7 @@ static void test_restart(const fs::path & work) {
     test_context_shift_and_cache_reuse_moved_rows(params, work);
     test_swa_full_restores_compact_swa_cache(work);
     test_settings_binding_and_writable_replacement(params, work);
+    test_cross_build_writable_restart(params, work);
     save_completed_prefix(params);
     require_completion(first_token(params), prefix_tokens, base_token,
             "restart did not restore the exact shared prefix for a different suffix");
