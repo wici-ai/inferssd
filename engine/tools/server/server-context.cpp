@@ -28,6 +28,7 @@
 #include <deque>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <fstream>
 #include <iterator>
@@ -55,6 +56,25 @@
 using json = nlohmann::ordered_json;
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+
+static bool server_spec_audit_enabled() {
+    if (common_log_get_verbosity_thold() >= LOG_LEVEL_DEBUG) {
+        return true;
+    }
+    static const bool env_enabled = []() {
+        const char * val = std::getenv("LLAMA_SPEC_AUDIT");
+        return val != nullptr && val[0] != '\0' && std::strcmp(val, "0") != 0;
+    }();
+    return env_enabled && common_log_get_verbosity_thold() >= LOG_LEVEL_INFO;
+}
+
+static bool server_graph_reuse_enabled() {
+    static const bool enabled = []() {
+        const char * val = std::getenv("LLAMA_GRAPH_REUSE_DISABLE");
+        return val == nullptr || std::atoi(val) == 0;
+    }();
+    return enabled;
+}
 
 // Keep the adapter and model identity attached to the native sequence file. The
 // native reader leaves trailing bytes unread, so its state format stays intact.
@@ -4063,7 +4083,11 @@ private:
                 batch.logits   + i,
             };
 
+            const bool track_graph_reuse = server_graph_reuse_enabled();
+            const int32_t n_reused_before = track_graph_reuse ? llama_perf_context(ctx).n_reused : 0;
             const int ret = llama_decode(ctx, batch_view);
+            const bool decode_graph_rebuilt = track_graph_reuse && ret == 0 &&
+                    llama_perf_context(ctx).n_reused == n_reused_before;
 
             metrics.on_decoded(slots);
 
@@ -4242,7 +4266,9 @@ private:
                 const int64_t t_current = ggml_time_us();
 
                 if (slot.t_plain_start_us > 0) {
-                    slot.spec_adapt.on_plain((t_current - slot.t_plain_start_us) / 1e3);
+                    const bool graph_rebuilt = decode_graph_rebuilt ||
+                            common_speculative_last_graph_rebuilt(slot.spec.get());
+                    slot.spec_adapt.on_plain((t_current - slot.t_plain_start_us) / 1e3, graph_rebuilt);
                     slot.t_plain_start_us = 0;
                 }
 
@@ -4287,6 +4313,7 @@ private:
 
                 GGML_ASSERT(n_draft > 0);
 
+                const bool spec_audit = server_spec_audit_enabled();
                 bool spec_partial = false;
                 bool spec_recomputed = false;
                 size_t spec_argmax_checked = 0;
@@ -4308,29 +4335,33 @@ private:
                     // own row, as a step without drafts reports them: taken as the row is sampled, before the sampler
                     // samples the next row and before a recomputation decodes again.
                     const bool spec_with_probs = slot.task->params.sampling.n_probs > 0;
-                    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+                    const int32_t n_vocab = spec_audit ? llama_vocab_n_tokens(vocab) : 0;
                     llama_tokens accepted;
                     accepted.reserve(slot.spec_i_batch.size());
                     llama_tokens verifier_argmax;
-                    verifier_argmax.reserve(slot.spec_i_batch.size());
+                    if (spec_audit) {
+                        verifier_argmax.reserve(slot.spec_i_batch.size());
+                    }
                     for (size_t i = 0; i < slot.spec_i_batch.size(); ++i) {
                         const int32_t i_batch = slot.spec_i_batch[i];
                         const llama_token id = common_sampler_sample(slot.smpl.get(), slot.ctx, i_batch);
                         common_sampler_accept(slot.smpl.get(), id, true);
                         accepted.push_back(id);
-                        // Compute verifier argmax only for sampled rows (skip rejected rows).
-                        if (const float * logits = llama_get_logits_ith(slot.ctx, i_batch)) {
-                            int32_t best = 0;
-                            float best_v = logits[0];
-                            for (int32_t v = 1; v < n_vocab; ++v) {
-                                if (logits[v] > best_v) {
-                                    best_v = logits[v];
-                                    best = v;
+                        // Compute verifier argmax only when speculative block audit is explicitly enabled.
+                        if (spec_audit) {
+                            if (const float * logits = llama_get_logits_ith(slot.ctx, i_batch)) {
+                                int32_t best = 0;
+                                float best_v = logits[0];
+                                for (int32_t v = 1; v < n_vocab; ++v) {
+                                    if (logits[v] > best_v) {
+                                        best_v = logits[v];
+                                        best = v;
+                                    }
                                 }
+                                verifier_argmax.push_back((llama_token) best);
+                            } else {
+                                verifier_argmax.push_back(LLAMA_TOKEN_NULL);
                             }
-                            verifier_argmax.push_back((llama_token) best);
-                        } else {
-                            verifier_argmax.push_back(LLAMA_TOKEN_NULL);
                         }
                         if (spec_with_probs) {
                             completion_token_output row;
@@ -4351,12 +4382,14 @@ private:
                     GGML_ASSERT(accepted.size() >= 1);
 
                     spec_partial = accepted.size() < slot.spec_draft.size() + 1;
-                    spec_argmax_checked = accepted.size();
-                    spec_accepted_argmax_checked = accepted.size() - 1;
-                    for (size_t i = 0; i < accepted.size(); ++i) {
-                        spec_argmax_matched += accepted[i] == verifier_argmax[i];
-                        if (i < spec_accepted_argmax_checked) {
-                            spec_accepted_argmax_matched += accepted[i] == verifier_argmax[i];
+                    if (spec_audit) {
+                        spec_argmax_checked = accepted.size();
+                        spec_accepted_argmax_checked = accepted.size() - 1;
+                        for (size_t i = 0; i < accepted.size(); ++i) {
+                            spec_argmax_matched += accepted[i] == verifier_argmax[i];
+                            if (i < spec_accepted_argmax_checked) {
+                                spec_accepted_argmax_matched += accepted[i] == verifier_argmax[i];
+                            }
                         }
                     }
 
@@ -4387,7 +4420,10 @@ private:
                 const double spec_step_ms = slot.t_spec_step_start_us > 0 ?
                     (t_current - slot.t_spec_step_start_us) / 1e3 : 0.0;
                 if (slot.spec_adaptive && common_speculative_curr_is_adaptive(slot.spec.get())) {
-                    slot.spec_adapt.on_block(slot.spec_draft_len, (int) ids.size() - 1, spec_step_ms - spec_recompute_ms);
+                    const bool graph_rebuilt = decode_graph_rebuilt ||
+                            common_speculative_last_graph_rebuilt(slot.spec.get());
+                    slot.spec_adapt.on_block(slot.spec_draft_len, (int) ids.size() - 1,
+                            spec_step_ms - spec_recompute_ms, graph_rebuilt);
                     if (slot.n_spec_blocks % 16 == 0) {
                         std::string rates;
                         for (int n = 0; n < (int) slot.spec_adapt.t_len.size(); ++n) {
@@ -4396,17 +4432,19 @@ private:
                         SLT_INF(slot, "speculative lengths, tokens a second/measurements:%s\n", rates.c_str());
                     }
                 }
-                SLT_INF(slot,
-                        "speculative block audit: block=%" PRIu64 " proposed=%zu accepted=%zu "
-                        "sampled=%zu accepted_argmax_matched=%zu accepted_argmax_checked=%zu "
-                        "sampled_argmax_matched=%zu sampled_argmax_checked=%zu partial=%d "
-                        "recomputed=%d replay_rows=%zu draft_ms=%.3f recompute_ms=%.3f "
-                        "step_ms=%.3f draft_len=%d semantics=batch-verifier\n",
-                        slot.n_spec_blocks, n_draft, ids.size() - 1, ids.size(),
-                        spec_accepted_argmax_matched, spec_accepted_argmax_checked,
-                        spec_argmax_matched, spec_argmax_checked, spec_partial,
-                        spec_recomputed, spec_recomputed ? ids.size() : 0,
-                        slot.t_spec_draft_ms, spec_recompute_ms, spec_step_ms, slot.spec_draft_len);
+                if (spec_audit) {
+                    SLT_INF(slot,
+                            "speculative block audit: block=%" PRIu64 " proposed=%zu accepted=%zu "
+                            "sampled=%zu accepted_argmax_matched=%zu accepted_argmax_checked=%zu "
+                            "sampled_argmax_matched=%zu sampled_argmax_checked=%zu partial=%d "
+                            "recomputed=%d replay_rows=%zu draft_ms=%.3f recompute_ms=%.3f "
+                            "step_ms=%.3f draft_len=%d semantics=batch-verifier\n",
+                            slot.n_spec_blocks, n_draft, ids.size() - 1, ids.size(),
+                            spec_accepted_argmax_matched, spec_accepted_argmax_checked,
+                            spec_argmax_matched, spec_argmax_checked, spec_partial,
+                            spec_recomputed, spec_recomputed ? ids.size() : 0,
+                            slot.t_spec_draft_ms, spec_recompute_ms, spec_step_ms, slot.spec_draft_len);
+                }
                 slot.t_spec_step_start_us = 0;
                 slot.t_spec_draft_ms = 0.0;
 
