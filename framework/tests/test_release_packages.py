@@ -264,11 +264,14 @@ def test_every_published_package_is_a_release_of_main():
         (ROOT / ".github/workflows/release.yml").read_text(), Loader=yaml.BaseLoader
     )
     assert set(workflow["on"]) == {"workflow_dispatch"}
-    # The version is main's head's own: a run's one input says whether a GitHub release is made.
+    # The version is that of main's head, or of the earlier commit of main that revision names;
+    # github_release says whether a GitHub release is made.
     inputs = workflow["on"]["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"github_release"}
+    assert set(inputs) == {"github_release", "revision"}
     assert inputs["github_release"]["type"] == "boolean"
     assert inputs["github_release"]["default"] == "true"
+    assert inputs["revision"]["type"] == "string"
+    assert inputs["revision"]["default"] == ""
     jobs = workflow["jobs"]
     release_with = {
         "source_ref": "${{ needs.validate.outputs.revision }}",
@@ -295,9 +298,13 @@ def test_every_published_package_is_a_release_of_main():
         assert jobs[f"windows-{backend}"]["secrets"] == {
             name: f"${{{{ secrets.{name} }}}}" for name in declared
         }
-    choice = next(s["run"] for s in jobs["validate"]["steps"] if s.get("id") == "version")
+    version = next(s for s in jobs["validate"]["steps"] if s.get("id") == "version")
+    assert version["env"] == {"REVISION": "${{ inputs.revision }}"}
+    choice = version["run"]
     assert "refs/heads/main" in choice
-    assert "--date=format-local:%y%m%d HEAD).$(git rev-list --count HEAD)" in choice
+    # The commit named must be main's head or in its history.
+    assert 'git merge-base --is-ancestor "$revision" HEAD' in choice
+    assert '--date=format-local:%y%m%d "$revision").$(git rev-list --count "$revision")' in choice
     # A version that is already a tag stops the run before anything is built or published.
     assert 'git rev-parse -q --verify "refs/tags/$tag"' in choice
     # Each package reaches the CDN and its package list once its own package checks pass, not
