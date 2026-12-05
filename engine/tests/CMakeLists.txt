@@ -1218,6 +1218,14 @@ target_include_directories(test-llama-file-direct PRIVATE ${PROJECT_SOURCE_DIR}/
 target_link_libraries(test-llama-file-direct PRIVATE ggml-base Threads::Threads)
 add_test(NAME test-llama-file-direct COMMAND test-llama-file-direct)
 set_property(TEST test-llama-file-direct PROPERTY LABELS main)
+
+add_executable(test-ssd-expert-homes ssd/test-ssd-expert-homes.cpp ../src/ssd/expert-homes.cpp ../src/llama-mmap.cpp ../src/llama-impl.cpp)
+target_compile_features(test-ssd-expert-homes PRIVATE cxx_std_17)
+target_include_directories(test-ssd-expert-homes PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/src)
+target_link_libraries(test-ssd-expert-homes PRIVATE ggml-base ggml-ssd Threads::Threads)
+add_test(NAME ssd_expert_homes COMMAND test-ssd-expert-homes)
+set_tests_properties(ssd_expert_homes PROPERTIES LABELS main)
+inferssd_ci_test(test-ssd-expert-homes ssd_expert_homes)
 inferssd_ci_test(test-llama-file-direct test-llama-file-direct)
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")

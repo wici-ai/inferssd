@@ -21,6 +21,9 @@ LLAMA_API struct llama_ssd_options * llama_ssd_options_create(
 // Whether the executors publish an event for each layer and each prompt graph to the telemetry file (the
 // default), or the file holds the settings and the contract line alone. Call before a context is created.
 LLAMA_API void llama_ssd_options_set_layer_events(struct llama_ssd_options * options, bool enabled);
+// Probe mode (--ssd-decode-probe): disables the dynamic per-expert VRAM tier while still
+// allowing whole-layer native GPU homing when all routed layers fit on the GPU (unless vram.budget is 0).
+LLAMA_API void llama_ssd_options_set_probe(struct llama_ssd_options * options, bool enabled);
 LLAMA_API void llama_ssd_options_free(struct llama_ssd_options * options);
 // Whether the launch will construct a routed expert executor (also accepts NULL).
 LLAMA_API bool llama_ssd_options_has_experts(const struct llama_ssd_options * options);

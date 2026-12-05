@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "ssd/cpu-runtime.h"
+#include "ssd/expert-homes.h"
 #include "ssd/model-adapter.h"
 
 #include "llama-kv-cache.h"
@@ -1288,6 +1289,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     cpu_sink_prefill (params.cpu_sink_prefill),
     cpu_sink_prefill_hint (params.cpu_sink_prefill_hint),
     cpu_sink_runtime (params.cpu_sink_runtime),
+    expert_homes     (params.expert_homes),
     mtp_h            (params.mtp_h),
     n_ctx_orig       (cparams.n_ctx_orig_yarn),
     pooling_type     (cparams.pooling_type),
@@ -1669,6 +1671,9 @@ llama_expert_gating_func_type gating_op,
                  int   il) {
     // a decode step's prediction is a row each (the sink's decode node gives the rows' to the next layer's prefetch)
     if (!cpu_sink_runtime || !next_gate_inp || !cpu_sink_runtime->can_prefetch_after(il) || !(cpu_sink_prefill ? cpu_sink_prefill_hint : cpu_sink_decode)) {
+        return nullptr;
+    }
+    if (expert_homes && (expert_homes->is_held(il) || expert_homes->is_held(il + 1))) {
         return nullptr;
     }
     // a router that reads the stream as it is has no norm of its own
@@ -2072,8 +2077,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 
-    // The context's typed runtime selects CPU decode and grouped prefill.
-    if (cpu_sink_decode || cpu_sink_prefill) {
+    // The context's typed runtime selects CPU decode and grouped prefill, unless this layer's
+    // routed experts are currently homed natively on the GPU (llama_expert_homes).
+    const bool layer_held_on_gpu = expert_homes && expert_homes->is_held(il);
+    if ((cpu_sink_decode || cpu_sink_prefill) && !layer_held_on_gpu) {
         GGML_ASSERT(n_tokens >= 1);
 
         const auto requirements = llama_ssd::describe_experts(arch, hparams, il);

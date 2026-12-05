@@ -1215,6 +1215,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     ggml_op weight_op = GGML_OP_NONE;   // the op the tensor table gives the weight (buft_for_tensor)
     bool homed = false;                 // a layer's matrix homed in host memory (home_layer_matrices)
+    bool deferred_expert_tensor = false;
+    ggml_backend_buffer_type_t expert_preferred_buft = nullptr;
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
@@ -1328,9 +1330,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // PLE and the deferred routed experts must remain ordinary CPU mmaps, including when other weights are
         // overridden: never a repacked, host or device copy.
         uint32_t expert_layer = 0;
+        const bool deferred_expert = map_deferred_experts && llama_is_expert_tensor_name(tn.str(), expert_layer);
         const bool plain_mmap = (get_arch() == LLM_ARCH_QWEN4EXP && tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD) ||
-            (map_deferred_experts && llama_is_expert_tensor_name(tn.str(), expert_layer));
+            deferred_expert;
         if (plain_mmap) {
+            if (deferred_expert && info.layer == LLM_TENSOR_LAYER_REPEATING && tn.bid >= 0) {
+                expert_preferred_buft = select_weight_buft(hparams, t_meta, op, buft_list);
+                deferred_expert_tensor = true;
+            }
             buft = ggml_backend_cpu_buffer_type();
         }
         if (!plain_mmap && tensor_buft_overrides) {
@@ -1439,6 +1446,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         if (homed) {
             homed_matrices.emplace_back(tn.bid, ret);
         }
+        if (deferred_expert_tensor) {
+            homed_expert_tensors.push_back({ tn.bid, expert_preferred_buft, ret });
+        }
         return ret;
     }
 
@@ -1476,6 +1486,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
     if (homed) {
         homed_matrices.emplace_back(tn.bid, tensor);
+    }
+    if (deferred_expert_tensor) {
+        homed_expert_tensors.push_back({ tn.bid, expert_preferred_buft, tensor });
     }
 
     if (duplicated) {

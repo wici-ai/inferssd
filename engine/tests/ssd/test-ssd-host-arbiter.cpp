@@ -767,13 +767,103 @@ static void discrete_cma_and_boost_oom_guard() {
         "discrete OOM guard: load step exceeded usable non-CMA, above-boosted-min room");
 }
 
+static void homes_device_held_and_reclaimer() {
+    machine m; m.limit = 16*GiB; m.current = 4*GiB; m.available = 8*GiB;
+    auto owner = std::make_shared<test_owner>(m.reader());
+    auto c = owner->make_client();
+    c->configure(config(true));
+
+    // homes_device_held sums independently with tier device_held on unified memory.
+    checked(c->raw->set_device_held(2*GiB));
+    checked(c->raw->set_homes_device_held(3*GiB));
+    require(c->state().device_held == 5*GiB && c->state().all_device_held == 5*GiB,
+        "homes: device_held did not sum tier + homes");
+    checked(c->raw->set_device_held(0));
+    require(c->state().device_held == 3*GiB, "homes: clearing tier clobbered homes_device_held");
+
+    // Homes reclaimer runs on unified outside/pass even when no executor set_reclaimer() is registered.
+    std::vector<int> order;
+    uint64_t asked_bytes = 0;
+    checked(c->raw->set_homes_reclaimer([&](uint64_t bytes) {
+        order.push_back(4);
+        asked_bytes = bytes;
+        checked(c->raw->set_homes_device_held(0));
+        checked(c->raw->note_known_memory_change());
+        m.available += 3*GiB;
+        return true;
+    }));
+    must_throw([&] { checked(c->raw->set_homes_reclaimer([](uint64_t) { return false; })); },
+        "homes: duplicate homes reclaimer was accepted");
+
+    // ram_cache must NOT trigger homes_reclaimer.
+    m.available = 2*GiB;
+    require(!c->take(2*GiB, 0, requester::ram_cache, false, allocation_class::tracked),
+        "homes: ram_cache unexpectedly admitted");
+    require(order.empty(), "homes: ram_cache triggered homes_reclaimer");
+
+    // outside triggers homes_reclaimer directly (even with no executor reclaimer!).
+    auto t = c->take(2*GiB, 0, requester::outside);
+    require(bool(t) && order == std::vector<int>({4}) && asked_bytes >= 2*GiB,
+        "homes: outside admission did not invoke standalone homes_reclaimer");
+    t.cancel();
+
+    // When executor reclaimer IS registered, order is tier (2) -> cache (3) -> homes (4).
+    order.clear();
+    checked(c->raw->set_homes_device_held(3*GiB));
+    m.available = 1*GiB;
+    actions reclaim;
+    reclaim.reclaim_tier = [&](uint64_t) { order.push_back(2); return true; };
+    reclaim.reclaim_cache = [&](uint64_t) { order.push_back(3); return true; };
+    c->set_reclaimer(reclaim);
+    auto pass = c->take(2*GiB, 0, requester::pass, false, allocation_class::tracked);
+    require(bool(pass) && order == std::vector<int>({2, 3, 4}),
+        "homes: reclaim order with executor was not tier -> cache -> homes");
+    pass.cancel();
+
+    // requester::homes reclaims tier -> cache only (never homes_reclaimer) and enforces both terms.
+    order.clear();
+    checked(c->raw->set_homes_device_held(3*GiB));
+    m.available = 1*GiB;
+    actions reclaim_for_homes;
+    reclaim_for_homes.reclaim_tier = [&](uint64_t) { order.push_back(2); m.available += 1*GiB; return true; };
+    reclaim_for_homes.reclaim_cache = [&](uint64_t) { order.push_back(3); m.available += 2*GiB; return true; };
+    c->raw->clear_reclaimer();
+    c->set_reclaimer(reclaim_for_homes);
+    auto hp = c->take(0, 2*GiB, requester::homes, false, allocation_class::tracked);
+    require(bool(hp) && order == std::vector<int>({2, 3}),
+        "homes: requester::homes did not reclaim tier -> cache without invoking homes_reclaimer");
+    hp.cancel();
+
+    // Clearing homes reclaimer prevents further calls.
+    order.clear();
+    c->raw->clear_homes_reclaimer();
+    c->raw->clear_reclaimer();
+    m.available = 1*GiB;
+    auto t2 = c->take(2*GiB, 0, requester::outside);
+    require(bool(t2) && order.empty(), "homes: cleared homes_reclaimer still ran");
+    t2.cancel();
+
+    // Discrete context ignores set_homes_device_held and does not invoke homes_reclaimer.
+    machine dm; dm.limit = 16*GiB; dm.current = 4*GiB; dm.available = 1*GiB;
+    auto discrete_owner = std::make_shared<test_owner>(dm.reader());
+    auto d = discrete_owner->make_client();
+    d->configure(config(false));
+    checked(d->raw->set_homes_device_held(4*GiB));
+    require(d->state().device_held == 0, "homes: discrete context counted homes_device_held");
+    bool discrete_called = false;
+    checked(d->raw->set_homes_reclaimer([&](uint64_t) { discrete_called = true; return true; }));
+    auto dt = d->take(2*GiB, 0, requester::outside);
+    require(bool(dt) && !discrete_called, "homes: discrete context invoked homes_reclaimer");
+    dt.cancel();
+}
+
 int main() {
     try {
         serial_equivalence(); holds_and_pending(); races_and_reclaim(); process_reserves_and_rollback();
         interval_isolation_and_close(); close_waits_for_reclaimer();
         result_errors_and_tracked_allocations(); unified_device_held(); reclaim_order(); needed_allocations();
         pass_while_others_take_memory(); margin_learning(); zero_takes_measure_nothing(); cache_load_at_full_boost();
-        discrete_cma_and_boost_oom_guard(); gpus_in_use();
+        discrete_cma_and_boost_oom_guard(); gpus_in_use(); homes_device_held_and_reclaimer();
         std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard and the GPUs in use passed\n";
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }

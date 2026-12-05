@@ -23,6 +23,7 @@ struct llama_cparams;
 struct llama_layer;
 struct llama_ssd_cpu_sink_node;
 struct llama_ssd_executor_group;
+class llama_expert_homes;
 
 struct llama_memory_context_i;
 
@@ -693,6 +694,8 @@ struct llm_graph_params {
     bool cpu_sink_prefill = false;
     bool cpu_sink_prefill_hint = false; // a sink prefill predicts each next layer's routes (prefill.lookahead)
     llama_ssd_executor_group * cpu_sink_runtime = nullptr;
+    const llama_expert_homes * expert_homes = nullptr;
+    uint64_t expert_homes_gen = 0;
 
     llm_graph_cb cb;
 
@@ -764,6 +767,8 @@ struct llm_graph_params {
             cpu_sink_prefill == other.cpu_sink_prefill &&
             cpu_sink_prefill_hint == other.cpu_sink_prefill_hint &&
             cpu_sink_runtime == other.cpu_sink_runtime &&
+            expert_homes == other.expert_homes &&
+            expert_homes_gen == other.expert_homes_gen &&
             cparams.embeddings  == other.cparams.embeddings  &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
@@ -901,6 +906,7 @@ struct llm_graph_context {
     const bool cpu_sink_prefill;
     const bool cpu_sink_prefill_hint;
     llama_ssd_executor_group * const cpu_sink_runtime;
+    const llama_expert_homes * const expert_homes;
     const std::vector<float> * const mtp_h;
     // Set by a model around its build_moe_ffn call: the next layer's predicted experts for the CPU sink, a decode
     // token's for its prefetch, every token's of a sink prefill for its read-ahead.

@@ -2,6 +2,7 @@
 #include "ssd/model-adapter.h"
 #include "ssd/model-pages.h"
 #include "ssd/dense-homes.h"
+#include "ssd/expert-homes.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -701,6 +702,7 @@ struct llama_model::impl {
 
     // after ctxs_bufs: its device copies go before the host buffers its matrices return to
     std::unique_ptr<llama_dense_homes> dense_homes;
+    std::unique_ptr<llama_expert_homes> expert_homes;
 };
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
@@ -9556,11 +9558,48 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         pimpl->dense_homes = std::move(homes);
     }
 
+    if (!ml.homed_expert_tensors.empty() && !ml.no_alloc) {
+        auto homes = std::make_unique<llama_expert_homes>();
+        for (const auto & path : ml.paths) {
+            homes->add_file(path);
+        }
+        for (const auto & entry : ml.homed_expert_tensors) {
+            const auto * w = entry.tensor ? ml.get_weight(ggml_get_name(entry.tensor)) : nullptr;
+            homes->add_tensor(
+                entry.il,
+                entry.preferred_buft,
+                entry.tensor,
+                w ? uint32_t(w->idx) : UINT32_MAX,
+                w ? w->offs : 0);
+        }
+        homes->set_drop_pages([this](const void * data, size_t bytes) {
+            for (const auto & mapping : pimpl->mappings) {
+                const auto * base = static_cast<const uint8_t *>(mapping->addr());
+                const auto * at = static_cast<const uint8_t *>(data);
+                if (at >= base && at + bytes <= base + mapping->size()) {
+                    (void) mapping->dontneed_fragment(size_t(at - base), size_t(at - base) + bytes);
+                    return;
+                }
+            }
+        });
+        homes->finish();
+        if (homes->has_eligible()) {
+            LLAMA_LOG_INFO("%s: %zu/%zu routed expert layers (%.2f GiB) eligible for elastic GPU homing\n",
+                    __func__, homes->eligible_layers(), homes->total_layers(),
+                    homes->total_bytes() / 1024.0 / 1024.0 / 1024.0);
+        }
+        pimpl->expert_homes = std::move(homes);
+    }
+
     return true;
 }
 
 llama_dense_homes * llama_model::dense_homes() const {
     return pimpl->dense_homes.get();
+}
+
+llama_expert_homes * llama_model::expert_homes() const {
+    return pimpl->expert_homes.get();
 }
 
 std::string llama_model::arch_name() const {

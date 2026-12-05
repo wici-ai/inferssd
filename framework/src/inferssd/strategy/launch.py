@@ -279,28 +279,34 @@ def plan(
             continue
 
         # Both launches' routed experts are priced alike, before inference; the dense work is
-        # measured.
+        # measured. When every probe row has sink_ms == 0, every routed layer ran natively inside
+        # the GPU graph so dense_ms already includes the routed experts.
         loaded = estimated(facts)
-        head_ms = routed_ms(loaded)
+        rows = measured["rows"][: max_tokens + 1]
+        all_gpu_homed = all(row["sink_ms"] == 0 for row in rows)
+        probe_plain_ms = None if all_gpu_homed else plain_ms
+        head_ms = None if all_gpu_homed else routed_ms(loaded)
         layers = facts.experts.layers if facts.experts is not None else 0
         draft_layers = 0 if candidate.parallel else facts.draft_layers
-        rows = measured["rows"][: max_tokens + 1]
         choice = drafting(
             [row["dense_ms"] for row in rows],
             measured["draft"]["dense_ms"],
-            plain_ms,
+            probe_plain_ms,
             head_ms,
             layers,
             draft_layers,
             parallel=candidate.parallel,
         )
-        if plain_ms is None or head_ms is None:
-            reason = plain.detail if plain_ms is None else loaded.detail
+        if all_gpu_homed:
+            experts = "routed experts homed natively on GPU and included in measured step times"
+        elif probe_plain_ms is None or head_ms is None:
+            reason = plain.detail if probe_plain_ms is None else loaded.detail
             experts = f"routed experts unpriced ({reason}), so the dense work alone is compared"
         else:
             experts = (
-                f"routed experts {plain_ms:.2f} ms a token without the head, {head_ms:.2f} ms with "
-                f"it over {layers} routed layers, {draft_layers} of them the head's"
+                f"routed experts {probe_plain_ms:.2f} ms a token without the head, "
+                f"{head_ms:.2f} ms with it over {layers} routed layers, "
+                f"{draft_layers} of them the head's"
             )
         numbers = (
             f"dense ms of a step of 1 to {len(rows)} rows "

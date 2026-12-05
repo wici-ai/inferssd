@@ -111,10 +111,11 @@ struct batch_guard {
 } // namespace
 
 int server_decode_probe(server_context & ctx_server, common_params & params, std::string * json_out) {
-    // Every routed expert in the CPU sink, whose time each step's is less: no GPU expert tier, no read-ahead. Set after
-    // the launch's own settings, so they win, and before the context starts the SSD runtime.
+    // Disable read-ahead and dynamic VRAM tiering during the probe while preserving the launch's
+    // vram.budget so full-fit GPU models can home all routed layers natively and measure their real
+    // GPU decode steps, while partial-fit / SSD-spilled models stay 100% on the CPU sink.
+    params.ssd_decode_probe = true;
     if (params.ssd_enabled) {
-        params.ssd_overrides.emplace_back("vram.budget", "0");
         params.ssd_overrides.emplace_back("prefetch.depth", "0");
         try {
             common_ssd_prepare(params);

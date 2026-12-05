@@ -18,6 +18,7 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 class llama_dense_homes;
+class llama_expert_homes;
 
 // available models
 enum llm_type {
@@ -737,6 +738,8 @@ struct llama_model {
 
     // the layers' matrices an SSD context homes (llama_model_params::ssd_homes), nullptr when there are none
     llama_dense_homes * dense_homes() const;
+    // deferred routed-expert layers an SSD context can elastically home on the GPU, nullptr when there are none
+    llama_expert_homes * expert_homes() const;
 
     std::string arch_name() const;
     std::string type_name() const;

@@ -104,14 +104,14 @@ struct llama_ssd_cpu_sink_runtime {
     llama_ssd_cpu_sink_runtime(uint64_t context_epoch,
             const std::vector<ssd::store::expert_layout::routed_layer> & routed,
             const ssd::settings::snapshot & configured, const ssd::runtime_services & runtime_services,
-            const ssd::store::source_view & source)
+            const ssd::store::source_view & source, bool probe_mode = false)
         : settings(configured), services(runtime_services), layout(ssd::store::expert_layout::build(routed, source)),
           epoch(context_epoch) {
         // Supported v0.1 profile: resource-sized RAM cache, model-order priority,
         // fixed eight-expert read ring.
         cache_budget = std::numeric_limits<uint64_t>::max();
         cache_keep_across_requests = true;
-        vram_budget = settings.vram_budget()->tier_bytes(services.gpu != nullptr);
+        vram_budget = probe_mode ? 0 : settings.vram_budget()->tier_bytes(services.gpu != nullptr);
         const ssd_expert_layout & experts = *layout.abi();
         cache_max_per_layer = int(std::min<int64_t>(experts.experts, 896));
         for (int i = 0; i < experts.n_layers; ++i) { layer_priority.push_back(experts.layers[i].id); }
@@ -197,6 +197,40 @@ struct llama_ssd_cpu_sink_runtime {
     void prepare_graph(ggml_backend_reg_t registry) {
         std::lock_guard<std::mutex> lock(mutex);
         initialize(registry);
+    }
+
+    bool has_active_sink() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return sink != nullptr;
+    }
+
+    uint64_t cache_committed_bytes() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!sink || !cache_get_stats) { return 0; }
+        ssd_cpu_sink_cache_stats stats = {};
+        cache_get_stats(sink, &stats);
+        return stats.committed_bytes;
+    }
+
+    // Reorder cache layer priority before the sink initializes (for example, to prioritize
+    // unheld tail layers ahead of layers already homed natively on the GPU).
+    void set_layer_priority(const std::vector<int32_t> & preferred) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (sink || preferred.empty()) { return; }
+        std::vector<int32_t> ordered;
+        ordered.reserve(layer_priority.size());
+        for (int32_t id : preferred) {
+            if (std::find(layer_priority.begin(), layer_priority.end(), id) != layer_priority.end() &&
+                    std::find(ordered.begin(), ordered.end(), id) == ordered.end()) {
+                ordered.push_back(id);
+            }
+        }
+        for (int32_t id : layer_priority) {
+            if (std::find(ordered.begin(), ordered.end(), id) == ordered.end()) {
+                ordered.push_back(id);
+            }
+        }
+        layer_priority = std::move(ordered);
     }
 
     // The threads of the decode pool (`pool`) a decode graph with sink nodes runs on, after prepare_graph: the pool
@@ -392,8 +426,8 @@ struct llama_ssd_executor_group {
     std::vector<llama_ssd_cpu_sink_runtime *> by_layer;
 
     void add(uint64_t epoch, const std::vector<routed_layer> & routed, const ssd::settings::snapshot & settings,
-            const ssd::runtime_services & services, const ssd::store::source_view & sources) {
-        auto executor = std::make_unique<llama_ssd_cpu_sink_runtime>(epoch, routed, settings, services, sources);
+            const ssd::runtime_services & services, const ssd::store::source_view & sources, bool probe_mode = false) {
+        auto executor = std::make_unique<llama_ssd_cpu_sink_runtime>(epoch, routed, settings, services, sources, probe_mode);
         if (!executors.empty()) {
             const auto & first = *primary().layout.abi();
             const auto & next = *executor->layout.abi();
@@ -476,6 +510,27 @@ struct llama_ssd_executor_group {
 
     void reserve_tier(ggml_backend_reg_t registry, int experts_used) {
         for (auto & executor : executors) { executor->reserve_tier(registry, experts_used); }
+    }
+
+    bool has_active_sink() const {
+        for (const auto & executor : executors) {
+            if (executor && executor->has_active_sink()) { return true; }
+        }
+        return false;
+    }
+
+    uint64_t cache_committed_bytes() const {
+        uint64_t total = 0;
+        for (const auto & executor : executors) {
+            if (executor) { total += executor->cache_committed_bytes(); }
+        }
+        return total;
+    }
+
+    void set_layer_priority(const std::vector<int32_t> & preferred) {
+        for (auto & executor : executors) {
+            if (executor) { executor->set_layer_priority(preferred); }
+        }
     }
 
     void prepare_graph(ggml_backend_reg_t registry) {

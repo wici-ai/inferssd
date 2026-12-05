@@ -332,6 +332,14 @@ private:
     bool give_dense_layers(size_t bytes);
     // the streamed layers' pinned host copies, as far as the context's host budget has room
     void pin_dense_layers();
+    // Deferred routed-expert layers elastically homed on the GPU (llama_expert_homes): held while
+    // GPU/host memory has room, evicted from the tail when KV growth or a large compute graph
+    // needs memory, and re-promoted when memory frees again.
+    void hold_expert_layers(bool reserve_after = true);
+    bool give_expert_layers(ggml_backend_dev_t dev, size_t bytes, bool unified_only = false);
+    uint64_t expert_homes_generation() const;
+    void sync_cpu_sink_layer_priority();
+    bool expert_homes_bound = false;
     // the memory's generation the reserved graphs were sized for (llama_memory_i::get_generation)
     uint32_t memory_generation_reserved = 0;
     // smallest reserve horizon (n_ubatch times a power of two, at most n_ctx) that holds n_pos

@@ -624,3 +624,26 @@ def test_embedded_head_facts_and_probe_round_trip(tmp_path):
         )
         == PAYS["rows"][0]["dense_ms"]
     )
+
+
+@linux_launch
+def test_gpu_homed_probe_with_zero_sink_ms_does_not_double_count_experts(tmp_path):
+    # When all routed layers are homed natively on the GPU, decode-probe reports sink_ms == 0
+    # and dense_ms already includes routed expert time. Even if a CPU/RAM estimate would penalize
+    # loading the head, launch.py must compare measured step times directly.
+    gpu_homed = {
+        "version": 1,
+        "steps": 8,
+        "rows": [
+            {"rows": i + 1, "ms": ms, "sink_ms": 0.0, "dense_ms": ms}
+            for i, ms in enumerate((14.4, 16.7, 20.8, 23.4, 24.8, 26.9, 29.6, 31.4, 35.5))
+        ],
+        "draft": {"ms": 2.0, "sink_ms": 0.0, "dense_ms": 2.0},
+    }
+    inputs, spec, adapter, out, head = flash_launch(tmp_path, measured=gpu_homed)
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and head in result.argv
+    note = line["strategy"]["notes"][-1]
+    assert note.startswith("draft head: loaded; ")
+    assert "routed experts homed natively on GPU and included in measured step times" in note
+    assert "against 14.40 ms without it" in note
