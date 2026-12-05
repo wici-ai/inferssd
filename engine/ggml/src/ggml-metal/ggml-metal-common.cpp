@@ -245,6 +245,14 @@ bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
     return ggml_mem_ranges_add_dst(mrs, tensor);
 }
 
+bool ggml_mem_ranges_add_src_range(ggml_mem_ranges_t mrs, uint64_t pb, uint64_t p0, uint64_t p1) {
+    if (!mrs || p1 <= p0) {
+        return true;
+    }
+    ggml_mem_range mr = { pb, p0, p1, MEM_RANGE_TYPE_SRC };
+    return ggml_mem_ranges_add(mrs, mr);
+}
+
 static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
     for (size_t i = 0; i < mrs->ranges.size(); i++) {
         const auto & cmp = mrs->ranges[i];
@@ -308,6 +316,14 @@ bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
     }
 
     return ggml_mem_ranges_check_dst(mrs, tensor);
+}
+
+bool ggml_mem_ranges_check_src_range(ggml_mem_ranges_t mrs, uint64_t pb, uint64_t p0, uint64_t p1) {
+    if (!mrs || p1 <= p0) {
+        return true;
+    }
+    ggml_mem_range mr = { pb, p0, p1, MEM_RANGE_TYPE_SRC };
+    return ggml_mem_ranges_check(mrs, mr);
 }
 
 struct node_info {

@@ -2369,6 +2369,13 @@ void llama_context::set_warmup(bool value) {
 
     cparams.warmup = value;
 
+    // Warmup graphs route every token to every MoE expert; never retain or reuse them
+    // across warmup mode transitions.
+    if (gf_res_prev) {
+        gf_res_prev->reset();
+    }
+    clear_gf_cache();
+
     // warmups are usually with small batches, so no need to reserve
     //sched_need_reserve = true;
 }
@@ -2526,7 +2533,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         n_reused++;
     } else {
         bool cache_hit = false;
-        const bool can_use_gf_cache = !graph_reuse_disable && !cpu_sink_runtime && !cparams.pipeline_parallel;
+        const bool can_use_gf_cache =
+            !graph_reuse_disable && !cpu_sink_runtime && !cparams.pipeline_parallel && !cparams.warmup;
         if (can_use_gf_cache && !gf_cache.empty()) {
             for (size_t ci = gf_cache.size(); ci-- > 0;) {
                 if (gf_cache[ci].res->can_reuse(gparams)) {
@@ -2560,7 +2568,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             if (can_use_gf_cache && gf_res_prev_n_tokens > 0 && gf_res_prev_n_tokens <= GF_CACHE_MAX_TOKENS) {
                 ggml_backend_sched_synchronize(sched.get());
                 if (ggml_backend_sched_plan_t detached = ggml_backend_sched_plan_detach(sched.get())) {
-                    if (gf_cache.size() >= GF_CACHE_MAX_ENTRIES) {
+                    size_t max_entries = GF_CACHE_MAX_ENTRIES;
+                    for (ggml_backend_buffer_type_t buft : backend_buft) {
+                        if (!ggml_backend_buft_is_host(buft) && !ggml_backend_buft_is_host_accessible(buft)) {
+                            max_entries = GF_CACHE_MAX_ENTRIES_DISCRETE;
+                            break;
+                        }
+                    }
+                    while (gf_cache.size() >= max_entries) {
                         gf_cache.erase(gf_cache.begin());
                     }
                     gf_cache.emplace_back(std::move(gf_res_prev), detached, gf_res_prev_n_tokens);

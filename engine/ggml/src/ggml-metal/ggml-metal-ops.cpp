@@ -2806,6 +2806,11 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     const uint32_t r2 = 1;
     const uint32_t r3 = 1;
 
+    // Invalidate any cached compact expert map if this MUL_MAT_ID's destination (including
+    // its extra tpe/ids scratch region) overlaps the cached ids or map buffers — regardless
+    // of which MUL_MAT_ID kernel branch (mul_mm_id, grouped, n1, or fallback mul_mv_id) runs.
+    ctx->invalidate_mmid_cache_if_overlaps(op);
+
     // find the break-even point where the matrix-matrix kernel becomes more efficient compared
     // to the matrix-vector kernel
     // ne20 = n_used_experts
@@ -2822,10 +2827,24 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
         is_k_grouped_type &&
         op->src[1]->type == GGML_TYPE_F32 &&
         op->src[1]->nb[0] == sizeof(float) &&
+        bid_src1.offs % 16 == 0 &&
         op->src[1]->nb[1] % 16 == 0 &&
         op->src[1]->nb[2] % 16 == 0 &&
         op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) &&
+        op->src[2]->nb[0] == sizeof(int32_t) &&
         ne00 % 256 == 0;
+
+    bool use_grouped_k = can_grouped_k && ne21 >= 2 && ne02 <= 1024 && ne20*ne21 <= 2048;
+    const int ne02_pad = ((ne02 + 31)/32)*32;
+    ggml_metal_pipeline_with_params map_pipeline = {};
+    if (use_grouped_k) {
+        map_pipeline = ggml_metal_library_get_pipeline_mul_mv_id_map(lib, ne02, ne20, ne21);
+        if (!map_pipeline.pipeline ||
+            ne02_pad > ggml_metal_pipeline_max_theads_per_threadgroup(map_pipeline) ||
+            map_pipeline.smem > props_dev->max_theadgroup_memory_size) {
+            use_grouped_k = false;
+        }
+    }
 
     if (props_dev->has_simdgroup_mm && ne00 >= 64 && ne21 >= ne21_mm_id_min) {
         // some Metal matrix data types require aligned pointers
@@ -2914,17 +2933,13 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
 
             ggml_metal_encoder_dispatch_threadgroups(enc, (ne21 + 31)/32, (ne01 + 63)/64, ne02, 128, 1, 1);
         }
-    } else if (can_grouped_k && ne21 >= 2 && ne02 <= 1024 && ne20*ne21 <= 2048) {
+    } else if (use_grouped_k) {
         const int n_max_active = std::min(ne02, ne20*ne21);
 
         // Reuse the cached compact map if a previous MUL_MAT_ID in this encoder already mapped the same ids tensor
         // (e.g. ffn_up_exps and ffn_down_exps reusing ffn_gate_exps's map without a redundant barrier).
         ggml_metal_buffer_id bid_tpe;
         ggml_metal_buffer_id bid_ids;
-
-        // If this op's own destination overlaps the cached map buffers (e.g. gallocr reused gate's memory for down),
-        // invalidate the cache before checking for a hit.
-        ctx->invalidate_mmid_cache_if_overlaps(op);
 
         const bool cache_hit =
             ctx->mmid_cache_valid &&
@@ -2938,6 +2953,20 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
         if (cache_hit) {
             bid_tpe = ctx->mmid_cache_tpe;
             bid_ids = ctx->mmid_cache_ids;
+            // Track the read of the borrowed scratch map so any later concurrent op writing
+            // into that recycled tail region inserts a Metal barrier (avoiding a WAR race).
+            if (ctx->mem_ranges) {
+                if (!ggml_mem_ranges_check_src_range(ctx->mem_ranges,
+                        ctx->mmid_cache_buf_pb, ctx->mmid_cache_buf_p0, ctx->mmid_cache_buf_p1)) {
+                    ggml_metal_op_concurrency_reset(ctx);
+                }
+                if (!ggml_mem_ranges_add_src_range(ctx->mem_ranges,
+                        ctx->mmid_cache_buf_pb, ctx->mmid_cache_buf_p0, ctx->mmid_cache_buf_p1)) {
+                    ggml_metal_op_concurrency_reset(ctx);
+                    ggml_mem_ranges_add_src_range(ctx->mem_ranges,
+                            ctx->mmid_cache_buf_pb, ctx->mmid_cache_buf_p0, ctx->mmid_cache_buf_p1);
+                }
+            }
         } else {
 
             bid_tpe = bid_dst;
@@ -2945,8 +2974,6 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
 
             bid_ids = bid_tpe;
             bid_ids.offs += ggml_metal_op_mul_mat_id_extra_tpe(op);
-
-            const int ne02_pad = ((ne02 + 31)/32)*32;
 
             {
                 ggml_metal_kargs_mul_mm_id_map0 args = {
@@ -2960,18 +2987,13 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
                     nb21,
                 };
 
-                auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id_map(lib, ne02, ne20, ne21);
-
-                GGML_ASSERT(ne02_pad <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
-                GGML_ASSERT(pipeline.smem <= props_dev->max_theadgroup_memory_size);
-
-                ggml_metal_encoder_set_pipeline(enc, pipeline);
+                ggml_metal_encoder_set_pipeline(enc, map_pipeline);
                 ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
                 ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
                 ggml_metal_encoder_set_buffer  (enc, bid_tpe,  2);
                 ggml_metal_encoder_set_buffer  (enc, bid_ids,  3);
 
-                ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+                ggml_metal_encoder_set_threadgroup_memory_size(enc, map_pipeline.smem, 0);
 
                 ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, ne02_pad, 1, 1);
             }
@@ -5515,6 +5537,8 @@ int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {
     // Fast 2-stage O(N) top-k for large F32 rows with small k (e.g. vocab logits k=16..32)
     if (op->src[0]->type == GGML_TYPE_F32 &&
         op->type == GGML_TYPE_I32 &&
+        op->src[0]->nb[0] == sizeof(float) &&
+        ggml_is_contiguous(op) &&
         top_k >= 1 && top_k <= 32 &&
         ne00 >= 4096) {
         const int n_blk = std::min<int>(32, std::max<int>(1, ne00 / std::max(256, 2 * top_k)));

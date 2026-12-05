@@ -4325,6 +4325,19 @@ struct ggml_backend_sched_plan {
     int debug_prev_graph_size;
 };
 
+static bool ggml_backend_sched_kv_plan_active(ggml_backend_sched_t sched) {
+    if (sched == NULL || sched->kv_stream == NULL) {
+        return false;
+    }
+    for (int b = 0; b < sched->n_backends; ++b) {
+        const auto & kv_b = sched->kv_stream->backends[b];
+        if (kv_b.ring_bound || !kv_b.groups.empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool ggml_backend_sched_plan_eligible(ggml_backend_sched_t sched) {
     return sched != NULL &&
         sched->n_copies == 1 &&
@@ -4332,6 +4345,7 @@ static bool ggml_backend_sched_plan_eligible(ggml_backend_sched_t sched) {
         sched->prepared_graph == NULL &&
         sched->debug_causes == NULL &&
         sched->galloc != NULL &&
+        !ggml_backend_sched_kv_plan_active(sched) &&
         ggml_gallocr_buffers_stateless(sched->galloc);
 }
 

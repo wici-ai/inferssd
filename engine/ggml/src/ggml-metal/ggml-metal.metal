@@ -12320,6 +12320,14 @@ struct mul_mv_id_k_q5_K {
     }
 };
 
+// Safe 2-byte-aligned 4-byte load for block_q6_K (sizeof(block_q6_K) == 210 is 2-byte aligned on odd blocks)
+static inline uchar4 load_uchar4_align2(device const uint8_t * p) {
+    device const ushort * sp = (device const ushort *) p;
+    const ushort lo = sp[0];
+    const ushort hi = sp[1];
+    return uchar4((uchar) (lo & 0xFFu), (uchar) (lo >> 8), (uchar) (hi & 0xFFu), (uchar) (hi >> 8));
+}
+
 struct mul_mv_id_k_q6_K {
     typedef block_q6_K block;
     static inline void accum_pair(
@@ -12333,12 +12341,12 @@ struct mul_mv_id_k_q6_K {
         const short l0 = 4 * il;
         const short is = 8*ip + l0/16;
 
-        const uchar4 q1a = as_type<uchar4>(*(device const ushort2 *) (xba->ql + 64*ip + l0));
-        const uchar4 q2a = as_type<uchar4>(*(device const ushort2 *) (xba->ql + 64*ip + 32 + l0));
-        const uchar4 qha = as_type<uchar4>(*(device const ushort2 *) (xba->qh + 32*ip + l0));
-        const uchar4 q1b = as_type<uchar4>(*(device const ushort2 *) (xbb->ql + 64*ip + l0));
-        const uchar4 q2b = as_type<uchar4>(*(device const ushort2 *) (xbb->ql + 64*ip + 32 + l0));
-        const uchar4 qhb = as_type<uchar4>(*(device const ushort2 *) (xbb->qh + 32*ip + l0));
+        const uchar4 q1a = load_uchar4_align2(xba->ql + 64*ip + l0);
+        const uchar4 q2a = load_uchar4_align2(xba->ql + 64*ip + 32 + l0);
+        const uchar4 qha = load_uchar4_align2(xba->qh + 32*ip + l0);
+        const uchar4 q1b = load_uchar4_align2(xbb->ql + 64*ip + l0);
+        const uchar4 q2b = load_uchar4_align2(xbb->ql + 64*ip + 32 + l0);
+        const uchar4 qhb = load_uchar4_align2(xbb->qh + 32*ip + l0);
         const float da = (float) xba->d, db = (float) xbb->d;
         const uint64_t base = (uint64_t) (ib * QK_K + 128*ip + l0) * sizeof(float);
 
@@ -12370,12 +12378,12 @@ struct mul_mv_id_k_q6_K {
         const short il = it % 8;
         const short l0 = 4 * il;
         const short is = 8*ip + l0/16;
-        const uchar4 q1a = as_type<uchar4>(*(device const ushort2 *) (xba->ql + 64*ip + l0));
-        const uchar4 q2a = as_type<uchar4>(*(device const ushort2 *) (xba->ql + 64*ip + 32 + l0));
-        const uchar4 qha = as_type<uchar4>(*(device const ushort2 *) (xba->qh + 32*ip + l0));
-        const uchar4 q1b = as_type<uchar4>(*(device const ushort2 *) (xbb->ql + 64*ip + l0));
-        const uchar4 q2b = as_type<uchar4>(*(device const ushort2 *) (xbb->ql + 64*ip + 32 + l0));
-        const uchar4 qhb = as_type<uchar4>(*(device const ushort2 *) (xbb->qh + 32*ip + l0));
+        const uchar4 q1a = load_uchar4_align2(xba->ql + 64*ip + l0);
+        const uchar4 q2a = load_uchar4_align2(xba->ql + 64*ip + 32 + l0);
+        const uchar4 qha = load_uchar4_align2(xba->qh + 32*ip + l0);
+        const uchar4 q1b = load_uchar4_align2(xbb->ql + 64*ip + l0);
+        const uchar4 q2b = load_uchar4_align2(xbb->ql + 64*ip + 32 + l0);
+        const uchar4 qhb = load_uchar4_align2(xbb->qh + 32*ip + l0);
         const float da = (float) xba->d, db = (float) xbb->d;
         device const float4 * yb = y + ib * 64 + 32*ip + il;
         const float4 y0 = yb[0], y1 = yb[8], y2 = yb[16], y3 = yb[24];

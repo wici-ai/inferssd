@@ -513,8 +513,9 @@ private:
         cached_graph_entry(const cached_graph_entry &) = delete;
         cached_graph_entry & operator=(const cached_graph_entry &) = delete;
     };
-    static constexpr size_t   GF_CACHE_MAX_ENTRIES = 16;
-    static constexpr uint32_t GF_CACHE_MAX_TOKENS  = 16;
+    static constexpr size_t   GF_CACHE_MAX_ENTRIES          = 16;
+    static constexpr size_t   GF_CACHE_MAX_ENTRIES_DISCRETE = 8;
+    static constexpr uint32_t GF_CACHE_MAX_TOKENS           = 16;
     std::vector<cached_graph_entry> gf_cache;
     uint32_t                        gf_res_prev_n_tokens = 0;
     void clear_gf_cache() noexcept {
