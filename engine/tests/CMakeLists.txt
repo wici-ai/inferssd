@@ -1067,6 +1067,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         target_compile_features(test-kv-cache-iswa-state-at PRIVATE cxx_std_17)
         add_test(NAME kv_cache_iswa_state_at COMMAND test-kv-cache-iswa-state-at)
         inferssd_ci_test(test-kv-cache-iswa-state-at kv_cache_iswa_state_at)
+
+        add_executable(test-kv-range-mask ssd/test-kv-range-mask.cpp)
+        target_include_directories(test-kv-range-mask PRIVATE ../src ../ggml/src)
+        target_link_libraries(test-kv-range-mask PRIVATE llama ggml-cpu)
+        target_compile_features(test-kv-range-mask PRIVATE cxx_std_17)
+        add_test(NAME kv_range_mask COMMAND test-kv-range-mask)
+        inferssd_ci_test(test-kv-range-mask kv_range_mask)
     endif()
     llama_build_and_test(ssd/test-kimi-deepseek2-guards.cpp)
     target_include_directories(test-kimi-deepseek2-guards PRIVATE

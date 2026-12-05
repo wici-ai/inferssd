@@ -2668,6 +2668,9 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
                 if (op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
                     return false;
                 }
+                if (op->src[3] && op->src[3]->type != GGML_TYPE_F16) {
+                    return false;
+                }
                 // TODO: support attention sinks [TAG_ATTN_SINKS]
                 if (op->src[4]) {
                     return false;

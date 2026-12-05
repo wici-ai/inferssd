@@ -2889,14 +2889,166 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
     }
 }
 
-void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
+static void set_input_kq_mask_range(const args_set_input_kq_mask & args, int32_t * data, bool causal_attn) {
+    const auto & ubatch        = args.ubatch;
+    const auto & v_cells       = args.v_cells;
+    const auto & seq_to_stream = args.seq_to_stream;
+
+    const uint32_t       n_swa    = args.n_swa;
+    const llama_swa_type swa_type = args.swa_type;
+    const int64_t        n_kv     = args.n_kv;
+    const int64_t        n_stream = args.n_stream;
+    const int64_t        n_tps    = args.n_tps;
+    const bool           is_2d    = ubatch->is_pos_2d();
+
+    for (int64_t s = 0; s < n_stream; ++s) {
+        for (int64_t ii = 0; ii < n_tps; ++ii) {
+            const uint32_t i = (uint32_t) (s * n_tps + ii);
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+            const auto & rng = cells.seq_range_get(seq_id);
+            GGML_ASSERT(rng.contiguous && (!is_2d || rng.mono_2d));
+
+            int32_t lo = 0;
+            int32_t hi = 0;
+
+            if (!rng.empty) {
+                const uint32_t c_lo = rng.c_lo;
+                const uint32_t c_hi = std::min<uint32_t>(rng.c_hi, (uint32_t) n_kv);
+                if (c_lo < c_hi) {
+                    const llama_pos p1   = ubatch->pos[i];
+                    const llama_pos p1_x = is_2d ? ubatch->pos[i + ubatch->n_tokens*2] : 0;
+                    const llama_pos p1_y = is_2d ? ubatch->pos[i + ubatch->n_tokens]   : 0;
+                    int64_t p_lo = INT64_MIN;
+                    int64_t p_hi = causal_attn ? (int64_t) p1 : INT64_MAX;
+
+                    switch (swa_type) {
+                        case LLAMA_SWA_TYPE_NONE:
+                            break;
+                        case LLAMA_SWA_TYPE_STANDARD:
+                            p_lo = (int64_t) p1 - (int64_t) n_swa + 1;
+                            break;
+                        case LLAMA_SWA_TYPE_CHUNKED:
+                            GGML_ASSERT(p1 >= 0 && n_swa > 0);
+                            p_lo = (int64_t) (((uint32_t) p1 / n_swa) * n_swa);
+                            break;
+                        case LLAMA_SWA_TYPE_SYMMETRIC: {
+                            const int64_t half = (int64_t) ((int32_t) n_swa / 2);
+                            p_lo = (int64_t) p1 - half;
+                            p_hi = std::min(p_hi, (int64_t) p1 + half);
+                        } break;
+                    }
+
+                    if (p_lo <= p_hi) {
+                        uint32_t j_lo = c_lo;
+                        uint32_t j_hi = c_hi;
+                        if (rng.unit_step) {
+                            const int64_t p0_base = (int64_t) rng.pos_lo;
+                            if (p_lo > p0_base) {
+                                const int64_t off = p_lo - p0_base;
+                                j_lo = off >= (int64_t) (c_hi - c_lo) ? c_hi : (c_lo + (uint32_t) off);
+                            }
+                            if (p_hi < p0_base) {
+                                j_hi = c_lo;
+                            } else if (p_hi < p0_base + (int64_t) (c_hi - c_lo)) {
+                                j_hi = c_lo + (uint32_t) (p_hi - p0_base + 1);
+                            }
+                            if (causal_attn && is_2d && j_hi > j_lo &&
+                                (int64_t) cells.pos_get(j_hi - 1) == (int64_t) p1 &&
+                                cells.ext_get(j_hi - 1).is_2d_gt(p1_x, p1_y)) {
+                                --j_hi;
+                            }
+                        } else {
+                            uint32_t l = c_lo, r = c_hi;
+                            while (l < r) {
+                                const uint32_t m = l + (r - l) / 2;
+                                if ((int64_t) cells.pos_get(m) < p_lo) {
+                                    l = m + 1;
+                                } else {
+                                    r = m;
+                                }
+                            }
+                            j_lo = l;
+
+                            l = j_lo;
+                            r = c_hi;
+                            while (l < r) {
+                                const uint32_t m = l + (r - l) / 2;
+                                const int64_t pm = (int64_t) cells.pos_get(m);
+                                const bool keep = (pm < p_hi) ||
+                                    (pm == p_hi && (!(causal_attn && is_2d && p_hi == (int64_t) p1) ||
+                                                    !cells.ext_get(m).is_2d_gt(p1_x, p1_y)));
+                                if (keep) {
+                                    l = m + 1;
+                                } else {
+                                    r = m;
+                                }
+                            }
+                            j_hi = l;
+                        }
+                        if (j_lo < j_hi) {
+                            lo = (int32_t) j_lo;
+                            hi = (int32_t) j_hi;
+                        }
+                    }
+                }
+            }
+
+            data[2 * i + 0] = lo;
+            data[2 * i + 1] = hi;
+        }
+    }
+}
+
+bool llama_kv_cache::can_use_range_kq_mask(const llama_ubatch & ubatch, uint32_t n_kv, bool is_full, const llama_cparams & cparams) const {
+    if (hparams.use_alibi || hparams.f_max_alibi_bias != 0.0f) {
+        return false;
+    }
+
+    if (is_full) {
+        const uint32_t max_seq_len = cparams.kv_unified ? cparams.n_ctx : (cparams.n_ctx / std::max<uint32_t>(1, cparams.n_seq_max));
+        return (!cparams.kv_unified || ubatch.n_seqs_unq == 1) &&
+               (swa_type == LLAMA_SWA_TYPE_NONE || get_size() >= max_seq_len);
+    }
+
+    const bool need_2d = ubatch.is_pos_2d();
+    auto seq_ok = [&](llama_seq_id seq_id) -> bool {
+        if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+            return false;
+        }
+        const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+        const auto & rng = cells.seq_range_get(seq_id);
+        return rng.contiguous && (!need_2d || rng.mono_2d) && (rng.empty || rng.c_hi <= n_kv);
+    };
+
+    if (ubatch.seq_id_unq != nullptr && ubatch.n_seqs_unq > 0) {
+        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+            if (!seq_ok(ubatch.seq_id_unq[s])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (!seq_ok(ubatch.seq_id[i][0])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, int64_t n_kv_override) const {
     const uint32_t n_tokens = ubatch->n_tokens;
 
     GGML_ASSERT(ggml_backend_buffer_is_host_accessible(dst->buffer));
 
-    const int64_t n_kv     = dst->ne[0];
+    const bool    is_range = dst->type == GGML_TYPE_I32;
+    const int64_t n_kv     = is_range ? n_kv_override : dst->ne[0];
     const int64_t n_stream = dst->ne[3]; // num streams in the current ubatch
 
+    GGML_ASSERT(!is_range || (dst->ne[0] == 2 && n_kv >= 0));
     GGML_ASSERT(n_tokens%n_stream == 0);
 
     // n_tps == n_tokens_per_stream
@@ -2916,7 +3068,9 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
         /*.n_tps            =*/ n_tps,
     };
 
-    if (dst->type == GGML_TYPE_F16) {
+    if (is_range) {
+        set_input_kq_mask_range(args, (int32_t *) dst->data, causal_attn);
+    } else if (dst->type == GGML_TYPE_F16) {
         set_input_kq_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
     } else {
         set_input_kq_mask_impl<float>(args, (float *) dst->data, causal_attn);
@@ -4088,8 +4242,12 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
     kv->set_input_v_idxs(dst, ubatch, sinfos[i_cur]);
 }
 
+bool llama_kv_cache_context::can_use_range_kq_mask(const llama_ubatch & ubatch, const llama_cparams & cparams) const {
+    return kv->can_use_range_kq_mask(ubatch, n_kv, ubatches.empty(), cparams);
+}
+
 void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
-    kv->set_input_kq_mask(dst, ubatch, causal_attn);
+    kv->set_input_kq_mask(dst, ubatch, causal_attn, n_kv);
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

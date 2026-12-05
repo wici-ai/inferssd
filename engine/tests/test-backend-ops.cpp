@@ -7087,11 +7087,15 @@ struct test_flash_attn_ext : public test_case {
     const ggml_type type_KV;
     std::array<int32_t, 4> permute;
     const int32_t n_kv_max;
+    const int32_t range_mask; // 0 = dense F16, 1 = range I32 [2, nb, 1, nr3], 2 = range I32 broadcast [2, nb, 1, 1]
 
     std::string vars() override {
         std::string s = VARS_TO_STR13(hsk, hsv, nh, nr23, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_KV, permute);
         if (n_kv_max > 0) {
             s += ",n_kv_max=" + std::to_string(n_kv_max);
+        }
+        if (range_mask > 0) {
+            s += ",range_mask=" + std::to_string(range_mask);
         }
         return s;
     }
@@ -7109,8 +7113,8 @@ struct test_flash_attn_ext : public test_case {
 
     test_flash_attn_ext(int64_t hsk = 128, int64_t hsv = 128, int64_t nh = 32, std::array<int64_t, 2> nr23 = {1, 1}, int64_t kv = 96, int64_t nb = 8,
                         bool mask = true, bool sinks = false, float max_bias = 0.0f, float logit_softcap = 0.0f, ggml_prec prec = GGML_PREC_F32,
-                        ggml_type type_KV = GGML_TYPE_F16, std::array<int32_t, 4> permute = {0, 1, 2, 3}, int32_t n_kv_max = 0)
-        : hsk(hsk), hsv(hsv), nh(nh), nr23(nr23), kv(kv), nb(nb), mask(mask), sinks(sinks), max_bias(max_bias), logit_softcap(logit_softcap), prec(prec), type_KV(type_KV), permute(permute), n_kv_max(n_kv_max) {}
+                        ggml_type type_KV = GGML_TYPE_F16, std::array<int32_t, 4> permute = {0, 1, 2, 3}, int32_t n_kv_max = 0, int32_t range_mask = 0)
+        : hsk(hsk), hsv(hsv), nh(nh), nr23(nr23), kv(kv), nb(nb), mask(mask), sinks(sinks), max_bias(max_bias), logit_softcap(logit_softcap), prec(prec), type_KV(type_KV), permute(permute), n_kv_max(n_kv_max), range_mask(range_mask) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t hsk_padded = GGML_PAD(hsk, ggml_blck_size(type_KV));
@@ -7158,7 +7162,12 @@ struct test_flash_attn_ext : public test_case {
 
         ggml_tensor * m = nullptr;
         if (mask) {
-            m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nr23[1]);
+            if (range_mask > 0) {
+                const int64_t m_ne3 = (range_mask == 2) ? 1 : nr23[1];
+                m = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, nb, 1, m_ne3);
+            } else {
+                m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nr23[1]);
+            }
             ggml_set_name(m, "m");
         }
 
@@ -7185,7 +7194,54 @@ struct test_flash_attn_ext : public test_case {
                 // make the sink values more noticeable in order to trigger a test failure when the implementation is wrong
                 init_tensor_uniform(t, -10.0f, 10.0f);
             } else if (strcmp(t->name, "m") == 0) {
-                if (n_kv_max > 0) {
+                if (range_mask > 0) {
+                    const int64_t n_streams = t->ne[3];
+                    const int64_t n_rows    = t->ne[1];
+                    std::vector<int32_t> buf(ggml_nelements(t), 0);
+                    for (int64_t s = 0; s < n_streams; ++s) {
+                        for (int64_t r = 0; r < n_rows; ++r) {
+                            int32_t lo = 0;
+                            int32_t hi = (int32_t) kv;
+                            if (n_rows >= 4 && r == 0) {
+                                // Empty row at tile start (tests mixed empty + active rows in same tile)
+                                lo = 0;
+                                hi = 0;
+                            } else if (n_rows >= 64 && r >= 16 && r < 32) {
+                                // Entire empty query tile (tests full tile loop skip)
+                                lo = 0;
+                                hi = 0;
+                            } else if (n_rows >= 8 && r == n_rows - 1) {
+                                // Empty row with non-zero lo == hi
+                                lo = (int32_t) std::min<int64_t>(kv, 37);
+                                hi = lo;
+                            } else {
+                                const int64_t mode = (r + s) % 4;
+                                if (mode == 0) {
+                                    // Causal prefix [0, hi)
+                                    lo = 0;
+                                    hi = (int32_t) std::min<int64_t>(kv, 1 + ((r * 17 + s * 31) % kv));
+                                } else if (mode == 1) {
+                                    // Sliding window [lo, hi) crossing tile boundaries
+                                    const int64_t win = std::max<int64_t>(1, std::min<int64_t>(kv, 19 + ((r * 11 + s * 23) % std::max<int64_t>(1, kv / 2))));
+                                    lo = (int32_t) ((r * 29 + s * 41) % std::max<int64_t>(1, kv - win + 1));
+                                    hi = (int32_t) std::min<int64_t>(kv, lo + win);
+                                } else if (mode == 2) {
+                                    // Full window [0, kv) — exercises interior all-unmasked fast path
+                                    lo = 0;
+                                    hi = (int32_t) kv;
+                                } else {
+                                    // Suffix window [lo, kv)
+                                    lo = (int32_t) ((r * 13 + s * 19) % kv);
+                                    hi = (int32_t) kv;
+                                }
+                            }
+                            const int64_t idx = (s * n_rows + r) * 2;
+                            buf[idx + 0] = lo;
+                            buf[idx + 1] = hi;
+                        }
+                    }
+                    ggml_backend_tensor_set(t, buf.data(), 0, ggml_nbytes(t));
+                } else if (n_kv_max > 0) {
                     const int64_t n_cols = t->ne[0];
                     const int64_t n_rows = ggml_nrows(t);
                     std::vector<ggml_fp16_t> buf(ggml_nelements(t), ggml_fp32_to_fp16(-INFINITY));
@@ -9846,6 +9902,35 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  4, 1},  512,  8, true, false, 8.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3},  64));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  1, 1},  512, 24, true, false, 0.0f, 30.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3},  48));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  1, 1},  512,  3, true, true,  0.0f, 30.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3},  48));
+
+    // Implicit range mask FLASH_ATTN_EXT (GGML_TYPE_I32 [2, nb, 1, ne3]):
+    // covers decode (vec), small/medium/large prefill (tile/MMA/WMMA/CM1/CM2/KV_max/multi-range),
+    // non-tile-aligned KV, GQA, multi-stream (per-stream & broadcast), sinks, softcap,
+    // quantized KV, permuted layout, empty rows, and empty query tiles.
+    test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {  1, 1},   13,   1, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {  1, 1},   77,   7, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {  4, 3},  300,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {  4, 3},  300,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 2));
+    test_cases.emplace_back(new test_flash_attn_ext( 80,  80, 4, {  1, 1},  113,  16, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext( 96,  96, 4, {  2, 1},  256,  32, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  1, 1},  512,   1, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  4, 1},  512,   2, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  4, 1},  512,  64, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  1, 1},  512,  75, true, false, 0.0f, 30.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  8, 1},  512, 130, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  1, 1},  512, 200, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  4, 1},  512,  32, true, false, 0.0f,  0.0f, GGML_PREC_DEFAULT, GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  4, 1},  512,   1, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  4, 1},  512,  32, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  4, 1},  512,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q4_0, {0, 2, 1, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  1, 1},  512,  16, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_BF16, {0, 1, 2, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  1, 1},  113,  16, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F32,  {0, 1, 2, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1},  512,   1, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1},  512,  64, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 16, 1},  512,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1},  512,   1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1},  512,  64, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1}, 1024, 130, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
 
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {   10, 5, 4, 3}));
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {30000, 1, 1, 1}));

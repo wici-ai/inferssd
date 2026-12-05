@@ -2489,7 +2489,8 @@ extern "C" {
     // q:    [n_embd_k, n_batch, n_head,    ne3 ]
     // k:    [n_embd_k, n_kv,    n_head_kv, ne3 ]
     // v:    [n_embd_v, n_kv,    n_head_kv, ne3 ] !! not transposed !!
-    // mask: [n_kv,     n_batch, ne32,      ne33]
+    // mask: [n_kv,     n_batch, ne32,      ne33] (F16 dense mask)
+    //    or [2,        n_batch, 1,         ne33] (I32 range mask: [lo, hi) per query row)
     // res:  [n_embd_v, n_head,  n_batch,   ne3 ] !! permuted !!
     //
     // broadcast:
@@ -2497,6 +2498,11 @@ extern "C" {
     //   n_head % ne32      == 0
     //   ne3    % ne33      == 0
     //
+    enum ggml_flash_attn_mask_mode {
+        GGML_FLASH_ATTN_MASK_DENSE = 0, // F16 [n_kv, n_batch_pad, ne32, ne33]
+        GGML_FLASH_ATTN_MASK_RANGE = 1, // I32 [2,    n_batch_pad, 1,    ne33] storing (lo, hi)
+    };
+
     GGML_API struct ggml_tensor * ggml_flash_attn_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
@@ -2512,6 +2518,9 @@ extern "C" {
             enum ggml_prec       prec);
 
     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
+            const struct ggml_tensor * a);
+
+    GGML_API enum ggml_flash_attn_mask_mode ggml_flash_attn_ext_get_mask_mode(
             const struct ggml_tensor * a);
 
     // Use finite mask entries as a sparse K/V set. Set 0 to disable.

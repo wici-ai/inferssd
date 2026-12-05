@@ -2822,7 +2822,8 @@ size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
 
     size_t res = 0;
 
-    const bool has_mask = op->src[3] != nullptr;
+    const bool is_range_mask = op->src[3] != nullptr && ggml_flash_attn_ext_get_mask_mode(op) == GGML_FLASH_ATTN_MASK_RANGE;
+    const bool has_mask = op->src[3] != nullptr && !is_range_mask;
 
     // note: the non-vec kernel requires more extra memory, so always reserve for it
     GGML_ASSERT(OP_FLASH_ATTN_EXT_NCPSG >= OP_FLASH_ATTN_EXT_VEC_NCPSG);
@@ -2865,7 +2866,7 @@ static bool ggml_metal_op_flash_attn_ext_can_chunk(const ggml_tensor * op) {
 }
 
 static int32_t ggml_metal_op_flash_attn_ext_sparse_max(const ggml_tensor * op) {
-    if (op->src[3] == nullptr) {
+    if (op->src[3] == nullptr || op->src[3]->type != GGML_TYPE_F16) {
         return 0;
     }
     const int32_t n_kv_max = ggml_get_op_params_i32(op, 4);
@@ -2901,7 +2902,8 @@ size_t ggml_metal_op_flash_attn_ext_extra_blk(const ggml_tensor * op) {
 
     size_t res = 0;
 
-    const bool has_mask = op->src[3] != nullptr;
+    const bool is_range_mask = op->src[3] != nullptr && ggml_flash_attn_ext_get_mask_mode(op) == GGML_FLASH_ATTN_MASK_RANGE;
+    const bool has_mask = op->src[3] != nullptr && !is_range_mask;
 
     if (!has_mask) {
         return res;
@@ -2996,7 +2998,8 @@ static int ggml_metal_op_flash_attn_ext_rows(ggml_metal_op_t ctx, ggml_tensor * 
     GGML_ASSERT(ne11 == ne21);
     GGML_ASSERT(ne12 == ne22);
 
-    GGML_ASSERT(!op->src[3] || op->src[3]->type == GGML_TYPE_F16);
+    const bool is_range_mask = op->src[3] != nullptr && ggml_flash_attn_ext_get_mask_mode(op) == GGML_FLASH_ATTN_MASK_RANGE;
+    GGML_ASSERT(!op->src[3] || (is_range_mask ? op->src[3]->type == GGML_TYPE_I32 : op->src[3]->type == GGML_TYPE_F16));
     GGML_ASSERT(!op->src[3] || op->src[3]->ne[1] >= op->src[0]->ne[1] &&
             "the Flash-Attention Metal kernel requires the mask to be at least n_queries big");
 
@@ -3127,7 +3130,7 @@ static int ggml_metal_op_flash_attn_ext_rows(ggml_metal_op_t ctx, ggml_tensor * 
                     /*.nb33    =*/nb33,
                 };
 
-                auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_pad(lib, op, has_mask, ncpsg);
+                auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_pad(lib, op, has_mask && !is_range_mask, ncpsg);
 
                 ggml_metal_encoder_set_pipeline(enc, pipeline0);
                 ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
@@ -3144,7 +3147,7 @@ static int ggml_metal_op_flash_attn_ext_rows(ggml_metal_op_t ctx, ggml_tensor * 
                 need_sync = true;
             }
 
-            if (has_mask) {
+            if (has_mask && !is_range_mask) {
                 assert(ggml_metal_op_flash_attn_ext_extra_blk(op) != 0);
 
                 ggml_metal_kargs_flash_attn_ext_blk args0 = {
@@ -3229,7 +3232,7 @@ static int ggml_metal_op_flash_attn_ext_rows(ggml_metal_op_t ctx, ggml_tensor * 
             /*.sp_stride     =*/ use_sparse_mma ? sp_stride : 0,
         };
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse_mma, nsg);
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse_mma, is_range_mask, nsg);
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -3288,7 +3291,7 @@ static int ggml_metal_op_flash_attn_ext_rows(ggml_metal_op_t ctx, ggml_tensor * 
                 /*.nb33    =*/nb33,
             };
 
-            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_pad(lib, op, has_mask, ncpsg);
+            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_pad(lib, op, has_mask && !is_range_mask, ncpsg);
 
             ggml_metal_encoder_set_pipeline(enc, pipeline0);
             ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
@@ -3376,7 +3379,7 @@ static int ggml_metal_op_flash_attn_ext_rows(ggml_metal_op_t ctx, ggml_tensor * 
             /*.sp_stride     =*/ use_sparse_vec ? sp_stride : 0,
         };
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse_vec, nsg, nwg);
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse_vec, is_range_mask, nsg, nwg);
 
         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
 

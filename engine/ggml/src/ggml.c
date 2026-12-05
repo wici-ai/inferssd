@@ -5620,10 +5620,21 @@ struct ggml_tensor * ggml_flash_attn_ext(
     GGML_ASSERT(q->ne[3] == k->ne[3]);
     GGML_ASSERT(q->ne[3] == v->ne[3]);
 
+    enum ggml_flash_attn_mask_mode mask_mode = GGML_FLASH_ATTN_MASK_DENSE;
+
     if (mask) {
-        GGML_ASSERT(mask->type == GGML_TYPE_F16);
         GGML_ASSERT(ggml_is_contiguous(mask));
         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
+
+        if (mask->type == GGML_TYPE_I32) {
+            mask_mode = GGML_FLASH_ATTN_MASK_RANGE;
+            GGML_ASSERT(mask->ne[0] == 2);
+            GGML_ASSERT(mask->ne[1] >= q->ne[1]);
+            GGML_ASSERT(mask->ne[2] == 1);
+            GGML_ASSERT(max_bias == 0.0f);
+        } else {
+            GGML_ASSERT(mask->type == GGML_TYPE_F16);
+        }
 
         GGML_ASSERT(q->ne[2] % mask->ne[2] == 0);
         GGML_ASSERT(q->ne[3] % mask->ne[3] == 0);
@@ -5639,6 +5650,7 @@ struct ggml_tensor * ggml_flash_attn_ext(
 
     float params[] = { scale, max_bias, logit_softcap };
     ggml_set_op_params(result, params, sizeof(params));
+    ggml_set_op_params_i32(result, 5, (int32_t) mask_mode);
 
     result->op     = GGML_OP_FLASH_ATTN_EXT;
     result->src[0] = q;
@@ -5666,6 +5678,13 @@ enum ggml_prec ggml_flash_attn_ext_get_prec(
     const int32_t prec_i32 = ggml_get_op_params_i32(a, 3);
 
     return (enum ggml_prec) prec_i32;
+}
+
+enum ggml_flash_attn_mask_mode ggml_flash_attn_ext_get_mask_mode(
+        const struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+
+    return (enum ggml_flash_attn_mask_mode) ggml_get_op_params_i32(a, 5);
 }
 
 void ggml_flash_attn_ext_set_n_kv_max(

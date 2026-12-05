@@ -6542,12 +6542,13 @@ kernel void kernel_flash_attn_ext_sparse_idx(
     }
 }
 
-constant bool FC_flash_attn_ext_has_mask   [[function_constant(FC_FLASH_ATTN_EXT + 0)]];
-constant bool FC_flash_attn_ext_has_sinks  [[function_constant(FC_FLASH_ATTN_EXT + 1)]];
-constant bool FC_flash_attn_ext_has_bias   [[function_constant(FC_FLASH_ATTN_EXT + 2)]];
-constant bool FC_flash_attn_ext_has_scap   [[function_constant(FC_FLASH_ATTN_EXT + 3)]];
-constant bool FC_flash_attn_ext_has_kvpad  [[function_constant(FC_FLASH_ATTN_EXT + 4)]];
-constant bool FC_flash_attn_ext_has_sparse [[function_constant(FC_FLASH_ATTN_EXT + 5)]];
+constant bool FC_flash_attn_ext_has_mask      [[function_constant(FC_FLASH_ATTN_EXT + 0)]];
+constant bool FC_flash_attn_ext_has_sinks     [[function_constant(FC_FLASH_ATTN_EXT + 1)]];
+constant bool FC_flash_attn_ext_has_bias      [[function_constant(FC_FLASH_ATTN_EXT + 2)]];
+constant bool FC_flash_attn_ext_has_scap      [[function_constant(FC_FLASH_ATTN_EXT + 3)]];
+constant bool FC_flash_attn_ext_has_kvpad     [[function_constant(FC_FLASH_ATTN_EXT + 4)]];
+constant bool FC_flash_attn_ext_has_sparse    [[function_constant(FC_FLASH_ATTN_EXT + 5)]];
+constant bool FC_flash_attn_ext_is_range_mask [[function_constant(FC_FLASH_ATTN_EXT + 6)]];
 
 constant bool FC_flash_attn_ext_bc_mask [[function_constant(FC_FLASH_ATTN_EXT + 10)]];
 
@@ -6669,12 +6670,55 @@ void kernel_flash_attn_ext_impl(
     device const int32_t * sp_idx = nullptr;
     int32_t                sp_nkv = 0;
 
+    int2 rng[NQ];
+    int  rng_min_lo = args.ne11;
+    int  rng_max_lo = 0;
+    int  rng_min_hi = args.ne11;
+    int  rng_max_hi = 0;
+
     if (FC_flash_attn_ext_has_sparse) {
         pm_sp = (device const half *) (mask + (uint64_t) iq1*args.nb31 + (uint64_t)(iq3%args.ne33)*args.nb33);
         const uint64_t sp_row_id = (uint64_t)(iq3%args.ne33) * (uint64_t) args.ne01 + (uint64_t) iq1;
         device const int32_t * sp_row = (device const int32_t *) blk + sp_row_id * (uint64_t) args.sp_stride;
         sp_nkv = sp_row[0];
         sp_idx = sp_row + 4;
+    } else if (FC_flash_attn_ext_is_range_mask) {
+        int sg_min_lo = args.ne11;
+        int sg_max_lo = 0;
+        int sg_min_hi = args.ne11;
+        int sg_max_hi = 0;
+        FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
+            const short j = jj*NSG + sgitg;
+            if (iq1 + j < args.ne01) {
+                int2 r = *(device const int2 *) (mask + (uint64_t)(iq1 + j)*args.nb31 + (uint64_t)(iq3%args.ne33)*args.nb33);
+                r.x = clamp(r.x, 0, args.ne11);
+                r.y = clamp(r.y, 0, args.ne11);
+                if (r.x >= r.y) {
+                    r = int2(0, 0);
+                }
+                rng[jj] = r;
+                sg_max_lo = max(sg_max_lo, r.x);
+                sg_min_hi = min(sg_min_hi, r.y);
+                if (r.x < r.y) {
+                    sg_min_lo = min(sg_min_lo, r.x);
+                    sg_max_hi = max(sg_max_hi, r.y);
+                }
+            } else {
+                rng[jj] = int2(0, 0);
+            }
+        }
+        if (tiisg == 0) {
+            ((threadgroup int4 *) ss)[sgitg] = int4(sg_min_lo, sg_max_lo, sg_min_hi, sg_max_hi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        FOR_UNROLL (short sg = 0; sg < NSG; ++sg) {
+            const int4 b = ((threadgroup int4 *) ss)[sg];
+            rng_min_lo = min(rng_min_lo, b.x);
+            rng_max_lo = max(rng_max_lo, b.y);
+            rng_min_hi = min(rng_min_hi, b.z);
+            rng_max_hi = max(rng_max_hi, b.w);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     } else {
         FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
             const short j = jj*NSG + sgitg;
@@ -6749,9 +6793,13 @@ void kernel_flash_attn_ext_impl(
 
         // loop over the KV cache
         // each simdgroup handles blocks of Q rows and C columns
-        for (int ic0 = 0; ; ++ic0) {
-            int ic = ic0*C;
-            if (ic >= (FC_flash_attn_ext_has_sparse ? sp_nkv : args.ne11)) {
+        const int ic0_start = (FC_flash_attn_ext_is_range_mask && rng_min_lo < rng_max_hi) ? (rng_min_lo / C) : 0;
+        const int ic_limit  = FC_flash_attn_ext_has_sparse ? sp_nkv
+                            : (FC_flash_attn_ext_is_range_mask ? (rng_min_lo < rng_max_hi ? rng_max_hi : 0) : args.ne11);
+        for (int ic0 = ic0_start; ; ++ic0) {
+            const int ic_global = ic0*C;
+            int ic = ic_global;
+            if (ic_global >= ic_limit) {
                 break;
             }
 
@@ -6779,7 +6827,7 @@ void kernel_flash_attn_ext_impl(
                             }
                         }
                     }
-                } else {
+                } else if (!FC_flash_attn_ext_is_range_mask) {
                     FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
                         const short j = jj*NSG + sgitg;
 
@@ -6809,6 +6857,20 @@ void kernel_flash_attn_ext_impl(
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
+            } else if (FC_flash_attn_ext_is_range_mask) {
+                if (ic_global >= rng_max_lo && ic_global + C <= rng_min_hi) {
+                    blk_cur = 2;
+                } else {
+                    blk_cur = 1;
+                    const int k0 = ic_global + 2*tiisg;
+                    FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
+                        const short j = jj*NSG + sgitg;
+                        const int2 r = rng[jj];
+                        const half m0 = (k0     >= r.x && k0     < r.y) ? half(0.0f) : half(-INFINITY);
+                        const half m1 = (k0 + 1 >= r.x && k0 + 1 < r.y) ? half(0.0f) : half(-INFINITY);
+                        sm2[j*SH + tiisg] = half2(m0, m1);
+                    }
+                }
             } else if (FC_flash_attn_ext_has_mask) {
                 // read the mask into shared mem
                 blk_cur = blk[ic0];
@@ -7535,12 +7597,13 @@ template [[host_name("kernel_flash_attn_ext_q8_0_dk576_dv512")]] kernel flash_at
 #undef FA_TYPES_BF
 #undef FA_TYPES_F32
 
-constant bool FC_flash_attn_ext_vec_has_mask   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 0)]];
-constant bool FC_flash_attn_ext_vec_has_sinks  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 1)]];
-constant bool FC_flash_attn_ext_vec_has_bias   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 2)]];
-constant bool FC_flash_attn_ext_vec_has_scap   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 3)]];
-constant bool FC_flash_attn_ext_vec_has_kvpad  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 4)]];
-constant bool FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
+constant bool FC_flash_attn_ext_vec_has_mask      [[function_constant(FC_FLASH_ATTN_EXT_VEC + 0)]];
+constant bool FC_flash_attn_ext_vec_has_sinks     [[function_constant(FC_FLASH_ATTN_EXT_VEC + 1)]];
+constant bool FC_flash_attn_ext_vec_has_bias      [[function_constant(FC_FLASH_ATTN_EXT_VEC + 2)]];
+constant bool FC_flash_attn_ext_vec_has_scap      [[function_constant(FC_FLASH_ATTN_EXT_VEC + 3)]];
+constant bool FC_flash_attn_ext_vec_has_kvpad     [[function_constant(FC_FLASH_ATTN_EXT_VEC + 4)]];
+constant bool FC_flash_attn_ext_vec_has_sparse    [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
+constant bool FC_flash_attn_ext_vec_is_range_mask [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
 
 //constant float FC_flash_attn_ext_vec_scale         [[function_constant(FC_FLASH_ATTN_EXT_VEC + 10)]];
 //constant float FC_flash_attn_ext_vec_max_bias      [[function_constant(FC_FLASH_ATTN_EXT_VEC + 11)]];
@@ -7696,9 +7759,28 @@ kernel void kernel_flash_attn_ext_vec(
 
         // loop over the KV cache
         // each simdgroup handles blocks of Q rows and C columns
-        for (int ic0 = iwg*NSG + sgitg; ; ic0 += NWG*NSG) {
-            int ic = ic0*C;
-            if (ic >= (FC_flash_attn_ext_vec_has_sparse ? sp_nkv : args.ne11)) {
+        int2 rng = int2(0, args.ne11);
+        int ic0_start = iwg*NSG + sgitg;
+        int ic_limit  = FC_flash_attn_ext_vec_has_sparse ? sp_nkv : args.ne11;
+        if (FC_flash_attn_ext_vec_is_range_mask) {
+            rng = *(device const int2 *) (mask + (uint64_t) iq1*args.nb31 + (uint64_t)(iq3%args.ne33)*args.nb33);
+            rng.x = clamp(rng.x, 0, args.ne11);
+            rng.y = clamp(rng.y, 0, args.ne11);
+            if (rng.x < rng.y) {
+                const int b0   = rng.x / C;
+                const int step = NWG*NSG;
+                const int lane = iwg*NSG + sgitg;
+                const int koff = (b0 > lane) ? ((b0 - lane + step - 1) / step) : 0;
+                ic0_start = lane + koff * step;
+                ic_limit  = rng.y;
+            } else {
+                ic_limit = 0;
+            }
+        }
+        for (int ic0 = ic0_start; ; ic0 += NWG*NSG) {
+            const int ic_global = ic0*C;
+            int ic = ic_global;
+            if (ic_global >= ic_limit) {
                 break;
             }
 
@@ -7730,7 +7812,7 @@ kernel void kernel_flash_attn_ext_vec(
                         if (ic + tiisg >= args.ne11) {
                             sm[tiisg] = -MAXHALF;
                         }
-                    } else {
+                    } else if (!FC_flash_attn_ext_vec_is_range_mask) {
                         pm = (device const half *) (mask) +
                             iq1*C +
                             (iq2%args.ne32)*(C*args.ne31) +
@@ -7740,7 +7822,10 @@ kernel void kernel_flash_attn_ext_vec(
                     ic = 0;
                 }
 
-                if (FC_flash_attn_ext_vec_has_mask) {
+                if (FC_flash_attn_ext_vec_is_range_mask) {
+                    const int k_col = ic_global + tiisg;
+                    sm[tiisg] = (k_col >= rng.x && k_col < rng.y) ? half(0.0f) : half(-INFINITY);
+                } else if (FC_flash_attn_ext_vec_has_mask) {
                     sm[tiisg] = pm[ic + tiisg];
                 }
 

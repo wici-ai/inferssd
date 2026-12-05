@@ -3517,7 +3517,7 @@ struct vk_fa_tuning_params {
 };
 
 static bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, ggml_type kv_type, bool sparse = false);
-static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, bool sparse = false);
+static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, bool sparse = false, bool range_mask = false);
 
 static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type kv_type, bool f32acc, bool sparse = false) {
 
@@ -3652,7 +3652,7 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat2(const vk_device& device
     return result;
 }
 
-static vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type kv_type, bool f32acc, bool sparse = false) {
+static vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type kv_type, bool f32acc, bool sparse = false, bool range_mask = false) {
     // coopmat2 loads contiguous 2D K/V tiles via tensor addressing and cannot gather sparse KV rows.
     FaCodePath path = (!sparse && device->coopmat2) ? FA_COOPMAT2 :
                       device->coopmat1_fa_support ? FA_COOPMAT1 : FA_SCALAR;
@@ -3666,7 +3666,7 @@ static vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_
         bool shape_ok = (f32acc && device->coopmat_support_16x16x16_f32acc) ||
                         (!f32acc && device->coopmat_support_16x16x16_f16acc);
         const vk_fa_tuning_params params = get_fa_tuning_params_coopmat1(device, hsk, hsv, n_rows, n_kv, kv_type, f32acc);
-        bool shmem_ok = ggml_vk_flash_attn_coopmat_shmem_support(device, params, hsk, hsv, f32acc, sparse);
+        bool shmem_ok = ggml_vk_flash_attn_coopmat_shmem_support(device, params, hsk, hsv, f32acc, sparse, range_mask);
 
         if (!shape_ok || !shmem_ok) {
             path = FA_SCALAR;
@@ -3691,7 +3691,7 @@ static vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_
 }
 
 static vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
-                                                  bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse = false) {
+                                                  bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse = false, bool use_range_mask = false) {
     const bool old_amd_windows = device->vendor_id == VK_VENDOR_ID_AMD && device->driver_id == vk::DriverId::eAmdProprietary &&
                                  (device->architecture == AMD_GCN || device->architecture == AMD_RDNA1 || device->architecture == AMD_RDNA2);
 
@@ -3699,7 +3699,8 @@ static vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const
                      (use_mask          ?  2 : 0) |
                      (use_logit_softcap ?  4 : 0) |
                      (old_amd_windows   ?  8 : 0) |
-                     (use_sparse        ? 16 : 0);
+                     (use_sparse        ? 16 : 0) |
+                     (use_range_mask    ? 32 : 0);
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 
@@ -9870,7 +9871,7 @@ static bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, con
     return supported;
 }
 
-static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, bool sparse) {
+static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, bool sparse, bool range_mask) {
     // Needs to be kept up to date on shader changes
     const uint32_t Br = params.block_rows;
     const uint32_t Bc = params.block_cols;
@@ -9904,10 +9905,13 @@ static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, co
     const uint32_t ksh = std::max(k_or_v_bytes, sfsh);
 
     const uint32_t slope = Br * acctype;
-    const uint32_t sp_idx_sh = sparse ? Bc * (uint32_t) sizeof(uint32_t) : (uint32_t) sizeof(uint32_t);
-    const uint32_t sp_mask_sh = sparse ? Bc * (uint32_t) sizeof(ggml_fp16_t) : (uint32_t) sizeof(ggml_fp16_t);
+    const uint32_t sp_idx_sh = Bc * (uint32_t) sizeof(uint32_t);
+    const uint32_t sp_mask_sh = Bc * (uint32_t) sizeof(ggml_fp16_t);
+    const uint32_t range_sh = 2 * Br * (uint32_t) sizeof(int32_t);
+    GGML_UNUSED(sparse);
+    GGML_UNUSED(range_mask);
 
-    const uint32_t total_size = tmpsh + Qf + Psh + ksh + pvsh + slope + sp_idx_sh + sp_mask_sh;
+    const uint32_t total_size = tmpsh + Qf + Psh + ksh + pvsh + slope + sp_idx_sh + sp_mask_sh + range_sh;
     const bool supported = total_size <= device->properties.limits.maxComputeSharedMemorySize;
 
     VK_LOG_DEBUG("ggml_vk_flash_attn_coopmat_shmem_support(HSK=" << hsk << ", HSV=" << hsv << ", f32acc=" << f32acc << ", total_size=" << total_size << ", supported=" << supported);
@@ -9918,7 +9922,7 @@ static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, co
 static constexpr uint64_t VK_FA_SPARSE_MAX_BYTES = 256ULL * 1024 * 1024;
 
 static uint32_t ggml_vk_flash_attn_sparse_n_kv_max(const vk_device & device, const ggml_tensor * k, const ggml_tensor * mask, const ggml_tensor * dst) {
-    if (!mask || !device->pipeline_fa_sparse_idx ||
+    if (!mask || mask->type != GGML_TYPE_F16 || !device->pipeline_fa_sparse_idx ||
         !device->subgroup_arithmetic || !device->subgroup_shuffle || !device->subgroup_vote || !device->subgroup_require_full_support) {
         return 0;
     }
@@ -9996,6 +10000,7 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     uint32_t workgroups_z = (uint32_t)neq3;
 
     const bool f32acc = !ctx->device->fp16 || dst->op_params[3] == GGML_PREC_F32;
+    const bool is_range_mask = mask && ggml_flash_attn_ext_get_mask_mode(dst) == GGML_FLASH_ATTN_MASK_RANGE;
 
     const uint32_t sparse_n_kv_max = ggml_vk_flash_attn_sparse_n_kv_max(ctx->device, k, mask, dst);
     const uint64_t sp_stride = sparse_n_kv_max > 0 ? ROUNDUP_POW2((uint64_t) sparse_n_kv_max + 4, 4) : 0;
@@ -10008,7 +10013,7 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
 
     // For scalar/coopmat1 FA, we can use the "large" size to accommodate gqa.
     // For coopmat2 FA, we always use the small size (which is still pretty large for gqa).
-    vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 512, effective_kv, k->type, f32acc, use_sparse);
+    vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 512, effective_kv, k->type, f32acc, use_sparse, is_range_mask);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
     if (use_sparse) {
@@ -10042,7 +10047,7 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     // so force Br=1 (scalar) by passing N_all=1 to get_fa_tuning_params.
     uint32_t N_all = gqa_ratio > 1 ? N : (use_sparse ? 1u : n_rows_all);
 
-    tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N_all, effective_kv, k->type, f32acc, use_sparse);
+    tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N_all, effective_kv, k->type, f32acc, use_sparse, is_range_mask);
     if (use_sparse && gqa_ratio > tuning_params.block_rows) {
         workgroups_y = (uint32_t) neq2;
         gqa_ratio = 1;
@@ -10060,7 +10065,7 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
             N = (uint32_t) neq1;
             N_all = 1u;
         }
-        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N_all, effective_kv, k->type, f32acc, use_sparse);
+        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N_all, effective_kv, k->type, f32acc, use_sparse, is_range_mask);
     }
     GGML_ASSERT(gqa_ratio == 1 || gqa_ratio <= tuning_params.block_rows);
     GGML_ASSERT(!use_sparse || gqa_ratio > 1 || tuning_params.block_rows == 1);
@@ -10102,9 +10107,9 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     }
 
     // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
-    bool use_mask_opt = !use_sparse && mask && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16;
+    bool use_mask_opt = !use_sparse && !is_range_mask && mask && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16;
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
-                                                                   mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse);
+                                                                   mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, is_range_mask);
 
     vk_pipeline pipeline = nullptr;
 
@@ -17445,8 +17450,12 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (op->type != GGML_TYPE_F32) {
                     return false;
                 }
-                if (op->src[3] && op->src[3]->type != GGML_TYPE_F16) {
-                    return false;
+                if (op->src[3]) {
+                    const bool is_range = ggml_flash_attn_ext_get_mask_mode(op) == GGML_FLASH_ATTN_MASK_RANGE;
+                    if (is_range ? (op->src[3]->type != GGML_TYPE_I32 || op->src[3]->ne[0] != 2 || op->src[3]->ne[2] != 1)
+                                 : (op->src[3]->type != GGML_TYPE_F16)) {
+                        return false;
+                    }
                 }
                 // It's straightforward to support different K/V dequant, but would
                 // significantly increase the number of pipelines

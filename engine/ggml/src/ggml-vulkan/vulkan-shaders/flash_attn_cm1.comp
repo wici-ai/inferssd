@@ -68,8 +68,10 @@ const uint32_t kvsh_elems_u2 = (k_or_v_elems_u2 >= sfsh_elems_u2) ? k_or_v_elems
 shared uvec2 kvsh[kvsh_elems_u2];
 
 shared ACC_TYPE slope[Br];
-shared uint32_t sp_idx_sh[SPARSE_MASK ? Bc : 1];
-shared float16_t sp_mask_sh[SPARSE_MASK ? Bc : 1];
+shared int32_t rng_lo[Br];
+shared int32_t rng_hi[Br];
+shared uint32_t sp_idx_sh[Bc];
+shared float16_t sp_mask_sh[Bc];
 
 uvec2 pack_f16v4(const f16vec4 v) {
     return uvec2(pack32(float16BitsToUint16(v.xy)), pack32(float16BitsToUint16(v.zw)));
@@ -190,8 +192,58 @@ void main() {
     uint32_t mask_opt = 0;
     uint32_t mask_opt_idx = ~0;
     uint32_t mask_opt_bits = 0;
-    f16vec4 mask_cache[SPARSE_MASK ? 1 : (Bc * Br / 4 / WorkGroupSize)];
+    f16vec4 mask_cache[Bc * Br / 4 / WorkGroupSize];
     const uint32_t KV_eff = SPARSE_MASK ? sp_nkv : KV;
+
+    int32_t rng_max_lo = 0;
+    int32_t rng_min_hi = 0;
+    if (RANGE_MASK) {
+        const uint32_t rng_seq_base = (p.nem3 > 1u ? (iq3 % p.nem3) * p.nem1 : 0u);
+        [[unroll]] for (uint32_t r = tid; r < Br; r += gl_WorkGroupSize.x) {
+            int32_t lo = 0;
+            int32_t hi = 0;
+            const bool r_valid = (p.gqa_ratio > 1u) ? (r < N) : (i * Br + r < N);
+            if (r_valid) {
+                const uint32_t q_row = (p.gqa_ratio > 1u) ? gqa_iq1 : (i * Br + r);
+                const uint32_t mr_idx = (rng_seq_base + q_row) * 2u;
+                lo = clamp(data_mr[mr_idx + 0u], 0, int32_t(KV));
+                hi = clamp(data_mr[mr_idx + 1u], 0, int32_t(KV));
+                if (lo >= hi) {
+                    lo = 0;
+                    hi = 0;
+                }
+            }
+            rng_lo[r] = lo;
+            rng_hi[r] = hi;
+        }
+        barrier();
+        int32_t min_lo = int32_t(KV);
+        int32_t max_lo = 0;
+        int32_t min_hi = int32_t(KV);
+        int32_t max_hi = 0;
+        const uint32_t nvalid = (p.gqa_ratio > 1u) ? min(Br, N) : min(Br, N - min(N, i * Br));
+        for (uint32_t r = 0u; r < nvalid; ++r) {
+            const int32_t lo = rng_lo[r];
+            const int32_t hi = rng_hi[r];
+            max_lo = max(max_lo, lo);
+            min_hi = min(min_hi, hi);
+            if (lo < hi) {
+                min_lo = min(min_lo, lo);
+                max_hi = max(max_hi, hi);
+            }
+        }
+        rng_max_lo = max_lo;
+        rng_min_hi = min_hi;
+        if (min_lo < max_hi) {
+            start_j = max(start_j, uint32_t(min_lo) / Bc);
+            end_j   = min(end_j, CEIL_DIV(uint32_t(max_hi), Bc));
+            if (start_j > end_j) {
+                start_j = end_j;
+            }
+        } else {
+            start_j = end_j;
+        }
+    }
 
     [[dont_unroll]]
     for (uint32_t j = start_j; j < end_j; ++j) {
@@ -208,13 +260,21 @@ void main() {
                 }
             }
             barrier();
-        } else {
+        } else if (!RANGE_MASK) {
             [[unroll]] for (uint32_t idx = 0; idx < mask_cache.length(); ++idx) {
                 mask_cache[idx] = f16vec4(0);
             }
         }
 
         if (MASK_ENABLE && !SPARSE_MASK) {
+            if (RANGE_MASK) {
+                const int32_t k0 = int32_t(j * Bc);
+                if (k0 >= rng_max_lo && k0 + int32_t(Bc) <= rng_min_hi) {
+                    mask_opt_bits = MASK_OPT_ALL_ZERO;
+                } else {
+                    mask_opt_bits = 0u;
+                }
+            } else {
             if (USE_MASK_OPT && mask_opt_idx != j / 16) {
                 mask_opt_idx = j / 16;
                 mask_opt = data_mask_opt[mo_offset + mask_opt_idx];
@@ -279,6 +339,7 @@ void main() {
                 if (max_mask <= NEG_FLT_MAX_OVER_2) {
                     continue;
                 }
+            }
             }
         }
 
@@ -436,15 +497,34 @@ void main() {
         }
 
         if (MASK_ENABLE && mask_opt_bits != MASK_OPT_ALL_ZERO) {
-            [[unroll]] for (uint32_t idx = 0; idx < Bc * Br / 4; idx += gl_WorkGroupSize.x) {
-                uint32_t c = (idx + tid) / (Br / 4);
-                uint32_t r = (idx + tid) % (Br / 4);
-                if (idx + tid < Bc * Br / 4 || idx + gl_WorkGroupSize.x <= Bc * Br / 4) {
-                    if (!KV_bounds_check || j * Bc + c < KV_eff) {
-                        // Mask nem1 bounds check is handled when loading masks
-                        ACC_TYPEV4 masks = SPARSE_MASK ? ACC_TYPEV4(sp_mask_sh[c]) : ACC_TYPEV4(mask_cache[SPARSE_MASK ? 0 : (idx / WorkGroupSize)]);
-                        ACC_TYPEV4 slopes = ACC_TYPEV4(slope[r * 4], slope[r * 4 + 1], slope[r * 4 + 2], slope[r * 4 + 3]);
-                        store_sfsh(c, r, load_sfsh(c, r) + slopes * masks);
+            if (RANGE_MASK) {
+                const ACC_TYPE NEG_INF = ACC_TYPE(uintBitsToFloat(0xFF800000u));
+                [[unroll]] for (uint32_t idx = 0; idx < Bc * Br / 4; idx += gl_WorkGroupSize.x) {
+                    uint32_t c = (idx + tid) / (Br / 4);
+                    uint32_t r = (idx + tid) % (Br / 4);
+                    if (idx + tid < Bc * Br / 4 || idx + gl_WorkGroupSize.x <= Bc * Br / 4) {
+                        if (!KV_bounds_check || j * Bc + c < KV_eff) {
+                            const int32_t k_col = int32_t(j * Bc + c);
+                            ACC_TYPEV4 sf = load_sfsh(c, r);
+                            if (k_col < rng_lo[r * 4u + 0u] || k_col >= rng_hi[r * 4u + 0u]) sf.x = NEG_INF;
+                            if (k_col < rng_lo[r * 4u + 1u] || k_col >= rng_hi[r * 4u + 1u]) sf.y = NEG_INF;
+                            if (k_col < rng_lo[r * 4u + 2u] || k_col >= rng_hi[r * 4u + 2u]) sf.z = NEG_INF;
+                            if (k_col < rng_lo[r * 4u + 3u] || k_col >= rng_hi[r * 4u + 3u]) sf.w = NEG_INF;
+                            store_sfsh(c, r, sf);
+                        }
+                    }
+                }
+            } else {
+                [[unroll]] for (uint32_t idx = 0; idx < Bc * Br / 4; idx += gl_WorkGroupSize.x) {
+                    uint32_t c = (idx + tid) / (Br / 4);
+                    uint32_t r = (idx + tid) % (Br / 4);
+                    if (idx + tid < Bc * Br / 4 || idx + gl_WorkGroupSize.x <= Bc * Br / 4) {
+                        if (!KV_bounds_check || j * Bc + c < KV_eff) {
+                            // Mask nem1 bounds check is handled when loading masks
+                            ACC_TYPEV4 masks = SPARSE_MASK ? ACC_TYPEV4(sp_mask_sh[c]) : ACC_TYPEV4(mask_cache[idx / WorkGroupSize]);
+                            ACC_TYPEV4 slopes = ACC_TYPEV4(slope[r * 4], slope[r * 4 + 1], slope[r * 4 + 2], slope[r * 4 + 3]);
+                            store_sfsh(c, r, load_sfsh(c, r) + slopes * masks);
+                        }
                     }
                 }
             }

@@ -1261,6 +1261,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->src[0]->ne[0] != 576) {
                 return false;
             }
+            if (op->src[3]) {
+                const bool is_range = ggml_flash_attn_ext_get_mask_mode(op) == GGML_FLASH_ATTN_MASK_RANGE;
+                if (is_range ? (op->src[3]->type != GGML_TYPE_I32 || op->src[3]->ne[0] != 2 || op->src[3]->ne[2] != 1)
+                             : (op->src[3]->type != GGML_TYPE_F16)) {
+                    return false;
+                }
+            }
             if (op->src[1]->type != op->src[2]->type) {
                 return false;
             }

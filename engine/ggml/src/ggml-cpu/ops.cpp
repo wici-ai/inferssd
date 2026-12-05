@@ -8789,6 +8789,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     GGML_ASSERT((v->type == GGML_TYPE_F32 || v_to_float  ) && "fattn: unsupported V-type");
 
     int ith = params->ith;
+    const bool is_range_mask = mask && ggml_flash_attn_ext_get_mask_mode(dst) == GGML_FLASH_ATTN_MASK_RANGE;
 
     for (int ir = ir0; ir < ir1; ++ir) {
         // q indices
@@ -8813,7 +8814,15 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             memset(VKQ32, 0, DV*sizeof(float));
         }
 
-        const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
+        const ggml_fp16_t * mp = (mask && !is_range_mask) ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
+
+        int64_t ic_lo = ic_start;
+        int64_t ic_hi = ic_end;
+        if (is_range_mask) {
+            const int32_t * rp = (const int32_t *)((const char *) mask->data + iq1*mask->nb[1] + (iq3%mask->ne[3])*mask->nb[3]);
+            ic_lo = std::max<int64_t>(ic_start, rp[0]);
+            ic_hi = std::min<int64_t>(ic_end,   rp[1]);
+        }
 
         // k indices
         const int ik3 = iq3 / rk3;
@@ -8830,7 +8839,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // loop over n_kv and n_head_kv
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
-        for (int64_t ic = ic_start; ic < ic_end; ++ic) {
+        for (int64_t ic = ic_lo; ic < ic_hi; ++ic) {
             const float mv = mp ? slope*GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
             if (mv == -INFINITY) {
                 continue;
@@ -9087,23 +9096,69 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         memset(K_f32, 0, DK * KV_TILE_SZ * sizeof(float));
         memset(V32,   0, KV_TILE_SZ * DV * sizeof(float));
 
-        for (int64_t ic = 0; ic < nek1; ic += KV_TILE_SZ) {
+        const bool is_range_mask = mask && ggml_flash_attn_ext_get_mask_mode(dst) == GGML_FLASH_ATTN_MASK_RANGE;
+        int64_t rng_lo[Q_TILE_SZ];
+        int64_t rng_hi[Q_TILE_SZ];
+        int64_t ic_begin = 0;
+        int64_t ic_stop  = nek1;
+        if (is_range_mask) {
+            int64_t min_lo = nek1;
+            int64_t max_hi = 0;
+            for (int tq = 0; tq < tile_rows; tq++) {
+                const int32_t * rp = (const int32_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq3%mask->ne[3])*mask->nb[3]);
+                const int64_t lo = std::max<int64_t>(0, std::min<int64_t>(nek1, rp[0]));
+                const int64_t hi = std::max<int64_t>(0, std::min<int64_t>(nek1, rp[1]));
+                rng_lo[tq] = lo;
+                rng_hi[tq] = hi;
+                if (lo < hi) {
+                    min_lo = std::min(min_lo, lo);
+                    max_hi = std::max(max_hi, hi);
+                }
+            }
+            if (min_lo < max_hi) {
+                ic_begin = (min_lo / KV_TILE_SZ) * KV_TILE_SZ;
+                ic_stop  = max_hi;
+            } else {
+                ic_begin = nek1;
+                ic_stop  = nek1;
+            }
+        }
+
+        for (int64_t ic = ic_begin; ic < ic_stop; ic += KV_TILE_SZ) {
             const int kv_tile = (int)std::min((int64_t)KV_TILE_SZ, nek1 - ic);
 
             // skip the tile entirely if all the masks are -inf
             if (mask) {
                 bool can_skip = true;
-                for (int tq = 0; tq < tile_rows; tq++) {
-                    const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
-                    for (int tk = 0; tk < kv_tile; tk++) {
-                        mask32[tq * KV_TILE_SZ + tk] = slope * GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
-                        if (mask32[tq * KV_TILE_SZ + tk] != -INFINITY) {
-                            can_skip = false;
+                if (is_range_mask) {
+                    for (int tq = 0; tq < tile_rows; tq++) {
+                        const int64_t lo = rng_lo[tq];
+                        const int64_t hi = rng_hi[tq];
+                        for (int tk = 0; tk < kv_tile; tk++) {
+                            const int64_t k_idx = ic + tk;
+                            const bool keep = (k_idx >= lo && k_idx < hi);
+                            mask32[tq * KV_TILE_SZ + tk] = keep ? 0.0f : -INFINITY;
+                            if (keep) {
+                                can_skip = false;
+                            }
+                        }
+                        for (int tk = kv_tile; tk < KV_TILE_SZ; tk++) {
+                            mask32[tq * KV_TILE_SZ + tk] = -INFINITY;
                         }
                     }
-                    // Pad remaining mask entries with -inf
-                    for (int tk = kv_tile; tk < KV_TILE_SZ; tk++) {
-                        mask32[tq * KV_TILE_SZ + tk] = -INFINITY;
+                } else {
+                    for (int tq = 0; tq < tile_rows; tq++) {
+                        const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
+                        for (int tk = 0; tk < kv_tile; tk++) {
+                            mask32[tq * KV_TILE_SZ + tk] = slope * GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
+                            if (mask32[tq * KV_TILE_SZ + tk] != -INFINITY) {
+                                can_skip = false;
+                            }
+                        }
+                        // Pad remaining mask entries with -inf
+                        for (int tk = kv_tile; tk < KV_TILE_SZ; tk++) {
+                            mask32[tq * KV_TILE_SZ + tk] = -INFINITY;
+                        }
                     }
                 }
 

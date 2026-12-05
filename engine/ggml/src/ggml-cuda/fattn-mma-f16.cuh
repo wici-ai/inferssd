@@ -505,7 +505,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         const int jt,
         const int kb0,
         const int k_VKQ_sup,
-        const int * const __restrict__ sp_row_idx = nullptr) {
+        const int * const __restrict__ sp_row_idx = nullptr,
+        const bool is_range_mask = false,
+        const int range_max_lo = 0,
+        const int range_min_hi = 0) {
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)) || defined(AMD_MFMA_AVAILABLE)
     constexpr int  warp_size       = ggml_cuda_get_physical_warp_size();
     constexpr int  ncols           = ncols1 * ncols2;
@@ -544,7 +547,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
              sparse ? sp_row_idx + k_VKQ_0 : nullptr);
     } else {
         constexpr bool use_cp_async = nstages == 1;
-        if (ncols2 > 1 || mask_h) {
+        if (!is_range_mask && (ncols2 > 1 || mask_h)) {
             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check>
                 (mask_h + k_VKQ_0, tile_mask, stride_mask, k_VKQ_sup, jt*ncols1, ne01);
         }
@@ -644,7 +647,24 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     float KQ_rowsum_add[cols_per_thread] = {0.0f};
 
     if constexpr (cols_per_warp == 8) {
-        if (ncols2 > 1 || mask_h) {
+        if (is_range_mask) {
+            if (k_VKQ_0 < range_max_lo || k_VKQ_0 + nbatch_fa > range_min_hi) {
+                const int2 * tile_range = (const int2 *) tile_mask;
+#pragma unroll
+                for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::I) {
+                    const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::I;
+#pragma unroll
+                    for (int l = 0; l < T_C_KQ::ne; ++l) {
+                        const int k_col = k_VKQ_0 + i0 + T_C_KQ::get_i(l);
+                        const int j = ((threadIdx.y / np)*T_C_KQ::J + T_C_KQ::get_j(l)) / ncols2;
+                        const int2 rng = tile_range[j];
+                        if (k_col < rng.x || k_col >= rng.y) {
+                            KQ_C[i00/(np*T_C_KQ::I)].x[l] = -INFINITY;
+                        }
+                    }
+                }
+            }
+        } else if (ncols2 > 1 || mask_h) {
 #pragma unroll
             for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::I) {
                 const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::I;
@@ -706,7 +726,27 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             }
         }
     } else { // not Turing mma or T_B_KQ::I > 8
-        if (ncols2 > 1 || mask_h) {
+        if (is_range_mask) {
+            if (k_VKQ_0 < range_max_lo || k_VKQ_0 + nbatch_fa > range_min_hi) {
+                const int2 * tile_range = (const int2 *) tile_mask;
+#pragma unroll
+                for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::J) {
+                    const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::J;
+#pragma unroll
+                    for (int l0 = 0; l0 < T_C_KQ::ne; l0 += 2) {
+                        const int k_col0 = k_VKQ_0 + i0 + T_C_KQ::get_j(l0);
+                        const int j = ((threadIdx.y / np)*cols_per_warp + T_C_KQ::get_i(l0)) / ncols2;
+                        const int2 rng = tile_range[j];
+                        if (k_col0 < rng.x || k_col0 >= rng.y) {
+                            KQ_C[i00/(np*T_C_KQ::J)].x[l0 + 0] = -INFINITY;
+                        }
+                        if (k_col0 + 1 < rng.x || k_col0 + 1 >= rng.y) {
+                            KQ_C[i00/(np*T_C_KQ::J)].x[l0 + 1] = -INFINITY;
+                        }
+                    }
+                }
+            }
+        } else if (ncols2 > 1 || mask_h) {
 #pragma unroll
             for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::J) {
                 const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::J;
@@ -868,7 +908,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         cp_async_wait_all();
         __syncthreads();
         if (!last_iter) {
-            if (ncols2 > 1 || mask_h) {
+            if (!is_range_mask && (ncols2 > 1 || mask_h)) {
                 flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check>
                     (mask_h + k_VKQ_0 + nbatch_fa, tile_mask, stride_mask, k_VKQ_sup, jt*ncols1, ne01);
             }
@@ -1018,7 +1058,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const int zt_gqa,
         const int kb0_start,
         const int kb0_stop,
-        const int * const __restrict__ sp_row_idx = nullptr) {
+        const int * const __restrict__ sp_row_idx = nullptr,
+        const bool is_range_mask = false) {
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)) || defined(AMD_MFMA_AVAILABLE)
     //In this kernel Q, K, V are matrices while i, j, k are matrix indices.
 
@@ -1132,10 +1173,72 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
     __syncthreads();
 
-    int kb0 = kb0_start;
+    int kb0_lo = kb0_start;
+    int kb0_hi = kb0_stop;
+    int range_max_lo = 0;
+    int range_min_hi = 0;
+    __shared__ int4 tile_range_bounds;
+
+    if constexpr (!sparse) {
+        if (is_range_mask) {
+            int2 * tile_range = (int2 *) tile_mask;
+            const int stride_range = stride_mask / 4; // nb31 / sizeof(int2)
+            const int nvalid = min(ncols1, int(ne01.z) - jt*ncols1);
+            for (int j = threadIdx.y*warp_size + threadIdx.x; j < ncols1; j += nwarps*warp_size) {
+                int2 rng = make_int2(0, 0);
+                if (j < nvalid) {
+                    rng = ((const int2 *) mask_h)[(jt*ncols1 + j)*stride_range];
+                    rng.x = max(0, min(ne11, rng.x));
+                    rng.y = max(0, min(ne11, rng.y));
+                    if (rng.x >= rng.y) {
+                        rng = make_int2(0, 0);
+                    }
+                }
+                tile_range[j] = rng;
+            }
+            __syncthreads();
+            if (threadIdx.y == 0) {
+                int min_lo = ne11;
+                int max_lo = 0;
+                int min_hi = ne11;
+                int max_hi = 0;
+                for (int j = threadIdx.x; j < nvalid; j += warp_size) {
+                    const int2 r = tile_range[j];
+                    max_lo = max(max_lo, r.x);
+                    min_hi = min(min_hi, r.y);
+                    if (r.x < r.y) {
+                        min_lo = min(min_lo, r.x);
+                        max_hi = max(max_hi, r.y);
+                    }
+                }
+#pragma unroll
+                for (int offset = warp_size / 2; offset > 0; offset >>= 1) {
+                    min_lo = min(min_lo, __shfl_xor_sync(0xFFFFFFFF, min_lo, offset, warp_size));
+                    max_lo = max(max_lo, __shfl_xor_sync(0xFFFFFFFF, max_lo, offset, warp_size));
+                    min_hi = min(min_hi, __shfl_xor_sync(0xFFFFFFFF, min_hi, offset, warp_size));
+                    max_hi = max(max_hi, __shfl_xor_sync(0xFFFFFFFF, max_hi, offset, warp_size));
+                }
+                if (threadIdx.x == 0) {
+                    tile_range_bounds = make_int4(min_lo, max_lo, min_hi, max_hi);
+                }
+            }
+            __syncthreads();
+            const int4 b = tile_range_bounds;
+            range_max_lo = b.y;
+            range_min_hi = b.z;
+            if (b.x < b.w) {
+                kb0_lo = max(kb0_lo, b.x / nbatch_fa);
+                kb0_hi = min(kb0_hi, (b.w + nbatch_fa - 1) / nbatch_fa);
+            } else {
+                kb0_lo = kb0_hi;
+            }
+        }
+    }
+
+    int kb0 = kb0_lo;
 
     if constexpr (sparse) {
-        if (kb0_start < kb0_stop) {
+        if (kb0_lo < kb0_hi) {
             if constexpr (nstages > 1) {
                 static_assert(nbatch_K2 == DKQ/2, "batching not implemented for multi-stage pipeline");
                 constexpr bool use_cp_async = true;
@@ -1150,7 +1253,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             }
 
             constexpr bool oob_check = false;
-            for (; kb0 < kb0_stop - 1; ++kb0) {
+            for (; kb0 < kb0_hi - 1; ++kb0) {
                 constexpr bool last_iter   = false;
                 constexpr bool oob_softmax = false;
                 constexpr int  k_VKQ_sup   = nbatch_fa;
@@ -1171,14 +1274,14 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
                  KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup, sp_row_idx);
         }
-    } else {
+    } else if (kb0_lo < kb0_hi) {
         // Preload mask and K data for first iteration when using cp_async with multiple stages:
         if constexpr (nstages > 1) {
             static_assert(nbatch_K2 == DKQ/2, "batching not implemented for multi-stage pipeline");
             constexpr bool use_cp_async = true;
             constexpr bool oob_check    = false;
             constexpr int  k_VKQ_sup    = nbatch_fa;
-            if (ncols2 > 1 || mask_h) {
+            if (!is_range_mask && (ncols2 > 1 || mask_h)) {
                 flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check>
                     (mask_h + kb0*nbatch_fa, tile_mask, stride_mask, k_VKQ_sup, jt*ncols1, ne01);
             }
@@ -1186,10 +1289,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 (K_h2 + int64_t(kb0)*nbatch_fa*stride_K, tile_K, nbatch_K2, stride_K, k_VKQ_sup);
         }
 
-        // kb0_start is always < kb0_stop so the last iter can be executed unconditionally.
         if constexpr (ncols2 == 1) {
             constexpr bool oob_check = true;
-            for (; kb0 < kb0_stop-1; ++kb0) {
+            for (; kb0 < kb0_hi - 1; ++kb0) {
                 constexpr bool last_iter = false;
                 constexpr int  k_VKQ_sup = nbatch_fa;
                 flash_attn_ext_f16_iter
@@ -1197,19 +1299,19 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                      T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
                     (Q_f2, K_h2, V_h2, mask_h, dstk, dstk_fixup, scale, slope, logit_softcap,
                      ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                     KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
+                     KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup, nullptr, is_range_mask, range_max_lo, range_min_hi);
             }
             constexpr bool last_iter = true;
-            const     int  k_VKQ_sup = ne11 - kb0*nbatch_fa;
+            const     int  k_VKQ_sup = min(nbatch_fa, ne11 - kb0*nbatch_fa);
             flash_attn_ext_f16_iter
                 <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, last_iter, oob_check,
                   T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
                 (Q_f2, K_h2, V_h2, mask_h, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                 KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
+                 KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup, nullptr, is_range_mask, range_max_lo, range_min_hi);
         } else {
             constexpr bool oob_check = false;
-            for (; kb0 < kb0_stop-1; ++kb0) {
+            for (; kb0 < kb0_hi - 1; ++kb0) {
                 constexpr bool last_iter = false;
                 constexpr int  k_VKQ_sup = nbatch_fa;
                 flash_attn_ext_f16_iter
@@ -1217,7 +1319,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                      T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
                     (Q_f2, K_h2, V_h2, mask_h, dstk, dstk_fixup, scale, slope, logit_softcap,
                      ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                     KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
+                     KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup, nullptr, is_range_mask, range_max_lo, range_min_hi);
             }
             constexpr bool last_iter = true;
             constexpr int  k_VKQ_sup = nbatch_fa;
@@ -1226,7 +1328,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
                 (Q_f2, K_h2, V_h2, mask_h, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                 KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
+                 KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup, nullptr, is_range_mask, range_max_lo, range_min_hi);
         }
     }
 
@@ -1550,8 +1652,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
                         if (!needs_fixup && !is_fixup) {
                             const float KQ_rowsum_j = meta_j[1];
-                            dstk_val.x /= KQ_rowsum_j;
-                            dstk_val.y /= KQ_rowsum_j;
+                            if (KQ_rowsum_j == 0.0f) {
+                                dstk_val = make_float2(0.0f, 0.0f);
+                            } else {
+                                dstk_val.x /= KQ_rowsum_j;
+                                dstk_val.y /= KQ_rowsum_j;
+                            }
                         }
 
                         if (is_fixup) {
@@ -1647,6 +1753,7 @@ static __global__ void flash_attn_ext_f16(
     const int stride_Q2   = nb02 / sizeof(float2);
     const int stride_K    = nb11 / sizeof(half2);
     const int stride_mask = nb31 / sizeof(half);
+    const bool is_range_mask = !sparse && mask && (ne32 == FATTN_RANGE_MASK_NE32);
 
     const int stride_V = V_is_K_view ? stride_K : nb21 / sizeof(half2);
 
@@ -1709,12 +1816,12 @@ static __global__ void flash_attn_ext_f16(
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, sparse>
                 (Q_f2, K_h2, V_h2, mask_h, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
-                 ne01, ne02, gqa_ratio, tile_ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop_eff, sp_row_idx);
+                 ne01, ne02, gqa_ratio, tile_ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop_eff, sp_row_idx, is_range_mask);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, sparse>
                 (Q_f2, K_h2, V_h2, mask_h, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
-                 ne01, ne02, gqa_ratio, tile_ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop_eff, sp_row_idx);
+                 ne01, ne02, gqa_ratio, tile_ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop_eff, sp_row_idx, is_range_mask);
         }
 
         kbc += iter_k;
@@ -1770,7 +1877,7 @@ static __global__ void flash_attn_ext_f16(
     constexpr bool needs_fixup = false;
     flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, sparse>
         (Q_f2, K_h2, V_h2, mask_h, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
-         ne01, ne02, gqa_ratio, tile_ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop_eff, sp_row_idx);
+         ne01, ne02, gqa_ratio, tile_ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop_eff, sp_row_idx, is_range_mask);
 #else
     GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,
