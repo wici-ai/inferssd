@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cinttypes>
+#include <cmath>
 #include <deque>
 #include <cstdio>
 #include <cstdlib>
@@ -434,6 +435,10 @@ struct server_slot {
 
     // stats
     size_t n_sent_text = 0; // number of sent text character
+
+    double prewarm_duty = 100;
+    std::chrono::steady_clock::time_point prewarm_batch_end{};
+    std::chrono::steady_clock::duration prewarm_batch_time{};
 
     int64_t t_start_process_prompt;
     int64_t t_start_generation;
@@ -2033,6 +2038,9 @@ private:
 
         slot.usage = std::move(task.usage);
         slot.task  = std::make_unique<const server_task>(std::move(task));
+        slot.prewarm_duty = slot.task->prewarm_duty;
+        slot.prewarm_batch_end = {};
+        slot.prewarm_batch_time = {};
 
         slot.state = slot.task->is_child()
             ? SLOT_STATE_WAIT_OTHER // wait for the parent to process prompt
@@ -2938,6 +2946,14 @@ private:
                         }
                     }
                 } break;
+            case SERVER_TASK_TYPE_PREWARM_CONTROL:
+                for (auto & slot : slots) {
+                    if (slot.is_processing() && slot.task->background_prewarm && slot.task->prewarm_id == task.prewarm_id) {
+                        slot.prewarm_duty = task.prewarm_duty;
+                        break;
+                    }
+                }
+                break;
             case SERVER_TASK_TYPE_NEXT_RESPONSE:
                 {
                     // do nothing
@@ -3184,7 +3200,17 @@ private:
         }
     }
 
+    void queue_next_response() {
+        SRV_DBG("%s", "posting NEXT_RESPONSE\n");
+        server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
+        task.id = queue_tasks.get_new_id();
+        queue_tasks.post(std::move(task));
+    }
+
     void update_slots() {
+        using clock = std::chrono::steady_clock;
+        server_slot * prewarm = nullptr;
+        bool foreground = false;
         // check if all slots are idle
         {
             bool all_idle = true;
@@ -3192,7 +3218,10 @@ private:
             for (auto & slot : slots) {
                 if (slot.is_processing()) {
                     all_idle = false;
-                    break;
+                    foreground = foreground || !slot.task->background_prewarm;
+                    if (slot.task->background_prewarm && !slot.task->prewarm_id.empty()) {
+                        prewarm = &slot;
+                    }
                 }
             }
 
@@ -3207,13 +3236,30 @@ private:
             }
         }
 
-        {
-            SRV_DBG("%s", "posting NEXT_RESPONSE\n");
-
-            server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
-            task.id = queue_tasks.get_new_id();
-            queue_tasks.post(std::move(task));
+        if (foreground) {
+            prewarm = nullptr;
         }
+        const auto batch_start = clock::now();
+        if (prewarm && prewarm->prewarm_duty < 100) {
+            auto ready_at = clock::time_point::max();
+            if (prewarm->prewarm_duty > 0) {
+                const auto batch_seconds = std::chrono::duration<double>(prewarm->prewarm_batch_time).count();
+                const auto idle_seconds = batch_seconds * (100 - prewarm->prewarm_duty) / prewarm->prewarm_duty;
+                const auto remaining = ready_at - prewarm->prewarm_batch_end;
+                if (idle_seconds < std::chrono::duration<double>(remaining).count()) {
+                    ready_at = prewarm->prewarm_batch_end +
+                        std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(idle_seconds));
+                }
+            }
+            if (batch_start < ready_at) {
+                // Pending controls, cancellation and foreground requests wake the main loop at once.
+                if (!queue_tasks.wait_for_task_until(ready_at)) {
+                    queue_next_response();
+                }
+                return;
+            }
+        }
+        queue_next_response();
 
         // apply context-shift if needed
         // TODO: simplify and improve
@@ -4436,6 +4482,13 @@ private:
             prompt_cache->set_idle(!processing);
         }
 
+        if (prewarm && prewarm->is_processing()) {
+            // Measure the actual batch time, including accelerator work queued by llama_decode.
+            llama_synchronize(ctx);
+            prewarm->prewarm_batch_end = clock::now();
+            prewarm->prewarm_batch_time = prewarm->prewarm_batch_end - batch_start;
+        }
+
         SRV_DBG("%s", "run slots completed\n");
     }
 
@@ -4583,7 +4636,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
             server_usage_request_ptr usage,
-            bool background_prewarm) {
+            bool background_prewarm,
+            std::string prewarm_id,
+            double prewarm_duty) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -4661,6 +4716,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             if (background_prewarm) {
                 task.id_slot = -1;
                 task.params.n_predict = 0;
+                task.prewarm_id = std::move(prewarm_id);
+                task.prewarm_duty = prewarm_duty;
             }
 
             // OAI-compat
@@ -4925,6 +4982,16 @@ static bool prewarm_text_messages(const json & messages, bool responses) {
         }
     }
     return true;
+}
+
+static bool parse_prewarm_control(const json & request, std::string & id, double & duty) {
+    if (!request.is_object() || !request.contains("id") || !request["id"].is_string() ||
+            !request.contains("duty") || !request["duty"].is_number()) {
+        return false;
+    }
+    id = request["id"].get<std::string>();
+    duty = request["duty"].get<double>();
+    return !id.empty() && id.size() <= 128 && std::isfinite(duty) && duty >= 0 && duty <= 100;
 }
 
 void server_routes::init_routes() {
@@ -5390,6 +5457,13 @@ void server_routes::init_routes() {
             res->error(format_error_response("Prewarm requires one chat or Responses recipe.", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
+        std::string prewarm_id;
+        double prewarm_duty = 100;
+        if ((request.contains("id") || request.contains("duty")) && !parse_prewarm_control(request, prewarm_id, prewarm_duty)) {
+            res->error(format_error_response("Prewarm control requires an id and a duty between 0 and 100.",
+                                              ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
         const auto & recipe = request[responses ? "responses" : "chat"];
         const char * prompt_key = responses ? "input" : "messages";
         if (!recipe.is_object() || !recipe.contains(prompt_key) || !prewarm_text_messages(recipe[prompt_key], responses)) {
@@ -5412,7 +5486,21 @@ void server_routes::init_routes() {
         std::vector<raw_buffer> files;
         const json parsed = oaicompat_chat_params_parse(body, meta->chat_params, files);
         return handle_completions_impl(req, SERVER_TASK_TYPE_COMPLETION, parsed, files, TASK_RESPONSE_TYPE_OAI_CHAT,
-                                       nullptr, true);
+                                       nullptr, true, std::move(prewarm_id), prewarm_duty);
+    };
+
+    this->post_prewarm_control = [this](const server_http_req & req) {
+        auto res = create_response(true);
+        server_task update(SERVER_TASK_TYPE_PREWARM_CONTROL);
+        if (!parse_prewarm_control(json::parse(req.body), update.prewarm_id, update.prewarm_duty)) {
+            res->error(format_error_response("Prewarm control requires an id and a duty between 0 and 100.",
+                                              ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        update.id = queue_tasks.get_new_id();
+        queue_tasks.post(std::move(update));
+        res->status = 204;
+        return res;
     };
 
     this->post_transcriptions_oai = [this](const server_http_req & req) {

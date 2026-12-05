@@ -23,6 +23,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_RERANK,
     SERVER_TASK_TYPE_INFILL,
     SERVER_TASK_TYPE_CANCEL,
+    SERVER_TASK_TYPE_PREWARM_CONTROL,
     SERVER_TASK_TYPE_NEXT_RESPONSE,
     SERVER_TASK_TYPE_METRICS,
     SERVER_TASK_TYPE_SLOT_SAVE,
@@ -191,6 +192,8 @@ struct server_task {
 
     // Internal, prompt-only work from the /prewarm route. Foreground work may preempt it.
     bool background_prewarm = false;
+    std::string prewarm_id;
+    double prewarm_duty = 100;
 
     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
     size_t index = 0; // used when there are multiple prompts (batch request)
