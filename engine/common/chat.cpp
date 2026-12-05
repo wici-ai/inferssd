@@ -662,11 +662,13 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
         const auto * str = llama_model_chat_template(model, /* name */ nullptr);
         if (str) {
             default_template_src  = str;
+            inferssd::chat::normalize_qwen4_reasoning_effort(default_template_src);
             has_explicit_template = true;
         }
         str = llama_model_chat_template(model, /* name */ "tool_use");
         if (str) {
             template_tool_use_src = str;
+            inferssd::chat::normalize_qwen4_reasoning_effort(template_tool_use_src);
             has_explicit_template = true;
         }
     } else {
