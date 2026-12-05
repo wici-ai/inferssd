@@ -600,6 +600,14 @@ struct llama_meta_device_get_split_state_userdata {
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata);
 
+struct llama_ple_region {
+    std::string path;
+    size_t file_idx = 0;
+    size_t offs     = 0;
+    size_t bytes    = 0;
+    const void * data = nullptr;
+};
+
 struct llama_model {
     ggml_tensor * hc_head_norm = nullptr;
     ggml_tensor * hc_head_down = nullptr;
@@ -740,6 +748,12 @@ struct llama_model {
     llama_dense_homes * dense_homes() const;
     // deferred routed-expert layers an SSD context can elastically home on the GPU, nullptr when there are none
     llama_expert_homes * expert_homes() const;
+
+    // lazily mapped per-layer embedding tables eligible for elastic background warming
+    const std::vector<llama_ple_region> & ple_regions() const;
+    bool drop_ple_pages(size_t region_idx, size_t rel_offs, size_t len) const;
+    uint64_t ple_warmed_bytes(size_t region_idx) const;
+    void set_ple_warmed_bytes(size_t region_idx, uint64_t bytes) const;
 
     std::string arch_name() const;
     std::string type_name() const;

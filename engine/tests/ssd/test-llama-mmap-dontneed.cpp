@@ -23,10 +23,24 @@ static void require(bool condition, const char * message) {
     }
 }
 
-static std::vector<char> page_residency(const void * base, size_t bytes, size_t page) {
-    std::vector<char> pages((bytes + page - 1) / page);
-    require(mincore(reinterpret_cast<caddr_t>(const_cast<void *>(base)), bytes, pages.data()) == 0, "mincore failed");
+static std::vector<uint8_t> page_residency(const void * base, size_t bytes, size_t page) {
+    const size_t n_pages = (bytes + page - 1) / page;
+    std::vector<uint8_t> pages(n_pages, 0);
+#if defined(__APPLE__)
+    require(mincore(reinterpret_cast<caddr_t>(const_cast<void *>(base)), bytes,
+                    reinterpret_cast<char *>(pages.data())) == 0, "mincore failed");
+#else
+    require(mincore(const_cast<void *>(base), bytes, pages.data()) == 0, "mincore failed");
+#endif
     return pages;
+}
+
+static bool page_is_resident(uint8_t state) {
+#if defined(__APPLE__)
+    return (state & MINCORE_INCORE) != 0;
+#else
+    return (state & 1u) != 0;
+#endif
 }
 
 struct temporary_file {
@@ -65,7 +79,7 @@ int main() {
         {
             const auto before = page_residency(base, expected.size(), page);
             for (size_t i = 0; i < 5; ++i) {
-                require((before[i] & MINCORE_INCORE) != 0, "expected touched fixture page to be resident");
+                require(page_is_resident(before[i]), "expected touched fixture page to be resident");
             }
         }
 
@@ -73,27 +87,131 @@ int main() {
         require(mapping.dontneed_fragment(page + 17, 4 * page - 19, &advised), "dontneed_fragment failed");
         require(advised == page, "advice included a partial boundary page");
         require(mapping.addr() == base, "advice changed the mapping address");
+        // On Linux 6.x, ext4/xfs page cache may pack a small sequential write into a large folio
+        // (up to 2 MiB), so a single 4 KiB dontneed_fragment inside an otherwise-mapped folio
+        // unmaps PTEs but cannot evict the shared folio until all pages of that folio are dropped.
+        // Darwin UBC always uses single 16 KiB pages, so page 2 is evicted immediately.
         {
             const auto after = page_residency(base, expected.size(), page);
-            require((after[0] & MINCORE_INCORE) != 0, "prefix page 0 evicted");
-            require((after[1] & MINCORE_INCORE) != 0, "boundary page 1 evicted");
-            require((after[2] & MINCORE_INCORE) == 0, "advised whole page 2 remained resident in UBC");
-            require((after[3] & MINCORE_INCORE) != 0, "boundary page 3 evicted");
-            require((after[4] & MINCORE_INCORE) != 0, "suffix page 4 evicted");
+            require(page_is_resident(after[0]), "prefix page 0 evicted");
+            require(page_is_resident(after[1]), "boundary page 1 evicted");
+#if defined(__APPLE__)
+            require(!page_is_resident(after[2]), "advised whole page 2 remained resident in UBC");
+#endif
+            require(page_is_resident(after[3]), "boundary page 3 evicted");
+            require(page_is_resident(after[4]), "suffix page 4 evicted");
         }
         require(std::memcmp(base, expected.data(), expected.size()) == 0, "advice changed mapped data or boundary pages");
         advised = 1;
         require(mapping.dontneed_fragment(17, page - 19, &advised), "empty whole-page range failed");
         require(advised == 0, "partial-page range reported advice");
 
-        // Darwin msync must reject an unmapped range with ENOMEM.
+        // Unmapped range must fail dontneed_fragment (and on Darwin msync must report ENOMEM).
         mapping.unmap_fragment(2 * page, 3 * page);
         errno = 0;
         require(!mapping.dontneed_fragment(2 * page, 3 * page), "unmapped advice falsely reported success");
+#if defined(__APPLE__)
         require(errno == ENOMEM, "unmapped advice did not report ENOMEM");
+#endif
         require(std::memcmp(base, expected.data(), 2 * page) == 0, "prefix mapping changed");
         require(std::memcmp(base + 3 * page, expected.data() + 3 * page, 2 * page) == 0, "suffix mapping changed");
 
+        // Verify PLE warming contract on both Linux and Darwin:
+        // buffered pread on a separate fd populates the OS page cache visible via mincore() on a
+        // MAP_SHARED + POSIX_MADV_RANDOM mapping, and dontneed_fragment() evicts those pages cleanly.
+        // Use 2 MiB-aligned blocks so Linux 6.x large page-cache folios (up to PMD size) evict cleanly.
+        {
+            const size_t block = std::max<size_t>(2ull << 20, page);
+            const size_t total = 3 * block; // 6 MiB: [0..2M) cold prefix, [2M..4M) kept, [4M..6M) tail-peeled
+            const size_t n_pages = total / page;
+            const size_t block_pages = block / page;
+            std::vector<uint8_t> ple_expected(total);
+            for (size_t i = 0; i < ple_expected.size(); ++i) {
+                ple_expected[i] = uint8_t((i * 37 + 11) % 251);
+            }
+            temporary_file ple_fixture;
+            size_t written = 0;
+            while (written < ple_expected.size()) {
+                const ssize_t n = write(ple_fixture.fd, ple_expected.data() + written,
+                                        ple_expected.size() - written);
+                require(n > 0, "PLE fixture write failed");
+                written += size_t(n);
+            }
+            require(fsync(ple_fixture.fd) == 0, "PLE fixture fsync failed");
+
+            llama_file ple_file(ple_fixture.path, "rb", false);
+            llama_mmap ple_map(&ple_file, 0, false);
+            size_t random_advised = 0;
+            require(ple_map.advise_random_fragment(0, ple_expected.size(), &random_advised),
+                    "advise_random_fragment failed on PLE fixture");
+            require(random_advised == ple_expected.size(), "advise_random_fragment covered unexpected length");
+
+            // Drop pages cached from fixture write and verify cold starting state.
+            size_t dropped = 0;
+            require(ple_map.dontneed_fragment(0, ple_expected.size(), &dropped) && dropped == ple_expected.size(),
+                    "initial PLE fixture drop failed");
+            {
+                const auto cold = page_residency(ple_map.addr(), ple_expected.size(), page);
+                for (size_t i = 0; i < n_pages; ++i) {
+                    require(!page_is_resident(cold[i]), "initial cold PLE page remained resident");
+                }
+            }
+
+            // Warm [2 MiB, 6 MiB) via a separate buffered fd pread (without touching ple_map.addr()).
+            const int warm_fd = open(ple_fixture.path, O_RDONLY);
+            require(warm_fd >= 0, "open buffered fd for PLE warm failed");
+#if defined(__linux__)
+            (void) posix_fadvise(warm_fd, off_t(block), off_t(2 * block), POSIX_FADV_SEQUENTIAL);
+#endif
+            std::vector<uint8_t> scratch(2 * block);
+            size_t got_bytes = 0;
+            while (got_bytes < scratch.size()) {
+                const ssize_t n = pread(warm_fd, scratch.data() + got_bytes,
+                                        scratch.size() - got_bytes, off_t(block + got_bytes));
+                require(n > 0, "buffered pread for PLE warm failed");
+                got_bytes += size_t(n);
+            }
+            close(warm_fd);
+            require(std::memcmp(scratch.data(), ple_expected.data() + block, scratch.size()) == 0,
+                    "buffered pread bytes differ");
+
+            // Confirm pages in [2 MiB, 6 MiB) are now resident via mincore() on the MAP_SHARED mapping.
+            {
+                const auto warm = page_residency(ple_map.addr(), ple_expected.size(), page);
+                for (size_t i = block_pages; i < 3 * block_pages; ++i) {
+                    require(page_is_resident(warm[i]), "buffered pread page was not resident in mincore()");
+                }
+            }
+
+            // Peel tail slice [4 MiB, 6 MiB) via dontneed_fragment: tail must evict to 0 while [2 MiB, 4 MiB) stays resident.
+            dropped = 0;
+            require(ple_map.dontneed_fragment(2 * block, 3 * block, &dropped) && dropped == block,
+                    "tail PLE dontneed_fragment failed");
+            {
+                const auto trimmed = page_residency(ple_map.addr(), ple_expected.size(), page);
+                for (size_t i = block_pages; i < 2 * block_pages; ++i) {
+                    require(page_is_resident(trimmed[i]), "untrimmed prefix PLE page was evicted");
+                }
+                for (size_t i = 2 * block_pages; i < 3 * block_pages; ++i) {
+                    require(!page_is_resident(trimmed[i]), "reclaimed tail PLE page remained resident");
+                }
+            }
+
+            // Drop remaining warmed prefix [2 MiB, 4 MiB) and verify all warmed pages are evicted.
+            dropped = 0;
+            require(ple_map.dontneed_fragment(block, 2 * block, &dropped) && dropped == block,
+                    "remaining PLE dontneed_fragment failed");
+            {
+                const auto empty = page_residency(ple_map.addr(), ple_expected.size(), page);
+                for (size_t i = block_pages; i < 3 * block_pages; ++i) {
+                    require(!page_is_resident(empty[i]), "dropped PLE page remained resident");
+                }
+            }
+            require(std::memcmp(ple_map.addr(), ple_expected.data(), ple_expected.size()) == 0,
+                    "mapped PLE data changed after eviction");
+        }
+
+#if defined(__APPLE__)
         // Verify llama_file direct I/O (F_NOCACHE) reads unaligned spans accurately without populating UBC.
         {
             temporary_file direct_fixture;
@@ -121,7 +239,7 @@ int main() {
             llama_mmap probe_map(&probe_file, 0, false);
             const auto after_direct = page_residency(probe_map.addr(), direct_expected.size(), page);
             for (size_t i = 0; i < 8; ++i) {
-                require((after_direct[i] & MINCORE_INCORE) == 0, "direct I/O read populated UBC page");
+                require(!page_is_resident(after_direct[i]), "direct I/O read populated UBC page");
             }
         }
 
@@ -210,10 +328,11 @@ int main() {
             llama_mmap mt_map(&mt_probe, 0, false);
             const auto after_mt = page_residency(mt_map.addr(), mt_expected.size(), page);
             for (size_t i = 0; i < n_pages; ++i) {
-                require((after_mt[i] & MINCORE_INCORE) == 0, "concurrent direct I/O read populated UBC page");
+                require(!page_is_resident(after_mt[i]), "concurrent direct I/O read populated UBC page");
             }
         }
-        std::puts("PASS mmap dontneed: UBC eviction, boundary pages, unmapped errors and Darwin concurrent direct I/O");
+#endif
+        std::puts("PASS mmap dontneed: page-cache eviction, boundary pages, buffered pread warm/drop, and unmapped errors");
     } catch (const std::exception & error) {
         std::fprintf(stderr, "test-llama-mmap-dontneed: %s\n", error.what());
         return 1;

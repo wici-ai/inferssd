@@ -11,6 +11,7 @@
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
 
+#include <atomic>
 #include <functional>
 #include <map>
 #include <string>
@@ -22,6 +23,8 @@ class llama_batch_allocr;
 
 class llama_io_read_i;
 class llama_io_write_i;
+
+namespace ssd { class ple_warmer; }
 
 // "memory" as in abstract memory for the context
 struct llama_memory_i;
@@ -442,6 +445,8 @@ private:
     bool cpu_sink_cache_batch_decode = false;
     uint32_t cpu_sink_decode_rows = 1; // rows of the largest decode step the decode graph's reserve holds
     std::unique_ptr<llama_ssd_executor_group> cpu_sink_runtime;
+    std::atomic<bool> ssd_sink_pass_active { false };
+    std::unique_ptr<ssd::ple_warmer> ple_warmer;
 
     // an MTP draft step (decode_mtp): the next decode runs the MTP head's block over these hidden states
     bool mtp_draft = false;

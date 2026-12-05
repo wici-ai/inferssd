@@ -10,6 +10,7 @@
 #include "ssd/host-gather.h"
 #include "ssd/dense-homes.h"
 #include "ssd/expert-homes.h"
+#include "ssd/ple-warmer.h"
 #include "ggml-ssd/gpu/shared-memory.h"
 #include "ggml-ssd/place/runtime-policy.h"
 #include "ggml-ssd/platform/file.h"
@@ -758,6 +759,36 @@ llama_context::llama_context(
         // the layers the GPU holds, once the graph is reserved and before the expert caches take their storage
         hold_dense_layers();
 
+        // Register the lowest-priority PLE page-cache warmer alongside the elastic homes
+        // reclaimer so host-arbiter admissions reclaim warm file pages first on both unified
+        // and discrete hosts (for both MoE and dense PLE models).
+        if (!model.ple_regions().empty() && ssd_runtime && ssd_runtime->host) {
+            std::vector<ssd::ple_warmer_region> regions;
+            regions.reserve(model.ple_regions().size());
+            for (const auto & reg : model.ple_regions()) {
+                regions.push_back({ reg.path, reg.offs, reg.bytes });
+            }
+            ple_warmer = std::make_unique<ssd::ple_warmer>(
+                std::move(regions),
+                ssd_runtime->host.get(),
+                [this](size_t region_idx, size_t rel_offs, size_t len) {
+                    return this->model.drop_ple_pages(region_idx, rel_offs, len);
+                },
+                [this](size_t region_idx, uint64_t bytes) {
+                    this->model.set_ple_warmed_bytes(region_idx, bytes);
+                },
+                [this]() noexcept {
+                    return ssd_sink_pass_active.load(std::memory_order_acquire);
+                });
+            const auto reg = ssd_runtime->host->set_page_cache_reclaimer([this](uint64_t bytes) {
+                return ple_warmer && ple_warmer->reclaim(bytes);
+            });
+            if (!reg) {
+                LLAMA_LOG_WARN("%s: could not register PLE page-cache reclaimer: %s\n", __func__, reg.error.c_str());
+                ple_warmer.reset();
+            }
+        }
+
         // Register the unified-memory reclaimer before holding expert layers so host-arbiter
         // admissions (KV growth, prompt compute graphs) can reclaim idle retained compute buffers
         // first, then tail homed expert layers on demand.
@@ -803,6 +834,15 @@ llama_context::llama_context(
             sampling.token_ids_full_vocab[i] = i;
         }
     }
+
+    // Start background PLE warming immediately when no SSD expert cache preload will run;
+    // otherwise ssd_preload() starts it once expert caches have claimed their NVMe & RAM share.
+    if (ple_warmer) {
+        const bool all_experts_homed = model.expert_homes() && model.expert_homes()->all_held();
+        if (all_experts_homed || !cpu_sink_runtime || !cpu_sink_runtime->has_cache()) {
+            ple_warmer->start();
+        }
+    }
 }
 
 llama_context::~llama_context() {
@@ -816,6 +856,12 @@ llama_context::~llama_context() {
     }
     // Graph nodes borrow this context's runtime. Complete their work before
     // releasing expert homes, cache pages, worker threads, and backend API pointers.
+    if (ssd_runtime && ssd_runtime->host) {
+        ssd_runtime->host->clear_page_cache_reclaimer();
+    }
+    if (ple_warmer) {
+        ple_warmer->stop();
+    }
     if (ssd_runtime && ssd_runtime->host) {
         ssd_runtime->host->clear_homes_reclaimer();
     }
@@ -2072,6 +2118,9 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
         hold_dense_layers();
         if (memory->get_generation() != generation || expert_homes_bound) {
             hold_expert_layers(/*reserve_after=*/!cpu_prefill_actual_shape_enabled);
+        }
+        if (memory->get_generation() != generation && ple_warmer) {
+            ple_warmer->resume();
         }
     }
     // Graphs reserved before were sized for the cache's old cells. A prompt's own graph is reserved from the cache as it
@@ -4725,6 +4774,15 @@ std::string llama_dense_stream_meter::end(const ggml_backend_sched_ssd_copy_stat
 }
 
 bool llama_context::ssd_preload() {
+    struct start_ple_warmer_guard {
+        ssd::ple_warmer * warmer;
+        ~start_ple_warmer_guard() {
+            if (warmer) {
+                warmer->start();
+            }
+        }
+    } start_warmer { ple_warmer.get() };
+
     if (!cpu_sink_runtime || !cpu_sink_runtime->has_cache()) {
         return true;
     }
@@ -4743,7 +4801,16 @@ bool llama_context::ssd_preload() {
     }
     sync_cpu_sink_layer_priority();
     std::string error;
-    if (!cpu_sink_runtime->preload(error)) {
+    bool ok = false;
+    {
+        struct scoped_busy {
+            std::atomic<bool> & flag;
+            explicit scoped_busy(std::atomic<bool> & f) noexcept : flag(f) { flag.store(true, std::memory_order_release); }
+            ~scoped_busy() { flag.store(false, std::memory_order_release); }
+        } busy_guard { ssd_sink_pass_active };
+        ok = cpu_sink_runtime->preload(error);
+    }
+    if (!ok) {
         LLAMA_LOG_WARN("%s: SSD expert preload failed: %s\n", __func__, error.c_str());
         return false;
     }
@@ -4880,7 +4947,18 @@ ggml_status llama_context::graph_compute(
 
     // The CPU threads of a graph with sink nodes are the compute participants
     // of their calls; the executor they join exists before the graph runs.
-    if (gf_res_prev && gf_res_prev->get_gf() == gf && !gf_res_prev->cpu_sink_nodes.empty()) {
+    struct scoped_sink_pass {
+        std::atomic<bool> * flag = nullptr;
+        scoped_sink_pass(std::atomic<bool> * f, bool active) noexcept : flag(active ? f : nullptr) {
+            if (flag) { flag->store(true, std::memory_order_release); }
+        }
+        ~scoped_sink_pass() {
+            if (flag) { flag->store(false, std::memory_order_release); }
+        }
+    };
+    const bool has_sink_nodes = gf_res_prev && gf_res_prev->get_gf() == gf && !gf_res_prev->cpu_sink_nodes.empty();
+    const scoped_sink_pass sink_pass_guard(&ssd_sink_pass_active, has_sink_nodes && cpu_sink_runtime != nullptr);
+    if (has_sink_nodes) {
         GGML_ASSERT(cpu_sink_runtime && backend_cpu);
         try {
             sync_cpu_sink_layer_priority();

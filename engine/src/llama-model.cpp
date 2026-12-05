@@ -25,6 +25,7 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-ssd/platform/memory.h"
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
@@ -32,6 +33,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cfloat>
 #include <climits>
@@ -703,6 +705,8 @@ struct llama_model::impl {
     // after ctxs_bufs: its device copies go before the host buffers its matrices return to
     std::unique_ptr<llama_dense_homes> dense_homes;
     std::unique_ptr<llama_expert_homes> expert_homes;
+    std::vector<llama_ple_region> ple_regions;
+    std::unique_ptr<std::atomic<uint64_t>[]> ple_warmed;
 };
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
@@ -9591,6 +9595,53 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         pimpl->expert_homes = std::move(homes);
     }
 
+    if (!ml.ple_lazy_ranges.empty() && !ml.no_alloc) {
+        for (const auto & [file_idx, range] : ml.ple_lazy_ranges) {
+            if (file_idx >= pimpl->mappings.size() || file_idx >= ml.paths.size()) {
+                continue;
+            }
+            const auto & mapping = pimpl->mappings[file_idx];
+            if (!mapping || !mapping->addr()) {
+                continue;
+            }
+            const size_t first = range.first;
+            const size_t last  = range.second;
+            if (first >= last || last > mapping->size()) {
+                continue;
+            }
+            const auto * reg_begin = static_cast<const uint8_t *>(mapping->addr()) + first;
+            const size_t reg_bytes = last - first;
+            const auto * reg_end   = reg_begin + reg_bytes;
+            bool tensor_mapped_here = false;
+            for (const auto & [_, cur] : tensors_by_name) {
+                if (!cur || !cur->data) {
+                    continue;
+                }
+                const auto * p = static_cast<const uint8_t *>(cur->data);
+                if (p >= reg_begin && p < reg_end) {
+                    tensor_mapped_here = true;
+                    break;
+                }
+            }
+            if (!tensor_mapped_here) {
+                continue;
+            }
+            llama_ple_region reg;
+            reg.path     = ml.paths[file_idx];
+            reg.file_idx = file_idx;
+            reg.offs     = first;
+            reg.bytes    = reg_bytes;
+            reg.data     = reg_begin;
+            pimpl->ple_regions.push_back(std::move(reg));
+        }
+        if (!pimpl->ple_regions.empty()) {
+            pimpl->ple_warmed = std::make_unique<std::atomic<uint64_t>[]>(pimpl->ple_regions.size());
+            for (size_t i = 0; i < pimpl->ple_regions.size(); ++i) {
+                pimpl->ple_warmed[i].store(0, std::memory_order_relaxed);
+            }
+        }
+    }
+
     return true;
 }
 
@@ -9600,6 +9651,44 @@ llama_dense_homes * llama_model::dense_homes() const {
 
 llama_expert_homes * llama_model::expert_homes() const {
     return pimpl->expert_homes.get();
+}
+
+const std::vector<llama_ple_region> & llama_model::ple_regions() const {
+    return pimpl->ple_regions;
+}
+
+bool llama_model::drop_ple_pages(size_t region_idx, size_t rel_offs, size_t len) const {
+    if (region_idx >= pimpl->ple_regions.size()) {
+        return false;
+    }
+    const auto & reg = pimpl->ple_regions[region_idx];
+    if (rel_offs > reg.bytes || len > reg.bytes - rel_offs) {
+        return false;
+    }
+    if (len == 0) {
+        return true;
+    }
+    if (reg.file_idx >= pimpl->mappings.size() || !pimpl->mappings[reg.file_idx]) {
+        return false;
+    }
+    const size_t first = reg.offs + rel_offs;
+    const size_t last  = first + len;
+    return pimpl->mappings[reg.file_idx]->dontneed_fragment(first, last);
+}
+
+uint64_t llama_model::ple_warmed_bytes(size_t region_idx) const {
+    if (region_idx >= pimpl->ple_regions.size() || !pimpl->ple_warmed) {
+        return 0;
+    }
+    return pimpl->ple_warmed[region_idx].load(std::memory_order_acquire);
+}
+
+void llama_model::set_ple_warmed_bytes(size_t region_idx, uint64_t bytes) const {
+    if (region_idx >= pimpl->ple_regions.size() || !pimpl->ple_warmed) {
+        return;
+    }
+    const uint64_t clamped = std::min<uint64_t>(bytes, uint64_t(pimpl->ple_regions[region_idx].bytes));
+    pimpl->ple_warmed[region_idx].store(clamped, std::memory_order_release);
 }
 
 std::string llama_model::arch_name() const {
@@ -11176,7 +11265,62 @@ void llama_model::prefetch_ple_rows(const int32_t * rows, size_t count) const {
     }
     if (!mapped) return;
     const size_t row_bytes = ggml_row_size(per_layer_tok_embd->type, per_layer_tok_embd->ne[0]);
-    if (!llama_prefetch_rows(per_layer_tok_embd->data, row_bytes, per_layer_tok_embd->ne[1], rows, count)) {
+    const int64_t n_rows = per_layer_tok_embd->ne[1];
+    if (row_bytes == 0 || n_rows <= 0) return;
+
+    // Skip queuing madvise(MADV_WILLNEED) syscalls for rows whose byte range falls completely
+    // inside the warmed prefix tracked by the background PLE warmer.
+    for (size_t region_idx = 0; region_idx < pimpl->ple_regions.size(); ++region_idx) {
+        const auto & reg = pimpl->ple_regions[region_idx];
+        if (reg.data != per_layer_tok_embd->data || reg.bytes != bytes) {
+            continue;
+        }
+        const uint64_t warmed = ple_warmed_bytes(region_idx);
+        if (warmed > 0) {
+            const size_t page = ssd::platform::page_size();
+            const size_t lead_pad = (page > 0 && (reg.offs % page) != 0) ? (page - (reg.offs % page)) : 0;
+            const uint64_t warm_begin = lead_pad;
+            const uint64_t warm_end   = warm_begin + warmed;
+            if (warm_begin == 0 && warm_end >= bytes) {
+                return;
+            }
+            bool has_cold = false;
+            for (size_t i = 0; i < count; ++i) {
+                const int32_t r = rows[i];
+                if (r < 0 || r >= n_rows) { continue; }
+                const uint64_t r_start = uint64_t(r) * row_bytes;
+                const uint64_t r_end   = r_start + row_bytes;
+                if (r_start < warm_begin || r_end > warm_end) {
+                    has_cold = true;
+                    break;
+                }
+            }
+            if (!has_cold) {
+                return;
+            }
+            std::vector<int32_t> cold_rows;
+            cold_rows.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+                const int32_t r = rows[i];
+                if (r < 0 || r >= n_rows) { continue; }
+                const uint64_t r_start = uint64_t(r) * row_bytes;
+                const uint64_t r_end   = r_start + row_bytes;
+                if (r_start < warm_begin || r_end > warm_end) {
+                    cold_rows.push_back(r);
+                }
+            }
+            if (cold_rows.empty()) {
+                return;
+            }
+            if (!llama_prefetch_rows(per_layer_tok_embd->data, row_bytes, n_rows, cold_rows.data(), cold_rows.size())) {
+                LLAMA_LOG_WARN("PLE exact-page prefetch failed\n");
+            }
+            return;
+        }
+        break;
+    }
+
+    if (!llama_prefetch_rows(per_layer_tok_embd->data, row_bytes, n_rows, rows, count)) {
         LLAMA_LOG_WARN("PLE exact-page prefetch failed\n");
     }
 }

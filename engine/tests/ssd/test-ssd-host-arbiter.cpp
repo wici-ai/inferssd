@@ -2,14 +2,19 @@
 #include "../../ggml/src/ggml-ssd/host/arbiter.h"
 #include "../../ggml/src/ggml-ssd/host/expert-cache.h"
 #include "../../ggml/src/ggml-ssd/host/ledger.h"
+#include "ssd/ple-warmer.h"
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <future>
 #include <iostream>
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <sys/mman.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace ssd::host;
@@ -956,6 +961,355 @@ static void envelope_surplus_terms() {
         "arbiter envelope_surplus: exhausted cgroup limit must return 0");
 }
 
+static void page_cache_reclaimer_step0_and_lifecycle() {
+    // 1. Unified host: Step 0 fires FIRST before tier, cache, and homes for ALL requesters
+    //    (outside, pass, ram_cache, gpu_tier, homes).
+    {
+        machine m; m.limit = 16 * GiB; m.current = 4 * GiB; m.available = 1 * GiB;
+        auto owner = std::make_shared<test_owner>(m.reader());
+        auto c = owner->make_client();
+        c->configure(config(true));
+
+        // page_cache_held does NOT reduce fits() or surplus().
+        const auto baseline = c->measure(0);
+        checked(c->raw->set_page_cache_held(6 * GiB));
+        require(c->state().page_cache_held == 6 * GiB, "page_cache: state did not publish page_cache_held");
+        equal_room(c->measure(0), baseline);
+
+        std::vector<int> order;
+        bool step0_resolves = false;
+        checked(c->raw->set_page_cache_reclaimer([&](uint64_t) {
+            order.push_back(0);
+            checked(c->raw->set_page_cache_held(0));
+            if (step0_resolves) {
+                m.available = 10 * GiB;
+            }
+            return true;
+        }));
+        must_throw([&] { checked(c->raw->set_page_cache_reclaimer([](uint64_t) { return false; })); },
+            "page_cache: duplicate page-cache reclaimer accepted");
+
+        actions reclaim;
+        reclaim.reclaim_tier = [&](uint64_t) { order.push_back(2); return true; };
+        reclaim.reclaim_cache = [&](uint64_t) { order.push_back(3); return true; };
+        c->set_reclaimer(reclaim);
+        checked(c->raw->set_homes_reclaimer([&](uint64_t) { order.push_back(4); return true; }));
+
+        // When Step 0 resolves the shortage, tier/cache/homes are NEVER touched (for all requesters).
+        step0_resolves = true;
+        for (const requester who : {requester::outside, requester::pass, requester::ram_cache,
+                                    requester::gpu_tier, requester::homes}) {
+            order.clear();
+            m.available = 1 * GiB;
+            checked(c->raw->set_page_cache_held(6 * GiB));
+            const uint64_t h = (who == requester::gpu_tier || who == requester::homes) ? 0 : 2 * GiB;
+            const uint64_t d = (who == requester::gpu_tier || who == requester::homes) ? 2 * GiB : 0;
+            auto t = c->take(h, d, who, false, allocation_class::tracked);
+            require(bool(t) && order == std::vector<int>({0}),
+                "page_cache: Step 0 did not resolve shortage without touching higher tiers");
+            t.cancel();
+        }
+
+        // When Step 0 does NOT resolve the shortage, fallback order preserves exact priority.
+        step0_resolves = false;
+        {
+            order.clear(); m.available = 1 * GiB; checked(c->raw->set_page_cache_held(2 * GiB));
+            auto t = c->take(2 * GiB, 0, requester::outside);
+            require(bool(t) && order == std::vector<int>({0, 2, 3, 4}),
+                "page_cache: outside order was not page_cache -> tier -> cache -> homes");
+            t.cancel();
+        }
+        {
+            order.clear(); m.available = 1 * GiB; checked(c->raw->set_page_cache_held(2 * GiB));
+            auto t = c->take(2 * GiB, 0, requester::pass, false, allocation_class::tracked);
+            require(bool(t) && order == std::vector<int>({0, 2, 3, 4}),
+                "page_cache: pass order was not page_cache -> tier -> cache -> homes");
+            t.cancel();
+        }
+        {
+            order.clear(); m.available = 1 * GiB; checked(c->raw->set_page_cache_held(2 * GiB));
+            auto t = c->take(2 * GiB, 0, requester::ram_cache, false, allocation_class::tracked);
+            require(!t && order == std::vector<int>({0, 3}),
+                "page_cache: ram_cache order was not page_cache -> cache");
+        }
+        {
+            order.clear(); m.available = 1 * GiB; checked(c->raw->set_page_cache_held(2 * GiB));
+            auto t = c->take(0, 2 * GiB, requester::gpu_tier, false, allocation_class::tracked);
+            require(!t && order == std::vector<int>({0}),
+                "page_cache: gpu_tier did not run Step 0 only without touching tier/cache/homes");
+        }
+        {
+            order.clear(); m.available = 1 * GiB; checked(c->raw->set_page_cache_held(2 * GiB));
+            auto t = c->take(0, 2 * GiB, requester::homes, false, allocation_class::tracked);
+            require(!t && order == std::vector<int>({0, 2, 3}),
+                "page_cache: homes order was not page_cache -> tier -> cache");
+        }
+    }
+
+    // 2. Discrete host: set_page_cache_held and Step 0 both work on discrete hosts too!
+    {
+        machine dm; dm.limit = 16 * GiB; dm.current = 4 * GiB; dm.available = 1 * GiB;
+        auto owner = std::make_shared<test_owner>(dm.reader());
+        auto d = owner->make_client();
+        d->configure(config(false));
+        checked(d->raw->set_page_cache_held(4 * GiB));
+        require(d->state().page_cache_held == 4 * GiB, "page_cache: discrete context dropped page_cache_held");
+        std::vector<int> order;
+        checked(d->raw->set_page_cache_reclaimer([&](uint64_t) {
+            order.push_back(0);
+            checked(d->raw->set_page_cache_held(0));
+            return true;
+        }));
+        actions reclaim;
+        reclaim.reclaim_cache = [&](uint64_t) { order.push_back(3); return true; };
+        d->set_reclaimer(reclaim);
+        auto t = d->take(2 * GiB, 0, requester::ram_cache, false, allocation_class::tracked);
+        require(!t && order == std::vector<int>({0, 3}),
+            "page_cache: discrete host did not invoke Step 0 before reclaim_cache");
+        order.clear();
+        auto tg = d->take(2 * GiB, 0, requester::gpu_tier, false, allocation_class::tracked);
+        require(!tg && order == std::vector<int>({0}),
+            "page_cache: discrete host gpu_tier did not invoke Step 0");
+    }
+
+    // 3. clear_page_cache_reclaimer() and close() wait for in-flight page_cache_reclaimer runs.
+    {
+        files f; f.limit = 8 * GiB; f.current = 8 * GiB; f.available = 0;
+        auto owner = std::make_shared<test_owner>(f.reader());
+        auto a = owner->make_client(), b = owner->make_client();
+        a->configure(config(true)); b->configure(config(true));
+        std::promise<void> entered, release; auto proceed = release.get_future();
+        checked(a->raw->set_page_cache_reclaimer([&](uint64_t) {
+            entered.set_value();
+            proceed.wait();
+            return false;
+        }));
+        std::atomic<bool> cleared{false};
+        std::thread taker([&] { (void) a->raw->take(1 * GiB, 0, requester::ram_cache); });
+        entered.get_future().wait();
+        (void) b->measure(0); // arbiter mutex must NOT be held during page_cache_reclaimer
+        std::thread clearer([&] { a->raw->clear_page_cache_reclaimer(); cleared = true; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        require(!cleared.load(), "clear_page_cache_reclaimer returned while callback was in flight");
+        release.set_value();
+        taker.join();
+        clearer.join();
+        require(cleared.load(), "clear_page_cache_reclaimer did not finish after callback returned");
+    }
+}
+
+static void page_cache_proactive_trim() {
+    files f;
+    f.limit = 16 * GiB;
+    f.current = 2 * GiB;
+    f.available = 14 * GiB; // floor = 512 MiB -> surplus(0) = 13.5 GiB
+    auto owner = std::make_shared<test_owner>(f.reader());
+    auto c = owner->make_client();
+    c->configure(config(true));
+
+    checked(c->raw->set_page_cache_held(8 * GiB));
+    require(c->measure(0).surplus() == 13 * GiB + 512 * MiB,
+        "proactive_trim: page_cache_held reduced surplus()");
+
+    std::vector<uint64_t> trim_calls;
+    bool higher_reclaim_ran = false;
+    checked(c->raw->set_page_cache_reclaimer([&](uint64_t bytes) {
+        trim_calls.push_back(bytes);
+        // Re-entering arbiter methods proves arbiter::mutex is NOT held during proactive trim.
+        const uint64_t held = c->state().page_cache_held;
+        const uint64_t next = held > bytes ? held - bytes : 0;
+        checked(c->raw->set_page_cache_held(next));
+        checked(c->raw->note_known_memory_change());
+        return true;
+    }));
+    actions higher;
+    higher.reclaim_tier = [&](uint64_t) { higher_reclaim_ran = true; return true; };
+    higher.reclaim_cache = [&](uint64_t) { higher_reclaim_ran = true; return true; };
+    c->set_reclaimer(higher);
+
+    // Fitting take that leaves surplus >= page_cache_held (11.5 GiB >= 8 GiB): no trim!
+    {
+        auto t = c->take(2 * GiB);
+        require(bool(t) && trim_calls.empty() && !higher_reclaim_ran,
+            "proactive_trim: trimmed when surplus still covered page_cache_held");
+        t.cancel();
+    }
+
+    // Fitting take(10 GiB) leaves surplus = 3.5 GiB < 8 GiB -> proactively trims 4.5 GiB!
+    {
+        auto t = c->take(10 * GiB);
+        require(bool(t) && !higher_reclaim_ran, "proactive_trim: fitting take failed or touched higher tiers");
+        require(trim_calls.size() == 1 && trim_calls[0] == 4 * GiB + 512 * MiB,
+            "proactive_trim: take() did not trim exact excess (page_cache_held - surplus)");
+        require(c->state().page_cache_held == 3 * GiB + 512 * MiB,
+            "proactive_trim: page_cache_held not updated after proactive trim");
+        t.cancel();
+    }
+
+    // Fitting make_room(11 GiB) with page_cache_held = 8 GiB leaves surplus = 2.5 GiB -> trims 5.5 GiB!
+    {
+        trim_calls.clear();
+        checked(c->raw->set_page_cache_held(8 * GiB));
+        const auto r = checked(c->raw->make_room(11 * GiB));
+        require(r.fits() && !higher_reclaim_ran, "proactive_trim: make_room failed or touched higher tiers");
+        require(trim_calls.size() == 1 && trim_calls[0] == 5 * GiB + 512 * MiB,
+            "proactive_trim: make_room() did not trim exact excess (page_cache_held - surplus)");
+        require(c->state().page_cache_held == 2 * GiB + 512 * MiB,
+            "proactive_trim: page_cache_held not updated after make_room trim");
+    }
+
+    // take(0) must never measure or trigger proactive trim.
+    {
+        trim_calls.clear();
+        f.available = 2 * GiB;
+        checked(c->raw->set_page_cache_held(8 * GiB));
+        auto z = c->take(0);
+        require(bool(z) && trim_calls.empty(), "proactive_trim: take(0) triggered proactive trim");
+        z.cancel();
+    }
+}
+
+static void ple_warmer_self_accounting_reclaim_and_stop() {
+    const long page_long = sysconf(_SC_PAGESIZE);
+    require(page_long > 0, "ple_warmer: sysconf(_SC_PAGESIZE) failed");
+    const size_t page = size_t(page_long);
+    const size_t total_bytes = 32 * MiB;
+    const size_t n_pages = total_bytes / page;
+
+    char path[64] = "/tmp/test-ple-warmer-XXXXXX";
+    const int fd = mkstemp(path);
+    require(fd >= 0, "ple_warmer: mkstemp failed");
+    struct temp_guard {
+        const char * p;
+        int f;
+        void * map = MAP_FAILED;
+        size_t len = 0;
+        ~temp_guard() {
+            if (map != MAP_FAILED) { munmap(map, len); }
+            if (f >= 0) { close(f); }
+            unlink(p);
+        }
+    } guard{ path, fd, MAP_FAILED, total_bytes };
+
+    std::vector<uint8_t> data(total_bytes);
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = uint8_t((i * 17 + 5) & 0xFF);
+    }
+    size_t written = 0;
+    while (written < data.size()) {
+        const ssize_t n = write(fd, data.data() + written, data.size() - written);
+        require(n > 0, "ple_warmer: fixture write failed");
+        written += size_t(n);
+    }
+    require(fsync(fd) == 0, "ple_warmer: fsync failed");
+
+    void * mapped = mmap(nullptr, total_bytes, PROT_READ, MAP_SHARED, fd, 0);
+    require(mapped != MAP_FAILED, "ple_warmer: mmap failed");
+    guard.map = mapped;
+    require(posix_madvise(mapped, total_bytes, POSIX_MADV_RANDOM) == 0, "ple_warmer: MADV_RANDOM failed");
+    require(madvise(mapped, total_bytes, MADV_DONTNEED) == 0, "ple_warmer: initial MADV_DONTNEED failed");
+    require(posix_fadvise(fd, 0, off_t(total_bytes), POSIX_FADV_DONTNEED) == 0, "ple_warmer: initial FADV_DONTNEED failed");
+
+    auto count_resident = [&](size_t start_page, size_t end_page) -> size_t {
+        std::vector<unsigned char> vec(n_pages, 0);
+        require(mincore(mapped, total_bytes, vec.data()) == 0, "ple_warmer: mincore failed");
+        size_t resident = 0;
+        for (size_t i = start_page; i < end_page; ++i) {
+            if (vec[i] & 1u) { ++resident; }
+        }
+        return resident;
+    };
+    require(count_resident(0, n_pages) == 0, "ple_warmer: fixture did not start cold");
+
+    // Configure arbiter with surplus = 1 GiB + 8 MiB (safety_margin = 1 GiB -> target = 8 MiB).
+    // Note f.available stays invariant as clean file pages are warmed, verifying self-accounting!
+    files f;
+    f.limit = 16 * GiB;
+    f.current = 1 * GiB;
+    f.available = 1 * GiB + 512 * MiB + 8 * MiB; // floor = 512 MiB -> surplus = 1 GiB + 8 MiB
+    auto owner = std::make_shared<test_owner>(f.reader());
+    auto c = owner->make_client();
+    c->configure(config(true));
+
+    std::atomic<uint64_t> model_warmed{0};
+    std::atomic<bool> sink_busy{true};
+
+    ssd::ple_warmer_options opts;
+    opts.chunk_bytes = 2 * MiB;
+    opts.min_target_bytes = 4 * MiB;
+    opts.min_safety_margin_bytes = 1 * GiB;
+    opts.reclaim_cooldown = std::chrono::milliseconds(30);
+    opts.busy_poll_interval = std::chrono::milliseconds(5);
+
+    ssd::ple_warmer warmer(
+        { { path, 0, total_bytes } },
+        c->raw.get(),
+        [&](size_t region_idx, size_t rel_offs, size_t len) {
+            require(region_idx == 0, "ple_warmer: unexpected region_idx");
+            const bool m_ok = madvise(static_cast<uint8_t *>(mapped) + rel_offs, len, MADV_DONTNEED) == 0;
+            const bool f_ok = posix_fadvise(fd, off_t(rel_offs), off_t(len), POSIX_FADV_DONTNEED) == 0;
+            return m_ok && f_ok;
+        },
+        [&](size_t region_idx, uint64_t bytes) {
+            require(region_idx == 0, "ple_warmer: unexpected region_idx in set_warmed");
+            model_warmed.store(bytes, std::memory_order_release);
+        },
+        [&]() { return sink_busy.load(std::memory_order_acquire); },
+        opts);
+
+    checked(c->raw->set_page_cache_reclaimer([&](uint64_t bytes) {
+        return warmer.reclaim(bytes);
+    }));
+
+    // While SSD streaming sink is busy, warmer must defer.
+    warmer.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    require(warmer.warmed_bytes() == 0, "ple_warmer: warmed while busy_fn was true");
+
+    // Release busy flag: self-accounting must stop cleanly at target = surplus - safety_margin = 8 MiB!
+    sink_busy.store(false, std::memory_order_release);
+    require(warmer.wait_idle(std::chrono::seconds(5)), "ple_warmer: did not reach idle");
+    require(warmer.warmed_bytes() == 8 * MiB, "ple_warmer: did not stop at surplus - safety_margin (8 MiB)");
+    require(model_warmed.load(std::memory_order_acquire) == 8 * MiB, "ple_warmer: model_warmed mismatch");
+    require(c->state().page_cache_held == 8 * MiB, "ple_warmer: arbiter page_cache_held mismatch");
+    require(count_resident(0, (8 * MiB) / page) == (8 * MiB) / page,
+        "ple_warmer: warmed prefix pages were not resident in mincore()");
+    // Leave allowance after 8 MiB for Linux POSIX_FADV_SEQUENTIAL kernel readahead (2x read_ahead_kb, up to 8-12 MiB).
+    require(count_resident((20 * MiB) / page, n_pages) == 0,
+        "ple_warmer: unwarmed far tail pages became resident");
+
+    // Trigger proactive trim via arbiter take() leaving surplus = 4 MiB < 8 MiB -> trims 4 MiB tail.
+    {
+        auto t = c->take(1 * GiB + 4 * MiB);
+        require(bool(t), "ple_warmer: fitting take failed");
+        require(warmer.warmed_bytes() == 4 * MiB, "ple_warmer: proactive trim did not peel 4 MiB tail");
+        require(model_warmed.load(std::memory_order_acquire) == 4 * MiB, "ple_warmer: model_warmed after trim mismatch");
+        require(c->state().page_cache_held == 4 * MiB, "ple_warmer: page_cache_held after trim mismatch");
+        require(count_resident(0, (4 * MiB) / page) == (4 * MiB) / page,
+            "ple_warmer: retained 4 MiB prefix was evicted");
+        require(count_resident((4 * MiB) / page, (8 * MiB) / page) == 0,
+            "ple_warmer: reclaimed 4 MiB tail stayed resident in page cache");
+        t.cancel();
+    }
+
+    // Increase surplus so entire 32 MiB fits, wait past cooldown, resume(), and verify full warm.
+    f.available = 1 * GiB + 512 * MiB + total_bytes;
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    warmer.resume();
+    require(warmer.wait_idle(std::chrono::seconds(5)), "ple_warmer: did not complete after resume");
+    require(warmer.warmed_bytes() == total_bytes, "ple_warmer: did not warm entire file after resume");
+    require(c->state().page_cache_held == total_bytes, "ple_warmer: page_cache_held after resume mismatch");
+    require(count_resident(0, n_pages) == n_pages, "ple_warmer: not all pages resident after full warm");
+
+    // Clear reclaimer FIRST, then stop(): verify fast join and clean eviction of all pages!
+    c->raw->clear_page_cache_reclaimer();
+    warmer.stop();
+    require(warmer.warmed_bytes() == 0, "ple_warmer: warmed_bytes non-zero after stop");
+    require(model_warmed.load(std::memory_order_acquire) == 0, "ple_warmer: model_warmed non-zero after stop");
+    require(c->state().page_cache_held == 0, "ple_warmer: page_cache_held non-zero after stop");
+    require(count_resident(0, n_pages) == 0, "ple_warmer: pages stayed resident after stop()");
+}
+
 int main() {
     try {
         serial_equivalence(); holds_and_pending(); races_and_reclaim(); process_reserves_and_rollback();
@@ -963,7 +1317,8 @@ int main() {
         result_errors_and_tracked_allocations(); unified_device_held(); reclaim_order(); needed_allocations();
         pass_while_others_take_memory(); margin_learning(); zero_takes_measure_nothing(); cache_load_at_full_boost();
         discrete_cma_and_boost_oom_guard(); gpus_in_use(); homes_device_held_and_reclaimer();
-        envelope_surplus_terms();
-        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard, the GPUs in use and envelope surplus passed\n";
+        envelope_surplus_terms(); page_cache_reclaimer_step0_and_lifecycle(); page_cache_proactive_trim();
+        ple_warmer_self_accounting_reclaim_and_stop();
+        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard, the GPUs in use, envelope surplus, page-cache Step 0/proactive trim, and PLE warmer passed\n";
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }
