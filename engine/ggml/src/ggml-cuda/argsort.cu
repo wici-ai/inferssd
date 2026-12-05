@@ -1,7 +1,9 @@
 #include "argsort.cuh"
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
+#include <cstdlib>
 
 #ifdef GGML_CUDA_USE_CUB
 #    include <cub/cub.cuh>
@@ -17,7 +19,7 @@ static __global__ void init_indices(int * indices, const int ncols, const int nr
     const int row = blockIdx.y;
 
     if (col < ncols && row < nrows) {
-        indices[row * ncols + col] = col;
+        indices[size_t(row) * ncols + col] = col;
     }
 }
 
@@ -91,8 +93,9 @@ void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
                               const int        nrows,
                               ggml_sort_order  order,
                               cudaStream_t     stream) {
-    ggml_cuda_pool_alloc<int>   temp_indices_alloc(pool, ncols * nrows);
-    ggml_cuda_pool_alloc<float> temp_keys_alloc(pool, ncols * nrows);
+    const size_t n_elems = size_t(ncols) * size_t(nrows);
+    ggml_cuda_pool_alloc<int>   temp_indices_alloc(pool, n_elems);
+    ggml_cuda_pool_alloc<float> temp_keys_alloc(pool, n_elems);
 
     int *   temp_indices = temp_indices_alloc.get();
     float * temp_keys    = temp_keys_alloc.get();
@@ -111,7 +114,7 @@ void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
     const dim3                offset_grid((nrows_offset + block_size - 1) / block_size);
     init_offsets<<<offset_grid, block_size, 0, stream>>>(offset_iterator, ncols, nrows);
 #endif
-    CUDA_CHECK(cudaMemcpyAsync(temp_keys, x, ncols * nrows * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(temp_keys, x, n_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
 
     bool is_capturing = false;
 #ifdef USE_CUDA_GRAPH
@@ -176,7 +179,7 @@ static __global__ void k_argsort_f32_i32(const float * x, int * dst, const int n
         return;
     }
 
-    const float * x_row = x + row * ncols;
+    const float * x_row = x + size_t(row) * ncols;
     extern __shared__ int dst_row[];
 
     // initialize indices
@@ -212,7 +215,7 @@ static __global__ void k_argsort_f32_i32(const float * x, int * dst, const int n
 
     // copy the result to dst without the padding
     if (col < ncols) {
-        dst[row * ncols + col] = dst_row[col];
+        dst[size_t(row) * ncols + col] = dst_row[col];
     }
 }
 
@@ -420,9 +423,13 @@ void argsort_f32_i32_cuda_bitonic_large(ggml_cuda_pool & pool,
     }
 }
 
-size_t argsort_f32_i32_cuda_bitonic_large_pool_size(const int ncols, const int nrows) {
+size_t argsort_f32_i32_cuda_bitonic_large_row_bytes(const int ncols) {
     const int ncols_pad = std::max(BITONIC_LARGE_BLOCK_ELEMS * 2, next_power_of_2(ncols));
-    return ggml_cuda_pool_alloc_size(size_t(ncols_pad) * size_t(nrows) * sizeof(bitonic_pair));
+    return size_t(ncols_pad) * sizeof(bitonic_pair);
+}
+
+size_t argsort_f32_i32_cuda_bitonic_large_pool_size(const int ncols, const int nrows) {
+    return ggml_cuda_pool_alloc_size(argsort_f32_i32_cuda_bitonic_large_row_bytes(ncols) * size_t(nrows));
 }
 #endif  // GGML_CUDA_USE_CUB
 
@@ -453,10 +460,41 @@ void argsort_f32_i32_cuda_bitonic(const float *   x,
     }
 }
 
+static size_t argsort_max_scratch_bytes() {
+    static const size_t max_bytes = []() -> size_t {
+        constexpr size_t default_bytes = size_t(128) << 20; // 128 MiB
+        const char * env = std::getenv("GGML_CUDA_TOP_K_MAX_BYTES");
+        if (env && env[0] != '\0') {
+            char * end = nullptr;
+            const unsigned long long val = std::strtoull(env, &end, 10);
+            if (end != env && *end == '\0' && val > 0) {
+                return (size_t) val;
+            }
+        }
+        return default_bytes;
+    }();
+    return max_bytes;
+}
+
+static int64_t argsort_large_chunk_rows(const int64_t ncols, const int64_t nrows) {
+    const size_t max_bytes = argsort_max_scratch_bytes();
+#ifdef GGML_CUDA_USE_CUB
+    // temp_indices (4B) + temp_keys (4B) + CUB segmented/radix scratch (~12B) per element.
+    const size_t  per_row_est = size_t(ncols) * 20;
+    const int64_t max_by_mem  = std::max<int64_t>(1, (int64_t) (max_bytes / std::max<size_t>(per_row_est, 1)));
+    const int64_t max_by_grid = std::min<int64_t>(65535, std::max<int64_t>(1, INT_MAX / ncols));
+    return std::min<int64_t>(nrows, std::min<int64_t>(max_by_mem, max_by_grid));
+#else
+    const size_t  row_bytes  = argsort_f32_i32_cuda_bitonic_large_row_bytes((int) ncols);
+    const int64_t max_by_mem = std::max<int64_t>(1, (int64_t) (max_bytes / std::max<size_t>(row_bytes, 1)));
+    return std::min<int64_t>(nrows, std::min<int64_t>(max_by_mem, INT_MAX));
+#endif
+}
+
 void ggml_cuda_op_argsort(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const float * src0_d = (const float *)src0->data;
-    float * dst_d = (float *)dst->data;
+    int * dst_d = (int *)dst->data;
     cudaStream_t stream = ctx.stream();
 
     GGML_ASSERT(src0->type == GGML_TYPE_F32);
@@ -465,45 +503,52 @@ void ggml_cuda_op_argsort(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const int64_t ncols = src0->ne[0];
     const int64_t nrows = ggml_nrows(src0);
+    if (ncols <= 0 || nrows <= 0) {
+        return;
+    }
 
     enum ggml_sort_order order = (enum ggml_sort_order) dst->op_params[0];
 
+    const size_t max_shared_mem = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
+    const bool   use_large      = ncols > 1024 || size_t(next_power_of_2((int) ncols)) * sizeof(int) > max_shared_mem;
+
+    if (use_large) {
+        ggml_cuda_pool & pool       = ctx.pool();
+        const int64_t    chunk_rows = argsort_large_chunk_rows(ncols, nrows);
+        for (int64_t row0 = 0; row0 < nrows; row0 += chunk_rows) {
+            const int n = (int) std::min<int64_t>(chunk_rows, nrows - row0);
 #ifdef GGML_CUDA_USE_CUB
-    const int    ncols_pad      = next_power_of_2(ncols);
-    const size_t shared_mem     = ncols_pad * sizeof(int);
-    const size_t max_shared_mem = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
-
-    if (shared_mem > max_shared_mem || ncols > 1024) {
-        ggml_cuda_pool & pool = ctx.pool();
-        argsort_f32_i32_cuda_cub(pool, src0_d, (int *) dst_d, ncols, nrows, order, stream);
-    } else {
-        argsort_f32_i32_cuda_bitonic(src0_d, (int *) dst_d, ncols, nrows, order, stream);
-    }
+            argsort_f32_i32_cuda_cub(pool, src0_d + row0 * ncols, dst_d + row0 * ncols, (int) ncols, n, order, stream);
 #else
-    const int    ncols_pad      = next_power_of_2(ncols);
-    const size_t shared_mem     = ncols_pad * sizeof(int);
-    const size_t max_shared_mem = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
-
-    if (shared_mem > max_shared_mem || ncols > 1024) {
-        ggml_cuda_pool & pool = ctx.pool();
-        argsort_f32_i32_cuda_bitonic_large(pool, src0_d, (int *) dst_d, ncols, nrows, ncols, order, stream);
-    } else {
-        argsort_f32_i32_cuda_bitonic(src0_d, (int *) dst_d, ncols, nrows, order, stream);
-    }
+            argsort_f32_i32_cuda_bitonic_large(pool, src0_d + row0 * ncols, dst_d + row0 * ncols, (int) ncols, n, (int) ncols, order, stream);
 #endif
+        }
+    } else {
+        argsort_f32_i32_cuda_bitonic(src0_d, dst_d, (int) ncols, (int) nrows, order, stream);
+    }
 }
 
 size_t ggml_cuda_op_argsort_pool_size(const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const int64_t ncols = src0->ne[0];
     const int64_t nrows = ggml_nrows(src0);
-    const size_t  shared_mem     = next_power_of_2(ncols) * sizeof(int);
-    const size_t  max_shared_mem = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
-    if (shared_mem > max_shared_mem || ncols > 1024) {
+    if (ncols <= 0 || nrows <= 0) {
+        return 0;
+    }
+    const size_t max_shared_mem = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
+    const bool   use_large      = ncols > 1024 || size_t(next_power_of_2((int) ncols)) * sizeof(int) > max_shared_mem;
+    if (use_large) {
+        const int64_t chunk_rows = argsort_large_chunk_rows(ncols, nrows);
 #ifdef GGML_CUDA_USE_CUB
-        return argsort_f32_i32_cuda_cub_pool_size(ncols, nrows, (enum ggml_sort_order) dst->op_params[0]);
+        const enum ggml_sort_order order = (enum ggml_sort_order) dst->op_params[0];
+        size_t size = argsort_f32_i32_cuda_cub_pool_size((int) ncols, (int) chunk_rows, order);
+        const int64_t tail_rows = nrows % chunk_rows;
+        if (tail_rows > 0) {
+            size = std::max(size, argsort_f32_i32_cuda_cub_pool_size((int) ncols, (int) tail_rows, order));
+        }
+        return size;
 #else
-        return argsort_f32_i32_cuda_bitonic_large_pool_size(ncols, nrows);
+        return argsort_f32_i32_cuda_bitonic_large_pool_size((int) ncols, (int) chunk_rows);
 #endif
     }
     return 0;

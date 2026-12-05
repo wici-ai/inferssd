@@ -712,18 +712,63 @@ ggml_tensor * llm_build_deepseek41::build_attention_tail(
     return out;
 }
 
-// Queries per indexer tile. The scores hold n_comp x n_idx_head f32 per query twice (the product and
-// its permuted copy). Size tiles for the largest compressed width in the current reserve horizon,
-// so the reserve graph also covers shorter contexts in the same phase.
-static int64_t dsv41_indexer_tile_tokens(int64_t n_comp, int64_t n_idx_head, int64_t n_tokens) {
-    constexpr int64_t budget = int64_t(256) << 20;
-    const int64_t per_token = 2*n_comp*n_idx_head*int64_t(sizeof(float));
-    const int64_t fit = budget/std::max<int64_t>(per_token, 1);
+// Queries per indexer tile. The unfused path holds n_comp x n_idx_head f32 per query twice (the
+// product and its permuted copy); the fused path holds the [n_comp, n_tile] f32 score matrix
+// alongside its per-tile mask and top-k scratch. Size tiles for the largest compressed width in the
+// current reserve horizon, so the reserve graph also covers shorter contexts in the same phase.
+static int64_t dsv41_indexer_tile_tokens(int64_t n_comp, int64_t n_idx_head, int64_t n_tokens, bool fused) {
+    const int64_t budget    = fused ? (int64_t(64) << 20) : (int64_t(256) << 20);
+    const int64_t per_token = fused
+            ? n_comp * int64_t(sizeof(float))
+            : 2 * n_comp * n_idx_head * int64_t(sizeof(float));
+    const int64_t fit = budget / std::max<int64_t>(per_token, 1);
     if (fit >= n_tokens) {
         return n_tokens;
     }
     // whole multiples of 64 keep every tile on the same matmul path as a full ubatch
-    return std::min<int64_t>(n_tokens, std::max<int64_t>(64, fit/64*64));
+    return std::min<int64_t>(n_tokens, std::max<int64_t>(64, fit / 64 * 64));
+}
+
+static int64_t dsv41_indexer_max_comp(int64_t n_comp, int64_t n_comp_capacity, int64_t ratio, int64_t n_ctx_reserve) {
+    const int64_t max_comp = GGML_PAD((n_ctx_reserve + ratio - 1) / ratio, 256);
+    return std::max<int64_t>(n_comp, std::min<int64_t>(n_comp_capacity, max_comp));
+}
+
+// Streaming binary-tree concatenation along dim 1: keeps O(N log M) total copy work instead of
+// O(N * M) linear growth while expanding each merge immediately so dead intermediates are freed.
+static void dsv41_concat_tree_push(
+        ggml_context * ctx0,
+        ggml_cgraph  * gf,
+        std::vector<ggml_tensor *> & tree,
+        ggml_tensor  * tile) {
+    ggml_tensor * cur = tile;
+    for (size_t lvl = 0; ; ++lvl) {
+        if (lvl == tree.size()) {
+            tree.push_back(cur);
+            return;
+        }
+        if (tree[lvl] == nullptr) {
+            tree[lvl] = cur;
+            return;
+        }
+        cur = ggml_concat(ctx0, tree[lvl], cur, 1);
+        ggml_build_forward_expand(gf, cur);
+        tree[lvl] = nullptr;
+    }
+}
+
+static ggml_tensor * dsv41_concat_tree_finish(
+        ggml_context * ctx0,
+        ggml_cgraph  * gf,
+        const std::vector<ggml_tensor *> & tree) {
+    ggml_tensor * out = nullptr;
+    for (ggml_tensor * node : tree) {
+        if (node != nullptr) {
+            out = out ? ggml_concat(ctx0, node, out, 1) : node;
+            ggml_build_forward_expand(gf, out);
+        }
+    }
+    return out;
 }
 
 // Score this layer's queries against the shared index keys and open the best compressed positions
@@ -807,14 +852,31 @@ ggml_tensor * llm_build_deepseek41::build_indexer_mask(
         return std::pair<ggml_tensor *, ggml_tensor *>{ q4, w4 };
     };
 
-    // Use fused lightning_indexer when supported by the layer's device; it avoids materializing
-    // the [n_comp, n_idx_head, nt] intermediate, so query tiling is unnecessary.
-    ggml_tensor * mask_f16_full = inp_comp.kq_mask->type == GGML_TYPE_F16
-            ? inp_comp.kq_mask
-            : ggml_cast(ctx0, inp_comp.kq_mask, GGML_TYPE_F16);
-    auto [probe_q, probe_w] = make_4d(idx_q, idx_w);
-    ggml_tensor * fused_probe = ggml_lightning_indexer(ctx0, probe_q, idx_k, probe_w, mask_f16_full);
-    const bool fused_indexer = ggml_backend_dev_supports_op(model.dev_layer(il), fused_probe);
+    const int64_t ratio       = hparams.dsv4_compress_ratios[il];
+    const int64_t n_comp_tile = dsv41_indexer_max_comp(n_comp, n_comp_capacity, ratio, n_ctx_reserve);
+    const int64_t n_tile_fused = n_stream == 1
+            ? dsv41_indexer_tile_tokens(n_comp_tile, n_idx_head, nt, /*fused=*/true)
+            : nt;
+
+    // Probe fused lightning_indexer support on a scratch stack context with the tile shape so no
+    // unused full-context mask/score tensors linger in ctx0 and Vulkan span limits match tiled ops.
+    bool fused_indexer = false;
+    {
+        alignas(GGML_MEM_ALIGN) char buf[8 * 1024];
+        ggml_init_params p = { sizeof(buf), buf, true };
+        ggml_context * pctx = ggml_init(p);
+        const int64_t n_probe_tps = n_tile_fused / n_stream;
+        ggml_tensor * pq      = ggml_new_tensor_4d(pctx, idx_q->type, idx_q->ne[0], idx_q->ne[1], n_probe_tps, n_stream);
+        ggml_tensor * pk_full = ggml_new_tensor_4d(pctx, idx_k->type, idx_k->ne[0], idx_k->ne[1], n_comp_capacity, n_stream);
+        ggml_tensor * pk      = ggml_view_4d(pctx, pk_full,
+                pk_full->ne[0], pk_full->ne[1], n_comp, pk_full->ne[3],
+                pk_full->nb[1], pk_full->nb[2], pk_full->nb[3], 0);
+        ggml_tensor * pw      = ggml_new_tensor_4d(pctx, idx_w->type, idx_w->ne[0], n_probe_tps, 1, n_stream);
+        ggml_tensor * pm      = ggml_new_tensor_4d(pctx, GGML_TYPE_F16, n_comp, n_probe_tps, 1, n_stream);
+        ggml_tensor * pop     = ggml_lightning_indexer(pctx, pq, pk, pw, pm);
+        fused_indexer = ggml_backend_dev_supports_op(model.dev_layer(il), pop);
+        ggml_free(pctx);
+    }
 
     // the best n_top_k compressed positions for the queries in q (rows of w, mask)
     auto score_top_k = [&](ggml_tensor * q, ggml_tensor * w, ggml_tensor * mask, int64_t i0) {
@@ -835,9 +897,7 @@ ggml_tensor * llm_build_deepseek41::build_indexer_mask(
                 score = ggml_add(ctx0, raw, mask);
             } else {
                 ggml_tensor * mask_f16 = mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16);
-                score = (i0 == 0 && mask == inp_comp.kq_mask)
-                        ? fused_probe
-                        : ggml_lightning_indexer(ctx0, q, idx_k, w, mask_f16);
+                score = ggml_lightning_indexer(ctx0, q, idx_k, w, mask_f16);
             }
             cb(score, "idx_score", il);
         } else {
@@ -884,11 +944,8 @@ ggml_tensor * llm_build_deepseek41::build_indexer_mask(
         return top_k;
     };
 
-    const int64_t ratio = hparams.dsv4_compress_ratios[il];
-    const int64_t max_comp = GGML_PAD((n_ctx_reserve + ratio - 1)/ratio, 256);
-    const int64_t n_comp_tile = std::max<int64_t>(n_comp, std::min<int64_t>(n_comp_capacity, max_comp));
-    const int64_t n_tile = (!fused_indexer && n_stream == 1)
-            ? dsv41_indexer_tile_tokens(n_comp_tile, n_idx_head, nt)
+    const int64_t n_tile = n_stream == 1
+            ? (fused_indexer ? n_tile_fused : dsv41_indexer_tile_tokens(n_comp_tile, n_idx_head, nt, /*fused=*/false))
             : nt;
     // the source's scores are complete once its last tile is scheduled; its readers take the candidates from here
     auto pick_candidates = [&]() {
@@ -917,8 +974,12 @@ ggml_tensor * llm_build_deepseek41::build_indexer_mask(
         return result;
     }
 
-    ggml_tensor * kq_mask = inp_comp.kq_mask;
-    ggml_tensor * out = nullptr;
+    // Materialize the compact [nt] visibility counts on the layer's device once so each tile builds
+    // its own [n_comp, n] row mask via ggml_row_mask and the full [n_comp, nt] inp_comp.kq_mask is
+    // never referenced in gf or allocated in VRAM.
+    ggml_tensor * kq_visible = inp_comp.kq_visible ? ggml_cont(ctx0, inp_comp.kq_visible) : nullptr;
+    ggml_tensor * kq_mask    = inp_comp.kq_mask;
+    std::vector<ggml_tensor *> out_tree;
     for (int64_t i0 = 0; i0 < nt; i0 += n_tile) {
         const int64_t n = std::min(n_tile, nt - i0);
 
@@ -926,8 +987,14 @@ ggml_tensor * llm_build_deepseek41::build_indexer_mask(
                 idx_q->nb[1], idx_q->nb[2], i0*idx_q->nb[2]);
         ggml_tensor * w = ggml_view_2d(ctx0, idx_w, idx_w->ne[0], n,
                 idx_w->nb[1], i0*idx_w->nb[1]);
-        ggml_tensor * mask = ggml_view_4d(ctx0, kq_mask, kq_mask->ne[0], n, 1, 1,
-                kq_mask->nb[1], n*kq_mask->nb[1], n*kq_mask->nb[1], i0*kq_mask->nb[1]);
+        ggml_tensor * mask = nullptr;
+        if (kq_visible) {
+            ggml_tensor * vis_slice = ggml_view_1d(ctx0, kq_visible, n, i0*kq_visible->nb[0]);
+            mask = ggml_row_mask(ctx0, vis_slice, kq_mask->type, n_comp, 1);
+        } else {
+            mask = ggml_view_4d(ctx0, kq_mask, kq_mask->ne[0], n, 1, 1,
+                    kq_mask->nb[1], n*kq_mask->nb[1], n*kq_mask->nb[1], i0*kq_mask->nb[1]);
+        }
 
         ggml_tensor * top_k = score_top_k(q, w, mask, i0);
         ggml_tensor * tile  = nullptr;
@@ -941,13 +1008,12 @@ ggml_tensor * llm_build_deepseek41::build_indexer_mask(
         } else {
             tile = build_top_k_mask(mask, top_k, "comp_top_k_mask", il);
         }
-        out = out ? ggml_concat(ctx0, out, tile, 1) : tile;
-        if (candidate && il == DSV41_CANDIDATE_SOURCE) {
-            // finish this tile before the next one starts, so that one tile's scores are live at a time
-            ggml_build_forward_expand(gf, out);
-        }
+        // finish this tile before the next one starts, so only one tile's mask/scores/top-k are live
+        ggml_build_forward_expand(gf, tile);
+        dsv41_concat_tree_push(ctx0, gf, out_tree, tile);
     }
 
+    ggml_tensor * out = dsv41_concat_tree_finish(ctx0, gf, out_tree);
     pick_candidates();
     return out;
 }
@@ -1227,15 +1293,18 @@ llm_build_deepseek41::llm_build_deepseek41(const llama_model & model, const llm_
             const int64_t n_top_k  = std::min<int64_t>(n_comp, (int64_t) hparams.indexer_top_k);
             const int64_t n_idx    = n_top_k + n_raw_max;
 
-            // Check that the source layer's device supports ggml_top_k_idx.
+            // Check that the source layer's device supports ggml_top_k_idx on the tiled shape.
+            const int64_t n_probe_tps = n_stream == 1
+                    ? dsv41_indexer_tile_tokens(n_comp, hparams.indexer_n_head, n_tps, /*fused=*/true)
+                    : n_tps;
             bool ok = false;
             {
                 alignas(GGML_MEM_ALIGN) char buf[8 * 1024];
                 ggml_init_params p = { sizeof(buf), buf, true };
                 ggml_context * pctx = ggml_init(p);
-                ggml_tensor * p_topk = ggml_new_tensor_4d(pctx, GGML_TYPE_I32, n_top_k, n_tps, 1, n_stream);
-                ggml_tensor * p_mask = ggml_new_tensor_4d(pctx, inp_comp.kq_mask->type, n_comp, n_tps, 1, n_stream);
-                ggml_tensor * p_raw  = ggml_new_tensor_4d(pctx, GGML_TYPE_I32, n_raw_max, n_tps, 1, n_stream);
+                ggml_tensor * p_topk = ggml_new_tensor_4d(pctx, GGML_TYPE_I32, n_top_k, n_probe_tps, 1, n_stream);
+                ggml_tensor * p_mask = ggml_new_tensor_4d(pctx, inp_comp.kq_mask->type, n_comp, n_probe_tps, 1, n_stream);
+                ggml_tensor * p_raw  = ggml_new_tensor_4d(pctx, GGML_TYPE_I32, n_raw_max, n_probe_tps, 1, n_stream);
                 ggml_tensor * p_op   = ggml_top_k_idx(pctx, p_topk, p_mask, nullptr, nullptr, p_raw, (int32_t) n_comp, (int32_t) n_raw);
                 ok = ggml_backend_dev_supports_op(model.dev_layer(il), p_op);
                 ggml_free(pctx);

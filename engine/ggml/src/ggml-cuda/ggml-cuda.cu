@@ -6782,7 +6782,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             {
                 const ggml_type src0_type = op->src[0]->type;
                 return src0_type == op->src[1]->type && src0_type == op->type &&
-                       (src0_type == GGML_TYPE_F32 || src0_type == GGML_TYPE_F16);
+                       (src0_type == GGML_TYPE_F32 || src0_type == GGML_TYPE_F16 || src0_type == GGML_TYPE_I32);
             } break;
         case GGML_OP_CONV_TRANSPOSE_1D:
             {

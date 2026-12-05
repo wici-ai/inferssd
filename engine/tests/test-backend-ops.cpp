@@ -4937,28 +4937,32 @@ struct test_row_mask : public test_case {
     const int64_t width;
     const int64_t rows;
     const int64_t streams;
+    const int64_t view_offset;
     ggml_tensor * visible = nullptr;
 
-    test_row_mask(ggml_type type, int64_t width, int64_t rows, int64_t streams)
-        : type(type), width(width), rows(rows), streams(streams) {}
+    test_row_mask(ggml_type type, int64_t width, int64_t rows, int64_t streams, int64_t view_offset = 0)
+        : type(type), width(width), rows(rows), streams(streams), view_offset(view_offset) {}
 
     std::string vars() override {
-        return VARS_TO_STR4(type, width, rows, streams);
+        return VARS_TO_STR5(type, width, rows, streams, view_offset);
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        visible = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows);
+        visible = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows + view_offset);
         ggml_set_input(visible);
         ggml_set_name(visible, "n_visible");
-        ggml_tensor * out = ggml_row_mask(ctx, visible, type, width, streams);
+        ggml_tensor * vis_in = view_offset > 0
+                ? ggml_view_1d(ctx, visible, rows, view_offset * visible->nb[0])
+                : visible;
+        ggml_tensor * out = ggml_row_mask(ctx, vis_in, type, width, streams);
         ggml_set_name(out, "out");
         return out;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
         test_case::initialize_tensors(ctx);
-        std::vector<int32_t> counts(rows);
-        for (int64_t row = 0; row < rows; ++row) {
+        std::vector<int32_t> counts(rows + view_offset);
+        for (int64_t row = 0; row < rows + view_offset; ++row) {
             counts[row] = row % 5 == 0 ? -1 :
                           row % 5 == 1 ? 0 :
                           row % 5 == 2 ? width/2 :
@@ -4970,10 +4974,11 @@ struct test_row_mask : public test_case {
     double err(const float * a, const float * b, size_t n) override {
         if (n == (size_t) (rows*width)) {
             for (int64_t row = 0; row < rows; ++row) {
-                const int32_t count = row % 5 == 0 ? -1 :
-                                      row % 5 == 1 ? 0 :
-                                      row % 5 == 2 ? width/2 :
-                                      row % 5 == 3 ? width : width + 1;
+                const int64_t idx = row + view_offset;
+                const int32_t count = idx % 5 == 0 ? -1 :
+                                      idx % 5 == 1 ? 0 :
+                                      idx % 5 == 2 ? width/2 :
+                                      idx % 5 == 3 ? width : width + 1;
                 for (int64_t col = 0; col < width; ++col) {
                     const float expected = col < count ? 0.0f : -INFINITY;
                     if (a[row*width + col] != expected || b[row*width + col] != expected) {
@@ -9574,6 +9579,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // a compressed cache's width at long contexts: rows of many 256-thread threadgroups, the last one part-full
         test_cases.emplace_back(new test_row_mask(type, 16389, 5, 1));
         test_cases.emplace_back(new test_row_mask(type, 4100,  4, 2));
+        // non-aligned 1D view slice (per-tile indexer row mask)
+        test_cases.emplace_back(new test_row_mask(type, 257,   12, 1, 7));
+        test_cases.emplace_back(new test_row_mask(type, 16389, 5,  1, 7));
     }
 
 #if 0
@@ -9778,6 +9786,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {2, 8, 8192, 1}, order)); // bailingmoe2 (group selection)
         test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {2048, 512, 1, 1}, order)); // test CUDA dispatching to radix sort for nrows > = 1 in graph mode
     }
+    // Multi-chunk row-batched ARGSORT (exceeds 128 MiB pool budget on CUDA CUB, including tail_rows == 1)
+    test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {32781, 205, 1, 1}, GGML_SORT_ORDER_DESC));
 
     for (int n = 1; n < 5; ++n) {
         for (int k = 1; k <= n; ++k) {
@@ -9815,6 +9825,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {4096, 8, 1, 1}, 2048, true));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {4107, 4, 1, 1}, 2048));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {8192, 4, 1, 1}, 2048));
+    // Multi-chunk row-batched TOP_K shapes (exceeds 128 MiB pool budget on CUDA CUB & ROCm bitonic_large,
+    // including non-pow2 ncols and tail_rows == 1 transitions).
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {65549,  86, 1, 1},   64));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {65549, 129, 1, 1},   64));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {32781, 257, 1, 1}, 2048));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 4096, 256, 1, 1}, 2048, true));
 
     // exhaustive top_k tests
     //for (int i = 1; i < 9999; ++i) {

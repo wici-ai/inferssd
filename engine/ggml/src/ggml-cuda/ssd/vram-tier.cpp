@@ -1220,6 +1220,14 @@ struct tier {
         if(decode && !decode_growth_done && !unified)grow_decode_locked();
         else {
             size_t free_bytes=0,total=0;cuda_check(cudaSetDevice(device));mem_info(&free_bytes,&total);
+            // Demand-driven OOM reclaims during prefill graph reservation can land right at zero free VRAM,
+            // leaving no room for driver allocations (first-use kernel/module loads, kernargs) once the
+            // reclaimer is disarmed. Restore the low watermark margin before prefill compute begins.
+            if(!decode && !unified && watermark && quiescent()){
+                const size_t headroom=std::max(watermark_low_mib,elastic_safety_mib)<<20;
+                while(free_bytes<headroom && blocks.size()>1 && free_last_block("prefill_headroom",false))
+                    mem_info(&free_bytes,&total);
+            }
             std::fprintf(stderr,"[ssd_vram_elastic] event=prefill_disarmed generation=%llu policy=%s free_before=%zu free_after=%zu slots_before=%zu slots_after=%zu actual_reactive_blocks=%llu base_blocks_reclaimed=%llu allocation_retries=%llu blocks=%zu\n",
                 (unsigned long long)phase_generation,elastic_demand_reclaim?"demand":"base",phase_free_before,free_bytes,
                 phase_slots_before,slot_locations.size(),(unsigned long long)(reactive_blocks-phase_reactive_start),

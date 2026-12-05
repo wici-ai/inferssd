@@ -411,6 +411,55 @@ llm_build_qwen4exp::llm_graph_input_kpool * llm_build_qwen4exp::build_inp_kpool(
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
 
+// Queries per QSA indexer tile. The fused path holds the [n_pool, n_tile] f32 score matrix
+// (plus top-k scratch); the unfused path holds [n_pool, n_idx_h * n_tile] f32.
+static int64_t qwen4exp_qsa_tile_tokens(int64_t n_pool, int64_t n_idx_h, int64_t n_tokens, bool fused) {
+    const int64_t budget    = fused ? (int64_t(64) << 20) : (int64_t(128) << 20);
+    const int64_t per_token = n_pool * (fused ? int64_t(sizeof(float)) : n_idx_h * int64_t(sizeof(float)));
+    const int64_t fit       = budget / std::max<int64_t>(per_token, 1);
+    if (fit >= n_tokens) {
+        return n_tokens;
+    }
+    return std::min<int64_t>(n_tokens, std::max<int64_t>(64, fit / 64 * 64));
+}
+
+// Streaming binary-tree concatenation along dim 1: keeps O(N log M) total copy work instead of
+// O(N * M) linear growth while expanding each merge immediately so dead intermediates are freed.
+static void qwen4exp_concat_tree_push(
+        ggml_context * ctx0,
+        ggml_cgraph  * gf,
+        std::vector<ggml_tensor *> & tree,
+        ggml_tensor  * tile) {
+    ggml_tensor * cur = tile;
+    for (size_t lvl = 0; ; ++lvl) {
+        if (lvl == tree.size()) {
+            tree.push_back(cur);
+            return;
+        }
+        if (tree[lvl] == nullptr) {
+            tree[lvl] = cur;
+            return;
+        }
+        cur = ggml_concat(ctx0, tree[lvl], cur, 1);
+        ggml_build_forward_expand(gf, cur);
+        tree[lvl] = nullptr;
+    }
+}
+
+static ggml_tensor * qwen4exp_concat_tree_finish(
+        ggml_context * ctx0,
+        ggml_cgraph  * gf,
+        const std::vector<ggml_tensor *> & tree) {
+    ggml_tensor * out = nullptr;
+    for (ggml_tensor * node : tree) {
+        if (node != nullptr) {
+            out = out ? ggml_concat(ctx0, node, out, 1) : node;
+            ggml_build_forward_expand(gf, out);
+        }
+    }
+    return out;
+}
+
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail
 // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
 ggml_tensor * llm_build_qwen4exp::build_qsa_sel(
@@ -476,112 +525,196 @@ ggml_tensor * llm_build_qwen4exp::build_qsa_sel(
             ext_factor, attn_factor, beta_fast, beta_slow);
     cb(q, "indexer_q", il);
 
-    // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
-    // which is the lightning indexer with every head weight set to that scale
-    const float kq_scale = 1.0f/sqrtf((float) idx_dim);
-    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), kq_scale);
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
-    if (!fused_supported(score, il)) {
-        // one product for all heads, then the weighted heads are summed as slices, so nothing is transposed
-        ggml_tensor * kq = ggml_mul_mat(ctx0,
-                ggml_reshape_2d(ctx0, pooled, idx_dim, n_pool),
-                ggml_reshape_2d(ctx0, q, idx_dim, n_idx_h*n_tokens)); // [n_pool, n_idx_h*n_tokens]
-        kq = ggml_scale(ctx0, ggml_relu(ctx0, kq), kq_scale);
-        kq = ggml_reshape_3d(ctx0, kq, n_pool, n_idx_h, n_tokens);
-
-        score = nullptr;
-        for (int64_t h = 0; h < n_idx_h; ++h) {
-            ggml_tensor * slice = ggml_view_2d(ctx0, kq, n_pool, n_tokens, kq->nb[2], h*kq->nb[1]);
-            score = score ? ggml_add(ctx0, score, slice) : ggml_cont(ctx0, slice);
-        }
-        score = ggml_add(ctx0, score, ggml_cast(ctx0, inp_kpool->pool_mask, GGML_TYPE_F32));
-    }
-    cb(score, "indexer_score", il);
-
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
-    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
-    cb(top_k, "indexer_top_k", il);
 
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
     // keep the cells of the live picked pools and the tail, -inf elsewhere
     // all retained cells are in the token's sequence, so the kq_mask is not needed
-    GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+    const int64_t n_tail = inp_kpool->tail_idxs->ne[0];
+    GGML_ASSERT(kpool*n_top_pool + n_tail == inp_kpool->n_sel);
 
+    const int64_t n_kv     = inp_kpool->n_kv;
     const int64_t n_stream = mctx_hyb->get_n_stream();
     const ggml_type type_k = mctx_hyb->get_attn()->get_k(ctx0, il)->type;
     const ggml_type type_v = mctx_hyb->get_attn()->get_v(ctx0, il)->type;
-    if (can_use_fa_sparse_idx(model.dev_layer(il),
-            hparams.n_embd_head_k(), hparams.n_embd_head_v(),
-            n_tokens/n_stream, inp_kpool->n_kv,
-            hparams.n_head(il), hparams.n_head_kv(il), n_stream,
-            inp_kpool->n_sel, type_k, type_v, false)) {
-        ggml_tensor * sel_idx = ggml_top_k_idx(
-                ctx0, top_k, nullptr, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
-                (int32_t) inp_kpool->n_kv, 0); // [n_sel, n_tokens] I32
-        if (fused_supported(sel_idx, il)) {
-            cb(sel_idx, "indexer_sel", il);
-            return sel_idx;
-        }
+
+    // Size tiles against the cache's pool capacity so graph reserve covers runtime ubatches in the same phase.
+    const int64_t n_pool_tile  = std::max<int64_t>(n_pool, n_kv / kpool);
+    const int64_t n_tile_fused = qwen4exp_qsa_tile_tokens(n_pool_tile, n_idx_h, n_tokens, /*fused=*/true);
+
+    // Probe fused lightning_indexer on a scratch stack context with the tile shape.
+    bool fused_indexer = false;
+    {
+        alignas(GGML_MEM_ALIGN) char buf[8 * 1024];
+        ggml_init_params p = { sizeof(buf), buf, true };
+        ggml_context * pctx = ggml_init(p);
+        ggml_tensor * pq  = ggml_new_tensor_3d(pctx, q->type, idx_dim, n_idx_h, n_tile_fused);
+        ggml_tensor * pk  = ggml_new_tensor_3d(pctx, pooled->type, idx_dim, 1, n_pool);
+        ggml_tensor * pw  = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, n_idx_h, n_tile_fused);
+        ggml_tensor * pm  = ggml_new_tensor_2d(pctx, inp_kpool->pool_mask->type, n_pool, n_tile_fused);
+        ggml_tensor * pop = ggml_lightning_indexer(pctx, pq, pk, pw, pm);
+        fused_indexer = fused_supported(pop, il);
+        ggml_free(pctx);
     }
 
-    ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
-    ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
-    if (fused_supported(sel, il)) {
+    const int64_t n_tile = fused_indexer
+            ? n_tile_fused
+            : qwen4exp_qsa_tile_tokens(n_pool_tile, n_idx_h, n_tokens, /*fused=*/false);
+
+    // Probe direct sparse index output and fused dense mask on the tile shape.
+    bool use_sparse_idx = false;
+    if (can_use_fa_sparse_idx(model.dev_layer(il),
+            hparams.n_embd_head_k(), hparams.n_embd_head_v(),
+            n_tokens/n_stream, n_kv,
+            hparams.n_head(il), hparams.n_head_kv(il), n_stream,
+            inp_kpool->n_sel, type_k, type_v, false)) {
+        alignas(GGML_MEM_ALIGN) char buf[8 * 1024];
+        ggml_init_params p = { sizeof(buf), buf, true };
+        ggml_context * pctx = ggml_init(p);
+        ggml_tensor * p_topk  = ggml_new_tensor_2d(pctx, GGML_TYPE_I32, n_top_pool, n_tile);
+        ggml_tensor * p_score = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, n_pool, n_tile);
+        ggml_tensor * p_pidxs = ggml_new_tensor_2d(pctx, GGML_TYPE_I32, kpool, n_pool);
+        ggml_tensor * p_tail  = ggml_new_tensor_2d(pctx, GGML_TYPE_I32, n_tail, n_tile);
+        ggml_tensor * p_op    = ggml_top_k_idx(pctx, p_topk, nullptr, p_score, p_pidxs, p_tail, (int32_t) n_kv, 0);
+        use_sparse_idx = fused_supported(p_op, il);
+        ggml_free(pctx);
+    }
+
+    bool use_fused_mask = false;
+    if (!use_sparse_idx) {
+        alignas(GGML_MEM_ALIGN) char buf[8 * 1024];
+        ggml_init_params p = { sizeof(buf), buf, true };
+        ggml_context * pctx = ggml_init(p);
+        ggml_tensor * p_keep  = ggml_new_tensor_1d(pctx, type_mask, n_kv);
+        ggml_tensor * p_topk  = ggml_new_tensor_2d(pctx, GGML_TYPE_I32, n_top_pool, n_tile);
+        ggml_tensor * p_score = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, n_pool, n_tile);
+        ggml_tensor * p_pidxs = ggml_new_tensor_2d(pctx, GGML_TYPE_I32, kpool, n_pool);
+        ggml_tensor * p_tail  = ggml_new_tensor_2d(pctx, GGML_TYPE_I32, n_tail, n_tile);
+        ggml_tensor * p_op    = ggml_top_k_mask(pctx, p_keep, p_topk, p_score, p_pidxs, p_tail);
+        use_fused_mask = fused_supported(p_op, il);
+        ggml_free(pctx);
+    }
+
+    // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+    // which is the lightning indexer with every head weight set to that scale
+    const float kq_scale = 1.0f/sqrtf((float) idx_dim);
+    ggml_tensor * keep = (!use_sparse_idx && use_fused_mask)
+            ? ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, n_kv), 0.0f)
+            : nullptr;
+
+    auto build_tile = [&](ggml_tensor * q_in, ggml_tensor * mask_in, ggml_tensor * pool_idxs_in, ggml_tensor * tail_in) -> ggml_tensor * {
+        const int64_t n = q_in->ne[2];
+        ggml_tensor * score = nullptr;
+        if (fused_indexer) {
+            ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n), kq_scale);
+            score = ggml_lightning_indexer(ctx0, q_in, pooled, weights, mask_in); // [n_pool, n]
+        } else {
+            // one product for all heads, then the weighted heads are summed as slices, so nothing is transposed
+            ggml_tensor * kq = ggml_mul_mat(ctx0,
+                    ggml_reshape_2d(ctx0, pooled, idx_dim, n_pool),
+                    ggml_reshape_2d(ctx0, q_in, idx_dim, n_idx_h*n)); // [n_pool, n_idx_h*n]
+            kq = ggml_scale(ctx0, ggml_relu(ctx0, kq), kq_scale);
+            kq = ggml_reshape_3d(ctx0, kq, n_pool, n_idx_h, n);
+
+            for (int64_t h = 0; h < n_idx_h; ++h) {
+                ggml_tensor * slice = ggml_view_2d(ctx0, kq, n_pool, n, kq->nb[2], h*kq->nb[1]);
+                score = score ? ggml_add(ctx0, score, slice) : ggml_cont(ctx0, slice);
+            }
+            score = ggml_add(ctx0, score, ggml_cast(ctx0, mask_in, GGML_TYPE_F32));
+        }
+        cb(score, "indexer_score", il);
+
+        ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n], unordered
+        cb(top_k, "indexer_top_k", il);
+
+        if (use_sparse_idx) {
+            return ggml_top_k_idx(
+                    ctx0, top_k, nullptr, score, pool_idxs_in, tail_in,
+                    (int32_t) n_kv, 0); // [n_sel, n] I32
+        }
+
+        if (use_fused_mask) {
+            return ggml_top_k_mask(ctx0, keep, top_k, score, pool_idxs_in, tail_in); // [n_kv, n]
+        }
+
+        // the top blocks, then the incomplete tail with n_kv for missing cells
+        ggml_tensor * sel_idx = ggml_get_rows(ctx0, pool_idxs_in,
+                ggml_reshape_1d(ctx0, top_k, n_top_pool*n)); // [kpool, n_top_pool*n]
+        sel_idx = ggml_reshape_2d(ctx0, sel_idx, kpool*n_top_pool, n);
+        sel_idx = ggml_concat(ctx0, sel_idx, tail_in, 0);
+        const int64_t n_sel = sel_idx->ne[0];
+        GGML_ASSERT(n_sel == inp_kpool->n_sel);
+
+        ggml_build_forward_expand(gf, sel_idx);
+
+        // scatter zeros for the selected cells into an all -inf row, each dead slot into its own dump row n_kv + slot
+        // seeding from the score keeps the scatter storage on the layer's device
+        ggml_tensor * seed = ggml_view_1d(ctx0, score, 1, 0);
+
+        ggml_tensor * mask_all = ggml_fill(ctx0, type_mask == GGML_TYPE_F32 ? seed : ggml_cast(ctx0, seed, type_mask), -INFINITY);
+        mask_all = ggml_repeat_4d(ctx0, mask_all, 1, n_kv + n_sel, n, 1);
+        mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_kv + n_sel, n);
+
+        // the scattered values stay f32, set_rows converts them to the mask type
+        ggml_tensor * zeros = ggml_fill(ctx0, seed, 0.0f);
+        zeros = ggml_repeat_4d(ctx0, zeros, 1, n_sel, n, 1);
+        zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n);
+
+        // live slots address disjoint cells, but padded pools and missing tail cells share the n_kv sentinel, and
+        // top_k fills a short selection with invisible pools that can overlap the tail, so the scatter would write
+        // some cells from several threads: map every dead slot to its own dump row, idx = dump + live*(idx - dump)
+        // a picked pool is live when visible: a visible score is a rectified sum >= 0, an invisible one is -inf
+        ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n), top_k); // [1, n_top_pool, n]
+        ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
+        live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n, 1), kpool*n_top_pool, n);
+        // a tail cell is live unless it is the n_kv sentinel
+        ggml_tensor * live_tail = ggml_cast(ctx0, tail_in, GGML_TYPE_F32);
+        live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_tail, -1.0f, (float) n_kv), 0.0f, 1.0f);
+        ggml_tensor * live = ggml_concat(ctx0, live_pool, live_tail, 0); // [n_sel, n]
+
+        // dump rows n_kv + slot as a cumulative sum: the meta backend cannot split an arange, which has no source
+        ggml_tensor * dump  = ggml_scale_bias(ctx0, ggml_cumsum(ctx0, ggml_fill(ctx0, live, 1.0f)), 1.0f, (float) (n_kv - 1));
+        ggml_tensor * idx_f = ggml_cast(ctx0, sel_idx, GGML_TYPE_F32);
+        idx_f   = ggml_add(ctx0, ggml_mul(ctx0, ggml_sub(ctx0, idx_f, dump), live), dump);
+        sel_idx = ggml_cast(ctx0, idx_f, GGML_TYPE_I32);
+
+        ggml_tensor * sel = ggml_set_rows(ctx0, mask_all, zeros, ggml_reshape_3d(ctx0, sel_idx, n_sel, n, 1));
+
+        sel = ggml_view_2d(ctx0, sel, n_kv, n, sel->nb[2], 0);
+        sel = ggml_cont(ctx0, sel);
+        return sel;
+    };
+
+    if (n_tile >= n_tokens) {
+        ggml_tensor * sel = build_tile(q, inp_kpool->pool_mask, inp_kpool->pool_idxs, inp_kpool->tail_idxs);
         cb(sel, "indexer_sel", il);
         return sel;
     }
 
-    // the top blocks, then the incomplete tail with n_kv for missing cells
-    ggml_tensor * sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
-            ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens)); // [kpool, n_top_pool*n_tokens]
-    sel_idx = ggml_reshape_2d(ctx0, sel_idx, kpool*n_top_pool, n_tokens);
-    sel_idx = ggml_concat(ctx0, sel_idx, inp_kpool->tail_idxs, 0);
-    const int64_t n_sel = sel_idx->ne[0];
-    GGML_ASSERT(n_sel == inp_kpool->n_sel);
+    // Bring compact [kpool, n_pool] pool_idxs to the layer's device once so every op inside a tile
+    // references at most one foreign host input slice (mask_tile or tail_tile).
+    ggml_tensor * pool_idxs = ggml_cont(ctx0, inp_kpool->pool_idxs);
+    std::vector<ggml_tensor *> sel_tree;
+    for (int64_t i0 = 0; i0 < n_tokens; i0 += n_tile) {
+        const int64_t n = std::min(n_tile, n_tokens - i0);
 
-    ggml_build_forward_expand(gf, sel_idx);
+        ggml_tensor * q_tile    = ggml_view_3d(ctx0, q, idx_dim, n_idx_h, n,
+                q->nb[1], q->nb[2], i0*q->nb[2]);
+        ggml_tensor * mask_tile = ggml_view_2d(ctx0, inp_kpool->pool_mask, n_pool, n,
+                inp_kpool->pool_mask->nb[1], i0*inp_kpool->pool_mask->nb[1]);
+        ggml_tensor * tail_tile = ggml_view_2d(ctx0, inp_kpool->tail_idxs, n_tail, n,
+                inp_kpool->tail_idxs->nb[1], i0*inp_kpool->tail_idxs->nb[1]);
 
-    // scatter zeros for the selected cells into an all -inf row, each dead slot into its own dump row n_kv + slot
-    // seeding from the score keeps the scatter storage on the layer's device
-    const int64_t n_kv = inp_kpool->n_kv;
+        ggml_tensor * tile = build_tile(q_tile, mask_tile, pool_idxs, tail_tile);
+        // finish this tile before the next one starts, so only one tile's score/top-k scratch is live
+        ggml_build_forward_expand(gf, tile);
+        qwen4exp_concat_tree_push(ctx0, gf, sel_tree, tile);
+    }
 
-    ggml_tensor * seed = ggml_view_1d(ctx0, score, 1, 0);
-
-    ggml_tensor * mask_all = ggml_fill(ctx0, type_mask == GGML_TYPE_F32 ? seed : ggml_cast(ctx0, seed, type_mask), -INFINITY);
-    mask_all = ggml_repeat_4d(ctx0, mask_all, 1, n_kv + n_sel, n_tokens, 1);
-    mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_kv + n_sel, n_tokens);
-
-    // the scattered values stay f32, set_rows converts them to the mask type
-    ggml_tensor * zeros = ggml_fill(ctx0, seed, 0.0f);
-    zeros = ggml_repeat_4d(ctx0, zeros, 1, n_sel, n_tokens, 1);
-    zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n_tokens);
-
-    // live slots address disjoint cells, but padded pools and missing tail cells share the n_kv sentinel, and
-    // top_k fills a short selection with invisible pools that can overlap the tail, so the scatter would write
-    // some cells from several threads: map every dead slot to its own dump row, idx = dump + live*(idx - dump)
-    // a picked pool is live when visible: a visible score is a rectified sum >= 0, an invisible one is -inf
-    ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]
-    ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
-    live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
-    // a tail cell is live unless it is the n_kv sentinel
-    ggml_tensor * live_tail = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);
-    live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_tail, -1.0f, (float) n_kv), 0.0f, 1.0f);
-    ggml_tensor * live = ggml_concat(ctx0, live_pool, live_tail, 0); // [n_sel, n_tokens]
-
-    // dump rows n_kv + slot as a cumulative sum: the meta backend cannot split an arange, which has no source
-    ggml_tensor * dump  = ggml_scale_bias(ctx0, ggml_cumsum(ctx0, ggml_fill(ctx0, live, 1.0f)), 1.0f, (float) (n_kv - 1));
-    ggml_tensor * idx_f = ggml_cast(ctx0, sel_idx, GGML_TYPE_F32);
-    idx_f   = ggml_add(ctx0, ggml_mul(ctx0, ggml_sub(ctx0, idx_f, dump), live), dump);
-    sel_idx = ggml_cast(ctx0, idx_f, GGML_TYPE_I32);
-
-    sel = ggml_set_rows(ctx0, mask_all, zeros, ggml_reshape_3d(ctx0, sel_idx, n_sel, n_tokens, 1));
-
-    sel = ggml_view_2d(ctx0, sel, n_kv, n_tokens, sel->nb[2], 0);
-    sel = ggml_cont(ctx0, sel);
+    ggml_tensor * sel = qwen4exp_concat_tree_finish(ctx0, gf, sel_tree);
     cb(sel, "indexer_sel", il);
-
     return sel;
 }
 
