@@ -18,7 +18,10 @@ int main() {
     ggml_time_init();
     try {
     int checks = 0;
-    auto require = [&](bool ok) { ++checks; if (!ok) throw std::runtime_error("cache lease assertion"); };
+    auto require = [&](bool ok) {
+        ++checks;
+        if (!ok) { throw std::runtime_error("cache lease assertion #" + std::to_string(checks)); }
+    };
     const std::string path = test_resources::temp_file("ssd-cache-lease");
     const int fd = ssd::platform::open_buffered(path.c_str()); require(fd >= 0);
     ssd::host::expert_cache_options configuration;
@@ -203,6 +206,96 @@ int main() {
         d.configure(2 * 12288 + 2 * 24576 + 24575, ids, 2, 4, reads, 16, true);
         require(d.geometry(1) && d.entries.size() == 5 && d.layers[0].count == 3 && d.layers[1].count == 2 &&
                 d.stats.capacity_bytes == 3 * 12288 + 2 * 24576);
+    }
+    {
+        // Shared-arena page_tables() and slot_page_tables() accuracy:
+        // a 32 GiB contiguous arena must estimate ~64 MiB on 4 KiB pages (~16 MiB on 16 KiB pages),
+        // never charging all upper page-table levels per individual slot (~1.46 GiB overcount).
+        sink_cache c(configuration);
+        const uint64_t arena_bytes = 32ull * 1024 * 1024 * 1024;
+        const uint64_t ptes_per_page = c.page_size / sizeof(uint64_t);
+        const uint64_t expected_leaf = sink_cache::ceil_div(arena_bytes, c.page_size * ptes_per_page) * c.page_size;
+        const uint64_t pt = c.page_tables(arena_bytes);
+        require(pt >= expected_leaf && pt <= expected_leaf + (expected_leaf / 64) + 16 * c.page_size);
+        const uint64_t slot_sz = 3355443ull; // ~3.2 MiB expert slot
+        const uint64_t per_slot = c.slot_page_tables(c.slot_payload_bytes(slot_sz));
+        const uint64_t sum_10k = 10000ull * per_slot;
+        require(per_slot > 0 && sum_10k < pt * 2 && c.slot_cost(slot_sz) < c.slot_payload_bytes(slot_sz) + (slot_sz / 100));
+    }
+    {
+        // Homed-layer exclusion: when layers 0..39 are natively homed on GPU, 100% of cache
+        // capacity concentrates on unheld layer 40; evicting layer 39 automatically re-enables
+        // layer 39 and rebalances enabled slots without dropping the arena.
+        ssd::host::expert_cache_options uniform = configuration;
+        uniform.cache_allocation = "uniform";
+        uniform.cache_keep = true;
+        uniform.cache_partial_reclaim = true;
+        sink_cache c(uniform);
+        const int n_layers = 41;
+        std::vector<int32_t> layer_ids(n_layers);
+        std::vector<uint64_t> layer_reads(size_t(n_layers) * 3, c.page_size);
+        for (int i = 0; i < n_layers; ++i) { layer_ids[size_t(i)] = i; }
+        c.configure(sink_cache::auto_budget, layer_ids.data(), n_layers, 16, layer_reads.data(), 64, true);
+        std::vector<int32_t> homed40(40);
+        for (int i = 0; i < 40; ++i) { homed40[size_t(i)] = i; }
+        c.set_homed_layers(homed40.data(), homed40.size());
+        require(c.active_layers() == 1 && c.active_slot_limit() == 16);
+        const auto assigned = c.assign(12);
+        for (int i = 0; i < 40; ++i) { require(assigned[size_t(i)] == 0); }
+        require(assigned[40] == 12);
+
+        // Manually build a room-sized layout (16 virtual slots per layer) and test enable_to / shrink_to / rebalance.
+        c.entries.resize(size_t(n_layers) * 16);
+        for (int i = 0; i < n_layers; ++i) {
+            c.layers[size_t(i)].begin = size_t(i) * 16;
+            c.layers[size_t(i)].count = 16;
+            for (size_t k = 0; k < 16; ++k) {
+                c.entries[size_t(i) * 16 + k].layer_index = size_t(i);
+            }
+        }
+        lay_out(c, 3 * c.page_size, c.page_size);
+        c.enable_to(12);
+        require(c.enabled_slots() == 12);
+        for (int i = 0; i < 40; ++i) {
+            for (size_t k = 0; k < 16; ++k) { require(!c.entries[size_t(i) * 16 + k].enabled); }
+        }
+        size_t l40_enabled = 0;
+        for (size_t k = 0; k < 16; ++k) { l40_enabled += c.entries[40 * 16 + k].enabled; }
+        require(l40_enabled == 12);
+
+        // Evict layer 39 from homes -> layers 39 & 40 both active, 12 enabled slots rebalance to 6 + 6.
+        std::vector<int32_t> homed39(39);
+        for (int i = 0; i < 39; ++i) { homed39[size_t(i)] = i; }
+        c.set_homed_layers(homed39.data(), homed39.size());
+        require(c.active_layers() == 2 && c.enabled_slots() == 12);
+        size_t l39_enabled = 0; l40_enabled = 0;
+        for (size_t k = 0; k < 16; ++k) {
+            l39_enabled += c.entries[39 * 16 + k].enabled;
+            l40_enabled += c.entries[40 * 16 + k].enabled;
+        }
+        require(l39_enabled == 6 && l40_enabled == 6);
+
+        // Shrink to 8 -> 4 + 4 across active layers 39 & 40, still 0 on homed 0..38.
+        require(c.shrink_to(8, true, "test_homed", false) == 8);
+        l39_enabled = 0; l40_enabled = 0;
+        for (size_t k = 0; k < 16; ++k) {
+            l39_enabled += c.entries[39 * 16 + k].enabled;
+            l40_enabled += c.entries[40 * 16 + k].enabled;
+        }
+        require(l39_enabled == 4 && l40_enabled == 4);
+
+        // Re-home layer 39 -> layer 39 slots disabled cleanly, layer 40 untouched.
+        c.set_homed_layers(homed40.data(), homed40.size());
+        l39_enabled = 0; l40_enabled = 0;
+        for (size_t k = 0; k < 16; ++k) {
+            l39_enabled += c.entries[39 * 16 + k].enabled;
+            l40_enabled += c.entries[40 * 16 + k].enabled;
+        }
+        require(l39_enabled == 0 && l40_enabled == 4 && c.enabled_slots() == 4);
+
+        // Home all 41 layers -> 0 active layers, 0 enabled slots.
+        c.set_homed_layers(layer_ids.data(), layer_ids.size());
+        require(c.active_layers() == 0 && c.active_slot_limit() == 0 && c.enabled_slots() == 0);
     }
     ssd::platform::close_fd(fd); test_resources::remove_file(path); std::printf("CACHE_LEASE_PASS assertions=%d payload_allocated=0\n",checks); return 0;
 } catch (const std::exception & e) { std::fprintf(stderr,"CACHE_LEASE_FAIL: %s\n",e.what()); return 1; } }

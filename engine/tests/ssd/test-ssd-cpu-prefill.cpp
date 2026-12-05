@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <climits>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -741,6 +742,26 @@ static void cache_retention_tests(fixture_inputs & inputs, int threads, int dept
         const test_layout::shrunk_role shrunk(expert1_up);
         fail_case(inputs, "retain_short_read_releases", f, retained, one_token(f, { 1 }, { 1 }), -1, -1, true);
     }
+    {
+        // C-API homed-layer exclusion: marking layer 1 homed concentrates all 4 slots on unheld layer 2;
+        // clearing homed layers restores uniform 2+2 slots across both layers.
+        char error[512] = {};
+        configure_cache(retained, 4 * unit, { 1, 2 }, 4);
+        const int32_t homed[] = { 1 };
+        require(ssd_cpu_sink_cache_configure(retained.sink.get(), 0, homed, 1, INT_MIN, error, sizeof(error)), error);
+        const auto four = one_token(f, { 1, 2, 3, 4 }, { .25f, .25f, .25f, .25f });
+        begin_decode(retained, 2, 1);
+        decode_cache_case(inputs, "homed_excl_layer2_fill4", f, retained, 2, four, 0, 4);
+        begin_decode(retained, 2, 2);
+        decode_cache_case(inputs, "homed_excl_layer2_hit4", f, retained, 2, four, 4, 0);
+        // Clearing homed layers resets non-room-sized geometry so uniform 2+2 resumes across {1, 2}.
+        require(ssd_cpu_sink_cache_configure(retained.sink.get(), 0, nullptr, 0, INT_MIN, error, sizeof(error)), error);
+        begin_decode(retained, 3, 1);
+        decode_cache_case(inputs, "homed_excl_cleared_layer1_fill2", f, retained, 1,
+            one_token(f, { 1, 2 }, { .5f, .5f }), 0, 2);
+        decode_cache_case(inputs, "homed_excl_cleared_layer2_fill2", f, retained, 2,
+            one_token(f, { 3, 4 }, { .5f, .5f }), 0, 2);
+    }
     std::printf("CACHE_RETAIN_PREFILL_BIT_EXACT_OK tokens=1,25,64 ring=%d\n", depth);
 }
 
@@ -983,6 +1004,85 @@ static void cache_prefill_read_tests(fixture_inputs & inputs, int threads, int d
         std::printf("COALESCED_HOST_IMPORT_OK regs=%llu unregs=%llu ram_covered=%llu\n",
             (unsigned long long) mock.cache_regs, (unsigned long long) mock.cache_unregs,
             (unsigned long long) mock.ram_covered);
+
+        // Persistent host imports (Metal-style, including NNLS-clamped host_call_us == 0 with real
+        // host_expert_us = 25 us): normal prompt tail reserve_pass(4) after reserve_pass(32) must NOT
+        // wipe persistent slot registrations, while explicit release_host_imports (reserve_pass(0))
+        // must release them without evicting RAM cache slots.
+        mock_import_state pmock;
+        pmock.min_cache_bytes = size_t(unit);
+        active_mock = &pmock;
+        static const ssd_vram_host_api persistent_host_api = { 3, sizeof(ssd_vram_host_api),
+            [](void *) { return 0; },
+            [](void *, const ssd_vram_host_job *, int, int * a, char *, size_t) { if (a) { *a = 0; } return 0; },
+            [](void *, double * r, double * h) { *r = 0.0; *h = 25.0; },
+            host_api.register_host,
+            host_api.unregister_host,
+            [](void *, ssd_vram_host_costs * c) {
+                *c = {};
+                c->vector_tokens = 1;
+                c->in_place = 1;
+                c->in_place_only = 1;
+                c->host_call_us = 0.0; // NNLS-clamped 0 must still be recognized as persistent
+                c->host_expert_us = 25.0;
+            } };
+        static const ssd::gpu::provider_v1 pprovider = { 2, sizeof(ssd::gpu::provider_v1), &api, nullptr, nullptr,
+            &prefill_api, &elastic_api, nullptr, &persistent_host_api, nullptr, &settings_api, &testing_api, nullptr,
+            [](int) { return true; }, [](ggml_backend_t) { return 0; },
+            [](ggml_backend_t, const ssd::runtime_services *, char *, size_t) noexcept { return true; },
+            [](ggml_backend_t) -> void * { return nullptr; } };
+        fixture_inputs plocal = inputs;
+        plocal.set("ready_first", "1");
+        plocal.set("vram_budget", "1");
+        plocal.set("vram_prefill", "1");
+        ssd::runtime_services pservices;
+        pservices.gpu = &pprovider;
+        pservices.gpu_device = 0;
+        plocal.set_runtime_services(pservices);
+        {
+            executor pe(plocal, f, threads, depth);
+            char error[512] = {};
+            const std::vector<int32_t> layers = { 1, 2 };
+            require(ssd_cpu_sink_cache_configure(pe.sink.get(), 8 * unit, layers.data(), int(layers.size()), 4,
+                    error, sizeof(error)), std::string("persistent cache configure: ") + error);
+            begin_decode(pe, 10, 1);
+            decode_cache_case(plocal, "persistent_seed_layer1", f, pe, 1, seed, 0, 4);
+
+            auto grp = synthetic_batch(f, 32, 4);
+            for (int t = 0; t < 32; ++t) {
+                for (int s = 0; s < 4; ++s) {
+                    grp.ids[size_t(t) * 4 + size_t(s)] = s + 1;
+                    grp.weights[size_t(t) * 4 + size_t(s)] = 0.25f;
+                }
+            }
+            tensors meta(f, 1);
+            std::vector<float> out(size_t(grp.tokens) * f.latent, 0.0f);
+            ssd_cpu_prefill_stats pst = {};
+            require(ssd_cpu_sink_vram_reserve_pass(pe.sink.get(), 32, error, sizeof(error)), error);
+            require(ssd_cpu_prefill_run(pe.prefill.get(), meta.layer, grp.x.data(), grp.ids.data(), grp.weights.data(),
+                    grp.slots, grp.tokens, 4, 25, out.data(), &pst, error, sizeof(error)),
+                    std::string("persistent prefill pass 1: ") + error);
+            require(pmock.cache_regs == 4 && pmock.cache_unregs == 0,
+                    "persistent backend did not register 4 individual cache slots");
+
+            // Normal smaller prompt tail batch (4 tokens after 32): MUST keep persistent imports intact!
+            require(ssd_cpu_sink_vram_reserve_pass(pe.sink.get(), 4, error, sizeof(error)), error);
+            require(pmock.cache_unregs == 0,
+                    "normal smaller tail reserve_pass spuriously wiped persistent host imports");
+
+            // Explicit shrinking-refit release (tokens == 0): releases host imports without evicting RAM cache!
+            const auto snap_before = cache_snapshot(pe.sink.get());
+            require(ssd_cpu_sink_vram_reserve_pass(pe.sink.get(), 0, error, sizeof(error)), error);
+            const auto snap_after = cache_snapshot(pe.sink.get());
+            require(pmock.cache_unregs == 4 && snap_after.valid_bytes == snap_before.valid_bytes &&
+                    snap_after.committed_bytes == snap_before.committed_bytes,
+                    "explicit release_host_imports must unregister slots without evicting RAM cache");
+        }
+        require(pmock.cache_regs == pmock.cache_unregs && pmock.active.empty(),
+                "persistent teardown leaked an imported host slot");
+        active_mock = nullptr;
+        std::printf("PERSISTENT_HOST_IMPORT_OK regs=%llu unregs=%llu\n",
+            (unsigned long long) pmock.cache_regs, (unsigned long long) pmock.cache_unregs);
     }
     std::printf("CACHE_PREFILL_READ_ONLY_OK hits=2 misses=2 lease_error_recovery=1\n");
 }
