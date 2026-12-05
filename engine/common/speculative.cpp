@@ -954,36 +954,39 @@ struct common_speculative_state_eagle3 : public common_speculative_state {
 };
 
 bool common_speculative_mtp_step(llama_context * ctx, llama_batch & batch, std::vector<float> & h, llama_token token,
-        llama_pos pos, llama_seq_id seq_id, llama_token & best, double & p, bool need_prob) {
+        llama_pos pos, llama_seq_id seq_id, llama_token & best, double & p,
+        bool need_prob, bool need_h_next) {
     common_batch_clear(batch);
     common_batch_add(batch, token, pos, { seq_id }, true);
-    if (llama_decode_mtp(ctx, batch, h.data()) != 0) {
-        LOG_WRN("%s: the MTP draft step at position %d failed\n", __func__, pos);
-        return false;
-    }
-
-    // greedy: the most likely token, and (when requested) how sure the head is of it
-    const float * logits = llama_get_logits_ith(ctx, 0);
-    const float * h_next = llama_get_embeddings_nextn_ith(ctx, 0);
-    if (logits == nullptr || h_next == nullptr) {
-        return false;
-    }
-    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
-    if (n_vocab <= 0) {
-        return false;
-    }
-    int32_t best_id = 0;
-    float   best_v  = logits[0];
-    for (int32_t t = 1; t < n_vocab; ++t) {
-        if (logits[t] > best_v) {
-            best_v  = logits[t];
-            best_id = t;
-        }
-    }
-    best = (llama_token) best_id;
     if (!need_prob) {
+        if (llama_decode_mtp_argmax(ctx, batch, h.data(), &best) != 0) {
+            LOG_WRN("%s: the MTP draft step at position %d failed\n", __func__, pos);
+            return false;
+        }
         p = 1.0;
     } else {
+        if (llama_decode_mtp(ctx, batch, h.data()) != 0) {
+            LOG_WRN("%s: the MTP draft step at position %d failed\n", __func__, pos);
+            return false;
+        }
+        // greedy: the most likely token, and how sure the head is of it
+        const float * logits = llama_get_logits_ith(ctx, 0);
+        if (logits == nullptr) {
+            return false;
+        }
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        if (n_vocab <= 0) {
+            return false;
+        }
+        int32_t best_id = 0;
+        float   best_v  = logits[0];
+        for (int32_t t = 1; t < n_vocab; ++t) {
+            if (logits[t] > best_v) {
+                best_v  = logits[t];
+                best_id = t;
+            }
+        }
+        best = (llama_token) best_id;
         // Single-precision expf accumulated in double; skip the negligible tail (< exp(-25) ≈ 1.4e-11)
         // to avoid redundant transcendental evaluations across large vocabularies.
         double sum = 0.0;
@@ -995,7 +998,13 @@ bool common_speculative_mtp_step(llama_context * ctx, llama_batch & batch, std::
         }
         p = sum > 0.0 ? 1.0 / sum : 0.0;
     }
-    h.assign(h_next, h_next + h.size());
+    if (need_h_next) {
+        const float * h_next = llama_get_embeddings_nextn_ith(ctx, 0);
+        if (h_next == nullptr) {
+            return false;
+        }
+        h.assign(h_next, h_next + h.size());
+    }
     return true;
 }
 
@@ -1085,11 +1094,12 @@ struct common_speculative_state_draft_mtp : public common_speculative_state {
         for (int32_t k = 0; k < params.draft.n_max; ++k) {
             // greedy; only compute softmax when an explicit p_min can gate drafting step k + 1.
             // Once step k has run, always keep its token and only use p < p_min to stop step k + 1.
-            const bool need_prob = p_min > 0.0f && k + 1 < params.draft.n_max;
+            const bool need_h_next = k + 1 < params.draft.n_max;
+            const bool need_prob   = p_min > 0.0f && need_h_next;
             const int32_t n_reused_before = track_reuse ? llama_perf_context(ctx).n_reused : 0;
             llama_token best;
             double p = 1.0;
-            if (!common_speculative_mtp_step(ctx, batch, h_step, tok, pos_last + 1 + k, seq_id, best, p, need_prob)) {
+            if (!common_speculative_mtp_step(ctx, batch, h_step, tok, pos_last + 1 + k, seq_id, best, p, need_prob, need_h_next)) {
                 break;
             }
             if (track_reuse && llama_perf_context(ctx).n_reused == n_reused_before) {
@@ -1979,6 +1989,26 @@ static void common_speculative_adapt_add(
         common_speculative_adapt & a, int n, double ms, double tokens, bool graph_rebuilt) {
     const bool same_len = n == a.last;
     a.last = n;
+    if (n < 0) {
+        a.rebuild_skips = 0;
+        return;
+    }
+    if (a.t_len.size() <= size_t(n)) {
+        a.t_len.resize(n + 1, 0.0);
+        a.n_len.resize(n + 1, 0.0);
+        a.c_len.resize(n + 1, 0);
+        a.cn_len.resize(n + 1, 0);
+    }
+
+    // Acceptance (tokens produced per step) is unaffected by length-switch or graph-rebuild latency,
+    // so update n_len on every step (including step 0 of a burst) for full statistical power under temp > 0.
+    // Use a smoother steady-state EWMA floor (token_rate) than timing (rate) so high-variance Bernoulli/geometric
+    // acceptance streams do not transiently dip below zero-variance plain decode and get stuck waiting for re-probes.
+    if (tokens > 0.0) {
+        const double wn = std::max(common_speculative_adapt::token_rate, 1.0 / ++a.cn_len[n]);
+        a.n_len[n] += wn * (tokens - a.n_len[n]);
+    }
+
     if (!same_len) {
         a.rebuild_skips = 0;
         return;
@@ -1986,23 +2016,20 @@ static void common_speculative_adapt_add(
     if (graph_rebuilt) {
         if (a.rebuild_skips < common_speculative_adapt::max_rebuild_skips) {
             ++a.rebuild_skips;
+            if (a.in_burst && a.held == n && a.c_len[n] < common_speculative_adapt::burst - 1) {
+                ++a.hold;
+            }
             return;
         }
     } else {
         a.rebuild_skips = 0;
     }
-    if (n < 0 || ms <= 0.0) {
+    if (ms <= 0.0) {
         return;
     }
-    if (a.t_len.size() <= size_t(n)) {
-        a.t_len.resize(n + 1, 0.0);
-        a.n_len.resize(n + 1, 0.0);
-        a.c_len.resize(n + 1, 0);
-    }
     // the mean of the first measurements, then the recent ones weigh more
-    const double w = std::max(common_speculative_adapt::rate, 1.0 / ++a.c_len[n]);
-    a.t_len[n] += w * (ms - a.t_len[n]);
-    a.n_len[n] += w * (tokens - a.n_len[n]);
+    const double wt = std::max(common_speculative_adapt::rate, 1.0 / ++a.c_len[n]);
+    a.t_len[n] += wt * (ms - a.t_len[n]);
 }
 
 void common_speculative_adapt::on_plain(double ms, bool graph_rebuilt) {
@@ -2052,29 +2079,137 @@ int common_speculative_adapt::choose(int n_min, int n_max) {
     if (n_min == n_max) {
         return n_max;
     }
+    const size_t need = size_t(n_max) + 1;
+    if (probe_backoff.size() < need) {
+        probe_backoff.resize(need, 0);
+        probe_wait.resize(need, 0);
+        probe_gen.resize(need, 0);
+    }
     const int n_lens = n_max - n_min + 1;
     if (hold > 0 && held >= 0) {
         --hold;
         return std::clamp(held, n_min, n_max);
     }
+
+    // Finalize a completed burst; update exponential backoff only after re-probe bursts (never warm-up).
+    if (in_burst) {
+        in_burst = false;
+        if (burst_is_reprobe && burst_len >= n_min && burst_len <= n_max) {
+            const int    b   = best(n_min, n_max);
+            const double r_b = rate_of(b);
+            const double r_p = rate_of(burst_len);
+            const int    cap = (b == 0 && burst_len == 1) ? 1 : max_backoff;
+            const bool   ceiling_below_best =
+                size_t(burst_len) < t_len.size() &&
+                t_len[burst_len] > 0.0 &&
+                r_b > 0.0 &&
+                (1.0 + burst_len) / t_len[burst_len] < r_b;
+            const bool hard_dominated = burst_len > 0 && ceiling_below_best;
+            if (burst_len == b || (!hard_dominated && r_b > 0.0 && r_p >= dominate_ratio * r_b)) {
+                probe_backoff[burst_len] = 0;
+                probe_wait[burst_len]    = 0;
+            } else if (ceiling_below_best) {
+                probe_backoff[burst_len] = cap;
+                probe_wait[burst_len]    = (1 << cap) - 1;
+            } else {
+                probe_backoff[burst_len] = std::min(probe_backoff[burst_len] + 1, cap);
+                probe_wait[burst_len]    = (1 << probe_backoff[burst_len]) - 1;
+            }
+        }
+        burst_is_reprobe = false;
+        burst_len        = -1;
+    }
+
     if (n_warm < n_lens) {
-        held = n_min + n_warm++;
-    } else if (++n_best > probe_every) {
-        // the next length other than the best, for a burst
-        const int b = best(n_min, n_max);
-        held = n_min + (b - n_min + 1 + n_probe++ % (n_lens - 1)) % n_lens;
+        held             = n_min + n_warm++;
+        in_burst         = true;
+        burst_len        = held;
+        burst_is_reprobe = false;
+        if (size_t(held) < c_len.size()) {
+            c_len[held]  = 0;
+            cn_len[held] = 0;
+        }
+        hold = burst - 1;
+        return std::clamp(held, n_min, n_max);
+    }
+
+    const int    b   = best(n_min, n_max);
+    const double r_b = rate_of(b);
+    if (b != best_prev) {
+        if (best_prev >= 0 && size_t(best_prev) < probe_gen.size()) {
+            probe_gen[best_prev] = ++probe_clock;
+        }
+        best_prev     = b;
+        best_ref_rate = r_b;
+        std::fill(probe_backoff.begin(), probe_backoff.end(), 0);
+        std::fill(probe_wait.begin(), probe_wait.end(), 0);
+    } else if (best_ref_rate <= 0.0 && r_b > 0.0) {
+        best_ref_rate = r_b;
+    } else if (size_t(b) < c_len.size() &&
+               c_len[b] >= 12 &&
+               n_best >= probe_every / 3 &&
+               best_ref_rate > 0.0 &&
+               std::fabs(r_b - best_ref_rate) > 0.25 * best_ref_rate) {
+        std::fill(probe_backoff.begin(), probe_backoff.end(), 0);
+        std::fill(probe_wait.begin(), probe_wait.end(), 0);
+        std::fill(probe_gen.begin(), probe_gen.end(), 0);
+        best_ref_rate = r_b;
+        n_best = std::max(n_best, probe_every - burst);
+    }
+
+    if (++n_best > probe_every) {
         n_best = 0;
-    } else {
-        held = best(n_min, n_max);
-        hold = 0;
-        return held;
+        // Among eligible non-best lengths (probe_wait == 0), pick smallest probe_gen,
+        // tie-breaking by smallest |n - b| (adjacent first), then highest rate_of(n).
+        int pick = -1;
+        for (int n = n_min; n <= n_max; ++n) {
+            if (n == b || probe_wait[n] > 0) {
+                continue;
+            }
+            if (pick < 0) {
+                pick = n;
+                continue;
+            }
+            if (probe_gen[n] != probe_gen[pick]) {
+                if (probe_gen[n] < probe_gen[pick]) {
+                    pick = n;
+                }
+            } else {
+                const int d_n = std::abs(n - b);
+                const int d_p = std::abs(pick - b);
+                if (d_n != d_p) {
+                    if (d_n < d_p) {
+                        pick = n;
+                    }
+                } else if (rate_of(n) > rate_of(pick)) {
+                    pick = n;
+                }
+            }
+        }
+        for (int n = n_min; n <= n_max; ++n) {
+            if (n != b && probe_wait[n] > 0) {
+                --probe_wait[n];
+            }
+        }
+        if (pick >= 0) {
+            held             = pick;
+            in_burst         = true;
+            burst_len        = held;
+            burst_is_reprobe = true;
+            probe_gen[held]  = ++probe_clock;
+            ++n_probe;
+            if (size_t(held) < c_len.size()) {
+                c_len[held]  = 0;
+                cn_len[held] = 0;
+            }
+            hold = burst - 1;
+            return std::clamp(held, n_min, n_max);
+        }
     }
-    // a burst of a length other than the best: its measurements start again, the burst's replacing the old ones
-    if (size_t(held) < c_len.size()) {
-        c_len[held] = 0;
-    }
-    hold = burst - 1;
-    return std::clamp(held, n_min, n_max);
+
+    held = b;
+    hold = 0;
+    return held;
 }
 
 void common_speculative_print_stats(const common_speculative * spec) {

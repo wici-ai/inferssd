@@ -84,43 +84,59 @@ int32_t common_speculative_n_min(const common_speculative * spec, const common_p
 void common_speculative_print_stats(const common_speculative * spec);
 
 // A step of the model's MTP draft head (draft-mtp) in the target's context: TOKEN at position POS of SEQ_ID, read with H,
-// the hidden state of the position before it. On success H holds the hidden state the step left, which the next step
-// reads, BEST is the head's most likely next token, and P is its softmax probability when NEED_PROB is true (1.0
-// otherwise); false when the step failed.
+// the hidden state of the position before it. On success H holds the hidden state the step left when NEED_H_NEXT is true
+// (which the next step reads), BEST is the head's most likely next token, and P is its softmax probability when NEED_PROB
+// is true (1.0 otherwise); false when the step failed.
 bool common_speculative_mtp_step(llama_context * ctx, llama_batch & batch, std::vector<float> & h, llama_token token,
-        llama_pos pos, llama_seq_id seq_id, llama_token & best, double & p, bool need_prob = false);
+        llama_pos pos, llama_seq_id seq_id, llama_token & best, double & p,
+        bool need_prob = false, bool need_h_next = true);
 
 // The draft length that pays on this machine, for a draft head whose steps cost time (MTP). Each length 0 .. n_max
 // keeps the tokens a step at that length gave and the time it took, draft steps included, as measured, and the
 // length that gives the most tokens a second runs. A length runs in steps of its own: every length first for a
-// burst, then the best one, and every probe_every steps the next other length for a burst again, so each stays
-// measured and the choice follows the machine and the text. The step after a change of length is not measured:
-// what a change costs once (another graph, other caches) is no measure of a length that keeps running. One-time
-// graph rebuilds mid-burst (e.g. KV/kpool padding growth or a first-seen verify row count) are likewise skipped up
-// to max_rebuild_skips consecutive times so they do not poison a length's rate estimate. A burst
-// measures its length anew, its steps replacing what the length had: a length probed again is compared by its latest
-// burst with the recent steps of the best one, not by a mean that reaches back to its first burst on a cold cache.
+// burst, then the best one, and every probe_every steps an eligible non-best length for a burst again (prioritizing
+// stalest, then adjacent, then highest-rate lengths, with exponential backoff on dominated lengths and automatic
+// reset on regime shifts), so each stays measured and the choice follows the machine and the text. The step after a
+// change of length skips timing (what a change costs once is no measure of a length that keeps running) while still
+// counting tokens produced (acceptance is independent of switch latency). One-time graph rebuilds mid-burst (e.g.
+// KV/kpool padding growth or a first-seen verify row count) are likewise skipped up to max_rebuild_skips consecutive
+// times (extending the active burst so it still collects clean timing samples). A burst measures its length anew, its
+// steps replacing what the length had: a length probed again is compared by its latest burst with the recent steps of
+// the best one, not by a mean that reaches back to its first burst on a cold cache.
 // The lengths it chooses from are n_min .. n_max: a minimum equal to the maximum fixes the length, so the drafts do
 // not depend on how long the steps took.
 struct common_speculative_adapt {
-    static constexpr int    burst             = 4;
-    static constexpr int    probe_every       = 32;
-    static constexpr int    max_rebuild_skips = 2; // cap consecutive graph-rebuild skips so non-reusing configs still measure
-    static constexpr double rate              = 0.1; // a new measurement's weight once a length has 1 / rate of them
+    static constexpr int    burst             = 3;
+    static constexpr int    probe_every       = 64;
+    static constexpr int    max_rebuild_skips = 2;    // cap consecutive graph-rebuild skips so non-reusing configs still measure
+    static constexpr double rate              = 0.1;  // timing EWMA floor once a length has 1 / rate samples
+    static constexpr double token_rate        = 0.03; // acceptance EWMA floor (smoother under temp > 0 stochastic variance)
+    static constexpr double dominate_ratio    = 0.88; // re-probed length below this fraction of best rate backs off
+    static constexpr int    max_backoff       = 2;    // max backoff exponent (skip up to (1 << max_backoff) - 1 probe slots)
 
-    std::vector<double> t_len; // ms a step at length n took, index n; 0 while unmeasured
-    std::vector<double> n_len; // tokens it gave
-    std::vector<int>    c_len; // its measurements since its last burst began
-    int    held            = -1; // the length running, and its steps left before the next choice
-    int    hold            = 0;
-    int    n_warm          = 0;  // lengths run so far for their first burst
-    int    n_probe         = 0;
-    int    n_best          = 0;  // steps at the best length since the last probe
-    int    last            = -1; // the length of the step before: a step at another length is not measured
-    int    pending         = -1; // a length whose head proposed nothing: the step decodes without drafts after its draft
-    double pending_ms      = 0.0;
-    bool   pending_rebuilt = false;
-    int    rebuild_skips   = 0;  // consecutive graph-rebuild skips at the current length
+    std::vector<double> t_len;         // ms a step at length n took, index n; 0 while unmeasured
+    std::vector<double> n_len;         // tokens it gave
+    std::vector<int>    c_len;         // timing measurements since its last burst began
+    std::vector<int>    cn_len;        // token/acceptance measurements since its last burst began
+    std::vector<int>    probe_backoff; // exponential backoff exponent per length [0..max_backoff]
+    std::vector<int>    probe_wait;    // probe slots to skip before re-probing this length again
+    std::vector<int>    probe_gen;     // logical clock of last probe of this length
+    int    held             = -1;      // the length running, and its steps left before the next choice
+    int    hold             = 0;
+    int    n_warm           = 0;       // lengths run so far for their first burst
+    int    n_probe          = 0;
+    int    n_best           = 0;       // steps at the best length since the last probe
+    int    last             = -1;      // the length of the step before: a step at another length skips timing
+    int    pending          = -1;      // a length whose head proposed nothing: the step decodes without drafts after its draft
+    double pending_ms       = 0.0;
+    bool   pending_rebuilt  = false;
+    int    rebuild_skips    = 0;       // consecutive graph-rebuild skips at the current length
+    bool   in_burst         = false;   // currently executing a warm-up or re-probe burst
+    int    burst_len        = -1;      // length measured in the active burst
+    bool   burst_is_reprobe = false;   // true iff the active burst is a re-probe (not warm-up)
+    int    probe_clock      = 0;       // logical counter stamped into probe_gen
+    int    best_prev        = -1;      // previous best length seen in steady state
+    double best_ref_rate    = 0.0;     // reference rate of best_prev for regime-change detection
 
     // the draft length for a step that drafts from n_min to n_max tokens
     int choose(int n_min, int n_max);

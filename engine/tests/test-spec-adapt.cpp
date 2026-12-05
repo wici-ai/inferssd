@@ -322,8 +322,10 @@ void test_draft_mtp_p_min_and_fast_step() {
     const llama_tokens draft_low = common_speculative_draft(spec, p_low, prompt, id_last);
     require(draft_low == draft_default, "explicit low p_min drafts all 3 tokens");
 
-    // 5. Direct common_speculative_mtp_step check: need_prob=false skips softmax (p==1.0) and matches
-    // need_prob=true on best token & hidden state; need_prob=true matches exact double softmax probability.
+    // 5. Direct common_speculative_mtp_step check: need_prob=false uses llama_decode_mtp_argmax
+    // (p==1.0) and matches need_prob=true (llama_decode_mtp) bit-for-bit on token & hidden state;
+    // need_prob=true matches exact double softmax probability; need_h_next=false leaves h untouched;
+    // and gf_cache caches both argmax-MTP and logits-MTP graphs independently (n_reused increments).
     std::vector<float> h_fast = h0_saved;
     std::vector<float> h_prob = h0_saved;
 
@@ -352,6 +354,64 @@ void test_draft_mtp_p_min_and_fast_step() {
     const double ref_p = 1.0 / ref_sum;
     require(std::fabs(p_prob - ref_p) < 1e-5, "mtp step need_prob=true matches double softmax");
     require(h_fast == h_prob, "mtp step hidden state matches between need_prob=false and true");
+    llama_memory_seq_rm(llama_get_memory(ctx), 0, (llama_pos) prompt.size(), -1);
+
+    // 6. Direct llama_decode_mtp_argmax vs llama_decode_mtp parity across a 3-step chain +
+    // alternating gf_cache reuse verification across both modes + need_h_next=false check.
+    {
+        std::vector<float> h_arg = h0_saved;
+        std::vector<float> h_log = h0_saved;
+        llama_token tok_arg = id_last;
+        llama_token tok_log = id_last;
+        for (int step = 0; step < 3; ++step) {
+            const llama_pos pos = (llama_pos) prompt.size() + step;
+            const int32_t reused_before_arg = llama_perf_context(ctx).n_reused;
+            common_batch_clear(step_batch);
+            common_batch_add(step_batch, tok_arg, pos, { 0 }, true);
+            llama_token out_tok = LLAMA_TOKEN_NULL;
+            require(llama_decode_mtp_argmax(ctx, step_batch, h_arg.data(), &out_tok) == 0,
+                    "direct llama_decode_mtp_argmax succeeds");
+            require(llama_perf_context(ctx).n_reused == reused_before_arg + 1,
+                    "llama_decode_mtp_argmax reuses cached argmax-MTP graph");
+            const float * h_arg_next = llama_get_embeddings_nextn_ith(ctx, 0);
+            require(h_arg_next != nullptr, "llama_decode_mtp_argmax produces h_nextn");
+            const std::vector<float> h_arg_vec(h_arg_next, h_arg_next + n_embd_h);
+            llama_memory_seq_rm(llama_get_memory(ctx), 0, pos, -1);
+
+            const int32_t reused_before_log = llama_perf_context(ctx).n_reused;
+            common_batch_clear(step_batch);
+            common_batch_add(step_batch, tok_log, pos, { 0 }, true);
+            require(llama_decode_mtp(ctx, step_batch, h_log.data()) == 0,
+                    "direct llama_decode_mtp succeeds");
+            require(llama_perf_context(ctx).n_reused == reused_before_log + 1,
+                    "llama_decode_mtp reuses cached logits-MTP graph across mode switches");
+            const float * log_row = llama_get_logits_ith(ctx, 0);
+            const float * h_log_next = llama_get_embeddings_nextn_ith(ctx, 0);
+            require(log_row != nullptr && h_log_next != nullptr, "llama_decode_mtp produces logits and h_nextn");
+            const llama_token ref_tok = (llama_token) (std::max_element(log_row, log_row + kMtpVocab) - log_row);
+            const std::vector<float> h_log_vec(h_log_next, h_log_next + n_embd_h);
+
+            require(out_tok == ref_tok, "llama_decode_mtp_argmax token matches llama_decode_mtp bit-for-bit");
+            require(h_arg_vec == h_log_vec, "llama_decode_mtp_argmax h_next matches llama_decode_mtp bit-for-bit");
+
+            h_arg = h_arg_vec;
+            h_log = h_log_vec;
+            tok_arg = out_tok;
+            tok_log = ref_tok;
+        }
+        llama_memory_seq_rm(llama_get_memory(ctx), 0, (llama_pos) prompt.size(), -1);
+
+        // need_h_next=false skips updating h while still returning the exact argmax token.
+        std::vector<float> h_keep = h0_saved;
+        llama_token best_no_h = LLAMA_TOKEN_NULL;
+        double p_no_h = -1.0;
+        require(common_speculative_mtp_step(ctx, step_batch, h_keep, id_last, (llama_pos) prompt.size(), 0,
+                best_no_h, p_no_h, /*need_prob=*/false, /*need_h_next=*/false),
+                "mtp step need_h_next=false succeeds");
+        require(best_no_h == best_fast && p_no_h == 1.0, "mtp step need_h_next=false returns same token");
+        require(h_keep == h0_saved, "mtp step need_h_next=false leaves h untouched");
+        llama_memory_seq_rm(llama_get_memory(ctx), 0, (llama_pos) prompt.size(), -1);
+    }
 
     llama_batch_free(step_batch);
     llama_batch_free(batch);
@@ -513,6 +573,292 @@ int main() {
         const int best = int(std::max_element(runs.begin(), runs.end()) - runs.begin());
         require(best == 3, "non-reusing machine still settles on optimal length");
     }
+    // Decoupled step-0 acceptance accuracy: high switch_ms updates n_len/cn_len without polluting t_len/c_len
+    {
+        common_speculative_adapt a;
+        a.on_block(2, 2, 900.0); // step 0 (!same_len): huge switch cost, 3 tokens produced
+        require(a.cn_len.size() == 3 && a.cn_len[2] == 1, "step-0 updates cn_len");
+        require(std::fabs(a.n_len[2] - 3.0) < 1e-6, "step-0 updates n_len with exact token count");
+        require(a.c_len[2] == 0 && a.t_len[2] == 0.0, "step-0 skips t_len and c_len");
+
+        a.on_block(2, 1, 120.0); // step 1: 2 tokens, 120 ms
+        a.on_block(2, 0, 124.0); // step 2: 1 token, 124 ms
+        require(a.cn_len[2] == 3, "3 acceptance samples collected in 3-step burst");
+        require(std::fabs(a.n_len[2] - 2.0) < 1e-6, "n_len is exact mean of all 3 steps (3, 2, 1)");
+        require(a.c_len[2] == 2, "2 clean timing samples collected in 3-step burst");
+        require(std::fabs(a.t_len[2] - 122.0) < 1e-6, "t_len is unpolluted by 900 ms switch cost");
+    }
+
+    // Short-output (128-token) overhead bound for len=2 greedy, len=1 (temp > 0), and len=0 (SSD-bound)
+    {
+        // (a) len=2 greedy: t1=100, row_ms=10, step_ms=2, ok=2 -> oracle len=2 gives 3 tok in 124 ms (41.33 ms/tok)
+        {
+            common_speculative_adapt a;
+            int tokens = 0;
+            double total_ms = 0.0;
+            while (tokens < 128) {
+                const int n = a.choose(0, 3);
+                const int acc = std::min(n, 2);
+                const double ms = 100.0 + n * 12.0;
+                if (n == 0) {
+                    a.on_plain(ms);
+                } else {
+                    a.on_block(n, acc, ms);
+                }
+                tokens += 1 + acc;
+                total_ms += ms;
+            }
+            const double oracle_ms_per_tok = 124.0 / 3.0;
+            const double actual_ms_per_tok = total_ms / tokens;
+            require(actual_ms_per_tok <= oracle_ms_per_tok * 1.08,
+                    "128-token overhead bound for len=2 greedy (<= 8%)");
+        }
+
+        // (b) len=1 non-greedy (temp > 0, stochastic geometric acceptance p=0.40 averaged across seeds)
+        {
+            const double t1 = 100.0, row_ms = 21.0, step_ms = 4.0, p = 0.40;
+            const double oracle_ms_per_tok = (t1 + row_ms + step_ms) / (1.0 + p);
+            double sum_ms = 0.0;
+            int    sum_tok = 0;
+            for (uint64_t seed = 1; seed <= 32; ++seed) {
+                std::mt19937_64 rng(seed * 0x9e3779b97f4a7c15ULL);
+                std::uniform_real_distribution<double> u01(0.0, 1.0);
+                common_speculative_adapt a;
+                int tokens = 0;
+                while (tokens < 128) {
+                    const int n = a.choose(0, 3);
+                    int acc = 0;
+                    while (acc < n && u01(rng) < p) {
+                        ++acc;
+                    }
+                    const double ms = t1 + n * (row_ms + step_ms);
+                    if (n == 0) {
+                        a.on_plain(ms);
+                    } else {
+                        a.on_block(n, acc, ms);
+                    }
+                    tokens += 1 + acc;
+                    sum_ms += ms;
+                }
+                sum_tok += tokens;
+            }
+            const double actual_ms_per_tok = sum_ms / sum_tok;
+            require(actual_ms_per_tok <= oracle_ms_per_tok * 1.08,
+                    "128-token overhead bound for len=1 temp>0 (<= 8%)");
+        }
+
+        // (c) len=0 SSD-bound: t1=100, row_ms=100, step_ms=5, ok=1 -> oracle len=0 gives 1 tok in 100 ms
+        {
+            common_speculative_adapt a;
+            int tokens = 0;
+            double total_ms = 0.0;
+            while (tokens < 128) {
+                const int n = a.choose(0, 3);
+                const int acc = std::min(n, 1);
+                const double ms = 100.0 + n * 105.0;
+                if (n == 0) {
+                    a.on_plain(ms);
+                } else {
+                    a.on_block(n, acc, ms);
+                }
+                tokens += 1 + acc;
+                total_ms += ms;
+            }
+            const double oracle_ms_per_tok = 100.0;
+            const double actual_ms_per_tok = total_ms / tokens;
+            require(actual_ms_per_tok <= oracle_ms_per_tok * 1.10,
+                    "128-token overhead bound for len=0 SSD-bound (<= 10%)");
+        }
+    }
+
+    // Non-greedy (temp > 0) stochastic geometric acceptance convergence: p=0.40 -> len=1, p=0.65 -> len=2
+    {
+        auto run_stochastic = [](double p, double t1, double row_ms, double step_ms, int expected_len) {
+            int wins = 0;
+            const int n_seeds = 24;
+            for (int seed = 0; seed < n_seeds; ++seed) {
+                std::mt19937_64 rng((uint64_t) (seed + 1) * 0xbf58476d1ce4e5b9ULL);
+                std::uniform_real_distribution<double> u01(0.0, 1.0);
+                common_speculative_adapt a;
+                std::vector<int> runs(4, 0);
+                for (int i = 0; i < 1200; ++i) {
+                    const int n = a.choose(0, 3);
+                    int acc = 0;
+                    while (acc < n && u01(rng) < p) {
+                        ++acc;
+                    }
+                    const double ms = t1 + n * (row_ms + step_ms);
+                    if (n == 0) {
+                        a.on_plain(ms);
+                    } else {
+                        a.on_block(n, acc, ms);
+                    }
+                    if (i >= 600) {
+                        runs[n]++;
+                    }
+                }
+                const int settled = int(std::max_element(runs.begin(), runs.end()) - runs.begin());
+                if (settled == expected_len) {
+                    ++wins;
+                }
+            }
+            return wins;
+        };
+        // Cost curve t(n) = 100 + 22*n: optimal rate is len=1 for p=0.40 (0.01148 vs 0.01083/0.01000)
+        // and len=2 for p=0.65 (0.01439 vs 0.01352/0.01414).
+        require(run_stochastic(0.40, 100.0, 18.0, 4.0, 1) >= 20,
+                "stochastic geometric temp>0 (p=0.40) converges to len=1");
+        require(run_stochastic(0.65, 100.0, 18.0, 4.0, 2) >= 15,
+                "stochastic geometric temp>0 (p=0.65) converges to len=2");
+    }
+
+    // Dominated-length exponential backoff over 600 steps (both speculative best and SSD-bound plain decode)
+    {
+        // (a) Best is len=3 (ok=3, rows cheap): lengths 0, 1, 2 are dominated and back off
+        {
+            common_speculative_adapt a;
+            std::vector<int> post_warm_runs(4, 0);
+            const int warm_steps = 4 * common_speculative_adapt::burst;
+            for (int i = 0; i < 600; ++i) {
+                const int n = a.choose(0, 3);
+                const double ms = 100.0 + n * 12.0;
+                if (n == 0) {
+                    a.on_plain(ms);
+                } else {
+                    a.on_block(n, n, ms);
+                }
+                if (i >= warm_steps) {
+                    post_warm_runs[n]++;
+                }
+            }
+            require(a.probe_backoff[0] == common_speculative_adapt::max_backoff,
+                    "dominated len=0 reaches max_backoff");
+            require(a.probe_backoff[1] == common_speculative_adapt::max_backoff,
+                    "dominated len=1 reaches max_backoff");
+            require(a.probe_backoff[2] == common_speculative_adapt::max_backoff,
+                    "dominated len=2 reaches max_backoff");
+            const int probe_steps = post_warm_runs[0] + post_warm_runs[1] + post_warm_runs[2];
+            require(probe_steps <= 18, "dominated lengths incur <= 18 probe steps in 600 steps (< 3%)");
+        }
+
+        // (b) SSD-bound plain decode (b=0): len=1 respects cap=1 safeguard while len=2/3 hit max_backoff
+        {
+            common_speculative_adapt a;
+            std::vector<int> post_warm_runs(4, 0);
+            const int warm_steps = 4 * common_speculative_adapt::burst;
+            for (int i = 0; i < 600; ++i) {
+                const int n = a.choose(0, 3);
+                const double ms = 100.0 + n * 105.0;
+                if (n == 0) {
+                    a.on_plain(ms);
+                } else {
+                    a.on_block(n, n, ms);
+                }
+                if (i >= warm_steps) {
+                    post_warm_runs[n]++;
+                }
+            }
+            require(a.probe_backoff[1] == 1, "plain-decode safeguard caps len=1 backoff at 1");
+            require(a.probe_backoff[2] == common_speculative_adapt::max_backoff,
+                    "SSD-bound len=2 jumps to max_backoff via hard cost ceiling");
+            require(a.probe_backoff[3] == common_speculative_adapt::max_backoff,
+                    "SSD-bound len=3 jumps to max_backoff via hard cost ceiling");
+            require(post_warm_runs[1] >= post_warm_runs[2] && post_warm_runs[1] >= post_warm_runs[3],
+                    "len=1 is re-checked at least as often as len=2/3 under plain-decode safeguard");
+            const int probe_steps = post_warm_runs[1] + post_warm_runs[2] + post_warm_runs[3];
+            require(probe_steps <= 24, "SSD-bound dominated lengths incur <= 24 probe steps in 600 steps");
+        }
+    }
+
+    // Bidirectional phase shift (prose <-> code): adapts cleanly in both directions
+    {
+        // (a) Prose (ok=1 -> len=1) -> Code (ok=3 -> len=3) -> Prose (ok=1 -> len=1)
+        {
+            common_speculative_adapt a;
+            std::vector<int> p1(4, 0), p2(4, 0), p3(4, 0);
+            for (int i = 0; i < 1500; ++i) {
+                const int ok = (i >= 500 && i < 1000) ? 3 : 1;
+                const int n = a.choose(0, 3);
+                const double ms = 100.0 + n * 12.0;
+                if (n == 0) {
+                    a.on_plain(ms);
+                } else {
+                    a.on_block(n, std::min(n, ok), ms);
+                }
+                if (i >= 300 && i < 500)   { p1[n]++; }
+                if (i >= 800 && i < 1000)  { p2[n]++; }
+                if (i >= 1300 && i < 1500) { p3[n]++; }
+            }
+            const int b1 = int(std::max_element(p1.begin(), p1.end()) - p1.begin());
+            const int b2 = int(std::max_element(p2.begin(), p2.end()) - p2.begin());
+            const int b3 = int(std::max_element(p3.begin(), p3.end()) - p3.begin());
+            require(b1 == 1, "phase 1 (prose ok=1) settles on len=1");
+            require(b2 == 3, "phase 2 (code ok=3) adapts up to len=3");
+            require(b3 == 1, "phase 3 (prose ok=1) adapts back down to len=1");
+        }
+
+        // (b) Plain decode (ok=0 -> len=0) -> Code (ok=3 -> len=3) -> Plain decode (ok=0 -> len=0)
+        // Verifies plain-decode cap=1 safeguard allows recovering upward from len=0 despite constant r_0.
+        {
+            common_speculative_adapt a;
+            std::vector<int> p1(4, 0), p2(4, 0), p3(4, 0);
+            for (int i = 0; i < 1800; ++i) {
+                const int ok = (i >= 600 && i < 1200) ? 3 : 0;
+                const int n = a.choose(0, 3);
+                const double ms = 100.0 + n * 12.0;
+                if (n == 0) {
+                    a.on_plain(ms);
+                } else {
+                    a.on_block(n, std::min(n, ok), ms);
+                }
+                if (i >= 400 && i < 600)   { p1[n]++; }
+                if (i >= 1000 && i < 1200) { p2[n]++; }
+                if (i >= 1600 && i < 1800) { p3[n]++; }
+            }
+            const int b1 = int(std::max_element(p1.begin(), p1.end()) - p1.begin());
+            const int b2 = int(std::max_element(p2.begin(), p2.end()) - p2.begin());
+            const int b3 = int(std::max_element(p3.begin(), p3.end()) - p3.begin());
+            require(b1 == 0, "phase 1 (no acceptance) settles on len=0");
+            require(b2 == 3, "phase 2 (code ok=3) recovers upward from len=0 to len=3");
+            require(b3 == 0, "phase 3 (no acceptance) adapts back down to len=0");
+        }
+
+        // (c) Stochastic temp>0 prose (p=0.40 -> len=1) -> code (p=0.75 -> len=2/3) -> prose (p=0.40 -> len=1)
+        {
+            int ok1 = 0, ok2 = 0, ok3 = 0;
+            const int n_seeds = 24;
+            for (int seed = 0; seed < n_seeds; ++seed) {
+                std::mt19937_64 rng((uint64_t) (seed + 1) * 0x9e3779b97f4a7c15ULL);
+                std::uniform_real_distribution<double> u01(0.0, 1.0);
+                common_speculative_adapt a;
+                std::vector<int> p1(4, 0), p2(4, 0), p3(4, 0);
+                for (int i = 0; i < 1800; ++i) {
+                    const double p = (i >= 600 && i < 1200) ? 0.75 : 0.40;
+                    const int n = a.choose(0, 3);
+                    int acc = 0;
+                    while (acc < n && u01(rng) < p) {
+                        ++acc;
+                    }
+                    const double ms = 100.0 + n * 22.0;
+                    if (n == 0) {
+                        a.on_plain(ms);
+                    } else {
+                        a.on_block(n, acc, ms);
+                    }
+                    if (i >= 300 && i < 600)   { p1[n]++; }
+                    if (i >= 900 && i < 1200)  { p2[n]++; }
+                    if (i >= 1500 && i < 1800) { p3[n]++; }
+                }
+                if (int(std::max_element(p1.begin(), p1.end()) - p1.begin()) == 1) { ++ok1; }
+                if (int(std::max_element(p2.begin(), p2.end()) - p2.begin()) >= 2) { ++ok2; }
+                if (int(std::max_element(p3.begin(), p3.end()) - p3.begin()) == 1) { ++ok3; }
+            }
+            require(ok1 >= 18, "stochastic phase 1 (prose p=0.40) settles on len=1");
+            require(ok2 >= 22, "stochastic phase 2 (code p=0.75) adapts up to len>=2");
+            require(ok3 >= 18, "stochastic phase 3 (prose p=0.40) adapts back down to len=1");
+        }
+    }
+
     test_draft_mtp_p_min_and_fast_step();
     std::printf("ok\n");
     return 0;

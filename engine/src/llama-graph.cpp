@@ -1227,6 +1227,7 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_argmax      = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
@@ -1275,6 +1276,9 @@ void llm_graph_result::prefetch_inputs(const llama_ubatch * ubatch) {
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
     if (t_logits != nullptr) {
         ggml_set_output(t_logits);
+    }
+    if (t_argmax != nullptr) {
+        ggml_set_output(t_argmax);
     }
     if (t_embd != nullptr) {
         ggml_set_output(t_embd);
@@ -1392,6 +1396,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     cpu_sink_runtime (params.cpu_sink_runtime),
     expert_homes     (params.expert_homes),
     mtp_h            (params.mtp_h),
+    mtp_argmax       (params.mtp_argmax),
     n_ctx_orig       (cparams.n_ctx_orig_yarn),
     pooling_type     (cparams.pooling_type),
     rope_type        (hparams.rope_type),

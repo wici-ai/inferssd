@@ -1471,9 +1471,15 @@ void llm_build_qwen4exp::build_mtp_draft(ggml_tensor * embd, int * sections) {
 
     cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
-    res->t_logits = cur;
-
-    ggml_build_forward_expand(gf, cur);
+    if (mtp_argmax) {
+        ggml_tensor * argmax = ggml_argmax(ctx0, cur);
+        cb(argmax, "result_argmax", -1);
+        res->t_argmax = argmax;
+        ggml_build_forward_expand(gf, argmax);
+    } else {
+        res->t_logits = cur;
+        ggml_build_forward_expand(gf, cur);
+    }
 }
 
 static ggml_tensor * build_ple_embd(

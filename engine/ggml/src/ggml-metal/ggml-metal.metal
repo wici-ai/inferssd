@@ -3634,21 +3634,62 @@ kernel void kernel_argmax_f32(
         uint  sgitg[[simdgroup_index_in_threadgroup]],
         uint  tiisg[[thread_index_in_simdgroup]],
         uint    ntg[[threads_per_threadgroup]]) {
-    device const float * x_row = (device const float *) ((device const char *) src0 + tgpig * args.nb01);
+    device const float * x_row = (device const float *) ((device const char *) src0 + (uint64_t) tgpig * args.nb01);
+
+    constexpr int32_t k_argmax_invalid = 0x7fffffff;
 
     float   lmax = -INFINITY;
-    int32_t larg = -1;
+    int32_t larg = k_argmax_invalid;
 
-    for (int i00 = tpitg; i00 < args.ne00; i00 += ntg) {
-        if (x_row[i00] > lmax) {
-            lmax = x_row[i00];
-            larg = i00;
+    if (args.vec4) {
+        device const float4 * x4 = (device const float4 *) x_row;
+        const int64_t n4 = args.ne00 >> 2;
+        if ((int64_t) tpitg < n4) {
+            const float4 v0 = x4[tpitg];
+            const int32_t base0 = (int32_t) (tpitg << 2);
+            if (v0.x >= lmax)                                               { lmax = v0.x; larg = base0 + 0; }
+            if (v0.y >  lmax || (larg == k_argmax_invalid && v0.y == lmax)) { lmax = v0.y; larg = base0 + 1; }
+            if (v0.z >  lmax || (larg == k_argmax_invalid && v0.z == lmax)) { lmax = v0.z; larg = base0 + 2; }
+            if (v0.w >  lmax || (larg == k_argmax_invalid && v0.w == lmax)) { lmax = v0.w; larg = base0 + 3; }
+
+            for (int64_t i4 = (int64_t) tpitg + ntg; i4 < n4; i4 += ntg) {
+                const float4 v = x4[i4];
+                const int32_t base = (int32_t) (i4 << 2);
+                if (v.x > lmax) { lmax = v.x; larg = base + 0; }
+                if (v.y > lmax) { lmax = v.y; larg = base + 1; }
+                if (v.z > lmax) { lmax = v.z; larg = base + 2; }
+                if (v.w > lmax) { lmax = v.w; larg = base + 3; }
+            }
+        }
+        const int64_t tail = n4 << 2;
+        if (tail + (int64_t) tpitg < args.ne00) {
+            const int32_t idx = (int32_t) (tail + (int64_t) tpitg);
+            const float v = x_row[idx];
+            if (v > lmax || (larg == k_argmax_invalid && v >= lmax)) {
+                lmax = v;
+                larg = idx;
+            }
+        }
+    } else {
+        if ((int64_t) tpitg < args.ne00) {
+            const float v0 = x_row[tpitg];
+            if (v0 >= lmax) {
+                lmax = v0;
+                larg = (int32_t) tpitg;
+            }
+            for (int64_t i00 = (int64_t) tpitg + ntg; i00 < args.ne00; i00 += ntg) {
+                const float v = x_row[i00];
+                if (v > lmax) {
+                    lmax = v;
+                    larg = (int32_t) i00;
+                }
+            }
         }
     }
 
-    // find the argmax value in the block
-    float max_val = simd_max(lmax);
-    int32_t arg_val = simd_max(select(-1, larg, lmax == max_val));
+    // find the argmax value in the simdgroup, breaking ties by lowest index
+    float   max_val = simd_max(lmax);
+    int32_t arg_val = simd_min(select(k_argmax_invalid, larg, lmax == max_val));
 
     device int32_t * dst_i32 = (device int32_t *) dst;
 
@@ -3658,7 +3699,7 @@ kernel void kernel_argmax_f32(
     if (ntg > N_SIMDWIDTH) {
         if (sgitg == 0) {
             shared_maxval[tiisg] = -INFINITY;
-            shared_argmax[tiisg] = -1;
+            shared_argmax[tiisg] = k_argmax_invalid;
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3670,18 +3711,24 @@ kernel void kernel_argmax_f32(
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        max_val = shared_maxval[tiisg];
-        arg_val = shared_argmax[tiisg];
+        if (sgitg == 0) {
+            max_val = shared_maxval[tiisg];
+            arg_val = shared_argmax[tiisg];
 
-        float max_val_reduced   = simd_max(max_val);
-        int32_t arg_val_reduced = simd_max(select(-1, arg_val, max_val == max_val_reduced));
+            const float   max_val_reduced = simd_max(max_val);
+            const int32_t arg_val_reduced = simd_min(select(k_argmax_invalid, arg_val, max_val == max_val_reduced));
 
-        dst_i32[tgpig] = arg_val_reduced;
+            if (tiisg == 0) {
+                dst_i32[tgpig] = (arg_val_reduced == k_argmax_invalid) ? 0 : arg_val_reduced;
+            }
+        }
 
         return;
     }
 
-    dst_i32[tgpig] = arg_val;
+    if (tpitg == 0) {
+        dst_i32[tgpig] = (arg_val == k_argmax_invalid) ? 0 : arg_val;
+    }
 }
 
 // F == 1 : norm (no fuse)

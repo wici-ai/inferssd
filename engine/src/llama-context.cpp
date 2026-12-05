@@ -3862,6 +3862,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
             //}
 
             auto * t_logits = res->get_logits();
+            auto * t_argmax = res->get_argmax();
             auto * t_embd   = cparams.embeddings ? res->get_embd() : nullptr;
             auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn() : nullptr;
 
@@ -3884,6 +3885,20 @@ int llama_context::decode(const llama_batch & batch_inp) {
                     GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                     ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
                 }
+            }
+
+            // extract backend MTP greedy argmax tokens (4 bytes per output row)
+            if (t_argmax && n_outputs > 0) {
+                if (mtp_tokens.size() < n_outputs_all) {
+                    mtp_tokens.resize(n_outputs_all);
+                }
+                ggml_backend_t backend_arg = ggml_backend_sched_get_tensor_backend(sched.get(), t_argmax);
+                GGML_ASSERT(backend_arg != nullptr);
+                GGML_ASSERT(n_outputs_prev + n_outputs <= n_outputs_all);
+                static_assert(sizeof(llama_token) == sizeof(int32_t), "llama_token must match ggml_argmax I32 output");
+                ggml_backend_tensor_get_async(
+                    backend_arg, t_argmax, mtp_tokens.data() + n_outputs_prev,
+                    0, n_outputs * sizeof(llama_token));
             }
 
             // extract embeddings
@@ -4860,6 +4875,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_ctx_reserve =*/ sched_reserve_n_ctx ? sched_reserve_n_ctx : cparams.n_ctx,
     };
     params.mtp_h = gtype == LLM_GRAPH_TYPE_DECODER_MTP ? &mtp_h : nullptr;
+    params.mtp_argmax = (gtype == LLM_GRAPH_TYPE_DECODER_MTP && mtp_argmax);
     return params;
 }
 
@@ -6606,6 +6622,39 @@ int llama_context::decode_mtp(const llama_batch & batch_inp, const float * h) {
     return decode(batch_inp);
 }
 
+int llama_context::decode_mtp_argmax(const llama_batch & batch_inp, const float * h, llama_token * tokens_out) {
+    if (model.hparams.n_mtp == 0 || h == nullptr || batch_inp.token == nullptr || tokens_out == nullptr) {
+        LLAMA_LOG_ERROR("%s: an MTP argmax draft step needs a model with an MTP head, tokens, hidden states and output buffer\n", __func__);
+        return -1;
+    }
+    mtp_h.assign(h, h + size_t(batch_inp.n_tokens) * model.hparams.n_embd_h());
+    struct reset {
+        bool & draft;
+        bool & argmax;
+        ~reset() {
+            draft  = false;
+            argmax = false;
+        }
+    } guard{mtp_draft, mtp_argmax};
+    mtp_draft  = true;
+    mtp_argmax = true;
+    const int ret = decode(batch_inp);
+    if (ret != 0) {
+        return ret;
+    }
+    synchronize();
+    if (n_outputs > 0) {
+        GGML_ASSERT(mtp_tokens.size() >= n_outputs);
+        if (n_outputs > 1 && !output_swaps.empty()) {
+            for (const auto & swap : output_swaps) {
+                std::swap(mtp_tokens[swap.i0], mtp_tokens[swap.i1]);
+            }
+        }
+        std::memcpy(tokens_out, mtp_tokens.data(), size_t(n_outputs) * sizeof(llama_token));
+    }
+    return 0;
+}
+
 bool llama_model_has_mtp(const llama_model * model) {
     return model->hparams.n_mtp > 0;
 }
@@ -6618,6 +6667,24 @@ int32_t llama_decode_mtp(llama_context * ctx, llama_batch batch, const float * h
     int ret = -3;
     try {
         ret = ctx->decode_mtp(batch, h);
+    } catch (const std::exception & error) {
+        LLAMA_LOG_ERROR("%s: graph/runtime error: %s\n", __func__, error.what());
+        ctx->discard_failed_graph();
+    } catch (...) {
+        LLAMA_LOG_ERROR("%s: unknown graph/runtime error\n", __func__);
+        ctx->discard_failed_graph();
+    }
+    return ret;
+}
+
+int32_t llama_decode_mtp_argmax(
+        llama_context * ctx,
+        llama_batch     batch,
+        const float   * h,
+        llama_token   * tokens_out) {
+    int ret = -3;
+    try {
+        ret = ctx->decode_mtp_argmax(batch, h, tokens_out);
     } catch (const std::exception & error) {
         LLAMA_LOG_ERROR("%s: graph/runtime error: %s\n", __func__, error.what());
         ctx->discard_failed_graph();

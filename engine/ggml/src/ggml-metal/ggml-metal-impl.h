@@ -1203,6 +1203,8 @@ typedef struct {
 typedef struct {
      int64_t ne00;
     uint64_t nb01;
+     int32_t vec4;
+     int32_t _pad;
 } ggml_metal_kargs_argmax;
 
 typedef struct {

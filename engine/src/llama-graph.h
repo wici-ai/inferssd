@@ -713,6 +713,8 @@ struct llm_graph_params {
 
     // an MTP draft step's hidden states (LLM_GRAPH_TYPE_DECODER_MTP)
     const std::vector<float> * mtp_h = nullptr;
+    // compute greedy argmax on the backend instead of transferring MTP logits to the host
+    bool mtp_argmax = false;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -784,6 +786,7 @@ struct llm_graph_params {
             cparams.warmup      == other.cparams.warmup      &&
             arch  == other.arch  &&
             gtype == other.gtype &&
+            mtp_argmax == other.mtp_argmax &&
             n_ctx_reserve == other.n_ctx_reserve &&
             cvec  == other.cvec  &&
             loras == other.loras &&
@@ -799,6 +802,7 @@ public:
 
     ggml_tensor * get_inp_tokens()  const { return t_inp_tokens; }
     ggml_tensor * get_logits()      const { return t_logits; }
+    ggml_tensor * get_argmax()      const { return t_argmax; }
     ggml_tensor * get_embd()        const { return t_embd; }
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
@@ -829,6 +833,7 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_argmax      = nullptr; // [n_outputs] I32, backend greedy argmax (MTP)
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd_h, n_outputs], hidden state before final norm, an MTP head's input
@@ -913,6 +918,7 @@ struct llm_graph_context {
     llama_ssd_executor_group * const cpu_sink_runtime;
     const llama_expert_homes * const expert_homes;
     const std::vector<float> * const mtp_h;
+    const bool mtp_argmax;
     // Set by a model around its build_moe_ffn call: the next layer's predicted experts for the CPU sink, a decode
     // token's for its prefetch, every token's of a sink prefill for its read-ahead.
     ggml_tensor * cpu_sink_prefetch_hint = nullptr;

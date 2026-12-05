@@ -5170,26 +5170,34 @@ int ggml_metal_op_argmax(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
+    const ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
+    const int64_t nrows = ggml_nrows(op->src[0]);
+    const bool can_vec4 = (ne00 >= 4) && (bid_src0.offs % 16 == 0) && (nrows == 1 || nb01 % 16 == 0);
+
     ggml_metal_kargs_argmax args = {
         /*.ne00 = */ ne00,
         /*.nb01 = */ nb01,
+        /*.vec4 = */ can_vec4 ? 1 : 0,
+        /*._pad = */ 0,
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_argmax(lib, op);
 
-    const int64_t nrows = ggml_nrows(op->src[0]);
+    const int nth_max = std::min(1024, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    const int64_t n_work = can_vec4 ? ((int64_t) ne00 + 3) / 4 : (int64_t) ne00;
 
     int nth = 32; // SIMD width
-    while (nth < ne00 && nth*ne01*ne02*ne03 < 256) {
+    while (nth < n_work && 2*nth <= nth_max && nth*nrows < nth_max) {
         nth *= 2;
     }
+    nth = std::min(nth, nth_max);
 
     const size_t smem = pipeline.smem;
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
+    ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 2);
 
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 

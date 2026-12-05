@@ -106,6 +106,14 @@ LLAMA_API int32_t llama_model_n_embd_h(const struct llama_model * model);
 // are the outputs as a decode's are. Returns as llama_decode.
 LLAMA_API int32_t llama_decode_mtp(struct llama_context * ctx, struct llama_batch batch, const float * h);
 
+// Same as llama_decode_mtp, but computes greedy argmax on the backend (skipping host logits transfer)
+// and writes one argmax token per output row into tokens_out (capacity >= n_outputs).
+LLAMA_API int32_t llama_decode_mtp_argmax(
+        struct llama_context * ctx,
+        struct llama_batch     batch,
+        const float          * h,
+        llama_token          * tokens_out);
+
 LLAMA_API void llama_set_embeddings_layer_inp(
         struct llama_context * ctx, uint32_t lid, bool value);
 LLAMA_API float * llama_get_embeddings_layer_inp(
