@@ -116,6 +116,19 @@ static void placement_contract() {
         "prefill candidates: leased RAM entries and drive reads, the reads limited by the staging");
     bool in_place = false; const auto selected = plan_prefill(input,counted,in_place);
     check(selected.ssd_limit == 1 && selected.chosen.empty(), "a plan without placeable items moves nothing");
+
+    // Non-decode-host UMA graph-lane: host_call_us=0, host_expert_us=1e6, vector_tokens=1, in_place_only=true.
+    // A 1-token tail pass must keep every expert on the CPU and miss_costs must retain cpu_expert_us.
+    lane_measurement uma_no_decode = {0, 0, 0, 1e6, 1, 0, 0, 0, true, true};
+    lane_geometry uma_lane = {0, 0, true, true};
+    decode_learning uma_dec; uma_dec.cpu_expert_us = 450.0;
+    const auto t_tail1 = make_table(cost, prior, uma_dec, prefill, uma_no_decode, uma_lane, 1, 0);
+    std::vector<ssd_place_item> tail_items(8);
+    for (auto & x : tail_items) { x.routes = 1; x.mb = 6.3; x.movable = true; }
+    const auto tail_placed = ssd_place_layer(t_tail1, 1, 8, tail_items.data(), tail_items.size());
+    check(tail_placed.moved.empty(), "1-token tail pass on non-decode-host UMA must stay on CPU");
+    check(near(miss_costs(1, 450.0, 2000.0, true, uma_no_decode.host_expert_us).ram_us, 450.0),
+        "non-decode-host UMA miss_costs must use cpu_expert_us");
 }
 
 static void calibration_contract() {
@@ -137,6 +150,15 @@ static void calibration_contract() {
     f.gpu = {}; f.engine_overhead_us = 0; f.upload_us = 4; f.ssd_upload_us = 6; f.total_worker_us = 50; f.read_wait_us = 10;
     fit = observe_prefill_lines(s,cost,prior,f);
     check(fit.gpu_lane_us == 10 && fit.gpu_overhead_us == 0, "CPU-only sample cannot train GPU overhead from worker bookkeeping");
+
+    // Mixed cold+warm graph-lane pass: engine_overhead_us excludes cold batch compute from gpu_overhead_us.
+    prefill_learning m; m.window = 4; cost_lines m_cost;
+    prefill_feedback mf = {}; mf.ntokens = 4096;
+    mf.host.add(100, 15000); mf.host.add(300, 18000);
+    mf.total_worker_us = 63000; mf.read_wait_us = 0; mf.engine_overhead_us = 1200; mf.output_add_us = 300;
+    const auto mfit = observe_prefill_lines(m, m_cost, prior, mf);
+    check(near(mfit.gpu_lane_us, 33000.0) && near(mfit.gpu_overhead_us, 1500.0),
+        "explicit engine_overhead_us excludes uncalibrated cold batch compute from gpu_overhead_us");
 
     // The drive's line follows the newest layer with reads: two layers at 1 GB/s, then one at 10 GB/s and one without
     // reads, price the next layer's reads at 10 GB/s.

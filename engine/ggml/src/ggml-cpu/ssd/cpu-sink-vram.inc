@@ -740,7 +740,8 @@ struct sink_vram {
         const prefill_plan_state plan = prefill_plan;
         prefill_plan.valid = false;
         // the batched lanes' lines: a one-token pass ran the vector engine and is priced as decode
-        if (plan.ntokens <= prefill_lane.vector_tokens) { return; }
+        const int vector_tokens = prefill_lane.vector_tokens > 0 ? prefill_lane.vector_tokens : 1;
+        if (plan.ntokens <= vector_tokens) { return; }
         ssd::place::prefill_feedback measured = {};
         measured.gpu = { prefill_stats.gpu_fit_experts, prefill_stats.gpu_fit_routes,
             prefill_stats.gpu_fit_routes_sq, prefill_stats.gpu_fit_us, prefill_stats.gpu_fit_route_us };

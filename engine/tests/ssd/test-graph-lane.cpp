@@ -330,6 +330,7 @@ ggml_backend_t fake_uma_dev_init(ggml_backend_dev_t dev, const char *) {
     ctx->dev = st;
     ctx->cpu = ggml_backend_cpu_init();
     if (!ctx->cpu) { fail("cannot create CPU backend for fake UMA device"); }
+    ggml_backend_cpu_set_n_threads(ctx->cpu, 1);
     static const ggml_backend_i iface = {
         /* .get_name           = */ fake_uma_backend_name,
         /* .free               = */ fake_uma_backend_free,
@@ -1233,6 +1234,105 @@ void run_synthetic_uma_tests(const ssd::gpu::provider_v1 * provider) {
         provider->api->destroy(lane);
         std::printf("UMA_WORKING_SET_PASS large=%zu small=%zu single_cap=%zu\n", large_alloc, small_alloc, tight_single);
     }
+
+    // 10. Prefill calibration & 1-token tail contract on a non-decode-host UMA device (Vulkan UMA):
+    //     1. prefill_lane_info() and host_costs2() both report vector_tokens == 1.
+    //     2. Large row counts (> 16) share shader-dispatch buckets (e.g. 70 and 90 both in bucket 128), so the second
+    //        pass calibrates immediately without false cold skips.
+    //     3. After batched calibration, host_costs2() keeps host_call_us == 0 and host_expert_us == 1e6 (never leaking
+    //        batched marginal cost into 1-token tail placement).
+    //     4. A mixed cold+warm pass sets engine_overhead_us explicitly so cold batch compute never leaks into overhead.
+    {
+        fake_uma_device dev;
+        init_fake_uma_device(dev, /*allow_no_res=*/false, /*extra_row_delay_us=*/250, /*allow_host_ptr=*/true);
+        ggml_backend_t probe = ggml_backend_dev_init(&dev.device, nullptr);
+        const int ord = provider->device_ordinal(probe);
+        ggml_backend_free(probe);
+        if (ord < 0) { fail("synthetic prefill calibration UMA device rejected"); }
+
+        ssd::runtime_services services;
+        services.gpu = provider;
+        services.gpu_device = ord;
+        char error[512] = {};
+        void * lane = provider->settings->create(nullptr, &services, error, sizeof(error));
+        if (!lane) { fail(error); }
+
+        const declared_layout lay(latent, hidden, 2, { { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 } });
+        if (provider->api->declare(lane, &lay.c, error, sizeof(error))) { fail(error); }
+        if (provider->elastic->reserve_accumulate(lane, tokens, error, sizeof(error))) { fail(error); }
+        std::vector<ssd_vram_request> reqs(2);
+        std::vector<int> sl(2, -1);
+        if (provider->prefill->prepare(lane, reqs.data(), 2, sl.data(), error, sizeof(error))) { fail(error); }
+
+        ssd_vram_prefill_lane linfo = {};
+        provider->prefill->lane(lane, &linfo);
+        ssd_vram_host_costs c0 = {};
+        provider->host->costs2(lane, &c0);
+        if (linfo.vector_tokens != 1 || c0.vector_tokens != 1 || c0.host_call_us != 0.0 || c0.host_expert_us != 1e6) {
+            fail("non-decode-host UMA lane must report vector_tokens=1, host_call_us=0, host_expert_us=1e6");
+        }
+
+        ssd_vram_prefill_launch opt = { { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f }, nullptr, 0.0f, 1 };
+        const char * base0 = weights.at(0);
+        const char * base1 = weights.at(expert_bytes);
+        ssd_vram_prefill_transient tr0 = { 0, SSD_VRAM_PREFILL_TRANSIENT_RAM,
+            { base0, base0 + up_bytes, base0 + 2 * up_bytes }, nullptr, nullptr };
+        std::vector<float> out(size_t(tokens) * latent, 0.0f);
+        std::vector<int32_t> rt(size_t(tokens), -1);
+        std::vector<float> rw(size_t(tokens), 1.0f);
+        ssd_vram_prefill_stats st = {};
+
+        // Pass 1: 70 rows -> warms bucket 128 (cold).
+        for (int t = 0; t < 70; ++t) { rt[size_t(t)] = 0; }
+        if (provider->prefill->launch(lane, input.data(), size_t(latent) * sizeof(float), rt.data(), rw.data(), 1, tokens,
+                &tr0, 1, &opt, error, sizeof(error))) { fail(error); }
+        if (provider->prefill->finish(lane, out.data(), latent, &st, error, sizeof(error))) { fail(error); }
+        if (st.host_fit_experts != 0) { fail("first pass in bucket 128 should be cold"); }
+
+        // Pass 2: 90 rows (distinct count in the same bucket 128) -> must be immediately warm.
+        for (int t = 0; t < 90; ++t) { rt[size_t(t)] = 0; }
+        if (provider->prefill->launch(lane, input.data(), size_t(latent) * sizeof(float), rt.data(), rw.data(), 1, tokens,
+                &tr0, 1, &opt, error, sizeof(error))) { fail(error); }
+        if (provider->prefill->finish(lane, out.data(), latent, &st, error, sizeof(error))) { fail(error); }
+        if (st.host_fit_experts != 1 || !(st.host_fit_us > 0.0) || st.engine_overhead_us != 0.0) {
+            fail("second pass in same large-row bucket must calibrate immediately with zero cold engine_overhead_us");
+        }
+
+        // Verify costs2 still refuses 1-token vector offload after batched calibration on non-decode-host UMA.
+        ssd_vram_host_costs c1 = {};
+        provider->host->costs2(lane, &c1);
+        if (c1.vector_tokens != 1 || c1.host_call_us != 0.0 || c1.host_expert_us != 1e6) {
+            fail("batched prefill calibration must not lower 1-token host_expert_us when decode host is disabled");
+        }
+
+        // Pass 3: mixed cold + warm pass. Expert 0 (RAM, 40 rows -> cold bucket 64, ~10 ms delay) runs in batch 0;
+        // expert 1 (SSD, 80 rows -> warm bucket 128, ~20 ms delay, lands after batch 0 launches) runs in batch 1.
+        // engine_overhead_us must exclude the ~10 ms cold batch compute instead of dumping it into gpu_overhead_us.
+        bounded_ring_state ring(2, 2, /*fail_req=*/-1, /*ready_after=*/dev.graph_launches + 1, &dev.graph_launches);
+        ssd_vram_prefill_transient tr_mix[2] = {
+            { 0, SSD_VRAM_PREFILL_TRANSIENT_RAM, { base0, base0 + up_bytes, base0 + 2 * up_bytes }, nullptr, nullptr },
+            { 1, SSD_VRAM_PREFILL_TRANSIENT_SSD, { base1, base1 + up_bytes, base1 + 2 * up_bytes },
+              bounded_ring_state::call, &ring },
+        };
+        std::vector<int32_t> rt2(size_t(tokens) * 2, -1);
+        std::vector<float> rw2(size_t(tokens) * 2, 0.5f);
+        for (int t = 0; t < 40; ++t) { rt2[size_t(t) * 2 + 0] = 0; }
+        for (int t = 0; t < 80; ++t) { rt2[size_t(t) * 2 + 1] = 1; }
+        if (provider->prefill->launch(lane, input.data(), size_t(latent) * sizeof(float), rt2.data(), rw2.data(), 2, tokens,
+                tr_mix, 2, &opt, error, sizeof(error))) { fail(error); }
+        if (provider->prefill->finish(lane, out.data(), latent, &st, error, sizeof(error))) { fail(error); }
+        const double leaked_without_fix = st.total_worker_us - st.read_wait_us - st.host_fit_us;
+        if (st.host_fit_experts != 1 || st.host_fit_routes != 80 || !(st.engine_overhead_us > 0.0) ||
+                !(st.engine_overhead_us < leaked_without_fix * 0.5)) {
+            std::fprintf(stderr,
+                "test-graph-lane: mixed cold/warm overhead failed fit_exp=%.0f fit_routes=%.0f eng_ovh=%.1f raw=%.1f\n",
+                st.host_fit_experts, st.host_fit_routes, st.engine_overhead_us, leaked_without_fix);
+            std::exit(1);
+        }
+        provider->api->destroy(lane);
+        std::printf("UMA_PREFILL_CAL_TAIL_PASS eng_ovh_us=%.1f raw_residual_us=%.1f\n",
+            st.engine_overhead_us, leaked_without_fix);
+    }
 }
 } // namespace
 
@@ -1346,7 +1446,9 @@ int main() {
     if (!lane) { fail(error); }
     ssd_vram_host_costs costs = {};
     provider->host->costs2(lane, &costs);
-    if (!costs.in_place || !costs.in_place_only) { fail("the lane must say it reads in place, and nothing else"); }
+    if (!costs.in_place || !costs.in_place_only || costs.vector_tokens != 1) {
+        fail("the lane must say it reads in place, in_place_only, and vector_tokens=1");
+    }
 
     std::vector<ssd_vram_request> requests(experts); // of layer 0
     std::vector<int> slots(experts, 7);
@@ -1356,6 +1458,7 @@ int main() {
     for (int slot : slots) { if (slot != -1) { fail("the lane holds nothing across layers"); } }
     ssd_vram_prefill_lane info = {};
     provider->prefill->lane(lane, &info);
+    if (info.vector_tokens != 1) { fail("prefill_lane_info must report vector_tokens=1"); }
     if (info.engine != SSD_VRAM_PREFILL_ENGINE_BATCHED) {
         std::printf("GRAPH_LANE_SKIP the device has no such product\n");
         provider->api->destroy(lane);

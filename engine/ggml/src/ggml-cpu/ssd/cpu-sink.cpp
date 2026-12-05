@@ -869,18 +869,26 @@ struct ssd_cpu_sink {
     // (sink_cache::before_discard).
     ssd_host_lock host_lock;
     // In-place reads of the RAM cache's slots, on a GPU that reads host memory in place once it is shown the memory
-    // (ssd_vram_host_costs::in_place_only: the graph lane on unified memory). A slot is shown to the device only
-    // while a prefill pass uses it: registered before the pass launches (register_host; a Metal no-copy buffer costs
-    // about 4 us) and unregistered once the pass has finished, while the pass still leases it. The device's mappings
-    // then never outgrow one pass's experts: on some devices an import counts against the device's own memory (an
-    // Intel iGPU's Vulkan heap), and imports kept until their slots were discarded filled it. Without them the lane
-    // copies every RAM expert it runs into its working memory: about 92 GB for a 4,104-token DeepSeek V4.1 prompt on
-    // a Mac.
+    // (ssd_vram_host_costs::in_place_only: the graph lane on unified memory). Zero-residency backends (Metal) keep
+    // each registered slot persistently mapped until discard/teardown. Non-persistent backends whose imports consume
+    // device residency budget (Vulkan UMA) coalesce adjacent needed slots into exact contiguous runs up to 256 MiB
+    // under a strictly bounded LRU cap (cleared on decode, discard, or teardown), starting with a small <= 64 MiB
+    // probe pass so drivers with high host-import latency disable promptly without pinning pressure.
+    struct imported_region {
+        size_t first = 0;
+        size_t end = 0;
+        const char * base = nullptr;
+        size_t bytes = 0;
+        uint64_t last_used = 0;
+        bool in_pass = false;
+    };
     struct slot_import_state {
-        bool decided = false, enabled = false, persistent = false, pass_disabled = false, report = false;
-        std::vector<uint8_t> imported;  // per cache entry
-        std::vector<size_t> pass;       // the entries the current pass registered (non-persistent backends only)
+        bool decided = false, enabled = false, persistent = false, probed = false, pass_disabled = false, report = false;
+        std::vector<uint8_t> imported;         // per cache entry (persistent backends only)
+        std::vector<imported_region> regions;  // coalesced contiguous runs (non-persistent backends only)
+        uint64_t region_bytes = 0, peak_region_bytes = 0, region_seq = 0;
         uint64_t registered = 0, released = 0, failures = 0;
+        uint64_t pass_hits = 0, pass_served_bytes = 0;
         uint64_t pass_released_count = 0, pass_released_bytes = 0;
         double register_us = 0, release_us = 0;
     } slot_imports;
@@ -2392,8 +2400,8 @@ struct ssd_cpu_sink {
         host_lock.offer(left / learning.read_bytes_per_us, double(cache.stride) / 13600.0, cache.arena, cache.offsets.data(),
             cache.entries.size(), [&](size_t i) { return cache.entries[i].resident; });
     }
-    // sink_cache::before_discard: unlock entries [first, first + count) before their pages go, and unregister the
-    // ones registered for in-place reads (else the device would keep the old pages and read stale bytes).
+    // sink_cache::before_discard: unlock entries [first, first + count) before their pages go, and unregister any
+    // persistent slots or coalesced regions overlapping them (else the device would keep stale pages).
     void host_unlock(size_t first, size_t count) {
         host_lock.unlock(first, count, cache.arena, cache.offsets.data());
         auto & imported = slot_imports.imported;
@@ -2403,6 +2411,49 @@ struct ssd_cpu_sink {
             if (vram.unregister_host(cache.arena + cache.offsets[s])) { ++slot_imports.released; }
             else { ++slot_imports.failures; }
         }
+        if (count > 0 && !slot_imports.regions.empty()) {
+            const size_t limit = first + count;
+            for (size_t i = slot_imports.regions.size(); i > 0; --i) {
+                const auto & r = slot_imports.regions[i - 1];
+                if (r.end > first && r.first < limit) { slot_import_unregister_region(i - 1); }
+            }
+        }
+    }
+    // Strictly bounded active host-import budget for non-persistent backends (Vulkan UMA): caps pinned host
+    // allocations at <= 1 GiB so OS working sets are never pressured while fast-import drivers retain hot runs.
+    uint64_t slot_import_region_cap() const {
+        const uint64_t quarter = cache.stats.committed_bytes / 4;
+        return std::min<uint64_t>(uint64_t(1) << 30, std::max<uint64_t>(uint64_t(256) << 20, quarter));
+    }
+    void slot_import_unregister_region(size_t idx) {
+        const auto r = slot_imports.regions[idx];
+        slot_imports.regions.erase(slot_imports.regions.begin() + std::ptrdiff_t(idx));
+        slot_imports.region_bytes -= r.bytes;
+        const auto start = sink_clock::now();
+        if (vram.unregister_host(r.base)) {
+            ++slot_imports.released;
+            ++slot_imports.pass_released_count;
+            slot_imports.pass_released_bytes += r.bytes;
+        } else {
+            ++slot_imports.failures;
+        }
+        slot_imports.release_us += elapsed_us(start);
+    }
+    void slot_import_evict_regions(uint64_t target_bytes, bool include_in_pass) {
+        while (slot_imports.region_bytes > target_bytes) {
+            size_t victim = SIZE_MAX;
+            uint64_t oldest = UINT64_MAX;
+            for (size_t i = 0; i < slot_imports.regions.size(); ++i) {
+                const auto & r = slot_imports.regions[i];
+                if (!include_in_pass && r.in_pass) { continue; }
+                if (r.last_used < oldest) { oldest = r.last_used; victim = i; }
+            }
+            if (victim == SIZE_MAX) { break; }
+            slot_import_unregister_region(victim);
+        }
+    }
+    void slot_import_release_all_regions() {
+        slot_import_evict_regions(0, true);
     }
     // Whether a prefill pass registers the slots it moves experts from: a device that reads host memory in place only
     // once shown it, a page-aligned stride and arena. Decided once the arena exists.
@@ -2414,7 +2465,7 @@ struct ssd_cpu_sink {
         slot_imports.enabled = host_gpu_enabled && c.in_place && c.in_place_only &&
             cache.page_slots() && uintptr_t(cache.arena) % cache.page_size == 0;
         // Backends supporting zero-residency persistent host imports (decode host execution enabled: host_call_us > 0)
-        // keep RAM cache slots mapped until discard/teardown instead of unregistering after every prefill layer.
+        // keep RAM cache slots mapped until discard/teardown instead of using bounded prefill region imports.
         slot_imports.persistent = slot_imports.enabled && c.host_call_us > 0.0;
         GGML_LOG_INFO("[ssd_host_import] reason=decided enabled=%d persistent=%d in_place=%d in_place_only=%d stride=%zu\n",
             int(slot_imports.enabled), int(slot_imports.persistent), int(c.in_place), int(c.in_place_only), cache.stride);
@@ -2438,71 +2489,171 @@ struct ssd_cpu_sink {
         slot_imports.register_us += elapsed_us(start);
         slot_imports.report = true;
     }
-    // Before a prefill pass launches on the GPU: each slot it moves an expert from, registered for in-place reads. A
-    // refusal leaves that expert to be copied, as before. What an earlier pass left registered (it failed before its
-    // finish) goes first.
+    // Before a prefill pass launches on the GPU: register the RAM cache slots it moves experts from for in-place
+    // reads. Persistent backends register each slot once; non-persistent backends coalesce adjacent needed slots
+    // into exact contiguous runs (<= 256 MiB) under a strict active cap (<= 1 GiB, or <= 64 MiB during the initial
+    // speed probe). Any unimported or refused experts fall back to the lane's parallel double-buffered copy.
     void slot_import_pass() {
         slot_import_decide();
         if (!slot_imports.enabled || slot_imports.pass_disabled) { return; }
-        slot_import_release_pass();
-        auto & imported = slot_imports.imported;
-        if (imported.size() != cache.entries.size()) { imported.resize(cache.entries.size(), 0); }
-        const auto start = sink_clock::now();
+        if (slot_imports.persistent) {
+            auto & imported = slot_imports.imported;
+            if (imported.size() != cache.entries.size()) { imported.resize(cache.entries.size(), 0); }
+            const auto start = sink_clock::now();
+            for (const auto & t : vram.prefill_transient) {
+                if (t.source != SSD_VRAM_PREFILL_TRANSIENT_RAM || t.request_index < 0 ||
+                        size_t(t.request_index) >= requests.size()) {
+                    continue;
+                }
+                const int entry = requests[size_t(t.request_index)].cache_hit;
+                if (entry < 0 || size_t(entry) >= imported.size() || imported[size_t(entry)]) { continue; }
+                if (vram.register_host(cache.arena + cache.offsets[size_t(entry)], size_t(cache.slot_bytes(size_t(entry))))) {
+                    imported[size_t(entry)] = 1;
+                    ++slot_imports.registered;
+                } else {
+                    ++slot_imports.failures;
+                }
+            }
+            slot_imports.register_us += elapsed_us(start);
+            slot_imports.report = true;
+            return;
+        }
+
+        constexpr uint64_t max_region_bytes = uint64_t(256) << 20;
+        constexpr uint64_t probe_budget_bytes = uint64_t(64) << 20;
+        for (auto & r : slot_imports.regions) { r.in_pass = false; }
+        std::vector<size_t> needed;
         for (const auto & t : vram.prefill_transient) {
             if (t.source != SSD_VRAM_PREFILL_TRANSIENT_RAM || t.request_index < 0 ||
                     size_t(t.request_index) >= requests.size()) {
                 continue;
             }
             const int entry = requests[size_t(t.request_index)].cache_hit;
-            if (entry < 0 || size_t(entry) >= imported.size() || imported[size_t(entry)]) { continue; }
-            if (vram.register_host(cache.arena + cache.offsets[size_t(entry)], size_t(cache.slot_bytes(size_t(entry))))) {
-                imported[size_t(entry)] = 1;
-                if (!slot_imports.persistent) { slot_imports.pass.push_back(size_t(entry)); }
+            if (entry >= 0 && size_t(entry) < cache.entries.size() && cache.entries[size_t(entry)].resident) {
+                needed.push_back(size_t(entry));
+            }
+        }
+        if (needed.empty()) { return; }
+        std::sort(needed.begin(), needed.end());
+        needed.erase(std::unique(needed.begin(), needed.end()), needed.end());
+
+        const uint64_t seq = ++slot_imports.region_seq;
+        std::vector<size_t> misses;
+        misses.reserve(needed.size());
+        for (size_t entry : needed) {
+            bool hit = false;
+            for (auto & r : slot_imports.regions) {
+                if (entry >= r.first && entry < r.end) {
+                    r.in_pass = true;
+                    r.last_used = seq;
+                    ++slot_imports.pass_hits;
+                    slot_imports.pass_served_bytes += cache.slot_bytes(entry);
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) { misses.push_back(entry); }
+        }
+        struct region_candidate {
+            size_t first = 0, end = 0;
+            uint64_t bytes = 0;
+        };
+        std::vector<region_candidate> candidates;
+        size_t pos = 0;
+        while (pos < misses.size()) {
+            const size_t first = misses[pos];
+            size_t end = first + 1;
+            ++pos;
+            while (pos < misses.size() && misses[pos] == end &&
+                    (cache.offsets[end + 1] - cache.offsets[first]) <= max_region_bytes) {
+                ++end;
+                ++pos;
+            }
+            const uint64_t span = cache.offsets[end] - cache.offsets[first];
+            if (span > 0) { candidates.push_back({ first, end, span }); }
+        }
+        std::sort(candidates.begin(), candidates.end(), [](const region_candidate & a, const region_candidate & b) {
+            return a.bytes > b.bytes;
+        });
+
+        const uint64_t cap = slot_import_region_cap();
+        const uint64_t pass_cap = slot_imports.probed ? cap : std::min<uint64_t>(cap, probe_budget_bytes);
+        for (const auto & c : candidates) {
+            const uint64_t reg_bytes = c.bytes;
+            // Drop any stale overlapping region (e.g. if a neighboring run grew across a previously evicted range).
+            for (size_t i = slot_imports.regions.size(); i > 0; --i) {
+                const auto & r = slot_imports.regions[i - 1];
+                if (r.end > c.first && r.first < c.end) { slot_import_unregister_region(i - 1); }
+            }
+            if (slot_imports.region_bytes + reg_bytes > pass_cap) {
+                const uint64_t target = pass_cap > reg_bytes ? pass_cap - reg_bytes : 0;
+                slot_import_evict_regions(target, false);
+                if (slot_imports.region_bytes + reg_bytes > pass_cap) {
+                    if (!slot_imports.regions.empty()) { continue; }
+                    if (slot_imports.probed && reg_bytes > cap) { continue; }
+                }
+            }
+            const char * base = cache.arena + cache.offsets[c.first];
+            const auto start = sink_clock::now();
+            bool ok = vram.register_host(base, size_t(reg_bytes));
+            slot_imports.register_us += elapsed_us(start);
+            if (!ok) {
+                // Retry once after evicting all non-pass cached regions in case device heap is tight.
+                const size_t before = slot_imports.regions.size();
+                slot_import_evict_regions(0, false);
+                if (slot_imports.regions.size() < before) {
+                    const auto retry_start = sink_clock::now();
+                    ok = vram.register_host(base, size_t(reg_bytes));
+                    slot_imports.register_us += elapsed_us(retry_start);
+                }
+            }
+            if (ok) {
+                slot_imports.regions.push_back({ c.first, c.end, base, size_t(reg_bytes), seq, true });
+                slot_imports.region_bytes += reg_bytes;
+                slot_imports.peak_region_bytes = std::max(slot_imports.peak_region_bytes, slot_imports.region_bytes);
+                slot_imports.pass_served_bytes += reg_bytes;
                 ++slot_imports.registered;
             } else {
                 ++slot_imports.failures;
             }
         }
-        slot_imports.register_us += elapsed_us(start);
         slot_imports.report = true;
     }
-    // Once the pass has finished (the lane no longer reads its slots; they are still leased): its registrations undone
-    // on backends whose imports consume device heap / residency budget.
+    // Once the pass has finished (the lane no longer reads its slots; they are still leased): complete the initial
+    // import-speed probe once >= 8 MiB has been served, trim regions back within budget, and disable per-pass
+    // imports if amortized register + release cost exceeds 30 us/MB (<33 GB/s).
     void slot_import_release_pass() {
-        if (slot_imports.pass.empty()) { return; }
-        const auto start = sink_clock::now();
-        auto & imported = slot_imports.imported;
-        for (size_t entry : slot_imports.pass) {
-            if (entry >= imported.size() || !imported[entry]) { continue; }  // discarded since (host_unlock)
-            imported[entry] = 0;
-            if (vram.unregister_host(cache.arena + cache.offsets[entry])) {
-                ++slot_imports.released;
-                ++slot_imports.pass_released_count;
-                slot_imports.pass_released_bytes += cache.slot_bytes(entry);
-            } else {
-                ++slot_imports.failures;
-            }
+        if (slot_imports.persistent || slot_imports.regions.empty()) { return; }
+        constexpr uint64_t min_probe_bytes = uint64_t(8) << 20;
+        for (auto & r : slot_imports.regions) { r.in_pass = false; }
+        bool probe_just_finished = false;
+        if (!slot_imports.probed && slot_imports.pass_served_bytes >= min_probe_bytes) {
+            slot_import_release_all_regions();
+            slot_imports.probed = true;
+            probe_just_finished = true;
+        } else {
+            slot_import_evict_regions(slot_import_region_cap(), false);
         }
-        slot_imports.pass.clear();
-        slot_imports.release_us += elapsed_us(start);
-        // If per-pass host import + release costs more than ~30 us/MB (<33 GB/s), stop churning per-pass imports
-        // on the main thread and let the lane's double-buffered worker copy into its working buffer asynchronously.
-        if (!slot_imports.persistent && !slot_imports.pass_disabled &&
-                slot_imports.pass_released_count >= 32 && slot_imports.pass_released_bytes > 0) {
+        const bool enough_samples = probe_just_finished ||
+            (slot_imports.pass_released_count >= 2 && slot_imports.pass_released_bytes >= (uint64_t(256) << 20)) ||
+            slot_imports.pass_released_count >= 32;
+        if (!slot_imports.pass_disabled && enough_samples && slot_imports.pass_served_bytes > 0) {
             const double us_per_mb = (slot_imports.register_us + slot_imports.release_us) /
-                (double(slot_imports.pass_released_bytes) / 1e6);
+                (double(slot_imports.pass_served_bytes) / 1e6);
             if (us_per_mb > 30.0) {
                 slot_imports.pass_disabled = true;
-                GGML_LOG_INFO("[ssd_host_import] reason=slow_pass_import released=%llu bytes=%llu us_per_mb=%.1f\n",
+                slot_import_release_all_regions();
+                GGML_LOG_INFO("[ssd_host_import] reason=slow_pass_import released=%llu bytes=%llu served_bytes=%llu us_per_mb=%.1f\n",
                     (unsigned long long) slot_imports.pass_released_count,
-                    (unsigned long long) slot_imports.pass_released_bytes, us_per_mb);
+                    (unsigned long long) slot_imports.pass_released_bytes,
+                    (unsigned long long) slot_imports.pass_served_bytes, us_per_mb);
             }
         }
     }
-    // Unregister every RAM cache slot currently mapped for in-place GPU reads (used when prefill_refit shrinks a
-    // prompt ubatch under device working-set pressure, reclaiming GPU working set without evicting the RAM cache).
+    // Unregister every RAM cache slot or region currently mapped for in-place GPU reads (used when prefill_refit
+    // shrinks a prompt ubatch under device working-set pressure, reclaiming GPU working set without evicting RAM).
     void slot_import_release_all() {
-        slot_import_release_pass();
+        slot_import_release_all_regions();
         if (!cache.arena || slot_imports.imported.empty()) { return; }
         const auto start = sink_clock::now();
         auto & imported = slot_imports.imported;
@@ -2527,14 +2678,17 @@ struct ssd_cpu_sink {
         if (!slot_imports.report) { return; }
         slot_imports.report = false;
         GGML_LOG_INFO(
-            "[ssd_host_import] reason=%s registered=%llu released=%llu failures=%llu register_us=%.0f "
-            "release_us=%.0f\n",
+            "[ssd_host_import] reason=%s registered=%llu released=%llu failures=%llu hits=%llu served_bytes=%llu "
+            "active_regions=%zu active_bytes=%llu peak_bytes=%llu register_us=%.0f release_us=%.0f\n",
             reason, (unsigned long long) slot_imports.registered, (unsigned long long) slot_imports.released,
-            (unsigned long long) slot_imports.failures, slot_imports.register_us, slot_imports.release_us);
+            (unsigned long long) slot_imports.failures, (unsigned long long) slot_imports.pass_hits,
+            (unsigned long long) slot_imports.pass_served_bytes, slot_imports.regions.size(),
+            (unsigned long long) slot_imports.region_bytes, (unsigned long long) slot_imports.peak_region_bytes,
+            slot_imports.register_us, slot_imports.release_us);
     }
     void host_lock_stop() {
         host_lock.stop();
-        slot_import_release_pass();
+        slot_import_release_all_regions();
         if (cache.arena) { host_unlock(0, std::max(host_lock.snapshot().size(), slot_imports.imported.size())); }
         if (host_lock.decided) {
             std::lock_guard<std::mutex> lock(host_lock.mutex);
@@ -2542,9 +2696,12 @@ struct ssd_cpu_sink {
         }
         if (slot_imports.decided) {
             GGML_LOG_INFO(
-                "[ssd_host_import] reason=destroy enabled=%d registered=%llu released=%llu failures=%llu\n",
+                "[ssd_host_import] reason=destroy enabled=%d registered=%llu released=%llu failures=%llu "
+                "hits=%llu served_bytes=%llu peak_bytes=%llu\n",
                 int(slot_imports.enabled), (unsigned long long) slot_imports.registered,
-                (unsigned long long) slot_imports.released, (unsigned long long) slot_imports.failures);
+                (unsigned long long) slot_imports.released, (unsigned long long) slot_imports.failures,
+                (unsigned long long) slot_imports.pass_hits, (unsigned long long) slot_imports.pass_served_bytes,
+                (unsigned long long) slot_imports.peak_region_bytes);
         }
         cache.before_discard = nullptr;
     }
@@ -4554,6 +4711,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         // unexpected exception in a consumer. No user buffer may outlive I/O.
         sink->cancel_and_wait();
         sink->vram.cancel_prefill();
+        sink->slot_import_release_all_regions();
         // the read-ahead stops and the pass ends
         sink->lookahead_quiesce();
         sink->cache.release_prefill_leases(sink->requests);
@@ -4772,7 +4930,10 @@ static bool sink_phase_begin(struct ssd_cpu_sink * sink, uint64_t epoch, uint64_
         // A decode token ends the prompt pass: what the read-ahead read is published before the GPU tier and the RAM
         // cache change phase. Every grouped-prefill call begins a prefill phase too, which keeps the read-ahead the call
         // before it started (the cache neither discards nor unmaps a slot a read is landing in: inflight, before_unmap).
-        if (decode) { sink->lookahead_quiesce(); }
+        if (decode) {
+            sink->lookahead_quiesce();
+            sink->slot_import_release_all_regions();
+        }
         sink->refresh_floor(decode ? "decode" : "prefill");
         sink->file_identities.clear();
         sink->vram.begin(epoch, token, decode, sink->cache, request);
@@ -4810,7 +4971,10 @@ extern "C" bool ssd_cpu_sink_vram_phase_complete(
     if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
     try {
-        if (decode) { sink->last_reserve_pass_tokens = 0; }
+        if (decode) {
+            sink->last_reserve_pass_tokens = 0;
+            sink->slot_import_release_all_regions();
+        }
         sink->vram.phase_complete(decode);
         return true;
     } catch (const std::exception & e) {
@@ -4834,9 +4998,10 @@ extern "C" bool ssd_cpu_sink_vram_reserve_pass(
     if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
     try {
-        // When prefill_refit retries a smaller ubatch after a graph refusal, release idle persistent RAM-cache
+        // When prefill_refit retries a smaller ubatch after a graph refusal, release idle RAM-cache
         // host imports first so their device working-set footprint is returned without evicting the RAM cache.
-        if (sink->slot_imports.persistent && sink->last_reserve_pass_tokens > 0 && tokens < sink->last_reserve_pass_tokens) {
+        if ((sink->slot_imports.persistent || !sink->slot_imports.regions.empty()) &&
+                sink->last_reserve_pass_tokens > 0 && tokens < sink->last_reserve_pass_tokens) {
             sink->slot_import_release_all();
         }
         sink->last_reserve_pass_tokens = tokens;

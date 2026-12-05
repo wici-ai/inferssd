@@ -1452,15 +1452,27 @@ struct lane {
             }
         });
     }
-    void record_prefill_batch_stats(const prefill_batch & b, double compute_us, double sync_wait_us, bool clean_gpu_sample) {
+    // Group large matmul row counts into shader-dispatch buckets so varied token counts across long-context
+    // experts (e.g. 237 vs 238 rows) do not repeatedly trigger cold-shape calibration skips while preserving
+    // exact small-row (mul_mat_vec, <= 16) pipeline compilation filtering.
+    static size_t prefill_shape_bucket(size_t rows) {
+        if (rows <= 16) { return rows; }
+        if (rows <= 32) { return 32; }
+        if (rows <= 64) { return 64; }
+        if (rows <= 128) { return 128; }
+        return 256;
+    }
+    void record_prefill_batch_stats(const prefill_batch & b, double compute_us, double sync_wait_us,
+            bool clean_gpu_sample, double & cold_compute_us) {
         // Pipeline compilation belongs to request time, not the steady per-route fit. The cached format's
-        // dimensions, activation and exact row count each omit their first successful graph only.
+        // dimensions, activation and row-dispatch bucket each omit their first successful graph only.
         auto & known = formats[size_t(current_format)];
         const size_t count = b.indices.size();
         size_t new_shapes = 0;
         for (size_t i = 0; i < count; ++i) {
-            // The graph succeeded; failed reads/graphs never mark a shape warm. Counts are bounded by the ubatch.
-            new_shapes += known.warmed.emplace(activation.kind, experts[b.indices[i]].rows.size()).second;
+            // The graph succeeded; failed reads/graphs never mark a shape warm.
+            new_shapes += known.warmed.emplace(
+                activation.kind, prefill_shape_bucket(experts[b.indices[i]].rows.size())).second;
         }
         if (!new_shapes) {
             fallback_fit.add(double(count), double(b.rows), compute_us);
@@ -1470,6 +1482,7 @@ struct lane {
                 stats.host_fit_experts += 1; stats.host_fit_routes += r; stats.host_fit_routes_sq += r * r;
             }
         } else {
+            cold_compute_us += compute_us;
             GGML_LOG_INFO("[graph_lane] event=calibration_cold up=%s gate=%s down=%s latent=%d hidden=%d "
                 "activation=%d new_shapes=%zu experts=%zu routes=%llu compute_us=%.3f\n", ggml_type_name(up_type),
                 ggml_type_name(gate_type), ggml_type_name(down_type), latent, hidden, activation.kind, new_shapes, count,
@@ -1867,6 +1880,7 @@ struct lane {
 
         prefill_batch inflight, staged;
         int next_slot = 0;
+        double cold_compute_us = 0.0;
         while (ssd_pos < ssd_order.size() || ram_pos < ram_order.size() || staged.ready || inflight.ready) {
             if (!inflight.ready && !staged.ready) {
                 staged = prepare_next(next_slot, /*allow_blocking=*/true);
@@ -1942,7 +1956,7 @@ struct lane {
                 inflight.overlapped_cpu_us += add_us;
             }
             if (failure.empty()) {
-                record_prefill_batch_stats(completed, compute_us, sync_wait_us, clean_gpu_sample);
+                record_prefill_batch_stats(completed, compute_us, sync_wait_us, clean_gpu_sample, cold_compute_us);
             }
             free_prefill_ctx(completed);
         }
@@ -1956,6 +1970,12 @@ struct lane {
             stats.host_fit_route_us = fixed * stats.host_fit_routes + route * stats.host_fit_routes_sq;
         }
         stats.total_worker_us = elapsed_us(start);
+        if (stats.host_fit_experts > 0 && cold_compute_us > 0.0) {
+            // Report exposed non-compute worker overhead explicitly when cold batches were excluded from
+            // host_fit_us so cold batch compute and pipeline compilation never inflate gpu_overhead_fixed_us.
+            const double exposed_us = stats.total_worker_us - stats.read_wait_us - stats.host_fit_us - cold_compute_us;
+            stats.engine_overhead_us = std::max(1e-6, exposed_us);
+        }
     }
     int launch(const void * rows, size_t stride, const int32_t * route_request, const float * weights, int nslots, int tokens,
             const ssd_vram_prefill_transient * transient, int transient_count, const ssd_vram_prefill_launch * options,
@@ -2343,6 +2363,7 @@ int prefill_admit_cold(void *, const ssd_vram_request *, const void *, const voi
 void prefill_lane_info(void * context, ssd_vram_prefill_lane * out) {
     *out = {};
     out->engine = self(context)->usable ? SSD_VRAM_PREFILL_ENGINE_BATCHED : SSD_VRAM_PREFILL_ENGINE_NONE;
+    out->vector_tokens = 1;
     out->in_place = 1;
     out->post_norm = 1;
 }
@@ -2431,6 +2452,7 @@ int host_unregister(void * context, const void * pointer, char *, size_t) {
 }
 void host_costs2(void * context, ssd_vram_host_costs * costs) {
     *costs = {};
+    costs->vector_tokens = 1;
     costs->in_place = 1;
     costs->in_place_only = 1;
     auto & l = *self(context);
@@ -2442,8 +2464,9 @@ void host_costs2(void * context, ssd_vram_host_costs * costs) {
         costs->host_expert_us = base_expert + extra;
         return;
     }
-    // A one-expert graph: what the fit found, or until then no gain from the GPU over a CPU's expert.
-    costs->host_expert_us = l.last_fixed_us + l.last_route_us > 0 ? l.last_fixed_us + l.last_route_us : 1e6;
+    // Without a dedicated 1-token decode/vector host path, 1-token passes incur full batched prefill launch/sync
+    // overhead and should remain on the CPU rather than reusing batched marginal per-expert time.
+    costs->host_expert_us = 1e6;
 }
 const ssd_vram_host_api host_table = { 3, sizeof(ssd_vram_host_api), host_available, host_launch, host_costs, host_register, host_unregister, host_costs2 };
 

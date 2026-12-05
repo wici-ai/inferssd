@@ -6,6 +6,7 @@
 #include "ggml-cpu.h"
 #include "ssd/cpu-sink.h"
 #include "ssd/cpu-prefill.h"
+#include "ggml-ssd/gpu/provider.h"
 #include <set>
 #include <limits>
 #include <algorithm>
@@ -726,6 +727,202 @@ static void cache_prefill_read_tests(fixture_inputs & inputs, int threads, int d
     begin_decode(e, 8, 1);
     decode_cache_case(inputs, "prefill_read_error_recovery", f, e, 1,
         one_token(f, { 1, 5 }, { .5f, .5f }), 0, 2);
+
+    // Coalesced bounded-LRU prefill host import & 1-token tail placement contract (non-persistent in_place_only GPU).
+    {
+        struct mock_import_state {
+            struct range { const char * base; size_t bytes; };
+            std::vector<range> active;
+            uint64_t cache_regs = 0, cache_unregs = 0, prefill_launches = 0, ram_covered = 0;
+            size_t last_cache_reg_bytes = 0;
+            size_t min_cache_bytes = 0;
+        };
+        static mock_import_state * active_mock = nullptr;
+        mock_import_state mock;
+        active_mock = &mock;
+        static int mock_ctx = 0;
+
+        static const ssd_vram_tier_api api = { 3, sizeof(ssd_vram_tier_api),
+            [](uint64_t, char *, size_t) -> void * { return &mock_ctx; }, [](void *) {},
+            [](void *, const ssd_expert_layout *, char *, size_t) { return 0; },
+            [](void *, uint64_t, uint64_t, int, char *, size_t) { return 0; },
+            [](void *, const ssd_vram_request *, const void *, const void *, const void *, int, char *, size_t) { return 0; },
+            [](void *, float *, size_t, char *, size_t) { return 0; },
+            [](void *, char *, size_t) { return 0; } };
+        static const ssd_vram_prefill_api prefill_api = { 12, sizeof(ssd_vram_prefill_api),
+            [](void *, const ssd_vram_request *, int count, int * slots, char *, size_t) {
+                std::fill(slots, slots + count, -1); return 0; },
+            [](void *) { return 1; },
+            [](void *, const void *, size_t, const int32_t *, const float *, int, int,
+               const ssd_vram_prefill_transient * transient, int count, const ssd_vram_prefill_launch *,
+               char *, size_t) {
+                ++active_mock->prefill_launches;
+                for (int i = 0; i < count; ++i) {
+                    const auto & t = transient[i];
+                    if (t.source == SSD_VRAM_PREFILL_TRANSIENT_RAM) {
+                        for (int r = 0; r < 3; ++r) {
+                            const char * p = static_cast<const char *>(t.role[r]);
+                            bool covered = false;
+                            for (const auto & rg : active_mock->active) {
+                                if (p >= rg.base && p < rg.base + rg.bytes) { covered = true; break; }
+                            }
+                            if (!covered) { return 1; }
+                        }
+                        ++active_mock->ram_covered;
+                    }
+                    if (t.stage) {
+                        if (t.stage(t.stage_context, t.request_index, 0)) {
+                            t.stage(t.stage_context, t.request_index, 1);
+                        }
+                    }
+                }
+                return 0;
+            },
+            [](void *, float *, size_t, ssd_vram_prefill_stats * st, char *, size_t) {
+                if (st) { *st = {}; }
+                return 0;
+            },
+            [](void *, char *, size_t) { return 0; },
+            [](void *) { return 0; },
+            [](void *, const ssd_vram_request *, const void *, const void *, const void *, int * a, char *, size_t) {
+                if (a) { *a = 0; } return 0; },
+            [](void *, ssd_vram_prefill_lane * out) {
+                *out = {};
+                out->engine = SSD_VRAM_PREFILL_ENGINE_BATCHED;
+                out->vector_tokens = 1;
+                out->in_place = 1;
+                out->post_norm = 1;
+            },
+            [](void *, const int32_t *, int, char *, size_t) { return 0; },
+            [](void *, int32_t, const void *, const void *, const void *, char *, size_t) { return 0; },
+            [](void *, int32_t, char *, size_t) { return 0; } };
+        static const ssd_vram_elastic_api elastic_api = { 8, sizeof(ssd_vram_elastic_api),
+            [](void *, int, char *, size_t) { return 0; }, [](void *, int, char *, size_t) { return 0; },
+            [](void *, char *, size_t) { return 0; },
+            [](void *, int * s, char *, size_t) { *s = 0; return 0; },
+            [](void *, const ssd_vram_request *, const void *, const void *, const void *, int * c, char *, size_t) {
+                *c = 0; return 0; },
+            [](void *, int, char *, size_t) { return 0; } };
+        static const ssd_vram_host_api host_api = { 3, sizeof(ssd_vram_host_api),
+            [](void *) { return 0; },
+            [](void *, const ssd_vram_host_job *, int, int * a, char *, size_t) { if (a) { *a = 0; } return 0; },
+            [](void *, double * r, double * h) { *r = *h = 0.0; },
+            [](void *, const void * p, size_t bytes, char *, size_t) {
+                const char * b = static_cast<const char *>(p);
+                for (const auto & rg : active_mock->active) {
+                    if (b < rg.base + rg.bytes && rg.base < b + bytes) { return 1; }
+                }
+                active_mock->active.push_back({ b, bytes });
+                if (bytes >= active_mock->min_cache_bytes) {
+                    ++active_mock->cache_regs;
+                    active_mock->last_cache_reg_bytes = bytes;
+                }
+                return 0;
+            },
+            [](void *, const void * p, char *, size_t) {
+                const char * b = static_cast<const char *>(p);
+                for (size_t i = 0; i < active_mock->active.size(); ++i) {
+                    if (active_mock->active[i].base == b) {
+                        const size_t bytes = active_mock->active[i].bytes;
+                        active_mock->active.erase(active_mock->active.begin() + std::ptrdiff_t(i));
+                        if (bytes >= active_mock->min_cache_bytes) { ++active_mock->cache_unregs; }
+                        return 0;
+                    }
+                }
+                return 1;
+            },
+            [](void *, ssd_vram_host_costs * c) {
+                *c = {};
+                c->vector_tokens = 1;
+                c->in_place = 1;
+                c->in_place_only = 1;
+                c->host_expert_us = 1e6;
+            } };
+        static const ssd::gpu::settings_api settings_api = {};
+        static const ssd::gpu::testing::api testing_api = { 3, sizeof(ssd::gpu::testing::api),
+            [](uint64_t, const ssd::gpu::testing::tier_options *, char *, size_t) noexcept -> void * {
+                return &mock_ctx; } };
+        static const ssd::gpu::provider_v1 provider = { 2, sizeof(ssd::gpu::provider_v1), &api, nullptr, nullptr,
+            &prefill_api, &elastic_api, nullptr, &host_api, nullptr, &settings_api, &testing_api, nullptr,
+            [](int) { return true; }, [](ggml_backend_t) { return 0; },
+            [](ggml_backend_t, const ssd::runtime_services *, char *, size_t) noexcept { return true; },
+            [](ggml_backend_t) -> void * { return nullptr; } };
+
+        fixture_inputs local = inputs;
+        local.set("ready_first", "1");
+        local.set("vram_budget", "1");
+        local.set("vram_prefill", "1");
+        ssd::runtime_services services;
+        services.gpu = &provider;
+        services.gpu_device = 0;
+        local.set_runtime_services(services);
+
+        mock.min_cache_bytes = size_t(2 * unit);
+        {
+            executor ge(local, f, threads, depth);
+            char error[512] = {};
+            const std::vector<int32_t> layers = { 1, 2 };
+            require(ssd_cpu_sink_cache_configure(ge.sink.get(), 8 * unit, layers.data(), int(layers.size()), 4,
+                    error, sizeof(error)), std::string("coalesced cache configure: ") + error);
+            begin_decode(ge, 9, 1);
+            decode_cache_case(local, "coalesced_seed_layer1", f, ge, 1, seed, 0, 4);
+
+            auto grp = synthetic_batch(f, 32, 4);
+            for (int t = 0; t < 32; ++t) {
+                for (int s = 0; s < 4; ++s) {
+                    grp.ids[size_t(t) * 4 + size_t(s)] = s + 1;
+                    grp.weights[size_t(t) * 4 + size_t(s)] = 0.25f;
+                }
+            }
+            tensors meta(f, 1);
+            std::vector<float> out(size_t(grp.tokens) * f.latent, 0.0f);
+            ssd_cpu_prefill_stats pst = {};
+            require(ssd_cpu_prefill_run(ge.prefill.get(), meta.layer, grp.x.data(), grp.ids.data(), grp.weights.data(),
+                    grp.slots, grp.tokens, 4, 25, out.data(), &pst, error, sizeof(error)),
+                    std::string("coalesced prefill pass 1: ") + error);
+            require(mock.prefill_launches == 1 && mock.ram_covered == 4,
+                    "coalesced prefill pass 1 did not cover all 4 RAM experts in place");
+            require(mock.cache_regs == 1 && mock.last_cache_reg_bytes == size_t(4 * unit) && mock.cache_unregs == 0,
+                    "coalesced prefill pass 1 did not coalesce 4 RAM slots into 1 cached region");
+
+            require(ssd_cpu_prefill_run(ge.prefill.get(), meta.layer, grp.x.data(), grp.ids.data(), grp.weights.data(),
+                    grp.slots, grp.tokens, 4, 25, out.data(), &pst, error, sizeof(error)),
+                    std::string("coalesced prefill pass 2: ") + error);
+            require(mock.prefill_launches == 2 && mock.ram_covered == 8 && mock.cache_regs == 1 && mock.cache_unregs == 0,
+                    "coalesced prefill pass 2 did not hit cached region without re-registering");
+
+            std::vector<float> tail_out(size_t(f.latent), 0.0f);
+            require(ssd_cpu_prefill_run(ge.prefill.get(), meta.layer, seed.x.data(), seed.ids.data(), seed.weights.data(),
+                    seed.slots, 1, 4, 25, tail_out.data(), &pst, error, sizeof(error)),
+                    std::string("1-token tail pass: ") + error);
+            require(mock.prefill_launches == 2, "1-token tail pass on non-decode-host UMA must not launch on GPU");
+
+            begin_decode(ge, 9, 2);
+            require(mock.cache_unregs == mock.cache_regs, "decode transition did not release all prefill regions");
+
+            // Gap test: request only experts {1, 2, 4} (leaving expert 3 unused in between). Exact-run coalescing
+            // must register 2 disjoint runs ({1,2} of 2*unit and {4} of 1*unit) rather than importing the unused gap.
+            const size_t active_before_gap = mock.active.size();
+            auto gap = synthetic_batch(f, 32, 3);
+            for (int t = 0; t < 32; ++t) {
+                gap.ids[size_t(t) * 3 + 0] = 1; gap.weights[size_t(t) * 3 + 0] = 0.4f;
+                gap.ids[size_t(t) * 3 + 1] = 2; gap.weights[size_t(t) * 3 + 1] = 0.3f;
+                gap.ids[size_t(t) * 3 + 2] = 4; gap.weights[size_t(t) * 3 + 2] = 0.3f;
+            }
+            require(ssd_cpu_prefill_run(ge.prefill.get(), meta.layer, gap.x.data(), gap.ids.data(), gap.weights.data(),
+                    gap.slots, gap.tokens, 4, 25, out.data(), &pst, error, sizeof(error)),
+                    std::string("coalesced prefill pass 3 (gap): ") + error);
+            require(mock.active.size() == active_before_gap + 2 && mock.cache_regs == 2 &&
+                    mock.last_cache_reg_bytes == size_t(2 * unit),
+                    "exact-run coalescing must split across unused slot gaps without importing gap slots");
+        }
+        require(mock.cache_regs == mock.cache_unregs && mock.active.empty(),
+                "sink teardown leaked an imported host region or ring buffer");
+        active_mock = nullptr;
+        std::printf("COALESCED_HOST_IMPORT_OK regs=%llu unregs=%llu ram_covered=%llu\n",
+            (unsigned long long) mock.cache_regs, (unsigned long long) mock.cache_unregs,
+            (unsigned long long) mock.ram_covered);
+    }
     std::printf("CACHE_PREFILL_READ_ONLY_OK hits=2 misses=2 lease_error_recovery=1\n");
 }
 
