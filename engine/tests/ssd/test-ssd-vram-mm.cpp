@@ -8,12 +8,15 @@
 // the GPU's must be at most 1.5x the CPU's (+1e-6): its activation sums are those of the quantized values. Where MXFP4
 // takes FP4 activations, the product must also match ggml's own CUDA MUL_MAT on the same data (NMSE <= 1e-8; ggml takes
 // MMQ above 8 columns, so fewer columns are compared within a product of 9). Every type also at a row length that is
-// not a multiple of 512 (the first multiple of its block size from 1040): a row that is not a whole number of MMQ's
-// iterations must not be read past its end. Every matrix ends its allocation and 0xFF bytes follow it, which decode to
-// NaN scales, so a read past the matrix shows as a non-finite product. Q4_K and Q5_K also at Muse's expert shape (4096
-// x 4096). One product's time per type at 8, 26, 150 and 300 columns is printed. After reserve, no product changes the
-// device memory the context holds, nor the device's free memory (reserve loads the kernels). Needs an owned GPU, so it
-// is not registered with ctest.
+// not a multiple of 512 (the first multiple of its block size from 1040): MMQ bounds-checks its tail K-iteration and
+// must not read past the matrix end. Every matrix either ends its allocation with 0xFF poison bytes (which decode to
+// NaN scales, so an out-of-bounds read shows as a non-finite product) or sits in a tight unpadded device allocation of
+// exact matrix byte size (for memcheck). All sub-256-block quant types are also tested across unaligned K lengths (128,
+// 288, 320, 384, 416, 448, 640, 768 for MXFP4, 1408) at both mmq_y-aligned and unaligned row counts, covering tails in
+// both halves of MMQ_ITER_K. Q4_K and Q5_K also at Muse's
+// expert shape (4096 x 4096), and Q2_0 and Q8_0 at 2560 x 640. One product's time per type at 8, 26, 150 and 300
+// columns is printed. After reserve, no product changes the device memory the context holds, nor the device's free
+// memory (reserve loads the kernels). Needs an owned GPU, so it is not registered with ctest.
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -205,10 +208,13 @@ void time_products(void * mm, ggml_type type, int64_t nrows, int64_t ncols, cons
 constexpr size_t poison_bytes = 4096; // after every matrix: a read past it meets NaN scales
 
 void run_type(void * mm, ggml_backend_t backend, ggml_type type, int64_t nrows, int64_t ncols, cudaStream_t stream, totals & t,
-        bool timing) {
-    const std::vector<int64_t> counts = { 1, 7, 26, 129, 150, 300 };
-    const int64_t max_columns = 300, rows_total = 512, stride = ncols + 64; // x is wider than a column and scattered
-    std::mt19937 rng(uint32_t(20261021 + int(type) * 131 + ncols));
+        bool timing, bool tight_alloc = false, const std::vector<int64_t> & counts_override = {}) {
+    const std::vector<int64_t> default_counts = { 1, 7, 26, 129, 150, 300 };
+    const std::vector<int64_t> & counts = counts_override.empty() ? default_counts : counts_override;
+    const int64_t max_columns = *std::max_element(counts.begin(), counts.end());
+    const int64_t rows_total = std::max<int64_t>(512, max_columns);
+    const int64_t stride = ncols + 64; // x is wider than a column and scattered
+    std::mt19937 rng(uint32_t(20261021 + int(type) * 131 + ncols + nrows * 17 + (tight_alloc ? 1 : 0)));
     std::uniform_real_distribution<float> sample(-1.0f, 1.0f);
     const bool exact = nrows * ncols <= 1 << 20;
 
@@ -236,10 +242,14 @@ void run_type(void * mm, ggml_backend_t backend, ggml_type type, int64_t nrows, 
     require(operand_bytes > 0, "operand bytes");
     const size_t reserved = ggml_cuda_moe_stream_mm_device_bytes(mm);
 
-    device_buffer d_w(w.size() + poison_bytes), d_x(x.size() * sizeof(float)), d_ids(size_t(max_columns) * sizeof(int32_t)),
-        d_operand(operand_bytes), d_dst(size_t(max_columns) * nrows * sizeof(float));
+    // tight_alloc places the matrix at the exact end of its device allocation (no trailing bytes) for memcheck;
+    // otherwise poison_bytes of 0xFF follow it to surface any out-of-bounds read as NaN scales.
+    device_buffer d_w(tight_alloc ? w.size() : w.size() + poison_bytes), d_x(x.size() * sizeof(float)),
+        d_ids(size_t(max_columns) * sizeof(int32_t)), d_operand(operand_bytes), d_dst(size_t(max_columns) * nrows * sizeof(float));
     cuda(cudaMemcpy(d_w.p, w.data(), w.size(), cudaMemcpyHostToDevice), "weights H2D");
-    cuda(cudaMemset(d_w.as<char>() + w.size(), 0xff, poison_bytes), "weights poison");
+    if (!tight_alloc) {
+        cuda(cudaMemset(d_w.as<char>() + w.size(), 0xff, poison_bytes), "weights poison");
+    }
     cuda(cudaMemcpy(d_x.p, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "x H2D");
 
     std::string line;
@@ -299,8 +309,8 @@ void run_type(void * mm, ggml_backend_t backend, ggml_type type, int64_t nrows, 
             ++t.checks;
         }
     }
-    std::printf("[ssd_vram_mm] type=%s rows=%lld cols=%lld tolerance=%.0e%s\n", ggml_type_name(type), (long long) nrows,
-        (long long) ncols, loosest, line.c_str());
+    std::printf("[ssd_vram_mm] type=%s rows=%lld cols=%lld alloc=%s tolerance=%.0e%s\n", ggml_type_name(type), (long long) nrows,
+        (long long) ncols, tight_alloc ? "tight" : "poison", loosest, line.c_str());
 
     if (timing) {
         const size_t free_before = device_free();
@@ -313,12 +323,66 @@ void run_type(void * mm, ggml_backend_t backend, ggml_type type, int64_t nrows, 
         std::to_string(after) + " bytes for " + ggml_type_name(type));
     ++t.checks;
 }
+
+// Non-256-multiple (and non-512-multiple for MXFP4 FP4) ncols across all MMQ-eligible sub-256-block quant types,
+// placed in tight unpadded allocations (exact matrix bytes) and poisoned allocations, at both mmq_y-aligned (256)
+// and unaligned (130) row counts.
+void run_unaligned_k(int device, ggml_backend_t backend, cudaStream_t stream, totals & t) {
+    const std::vector<ggml_type> sub256_types = {
+        GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0,
+        GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, GGML_TYPE_IQ4_NL,
+    };
+    const std::vector<int64_t> counts = { 1, 2, 7, 8, 9, 16, 26, 64 };
+    for (const ggml_type type : sub256_types) {
+        if (!ggml_cuda_moe_stream_mm_supports(type)) {
+            continue;
+        }
+        void * mm = ggml_cuda_moe_stream_mm_create(device);
+        require(mm, "create");
+        const int64_t blck = ggml_blck_size(type);
+        std::vector<int64_t> ncols_list = { 128, 384, 640, 1408 };
+        if (blck == 32) {
+            ncols_list.push_back(288); // 9 blocks: single-block odd tail (<= half, or > half on Blackwell MXFP4)
+            ncols_list.push_back(416); // 13 blocks: 5-block odd tail (> half of MMQ_ITER_K)
+            ncols_list.push_back(448); // 14 blocks: 6-block even tail (> half of MMQ_ITER_K)
+        } else if (blck == 64) {
+            ncols_list.push_back(320); // 5 blocks: single-block tail (<= half of MMQ_ITER_K)
+            ncols_list.push_back(448); // 7 blocks: 3-block tail (> half of MMQ_ITER_K)
+        }
+        if (type == GGML_TYPE_MXFP4) {
+            ncols_list.push_back(768); // 256-aligned, exact half-iteration tail for Blackwell FP4
+        }
+        for (const int64_t ncols : ncols_list) {
+            require(ncols % blck == 0, "unaligned-K test ncols must be block-aligned");
+            for (const int64_t n : counts) {
+                const int aligned_k = ggml_cuda_moe_stream_mm_kernel(mm, type, 1024, n);
+                const int unaligned_k = ggml_cuda_moe_stream_mm_kernel(mm, type, ncols, n);
+                if (aligned_k == 2 || aligned_k == 3) {
+                    require(unaligned_k == aligned_k, std::string("expected MMQ for unaligned K on ") +
+                        ggml_type_name(type) + " cols=" + std::to_string(ncols) + " n=" + std::to_string(n) +
+                        ", got " + kernel_name(unaligned_k));
+                }
+            }
+            // nrows=256 is a multiple of mmq_y (128), exercising K-tail bounds checking even when nrows is aligned.
+            run_type(mm, backend, type, 256, ncols, stream, t, false, true, counts);
+            // nrows=130 is not a multiple of mmq_y (64 or 128), exercising row and K-tail clamping together.
+            run_type(mm, backend, type, 130, ncols, stream, t, false, true, counts);
+        }
+        // Also verify NaN-poisoned tails (both <= half and > half of MMQ_ITER_K) without requiring a sanitizer.
+        run_type(mm, backend, type, 256, 640, stream, t, false, false, counts);
+        if (blck <= 64) {
+            run_type(mm, backend, type, 256, 448, stream, t, false, false, counts);
+        }
+        ggml_cuda_moe_stream_mm_destroy(mm);
+    }
+}
 } // namespace
 
 int main(int argc, char ** argv) {
     try {
         const bool dsv41_iq = argc == 2 && std::string(argv[1]) == "--dsv41-iq";
-        require(argc == 1 || dsv41_iq, "usage: test-ssd-vram-mm [--dsv41-iq]");
+        const bool unaligned_k = argc == 2 && std::string(argv[1]) == "--unaligned-k";
+        require(argc == 1 || dsv41_iq || unaligned_k, "usage: test-ssd-vram-mm [--dsv41-iq|--unaligned-k]");
         ggml_cpu_init();
         int device = 0;
         cuda(cudaSetDevice(device), "cudaSetDevice");
@@ -361,6 +425,18 @@ int main(int argc, char ** argv) {
                 prop.name, t.checks, t.worst);
             return 0;
         }
+        if (unaligned_k) {
+            run_unaligned_k(device, backend, stream, t);
+            void * mm = ggml_cuda_moe_stream_mm_create(device);
+            require(mm, "create");
+            run_type(mm, backend, GGML_TYPE_Q8_0, 2560, 640, stream, t, false, true, { 1, 7, 8, 9, 26, 64 });
+            ggml_cuda_moe_stream_mm_destroy(mm);
+            ggml_backend_free(backend);
+            cuda(cudaStreamDestroy(stream), "stream destroy");
+            std::printf("UNALIGNED_K_VRAM_MM_PASS device=%s cc=%d.%d checks=%zu worst_nmse=%.3g\n", prop.name,
+                prop.major, prop.minor, t.checks, t.worst);
+            return 0;
+        }
         // a fresh context per type, so each one's reservation is checked alone
         for (const ggml_type type : types) {
             void * mm = ggml_cuda_moe_stream_mm_create(device);
@@ -369,8 +445,10 @@ int main(int argc, char ** argv) {
             run_type(mm, backend, type, 320, GGML_PAD(1040, ggml_blck_size(type)), stream, t, false);
             ggml_cuda_moe_stream_mm_destroy(mm);
         }
+        run_unaligned_k(device, backend, stream, t);
         void * mm = ggml_cuda_moe_stream_mm_create(device);
         require(mm, "create");
+        run_type(mm, backend, GGML_TYPE_Q8_0, 2560, 640, stream, t, true);
         run_type(mm, backend, GGML_TYPE_Q2_0, 2560, 640, stream, t, true);
         // Muse Spark's routed experts: up/gate Q4_K and down Q5_K, 4096 x 4096 each
         run_type(mm, backend, GGML_TYPE_Q4_K, 4096, 4096, stream, t, true);
