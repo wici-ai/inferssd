@@ -100,6 +100,10 @@ The published prefix caches are listed at `https://appapi.wici.ai/versioning/inf
 ```
 
 - `engines` are the engine commits (`inferssd --version --json`, `revision`) the file is published for.
+- `min_engine_build` / `max_engine_build` (optional positive integers) specify an inclusive range of engine build
+  numbers (`<build>` in `<yymmdd>.<build>`) that may use an entry. Newer clients match an entry when either
+  `engines` contains the installed `revision` or the installed build falls within `[min_engine_build, max_engine_build]`,
+  while older clients continue matching `engines`.
 - `os` is the system the app ran on: an app's prompt names it, in its paths and its tools.
 - `model` is the model's first GGUF file, the one `inferssd serve -m` takes.
 - `kind` (optional) names the request kind (`chat`, `title`, `codex-cli`, `code`, `cowork`) so clients can download
@@ -163,10 +167,13 @@ receive intermediate branch points, and per-machine shell lines in Codex and Cla
 alongside the date. Use `scripts/check-app-profile-diff.py` to classify newly captured app versions into L0 (auto
 compatible), L1 (isolated tool additions or schema changes) or L2 (new epoch needed).
 
-For a new engine, each published prefix cache is made again. If the new state differs from the published one by no
-more than two backends differ, the file is kept and the new engine is added to its `engines`; otherwise the new file
-is published for it. A state computed twice on one GPU is not the same bytes either, so the comparison is by size of
-difference, not equality.
+For a new engine, compatible releases automatically carry forward published prefix caches and app profiles during
+the Release workflow via `scripts/publish-prefix-caches.py --register-engine <commit> --from-engine auto` (with
+optional `--exclude-model <glob>` when a release changes a specific model family's rendered prompt or KV layout).
+When a model's rendered prompt or KV state changes, regenerate its prefix caches and publish them: if a new state
+differs from the published one by no more than two backends differ, the file is kept and the new engine is added to
+its `engines`; otherwise the new file is published for it. A state computed twice on one GPU is not the same bytes
+either, so the comparison is by size of difference, not equality.
 
 The publisher updates the entry for the requested system, model, app, app version, and file SHA-256. It can add an
 engine to an existing legacy entry when the size and SHA-256 match both that entry and the native import inventory

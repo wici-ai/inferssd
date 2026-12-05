@@ -265,13 +265,23 @@ def test_every_published_package_is_a_release_of_main():
     )
     assert set(workflow["on"]) == {"workflow_dispatch"}
     # The version is that of main's head, or of the earlier commit of main that revision names;
-    # github_release says whether a GitHub release is made.
+    # github_release says whether a GitHub release is made, and inherit_prefix_caches carries
+    # forward compatible prefix-cache.json entries (skipping exclude_prefix_cache_models).
     inputs = workflow["on"]["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"github_release", "revision"}
+    assert set(inputs) == {
+        "github_release",
+        "revision",
+        "inherit_prefix_caches",
+        "exclude_prefix_cache_models",
+    }
     assert inputs["github_release"]["type"] == "boolean"
     assert inputs["github_release"]["default"] == "true"
     assert inputs["revision"]["type"] == "string"
     assert inputs["revision"]["default"] == ""
+    assert inputs["inherit_prefix_caches"]["type"] == "boolean"
+    assert inputs["inherit_prefix_caches"]["default"] == "true"
+    assert inputs["exclude_prefix_cache_models"]["type"] == "string"
+    assert inputs["exclude_prefix_cache_models"]["default"] == ""
     jobs = workflow["jobs"]
     release_with = {
         "source_ref": "${{ needs.validate.outputs.revision }}",
@@ -324,6 +334,15 @@ def test_every_published_package_is_a_release_of_main():
         assert any(s.get("with", {}).get("name") == artifact for s in steps)
         run = next(s["run"] for s in steps if "Publish the" in s.get("name", ""))
         assert run.rstrip().endswith(f"scripts/publish-package.py {dist}")
+    # Published releases carry forward compatible prefix caches in prefix-cache.json.
+    reg_prefix = jobs["register-prefix-caches"]
+    assert set(reg_prefix["needs"]) == {"validate", *published}
+    assert "inputs.inherit_prefix_caches" in reg_prefix["if"]
+    reg_run = next(
+        s["run"] for s in reg_prefix["steps"] if "prefix-cache.json" in s.get("name", "")
+    )
+    assert "scripts/publish-prefix-caches.py" in reg_run
+    assert "--register-engine" in reg_run and "--from-engine auto" in reg_run
     # The GitHub release comes last, once every package is published, and only when asked for.
     release = jobs["release"]
     assert release["if"] == "inputs.github_release"

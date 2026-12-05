@@ -22,6 +22,18 @@ on:
           ones that are not to ship yet. Empty releases main's head.
         type: string
         default: ''
+      inherit_prefix_caches:
+        description: >-
+          Carry forward compatible published prefix caches and app profiles from the previous
+          registered engine release in prefix-cache.json once packages are published.
+        type: boolean
+        default: true
+      exclude_prefix_cache_models:
+        description: >-
+          Optional comma-separated model glob(s) (e.g. Qwen4-*) to skip during automatic
+          prefix-cache inheritance when a release changes their chat template or KV layout.
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -38,6 +50,7 @@ jobs:
     outputs:
       revision: ${{ steps.version.outputs.revision }}
       tag: ${{ steps.version.outputs.tag }}
+      build: ${{ steps.version.outputs.build }}
       previous: ${{ steps.version.outputs.previous }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -64,6 +77,7 @@ jobs:
           # The commit's day (UTC) and main's commit count, as scripts/engine-resources.py names
           # every build; the release's tag is the version.
           tag="$(TZ=UTC git show -s --format=%cd --date=format-local:%y%m%d "$revision").$(git rev-list --count "$revision")"
+          build="${tag##*.}"
           # The release before it: the nearest tag in the commit's history, of either form.
           previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --match '[0-9][0-9][0-9][0-9][0-9][0-9].[0-9]*' "$revision")
           if [ "$(git rev-parse "$previous^{commit}")" = "$revision" ]; then
@@ -75,8 +89,8 @@ jobs:
             echo "::error::$tag is already a tag; its release and packages will not be replaced."
             exit 1
           fi
-          echo "Releasing $revision as $tag, after $previous."
-          { echo "revision=$revision"; echo "tag=$tag"; echo "previous=$previous"; } >> "$GITHUB_OUTPUT"
+          echo "Releasing $revision as $tag (build $build), after $previous."
+          { echo "revision=$revision"; echo "tag=$tag"; echo "build=$build"; echo "previous=$previous"; } >> "$GITHUB_OUTPUT"
 
   macos:
     needs: validate
@@ -195,6 +209,50 @@ jobs:
         run: |
           test -n "$APP_VERSIONING_TOKEN" || { echo 'APP_VERSIONING_TOKEN is required for the package lists.' >&2; exit 1; }
           python3 scripts/publish-package.py dist/windows-cuda
+
+  # Carry forward compatible published prefix caches and app profiles to the newly published
+  # engine commit without re-uploading blobs, so desktop clients immediately pick them up.
+  register-prefix-caches:
+    if: >-
+      ${{ !cancelled() && inputs.inherit_prefix_caches && needs.validate.result == 'success' &&
+      (needs.publish-macos.result == 'success' || needs.publish-windows-vulkan.result == 'success' ||
+      needs.publish-windows-cuda.result == 'success') }}
+    needs: [validate, publish-macos, publish-windows-vulkan, publish-windows-cuda]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.validate.outputs.revision }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Register release engine in prefix-cache.json
+        shell: bash
+        env:
+          APP_VERSIONING_TOKEN: ${{ secrets.APP_VERSIONING_TOKEN }}
+          RELEASE_REVISION: ${{ needs.validate.outputs.revision }}
+          RELEASE_BUILD: ${{ needs.validate.outputs.build }}
+          EXCLUDE_MODELS: ${{ inputs.exclude_prefix_cache_models }}
+        run: |
+          set -euo pipefail
+          test -n "$APP_VERSIONING_TOKEN" || { echo 'APP_VERSIONING_TOKEN is required to update prefix-cache.json.' >&2; exit 1; }
+          args=(
+            scripts/publish-prefix-caches.py
+            --register-engine "$RELEASE_REVISION"
+            --from-engine auto
+            --engine-build "$RELEASE_BUILD"
+          )
+          if [ -n "$EXCLUDE_MODELS" ]; then
+            IFS=',' read -ra patterns <<< "$EXCLUDE_MODELS"
+            for pat in "${patterns[@]}"; do
+              pat="${pat#"${pat%%[![:space:]]*}"}"
+              pat="${pat%"${pat##*[![:space:]]}"}"
+              if [ -n "$pat" ]; then
+                args+=(--exclude-model "$pat")
+              fi
+            done
+          fi
+          python3 "${args[@]}"
 
   # The GitHub release, once every package is published: it holds them all, with the notes and the
   # tag-pinned installers, and tags the commit. Without it the packages are published all the same.
